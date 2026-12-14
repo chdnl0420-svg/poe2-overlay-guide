@@ -1,0 +1,207 @@
+"""POE2 오버레이 가이드 GitHub Releases 자동 업데이터 (순수 표준 라이브러리)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Tuple
+
+DEFAULT_VERSION = "1.0.0"
+DEFAULT_REPO = "chdnl0420-svg/poe2-overlay-guide"
+DEFAULT_ASSET_NAME = "Poe2GuideSetup.exe"
+USER_AGENT = "poe2-overlay-guide-updater/1.0"
+
+_SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+@dataclass
+class UpdateInfo:
+    has_update: bool
+    current_version: str
+    latest_version: str
+    download_url: str
+    release_notes: str
+    html_url: str
+
+
+def get_app_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def load_version_config(base_dir: Optional[Path] = None) -> Dict[str, str]:
+    root = base_dir or get_app_base_dir()
+    cfg_path = root / "version.json"
+    default_cfg = {
+        "version": DEFAULT_VERSION,
+        "github_repo": DEFAULT_REPO,
+        "installer_asset_name": DEFAULT_ASSET_NAME,
+    }
+    if not cfg_path.exists():
+        return default_cfg
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "version": str(raw.get("version") or DEFAULT_VERSION),
+                "github_repo": str(raw.get("github_repo") or DEFAULT_REPO),
+                "installer_asset_name": str(raw.get("installer_asset_name") or DEFAULT_ASSET_NAME),
+            }
+    except Exception:
+        pass
+    return default_cfg
+
+
+def parse_semver(version: str) -> Tuple[int, int, int]:
+    """'v1.0.1', '1.2', '1.0.0-rc1' 등을 (major, minor, patch) 튜플로 변환."""
+    cleaned = (version or "").strip()
+    m = _SEMVER_RE.search(cleaned)
+    if not m:
+        return (0, 0, 0)
+    major = int(m.group(1) or 0)
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    return (major, minor, patch)
+
+
+def _default_fetch_json(url: str, timeout: float) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def check_for_update(
+    current_version: str,
+    github_repo: str,
+    timeout: float = 4.0,
+    installer_asset_name: str = DEFAULT_ASSET_NAME,
+    fetcher: Optional[Callable[[str, float], Any]] = None,
+) -> UpdateInfo:
+    """GitHub Releases 최신 버전을 확인하고 UpdateInfo를 반환 (오류 시 예외 미발생)."""
+    safe_default = UpdateInfo(
+        has_update=False,
+        current_version=current_version,
+        latest_version=current_version,
+        download_url="",
+        release_notes="",
+        html_url="",
+    )
+    repo = (github_repo or "").strip().strip("/")
+    if not repo or "/" not in repo:
+        return safe_default
+
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    fetch = fetcher or _default_fetch_json
+
+    try:
+        data = fetch(url, timeout)
+        if not isinstance(data, dict):
+            return safe_default
+
+        tag = str(data.get("tag_name") or data.get("name") or "").strip()
+        if not tag:
+            return safe_default
+
+        latest_clean = tag.lstrip("vV")
+        cur_clean = (current_version or DEFAULT_VERSION).strip().lstrip("vV")
+        has_update = parse_semver(latest_clean) > parse_semver(cur_clean)
+
+        download_url = ""
+        assets = data.get("assets") or []
+        target_lower = (installer_asset_name or DEFAULT_ASSET_NAME).lower()
+        if isinstance(assets, list):
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "")
+                if name.lower() == target_lower:
+                    download_url = str(asset.get("browser_download_url") or "")
+                    break
+            if not download_url:
+                for asset in assets:
+                    if not isinstance(asset, dict):
+                        continue
+                    name = str(asset.get("name") or "")
+                    if name.lower().endswith(".exe"):
+                        download_url = str(asset.get("browser_download_url") or "")
+                        break
+
+        return UpdateInfo(
+            has_update=has_update,
+            current_version=cur_clean,
+            latest_version=latest_clean,
+            download_url=download_url,
+            release_notes=str(data.get("body") or "").strip(),
+            html_url=str(data.get("html_url") or "").strip(),
+        )
+    except Exception:
+        return safe_default
+
+
+def download_installer(
+    download_url: str,
+    dest_path: Path,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    timeout: float = 60.0,
+) -> Path:
+    """설치 파일을 임시 파일(.part)로 내려받은 뒤 원자적으로 교체."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_suffix(dest.suffix + ".part")
+
+    req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total_hdr = resp.headers.get("Content-Length")
+        total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+        with part_path.open("wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if progress_cb is not None:
+                    progress_cb(downloaded, total)
+
+    os.replace(part_path, dest)
+    return dest
+
+
+def launch_installer_and_exit(
+    installer_path: Path,
+    silent: bool = False,
+    exit_app: bool = True,
+) -> None:
+    """다운로드된 설치 마법사를 실행하고 필요 시 현재 앱을 종료."""
+    exe = Path(installer_path).resolve()
+    if not exe.exists():
+        raise FileNotFoundError(f"설치 파일을 찾을 수 없습니다: {exe}")
+
+    args = [str(exe)]
+    if silent:
+        args.extend(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+
+    subprocess.Popen(args, close_fds=True, creationflags=creationflags)
+    if exit_app:
+        sys.exit(0)

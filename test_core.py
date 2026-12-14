@@ -1,0 +1,319 @@
+"""POE2 오버레이 앱 핵심 코어 모듈 자동 단위 테스트."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from clipboard_eval import ItemClipboardEvaluator
+from data_loader import GuideDataStore
+from equipped_compare import compare_with_equipped, item_eval_to_equipped_record
+from log_watcher import LogTailWatcher, PoeLogParser, match_zone
+from passive_canvas import DEFAULT_ORIGIN_X_RATIO, DEFAULT_ORIGIN_Y_RATIO, DEFAULT_SCALE, load_passive_tree_layout, tree_to_screen
+from win_utils import WindowRectInfo, compute_anchored_position, is_poe2_window_match
+
+
+class TestPoe2OverlayCore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = GuideDataStore()
+        self.parser = PoeLogParser(self.store.acts_zones.get("log_patterns"))
+        self.evaluator = ItemClipboardEvaluator(self.store.item_eval_rules)
+
+    def test_log_parsing_korean_and_english(self) -> None:
+        ev_ko_zone = self.parser.parse_line(
+            "2026/12/14 13:10:02 123456 [INFO Client 999] : 지구라트 야영지에 진입했습니다."
+        )
+        self.assertIsNotNone(ev_ko_zone)
+        self.assertEqual(ev_ko_zone.kind, "zone")
+        self.assertEqual(ev_ko_zone.value, "지구라트 야영지")
+
+        matched_ko = match_zone(ev_ko_zone.value, self.store.get_zones())
+        self.assertIsNotNone(matched_ko)
+        self.assertEqual(matched_ko["act"], 3)
+
+        ev_en_zone = self.parser.parse_line(
+            "2026/12/14 13:11:05 123457 [INFO Client 999] : You have entered Clearfell Encampment."
+        )
+        self.assertIsNotNone(ev_en_zone)
+        self.assertEqual(ev_en_zone.kind, "zone")
+        matched_en = match_zone(ev_en_zone.value, self.store.get_zones())
+        self.assertIsNotNone(matched_en)
+        self.assertEqual(matched_en["act"], 1)
+
+        ev_ko_lv = self.parser.parse_line(
+            "2026/12/14 13:12:00 123458 [INFO Client 999] : 얼음궁수(데드아이)이(가) 31 레벨이 되었습니다."
+        )
+        self.assertIsNotNone(ev_ko_lv)
+        self.assertEqual(ev_ko_lv.kind, "level")
+        self.assertEqual(ev_ko_lv.value, 31)
+
+        ev_en_lv = self.parser.parse_line(
+            "2026/12/14 13:12:30 123459 [INFO Client 999] : FrostRanger (Deadeye) is now level 45"
+        )
+        self.assertIsNotNone(ev_en_lv)
+        self.assertEqual(ev_en_lv.kind, "level")
+        self.assertEqual(ev_en_lv.value, 45)
+
+    def test_log_tail_watcher_incremental(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "KakaoClient.txt"
+            log_file.write_text(
+                "2026/12/14 13:00:00 [INFO] : 클리어펠에 진입했습니다.\n",
+                encoding="utf-8",
+            )
+            watcher = LogTailWatcher(self.parser)
+            init_events = watcher.set_path(log_file)
+            self.assertEqual(len(init_events), 1)
+            self.assertEqual(init_events[0].value, "클리어펠")
+
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write("2026/12/14 13:05:00 [INFO] : 테스트캐릭이(가) 31 레벨이 되었습니다.\n")
+                f.write("2026/12/14 13:05:10 [INFO] : 지구라트 야영지에 진입했습니다.\n")
+
+            new_events = watcher.poll()
+            self.assertEqual(len(new_events), 2)
+            self.assertEqual(new_events[0].kind, "level")
+            self.assertEqual(new_events[0].value, 31)
+            self.assertEqual(new_events[1].kind, "zone")
+            self.assertEqual(new_events[1].value, "지구라트 야영지")
+
+    def test_passive_stage_matching_and_respec(self) -> None:
+        st_early = self.store.match_passive_stage(12)
+        st_swap = self.store.match_passive_stage(31)
+        st_mid = self.store.match_passive_stage(50)
+        st_map = self.store.match_passive_stage(68)
+
+        self.assertLessEqual(st_early["level_min"], 12)
+        self.assertGreaterEqual(st_early["level_max"], 12)
+        self.assertLessEqual(st_swap["level_min"], 31)
+        self.assertGreaterEqual(st_swap["level_max"], 31)
+        self.assertTrue(len(st_swap.get("respec_remove", [])) >= 1)
+        self.assertTrue(len(st_swap.get("respec_add", [])) >= 1)
+        self.assertLessEqual(st_mid["level_min"], 50)
+        self.assertLessEqual(st_map["level_min"], 68)
+
+    def test_clipboard_eval_korean_bow_and_boots(self) -> None:
+        bow_ko = """아이템 종류: 활
+희귀도: 희귀
+서리송곳니 쌍줄 활
+쌍줄 활
+--------
+아이템 레벨: 48
+--------
+물리 피해 115% 증가
+냉기 피해 32~64 추가
+공격 속도 18% 증가
+모든 투사체 스킬 레벨 +2
+"""
+        res_bow = self.evaluator.evaluate(bow_ko)
+        self.assertTrue(res_bow.is_poe_item)
+        self.assertEqual(res_bow.slot_key, "bow")
+        self.assertEqual(res_bow.grade, "S")
+        self.assertGreaterEqual(len(res_bow.matched_mods), 4)
+
+        boots_no_ms = """아이템 종류: 장화
+희귀도: 희귀
+무거운 장화
+--------
+아이템 레벨: 35
+--------
+최대 생명력 +70
+화염 저항 +35%
+냉기 저항 +30%
+"""
+        res_boots_no_ms = self.evaluator.evaluate(boots_no_ms)
+        self.assertEqual(res_boots_no_ms.slot_key, "boots")
+        self.assertIn("이동 속도", res_boots_no_ms.verdict)
+
+    def test_clipboard_eval_english_bow_and_non_item(self) -> None:
+        bow_en = """Item Class: Bows
+Rarity: Rare
+Frostbite Dualstring Bow
+Dualstring Bow
+--------
+Item Level: 54
+--------
+Adds 28 to 55 Cold Damage
+120% increased Physical Damage
+16% increased Attack Speed
++1 to Level of all Projectile Skills
+"""
+        res_en = self.evaluator.evaluate(bow_en)
+        self.assertTrue(res_en.is_poe_item)
+        self.assertEqual(res_en.slot_key, "bow")
+        self.assertEqual(res_en.grade, "S")
+
+        res_plain = self.evaluator.evaluate("그냥 일반 텍스트입니다.")
+        self.assertFalse(res_plain.is_poe_item)
+
+    def test_external_json_override_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "acts_zones.json").write_text(
+                json.dumps(
+                    {
+                        "zones": [
+                            {
+                                "id": "custom_zone",
+                                "act": 2,
+                                "name_ko": "테스트 사막",
+                                "name_en": "Test Desert",
+                                "level_range": "20-22",
+                                "todo": ["커스텀 테스트"],
+                                "next_zone_ko": "다음 사막",
+                                "tip": "외부 JSON 연동 확인",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            custom_store = GuideDataStore(data_dir=data_dir)
+            self.assertTrue(custom_store.loaded_files["acts_zones.json"])
+            self.assertEqual(custom_store.get_zones()[0]["name_ko"], "테스트 사막")
+
+    def test_poe2_window_matching_and_filtering(self) -> None:
+        self.assertTrue(is_poe2_window_match("Path of Exile 2", "POEWindowClass"))
+        self.assertTrue(is_poe2_window_match("패스 오브 엑자일 2", "POEWindowClass"))
+        self.assertTrue(is_poe2_window_match("Path of Exile 2", "CustomEngineWindow"))
+        self.assertFalse(is_poe2_window_match("Path of Exile 2 - Google Chrome", "Chrome_WidgetWin_1"))
+        self.assertFalse(is_poe2_window_match("POE2 데드아이 아이스샷 오버레이", "Qt672QWindowIcon"))
+        self.assertFalse(is_poe2_window_match("Path of Exile 2", "CabinetWClass"))
+
+    def test_compute_anchored_position_default_and_relative(self) -> None:
+        poe = WindowRectInfo(
+            hwnd=1001,
+            title="Path of Exile 2",
+            class_name="POEWindowClass",
+            left=100,
+            top=50,
+            right=2020,
+            bottom=1130,
+            width=1920,
+            height=1080,
+            is_minimized=False,
+            is_foreground=True,
+        )
+        # 기본값: 우상단 안쪽 (poe_right - overlay_w - 16, poe_top + 48)
+        x, y = compute_anchored_position(poe, overlay_w=410, overlay_h=560, rel_offset=None)
+        self.assertEqual((x, y), (2020 - 410 - 16, 50 + 48))
+
+        # 사용자 드래그 상대 오프셋 유지 (POE2 창 이동 시 그대로 따라감)
+        poe_moved = WindowRectInfo(
+            hwnd=1001,
+            title="Path of Exile 2",
+            class_name="POEWindowClass",
+            left=500,
+            top=120,
+            right=2420,
+            bottom=1200,
+            width=1920,
+            height=1080,
+            is_minimized=False,
+            is_foreground=True,
+        )
+        mx, my = compute_anchored_position(poe_moved, overlay_w=410, overlay_h=560, rel_offset=(24, 60))
+        self.assertEqual((mx, my), (524, 180))
+
+        # 화면 밖으로 과도하게 벗어난 오프셋 안전 클램핑
+        cx, cy = compute_anchored_position(poe_moved, overlay_w=410, overlay_h=560, rel_offset=(9999, 9999))
+        self.assertEqual(cx, 2420 - 80)
+        self.assertEqual(cy, 1200 - 44)
+
+    def test_tree_to_screen_coordinate_transform(self) -> None:
+        # 1080p 기준 scale=1.0
+        sx, sy = tree_to_screen(rx=100, ry=-50, origin_x=960, origin_y=540, scale=1.0, poe_height=1080)
+        self.assertAlmostEqual(sx, 1060.0)
+        self.assertAlmostEqual(sy, 490.0)
+
+        # 1440p (1440/1080 = 4/3) + scale=1.5 -> factor = 2.0
+        sx2, sy2 = tree_to_screen(rx=120, ry=-80, origin_x=1280, origin_y=720, scale=1.5, poe_height=1440)
+        self.assertAlmostEqual(sx2, 1280.0 + 240.0)
+        self.assertAlmostEqual(sy2, 720.0 - 160.0)
+
+    def test_equipped_compare_upgrade_and_keep(self) -> None:
+        weak_bow = """아이템 종류: 활
+희귀도: 마법
+평범한 활
+--------
+아이템 레벨: 20
+--------
+물리 피해 40% 증가
+"""
+        strong_bow = """아이템 종류: 활
+희귀도: 희귀
+서리송곳니 쌍줄 활
+--------
+아이템 레벨: 48
+--------
+물리 피해 115% 증가
+냉기 피해 32~64 추가
+공격 속도 18% 증가
+모든 투사체 스킬 레벨 +2
+"""
+        ev_weak = self.evaluator.evaluate(weak_bow)
+        ev_strong = self.evaluator.evaluate(strong_bow)
+        eq_weak = item_eval_to_equipped_record(ev_weak)
+
+        # 약한 활 장착 중 -> 강한 활 복사 시 업그레이드 판정
+        cmp_up = compare_with_equipped(ev_strong, eq_weak)
+        self.assertEqual(cmp_up.status, "upgrade")
+        self.assertGreater(cmp_up.delta, 0)
+        self.assertIn("업그레이드 추천", cmp_up.headline)
+
+        # 강한 활 장착 중 -> 약한 활 복사 시 유지 판정
+        eq_strong = item_eval_to_equipped_record(ev_strong)
+        cmp_keep = compare_with_equipped(ev_weak, eq_strong)
+        self.assertEqual(cmp_keep.status, "keep")
+        self.assertLess(cmp_keep.delta, 0)
+        self.assertIn("유지", cmp_keep.headline)
+
+    def test_req_level_warning_and_context_aware_scoring(self) -> None:
+        crit_es_helmet = """아이템 종류: 투구
+희귀도: 희귀
+서리관 왕관
+--------
+요구 사항:
+레벨: 45
+--------
+아이템 레벨: 55
+--------
+에너지 보호막 최대치 +140
+치명타 확률 22% 증가
+카오스 저항 +24%
+"""
+        # 1) 요구 레벨 초과 경고 (Lv.31 캐릭터가 요구 Lv.45 장비 확인)
+        ev_mid = self.evaluator.evaluate(crit_es_helmet, current_level=31, stage_id="stage2_act3_iceshot_swap")
+        self.assertEqual(ev_mid.req_level, 45)
+        self.assertIn("창고 보관 추천", ev_mid.req_level_warning)
+
+        # 2) 같은 아이템이라도 Lv.20(번개 구간) vs Lv.85(치명타·ES 하이브리드 구간) 점수·코멘트 차이
+        ev_lv20 = self.evaluator.evaluate(crit_es_helmet, current_level=20, stage_id="stage1_act1_2_lightning")
+        ev_lv85 = self.evaluator.evaluate(
+            crit_es_helmet,
+            current_level=85,
+            stage_id="stage5_endgame_crit_es",
+            checked_nodes={"stage5:0:Subterfuge Mask": True},
+        )
+        self.assertEqual(ev_lv85.req_level_warning, "")
+        self.assertGreater(ev_lv85.score, ev_lv20.score)
+        self.assertIn("비효율", ev_lv20.context_summary)
+        self.assertIn("엔드게임", ev_lv85.context_summary)
+
+    def test_passive_layout_stage_overlays_and_default_scale(self) -> None:
+        self.assertAlmostEqual(DEFAULT_ORIGIN_X_RATIO, 0.26)
+        self.assertAlmostEqual(DEFAULT_ORIGIN_Y_RATIO, 0.40)
+        self.assertTrue(0.20 <= DEFAULT_SCALE <= 0.35)
+        layout = load_passive_tree_layout(Path(__file__).resolve().parent / "data")
+        self.assertTrue(layout["from_external"])
+        self.assertIn("stage2_act3_iceshot_swap", layout["stage_routes"])
+        st2 = layout["stage_routes"]["stage2_act3_iceshot_swap"]
+        self.assertGreater(len(st2.get("active_path", [])), 10)
+        self.assertGreater(len(st2.get("respec_remove", [])), 0)
+        self.assertGreater(len(st2.get("respec_add", [])), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

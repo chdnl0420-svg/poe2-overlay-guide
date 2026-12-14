@@ -1,0 +1,323 @@
+{
+  "version": "1.0.0",
+  "league": "Conquerors of Wraeclast",
+  "kakao_default_paths": [
+    "C:\\Kakaogames\\Path of Exile2\\logs\\KakaoClient.txt",
+    "C:\\Kakaogames\\Path of Exile2\\logs\\LatestClient.txt",
+    "D:\\Kakaogames\\Path of Exile2\\logs\\KakaoClient.txt",
+    "C:\\Daum Games\\Path of Exile 2\\logs\\KakaoClient.txt",
+    "C:\\Daum Games\\Path of Exile 2\\logs\\Client.txt",
+    "D:\\Daum Games\\Path of Exile 2\\logs\\KakaoClient.txt",
+    "D:\\Daum Games\\Path of Exile 2\\logs\\Client.txt",
+    "C:\\Program Files (x86)\\Grinding Gear Games\\Path of Exile 2\\logs\\Client.txt",
+    "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Path of Exile 2\\logs\\Client.txt",
+    "D:\\SteamLibrary\\steamapps\\common\\Path of Exile 2\\logs\\Client.txt"
+  ],
+  "log_patterns": {
+    "zone_ko": "\\]\\s*:\\s*(.+?)(?:에 진입했습니다|에 들어왔습니다)\\.?$",
+    "zone_en": "\\]\\s*:\\s*You have entered\\s+(.+?)\\.?$",
+    "level_ko": "\\]\\s*:\\s*.+?(\\d+)\\s*레벨이 되었습니다\\.?$",
+    "level_en": "\\]\\s*:\\s*.+?\\bis now level\\s+(\\d+)\\.?$"
+  },
+  "zones": [
+    {
+      "id": "act1_riverbank",
+      "act": 1,
+      "name_ko": "강둑",
+      "name_en": "The Riverbank",
+      "level_range": "1-2",
+      "todo": [
+        "기본 활과 번개 화살(Lightning Arrow) 장착 후 튜토리얼 보스 처치",
+        "생명력·마나 플라스크 챙기고 마을로 진입"
+      ],
+      "next_zone_ko": "클리어펠 야영지",
+      "tip": "초반 1~30레벨은 아이스샷이 해금되기 전이므로 번개 화살 + 번개 빗발(Lightning Rod) 조합으로 빠르게 밉니다."
+    },
+    {
+      "id": "act1_clearfell_encampment",
+      "act": 1,
+      "name_ko": "클리어펠 야영지",
+      "name_en": "Clearfell Encampment",
+      "level_range": "2-15",
+      "todo": [
+        "상점에서 이동 속도 신발과 높은 물리/원소 피해 활 수시로 확인",
+        "스킬 젬 각인: 번개 화살 + 번개 빗발 우선 세팅"
+      ],
+      "next_zone_ko": "클리어펠",
+      "tip": "활은 5~10레벨마다 고정 피해(물리·냉기·번개)가 더 높은 레어 활로 교체하는 것이 딜 상승 1순위입니다."
+    },
+    {
+      "id": "act1_clearfell",
+      "act": 1,
+      "name_ko": "클리어펠",
+      "name_en": "Clearfell",
+      "level_range": "2-4",
+      "todo": [
+        "베이라(Beira) 처치 시 냉기 저항 영구 +10% 보상 획득",
+        "진흙 토굴(선택) 또는 그렐우드 방향 길 찾기"
+      ],
+      "next_zone_ko": "그렐우드",
+      "tip": "베이라 보상은 캠페인 내내 도움이 되므로 꼭 챙기고 지나가세요."
+    },
+    {
+      "id": "act1_grellwood",
+      "act": 1,
+      "name_ko": "그렐우드",
+      "name_en": "The Grellwood",
+      "level_range": "5-7",
+      "todo": [
+        "거점 확보 후 붉은 계곡으로 이동해 룬 3개 수집",
+        "나무에 묶인 죄수(두건 쓴 자) 해방 퀘스트 진행"
+      ],
+      "next_zone_ko": "붉은 계곡",
+      "tip": "Lv.11 도달 시 보조 젬(연쇄/관통/원소 피해)과 탈출 화살(Escape Shot) 등 유틸을 점검하세요."
+    },
+    {
+      "id": "act1_red_vale",
+      "act": 1,
+      "name_ko": "붉은 계곡",
+      "name_en": "The Red Vale",
+      "level_range": "6-8",
+      "todo": [
+        "부식된 제단 3곳에서 룬 획득 후 마을 렌리에게 보고",
+        "그렐우드 거점으로 복귀해 죄수 해방"
+      ],
+      "next_zone_ko": "영원한 자의 공동묘지",
+      "tip": "보스전에서는 바닥에 번개 빗발을 먼저 깔고 번개 화살을 쏘면 연쇄 폭발로 빠르게 녹습니다."
+    },
+    {
+      "id": "act1_cemetery",
+      "act": 1,
+      "name_ko": "영원한 자의 공동묘지",
+      "name_en": "Cemetery of the Eternals",
+      "level_range": "8-11",
+      "todo": [
+        "영묘와 납골당에서 열쇠 조각 2개 회수",
+        "보스 라클란 처치 후 사냥터 진입"
+      ],
+      "next_zone_ko": "사냥터",
+      "tip": "★ Lv.11 핵심 전환점: 3~4레벨 스킬 젬 구간 진입. 이동기(탈출 화살)와 단일 폭딜 보조 젬을 갖춥니다."
+    },
+    {
+      "id": "act1_hunting_grounds",
+      "act": 1,
+      "name_ko": "사냥터",
+      "name_en": "The Hunting Grounds",
+      "level_range": "11-13",
+      "todo": [
+        "까마귀 종(Crowbell) 처치로 패시브 스킬 포인트 +2 책 획득",
+        "프레이쏜(의식 제단)에서 안개 속의 왕 처치해 정신력(Spirit) +30 확보"
+      ],
+      "next_zone_ko": "오검 농지",
+      "tip": "정신력 +30을 얻으면 바로 얼음의 전령(Herald of Ice) 또는 번개의 전령을 켜서 사냥 속도를 끌어올리세요."
+    },
+    {
+      "id": "act1_ogham_village",
+      "act": 1,
+      "name_ko": "오검 마을",
+      "name_en": "Ogham Village",
+      "level_range": "13-15",
+      "todo": [
+        "대장장이 도구 회수(분해 작업대 해금)",
+        "처형자 처치 후 저택 성벽 진입"
+      ],
+      "next_zone_ko": "오검 저택",
+      "tip": "분해 작업대로 희귀/소켓 장비를 갈아 오브·아르티피서 오브를 모으세요."
+    },
+    {
+      "id": "act1_ogham_manor",
+      "act": 1,
+      "name_ko": "오검 저택",
+      "name_en": "Ogham Manor",
+      "level_range": "15-17",
+      "todo": [
+        "양초의 대가(Candlemass) 처치해 최대 생명력 +20 영구 획득",
+        "액트 1 최종 보스 지오노르 백작 처치"
+      ],
+      "next_zone_ko": "아르듀라 카라반",
+      "tip": "★ Lv.16 핵심 전환점: 지오노르 백작은 냉기 피해가 강하므로 냉기 저항 반지 1~2개를 꼭 챙기고, 2페이즈 안개 늑대 돌진은 구르기로 피하세요."
+    },
+    {
+      "id": "act2_ardura_caravan",
+      "act": 2,
+      "name_ko": "아르듀라 카라반",
+      "name_en": "The Ardura Caravan",
+      "level_range": "17-30",
+      "todo": [
+        "사막 지도를 열어 바스티리 외곽 → 모둔 채석장 순서로 진행",
+        "레벨 20대 진입 시 활 교체 및 1차 전직(세케마의 시련) 준비"
+      ],
+      "next_zone_ko": "바스티리 외곽",
+      "tip": "액트 2에서는 회피 갑옷과 이동 속도 장화, 저항 반지로 안정감을 다지세요."
+    },
+    {
+      "id": "act2_traitors_passage",
+      "act": 2,
+      "name_ko": "배반자의 통로",
+      "name_en": "Traitor's Passage",
+      "level_range": "20-23",
+      "todo": [
+        "발발라(Balbala) 처치해 세케마의 시련(1차 전직) 입장권 획득",
+        "할라니 관문 방향 길 열기"
+      ],
+      "next_zone_ko": "세케마의 시련",
+      "tip": "1차 전직(데드아이)으로 '바람 모으기(순풍)' 또는 '근접 사격(Point Blank)'을 먼저 열어 체감 화력을 올리세요."
+    },
+    {
+      "id": "act2_keth",
+      "act": 2,
+      "name_ko": "케스",
+      "name_en": "Keth",
+      "level_range": "24-27",
+      "todo": [
+        "카발라(Kabala) 처치해 패시브 스킬 포인트 +2 획득",
+        "잃어버린 도시 → 묻힌 성소로 진행"
+      ],
+      "next_zone_ko": "거신의 계곡",
+      "tip": "독·번개 공격이 많으니 저항을 50% 이상 유지하는 것이 안전합니다."
+    },
+    {
+      "id": "act2_dreadnought",
+      "act": 2,
+      "name_ko": "드레드노트",
+      "name_en": "The Dreadnought",
+      "level_range": "28-31",
+      "todo": [
+        "액트 2 최종 보스 자만라(Jamanra) 처치",
+        "Lv.31 도달 시 아이스샷(얼음 화살) 스킬 젬 각인 준비"
+      ],
+      "next_zone_ko": "지구라트 야영지",
+      "tip": "★ Lv.31 핵심 전환점: 9레벨 스킬 젬으로 '얼음 화살(Ice Shot)' 해금! 자만라 처치 전후로 번개에서 냉기(아이스샷) 전환을 시작합니다."
+    },
+    {
+      "id": "act3_ziggurat_encampment",
+      "act": 3,
+      "name_ko": "지구라트 야영지",
+      "name_en": "Ziggurat Encampment",
+      "level_range": "31-42",
+      "todo": [
+        "두건 쓴 자에게 골드로 번개 패시브 노드를 냉기/동결 노드로 리스펙",
+        "얼음 화살 + 얼음의 전령 + 빙결 징표(Freezing Mark) + 저격(Snipe) 세팅"
+      ],
+      "next_zone_ko": "모래 습지대",
+      "tip": "★ Lv.31~33 핵심 전환점: 이제부터 얼음 화살이 주력입니다. 활에 냉기 고정 피해나 물리 피해가 높은 베이스를 챙기고 얼음의 전령 연쇄 폭발을 체감하세요."
+    },
+    {
+      "id": "act3_venom_crypts",
+      "act": 3,
+      "name_ko": "독액 지하실",
+      "name_en": "The Venom Crypts",
+      "level_range": "33-36",
+      "todo": [
+        "시체 약병 회수 후 서비(Servi)에게 반납해 영구 버프 선택(기절 한계치 또는 원소 상태이상 한계치 추천)",
+        "정글 유적·아자크 습지대 보스 처치로 정신력 +30 추가 확보"
+      ],
+      "next_zone_ko": "아자크 습지대",
+      "tip": "정신력이 60 이상 확보되면 얼음의 전령 + 바람 무용수(Wind Dancer)를 함께 켤 수 있어 생존력이 급상승합니다."
+    },
+    {
+      "id": "act3_temple_of_chaos",
+      "act": 3,
+      "name_ko": "혼돈의 사원",
+      "name_en": "Temple of Chaos",
+      "level_range": "36-39",
+      "todo": [
+        "2차 전직(혼돈의 시련) 도전해 데드아이 4포인트 완성",
+        "끝없는 탄약(Endless Munitions) 확보로 투사체 수 증가"
+      ],
+      "next_zone_ko": "물에 잠긴 도시",
+      "tip": "끝없는 탄약을 찍는 순간 얼음 화살의 부채꼴 파편 범위와 보스 빙결 속도가 눈에 띄게 달라집니다."
+    },
+    {
+      "id": "act3_black_chambers",
+      "act": 3,
+      "name_ko": "검은 내실",
+      "name_en": "The Black Chambers",
+      "level_range": "40-43",
+      "todo": [
+        "액트 3 최종 보스 도리아니(Doryani) 처치",
+        "빙결 징표 → 일제 사격/얼음 화살로 동결 → 저격(Snipe) 한 방 콤보 연습"
+      ],
+      "next_zone_ko": "킹스마치",
+      "tip": "도리아니 레이저 패턴은 동결로 끊거나 이동기로 측면 회피하세요."
+    },
+    {
+      "id": "act4_kingsmarch",
+      "act": 4,
+      "name_ko": "킹스마치",
+      "name_en": "Kingsmarch",
+      "level_range": "43-51",
+      "todo": [
+        "마코루의 배를 타고 응가마카누이 군도(혈족의 섬, 와카파누 섬, 때까치 섬 등) 순회",
+        "Lv.45 도달 시 중반용 고DPS 레어 활 및 4링크 보조 젬 정비"
+      ],
+      "next_zone_ko": "혈족의 섬",
+      "tip": "★ Lv.45 핵심 전환점: 13레벨 스킬 젬과 상위 활 베이스가 열리는 구간입니다. 히리의 진노(Hyrri's Ire)나 카디로의 도박(Cadiro's Gambit)을 노려볼 시점입니다."
+    },
+    {
+      "id": "act4_islands",
+      "act": 4,
+      "name_ko": "혈족의 섬",
+      "name_en": "Isle of Kin",
+      "level_range": "45-51",
+      "todo": [
+        "혈족의 섬 → 와카파누 섬 → 때까치 섬 → 히네코라의 눈 순서로 핵심 퀘스트 완료",
+        "원소 저항 75% 유지 및 해빙 참(Thawing Charm) 벨트 장착"
+      ],
+      "next_zone_ko": "은신처(액트 5)",
+      "tip": "군도 보스전은 좁은 지형이 많으므로 빙결 징표 유지 후 얼음 화살로 먼저 얼려 안전거리를 확보하세요."
+    },
+    {
+      "id": "act5_the_hideaway",
+      "act": 5,
+      "name_ko": "은신처",
+      "name_en": "The Hideaway",
+      "level_range": "52-58",
+      "todo": [
+        "오리아스 항구·오리아스 광장·템플러의 법정·유물 보관실 돌파",
+        "카이스트/카오스 피해 몹 대비해 카오스 저항 20~30% 이상 챙기기"
+      ],
+      "next_zone_ko": "오리아스 광장",
+      "tip": "액트 5부터 몬스터 피해량이 크게 올라갑니다. 생명력 2,000+와 높은 회피 + 바람 무용수 유지가 필수입니다."
+    },
+    {
+      "id": "act5_oriath_square",
+      "act": 5,
+      "name_ko": "오리아스 광장",
+      "name_en": "Oriath Square",
+      "level_range": "54-59",
+      "todo": [
+        "하수도 → 템플러의 법정 → 유물 보관실 → 액트 5 보스 처치",
+        "3차 전직 포인트 준비 및 플라스크 즉시 회복 옵션 점검"
+      ],
+      "next_zone_ko": "남겨진 모든 것",
+      "tip": "광장 밀집 구간은 얼음의 전령 연쇄 폭발이 가장 빛나는 구간입니다. 정예는 저격(Snipe)으로 정리하세요."
+    },
+    {
+      "id": "act6_all_that_remains",
+      "act": 6,
+      "name_ko": "남겨진 모든 것",
+      "name_en": "All That Remains",
+      "level_range": "59-65",
+      "todo": [
+        "타락한 광야 → 피의 지구라트 돌파 및 캠페인 최종 보스(야수/The Beast) 처치",
+        "엔드게임 진입 전 원소 저항 75% + 생명력 2,500+ 맞추기"
+      ],
+      "next_zone_ko": "지구라트 피난처",
+      "tip": "최종 보스전에서는 해빙 참(Thawing Charm)과 돌 참(Stone Charm)을 장착해 빙결·기절 즉사를 방지하세요."
+    },
+    {
+      "id": "endgame_ziggurat_refuge",
+      "act": 7,
+      "name_ko": "지구라트 피난처",
+      "name_en": "The Ziggurat Refuge",
+      "level_range": "65-100",
+      "todo": [
+        "도리아니와 대화해 아틀라스(엔드게임 지도 장치) 및 정복자(Conquerors) 전쟁 지도 해금",
+        "Lv.65~80: 비치명타 안정화 파밍 → Lv.80+: 치명타 + 회피/ES 하이브리드(유령 무용) 전환"
+      ],
+      "next_zone_ko": "아틀라스 지도 (1~15티어 / 피나클 보스)",
+      "tip": "초반 맵핑은 비치명타로 빠르고 안전하게 돌면서 자금을 모으고, 치명타 활 + 고ES 투구가 준비되면 엔드게임 하이브리드로 리스펙하세요."
+    }
+  ]
+}

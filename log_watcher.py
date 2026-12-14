@@ -1,0 +1,197 @@
+"""카카오게임즈 POE2 (KakaoClient.txt / Client.txt) 실시간 로그 파서 및 감시기."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+@dataclass
+class LogEvent:
+    kind: str  # "zone" | "level"
+    value: Any
+    raw_line: str = ""
+
+
+class PoeLogParser:
+    """한글(카카오게임즈) 및 영문 POE2 로그에서 지역 진입과 레벨업을 파싱합니다."""
+
+    # 기본 폴백 패턴 (JSON에 커스텀 패턴이 있으면 함께 사용)
+    BUILTIN_ZONE_PATTERNS = [
+        re.compile(r":\s*(.+?)(?:에|으로)\s*(?:진입했습니다|입장했습니다)\.?\s*$"),
+        re.compile(r":\s*You have entered\s+(.+?)\.?\s*$", re.IGNORECASE),
+    ]
+    BUILTIN_LEVEL_PATTERNS = [
+        re.compile(r":\s*.+?(?:이\(가\)|가|이)\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
+        re.compile(r":\s*.+?\s+is now level\s+(\d+)\.?\s*$", re.IGNORECASE),
+    ]
+
+    def __init__(self, log_patterns: Optional[Dict[str, str]] = None) -> None:
+        self.zone_patterns: List[re.Pattern[str]] = []
+        self.level_patterns: List[re.Pattern[str]] = []
+        if log_patterns:
+            for key in ("zone_ko", "zone_en"):
+                pat = log_patterns.get(key)
+                if pat:
+                    try:
+                        self.zone_patterns.append(re.compile(pat, re.IGNORECASE))
+                    except re.error:
+                        pass
+            for key in ("level_ko", "level_en"):
+                pat = log_patterns.get(key)
+                if pat:
+                    try:
+                        self.level_patterns.append(re.compile(pat, re.IGNORECASE))
+                    except re.error:
+                        pass
+        self.zone_patterns.extend(self.BUILTIN_ZONE_PATTERNS)
+        self.level_patterns.extend(self.BUILTIN_LEVEL_PATTERNS)
+
+    def parse_line(self, line: str) -> Optional[LogEvent]:
+        text = line.strip()
+        if not text:
+            return None
+        for pat in self.zone_patterns:
+            m = pat.search(text)
+            if m:
+                zone_name = m.group(1).strip().strip("'\"[]")
+                if zone_name:
+                    return LogEvent(kind="zone", value=zone_name, raw_line=text)
+        for pat in self.level_patterns:
+            m = pat.search(text)
+            if m:
+                try:
+                    lvl = int(m.group(1))
+                    if 1 <= lvl <= 100:
+                        return LogEvent(kind="level", value=lvl, raw_line=text)
+                except ValueError:
+                    pass
+        return None
+
+
+def normalize_name(name: str) -> str:
+    return re.sub(r"\s+", " ", name.strip().lower())
+
+
+def match_zone(zone_name: str, zones: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """감지된 지역명(한글/영문)을 acts_zones.json 목록에서 매칭합니다."""
+    if not zone_name:
+        return None
+    target = normalize_name(zone_name)
+    # 1) 완전 일치 우선
+    for z in zones:
+        if normalize_name(z.get("name_ko", "")) == target or normalize_name(z.get("name_en", "")) == target:
+            return z
+    # 2) 부분 포함 매칭 (예: '클리어펠 야영지 (잔혹)' 등)
+    for z in zones:
+        ko = normalize_name(z.get("name_ko", ""))
+        en = normalize_name(z.get("name_en", ""))
+        if (ko and (ko in target or target in ko)) or (en and (en in target or target in en)):
+            return z
+    return None
+
+
+def find_poe2_log_file(extra_paths: Optional[List[str]] = None) -> Optional[Path]:
+    """카카오게임즈 POE2(KakaoClient.txt) 및 글로벌(Client.txt) 로그를 자동 탐색합니다."""
+    candidates: List[Path] = []
+    if extra_paths:
+        candidates.extend(Path(p) for p in extra_paths)
+
+    # C:, D:, E: 드라이브 주요 설치 경로 추가 탐색
+    common_relatives = [
+        r"Daum Games\Path of Exile 2\logs\KakaoClient.txt",
+        r"KakaoGames\Path of Exile 2\logs\KakaoClient.txt",
+        r"Games\Path of Exile 2\logs\KakaoClient.txt",
+        r"Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
+        r"Program Files\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
+        r"Program Files (x86)\Steam\steamapps\common\Path of Exile 2\logs\Client.txt",
+        r"SteamLibrary\steamapps\common\Path of Exile 2\logs\Client.txt",
+    ]
+    for drive in ("C:", "D:", "E:", "F:"):
+        for rel in common_relatives:
+            candidates.append(Path(f"{drive}\\{rel}"))
+
+    # 존재하는 파일 중 가장 최근 수정된 로그 선택
+    existing: List[Tuple[float, Path]] = []
+    seen = set()
+    for p in candidates:
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if p.is_file():
+                existing.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not existing:
+        return None
+    existing.sort(key=lambda item: item[0], reverse=True)
+    return existing[0][1]
+
+
+class LogTailWatcher:
+    """POE2 클라이언트 로그 파일 끝(tail)을 논블로킹으로 감시합니다."""
+
+    def __init__(self, parser: PoeLogParser, log_path: Optional[Path] = None) -> None:
+        self.parser = parser
+        self.log_path: Optional[Path] = log_path
+        self._offset: int = 0
+        self._initialized: bool = False
+
+    def set_path(self, path: Optional[Path]) -> List[LogEvent]:
+        self.log_path = path
+        self._offset = 0
+        self._initialized = False
+        return self.read_initial_tail()
+
+    def read_initial_tail(self, max_bytes: int = 131072) -> List[LogEvent]:
+        """연결 직후 파일 끝부분에서 마지막 지역/레벨 정보를 추출합니다."""
+        if not self.log_path or not self.log_path.is_file():
+            return []
+        try:
+            size = self.log_path.stat().st_size
+            start = max(0, size - max_bytes)
+            with self.log_path.open("rb") as f:
+                f.seek(start)
+                chunk = f.read()
+                self._offset = f.tell()
+            self._initialized = True
+            text = chunk.decode("utf-8", errors="replace")
+            events: List[LogEvent] = []
+            for line in text.splitlines():
+                ev = self.parser.parse_line(line)
+                if ev:
+                    events.append(ev)
+            return events
+        except OSError:
+            return []
+
+    def poll(self) -> List[LogEvent]:
+        """새로 추가된 로그 라인만 읽어 이벤트를 반환합니다."""
+        if not self.log_path or not self.log_path.is_file():
+            return []
+        if not self._initialized:
+            return self.read_initial_tail()
+        try:
+            size = self.log_path.stat().st_size
+            if size < self._offset:
+                # 로그 파일이 새로 생성되거나 잘린 경우
+                self._offset = 0
+            if size == self._offset:
+                return []
+            with self.log_path.open("rb") as f:
+                f.seek(self._offset)
+                chunk = f.read()
+                self._offset = f.tell()
+            text = chunk.decode("utf-8", errors="replace")
+            events: List[LogEvent] = []
+            for line in text.splitlines():
+                ev = self.parser.parse_line(line)
+                if ev:
+                    events.append(ev)
+            return events
+        except OSError:
+            return []

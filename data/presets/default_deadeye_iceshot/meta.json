@@ -1,0 +1,7 @@
+{
+  "preset_id": "default_deadeye_iceshot",
+  "build_name": "POE2 1.0 레인저 데드아이 아이스샷 (기본)",
+  "class_name": "Ranger",
+  "ascendancy": "Deadeye",
+  "source_url": "builtin:default_deadeye_iceshot"
+}

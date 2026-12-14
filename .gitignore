@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+build_stage/
+dist/
+*.spec
+user_state.json
+err.log
+out.log
+mcp_commands.json
+*.bak.*
+*.part
+*.tmp
+.venv/
+venv/

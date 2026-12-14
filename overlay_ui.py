@@ -1,0 +1,1941 @@
+"""POE2 가이드 컨트롤러 v1.0 — 시안 기반 메인 UI + 빌드 URL 전환 + MCP/업데이트 통합."""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import threading
+from typing import Any, Dict, List, Optional
+import webbrowser
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+import build_importer
+from clipboard_eval import ItemClipboardEvaluator, ItemEvaluation
+from data_loader import GuideDataStore, load_user_state, save_user_state
+from equipped_compare import (
+    TutorialGuideBanner,
+    UpgradeToastBanner,
+    compare_with_equipped,
+    item_eval_to_equipped_record,
+)
+from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
+import mcp_server
+from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
+import updater
+from win_utils import (
+    SafeGlobalHotkeyPoller,
+    WindowRectInfo,
+    find_poe2_window,
+)
+
+
+SAMPLE_BOW_KO = """아이템 종류: 활
+희귀도: 희귀
+서리송곳니 쌍줄 활
+쌍줄 활
+--------
+물리 피해: 48-89
+냉기 피해: 32-64
+치명타 확률: 7.40%
+초당 공격 횟수: 1.45
+--------
+아이템 레벨: 48
+--------
+물리 피해 115% 증가
+냉기 피해 32~64 추가
+공격 속도 18% 증가
+모든 투사체 스킬 레벨 +2
+치명타 확률 24% 증가
+"""
+
+SAMPLE_BOOTS_KO = """아이템 종류: 장화
+희귀도: 희귀
+바람걸음 가죽 장화
+가죽 장화
+--------
+회피: 142
+--------
+아이템 레벨: 42
+--------
+이동 속도 25% 증가
+최대 생명력 +72
+화염 저항 +34%
+냉기 저항 +29%
+"""
+
+DARK_FANTASY_QSS = """
+QWidget#RootContainer {
+    background-color: #0B1018;
+}
+QWidget {
+    color: #E6EEF8;
+    font-family: "Malgun Gothic", "맑은 고딕", sans-serif;
+    font-size: 12px;
+}
+QFrame#HeaderBar {
+    background-color: #0E1520;
+    border-bottom: 1px solid #1E2E42;
+}
+QFrame#Sidebar {
+    background-color: #0E1520;
+    border-right: 1px solid #1E2E42;
+}
+QLabel#BrandTitle {
+    color: #E8F7FF;
+    font-size: 15px;
+    font-weight: bold;
+}
+QLineEdit#UrlInput {
+    background-color: #121A26;
+    color: #E6EEF8;
+    border: 1px solid #223349;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+}
+QLineEdit#UrlInput:focus {
+    border: 1px solid #38BDF8;
+}
+QPushButton#UrlApplyBtn {
+    background-color: #38BDF8;
+    color: #07131E;
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-weight: bold;
+}
+QPushButton#UrlApplyBtn:hover {
+    background-color: #5FD3FF;
+}
+QPushButton#UrlApplyBtn:disabled {
+    background-color: #1F394D;
+    color: #8CA5BA;
+}
+QPushButton#GuideToggleBtn[active="true"] {
+    background-color: #34D399;
+    color: #062117;
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-weight: bold;
+}
+QPushButton#GuideToggleBtn[active="true"]:hover {
+    background-color: #4AE2AC;
+}
+QPushButton#GuideToggleBtn[active="false"] {
+    background-color: #3B1C25;
+    color: #F87171;
+    border: 1px solid #7F3443;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-weight: bold;
+}
+QLabel#LogPill[connected="true"] {
+    background-color: #0F2B24;
+    color: #34D399;
+    border: 1px solid #1E5B4A;
+    border-radius: 11px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+QLabel#LogPill[connected="false"] {
+    background-color: #2A2013;
+    color: #E0B05C;
+    border: 1px solid #5B4320;
+    border-radius: 11px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+QPushButton.NavBtn {
+    text-align: left;
+    background-color: transparent;
+    color: #93A8C0;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 0px;
+    padding: 12px 14px;
+    font-size: 13px;
+    font-weight: bold;
+}
+QPushButton.NavBtn:hover {
+    background-color: #131E2D;
+    color: #DCEAF8;
+}
+QPushButton.NavBtn[selected="true"] {
+    background-color: #132234;
+    color: #5FD3FF;
+    border-left: 3px solid #38BDF8;
+}
+QFrame.Card {
+    background-color: #121A26;
+    border: 1px solid #223349;
+    border-radius: 10px;
+}
+QFrame#TipCard {
+    background-color: #122232;
+    border: 1px solid #2A506E;
+    border-radius: 10px;
+}
+QFrame#RemoveCard {
+    background-color: #27131A;
+    border: 1px solid #7F3142;
+    border-radius: 10px;
+}
+QFrame#AddCard {
+    background-color: #0F2623;
+    border: 1px solid #287564;
+    border-radius: 10px;
+}
+QLabel#GoldPill {
+    background-color: #292114;
+    color: #E0B05C;
+    border: 1px solid #6E5327;
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 11px;
+}
+QLabel#StatusGreenPill {
+    background-color: #0F2B24;
+    color: #34D399;
+    border: 1px solid #1E5B4A;
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+QLabel#StatusBluePill {
+    background-color: #112437;
+    color: #5FD3FF;
+    border: 1px solid #254E70;
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+QLabel.SectionTitle {
+    color: #5FD3FF;
+    font-weight: bold;
+    font-size: 12px;
+}
+QLabel.Muted {
+    color: #8BA1B9;
+    font-size: 11px;
+}
+QPushButton {
+    background-color: #182334;
+    color: #DCE9F8;
+    border: 1px solid #273B54;
+    border-radius: 6px;
+    padding: 5px 10px;
+}
+QPushButton:hover {
+    background-color: #213148;
+    border-color: #38BDF8;
+}
+QPushButton:pressed {
+    background-color: #131D2B;
+}
+QPushButton#PrimaryAction {
+    background-color: #183750;
+    color: #7EE0FF;
+    border: 1px solid #38BDF8;
+    font-weight: bold;
+    padding: 6px 12px;
+}
+QPushButton#PrimaryAction:hover {
+    background-color: #204969;
+}
+QCheckBox {
+    spacing: 8px;
+    padding: 3px 0;
+    font-size: 12px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #3D5E82;
+    background-color: #0D141F;
+}
+QCheckBox::indicator:checked {
+    background-color: #38BDF8;
+    border-color: #7EE0FF;
+}
+QComboBox, QSpinBox {
+    background-color: #0E1520;
+    color: #E6EEF8;
+    border: 1px solid #263B54;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+QProgressBar {
+    background-color: #0E1520;
+    border: 1px solid #223349;
+    border-radius: 5px;
+    text-align: center;
+    color: #E6EEF8;
+    height: 16px;
+}
+QProgressBar::chunk {
+    background-color: #38BDF8;
+    border-radius: 4px;
+}
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: #0D141F;
+    width: 7px;
+    border-radius: 3px;
+}
+QScrollBar::handle:vertical {
+    background: #273D57;
+    border-radius: 3px;
+    min-height: 24px;
+}
+"""
+
+
+def create_tray_icon() -> QtGui.QIcon:
+    """외부 파일 없이 QPainter로 다크 네이비 + 아이스 블루 눈꽃/화살 심볼 트레이 아이콘을 생성합니다."""
+    pm = QtGui.QPixmap(64, 64)
+    pm.fill(QtCore.Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+    p.setBrush(QtGui.QColor("#0D1522"))
+    p.setPen(QtGui.QPen(QtGui.QColor("#5FD3FF"), 3.2))
+    p.drawEllipse(4, 4, 56, 56)
+
+    p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+    p.setPen(QtGui.QPen(QtGui.QColor(95, 211, 255, 95), 2.0))
+    p.drawEllipse(9, 9, 46, 46)
+
+    cx, cy = 32.0, 32.0
+    p.setPen(
+        QtGui.QPen(
+            QtGui.QColor("#8CE5FF"),
+            2.4,
+            QtCore.Qt.PenStyle.SolidLine,
+            QtCore.Qt.PenCapStyle.RoundCap,
+        )
+    )
+    for i in range(6):
+        ang = math.radians(i * 60 - 90)
+        ex = cx + math.cos(ang) * 18.0
+        ey = cy + math.sin(ang) * 18.0
+        p.drawLine(QtCore.QPointF(cx, cy), QtCore.QPointF(ex, ey))
+        bx = cx + math.cos(ang) * 11.5
+        by = cy + math.sin(ang) * 11.5
+        for side in (-1, 1):
+            sang = ang + side * math.radians(42)
+            p.drawLine(
+                QtCore.QPointF(bx, by),
+                QtCore.QPointF(bx + math.cos(sang) * 5.2, by + math.sin(sang) * 5.2),
+            )
+
+    poly = QtGui.QPolygonF(
+        [
+            QtCore.QPointF(cx, cy - 8.5),
+            QtCore.QPointF(cx + 6.5, cy),
+            QtCore.QPointF(cx, cy + 8.5),
+            QtCore.QPointF(cx - 6.5, cy),
+        ]
+    )
+    p.setBrush(QtGui.QColor("#5FD3FF"))
+    p.setPen(QtGui.QPen(QtGui.QColor("#E8FAFF"), 1.3))
+    p.drawPolygon(poly)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+class Poe2OverlayWindow(QtWidgets.QWidget):
+    """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
+
+    price_quote_ready = QtCore.Signal(int, object)
+    build_import_ready = QtCore.Signal(object)
+    update_check_ready = QtCore.Signal(object, bool)
+    update_download_progress = QtCore.Signal(int, int)
+    update_download_finished = QtCore.Signal(str, str)
+
+    def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
+        super().__init__()
+        self.store = data_store or GuideDataStore()
+        self.user_state = load_user_state()
+        self.version_cfg = updater.load_version_config()
+        self._latest_update_info: Optional[updater.UpdateInfo] = None
+
+        self.parser = PoeLogParser(self.store.acts_zones.get("log_patterns"))
+        self.watcher = LogTailWatcher(self.parser)
+        self.evaluator = ItemClipboardEvaluator(self.store.item_eval_rules)
+        self.hotkeys = SafeGlobalHotkeyPoller()
+
+        self.current_level: int = 1
+        self.current_zone_name: str = "클리어펠 야영지"
+        self.current_zone_data: Optional[Dict[str, Any]] = None
+        self.manual_stage_override: Optional[str] = None
+
+        self.guide_active: bool = bool(self.user_state.get("guide_active", True))
+        self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial", True))
+        self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
+        self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
+
+        self._last_clipboard_text: str = ""
+        self._clipboard_enabled: bool = True
+        self._last_poe_rect: Optional[WindowRectInfo] = None
+        self._last_item_eval: Optional[ItemEvaluation] = None
+        self._price_req_seq: int = 0
+        self._price_client: Any = None
+        self._current_trade_url: str = "https://poe.game.daum.net/trade2"
+        self._quitting: bool = False
+        self._shown_hide_notice: bool = False
+        self._passive_hit_streak: int = 0
+        self._passive_miss_streak: int = 0
+        self._passive_auto_opened: bool = False
+        self._passive_manual_open: bool = False
+        self._mcp_cmd_path: Path = updater.get_app_base_dir() / "mcp_commands.json"
+
+        # 게임 위 상황별 클릭통과 팝업 3종
+        self.passive_canvas = PassiveTreeOverlayCanvas(
+            self.store.data_dir,
+            calibration=self.user_state.get("passive_cal"),
+        )
+        self.passive_canvas.calibration_saved.connect(self._on_passive_cal_saved)
+        self.toast_banner = UpgradeToastBanner()
+        self.tutorial_banner = TutorialGuideBanner()
+
+        self.price_quote_ready.connect(self._on_price_quote_ready)
+        self.build_import_ready.connect(self._on_build_import_ready)
+        self.update_check_ready.connect(self._on_update_check_ready)
+        self.update_download_progress.connect(self._on_update_download_progress)
+        self.update_download_finished.connect(self._on_update_download_finished)
+
+        self._setup_window_flags()
+        self._build_ui()
+        self._setup_system_tray()
+        self._apply_saved_state()
+        self._refresh_preset_combo()
+        self._refresh_mcp_status()
+        self._init_log_connection()
+        self._init_timers()
+
+        zones = self.store.get_zones()
+        if zones and not self.current_zone_data:
+            self._apply_zone_info(zones[0]["name_ko"], zones[0])
+        self._refresh_passive_panel()
+
+    def _setup_window_flags(self) -> None:
+        # 일반 Windows 데스크톱 창 (Always-on-Top / Frameless / Tool 없음)
+        ver = self.version_cfg.get("version", "1.0.0")
+        short_ver = ".".join(ver.split(".")[:2]) if "." in ver else ver
+        self.setWindowTitle(f"POE2 가이드 컨트롤러 v{short_ver}")
+        self.setMinimumSize(880, 620)
+        self.resize(940, 660)
+
+    def _build_ui(self) -> None:
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.root = QtWidgets.QWidget(self)
+        self.root.setObjectName("RootContainer")
+        self.root.setStyleSheet(DARK_FANTASY_QSS)
+        outer.addWidget(self.root)
+
+        root_layout = QtWidgets.QVBoxLayout(self.root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # ── 1. 상단 헤더 바 (브랜드 + 빌드 URL 자동 전환 바 + 로그 상태 + 가이드 토글) ──
+        header = QtWidgets.QFrame(self.root)
+        header.setObjectName("HeaderBar")
+        header.setFixedHeight(62)
+        h_lay = QtWidgets.QHBoxLayout(header)
+        h_lay.setContentsMargins(16, 10, 16, 10)
+        h_lay.setSpacing(10)
+
+        lbl_brand = QtWidgets.QLabel("❄️ POE2 가이드")
+        lbl_brand.setObjectName("BrandTitle")
+        lbl_brand.setFixedWidth(155)
+        h_lay.addWidget(lbl_brand)
+
+        self.txt_build_url = QtWidgets.QLineEdit()
+        self.txt_build_url.setObjectName("UrlInput")
+        self.txt_build_url.setPlaceholderText("🔗 빌드 URL 붙여넣기 (Mobalytics / Maxroll...)")
+        self.txt_build_url.returnPressed.connect(self._on_import_build_clicked)
+        h_lay.addWidget(self.txt_build_url, 1)
+
+        self.btn_import_build = QtWidgets.QPushButton("빌드 자동 적용")
+        self.btn_import_build.setObjectName("UrlApplyBtn")
+        self.btn_import_build.clicked.connect(self._on_import_build_clicked)
+        h_lay.addWidget(self.btn_import_build)
+
+        self.lbl_log_dot = QtWidgets.QLabel("● 로그 대기")
+        self.lbl_log_dot.setObjectName("LogPill")
+        self.lbl_log_dot.setProperty("connected", "false")
+        h_lay.addWidget(self.lbl_log_dot)
+
+        self.btn_guide_toggle = QtWidgets.QPushButton("▶ 가이드 실행 중")
+        self.btn_guide_toggle.setObjectName("GuideToggleBtn")
+        self.btn_guide_toggle.clicked.connect(self.toggle_guide_active)
+        h_lay.addWidget(self.btn_guide_toggle)
+
+        root_layout.addWidget(header)
+
+        # ── 2. 본문 (좌측 180px 슬림 사이드바 + 우측 QStackedWidget 4페이지) ──
+        body_row = QtWidgets.QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
+
+        sidebar = QtWidgets.QFrame(self.root)
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(185)
+        sb_lay = QtWidgets.QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(0, 12, 0, 12)
+        sb_lay.setSpacing(2)
+
+        self.nav_buttons: List[QtWidgets.QPushButton] = []
+        nav_items = [
+            "🏠 대시보드 · 튜토리얼",
+            "🗺️ 패시브 · 리스펙",
+            "⚔️ 장비 비교 · 시세",
+            "🔌 MCP · 업데이트",
+        ]
+        for idx, text in enumerate(nav_items):
+            btn = QtWidgets.QPushButton(text)
+            btn.setProperty("class", "NavBtn")
+            btn.setProperty("selected", "true" if idx == 0 else "false")
+            btn.clicked.connect(lambda _=False, i=idx: self.switch_page(i))
+            sb_lay.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        sb_lay.addStretch(1)
+
+        self.lbl_poe_dot = QtWidgets.QLabel("● POE2 창 대기")
+        self.lbl_poe_dot.setStyleSheet("color: #8BA1B9; font-size: 11px; padding: 6px 14px;")
+        sb_lay.addWidget(self.lbl_poe_dot)
+
+        self.lbl_ver_small = QtWidgets.QLabel(f"v{self.version_cfg.get('version', '1.0.0')}")
+        self.lbl_ver_small.setStyleSheet("color: #5C728C; font-size: 11px; padding: 0px 14px 4px 14px;")
+        sb_lay.addWidget(self.lbl_ver_small)
+
+        body_row.addWidget(sidebar)
+
+        self.stack = QtWidgets.QStackedWidget(self.root)
+        self.stack.addWidget(self._build_dashboard_page())
+        self.stack.addWidget(self._build_passive_page())
+        self.stack.addWidget(self._build_item_page())
+        self.stack.addWidget(self._build_mcp_update_page())
+        body_row.addWidget(self.stack, 1)
+
+        root_layout.addLayout(body_row, 1)
+
+    def switch_page(self, index: int) -> None:
+        if 0 <= index < self.stack.count():
+            self.stack.setCurrentIndex(index)
+            for i, btn in enumerate(self.nav_buttons):
+                btn.setProperty("selected", "true" if i == index else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+    # ── 페이지 0: 🏠 대시보드 · 튜토리얼 ────────────────────────────
+    def _build_dashboard_page(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        # 카드 1: 현재 적용 빌드 + 프리셋 전환 + 지역·레벨 + 다음 이동 골드 배지
+        card1 = QtWidgets.QFrame()
+        card1.setProperty("class", "Card")
+        c1 = QtWidgets.QVBoxLayout(card1)
+        c1.setContentsMargins(16, 14, 16, 14)
+        c1.setSpacing(8)
+
+        c1_top = QtWidgets.QHBoxLayout()
+        lbl_c1_sub = QtWidgets.QLabel("현재 적용 빌드")
+        lbl_c1_sub.setProperty("class", "Muted")
+        c1_top.addWidget(lbl_c1_sub)
+        c1_top.addStretch(1)
+
+        self.cmb_preset = QtWidgets.QComboBox()
+        self.cmb_preset.setMinimumWidth(220)
+        self.cmb_preset.setToolTip("저장된 빌드 프리셋으로 1초 만에 전환")
+        self.cmb_preset.currentIndexChanged.connect(self._on_preset_selected)
+        c1_top.addWidget(self.cmb_preset)
+        c1.addLayout(c1_top)
+
+        c1_main = QtWidgets.QHBoxLayout()
+        self.lbl_build_headline = QtWidgets.QLabel("레인저 · 데드아이 아이스샷 (Lv.1 · 액트 1 클리어펠 야영지)")
+        self.lbl_build_headline.setStyleSheet("font-size: 16px; font-weight: bold; color: #FFFFFF;")
+        self.lbl_build_headline.setWordWrap(True)
+        c1_main.addWidget(self.lbl_build_headline, 1)
+
+        self.lbl_next_zone_pill = QtWidgets.QLabel("다음 이동: -")
+        self.lbl_next_zone_pill.setObjectName("GoldPill")
+        c1_main.addWidget(self.lbl_next_zone_pill)
+        c1.addLayout(c1_main)
+
+        self.lbl_todo_list = QtWidgets.QLabel("")
+        self.lbl_todo_list.setWordWrap(True)
+        self.lbl_todo_list.setStyleSheet("color: #CFE0F2; line-height: 1.45;")
+        c1.addWidget(self.lbl_todo_list)
+
+        self.lbl_level_tip = QtWidgets.QLabel("")
+        self.lbl_level_tip.setWordWrap(True)
+        self.lbl_level_tip.setStyleSheet("color: #E0B05C; font-weight: bold;")
+        c1.addWidget(self.lbl_level_tip)
+
+        c1_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_preview_tutorial = QtWidgets.QPushButton("🔔 지역 튜토리얼 미리보기")
+        self.btn_preview_tutorial.setObjectName("PrimaryAction")
+        self.btn_preview_tutorial.clicked.connect(self.preview_zone_tutorial)
+        c1_btn_row.addWidget(self.btn_preview_tutorial)
+
+        self.lbl_import_status = QtWidgets.QLabel("")
+        self.lbl_import_status.setProperty("class", "Muted")
+        self.lbl_import_status.setWordWrap(True)
+        c1_btn_row.addWidget(self.lbl_import_status, 1)
+        c1.addLayout(c1_btn_row)
+        lay.addWidget(card1)
+
+        # 카드 2: 게임 위 튜토리얼 스위치 + 로그/시뮬레이터 컴팩트 바
+        card2 = QtWidgets.QFrame()
+        card2.setProperty("class", "Card")
+        c2 = QtWidgets.QVBoxLayout(card2)
+        c2.setContentsMargins(16, 14, 16, 14)
+        c2.setSpacing(8)
+
+        lbl_c2 = QtWidgets.QLabel("게임 위 튜토리얼 스위치")
+        lbl_c2.setProperty("class", "SectionTitle")
+        c2.addWidget(lbl_c2)
+
+        self.chk_zone_tutorial = QtWidgets.QCheckBox("지역 이동·레벨업 튜토리얼 배너 (게임 상단 중앙 7~8초 자동 숨김)")
+        self.chk_zone_tutorial.setChecked(self.show_zone_tutorial)
+        self.chk_zone_tutorial.toggled.connect(self._on_tutorial_option_changed)
+        c2.addWidget(self.chk_zone_tutorial)
+
+        self.chk_passive_overlay = QtWidgets.QCheckBox("P 키 / 패시브 창 자동 감지 투명 패시브 라인 (Alt+P 위치 미세조정)")
+        self.chk_passive_overlay.setChecked(self.show_passive_overlay)
+        self.chk_passive_overlay.toggled.connect(self._on_tutorial_option_changed)
+        c2.addWidget(self.chk_passive_overlay)
+
+        self.chk_item_toast = QtWidgets.QCheckBox("Ctrl+C 아이템 맞춤 추천·실시간 시세 배너 (게임 상단 5초 자동 숨김)")
+        self.chk_item_toast.setChecked(self.show_item_toast)
+        self.chk_item_toast.toggled.connect(self._on_tutorial_option_changed)
+        c2.addWidget(self.chk_item_toast)
+
+        # 로그 & 시뮬레이터 컴팩트 줄
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        sep.setStyleSheet("color: #1F3045;")
+        c2.addWidget(sep)
+
+        log_row = QtWidgets.QHBoxLayout()
+        self.lbl_log_path = QtWidgets.QLabel("로그 파일: 자동 탐색 대기 중")
+        self.lbl_log_path.setProperty("class", "Muted")
+        self.lbl_log_path.setWordWrap(True)
+        log_row.addWidget(self.lbl_log_path, 1)
+
+        btn_auto = QtWidgets.QPushButton("자동탐색")
+        btn_auto.clicked.connect(self._auto_find_log)
+        btn_pick = QtWidgets.QPushButton("파일지정")
+        btn_pick.clicked.connect(self._pick_log_file)
+        btn_reload = QtWidgets.QPushButton("JSON 새로고침")
+        btn_reload.clicked.connect(self._reload_data_files)
+        log_row.addWidget(btn_auto)
+        log_row.addWidget(btn_pick)
+        log_row.addWidget(btn_reload)
+        c2.addLayout(log_row)
+
+        sim_row = QtWidgets.QHBoxLayout()
+        lbl_sim = QtWidgets.QLabel("🎮 시뮬레이터:")
+        lbl_sim.setProperty("class", "Muted")
+        sim_row.addWidget(lbl_sim)
+
+        self.cmb_sim_zone = QtWidgets.QComboBox()
+        self._populate_sim_zones()
+        self.cmb_sim_zone.currentIndexChanged.connect(self._on_sim_zone_changed)
+        sim_row.addWidget(self.cmb_sim_zone, 1)
+
+        self.spn_sim_lv = QtWidgets.QSpinBox()
+        self.spn_sim_lv.setRange(1, 100)
+        self.spn_sim_lv.setPrefix("Lv.")
+        self.spn_sim_lv.setValue(self.current_level)
+        self.spn_sim_lv.valueChanged.connect(self._on_sim_level_changed)
+        sim_row.addWidget(self.spn_sim_lv)
+
+        for label, act_num, kw, lv in [
+            ("액트1 Lv.5", 1, "클리어펠", 5),
+            ("Lv.31 전환", 3, "지구라트", 31),
+            ("맵핑 Lv.65", 6, "", 65),
+        ]:
+            b = QtWidgets.QPushButton(label)
+            b.clicked.connect(lambda _=False, a=act_num, k=kw, l=lv: self._apply_sim_preset_by_act(a, k, l))
+            sim_row.addWidget(b)
+        c2.addLayout(sim_row)
+        lay.addWidget(card2)
+
+        # 카드 3: 연동 상태 요약
+        card3 = QtWidgets.QFrame()
+        card3.setProperty("class", "Card")
+        c3 = QtWidgets.QVBoxLayout(card3)
+        c3.setContentsMargins(16, 12, 16, 12)
+        c3.setSpacing(8)
+
+        lbl_c3 = QtWidgets.QLabel("연동 상태")
+        lbl_c3.setProperty("class", "SectionTitle")
+        c3.addWidget(lbl_c3)
+
+        pills_row = QtWidgets.QHBoxLayout()
+        pills_row.setSpacing(10)
+        self.lbl_dash_mcp_pill = QtWidgets.QLabel("● Antigravity MCP 확인 중")
+        self.lbl_dash_mcp_pill.setObjectName("StatusGreenPill")
+        pills_row.addWidget(self.lbl_dash_mcp_pill)
+
+        self.lbl_dash_update_pill = QtWidgets.QLabel(f"● 자동 업데이트 v{self.version_cfg.get('version', '1.0.0')} 최신")
+        self.lbl_dash_update_pill.setObjectName("StatusBluePill")
+        pills_row.addWidget(self.lbl_dash_update_pill)
+
+        pills_row.addStretch(1)
+        btn_go_mcp = QtWidgets.QPushButton("MCP · 업데이트 관리 →")
+        btn_go_mcp.clicked.connect(lambda: self.switch_page(3))
+        pills_row.addWidget(btn_go_mcp)
+        c3.addLayout(pills_row)
+        lay.addWidget(card3)
+
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
+
+    # ── 페이지 1: 🗺️ 패시브 · 리스펙 ───────────────────────────────
+    def _build_passive_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        top_row = QtWidgets.QHBoxLayout()
+        self.cmb_stage = QtWidgets.QComboBox()
+        self._populate_passive_stages()
+        self.cmb_stage.currentIndexChanged.connect(self._on_stage_combo_changed)
+        top_row.addWidget(self.cmb_stage, 1)
+
+        btn_sync = QtWidgets.QPushButton("현재 Lv 맞춤")
+        btn_sync.clicked.connect(self._sync_stage_to_level)
+        top_row.addWidget(btn_sync)
+
+        self.btn_passive_canvas = QtWidgets.QPushButton("🗺️ 패시브 라인 열기 (P)")
+        self.btn_passive_canvas.setObjectName("PrimaryAction")
+        self.btn_passive_canvas.clicked.connect(self.toggle_passive_canvas)
+        top_row.addWidget(self.btn_passive_canvas)
+
+        self.btn_passive_cal = QtWidgets.QPushButton("🎯 좌표 맞추기 (Alt+P)")
+        self.btn_passive_cal.clicked.connect(self.toggle_passive_calibration)
+        top_row.addWidget(self.btn_passive_cal)
+        layout.addLayout(top_row)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.passive_container = QtWidgets.QWidget()
+        self.passive_layout = QtWidgets.QVBoxLayout(self.passive_container)
+        self.passive_layout.setContentsMargins(2, 2, 4, 4)
+        self.passive_layout.setSpacing(10)
+        scroll.setWidget(self.passive_container)
+        layout.addWidget(scroll, 1)
+        return page
+
+    # ── 페이지 2: ⚔️ 장비 비교 · 시세 ──────────────────────────────
+    def _build_item_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        ctrl_row = QtWidgets.QHBoxLayout()
+        self.chk_clip_watch = QtWidgets.QCheckBox("게임 내 Ctrl+C 자동 감지")
+        self.chk_clip_watch.setChecked(True)
+        self.chk_clip_watch.toggled.connect(lambda v: setattr(self, "_clipboard_enabled", v))
+        ctrl_row.addWidget(self.chk_clip_watch)
+        ctrl_row.addStretch(1)
+
+        btn_bow = QtWidgets.QPushButton("샘플 활 테스트")
+        btn_bow.clicked.connect(lambda: self._evaluate_and_display_item(SAMPLE_BOW_KO, switch_page=False))
+        btn_boots = QtWidgets.QPushButton("샘플 장화 테스트")
+        btn_boots.clicked.connect(lambda: self._evaluate_and_display_item(SAMPLE_BOOTS_KO, switch_page=False))
+        ctrl_row.addWidget(btn_bow)
+        ctrl_row.addWidget(btn_boots)
+        layout.addLayout(ctrl_row)
+
+        # 장착 장비 비교 + 거래소 시세 2열 카드
+        top_cards = QtWidgets.QHBoxLayout()
+        top_cards.setSpacing(10)
+
+        cmp_card = QtWidgets.QFrame()
+        cmp_card.setProperty("class", "Card")
+        cmp_lay = QtWidgets.QVBoxLayout(cmp_card)
+        cmp_lay.setContentsMargins(12, 10, 12, 10)
+        cmp_lay.setSpacing(6)
+        cmp_top = QtWidgets.QHBoxLayout()
+        self.lbl_compare_head = QtWidgets.QLabel("장착 장비 비교: Ctrl+C 후 등록하세요")
+        self.lbl_compare_head.setWordWrap(True)
+        self.lbl_compare_head.setStyleSheet("color: #5FD3FF; font-weight: bold;")
+        cmp_top.addWidget(self.lbl_compare_head, 1)
+        self.btn_register_equipped = QtWidgets.QPushButton("현재 장착으로 등록")
+        self.btn_register_equipped.setEnabled(False)
+        self.btn_register_equipped.clicked.connect(self._register_current_as_equipped)
+        cmp_top.addWidget(self.btn_register_equipped)
+        cmp_lay.addLayout(cmp_top)
+        self.lbl_compare_detail = QtWidgets.QLabel("부위별 장착 장비를 등록하면 게임 상단 5초 업그레이드 배너가 자동 표시됩니다.")
+        self.lbl_compare_detail.setWordWrap(True)
+        self.lbl_compare_detail.setProperty("class", "Muted")
+        cmp_lay.addWidget(self.lbl_compare_detail)
+        top_cards.addWidget(cmp_card, 1)
+
+        price_card = QtWidgets.QFrame()
+        price_card.setProperty("class", "Card")
+        p_lay = QtWidgets.QVBoxLayout(price_card)
+        p_lay.setContentsMargins(12, 10, 12, 10)
+        p_lay.setSpacing(6)
+        p_top = QtWidgets.QHBoxLayout()
+        self.lbl_price_summary = QtWidgets.QLabel("💰 거래소 시세: 아이템 Ctrl+C 시 자동 조회")
+        self.lbl_price_summary.setWordWrap(True)
+        self.lbl_price_summary.setStyleSheet("color: #E0B05C; font-weight: bold;")
+        p_top.addWidget(self.lbl_price_summary, 1)
+        self.btn_open_trade = QtWidgets.QPushButton("🌐 거래소 열기")
+        self.btn_open_trade.setObjectName("PrimaryAction")
+        self.btn_open_trade.clicked.connect(self._open_trade_url)
+        p_top.addWidget(self.btn_open_trade)
+        p_lay.addLayout(p_top)
+        lbl_p_hint = QtWidgets.QLabel("poe2scout / poe.ninja / 공식 거래소 URL 자동 연동")
+        lbl_p_hint.setProperty("class", "Muted")
+        p_lay.addWidget(lbl_p_hint)
+        top_cards.addWidget(price_card, 1)
+        layout.addLayout(top_cards)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QtWidgets.QWidget()
+        c_lay = QtWidgets.QVBoxLayout(content)
+        c_lay.setContentsMargins(2, 2, 4, 4)
+        c_lay.setSpacing(10)
+
+        hdr_card = QtWidgets.QFrame()
+        hdr_card.setProperty("class", "Card")
+        h_lay = QtWidgets.QHBoxLayout(hdr_card)
+        h_lay.setContentsMargins(14, 12, 14, 12)
+        h_lay.setSpacing(12)
+
+        self.lbl_item_grade = QtWidgets.QLabel("-")
+        self.lbl_item_grade.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_item_grade.setFixedSize(52, 52)
+        self.lbl_item_grade.setStyleSheet(
+            "background-color: #16263A; color: #5FD3FF; font-size: 24px; font-weight: bold; "
+            "border: 2px solid #38BDF8; border-radius: 10px;"
+        )
+        h_lay.addWidget(self.lbl_item_grade)
+
+        info_col = QtWidgets.QVBoxLayout()
+        self.lbl_item_name = QtWidgets.QLabel("게임에서 아이템에 마우스를 올리고 Ctrl+C 를 누르세요")
+        self.lbl_item_name.setWordWrap(True)
+        self.lbl_item_name.setStyleSheet("font-size: 14px; font-weight: bold; color: #FFFFFF;")
+        info_col.addWidget(self.lbl_item_name)
+
+        self.lbl_item_meta = QtWidgets.QLabel("한글(카카오 POE2) · 영문 모두 자동 지원")
+        self.lbl_item_meta.setProperty("class", "Muted")
+        info_col.addWidget(self.lbl_item_meta)
+        h_lay.addLayout(info_col, 1)
+        c_lay.addWidget(hdr_card)
+
+        verdict_card = QtWidgets.QFrame()
+        verdict_card.setObjectName("TipCard")
+        v_lay = QtWidgets.QVBoxLayout(verdict_card)
+        v_lay.setContentsMargins(14, 10, 14, 10)
+        v_lay.setSpacing(5)
+        self.lbl_item_verdict = QtWidgets.QLabel("위 '샘플 활 테스트' 버튼으로 레벨·패시브 맞춤 추천을 바로 확인해 보세요.")
+        self.lbl_item_verdict.setWordWrap(True)
+        self.lbl_item_verdict.setStyleSheet("font-weight: bold; color: #E6F6FF;")
+        v_lay.addWidget(self.lbl_item_verdict)
+        self.lbl_req_warning = QtWidgets.QLabel("")
+        self.lbl_req_warning.setWordWrap(True)
+        self.lbl_req_warning.setStyleSheet("color: #F87171; font-weight: bold;")
+        self.lbl_req_warning.setVisible(False)
+        v_lay.addWidget(self.lbl_req_warning)
+        self.lbl_item_context = QtWidgets.QLabel("")
+        self.lbl_item_context.setWordWrap(True)
+        self.lbl_item_context.setStyleSheet("color: #5FD3FF; font-size: 11px;")
+        self.lbl_item_context.setVisible(False)
+        v_lay.addWidget(self.lbl_item_context)
+        self.lbl_item_tip = QtWidgets.QLabel("")
+        self.lbl_item_tip.setWordWrap(True)
+        self.lbl_item_tip.setProperty("class", "Muted")
+        v_lay.addWidget(self.lbl_item_tip)
+        c_lay.addWidget(verdict_card)
+
+        mods_card = QtWidgets.QFrame()
+        mods_card.setProperty("class", "Card")
+        m_lay = QtWidgets.QVBoxLayout(mods_card)
+        m_lay.setContentsMargins(14, 10, 14, 10)
+        m_lay.setSpacing(6)
+        m_hdr = QtWidgets.QLabel("✦ 감지된 핵심 유효 옵션")
+        m_hdr.setProperty("class", "SectionTitle")
+        m_lay.addWidget(m_hdr)
+        self.lbl_item_mods = QtWidgets.QLabel("아직 평가된 아이템이 없습니다.")
+        self.lbl_item_mods.setWordWrap(True)
+        m_lay.addWidget(self.lbl_item_mods)
+        c_lay.addWidget(mods_card)
+
+        c_lay.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        return page
+
+    # ── 페이지 3: 🔌 MCP · 업데이트 ────────────────────────────────
+    def _build_mcp_update_page(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
+
+        # Antigravity MCP 카드
+        mcp_card = QtWidgets.QFrame()
+        mcp_card.setProperty("class", "Card")
+        mc = QtWidgets.QVBoxLayout(mcp_card)
+        mc.setContentsMargins(16, 14, 16, 14)
+        mc.setSpacing(10)
+
+        lbl_mc_title = QtWidgets.QLabel("🔌 Antigravity MCP 연동 (poe2-guide)")
+        lbl_mc_title.setProperty("class", "SectionTitle")
+        mc.addWidget(lbl_mc_title)
+
+        self.lbl_mcp_status = QtWidgets.QLabel("등록 상태 확인 중...")
+        self.lbl_mcp_status.setWordWrap(True)
+        mc.addWidget(self.lbl_mcp_status)
+
+        lbl_mc_desc = QtWidgets.QLabel(
+            "등록하면 Antigravity 에이전트가 현재 POE2 지역·레벨·패시브·아이템 시세를 직접 조회하고 게임 상단에 튜토리얼 배너를 띄울 수 있습니다."
+        )
+        lbl_mc_desc.setWordWrap(True)
+        lbl_mc_desc.setProperty("class", "Muted")
+        mc.addWidget(lbl_mc_desc)
+
+        mc_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_reg_antigravity = QtWidgets.QPushButton("Antigravity MCP 지금 등록")
+        self.btn_reg_antigravity.setObjectName("PrimaryAction")
+        self.btn_reg_antigravity.clicked.connect(lambda: self._register_mcp_target("antigravity"))
+        mc_btn_row.addWidget(self.btn_reg_antigravity)
+
+        btn_reg_claude = QtWidgets.QPushButton("Claude Desktop에도 등록")
+        btn_reg_claude.clicked.connect(lambda: self._register_mcp_target("claude"))
+        mc_btn_row.addWidget(btn_reg_claude)
+        mc_btn_row.addStretch(1)
+        mc.addLayout(mc_btn_row)
+        lay.addWidget(mcp_card)
+
+        # 자동 업데이트 카드
+        upd_card = QtWidgets.QFrame()
+        upd_card.setProperty("class", "Card")
+        uc = QtWidgets.QVBoxLayout(upd_card)
+        uc.setContentsMargins(16, 14, 16, 14)
+        uc.setSpacing(10)
+
+        lbl_uc_title = QtWidgets.QLabel("🔄 GitHub Releases 자동 업데이트")
+        lbl_uc_title.setProperty("class", "SectionTitle")
+        uc.addWidget(lbl_uc_title)
+
+        cur_ver = self.version_cfg.get("version", "1.0.0")
+        repo = self.version_cfg.get("github_repo", "-")
+        self.lbl_upd_info = QtWidgets.QLabel(f"현재 버전: v{cur_ver}  |  저장소: {repo}")
+        self.lbl_upd_info.setStyleSheet("font-weight: bold; color: #FFFFFF;")
+        uc.addWidget(self.lbl_upd_info)
+
+        self.lbl_upd_status = QtWidgets.QLabel("상태: 최신 버전 여부 확인 대기 중")
+        self.lbl_upd_status.setWordWrap(True)
+        self.lbl_upd_status.setProperty("class", "Muted")
+        uc.addWidget(self.lbl_upd_status)
+
+        self.pb_update = QtWidgets.QProgressBar()
+        self.pb_update.setRange(0, 100)
+        self.pb_update.setValue(0)
+        self.pb_update.setVisible(False)
+        uc.addWidget(self.pb_update)
+
+        uc_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_check_update = QtWidgets.QPushButton("지금 업데이트 확인")
+        self.btn_check_update.setObjectName("PrimaryAction")
+        self.btn_check_update.clicked.connect(lambda: self._start_update_check(silent=False))
+        uc_btn_row.addWidget(self.btn_check_update)
+
+        self.btn_install_update = QtWidgets.QPushButton("업데이트 다운로드 및 설치")
+        self.btn_install_update.setEnabled(False)
+        self.btn_install_update.clicked.connect(self._start_update_download)
+        uc_btn_row.addWidget(self.btn_install_update)
+        uc_btn_row.addStretch(1)
+        uc.addLayout(uc_btn_row)
+        lay.addWidget(upd_card)
+
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
+
+    # ── 데이터 / 상태 초기화 ───────────────────────────────────────
+    def _apply_saved_state(self) -> None:
+        self._update_guide_toggle_style()
+        self._sync_tray_menu_states()
+
+    def _init_log_connection(self) -> None:
+        saved = self.user_state.get("log_path", "")
+        if saved and Path(saved).is_file():
+            self._attach_log_file(Path(saved), emit_tutorial=False)
+        else:
+            self._auto_find_log()
+
+    def _init_timers(self) -> None:
+        self.log_timer = QtCore.QTimer(self)
+        self.log_timer.timeout.connect(self._poll_log)
+        self.log_timer.start(500)
+
+        self.hotkey_timer = QtCore.QTimer(self)
+        self.hotkey_timer.timeout.connect(self._poll_hotkeys)
+        self.hotkey_timer.start(50)
+
+        cb = QtWidgets.QApplication.clipboard()
+        cb.dataChanged.connect(self._check_clipboard)
+        self.clip_timer = QtCore.QTimer(self)
+        self.clip_timer.timeout.connect(self._check_clipboard)
+        self.clip_timer.start(400)
+
+        self.poe_timer = QtCore.QTimer(self)
+        self.poe_timer.timeout.connect(self._poll_poe2_window)
+        self.poe_timer.start(150)
+
+        self.passive_detect_timer = QtCore.QTimer(self)
+        self.passive_detect_timer.timeout.connect(self._poll_passive_tree_screen)
+        self.passive_detect_timer.start(450)
+
+        # MCP 명령 큐 폴링 (500ms)
+        self.mcp_cmd_timer = QtCore.QTimer(self)
+        self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
+        self.mcp_cmd_timer.start(500)
+
+        # 시작 3초 뒤 비동기 1회 자동 업데이트 확인
+        QtCore.QTimer.singleShot(3000, lambda: self._start_update_check(silent=True))
+
+    # ── 빌드 URL 자동 전환 & 프리셋 관리 ───────────────────────────
+    def _refresh_preset_combo(self) -> None:
+        try:
+            presets = build_importer.list_build_presets(self.store.data_dir)
+        except Exception:
+            presets = []
+        self.cmb_preset.blockSignals(True)
+        self.cmb_preset.clear()
+        cur_build = str(self.store.passive_progression.get("build_name", ""))
+        selected_idx = 0
+        for idx, p in enumerate(presets):
+            label = str(p.get("build_name") or p.get("preset_id"))
+            pid = str(p.get("preset_id"))
+            self.cmb_preset.addItem(label, pid)
+            if cur_build and (label in cur_build or cur_build in label):
+                selected_idx = idx
+        if self.cmb_preset.count() > 0:
+            self.cmb_preset.setCurrentIndex(selected_idx)
+        self.cmb_preset.blockSignals(False)
+
+    def _on_import_build_clicked(self) -> None:
+        url = self.txt_build_url.text().strip()
+        if not url:
+            self.lbl_import_status.setText("⚠ Mobalytics 또는 Maxroll 빌드 URL을 먼저 붙여넣어 주세요.")
+            return
+        self.btn_import_build.setEnabled(False)
+        self.btn_import_build.setText("분석 중...")
+        self.lbl_import_status.setText("⏳ 빌드 가이드 분석 및 5,422노드 패시브 경로 생성 중...")
+
+        def _worker() -> None:
+            res = build_importer.apply_imported_build(url, self.store.data_dir)
+            self.build_import_ready.emit(res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_build_import_ready(self, res: Any) -> None:
+        self.btn_import_build.setEnabled(True)
+        self.btn_import_build.setText("빌드 자동 적용")
+        if not getattr(res, "ok", False):
+            self.lbl_import_status.setText(f"⚠ {getattr(res, 'message', '빌드 가져오기 실패')}")
+            return
+        self._reload_data_files()
+        self._refresh_preset_combo()
+        self.lbl_import_status.setText(f"✔ {res.message}")
+        self.txt_build_url.clear()
+        if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+            self.tray_icon.showMessage(
+                "POE2 빌드 전환 완료",
+                res.message,
+                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+
+    def _on_preset_selected(self, idx: int) -> None:
+        pid = self.cmb_preset.itemData(idx)
+        if not pid:
+            return
+        res = build_importer.switch_build_preset(str(pid), self.store.data_dir)
+        if res.ok:
+            self._reload_data_files()
+            self.lbl_import_status.setText(f"✔ {res.message}")
+
+    # ── MCP 등록 & 명령 큐 폴링 ────────────────────────────────────
+    def _refresh_mcp_status(self) -> None:
+        cfg_path = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+        registered = False
+        if cfg_path.is_file():
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                servers = raw.get("mcpServers", {}) if isinstance(raw, dict) else {}
+                registered = mcp_server.SERVER_NAME in servers
+            except Exception:
+                registered = False
+
+        if registered:
+            self.lbl_mcp_status.setText(f"✔ 등록됨 ({cfg_path})")
+            self.lbl_mcp_status.setStyleSheet("color: #34D399; font-weight: bold;")
+            self.lbl_dash_mcp_pill.setText("● Antigravity MCP 연결됨")
+            self.lbl_dash_mcp_pill.setObjectName("StatusGreenPill")
+        else:
+            self.lbl_mcp_status.setText(f"미등록 ({cfg_path}) — 아래 버튼으로 1초 만에 자동 등록할 수 있습니다.")
+            self.lbl_mcp_status.setStyleSheet("color: #E0B05C; font-weight: bold;")
+            self.lbl_dash_mcp_pill.setText("● Antigravity MCP 미등록")
+            self.lbl_dash_mcp_pill.setObjectName("GoldPill")
+        self.lbl_dash_mcp_pill.style().unpolish(self.lbl_dash_mcp_pill)
+        self.lbl_dash_mcp_pill.style().polish(self.lbl_dash_mcp_pill)
+
+    def _register_mcp_target(self, target: str) -> None:
+        try:
+            res = mcp_server.register_mcp_config(target)
+            self._refresh_mcp_status()
+            if res:
+                self.lbl_mcp_status.setText(f"✔ {target} MCP 등록 완료! ({res[0].get('config_path', '')})")
+                self.lbl_mcp_status.setStyleSheet("color: #34D399; font-weight: bold;")
+        except Exception as exc:
+            self.lbl_mcp_status.setText(f"⚠ MCP 등록 오류: {exc}")
+            self.lbl_mcp_status.setStyleSheet("color: #F87171; font-weight: bold;")
+
+    def _poll_mcp_commands(self) -> None:
+        if not self._mcp_cmd_path.is_file():
+            return
+        try:
+            raw = json.loads(self._mcp_cmd_path.read_text(encoding="utf-8-sig"))
+            cmds = raw.get("commands", []) if isinstance(raw, dict) else []
+            if not cmds:
+                return
+            # 큐 비우기 (원자적 교체)
+            tmp = self._mcp_cmd_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"commands": []}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._mcp_cmd_path)
+
+            if not self.guide_active:
+                return
+            last_cmd = cmds[-1]
+            if isinstance(last_cmd, dict):
+                self.tutorial_banner.show_custom_banner(
+                    title=str(last_cmd.get("title", "❄ MCP 가이드 알림")),
+                    body=str(last_cmd.get("body", "")),
+                    poe_rect=self._last_poe_rect,
+                    duration_ms=7000,
+                )
+        except Exception:
+            pass
+
+    # ── GitHub 자동 업데이트 비동기 확인 & 설치 ────────────────────
+    def _start_update_check(self, silent: bool = False) -> None:
+        if not silent:
+            self.btn_check_update.setEnabled(False)
+            self.lbl_upd_status.setText("⏳ GitHub Releases 최신 버전 확인 중...")
+
+        cur_ver = self.version_cfg.get("version", "1.0.0")
+        repo = self.version_cfg.get("github_repo", "")
+        asset = self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
+
+        def _worker() -> None:
+            info = updater.check_for_update(cur_ver, repo, timeout=4.0, installer_asset_name=asset)
+            self.update_check_ready.emit(info, silent)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_ready(self, info: Any, silent: bool) -> None:
+        self.btn_check_update.setEnabled(True)
+        self._latest_update_info = info
+        if getattr(info, "has_update", False):
+            self.lbl_upd_status.setText(
+                f"🎉 새 버전 v{info.latest_version} 출시! (현재 v{info.current_version})\n{info.release_notes[:160]}"
+            )
+            self.lbl_upd_status.setStyleSheet("color: #34D399; font-weight: bold;")
+            self.btn_install_update.setEnabled(bool(info.download_url))
+            self.lbl_dash_update_pill.setText(f"● 새 버전 v{info.latest_version} 사용 가능")
+            self.lbl_dash_update_pill.setObjectName("GoldPill")
+            self.lbl_dash_update_pill.style().unpolish(self.lbl_dash_update_pill)
+            self.lbl_dash_update_pill.style().polish(self.lbl_dash_update_pill)
+            if silent and hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                self.tray_icon.showMessage(
+                    "POE2 가이드 업데이트 알림",
+                    f"새 버전 v{info.latest_version}을 설치할 수 있습니다. (MCP · 업데이트 탭)",
+                    QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+        else:
+            ver = getattr(info, "current_version", self.version_cfg.get("version", "1.0.0"))
+            self.lbl_upd_status.setText(f"✔ 현재 최신 버전(v{ver})을 사용 중입니다.")
+            self.lbl_upd_status.setStyleSheet("color: #8BA1B9;")
+            self.btn_install_update.setEnabled(False)
+            self.lbl_dash_update_pill.setText(f"● 자동 업데이트 v{ver} 최신")
+
+    def _start_update_download(self) -> None:
+        info = self._latest_update_info
+        if not info or not info.download_url:
+            return
+        self.btn_install_update.setEnabled(False)
+        self.pb_update.setVisible(True)
+        self.pb_update.setValue(0)
+        self.lbl_upd_status.setText("⏳ 새 설치 파일 다운로드 중...")
+
+        dest = Path(tempfile.gettempdir()) / self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
+
+        def _worker() -> None:
+            try:
+                path = updater.download_installer(
+                    info.download_url,
+                    dest,
+                    progress_cb=lambda cur, tot: self.update_download_progress.emit(cur, tot),
+                )
+                self.update_download_finished.emit(str(path), "")
+            except Exception as exc:
+                self.update_download_finished.emit("", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = min(100, int(downloaded * 100 / total))
+            self.pb_update.setValue(pct)
+
+    def _on_update_download_finished(self, path_str: str, err: str) -> None:
+        if err or not path_str:
+            self.btn_install_update.setEnabled(True)
+            self.lbl_upd_status.setText(f"⚠ 다운로드 실패: {err}")
+            self.lbl_upd_status.setStyleSheet("color: #F87171;")
+            return
+        self.pb_update.setValue(100)
+        self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
+        try:
+            updater.launch_installer_and_exit(Path(path_str), silent=False, exit_app=False)
+            self.quit_app()
+        except Exception as exc:
+            self.lbl_upd_status.setText(f"⚠ 설치 파일 실행 오류: {exc}")
+
+    # ── 가이드 실행/중지 및 튜토리얼 제어 ──────────────────────────
+    def _populate_sim_zones(self) -> None:
+        self.cmb_sim_zone.blockSignals(True)
+        self.cmb_sim_zone.clear()
+        for z in self.store.get_zones():
+            self.cmb_sim_zone.addItem(f"액트 {z.get('act', '?')} · {z.get('name_ko', '')}", z)
+        self.cmb_sim_zone.blockSignals(False)
+
+    def _populate_passive_stages(self) -> None:
+        self.cmb_stage.blockSignals(True)
+        self.cmb_stage.clear()
+        for st in self.store.get_passive_stages():
+            self.cmb_stage.addItem(st.get("title", st.get("id", "단계")), st.get("id"))
+        self.cmb_stage.blockSignals(False)
+
+    def toggle_guide_active(self) -> None:
+        self.guide_active = not self.guide_active
+        self.user_state["guide_active"] = self.guide_active
+        save_user_state(self.user_state)
+        self._update_guide_toggle_style()
+        self._sync_tray_menu_states()
+        if not self.guide_active:
+            self._passive_auto_opened = False
+            self._passive_manual_open = False
+            self.passive_canvas.close_overlay()
+            self.tutorial_banner.hide()
+            self.toast_banner.hide()
+
+    def _update_guide_toggle_style(self) -> None:
+        self.btn_guide_toggle.setProperty("active", "true" if self.guide_active else "false")
+        self.btn_guide_toggle.setText("▶ 가이드 실행 중" if self.guide_active else "⏹ 가이드 중지됨")
+        self.btn_guide_toggle.style().unpolish(self.btn_guide_toggle)
+        self.btn_guide_toggle.style().polish(self.btn_guide_toggle)
+
+    def _on_tutorial_option_changed(self) -> None:
+        self.show_zone_tutorial = self.chk_zone_tutorial.isChecked()
+        self.show_passive_overlay = self.chk_passive_overlay.isChecked()
+        self.show_item_toast = self.chk_item_toast.isChecked()
+        self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
+        self.user_state["show_passive_overlay"] = self.show_passive_overlay
+        self.user_state["show_item_toast"] = self.show_item_toast
+        save_user_state(self.user_state)
+        if not self.show_passive_overlay and self.passive_canvas.isVisible():
+            self.passive_canvas.close_overlay()
+
+    def preview_zone_tutorial(self) -> None:
+        self._last_poe_rect = find_poe2_window(exclude_hwnd=int(self.winId()))
+        self._show_zone_tutorial_banner(self.current_zone_name, self.current_zone_data)
+
+    def _show_zone_tutorial_banner(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
+        if zone_data:
+            act = zone_data.get("act", "?")
+            name_ko = zone_data.get("name_ko", raw_name)
+            todos = zone_data.get("todo", [])
+            first_todo = todos[0] if todos else "메인 퀘스트를 따라 다음 지역으로 이동하세요."
+            next_zone = zone_data.get("next_zone_ko", "다음 메인 지역")
+        else:
+            act = "?"
+            name_ko = raw_name
+            first_todo = "퀘스트 마커와 보스 처치 후 다음 지역으로 이동하세요."
+            next_zone = "지도(U)에서 다음 지역 확인"
+        self.tutorial_banner.show_zone_entry(
+            act=act,
+            zone_name_ko=name_ko,
+            first_todo=first_todo,
+            next_zone_ko=next_zone,
+            poe_rect=self._last_poe_rect,
+            duration_ms=7000,
+        )
+
+    def _show_level_tutorial_banner(self, level: int) -> None:
+        self.tutorial_banner.show_level_up(
+            level=level,
+            tip_text=self.store.get_level_build_tip(level),
+            poe_rect=self._last_poe_rect,
+            duration_ms=8000,
+        )
+
+    # ── 로그 처리 ──────────────────────────────────────────────────
+    def _set_log_pill(self, connected: bool, label: str) -> None:
+        self.lbl_log_dot.setText(label)
+        self.lbl_log_dot.setProperty("connected", "true" if connected else "false")
+        self.lbl_log_dot.style().unpolish(self.lbl_log_dot)
+        self.lbl_log_dot.style().polish(self.lbl_log_dot)
+
+    def _auto_find_log(self) -> None:
+        found = find_poe2_log_file(self.store.acts_zones.get("kakao_default_paths"))
+        if found:
+            self._attach_log_file(found, emit_tutorial=False)
+        else:
+            self._set_log_pill(False, "● 로그 미연결")
+            self.lbl_log_path.setText("로그 파일: 자동 탐색 실패 (파일지정 또는 시뮬레이터 사용)")
+
+    def _pick_log_file(self) -> None:
+        path_str, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "카카오 POE2 로그 파일 선택 (KakaoClient.txt / LatestClient.txt)",
+            "",
+            "POE2 Log (*.txt);;All Files (*.*)",
+        )
+        if path_str:
+            self._attach_log_file(Path(path_str), emit_tutorial=False)
+
+    def _attach_log_file(self, path: Path, emit_tutorial: bool = False) -> None:
+        events = self.watcher.set_path(path)
+        self.user_state["log_path"] = str(path)
+        save_user_state(self.user_state)
+        self._set_log_pill(True, "● 카카오 로그 연결됨")
+        self.lbl_log_path.setText(f"로그 파일: {path}")
+        self._process_log_events(events, emit_tutorial=emit_tutorial)
+
+    def _poll_log(self) -> None:
+        events = self.watcher.poll()
+        if events:
+            self._process_log_events(events, emit_tutorial=True)
+
+    def _process_log_events(self, events: List[Any], emit_tutorial: bool = True) -> None:
+        last_zone = None
+        last_level = None
+        for ev in events:
+            if ev.kind == "zone":
+                last_zone = ev.value
+            elif ev.kind == "level":
+                last_level = ev.value
+
+        if last_zone is not None:
+            matched = match_zone(last_zone, self.store.get_zones())
+            changed_zone = last_zone != self.current_zone_name
+            self._apply_zone_info(last_zone, matched)
+            if emit_tutorial and changed_zone and self.guide_active and self.show_zone_tutorial:
+                self._show_zone_tutorial_banner(last_zone, matched)
+
+        if last_level is not None:
+            new_lv = int(last_level)
+            changed_lv = new_lv > self.current_level
+            self._set_level(new_lv)
+            if emit_tutorial and changed_lv and self.guide_active and self.show_zone_tutorial:
+                self._show_level_tutorial_banner(new_lv)
+
+    def _update_build_headline(self) -> None:
+        bname = str(self.store.passive_progression.get("build_name") or "레인저 · 데드아이 아이스샷")
+        if self.current_zone_data:
+            act = self.current_zone_data.get("act", "?")
+            zko = self.current_zone_data.get("name_ko", self.current_zone_name)
+            loc = f"Lv.{self.current_level} · 액트 {act} {zko}"
+        else:
+            loc = f"Lv.{self.current_level} · {self.current_zone_name}"
+        self.lbl_build_headline.setText(f"{bname}  ({loc})")
+
+    def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
+        self.current_zone_name = raw_name
+        self.current_zone_data = zone_data
+        self._update_build_headline()
+        if zone_data:
+            todos = zone_data.get("todo", [])
+            self.lbl_todo_list.setText(
+                "\n".join(f"• {t}" for t in todos) if todos else "• 메인 퀘스트를 따라 다음 지역으로 이동하세요."
+            )
+            self.lbl_next_zone_pill.setText(f"다음 이동: {zone_data.get('next_zone_ko', '다음 지역')}")
+        else:
+            self.lbl_todo_list.setText(
+                "• 퀘스트 마커 및 보스 처치 후 다음 연결 지역으로 이동하세요.\n• 5~10레벨마다 주무기 교체를 점검하세요."
+            )
+            self.lbl_next_zone_pill.setText("다음 이동: 지도(U) 확인")
+        self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+
+    def _set_level(self, level: int) -> None:
+        self.current_level = max(1, min(100, level))
+        self.spn_sim_lv.blockSignals(True)
+        self.spn_sim_lv.setValue(self.current_level)
+        self.spn_sim_lv.blockSignals(False)
+        self._update_build_headline()
+        self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        if self.manual_stage_override is None:
+            self._refresh_passive_panel()
+
+    def _on_sim_zone_changed(self, idx: int) -> None:
+        z = self.cmb_sim_zone.itemData(idx)
+        if isinstance(z, dict):
+            self._apply_zone_info(z.get("name_ko", ""), z)
+
+    def _on_sim_level_changed(self, lv: int) -> None:
+        self.manual_stage_override = None
+        self._set_level(lv)
+
+    def _apply_sim_preset(self, zone_index: int, level: int) -> None:
+        self.manual_stage_override = None
+        self._set_level(level)
+        if 0 <= zone_index < self.cmb_sim_zone.count():
+            self.cmb_sim_zone.setCurrentIndex(zone_index)
+
+    def _apply_sim_preset_by_act(self, act_num: int, keyword: str, level: int) -> None:
+        target_idx = 0
+        fallback_idx = None
+        for i in range(self.cmb_sim_zone.count()):
+            z = self.cmb_sim_zone.itemData(i)
+            if not isinstance(z, dict):
+                continue
+            if int(z.get("act", 0)) == act_num:
+                if fallback_idx is None:
+                    fallback_idx = i
+                if keyword and keyword in z.get("name_ko", ""):
+                    target_idx = i
+                    break
+        else:
+            if fallback_idx is not None:
+                target_idx = fallback_idx
+        self._apply_sim_preset(target_idx, level)
+
+    def _reload_data_files(self) -> None:
+        self.store.reload()
+        self.parser = PoeLogParser(self.store.acts_zones.get("log_patterns"))
+        self.watcher.parser = self.parser
+        self.evaluator.update_rules(self.store.item_eval_rules)
+        self.passive_canvas.reload_layout()
+        self._populate_sim_zones()
+        self._populate_passive_stages()
+        matched = match_zone(self.current_zone_name, self.store.get_zones())
+        self._apply_zone_info(self.current_zone_name, matched)
+        self._refresh_passive_panel()
+
+    # ── 패시브 & 리스펙 렌더링 ─────────────────────────────────────
+    def _on_stage_combo_changed(self, idx: int) -> None:
+        stage_id = self.cmb_stage.itemData(idx)
+        self.manual_stage_override = stage_id
+        self._refresh_passive_panel()
+
+    def _sync_stage_to_level(self) -> None:
+        self.manual_stage_override = None
+        self._refresh_passive_panel()
+
+    def _refresh_passive_panel(self) -> None:
+        stages = self.store.get_passive_stages()
+        stage = None
+        if self.manual_stage_override:
+            for st in stages:
+                if st.get("id") == self.manual_stage_override:
+                    stage = st
+                    break
+        if stage is None:
+            stage = self.store.match_passive_stage(self.current_level)
+            for i in range(self.cmb_stage.count()):
+                if self.cmb_stage.itemData(i) == stage.get("id"):
+                    self.cmb_stage.blockSignals(True)
+                    self.cmb_stage.setCurrentIndex(i)
+                    self.cmb_stage.blockSignals(False)
+                    break
+
+        while self.passive_layout.count():
+            item = self.passive_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        sum_card = QtWidgets.QFrame()
+        sum_card.setObjectName("TipCard")
+        s_lay = QtWidgets.QVBoxLayout(sum_card)
+        s_lay.setContentsMargins(14, 10, 14, 10)
+        s_lbl = QtWidgets.QLabel(stage.get("summary", ""))
+        s_lbl.setWordWrap(True)
+        s_lay.addWidget(s_lbl)
+        self.passive_layout.addWidget(sum_card)
+
+        take_card = QtWidgets.QFrame()
+        take_card.setProperty("class", "Card")
+        t_lay = QtWidgets.QVBoxLayout(take_card)
+        t_lay.setContentsMargins(14, 10, 14, 10)
+        t_lay.setSpacing(5)
+        t_hdr = QtWidgets.QLabel("▸ 지금 찍을 다음 패시브 노드 (체크 시 자동 저장)")
+        t_hdr.setProperty("class", "SectionTitle")
+        t_lay.addWidget(t_hdr)
+
+        checked_map = self.user_state.setdefault("checked_nodes", {})
+        stage_id = stage.get("id", "stage")
+        for idx, node in enumerate(stage.get("take_next", [])):
+            key = f"{stage_id}:{idx}:{node.get('name_en') or node.get('name_ko')}"
+            cb = QtWidgets.QCheckBox(f"{node.get('name_ko', '')}")
+            cb.setChecked(bool(checked_map.get(key, False)))
+            cb.setToolTip(node.get("name_en", ""))
+            cb.toggled.connect(lambda checked, k=key: self._on_node_checked(k, checked))
+            t_lay.addWidget(cb)
+            reason = node.get("reason", "")
+            if reason:
+                r_lbl = QtWidgets.QLabel(f"   └ {reason}")
+                r_lbl.setProperty("class", "Muted")
+                r_lbl.setWordWrap(True)
+                t_lay.addWidget(r_lbl)
+        self.passive_layout.addWidget(take_card)
+
+        rem_list = stage.get("respec_remove", [])
+        add_list = stage.get("respec_add", [])
+        if rem_list or add_list:
+            if rem_list:
+                rem_card = QtWidgets.QFrame()
+                rem_card.setObjectName("RemoveCard")
+                r_lay = QtWidgets.QVBoxLayout(rem_card)
+                r_lay.setContentsMargins(14, 10, 14, 10)
+                r_lay.setSpacing(4)
+                r_hdr = QtWidgets.QLabel("✕ 빼기 (리스펙 반환 노드)")
+                r_hdr.setStyleSheet("color: #F87171; font-weight: bold;")
+                r_lay.addWidget(r_hdr)
+                for n in rem_list:
+                    lbl = QtWidgets.QLabel(f"• {n.get('name_ko', '')} — {n.get('reason', '')}")
+                    lbl.setWordWrap(True)
+                    r_lay.addWidget(lbl)
+                self.passive_layout.addWidget(rem_card)
+
+            if add_list:
+                add_card = QtWidgets.QFrame()
+                add_card.setObjectName("AddCard")
+                a_lay = QtWidgets.QVBoxLayout(add_card)
+                a_lay.setContentsMargins(14, 10, 14, 10)
+                a_lay.setSpacing(4)
+                a_hdr = QtWidgets.QLabel("+ 새로 찍기 (리스펙 교체 노드)")
+                a_hdr.setStyleSheet("color: #34D399; font-weight: bold;")
+                a_lay.addWidget(a_hdr)
+                for n in add_list:
+                    lbl = QtWidgets.QLabel(f"• {n.get('name_ko', '')} — {n.get('reason', '')}")
+                    lbl.setWordWrap(True)
+                    a_lay.addWidget(lbl)
+                self.passive_layout.addWidget(add_card)
+        else:
+            no_respec = QtWidgets.QLabel("✓ 이 단계에서는 아직 리스펙(초기화)이 필요 없습니다.")
+            no_respec.setProperty("class", "Muted")
+            self.passive_layout.addWidget(no_respec)
+
+        meta_card = QtWidgets.QFrame()
+        meta_card.setProperty("class", "Card")
+        m_lay = QtWidgets.QVBoxLayout(meta_card)
+        m_lay.setContentsMargins(14, 10, 14, 10)
+        m_lay.setSpacing(5)
+        asc = QtWidgets.QLabel(f"⚔ 전직 추천: {stage.get('ascendancy_tip', '-')}")
+        asc.setWordWrap(True)
+        asc.setStyleSheet("color: #E0B05C; font-weight: bold;")
+        m_lay.addWidget(asc)
+        anoint = QtWidgets.QLabel(f"💧 목걸이 성유: {stage.get('anoint_tip', '-')}")
+        anoint.setWordWrap(True)
+        anoint.setStyleSheet("color: #5FD3FF;")
+        m_lay.addWidget(anoint)
+        self.passive_layout.addWidget(meta_card)
+
+        self.passive_layout.addStretch(1)
+
+        checked_names: set[str] = set()
+        for idx, node in enumerate(stage.get("take_next", [])):
+            key = f"{stage_id}:{idx}:{node.get('name_en') or node.get('name_ko')}"
+            if checked_map.get(key, False):
+                if node.get("name_ko"):
+                    checked_names.add(str(node["name_ko"]))
+                if node.get("name_en"):
+                    checked_names.add(str(node["name_en"]))
+        self.passive_canvas.set_stage_highlights(stage, checked_names)
+
+    def _on_node_checked(self, key: str, checked: bool) -> None:
+        self.user_state.setdefault("checked_nodes", {})[key] = checked
+        save_user_state(self.user_state)
+        self._refresh_passive_panel()
+
+    # ── 클립보드 아이템 평가 & 시세 비동기 조회 ────────────────────
+    def _check_clipboard(self) -> None:
+        if not self._clipboard_enabled:
+            return
+        text = QtWidgets.QApplication.clipboard().text()
+        if not text or text == self._last_clipboard_text:
+            return
+        self._last_clipboard_text = text
+        if ItemClipboardEvaluator.is_poe_item_text(text):
+            self._evaluate_and_display_item(text, switch_page=False)
+
+    def _evaluate_and_display_item(self, text: str, switch_page: bool = False) -> None:
+        active_stage = self.store.match_passive_stage(self.current_level)
+        stage_id = self.manual_stage_override or str(active_stage.get("id", ""))
+        ev: ItemEvaluation = self.evaluator.evaluate(
+            text,
+            current_level=self.current_level,
+            stage_id=stage_id,
+            checked_nodes=self.user_state.get("checked_nodes"),
+        )
+        if not ev.is_poe_item:
+            return
+
+        grade_styles = {
+            "S": "background-color: #12364A; color: #5FD3FF; border: 2px solid #38BDF8;",
+            "A": "background-color: #11352A; color: #34D399; border: 2px solid #34D399;",
+            "B": "background-color: #362B14; color: #E0B05C; border: 2px solid #C99846;",
+            "C": "background-color: #381922; color: #F87171; border: 2px solid #B84256;",
+        }
+        style = grade_styles.get(ev.grade, grade_styles["C"])
+        self.lbl_item_grade.setText(ev.grade)
+        self.lbl_item_grade.setStyleSheet(
+            f"{style} font-size: 24px; font-weight: bold; border-radius: 10px;"
+        )
+        self.lbl_item_name.setText(f"[{ev.slot_label_ko}] {ev.name}")
+        ilvl_txt = f"  |  아이템 Lv.{ev.item_level}" if ev.item_level else ""
+        req_txt = f"  |  요구 Lv.{ev.req_level}" if ev.req_level else ""
+        self.lbl_item_meta.setText(f"희귀도: {ev.rarity or '-'}  |  적합도: {ev.score}점{ilvl_txt}{req_txt}")
+        self.lbl_item_verdict.setText(ev.verdict)
+
+        if ev.req_level_warning:
+            self.lbl_req_warning.setText(f"⚠ {ev.req_level_warning}")
+            self.lbl_req_warning.setVisible(True)
+        else:
+            self.lbl_req_warning.setVisible(False)
+
+        if ev.context_summary:
+            self.lbl_item_context.setText(f"🎯 맞춤 기준: {ev.context_summary}")
+            self.lbl_item_context.setVisible(True)
+        else:
+            self.lbl_item_context.setVisible(False)
+
+        self.lbl_item_tip.setText(f"💡 부위 팁: {ev.stage_tip}" if ev.stage_tip else "")
+
+        if ev.matched_mods:
+            lines = [f"✔ [{m.label} +{m.weight}]  {m.line}" for m in ev.matched_mods]
+            self.lbl_item_mods.setText("\n".join(lines))
+        else:
+            self.lbl_item_mods.setText("감지된 핵심 유효 옵션이 없습니다.")
+
+        self._last_item_eval = ev
+        self.btn_register_equipped.setEnabled(ev.slot_key != "unknown")
+        equipped_map = self.user_state.setdefault("equipped_items", {})
+        eq_rec = equipped_map.get(ev.slot_key)
+        comp = compare_with_equipped(ev, eq_rec)
+        self._render_comparison_card(comp)
+
+        if self.guide_active and self.show_item_toast:
+            ctx_line = (
+                f"⚠ {ev.req_level_warning}"
+                if ev.req_level_warning
+                else (f"🎯 {ev.context_summary}" if ev.context_summary else "")
+            )
+            self.toast_banner.show_comparison(
+                comp,
+                self._last_poe_rect,
+                duration_ms=5000,
+                context_line=ctx_line,
+                price_line="💰 거래소 시세 조회 중...",
+            )
+
+        self._start_async_price_lookup(ev)
+        if switch_page:
+            self.switch_page(2)
+
+    def _start_async_price_lookup(self, ev: ItemEvaluation) -> None:
+        self._price_req_seq += 1
+        req_id = self._price_req_seq
+        self.lbl_price_summary.setText("💰 거래소 시세: 조회 중...")
+
+        def _worker() -> None:
+            try:
+                if self._price_client is None:
+                    from trade_price import TradePriceClient  # type: ignore
+
+                    self._price_client = TradePriceClient()
+                quote = self._price_client.lookup(ev.name, ev.rarity, ev.item_class, ev.slot_key)
+                self.price_quote_ready.emit(req_id, quote)
+            except ImportError:
+                self.price_quote_ready.emit(req_id, None)
+            except Exception as exc:
+                self.price_quote_ready.emit(req_id, {"error": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_price_quote_ready(self, req_id: int, quote: Any) -> None:
+        if req_id != self._price_req_seq:
+            return
+        if quote is None or (isinstance(quote, dict) and "error" in quote):
+            self._current_trade_url = "https://poe.game.daum.net/trade2"
+            self.lbl_price_summary.setText("💰 거래소 시세: 공식 거래소 버튼으로 바로 확인")
+            if self.toast_banner.isVisible():
+                self.toast_banner.update_price_line("💰 시세: 공식 거래소에서 직접 확인 가능")
+            return
+
+        summary = getattr(quote, "summary", "") or "시세 정보 없음"
+        trade_url = getattr(quote, "trade_url", "") or "https://poe.game.daum.net/trade2"
+        source = getattr(quote, "source", "")
+        self._current_trade_url = trade_url
+        src_tag = f" ({source})" if source else ""
+        self.lbl_price_summary.setText(f"💰 거래소 시세: {summary}{src_tag}")
+        if self.toast_banner.isVisible():
+            self.toast_banner.update_price_line(f"💰 시세: {summary}")
+
+    def _open_trade_url(self) -> None:
+        url = self._current_trade_url or "https://poe.game.daum.net/trade2"
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    def _render_comparison_card(self, comp: Any) -> None:
+        color = "#34D399" if comp.status == "upgrade" else ("#C8D3DF" if comp.status == "keep" else "#5FD3FF")
+        self.lbl_compare_head.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.lbl_compare_head.setText(comp.headline)
+        self.lbl_compare_detail.setText(comp.detail)
+
+    def _register_current_as_equipped(self) -> None:
+        if not self._last_item_eval or self._last_item_eval.slot_key == "unknown":
+            return
+        rec = item_eval_to_equipped_record(self._last_item_eval)
+        self.user_state.setdefault("equipped_items", {})[rec["slot_key"]] = rec
+        save_user_state(self.user_state)
+        self.lbl_compare_head.setStyleSheet("color: #34D399; font-weight: bold;")
+        self.lbl_compare_head.setText(f"✓ [{rec['slot_label_ko']}] 현재 장착 등록 완료 ({rec['score']}점)")
+        self.lbl_compare_detail.setText(f"등록됨: {rec['name']} — 이제 같은 부위를 Ctrl+C하면 즉시 비교합니다.")
+
+    # ── POE2 창 감지 & 패시브 자동 감지 & 전역 단축키 ──────────────
+    def _poll_poe2_window(self) -> None:
+        info = find_poe2_window(exclude_hwnd=int(self.winId()))
+        self._last_poe_rect = info
+        if info is None:
+            self.lbl_poe_dot.setText("● POE2 창 대기")
+            self.lbl_poe_dot.setStyleSheet("color: #8BA1B9; font-size: 11px; padding: 6px 14px;")
+            return
+        if info.is_minimized:
+            self.lbl_poe_dot.setText("● POE2 최소화")
+            self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
+            if self.passive_canvas.isVisible():
+                self.passive_canvas.close_overlay()
+            return
+        self.lbl_poe_dot.setText("● POE2 창 감지됨")
+        self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
+        if self.passive_canvas.isVisible():
+            self.passive_canvas.sync_to_target_rect(info)
+
+    def _poll_passive_tree_screen(self) -> None:
+        if not self.guide_active or not self.show_passive_overlay:
+            self._passive_hit_streak = 0
+            self._passive_miss_streak = 0
+            return
+        if self.passive_canvas.calibration_mode:
+            return
+        info = self._last_poe_rect
+        if not info or info.is_minimized:
+            self._passive_hit_streak = 0
+            self._passive_miss_streak += 1
+            if self._passive_auto_opened and self.passive_canvas.isVisible():
+                self._passive_auto_opened = False
+                self.passive_canvas.close_overlay()
+            return
+
+        if is_passive_tree_screen_open(info):
+            self._passive_hit_streak += 1
+            self._passive_miss_streak = 0
+            if self._passive_hit_streak >= 2 and not self.passive_canvas.isVisible():
+                self._passive_auto_opened = True
+                self._passive_manual_open = False
+                self.passive_canvas.open_overlay(info, calibrate=False)
+        else:
+            self._passive_miss_streak += 1
+            self._passive_hit_streak = 0
+            if (
+                self._passive_miss_streak >= 2
+                and self._passive_auto_opened
+                and not self._passive_manual_open
+                and self.passive_canvas.isVisible()
+            ):
+                self._passive_auto_opened = False
+                self.passive_canvas.close_overlay()
+
+    def _poll_hotkeys(self) -> None:
+        poe_fg = bool(self._last_poe_rect and self._last_poe_rect.is_foreground)
+        for key in self.hotkeys.poll_triggered():
+            if key == "ALT+P":
+                if self.guide_active and self.show_passive_overlay:
+                    self.toggle_passive_calibration()
+            elif key == "P":
+                if self.passive_canvas.isVisible():
+                    self.passive_canvas.close_overlay()
+                elif poe_fg and self.guide_active and self.show_passive_overlay:
+                    self.toggle_passive_canvas()
+            elif key == "I":
+                if poe_fg:
+                    self.switch_page(2)
+            elif key == "ESC":
+                if self.passive_canvas.isVisible():
+                    self.passive_canvas.close_overlay()
+            elif key == "F9":
+                self.toggle_visibility()
+
+    def toggle_passive_canvas(self) -> None:
+        if self.passive_canvas.isVisible():
+            self._passive_auto_opened = False
+            self._passive_manual_open = False
+            self.passive_canvas.close_overlay()
+        else:
+            self._passive_auto_opened = False
+            self._passive_manual_open = True
+            self.passive_canvas.open_overlay(self._last_poe_rect, calibrate=False)
+
+    def toggle_passive_calibration(self) -> None:
+        if not self.passive_canvas.isVisible():
+            self.passive_canvas.open_overlay(self._last_poe_rect, calibrate=True)
+        elif self.passive_canvas.calibration_mode:
+            self.passive_canvas.set_calibration_mode(False, save=True)
+        else:
+            self.passive_canvas.set_calibration_mode(True, save=False)
+
+    def _on_passive_cal_saved(self, cal: Dict[str, Any]) -> None:
+        self.user_state["passive_cal"] = cal
+        save_user_state(self.user_state)
+
+    def toggle_visibility(self) -> None:
+        if self.isVisible():
+            self.hide()
+        else:
+            self.showNormal()
+            self.activateWindow()
+
+    # ── Windows 시스템 트레이 아이콘 & 메뉴 ────────────────────────
+    def _setup_system_tray(self) -> None:
+        icon = create_tray_icon()
+        self.setWindowIcon(icon)
+        self.tray_icon = QtWidgets.QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip("POE2 가이드 컨트롤러 (클릭: 창 열기/숨김)")
+
+        self.tray_menu = QtWidgets.QMenu()
+
+        self.act_toggle_vis = self.tray_menu.addAction("컨트롤 창 열기 / 숨기기 (F9)")
+        self.act_toggle_vis.triggered.connect(self.toggle_visibility)
+
+        self.act_guide_active = self.tray_menu.addAction("▶ 게임 가이드 실행 중")
+        self.act_guide_active.setCheckable(True)
+        self.act_guide_active.setChecked(self.guide_active)
+        self.act_guide_active.triggered.connect(self._on_tray_guide_toggled)
+
+        self.act_passive_line = self.tray_menu.addAction("🗺️ 패시브 라인 열기 / 닫기 (P)")
+        self.act_passive_line.triggered.connect(self.toggle_passive_canvas)
+
+        self.act_passive_cal = self.tray_menu.addAction("🎯 패시브 좌표 맞추기 (Alt+P)")
+        self.act_passive_cal.triggered.connect(self.toggle_passive_calibration)
+
+        self.act_preview_tut = self.tray_menu.addAction("🔔 지역 튜토리얼 미리보기")
+        self.act_preview_tut.triggered.connect(self.preview_zone_tutorial)
+
+        self.tray_menu.addSeparator()
+
+        self.act_quit = self.tray_menu.addAction("종료")
+        self.act_quit.triggered.connect(self.quit_app)
+
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+
+        if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon.show()
+
+    def _sync_tray_menu_states(self) -> None:
+        if hasattr(self, "act_guide_active"):
+            self.act_guide_active.blockSignals(True)
+            self.act_guide_active.setChecked(self.guide_active)
+            self.act_guide_active.blockSignals(False)
+
+    def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QtWidgets.QSystemTrayIcon.ActivationReason.Trigger,
+            QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.toggle_visibility()
+
+    def _on_tray_guide_toggled(self, checked: bool) -> None:
+        if checked != self.guide_active:
+            self.toggle_guide_active()
+
+    def hide_to_tray(self) -> None:
+        self.hide()
+        if (
+            not self._shown_hide_notice
+            and hasattr(self, "tray_icon")
+            and self.tray_icon.isVisible()
+        ):
+            self._shown_hide_notice = True
+            self.tray_icon.showMessage(
+                "POE2 가이드 컨트롤러",
+                "트레이로 숨겨졌습니다. 게임 위 튜토리얼 가이드는 계속 동작합니다.",
+                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+
+    def quit_app(self) -> None:
+        self._quitting = True
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.hide()
+        self.passive_canvas.close()
+        self.toast_banner.close()
+        self.tutorial_banner.close()
+        self.close()
+        QtWidgets.QApplication.quit()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if not self._quitting and hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+            event.ignore()
+            self.hide_to_tray()
+            return
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.hide()
+        self.passive_canvas.close()
+        self.toast_banner.close()
+        self.tutorial_banner.close()
+        super().closeEvent(event)

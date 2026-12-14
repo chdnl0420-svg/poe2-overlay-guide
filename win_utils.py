@@ -1,0 +1,326 @@
+"""Windows 전용 클릭 통과(WS_EX_TRANSPARENT), 안전한 전역 단축키, POE2 창 자동 추적 유틸."""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import sys
+from typing import Dict, Optional, Tuple
+
+IS_WINDOWS = sys.platform == "win32"
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+
+VK_F7 = 0x76
+VK_F8 = 0x77
+VK_F9 = 0x78
+VK_P = 0x50
+VK_I = 0x49
+VK_ESCAPE = 0x1B
+VK_MENU = 0x12  # Alt key
+
+_EXCLUDED_CLASSES = {
+    "chrome_widgetwin_1",
+    "chrome_widgetwin_0",
+    "mozillawindowclass",
+    "cabinetwclass",
+    "explorewclass",
+    "applicationframewindow",
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+}
+
+_EXCLUDED_TITLE_TOKENS = (
+    "- google chrome",
+    "- microsoft edge",
+    "- mozilla firefox",
+    "- whale",
+    "- brave",
+    "오버레이",
+    "overlay",
+)
+
+
+@dataclass
+class WindowRectInfo:
+    hwnd: int
+    title: str
+    class_name: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+    width: int
+    height: int
+    is_minimized: bool
+    is_foreground: bool
+
+
+def is_poe2_window_match(title: str, class_name: str) -> bool:
+    """POE2 게임 클라이언트 창인지 안전하게 판별합니다 (브라우저/탐색기/오버레이 제외)."""
+    cls_low = (class_name or "").strip().lower()
+    title_clean = (title or "").strip()
+    title_low = title_clean.lower()
+
+    if cls_low == "poewindowclass":
+        return True
+
+    if cls_low in _EXCLUDED_CLASSES:
+        return False
+
+    if any(tok in title_low for tok in _EXCLUDED_TITLE_TOKENS):
+        return False
+
+    if title_low in ("path of exile 2", "패스 오브 엑자일 2"):
+        return True
+    if title_low.startswith(("path of exile 2", "패스 오브 엑자일 2")):
+        return True
+    return False
+
+
+def find_poe2_window(exclude_hwnd: int = 0) -> Optional[WindowRectInfo]:
+    """Win32 API(EnumWindows)로 실행 중인 POE2 게임 창 위치와 상태를 조회합니다."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        fg_hwnd = int(user32.GetForegroundWindow())
+        matches: list[WindowRectInfo] = []
+
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            h_int = int(hwnd)
+            if exclude_hwnd and h_int == int(exclude_hwnd):
+                return True
+            if not user32.IsWindowVisible(hwnd):
+                return True
+
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            cls_name = cls_buf.value
+
+            title_len = user32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if title_len > 0:
+                t_buf = ctypes.create_unicode_buffer(title_len + 1)
+                user32.GetWindowTextW(hwnd, t_buf, title_len + 1)
+                title = t_buf.value
+
+            if not is_poe2_window_match(title, cls_name):
+                return True
+
+            is_min = bool(user32.IsIconic(hwnd))
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+
+            width = max(0, int(rect.right - rect.left))
+            height = max(0, int(rect.bottom - rect.top))
+            # 최소화 상태가 아닌데 크기가 비정상적으로 작은 보조 창은 무시
+            if not is_min and (width < 200 or height < 200):
+                return True
+
+            matches.append(
+                WindowRectInfo(
+                    hwnd=h_int,
+                    title=title,
+                    class_name=cls_name,
+                    left=int(rect.left),
+                    top=int(rect.top),
+                    right=int(rect.right),
+                    bottom=int(rect.bottom),
+                    width=width,
+                    height=height,
+                    is_minimized=is_min,
+                    is_foreground=(h_int == fg_hwnd),
+                )
+            )
+            return True
+
+        user32.EnumWindows(enum_proc_t(_callback), 0)
+        if not matches:
+            return None
+
+        # 우선순위: POEWindowClass > 포그라운드 > 큰 창
+        matches.sort(
+            key=lambda m: (
+                m.class_name.lower() == "poewindowclass",
+                m.is_foreground,
+                m.width * m.height,
+            ),
+            reverse=True,
+        )
+        return matches[0]
+    except Exception:
+        return None
+
+
+def compute_anchored_position(
+    poe_rect: WindowRectInfo,
+    overlay_w: int,
+    overlay_h: int,
+    rel_offset: Optional[Tuple[int, int]] = None,
+) -> Tuple[int, int]:
+    """POE2 창 기준으로 오버레이 목표 좌표 (x, y)를 계산합니다 (안전 클램핑 포함)."""
+    if rel_offset is None:
+        raw_x = poe_rect.right - overlay_w - 16
+        raw_y = poe_rect.top + 48
+        # 기본 배치는 POE2 창 안쪽 우상단에 안전하게 유지
+        min_x = poe_rect.left + 8
+        max_x = max(min_x, poe_rect.right - overlay_w - 8)
+        min_y = poe_rect.top + 8
+        max_y = max(min_y, poe_rect.bottom - min(overlay_h, 80))
+        x = max(min_x, min(raw_x, max_x))
+        y = max(min_y, min(raw_y, max_y))
+        return int(x), int(y)
+
+    dx, dy = int(rel_offset[0]), int(rel_offset[1])
+    raw_x = poe_rect.left + dx
+    raw_y = poe_rect.top + dy
+
+    # 사용자가 드래그한 상대 좌표를 유지하되, 창 영역에서 완전히 사라지지 않도록 안전 클램핑
+    min_x = poe_rect.left - overlay_w + 80
+    max_x = poe_rect.right - 80
+    if max_x < min_x:
+        min_x = max_x = poe_rect.left
+
+    min_y = poe_rect.top
+    max_y = poe_rect.bottom - 44
+    if max_y < min_y:
+        min_y = max_y = poe_rect.top
+
+    x = max(min_x, min(raw_x, max_x))
+    y = max(min_y, min(raw_y, max_y))
+    return int(x), int(y)
+
+
+def get_window_rect_physical(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Win32 GetWindowRect로 창의 실제 물리 픽셀 (left, top, right, bottom)을 반환합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        rect = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+            return None
+        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+
+
+def _get_set_window_pos():
+    fn = ctypes.windll.user32.SetWindowPos
+    fn.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    fn.restype = wintypes.BOOL
+    return fn
+
+
+def move_window_physical(hwnd: int, x: int, y: int) -> bool:
+    """Win32 SetWindowPos로 DPI 배율 중복 없이 물리 픽셀 (x, y)로 직접 이동합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        set_pos = _get_set_window_pos()
+        return bool(
+            set_pos(
+                wintypes.HWND(int(hwnd)),
+                wintypes.HWND(HWND_TOPMOST),
+                int(x),
+                int(y),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        )
+    except Exception:
+        return False
+
+
+def set_window_rect_physical(hwnd: int, x: int, y: int, w: int, h: int) -> bool:
+    """Win32 SetWindowPos로 DPI 배율 중복 없이 물리 픽셀 위치와 크기를 정확히 맞춥니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        set_pos = _get_set_window_pos()
+        return bool(
+            set_pos(
+                wintypes.HWND(int(hwnd)),
+                wintypes.HWND(HWND_TOPMOST),
+                int(x),
+                int(y),
+                max(1, int(w)),
+                max(1, int(h)),
+                SWP_NOACTIVATE,
+            )
+        )
+    except Exception:
+        return False
+
+
+def set_window_click_through(hwnd: int, enabled: bool) -> bool:
+    """Windows API로 창 클릭 통과(잠금) 모드를 전환합니다. 게임 입력을 방해하지 않습니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        style = get_long(hwnd, GWL_EXSTYLE)
+        if enabled:
+            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+        set_long(hwnd, GWL_EXSTYLE, new_style)
+        return True
+    except Exception:
+        return False
+
+
+class SafeGlobalHotkeyPoller:
+    """키보드 후킹 없이 GetAsyncKeyState 엣지 감지로 F7/F8/F9를 안전하게 감지합니다.
+
+    게임 입력을 가로채거나 차단하지 않으므로 POE2 플레이 중 안전합니다.
+    """
+
+    def __init__(self, vk_codes: Dict[str, int] | None = None) -> None:
+        self.vk_codes = vk_codes or {
+            "F7": VK_F7,
+            "F8": VK_F8,
+            "F9": VK_F9,
+            "P": VK_P,
+            "I": VK_I,
+            "ESC": VK_ESCAPE,
+        }
+        self._prev_down: Dict[str, bool] = {name: False for name in self.vk_codes}
+        self._user32 = ctypes.windll.user32 if IS_WINDOWS else None
+
+    def poll_triggered(self) -> list[str]:
+        if not self._user32:
+            return []
+        alt_down = bool(self._user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+        triggered: list[str] = []
+        for name, vk in self.vk_codes.items():
+            state = self._user32.GetAsyncKeyState(vk)
+            is_down = bool(state & 0x8000)
+            if is_down and not self._prev_down[name]:
+                if name == "P" and alt_down:
+                    triggered.append("ALT+P")
+                else:
+                    triggered.append(name)
+            self._prev_down[name] = is_down
+        return triggered
