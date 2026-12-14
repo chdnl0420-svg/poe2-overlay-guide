@@ -16,11 +16,14 @@ from ai_direction_guide import (
     DEFAULT_INTERVAL_SEC,
     MAX_INTERVAL_SEC,
     MIN_INTERVAL_SEC,
+    MINIMAP_MOTION_THRESHOLD,
     VALID_DIRECTIONS,
     AiDirectionEngine,
     AiDirectionOverlay,
     DirectionResult,
     clamp_interval_sec,
+    compute_minimap_motion,
+    extract_minimap_thumb,
     prepare_nav_images,
     query_gemini_vision_direction,
     query_jev_direction,
@@ -221,6 +224,92 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertFalse(ov.isVisible())
         finally:
             ov.close()
+
+    def _make_textured_minimap_bgr(self, shift_x: int = 0, shift_y: int = 0) -> np.ndarray:
+        """우상단 미니맵(x: 72~100%, y: 0~32%)에 뚜렷한 지형 패턴이 그려진 테스트 프레임을 생성합니다."""
+        img = np.full((720, 1280, 3), 20, dtype=np.uint8)
+        mx0, my1 = int(1280 * 0.72), int(720 * 0.32)
+        # 미니맵 영역에 밝은 지형 벽/통로 패턴 배치 (shift_x, shift_y만큼 이동)
+        for dy in range(24, my1 - 24, 36):
+            y0 = max(0, min(my1 - 1, dy + shift_y))
+            y1 = max(0, min(my1, y0 + 10))
+            x0 = max(mx0, min(1279, mx0 + 30 + shift_x))
+            x1 = max(mx0, min(1280, x0 + 140))
+            img[y0:y1, x0:x1] = (210, 220, 235)
+        for dx in range(40, 320, 48):
+            x0 = max(mx0, min(1279, mx0 + dx + shift_x))
+            x1 = max(mx0, min(1280, x0 + 10))
+            y0 = max(0, min(my1 - 1, 20 + shift_y))
+            y1 = max(0, min(my1, y0 + 150))
+            img[y0:y1, x0:x1] = (190, 205, 220)
+        return img
+
+    def test_stationary_minimap_skips_api_moves_resumes_and_force_overrides(self) -> None:
+        api_calls = []
+
+        def _fake_urlopen(req, timeout=15.0):
+            api_calls.append(req.full_url)
+            return _FakeHttpResponse(
+                {
+                    "model": "jev-1.13.0",
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "NE", "confidence": 0.86},
+                        "reason_category": {"type": "choice", "choice": "quest_marker", "confidence": 0.80},
+                    },
+                }
+            )
+
+        base_bgr = self._make_textured_minimap_bgr(0, 0)
+        noisy_bgr = np.clip(base_bgr.astype(np.int16) + 1, 0, 255).astype(np.uint8)
+        moved_bgr = self._make_textured_minimap_bgr(15, 10)
+
+        t_base = extract_minimap_thumb(base_bgr)
+        t_noisy = extract_minimap_thumb(noisy_bgr)
+        t_moved = extract_minimap_thumb(moved_bgr)
+        self.assertEqual(t_base.shape, (64, 64))
+        self.assertLess(compute_minimap_motion(t_base, t_noisy), MINIMAP_MOTION_THRESHOLD)
+        self.assertGreaterEqual(compute_minimap_motion(t_base, t_moved), MINIMAP_MOTION_THRESHOLD)
+
+        results = []
+        statuses = []
+        engine = AiDirectionEngine(
+            enabled=True,
+            interval_sec=30,
+            typesafe_api_key="ts-secret-key",
+            gemini_api_key="",
+            on_result=results.append,
+            on_status=statuses.append,
+        )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            # 1) 최초 판단 -> API 1회 호출, 화살표 NE 표시
+            self.assertTrue(engine.request_judge(base_bgr, "클리어펠", force=False))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+            self.assertEqual(len(api_calls), 1)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].direction, "NE")
+
+            # 2) 동일/미세 노이즈(±1) 미니맵으로 자동 호출(force=False) -> API 호출 0회 + 기존 화살표 유지 + 대기 상태 알림
+            self.assertFalse(engine.request_judge(base_bgr, "클리어펠", force=False))
+            self.assertFalse(engine.request_judge(noisy_bgr, "클리어펠", force=False))
+            self.assertEqual(len(api_calls), 1)
+            self.assertEqual(len(results), 1)
+            self.assertIn("위치 변동 없음", statuses[-1])
+
+            # 3) 정지 상태라도 수동 버튼(force=True)이면 즉시 강제 실행!
+            self.assertTrue(engine.request_judge(base_bgr, "클리어펠", force=True))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+            self.assertEqual(len(api_calls), 2)
+
+            # 4) 캐릭터 이동(미니맵 15px 이동) 후 자동 호출(force=False) -> API 재호출 정상 실행!
+            self.assertTrue(engine.request_judge(moved_bgr, "클리어펠", force=False))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+            self.assertEqual(len(api_calls), 3)
+
+            # 5) 구역이 바뀌면 동일 미니맵이어도 자동 재호출!
+            self.assertTrue(engine.request_judge(moved_bgr, "그렐우드", force=False))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+            self.assertEqual(len(api_calls), 4)
 
 
 if __name__ == "__main__":

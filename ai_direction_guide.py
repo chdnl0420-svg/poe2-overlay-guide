@@ -51,6 +51,7 @@ DEFAULT_INTERVAL_SEC = 30
 MIN_INTERVAL_SEC = 5
 MAX_INTERVAL_SEC = 120
 MIN_DISPLAY_CONFIDENCE = 0.45
+MINIMAP_MOTION_THRESHOLD = 3.5
 
 VALID_DIRECTIONS: Tuple[str, ...] = ("N", "NE", "E", "SE", "S", "SW", "W", "NW", "NONE")
 
@@ -161,6 +162,35 @@ def _clamp_confidence(raw: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, min(1.0, c))
+
+
+def extract_minimap_thumb(bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """우측 상단 미니맵 영역(x: 72~100%, y: 0~32%)을 64x64 그레이스케일 썸네일로 추출합니다."""
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return None
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 100:
+        return None
+    mx0 = int(w * 0.72)
+    my1 = max(32, int(h * 0.32))
+    crop = bgr[0:my1, mx0:w]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+
+
+def compute_minimap_motion(
+    prev_thumb: Optional[np.ndarray],
+    curr_thumb: Optional[np.ndarray],
+) -> float:
+    """직전 판단 시점과 현재 미니맵 64x64 썸네일의 평균 절댓값 차이(mean |curr - prev|)를 반환합니다."""
+    if prev_thumb is None or curr_thumb is None:
+        return 999.0
+    if prev_thumb.shape != curr_thumb.shape:
+        return 999.0
+    diff = np.abs(curr_thumb.astype(np.float32) - prev_thumb.astype(np.float32))
+    return float(np.mean(diff))
 
 
 def prepare_nav_images(bgr: np.ndarray) -> Tuple[str, str]:
@@ -403,6 +433,9 @@ class AiDirectionEngine:
         self._stopped = False
         self._idle_event = threading.Event()
         self._idle_event.set()
+        self._last_minimap_thumb: Optional[np.ndarray] = None
+        self._last_zone_name: Optional[str] = None
+        self._minimap_motion_threshold: float = MINIMAP_MOTION_THRESHOLD
 
     def stop(self) -> None:
         """엔진을 중지해 이후 백그라운드 결과 콜백이 발행되지 않도록 막습니다."""
@@ -450,7 +483,14 @@ class AiDirectionEngine:
                 pass
 
     def request_judge(self, bgr: np.ndarray, zone_name: str = "", force: bool = False) -> bool:
-        """비동기 8방향 AI 판단을 요청합니다. 이미 실행 중이거나 키가 없으면 False를 반환합니다."""
+        """비동기 8방향 AI 판단을 요청합니다.
+
+        자동 주기 호출(force=False)에서 같은 구역이고 미니맵 지형 변화가 임계값 미만이면
+        API 호출을 생략하고 기존 화살표를 그대로 유지한 채 False를 반환합니다.
+        """
+        curr_thumb = extract_minimap_thumb(bgr)
+        stationary_skip = False
+
         with self._lock:
             if self._stopped or self._in_flight:
                 return False
@@ -461,8 +501,22 @@ class AiDirectionEngine:
             ts_key, ts_src = resolve_typesafe_api_key(explicit_ts)
             if not ts_key and not gemini_key:
                 return False
-            self._in_flight = True
-            self._idle_event.clear()
+            # 캐릭터 위치(미니맵) 불변 시 불필요한 API 호출 차단 + 기존 화살표 유지
+            if (
+                not force
+                and self._last_minimap_thumb is not None
+                and zone_name == self._last_zone_name
+                and curr_thumb is not None
+                and compute_minimap_motion(self._last_minimap_thumb, curr_thumb) < self._minimap_motion_threshold
+            ):
+                stationary_skip = True
+            else:
+                self._in_flight = True
+                self._idle_event.clear()
+
+        if stationary_skip:
+            self._emit_status("⏸ 위치 변동 없음 · 대기 중 (이동 시 재개)")
+            return False
 
         frame_copy = bgr.copy()
 
@@ -489,6 +543,10 @@ class AiDirectionEngine:
                 with self._lock:
                     if self._stopped:
                         return
+                    # 판단 성공 시점의 미니맵·구역을 기준점으로 저장 (실패 시 다음 주기에 재시도 허용)
+                    if result is not None and curr_thumb is not None:
+                        self._last_minimap_thumb = curr_thumb
+                        self._last_zone_name = zone_name
 
                 elapsed = time.monotonic() - t0
                 if result is not None:
