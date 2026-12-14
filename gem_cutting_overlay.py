@@ -100,24 +100,24 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
         return [
             {
                 "skill": "번개 화살",
-                "supports": ["빠른 공격 I", "무술 속도", "분산 사격", "번개 주입"],
+                "supports": ["빠른 공격 I", "다중 사격 I", "번개 조율", "원소 무장 I"],
                 "color": "#5FD3FF",
             },
             {
                 "skill": "피뢰침",
-                "supports": ["과충전", "원소 집중", "빠른 공격 I"],
+                "supports": ["과증폭", "원소 집중", "효과 집중"],
                 "color": "#FFE28A",
             },
         ]
     return [
         {
             "skill": "얼음 화살",
-            "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중"],
+            "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"],
             "color": "#5FD3FF",
         },
         {
             "skill": "얼음의 전령",
-            "supports": ["물기", "원시 무장", "치명타 피해"],
+            "supports": ["살을 에는 서리", "원소 무장 I", "초치명타"],
             "color": "#75FFD6",
         },
     ]
@@ -455,19 +455,19 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "번개 화살",
                     "role": "메인",
-                    "supports": ["빠른 공격 I", "분산 사격", "번개 주입", "무술 속도"],
+                    "supports": ["빠른 공격 I", "다중 사격 I", "번개 조율", "원소 무장 I"],
                     "color": "#5FD3FF",
                 },
                 {
                     "skill": "피뢰침",
                     "role": "보스",
-                    "supports": ["과충전", "원소 집중", "집중 효과"],
+                    "supports": ["과증폭", "원소 집중", "효과 집중"],
                     "color": "#FFE28A",
                 },
                 {
                     "skill": "정신력(오라)",
                     "role": "버프",
-                    "supports": ["번개의 전령 (원시 무장·번개 주입)", "질풍의 춤"],
+                    "supports": ["천둥의 전령 (원소 무장 I·번개 조율)", "바람 무희"],
                     "color": "#75FFD6",
                 },
             ],
@@ -481,29 +481,29 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음 화살",
                     "role": "메인",
-                    "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중"],
+                    "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"],
                     "color": "#5FD3FF",
                 },
                 {
                     "skill": "저격수의 징표",
                     "role": "보스",
-                    "supports": ["영감", "치명타 피해"],
+                    "supports": ["효율 I", "초치명타"],
                     "color": "#FFE28A",
                 },
                 {
                     "skill": "얼음의 전령",
                     "role": "오라",
-                    "supports": ["물기", "원시 무장", "치명타 피해"],
+                    "supports": ["살을 에는 서리", "원소 무장 I", "초치명타"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "회오리 사격",
                     "role": "보조",
-                    "supports": ["연쇄", "지속시간 증가"],
+                    "supports": ["연쇄 I", "지속시간 연장 I"],
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (치명타 피해 추가)",
+            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타 추가)",
         }
     return {
         "level": lv,
@@ -512,23 +512,23 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             {
                 "skill": "얼음 화살",
                 "role": "6링크",
-                "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중", "치명타 피해"],
+                "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I", "초치명타"],
                 "color": "#5FD3FF",
             },
             {
                 "skill": "얼음의 전령",
                 "role": "오라",
-                "supports": ["물기", "원시 무장", "치명타 피해", "영감"],
+                "supports": ["살을 에는 서리", "원소 무장 I", "초치명타", "효율 I"],
                 "color": "#75FFD6",
             },
             {
                 "skill": "보스·유틸",
                 "role": "보조",
-                "supports": ["일제 사격", "저격수의 징표", "질풍의 춤"],
+                "supports": ["연발 사격", "저격수의 징표", "바람 무희"],
                 "color": "#FFE28A",
             },
         ],
-        "footer_tip": "💡 치명타 확률 40%+ 확보 후 치명타 피해 보조 효율 극대화",
+        "footer_tip": "💡 치명타 확률 40%+ 확보 후 초치명타 보조 효율 극대화",
     }
 
 

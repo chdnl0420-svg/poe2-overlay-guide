@@ -78,16 +78,48 @@ class TestGemGuide(unittest.TestCase):
         ko_text = (
             "아이템 종류: 보조 젬\n"
             "아이템 희귀도: 젬\n"
-            "냉기 주입\n"
+            "냉기 조율\n"
             "--------\n"
-            "냉기 피해 25% 증폭\n"
+            "피해의 25%를 추가 냉기 피해로 획득\n"
         )
         res = evaluate_gem_clipboard(ko_text, level=35)
         self.assertIsNotNone(res)
         self.assertEqual(res["gem_category"], "보조 젬")
         self.assertIn(res["verdict_kind"], ("equip", "replace"))
         self.assertIn("얼음 화살", res["where_to_socket"])
-        self.assertIn("번개 주입", res["replace_target"])
+        self.assertIn("번개 조율", res["replace_target"])
+
+    def test_official_kakao_gem_names_and_legacy_alias_compatibility(self) -> None:
+        # 1) 공식 카카오 POE2 한글명 출력 및 구명칭/영문 별칭 Ctrl+C 호환 검증
+        cases = [
+            ("보조 젬", "다중 사격 I", "다중 사격 I"),
+            ("보조 젬", "분산 사격", "다중 사격 I"),
+            ("보조 젬", "Scattershot", "다중 사격 I"),
+            ("보조 젬", "빠른 공격 I", "빠른 공격 I"),
+            ("보조 젬", "무술 속도", "빠른 공격 I"),
+            ("보조 젬", "Martial Tempo", "빠른 공격 I"),
+            ("보조 젬", "원소 무장 I", "원소 무장 I"),
+            ("보조 젬", "원시 무장", "원소 무장 I"),
+            ("보조 젬", "살을 에는 서리", "살을 에는 서리"),
+            ("보조 젬", "효율 I", "효율 I"),
+            ("보조 젬", "과증폭", "과증폭"),
+            ("보조 젬", "초치명타", "초치명타"),
+            ("스킬 젬", "피뢰침", "피뢰침"),
+            ("스킬 젬", "번개 빗발", "피뢰침"),
+            ("스킬 젬", "연발 사격", "연발 사격"),
+            ("정신력 젬", "천둥의 전령", "천둥의 전령"),
+            ("정신력 젬", "바람 무희", "바람 무희"),
+            ("정신력 젬", "혼의 춤", "혼의 춤"),
+            ("정신력 젬", "전투 격분", "전투 격분"),
+        ]
+        for cat, clip_name, expected_ko in cases:
+            txt = f"아이템 종류: {cat}\n아이템 희귀도: 젬\n{clip_name}\n--------\n레벨: 5\n"
+            res = evaluate_gem_clipboard(txt, level=35)
+            self.assertIsNotNone(res, f"매칭 실패: {clip_name}")
+            self.assertTrue(
+                res["gem_name"].startswith(expected_ko),
+                f"{clip_name} -> {res['gem_name']} does not start with {expected_ko}",
+            )
 
     def test_lv35_uncut_skill_gem_top3_recommendations(self) -> None:
         ko_uncut = (
@@ -139,7 +171,7 @@ class TestGemGuide(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertEqual(res["gem_category"], "정신력 젬")
         self.assertEqual(res["verdict_kind"], "replace")
-        self.assertIn("번개의 전령", res["replace_target"])
+        self.assertIn("천둥의 전령", res["replace_target"])
         self.assertIn("정신력", res["where_to_socket"])
 
 

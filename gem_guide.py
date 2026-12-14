@@ -167,7 +167,7 @@ def _find_gem_entry(guide: Dict[str, Any], gem_name: str) -> Optional[Dict[str, 
         for c in candidates:
             if _norm(str(c)) == target:
                 return g
-    # 2차: 부분 포함 일치 (예: '냉기 주입 보조' -> '냉기 주입')
+    # 2차: 부분 포함 일치 (예: '냉기 조율 보조' -> '냉기 조율')
     for g in gems:
         candidates = [g.get("name_ko", ""), g.get("name_en", "")] + list(g.get("aliases", []))
         for c in candidates:
