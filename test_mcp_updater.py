@@ -217,11 +217,40 @@ class TestUpdater(unittest.TestCase):
         info_same = check_for_update("1.1.0", "chdnl0420-svg/poe2-overlay-guide", fetcher=fake_fetch)
         self.assertFalse(info_same.has_update)
 
+    def test_check_for_update_403_uses_web_redirect_fallback(self):
+        def rate_limited_api(url: str, timeout: float):
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", hdrs=None, fp=None)
+
+        def fake_redirect(url: str, timeout: float) -> str:
+            return "https://github.com/chdnl0420-svg/poe2-overlay-guide/releases/tag/v1.0.2"
+
+        info = check_for_update(
+            "1.0.1",
+            "chdnl0420-svg/poe2-overlay-guide",
+            fetcher=rate_limited_api,
+            redirect_fetcher=fake_redirect,
+        )
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest_version, "1.0.2")
+        self.assertEqual(
+            info.download_url,
+            "https://github.com/chdnl0420-svg/poe2-overlay-guide/releases/download/v1.0.2/Poe2GuideSetup.exe",
+        )
+        self.assertEqual(
+            info.html_url,
+            "https://github.com/chdnl0420-svg/poe2-overlay-guide/releases/tag/v1.0.2",
+        )
+
     def test_check_for_update_offline_fallback(self):
         def broken_fetch(url: str, timeout: float):
             raise urllib.error.URLError("offline")
 
-        info = check_for_update("1.0.0", "chdnl0420-svg/poe2-overlay-guide", fetcher=broken_fetch)
+        info = check_for_update(
+            "1.0.0",
+            "chdnl0420-svg/poe2-overlay-guide",
+            fetcher=broken_fetch,
+            redirect_fetcher=broken_fetch,
+        )
         self.assertFalse(info.has_update)
         self.assertEqual(info.current_version, "1.0.0")
         self.assertEqual(info.download_url, "")

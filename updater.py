@@ -72,6 +72,9 @@ def parse_semver(version: str) -> Tuple[int, int, int]:
     return (major, minor, patch)
 
 
+_TAG_FROM_URL_RE = re.compile(r"/releases/tag/([^/?#]+)")
+
+
 def _default_fetch_json(url: str, timeout: float) -> Any:
     req = urllib.request.Request(
         url,
@@ -84,18 +87,64 @@ def _default_fetch_json(url: str, timeout: float) -> Any:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def _default_resolve_redirect_url(url: str, timeout: float) -> str:
+    """GitHub 웹 /releases/latest 리다이렉트 최종 URL 조회 (API 레이트 제한 없음)."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return str(resp.geturl() or "")
+
+
+def _check_via_web_redirect(
+    repo: str,
+    cur_clean: str,
+    installer_asset_name: str,
+    timeout: float,
+    redirect_fetcher: Callable[[str, float], str],
+) -> Optional[UpdateInfo]:
+    latest_web_url = f"https://github.com/{repo}/releases/latest"
+    final_url = redirect_fetcher(latest_web_url, timeout)
+    m = _TAG_FROM_URL_RE.search(final_url or "")
+    if not m:
+        return None
+    tag = m.group(1).strip()
+    latest_clean = tag.lstrip("vV")
+    has_update = parse_semver(latest_clean) > parse_semver(cur_clean)
+    asset = (installer_asset_name or DEFAULT_ASSET_NAME).strip()
+    download_url = (
+        f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+        if asset
+        else ""
+    )
+    return UpdateInfo(
+        has_update=has_update,
+        current_version=cur_clean,
+        latest_version=latest_clean,
+        download_url=download_url,
+        release_notes="",
+        html_url=final_url,
+    )
+
+
 def check_for_update(
     current_version: str,
     github_repo: str,
     timeout: float = 4.0,
     installer_asset_name: str = DEFAULT_ASSET_NAME,
     fetcher: Optional[Callable[[str, float], Any]] = None,
+    redirect_fetcher: Optional[Callable[[str, float], str]] = None,
 ) -> UpdateInfo:
-    """GitHub Releases 최신 버전을 확인하고 UpdateInfo를 반환 (오류 시 예외 미발생)."""
+    """GitHub Releases 최신 버전을 확인하고 UpdateInfo를 반환 (API 403 시 웹 리다이렉트 폴백)."""
+    cur_clean = (current_version or DEFAULT_VERSION).strip().lstrip("vV")
     safe_default = UpdateInfo(
         has_update=False,
-        current_version=current_version,
-        latest_version=current_version,
+        current_version=cur_clean,
+        latest_version=cur_clean,
         download_url="",
         release_notes="",
         html_url="",
@@ -106,50 +155,62 @@ def check_for_update(
 
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     fetch = fetcher or _default_fetch_json
+    resolve_redirect = redirect_fetcher or _default_resolve_redirect_url
 
     try:
         data = fetch(url, timeout)
-        if not isinstance(data, dict):
-            return safe_default
+        if isinstance(data, dict):
+            tag = str(data.get("tag_name") or data.get("name") or "").strip()
+            if tag:
+                latest_clean = tag.lstrip("vV")
+                has_update = parse_semver(latest_clean) > parse_semver(cur_clean)
 
-        tag = str(data.get("tag_name") or data.get("name") or "").strip()
-        if not tag:
-            return safe_default
+                download_url = ""
+                assets = data.get("assets") or []
+                target_lower = (installer_asset_name or DEFAULT_ASSET_NAME).lower()
+                if isinstance(assets, list):
+                    for asset in assets:
+                        if not isinstance(asset, dict):
+                            continue
+                        name = str(asset.get("name") or "")
+                        if name.lower() == target_lower:
+                            download_url = str(asset.get("browser_download_url") or "")
+                            break
+                    if not download_url:
+                        for asset in assets:
+                            if not isinstance(asset, dict):
+                                continue
+                            name = str(asset.get("name") or "")
+                            if name.lower().endswith(".exe"):
+                                download_url = str(asset.get("browser_download_url") or "")
+                                break
 
-        latest_clean = tag.lstrip("vV")
-        cur_clean = (current_version or DEFAULT_VERSION).strip().lstrip("vV")
-        has_update = parse_semver(latest_clean) > parse_semver(cur_clean)
-
-        download_url = ""
-        assets = data.get("assets") or []
-        target_lower = (installer_asset_name or DEFAULT_ASSET_NAME).lower()
-        if isinstance(assets, list):
-            for asset in assets:
-                if not isinstance(asset, dict):
-                    continue
-                name = str(asset.get("name") or "")
-                if name.lower() == target_lower:
-                    download_url = str(asset.get("browser_download_url") or "")
-                    break
-            if not download_url:
-                for asset in assets:
-                    if not isinstance(asset, dict):
-                        continue
-                    name = str(asset.get("name") or "")
-                    if name.lower().endswith(".exe"):
-                        download_url = str(asset.get("browser_download_url") or "")
-                        break
-
-        return UpdateInfo(
-            has_update=has_update,
-            current_version=cur_clean,
-            latest_version=latest_clean,
-            download_url=download_url,
-            release_notes=str(data.get("body") or "").strip(),
-            html_url=str(data.get("html_url") or "").strip(),
-        )
+                return UpdateInfo(
+                    has_update=has_update,
+                    current_version=cur_clean,
+                    latest_version=latest_clean,
+                    download_url=download_url,
+                    release_notes=str(data.get("body") or "").strip(),
+                    html_url=str(data.get("html_url") or "").strip(),
+                )
     except Exception:
-        return safe_default
+        pass
+
+    # API 실패(403 rate limit 등) 시 호출 제한 없는 웹 리다이렉트 폴백
+    try:
+        fallback = _check_via_web_redirect(
+            repo=repo,
+            cur_clean=cur_clean,
+            installer_asset_name=installer_asset_name,
+            timeout=timeout,
+            redirect_fetcher=resolve_redirect,
+        )
+        if fallback is not None:
+            return fallback
+    except Exception:
+        pass
+
+    return safe_default
 
 
 def download_installer(
