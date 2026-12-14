@@ -91,30 +91,41 @@ class TestQuestArrowLogic(unittest.TestCase):
 
 
 class TestQuestFootArrowGUISmoke(unittest.TestCase):
-    def test_overlay_create_update_show_hide(self):
+    def test_overlay_only_shows_on_real_quest_marker_and_hides_in_town_or_empty(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication([])
         ov = QuestFootArrowOverlay()
-        ov.set_zone_guide({"nav_angle_deg": -45, "nav_hint": "강둑 따라 북동쪽 → 클리어펠 야영지", "is_town": False})
+
+        # 1) 초기 상태 및 빈 미니맵(퀘스트 없음) -> 항상 숨김
+        self.assertFalse(ov.has_active_quest_marker())
+        self.assertFalse(ov.isVisible())
+        ov.set_zone_guide({"nav_angle_deg": -45, "nav_hint": "진흙 토굴", "is_town": False}, zone_name="진흙 토굴")
+        self.assertFalse(ov.update_minimap_frame(_make_synthetic_minimap_frame(None, None), now=10.0))
+        self.assertFalse(ov.has_active_quest_marker(now=10.0))
+        self.assertFalse(ov.isVisible())
+
+        # 2) 실제 노란 퀘스트 마커 감지 -> 활성 + 표시
+        img_ne = _make_synthetic_minimap_frame(0.5, -0.5)
+        self.assertTrue(ov.update_minimap_frame(img_ne, now=20.0))
+        self.assertTrue(ov.has_active_quest_marker(now=20.0))
         ov.sync_to_poe_client_rect(0, 0, 1920, 1080)
         ov.show()
         ov.repaint()
         self.assertTrue(ov.isVisible())
 
-        # 미니맵 마커 프레임 주입 -> 라이브 잠금 확인
-        img_ne = _make_synthetic_minimap_frame(0.5, -0.5)
-        locked = ov.update_minimap_frame(img_ne)
-        self.assertTrue(locked)
-        ov.repaint()
-
-        # 빈 프레임 -> 구역 기본 방향 폴백 확인
-        locked_empty = ov.update_minimap_frame(_make_synthetic_minimap_frame(None, None))
-        self.assertFalse(locked_empty)
-
-        ov.hide()
+        # 3) 마커 사라진 뒤 1.5초 유예 초과 -> 자동 숨김!
+        self.assertFalse(ov.update_minimap_frame(_make_synthetic_minimap_frame(None, None), now=22.0))
+        self.assertFalse(ov.has_active_quest_marker(now=22.0))
         self.assertFalse(ov.isVisible())
+
+        # 4) 마을(클리어펠 야영지)에서는 노란 마커가 있어도 절대 표시 안 함!
+        ov.set_zone_guide({"is_town": True, "name_ko": "클리어펠 야영지"}, zone_name="클리어펠 야영지")
+        self.assertFalse(ov.update_minimap_frame(img_ne, now=30.0))
+        self.assertFalse(ov.has_active_quest_marker(now=30.0))
+        self.assertFalse(ov.isVisible())
+
         ov.close()
         app.processEvents()
 

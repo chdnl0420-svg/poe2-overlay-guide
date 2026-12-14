@@ -19,11 +19,27 @@ class PoeLogParser:
     """한글(카카오게임즈) 및 영문 POE2 로그에서 지역 진입과 레벨업을 파싱합니다."""
 
     # 기본 폴백 패턴 (JSON에 커스텀 패턴이 있으면 함께 사용)
+    # 실제 카카오 POE2 KakaoClient.txt 실측 포맷:
+    #   [INFO Client ...] [SCENE] Set Source [진흙 토굴]
+    #   [INFO Client ...] [LOADING SCREEN] (진흙 토굴) Duration = 2.73485 seconds
     BUILTIN_ZONE_PATTERNS = [
+        re.compile(r"\[SCENE\]\s+Set Source\s+\[([^\]]+)\]\s*$"),
+        re.compile(r"\[LOADING SCREEN\]\s+\(([^)]+)\)\s+Duration\s*="),
         re.compile(r":\s*(.+?)(?:에|으로)\s*(?:진입했습니다|입장했습니다)\.?\s*$"),
         re.compile(r":\s*You have entered\s+(.+?)\.?\s*$", re.IGNORECASE),
     ]
+    IGNORED_ZONE_NAMES = {
+        "(null)",
+        "null",
+        "none",
+        "login",
+        "characterselect",
+        "select",
+        "title",
+        "credits",
+    }
     BUILTIN_LEVEL_PATTERNS = [
+        re.compile(r":\s*.+?님(?:이|께서)?\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
         re.compile(r":\s*.+?(?:이\(가\)|가|이)\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
         re.compile(r":\s*.+?\s+is now level\s+(\d+)\.?\s*$", re.IGNORECASE),
     ]
@@ -57,7 +73,7 @@ class PoeLogParser:
             m = pat.search(text)
             if m:
                 zone_name = m.group(1).strip().strip("'\"[]")
-                if zone_name:
+                if zone_name and zone_name.lower() not in self.IGNORED_ZONE_NAMES:
                     return LogEvent(kind="zone", value=zone_name, raw_line=text)
         for pat in self.level_patterns:
             m = pat.search(text)
@@ -153,7 +169,7 @@ class LogTailWatcher:
         self._initialized = False
         return self.read_initial_tail()
 
-    def read_initial_tail(self, max_bytes: int = 131072) -> List[LogEvent]:
+    def read_initial_tail(self, max_bytes: int = 524288) -> List[LogEvent]:
         """연결 직후 파일 끝부분에서 마지막 지역/레벨 정보를 추출합니다."""
         if not self.log_path or not self.log_path.is_file():
             return []

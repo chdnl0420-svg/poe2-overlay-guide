@@ -839,6 +839,50 @@ Adds 28 to 55 Cold Damage
             canvas.close()
             app.processEvents()
 
+    def test_real_kakao_poe2_scene_and_level_log_parsing(self) -> None:
+        # 실제 KakaoClient.txt 포맷 검증
+        ev_null = self.parser.parse_line(
+            "2026/12/14 20:33:38 532340375 775ae813 [INFO Client 165716] [SCENE] Set Source [(null)]"
+        )
+        self.assertIsNone(ev_null)
+
+        ev_zone = self.parser.parse_line(
+            "2026/12/14 20:33:38 532340375 775ae813 [INFO Client 165716] [SCENE] Set Source [진흙 토굴]"
+        )
+        self.assertIsNotNone(ev_zone)
+        self.assertEqual(ev_zone.kind, "zone")
+        self.assertEqual(ev_zone.value, "진흙 토굴")
+
+        ev_load = self.parser.parse_line(
+            "2026/12/14 20:33:40 532343000 4cba6a97 [INFO Client 165716] [LOADING SCREEN] (미등록 비밀 구역) Duration = 2.73485 seconds"
+        )
+        self.assertIsNotNone(ev_load)
+        self.assertEqual(ev_load.kind, "zone")
+        self.assertEqual(ev_load.value, "미등록 비밀 구역")
+
+        ev_lv = self.parser.parse_line(
+            "2026/12/14 20:43:45 532947515 3ef23181 [INFO Client 165716] : ConquerorsRangerIceShot(레인저) 님이 4레벨이 되었습니다."
+        )
+        self.assertIsNotNone(ev_lv)
+        self.assertEqual(ev_lv.kind, "level")
+        self.assertEqual(ev_lv.value, 4)
+
+    def test_ingame_banners_use_no_activate_flag(self) -> None:
+        from PySide6 import QtCore, QtWidgets
+        from equipped_compare import TutorialGuideBanner, UpgradeToastBanner
+        from passive_canvas import PassiveQuickSearchBar
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        widgets = [TutorialGuideBanner(), UpgradeToastBanner(), PassiveQuickSearchBar()]
+        try:
+            for w in widgets:
+                self.assertTrue(bool(w.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus))
+                self.assertTrue(w.testAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating))
+        finally:
+            for w in widgets:
+                w.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -22,6 +22,7 @@ from equipped_compare import (
     TutorialGuideBanner,
     UpgradeToastBanner,
     compare_with_equipped,
+    is_same_as_equipped,
     item_eval_to_equipped_record,
 )
 import gem_guide
@@ -421,7 +422,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.hotkeys = SafeGlobalHotkeyPoller()
 
         self.current_level: int = 1
-        self.current_zone_name: str = "클리어펠 야영지"
+        self.current_zone_name: str = ""
         self.current_zone_data: Optional[Dict[str, Any]] = None
         self.manual_stage_override: Optional[str] = None
 
@@ -483,12 +484,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._setup_system_tray()
         self._apply_saved_state()
         self._refresh_preset_combo()
+        self._refresh_equipped_list()
         self._refresh_mcp_status()
         self._init_log_connection()
         self._init_timers()
 
         zones = self.store.get_zones()
-        if zones and not self.current_zone_data:
+        # 실제 로그에서 현재 구역명을 전혀 못 읽었을 때만 기본 안내용 구역으로 초기화 (미등록 구역을 강둑으로 덮어쓰지 않음!)
+        if zones and not self.current_zone_name and not self.current_zone_data:
             self._apply_zone_info(zones[0]["name_ko"], zones[0])
         self._refresh_passive_panel()
 
@@ -1005,6 +1008,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         m_lay.addWidget(self.lbl_item_mods)
         c_lay.addWidget(mods_card)
 
+        # 등록된 내 현재 장비 현황 카드 (9개 주요 부위 2열 배지 + 해제 버튼)
+        eq_card = QtWidgets.QFrame()
+        eq_card.setProperty("class", "Card")
+        eq_lay = QtWidgets.QVBoxLayout(eq_card)
+        eq_lay.setContentsMargins(14, 10, 14, 10)
+        eq_lay.setSpacing(8)
+        eq_hdr = QtWidgets.QLabel("📌 등록된 내 현재 장비 현황")
+        eq_hdr.setProperty("class", "SectionTitle")
+        eq_lay.addWidget(eq_hdr)
+
+        self.equipped_grid = QtWidgets.QGridLayout()
+        self.equipped_grid.setSpacing(6)
+        eq_lay.addLayout(self.equipped_grid)
+        c_lay.addWidget(eq_card)
+
         c_lay.addStretch(1)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
@@ -1501,7 +1519,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.passive_canvas.close_overlay()
 
     def _sync_quest_arrow(self) -> None:
-        """가이드 ON + POE2 활성 + 패시브 창 닫힘 + 화살표 ON일 때만 캐릭터 발밑에 표시합니다."""
+        """가이드 ON + POE2 활성 + 패시브 창 닫힘 + 화살표 ON + 실제 미니맵 퀘스트 마커 감지 시에만 표시합니다."""
         info = self._last_poe_rect
         should_show = (
             self.guide_active
@@ -1510,6 +1528,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             and not info.is_minimized
             and self._is_poe2_active_foreground()
             and not self.passive_canvas.isVisible()
+            and self.quest_arrow.has_active_quest_marker()
         )
         if should_show and info is not None:
             crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
@@ -1521,7 +1540,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.quest_arrow.hide()
 
     def _poll_quest_minimap(self) -> None:
-        """250ms 주기로 POE2 우측 상단 미니맵의 퀘스트 마커 방향을 감지해 발밑 화살표를 갱신합니다."""
+        """250ms 주기로 POE2 우측 상단 미니맵의 실제 퀘스트 마커를 감지해 발밑 화살표를 표시/숨김합니다."""
         info = self._last_poe_rect
         if (
             not self.guide_active
@@ -1542,6 +1561,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
         if bgr is not None:
             self.quest_arrow.update_minimap_frame(bgr)
+            self._sync_quest_arrow()
 
     def _sync_status_pill(self) -> None:
         if (
@@ -1685,7 +1705,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
-        self.quest_arrow.set_zone_guide(zone_data)
+        self.quest_arrow.set_zone_guide(zone_data, zone_name=raw_name)
         self._update_build_headline()
         if zone_data:
             todos = zone_data.get("todo", [])
@@ -1998,13 +2018,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 context_line=ctx_line,
                 price_line="💰 거래소 시세: 조회 중...",
                 ev=ev,
+                is_already_equipped=is_same_as_equipped(ev, eq_rec),
             )
 
-        self._start_async_price_lookup(ev)
+        self._start_async_price_lookup(ev, raw_text=text)
         if switch_page:
             self.switch_page(2)
 
-    def _start_async_price_lookup(self, ev: ItemEvaluation) -> None:
+    def _start_async_price_lookup(self, ev: ItemEvaluation, raw_text: str = "") -> None:
         self._price_req_seq += 1
         req_id = self._price_req_seq
         self.lbl_price_summary.setText("💰 거래소 시세: 조회 중...")
@@ -2015,7 +2036,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     from trade_price import TradePriceClient  # type: ignore
 
                     self._price_client = TradePriceClient()
-                quote = self._price_client.lookup(ev.name, ev.rarity, ev.item_class, ev.slot_key)
+                quote = self._price_client.lookup(
+                    ev.name,
+                    ev.rarity,
+                    ev.item_class,
+                    ev.slot_key,
+                    raw_text=raw_text,
+                )
                 self.price_quote_ready.emit(req_id, quote)
             except ImportError:
                 self.price_quote_ready.emit(req_id, None)
@@ -2056,6 +2083,77 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_compare_head.setText(comp.headline)
         self.lbl_compare_detail.setText(comp.detail)
 
+    def _refresh_equipped_list(self) -> None:
+        """장비 비교 탭 하단 '📌 등록된 내 현재 장비 현황' 9개 부위 2열 목록을 실시간 갱신합니다."""
+        if not hasattr(self, "equipped_grid"):
+            return
+        while self.equipped_grid.count():
+            item = self.equipped_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        slots = [
+            ("bow", "활 (Bow)"),
+            ("quiver", "화살통 (Quiver)"),
+            ("helmet", "투구 (Helmet)"),
+            ("body", "갑옷 (Body)"),
+            ("gloves", "장갑 (Gloves)"),
+            ("boots", "장화 (Boots)"),
+            ("amulet", "목걸이 (Amulet)"),
+            ("ring", "반지 (Ring)"),
+            ("belt", "허리띠 (Belt)"),
+        ]
+        equipped_map: Dict[str, Any] = self.user_state.get("equipped_items", {}) or {}
+        # 등록된 부위를 먼저 위로, 미등록 부위를 뒤로 정렬
+        ordered = sorted(slots, key=lambda pair: (0 if pair[0] in equipped_map else 1))
+
+        for idx, (skey, slabel) in enumerate(ordered):
+            rec = equipped_map.get(skey)
+            cell = QtWidgets.QFrame()
+            row = QtWidgets.QHBoxLayout(cell)
+            row.setContentsMargins(10, 6, 8, 6)
+            row.setSpacing(6)
+
+            if isinstance(rec, dict):
+                cell.setStyleSheet(
+                    "QFrame { background-color: #102438; border: 1px solid #2A5070; border-radius: 7px; }"
+                )
+                rname = str(rec.get("name", "장비"))
+                rscore = rec.get("score", 0)
+                rgrade = rec.get("grade", "-")
+                lbl = QtWidgets.QLabel(f"<b>{slabel}:</b> {rname} · {rscore}점 ({rgrade})")
+                lbl.setStyleSheet("color: #E6F4FF; font-size: 11px; border: none; background: transparent;")
+                lbl.setWordWrap(True)
+                row.addWidget(lbl, 1)
+
+                btn_del = QtWidgets.QPushButton("해제")
+                btn_del.setFixedHeight(22)
+                btn_del.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                btn_del.setStyleSheet(
+                    "QPushButton { background: #2D1820; color: #FCA5A5; border: 1px solid #7F1D1D; "
+                    "border-radius: 4px; padding: 0px 7px; font-size: 10px; font-weight: bold; }"
+                    "QPushButton:hover { background: #4C1D24; color: #FFFFFF; }"
+                )
+                btn_del.clicked.connect(lambda _=False, k=skey: self._unregister_equipped_slot(k))
+                row.addWidget(btn_del)
+            else:
+                cell.setStyleSheet(
+                    "QFrame { background-color: #0E1520; border: 1px solid #1C2A3B; border-radius: 7px; }"
+                )
+                lbl = QtWidgets.QLabel(f"{slabel}: 미등록")
+                lbl.setStyleSheet("color: #64748B; font-size: 11px; border: none; background: transparent;")
+                row.addWidget(lbl, 1)
+
+            self.equipped_grid.addWidget(cell, idx // 2, idx % 2)
+
+    def _unregister_equipped_slot(self, slot_key: str) -> None:
+        equipped_map = self.user_state.setdefault("equipped_items", {})
+        if slot_key in equipped_map:
+            equipped_map.pop(slot_key, None)
+            save_user_state(self.user_state)
+        self._refresh_equipped_list()
+
     def _register_current_as_equipped(self) -> None:
         if not self._last_item_eval or self._last_item_eval.slot_key == "unknown":
             return
@@ -2065,6 +2163,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_compare_head.setStyleSheet("color: #34D399; font-weight: bold;")
         self.lbl_compare_head.setText(f"✓ [{rec['slot_label_ko']}] 현재 장착 등록 완료 ({rec['score']}점)")
         self.lbl_compare_detail.setText(f"등록됨: {rec['name']} — 이제 같은 부위를 Ctrl+C하면 즉시 비교합니다.")
+        self._refresh_equipped_list()
 
     def _on_toast_register_equipped(self) -> None:
         self._register_current_as_equipped()

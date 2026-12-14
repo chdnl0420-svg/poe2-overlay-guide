@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Dict, Optional, Tuple
 
 import cv2
@@ -94,7 +95,14 @@ def detect_minimap_quest_angle(bgr: Optional[np.ndarray]) -> Optional[Tuple[floa
 
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 4 or area > max_area:
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area < 6 or area > max_area or bw < 2 or bh < 2:
+            continue
+        aspect = float(bw) / float(bh)
+        fill_ratio = float(area) / float(max(1, bw * bh))
+        # 가느다란 노란 UI 테두리·텍스트 오탐 차단 (밀집된 마커 형태만 통과)
+        if not (0.30 <= aspect <= 3.2) or fill_ratio < 0.22:
             continue
         cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
         dx = cx - center_x
@@ -133,9 +141,12 @@ class QuestFootArrowOverlay(QtWidgets.QWidget):
         self.setFixedSize(280, 230)
 
         self._zone_angle_deg: float = -45.0
-        self._zone_hint: str = "북동쪽 · 다음 구역으로 이동"
+        self._zone_name: str = ""
+        self._zone_hint: str = ""
         self._is_town: bool = False
         self._live_minimap_locked: bool = False
+        self._last_marker_ts: float = 0.0
+        self._marker_grace_sec: float = 1.5
         self._target_angle_deg: float = -45.0
         self._current_angle_deg: float = -45.0
         self._pulse_phase: float = 0.0
@@ -147,6 +158,9 @@ class QuestFootArrowOverlay(QtWidgets.QWidget):
     def _tick_anim(self) -> None:
         if not self.isVisible():
             return
+        if not self.has_active_quest_marker():
+            self.hide()
+            return
         self._pulse_phase = (self._pulse_phase + 0.16) % (2.0 * math.pi)
         self._current_angle_deg = smooth_angle_deg(
             self._current_angle_deg,
@@ -155,37 +169,77 @@ class QuestFootArrowOverlay(QtWidgets.QWidget):
         )
         self.update()
 
-    def set_zone_guide(self, zone_info: Optional[Dict[str, Any]]) -> None:
-        """현재 구역의 기본 권장 방향과 1줄 힌트를 설정합니다."""
-        if not isinstance(zone_info, dict):
-            return
-        self._zone_angle_deg = float(zone_info.get("nav_angle_deg", -45.0))
-        self._is_town = bool(zone_info.get("is_town", False))
-        hint = str(zone_info.get("nav_hint") or "").strip()
-        if not hint:
-            next_z = str(zone_info.get("next_zone_ko") or "").strip()
-            compass = angle_to_compass_ko(self._zone_angle_deg)
-            hint = f"{compass} · {next_z}" if next_z else compass
-        self._zone_hint = hint
-        if not self._live_minimap_locked:
-            self._target_angle_deg = self._zone_angle_deg
-            self.update()
+    @staticmethod
+    def _is_town_name(name: str) -> bool:
+        low = (name or "").lower()
+        return any(k in low for k in ("야영지", "마을", "은신처", "캠프", "town", "encampment", "hideout"))
 
-    def update_minimap_frame(self, bgr: Optional[np.ndarray]) -> bool:
-        """POE2 화면 프레임에서 우측 상단 미니맵 퀘스트 마커를 감지해 화살표 방향을 갱신합니다."""
+    def has_active_quest_marker(self, now: Optional[float] = None) -> bool:
+        """마을이 아니고, 실제 미니맵 퀘스트 마커가 감지 중(또는 1.5초 유예 이내)일 때만 True."""
+        if self._is_town:
+            return False
+        if self._live_minimap_locked:
+            return True
+        if self._last_marker_ts <= 0.0:
+            return False
+        cur = time.monotonic() if now is None else float(now)
+        return (cur - self._last_marker_ts) <= self._marker_grace_sec
+
+    def set_zone_guide(
+        self,
+        zone_info: Optional[Dict[str, Any]],
+        zone_name: str = "",
+    ) -> None:
+        """현재 구역명과 마을 여부를 갱신하고, 구역 이동 시 이전 마커 잠금을 초기화합니다."""
+        raw_name = (zone_name or "").strip()
+        if isinstance(zone_info, dict):
+            self._zone_angle_deg = float(zone_info.get("nav_angle_deg", -45.0))
+            self._zone_name = str(zone_info.get("name_ko") or raw_name or "").strip()
+            self._is_town = bool(zone_info.get("is_town", False)) or self._is_town_name(self._zone_name)
+            self._zone_hint = str(zone_info.get("nav_hint") or "").strip()
+        else:
+            self._zone_name = raw_name
+            self._is_town = self._is_town_name(raw_name)
+            self._zone_hint = ""
+
+        # 구역이 바뀌거나 마을 진입 시 기존 마커 상태 초기화 및 숨김
+        self._live_minimap_locked = False
+        self._last_marker_ts = 0.0
+        if self.isVisible():
+            self.hide()
+
+    def update_minimap_frame(
+        self,
+        bgr: Optional[np.ndarray],
+        now: Optional[float] = None,
+    ) -> bool:
+        """POE2 우측 상단 미니맵에서 실제 노란 퀘스트/보스 마커가 감지될 때만 방향을 갱신합니다."""
+        if self._is_town:
+            self._live_minimap_locked = False
+            self._last_marker_ts = 0.0
+            if self.isVisible():
+                self.hide()
+            return False
+
+        cur = time.monotonic() if now is None else float(now)
         detected = detect_minimap_quest_angle(bgr)
         if detected is not None:
             angle_deg, _dist_ratio = detected
+            first_lock = not self._live_minimap_locked and (cur - self._last_marker_ts) > self._marker_grace_sec
             self._live_minimap_locked = True
+            self._last_marker_ts = cur
             self._target_angle_deg = angle_deg
-            self._current_angle_deg = smooth_angle_deg(self._current_angle_deg, angle_deg, alpha=0.35)
+            if first_lock:
+                self._current_angle_deg = angle_deg
+            else:
+                self._current_angle_deg = smooth_angle_deg(self._current_angle_deg, angle_deg, alpha=0.35)
             self.update()
             return True
 
-        # 마커가 없으면 구역 기본 방향으로 자동 폴백
+        # 마커 미감지: 1.5초 유예가 지나면 자동 숨김 (엉뚱한 고정 방향 표시 금지!)
         self._live_minimap_locked = False
-        self._target_angle_deg = self._zone_angle_deg
-        self.update()
+        if not self.has_active_quest_marker(now=cur) and self.isVisible():
+            self.hide()
         return False
 
     def sync_to_poe_client_rect(self, left: int, top: int, right: int, bottom: int) -> None:
@@ -221,21 +275,14 @@ class QuestFootArrowOverlay(QtWidgets.QWidget):
         orbit_r = 72.0
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
 
-        if self._live_minimap_locked:
-            main_color = QtGui.QColor(255, 214, 92, 235)
-            glow_color = QtGui.QColor(242, 188, 66, int(65 + 45 * pulse))
-            ring_color = QtGui.QColor(242, 210, 122, 48)
-            label_text = f"🎯 미니맵 퀘스트 ({angle_to_compass_ko(self._current_angle_deg)})"
-            label_fg = QtGui.QColor(255, 230, 150)
-            label_border = QtGui.QColor(224, 176, 92, 160)
-        else:
-            main_color = QtGui.QColor(56, 189, 248, 225)
-            glow_color = QtGui.QColor(56, 189, 248, int(55 + 40 * pulse))
-            ring_color = QtGui.QColor(95, 211, 255, 38)
-            short_hint = self._zone_hint[:24]
-            label_text = f"🧭 {short_hint}"
-            label_fg = QtGui.QColor(186, 235, 255)
-            label_border = QtGui.QColor(56, 189, 248, 145)
+        main_color = QtGui.QColor(255, 214, 92, 235)
+        glow_color = QtGui.QColor(242, 188, 66, int(65 + 45 * pulse))
+        ring_color = QtGui.QColor(242, 210, 122, 48)
+        compass = angle_to_compass_ko(self._current_angle_deg)
+        zone_lbl = self._zone_name[:12] if self._zone_name else compass
+        label_text = f"🎯 퀘스트 방향 · {zone_lbl}"
+        label_fg = QtGui.QColor(255, 230, 150)
+        label_border = QtGui.QColor(224, 176, 92, 160)
 
         # 1) 캐릭터 발밑 은은한 궤도 링
         painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)

@@ -205,10 +205,32 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
         self.assertIn("거래소 판매 추천", card.lbl_badge.text())
         self.assertIn("15 엑잘", card.lbl_price.text())
 
-        # 하단 [내 현재 장비로 등록] 버튼 클릭 시그널 확인
+        # 하단 [내 현재 장비로 등록] 버튼 클릭 시그널 + 350ms 자동 닫힘 확인
         card.btn_register_eq.click()
         self.assertEqual(clicked, [True])
         self.assertFalse(card.btn_register_eq.isEnabled())
+        self.assertIn("등록 완료", card.btn_register_eq.text())
+
+        import time
+        deadline = time.monotonic() + 0.8
+        while card.isVisible() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        self.assertFalse(card.isVisible())
+
+        # 이미 등록된 내 장비와 동일한 아이템 -> '🛡️ 현재 장착 중인 내 장비' 배지 + 등록 버튼 숨김!
+        from equipped_compare import is_same_as_equipped
+        eq_same = item_eval_to_equipped_record(belt)
+        self.assertTrue(is_same_as_equipped(belt, eq_same))
+        card.show_comparison(
+            compare_with_equipped(belt, eq_same),
+            poe_rect=None,
+            duration_ms=9000,
+            ev=belt,
+            is_already_equipped=True,
+        )
+        self.assertIn("현재 장착 중인 내 장비", card.lbl_badge.text())
+        self.assertFalse(card.btn_register_eq.isVisible())
 
         card.close()
         app.processEvents()

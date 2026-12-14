@@ -23,6 +23,7 @@ from win_utils import (
     move_window_physical,
     set_exclude_from_capture,
     set_window_click_through,
+    set_window_no_activate,
     set_window_rect_physical,
 )
 
@@ -410,6 +411,7 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -581,6 +583,7 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
     def sync_position(self, poe_rect: Optional[WindowRectInfo]) -> None:
         self.bar.adjustSize()
         self.adjustSize()
+        set_window_no_activate(int(self.winId()))
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
             tx = int(poe_rect.left + 14)
             ty = int(poe_rect.top + 74)

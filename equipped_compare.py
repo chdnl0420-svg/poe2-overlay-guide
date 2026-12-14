@@ -13,6 +13,7 @@ from win_utils import (
     move_window_physical,
     set_exclude_from_capture,
     set_window_click_through,
+    set_window_no_activate,
 )
 
 
@@ -36,6 +37,26 @@ class ActionVerdict:
     bg_color: str
     border_color: str
     accent_color: str
+
+
+def is_same_as_equipped(
+    ev: Optional[ItemEvaluation],
+    equipped_record: Optional[Dict[str, Any]],
+) -> bool:
+    """Ctrl+C한 아이템이 현재 해당 부위에 이미 등록된 내 장비와 동일한지 판별합니다."""
+    if ev is None or not isinstance(equipped_record, dict):
+        return False
+    eq_name = str(equipped_record.get("name", "")).strip()
+    if not eq_name or eq_name != str(ev.name or "").strip():
+        return False
+    if int(equipped_record.get("score", -1)) != int(ev.score):
+        return False
+    raw_labels = equipped_record.get("mod_labels")
+    if raw_labels is None:
+        raw_labels = equipped_record.get("matched_labels")
+    eq_labels = tuple(sorted(str(x) for x in (raw_labels or [])))
+    ev_labels = tuple(sorted(m.label for m in ev.matched_mods))
+    return eq_labels == ev_labels
 
 
 def item_eval_to_equipped_record(ev: ItemEvaluation) -> Dict[str, Any]:
@@ -185,11 +206,13 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._last_quote: Optional[Any] = None
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_duration_ms: int = 9000
+        self._is_already_equipped: bool = False
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -305,9 +328,11 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._hide_timer.timeout.connect(self.hide)
 
     def _on_register_clicked(self) -> None:
-        self.btn_register_eq.setText("✓ 내 장비로 등록 완료!")
+        self.btn_register_eq.setText("✅ 등록 완료!")
         self.btn_register_eq.setEnabled(False)
         self.register_equipped_requested.emit()
+        self._hide_timer.stop()
+        QtCore.QTimer.singleShot(350, self.hide)
 
     def enterEvent(self, event: QtCore.QEvent) -> None:
         self._hide_timer.stop()
@@ -330,6 +355,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
     def _place_card(self, poe_rect: Optional[WindowRectInfo]) -> None:
         hwnd = int(self.winId())
         set_window_click_through(hwnd, False)
+        set_window_no_activate(hwnd)
         set_exclude_from_capture(hwnd, True)
 
         phys = get_window_rect_physical(hwnd)
@@ -360,21 +386,33 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         price_line: str = "",
         ev: Optional[ItemEvaluation] = None,
         quote: Optional[Any] = None,
+        is_already_equipped: bool = False,
     ) -> None:
         self._last_ev = ev
         self._last_comp = comp
         self._last_quote = quote
         self._last_poe_rect = poe_rect
         self._last_duration_ms = max(4000, int(duration_ms))
+        self._is_already_equipped = bool(is_already_equipped)
 
-        verdict = decide_item_action(ev, comp, quote)
+        if self._is_already_equipped:
+            verdict = ActionVerdict(
+                action_key="equipped",
+                badge_text="🛡️ 현재 장착 중인 내 장비",
+                reason="이미 내 장비로 등록되어 있습니다",
+                bg_color="rgba(12, 26, 44, 242)",
+                border_color="#38BDF8",
+                accent_color="#7DD3FC",
+            )
+        else:
+            verdict = decide_item_action(ev, comp, quote)
         self._apply_verdict_style(verdict)
 
-        self.btn_register_eq.setVisible(True)
+        self.btn_register_eq.setVisible(not self._is_already_equipped)
         if ev is not None:
             rar = ev.rarity or "-"
             self.lbl_head.setText(f"[{ev.slot_label_ko}] {ev.name}  ({rar} · 등급 {ev.grade} · {ev.score}점)")
-            self.btn_register_eq.setEnabled(ev.slot_key != "unknown")
+            self.btn_register_eq.setEnabled(ev.slot_key != "unknown" and not self._is_already_equipped)
             self.btn_register_eq.setText(f"📌 내 현재 [{ev.slot_label_ko}] 장비로 등록" if ev.slot_key != "unknown" else "📌 미분류 부위")
         else:
             self.lbl_head.setText(comp.headline)
@@ -430,7 +468,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         if price_line:
             self.lbl_price.setText(price_line)
             self.lbl_price.setVisible(True)
-        if self._last_comp is not None:
+        if self._last_comp is not None and not self._is_already_equipped:
             verdict = decide_item_action(self._last_ev, self._last_comp, quote)
             self._apply_verdict_style(verdict)
         self.adjustSize()
@@ -520,6 +558,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -576,6 +615,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
     def _position_banner(self, poe_rect: Optional[WindowRectInfo], click_through: bool) -> None:
         hwnd = int(self.winId())
         set_window_click_through(hwnd, click_through)
+        set_window_no_activate(hwnd)
         set_exclude_from_capture(hwnd, True)
 
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
@@ -706,6 +746,7 @@ class LiveStatusPill(QtWidgets.QWidget):
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)

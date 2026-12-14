@@ -43,6 +43,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "gem_guide",
     "quest_arrow",
     "korean_dubbing",
+    "rare_trade_search",
 ]
 
 

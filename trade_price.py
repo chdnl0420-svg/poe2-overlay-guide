@@ -25,10 +25,14 @@ DEFAULT_USER_AGENT = "poe2-overlay-guide/1.0 (local desktop overlay)"
 KO_TO_EN_UNIQUES: Dict[str, str] = {
     "히리의 진노": "Hyrri's Ire",
     "헤드헌터": "Headhunter",
+    "머리사냥꾼": "Headhunter",
     "열기 전율": "Heatshiver",
     "카디로의 도박": "Cadiro's Gambit",
     "인제뉴이티": "Ingenuity",
     "기발함": "Ingenuity",
+    "독창성": "Ingenuity",
+    "위도우헤일": "Widowhail",
+    "과부의 우박": "Widowhail",
     "어둠에 맞서": "Against the Darkness",
     "우물의 심장": "Heart of the Well",
     "신념의 프리즘": "Prism of Belief",
@@ -37,21 +41,29 @@ KO_TO_EN_UNIQUES: Dict[str, str] = {
     "폴시르켈른": "Polcirkeln",
     "꿈의 조각": "Dream Fragments",
     "아스트라멘티스": "Astramentis",
+    "별의 보석": "Astramentis",
     "도둑의 고통": "Thief's Torment",
     "벤토의 도박": "Ventor's Gamble",
+    "마법사의 피": "Mageblood",
+    "죽음의 하프": "Death's Harp",
+    "퀼 레인": "Quill Rain",
 }
 
 KO_TO_EN_CURRENCIES: Dict[str, str] = {
     "신성한 오브": "Divine Orb",
     "고귀한 오브": "Exalted Orb",
+    "엑잘티드 오브": "Exalted Orb",
     "카오스 오브": "Chaos Orb",
     "칼란드라의 거울": "Mirror of Kalandra",
+    "거울": "Mirror of Kalandra",
     "바알 오브": "Vaal Orb",
     "연금술의 오브": "Orb of Alchemy",
     "제왕의 오브": "Regal Orb",
     "소멸의 오브": "Orb of Annulment",
     "기회의 오브": "Orb of Chance",
     "분열의 오브": "Fracturing Orb",
+    "변화의 오브": "Orb of Transmutation",
+    "확장의 오브": "Orb of Augmentation",
     "완벽한 쥬얼러 오브": "Perfect Jeweller's Orb",
     "상급 쥬얼러 오브": "Greater Jeweller's Orb",
     "하급 쥬얼러 오브": "Lesser Jeweller's Orb",
@@ -59,9 +71,14 @@ KO_TO_EN_CURRENCIES: Dict[str, str] = {
     "대장장이의 숫돌": "Blacksmith's Whetstone",
     "방어구 장인의 고철": "Armourer's Scrap",
     "아르티피서 오브": "Artificer's Orb",
+    "장인의 오브": "Artificer's Orb",
+    "세공사의 프리즘": "Gemcutter's Prism",
+    "유리직공의 방울": "Glassblower's Bauble",
+    "신비학자의 식각액": "Arcanist's Etcher",
 }
 
 KO_TO_EN_ALL: Dict[str, str] = {**KO_TO_EN_UNIQUES, **KO_TO_EN_CURRENCIES}
+KO_TO_EN_PRICE_NAMES: Dict[str, str] = KO_TO_EN_ALL
 
 SLOT_TO_UNIQUE_CATEGORIES: Dict[str, List[str]] = {
     "bow": ["weapon"],
@@ -287,6 +304,7 @@ class TradePriceClient:
         rarity: str = "",
         item_class: str = "",
         slot_key: str = "",
+        raw_text: str = "",
     ) -> PriceQuote:
         """아이템 시세 조회 메인 진입점 (예외 미발생 보장)."""
         league, divine_rate = self.get_current_league_info()
@@ -307,12 +325,33 @@ class TradePriceClient:
         rarity_low = (rarity or "").strip().lower()
         class_low = (item_class or "").strip().lower()
 
-        # 1) 레어/마법/일반 장비: 옵션별 편차가 크므로 거래소 링크 안내
+        # 1) 일반/마법/희귀 장비: 원문(raw_text)이 있으면 공식 거래소(api/trade2) 유사 매물 실시간 조회
         if rarity_low in ("희귀", "rare", "마법", "magic", "일반", "normal"):
-            label = "레어" if rarity_low in ("희귀", "rare") else "일반/마법"
+            if (raw_text or "").strip():
+                try:
+                    import rare_trade_search
+
+                    rare_res = rare_trade_search.fetch_rare_trade_price(
+                        raw_text,
+                        slot=slot_key,
+                        league=league,
+                        divine_rate=divine_rate,
+                    )
+                    if rare_res.get("found"):
+                        return PriceQuote(
+                            found=True,
+                            summary=str(rare_res.get("summary") or ""),
+                            divine_value=rare_res.get("divine_value"),
+                            exalt_value=rare_res.get("exalted_value"),
+                            source=str(rare_res.get("source") or "official_trade2"),
+                            trade_url=str(rare_res.get("trade_url") or trade_url),
+                            league=str(rare_res.get("league") or league),
+                        )
+                except Exception:
+                    pass
             return PriceQuote(
                 found=False,
-                summary=f"{label} 추정 / 공식 거래소에서 유사 옵션 확인",
+                summary="희귀/일반 장비는 옵션별 시세 상이 (위 빌드 점수·장착 비교 참고)",
                 divine_value=None,
                 exalt_value=None,
                 source="공식 거래소 링크",
@@ -385,7 +424,19 @@ class TradePriceClient:
                     league=league,
                 )
 
-        # 3) 고유 아이템 시세 조회
+        # 3) 고유 아이템 시세 조회 (희귀도가 비어있는 일반 장비는 옵션별 시세 상이로 안내)
+        is_unique = rarity_low in ("고유", "unique") or en_name in KO_TO_EN_UNIQUES.values()
+        if not is_unique and slot_key in SLOT_TO_UNIQUE_CATEGORIES:
+            return PriceQuote(
+                found=False,
+                summary="희귀/일반 장비는 옵션별 시세 상이 (위 빌드 점수·장착 비교 참고)",
+                divine_value=None,
+                exalt_value=None,
+                source="공식 거래소 링크",
+                trade_url=trade_url,
+                league=league,
+            )
+
         try:
             matched_unique = self._search_unique(league, en_name, slot_key=slot_key)
             if matched_unique and isinstance(matched_unique.get("CurrentPrice"), (int, float)):

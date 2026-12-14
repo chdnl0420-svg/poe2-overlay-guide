@@ -14,6 +14,7 @@ GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 
 HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
@@ -415,6 +416,22 @@ def set_window_click_through(hwnd: int, enabled: bool) -> bool:
         else:
             new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
         set_long(hwnd, GWL_EXSTYLE, new_style)
+        return True
+    except Exception:
+        return False
+
+
+def set_window_no_activate(hwnd: int) -> bool:
+    """Win32 WS_EX_NOACTIVATE를 적용해 버튼 클릭 시에도 POE2 게임 포커스를 뺏지 않도록 합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+        set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+        style = int(get_long(hwnd, GWL_EXSTYLE))
+        set_long(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
         return True
     except Exception:
         return False
