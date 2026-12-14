@@ -20,7 +20,7 @@ from passive_canvas import (
     load_passive_tree_layout,
     tree_to_screen,
 )
-from win_utils import WindowRectInfo, compute_anchored_position, is_poe2_window_match
+from win_utils import WindowRectInfo, compute_anchored_position, is_poe2_window_match, is_window_foreground
 
 
 class TestPoe2OverlayCore(unittest.TestCase):
@@ -401,6 +401,29 @@ Adds 28 to 55 Cold Damage
         self.assertAlmostEqual(ox2, 400.0, places=6)
         self.assertAlmostEqual(oy2, 300.0, places=6)
         self.assertAlmostEqual(sc2, 0.66, places=6)
+
+    def test_is_window_foreground_poe2_quickbar_and_other_apps(self) -> None:
+        poe2_hwnd = 1001
+        quickbar_hwnd = 2002
+        unity_hwnd = 3003
+        controller_hwnd = 4004
+
+        # POE2 활성 창 -> True
+        self.assertTrue(
+            is_window_foreground(poe2_hwnd, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=poe2_hwnd)
+        )
+        # 패시브 원클릭 검색 바 클릭 순간 -> True (깜빡임 방지)
+        self.assertTrue(
+            is_window_foreground(poe2_hwnd, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=quickbar_hwnd)
+        )
+        # Unity 6 에디터 / 컨트롤러 설정 창 등 다른 앱 활성 -> False
+        self.assertFalse(
+            is_window_foreground(poe2_hwnd, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=unity_hwnd)
+        )
+        self.assertFalse(
+            is_window_foreground(poe2_hwnd, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=controller_hwnd)
+        )
+        self.assertFalse(is_window_foreground(0, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=poe2_hwnd))
 
 
 if __name__ == "__main__":

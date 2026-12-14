@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Optional
 import webbrowser
 
@@ -32,6 +33,7 @@ from win_utils import (
     WindowRectInfo,
     apply_win32_window_icon,
     find_poe2_window,
+    is_window_foreground,
 )
 
 
@@ -440,6 +442,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._passive_miss_streak: int = 0
         self._passive_auto_opened: bool = False
         self._passive_manual_open: bool = False
+        self._manual_preview_until: float = 0.0
         self._mcp_cmd_path: Path = updater.get_app_base_dir() / "mcp_commands.json"
 
         # 게임 위 상황별 클릭통과 팝업 3종
@@ -1401,8 +1404,38 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             build_short = build_short[:16]
         return f"가이드 ON · Lv.{self.current_level} · {zone_short} · {build_short}"
 
+    def _is_poe2_active_foreground(self) -> bool:
+        """POE2 창(또는 패시브 원클릭 검색 바·정렬 모드 캔버스)이 현재 포그라운드인지 판별합니다."""
+        info = self._last_poe_rect
+        if info is None or info.is_minimized:
+            return False
+        allowed: List[int] = []
+        if self.passive_canvas.quick_bar.isVisible():
+            allowed.append(int(self.passive_canvas.quick_bar.winId()))
+        if self.passive_canvas.calibration_mode and self.passive_canvas.isVisible():
+            allowed.append(int(self.passive_canvas.winId()))
+        return is_window_foreground(info.hwnd, allowed_hwnds=allowed)
+
+    def _hide_all_ingame_overlays(self, keep_manual_preview: bool = False) -> None:
+        """POE2가 비활성(Unity/브라우저 등 다른 앱 포그라운드)일 때 모든 인게임 오버레이를 즉시 숨깁니다."""
+        if self.status_pill.isVisible():
+            self.status_pill.hide()
+        if self.toast_banner.isVisible():
+            self.toast_banner.hide()
+        if not keep_manual_preview and self.tutorial_banner.isVisible():
+            self.tutorial_banner.hide()
+        if self.passive_canvas.isVisible() and not self.passive_canvas.calibration_mode:
+            self._passive_auto_opened = False
+            self._passive_manual_open = False
+            self.passive_canvas.close_overlay()
+
     def _sync_status_pill(self) -> None:
-        if self.guide_active and self.show_status_pill and self._last_poe_rect and not self._last_poe_rect.is_minimized:
+        if (
+            self.guide_active
+            and self.show_status_pill
+            and self._is_poe2_active_foreground()
+            and self._last_poe_rect is not None
+        ):
             self.status_pill.update_status(self._build_status_pill_text(), self._last_poe_rect)
         else:
             if self.status_pill.isVisible():
@@ -1410,6 +1443,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def preview_zone_tutorial(self) -> None:
         self._last_poe_rect = find_poe2_window(exclude_hwnd=int(self.winId()))
+        self._manual_preview_until = time.monotonic() + 7.5
         self._show_zone_tutorial_banner(self.current_zone_name, self.current_zone_data)
 
     def _show_zone_tutorial_banner(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
@@ -1873,19 +1907,26 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _poll_poe2_window(self) -> None:
         info = find_poe2_window(exclude_hwnd=int(self.winId()))
         self._last_poe_rect = info
+        in_preview = time.monotonic() < self._manual_preview_until
+
         if info is None:
             self.lbl_poe_dot.setText("● POE2 창 대기")
             self.lbl_poe_dot.setStyleSheet("color: #8BA1B9; font-size: 11px; padding: 6px 14px;")
-            self._sync_status_pill()
+            self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
             return
         if info.is_minimized:
             self.lbl_poe_dot.setText("● POE2 최소화")
             self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
-            if self.passive_canvas.isVisible():
-                self.passive_canvas.close_overlay()
-            self._sync_status_pill()
+            self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
             return
-        self.lbl_poe_dot.setText("● POE2 창 감지됨")
+
+        if not self._is_poe2_active_foreground():
+            self.lbl_poe_dot.setText("● POE2 비활성")
+            self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
+            self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
+            return
+
+        self.lbl_poe_dot.setText("● POE2 활성")
         self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
         if self.passive_canvas.isVisible():
             self.passive_canvas.sync_to_target_rect(info)
@@ -1899,7 +1940,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if self.passive_canvas.calibration_mode:
             return
         info = self._last_poe_rect
-        if not info or info.is_minimized:
+        if not info or info.is_minimized or not self._is_poe2_active_foreground():
             self._passive_hit_streak = 0
             self._passive_miss_streak += 1
             if self._passive_auto_opened and self.passive_canvas.isVisible():

@@ -6,7 +6,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 import sys
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -162,6 +162,38 @@ def find_poe2_window(exclude_hwnd: int = 0) -> Optional[WindowRectInfo]:
         return matches[0]
     except Exception:
         return None
+
+
+def get_foreground_hwnd() -> int:
+    """현재 Windows 활성(포그라운드) 창의 HWND를 반환합니다."""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return 0
+
+
+def is_window_foreground(
+    target_hwnd: int,
+    allowed_hwnds: Iterable[int] = (),
+    foreground_hwnd: Optional[int] = None,
+) -> bool:
+    """현재 활성 창이 target_hwnd(POE2) 또는 allowed_hwnds(원클릭 검색 바 등)인지 판별합니다.
+
+    Unity/브라우저/컨트롤러 설정 창 등 다른 앱이 활성 창이면 False를 반환합니다.
+    """
+    if not target_hwnd:
+        return False
+    fg = get_foreground_hwnd() if foreground_hwnd is None else int(foreground_hwnd)
+    if not fg:
+        return False
+    if fg == int(target_hwnd):
+        return True
+    for h in allowed_hwnds:
+        if h and fg == int(h):
+            return True
+    return False
 
 
 def compute_anchored_position(
