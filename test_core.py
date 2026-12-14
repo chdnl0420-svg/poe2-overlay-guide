@@ -14,11 +14,15 @@ from passive_canvas import (
     DEFAULT_ORIGIN_X_RATIO,
     DEFAULT_ORIGIN_Y_RATIO,
     DEFAULT_SCALE,
+    PassiveTreeOverlayCanvas,
     apply_cursor_zoom,
     compute_edge_scroll_delta,
+    compute_frame_diff,
+    is_point_on_passive_node,
     learn_zoom_factor,
     load_passive_tree_layout,
     tree_to_screen,
+    vision_to_canvas_transform,
 )
 from win_utils import WindowRectInfo, compute_anchored_position, is_poe2_window_match, is_window_foreground
 
@@ -424,6 +428,82 @@ Adds 28 to 55 Cold Damage
             is_window_foreground(poe2_hwnd, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=controller_hwnd)
         )
         self.assertFalse(is_window_foreground(0, allowed_hwnds=(quickbar_hwnd,), foreground_hwnd=poe2_hwnd))
+
+    def test_vision_to_canvas_transform_150_dpi(self) -> None:
+        # 150% DPI: POE2 물리 2582x1550 -> Qt 논리 캔버스 1721x1033, 비전 다운샘플 1024x615
+        cox, coy, ceff = vision_to_canvas_transform(
+            tf_origin_x=460.0,
+            tf_origin_y=270.0,
+            tf_px_per_tree=0.0655,
+            img_w=1024.0,
+            img_h=615.0,
+            canvas_w=1721.0,
+            canvas_h=1033.0,
+        )
+        rx = 1721.0 / 1024.0
+        ry = 1033.0 / 615.0
+        self.assertAlmostEqual(cox, 460.0 * rx, places=4)
+        self.assertAlmostEqual(coy, 270.0 * ry, places=4)
+        # tree_to_screen에 다시 넣었을 때 정확히 이미지 비율과 일치(1.5x 중복 확대 없음!)
+        sx, sy = tree_to_screen(1000.0, 0.0, cox, coy, ceff, 1033.0)
+        self.assertAlmostEqual(sx - cox, 1000.0 * 0.0655 * rx, places=3)
+
+    def test_is_point_on_passive_node_blocks_drag(self) -> None:
+        pts = {"50459": (500.0, 400.0), "56651": (620.0, 400.0)}
+        # 노드 반경 안 클릭 -> True (드래그 패닝 차단)
+        self.assertTrue(is_point_on_passive_node(508.0, 405.0, pts, hit_radius_px=18.0))
+        # 빈 배경 클릭 -> False (드래그 패닝 허용)
+        self.assertFalse(is_point_on_passive_node(560.0, 460.0, pts, hit_radius_px=18.0))
+
+    def test_compute_frame_diff_still_vs_moving(self) -> None:
+        import numpy as np
+
+        a = np.full((72, 144), 40, dtype=np.uint8)
+        b = a.copy()
+        # 정지 화면 -> 차이 0.0
+        self.assertAlmostEqual(compute_frame_diff(a, b), 0.0, places=5)
+        # 스크롤/줌으로 밝기 변화 -> threshold(1.8) 초과
+        b[10:50, 20:120] = 85
+        self.assertGreater(compute_frame_diff(a, b), 1.8)
+        # None 또는 크기 불일치 -> 999.0 (안전 재탐색 유도)
+        self.assertEqual(compute_frame_diff(None, b), 999.0)
+        self.assertEqual(compute_frame_diff(a, np.zeros((10, 10), dtype=np.uint8)), 999.0)
+
+    def test_still_frame_only_hide_while_moving_and_show_on_lock(self) -> None:
+        from types import SimpleNamespace
+        from PySide6 import QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        canvas = PassiveTreeOverlayCanvas(Path(__file__).resolve().parent / "data")
+        try:
+            canvas.resize(1280, 720)
+            canvas.show()
+            # 이동 시작 -> 즉시 숨김 상태 + 재정합 필요 + 배지 '화면 이동 중'
+            canvas._mark_moving(settle_ms=150)
+            self.assertTrue(canvas._is_moving)
+            self.assertTrue(canvas._needs_vision_relock)
+            self.assertIn("이동 중", canvas.quick_bar.lbl_lock_badge.text())
+
+            # 이동 중 도착한 비전 결과는 무시
+            fake_tf = SimpleNamespace(
+                origin_x=460.0,
+                origin_y=270.0,
+                px_per_tree=0.0708,
+                method="central_circle",
+                mean_error_px=1.2,
+            )
+            canvas._on_vision_ready(fake_tf, 1024.0, 615.0)
+            self.assertIsNone(canvas._last_vision_tf)
+
+            # 정지 후 비전 잠금 성공 -> 표시 준비 완료 + 자동정렬 ON 배지
+            canvas._is_moving = False
+            canvas._on_vision_ready(fake_tf, 1024.0, 615.0)
+            self.assertIsNotNone(canvas._last_vision_tf)
+            self.assertFalse(canvas._needs_vision_relock)
+            self.assertIn("자동정렬 ON", canvas.quick_bar.lbl_lock_badge.text())
+        finally:
+            canvas.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

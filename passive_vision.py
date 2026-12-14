@@ -234,6 +234,20 @@ class PassiveVisionTracker:
             minRadius=min_r,
             maxRadius=max_r,
         )
+        # 극단적 축소 외곽 화면에서 노드가 작고 어두우면 완화된 민감도로 1회 재검출
+        if circles is None or len(circles[0]) < 16:
+            circles2 = cv2.HoughCircles(
+                blur,
+                cv2.HOUGH_GRADIENT,
+                dp=1.2,
+                minDist=max(8, int(h * 0.015)),
+                param1=60,
+                param2=18,
+                minRadius=max(3, int(h * 0.005)),
+                maxRadius=max_r,
+            )
+            if circles2 is not None and (circles is None or len(circles2[0]) > len(circles[0])):
+                circles = circles2
         if circles is None:
             return np.zeros((0, 3), dtype=np.float64)
 

@@ -11,6 +11,7 @@ from win_utils import (
     WindowRectInfo,
     get_window_rect_physical,
     move_window_physical,
+    set_exclude_from_capture,
     set_window_click_through,
 )
 
@@ -401,6 +402,7 @@ class LiveStatusPill(QtWidgets.QWidget):
         hwnd = int(self.winId())
         if not self._click_through_applied:
             set_window_click_through(hwnd, True)
+            set_exclude_from_capture(hwnd, True)
             self._click_through_applied = True
 
         tx = int(poe_rect.left + 14)

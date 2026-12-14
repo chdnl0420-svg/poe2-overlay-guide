@@ -349,6 +349,25 @@ def apply_win32_window_icon(hwnd: int, ico_path: Path) -> bool:
         return False
 
 
+def set_exclude_from_capture(hwnd: int, exclude: bool = True) -> bool:
+    """Win32 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)로 화면 캡처에서 우리 오버레이를 투명 제외합니다.
+
+    사용자 눈에는 오버레이가 그대로 보이지만 QScreen.grabWindow()에는 순수 POE2 게임 화면만 찍힙니다.
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        fn = user32.SetWindowDisplayAffinity
+        fn.argtypes = [wintypes.HWND, wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        WDA_NONE = 0x00000000
+        WDA_EXCLUDEFROMCAPTURE = 0x00000011
+        return bool(fn(wintypes.HWND(int(hwnd)), WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE))
+    except Exception:
+        return False
+
+
 def set_window_click_through(hwnd: int, enabled: bool) -> bool:
     """Windows API로 창 클릭 통과(잠금) 모드를 전환합니다. 게임 입력을 방해하지 않습니다."""
     if not IS_WINDOWS or not hwnd:

@@ -18,6 +18,7 @@ from win_utils import (
     WindowRectInfo,
     get_window_rect_physical,
     move_window_physical,
+    set_exclude_from_capture,
     set_window_click_through,
     set_window_rect_physical,
 )
@@ -98,6 +99,71 @@ def learn_zoom_factor(
     return float(current_factor) * (1.0 - ema_alpha) + float(measured) * ema_alpha
 
 
+def vision_to_canvas_transform(
+    tf_origin_x: float,
+    tf_origin_y: float,
+    tf_px_per_tree: float,
+    img_w: float,
+    img_h: float,
+    canvas_w: float,
+    canvas_h: float,
+) -> Tuple[float, float, float]:
+    """비전 이미지 좌표(img_w x img_h)의 변환을 Qt 논리 캔버스(canvas_w x canvas_h) 좌표로 정확히 변환합니다.
+
+    150% DPI 등 고배율 환경에서도 scale이 1.5배 부풀려지지 않도록 canvas_w/img_w 비율을 적용합니다.
+    반환값: (canvas_origin_x, canvas_origin_y, canvas_eff_scale_1080p)
+    """
+    if img_w <= 0 or img_h <= 0 or canvas_w <= 0 or canvas_h <= 0:
+        return float(tf_origin_x), float(tf_origin_y), DEFAULT_SCALE
+    rx = float(canvas_w) / float(img_w)
+    ry = float(canvas_h) / float(img_h)
+    canvas_ox = float(tf_origin_x) * rx
+    canvas_oy = float(tf_origin_y) * ry
+    canvas_px_per_tree = float(tf_px_per_tree) * rx
+    canvas_eff_scale = canvas_px_per_tree * (1080.0 / float(canvas_h))
+    return canvas_ox, canvas_oy, canvas_eff_scale
+
+
+def is_point_on_passive_node(
+    cursor_x: float,
+    cursor_y: float,
+    screen_pts: Dict[str, Tuple[float, float]],
+    hit_radius_px: float = 18.0,
+) -> bool:
+    """좌클릭 시작 좌표가 투영된 패시브 노드 클릭 반경 안인지 판별합니다.
+
+    POE2에서는 노드 위에서 좌클릭 드래그 시 화면이 패닝되지 않으므로,
+    True이면 해당 드래그 동안 오버레이 pan 이동을 차단합니다.
+    """
+    r2 = float(hit_radius_px) * float(hit_radius_px)
+    cx, cy = float(cursor_x), float(cursor_y)
+    for nx, ny in screen_pts.values():
+        dx = cx - nx
+        dy = cy - ny
+        if dx * dx + dy * dy <= r2:
+            return True
+    return False
+
+
+def compute_frame_diff(prev_gray: Any, curr_gray: Any) -> float:
+    """두 다운샘플 그레이스케일 프레임 간의 평균 절댓값 픽셀 차이를 계산합니다.
+
+    화면이 정지해 있으면 ~0.0, 스크롤·패닝·줌 중이면 threshold(>1.8)를 크게 초과합니다.
+    """
+    if prev_gray is None or curr_gray is None:
+        return 999.0
+    try:
+        import numpy as np
+
+        a = np.asarray(prev_gray, dtype=np.float32)
+        b = np.asarray(curr_gray, dtype=np.float32)
+        if a.shape != b.shape or a.size == 0:
+            return 999.0
+        return float(np.mean(np.abs(a - b)))
+    except Exception:
+        return 999.0
+
+
 def compute_edge_scroll_delta(
     cursor_x: float,
     cursor_y: float,
@@ -174,6 +240,13 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
             "color: #93B4CC; font-family: 'Malgun Gothic'; font-size: 11px; border: none; background: transparent;"
         )
 
+        self.lbl_lock_badge = QtWidgets.QLabel("○ 화면 기준점 탐색 중")
+        self.lbl_lock_badge.setStyleSheet(
+            "color: #E0B05C; background-color: rgba(42, 32, 19, 210); "
+            "border: 1px solid #6E5327; border-radius: 6px; padding: 2px 7px; "
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold;"
+        )
+
         self._feedback_timer = QtCore.QTimer(self)
         self._feedback_timer.setSingleShot(True)
         self._feedback_timer.timeout.connect(self._reset_feedback)
@@ -181,17 +254,43 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
         self._chip_buttons: List[QtWidgets.QPushButton] = []
         self.set_nodes([], [], [])
 
+    def set_vision_locked(self, locked: bool, detail: str = "", moving: bool = False) -> None:
+        if moving:
+            self.lbl_lock_badge.setText("◌ 화면 이동 중")
+            self.lbl_lock_badge.setStyleSheet(
+                "color: #93B4CC; background-color: rgba(18, 28, 42, 215); "
+                "border: 1px solid #35506B; border-radius: 6px; padding: 2px 7px; "
+                "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold;"
+            )
+        elif locked:
+            txt = f"● 자동정렬 ON ({detail})" if detail else "● 자동정렬 ON"
+            self.lbl_lock_badge.setText(txt)
+            self.lbl_lock_badge.setStyleSheet(
+                "color: #34D399; background-color: rgba(15, 43, 36, 225); "
+                "border: 1px solid #1E5B4A; border-radius: 6px; padding: 2px 7px; "
+                "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold;"
+            )
+        else:
+            self.lbl_lock_badge.setText("○ 화면 기준점 탐색 중")
+            self.lbl_lock_badge.setStyleSheet(
+                "color: #E0B05C; background-color: rgba(42, 32, 19, 210); "
+                "border: 1px solid #6E5327; border-radius: 6px; padding: 2px 7px; "
+                "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold;"
+            )
+        self.bar.adjustSize()
+        self.adjustSize()
+
     def set_nodes(
         self,
         next_names: List[str],
         remove_names: List[str],
         add_names: List[str],
     ) -> None:
-        # 기존 위젯 정리 (lbl_feedback은 유지)
+        # 기존 위젯 정리 (lbl_feedback, lbl_lock_badge는 유지)
         while self.bar_layout.count():
             item = self.bar_layout.takeAt(0)
             w = item.widget()
-            if w and w is not self.lbl_feedback:
+            if w and w not in (self.lbl_feedback, self.lbl_lock_badge):
                 w.deleteLater()
         self._chip_buttons.clear()
 
@@ -251,6 +350,7 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
         self.bar_layout.addWidget(btn_reset)
 
         self.bar_layout.addWidget(self.lbl_feedback)
+        self.bar_layout.addWidget(self.lbl_lock_badge)
         self.bar.adjustSize()
         self.adjustSize()
 
@@ -663,7 +763,16 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vision_tracker: Any = None
         self._vision_busy: bool = False
         self._vision_status_text: str = ""
+        # 정지 시에만 비전 정합 후 표시 (이동·스크롤·줌 중에는 즉시 숨김)
+        self._is_moving: bool = False
+        self._needs_vision_relock: bool = True
+        self._last_small_gray: Any = None
+        self._last_diff_check_ts: float = 0.0
+        self._frame_diff_threshold: float = 1.8
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
+        self._prev_lbtn_down: bool = False
+        self._drag_blocked_on_node: bool = False
+        self._last_screen_pts: Dict[str, Tuple[float, float]] = {}
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_sync_ts: float = time.monotonic()
         self._wheel_listener = _ReadOnlyWheelListener()
@@ -687,17 +796,17 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
         self._pulse_timer = QtCore.QTimer(self)
         self._pulse_timer.timeout.connect(self._tick_pulse)
-        self._pulse_timer.start(60)
+        self._pulse_timer.start(80)
 
-        # 16ms(~60fps) 실시간 드래그 패닝 + 휠 줌 보간 타이머
+        # 이동/스크롤/줌/프레임 변화 감지 타이머 (40ms 입력 체크 + 90ms 프레임 차분)
         self._sync_timer = QtCore.QTimer(self)
-        self._sync_timer.timeout.connect(self._poll_live_pan_and_zoom)
-        self._sync_timer.start(16)
+        self._sync_timer.timeout.connect(self._poll_motion_and_settle)
+        self._sync_timer.start(40)
 
-        # 260ms 주기 화면 기반 비전 자동 정렬 타이머 (중앙 원형 + 별자리 매칭)
-        self._vision_timer = QtCore.QTimer(self)
-        self._vision_timer.timeout.connect(self._trigger_vision_sync)
-        self._vision_timer.start(260)
+        # 화면 정지 후 150ms 안정화 시 비전 정합 1회 실행 타이머
+        self._settle_timer = QtCore.QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._on_motion_settled)
 
     def _setup_window(self) -> None:
         self.setWindowTitle("POE2 패시브 트리 투명 오버레이")
@@ -851,7 +960,14 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._live_pan_y = 0.0
         self._live_zoom_mul = 1.0
         self._pan_last_cursor = None
+        self._last_vision_tf = None
+        self._is_moving = False
+        self._needs_vision_relock = True
+        self._last_small_gray = None
+        self.quick_bar.set_vision_locked(False)
         self.update()
+        if self.isVisible() and not self.calibration_mode:
+            self._settle_timer.start(60)
 
     def open_overlay(self, poe_rect: Optional[WindowRectInfo], calibrate: bool = False) -> None:
         was_visible = self.isVisible()
@@ -865,20 +981,31 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._last_vision_scale = None
             self._last_vision_tf = None
             self._vision_status_text = ""
+            self._is_moving = False
+            self._needs_vision_relock = True
+            self._last_small_gray = None
+            self._last_diff_check_ts = 0.0
             self._pan_last_cursor = None
             self._last_sync_ts = time.monotonic()
             self._wheel_listener.drain()
             self._wheel_listener.start()
-            QtCore.QTimer.singleShot(80, self._trigger_vision_sync)
+            self._settle_timer.start(100)
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
+        set_exclude_from_capture(int(self.winId()), True)
+        self.quick_bar.set_vision_locked(False)
         self.quick_bar.show()
+        set_exclude_from_capture(int(self.quick_bar.winId()), True)
         self.quick_bar.sync_position(poe_rect)
 
     def close_overlay(self) -> None:
         self.calibration_mode = False
         self.cal_bar.setVisible(False)
+        self._settle_timer.stop()
+        self._is_moving = False
+        self._needs_vision_relock = True
+        self._last_small_gray = None
         self._pan_last_cursor = None
         self._wheel_listener.drain()
         self.quick_bar.hide()
@@ -920,101 +1047,147 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.update()
 
     def _tick_pulse(self) -> None:
-        if self.isVisible():
-            self._pulse_phase = (self._pulse_phase + 0.14) % (2.0 * math.pi)
+        if self.isVisible() and not self._is_moving and (self._last_vision_tf is not None or self.calibration_mode):
+            self._pulse_phase = (self._pulse_phase + 0.16) % (2.0 * math.pi)
             self.update()
 
-    def _poll_live_pan_and_zoom(self) -> None:
-        """60fps 주기로 POE2 패시브 창의 좌클릭 드래그 패닝·가장자리 스크롤·커서 중심 휠 줌을 동기화합니다."""
+    def _mark_moving(self, settle_ms: int = 150) -> None:
+        """화면 이동·스크롤·줌 감지 시 즉시 테두리를 숨기고 정지 안정화 타이머를 리셋합니다."""
+        was_moving = self._is_moving
+        self._is_moving = True
+        self._needs_vision_relock = True
+        self._settle_timer.start(settle_ms)
+        if not was_moving:
+            self.quick_bar.set_vision_locked(False, moving=True)
+            self.update()
+
+    def _on_motion_settled(self) -> None:
+        """화면 이동이 완전히 멈춘 직후(150ms 안정화) 비전 정합을 1회 실행합니다."""
+        self._is_moving = False
+        if not self.isVisible() or self.calibration_mode:
+            return
+        if self._needs_vision_relock:
+            self._trigger_vision_sync()
+
+    def _capture_small_gray(self, poe_rect: WindowRectInfo) -> Optional[Any]:
+        """프레임 차분(화면 이동 여부) 판별용 초경량 160x90 그레이스케일 캡처."""
+        try:
+            import cv2
+            import numpy as np
+
+            screens = QtGui.QGuiApplication.screens()
+            if not screens:
+                return None
+            best_scr = QtGui.QGuiApplication.primaryScreen() or screens[0]
+            cx = (poe_rect.left + poe_rect.right) // 2
+            cy = (poe_rect.top + poe_rect.bottom) // 2
+            for scr in screens:
+                dpr = scr.devicePixelRatio()
+                g = scr.geometry()
+                if g.left() <= cx <= g.left() + int(round(g.width() * dpr)) and g.top() <= cy <= g.top() + int(
+                    round(g.height() * dpr)
+                ):
+                    best_scr = scr
+                    break
+            dpr = best_scr.devicePixelRatio()
+            sg = best_scr.geometry()
+            lx = int(round((poe_rect.left - sg.left()) / dpr))
+            ly = int(round((poe_rect.top - sg.top()) / dpr))
+            lw = max(10, int(round(poe_rect.width / dpr)))
+            lh = max(10, int(round(poe_rect.height / dpr)))
+            pm = best_scr.grabWindow(0, lx, ly, lw, lh)
+            if pm.isNull():
+                return None
+            qimg = pm.toImage().convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+            qw, qh = qimg.width(), qimg.height()
+            bpl = qimg.bytesPerLine()
+            raw = np.frombuffer(qimg.constBits(), dtype=np.uint8).reshape((qh, bpl))
+            rgba = raw[:, : qw * 4].reshape((qh, qw, 4))
+            small = cv2.resize(rgba, (160, 90), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_RGBA2GRAY)
+            # 상단 UI 배너(10%)와 하단 바(8%)를 제외하고 패시브 트리 영역만 비교
+            return gray[10:82, 8:152].copy()
+        except Exception:
+            return None
+
+    def _poll_motion_and_settle(self) -> None:
+        """이동·스크롤·줌·프레임 변화를 감지해 이동 중엔 숨기고, 정지 시에만 1회 비전 정합을 수행합니다."""
         now = time.monotonic()
-        dt_sec = min(0.05, max(0.001, now - self._last_sync_ts))
         self._last_sync_ts = now
 
-        if not IS_WINDOWS or not self.isVisible() or self.calibration_mode:
+        if not self.isVisible() or self.calibration_mode:
             self._pan_last_cursor = None
             self._wheel_listener.drain()
             return
 
-        phys = get_window_rect_physical(int(self.winId()))
-        if phys is None:
-            return
-        cl, ct, cr, cb = phys
+        phys = get_window_rect_physical(int(self.winId())) if IS_WINDOWS else None
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        changed = False
+        moving_detected = False
 
-        # 1) 좌클릭 드래그 패닝 & 화면 가장자리 스크롤(Edge Panning)
-        try:
-            user32 = ctypes.windll.user32
-            lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-            pt = wintypes.POINT()
-            has_cursor = bool(user32.GetCursorPos(ctypes.byref(pt)))
-            if lbtn_down and has_cursor:
-                px, py = int(pt.x), int(pt.y)
-                if cl <= px <= cr and ct <= py <= cb:
-                    if self._pan_last_cursor is not None:
-                        dx = px - self._pan_last_cursor[0]
-                        dy = py - self._pan_last_cursor[1]
-                        if dx != 0 or dy != 0:
-                            self._live_pan_x += dx / dpr
-                            self._live_pan_y += dy / dpr
-                            changed = True
-                    self._pan_last_cursor = (px, py)
+        # 1) 마우스 드래그 / 가장자리 스크롤 / 휠 줌 감지
+        if IS_WINDOWS and phys is not None:
+            cl, ct, cr, cb = phys
+            try:
+                user32 = ctypes.windll.user32
+                lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                pt = wintypes.POINT()
+                has_cursor = bool(user32.GetCursorPos(ctypes.byref(pt)))
+                if lbtn_down and has_cursor:
+                    px, py = int(pt.x), int(pt.y)
+                    if cl <= px <= cr and ct <= py <= cb:
+                        if not self._prev_lbtn_down:
+                            local_cx = (px - cl) / dpr
+                            local_cy = (py - ct) / dpr
+                            eff_s = max(0.05, self.scale * self._live_zoom_mul)
+                            hit_r = max(14.0, min(32.0, 48.0 * eff_s * (self.height() / 1080.0)))
+                            self._drag_blocked_on_node = is_point_on_passive_node(
+                                local_cx, local_cy, self._last_screen_pts, hit_radius_px=hit_r
+                            )
+                        if not self._drag_blocked_on_node and self._pan_last_cursor is not None:
+                            if px != self._pan_last_cursor[0] or py != self._pan_last_cursor[1]:
+                                moving_detected = True
+                        self._pan_last_cursor = (px, py)
+                    else:
+                        self._pan_last_cursor = None
                 else:
                     self._pan_last_cursor = None
-            else:
+                    self._drag_blocked_on_node = False
+                    if has_cursor and self._last_poe_rect is not None and not self._last_poe_rect.is_minimized:
+                        fg_hwnd = int(user32.GetForegroundWindow())
+                        if fg_hwnd == int(self._last_poe_rect.hwnd):
+                            edx, edy = compute_edge_scroll_delta(int(pt.x), int(pt.y), self._last_poe_rect, 0.04)
+                            if edx != 0.0 or edy != 0.0:
+                                moving_detected = True
+                self._prev_lbtn_down = lbtn_down
+            except Exception:
                 self._pan_last_cursor = None
-                if has_cursor and self._last_poe_rect is not None and not self._last_poe_rect.is_minimized:
-                    fg_hwnd = int(user32.GetForegroundWindow())
-                    if fg_hwnd == int(self._last_poe_rect.hwnd):
-                        edx, edy = compute_edge_scroll_delta(
-                            int(pt.x),
-                            int(pt.y),
-                            self._last_poe_rect,
-                            dt_sec,
-                        )
-                        if edx != 0.0 or edy != 0.0:
-                            self._live_pan_x += edx / dpr
-                            self._live_pan_y += edy / dpr
-                            changed = True
-        except Exception:
-            self._pan_last_cursor = None
+                self._prev_lbtn_down = False
+                self._drag_blocked_on_node = False
 
-        # 2) 커서 중심 마우스 휠 줌 1:1 동기화
-        wheel_events = self._wheel_listener.drain()
-        if wheel_events:
-            base_ox = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx
-            base_oy = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy
-            eff_ox = base_ox + self._live_pan_x
-            eff_oy = base_oy + self._live_pan_y
-            eff_scale = max(0.05, self.scale * self._live_zoom_mul)
-
+            wheel_events = self._wheel_listener.drain()
             for wx, wy, steps in wheel_events:
-                if cl <= wx <= cr and ct <= wy <= cb:
-                    cx = (wx - cl) / dpr
-                    cy = (wy - ct) / dpr
-                    prev_s_step = eff_scale
-                    eff_ox, eff_oy, eff_scale = apply_cursor_zoom(
-                        eff_ox,
-                        eff_oy,
-                        eff_scale,
-                        cx,
-                        cy,
-                        steps,
-                        zoom_factor=self.zoom_factor,
-                        min_scale=self.min_scale,
-                        max_scale=self.max_scale,
-                    )
+                if cl <= wx <= cr and ct <= wy <= cb and steps != 0:
                     self._raw_ticks_since_vision += steps
-                    if abs(eff_scale - prev_s_step) > 1e-6:
-                        self._ticks_since_vision += steps
-                        changed = True
+                    self._ticks_since_vision += steps
+                    moving_detected = True
+        else:
+            self._wheel_listener.drain()
 
-            self._live_pan_x = eff_ox - base_ox
-            self._live_pan_y = eff_oy - base_oy
-            self._live_zoom_mul = eff_scale / max(0.01, self.scale)
+        # 2) 경량 프레임 차분 체크 (90ms 주기 — 키보드/관성 스크롤 등 모든 실제 화면 변화 감지)
+        if not moving_detected and (now - self._last_diff_check_ts) >= 0.09:
+            self._last_diff_check_ts = now
+            poe = self._last_poe_rect
+            if poe is not None and not poe.is_minimized:
+                curr_gray = self._capture_small_gray(poe)
+                if curr_gray is not None:
+                    if self._last_small_gray is not None:
+                        diff = compute_frame_diff(self._last_small_gray, curr_gray)
+                        if diff > self._frame_diff_threshold:
+                            moving_detected = True
+                    self._last_small_gray = curr_gray
 
-        if changed:
-            self.update()
+        if moving_detected:
+            self._mark_moving(settle_ms=150)
 
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
@@ -1047,25 +1220,21 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 return None
             qimg = pm.toImage().convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
             qw, qh = qimg.width(), qimg.height()
+            bpl = qimg.bytesPerLine()
             ptr = qimg.constBits()
-            arr = np.frombuffer(ptr, dtype=np.uint8).reshape((qh, qw, 4))
-            bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-            # 속도 최적화를 위해 가로 최대 1024px로 다운샘플
+            raw = np.frombuffer(ptr, dtype=np.uint8).reshape((qh, bpl))
+            rgba = raw[:, : qw * 4].reshape((qh, qw, 4)).copy()
+            bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
             if qw > 1024:
                 ds = 1024.0 / float(qw)
                 bgr = cv2.resize(bgr, (1024, max(64, int(round(qh * ds)))), interpolation=cv2.INTER_AREA)
             bh, bw = bgr.shape[:2]
-            scale_x = float(self.width()) / float(bw)
-            scale_y = float(self.height()) / float(bh)
-            return bgr, scale_x, scale_y
+            return bgr, float(bw), float(bh)
         except Exception:
             return None
 
     def _trigger_vision_sync(self) -> None:
-        if not self.isVisible() or self.calibration_mode or self._vision_busy:
-            return
-        if self._pan_last_cursor is not None:
-            # 사용자가 현재 드래그 중일 때는 60fps 패닝에 맡김
+        if not self.isVisible() or self.calibration_mode or self._vision_busy or self._is_moving:
             return
         poe = self._last_poe_rect
         if poe is None or poe.is_minimized:
@@ -1073,7 +1242,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         cap = self._capture_poe_bgr(poe)
         if cap is None:
             return
-        bgr, sx, sy = cap
+        bgr, img_w, img_h = cap
         self._vision_busy = True
         prior = self._last_vision_tf
 
@@ -1084,25 +1253,36 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
                     self._vision_tracker = PassiveVisionTracker(self.data_dir)
                 tf = self._vision_tracker.estimate_transform(bgr, prior=prior)
-                self._vision_ready.emit(tf, sx, sy)
+                self._vision_ready.emit(tf, img_w, img_h)
             except Exception:
-                self._vision_ready.emit(None, sx, sy)
+                self._vision_ready.emit(None, img_w, img_h)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_vision_ready(self, tf: Any, cap_sx: float, cap_sy: float) -> None:
+    def _on_vision_ready(self, tf: Any, img_w: float, img_h: float) -> None:
         self._vision_busy = False
-        if tf is None or not self.isVisible() or self.calibration_mode:
+        if not self.isVisible() or self.calibration_mode or self._is_moving:
             return
-        if self._pan_last_cursor is not None:
+        if tf is None:
+            # 정지 화면에서 잠금 실패 시 허공에 헛그리지 않도록 이전 잠금도 해제하고 600ms 후 1회 재시도
+            self._last_vision_tf = None
+            self.quick_bar.set_vision_locked(False)
+            self.update()
+            if self._needs_vision_relock and not self._settle_timer.isActive():
+                self._settle_timer.start(600)
             return
 
+        self._needs_vision_relock = False
         self._last_vision_tf = tf
-        canvas_ox = float(tf.origin_x) * cap_sx
-        canvas_oy = float(tf.origin_y) * cap_sy
-        canvas_px_per_tree = float(tf.px_per_tree) * ((cap_sx + cap_sy) * 0.5)
-        poe_h = max(200.0, float(self.height()))
-        new_eff_scale = canvas_px_per_tree * (1080.0 / poe_h)
+        canvas_ox, canvas_oy, new_eff_scale = vision_to_canvas_transform(
+            tf.origin_x,
+            tf.origin_y,
+            tf.px_per_tree,
+            img_w,
+            img_h,
+            float(self.width()),
+            float(self.height()),
+        )
 
         # 1) 비전 기반 최소/최대 줌 경계 자동 학습 (휠을 더 돌렸는데 실제 스케일이 안 변하면 한계로 기록)
         if self._last_vision_scale is not None and abs(self._raw_ticks_since_vision) >= 1.0:
@@ -1139,7 +1319,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._live_zoom_mul = new_eff_scale / max(0.01, self.scale)
 
         m_label = "중앙원" if getattr(tf, "method", "") == "central_circle" else "별자리"
-        self._vision_status_text = f"🎯 비전 잠금({m_label} · 오차 {getattr(tf, 'mean_error_px', 0.0):.1f}px · 휠 {self.zoom_factor:.2f}x)"
+        err_px = float(getattr(tf, "mean_error_px", 0.0))
+        self._vision_status_text = f"🎯 비전 잠금({m_label} · 오차 {err_px:.1f}px · 휠 {self.zoom_factor:.2f}x)"
+        self.quick_bar.set_vision_locked(True, f"{m_label} {err_px:.1f}px")
         self.update()
 
     # ── 마우스 정렬 제어 (calibration_mode ON일 때만 수신) ────────
@@ -1177,7 +1359,17 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             return
         super().wheelEvent(event)
 
-    # ── 투명 캔버스 렌더링 ─────────────────────────────────────────
+    # ── 투명 캔버스 렌더링 (경로 선 없음 · 찍을 노드 아이콘 정교한 테두리 링만 표시) ──
+    @staticmethod
+    def _node_icon_radius(kind: str, px_per_tree: float) -> float:
+        """POE2 실제 인게임 노드 아이콘 외곽선 반지름(px)을 노드 종류·현재 스케일에 맞춰 계산합니다."""
+        k = (kind or "small").lower()
+        if k in ("keystone", "start", "origin"):
+            return max(7.0, 96.0 * px_per_tree)
+        if k in ("notable", "jewel"):
+            return max(5.5, 76.0 * px_per_tree)
+        return max(3.6, 50.0 * px_per_tree)
+
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
@@ -1187,123 +1379,116 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             pen_border = QtGui.QPen(QtGui.QColor(95, 211, 255, 200), 2, QtCore.Qt.PenStyle.DashLine)
             painter.setPen(pen_border)
             painter.drawRect(self.rect().adjusted(2, 2, -2, -2))
+        elif self._is_moving or self._last_vision_tf is None:
+            # 이동·스크롤·줌 중이거나 비전 정합이 아직 잠금되지 않았을 때는 아무것도 그리지 않음!
+            if self._last_vision_tf is None:
+                self._last_screen_pts = {}
+            return
 
         origin_x = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx + self._live_pan_x
         origin_y = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy + self._live_pan_y
         eff_scale = max(0.05, self.scale * self._live_zoom_mul)
         poe_h = max(200.0, float(self.height()))
+        px_per_tree = eff_scale * (poe_h / 1080.0)
 
         nodes: Dict[str, Dict[str, Any]] = self.layout_data.get("nodes", {})
-        edges: List[Tuple[str, str]] = self.layout_data.get("edges", [])
 
-        # 화면 좌표 미리 계산 (뷰포트 밖 노드 빠른 판별)
+        # 화면 좌표 계산 (드래그 노드 히트 테스트용 + 빌드 대상 노드 선별)
         vw, vh = float(self.width()), float(self.height())
-        margin = 60.0
+        margin = 48.0
+        target_ids = self.taken_ids | self.next_ids | self.remove_ids | self.add_ids
         screen_pts: Dict[str, Tuple[float, float]] = {}
-        in_view: set[str] = set()
+        target_in_view: List[str] = []
+
         for nid, nd in nodes.items():
             sx, sy = tree_to_screen(nd["rx"], nd["ry"], origin_x, origin_y, eff_scale, poe_h)
-            screen_pts[nid] = (sx, sy)
             if -margin <= sx <= vw + margin and -margin <= sy <= vh + margin:
-                in_view.add(nid)
-
-        # 1) 연결선 그리기 (둘 다 화면 밖이면 스킵)
-        for a, b in edges:
-            if a not in screen_pts or b not in screen_pts:
-                continue
-            if a not in in_view and b not in in_view:
-                continue
-            p1 = QtCore.QPointF(*screen_pts[a])
-            p2 = QtCore.QPointF(*screen_pts[b])
-
-            if a in self.remove_ids or b in self.remove_ids:
-                pen = QtGui.QPen(QtGui.QColor(255, 93, 115, 225), 3.0, QtCore.Qt.PenStyle.DashLine)
-                painter.setPen(pen)
-                painter.drawLine(p1, p2)
-            elif a in self.add_ids or b in self.add_ids:
-                painter.setPen(QtGui.QPen(QtGui.QColor(76, 224, 179, 90), 8.0))
-                painter.drawLine(p1, p2)
-                painter.setPen(QtGui.QPen(QtGui.QColor(92, 242, 196, 240), 3.0))
-                painter.drawLine(p1, p2)
-            elif a in self.next_ids or b in self.next_ids:
-                painter.setPen(QtGui.QPen(QtGui.QColor(95, 211, 255, 90), 8.0))
-                painter.drawLine(p1, p2)
-                painter.setPen(QtGui.QPen(QtGui.QColor(126, 224, 255, 245), 3.2))
-                painter.drawLine(p1, p2)
-            elif a in self.taken_ids and b in self.taken_ids:
-                painter.setPen(QtGui.QPen(QtGui.QColor(68, 196, 214, 165), 2.6))
-                painter.drawLine(p1, p2)
-            elif self.show_bg_tree:
-                painter.setPen(QtGui.QPen(QtGui.QColor(150, 185, 220, 55), 1.4))
-                painter.drawLine(p1, p2)
+                screen_pts[nid] = (sx, sy)
+                if nid in target_ids:
+                    target_in_view.append(nid)
+        self._last_screen_pts = screen_pts
 
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
-        font_lbl = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_lbl = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
         painter.setFont(font_lbl)
+        placed_label_rects: List[QtCore.QRectF] = []
 
-        # 2) 노드 그리기 (화면 안쪽만 렌더링)
-        for nid, nd in nodes.items():
-            if nid not in in_view:
-                continue
+        def _draw_non_overlapping_label(cx: float, cy: float, text: str, fg: QtGui.QColor) -> None:
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(text)
+            th = fm.height()
+            rect = QtCore.QRectF(cx - tw / 2.0 - 7, cy - th / 2.0 - 2, tw + 14, th + 4)
+            if any(rect.intersects(r) for r in placed_label_rects):
+                return
+            placed_label_rects.append(rect)
+            painter.setBrush(QtGui.QColor(9, 14, 24, 215))
+            painter.setPen(QtGui.QPen(fg, 1.1))
+            painter.drawRoundedRect(rect, 4, 4)
+            painter.setPen(fg)
+            painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, text)
+
+        # 찍어야 할 빌드 패시브 노드 아이콘에만 정교한 이중 테두리 링 표시 (연결선·배경 점 없음!)
+        # 링과 라벨을 분리해 라벨이 링에 잘리지 않게 최상단에 배치
+        pending_labels: List[Tuple[float, float, str, QtGui.QColor]] = []
+        pen_scale = max(0.65, min(1.25, px_per_tree / 0.14))
+        w_glow = 3.8 * pen_scale
+        w_ring = 1.9 * pen_scale
+        r_pad = 1.6 * pen_scale
+
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        for nid in target_in_view:
+            nd = nodes[nid]
             sx, sy = screen_pts[nid]
             pt = QtCore.QPointF(sx, sy)
+            kind = str(nd.get("kind", "small")).lower()
+            is_big = kind in ("notable", "keystone", "jewel")
+            r = self._node_icon_radius(kind, px_per_tree)
             name_ko = nd.get("name_ko", nid)
 
             if nid in self.remove_ids:
-                painter.setBrush(QtGui.QColor(60, 18, 28, 215))
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 93, 115, 245), 2.5, QtCore.Qt.PenStyle.DashLine))
-                painter.drawEllipse(pt, 14, 14)
-                # X 마크
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 130, 145, 255), 2.6))
-                painter.drawLine(QtCore.QPointF(sx - 5, sy - 5), QtCore.QPointF(sx + 5, sy + 5))
-                painter.drawLine(QtCore.QPointF(sx + 5, sy - 5), QtCore.QPointF(sx - 5, sy + 5))
-                self._draw_label_pill(painter, sx, sy - 22, f"✕ 빼기: {name_ko}", QtGui.QColor(255, 125, 142))
+                # 리스펙 빼야 할 노드: 붉은색(#EF4444) 이중 점선 테두리 링
+                painter.setPen(QtGui.QPen(QtGui.QColor(239, 68, 68, 95), w_glow))
+                painter.drawEllipse(pt, r + r_pad, r + r_pad)
+                painter.setPen(QtGui.QPen(QtGui.QColor(239, 68, 68, 245), w_ring, QtCore.Qt.PenStyle.DashLine))
+                painter.drawEllipse(pt, r, r)
+                if is_big:
+                    pending_labels.append((sx, sy - r - 13, f"✕ {name_ko}", QtGui.QColor("#FCA5A5")))
 
             elif nid in self.add_ids:
-                r_pulse = 15 + 5 * pulse
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.setPen(QtGui.QPen(QtGui.QColor(76, 224, 179, int(110 + 110 * pulse)), 2.5))
-                painter.drawEllipse(pt, r_pulse, r_pulse)
-                painter.setBrush(QtGui.QColor(16, 52, 46, 225))
-                painter.setPen(QtGui.QPen(QtGui.QColor(92, 242, 196, 250), 2.5))
-                painter.drawEllipse(pt, 12, 12)
-                # + 마크
-                painter.setPen(QtGui.QPen(QtGui.QColor(220, 255, 245, 255), 2.4))
-                painter.drawLine(QtCore.QPointF(sx - 5, sy), QtCore.QPointF(sx + 5, sy))
-                painter.drawLine(QtCore.QPointF(sx, sy - 5), QtCore.QPointF(sx, sy + 5))
-                self._draw_label_pill(painter, sx, sy - 22, f"+ 새로찍기: {name_ko}", QtGui.QColor(92, 242, 196))
+                # 리스펙 새로 찍을 노드: 민트(#34D399) 이중 글로우 테두리 링
+                painter.setPen(QtGui.QPen(QtGui.QColor(52, 211, 153, int(90 + 70 * pulse)), w_glow))
+                painter.drawEllipse(pt, r + r_pad, r + r_pad)
+                painter.setPen(QtGui.QPen(QtGui.QColor(52, 211, 153, 245), w_ring))
+                painter.drawEllipse(pt, r, r)
+                if is_big:
+                    pending_labels.append((sx, sy - r - 13, f"+ {name_ko}", QtGui.QColor("#6EE7B7")))
 
-            elif nid in self.next_ids:
-                r_pulse = 15 + 6 * pulse
-                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.setPen(QtGui.QPen(QtGui.QColor(95, 211, 255, int(110 + 120 * pulse)), 2.8))
-                painter.drawEllipse(pt, r_pulse, r_pulse)
-                painter.setBrush(QtGui.QColor(18, 44, 68, 225))
-                painter.setPen(QtGui.QPen(QtGui.QColor(126, 224, 255, 255), 2.6))
-                painter.drawEllipse(pt, 11, 11)
-                self._draw_label_pill(painter, sx, sy - 22, f"★ {name_ko}", QtGui.QColor(126, 224, 255))
+            elif nid in self.next_ids or is_big:
+                # 핵심 노터블/키스톤 또는 다음 찍을 노드: 골드+시안 이중 글로우 테두리 링
+                outer_c = QtGui.QColor(224, 176, 92, int(95 + 85 * pulse)) if is_big else QtGui.QColor(56, 189, 248, int(95 + 85 * pulse))
+                inner_c = QtGui.QColor("#F2D27A") if is_big else QtGui.QColor("#5FD3FF")
+                painter.setPen(QtGui.QPen(outer_c, w_glow * 1.08))
+                painter.drawEllipse(pt, r + r_pad * 1.1, r + r_pad * 1.1)
+                painter.setPen(QtGui.QPen(inner_c, w_ring))
+                painter.drawEllipse(pt, r, r)
+                if nid in self.next_ids:
+                    pending_labels.append((sx, sy - r - 13, f"★ {name_ko}", inner_c))
 
             elif nid in self.taken_ids:
-                painter.setBrush(QtGui.QColor(24, 66, 82, 200))
-                painter.setPen(QtGui.QPen(QtGui.QColor(92, 212, 226, 210), 2.0))
-                painter.drawEllipse(pt, 9, 9)
-                if self.calibration_mode and nd.get("kind") == "origin":
-                    self._draw_label_pill(painter, sx, sy + 24, "★ 레인저 시작점 (원점)", QtGui.QColor(242, 210, 122))
+                # 빌드 소노드(small): 실제 아이콘 외곽선에 딱 맞는 얇고 선명한 시안(#38BDF8) 이중 링
+                if kind in ("start", "origin"):
+                    if self.calibration_mode:
+                        painter.setPen(QtGui.QPen(QtGui.QColor("#E0B05C"), w_ring))
+                        painter.drawEllipse(pt, r, r)
+                        pending_labels.append((sx, sy + r + 14, "★ 레인저 시작점", QtGui.QColor("#E0B05C")))
+                    continue
+                painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 80), w_glow * 0.85))
+                painter.drawEllipse(pt, r + r_pad * 0.8, r + r_pad * 0.8)
+                painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 235), w_ring * 0.9))
+                painter.drawEllipse(pt, r, r)
 
-            elif self.show_bg_tree:
-                painter.setBrush(QtGui.QColor(120, 155, 195, 70))
-                painter.setPen(QtCore.Qt.PenStyle.NoPen)
-                painter.drawEllipse(pt, 4.5, 4.5)
-
-        # 상단 클릭통과 안내 배지 (정렬 모드가 아닐 때)
-        if not self.calibration_mode:
-            v_tag = f" · {self._vision_status_text}" if self._vision_status_text else ""
-            top_txt = f"❄️ 패시브 가이드 활성{v_tag} · Alt+P: 미세조정"
-            self._draw_label_pill(painter, self.width() / 2.0, 26.0, top_txt, QtGui.QColor(150, 232, 255))
-
-        # 하단 소형 범례 배지
-        legend_txt = f"🗺️ {self.stage_title or '패시브 가이드'}  |  Alt+P: 드래그·휠 미세조정  |  패시브 창 닫으면 자동 숨김"
-        self._draw_label_pill(painter, self.width() / 2.0, self.height() - 28, legend_txt, QtGui.QColor(168, 226, 255))
+        for lx, ly, ltxt, lfg in pending_labels:
+            _draw_non_overlapping_label(lx, ly, ltxt, lfg)
 
     def _draw_label_pill(
         self,
