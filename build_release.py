@@ -149,6 +149,7 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
         "--clean",
         "--onefile",
         "--windowed",
+        "--uac-admin",
         "--name",
         "Poe2GuideSetup",
     ]

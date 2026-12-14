@@ -465,6 +465,7 @@ def load_user_state() -> Dict[str, Any]:
         "show_zone_tutorial": True,
         "show_passive_overlay": True,
         "show_item_toast": True,
+        "show_status_pill": True,
     }
     if not STATE_FILE.exists():
         return defaults

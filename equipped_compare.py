@@ -337,3 +337,75 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             poe_rect=poe_rect,
             duration_ms=duration_ms,
         )
+
+
+class LiveStatusPill(QtWidgets.QWidget):
+    """POE2 게임 화면 좌측 상단 안쪽에 뜨는 초슬림 반투명 클릭통과 상태 배지."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.pill = QtWidgets.QFrame(self)
+        self.pill.setFixedHeight(28)
+        self.pill.setStyleSheet(
+            "QFrame { background-color: rgba(11, 16, 24, 195); "
+            "border: 1px solid rgba(56, 189, 248, 170); border-radius: 14px; }"
+        )
+        lay = QtWidgets.QHBoxLayout(self.pill)
+        lay.setContentsMargins(10, 0, 12, 0)
+        lay.setSpacing(6)
+
+        self.lbl_dot = QtWidgets.QLabel("●")
+        self.lbl_dot.setStyleSheet(
+            "color: #34D399; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_dot, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        self.lbl_text = QtWidgets.QLabel("가이드 ON")
+        self.lbl_text.setStyleSheet(
+            "color: #E6F4FF; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_text, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        outer.addWidget(self.pill)
+        self._last_text: str = ""
+        self._last_pos: Optional[tuple[int, int]] = None
+        self._click_through_applied: bool = False
+
+    def update_status(self, text: str, poe_rect: Optional[WindowRectInfo]) -> None:
+        if not poe_rect or poe_rect.is_minimized or poe_rect.width < 200 or poe_rect.height < 120:
+            if self.isVisible():
+                self.hide()
+            return
+
+        if text != self._last_text:
+            self._last_text = text
+            self.lbl_text.setText(text)
+            self.pill.adjustSize()
+            self.adjustSize()
+
+        if not self.isVisible():
+            self.show()
+            self._click_through_applied = False
+
+        hwnd = int(self.winId())
+        if not self._click_through_applied:
+            set_window_click_through(hwnd, True)
+            self._click_through_applied = True
+
+        tx = int(poe_rect.left + 14)
+        ty = int(poe_rect.top + 38)
+        if self._last_pos != (tx, ty):
+            self._last_pos = (tx, ty)
+            if not move_window_physical(hwnd, tx, ty):
+                self.move(tx, ty)

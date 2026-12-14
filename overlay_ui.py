@@ -17,6 +17,7 @@ import build_importer
 from clipboard_eval import ItemClipboardEvaluator, ItemEvaluation
 from data_loader import GuideDataStore, load_user_state, save_user_state
 from equipped_compare import (
+    LiveStatusPill,
     TutorialGuideBanner,
     UpgradeToastBanner,
     compare_with_equipped,
@@ -421,6 +422,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial", True))
         self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
+        self.show_status_pill: bool = bool(self.user_state.get("show_status_pill", True))
 
         self._last_clipboard_text: str = ""
         self._clipboard_enabled: bool = True
@@ -445,6 +447,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_canvas.calibration_saved.connect(self._on_passive_cal_saved)
         self.toast_banner = UpgradeToastBanner()
         self.tutorial_banner = TutorialGuideBanner()
+        self.status_pill = LiveStatusPill()
 
         self.price_quote_ready.connect(self._on_price_quote_ready)
         self.build_import_ready.connect(self._on_build_import_ready)
@@ -672,6 +675,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.chk_item_toast.setChecked(self.show_item_toast)
         self.chk_item_toast.toggled.connect(self._on_tutorial_option_changed)
         c2.addWidget(self.chk_item_toast)
+
+        self.chk_status_pill = QtWidgets.QCheckBox("게임 좌측 상단 적용 상태 배지 표시 (클릭 통과)")
+        self.chk_status_pill.setChecked(self.show_status_pill)
+        self.chk_status_pill.toggled.connect(self._on_tutorial_option_changed)
+        c2.addWidget(self.chk_status_pill)
 
         # 로그 & 시뮬레이터 컴팩트 줄
         sep = QtWidgets.QFrame()
@@ -1308,6 +1316,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.passive_canvas.close_overlay()
             self.tutorial_banner.hide()
             self.toast_banner.hide()
+            self.status_pill.hide()
+        else:
+            self._sync_status_pill()
 
     def _update_guide_toggle_style(self) -> None:
         self.btn_guide_toggle.setProperty("active", "true" if self.guide_active else "false")
@@ -1319,12 +1330,35 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_zone_tutorial = self.chk_zone_tutorial.isChecked()
         self.show_passive_overlay = self.chk_passive_overlay.isChecked()
         self.show_item_toast = self.chk_item_toast.isChecked()
+        self.show_status_pill = self.chk_status_pill.isChecked()
         self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
         self.user_state["show_passive_overlay"] = self.show_passive_overlay
         self.user_state["show_item_toast"] = self.show_item_toast
+        self.user_state["show_status_pill"] = self.show_status_pill
         save_user_state(self.user_state)
         if not self.show_passive_overlay and self.passive_canvas.isVisible():
             self.passive_canvas.close_overlay()
+        self._sync_status_pill()
+
+    def _build_status_pill_text(self) -> str:
+        zone_short = (
+            str(self.current_zone_data.get("name_ko", self.current_zone_name))
+            if self.current_zone_data
+            else self.current_zone_name
+        )
+        zone_short = zone_short[:12]
+        raw_build = str(self.store.passive_progression.get("build_name") or "데드아이 아이스샷")
+        build_short = raw_build.replace("POE2 1.0 ", "").replace("레인저 ", "").strip()
+        if len(build_short) > 16:
+            build_short = build_short[:16]
+        return f"가이드 ON · Lv.{self.current_level} · {zone_short} · {build_short}"
+
+    def _sync_status_pill(self) -> None:
+        if self.guide_active and self.show_status_pill and self._last_poe_rect and not self._last_poe_rect.is_minimized:
+            self.status_pill.update_status(self._build_status_pill_text(), self._last_poe_rect)
+        else:
+            if self.status_pill.isVisible():
+                self.status_pill.hide()
 
     def preview_zone_tutorial(self) -> None:
         self._last_poe_rect = find_poe2_window(exclude_hwnd=int(self.winId()))
@@ -1429,6 +1463,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             loc = f"Lv.{self.current_level} · {self.current_zone_name}"
         self.lbl_build_headline.setText(f"{bname}  ({loc})")
+        self._sync_status_pill()
 
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         self.current_zone_name = raw_name
@@ -1793,17 +1828,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if info is None:
             self.lbl_poe_dot.setText("● POE2 창 대기")
             self.lbl_poe_dot.setStyleSheet("color: #8BA1B9; font-size: 11px; padding: 6px 14px;")
+            self._sync_status_pill()
             return
         if info.is_minimized:
             self.lbl_poe_dot.setText("● POE2 최소화")
             self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
             if self.passive_canvas.isVisible():
                 self.passive_canvas.close_overlay()
+            self._sync_status_pill()
             return
         self.lbl_poe_dot.setText("● POE2 창 감지됨")
         self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
         if self.passive_canvas.isVisible():
             self.passive_canvas.sync_to_target_rect(info)
+        self._sync_status_pill()
 
     def _poll_passive_tree_screen(self) -> None:
         if not self.guide_active or not self.show_passive_overlay:
@@ -1974,6 +2012,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_canvas.close()
         self.toast_banner.close()
         self.tutorial_banner.close()
+        self.status_pill.close()
         self.close()
         QtWidgets.QApplication.quit()
 
@@ -1987,4 +2026,5 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_canvas.close()
         self.toast_banner.close()
         self.tutorial_banner.close()
+        self.status_pill.close()
         super().closeEvent(event)
