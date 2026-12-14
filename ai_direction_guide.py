@@ -1,0 +1,677 @@
+"""Jev(TypeSafe) + Gemini 비전 겸용 POE2 8방향 AI 방향 판단 및 미니멀 화살표 오버레이 모듈.
+
+- 외부 AI SDK 없이 표준 urllib.request + cv2 + PySide6만 사용합니다.
+- TypeSafe API 키(UI 입력 또는 환경변수 TYPESAFE_API_KEY -> JEV_API_KEY -> TYPESAFE_KEY)가 있으면
+  Jev(POST https://api.typesafe.ai/v1/systemone, Choice 프리미티브)로 8방향을 판단합니다.
+- TypeSafe 키가 없을 때는 Google AI Studio Gemini 2.5 Flash 비전 API로 자동 폴백합니다.
+- 오버레이 UI는 궤도 원·배경 박스 없이 시야를 방해하지 않는 슬림 반투명 화살표(셰브론) +
+  아주 작은 방향 라벨(예: '북동 84%')만 표시합니다.
+"""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+import math
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from win_utils import (
+    get_window_rect_physical,
+    set_exclude_from_capture,
+    set_window_click_through,
+    set_window_no_activate,
+    set_window_rect_physical,
+)
+
+TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
+TYPESAFE_DEFAULT_MODEL = "jev-latest"
+TYPESAFE_ENV_KEYS: Tuple[str, ...] = (
+    "TYPESAFE_API_KEY",
+    "JEV_API_KEY",
+    "TYPESAFE_KEY",
+)
+
+GEMINI_VISION_MODEL = "gemini-2.5-flash"
+GEMINI_VISION_ENDPOINT_TEMPLATE = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_VISION_MODEL}:generateContent?key={{api_key}}"
+)
+
+DEFAULT_INTERVAL_SEC = 30
+MIN_INTERVAL_SEC = 5
+MAX_INTERVAL_SEC = 120
+MIN_DISPLAY_CONFIDENCE = 0.45
+
+VALID_DIRECTIONS: Tuple[str, ...] = ("N", "NE", "E", "SE", "S", "SW", "W", "NW", "NONE")
+
+DIRECTION_KO_LABELS: Dict[str, str] = {
+    "N": "북",
+    "NE": "북동",
+    "E": "동",
+    "SE": "남동",
+    "S": "남",
+    "SW": "남서",
+    "W": "서",
+    "NW": "북서",
+}
+
+DIRECTION_ARROWS: Dict[str, str] = {
+    "N": "↑",
+    "NE": "↗",
+    "E": "→",
+    "SE": "↘",
+    "S": "↓",
+    "SW": "↙",
+    "W": "←",
+    "NW": "↖",
+}
+
+# 화면 좌표계 기준 각도 (0도 = 동쪽/+X, 90도 = 남쪽/+Y, -90도 = 북쪽/-Y)
+DIRECTION_ANGLES_DEG: Dict[str, float] = {
+    "N": -90.0,
+    "NE": -45.0,
+    "E": 0.0,
+    "SE": 45.0,
+    "S": 90.0,
+    "SW": 135.0,
+    "W": 180.0,
+    "NW": -135.0,
+}
+
+JEV_REASON_KO_MAP: Dict[str, str] = {
+    "quest_marker": "퀘스트 마커 방향",
+    "zone_exit": "구역 출구 방향",
+    "unexplored": "미탐험 경로",
+    "boss_or_poi": "보스·거점 방향",
+    "none": "",
+}
+
+_TOWN_ZONE_KEYWORDS: Tuple[str, ...] = (
+    "야영지",
+    "대상",
+    "은신처",
+    "마을",
+    "encampment",
+    "caravan",
+    "hideout",
+    "town",
+    "refuge",
+)
+
+
+def is_town_zone(zone_name: str) -> bool:
+    """현재 구역명이 마을·야영지·은신처인지 판별합니다."""
+    low = (zone_name or "").strip().lower()
+    if not low:
+        return False
+    return any(kw in low for kw in _TOWN_ZONE_KEYWORDS)
+
+
+@dataclass
+class DirectionResult:
+    direction: str  # N, NE, E, SE, S, SW, W, NW, NONE
+    confidence: float  # 0.0 ~ 1.0
+    reason: str = ""
+    provider: str = "jev"  # "jev" | "gemini"
+
+
+def clamp_interval_sec(value: Any) -> int:
+    """자동 판단 주기를 5~120초 범위로 안전하게 보정합니다 (기본 30초)."""
+    try:
+        sec = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_INTERVAL_SEC
+    return max(MIN_INTERVAL_SEC, min(MAX_INTERVAL_SEC, sec))
+
+
+def resolve_typesafe_api_key(explicit_key: str = "") -> Tuple[str, str]:
+    """TypeSafe(Jev) API 키를 UI 입력값 우선, 없으면 환경변수에서 자동 조회합니다.
+
+    반환값: (api_key, source) — source는 "ui", "env", 또는 "" 입니다.
+    키 원문은 절대 로그나 상태 메시지에 출력하지 않습니다.
+    """
+    direct = (explicit_key or "").strip()
+    if direct:
+        return direct, "ui"
+    for env_name in TYPESAFE_ENV_KEYS:
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, "env"
+    return "", ""
+
+
+def _normalize_direction(raw: Any) -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in VALID_DIRECTIONS else "NONE"
+
+
+def _clamp_confidence(raw: Any) -> float:
+    try:
+        c = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, c))
+
+
+def prepare_nav_images(bgr: np.ndarray) -> Tuple[str, str]:
+    """POE2 전체 화면(768w Q75)과 우상단 미니맵 크롭(Q85)을 base64 JPEG 2장으로 인코딩합니다."""
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        raise ValueError("유효한 BGR 이미지가 아닙니다.")
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 100:
+        raise ValueError("이미지 크기가 너무 작습니다.")
+
+    # 1) 전체 화면 768w 축소 (JPEG Q75, Jev 최소 치수 보장: 세로 >= 320px)
+    if w > 768:
+        scale = 768.0 / float(w)
+        sh = max(320, int(round(h * scale)))
+        screen_resized = cv2.resize(bgr, (768, sh), interpolation=cv2.INTER_AREA)
+    else:
+        sw = max(384, w)
+        sh = max(320, h)
+        screen_resized = (
+            cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_CUBIC)
+            if (sw != w or sh != h)
+            else bgr
+        )
+
+    ok1, buf1 = cv2.imencode(".jpg", screen_resized, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    if not ok1:
+        raise RuntimeError("전체 화면 JPEG 인코딩 실패")
+    screen_b64 = base64.b64encode(buf1.tobytes()).decode("ascii")
+
+    # 2) 우측 상단 미니맵 크롭 (x: 72~100%, y: 0~32%) -> Jev 비전 호환 384x384 JPEG Q85
+    mx0 = int(w * 0.72)
+    my1 = max(32, int(h * 0.32))
+    minimap = bgr[0:my1, mx0:w]
+    minimap = cv2.resize(minimap, (384, 384), interpolation=cv2.INTER_CUBIC)
+
+    ok2, buf2 = cv2.imencode(".jpg", minimap, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok2:
+        raise RuntimeError("미니맵 JPEG 인코딩 실패")
+    minimap_b64 = base64.b64encode(buf2.tobytes()).decode("ascii")
+
+    return screen_b64, minimap_b64
+
+
+def query_jev_direction(
+    screen_jpg_b64: str,
+    minimap_jpg_b64: str,
+    zone_name: str,
+    api_key: str,
+    timeout_sec: float = 15.0,
+) -> DirectionResult:
+    """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("TypeSafe API 키가 비어 있습니다.")
+
+    payload: Dict[str, Any] = {
+        "model": TYPESAFE_DEFAULT_MODEL,
+        "state": {
+            "zone_name": zone_name or "알 수 없는 구역",
+            "screen_image": "poe2-screen",
+            "minimap_image": "poe2-minimap",
+        },
+        "assets": {
+            "poe2-screen": {
+                "type": "image",
+                "format": "jpeg",
+                "data_base64": screen_jpg_b64,
+            },
+            "poe2-minimap": {
+                "type": "image",
+                "format": "jpeg",
+                "data_base64": minimap_jpg_b64,
+            },
+        },
+        "questions": {
+            "best_direction": {
+                "type": "choice",
+                "instructions": (
+                    "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
+                    "(current area: `zone_name`). Choose the single best 8-way compass direction the player "
+                    "should move next to reach a quest marker, zone exit, or unexplored corridor. "
+                    "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
+                ),
+                "criteria": {
+                    "N": "North (straight up on screen/minimap)",
+                    "NE": "Northeast (up-right)",
+                    "E": "East (straight right)",
+                    "SE": "Southeast (down-right)",
+                    "S": "South (straight down)",
+                    "SW": "Southwest (down-left)",
+                    "W": "West (straight left)",
+                    "NW": "Northwest (up-left)",
+                    "NONE": "Menu, loading screen, town UI, or unclear direction",
+                },
+            },
+            "reason_category": {
+                "type": "choice",
+                "instructions": (
+                    "What is the primary visual cue in `minimap_image` and `screen_image` supporting "
+                    "the best movement direction?"
+                ),
+                "criteria": {
+                    "quest_marker": "Quest icon or yellow/orange objective marker on the minimap",
+                    "zone_exit": "Zone transition, doorway, bridge, or area exit path",
+                    "unexplored": "Unexplored fog-of-war corridor or open walkable path",
+                    "boss_or_poi": "Boss arena, checkpoint, or point of interest",
+                    "none": "No clear navigation cue",
+                },
+            },
+        },
+    }
+
+    req = urllib.request.Request(
+        TYPESAFE_SYSTEMONE_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {clean_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "TypeSafe-Danger-Zone-Images": "true",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    answers = data.get("answers") or {}
+    dir_ans = answers.get("best_direction") or {}
+    direction = _normalize_direction(dir_ans.get("choice"))
+    confidence = _clamp_confidence(dir_ans.get("confidence"))
+    if confidence == 0.0 and isinstance(dir_ans.get("probabilities"), dict):
+        confidence = _clamp_confidence(dir_ans["probabilities"].get(direction, 0.0))
+
+    reason_ans = answers.get("reason_category") or {}
+    reason_key = str(reason_ans.get("choice") or "none").strip().lower()
+    reason = JEV_REASON_KO_MAP.get(reason_key, "")
+
+    return DirectionResult(
+        direction=direction,
+        confidence=confidence,
+        reason=reason,
+        provider="jev",
+    )
+
+
+def query_gemini_vision_direction(
+    screen_jpg_b64: str,
+    minimap_jpg_b64: str,
+    zone_name: str,
+    api_key: str,
+    timeout_sec: float = 20.0,
+) -> DirectionResult:
+    """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("Google AI Studio API 키가 비어 있습니다.")
+
+    prompt = (
+        f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다. "
+        "퀘스트 마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
+        "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
+        "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
+    )
+
+    payload: Dict[str, Any] = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": screen_jpg_b64}},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "direction": {"type": "STRING", "enum": list(VALID_DIRECTIONS)},
+                    "confidence": {"type": "NUMBER"},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["direction", "confidence", "reason"],
+            },
+            "temperature": 0.1,
+        },
+    }
+
+    url = GEMINI_VISION_ENDPOINT_TEMPLATE.format(api_key=urllib.parse.quote(clean_key, safe=""))
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = data.get("candidates") or []
+    text_out = ""
+    for cand in candidates:
+        parts = (cand.get("content") or {}).get("parts") or []
+        for part in parts:
+            if isinstance(part.get("text"), str) and part["text"].strip():
+                text_out = part["text"].strip()
+                break
+        if text_out:
+            break
+
+    parsed = json.loads(text_out) if text_out else {}
+    return DirectionResult(
+        direction=_normalize_direction(parsed.get("direction")),
+        confidence=_clamp_confidence(parsed.get("confidence")),
+        reason=str(parsed.get("reason") or "").strip()[:30],
+        provider="gemini",
+    )
+
+
+class AiDirectionEngine:
+    """백그라운드 스레드에서 중복 호출을 막으며 Jev/Gemini 8방향 판단을 수행하는 엔진."""
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        interval_sec: int = DEFAULT_INTERVAL_SEC,
+        typesafe_api_key: str = "",
+        gemini_api_key: str = "",
+        on_result: Optional[Callable[[DirectionResult], None]] = None,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._enabled = bool(enabled)
+        self._interval_sec = clamp_interval_sec(interval_sec)
+        self._typesafe_api_key = (typesafe_api_key or "").strip()
+        self._gemini_api_key = (gemini_api_key or "").strip()
+        self._on_result = on_result
+        self._on_status = on_status
+        self._in_flight = False
+        self._stopped = False
+        self._idle_event = threading.Event()
+        self._idle_event.set()
+
+    def stop(self) -> None:
+        """엔진을 중지해 이후 백그라운드 결과 콜백이 발행되지 않도록 막습니다."""
+        with self._lock:
+            self._stopped = True
+            self._enabled = False
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._enabled
+
+    @property
+    def interval_sec(self) -> int:
+        with self._lock:
+            return self._interval_sec
+
+    def set_config(
+        self,
+        enabled: bool,
+        interval_sec: int,
+        typesafe_api_key: str,
+        gemini_api_key: str,
+    ) -> None:
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._interval_sec = clamp_interval_sec(interval_sec)
+            self._typesafe_api_key = (typesafe_api_key or "").strip()
+            self._gemini_api_key = (gemini_api_key or "").strip()
+
+    def _emit_status(self, message: str) -> None:
+        cb = self._on_status
+        if cb is not None:
+            try:
+                cb(message)
+            except Exception:
+                pass
+
+    def _emit_result(self, result: DirectionResult) -> None:
+        cb = self._on_result
+        if cb is not None:
+            try:
+                cb(result)
+            except Exception:
+                pass
+
+    def request_judge(self, bgr: np.ndarray, zone_name: str = "", force: bool = False) -> bool:
+        """비동기 8방향 AI 판단을 요청합니다. 이미 실행 중이거나 키가 없으면 False를 반환합니다."""
+        with self._lock:
+            if self._stopped or self._in_flight:
+                return False
+            if not force and not self._enabled:
+                return False
+            explicit_ts = self._typesafe_api_key
+            gemini_key = self._gemini_api_key
+            ts_key, ts_src = resolve_typesafe_api_key(explicit_ts)
+            if not ts_key and not gemini_key:
+                return False
+            self._in_flight = True
+            self._idle_event.clear()
+
+        frame_copy = bgr.copy()
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            try:
+                self._emit_status("🧭 AI 방향 분석 중...")
+                screen_b64, minimap_b64 = prepare_nav_images(frame_copy)
+                result: Optional[DirectionResult] = None
+                last_err = ""
+
+                if ts_key:
+                    try:
+                        result = query_jev_direction(screen_b64, minimap_b64, zone_name, ts_key)
+                    except Exception as exc:
+                        last_err = f"Jev {type(exc).__name__}"
+
+                if result is None and gemini_key:
+                    try:
+                        result = query_gemini_vision_direction(screen_b64, minimap_b64, zone_name, gemini_key)
+                    except Exception as exc:
+                        last_err = f"Gemini {type(exc).__name__}"
+
+                with self._lock:
+                    if self._stopped:
+                        return
+
+                elapsed = time.monotonic() - t0
+                if result is not None:
+                    self._emit_result(result)
+                    if result.direction == "NONE" or result.confidence < MIN_DISPLAY_CONFIDENCE:
+                        self._emit_status(
+                            f"🧭 판단 유보 ({result.provider.upper()} · {int(round(result.confidence * 100))}% · {elapsed:.2f}초)"
+                        )
+                    else:
+                        ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
+                        arr = DIRECTION_ARROWS.get(result.direction, "")
+                        pct = int(round(result.confidence * 100))
+                        src_tag = "Jev" if result.provider == "jev" else "Gemini"
+                        self._emit_status(f"🧭 {arr} {ko} {pct}% ({src_tag} · {elapsed:.2f}초)")
+                else:
+                    self._emit_status(f"⚠ AI 방향 분석 실패 ({last_err or '오류'})")
+            finally:
+                with self._lock:
+                    self._in_flight = False
+                self._idle_event.set()
+
+        threading.Thread(target=_worker, name="AiDirectionWorker", daemon=True).start()
+        return True
+
+    def wait_until_idle(self, timeout_sec: float = 5.0) -> bool:
+        return self._idle_event.wait(timeout=timeout_sec)
+
+
+class AiDirectionOverlay(QtWidgets.QWidget):
+    """궤도 원·배경 박스 없이 슬림 반투명 셰브론 화살표 + 작은 방향 텍스트만 표시하는 클릭 통과 오버레이."""
+
+    OVERLAY_SIZE = 260
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("POE2 AI 8방향 안내")
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowTransparentForInput
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.resize(self.OVERLAY_SIZE, self.OVERLAY_SIZE)
+
+        self._result: Optional[DirectionResult] = None
+        self._pulse_phase: float = 0.0
+        self._pulse_timer = QtCore.QTimer(self)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
+        self._pulse_timer.start(70)
+
+    @property
+    def current_direction(self) -> str:
+        return self._result.direction if self._result is not None else "NONE"
+
+    def _tick_pulse(self) -> None:
+        if self.isVisible():
+            self._pulse_phase = (self._pulse_phase + 0.14) % (2.0 * math.pi)
+            self.update()
+
+    def sync_to_poe_client_rect(self, left: int, top: int, right: int, bottom: int) -> None:
+        """POE2 클라이언트 화면 중앙(캐릭터 주변)에 오버레이를 물리 좌표로 배치합니다."""
+        cw = right - left
+        ch = bottom - top
+        if cw < 200 or ch < 150:
+            return
+        cx = int(round(left + cw * 0.50))
+        cy = int(round(top + ch * 0.48))
+        x = cx - self.OVERLAY_SIZE // 2
+        y = cy - self.OVERLAY_SIZE // 2
+
+        hwnd = int(self.winId())
+        set_window_click_through(hwnd, True)
+        set_window_no_activate(hwnd)
+        set_exclude_from_capture(hwnd, True)
+
+        cur = get_window_rect_physical(hwnd)
+        target = (x, y, x + self.OVERLAY_SIZE, y + self.OVERLAY_SIZE)
+        if cur != target:
+            if not set_window_rect_physical(hwnd, x, y, self.OVERLAY_SIZE, self.OVERLAY_SIZE):
+                self.setGeometry(x, y, self.OVERLAY_SIZE, self.OVERLAY_SIZE)
+
+    def set_result(self, result: Optional[DirectionResult]) -> None:
+        """판단 결과만 갱신합니다. NONE 또는 신뢰도 45% 미만이면 자동으로 숨깁니다."""
+        self._result = result
+        if (
+            result is None
+            or result.direction not in DIRECTION_ANGLES_DEG
+            or result.confidence < MIN_DISPLAY_CONFIDENCE
+        ):
+            if self.isVisible():
+                self.hide()
+            return
+        self.update()
+
+    def apply_result(
+        self,
+        result: Optional[DirectionResult],
+        client_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> None:
+        """AI 판단 결과를 반영합니다. NONE 또는 신뢰도 45% 미만이면 자동으로 숨깁니다."""
+        self._result = result
+        if (
+            result is None
+            or result.direction not in DIRECTION_ANGLES_DEG
+            or result.confidence < MIN_DISPLAY_CONFIDENCE
+        ):
+            if self.isVisible():
+                self.hide()
+            return
+
+        if not self.isVisible():
+            self.show()
+        if client_rect is not None:
+            self.sync_to_poe_client_rect(*client_rect)
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        """궤도 원과 배경 박스 없이 슬림 반투명 셰브론 화살표 하나 + 은은한 방향 텍스트만 그립니다."""
+        res = self._result
+        if res is None or res.direction not in DIRECTION_ANGLES_DEG or res.confidence < MIN_DISPLAY_CONFIDENCE:
+            return
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        cx = float(self.width()) * 0.5
+        cy = float(self.height()) * 0.5
+        angle_deg = DIRECTION_ANGLES_DEG[res.direction]
+        angle_rad = math.radians(angle_deg)
+        pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+
+        # 캐릭터 발밑에서 해당 방향 바깥쪽(반경 ~76px)에 슬림 셰브론 1개만 배치
+        radius = 74.0 + 3.5 * pulse
+        ax = cx + math.cos(angle_rad) * radius
+        ay = cy + math.sin(angle_rad) * radius
+
+        painter.save()
+        painter.translate(ax, ay)
+        painter.rotate(angle_deg)
+
+        # 외곽 은은한 글로우 셰브론 (원/박스 없음)
+        glow_color = QtGui.QColor(56, 189, 248, int(75 + 60 * pulse))
+        glow_pen = QtGui.QPen(glow_color, 5.5, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(glow_pen)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+        chevron = QtGui.QPainterPath()
+        chevron.moveTo(-9.0, -10.5)
+        chevron.lineTo(8.5, 0.0)
+        chevron.lineTo(-9.0, 10.5)
+        painter.drawPath(chevron)
+
+        # 선명한 슬림 메인 셰브론
+        main_color = QtGui.QColor(224, 244, 255, int(195 + 40 * pulse))
+        main_pen = QtGui.QPen(main_color, 2.4, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(main_pen)
+        painter.drawPath(chevron)
+        painter.restore()
+
+        # 아주 작고 은은한 방향 글자 (예: '북동 84%') — 배경 박스 없이 부드러운 텍스트 그림자만 적용
+        ko = DIRECTION_KO_LABELS.get(res.direction, res.direction)
+        pct = int(round(res.confidence * 100))
+        label = f"{ko} {pct}%"
+
+        font = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.DemiBold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = float(fm.horizontalAdvance(label))
+        th = float(fm.height())
+
+        label_r = radius + 24.0
+        lx = cx + math.cos(angle_rad) * label_r - tw * 0.5
+        ly = cy + math.sin(angle_rad) * label_r + th * 0.35
+        lx = max(4.0, min(float(self.width()) - tw - 4.0, lx))
+        ly = max(th + 2.0, min(float(self.height()) - 4.0, ly))
+
+        # 그림자
+        painter.setPen(QtGui.QColor(5, 10, 18, 185))
+        painter.drawText(QtCore.QPointF(lx + 1.0, ly + 1.0), label)
+        # 본문 텍스트
+        painter.setPen(QtGui.QColor(186, 230, 253, 215))
+        painter.drawText(QtCore.QPointF(lx, ly), label)

@@ -25,6 +25,14 @@ from equipped_compare import (
     is_same_as_equipped,
     item_eval_to_equipped_record,
 )
+from ai_direction_guide import (
+    AiDirectionEngine,
+    AiDirectionOverlay,
+    DirectionResult,
+    clamp_interval_sec,
+    is_town_zone,
+    resolve_typesafe_api_key,
+)
 import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
@@ -415,6 +423,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     update_download_progress = QtCore.Signal(int, int)
     update_download_finished = QtCore.Signal(str, str)
     dubbing_status_changed = QtCore.Signal(str)
+    ai_direction_result_ready = QtCore.Signal(object)
+    ai_direction_status_changed = QtCore.Signal(str)
 
     def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
         super().__init__()
@@ -440,6 +450,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_status_pill: bool = bool(self.user_state.get("show_status_pill", True))
         self.dubbing_enabled: bool = bool(self.user_state.get("dubbing_enabled", False))
         self.dubbing_api_key: str = str(self.user_state.get("dubbing_api_key", "") or "")
+        _, self._typesafe_env_src = resolve_typesafe_api_key("")
+        default_ai_nav = self._typesafe_env_src == "env"
+        self.ai_nav_enabled: bool = bool(self.user_state.get("ai_nav_enabled", default_ai_nav))
+        self.ai_nav_interval_sec: int = clamp_interval_sec(self.user_state.get("ai_nav_interval_sec", 30))
+        self.typesafe_api_key: str = str(self.user_state.get("typesafe_api_key", "") or "")
         self.auto_update_enabled: bool = bool(self.user_state.get("auto_update_enabled", True))
         self._update_downloading: bool = False
         self._update_auto_silent: bool = False
@@ -483,12 +498,24 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
 
+        self.ai_direction_overlay = AiDirectionOverlay()
+        self.ai_direction_engine = AiDirectionEngine(
+            enabled=self.ai_nav_enabled,
+            interval_sec=self.ai_nav_interval_sec,
+            typesafe_api_key=self.typesafe_api_key,
+            gemini_api_key=self.dubbing_api_key,
+            on_result=self.ai_direction_result_ready.emit,
+            on_status=self.ai_direction_status_changed.emit,
+        )
+
         self.price_quote_ready.connect(self._on_price_quote_ready)
         self.build_import_ready.connect(self._on_build_import_ready)
         self.update_check_ready.connect(self._on_update_check_ready)
         self.update_download_progress.connect(self._on_update_download_progress)
         self.update_download_finished.connect(self._on_update_download_finished)
         self.dubbing_status_changed.connect(self._on_dubbing_status_changed)
+        self.ai_direction_result_ready.connect(self._on_ai_direction_result)
+        self.ai_direction_status_changed.connect(self._on_ai_direction_status_changed)
 
         self._setup_window_flags()
         self._build_ui()
@@ -804,6 +831,66 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_dub_status.setProperty("class", "Muted")
         cdub.addWidget(self.lbl_dub_status)
         lay.addWidget(card_dub)
+
+        # 카드 2-C: 🧭 AI 8방향 진행 가이드 (Jev · Gemini 비전)
+        card_nav = QtWidgets.QFrame()
+        card_nav.setProperty("class", "Card")
+        cnav = QtWidgets.QVBoxLayout(card_nav)
+        cnav.setContentsMargins(16, 12, 16, 12)
+        cnav.setSpacing(8)
+
+        lbl_nav = QtWidgets.QLabel("🧭 AI 8방향 진행 가이드 (Jev · Gemini 비전)")
+        lbl_nav.setProperty("class", "SectionTitle")
+        cnav.addWidget(lbl_nav)
+
+        nav_top = QtWidgets.QHBoxLayout()
+        nav_top.setSpacing(10)
+        self.chk_ai_nav = QtWidgets.QCheckBox("화면·미니맵 보고 최적 8방향 자동 표시")
+        self.chk_ai_nav.setChecked(self.ai_nav_enabled)
+        self.chk_ai_nav.toggled.connect(self._on_ai_nav_config_changed)
+        nav_top.addWidget(self.chk_ai_nav, 1)
+
+        lbl_int = QtWidgets.QLabel("자동 판단 주기:")
+        lbl_int.setProperty("class", "Muted")
+        nav_top.addWidget(lbl_int)
+
+        self.spin_ai_nav_interval = QtWidgets.QSpinBox()
+        self.spin_ai_nav_interval.setRange(5, 120)
+        self.spin_ai_nav_interval.setValue(self.ai_nav_interval_sec)
+        self.spin_ai_nav_interval.setSuffix(" 초")
+        self.spin_ai_nav_interval.setFixedWidth(84)
+        self.spin_ai_nav_interval.setFixedHeight(30)
+        self.spin_ai_nav_interval.valueChanged.connect(self._on_ai_nav_config_changed)
+        nav_top.addWidget(self.spin_ai_nav_interval)
+
+        self.btn_ai_nav_now = QtWidgets.QPushButton("🧭 지금 방향 판단")
+        self.btn_ai_nav_now.setFixedHeight(30)
+        self.btn_ai_nav_now.clicked.connect(self._on_ai_nav_judge_now)
+        nav_top.addWidget(self.btn_ai_nav_now)
+        cnav.addLayout(nav_top)
+
+        if self._typesafe_env_src == "env":
+            self.lbl_typesafe_env = QtWidgets.QLabel("✓ 환경변수에서 Jev 키 자동 감지됨 (별도 입력 불필요)")
+            self.lbl_typesafe_env.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold;")
+            cnav.addWidget(self.lbl_typesafe_env)
+            self.txt_typesafe_api_key = None
+        else:
+            self.lbl_typesafe_env = None
+            self.txt_typesafe_api_key = QtWidgets.QLineEdit(self.typesafe_api_key)
+            self.txt_typesafe_api_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+            self.txt_typesafe_api_key.setPlaceholderText(
+                "TypeSafe(Jev) API 키 선택 입력 (비워두면 기존 Google AI Studio 키 자동 사용)"
+            )
+            self.txt_typesafe_api_key.setFixedHeight(30)
+            self.txt_typesafe_api_key.textChanged.connect(self._on_ai_nav_config_changed)
+            cnav.addWidget(self.txt_typesafe_api_key)
+
+        self.lbl_ai_nav_status = QtWidgets.QLabel(
+            f"사냥터에서 {self.ai_nav_interval_sec}초마다 미니맵·화면을 분석해 8방향 화살표를 표시합니다."
+        )
+        self.lbl_ai_nav_status.setProperty("class", "Muted")
+        cnav.addWidget(self.lbl_ai_nav_status)
+        lay.addWidget(card_nav)
 
         # 카드 3: 연동 상태 요약
         card3 = QtWidgets.QFrame()
@@ -1231,6 +1318,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.gem_cutting_timer.timeout.connect(self._poll_gem_cutting_panel)
         self.gem_cutting_timer.start(300)
 
+        # Jev · Gemini 비전 8방향 AI 방향 판단 타이머 (기본 30초, 사용자 5~120초 조절)
+        self.ai_nav_timer = QtCore.QTimer(self)
+        self.ai_nav_timer.timeout.connect(self._poll_ai_direction)
+        self.ai_nav_timer.start(self.ai_nav_interval_sec * 1000)
+
         # MCP 명령 큐 폴링 (500ms)
         self.mcp_cmd_timer = QtCore.QTimer(self)
         self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
@@ -1578,6 +1670,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._skill_links_miss_streak = 0
         if self.skill_links_overlay.isVisible():
             self.skill_links_overlay.hide()
+        if self.ai_direction_overlay.isVisible():
+            self.ai_direction_overlay.hide()
         if self.toast_banner.isVisible():
             self.toast_banner.hide()
         if not keep_manual_preview and self.tutorial_banner.isVisible():
@@ -1603,6 +1697,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._skill_links_miss_streak = 0
             if self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
             return
 
         crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
@@ -1629,12 +1725,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             phys_h = int(round(ph * sy))
             self.gem_cutting_overlay.set_level(self.current_level)
             self.gem_cutting_overlay.set_mode(detect_gem_cutting_mode(bgr, panel))
-            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h)
             if not self.gem_cutting_overlay.isVisible():
                 self.gem_cutting_overlay.show()
+            # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
+            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h)
+            self.gem_cutting_overlay.update()
             self._skill_links_miss_streak = 0
             if self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
             return
 
         self._gem_cutting_miss_streak += 1
@@ -1650,9 +1750,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             phys_w = int(round(spw * sx))
             phys_h = int(round(sph * sy))
             self.skill_links_overlay.set_level(self.current_level)
-            self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
             if not self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.show()
+            # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
+            self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
+            self.skill_links_overlay.update()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
         else:
             self._skill_links_miss_streak += 1
             if self._skill_links_miss_streak >= 2 and self.skill_links_overlay.isVisible():
@@ -1713,6 +1817,112 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["dubbing_api_key"] = self.dubbing_api_key
         save_user_state(self.user_state)
         self.dubbing_engine.set_config(self.dubbing_enabled, self.dubbing_api_key)
+        self.ai_direction_engine.set_config(
+            self.ai_nav_enabled,
+            self.ai_nav_interval_sec,
+            self.typesafe_api_key,
+            self.dubbing_api_key,
+        )
+
+    def _on_ai_nav_config_changed(self) -> None:
+        self.ai_nav_enabled = self.chk_ai_nav.isChecked()
+        self.ai_nav_interval_sec = clamp_interval_sec(self.spin_ai_nav_interval.value())
+        if self.txt_typesafe_api_key is not None:
+            self.typesafe_api_key = self.txt_typesafe_api_key.text().strip()
+        self.user_state["ai_nav_enabled"] = self.ai_nav_enabled
+        self.user_state["ai_nav_interval_sec"] = self.ai_nav_interval_sec
+        self.user_state["typesafe_api_key"] = self.typesafe_api_key
+        save_user_state(self.user_state)
+
+        self.ai_direction_engine.set_config(
+            self.ai_nav_enabled,
+            self.ai_nav_interval_sec,
+            self.typesafe_api_key,
+            self.dubbing_api_key,
+        )
+        if hasattr(self, "ai_nav_timer"):
+            self.ai_nav_timer.setInterval(self.ai_nav_interval_sec * 1000)
+        if not self.ai_nav_enabled and self.ai_direction_overlay.isVisible():
+            self.ai_direction_overlay.hide()
+
+    def _on_ai_direction_status_changed(self, message: str) -> None:
+        if not hasattr(self, "lbl_ai_nav_status"):
+            return
+        self.lbl_ai_nav_status.setText(message)
+        if message.startswith("⚠"):
+            self.lbl_ai_nav_status.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: bold;")
+        elif message.startswith("🧭"):
+            self.lbl_ai_nav_status.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
+        else:
+            self.lbl_ai_nav_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+
+    def _on_ai_direction_result(self, result: Any) -> None:
+        if not isinstance(result, DirectionResult):
+            return
+        info = self._last_poe_rect
+        if (
+            not self.guide_active
+            or info is None
+            or info.is_minimized
+            or not self._is_poe2_active_foreground()
+            or self.passive_canvas.isVisible()
+            or self.gem_cutting_overlay.isVisible()
+            or self.skill_links_overlay.isVisible()
+            or is_town_zone(self.current_zone_name)
+        ):
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            return
+
+        if result.direction == "NONE" or result.confidence < 0.45:
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            return
+
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        if not self.ai_direction_overlay.isVisible():
+            self.ai_direction_overlay.show()
+        self.ai_direction_overlay.sync_to_poe_client_rect(*crect)
+        self.ai_direction_overlay.set_result(result)
+
+    def _poll_ai_direction(self, force: bool = False) -> None:
+        info = self._last_poe_rect
+        if (
+            (not force and not self.ai_nav_enabled)
+            or not self.guide_active
+            or info is None
+            or info.is_minimized
+            or (not force and not self._is_poe2_active_foreground())
+            or self.passive_canvas.isVisible()
+            or self.gem_cutting_overlay.isVisible()
+            or self.skill_links_overlay.isVisible()
+            or (not force and is_town_zone(self.current_zone_name))
+        ):
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            return
+
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cw = crect[2] - crect[0]
+        ch = crect[3] - crect[1]
+        if cw < 300 or ch < 250:
+            return
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
+        if bgr is not None:
+            self.ai_direction_engine.request_judge(bgr, self.current_zone_name, force=force)
+
+    def _on_ai_nav_judge_now(self) -> None:
+        self._on_ai_nav_config_changed()
+        ts_key, _ = resolve_typesafe_api_key(self.typesafe_api_key)
+        if not ts_key and not self.dubbing_api_key:
+            self._on_ai_direction_status_changed("⚠ TypeSafe(Jev) 또는 Google AI Studio API 키를 먼저 설정해 주세요.")
+            return
+        info = self._last_poe_rect or find_poe2_window(exclude_hwnd=int(self.winId()))
+        if info is None or info.is_minimized:
+            self._on_ai_direction_status_changed("⚠ 실행 중인 POE2 창을 찾지 못했습니다.")
+            return
+        self._last_poe_rect = info
+        self._poll_ai_direction(force=True)
 
     def _on_dubbing_status_changed(self, message: str) -> None:
         """백그라운드 더빙 워커의 실시간 상태(생성 중/재생 중/오류 사유)를 UI 라벨에 반영합니다."""
@@ -1811,6 +2021,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
+        if is_town_zone(raw_name) and self.ai_direction_overlay.isVisible():
+            self.ai_direction_overlay.hide()
         self._update_build_headline()
         if zone_data:
             todos = zone_data.get("todo", [])
@@ -2487,6 +2699,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.status_pill.close()
         self.gem_cutting_overlay.close()
         self.skill_links_overlay.close()
+        self.ai_direction_overlay.close()
+        self.ai_direction_engine.stop()
         self.dubbing_engine.stop()
         self.close()
         QtWidgets.QApplication.quit()
@@ -2504,5 +2718,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.status_pill.close()
         self.gem_cutting_overlay.close()
         self.skill_links_overlay.close()
+        self.ai_direction_overlay.close()
+        self.ai_direction_engine.stop()
         self.dubbing_engine.stop()
         super().closeEvent(event)

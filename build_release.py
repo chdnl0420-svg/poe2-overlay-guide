@@ -44,6 +44,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "korean_dubbing",
     "rare_trade_search",
     "gem_cutting_overlay",
+    "ai_direction_guide",
 ]
 
 

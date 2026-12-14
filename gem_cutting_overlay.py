@@ -171,25 +171,25 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
 
     hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     # 1) 황금색 세로 테두리 검출 (그리드 좌·우 프레임)
+    # 좌측 무기 카테고리 패널 영역(x < 12% w)을 사전에 제외해 바깥 테두리 혼입을 막고,
+    # 2048x1080 등 와이드 해상도의 768w 축소(72% 스케일)에서도 우측 금테가 안 끊기도록 0.32*h 임계값 적용.
     gold = cv2.inRange(
         hsv,
-        np.array([13, 60, 75], dtype=np.uint8),
+        np.array([13, 55, 70], dtype=np.uint8),
         np.array([36, 255, 255], dtype=np.uint8),
     )
     col_sum = (gold > 0).sum(axis=0)
-    v_cols = np.where(col_sum >= int(h * 0.42))[0]
+    min_gx0 = int(w * 0.12)
+    v_cols = np.where(col_sum >= int(h * 0.32))[0]
+    v_cols = v_cols[v_cols >= min_gx0]
     if len(v_cols) < 2:
         return None
 
-    # 좌측 경계와 우측 경계 후보 분리 (최소 폭 0.25*w, 최대 폭 0.82*w)
+    # 좌측 경계와 우측 경계 후보 분리 (와이드 화면 72% 스케일 대응: 최소 폭 0.22*w, 최대 폭 0.82*w)
     gx0 = int(v_cols[0])
     gx1 = int(v_cols[-1])
     gw = gx1 - gx0
-    if gw < int(w * 0.25) or gw > int(w * 0.82):
-        return None
-
-    # 필수 조건: 좌측 무기 카테고리 패널 여유 공간 존재 (gx0 >= 12% w)
-    if gx0 < int(w * 0.12):
+    if gw < int(w * 0.22) or gw > int(w * 0.82):
         return None
 
     # 필수 조건(전체 화면 w/h >= 1.4): 젬 가공 창은 화면 중앙 영역(중심 x: 0.35~0.72)에 위치
@@ -199,9 +199,9 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
         if not (0.35 <= grid_cx_norm <= 0.72):
             return None
 
-    # 2) 상단 황금 가로 테두리 검출 (gx0..gx1 범위 내 y < 0.22*h)
-    top_band = (gold[: int(h * 0.22), gx0:gx1] > 0).sum(axis=1)
-    top_rows = np.where(top_band >= int(gw * 0.42))[0]
+    # 2) 상단 황금 가로 테두리 검출 (gx0..gx1 범위 내 y < 0.28*h)
+    top_band = (gold[: int(h * 0.28), gx0:gx1] > 0).sum(axis=1)
+    top_rows = np.where(top_band >= int(gw * 0.38))[0]
     if len(top_rows) == 0:
         return None
     # 최하단 상단 테두리(배너 아래 실제 그리드 상단선) 선택
@@ -209,11 +209,11 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
 
     # 하단 경계는 실측 종횡비(0.8546)로 정밀 산출 후 화면 내 클램핑
     est_gh = int(round(float(gw) / GRID_ASPECT_RATIO))
-    if est_gh < int(h * 0.45) or (gy0 + est_gh) > int(h * 1.04):
+    if est_gh < int(h * 0.40) or (gy0 + est_gh) > int(h * 1.06):
         return None
     gy1 = min(h - 1, gy0 + est_gh)
     gh = gy1 - gy0
-    if gh < 120:
+    if gh < 110:
         return None
 
     # 3) 오탐 방지 4중 필수(AND) 시그니처 검증:
@@ -253,12 +253,12 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
     purple_roi = hsv[py0:py1, rx0:rx1]
     purple = cv2.inRange(
         purple_roi,
-        np.array([115, 48, 55], dtype=np.uint8),
+        np.array([115, 42, 48], dtype=np.uint8),
         np.array([162, 255, 255], dtype=np.uint8),
     )
     purple_cnt = int((purple > 0).sum())
     purple_ratio = float(purple_cnt) / float(max(1, purple_roi.shape[0] * purple_roi.shape[1]))
-    if purple_cnt < 40 or purple_ratio < 0.025:
+    if purple_cnt < 25 or purple_ratio < 0.018:
         return None
 
     # (C) 필수(AND) 조건: 우상단 붉은 닫기(X) 버튼 존재

@@ -34,8 +34,14 @@ SUPPORT_SHOT = Path(
 SUPPORT_SHOT_2 = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797251656055_993d4e25.jpg"
 )
+SUPPORT_SHOT_3 = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797252406207_168947df.jpg"
+)
 SKILLS_PANEL_SHOT = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797251666605_6d73336b.jpg"
+)
+SKILLS_PANEL_SHOT_2 = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797252414668_730d3ee4.jpg"
 )
 PASSIVE_SHOT = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797232734977_0d00e198.jpg"
@@ -184,6 +190,34 @@ class TestGemCuttingOverlay(unittest.TestCase):
             if neg_path.is_file():
                 self.assertIsNone(detect_skills_panel(cv2.imread(str(neg_path))))
         self.assertIsNone(detect_skills_panel(np.full((432, 768, 3), 18, dtype=np.uint8)))
+
+    def test_wide_2048x1080_small_scale_support_gem_and_skills_panel(self) -> None:
+        """실제 사용자 POE2 해상도(2048x1080 -> 768x405 축소)에서 72~88% 스케일 보조 젬 창 & G 스킬 창 100% 감지 검증."""
+        if SUPPORT_SHOT_3.is_file():
+            sup = cv2.imread(str(SUPPORT_SHOT_3))
+            sh, sw = sup.shape[:2]
+            for frac in (0.72, 0.76, 0.85):
+                canvas = np.full((1080, 2048, 3), 26, dtype=np.uint8)
+                sc = (1080.0 * frac) / float(sh)
+                rz = cv2.resize(sup, (int(sw * sc), int(sh * sc)))
+                cy, cx = (1080 - rz.shape[0]) // 2, (2048 - rz.shape[1]) // 2
+                canvas[cy : cy + rz.shape[0], cx : cx + rz.shape[1]] = rz
+                ds = cv2.resize(canvas, (768, 405), interpolation=cv2.INTER_AREA)
+                rect = detect_gem_cutting_panel(ds)
+                self.assertIsNotNone(rect, f"2048x1080(768x405) frac={frac} 보조 젬 창 감지 실패")
+                self.assertEqual(detect_gem_cutting_mode(ds, rect), "support")
+
+        if SKILLS_PANEL_SHOT_2.is_file():
+            sk = cv2.imread(str(SKILLS_PANEL_SHOT_2))
+            self.assertIsNotNone(detect_skills_panel(sk))
+            canvas = np.full((1080, 2048, 3), 26, dtype=np.uint8)
+            sh, sw = sk.shape[:2]
+            sc = (1080.0 * 0.92) / float(sh)
+            rz = cv2.resize(sk, (int(sw * sc), int(sh * sc)))
+            canvas[0 : rz.shape[0], 0 : rz.shape[1]] = rz
+            ds = cv2.resize(canvas, (768, 405), interpolation=cv2.INTER_AREA)
+            self.assertIsNotNone(detect_skills_panel(ds), "2048x1080(768x405) G 스킬 창 감지 실패")
+            self.assertIsNone(detect_gem_cutting_panel(ds))
 
     def test_skill_links_guide_tiers_and_overlay_gui_smoke(self) -> None:
         g_early = get_skill_links_guide(12)
