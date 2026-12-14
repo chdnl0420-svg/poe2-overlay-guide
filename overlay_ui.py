@@ -448,6 +448,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             calibration=self.user_state.get("passive_cal"),
         )
         self.passive_canvas.calibration_saved.connect(self._on_passive_cal_saved)
+        self.passive_canvas.zoom_factor_learned.connect(self._on_zoom_factor_learned)
         self.toast_banner = UpgradeToastBanner()
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
@@ -1965,6 +1966,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _on_passive_cal_saved(self, cal: Dict[str, Any]) -> None:
         self.user_state["passive_cal"] = cal
+        save_user_state(self.user_state)
+
+    def _on_zoom_factor_learned(self, zf: float) -> None:
+        cal = self.user_state.setdefault("passive_cal", {"dx": 0.0, "dy": 0.0, "scale": 0.27})
+        cal["zoom_factor"] = round(float(zf), 4)
         save_user_state(self.user_state)
 
     def toggle_visibility(self) -> None:

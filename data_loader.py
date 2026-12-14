@@ -7,9 +7,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
 DATA_DIR = BASE_DIR / "data"
 STATE_FILE = BASE_DIR / "user_state.json"
 

@@ -36,6 +36,10 @@ WM_MOUSEWHEEL = 0x020A
 WM_QUIT = 0x0012
 
 
+DEFAULT_MIN_SCALE = 0.147
+DEFAULT_MAX_SCALE = 0.66
+
+
 def apply_cursor_zoom(
     origin_x: float,
     origin_y: float,
@@ -44,17 +48,54 @@ def apply_cursor_zoom(
     cursor_y: float,
     wheel_steps: float,
     zoom_factor: float = 1.12,
-    min_scale: float = 0.08,
-    max_scale: float = 1.20,
+    min_scale: float = DEFAULT_MIN_SCALE,
+    max_scale: float = DEFAULT_MAX_SCALE,
 ) -> Tuple[float, float, float]:
-    """커서 위치(cursor_x, cursor_y)를 고정점으로 삼아 줌 스케일과 원점을 함께 갱신합니다."""
+    """커서 위치(cursor_x, cursor_y)를 고정점으로 삼아 줌 스케일과 원점을 함께 갱신합니다.
+
+    이미 min_scale/max_scale 경계에 도달한 상태에서 초과 휠 입력이 들어오면
+    스케일과 오프셋(pan)을 전혀 변경하지 않고 즉시 무시(no-op)합니다.
+    """
     cur_scale = float(scale) if scale and scale > 0 else DEFAULT_SCALE
-    new_scale = cur_scale * (float(zoom_factor) ** float(wheel_steps))
-    new_scale = max(float(min_scale), min(float(max_scale), new_scale))
+    steps = float(wheel_steps)
+    lo = float(min_scale)
+    hi = float(max_scale)
+    if (steps < 0 and cur_scale <= lo + 1e-6) or (steps > 0 and cur_scale >= hi - 1e-6) or steps == 0.0:
+        return float(origin_x), float(origin_y), max(lo, min(hi, cur_scale))
+
+    new_scale = cur_scale * (float(zoom_factor) ** steps)
+    new_scale = max(lo, min(hi, new_scale))
+    if abs(new_scale - cur_scale) < 1e-9:
+        return float(origin_x), float(origin_y), cur_scale
     ratio = new_scale / cur_scale
     new_origin_x = float(cursor_x) - (float(cursor_x) - float(origin_x)) * ratio
     new_origin_y = float(cursor_y) - (float(cursor_y) - float(origin_y)) * ratio
     return new_origin_x, new_origin_y, new_scale
+
+
+def learn_zoom_factor(
+    current_factor: float,
+    scale_prev: float,
+    scale_new: float,
+    delta_ticks: float,
+    ema_alpha: float = 0.35,
+    min_factor: float = 1.03,
+    max_factor: float = 1.35,
+) -> float:
+    """비전 잠금 간 실제 스케일 변화와 휠 틱 수로부터 휠 1틱당 확대 배율을 EMA 자동 학습합니다."""
+    if not delta_ticks or abs(delta_ticks) < 0.5 or scale_prev <= 0 or scale_new <= 0:
+        return float(current_factor)
+    ratio = float(scale_new) / float(scale_prev)
+    # 휠 방향과 스케일 변화 방향이 일치하지 않으면(최소/최대 한계 걸림 등) 무시
+    if (delta_ticks > 0 and ratio <= 1.01) or (delta_ticks < 0 and ratio >= 0.99):
+        return float(current_factor)
+    try:
+        measured = ratio ** (1.0 / float(delta_ticks))
+    except Exception:
+        return float(current_factor)
+    if not (min_factor <= measured <= max_factor):
+        return float(current_factor)
+    return float(current_factor) * (1.0 - ema_alpha) + float(measured) * ema_alpha
 
 
 def compute_edge_scroll_delta(
@@ -586,7 +627,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
     """POE2 창 위에 투명하게 겹쳐 패시브 경로·리스펙 노드를 그리는 클릭통과 캔버스."""
 
     calibration_saved = QtCore.Signal(dict)
+    zoom_factor_learned = QtCore.Signal(float)
     closed_by_user = QtCore.Signal()
+    _vision_ready = QtCore.Signal(object, float, float)  # (VisionTransform|None, cap_scale_x, cap_scale_y)
 
     def __init__(self, data_dir: Path, calibration: Optional[Dict[str, Any]] = None) -> None:
         super().__init__()
@@ -608,11 +651,24 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._live_pan_x: float = 0.0
         self._live_pan_y: float = 0.0
         self._live_zoom_mul: float = 1.0
+        self.zoom_factor: float = float(cal.get("zoom_factor", 1.12))
+        if not (1.03 <= self.zoom_factor <= 1.35):
+            self.zoom_factor = 1.12
+        self.min_scale: float = float(cal.get("min_scale", DEFAULT_MIN_SCALE))
+        self.max_scale: float = float(cal.get("max_scale", DEFAULT_MAX_SCALE))
+        self._ticks_since_vision: float = 0.0
+        self._raw_ticks_since_vision: float = 0.0
+        self._last_vision_scale: Optional[float] = None
+        self._last_vision_tf: Any = None
+        self._vision_tracker: Any = None
+        self._vision_busy: bool = False
+        self._vision_status_text: str = ""
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_sync_ts: float = time.monotonic()
         self._wheel_listener = _ReadOnlyWheelListener()
         self.quick_bar = PassiveQuickSearchBar(on_reset_view=self.reset_live_view)
+        self._vision_ready.connect(self._on_vision_ready)
 
         self.show_bg_tree: bool = True
         self.calibration_mode: bool = False
@@ -633,10 +689,15 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._pulse_timer.timeout.connect(self._tick_pulse)
         self._pulse_timer.start(60)
 
-        # 16ms(~60fps) 실시간 드래그 패닝 + 휠 줌 동기화 타이머
+        # 16ms(~60fps) 실시간 드래그 패닝 + 휠 줌 보간 타이머
         self._sync_timer = QtCore.QTimer(self)
         self._sync_timer.timeout.connect(self._poll_live_pan_and_zoom)
         self._sync_timer.start(16)
+
+        # 260ms 주기 화면 기반 비전 자동 정렬 타이머 (중앙 원형 + 별자리 매칭)
+        self._vision_timer = QtCore.QTimer(self)
+        self._vision_timer.timeout.connect(self._trigger_vision_sync)
+        self._vision_timer.start(260)
 
     def _setup_window(self) -> None:
         self.setWindowTitle("POE2 패시브 트리 투명 오버레이")
@@ -799,10 +860,16 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._live_pan_x = 0.0
             self._live_pan_y = 0.0
             self._live_zoom_mul = 1.0
+            self._ticks_since_vision = 0.0
+            self._raw_ticks_since_vision = 0.0
+            self._last_vision_scale = None
+            self._last_vision_tf = None
+            self._vision_status_text = ""
             self._pan_last_cursor = None
             self._last_sync_ts = time.monotonic()
             self._wheel_listener.drain()
             self._wheel_listener.start()
+            QtCore.QTimer.singleShot(80, self._trigger_vision_sync)
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
@@ -830,7 +897,12 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         set_window_click_through(int(self.winId()), not enabled)
         if save:
             self.calibration_saved.emit(
-                {"dx": round(self.origin_dx, 1), "dy": round(self.origin_dy, 1), "scale": round(self.scale, 3)}
+                {
+                    "dx": round(self.origin_dx, 1),
+                    "dy": round(self.origin_dy, 1),
+                    "scale": round(self.scale, 3),
+                    "zoom_factor": round(self.zoom_factor, 4),
+                }
             )
         self.update()
 
@@ -920,6 +992,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 if cl <= wx <= cr and ct <= wy <= cb:
                     cx = (wx - cl) / dpr
                     cy = (wy - ct) / dpr
+                    prev_s_step = eff_scale
                     eff_ox, eff_oy, eff_scale = apply_cursor_zoom(
                         eff_ox,
                         eff_oy,
@@ -927,8 +1000,14 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                         cx,
                         cy,
                         steps,
+                        zoom_factor=self.zoom_factor,
+                        min_scale=self.min_scale,
+                        max_scale=self.max_scale,
                     )
-                    changed = True
+                    self._raw_ticks_since_vision += steps
+                    if abs(eff_scale - prev_s_step) > 1e-6:
+                        self._ticks_since_vision += steps
+                        changed = True
 
             self._live_pan_x = eff_ox - base_ox
             self._live_pan_y = eff_oy - base_oy
@@ -936,6 +1015,132 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
         if changed:
             self.update()
+
+    # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
+    def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
+        try:
+            import cv2
+            import numpy as np
+
+            screens = QtGui.QGuiApplication.screens()
+            if not screens:
+                return None
+            best_scr = QtGui.QGuiApplication.primaryScreen() or screens[0]
+            cx = (poe_rect.left + poe_rect.right) // 2
+            cy = (poe_rect.top + poe_rect.bottom) // 2
+            for scr in screens:
+                dpr = scr.devicePixelRatio()
+                g = scr.geometry()
+                if g.left() <= cx <= g.left() + int(round(g.width() * dpr)) and g.top() <= cy <= g.top() + int(
+                    round(g.height() * dpr)
+                ):
+                    best_scr = scr
+                    break
+            dpr = best_scr.devicePixelRatio()
+            sg = best_scr.geometry()
+            lx = int(round((poe_rect.left - sg.left()) / dpr))
+            ly = int(round((poe_rect.top - sg.top()) / dpr))
+            lw = max(10, int(round(poe_rect.width / dpr)))
+            lh = max(10, int(round(poe_rect.height / dpr)))
+            pm = best_scr.grabWindow(0, lx, ly, lw, lh)
+            if pm.isNull():
+                return None
+            qimg = pm.toImage().convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+            qw, qh = qimg.width(), qimg.height()
+            ptr = qimg.constBits()
+            arr = np.frombuffer(ptr, dtype=np.uint8).reshape((qh, qw, 4))
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+            # 속도 최적화를 위해 가로 최대 1024px로 다운샘플
+            if qw > 1024:
+                ds = 1024.0 / float(qw)
+                bgr = cv2.resize(bgr, (1024, max(64, int(round(qh * ds)))), interpolation=cv2.INTER_AREA)
+            bh, bw = bgr.shape[:2]
+            scale_x = float(self.width()) / float(bw)
+            scale_y = float(self.height()) / float(bh)
+            return bgr, scale_x, scale_y
+        except Exception:
+            return None
+
+    def _trigger_vision_sync(self) -> None:
+        if not self.isVisible() or self.calibration_mode or self._vision_busy:
+            return
+        if self._pan_last_cursor is not None:
+            # 사용자가 현재 드래그 중일 때는 60fps 패닝에 맡김
+            return
+        poe = self._last_poe_rect
+        if poe is None or poe.is_minimized:
+            return
+        cap = self._capture_poe_bgr(poe)
+        if cap is None:
+            return
+        bgr, sx, sy = cap
+        self._vision_busy = True
+        prior = self._last_vision_tf
+
+        def _worker() -> None:
+            try:
+                if self._vision_tracker is None:
+                    from passive_vision import PassiveVisionTracker
+
+                    self._vision_tracker = PassiveVisionTracker(self.data_dir)
+                tf = self._vision_tracker.estimate_transform(bgr, prior=prior)
+                self._vision_ready.emit(tf, sx, sy)
+            except Exception:
+                self._vision_ready.emit(None, sx, sy)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_vision_ready(self, tf: Any, cap_sx: float, cap_sy: float) -> None:
+        self._vision_busy = False
+        if tf is None or not self.isVisible() or self.calibration_mode:
+            return
+        if self._pan_last_cursor is not None:
+            return
+
+        self._last_vision_tf = tf
+        canvas_ox = float(tf.origin_x) * cap_sx
+        canvas_oy = float(tf.origin_y) * cap_sy
+        canvas_px_per_tree = float(tf.px_per_tree) * ((cap_sx + cap_sy) * 0.5)
+        poe_h = max(200.0, float(self.height()))
+        new_eff_scale = canvas_px_per_tree * (1080.0 / poe_h)
+
+        # 1) 비전 기반 최소/최대 줌 경계 자동 학습 (휠을 더 돌렸는데 실제 스케일이 안 변하면 한계로 기록)
+        if self._last_vision_scale is not None and abs(self._raw_ticks_since_vision) >= 1.0:
+            if self._raw_ticks_since_vision <= -1.0 and new_eff_scale >= self._last_vision_scale * 0.985:
+                if 0.08 <= new_eff_scale <= 0.30:
+                    self.min_scale = round(new_eff_scale, 4)
+            elif self._raw_ticks_since_vision >= 1.0 and new_eff_scale <= self._last_vision_scale * 1.015:
+                if 0.40 <= new_eff_scale <= 1.20:
+                    self.max_scale = round(new_eff_scale, 4)
+
+        # 2) 휠 1틱당 배율 자동 학습 (최소/최대 경계 안쪽에서 실제 스케일이 변했을 때만)
+        if self._last_vision_scale is not None and abs(self._ticks_since_vision) >= 0.5:
+            if (self.min_scale * 1.02) < self._last_vision_scale < (self.max_scale * 0.98) and (
+                self.min_scale * 1.02
+            ) < new_eff_scale < (self.max_scale * 0.98):
+                updated_zf = learn_zoom_factor(
+                    self.zoom_factor,
+                    self._last_vision_scale,
+                    new_eff_scale,
+                    self._ticks_since_vision,
+                )
+                if abs(updated_zf - self.zoom_factor) > 1e-4:
+                    self.zoom_factor = round(updated_zf, 4)
+                    self.zoom_factor_learned.emit(self.zoom_factor)
+
+        self._last_vision_scale = new_eff_scale
+        self._ticks_since_vision = 0.0
+        self._raw_ticks_since_vision = 0.0
+
+        base_ox = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx
+        base_oy = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy
+        self._live_pan_x = canvas_ox - base_ox
+        self._live_pan_y = canvas_oy - base_oy
+        self._live_zoom_mul = new_eff_scale / max(0.01, self.scale)
+
+        m_label = "중앙원" if getattr(tf, "method", "") == "central_circle" else "별자리"
+        self._vision_status_text = f"🎯 비전 잠금({m_label} · 오차 {getattr(tf, 'mean_error_px', 0.0):.1f}px · 휠 {self.zoom_factor:.2f}x)"
+        self.update()
 
     # ── 마우스 정렬 제어 (calibration_mode ON일 때만 수신) ────────
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -1092,7 +1297,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
         # 상단 클릭통과 안내 배지 (정렬 모드가 아닐 때)
         if not self.calibration_mode:
-            top_txt = "❄️ 패시브 가이드 활성 · 파란선: 다음 찍을 노드 · 빨간✕→초록+: 리스펙 · Alt+P: 위치 미세조정"
+            v_tag = f" · {self._vision_status_text}" if self._vision_status_text else ""
+            top_txt = f"❄️ 패시브 가이드 활성{v_tag} · Alt+P: 미세조정"
             self._draw_label_pill(painter, self.width() / 2.0, 26.0, top_txt, QtGui.QColor(150, 232, 255))
 
         # 하단 소형 범례 배지

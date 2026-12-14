@@ -32,6 +32,9 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "updater",
     "mcp_server",
     "passive_canvas",
+    "passive_vision",
+    "cv2",
+    "numpy",
     "equipped_compare",
     "clipboard_eval",
     "data_loader",
@@ -67,6 +70,7 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
     for mod in OVERLAY_HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
+    cmd.extend(["--collect-binaries", "cv2"])
     cmd.append(str(ROOT / "main.py"))
     _run(cmd, dry_run=dry_run)
     return DIST_DIR / "Poe2GuideOverlay.exe"

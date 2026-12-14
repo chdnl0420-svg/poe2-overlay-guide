@@ -16,6 +16,7 @@ from passive_canvas import (
     DEFAULT_SCALE,
     apply_cursor_zoom,
     compute_edge_scroll_delta,
+    learn_zoom_factor,
     load_passive_tree_layout,
     tree_to_screen,
 )
@@ -377,6 +378,29 @@ Adds 28 to 55 Cold Damage
         # 중앙 및 창 바깥은 (0, 0)
         self.assertEqual(compute_edge_scroll_delta(900, 500, poe, dt_sec=0.1), (0.0, 0.0))
         self.assertEqual(compute_edge_scroll_delta(50, 500, poe, dt_sec=0.1), (0.0, 0.0))
+
+    def test_learn_zoom_factor_ema_and_guards(self) -> None:
+        # 실제 게임 배율이 1.18x일 때 2틱 확대(0.20 -> 0.20 * 1.18^2)에서 자동 학습 확인
+        zf = learn_zoom_factor(1.12, scale_prev=0.20, scale_new=0.20 * (1.18**2), delta_ticks=2.0)
+        self.assertGreater(zf, 1.12)
+        self.assertLess(zf, 1.18)
+
+        # 휠 방향과 스케일 변화 방향이 모순되면(최소/최대 한계 걸림) 기존 값 유지
+        zf_same = learn_zoom_factor(1.12, scale_prev=0.20, scale_new=0.20, delta_ticks=2.0)
+        self.assertAlmostEqual(zf_same, 1.12)
+
+    def test_zoom_boundary_blocks_excess_wheel_and_pan_drift(self) -> None:
+        # 최소 줌(0.147)에 도달한 상태에서 추가 축소(-5틱) -> scale과 origin 모두 완전 불변(no-op)
+        ox, oy, sc = apply_cursor_zoom(400.0, 300.0, 0.147, 800.0, 500.0, wheel_steps=-5.0)
+        self.assertAlmostEqual(ox, 400.0, places=6)
+        self.assertAlmostEqual(oy, 300.0, places=6)
+        self.assertAlmostEqual(sc, 0.147, places=6)
+
+        # 최대 줌(0.66)에 도달한 상태에서 추가 확대(+5틱) -> scale과 origin 모두 완전 불변(no-op)
+        ox2, oy2, sc2 = apply_cursor_zoom(400.0, 300.0, 0.66, 800.0, 500.0, wheel_steps=5.0)
+        self.assertAlmostEqual(ox2, 400.0, places=6)
+        self.assertAlmostEqual(oy2, 300.0, places=6)
+        self.assertAlmostEqual(sc2, 0.66, places=6)
 
 
 if __name__ == "__main__":
