@@ -649,13 +649,16 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         border: str,
         title_color: str,
         poe_rect: Optional[WindowRectInfo],
-        duration_ms: int,
-        manual_close_only: bool = False,
+        duration_ms: int = 0,
+        manual_close_only: bool = True,
     ) -> None:
-        is_manual = bool(manual_close_only or int(duration_ms) <= 0)
-        self._pending_manual_close = is_manual
+        # 모든 상단 가이드(구역 입장·레벨업·일반 안내)는 사용자가 [× 닫기]를 직접 누를 때까지
+        # 자동으로 닫히지 않도록 무조건 수동 닫기 전용으로 유지합니다.
+        # (클릭 통과는 끄되 WS_EX_NOACTIVATE를 걸어 닫기 클릭 시에도 POE2 게임 포커스를 뺏지 않음)
+        del duration_ms, manual_close_only
+        self._pending_manual_close = True
         self._last_poe_rect = poe_rect
-        self.btn_close.setVisible(is_manual)
+        self.btn_close.setVisible(True)
 
         self.box.setStyleSheet(
             f"QFrame {{ background-color: {bg}; border: 2px solid {border}; border-radius: 10px; }}"
@@ -669,12 +672,8 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         self.adjustSize()
         self.show()
 
-        self._position_banner(poe_rect, click_through=not is_manual)
-
-        if is_manual:
-            self._hide_timer.stop()
-        else:
-            self._hide_timer.start(int(duration_ms))
+        self._position_banner(poe_rect, click_through=False)
+        self._hide_timer.stop()
 
     def show_zone_entry(
         self,
@@ -683,7 +682,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         first_todo: str,
         next_zone_ko: str,
         poe_rect: Optional[WindowRectInfo] = None,
-        duration_ms: int = 7000,
+        duration_ms: int = 0,
     ) -> None:
         title = f"📍 [액트 {act} · {zone_name_ko}] 진입"
         body = f"지금 할 일: {first_todo}  |  → 다음 이동: {next_zone_ko}"
@@ -695,7 +694,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             title_color="#8BE4FF",
             poe_rect=poe_rect,
             duration_ms=duration_ms,
-            manual_close_only=False,
+            manual_close_only=True,
         )
 
     def show_level_up(
@@ -706,7 +705,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         duration_ms: int = 0,
         manual_close_only: bool = True,
     ) -> None:
-        """레벨업 안내: 기본 수동 닫기 전용([× 닫기] 버튼을 누르기 전까지 자동 닫힘 없음)."""
+        """레벨업 안내: 수동 닫기 전용([× 닫기] 버튼을 누르기 전까지 자동 닫힘 없음)."""
         title = f"⚡ Lv.{level} 달성!"
         self._show_styled(
             title=title,
@@ -716,7 +715,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             title_color="#FFE28A",
             poe_rect=poe_rect,
             duration_ms=duration_ms,
-            manual_close_only=manual_close_only or int(duration_ms) <= 0,
+            manual_close_only=manual_close_only,
         )
 
     def show_custom_banner(
@@ -724,7 +723,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         title: str,
         body: str,
         poe_rect: Optional[WindowRectInfo] = None,
-        duration_ms: int = 7000,
+        duration_ms: int = 0,
     ) -> None:
         self._show_styled(
             title=title or "❄ POE2 가이드 알림",
@@ -734,7 +733,18 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             title_color="#7EE0FF",
             poe_rect=poe_rect,
             duration_ms=duration_ms,
+            manual_close_only=True,
         )
+
+    def show_guide(
+        self,
+        title: str,
+        body: str,
+        poe_rect: Optional[WindowRectInfo] = None,
+        auto_close_ms: int = 0,
+    ) -> None:
+        """일반 상단 가이드 표시 진입점 (항상 수동 닫기 전용)."""
+        self.show_custom_banner(title=title, body=body, poe_rect=poe_rect, duration_ms=auto_close_ms)
 
 
 class LiveStatusPill(QtWidgets.QWidget):

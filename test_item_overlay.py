@@ -235,6 +235,53 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
         card.close()
         app.processEvents()
 
+    def test_tutorial_guide_banner_all_methods_manual_close_only(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from equipped_compare import TutorialGuideBanner
+
+        app = QApplication.instance() or QApplication([])
+        banner = TutorialGuideBanner()
+        try:
+            # 1) 구역 입장 안내: duration_ms가 넘어와도 자동 닫힘 타이머 비활성 + 수동 닫기 전용!
+            banner.show_zone_entry(1, "진흙 토굴", "보스 처치", "클리어펠", duration_ms=7000)
+            self.assertTrue(banner.isVisible())
+            self.assertFalse(banner._hide_timer.isActive())
+            self.assertTrue(banner.btn_close.isVisible())
+            self.assertTrue(banner.has_pending_manual_banner())
+
+            # 2) 레벨업 안내: 기존 배너 자연 갱신 + 자동 닫힘 타이머 비활성 + 수동 닫기 전용!
+            banner.show_level_up(12, "활 교체 점검", duration_ms=8000)
+            self.assertIn("Lv.12", banner.lbl_title.text())
+            self.assertFalse(banner._hide_timer.isActive())
+            self.assertTrue(banner.btn_close.isVisible())
+            self.assertTrue(banner.has_pending_manual_banner())
+
+            # 3) 커스텀/일반 상단 가이드(show_custom_banner / show_guide): 자동 닫힘 타이머 비활성!
+            banner.show_custom_banner("안내", "테스트 본문", duration_ms=7000)
+            self.assertFalse(banner._hide_timer.isActive())
+            self.assertTrue(banner.btn_close.isVisible())
+            self.assertTrue(banner.has_pending_manual_banner())
+
+            banner.show_guide("가이드 제목", "가이드 본문", auto_close_ms=5000)
+            self.assertFalse(banner._hide_timer.isActive())
+            self.assertTrue(banner.btn_close.isVisible())
+            self.assertTrue(banner.has_pending_manual_banner())
+
+            # 4) 다른 앱 전환 임시 hide() 후 POE2 복귀 시 미확인 배너 복원
+            banner.hide()
+            self.assertTrue(banner.has_pending_manual_banner())
+            banner.restore_if_pending(None)
+            self.assertTrue(banner.isVisible())
+
+            # 5) 사용자가 [× 닫기](dismiss_by_user) 클릭 시에만 완전 종료!
+            banner.btn_close.click()
+            self.assertFalse(banner.isVisible())
+            self.assertFalse(banner.has_pending_manual_banner())
+        finally:
+            banner.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

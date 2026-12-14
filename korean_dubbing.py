@@ -13,13 +13,15 @@ import json
 import os
 import queue
 import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 try:
     import winsound
@@ -28,10 +30,14 @@ except ImportError:  # pragma: no cover - non-Windows fallback
 
 from data_loader import BASE_DIR
 
-GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+GEMINI_TTS_FALLBACK_MODELS: Tuple[str, ...] = (
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
+)
 GEMINI_TTS_ENDPOINT_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{GEMINI_TTS_MODEL}:generateContent?key={{api_key}}"
+    "{model}:generateContent?key={api_key}"
 )
 
 DEFAULT_SAMPLE_RATE = 24000
@@ -260,12 +266,76 @@ def build_cache_path(cache_dir: Path, voice_name: str, text: str) -> Path:
     return cache_dir / f"{digest}.wav"
 
 
+def _format_dubbing_error(exc: Exception) -> str:
+    """사용자에게 보여줄 간결한 한국어 오류 사유 문자열을 만듭니다 (API 키는 절대 미포함)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code
+        if code == 429:
+            return "HTTP 429 할당량 초과"
+        if code in (400, 401, 403):
+            return f"HTTP {code} API 키/권한 오류"
+        if code == 404:
+            return "HTTP 404 모델 미지원"
+        return f"HTTP {code}"
+    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+        return "응답 시간 초과(Timeout)"
+    if isinstance(exc, urllib.error.URLError):
+        return "네트워크 연결 실패"
+    return type(exc).__name__
+
+
+def synthesize_windows_sapi_wav(
+    text: str,
+    out_path: Path,
+    timeout_sec: float = 12.0,
+) -> Optional[Path]:
+    """Windows 내장 한국어 TTS(System.Speech / SAPI)로 .wav 폴백 음성을 생성합니다.
+
+    Gemini TTS가 할당량 초과(429)·오프라인·시간 초과 등으로 실패했을 때만 호출됩니다.
+    대사와 경로는 PowerShell 인자 인젝션을 막기 위해 환경 변수로 전달합니다.
+    """
+    if sys.platform != "win32":
+        return None
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return None
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ps_script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$ko = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ko*' } | Select-Object -First 1; "
+        "if ($ko) { $s.SelectVoice($ko.VoiceInfo.Name) }; "
+        "$s.SetOutputToWaveFile($env:POE2_SAPI_OUT); "
+        "$s.Speak($env:POE2_SAPI_TEXT); "
+        "$s.Dispose();"
+    )
+    env = os.environ.copy()
+    env["POE2_SAPI_TEXT"] = clean_text
+    env["POE2_SAPI_OUT"] = str(out_path.resolve())
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            env=env,
+            capture_output=True,
+            timeout=timeout_sec,
+            creationflags=creationflags,
+        )
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 44:
+            return out_path
+    except Exception:
+        pass
+    return None
+
+
 def request_gemini_tts_wav(
     api_key: str,
     text: str,
     voice_name: str,
     speaker: str = "",
-    timeout_sec: float = 20.0,
+    timeout_sec: float = 30.0,
+    model: str = GEMINI_TTS_MODEL,
 ) -> bytes:
     """Google AI Studio Gemini TTS API를 호출해 유효한 WAV 바이트를 반환합니다."""
     clean_key = (api_key or "").strip()
@@ -298,7 +368,8 @@ def request_gemini_tts_wav(
     }
 
     encoded_key = urllib.parse.quote(clean_key, safe="")
-    url = GEMINI_TTS_ENDPOINT_TEMPLATE.format(api_key=encoded_key)
+    encoded_model = urllib.parse.quote(model or GEMINI_TTS_MODEL, safe="")
+    url = GEMINI_TTS_ENDPOINT_TEMPLATE.format(model=encoded_model, api_key=encoded_key)
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -340,8 +411,10 @@ class KoreanDubbingEngine:
         cache_dir: Optional[Path] = None,
         max_queue_size: int = 3,
         play_audio: bool = True,
-        timeout_sec: float = 20.0,
+        timeout_sec: float = 30.0,
         on_status: Optional[Callable[[str], None]] = None,
+        models: Sequence[str] = GEMINI_TTS_FALLBACK_MODELS,
+        sapi_fallback: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
@@ -351,6 +424,8 @@ class KoreanDubbingEngine:
         self._play_audio = bool(play_audio)
         self._timeout_sec = float(timeout_sec)
         self._on_status = on_status
+        self._models: Tuple[str, ...] = tuple(models) or GEMINI_TTS_FALLBACK_MODELS
+        self._sapi_fallback = bool(sapi_fallback)
 
         self._queue: queue.Queue[Optional[Tuple[str, str]]] = queue.Queue(
             maxsize=self._max_queue_size
@@ -430,7 +505,7 @@ class KoreanDubbingEngine:
         return self._enqueue(speaker, clean_text)
 
     def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
-        """캐시를 우선 확인하고, 없을 때만 Gemini TTS를 호출해 .wav 파일로 저장합니다."""
+        """캐시를 우선 확인하고, 없을 때만 Gemini TTS(폴백 체인 + Windows SAPI 폴백)로 .wav를 생성합니다."""
         clean_text = (text or "").strip()
         if not clean_text:
             return None
@@ -446,33 +521,60 @@ class KoreanDubbingEngine:
 
         # 영구 캐시 히트: API 호출 0회, 0ms 즉시 반환
         if cache_path.exists() and cache_path.stat().st_size > 44:
-            self._emit_status(f"캐시 재생: {speaker or '내레이션'}")
+            self._emit_status(f"🔊 캐시 즉시 재생: {speaker or '안내'}")
             return cache_path
 
-        try:
-            wav_bytes = request_gemini_tts_wav(
-                api_key=api_key,
-                text=clean_text,
-                voice_name=voice_name,
-                speaker=speaker,
-                timeout_sec=self._timeout_sec,
+        self._emit_status("⏳ 음성 생성 중...")
+        last_error_reason = "알 수 없는 오류"
+        for model_name in self._models:
+            try:
+                wav_bytes = request_gemini_tts_wav(
+                    api_key=api_key,
+                    text=clean_text,
+                    voice_name=voice_name,
+                    speaker=speaker,
+                    timeout_sec=self._timeout_sec,
+                    model=model_name,
+                )
+                tmp_path = cache_path.with_suffix(".wav.tmp")
+                tmp_path.write_bytes(wav_bytes)
+                os.replace(tmp_path, cache_path)
+                self._emit_status(f"🔊 재생 중 (Gemini TTS · {voice_name})")
+                return cache_path
+            except (
+                urllib.error.URLError,
+                urllib.error.HTTPError,
+                TimeoutError,
+                ValueError,
+                RuntimeError,
+                OSError,
+            ) as exc:
+                last_error_reason = _format_dubbing_error(exc)
+                # API 키 자체가 틀린 400/401/403은 다른 모델로 재시도해도 동일하므로 즉시 중단
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403):
+                    break
+
+        # Gemini 전체 실패 시 Windows 내장 한국어 SAPI 음성으로 자동 폴백 (영구 Gemini 캐시는 오염시키지 않음)
+        if self._sapi_fallback:
+            fallback_path = synthesize_windows_sapi_wav(
+                clean_text,
+                self.cache_dir / "_sapi_fallback.wav",
             )
-            tmp_path = cache_path.with_suffix(".wav.tmp")
-            tmp_path.write_bytes(wav_bytes)
-            os.replace(tmp_path, cache_path)
-            self._emit_status(f"AI 더빙 생성: {speaker or '내레이션'} ({voice_name})")
-            return cache_path
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, RuntimeError, OSError):
-            self._emit_status("AI 더빙 호출 실패 (무시)")
-            return None
+            if fallback_path is not None:
+                self._emit_status(f"⚠ Gemini 오류({last_error_reason}) → Windows 기본 한국어 음성 재생")
+                return fallback_path
+
+        self._emit_status(f"⚠ 더빙 오류: {last_error_reason}")
+        return None
 
     def _play_wav_file(self, wav_path: Path) -> None:
         if not self._play_audio or winsound is None:
             return
         try:
-            winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
-        except Exception:
-            pass
+            flags = winsound.SND_FILENAME | getattr(winsound, "SND_NODEFAULT", 0)
+            winsound.PlaySound(str(wav_path.resolve()), flags)
+        except Exception as exc:
+            self._emit_status(f"⚠ 오디오 재생 오류: {type(exc).__name__}")
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():

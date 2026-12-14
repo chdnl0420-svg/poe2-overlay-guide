@@ -209,6 +209,86 @@ class TestKoreanDubbing(unittest.TestCase):
             finally:
                 engine.stop()
 
+    def test_engine_model_fallback_and_realtime_status_callbacks(self) -> None:
+        """1순위 TTS 모델 실패(Timeout/404) 시 2순위 모델로 자동 폴백하고 상태 콜백을 전달해야 함."""
+        raw_pcm = b"\x02\x03" * 240
+        fake_ok_payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/l16; rate=24000; channels=1",
+                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        seen_urls = []
+
+        def _flaky_urlopen(req, timeout=30.0):
+            seen_urls.append(req.full_url)
+            if len(seen_urls) == 1:
+                raise TimeoutError("The read operation timed out")
+            return _FakeHttpResponse(fake_ok_payload)
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = KoreanDubbingEngine(
+                enabled=False,  # 비활성 상태여도 test_speak는 동작해야 함
+                api_key="test-key-xyz",
+                cache_dir=Path(tmp) / "dub_cache",
+                play_audio=False,
+                on_status=statuses.append,
+            )
+            try:
+                with patch("korean_dubbing.urllib.request.urlopen", side_effect=_flaky_urlopen):
+                    self.assertTrue(engine.test_speak("유배자여, 환영하오."))
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                self.assertEqual(len(seen_urls), 2)
+                self.assertNotEqual(seen_urls[0], seen_urls[1])
+                self.assertTrue(any("생성 중" in s for s in statuses), msg=f"statuses={statuses}")
+                self.assertTrue(any("Gemini TTS" in s for s in statuses), msg=f"statuses={statuses}")
+            finally:
+                engine.stop()
+
+    def test_engine_sapi_fallback_on_quota_error_does_not_pollute_gemini_cache(self) -> None:
+        """Gemini 전체 실패(HTTP 429) 시 Windows SAPI 폴백으로 재생하고 구체적 오류 사유를 알림."""
+        import urllib.error
+
+        def _err_429(req, timeout=30.0):
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "dub_cache"
+            engine = KoreanDubbingEngine(
+                enabled=True,
+                api_key="test-key-xyz",
+                cache_dir=cache_dir,
+                play_audio=False,
+                on_status=statuses.append,
+            )
+            try:
+                fake_sapi_wav = cache_dir / "_sapi_fallback.wav"
+                with (
+                    patch("korean_dubbing.urllib.request.urlopen", side_effect=_err_429),
+                    patch("korean_dubbing.synthesize_windows_sapi_wav", return_value=fake_sapi_wav) as mock_sapi,
+                ):
+                    self.assertTrue(engine.test_speak("할당량 테스트 대사입니다."))
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                self.assertEqual(mock_sapi.call_count, 1)
+                self.assertTrue(any("429" in s and "Windows" in s for s in statuses), msg=f"statuses={statuses}")
+                # Gemini 영구 캐시에는 폴백 파일이 저장되지 않아야 함
+                expected_gemini_cache = build_cache_path(cache_dir, "Puck", "할당량 테스트 대사입니다.")
+                self.assertFalse(expected_gemini_cache.exists())
+            finally:
+                engine.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

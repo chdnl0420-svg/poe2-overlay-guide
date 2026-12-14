@@ -413,6 +413,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     update_check_ready = QtCore.Signal(object, bool)
     update_download_progress = QtCore.Signal(int, int)
     update_download_finished = QtCore.Signal(str, str)
+    dubbing_status_changed = QtCore.Signal(str)
 
     def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
         super().__init__()
@@ -477,6 +478,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.dubbing_engine = KoreanDubbingEngine(
             enabled=self.dubbing_enabled,
             api_key=self.dubbing_api_key,
+            on_status=self.dubbing_status_changed.emit,
         )
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
 
@@ -485,6 +487,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.update_check_ready.connect(self._on_update_check_ready)
         self.update_download_progress.connect(self._on_update_download_progress)
         self.update_download_finished.connect(self._on_update_download_finished)
+        self.dubbing_status_changed.connect(self._on_dubbing_status_changed)
 
         self._setup_window_flags()
         self._build_ui()
@@ -1746,16 +1749,27 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         save_user_state(self.user_state)
         self.dubbing_engine.set_config(self.dubbing_enabled, self.dubbing_api_key)
 
+    def _on_dubbing_status_changed(self, message: str) -> None:
+        """백그라운드 더빙 워커의 실시간 상태(생성 중/재생 중/오류 사유)를 UI 라벨에 반영합니다."""
+        if not hasattr(self, "lbl_dub_status"):
+            return
+        self.lbl_dub_status.setText(message)
+        if message.startswith("⚠"):
+            self.lbl_dub_status.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: bold;")
+        elif message.startswith("🔊"):
+            self.lbl_dub_status.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
+        else:
+            self.lbl_dub_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
+
     def _on_dubbing_test_clicked(self) -> None:
         self._on_dubbing_config_changed()
         if not self.dubbing_api_key:
-            self.lbl_dub_status.setText("⚠ Google AI Studio API 키를 먼저 입력해 주세요.")
+            self._on_dubbing_status_changed("⚠ Google AI Studio API 키를 먼저 입력해 주세요.")
             return
+        self._on_dubbing_status_changed("⏳ 음성 생성 중...")
         ok = self.dubbing_engine.test_speak("유배자여, 클리어펠 야영지에 온 것을 환영하오.")
-        if ok:
-            self.lbl_dub_status.setText("🔊 테스트 한국어 더빙을 요청했습니다 (잠시 후 음성 재생).")
-        else:
-            self.lbl_dub_status.setText("⚠ 더빙 테스트 요청에 실패했습니다. API 키를 확인해 주세요.")
+        if not ok:
+            self._on_dubbing_status_changed("⚠ 더빙 테스트 요청에 실패했습니다. API 키를 확인해 주세요.")
 
     # ── 로그 처리 ──────────────────────────────────────────────────
     def _set_log_pill(self, connected: bool, label: str) -> None:
