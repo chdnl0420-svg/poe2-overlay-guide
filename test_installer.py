@@ -16,6 +16,7 @@ from installer_gui import (
     build_installer_window,
     install_payload,
     load_installer_version,
+    parse_installer_args,
 )
 
 
@@ -73,6 +74,17 @@ class TestInstallerPayload(unittest.TestCase):
         rc = build_release.main(["--dry-run"])
         self.assertEqual(rc, 0)
         self.assertEqual(load_installer_version(), "1.0.0")
+
+    def test_parse_installer_args_variants(self):
+        a_empty = parse_installer_args([])
+        self.assertFalse(a_empty.silent)
+
+        a_silent = parse_installer_args(["--silent", "--no-launch"])
+        self.assertTrue(a_silent.silent)
+        self.assertTrue(a_silent.no_launch)
+
+        a_inno = parse_installer_args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+        self.assertTrue(a_inno.silent)
 
 
 class TestInstallerGUISmoke(unittest.TestCase):

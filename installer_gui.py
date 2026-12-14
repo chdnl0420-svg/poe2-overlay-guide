@@ -513,19 +513,34 @@ def build_installer_window(payload_zip: Optional[Path] = None):
     return InstallerWindow(zip_override=payload_zip)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def parse_installer_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    normalized: list[str] = []
+    for tok in raw:
+        upper = tok.upper()
+        if upper in ("/VERYSILENT", "/SILENT"):
+            normalized.append("--silent")
+        elif upper in ("/SUPPRESSMSGBOXES", "/NORESTART"):
+            continue
+        else:
+            normalized.append(tok)
+
     parser = argparse.ArgumentParser(description="POE2 가이드 설치 마법사")
     parser.add_argument("--silent", action="store_true", help="GUI 없이 자동 업데이트용 무인 설치")
-    parser.add_argument("/VERYSILENT", dest="verysilent", action="store_true", help="자동 업데이터 호환 무인 플래그")
     parser.add_argument("--install-dir", type=str, default="", help="설치 대상 폴더")
     parser.add_argument("--payload", type=str, default="", help="payload.zip 경로 지정")
     parser.add_argument("--no-launch", action="store_true", help="무인 설치 후 앱 자동 실행 안 함")
-    args, _unknown = parser.parse_known_args(argv)
+    args, _unknown = parser.parse_known_args(normalized)
+    return args
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_installer_args(argv)
 
     zip_path = Path(args.payload) if args.payload else default_payload_zip()
     dest = Path(args.install_dir) if args.install_dir else default_install_dir()
 
-    if args.silent or args.verysilent:
+    if args.silent:
         res = install_payload(
             payload_zip=zip_path,
             install_dir=dest,
