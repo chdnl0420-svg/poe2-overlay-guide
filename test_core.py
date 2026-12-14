@@ -18,6 +18,7 @@ from passive_canvas import (
     apply_cursor_zoom,
     compute_edge_scroll_delta,
     compute_frame_diff,
+    compute_velocity_lead,
     detect_camera_motion,
     estimate_frame_shift_px,
     is_point_on_passive_node,
@@ -397,11 +398,14 @@ Adds 28 to 55 Cold Damage
         self.assertAlmostEqual(zf_same, 1.12)
 
     def test_zoom_boundary_blocks_excess_wheel_and_pan_drift(self) -> None:
-        # 최소 줌(0.147)에 도달한 상태에서 추가 축소(-5틱) -> scale과 origin 모두 완전 불변(no-op)
-        ox, oy, sc = apply_cursor_zoom(400.0, 300.0, 0.147, 800.0, 500.0, wheel_steps=-5.0)
+        # 실제 최대 줌아웃 구간(0.10)은 허용되고, 최소 줌(0.07) 도달 후 추가 축소(-5틱)만 완전 불변(no-op)
+        _, _, sc_mid = apply_cursor_zoom(400.0, 300.0, 0.12, 800.0, 500.0, wheel_steps=-2.0)
+        self.assertLess(sc_mid, 0.11)
+
+        ox, oy, sc = apply_cursor_zoom(400.0, 300.0, 0.07, 800.0, 500.0, wheel_steps=-5.0)
         self.assertAlmostEqual(ox, 400.0, places=6)
         self.assertAlmostEqual(oy, 300.0, places=6)
-        self.assertAlmostEqual(sc, 0.147, places=6)
+        self.assertAlmostEqual(sc, 0.07, places=6)
 
         # 최대 줌(0.66)에 도달한 상태에서 추가 확대(+5틱) -> scale과 origin 모두 완전 불변(no-op)
         ox2, oy2, sc2 = apply_cursor_zoom(400.0, 300.0, 0.66, 800.0, 500.0, wheel_steps=5.0)
@@ -733,6 +737,50 @@ Adds 28 to 55 Cold Damage
             self.assertEqual(tf.method, "constellation")
             self.assertGreaterEqual(tf.inliers, 8)
             self.assertGreaterEqual(tf.hit_ratio, 0.50)
+
+    def test_compute_velocity_lead_direction_clamp_and_zero_reset(self) -> None:
+        # 1) 이동 중에는 진행 방향으로 0.65프레임 선행
+        vx, vy, lx, ly = compute_velocity_lead(10.0, -6.0, dx=20.0, dy=-10.0, is_moving=True, alpha=0.5, lead_factor=0.65, max_lead_px=24.0)
+        self.assertAlmostEqual(vx, 15.0, places=4)
+        self.assertAlmostEqual(vy, -8.0, places=4)
+        self.assertAlmostEqual(lx, 15.0 * 0.65, places=4)
+        self.assertAlmostEqual(ly, -8.0 * 0.65, places=4)
+
+        # 2) 빠른 이동 시 최대 ±24px로 안전 클램핑
+        _, _, lx_cap, ly_cap = compute_velocity_lead(80.0, -90.0, dx=100.0, dy=-100.0, is_moving=True, alpha=0.6, lead_factor=0.65, max_lead_px=24.0)
+        self.assertAlmostEqual(lx_cap, 24.0, places=4)
+        self.assertAlmostEqual(ly_cap, -24.0, places=4)
+
+        # 3) 정지(is_moving=False 또는 dx=dy=0) 시 즉시 (0, 0, 0, 0) 리셋 -> 오버슈트 0px!
+        self.assertEqual(compute_velocity_lead(vx, vy, dx=10.0, dy=-5.0, is_moving=False), (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(compute_velocity_lead(vx, vy, dx=0.0, dy=0.0, is_moving=True), (0.0, 0.0, 0.0, 0.0))
+
+    def test_client_rect_edge_scroll_with_titlebar_and_borders(self) -> None:
+        # WindowRect=(1000, 1000, 3582, 2550), 상단 타이틀바 45px · 좌우하단 테두리 11px
+        # -> 실제 게임 클라이언트 물리 영역 ClientRect=(1011, 1045, 3571, 2539)
+        client_rect = (1011, 1045, 3571, 2539)
+        mid_x = (1011 + 3571) // 2
+        mid_y = (1045 + 2539) // 2
+
+        # 클라이언트 상/하/좌/우 끝에서 안쪽 20px 위치 -> 4방향 모두 100% 감지!
+        dx_top, dy_top = compute_edge_scroll_delta(mid_x, 1045 + 20, client_rect, dt_sec=0.016, margin_px=48)
+        self.assertGreater(dy_top, 0.0)
+        self.assertEqual(dx_top, 0.0)
+
+        dx_bot, dy_bot = compute_edge_scroll_delta(mid_x, 2539 - 20, client_rect, dt_sec=0.016, margin_px=48)
+        self.assertLess(dy_bot, 0.0)
+        self.assertEqual(dx_bot, 0.0)
+
+        dx_left, dy_left = compute_edge_scroll_delta(1011 + 20, mid_y, client_rect, dt_sec=0.016, margin_px=48)
+        self.assertGreater(dx_left, 0.0)
+        self.assertEqual(dy_left, 0.0)
+
+        dx_right, dy_right = compute_edge_scroll_delta(3571 - 20, mid_y, client_rect, dt_sec=0.016, margin_px=48)
+        self.assertLess(dx_right, 0.0)
+        self.assertEqual(dy_right, 0.0)
+
+        # 중앙은 (0, 0)
+        self.assertEqual(compute_edge_scroll_delta(mid_x, mid_y, client_rect, dt_sec=0.016, margin_px=48), (0.0, 0.0))
 
 
 if __name__ == "__main__":

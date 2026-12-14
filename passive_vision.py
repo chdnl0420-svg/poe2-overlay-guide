@@ -179,6 +179,43 @@ class PassiveVisionTracker:
                 d_arr,
             )
 
+        # 최대 줌아웃 전용 장거리 랜드마크 쌍(1400 ~ 4500 트리 단위, keystone/jewel/start + 대표 notable)
+        zoomout_bins: Dict[int, List[Tuple[int, int, float]]] = {}
+        major_idx = [
+            i for i, k in enumerate(self.node_kinds) if k in ("keystone", "jewel", "start")
+        ]
+        notable_idx = [i for i, k in enumerate(self.node_kinds) if k == "notable"]
+        step_n = max(1, len(notable_idx) // 90)
+        lm_indices = np.array(major_idx + notable_idx[::step_n], dtype=np.int32)
+        lm_coords = self.coords[lm_indices]
+        n_lm = len(lm_indices)
+        for ii in range(n_lm):
+            diffs = lm_coords[ii + 1 :] - lm_coords[ii]
+            dists = np.hypot(diffs[:, 0], diffs[:, 1])
+            mask = (dists >= 1400.0) & (dists <= 4500.0)
+            for rel_j in np.where(mask)[0]:
+                jj = ii + 1 + int(rel_j)
+                u = int(lm_indices[ii])
+                v = int(lm_indices[jj])
+                dx = self.coords[v, 0] - self.coords[u, 0]
+                dy = self.coords[v, 1] - self.coords[u, 1]
+                ang_deg = math.degrees(math.atan2(dy, dx)) % 180.0
+                b_idx = int(ang_deg // 2.0)
+                zoomout_bins.setdefault(b_idx, []).append((u, v, float(dists[rel_j])))
+
+        self._zoomout_bin_arrays: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for b_idx, items in zoomout_bins.items():
+            u_idx = np.array([it[0] for it in items], dtype=np.int32)
+            v_idx = np.array([it[1] for it in items], dtype=np.int32)
+            d_arr = np.array([it[2] for it in items], dtype=np.float32)
+            self._zoomout_bin_arrays[b_idx] = (
+                self._coords_f32[u_idx, 0],
+                self._coords_f32[u_idx, 1],
+                self._coords_f32[v_idx, 0],
+                self._coords_f32[v_idx, 1],
+                d_arr,
+            )
+
     # ── 포토메트릭 노드 응답 맵 (로컬 하이패스 — 배경 일러스트 자동 제거!) ──
     @staticmethod
     def build_node_response_map(
@@ -548,34 +585,41 @@ class PassiveVisionTracker:
                     hit_ratio=round(hr, 3),
                 )
 
-        # 1) 전역 별자리 탐색: 상위 24개 피크에서 중거리 + 광폭(확대 화면 대응) 다중 스케일 쌍 생성
+        # 1) 전역 별자리 탐색: 근접(최대 줌아웃 12~100px) + 중거리 + 광폭(확대 화면) 다중 스케일 쌍 생성
         order = np.argsort(-det_pts[:, 2])
-        top_pts = det_pts[order[: min(24, len(det_pts))]]
+        top_pts = det_pts[order[: min(28, len(det_pts))]]
 
+        close_pairs: List[Tuple[int, int, float, int]] = []
         med_pairs: List[Tuple[int, int, float, int]] = []
         wide_pairs: List[Tuple[int, int, float, int]] = []
         n_top = len(top_pts)
+        close_min = max(12.0, img_h * 0.025)
+        close_max = max(90.0, img_h * 0.22)
         for i in range(n_top):
             for j in range(i + 1, n_top):
                 dx = top_pts[j, 0] - top_pts[i, 0]
                 dy = top_pts[j, 1] - top_pts[i, 1]
                 d = math.hypot(dx, dy)
-                if img_h * 0.05 <= d <= img_h * 0.28:
+                if close_min <= d <= close_max:
+                    ang = math.degrees(math.atan2(dy, dx)) % 180.0
+                    close_pairs.append((i, j, d, int(ang // 2.0)))
+                elif close_max < d <= img_h * 0.34:
                     ang = math.degrees(math.atan2(dy, dx)) % 180.0
                     med_pairs.append((i, j, d, int(ang // 2.0)))
-                elif img_h * 0.28 < d <= img_h * 0.65:
+                elif img_h * 0.34 < d <= img_h * 0.65:
                     ang = math.degrees(math.atan2(dy, dx)) % 180.0
                     wide_pairs.append((i, j, d, int(ang // 2.0)))
 
-        med_pairs.sort(key=lambda item: abs(item[2] - img_h * 0.14))
+        close_pairs.sort(key=lambda item: item[2])
+        med_pairs.sort(key=lambda item: abs(item[2] - img_h * 0.16))
         wide_pairs.sort(key=lambda item: item[0] + item[1])
-        pairs = med_pairs[:30] + wide_pairs[:25]
+        pairs = close_pairs[:25] + med_pairs[:25] + wide_pairs[:20]
 
-        min_s = np.float32(0.04 * (img_h / 1080.0))
+        min_s = np.float32(0.03 * (img_h / 1080.0))
         max_s = np.float32(1.60 * (img_h / 1080.0))
 
-        # 상위 18개 검출 포인트를 트리 공간 비트맵(_tree_hit_grid)에 역투영해 40배 고속 채점!
-        q_pts = top_pts[: min(18, len(top_pts)), :2].astype(np.float32)
+        # 상위 20개 검출 포인트를 트리 공간 비트맵(_tree_hit_grid)에 역투영해 40배 고속 채점!
+        q_pts = top_pts[: min(20, len(top_pts)), :2].astype(np.float32)
         qx = q_pts[:, 0]  # (Q,)
         qy = q_pts[:, 1]  # (Q,)
         g_min_x = np.float32(self._grid_min_x)
@@ -584,101 +628,123 @@ class PassiveVisionTracker:
         g_sz = self._grid_size
         t_grid = self._tree_hit_grid
 
-        top_hyps: List[Tuple[float, float, float, float]] = []
-
-        for i, j, d_scr, b_idx in pairs:
-            ax, ay = np.float32(top_pts[i, 0]), np.float32(top_pts[i, 1])
-            bx, by = np.float32(top_pts[j, 0]), np.float32(top_pts[j, 1])
-            ux_list, uy_list, vx_list, vy_list, dt_list = [], [], [], [], []
-            for db in (-1, 0, 1):
-                arrs = self._bin_arrays.get((b_idx + db) % 90)
-                if arrs is not None:
-                    ux_list.append(arrs[0])
-                    uy_list.append(arrs[1])
-                    vx_list.append(arrs[2])
-                    vy_list.append(arrs[3])
-                    dt_list.append(arrs[4])
-            if not dt_list:
-                continue
-            ux = np.concatenate(ux_list)
-            uy = np.concatenate(uy_list)
-            vx = np.concatenate(vx_list)
-            vy = np.concatenate(vy_list)
-            dt = np.concatenate(dt_list)
-
-            s_arr = np.float32(d_scr) / dt
-            valid_s = (s_arr >= min_s) & (s_arr <= max_s)
-            if not np.any(valid_s):
-                continue
-            ux, uy, vx, vy, s_arr = ux[valid_s], uy[valid_s], vx[valid_s], vy[valid_s], s_arr[valid_s]
-            dot = (bx - ax) * (vx - ux) + (by - ay) * (vy - uy)
-            ox_arr = np.where(dot >= 0, ax - ux * s_arr, ax - vx * s_arr)
-            oy_arr = np.where(dot >= 0, ay - uy * s_arr, ay - vy * s_arr)
-
-            # (M, Q) 역투영: 화면 검출점 Q개 -> 트리 좌표 -> 1024x1024 비트맵 조회
-            inv_s = np.float32(1.0) / s_arr
-            tx = (qx[None, :] - ox_arr[:, None]) * inv_s[:, None]
-            ty = (qy[None, :] - oy_arr[:, None]) * inv_s[:, None]
-            gx = ((tx - g_min_x) * g_inv).astype(np.int32)
-            gy = ((ty - g_min_y) * g_inv).astype(np.int32)
-            inb = (gx >= 0) & (gx < g_sz) & (gy >= 0) & (gy < g_sz)
-            gx_c = np.clip(gx, 0, g_sz - 1)
-            gy_c = np.clip(gy, 0, g_sz - 1)
-            hits = (t_grid[gy_c, gx_c] & inb).sum(axis=1)
-            best_local = int(np.argmax(hits))
-            b_sc = float(hits[best_local])
-            if b_sc >= 5.0 and (len(top_hyps) < 6 or b_sc > top_hyps[-1][0]):
-                top_hyps.append((b_sc, float(ox_arr[best_local]), float(oy_arr[best_local]), float(s_arr[best_local])))
-                top_hyps.sort(key=lambda x: -x[0])
-                if len(top_hyps) > 6:
-                    top_hyps.pop()
-
-        if not top_hyps:
-            return None
-
-        # 상위 6개 후보를 포토메트릭 응답 맵으로 최종 검증 (거짓 고밀도 매칭 100% 차단!)
-        best_photo = 0.0
-        best_tf: Optional[VisionTransform] = None
-        for _, h_ox, h_oy, h_s in top_hyps:
-            ox, oy, s, inl, err = self._refine_transform_with_nodes(
-                h_ox, h_oy, h_s, det_pts, img_w, img_h, tol_px=max(10.0, img_h * 0.018)
-            )
-            if inl < 7:
-                continue
-            ox, oy, s, p_sc, hr = self._photometric_local_polish(ox, oy, s, resp_map)
-            if hr >= 0.45 and p_sc > best_photo:
-                _, _, _, inl2, err2 = self._refine_transform_with_nodes(
-                    ox, oy, s, det_pts, img_w, img_h, tol_px=max(8.0, img_h * 0.015)
-                )
-                if min(err, err2) > 6.5:
+        def _search_hyps(pair_list: List[Tuple[int, int, float, int]], bin_map: Dict[int, Any]) -> List[Tuple[float, float, float, float]]:
+            hyps: List[Tuple[float, float, float, float]] = []
+            for i, j, d_scr, b_idx in pair_list:
+                ax, ay = np.float32(top_pts[i, 0]), np.float32(top_pts[i, 1])
+                bx, by = np.float32(top_pts[j, 0]), np.float32(top_pts[j, 1])
+                ux_list, uy_list, vx_list, vy_list, dt_list = [], [], [], [], []
+                for db in (-1, 0, 1):
+                    arrs = bin_map.get((b_idx + db) % 90)
+                    if arrs is not None:
+                        ux_list.append(arrs[0])
+                        uy_list.append(arrs[1])
+                        vx_list.append(arrs[2])
+                        vy_list.append(arrs[3])
+                        dt_list.append(arrs[4])
+                if not dt_list:
                     continue
-                best_photo = p_sc
-                best_tf = VisionTransform(
-                    origin_x=ox,
-                    origin_y=oy,
-                    px_per_tree=s,
-                    confidence=min(1.0, hr),
-                    method="constellation",
-                    inliers=max(inl, inl2),
-                    mean_error_px=round(min(err, err2), 2),
-                    hit_ratio=round(hr, 3),
+                ux = np.concatenate(ux_list)
+                uy = np.concatenate(uy_list)
+                vx = np.concatenate(vx_list)
+                vy = np.concatenate(vy_list)
+                dt = np.concatenate(dt_list)
+
+                s_arr = np.float32(d_scr) / dt
+                valid_s = (s_arr >= min_s) & (s_arr <= max_s)
+                if not np.any(valid_s):
+                    continue
+                ux, uy, vx, vy, s_arr = ux[valid_s], uy[valid_s], vx[valid_s], vy[valid_s], s_arr[valid_s]
+                dot = (bx - ax) * (vx - ux) + (by - ay) * (vy - uy)
+                ox_arr = np.where(dot >= 0, ax - ux * s_arr, ax - vx * s_arr)
+                oy_arr = np.where(dot >= 0, ay - uy * s_arr, ay - vy * s_arr)
+
+                inv_s = np.float32(1.0) / s_arr
+                tx = (qx[None, :] - ox_arr[:, None]) * inv_s[:, None]
+                ty = (qy[None, :] - oy_arr[:, None]) * inv_s[:, None]
+                gx = ((tx - g_min_x) * g_inv).astype(np.int32)
+                gy = ((ty - g_min_y) * g_inv).astype(np.int32)
+                inb = (gx >= 0) & (gx < g_sz) & (gy >= 0) & (gy < g_sz)
+                gx_c = np.clip(gx, 0, g_sz - 1)
+                gy_c = np.clip(gy, 0, g_sz - 1)
+                hits = (t_grid[gy_c, gx_c] & inb).sum(axis=1)
+                best_local = int(np.argmax(hits))
+                b_sc = float(hits[best_local])
+                if b_sc >= 5.0 and (len(hyps) < 6 or b_sc > hyps[-1][0]):
+                    hyps.append((b_sc, float(ox_arr[best_local]), float(oy_arr[best_local]), float(s_arr[best_local])))
+                    hyps.sort(key=lambda x: -x[0])
+                    if len(hyps) > 6:
+                        hyps.pop()
+            return hyps
+
+        def _verify_hyps(hyps: List[Tuple[float, float, float, float]]) -> Optional[VisionTransform]:
+            best_photo = 0.0
+            best_tf: Optional[VisionTransform] = None
+            for _, h_ox, h_oy, h_s in hyps:
+                ox, oy, s, inl, err = self._refine_transform_with_nodes(
+                    h_ox, h_oy, h_s, det_pts, img_w, img_h, tol_px=max(10.0, img_h * 0.018)
                 )
+                if inl < 7:
+                    continue
+                ox, oy, s, p_sc, hr = self._photometric_local_polish(ox, oy, s, resp_map)
+                if hr >= 0.45 and p_sc > best_photo:
+                    _, _, _, inl2, err2 = self._refine_transform_with_nodes(
+                        ox, oy, s, det_pts, img_w, img_h, tol_px=max(8.0, img_h * 0.015)
+                    )
+                    if min(err, err2) > 6.5:
+                        continue
+                    best_photo = p_sc
+                    best_tf = VisionTransform(
+                        origin_x=ox,
+                        origin_y=oy,
+                        px_per_tree=s,
+                        confidence=min(1.0, hr),
+                        method="constellation",
+                        inliers=max(inl, inl2),
+                        mean_error_px=round(min(err, err2), 2),
+                        hit_ratio=round(hr, 3),
+                    )
+            return best_tf
 
-        return best_tf
+        top_hyps = _search_hyps(pairs, self._bin_arrays)
+        best_tf = _verify_hyps(top_hyps) if top_hyps else None
+        if best_tf is not None:
+            return best_tf
 
-    # ── 5) 통합 추정기: 1차 중앙 원형 → 2차 별자리 매칭 ────────────
+        # 2) 최대 줌아웃 장거리 랜드마크 쌍(1400~4500) 추가 탐색!
+        zoomout_pairs = (med_pairs[:20] + wide_pairs[:20] + close_pairs[:15])[:40]
+        if zoomout_pairs and self._zoomout_bin_arrays:
+            zo_hyps = _search_hyps(zoomout_pairs, self._zoomout_bin_arrays)
+            if zo_hyps:
+                return _verify_hyps(zo_hyps)
+        return None
+
+    # ── 5) 통합 추정기: 1차 중앙 원형 → 2차 별자리 매칭 (+ 최대 줌아웃 1152w 폴백) ──
     def estimate_transform(
         self,
         bgr: np.ndarray,
         prior: Optional[VisionTransform] = None,
     ) -> Optional[VisionTransform]:
+        tf = self._estimate_at_max_width(bgr, max_w=768, prior=prior)
+        if tf is not None:
+            return tf
+        # 최대 줌아웃에서 768w로 소노드가 뭉쳐 실패한 경우에만 1152w 해상도로 1회 재시도
+        if bgr.shape[1] > 900:
+            return self._estimate_at_max_width(bgr, max_w=1152, prior=prior)
+        return None
+
+    def _estimate_at_max_width(
+        self,
+        bgr: np.ndarray,
+        max_w: int = 768,
+        prior: Optional[VisionTransform] = None,
+    ) -> Optional[VisionTransform]:
         orig_h, orig_w = bgr.shape[:2]
-        # 고속화: 입력 폭을 최대 768px로 축소해 연산 후 원본 좌표계로 복원 (정확도 동일, 속도 2~4배↑)
         ds = 1.0
         work = bgr
-        if orig_w > 768:
-            ds = 768.0 / float(orig_w)
-            work = cv2.resize(bgr, (768, max(64, int(round(orig_h * ds)))), interpolation=cv2.INTER_AREA)
+        if orig_w > max_w:
+            ds = float(max_w) / float(orig_w)
+            work = cv2.resize(bgr, (max_w, max(64, int(round(orig_h * ds)))), interpolation=cv2.INTER_AREA)
         h, w = work.shape[:2]
         inv_ds = 1.0 / ds
 

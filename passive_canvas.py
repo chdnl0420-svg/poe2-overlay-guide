@@ -17,6 +17,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from win_utils import (
     WindowRectInfo,
     capture_rect_physical_bgr,
+    get_client_rect_physical,
+    get_cursor_pos_physical,
     get_window_rect_physical,
     move_window_physical,
     set_exclude_from_capture,
@@ -29,17 +31,20 @@ from win_utils import (
 DEFAULT_ORIGIN_X_RATIO = 0.265
 DEFAULT_ORIGIN_Y_RATIO = 0.43
 DEFAULT_SCALE = 0.27
-MIN_VALID_SCALE = 0.12
+MIN_VALID_SCALE = 0.06
 
 IS_WINDOWS = sys.platform == "win32"
 VK_LBUTTON = 0x01
 VK_NAV_KEYS = (0x25, 0x26, 0x27, 0x28, 0x57, 0x41, 0x53, 0x44)  # Arrow Left/Up/Right/Down + W/A/S/D
 WH_MOUSE_LL = 14
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
 WM_MOUSEWHEEL = 0x020A
 WM_QUIT = 0x0012
 
 
-DEFAULT_MIN_SCALE = 0.147
+DEFAULT_MIN_SCALE = 0.07
 DEFAULT_MAX_SCALE = 0.66
 
 
@@ -248,6 +253,31 @@ def estimate_frame_shift_px(
         return 0.0, 0.0, 0.0
 
 
+def compute_velocity_lead(
+    prev_vx: float,
+    prev_vy: float,
+    dx: float,
+    dy: float,
+    is_moving: bool,
+    alpha: float = 0.55,
+    lead_factor: float = 0.65,
+    max_lead_px: float = 24.0,
+) -> Tuple[float, float, float, float]:
+    """이동 중 프레임 속도(vx, vy)를 EMA 평활화해 DWM 합성 1프레임 지연 상쇄용 선행 오프셋(lead_x, lead_y)을 반환합니다.
+
+    정지 시(is_moving=False 또는 dx==0, dy==0) 즉시 (0.0, 0.0, 0.0, 0.0)으로 리셋해 오버슈트/흔들림 0px를 보장합니다.
+    """
+    if not is_moving or (float(dx) == 0.0 and float(dy) == 0.0):
+        return 0.0, 0.0, 0.0, 0.0
+    a = float(alpha)
+    vx = float(prev_vx) * (1.0 - a) + float(dx) * a
+    vy = float(prev_vy) * (1.0 - a) + float(dy) * a
+    cap = float(max_lead_px)
+    lead_x = max(-cap, min(cap, vx * float(lead_factor)))
+    lead_y = max(-cap, min(cap, vy * float(lead_factor)))
+    return vx, vy, lead_x, lead_y
+
+
 def should_check_frame_diff(
     is_locked: bool,
     is_moving: bool,
@@ -266,29 +296,38 @@ def should_check_frame_diff(
 def compute_edge_scroll_delta(
     cursor_x: float,
     cursor_y: float,
-    poe_rect: Optional[WindowRectInfo],
+    poe_rect: Any,
     dt_sec: float,
-    margin_px: int = 18,
+    margin_px: int = 48,
     speed_px_per_sec: float = 650.0,
 ) -> Tuple[float, float]:
-    """POE2 창 가장자리(margin_px)에 커서가 닿았을 때 화면 패닝 이동량 (dx, dy)을 계산합니다."""
-    if poe_rect is None or dt_sec <= 0 or poe_rect.width <= 0 or poe_rect.height <= 0:
+    """POE2 실제 게임 화면(ClientRect 또는 WindowRectInfo) 가장자리(margin_px)에 커서가 닿았을 때 이동량 (dx, dy)을 계산합니다."""
+    if poe_rect is None or dt_sec <= 0:
         return 0.0, 0.0
-    if not (poe_rect.left <= cursor_x <= poe_rect.right and poe_rect.top <= cursor_y <= poe_rect.bottom):
+    if isinstance(poe_rect, (tuple, list)) and len(poe_rect) >= 4:
+        left, top, right, bottom = float(poe_rect[0]), float(poe_rect[1]), float(poe_rect[2]), float(poe_rect[3])
+        width = right - left
+        height = bottom - top
+    else:
+        left, top, right, bottom = float(poe_rect.left), float(poe_rect.top), float(poe_rect.right), float(poe_rect.bottom)
+        width, height = float(poe_rect.width), float(poe_rect.height)
+    if width <= 0 or height <= 0:
+        return 0.0, 0.0
+    if not (left <= cursor_x <= right and top <= cursor_y <= bottom):
         return 0.0, 0.0
 
-    scale_h = float(poe_rect.height) / 1080.0
+    scale_h = height / 1080.0
     step = float(speed_px_per_sec) * float(dt_sec) * scale_h
     dx = 0.0
     dy = 0.0
-    if cursor_x <= poe_rect.left + margin_px:
+    if cursor_x <= left + margin_px:
         dx = step
-    elif cursor_x >= poe_rect.right - margin_px:
+    elif cursor_x >= right - margin_px:
         dx = -step
 
-    if cursor_y <= poe_rect.top + margin_px:
+    if cursor_y <= top + margin_px:
         dy = step
-    elif cursor_y >= poe_rect.bottom - margin_px:
+    elif cursor_y >= bottom - margin_px:
         dy = -step
 
     return dx, dy
@@ -507,10 +546,14 @@ class _MSLLHOOKSTRUCT(ctypes.Structure):
 
 
 class _ReadOnlyWheelListener:
-    """읽기 전용 WH_MOUSE_LL 패스스루 휠 감지기 (게임 입력을 절대 차단하지 않음)."""
+    """읽기 전용 WH_MOUSE_LL 패스스루 마우스(휠·드래그) 감지기 (게임 입력을 절대 차단하지 않음)."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_event: Optional[Callable[[], None]] = None) -> None:
         self.events: deque[Tuple[int, int, float]] = deque(maxlen=64)
+        self.drag_events: deque[Tuple[str, int, int]] = deque(maxlen=128)
+        self._on_event = on_event
+        self._last_ping_ts: float = 0.0
+        self._lbtn_down: bool = False
         self._thread: Optional[threading.Thread] = None
         self._thread_id: int = 0
         self._hook: int = 0
@@ -521,6 +564,7 @@ class _ReadOnlyWheelListener:
         if not IS_WINDOWS or self._running:
             return
         self._running = True
+        self._lbtn_down = False
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
@@ -540,6 +584,28 @@ class _ReadOnlyWheelListener:
             except IndexError:
                 break
         return out
+
+    def drain_drag(self) -> List[Tuple[str, int, int]]:
+        out: List[Tuple[str, int, int]] = []
+        while self.drag_events:
+            try:
+                out.append(self.drag_events.popleft())
+            except IndexError:
+                break
+        return out
+
+    def _notify_gui(self) -> None:
+        cb = self._on_event
+        if cb is None:
+            return
+        now = time.monotonic()
+        # 최소 4ms(240Hz 상한) coalescing으로 과도한 연속 repaint 방지
+        if (now - self._last_ping_ts) >= 0.004:
+            self._last_ping_ts = now
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _run_loop(self) -> None:
         try:
@@ -571,12 +637,29 @@ class _ReadOnlyWheelListener:
             user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 
             def _low_level_proc(n_code: int, w_param: int, l_param: int) -> int:
-                if n_code >= 0 and int(w_param) == WM_MOUSEWHEEL and l_param:
+                if n_code >= 0 and l_param:
+                    wp = int(w_param)
                     try:
-                        info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                        raw_delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
-                        if raw_delta != 0:
-                            self.events.append((int(info.pt.x), int(info.pt.y), raw_delta / 120.0))
+                        if wp == WM_MOUSEWHEEL:
+                            info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                            raw_delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
+                            if raw_delta != 0:
+                                self.events.append((int(info.pt.x), int(info.pt.y), raw_delta / 120.0))
+                                self._notify_gui()
+                        elif wp == WM_LBUTTONDOWN:
+                            self._lbtn_down = True
+                            info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                            self.drag_events.append(("down", int(info.pt.x), int(info.pt.y)))
+                        elif wp == WM_LBUTTONUP:
+                            if self._lbtn_down:
+                                self._lbtn_down = False
+                                info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                                self.drag_events.append(("up", int(info.pt.x), int(info.pt.y)))
+                                self._notify_gui()
+                        elif wp == WM_MOUSEMOVE and self._lbtn_down:
+                            info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                            self.drag_events.append(("move", int(info.pt.x), int(info.pt.y)))
+                            self._notify_gui()
                     except Exception:
                         pass
                 # 무조건 즉시 다음 훅으로 전달 (패스스루 — 입력 차단 절대 없음)
@@ -829,6 +912,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
     zoom_factor_learned = QtCore.Signal(float)
     closed_by_user = QtCore.Signal()
     _vision_ready = QtCore.Signal(int, object, float, float, object)  # (gen, tf, img_w, img_h, thumb_gray)
+    _mouse_hook_ping = QtCore.Signal()
 
     def __init__(self, data_dir: Path, calibration: Optional[Dict[str, Any]] = None) -> None:
         super().__init__()
@@ -880,15 +964,23 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._pending_vision_job: Optional[Tuple[int, Any, float, float, Any]] = None
         self._vision_worker_thread = threading.Thread(target=self._vision_worker_loop, daemon=True)
         self._vision_worker_thread.start()
+        # DWM 합성 1프레임 지연 상쇄용 속도 선행 보정 (렌더링 전용, 정지 시 즉시 0 리셋)
+        self._vel_x: float = 0.0
+        self._vel_y: float = 0.0
+        self._lead_x: float = 0.0
+        self._lead_y: float = 0.0
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
         self._prev_lbtn_down: bool = False
         self._drag_blocked_on_node: bool = False
         self._last_screen_pts: Dict[str, Tuple[float, float]] = {}
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_sync_ts: float = time.monotonic()
-        self._wheel_listener = _ReadOnlyWheelListener()
+        self._wheel_listener = _ReadOnlyWheelListener(on_event=self._mouse_hook_ping.emit)
         self.quick_bar = PassiveQuickSearchBar(on_reset_view=self.reset_live_view)
         self._vision_ready.connect(self._on_vision_ready)
+        self._mouse_hook_ping.connect(
+            self._on_mouse_hook_immediate, QtCore.Qt.ConnectionType.QueuedConnection
+        )
 
         self.show_bg_tree: bool = True
         self.calibration_mode: bool = False
@@ -1077,6 +1169,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._last_small_gray = None
         self._last_pc_gray = None
         self._locked_thumb = None
+        self._reset_velocity_lead()
+        self._wheel_listener.drain_drag()
         self.quick_bar.set_vision_locked(False)
         self.update()
         if self.isVisible() and not self.calibration_mode:
@@ -1126,6 +1220,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._last_small_gray = None
         self._last_pc_gray = None
         self._locked_thumb = None
+        self._reset_velocity_lead()
+        self._wheel_listener.drain_drag()
         self._pan_last_cursor = None
         self._wheel_listener.drain()
         self.quick_bar.hide()
@@ -1180,14 +1276,128 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vision_gen += 1
         self._settle_timer.start(settle_ms)
 
+    def _reset_velocity_lead(self) -> None:
+        self._vel_x = 0.0
+        self._vel_y = 0.0
+        self._lead_x = 0.0
+        self._lead_y = 0.0
+
     def _on_motion_settled(self) -> None:
-        """화면 이동이 멈춘 직후(80ms) 백그라운드 비전 미세 스냅을 1회 실행합니다."""
+        """화면 이동이 멈춘 직후(80ms) 선행 보정을 즉시 0으로 리셋하고 백그라운드 비전 미세 스냅을 1회 실행합니다."""
         self._is_moving = False
         self._last_pc_gray = None
+        had_lead = (self._lead_x != 0.0) or (self._lead_y != 0.0)
+        self._reset_velocity_lead()
+        if had_lead and self.isVisible():
+            self.repaint()
         if not self.isVisible() or self.calibration_mode:
             return
         if self._needs_vision_relock:
             self._trigger_vision_sync()
+
+    def _on_mouse_hook_immediate(self) -> None:
+        """WH_MOUSE_LL 드래그·휠 이벤트를 16ms 타이머 대기 없이 0ms 즉시 반영하고 repaint()합니다."""
+        if not IS_WINDOWS or not self.isVisible() or self.calibration_mode:
+            self._wheel_listener.drain_drag()
+            self._wheel_listener.drain()
+            return
+        phys = get_window_rect_physical(int(self.winId()))
+        if phys is None:
+            return
+        cl, ct, cr, cb = phys
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        now = time.monotonic()
+        changed = False
+        input_moving = False
+        step_dx = 0.0
+        step_dy = 0.0
+
+        # 1) 0ms 좌클릭 드래그 이벤트 처리
+        drag_evs = self._wheel_listener.drain_drag()
+        for kind, px, py in drag_evs:
+            if kind == "down":
+                if cl <= px <= cr and ct <= py <= cb:
+                    local_cx = (px - cl) / dpr
+                    local_cy = (py - ct) / dpr
+                    eff_s = max(0.05, self.scale * self._live_zoom_mul)
+                    hit_r = max(14.0, min(32.0, 48.0 * eff_s * (self.height() / 1080.0)))
+                    self._drag_blocked_on_node = is_point_on_passive_node(
+                        local_cx, local_cy, self._last_screen_pts, hit_radius_px=hit_r
+                    )
+                    self._pan_last_cursor = (px, py)
+                    self._prev_lbtn_down = True
+                else:
+                    self._pan_last_cursor = None
+            elif kind == "up":
+                self._pan_last_cursor = None
+                self._prev_lbtn_down = False
+                self._drag_blocked_on_node = False
+                if self._lead_x != 0.0 or self._lead_y != 0.0:
+                    self._reset_velocity_lead()
+                    changed = True
+            elif kind == "move":
+                if cl <= px <= cr and ct <= py <= cb:
+                    if not self._drag_blocked_on_node and self._pan_last_cursor is not None:
+                        ddx = (px - self._pan_last_cursor[0]) / dpr
+                        ddy = (py - self._pan_last_cursor[1]) / dpr
+                        if ddx != 0.0 or ddy != 0.0:
+                            input_moving = True
+                            if self._last_vision_tf is not None:
+                                self._live_pan_x += ddx
+                                self._live_pan_y += ddy
+                                step_dx += ddx
+                                step_dy += ddy
+                                changed = True
+                    self._pan_last_cursor = (px, py)
+
+        # 2) 0ms 휠 줌 이벤트 처리
+        wheel_events = self._wheel_listener.drain()
+        if wheel_events:
+            base_ox = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx
+            base_oy = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy
+            eff_ox = base_ox + self._live_pan_x
+            eff_oy = base_oy + self._live_pan_y
+            eff_scale = max(0.05, self.scale * self._live_zoom_mul)
+            w_changed = False
+            for wx, wy, steps in wheel_events:
+                if cl <= wx <= cr and ct <= wy <= cb and steps != 0:
+                    cx = (wx - cl) / dpr
+                    cy = (wy - ct) / dpr
+                    prev_s_step = eff_scale
+                    eff_ox, eff_oy, eff_scale = apply_cursor_zoom(
+                        eff_ox,
+                        eff_oy,
+                        eff_scale,
+                        cx,
+                        cy,
+                        steps,
+                        zoom_factor=self.zoom_factor,
+                        min_scale=self.min_scale,
+                        max_scale=self.max_scale,
+                    )
+                    self._raw_ticks_since_vision += steps
+                    if abs(eff_scale - prev_s_step) > 1e-6:
+                        self._ticks_since_vision += steps
+                        input_moving = True
+                        w_changed = True
+            if w_changed:
+                self._live_pan_x = eff_ox - base_ox
+                self._live_pan_y = eff_oy - base_oy
+                self._live_zoom_mul = eff_scale / max(0.01, self.scale)
+                self._reset_velocity_lead()
+                changed = True
+
+        if step_dx != 0.0 or step_dy != 0.0:
+            self._vel_x, self._vel_y, self._lead_x, self._lead_y = compute_velocity_lead(
+                self._vel_x, self._vel_y, step_dx, step_dy, is_moving=True
+            )
+
+        if input_moving:
+            self._last_input_motion_ts = now
+            self._mark_moving(settle_ms=80)
+
+        if changed:
+            self.repaint()
 
     @staticmethod
     def _bgr_to_pc_gray(bgr: Any) -> Any:
@@ -1301,8 +1511,14 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 if sdx != 0.0 or sdy != 0.0:
                     self._live_pan_x += sdx
                     self._live_pan_y += sdy
+                    self._vel_x, self._vel_y, self._lead_x, self._lead_y = compute_velocity_lead(
+                        self._vel_x, self._vel_y, sdx, sdy, is_moving=True
+                    )
                     moving_detected = True
-                    self.update()
+                    self.repaint()
+                elif self._lead_x != 0.0 or self._lead_y != 0.0:
+                    self._reset_velocity_lead()
+                    self.repaint()
             self._last_pc_gray = pc_gray
         elif (
             not moving_detected
@@ -1385,7 +1601,10 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                     self._pan_last_cursor = None
                     self._drag_blocked_on_node = False
                     if has_cursor and poe_fg and self._last_poe_rect is not None:
-                        edx, edy = compute_edge_scroll_delta(int(pt.x), int(pt.y), self._last_poe_rect, 0.016)
+                        # 타이틀바(45px)·테두리(11px)를 제외한 실제 게임 클라이언트 영역 물리 좌표 기준 48px 마진 검사!
+                        c_rect = get_client_rect_physical(int(self._last_poe_rect.hwnd)) or self._last_poe_rect
+                        c_pos = get_cursor_pos_physical() or (int(pt.x), int(pt.y))
+                        edx, edy = compute_edge_scroll_delta(c_pos[0], c_pos[1], c_rect, 0.016, margin_px=48)
                         if edx != 0.0 or edy != 0.0:
                             input_moving = True
                             need_pc_shift = True
@@ -1441,15 +1660,15 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._wheel_listener.drain()
 
         if changed:
-            self.update()
+            self.repaint()
 
-        # 2) 가장자리 스크롤·방향키·0.4초 관성 구간에서는 ~30ms 주기로 phaseCorrelate 실측 변위 반영!
+        # 2) 가장자리 스크롤·방향키·0.4초 관성 구간에서는 60fps(16ms) 주기로 phaseCorrelate 실측 변위 반영!
         pc_gray = None
         if (
             not is_dragging
             and self._last_vision_tf is not None
             and (need_pc_shift or should_check_frame_diff(True, self._is_moving, now - self._last_input_motion_ts, 0.4))
-            and (now - self._last_pc_ts) >= 0.03
+            and (now - self._last_pc_ts) >= 0.014
         ):
             self._last_pc_ts = now
             poe = self._last_poe_rect
@@ -1461,9 +1680,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
         try:
-            # 1차: Win32 GDI 물리 픽셀 StretchBlt (150% DPI 멀티모니터 100% 정확 + WDA_EXCLUDEFROMCAPTURE 적용)
+            # 1차: Win32 GDI 물리 픽셀 StretchBlt (150% DPI 멀티모니터 100% 정확 + 최대 줌아웃 1152w 폴백 지원)
             bgr_gdi = capture_rect_physical_bgr(
-                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, max_width=768
+                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, max_width=1152
             )
             if bgr_gdi is not None:
                 bh, bw = bgr_gdi.shape[:2]
@@ -1572,8 +1791,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
         self._needs_vision_relock = False
         self._last_vision_tf = tf
-        # 새 위치 잠금 완료 즉시 입력 게이트 닫기 -> 0.1초 뒤 노드 호버/툴팁이 떠도 절대 잠금 해제 안 됨!
+        # 새 위치 잠금 완료 즉시 입력 게이트 닫기 + 선행 보정 0 리셋!
         self._last_input_motion_ts = 0.0
+        self._reset_velocity_lead()
         if thumb_gray is not None:
             self._locked_thumb = thumb_gray
             self._last_small_gray = thumb_gray
@@ -1590,7 +1810,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         # 1) 비전 기반 최소/최대 줌 경계 자동 학습 (휠을 더 돌렸는데 실제 스케일이 안 변하면 한계로 기록)
         if self._last_vision_scale is not None and abs(self._raw_ticks_since_vision) >= 1.0:
             if self._raw_ticks_since_vision <= -1.0 and new_eff_scale >= self._last_vision_scale * 0.985:
-                if 0.08 <= new_eff_scale <= 0.30:
+                if 0.06 <= new_eff_scale <= 0.30:
                     self.min_scale = round(new_eff_scale, 4)
             elif self._raw_ticks_since_vision >= 1.0 and new_eff_scale <= self._last_vision_scale * 1.015:
                 if 0.40 <= new_eff_scale <= 1.20:
@@ -1687,8 +1907,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._last_screen_pts = {}
             return
 
-        origin_x = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx + self._live_pan_x
-        origin_y = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy + self._live_pan_y
+        origin_x = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx + self._live_pan_x + self._lead_x
+        origin_y = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy + self._live_pan_y + self._lead_y
         eff_scale = max(0.05, self.scale * self._live_zoom_mul)
         poe_h = max(200.0, float(self.height()))
         px_per_tree = eff_scale * (poe_h / 1080.0)

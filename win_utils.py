@@ -248,6 +248,39 @@ def get_window_rect_physical(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
         return None
 
 
+def get_client_rect_physical(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Win32 GetClientRect + ClientToScreen으로 타이틀바·테두리를 제외한 실제 게임 화면 물리 (l, t, r, b)를 반환합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        crect = wintypes.RECT()
+        if not user32.GetClientRect(int(hwnd), ctypes.byref(crect)):
+            return None
+        tl = wintypes.POINT(int(crect.left), int(crect.top))
+        br = wintypes.POINT(int(crect.right), int(crect.bottom))
+        if not user32.ClientToScreen(int(hwnd), ctypes.byref(tl)):
+            return None
+        if not user32.ClientToScreen(int(hwnd), ctypes.byref(br)):
+            return None
+        return int(tl.x), int(tl.y), int(br.x), int(br.y)
+    except Exception:
+        return None
+
+
+def get_cursor_pos_physical() -> Optional[Tuple[int, int]]:
+    """Win32 GetCursorPos로 현재 마우스 커서의 물리 픽셀 (x, y)을 반환합니다."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        pt = wintypes.POINT()
+        if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
+    except Exception:
+        return None
+
+
 def _get_set_window_pos():
     fn = ctypes.windll.user32.SetWindowPos
     fn.argtypes = [
