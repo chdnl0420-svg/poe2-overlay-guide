@@ -423,6 +423,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
         self.show_status_pill: bool = bool(self.user_state.get("show_status_pill", True))
+        self.auto_update_enabled: bool = bool(self.user_state.get("auto_update_enabled", True))
+        self._update_downloading: bool = False
+        self._update_auto_silent: bool = False
 
         self._last_clipboard_text: str = ""
         self._clipboard_enabled: bool = True
@@ -1012,6 +1015,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_upd_status.setProperty("class", "Muted")
         uc.addWidget(self.lbl_upd_status)
 
+        self.chk_auto_update = QtWidgets.QCheckBox("새 버전 발견 시 자동으로 다운로드 및 설치 (자동 업데이트)")
+        self.chk_auto_update.setChecked(self.auto_update_enabled)
+        self.chk_auto_update.toggled.connect(self._on_auto_update_toggled)
+        uc.addWidget(self.chk_auto_update)
+
         self.pb_update = QtWidgets.QProgressBar()
         self.pb_update.setRange(0, 100)
         self.pb_update.setValue(0)
@@ -1026,7 +1034,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.btn_install_update = QtWidgets.QPushButton("업데이트 다운로드 및 설치")
         self.btn_install_update.setEnabled(False)
-        self.btn_install_update.clicked.connect(self._start_update_download)
+        self.btn_install_update.clicked.connect(lambda: self._start_update_download(auto_silent=False))
         uc_btn_row.addWidget(self.btn_install_update)
         uc_btn_row.addStretch(1)
         uc.addLayout(uc_btn_row)
@@ -1076,8 +1084,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
         self.mcp_cmd_timer.start(500)
 
-        # 시작 3초 뒤 비동기 1회 자동 업데이트 확인
+        # 시작 3초 뒤 비동기 1회 자동 업데이트 확인 + 30분 주기 백그라운드 확인
         QtCore.QTimer.singleShot(3000, lambda: self._start_update_check(silent=True))
+        self.update_timer = QtCore.QTimer(self)
+        self.update_timer.timeout.connect(lambda: self._start_update_check(silent=True))
+        self.update_timer.start(1_800_000)
 
     # ── 빌드 URL 자동 전환 & 프리셋 관리 ───────────────────────────
     def _refresh_preset_combo(self) -> None:
@@ -1204,6 +1215,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             pass
 
     # ── GitHub 자동 업데이트 비동기 확인 & 설치 ────────────────────
+    def _on_auto_update_toggled(self, checked: bool) -> None:
+        self.auto_update_enabled = bool(checked)
+        self.user_state["auto_update_enabled"] = self.auto_update_enabled
+        save_user_state(self.user_state)
+
     def _start_update_check(self, silent: bool = False) -> None:
         if not silent:
             self.btn_check_update.setEnabled(False)
@@ -1214,7 +1230,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         asset = self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
 
         def _worker() -> None:
-            info = updater.check_for_update(cur_ver, repo, timeout=4.0, installer_asset_name=asset)
+            info = updater.check_for_update(cur_ver, repo, timeout=8.0, installer_asset_name=asset)
             self.update_check_ready.emit(info, silent)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1232,6 +1248,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_dash_update_pill.setObjectName("GoldPill")
             self.lbl_dash_update_pill.style().unpolish(self.lbl_dash_update_pill)
             self.lbl_dash_update_pill.style().polish(self.lbl_dash_update_pill)
+
+            if self.auto_update_enabled and info.download_url and not self._update_downloading:
+                notice = f"새 버전 v{info.latest_version} 자동 다운로드 및 업데이트를 시작합니다..."
+                self.lbl_upd_status.setText(f"⏳ {notice}")
+                self.lbl_dash_update_pill.setText(f"● v{info.latest_version} 자동 업데이트 중...")
+                if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+                    self.tray_icon.showMessage(
+                        "POE2 가이드 자동 업데이트",
+                        notice,
+                        QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                        4000,
+                    )
+                self._start_update_download(auto_silent=True)
+                return
+
             if silent and hasattr(self, "tray_icon") and self.tray_icon.isVisible():
                 self.tray_icon.showMessage(
                     "POE2 가이드 업데이트 알림",
@@ -1246,14 +1277,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.btn_install_update.setEnabled(False)
             self.lbl_dash_update_pill.setText(f"● 자동 업데이트 v{ver} 최신")
 
-    def _start_update_download(self) -> None:
+    def _start_update_download(self, auto_silent: bool = False) -> None:
         info = self._latest_update_info
-        if not info or not info.download_url:
+        if not info or not info.download_url or self._update_downloading:
             return
+        self._update_downloading = True
+        self._update_auto_silent = bool(auto_silent)
         self.btn_install_update.setEnabled(False)
         self.pb_update.setVisible(True)
         self.pb_update.setValue(0)
-        self.lbl_upd_status.setText("⏳ 새 설치 파일 다운로드 중...")
+        if self._update_auto_silent:
+            self.lbl_upd_status.setText(
+                f"⏳ 새 버전 v{info.latest_version} 자동 다운로드 및 업데이트를 시작합니다..."
+            )
+        else:
+            self.lbl_upd_status.setText("⏳ 새 설치 파일 다운로드 중...")
 
         dest = Path(tempfile.gettempdir()) / self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
 
@@ -1276,17 +1314,26 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.pb_update.setValue(pct)
 
     def _on_update_download_finished(self, path_str: str, err: str) -> None:
+        self._update_downloading = False
         if err or not path_str:
             self.btn_install_update.setEnabled(True)
             self.lbl_upd_status.setText(f"⚠ 다운로드 실패: {err}")
             self.lbl_upd_status.setStyleSheet("color: #F87171;")
             return
         self.pb_update.setValue(100)
-        self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
+        if self._update_auto_silent:
+            self.lbl_upd_status.setText("✔ 다운로드 완료! 자동 무인 설치 후 새 버전으로 재실행합니다...")
+        else:
+            self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
         try:
-            updater.launch_installer_and_exit(Path(path_str), silent=False, exit_app=False)
+            updater.launch_installer_and_exit(
+                Path(path_str),
+                silent=self._update_auto_silent,
+                exit_app=False,
+            )
             self.quit_app()
         except Exception as exc:
+            self.btn_install_update.setEnabled(True)
             self.lbl_upd_status.setText(f"⚠ 설치 파일 실행 오류: {exc}")
 
     # ── 가이드 실행/중지 및 튜토리얼 제어 ──────────────────────────

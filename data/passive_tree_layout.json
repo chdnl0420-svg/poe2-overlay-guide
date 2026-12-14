@@ -2,7 +2,7 @@
   "origin_label_ko": "레인저 시작점",
   "origin_node_id": "50459",
   "source": "PathOfBuildingCommunity/PathOfBuilding-PoE2 (TreeData/1_0/tree.lua)",
-  "default_scale": 0.045,
+  "default_scale": 0.27,
   "nodes": [
     {
       "id": "144",

@@ -248,21 +248,32 @@ def launch_installer_and_exit(
     silent: bool = False,
     exit_app: bool = True,
 ) -> None:
-    """다운로드된 설치 마법사를 실행하고 필요 시 현재 앱을 종료."""
+    """다운로드된 설치 마법사를 실행하고 필요 시 현재 앱을 종료 (Windows UAC runas 지원)."""
     exe = Path(installer_path).resolve()
     if not exe.exists():
         raise FileNotFoundError(f"설치 파일을 찾을 수 없습니다: {exe}")
 
+    if sys.platform == "win32":
+        import ctypes
+
+        params = "--silent" if silent else ""
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            str(exe),
+            params,
+            str(exe.parent),
+            1,
+        )
+        if rc <= 32:
+            raise OSError(f"설치 파일 실행 실패 (ShellExecuteW code={rc})")
+        if exit_app:
+            sys.exit(0)
+        return
+
     args = [str(exe)]
     if silent:
-        args.extend(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
-
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-
-    subprocess.Popen(args, close_fds=True, creationflags=creationflags)
+        args.append("--silent")
+    subprocess.Popen(args, close_fds=True)
     if exit_app:
         sys.exit(0)

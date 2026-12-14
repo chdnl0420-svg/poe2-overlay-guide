@@ -10,7 +10,14 @@ from clipboard_eval import ItemClipboardEvaluator
 from data_loader import GuideDataStore
 from equipped_compare import compare_with_equipped, item_eval_to_equipped_record
 from log_watcher import LogTailWatcher, PoeLogParser, match_zone
-from passive_canvas import DEFAULT_ORIGIN_X_RATIO, DEFAULT_ORIGIN_Y_RATIO, DEFAULT_SCALE, load_passive_tree_layout, tree_to_screen
+from passive_canvas import (
+    DEFAULT_ORIGIN_X_RATIO,
+    DEFAULT_ORIGIN_Y_RATIO,
+    DEFAULT_SCALE,
+    apply_cursor_zoom,
+    load_passive_tree_layout,
+    tree_to_screen,
+)
 from win_utils import WindowRectInfo, compute_anchored_position, is_poe2_window_match
 
 
@@ -303,9 +310,9 @@ Adds 28 to 55 Cold Damage
         self.assertIn("엔드게임", ev_lv85.context_summary)
 
     def test_passive_layout_stage_overlays_and_default_scale(self) -> None:
-        self.assertAlmostEqual(DEFAULT_ORIGIN_X_RATIO, 0.26)
-        self.assertAlmostEqual(DEFAULT_ORIGIN_Y_RATIO, 0.40)
-        self.assertTrue(0.20 <= DEFAULT_SCALE <= 0.35)
+        self.assertAlmostEqual(DEFAULT_ORIGIN_X_RATIO, 0.265)
+        self.assertAlmostEqual(DEFAULT_ORIGIN_Y_RATIO, 0.43)
+        self.assertAlmostEqual(DEFAULT_SCALE, 0.27)
         layout = load_passive_tree_layout(Path(__file__).resolve().parent / "data")
         self.assertTrue(layout["from_external"])
         self.assertIn("stage2_act3_iceshot_swap", layout["stage_routes"])
@@ -313,6 +320,27 @@ Adds 28 to 55 Cold Damage
         self.assertGreater(len(st2.get("active_path", [])), 10)
         self.assertGreater(len(st2.get("respec_remove", [])), 0)
         self.assertGreater(len(st2.get("respec_add", [])), 0)
+
+    def test_apply_cursor_zoom_invariant_point(self) -> None:
+        origin_x, origin_y, scale = 420.0, 460.0, 0.27
+        poe_h = 1080.0
+        # 커서 아래에 위치한 임의의 트리 노드 (rx, ry)
+        rx, ry = 540.0, -180.0
+        cursor_x, cursor_y = tree_to_screen(rx, ry, origin_x, origin_y, scale, poe_h)
+
+        # 확대 (+2 휠 스텝) 후에도 커서 아래 노드 화면 좌표가 불변인지 검증
+        nox, noy, nscale = apply_cursor_zoom(origin_x, origin_y, scale, cursor_x, cursor_y, wheel_steps=2.0)
+        self.assertGreater(nscale, scale)
+        after_x, after_y = tree_to_screen(rx, ry, nox, noy, nscale, poe_h)
+        self.assertAlmostEqual(after_x, cursor_x, places=6)
+        self.assertAlmostEqual(after_y, cursor_y, places=6)
+
+        # 축소 (-3 휠 스텝) 후에도 커서 아래 노드 화면 좌표가 불변인지 검증
+        nox2, noy2, nscale2 = apply_cursor_zoom(nox, noy, nscale, cursor_x, cursor_y, wheel_steps=-3.0)
+        self.assertLess(nscale2, nscale)
+        after_x2, after_y2 = tree_to_screen(rx, ry, nox2, noy2, nscale2, poe_h)
+        self.assertAlmostEqual(after_x2, cursor_x, places=6)
+        self.assertAlmostEqual(after_y2, cursor_y, places=6)
 
 
 if __name__ == "__main__":
