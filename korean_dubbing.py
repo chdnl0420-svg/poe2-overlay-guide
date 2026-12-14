@@ -207,13 +207,17 @@ def extract_npc_dialogue(log_line: str) -> Optional[Tuple[str, str]]:
     if not _HANGUL_RE.search(speaker):
         return None
 
-    # 대사 길이 및 내용 유효성 검사 (4자 미만, 숫자/기호만 있는 줄 제외)
-    if len(dialogue) < 4:
+    # 대사 길이 및 내용 유효성 검사:
+    # 짧은 몬스터 전투 기합('먹이가 되어라!', '가만히 있어!', '굉장하구나!', '죽어라!')은 제외하고
+    # 스토리성 있는 NPC·보스 문장 대사(전체 12자 이상, 공백·기호 제외 실질 10자 이상, 3어절 이상)만 추출합니다.
+    if len(dialogue) < 12:
         return None
     if not _HANGUL_RE.search(dialogue):
         return None
-    meaningful = re.sub(r"[\s0-9\W_]+", "", dialogue)
-    if len(meaningful) < 2:
+    meaningful = re.sub(r"[\s\W_]+", "", dialogue)
+    if len(meaningful) < 10:
+        return None
+    if len(dialogue.split()) <= 2:
         return None
 
     # 시스템 메시지 키워드 제외
@@ -503,6 +507,16 @@ class KoreanDubbingEngine:
         if not api_key or not clean_text:
             return False
         return self._enqueue(speaker, clean_text)
+
+    def speak_dialogue(self, speaker: str, text: str) -> bool:
+        """이미 추출·번역된 NPC 대화창 대사를 길이 필터 없이 즉시 성우 매핑·캐시·재생 큐에 넣습니다."""
+        clean_text = (text or "").strip()
+        with self._lock:
+            enabled = self._enabled
+            api_key = self._api_key
+        if not enabled or not api_key or not clean_text:
+            return False
+        return self._enqueue((speaker or "NPC").strip() or "NPC", clean_text)
 
     def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
         """캐시를 우선 확인하고, 없을 때만 Gemini TTS(폴백 체인 + Windows SAPI 폴백)로 .wav를 생성합니다."""

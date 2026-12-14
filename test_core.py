@@ -883,6 +883,49 @@ Adds 28 to 55 Cold Damage
                 w.close()
             app.processEvents()
 
+    def test_quest_completion_log_updates_banner_and_marks_zone_completed(self) -> None:
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+
+        ev_boss = self.parser.parse_line(
+            "2026/12/14 21:30:20 535740000 3ef23181 [INFO Client 165716] : 썩은 무리의 베이라를 처치했습니다."
+        )
+        self.assertIsNotNone(ev_boss)
+        self.assertEqual(ev_boss.kind, "quest")
+
+        ev_quest = self.parser.parse_line(
+            "2026/12/14 21:31:00 535780000 3ef23181 [INFO Client 165716] : 패시브 스킬 포인트 2점을 획득했습니다."
+        )
+        self.assertIsNotNone(ev_quest)
+        self.assertEqual(ev_quest.kind, "quest")
+
+        # 유저 채팅은 퀘스트 완료 이벤트로 오탐되지 않아야 함
+        ev_chat = self.parser.parse_line(
+            "2026/12/14 21:31:05 535785000 3ef23181 [INFO Client 165716] #유저닉: 베이라 처치했습니다"
+        )
+        self.assertIsNone(ev_chat)
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        w = Poe2OverlayWindow(data_store=self.store)
+        try:
+            zones = self.store.get_zones()
+            clearfell = next(z for z in zones if z.get("name_ko") == "클리어펠")
+            w._apply_zone_info("클리어펠", clearfell)
+            w._on_quest_progress("썩은 무리의 베이라를 처치했습니다.")
+
+            self.assertIn("클리어펠", w.user_state.get("completed_zones", []))
+            self.assertIn("퀘스트·보스 완료", w.tutorial_banner.lbl_title.text())
+            self.assertIn("다음 이동", w.tutorial_banner.lbl_body.text())
+
+            # 이미 완료한 구역에 재진입 시 옛날 보스 처치 안내 대신 완료 표시가 나와야 함
+            w._show_zone_tutorial_banner("클리어펠", clearfell)
+            self.assertIn("이미 완료한 구역", w.tutorial_banner.lbl_body.text())
+        finally:
+            w.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

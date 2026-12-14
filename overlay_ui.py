@@ -37,6 +37,7 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
+from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
 from gem_cutting_overlay import (
     GemCuttingOverlay,
@@ -497,6 +498,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             on_status=self.dubbing_status_changed.emit,
         )
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
+        self.watcher.on_quest_progress = self._on_quest_progress
+        self.npc_dialog_watcher = NpcDialogWatcher()
 
         self.ai_direction_overlay = AiDirectionOverlay()
         self.ai_direction_engine = AiDirectionEngine(
@@ -1672,6 +1675,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.skill_links_overlay.hide()
         if self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
+        self.npc_dialog_watcher.reset()
         if self.toast_banner.isVisible():
             self.toast_banner.hide()
         if not keep_manual_preview and self.tutorial_banner.isVisible():
@@ -1762,6 +1766,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._skill_links_miss_streak >= 2 and self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
 
+        # 추가 캡처 비용 0: 패시브·젬 가공·스킬 창이 모두 닫혀 있을 때 동일 프레임으로 NPC 대화 팝업 감지
+        if (
+            self.dubbing_enabled
+            and self.dubbing_api_key
+            and not self.gem_cutting_overlay.isVisible()
+            and not self.skill_links_overlay.isVisible()
+        ):
+            self.npc_dialog_watcher.process_frame(
+                bgr,
+                self.dubbing_api_key,
+                on_dialogue_ready=self.dubbing_engine.speak_dialogue,
+            )
+
     def _sync_status_pill(self) -> None:
         if (
             self.guide_active
@@ -1779,6 +1796,44 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._manual_preview_until = time.monotonic() + 7.5
         self._show_zone_tutorial_banner(self.current_zone_name, self.current_zone_data)
 
+    def _is_zone_completed(self, raw_name: str, zone_data: Optional[Dict[str, Any]] = None) -> bool:
+        completed = set(str(z).strip() for z in (self.user_state.get("completed_zones") or []) if z)
+        if raw_name and raw_name.strip() in completed:
+            return True
+        if zone_data:
+            zko = str(zone_data.get("name_ko") or "").strip()
+            if zko and zko in completed:
+                return True
+        return False
+
+    def _on_quest_progress(self, event_text: str) -> None:
+        """퀘스트 완료·보스 처치·영구 보상 로그 감지 시 현재 구역을 완료 기록하고 상단 배너를 즉시 갱신합니다."""
+        zone_ko = (
+            str(self.current_zone_data.get("name_ko", self.current_zone_name))
+            if self.current_zone_data
+            else (self.current_zone_name or "현재 구역")
+        )
+        next_zone = (
+            str(self.current_zone_data.get("next_zone_ko", "다음 메인 지역"))
+            if self.current_zone_data
+            else "지도(U)에서 다음 지역 확인"
+        )
+        completed: List[str] = list(self.user_state.get("completed_zones") or [])
+        for name in (self.current_zone_name, zone_ko):
+            clean = (name or "").strip()
+            if clean and clean not in completed:
+                completed.append(clean)
+        self.user_state["completed_zones"] = completed
+        save_user_state(self.user_state)
+
+        if self.guide_active and self.show_zone_tutorial:
+            self.tutorial_banner.show_custom_banner(
+                title=f"✅ [{zone_ko}] 퀘스트·보스 완료!",
+                body=f"→ 다음 이동: {next_zone}  ({event_text})",
+                poe_rect=self._last_poe_rect,
+                duration_ms=0,
+            )
+
     def _show_zone_tutorial_banner(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         if zone_data:
             act = zone_data.get("act", "?")
@@ -1791,6 +1846,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             name_ko = raw_name
             first_todo = "퀘스트 마커와 보스 처치 후 다음 지역으로 이동하세요."
             next_zone = "지도(U)에서 다음 지역 확인"
+        if self._is_zone_completed(raw_name, zone_data):
+            first_todo = f"✓ 이미 완료한 구역 · 다음 이동: {next_zone}"
         self.tutorial_banner.show_zone_entry(
             act=act,
             zone_name_ko=name_ko,

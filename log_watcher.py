@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 @dataclass
 class LogEvent:
-    kind: str  # "zone" | "level"
+    kind: str  # "zone" | "level" | "quest"
     value: Any
     raw_line: str = ""
 
@@ -42,6 +42,20 @@ class PoeLogParser:
         re.compile(r":\s*.+?님(?:이|께서)?\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
         re.compile(r":\s*.+?(?:이\(가\)|가|이)\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
         re.compile(r":\s*.+?\s+is now level\s+(\d+)\.?\s*$", re.IGNORECASE),
+    ]
+    # 퀘스트 완료 · 보스 처치 · 영구 스탯/스킬 포인트 보상 · 거점 활성화 시스템 로그 패턴
+    # (반드시 시스템 메시지 ']' 뒤 ': ' 접두사만 매칭해 유저 채팅 #, $, @, %, & 오탐을 100% 차단)
+    _SYS_MSG_PREFIX_RE = re.compile(r"\]\s*:\s*(.+)$")
+    BUILTIN_QUEST_PATTERNS = [
+        re.compile(r"(?:퀘스트.*(?:완료|달성)|보상을\s*획득했습니다)"),
+        re.compile(r"처치했습니다"),
+        re.compile(
+            r"(?:패시브\s*스킬\s*포인트|스킬\s*포인트|영구|냉기\s*저항|화염\s*저항|번개\s*저항|최대\s*생명력|정신력)"
+            r".*?(?:획득|증가|보상|받았습니다)"
+        ),
+        re.compile(r"(?:거점|웨이포인트).*?(?:활성화|개방|발견)"),
+        re.compile(r"(?:You have completed|Quest completed|has been slain|You have slain)", re.IGNORECASE),
+        re.compile(r"(?:received.*(?:passive skill point|book of specialisation|permanent)|waypoint.*activated)", re.IGNORECASE),
     ]
 
     def __init__(self, log_patterns: Optional[Dict[str, str]] = None) -> None:
@@ -84,6 +98,13 @@ class PoeLogParser:
                         return LogEvent(kind="level", value=lvl, raw_line=text)
                 except ValueError:
                     pass
+        sys_m = self._SYS_MSG_PREFIX_RE.search(text)
+        if sys_m:
+            msg = sys_m.group(1).strip()
+            if msg and msg[0] not in ("#", "$", "@", "%", "&"):
+                for qpat in self.BUILTIN_QUEST_PATTERNS:
+                    if qpat.search(msg):
+                        return LogEvent(kind="quest", value=msg, raw_line=text)
         return None
 
 
@@ -156,10 +177,12 @@ class LogTailWatcher:
         parser: PoeLogParser,
         log_path: Optional[Path] = None,
         on_raw_line: Optional[Callable[[str], None]] = None,
+        on_quest_progress: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.parser = parser
         self.log_path: Optional[Path] = log_path
         self.on_raw_line: Optional[Callable[[str], None]] = on_raw_line
+        self.on_quest_progress: Optional[Callable[[str], None]] = on_quest_progress
         self._offset: int = 0
         self._initialized: bool = False
 
@@ -192,6 +215,11 @@ class LogTailWatcher:
                 ev = self.parser.parse_line(line)
                 if ev:
                     events.append(ev)
+                    if ev.kind == "quest" and self.on_quest_progress is not None:
+                        try:
+                            self.on_quest_progress(str(ev.value))
+                        except Exception:
+                            pass
             return events
         except OSError:
             return []
@@ -224,6 +252,11 @@ class LogTailWatcher:
                 ev = self.parser.parse_line(line)
                 if ev:
                     events.append(ev)
+                    if ev.kind == "quest" and self.on_quest_progress is not None:
+                        try:
+                            self.on_quest_progress(str(ev.value))
+                        except Exception:
+                            pass
             return events
         except OSError:
             return []

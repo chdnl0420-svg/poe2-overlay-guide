@@ -45,6 +45,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "rare_trade_search",
     "gem_cutting_overlay",
     "ai_direction_guide",
+    "npc_dialog_dubber",
 ]
 
 
