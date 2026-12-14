@@ -29,6 +29,7 @@ import updater
 from win_utils import (
     SafeGlobalHotkeyPoller,
     WindowRectInfo,
+    apply_win32_window_icon,
     find_poe2_window,
 )
 
@@ -357,22 +358,32 @@ def create_tray_icon() -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
-def load_app_icon() -> QtGui.QIcon:
-    """assets/app_icon.ico(멀티사이즈)를 우선 로드하고, 없으면 내장 create_tray_icon()으로 폴백합니다."""
+def find_app_icon_ico_path() -> Optional[Path]:
+    """실행 환경(PyInstaller _MEIPASS / 설치 폴더 / 소스 폴더)에서 app_icon.ico 경로를 찾습니다."""
     candidates: List[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / "assets" / "app_icon.ico")
-        candidates.append(Path(meipass) / "assets" / "app_icon.png")
     if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        candidates.append(exe_dir / "assets" / "app_icon.ico")
-        candidates.append(exe_dir / "assets" / "app_icon.png")
-    src_dir = Path(__file__).resolve().parent
-    candidates.append(src_dir / "assets" / "app_icon.ico")
-    candidates.append(src_dir / "assets" / "app_icon.png")
-
+        candidates.append(Path(sys.executable).resolve().parent / "assets" / "app_icon.ico")
+    candidates.append(Path(__file__).resolve().parent / "assets" / "app_icon.ico")
     for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def load_app_icon() -> QtGui.QIcon:
+    """assets/app_icon.ico(멀티사이즈)를 우선 로드하고, 없으면 내장 create_tray_icon()으로 폴백합니다."""
+    ico = find_app_icon_ico_path()
+    if ico is not None:
+        icon = QtGui.QIcon(str(ico))
+        if not icon.isNull():
+            return icon
+    for p in (
+        Path(__file__).resolve().parent / "assets" / "app_icon.png",
+        Path(sys.executable).resolve().parent / "assets" / "app_icon.png",
+    ):
         if p.is_file():
             icon = QtGui.QIcon(str(p))
             if not icon.isNull():
@@ -1946,6 +1957,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 QtWidgets.QSystemTrayIcon.MessageIcon.Information,
                 3000,
             )
+
+    def apply_native_icon(self) -> None:
+        ico = find_app_icon_ico_path()
+        if ico is not None:
+            apply_win32_window_icon(int(self.winId()), ico)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self.apply_native_icon()
 
     def quit_app(self) -> None:
         self._quitting = True

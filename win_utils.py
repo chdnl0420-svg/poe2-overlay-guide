@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 import sys
 from typing import Dict, Optional, Tuple
 
@@ -268,6 +269,50 @@ def set_window_rect_physical(hwnd: int, x: int, y: int, w: int, h: int) -> bool:
                 SWP_NOACTIVATE,
             )
         )
+    except Exception:
+        return False
+
+
+def apply_win32_window_icon(hwnd: int, ico_path: Path) -> bool:
+    """Win32 LoadImageW + WM_SETICON으로 작업표시줄/타이틀바 대·소 아이콘을 강제 적용합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    p = Path(ico_path)
+    if not p.is_file():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        load_img = user32.LoadImageW
+        load_img.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        load_img.restype = wintypes.HANDLE
+
+        send_msg = user32.SendMessageW
+        send_msg.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        send_msg.restype = ctypes.c_ssize_t
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        h_big = load_img(None, str(p), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        h_small = load_img(None, str(p), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        applied = False
+        if h_big:
+            send_msg(wintypes.HWND(int(hwnd)), WM_SETICON, ICON_BIG, int(h_big))
+            applied = True
+        if h_small:
+            send_msg(wintypes.HWND(int(hwnd)), WM_SETICON, ICON_SMALL, int(h_small))
+            applied = True
+        return applied
     except Exception:
         return False
 

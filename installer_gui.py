@@ -170,6 +170,23 @@ def create_windows_shortcuts(install_dir: Path) -> None:
         timeout=15,
         check=False,
     )
+    # Windows 탐색기 및 작업표시줄 아이콘 캐시 즉시 새로고침
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["ie4uinit.exe", "-show"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
 
 
 def install_payload(
@@ -584,6 +601,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.no_launch:
             launch_installed_overlay(Path(res["install_dir"]))
         return 0
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("POE2Guide.Installer.102")
+        except Exception:
+            pass
 
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
