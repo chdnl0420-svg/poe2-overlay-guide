@@ -9,13 +9,15 @@ import math
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from win_utils import (
     WindowRectInfo,
     get_window_rect_physical,
+    move_window_physical,
     set_window_click_through,
     set_window_rect_physical,
 )
@@ -53,6 +55,205 @@ def apply_cursor_zoom(
     new_origin_x = float(cursor_x) - (float(cursor_x) - float(origin_x)) * ratio
     new_origin_y = float(cursor_y) - (float(cursor_y) - float(origin_y)) * ratio
     return new_origin_x, new_origin_y, new_scale
+
+
+def compute_edge_scroll_delta(
+    cursor_x: float,
+    cursor_y: float,
+    poe_rect: Optional[WindowRectInfo],
+    dt_sec: float,
+    margin_px: int = 18,
+    speed_px_per_sec: float = 650.0,
+) -> Tuple[float, float]:
+    """POE2 창 가장자리(margin_px)에 커서가 닿았을 때 화면 패닝 이동량 (dx, dy)을 계산합니다."""
+    if poe_rect is None or dt_sec <= 0 or poe_rect.width <= 0 or poe_rect.height <= 0:
+        return 0.0, 0.0
+    if not (poe_rect.left <= cursor_x <= poe_rect.right and poe_rect.top <= cursor_y <= poe_rect.bottom):
+        return 0.0, 0.0
+
+    scale_h = float(poe_rect.height) / 1080.0
+    step = float(speed_px_per_sec) * float(dt_sec) * scale_h
+    dx = 0.0
+    dy = 0.0
+    if cursor_x <= poe_rect.left + margin_px:
+        dx = step
+    elif cursor_x >= poe_rect.right - margin_px:
+        dx = -step
+
+    if cursor_y <= poe_rect.top + margin_px:
+        dy = step
+    elif cursor_y >= poe_rect.bottom - margin_px:
+        dy = -step
+
+    return dx, dy
+
+
+def _clean_search_name(raw_name: str) -> str:
+    """'연마된 본능 (Honed Instincts)' 같은 표기에서 한글 검색어만 깔끔히 추출합니다."""
+    txt = (raw_name or "").strip()
+    if "(" in txt:
+        head = txt.split("(", 1)[0].strip()
+        if head:
+            return head
+    return txt
+
+
+class PassiveQuickSearchBar(QtWidgets.QWidget):
+    """패시브 창 상단에 뜨는 클릭 가능한 '다음 노드·리스펙 원클릭 검색 복사' 미니 바."""
+
+    def __init__(self, on_reset_view: Optional[Callable[[], None]] = None) -> None:
+        super().__init__()
+        self._on_reset_view = on_reset_view
+        self._default_hint = "클릭→복사 후 우상단 검색창 Ctrl+V"
+
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.bar = QtWidgets.QFrame(self)
+        self.bar.setFixedHeight(36)
+        self.bar.setStyleSheet(
+            "QFrame { background-color: rgba(11, 16, 24, 228); "
+            "border: 1px solid rgba(56, 189, 248, 185); border-radius: 10px; }"
+        )
+        self.bar_layout = QtWidgets.QHBoxLayout(self.bar)
+        self.bar_layout.setContentsMargins(10, 4, 10, 4)
+        self.bar_layout.setSpacing(6)
+        outer.addWidget(self.bar)
+
+        self.lbl_feedback = QtWidgets.QLabel(self._default_hint)
+        self.lbl_feedback.setStyleSheet(
+            "color: #93B4CC; font-family: 'Malgun Gothic'; font-size: 11px; border: none; background: transparent;"
+        )
+
+        self._feedback_timer = QtCore.QTimer(self)
+        self._feedback_timer.setSingleShot(True)
+        self._feedback_timer.timeout.connect(self._reset_feedback)
+
+        self._chip_buttons: List[QtWidgets.QPushButton] = []
+        self.set_nodes([], [], [])
+
+    def set_nodes(
+        self,
+        next_names: List[str],
+        remove_names: List[str],
+        add_names: List[str],
+    ) -> None:
+        # 기존 위젯 정리 (lbl_feedback은 유지)
+        while self.bar_layout.count():
+            item = self.bar_layout.takeAt(0)
+            w = item.widget()
+            if w and w is not self.lbl_feedback:
+                w.deleteLater()
+        self._chip_buttons.clear()
+
+        def _make_chip(label: str, copy_text: str, style: str) -> QtWidgets.QPushButton:
+            btn = QtWidgets.QPushButton(label)
+            btn.setFixedHeight(26)
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(style)
+            btn.clicked.connect(lambda _=False, t=copy_text: self._copy_node_name(t))
+            self.bar_layout.addWidget(btn)
+            self._chip_buttons.append(btn)
+            return btn
+
+        next_style = (
+            "QPushButton { background-color: rgba(18, 44, 68, 235); color: #A6ECFF; "
+            "border: 1px solid #38BDF8; border-radius: 6px; padding: 0px 8px; "
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: rgba(28, 68, 102, 245); }"
+        )
+        rem_style = (
+            "QPushButton { background-color: rgba(56, 20, 28, 235); color: #FFA2AF; "
+            "border: 1px solid #F87171; border-radius: 6px; padding: 0px 8px; "
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: rgba(82, 28, 40, 245); }"
+        )
+        add_style = (
+            "QPushButton { background-color: rgba(15, 50, 44, 235); color: #75FFD6; "
+            "border: 1px solid #34D399; border-radius: 6px; padding: 0px 8px; "
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: rgba(22, 74, 64, 245); }"
+        )
+        reset_style = (
+            "QPushButton { background-color: rgba(28, 38, 54, 235); color: #E2EEF8; "
+            "border: 1px solid #4A6482; border-radius: 6px; padding: 0px 8px; "
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { border-color: #5FD3FF; color: #FFFFFF; }"
+        )
+
+        for raw in next_names[:4]:
+            clean = _clean_search_name(raw)
+            if clean:
+                _make_chip(f"★ {clean}", clean, next_style)
+        for raw in remove_names[:2]:
+            clean = _clean_search_name(raw)
+            if clean:
+                _make_chip(f"✕ {clean}", clean, rem_style)
+        for raw in add_names[:2]:
+            clean = _clean_search_name(raw)
+            if clean:
+                _make_chip(f"+ {clean}", clean, add_style)
+
+        btn_reset = QtWidgets.QPushButton("↺ 위치 리셋")
+        btn_reset.setFixedHeight(26)
+        btn_reset.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        btn_reset.setStyleSheet(reset_style)
+        btn_reset.clicked.connect(self._handle_reset_click)
+        self.bar_layout.addWidget(btn_reset)
+
+        self.bar_layout.addWidget(self.lbl_feedback)
+        self.bar.adjustSize()
+        self.adjustSize()
+
+    def _copy_node_name(self, name: str) -> None:
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(name)
+        self.lbl_feedback.setStyleSheet(
+            "color: #34D399; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        self.lbl_feedback.setText(f"✔ '{name}' 복사됨! 검색창에 Ctrl+V")
+        self.bar.adjustSize()
+        self.adjustSize()
+        self._feedback_timer.start(2500)
+
+    def _handle_reset_click(self) -> None:
+        if self._on_reset_view is not None:
+            self._on_reset_view()
+        self.lbl_feedback.setStyleSheet(
+            "color: #5FD3FF; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        self.lbl_feedback.setText("↺ 패닝/줌 위치 리셋 완료")
+        self.bar.adjustSize()
+        self.adjustSize()
+        self._feedback_timer.start(2000)
+
+    def _reset_feedback(self) -> None:
+        self.lbl_feedback.setStyleSheet(
+            "color: #93B4CC; font-family: 'Malgun Gothic'; font-size: 11px; border: none; background: transparent;"
+        )
+        self.lbl_feedback.setText(self._default_hint)
+        self.bar.adjustSize()
+        self.adjustSize()
+
+    def sync_position(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        self.bar.adjustSize()
+        self.adjustSize()
+        if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
+            tx = int(poe_rect.left + 14)
+            ty = int(poe_rect.top + 74)
+            if not move_window_physical(int(self.winId()), tx, ty):
+                self.move(tx, ty)
+        else:
+            self.move(14, 74)
 
 
 class _MSLLHOOKSTRUCT(ctypes.Structure):
@@ -408,7 +609,10 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._live_pan_y: float = 0.0
         self._live_zoom_mul: float = 1.0
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
+        self._last_poe_rect: Optional[WindowRectInfo] = None
+        self._last_sync_ts: float = time.monotonic()
         self._wheel_listener = _ReadOnlyWheelListener()
+        self.quick_bar = PassiveQuickSearchBar(on_reset_view=self.reset_live_view)
 
         self.show_bg_tree: bool = True
         self.calibration_mode: bool = False
@@ -485,6 +689,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.update()
 
     def sync_to_target_rect(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        self._last_poe_rect = poe_rect
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 200 and poe_rect.height >= 200:
             hwnd = int(self.winId())
             cur = get_window_rect_physical(hwnd)
@@ -499,6 +704,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 if self.geometry() != g:
                     self.setGeometry(g)
         self._position_cal_bar()
+        if self.quick_bar.isVisible():
+            self.quick_bar.sync_position(poe_rect)
 
     def _position_cal_bar(self) -> None:
         self.cal_bar.adjustSize()
@@ -563,6 +770,26 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             if nd.get("kind") == "origin" or "start" in nid.lower():
                 self.taken_ids.add(nid)
 
+        # 클릭 가능한 원클릭 검색 복사 바에 현재 단계 다음 노드·리스펙 노드 반영
+        next_chip_names: List[str] = []
+        for it in stage.get("take_next", []):
+            nko = str(it.get("name_ko", "")).strip()
+            nen = str(it.get("name_en", "")).strip()
+            if _norm(nko) not in checked_norm and _norm(nen) not in checked_norm:
+                next_chip_names.append(nko or nen)
+        rem_chip_names = [str(it.get("name_ko") or it.get("name_en") or "").strip() for it in stage.get("respec_remove", [])]
+        add_chip_names = [str(it.get("name_ko") or it.get("name_en") or "").strip() for it in stage.get("respec_add", [])]
+        self.quick_bar.set_nodes(next_chip_names, rem_chip_names, add_chip_names)
+        if self.quick_bar.isVisible():
+            self.quick_bar.sync_position(self._last_poe_rect)
+
+        self.update()
+
+    def reset_live_view(self) -> None:
+        self._live_pan_x = 0.0
+        self._live_pan_y = 0.0
+        self._live_zoom_mul = 1.0
+        self._pan_last_cursor = None
         self.update()
 
     def open_overlay(self, poe_rect: Optional[WindowRectInfo], calibrate: bool = False) -> None:
@@ -573,21 +800,26 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._live_pan_y = 0.0
             self._live_zoom_mul = 1.0
             self._pan_last_cursor = None
+            self._last_sync_ts = time.monotonic()
             self._wheel_listener.drain()
             self._wheel_listener.start()
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
+        self.quick_bar.show()
+        self.quick_bar.sync_position(poe_rect)
 
     def close_overlay(self) -> None:
         self.calibration_mode = False
         self.cal_bar.setVisible(False)
         self._pan_last_cursor = None
         self._wheel_listener.drain()
+        self.quick_bar.hide()
         self.hide()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._wheel_listener.stop()
+        self.quick_bar.close()
         super().closeEvent(event)
 
     def set_calibration_mode(self, enabled: bool, save: bool = False) -> None:
@@ -621,7 +853,11 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self.update()
 
     def _poll_live_pan_and_zoom(self) -> None:
-        """60fps 주기로 POE2 패시브 창의 좌클릭 드래그 패닝과 커서 중심 휠 줌을 1:1 동기화합니다."""
+        """60fps 주기로 POE2 패시브 창의 좌클릭 드래그 패닝·가장자리 스크롤·커서 중심 휠 줌을 동기화합니다."""
+        now = time.monotonic()
+        dt_sec = min(0.05, max(0.001, now - self._last_sync_ts))
+        self._last_sync_ts = now
+
         if not IS_WINDOWS or not self.isVisible() or self.calibration_mode:
             self._pan_last_cursor = None
             self._wheel_listener.drain()
@@ -634,27 +870,40 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         changed = False
 
-        # 1) 좌클릭 드래그 패닝 1:1 동기화
+        # 1) 좌클릭 드래그 패닝 & 화면 가장자리 스크롤(Edge Panning)
         try:
             user32 = ctypes.windll.user32
             lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-            if lbtn_down:
-                pt = wintypes.POINT()
-                if user32.GetCursorPos(ctypes.byref(pt)):
-                    px, py = int(pt.x), int(pt.y)
-                    if cl <= px <= cr and ct <= py <= cb:
-                        if self._pan_last_cursor is not None:
-                            dx = px - self._pan_last_cursor[0]
-                            dy = py - self._pan_last_cursor[1]
-                            if dx != 0 or dy != 0:
-                                self._live_pan_x += dx / dpr
-                                self._live_pan_y += dy / dpr
-                                changed = True
-                        self._pan_last_cursor = (px, py)
-                    else:
-                        self._pan_last_cursor = None
+            pt = wintypes.POINT()
+            has_cursor = bool(user32.GetCursorPos(ctypes.byref(pt)))
+            if lbtn_down and has_cursor:
+                px, py = int(pt.x), int(pt.y)
+                if cl <= px <= cr and ct <= py <= cb:
+                    if self._pan_last_cursor is not None:
+                        dx = px - self._pan_last_cursor[0]
+                        dy = py - self._pan_last_cursor[1]
+                        if dx != 0 or dy != 0:
+                            self._live_pan_x += dx / dpr
+                            self._live_pan_y += dy / dpr
+                            changed = True
+                    self._pan_last_cursor = (px, py)
+                else:
+                    self._pan_last_cursor = None
             else:
                 self._pan_last_cursor = None
+                if has_cursor and self._last_poe_rect is not None and not self._last_poe_rect.is_minimized:
+                    fg_hwnd = int(user32.GetForegroundWindow())
+                    if fg_hwnd == int(self._last_poe_rect.hwnd):
+                        edx, edy = compute_edge_scroll_delta(
+                            int(pt.x),
+                            int(pt.y),
+                            self._last_poe_rect,
+                            dt_sec,
+                        )
+                        if edx != 0.0 or edy != 0.0:
+                            self._live_pan_x += edx / dpr
+                            self._live_pan_y += edy / dpr
+                            changed = True
         except Exception:
             self._pan_last_cursor = None
 

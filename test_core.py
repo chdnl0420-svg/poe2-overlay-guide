@@ -15,6 +15,7 @@ from passive_canvas import (
     DEFAULT_ORIGIN_Y_RATIO,
     DEFAULT_SCALE,
     apply_cursor_zoom,
+    compute_edge_scroll_delta,
     load_passive_tree_layout,
     tree_to_screen,
 )
@@ -341,6 +342,41 @@ Adds 28 to 55 Cold Damage
         after_x2, after_y2 = tree_to_screen(rx, ry, nox2, noy2, nscale2, poe_h)
         self.assertAlmostEqual(after_x2, cursor_x, places=6)
         self.assertAlmostEqual(after_y2, cursor_y, places=6)
+
+    def test_compute_edge_scroll_delta_directions_and_bounds(self) -> None:
+        poe = WindowRectInfo(
+            hwnd=1001,
+            title="Path of Exile 2",
+            class_name="POEWindowClass",
+            left=100,
+            top=50,
+            right=2020,
+            bottom=1130,
+            width=1920,
+            height=1080,
+            is_minimized=False,
+            is_foreground=True,
+        )
+        # 좌/우/상/하 4방향 가장자리
+        dx_l, dy_l = compute_edge_scroll_delta(105, 500, poe, dt_sec=0.1, margin_px=18, speed_px_per_sec=650.0)
+        self.assertAlmostEqual(dx_l, 65.0)
+        self.assertAlmostEqual(dy_l, 0.0)
+
+        dx_r, dy_r = compute_edge_scroll_delta(2015, 500, poe, dt_sec=0.1, margin_px=18, speed_px_per_sec=650.0)
+        self.assertAlmostEqual(dx_r, -65.0)
+        self.assertAlmostEqual(dy_r, 0.0)
+
+        dx_t, dy_t = compute_edge_scroll_delta(900, 55, poe, dt_sec=0.1, margin_px=18, speed_px_per_sec=650.0)
+        self.assertAlmostEqual(dx_t, 0.0)
+        self.assertAlmostEqual(dy_t, 65.0)
+
+        dx_b, dy_b = compute_edge_scroll_delta(900, 1125, poe, dt_sec=0.1, margin_px=18, speed_px_per_sec=650.0)
+        self.assertAlmostEqual(dx_b, 0.0)
+        self.assertAlmostEqual(dy_b, -65.0)
+
+        # 중앙 및 창 바깥은 (0, 0)
+        self.assertEqual(compute_edge_scroll_delta(900, 500, poe, dt_sec=0.1), (0.0, 0.0))
+        self.assertEqual(compute_edge_scroll_delta(50, 500, poe, dt_sec=0.1), (0.0, 0.0))
 
 
 if __name__ == "__main__":
