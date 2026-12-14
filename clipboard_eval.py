@@ -35,9 +35,21 @@ class ItemEvaluation:
 class ItemClipboardEvaluator:
     """한글/영문 POE2 Ctrl+C 아이템 텍스트를 파싱해 현재 레벨·패시브 기준으로 판정합니다."""
 
-    ITEM_CLASS_RE = re.compile(r"^(?:아이템 종류|Item Class):\s*(.+)$", re.MULTILINE)
-    RARITY_RE = re.compile(r"^(?:희귀도|Rarity):\s*(.+)$", re.MULTILINE)
-    ILVL_RE = re.compile(r"^(?:아이템 레벨|Item Level):\s*(\d+)", re.MULTILINE)
+    ITEM_CLASS_RE = re.compile(r"^(?:아이템\s*종류|Item Class):\s*(.+)$", re.MULTILINE)
+    RARITY_RE = re.compile(r"^(?:아이템\s*희귀도|희귀도|Rarity):\s*(.+)$", re.MULTILINE)
+    ILVL_RE = re.compile(r"^(?:아이템\s*레벨|Item Level):\s*(\d+)", re.MULTILINE)
+
+    # 일반/고유 장비의 기본 스펙 헤더 라인(명시적 옵션이 아닌 기본 능력치) 제외
+    BASE_STAT_LINE_RE = re.compile(
+        r"^(?:"
+        r"물리\s*피해|원소\s*피해|화염\s*피해|냉기\s*피해|번개\s*피해|카오스\s*피해|"
+        r"치명타\s*명중\s*확률|초당\s*공격\s*횟수|무기\s*사거리|"
+        r"방어도|회피|에너지\s*보호막|막기\s*확률|품질|"
+        r"Physical\s+Damage|Elemental\s+Damage|Critical\s+Hit\s+Chance|Attacks\s+per\s+Second|"
+        r"Armour|Evasion\s+Rating|Energy\s+Shield|Block\s+Chance|Quality"
+        r")\s*:",
+        re.IGNORECASE,
+    )
 
     REQ_LEVEL_PATTERNS = [
         re.compile(r"요구\s*레벨\s*[:：]?\s*(\d+)", re.IGNORECASE),
@@ -182,6 +194,8 @@ class ItemClipboardEvaluator:
                         "요구 레벨:",
                     )
                 ):
+                    continue
+                if self.BASE_STAT_LINE_RE.match(ln_s):
                     continue
                 mod_lines.append(ln_s)
 

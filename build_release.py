@@ -40,6 +40,9 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "data_loader",
     "log_watcher",
     "win_utils",
+    "gem_guide",
+    "quest_arrow",
+    "korean_dubbing",
 ]
 
 

@@ -1,0 +1,218 @@
+"""카카오 POE2 Ctrl+C 한글 아이템 파싱 · 3단 판정 · 1:1 장착 비교 · 인게임 카드 GUI 스모크 테스트."""
+
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from pathlib import Path
+
+from clipboard_eval import ItemClipboardEvaluator
+from equipped_compare import (
+    UpgradeToastBanner,
+    compare_with_equipped,
+    decide_item_action,
+    item_eval_to_equipped_record,
+)
+from trade_price import PriceQuote
+
+REPO_DIR = Path(__file__).resolve().parent
+RULES = json.loads((REPO_DIR / "data" / "item_eval_rules.json").read_text(encoding="utf-8"))
+
+# 실제 카카오 POE2 인게임 Ctrl+C 원문 (일반 활)
+KAKAO_NORMAL_BOW = """아이템 종류: 활
+아이템 희귀도: 일반
+조잡한 활
+--------
+물리 피해: 6-9
+치명타 명중 확률: 5.00%
+초당 공격 횟수: 1.20
+--------
+아이템 레벨: 1
+"""
+
+# 카카오 POE2 희귀 활 (초반~중반 업그레이드)
+KAKAO_RARE_BOW_GOOD = """아이템 종류: 활
+아이템 희귀도: 희귀
+서리의 송곳니
+전문 이중시위 활
+--------
+물리 피해: 112-215
+치명타 명중 확률: 6.50%
+초당 공격 횟수: 1.44
+--------
+요구 사항:
+레벨: 45
+--------
+아이템 레벨: 62
+--------
+화살 1개 추가 발사
+물리 피해 135% 증가
+냉기 피해 38~74 추가
+공격 속도 16% 증가
+"""
+
+# 카카오 POE2 희귀 활 (기존 장착용 하위 활)
+KAKAO_RARE_BOW_OLD = """아이템 종류: 활
+아이템 희귀도: 희귀
+낡은 나무 활
+짧은 활
+--------
+물리 피해: 30-55
+치명타 명중 확률: 5.00%
+초당 공격 횟수: 1.20
+--------
+아이템 레벨: 28
+--------
+물리 피해 45% 증가
+"""
+
+# 카카오 POE2 희귀 화살통
+KAKAO_RARE_QUIVER = """아이템 종류: 화살통
+아이템 희귀도: 희귀
+서리깃 화살통
+준비된 화살통
+--------
+아이템 레벨: 70
+--------
+활 스킬로 주는 피해 32% 증가
+모든 투사체 스킬 레벨 +2
+공격 속도 12% 증가
+치명타 피해 보너스 28% 증가
+"""
+
+# 카카오 POE2 고유 허리띠 (비빌드/하위여도 시세 높으면 판매 추천)
+KAKAO_UNIQUE_BELT = """아이템 종류: 허리띠
+아이템 희귀도: 고유
+헤드헌터
+무거운 허리띠
+--------
+아이템 레벨: 80
+--------
+힘 +35
+"""
+
+
+class TestKakaoItemEvalAndVerdict(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ev = ItemClipboardEvaluator(RULES)
+
+    def test_real_kakao_normal_bow_recognized_and_base_stats_not_falsely_scored(self):
+        self.assertTrue(ItemClipboardEvaluator.is_poe_item_text(KAKAO_NORMAL_BOW))
+        res = self.ev.evaluate(KAKAO_NORMAL_BOW, current_level=10)
+        self.assertTrue(res.is_poe_item)
+        self.assertEqual(res.slot_key, "bow")
+        self.assertEqual(res.rarity, "일반")
+        self.assertEqual(res.name, "조잡한 활")
+        self.assertEqual(res.score, 0)
+        self.assertEqual(res.grade, "C")
+
+        comp = compare_with_equipped(res, None)
+        verdict = decide_item_action(res, comp, quote=None)
+        self.assertEqual(verdict.action_key, "salvage")
+        self.assertIn("상점 분해", verdict.badge_text)
+
+    def test_kakao_rare_bow_and_quiver_upgrade_and_keep_comparison(self):
+        old_bow = self.ev.evaluate(KAKAO_RARE_BOW_OLD, current_level=50)
+        good_bow = self.ev.evaluate(KAKAO_RARE_BOW_GOOD, current_level=50)
+        quiver = self.ev.evaluate(KAKAO_RARE_QUIVER, current_level=72)
+
+        self.assertTrue(old_bow.is_poe_item and good_bow.is_poe_item and quiver.is_poe_item)
+        self.assertEqual(quiver.slot_key, "quiver")
+        self.assertIn(good_bow.grade, ("S", "A"))
+        self.assertIn(quiver.grade, ("S", "A"))
+
+        # 기존 활 등록 후 새 활 비교 -> 업그레이드 & 착용 추천
+        eq_old = item_eval_to_equipped_record(old_bow)
+        comp_up = compare_with_equipped(good_bow, eq_old)
+        self.assertEqual(comp_up.status, "upgrade")
+        self.assertGreater(comp_up.delta, 0)
+        self.assertEqual(comp_up.equipped_name, old_bow.name)
+        v_up = decide_item_action(good_bow, comp_up, quote=None)
+        self.assertEqual(v_up.action_key, "equip")
+        self.assertIn("착용 추천", v_up.badge_text)
+
+        # 좋은 활 등록 후 낡은 활 비교 -> keep & 상점 분해
+        eq_good = item_eval_to_equipped_record(good_bow)
+        comp_down = compare_with_equipped(old_bow, eq_good)
+        self.assertEqual(comp_down.status, "keep")
+        self.assertLess(comp_down.delta, 0)
+        self.assertTrue(len(comp_down.missing_mods) > 0)
+        v_down = decide_item_action(old_bow, comp_down, quote=None)
+        self.assertEqual(v_down.action_key, "salvage")
+
+    def test_high_trade_value_item_gets_sell_recommendation(self):
+        belt = self.ev.evaluate(KAKAO_UNIQUE_BELT, current_level=85)
+        self.assertTrue(belt.is_poe_item)
+        self.assertEqual(belt.slot_key, "belt")
+
+        # 이미 좋은 벨트 장착 중이라 착용은 비추천이지만 시세가 230디바인 -> 거래소 판매 추천
+        eq_belt = {"slot_key": "belt", "name": "내 종결 허리띠", "score": 90, "mod_labels": ["최대 생명력"]}
+        comp = compare_with_equipped(belt, eq_belt)
+        self.assertEqual(comp.status, "keep")
+
+        quote = PriceQuote(
+            found=True,
+            summary="약 230 디바인 (≈ 29,900 엑잘)",
+            divine_value=230.0,
+            exalt_value=29900.0,
+            source="poe2scout 실시간",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast",
+            league="Conquerors of Wraeclast",
+        )
+        verdict = decide_item_action(belt, comp, quote=quote)
+        self.assertEqual(verdict.action_key, "sell")
+        self.assertIn("거래소 판매 추천", verdict.badge_text)
+
+
+class TestInGameItemCardGUISmoke(unittest.TestCase):
+    def test_upgrade_toast_card_render_price_update_and_register_signal(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        ev_engine = ItemClipboardEvaluator(RULES)
+        belt = ev_engine.evaluate(KAKAO_UNIQUE_BELT, current_level=85)
+        eq_belt = {"slot_key": "belt", "name": "내 종결 허리띠", "score": 90, "mod_labels": ["최대 생명력"]}
+        comp = compare_with_equipped(belt, eq_belt)
+
+        card = UpgradeToastBanner()
+        clicked = []
+        card.register_equipped_requested.connect(lambda: clicked.append(True))
+
+        card.show_comparison(
+            comp,
+            poe_rect=None,
+            duration_ms=9000,
+            context_line="Lv.85 엔드게임",
+            price_line="💰 거래소 시세: 조회 중...",
+            ev=belt,
+        )
+        self.assertIn("상점 분해", card.lbl_badge.text())
+        self.assertIn("내 종결 허리띠 (90점)", card.lbl_compare_line.text())
+
+        # 비동기 시세 도착 시 결론 배지가 '거래소 판매 추천'으로 동적 갱신되는지 확인
+        quote = PriceQuote(
+            found=True,
+            summary="약 15 엑잘",
+            divine_value=0.12,
+            exalt_value=15.0,
+            source="poe2scout 실시간",
+            trade_url="https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast",
+            league="Conquerors of Wraeclast",
+        )
+        card.update_price_quote(quote, "💰 거래소 시세: 약 15 엑잘 (0.12 디바인)")
+        self.assertIn("거래소 판매 추천", card.lbl_badge.text())
+        self.assertIn("15 엑잘", card.lbl_price.text())
+
+        # 하단 [내 현재 장비로 등록] 버튼 클릭 시그널 확인
+        card.btn_register_eq.click()
+        self.assertEqual(clicked, [True])
+        self.assertFalse(card.btn_register_eq.isEnabled())
+
+        card.close()
+        app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

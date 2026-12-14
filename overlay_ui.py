@@ -24,15 +24,20 @@ from equipped_compare import (
     compare_with_equipped,
     item_eval_to_equipped_record,
 )
+import gem_guide
+from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
+from quest_arrow import QuestFootArrowOverlay
 import updater
 from win_utils import (
     SafeGlobalHotkeyPoller,
     WindowRectInfo,
     apply_win32_window_icon,
+    capture_rect_physical_bgr,
     find_poe2_window,
+    get_client_rect_physical,
     is_window_foreground,
 )
 
@@ -425,11 +430,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
         self.show_status_pill: bool = bool(self.user_state.get("show_status_pill", True))
+        self.quest_arrow_enabled: bool = bool(self.user_state.get("quest_arrow_enabled", True))
+        self.dubbing_enabled: bool = bool(self.user_state.get("dubbing_enabled", False))
+        self.dubbing_api_key: str = str(self.user_state.get("dubbing_api_key", "") or "")
         self.auto_update_enabled: bool = bool(self.user_state.get("auto_update_enabled", True))
         self._update_downloading: bool = False
         self._update_auto_silent: bool = False
 
         self._last_clipboard_text: str = ""
+        self._last_clipboard_seq: int = 0
         self._clipboard_enabled: bool = True
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_item_eval: Optional[ItemEvaluation] = None
@@ -453,8 +462,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_canvas.calibration_saved.connect(self._on_passive_cal_saved)
         self.passive_canvas.zoom_factor_learned.connect(self._on_zoom_factor_learned)
         self.toast_banner = UpgradeToastBanner()
+        self.toast_banner.register_equipped_requested.connect(self._on_toast_register_equipped)
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
+        self.quest_arrow = QuestFootArrowOverlay()
+        self.dubbing_engine = KoreanDubbingEngine(
+            enabled=self.dubbing_enabled,
+            api_key=self.dubbing_api_key,
+        )
+        self.watcher.on_raw_line = self.dubbing_engine.on_log_line
 
         self.price_quote_ready.connect(self._on_price_quote_ready)
         self.build_import_ready.connect(self._on_build_import_ready)
@@ -688,6 +704,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.chk_status_pill.toggled.connect(self._on_tutorial_option_changed)
         c2.addWidget(self.chk_status_pill)
 
+        self.chk_quest_arrow = QtWidgets.QCheckBox("🧭 캐릭터 발밑 퀘스트 화살표 표시 (미니맵 자동 추적)")
+        self.chk_quest_arrow.setChecked(self.quest_arrow_enabled)
+        self.chk_quest_arrow.toggled.connect(self._on_tutorial_option_changed)
+        c2.addWidget(self.chk_quest_arrow)
+
         # 로그 & 시뮬레이터 컴팩트 줄
         sep = QtWidgets.QFrame()
         sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
@@ -738,6 +759,42 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             sim_row.addWidget(b)
         c2.addLayout(sim_row)
         lay.addWidget(card2)
+
+        # 카드 2-B: 🎙️ 한국어 AI 더빙 (Google AI Studio)
+        card_dub = QtWidgets.QFrame()
+        card_dub.setProperty("class", "Card")
+        cdub = QtWidgets.QVBoxLayout(card_dub)
+        cdub.setContentsMargins(16, 12, 16, 12)
+        cdub.setSpacing(8)
+
+        lbl_dub = QtWidgets.QLabel("🎙️ 한국어 AI 더빙 (Google AI Studio)")
+        lbl_dub.setProperty("class", "SectionTitle")
+        cdub.addWidget(lbl_dub)
+
+        self.chk_dubbing = QtWidgets.QCheckBox("실시간 NPC·보스 한국어 AI 더빙 켜기 (게임 대화 음량 0% 권장)")
+        self.chk_dubbing.setChecked(self.dubbing_enabled)
+        self.chk_dubbing.toggled.connect(self._on_dubbing_config_changed)
+        cdub.addWidget(self.chk_dubbing)
+
+        dub_row = QtWidgets.QHBoxLayout()
+        dub_row.setSpacing(8)
+        self.txt_dub_api_key = QtWidgets.QLineEdit(self.dubbing_api_key)
+        self.txt_dub_api_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.txt_dub_api_key.setPlaceholderText("Google AI Studio API 키 입력 (로컬에만 저장)")
+        self.txt_dub_api_key.setFixedHeight(32)
+        self.txt_dub_api_key.textChanged.connect(self._on_dubbing_config_changed)
+        dub_row.addWidget(self.txt_dub_api_key, 1)
+
+        self.btn_dub_test = QtWidgets.QPushButton("🔊 더빙 테스트")
+        self.btn_dub_test.setFixedHeight(32)
+        self.btn_dub_test.clicked.connect(self._on_dubbing_test_clicked)
+        dub_row.addWidget(self.btn_dub_test)
+        cdub.addLayout(dub_row)
+
+        self.lbl_dub_status = QtWidgets.QLabel("한 번 재생한 대사는 로컬 캐시(dub_cache)에 저장되어 무료·즉시 재생됩니다.")
+        self.lbl_dub_status.setProperty("class", "Muted")
+        cdub.addWidget(self.lbl_dub_status)
+        lay.addWidget(card_dub)
 
         # 카드 3: 연동 상태 요약
         card3 = QtWidgets.QFrame()
@@ -1073,7 +1130,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         cb.dataChanged.connect(self._check_clipboard)
         self.clip_timer = QtCore.QTimer(self)
         self.clip_timer.timeout.connect(self._check_clipboard)
-        self.clip_timer.start(400)
+        self.clip_timer.start(250)
 
         self.poe_timer = QtCore.QTimer(self)
         self.poe_timer.timeout.connect(self._poll_poe2_window)
@@ -1082,6 +1139,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_detect_timer = QtCore.QTimer(self)
         self.passive_detect_timer.timeout.connect(self._poll_passive_tree_screen)
         self.passive_detect_timer.start(450)
+
+        # 캐릭터 발밑 퀘스트 화살표용 우상단 미니맵 마커 감지 (250ms)
+        self.quest_minimap_timer = QtCore.QTimer(self)
+        self.quest_minimap_timer.timeout.connect(self._poll_quest_minimap)
+        self.quest_minimap_timer.start(250)
 
         # MCP 명령 큐 폴링 (500ms)
         self.mcp_cmd_timer = QtCore.QTimer(self)
@@ -1382,14 +1444,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_passive_overlay = self.chk_passive_overlay.isChecked()
         self.show_item_toast = self.chk_item_toast.isChecked()
         self.show_status_pill = self.chk_status_pill.isChecked()
+        self.quest_arrow_enabled = self.chk_quest_arrow.isChecked()
         self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
         self.user_state["show_passive_overlay"] = self.show_passive_overlay
         self.user_state["show_item_toast"] = self.show_item_toast
         self.user_state["show_status_pill"] = self.show_status_pill
+        self.user_state["quest_arrow_enabled"] = self.quest_arrow_enabled
         save_user_state(self.user_state)
         if not self.show_passive_overlay and self.passive_canvas.isVisible():
             self.passive_canvas.close_overlay()
         self._sync_status_pill()
+        self._sync_quest_arrow()
 
     def _build_status_pill_text(self) -> str:
         zone_short = (
@@ -1412,6 +1477,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         allowed: List[int] = []
         if self.passive_canvas.quick_bar.isVisible():
             allowed.append(int(self.passive_canvas.quick_bar.winId()))
+        if self.toast_banner.isVisible():
+            allowed.append(int(self.toast_banner.winId()))
+        if self.tutorial_banner.isVisible():
+            allowed.append(int(self.tutorial_banner.winId()))
         if self.passive_canvas.calibration_mode and self.passive_canvas.isVisible():
             allowed.append(int(self.passive_canvas.winId()))
         return is_window_foreground(info.hwnd, allowed_hwnds=allowed)
@@ -1420,6 +1489,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         """POE2가 비활성(Unity/브라우저 등 다른 앱 포그라운드)일 때 모든 인게임 오버레이를 즉시 숨깁니다."""
         if self.status_pill.isVisible():
             self.status_pill.hide()
+        if self.quest_arrow.isVisible():
+            self.quest_arrow.hide()
         if self.toast_banner.isVisible():
             self.toast_banner.hide()
         if not keep_manual_preview and self.tutorial_banner.isVisible():
@@ -1428,6 +1499,49 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._passive_auto_opened = False
             self._passive_manual_open = False
             self.passive_canvas.close_overlay()
+
+    def _sync_quest_arrow(self) -> None:
+        """가이드 ON + POE2 활성 + 패시브 창 닫힘 + 화살표 ON일 때만 캐릭터 발밑에 표시합니다."""
+        info = self._last_poe_rect
+        should_show = (
+            self.guide_active
+            and self.quest_arrow_enabled
+            and info is not None
+            and not info.is_minimized
+            and self._is_poe2_active_foreground()
+            and not self.passive_canvas.isVisible()
+        )
+        if should_show and info is not None:
+            crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+            if not self.quest_arrow.isVisible():
+                self.quest_arrow.show()
+            self.quest_arrow.sync_to_poe_client_rect(crect[0], crect[1], crect[2], crect[3])
+        else:
+            if self.quest_arrow.isVisible():
+                self.quest_arrow.hide()
+
+    def _poll_quest_minimap(self) -> None:
+        """250ms 주기로 POE2 우측 상단 미니맵의 퀘스트 마커 방향을 감지해 발밑 화살표를 갱신합니다."""
+        info = self._last_poe_rect
+        if (
+            not self.guide_active
+            or not self.quest_arrow_enabled
+            or info is None
+            or info.is_minimized
+            or not self._is_poe2_active_foreground()
+            or self.passive_canvas.isVisible()
+        ):
+            if self.quest_arrow.isVisible():
+                self.quest_arrow.hide()
+            return
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cw = crect[2] - crect[0]
+        ch = crect[3] - crect[1]
+        if cw < 200 or ch < 150:
+            return
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
+        if bgr is not None:
+            self.quest_arrow.update_minimap_frame(bgr)
 
     def _sync_status_pill(self) -> None:
         if (
@@ -1468,12 +1582,33 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
 
     def _show_level_tutorial_banner(self, level: int) -> None:
+        # 레벨업 안내는 사용자가 [× 닫기] 버튼을 누를 때까지 닫히지 않도록 수동 닫기 전용(duration_ms=0)!
         self.tutorial_banner.show_level_up(
             level=level,
             tip_text=self.store.get_level_build_tip(level),
             poe_rect=self._last_poe_rect,
-            duration_ms=8000,
+            duration_ms=0,
+            manual_close_only=True,
         )
+
+    def _on_dubbing_config_changed(self) -> None:
+        self.dubbing_enabled = self.chk_dubbing.isChecked()
+        self.dubbing_api_key = self.txt_dub_api_key.text().strip()
+        self.user_state["dubbing_enabled"] = self.dubbing_enabled
+        self.user_state["dubbing_api_key"] = self.dubbing_api_key
+        save_user_state(self.user_state)
+        self.dubbing_engine.set_config(self.dubbing_enabled, self.dubbing_api_key)
+
+    def _on_dubbing_test_clicked(self) -> None:
+        self._on_dubbing_config_changed()
+        if not self.dubbing_api_key:
+            self.lbl_dub_status.setText("⚠ Google AI Studio API 키를 먼저 입력해 주세요.")
+            return
+        ok = self.dubbing_engine.test_speak("유배자여, 클리어펠 야영지에 온 것을 환영하오.")
+        if ok:
+            self.lbl_dub_status.setText("🔊 테스트 한국어 더빙을 요청했습니다 (잠시 후 음성 재생).")
+        else:
+            self.lbl_dub_status.setText("⚠ 더빙 테스트 요청에 실패했습니다. API 키를 확인해 주세요.")
 
     # ── 로그 처리 ──────────────────────────────────────────────────
     def _set_log_pill(self, connected: bool, label: str) -> None:
@@ -1550,6 +1685,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
+        self.quest_arrow.set_zone_guide(zone_data)
         self._update_build_headline()
         if zone_data:
             todos = zone_data.get("todo", [])
@@ -1757,13 +1893,39 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._refresh_passive_panel()
 
     # ── 클립보드 아이템 평가 & 시세 비동기 조회 ────────────────────
+    @staticmethod
+    def _get_clipboard_sequence_number() -> int:
+        if sys.platform != "win32":
+            return 0
+        try:
+            import ctypes
+
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        except Exception:
+            return 0
+
     def _check_clipboard(self) -> None:
         if not self._clipboard_enabled:
             return
+        seq = self._get_clipboard_sequence_number()
         text = QtWidgets.QApplication.clipboard().text()
-        if not text or text == self._last_clipboard_text:
+        if not text:
             return
+        seq_changed = seq != 0 and seq != self._last_clipboard_seq
+        if not seq_changed and text == self._last_clipboard_text:
+            return
+        self._last_clipboard_seq = seq
         self._last_clipboard_text = text
+        # 1순위: 스킬젬 · 보조젬 · 정신력젬 · 미가공 젬 먼저 판별!
+        if gem_guide.is_gem_clipboard(text):
+            gem_res = gem_guide.evaluate_gem_clipboard(
+                text,
+                level=self.current_level,
+                guide_path=self.store.data_dir / "skill_gem_guide.json",
+            )
+            if gem_res and self.guide_active and self.show_item_toast:
+                self.toast_banner.show_gem_guide(gem_res, self._last_poe_rect, duration_ms=9000)
+            return
         if ItemClipboardEvaluator.is_poe_item_text(text):
             self._evaluate_and_display_item(text, switch_page=False)
 
@@ -1832,9 +1994,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.toast_banner.show_comparison(
                 comp,
                 self._last_poe_rect,
-                duration_ms=5000,
+                duration_ms=9000,
                 context_line=ctx_line,
-                price_line="💰 거래소 시세 조회 중...",
+                price_line="💰 거래소 시세: 조회 중...",
+                ev=ev,
             )
 
         self._start_async_price_lookup(ev)
@@ -1878,7 +2041,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         src_tag = f" ({source})" if source else ""
         self.lbl_price_summary.setText(f"💰 거래소 시세: {summary}{src_tag}")
         if self.toast_banner.isVisible():
-            self.toast_banner.update_price_line(f"💰 시세: {summary}")
+            self.toast_banner.update_price_quote(quote, f"💰 거래소 시세: {summary}")
 
     def _open_trade_url(self) -> None:
         url = self._current_trade_url or "https://poe.game.daum.net/trade2"
@@ -1902,6 +2065,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_compare_head.setStyleSheet("color: #34D399; font-weight: bold;")
         self.lbl_compare_head.setText(f"✓ [{rec['slot_label_ko']}] 현재 장착 등록 완료 ({rec['score']}점)")
         self.lbl_compare_detail.setText(f"등록됨: {rec['name']} — 이제 같은 부위를 Ctrl+C하면 즉시 비교합니다.")
+
+    def _on_toast_register_equipped(self) -> None:
+        self._register_current_as_equipped()
+        if self._last_item_eval and self.toast_banner.isVisible():
+            self.toast_banner.lbl_compare_line.setText(
+                f"✓ 내 [{self._last_item_eval.slot_label_ko}] 장비로 등록 완료 ({self._last_item_eval.score}점)"
+            )
+            self.toast_banner.lbl_detail.setText("이제 같은 부위 새 아이템에 Ctrl+C를 누르면 즉시 1:1 비교됩니다.")
+            self.toast_banner.adjustSize()
 
     # ── POE2 창 감지 & 패시브 자동 감지 & 전역 단축키 ──────────────
     def _poll_poe2_window(self) -> None:
@@ -1930,7 +2102,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
         if self.passive_canvas.isVisible():
             self.passive_canvas.sync_to_target_rect(info)
+        if self.guide_active:
+            self.tutorial_banner.restore_if_pending(info)
         self._sync_status_pill()
+        self._sync_quest_arrow()
 
     def _poll_passive_tree_screen(self) -> None:
         if not self.guide_active or not self.show_passive_overlay:
@@ -2107,6 +2282,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner.close()
         self.tutorial_banner.close()
         self.status_pill.close()
+        self.quest_arrow.close()
+        self.dubbing_engine.stop()
         self.close()
         QtWidgets.QApplication.quit()
 
@@ -2121,4 +2298,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner.close()
         self.tutorial_banner.close()
         self.status_pill.close()
+        self.quest_arrow.close()
+        self.dubbing_engine.stop()
         super().closeEvent(event)

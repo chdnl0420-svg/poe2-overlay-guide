@@ -253,6 +253,61 @@ def estimate_frame_shift_px(
         return 0.0, 0.0, 0.0
 
 
+def compute_anchor_drag_pan(
+    anchor_pan_x: float,
+    anchor_pan_y: float,
+    drag_origin_phys_x: float,
+    drag_origin_phys_y: float,
+    curr_phys_x: float,
+    curr_phys_y: float,
+    phys_w: float,
+    phys_h: float,
+    canvas_w: float,
+    canvas_h: float,
+) -> Tuple[float, float]:
+    """부동소수점 앵커 기반 1:1 드래그 좌표를 계산합니다 (누적 오차 0.0px · 실제 물리↔논리 비율 적용)."""
+    if phys_w <= 0 or phys_h <= 0 or canvas_w <= 0 or canvas_h <= 0:
+        return float(anchor_pan_x), float(anchor_pan_y)
+    scale_x = float(canvas_w) / float(phys_w)
+    scale_y = float(canvas_h) / float(phys_h)
+    pan_x = float(anchor_pan_x) + (float(curr_phys_x) - float(drag_origin_phys_x)) * scale_x
+    pan_y = float(anchor_pan_y) + (float(curr_phys_y) - float(drag_origin_phys_y)) * scale_y
+    return pan_x, pan_y
+
+
+def apply_drag_closed_loop_correction(
+    anchor_pan_x: float,
+    anchor_pan_y: float,
+    curr_pan_x: float,
+    curr_pan_y: float,
+    pred_dx: float,
+    pred_dy: float,
+    actual_dx: float,
+    actual_dy: float,
+    response: float,
+    min_response: float = 0.25,
+    max_corr_px: float = 80.0,
+) -> Tuple[float, float, float, float, bool]:
+    """드래그 중 phaseCorrelate 실측 변위(actual)와 마우스 예측 변위(pred) 오차를 앵커에 즉시 보정합니다.
+
+    맵 끝 걸림·데드존·감도 차이 등으로 화면이 덜 움직였을 때 드래그 도중에도 밀림을 0px로 교정합니다.
+    """
+    if float(response) < float(min_response):
+        return float(anchor_pan_x), float(anchor_pan_y), float(curr_pan_x), float(curr_pan_y), False
+    err_x = float(actual_dx) - float(pred_dx)
+    err_y = float(actual_dy) - float(pred_dy)
+    mag = math.hypot(err_x, err_y)
+    if mag < 0.35 or mag > float(max_corr_px):
+        return float(anchor_pan_x), float(anchor_pan_y), float(curr_pan_x), float(curr_pan_y), False
+    return (
+        float(anchor_pan_x) + err_x,
+        float(anchor_pan_y) + err_y,
+        float(curr_pan_x) + err_x,
+        float(curr_pan_y) + err_y,
+        True,
+    )
+
+
 def compute_velocity_lead(
     prev_vx: float,
     prev_vy: float,
@@ -969,6 +1024,15 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vel_y: float = 0.0
         self._lead_x: float = 0.0
         self._lead_y: float = 0.0
+        # 부동소수점 앵커 기반 1:1 드래그 + 5px 데드존 + 32ms Closed-Loop 오차 보정 상태
+        self._drag_deadzone_px: float = 5.0
+        self._drag_down_phys: Optional[Tuple[int, int]] = None
+        self._drag_origin_phys: Optional[Tuple[int, int]] = None
+        self._drag_anchor_pan: Tuple[float, float] = (0.0, 0.0)
+        self._drag_active: bool = False
+        self._drag_pred_ref_pan: Tuple[float, float] = (0.0, 0.0)
+        self._last_drag_pc_gray: Any = None
+        self._last_drag_pc_ts: float = 0.0
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
         self._prev_lbtn_down: bool = False
         self._drag_blocked_on_node: bool = False
@@ -1276,6 +1340,15 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vision_gen += 1
         self._settle_timer.start(settle_ms)
 
+    def _reset_drag_state(self) -> None:
+        self._drag_down_phys = None
+        self._drag_origin_phys = None
+        self._drag_active = False
+        self._last_drag_pc_gray = None
+        self._pan_last_cursor = None
+        self._prev_lbtn_down = False
+        self._drag_blocked_on_node = False
+
     def _reset_velocity_lead(self) -> None:
         self._vel_x = 0.0
         self._vel_y = 0.0
@@ -1286,6 +1359,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         """화면 이동이 멈춘 직후(80ms) 선행 보정을 즉시 0으로 리셋하고 백그라운드 비전 미세 스냅을 1회 실행합니다."""
         self._is_moving = False
         self._last_pc_gray = None
+        self._last_drag_pc_gray = None
         had_lead = (self._lead_x != 0.0) or (self._lead_y != 0.0)
         self._reset_velocity_lead()
         if had_lead and self.isVisible():
@@ -1296,7 +1370,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._trigger_vision_sync()
 
     def _on_mouse_hook_immediate(self) -> None:
-        """WH_MOUSE_LL 드래그·휠 이벤트를 16ms 타이머 대기 없이 0ms 즉시 반영하고 repaint()합니다."""
+        """WH_MOUSE_LL 드래그·휠 이벤트를 0ms 즉시 반영합니다 (앵커 1:1 드래그 · 데드존 5px · 선행 보정 0 고정)."""
         if not IS_WINDOWS or not self.isVisible() or self.calibration_mode:
             self._wheel_listener.drain_drag()
             self._wheel_listener.drain()
@@ -1305,48 +1379,76 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         if phys is None:
             return
         cl, ct, cr, cb = phys
-        dpr = max(1.0, float(self.devicePixelRatioF()))
+        phys_w = max(1.0, float(cr - cl))
+        phys_h = max(1.0, float(cb - ct))
+        scale_x = float(self.width()) / phys_w
+        scale_y = float(self.height()) / phys_h
         now = time.monotonic()
         changed = False
         input_moving = False
-        step_dx = 0.0
-        step_dy = 0.0
 
-        # 1) 0ms 좌클릭 드래그 이벤트 처리
+        # 1) 0ms 좌클릭 드래그: 부동소수점 앵커 + 5px 물리 데드존 + 선행 보정(lead) 0 고정!
         drag_evs = self._wheel_listener.drain_drag()
         for kind, px, py in drag_evs:
             if kind == "down":
                 if cl <= px <= cr and ct <= py <= cb:
-                    local_cx = (px - cl) / dpr
-                    local_cy = (py - ct) / dpr
+                    local_cx = (px - cl) * scale_x
+                    local_cy = (py - ct) * scale_y
                     eff_s = max(0.05, self.scale * self._live_zoom_mul)
                     hit_r = max(14.0, min(32.0, 48.0 * eff_s * (self.height() / 1080.0)))
                     self._drag_blocked_on_node = is_point_on_passive_node(
                         local_cx, local_cy, self._last_screen_pts, hit_radius_px=hit_r
                     )
+                    self._drag_down_phys = (px, py)
+                    self._drag_origin_phys = None
+                    self._drag_active = False
+                    self._last_drag_pc_gray = None
+                    self._drag_anchor_pan = (self._live_pan_x, self._live_pan_y)
+                    self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
                     self._pan_last_cursor = (px, py)
                     self._prev_lbtn_down = True
+                    self._reset_velocity_lead()
                 else:
-                    self._pan_last_cursor = None
+                    self._reset_drag_state()
             elif kind == "up":
-                self._pan_last_cursor = None
-                self._prev_lbtn_down = False
-                self._drag_blocked_on_node = False
+                self._reset_drag_state()
                 if self._lead_x != 0.0 or self._lead_y != 0.0:
                     self._reset_velocity_lead()
                     changed = True
             elif kind == "move":
-                if cl <= px <= cr and ct <= py <= cb:
-                    if not self._drag_blocked_on_node and self._pan_last_cursor is not None:
-                        ddx = (px - self._pan_last_cursor[0]) / dpr
-                        ddy = (py - self._pan_last_cursor[1]) / dpr
-                        if ddx != 0.0 or ddy != 0.0:
-                            input_moving = True
-                            if self._last_vision_tf is not None:
-                                self._live_pan_x += ddx
-                                self._live_pan_y += ddy
-                                step_dx += ddx
-                                step_dy += ddy
+                if cl <= px <= cr and ct <= py <= cb and not self._drag_blocked_on_node:
+                    if self._drag_down_phys is None:
+                        self._drag_down_phys = (px, py)
+                        self._drag_anchor_pan = (self._live_pan_x, self._live_pan_y)
+                        self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
+                    if not self._drag_active:
+                        dist_phys = math.hypot(px - self._drag_down_phys[0], py - self._drag_down_phys[1])
+                        if dist_phys >= self._drag_deadzone_px:
+                            self._drag_active = True
+                            self._drag_origin_phys = (px, py)
+                            self._drag_anchor_pan = (self._live_pan_x, self._live_pan_y)
+                            self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
+                            self._last_drag_pc_gray = None
+                            self._last_drag_pc_ts = 0.0
+                    if self._drag_active and self._drag_origin_phys is not None:
+                        input_moving = True
+                        self._reset_velocity_lead()
+                        if self._last_vision_tf is not None:
+                            new_px, new_py = compute_anchor_drag_pan(
+                                self._drag_anchor_pan[0],
+                                self._drag_anchor_pan[1],
+                                self._drag_origin_phys[0],
+                                self._drag_origin_phys[1],
+                                px,
+                                py,
+                                phys_w,
+                                phys_h,
+                                float(self.width()),
+                                float(self.height()),
+                            )
+                            if new_px != self._live_pan_x or new_py != self._live_pan_y:
+                                self._live_pan_x = new_px
+                                self._live_pan_y = new_py
                                 changed = True
                     self._pan_last_cursor = (px, py)
 
@@ -1361,8 +1463,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             w_changed = False
             for wx, wy, steps in wheel_events:
                 if cl <= wx <= cr and ct <= wy <= cb and steps != 0:
-                    cx = (wx - cl) / dpr
-                    cy = (wy - ct) / dpr
+                    cx = (wx - cl) * scale_x
+                    cy = (wy - ct) * scale_y
                     prev_s_step = eff_scale
                     eff_ox, eff_oy, eff_scale = apply_cursor_zoom(
                         eff_ox,
@@ -1386,11 +1488,6 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 self._live_zoom_mul = eff_scale / max(0.01, self.scale)
                 self._reset_velocity_lead()
                 changed = True
-
-        if step_dx != 0.0 or step_dy != 0.0:
-            self._vel_x, self._vel_y, self._lead_x, self._lead_y = compute_velocity_lead(
-                self._vel_x, self._vel_y, step_dx, step_dy, is_moving=True
-            )
 
         if input_moving:
             self._last_input_motion_ts = now
@@ -1575,31 +1672,60 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                 )
                 if lbtn_down and has_cursor:
                     px, py = int(pt.x), int(pt.y)
+                    phys_w = max(1.0, float(cr - cl))
+                    phys_h = max(1.0, float(cb - ct))
+                    sx_ratio = float(self.width()) / phys_w
+                    sy_ratio = float(self.height()) / phys_h
                     if cl <= px <= cr and ct <= py <= cb:
                         if not self._prev_lbtn_down:
-                            local_cx = (px - cl) / dpr
-                            local_cy = (py - ct) / dpr
+                            local_cx = (px - cl) * sx_ratio
+                            local_cy = (py - ct) * sy_ratio
                             eff_s = max(0.05, self.scale * self._live_zoom_mul)
                             hit_r = max(14.0, min(32.0, 48.0 * eff_s * (self.height() / 1080.0)))
                             self._drag_blocked_on_node = is_point_on_passive_node(
                                 local_cx, local_cy, self._last_screen_pts, hit_radius_px=hit_r
                             )
-                        if not self._drag_blocked_on_node and self._pan_last_cursor is not None:
-                            dx = px - self._pan_last_cursor[0]
-                            dy = py - self._pan_last_cursor[1]
-                            if dx != 0 or dy != 0:
+                            self._drag_down_phys = (px, py)
+                            self._drag_origin_phys = None
+                            self._drag_active = False
+                            self._last_drag_pc_gray = None
+                            self._drag_anchor_pan = (self._live_pan_x, self._live_pan_y)
+                            self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
+                        if not self._drag_blocked_on_node and self._drag_down_phys is not None:
+                            if not self._drag_active:
+                                if math.hypot(px - self._drag_down_phys[0], py - self._drag_down_phys[1]) >= self._drag_deadzone_px:
+                                    self._drag_active = True
+                                    self._drag_origin_phys = (px, py)
+                                    self._drag_anchor_pan = (self._live_pan_x, self._live_pan_y)
+                                    self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
+                                    self._last_drag_pc_gray = None
+                                    self._last_drag_pc_ts = 0.0
+                            if self._drag_active and self._drag_origin_phys is not None:
                                 is_dragging = True
                                 input_moving = True
+                                self._reset_velocity_lead()
                                 if self._last_vision_tf is not None:
-                                    self._live_pan_x += dx / dpr
-                                    self._live_pan_y += dy / dpr
-                                    changed = True
+                                    new_px, new_py = compute_anchor_drag_pan(
+                                        self._drag_anchor_pan[0],
+                                        self._drag_anchor_pan[1],
+                                        self._drag_origin_phys[0],
+                                        self._drag_origin_phys[1],
+                                        px,
+                                        py,
+                                        phys_w,
+                                        phys_h,
+                                        float(self.width()),
+                                        float(self.height()),
+                                    )
+                                    if new_px != self._live_pan_x or new_py != self._live_pan_y:
+                                        self._live_pan_x = new_px
+                                        self._live_pan_y = new_py
+                                        changed = True
                         self._pan_last_cursor = (px, py)
                     else:
-                        self._pan_last_cursor = None
+                        self._reset_drag_state()
                 else:
-                    self._pan_last_cursor = None
-                    self._drag_blocked_on_node = False
+                    self._reset_drag_state()
                     if has_cursor and poe_fg and self._last_poe_rect is not None:
                         # 타이틀바(45px)·테두리(11px)를 제외한 실제 게임 클라이언트 영역 물리 좌표 기준 48px 마진 검사!
                         c_rect = get_client_rect_physical(int(self._last_poe_rect.hwnd)) or self._last_poe_rect
@@ -1659,10 +1785,51 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         else:
             self._wheel_listener.drain()
 
+        # 2) 드래그 중 32ms 주기 Closed-Loop phaseCorrelate 실측 오차 보정 (맵 끝 걸림·미세 감도 오차 즉시 교정!)
+        if (
+            self._drag_active
+            and self._last_vision_tf is not None
+            and (now - self._last_drag_pc_ts) >= 0.032
+        ):
+            self._last_drag_pc_ts = now
+            poe = self._last_poe_rect
+            if poe is not None and not poe.is_minimized:
+                curr_dpc = self._capture_pc_gray(poe)
+                if curr_dpc is not None:
+                    if self._last_drag_pc_gray is not None:
+                        pred_dx = self._live_pan_x - self._drag_pred_ref_pan[0]
+                        pred_dy = self._live_pan_y - self._drag_pred_ref_pan[1]
+                        act_dx, act_dy, resp = estimate_frame_shift_px(
+                            self._last_drag_pc_gray,
+                            curr_dpc,
+                            scale_x=float(self.width()) / 320.0,
+                            scale_y=float(self.height()) / 180.0,
+                            min_response=0.25,
+                        )
+                        n_ax, n_ay, n_px, n_py, corrected = apply_drag_closed_loop_correction(
+                            self._drag_anchor_pan[0],
+                            self._drag_anchor_pan[1],
+                            self._live_pan_x,
+                            self._live_pan_y,
+                            pred_dx,
+                            pred_dy,
+                            act_dx,
+                            act_dy,
+                            resp,
+                            min_response=0.25,
+                        )
+                        if corrected:
+                            self._drag_anchor_pan = (n_ax, n_ay)
+                            self._live_pan_x = n_px
+                            self._live_pan_y = n_py
+                            changed = True
+                    self._last_drag_pc_gray = curr_dpc
+                    self._drag_pred_ref_pan = (self._live_pan_x, self._live_pan_y)
+
         if changed:
             self.repaint()
 
-        # 2) 가장자리 스크롤·방향키·0.4초 관성 구간에서는 60fps(16ms) 주기로 phaseCorrelate 실측 변위 반영!
+        # 3) 가장자리 스크롤·방향키·0.4초 관성 구간에서는 60fps(16ms) 주기로 phaseCorrelate 실측 변위 반영!
         pc_gray = None
         if (
             not is_dragging

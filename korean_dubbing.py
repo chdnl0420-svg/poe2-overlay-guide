@@ -1,0 +1,533 @@
+"""Google AI Studio Gemini TTS 기반 POE2 실시간 한국어 AI 더빙 엔진.
+
+외부 SDK 없이 Python 표준 라이브러리(urllib.request, wave, winsound)만 사용하며,
+한 번 생성한 음성은 dub_cache/ 폴더에 영구 캐시하여 동일 대사 재등장 시
+API 호출 없이 0ms 즉시 무료 재생합니다.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Callable, Optional, Tuple
+
+try:
+    import winsound
+except ImportError:  # pragma: no cover - non-Windows fallback
+    winsound = None  # type: ignore[assignment]
+
+from data_loader import BASE_DIR
+
+GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_ENDPOINT_TEMPLATE = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_TTS_MODEL}:generateContent?key={{api_key}}"
+)
+
+DEFAULT_SAMPLE_RATE = 24000
+DEFAULT_CHANNELS = 1
+DEFAULT_SAMPLE_WIDTH = 2  # 16-bit PCM
+
+DEFAULT_DUB_CACHE_DIR = BASE_DIR / "dub_cache"
+
+# 화자별 Gemini TTS 음성 매핑 키워드
+# 주의: "여왕"이 "왕"을 포함하므로 여성 키워드를 남성/보스 키워드보다 먼저 검사합니다.
+FEMALE_SPEAKER_KEYWORDS: Tuple[str, ...] = (
+    "우나",
+    "렌프리",
+    "알바",
+    "여왕",
+    "여사제",
+    "마녀",
+    "사제",
+    "수녀",
+    "아살라",
+    "자나",
+    "릴리",
+    "헬레나",
+    "키라",
+    "세르비",
+    "여신",
+    "공주",
+    "부인",
+    "소녀",
+    "어머니",
+)
+
+MALE_BOSS_SPEAKER_KEYWORDS: Tuple[str, ...] = (
+    "백작",
+    "게오노르",
+    "도리아니",
+    "핀",
+    "대장",
+    "군주",
+    "제왕",
+    "왕",
+    "포식자",
+    "장군",
+    "기사",
+    "집행관",
+    "심판관",
+    "현자",
+    "주교",
+    "노인",
+    "대장장이",
+    "파괴자",
+    "수호자",
+)
+
+# POE2 클라이언트 로그 접두사 (예: 2026/12/14 13:10:02 123456 8a1b2c [INFO Client 1234] )
+_LOG_HEADER_RE = re.compile(
+    r"^(?:\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+\S+)*?\s*)?"
+    r"\[(?P<level>[A-Za-z]+)(?:\s+[^\]]*)?\]\s*"
+)
+_HANGUL_RE = re.compile(r"[가-힣]")
+_URL_RE = re.compile(r"(?:https?://|www\.|\.[a-z]{2,4}/)", re.IGNORECASE)
+_RATE_RE = re.compile(r"rate\s*=\s*(\d+)", re.IGNORECASE)
+
+# 유저 채팅 채널 접두사: #전체, $거래, @귓속말, %파티, &길드
+_USER_CHAT_PREFIXES = ("#", "$", "@", "%", "&")
+
+# 시스템 메시지 필터 키워드
+_SYSTEM_KEYWORDS: Tuple[str, ...] = (
+    "입장했습니다",
+    "진입했습니다",
+    "레벨",
+    "처치했습니다",
+    "접속",
+    "저장",
+    "오류",
+    "에러",
+    "사망했습니다",
+    "부활했습니다",
+    "완료했습니다",
+    "획득했습니다",
+    "연결이 끊",
+    "서버와의 연결",
+    "인스턴스",
+    "업데이트",
+    "다운로드",
+    "패치",
+    "초대했습니다",
+    "추방했습니다",
+    "거래가 완료",
+    "거래가 취소",
+)
+
+
+def select_voice_for_speaker(speaker: str) -> str:
+    """화자 이름에 따라 가장 어울리는 Gemini TTS 음성을 선택합니다.
+
+    - 여성 NPC 키워드 -> "Kore"
+    - 남성/보스 키워드 -> "Charon"
+    - 기본 내레이션/기타 -> "Puck"
+    """
+    name = (speaker or "").strip()
+    if not name:
+        return "Puck"
+    for kw in FEMALE_SPEAKER_KEYWORDS:
+        if kw in name:
+            return "Kore"
+    for kw in MALE_BOSS_SPEAKER_KEYWORDS:
+        if kw in name:
+            return "Charon"
+    return "Puck"
+
+
+def extract_npc_dialogue(log_line: str) -> Optional[Tuple[str, str]]:
+    """KakaoClient.txt 로그 한 줄에서 NPC/보스 한국어 대사만 추출합니다.
+
+    유저 채팅(#, $, @, %, &), 시스템 메시지, URL, 4자 미만 또는 숫자/기호만 있는 줄은
+    모두 제외하고 (화자, 대사) 튜플 또는 None을 반환합니다.
+    """
+    if not log_line or not isinstance(log_line, str):
+        return None
+
+    raw = log_line.strip()
+    if not raw:
+        return None
+
+    body = raw
+    m = _LOG_HEADER_RE.match(raw)
+    if m:
+        level = m.group("level").upper()
+        if level != "INFO":
+            return None
+        body = raw[m.end() :].strip()
+
+    if not body:
+        return None
+
+    # POE2 시스템 메시지는 로그 헤더 바로 뒤에 ":"가 붙습니다.
+    if body.startswith(":"):
+        return None
+
+    # 유저 채팅(#전체, $거래, @귓속말, %파티, &길드) 100% 차단
+    if body[0] in _USER_CHAT_PREFIXES:
+        return None
+
+    # URL 포함 라인 제외
+    if _URL_RE.search(body):
+        return None
+
+    # "화자: 대사" 분리
+    sep_idx = body.find(":")
+    if sep_idx == -1:
+        sep_idx = body.find("：")
+    if sep_idx <= 0:
+        return None
+
+    speaker = body[:sep_idx].strip()
+    dialogue = body[sep_idx + 1 :].strip()
+
+    if not speaker or not dialogue:
+        return None
+
+    # 화자 유효성 검사 (길드 태그/시스템 태그/채팅 기호 제외, 한국어 포함 필수)
+    if speaker[0] in _USER_CHAT_PREFIXES or speaker[0] in ("[", "<", "/"):
+        return None
+    if len(speaker) > 40:
+        return None
+    if not _HANGUL_RE.search(speaker):
+        return None
+
+    # 대사 길이 및 내용 유효성 검사 (4자 미만, 숫자/기호만 있는 줄 제외)
+    if len(dialogue) < 4:
+        return None
+    if not _HANGUL_RE.search(dialogue):
+        return None
+    meaningful = re.sub(r"[\s0-9\W_]+", "", dialogue)
+    if len(meaningful) < 2:
+        return None
+
+    # 시스템 메시지 키워드 제외
+    for kw in _SYSTEM_KEYWORDS:
+        if kw in body:
+            return None
+
+    return (speaker, dialogue)
+
+
+def parse_pcm_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
+    """MIME 타입 문자열(예: audio/L16;rate=24000)에서 샘플레이트를 추출합니다."""
+    if not mime_type:
+        return default
+    m = _RATE_RE.search(mime_type)
+    if not m:
+        return default
+    try:
+        rate = int(m.group(1))
+        return rate if 8000 <= rate <= 96000 else default
+    except ValueError:
+        return default
+
+
+def pcm_to_wav_bytes(
+    pcm_data: bytes,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    channels: int = DEFAULT_CHANNELS,
+    sample_width: int = DEFAULT_SAMPLE_WIDTH,
+) -> bytes:
+    """16-bit mono 24kHz Raw PCM 데이터를 유효한 RIFF/WAVE 바이트로 변환합니다.
+
+    이미 유효한 RIFF/WAVE 헤더를 가진 데이터라면 그대로 반환합니다.
+    """
+    if len(pcm_data) >= 12 and pcm_data[:4] == b"RIFF" and pcm_data[8:12] == b"WAVE":
+        return pcm_data
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_data)
+    return buf.getvalue()
+
+
+def build_cache_path(cache_dir: Path, voice_name: str, text: str) -> Path:
+    """음성 이름과 대사 텍스트로 영구 캐시 .wav 파일 경로를 생성합니다."""
+    digest = hashlib.sha1(f"{voice_name}:{text}".encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"{digest}.wav"
+
+
+def request_gemini_tts_wav(
+    api_key: str,
+    text: str,
+    voice_name: str,
+    speaker: str = "",
+    timeout_sec: float = 20.0,
+) -> bytes:
+    """Google AI Studio Gemini TTS API를 호출해 유효한 WAV 바이트를 반환합니다."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("Google AI Studio API 키가 비어 있습니다.")
+
+    if speaker:
+        prompt = (
+            f"다크 판타지 RPG 게임 캐릭터 '{speaker}'의 한국어 대사를 "
+            f"자연스럽고 몰입감 있는 성우 연기 톤으로 읽어주세요. 대사만 말하세요:\n{text}"
+        )
+    else:
+        prompt = (
+            "다크 판타지 RPG 게임의 한국어 대사를 자연스러운 성우 연기 톤으로 "
+            f"읽어주세요. 대사만 말하세요:\n{text}"
+        )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice_name,
+                    }
+                }
+            },
+        },
+    }
+
+    encoded_key = urllib.parse.quote(clean_key, safe="")
+    url = GEMINI_TTS_ENDPOINT_TEMPLATE.format(api_key=encoded_key)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        raw_json = resp.read().decode("utf-8")
+
+    data = json.loads(raw_json)
+    candidates = data.get("candidates") or []
+    for cand in candidates:
+        parts = (cand.get("content") or {}).get("parts") or []
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not isinstance(inline, dict):
+                continue
+            b64_audio = inline.get("data")
+            if not b64_audio:
+                continue
+            mime_type = str(inline.get("mimeType") or inline.get("mime_type") or "")
+            audio_bytes = base64.b64decode(b64_audio)
+            if "wav" in mime_type.lower() and audio_bytes[:4] == b"RIFF":
+                return audio_bytes
+            sample_rate = parse_pcm_sample_rate(mime_type, default=DEFAULT_SAMPLE_RATE)
+            return pcm_to_wav_bytes(audio_bytes, sample_rate=sample_rate)
+
+    raise RuntimeError("Gemini TTS 응답에서 오디오 데이터를 찾지 못했습니다.")
+
+
+class KoreanDubbingEngine:
+    """실시간 로그 NPC 대사를 백그라운드에서 순차적으로 한국어 AI 더빙 재생하는 엔진."""
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        api_key: str = "",
+        cache_dir: Optional[Path] = None,
+        max_queue_size: int = 3,
+        play_audio: bool = True,
+        timeout_sec: float = 20.0,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._enabled = bool(enabled)
+        self._api_key = (api_key or "").strip()
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_DUB_CACHE_DIR
+        self._max_queue_size = max(1, int(max_queue_size))
+        self._play_audio = bool(play_audio)
+        self._timeout_sec = float(timeout_sec)
+        self._on_status = on_status
+
+        self._queue: queue.Queue[Optional[Tuple[str, str]]] = queue.Queue(
+            maxsize=self._max_queue_size
+        )
+        self._stop_event = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._start_worker()
+
+    def _start_worker(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="KoreanDubbingWorker",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _emit_status(self, message: str) -> None:
+        cb = self._on_status
+        if cb is not None:
+            try:
+                cb(message)
+            except Exception:
+                pass
+
+    def set_config(self, enabled: bool, api_key: str) -> None:
+        """더빙 활성화 여부와 Google AI Studio API 키를 런타임에 갱신합니다."""
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._api_key = (api_key or "").strip()
+        if self._enabled and self._api_key:
+            self._start_worker()
+
+    def _enqueue(self, speaker: str, dialogue: str) -> bool:
+        """최대 3개 대기 큐에 대사를 추가합니다. 가득 차면 가장 오래된 항목을 밀어냅니다."""
+        self._start_worker()
+        item = (speaker, dialogue)
+        try:
+            self._queue.put_nowait(item)
+            return True
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+                return True
+            except queue.Full:
+                return False
+
+    def on_log_line(self, line: str) -> bool:
+        """KakaoClient.txt 로그 한 줄을 받아 NPC 대사이면 더빙 큐에 넣습니다."""
+        with self._lock:
+            enabled = self._enabled
+            api_key = self._api_key
+        if not enabled or not api_key:
+            return False
+
+        extracted = extract_npc_dialogue(line)
+        if extracted is None:
+            return False
+
+        speaker, dialogue = extracted
+        return self._enqueue(speaker, dialogue)
+
+    def test_speak(self, text: str, speaker: str = "안내") -> bool:
+        """설정 화면 등에서 테스트 대사를 즉시 더빙 재생 큐에 넣습니다."""
+        clean_text = (text or "").strip()
+        with self._lock:
+            api_key = self._api_key
+        if not api_key or not clean_text:
+            return False
+        return self._enqueue(speaker, clean_text)
+
+    def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
+        """캐시를 우선 확인하고, 없을 때만 Gemini TTS를 호출해 .wav 파일로 저장합니다."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return None
+
+        with self._lock:
+            api_key = self._api_key
+        if not api_key:
+            return None
+
+        voice_name = select_voice_for_speaker(speaker)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = build_cache_path(self.cache_dir, voice_name, clean_text)
+
+        # 영구 캐시 히트: API 호출 0회, 0ms 즉시 반환
+        if cache_path.exists() and cache_path.stat().st_size > 44:
+            self._emit_status(f"캐시 재생: {speaker or '내레이션'}")
+            return cache_path
+
+        try:
+            wav_bytes = request_gemini_tts_wav(
+                api_key=api_key,
+                text=clean_text,
+                voice_name=voice_name,
+                speaker=speaker,
+                timeout_sec=self._timeout_sec,
+            )
+            tmp_path = cache_path.with_suffix(".wav.tmp")
+            tmp_path.write_bytes(wav_bytes)
+            os.replace(tmp_path, cache_path)
+            self._emit_status(f"AI 더빙 생성: {speaker or '내레이션'} ({voice_name})")
+            return cache_path
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, RuntimeError, OSError):
+            self._emit_status("AI 더빙 호출 실패 (무시)")
+            return None
+
+    def _play_wav_file(self, wav_path: Path) -> None:
+        if not self._play_audio or winsound is None:
+            return
+        try:
+            winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+        except Exception:
+            pass
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if item is None:
+                self._queue.task_done()
+                break
+
+            speaker, dialogue = item
+            try:
+                if not self._stop_event.is_set():
+                    wav_path = self.synthesize_to_cache(dialogue, speaker=speaker)
+                    if wav_path is not None and not self._stop_event.is_set():
+                        self._play_wav_file(wav_path)
+            except Exception:
+                pass
+            finally:
+                self._queue.task_done()
+
+    def wait_until_idle(self, timeout_sec: float = 5.0) -> bool:
+        """테스트 및 종료 시 대기 중인 큐 작업이 모두 끝날 때까지 기다립니다."""
+        done = threading.Event()
+
+        def _join() -> None:
+            self._queue.join()
+            done.set()
+
+        t = threading.Thread(target=_join, daemon=True)
+        t.start()
+        return done.wait(timeout=timeout_sec)
+
+    def stop(self) -> None:
+        """워커 스레드와 대기 큐, 현재 재생 중인 오디오를 안전하게 중지합니다."""
+        self._stop_event.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+        if self._play_audio and winsound is not None:
+            try:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)

@@ -16,6 +16,8 @@ from passive_canvas import (
     DEFAULT_SCALE,
     PassiveTreeOverlayCanvas,
     apply_cursor_zoom,
+    apply_drag_closed_loop_correction,
+    compute_anchor_drag_pan,
     compute_edge_scroll_delta,
     compute_frame_diff,
     compute_velocity_lead,
@@ -781,6 +783,61 @@ Adds 28 to 55 Cold Damage
 
         # 중앙은 (0, 0)
         self.assertEqual(compute_edge_scroll_delta(mid_x, mid_y, client_rect, dt_sec=0.016, margin_px=48), (0.0, 0.0))
+
+    def test_precision_anchor_drag_zero_drift_no_lead_and_closed_loop_correction(self) -> None:
+        # 1) 150% DPI 환경(물리 2582x1550 -> 논리 1721x1033)에서 1px씩 100회 드래그해도 누적 오차 0.00px!
+        phys_w, phys_h = 2582.0, 1550.0
+        canvas_w, canvas_h = 1721.0, 1033.0
+        anchor_x, anchor_y = 120.0, -45.0
+        origin_mx, origin_my = 500.0, 400.0
+        px, py = anchor_x, anchor_y
+        for step in range(1, 101):
+            px, py = compute_anchor_drag_pan(
+                anchor_x, anchor_y, origin_mx, origin_my,
+                origin_mx + step, origin_my - step,
+                phys_w, phys_h, canvas_w, canvas_h,
+            )
+        expected_x = anchor_x + 100.0 * (canvas_w / phys_w)
+        expected_y = anchor_y - 100.0 * (canvas_h / phys_h)
+        self.assertAlmostEqual(px, expected_x, places=9)
+        self.assertAlmostEqual(py, expected_y, places=9)
+
+        # 2) Closed-Loop 보정: 마우스는 +30px 끌었지만 맵 끝에 걸려 실제 화면 변위가 +10px뿐일 때 즉시 +10px로 교정!
+        n_ax, n_ay, n_px, n_py, corrected = apply_drag_closed_loop_correction(
+            anchor_pan_x=100.0,
+            anchor_pan_y=50.0,
+            curr_pan_x=130.0,
+            curr_pan_y=50.0,
+            pred_dx=30.0,
+            pred_dy=0.0,
+            actual_dx=10.0,
+            actual_dy=0.0,
+            response=0.85,
+            min_response=0.25,
+        )
+        self.assertTrue(corrected)
+        self.assertAlmostEqual(n_px, 110.0, places=5)
+        self.assertAlmostEqual(n_ax, 80.0, places=5)
+
+        # 저신뢰 응답(< 0.25)은 노이즈로 보고 보정하지 않음
+        _, _, n_px2, _, corrected2 = apply_drag_closed_loop_correction(
+            100.0, 50.0, 130.0, 50.0, 30.0, 0.0, 10.0, 0.0, response=0.12, min_response=0.25
+        )
+        self.assertFalse(corrected2)
+        self.assertAlmostEqual(n_px2, 130.0, places=5)
+
+        # 3) 드래그 중 Velocity Lead는 항상 (0.0, 0.0) 고정 확인
+        from PySide6 import QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        canvas = PassiveTreeOverlayCanvas(Path(__file__).resolve().parent / "data")
+        try:
+            canvas._vel_x, canvas._vel_y, canvas._lead_x, canvas._lead_y = 12.0, -8.0, 7.8, -5.2
+            canvas._reset_velocity_lead()
+            self.assertEqual((canvas._lead_x, canvas._lead_y), (0.0, 0.0))
+        finally:
+            canvas.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

@@ -23,6 +23,19 @@ class ComparisonResult:
     headline: str
     detail: str
     gained_mods: List[str] = field(default_factory=list)
+    equipped_name: str = ""
+    equipped_score: Optional[int] = None
+    missing_mods: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ActionVerdict:
+    action_key: str  # "equip" | "sell" | "salvage"
+    badge_text: str
+    reason: str
+    bg_color: str
+    border_color: str
+    accent_color: str
 
 
 def item_eval_to_equipped_record(ev: ItemEvaluation) -> Dict[str, Any]:
@@ -49,15 +62,21 @@ def compare_with_equipped(
             status="no_equipped",
             delta=candidate.score,
             headline=f"[{candidate.slot_label_ko}] 등급 {candidate.grade} ({candidate.score}점) — 비교 장비 미등록",
-            detail=f"감지 옵션: {top_mods} · '현재 장착으로 등록' 후 바로 비교하세요.",
+            detail=f"감지 옵션: {top_mods} · 아래 버튼으로 내 장비를 등록하면 1:1 비교됩니다.",
             gained_mods=[m.label for m in candidate.matched_mods],
+            equipped_name="",
+            equipped_score=None,
+            missing_mods=[],
         )
 
     eq_score = int(equipped_record.get("score", 0))
     eq_name = str(equipped_record.get("name", "장착 장비"))
-    eq_mods = set(equipped_record.get("mod_labels", []))
+    eq_mods = list(equipped_record.get("mod_labels", []))
+    eq_mod_set = set(eq_mods)
     cand_mods = [m.label for m in candidate.matched_mods]
-    gained = [m for m in cand_mods if m not in eq_mods]
+    cand_mod_set = set(cand_mods)
+    gained = [m for m in cand_mods if m not in eq_mod_set]
+    missing = [m for m in eq_mods if m not in cand_mod_set]
     delta = int(candidate.score) - eq_score
 
     if delta >= 5:
@@ -71,11 +90,13 @@ def compare_with_equipped(
             headline=f"▲ 업그레이드 추천! (+{delta}점) · 바로 착용하세요",
             detail=detail,
             gained_mods=gained,
+            equipped_name=eq_name,
+            equipped_score=eq_score,
+            missing_mods=missing,
         )
 
-    missing = [m for m in eq_mods if m not in set(cand_mods)]
     if missing:
-        detail = f"기존 '{eq_name}' 대비 부족 옵션: {', '.join(list(missing)[:3])}"
+        detail = f"기존 '{eq_name}' 대비 부족 옵션: {', '.join(missing[:3])}"
     else:
         detail = f"기존 '{eq_name}' ({eq_score}점)과 비슷하거나 낮습니다."
     return ComparisonResult(
@@ -84,14 +105,87 @@ def compare_with_equipped(
         headline=f"▼ 현재 장착 장비 유지 ({delta:+d}점)",
         detail=detail,
         gained_mods=gained,
+        equipped_name=eq_name,
+        equipped_score=eq_score,
+        missing_mods=missing,
+    )
+
+
+def decide_item_action(
+    ev: Optional[ItemEvaluation],
+    comp: ComparisonResult,
+    quote: Optional[Any] = None,
+) -> ActionVerdict:
+    """빌드 적합도·장착 장비 비교·실시간 거래소 시세를 종합해 3단 결론을 산출합니다."""
+    score = int(ev.score) if ev is not None else int(max(0, comp.delta))
+    slot_key = str(ev.slot_key) if ev is not None else "unknown"
+
+    div_val = getattr(quote, "divine_value", None) if quote is not None else None
+    ex_val = getattr(quote, "exalt_value", None) if quote is not None else None
+    quote_found = bool(getattr(quote, "found", False)) if quote is not None else False
+    is_valuable = quote_found and (
+        (isinstance(div_val, (int, float)) and div_val >= 0.05)
+        or (isinstance(ex_val, (int, float)) and ex_val >= 2.0)
+    )
+
+    # 1) 착용 추천: 빌드 부위이고 업그레이드이거나(장착 대비 +5점↑), 빈 슬롯에 쓸 만한 등급(25점↑)
+    if slot_key != "unknown" and (
+        comp.status == "upgrade" or (comp.status == "no_equipped" and score >= 25)
+    ):
+        reason = (
+            f"장착 장비 대비 +{comp.delta}점 업그레이드"
+            if comp.status == "upgrade"
+            else f"빌드 적합도 {score}점 (등급 {ev.grade if ev else '-'})"
+        )
+        return ActionVerdict(
+            action_key="equip",
+            badge_text="✅ 착용 추천",
+            reason=reason,
+            bg_color="rgba(12, 42, 34, 242)",
+            border_color="#34D399",
+            accent_color="#6EE7B7",
+        )
+
+    # 2) 거래소 판매 추천: 착용은 아니지만 실시간 시세가 2엑잘/디바인 이상
+    if is_valuable:
+        summary = getattr(quote, "summary", "") or "거래소 시세 높음"
+        return ActionVerdict(
+            action_key="sell",
+            badge_text="💰 거래소 판매 추천",
+            reason=f"내 빌드 착용 비추천이지만 시세 높음 ({summary})",
+            bg_color="rgba(42, 33, 14, 242)",
+            border_color="#E0B05C",
+            accent_color="#FDE08D",
+        )
+
+    # 3) 상점 분해 · 버림
+    if comp.status == "keep":
+        reason = f"현재 장착 장비보다 낮거나 비슷 ({comp.delta:+d}점)"
+    else:
+        reason = f"빌드 유효 옵션 부족 ({score}점)"
+    return ActionVerdict(
+        action_key="salvage",
+        badge_text="🗑️ 상점 분해 · 버림",
+        reason=reason,
+        bg_color="rgba(24, 28, 36, 238)",
+        border_color="#F59E0B" if score >= 15 else "#64748B",
+        accent_color="#FBBF24" if score >= 15 else "#CBD5E1",
     )
 
 
 class UpgradeToastBanner(QtWidgets.QWidget):
-    """게임 내 Ctrl+C 직후 4초간 뜨는 클릭통과 업그레이드 하이라이트 토스트 배너."""
+    """게임 내 Ctrl+C 직후 우측 상단에 뜨는 클릭 가능한 인게임 아이템 판정 · 장비 비교 카드."""
+
+    register_equipped_requested = QtCore.Signal()
 
     def __init__(self) -> None:
         super().__init__()
+        self._last_ev: Optional[ItemEvaluation] = None
+        self._last_comp: Optional[ComparisonResult] = None
+        self._last_quote: Optional[Any] = None
+        self._last_poe_rect: Optional[WindowRectInfo] = None
+        self._last_duration_ms: int = 9000
+
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
@@ -105,29 +199,104 @@ class UpgradeToastBanner(QtWidgets.QWidget):
 
         self.box = QtWidgets.QFrame(self)
         lay = QtWidgets.QVBoxLayout(self.box)
-        lay.setContentsMargins(16, 10, 16, 10)
-        lay.setSpacing(4)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(6)
 
+        # 1) 상단 1줄 큰 결론 배지 + 닫기 버튼
+        top_row = QtWidgets.QHBoxLayout()
+        top_row.setSpacing(8)
+        self.lbl_badge = QtWidgets.QLabel("")
+        self.lbl_badge.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 15px; font-weight: bold; color: #6EE7B7;"
+        )
+        top_row.addWidget(self.lbl_badge, 1)
+
+        self.btn_close_top = QtWidgets.QPushButton("×")
+        self.btn_close_top.setFixedSize(24, 24)
+        self.btn_close_top.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close_top.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,16); color: #CBD5E1; border: 1px solid rgba(255,255,255,35); "
+            "border-radius: 5px; font-size: 14px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(248,113,113,120); color: #FFFFFF; }"
+        )
+        self.btn_close_top.clicked.connect(self.hide)
+        top_row.addWidget(self.btn_close_top)
+        lay.addLayout(top_row)
+
+        # 2) 아이템 이름 · 등급 · 점수 요약 (호환용 lbl_head 유지)
         self.lbl_head = QtWidgets.QLabel("")
-        self.lbl_head.setStyleSheet("font-family: 'Malgun Gothic'; font-size: 14px; font-weight: bold;")
+        self.lbl_head.setWordWrap(True)
+        self.lbl_head.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 13px; font-weight: bold; color: #F8FAFC;"
+        )
         lay.addWidget(self.lbl_head)
+
+        # 3) 현재 장착 장비 vs 새 아이템 1:1 비교 박스
+        self.compare_box = QtWidgets.QFrame(self.box)
+        self.compare_box.setStyleSheet(
+            "QFrame { background-color: rgba(8, 14, 24, 175); border: 1px solid rgba(148, 163, 184, 65); border-radius: 7px; }"
+        )
+        c_lay = QtWidgets.QVBoxLayout(self.compare_box)
+        c_lay.setContentsMargins(10, 7, 10, 7)
+        c_lay.setSpacing(3)
+
+        self.lbl_compare_line = QtWidgets.QLabel("")
+        self.lbl_compare_line.setWordWrap(True)
+        self.lbl_compare_line.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: #E2E8F0; border: none; background: transparent;"
+        )
+        c_lay.addWidget(self.lbl_compare_line)
 
         self.lbl_detail = QtWidgets.QLabel("")
         self.lbl_detail.setWordWrap(True)
-        self.lbl_detail.setStyleSheet("font-family: 'Malgun Gothic'; font-size: 12px; color: #DCE9F5;")
-        lay.addWidget(self.lbl_detail)
+        self.lbl_detail.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 11px; color: #BFD4E8; border: none; background: transparent;"
+        )
+        c_lay.addWidget(self.lbl_detail)
+        lay.addWidget(self.compare_box)
 
+        # 4) 레벨·구간 컨텍스트 경고/팁
         self.lbl_context = QtWidgets.QLabel("")
         self.lbl_context.setWordWrap(True)
         self.lbl_context.setStyleSheet("font-family: 'Malgun Gothic'; font-size: 11px; color: #9EDFFF;")
         self.lbl_context.setVisible(False)
         lay.addWidget(self.lbl_context)
 
+        # 5) 실시간 거래소 시세 줄
         self.lbl_price = QtWidgets.QLabel("")
         self.lbl_price.setWordWrap(True)
-        self.lbl_price.setStyleSheet("font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; color: #F2D27A;")
+        self.lbl_price.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: #F2D27A;"
+        )
         self.lbl_price.setVisible(False)
         lay.addWidget(self.lbl_price)
+
+        # 6) 하단 원클릭 버튼 행
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_register_eq = QtWidgets.QPushButton("📌 내 현재 장비로 등록")
+        self.btn_register_eq.setFixedHeight(28)
+        self.btn_register_eq.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_register_eq.setStyleSheet(
+            "QPushButton { background-color: #0E3A54; color: #E6F7FF; border: 1px solid #38BDF8; "
+            "border-radius: 6px; padding: 3px 10px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #16557A; }"
+            "QPushButton:disabled { background-color: #1E293B; color: #64748B; border-color: #334155; }"
+        )
+        self.btn_register_eq.clicked.connect(self._on_register_clicked)
+        btn_row.addWidget(self.btn_register_eq, 1)
+
+        self.btn_close_bottom = QtWidgets.QPushButton("닫기")
+        self.btn_close_bottom.setFixedHeight(28)
+        self.btn_close_bottom.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close_bottom.setStyleSheet(
+            "QPushButton { background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569; "
+            "border-radius: 6px; padding: 3px 12px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { border-color: #94A3B8; color: #FFFFFF; }"
+        )
+        self.btn_close_bottom.clicked.connect(self.hide)
+        btn_row.addWidget(self.btn_close_bottom)
+        lay.addLayout(btn_row)
 
         outer.addWidget(self.box)
 
@@ -135,66 +304,118 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
 
-    def show_comparison(
-        self,
-        comp: ComparisonResult,
-        poe_rect: Optional[WindowRectInfo] = None,
-        duration_ms: int = 4000,
-        context_line: str = "",
-        price_line: str = "",
-    ) -> None:
-        if comp.status == "upgrade":
-            bg = "rgba(14, 52, 42, 238)"
-            border = "#4CE0B3"
-            head_color = "#68FFCF"
-        elif comp.status == "keep":
-            bg = "rgba(28, 34, 44, 232)"
-            border = "#6B7C93"
-            head_color = "#CBD6E2"
-        else:
-            bg = "rgba(16, 36, 54, 235)"
-            border = "#5FD3FF"
-            head_color = "#8BE0FF"
+    def _on_register_clicked(self) -> None:
+        self.btn_register_eq.setText("✓ 내 장비로 등록 완료!")
+        self.btn_register_eq.setEnabled(False)
+        self.register_equipped_requested.emit()
 
+    def enterEvent(self, event: QtCore.QEvent) -> None:
+        self._hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        if self.isVisible():
+            self._hide_timer.start(max(3500, self._last_duration_ms // 2))
+        super().leaveEvent(event)
+
+    def _apply_verdict_style(self, verdict: ActionVerdict) -> None:
         self.box.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 2px solid {border}; border-radius: 10px; }}"
+            f"QFrame {{ background-color: {verdict.bg_color}; border: 2px solid {verdict.border_color}; border-radius: 10px; }}"
         )
-        self.lbl_head.setStyleSheet(
-            f"font-family: 'Malgun Gothic'; font-size: 14px; font-weight: bold; color: {head_color};"
+        self.lbl_badge.setStyleSheet(
+            f"font-family: 'Malgun Gothic'; font-size: 15px; font-weight: bold; color: {verdict.accent_color};"
         )
-        self.lbl_head.setText(comp.headline)
-        self.lbl_detail.setText(comp.detail)
-        if context_line:
-            self.lbl_context.setText(context_line)
-            self.lbl_context.setVisible(True)
-        else:
-            self.lbl_context.setVisible(False)
-        if price_line:
-            self.lbl_price.setText(price_line)
-            self.lbl_price.setVisible(True)
-        else:
-            self.lbl_price.setVisible(False)
-        self.setFixedWidth(460)
-        self.adjustSize()
-        self.show()
+        self.lbl_badge.setText(f"{verdict.badge_text}  ·  {verdict.reason}")
+
+    def _place_card(self, poe_rect: Optional[WindowRectInfo]) -> None:
         hwnd = int(self.winId())
-        set_window_click_through(hwnd, True)
+        set_window_click_through(hwnd, False)
+        set_exclude_from_capture(hwnd, True)
+
+        phys = get_window_rect_physical(hwnd)
+        phys_w = (phys[2] - phys[0]) if phys else self.width()
+        phys_h = (phys[3] - phys[1]) if phys else self.height()
 
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
-            phys = get_window_rect_physical(hwnd)
-            phys_w = (phys[2] - phys[0]) if phys else self.width()
-            tx = poe_rect.left + (poe_rect.width - phys_w) // 2
-            ty = poe_rect.top + 56
+            # POE2 창 우측 상단 안쪽에 깔끔하게 배치 (중앙 시야·좌측 채팅 방해 없음)
+            tx = poe_rect.right - phys_w - 24
+            ty = poe_rect.top + 68
+            tx = max(poe_rect.left + 12, min(tx, poe_rect.right - phys_w - 8))
+            ty = max(poe_rect.top + 42, min(ty, poe_rect.bottom - phys_h - 12))
             if not move_window_physical(hwnd, tx, ty):
                 self.move(int(tx), int(ty))
         else:
             screen = QtGui.QGuiApplication.primaryScreen()
             g = screen.geometry() if screen else QtCore.QRect(0, 0, 1920, 1080)
-            tx = g.left() + (g.width() - self.width()) // 2
-            ty = g.top() + 56
+            tx = g.right() - self.width() - 24
+            ty = g.top() + 68
             self.move(int(tx), int(ty))
 
-        self._hide_timer.start(duration_ms)
+    def show_comparison(
+        self,
+        comp: ComparisonResult,
+        poe_rect: Optional[WindowRectInfo] = None,
+        duration_ms: int = 9000,
+        context_line: str = "",
+        price_line: str = "",
+        ev: Optional[ItemEvaluation] = None,
+        quote: Optional[Any] = None,
+    ) -> None:
+        self._last_ev = ev
+        self._last_comp = comp
+        self._last_quote = quote
+        self._last_poe_rect = poe_rect
+        self._last_duration_ms = max(4000, int(duration_ms))
+
+        verdict = decide_item_action(ev, comp, quote)
+        self._apply_verdict_style(verdict)
+
+        self.btn_register_eq.setVisible(True)
+        if ev is not None:
+            rar = ev.rarity or "-"
+            self.lbl_head.setText(f"[{ev.slot_label_ko}] {ev.name}  ({rar} · 등급 {ev.grade} · {ev.score}점)")
+            self.btn_register_eq.setEnabled(ev.slot_key != "unknown")
+            self.btn_register_eq.setText(f"📌 내 현재 [{ev.slot_label_ko}] 장비로 등록" if ev.slot_key != "unknown" else "📌 미분류 부위")
+        else:
+            self.lbl_head.setText(comp.headline)
+            self.btn_register_eq.setEnabled(False)
+
+        # 1:1 장착 장비 비교 문구
+        if comp.equipped_score is not None and comp.equipped_name:
+            cand_score = ev.score if ev is not None else (comp.equipped_score + comp.delta)
+            cand_name = ev.name if ev is not None else "새 아이템"
+            arrow = f"▲ +{comp.delta}점 업그레이드!" if comp.delta >= 5 else f"▼ {comp.delta:+d}점 하위/비슷"
+            self.lbl_compare_line.setText(
+                f"현재 장착: {comp.equipped_name} ({comp.equipped_score}점)\n"
+                f"새 아이템: {cand_name} ({cand_score}점)  →  {arrow}"
+            )
+            diff_parts: List[str] = []
+            if comp.gained_mods:
+                diff_parts.append(f"▲ 우위: {', '.join(comp.gained_mods[:3])}")
+            if comp.missing_mods:
+                diff_parts.append(f"▼ 부족: {', '.join(comp.missing_mods[:3])}")
+            self.lbl_detail.setText("  |  ".join(diff_parts) if diff_parts else comp.detail)
+        else:
+            self.lbl_compare_line.setText("현재 부위 내 장비 미등록 → 아래 버튼으로 등록하면 즉시 1:1 비교")
+            self.lbl_detail.setText(comp.detail)
+
+        if context_line:
+            self.lbl_context.setText(context_line)
+            self.lbl_context.setVisible(True)
+        else:
+            self.lbl_context.setVisible(False)
+
+        if price_line:
+            self.lbl_price.setText(price_line)
+            self.lbl_price.setVisible(True)
+        else:
+            self.lbl_price.setVisible(False)
+
+        self.setFixedWidth(440)
+        self.adjustSize()
+        self.show()
+        self._place_card(poe_rect)
+        self._hide_timer.start(self._last_duration_ms)
 
     def update_price_line(self, price_line: str) -> None:
         if not price_line:
@@ -203,12 +424,98 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self.lbl_price.setVisible(True)
         self.adjustSize()
 
+    def update_price_quote(self, quote: Any, price_line: str = "") -> None:
+        """비동기 시세 도착 시 가격 줄과 3단 결론 배지를 함께 갱신합니다."""
+        self._last_quote = quote
+        if price_line:
+            self.lbl_price.setText(price_line)
+            self.lbl_price.setVisible(True)
+        if self._last_comp is not None:
+            verdict = decide_item_action(self._last_ev, self._last_comp, quote)
+            self._apply_verdict_style(verdict)
+        self.adjustSize()
+        if self.isVisible():
+            self._place_card(self._last_poe_rect)
+
+    def show_gem_guide(
+        self,
+        result: Dict[str, Any],
+        poe_rect: Optional[WindowRectInfo] = None,
+        duration_ms: int = 9000,
+    ) -> None:
+        """스킬젬·정신력젬·보조젬·미가공 젬 Ctrl+C 시 인게임 가이드 카드를 표시합니다."""
+        self._last_ev = None
+        self._last_comp = None
+        self._last_quote = None
+        self._last_poe_rect = poe_rect
+        self._last_duration_ms = max(4000, int(duration_ms))
+
+        v_kind = str(result.get("verdict_kind", "skip"))
+        palette = {
+            "equip": ("rgba(12, 42, 34, 242)", "#34D399", "#6EE7B7"),
+            "replace": ("rgba(12, 30, 48, 242)", "#38BDF8", "#7DD3FC"),
+            "keep": ("rgba(42, 33, 14, 242)", "#E0B05C", "#FDE08D"),
+            "skip": ("rgba(24, 28, 36, 238)", "#64748B", "#CBD5E1"),
+        }
+        bg_c, border_c, accent_c = palette.get(v_kind, palette["skip"])
+        self.box.setStyleSheet(
+            f"QFrame {{ background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px; }}"
+        )
+        self.lbl_badge.setStyleSheet(
+            f"font-family: 'Malgun Gothic'; font-size: 15px; font-weight: bold; color: {accent_c};"
+        )
+        self.lbl_badge.setText(str(result.get("verdict_badge", "💎 젬 가이드")))
+
+        cat = str(result.get("gem_category", "스킬 젬"))
+        gname = str(result.get("gem_name", "젬"))
+        glv = result.get("gem_level")
+        lv_txt = f"  (Lv.{glv})" if glv is not None and f"Lv.{glv}" not in gname else ""
+        self.lbl_head.setText(f"[{cat}] {gname}{lv_txt}")
+
+        where_txt = str(result.get("where_to_socket", ""))
+        replace_txt = str(result.get("replace_target", ""))
+        top3 = list(result.get("recommended_top3") or [])
+        summary_lines = [str(x) for x in (result.get("summary_lines") or []) if str(x).strip()]
+
+        if result.get("is_uncut") and top3:
+            top_lines = [f"{i + 1}. {it.get('name_ko', '')} — {it.get('socket_target', '')}" for i, it in enumerate(top3[:3])]
+            self.lbl_compare_line.setText("지금 깎기 추천 TOP 3:\n" + "\n".join(top_lines))
+            self.lbl_detail.setText(f"🔄 1순위 교체 안내: {replace_txt}" if replace_txt else "")
+        else:
+            self.lbl_compare_line.setText(
+                f"📍 장착 위치: {where_txt}\n🔄 교체 대상: {replace_txt}"
+            )
+            self.lbl_detail.setText("\n".join(summary_lines[-2:]) if summary_lines else "")
+
+        rec_sup = list(result.get("recommended_supports") or [])
+        if rec_sup:
+            self.lbl_context.setText(f"추천 보조젬: {', '.join(rec_sup[:5])}")
+            self.lbl_context.setVisible(True)
+        elif result.get("stage_label"):
+            self.lbl_context.setText(f"적용 구간: {result['stage_label']}")
+            self.lbl_context.setVisible(True)
+        else:
+            self.lbl_context.setVisible(False)
+
+        self.lbl_price.setVisible(False)
+        # 젬 카드에서는 장비 등록 버튼 숨김 ([닫기]만 표시)
+        self.btn_register_eq.setVisible(False)
+
+        self.setFixedWidth(440)
+        self.adjustSize()
+        self.show()
+        self._place_card(poe_rect)
+        self._hide_timer.start(self._last_duration_ms)
+
 
 class TutorialGuideBanner(QtWidgets.QWidget):
-    """새 지역 진입(7초) / 레벨업(8초) 시 POE2 상단 중앙에 잠깐 떴다 사라지는 클릭통과 튜토리얼 배너."""
+    """새 지역 진입(7초 자동 숨김) / 레벨업(수동 [× 닫기] 전용) 시 POE2 상단 중앙에 뜨는 튜토리얼 배너."""
 
     def __init__(self) -> None:
         super().__init__()
+        self._pending_manual_close: bool = False
+        self._last_poe_rect: Optional[WindowRectInfo] = None
+
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
@@ -222,13 +529,28 @@ class TutorialGuideBanner(QtWidgets.QWidget):
 
         self.box = QtWidgets.QFrame(self)
         lay = QtWidgets.QVBoxLayout(self.box)
-        lay.setContentsMargins(18, 10, 18, 10)
-        lay.setSpacing(4)
+        lay.setContentsMargins(18, 10, 14, 10)
+        lay.setSpacing(5)
 
+        top_row = QtWidgets.QHBoxLayout()
+        top_row.setSpacing(8)
         self.lbl_title = QtWidgets.QLabel("")
         self.lbl_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.lbl_title.setStyleSheet("font-family: 'Malgun Gothic'; font-size: 14px; font-weight: bold;")
-        lay.addWidget(self.lbl_title)
+        top_row.addWidget(self.lbl_title, 1)
+
+        self.btn_close = QtWidgets.QPushButton("× 닫기")
+        self.btn_close.setFixedHeight(24)
+        self.btn_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,18); color: #FFE28A; border: 1px solid rgba(242,210,122,160); "
+            "border-radius: 5px; padding: 0px 8px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(248,113,113,160); color: #FFFFFF; border-color: #F87171; }"
+        )
+        self.btn_close.clicked.connect(self.dismiss_by_user)
+        self.btn_close.setVisible(False)
+        top_row.addWidget(self.btn_close)
+        lay.addLayout(top_row)
 
         self.lbl_body = QtWidgets.QLabel("")
         self.lbl_body.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -242,30 +564,19 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
 
-    def _show_styled(
-        self,
-        title: str,
-        body: str,
-        bg: str,
-        border: str,
-        title_color: str,
-        poe_rect: Optional[WindowRectInfo],
-        duration_ms: int,
-    ) -> None:
-        self.box.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 2px solid {border}; border-radius: 10px; }}"
-        )
-        self.lbl_title.setStyleSheet(
-            f"font-family: 'Malgun Gothic'; font-size: 14px; font-weight: bold; color: {title_color};"
-        )
-        self.lbl_title.setText(title)
-        self.lbl_body.setText(body)
-        self.setFixedWidth(520)
-        self.adjustSize()
-        self.show()
+    def dismiss_by_user(self) -> None:
+        """사용자가 [× 닫기] 버튼을 직접 눌렀을 때만 수동 닫기 배너를 종료합니다."""
+        self._pending_manual_close = False
+        self._hide_timer.stop()
+        self.hide()
 
+    def has_pending_manual_banner(self) -> bool:
+        return bool(self._pending_manual_close)
+
+    def _position_banner(self, poe_rect: Optional[WindowRectInfo], click_through: bool) -> None:
         hwnd = int(self.winId())
-        set_window_click_through(hwnd, True)
+        set_window_click_through(hwnd, click_through)
+        set_exclude_from_capture(hwnd, True)
 
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
             phys = get_window_rect_physical(hwnd)
@@ -281,7 +592,49 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             ty = g.top() + 38
             self.move(int(tx), int(ty))
 
-        self._hide_timer.start(duration_ms)
+    def restore_if_pending(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        """POE2가 다시 포그라운드로 돌아왔을 때 미확인 수동 닫기(레벨업) 안내를 복원합니다."""
+        if not self._pending_manual_close:
+            return
+        self._last_poe_rect = poe_rect
+        if not self.isVisible():
+            self.show()
+        self._position_banner(poe_rect, click_through=False)
+
+    def _show_styled(
+        self,
+        title: str,
+        body: str,
+        bg: str,
+        border: str,
+        title_color: str,
+        poe_rect: Optional[WindowRectInfo],
+        duration_ms: int,
+        manual_close_only: bool = False,
+    ) -> None:
+        is_manual = bool(manual_close_only or int(duration_ms) <= 0)
+        self._pending_manual_close = is_manual
+        self._last_poe_rect = poe_rect
+        self.btn_close.setVisible(is_manual)
+
+        self.box.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 2px solid {border}; border-radius: 10px; }}"
+        )
+        self.lbl_title.setStyleSheet(
+            f"font-family: 'Malgun Gothic'; font-size: 14px; font-weight: bold; color: {title_color};"
+        )
+        self.lbl_title.setText(title)
+        self.lbl_body.setText(body)
+        self.setFixedWidth(540)
+        self.adjustSize()
+        self.show()
+
+        self._position_banner(poe_rect, click_through=not is_manual)
+
+        if is_manual:
+            self._hide_timer.stop()
+        else:
+            self._hide_timer.start(int(duration_ms))
 
     def show_zone_entry(
         self,
@@ -302,6 +655,7 @@ class TutorialGuideBanner(QtWidgets.QWidget):
             title_color="#8BE4FF",
             poe_rect=poe_rect,
             duration_ms=duration_ms,
+            manual_close_only=False,
         )
 
     def show_level_up(
@@ -309,17 +663,20 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         level: int,
         tip_text: str,
         poe_rect: Optional[WindowRectInfo] = None,
-        duration_ms: int = 8000,
+        duration_ms: int = 0,
+        manual_close_only: bool = True,
     ) -> None:
+        """레벨업 안내: 기본 수동 닫기 전용([× 닫기] 버튼을 누르기 전까지 자동 닫힘 없음)."""
         title = f"⚡ Lv.{level} 달성!"
         self._show_styled(
             title=title,
             body=tip_text,
-            bg="rgba(38, 30, 14, 238)",
+            bg="rgba(38, 30, 14, 242)",
             border="#F2D27A",
             title_color="#FFE28A",
             poe_rect=poe_rect,
             duration_ms=duration_ms,
+            manual_close_only=manual_close_only or int(duration_ms) <= 0,
         )
 
     def show_custom_banner(

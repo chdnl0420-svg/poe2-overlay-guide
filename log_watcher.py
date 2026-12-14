@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -135,9 +135,15 @@ def find_poe2_log_file(extra_paths: Optional[List[str]] = None) -> Optional[Path
 class LogTailWatcher:
     """POE2 클라이언트 로그 파일 끝(tail)을 논블로킹으로 감시합니다."""
 
-    def __init__(self, parser: PoeLogParser, log_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        parser: PoeLogParser,
+        log_path: Optional[Path] = None,
+        on_raw_line: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.parser = parser
         self.log_path: Optional[Path] = log_path
+        self.on_raw_line: Optional[Callable[[str], None]] = on_raw_line
         self._offset: int = 0
         self._initialized: bool = False
 
@@ -162,6 +168,11 @@ class LogTailWatcher:
             text = chunk.decode("utf-8", errors="replace")
             events: List[LogEvent] = []
             for line in text.splitlines():
+                if self.on_raw_line is not None:
+                    try:
+                        self.on_raw_line(line)
+                    except Exception:
+                        pass
                 ev = self.parser.parse_line(line)
                 if ev:
                     events.append(ev)
@@ -189,6 +200,11 @@ class LogTailWatcher:
             text = chunk.decode("utf-8", errors="replace")
             events: List[LogEvent] = []
             for line in text.splitlines():
+                if self.on_raw_line is not None:
+                    try:
+                        self.on_raw_line(line)
+                    except Exception:
+                        pass
                 ev = self.parser.parse_line(line)
                 if ev:
                     events.append(ev)
