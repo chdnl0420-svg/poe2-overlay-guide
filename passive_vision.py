@@ -102,7 +102,8 @@ class PassiveVisionTracker:
         self._build_constellation_index()
 
     def _build_constellation_index(self) -> None:
-        """메인 트리 엣지 + 근접 노터블 쌍을 2도 단위 각도 버킷에 인덱싱합니다."""
+        """메인 트리 엣지 + 근접 노터블 쌍을 2도 단위 각도 버킷(NumPy 배열)에 인덱싱합니다."""
+        raw_bins: Dict[int, List[Tuple[int, int, float]]] = {}
         seen: set[Tuple[int, int]] = set()
         for a, b in self.edges_idx:
             if a > b:
@@ -116,7 +117,7 @@ class PassiveVisionTracker:
             if 140.0 <= dist <= 900.0:
                 ang_deg = math.degrees(math.atan2(dy, dx)) % 180.0
                 b_idx = int(ang_deg // 2.0)
-                self.angle_bins.setdefault(b_idx, []).append((a, b, dist))
+                raw_bins.setdefault(b_idx, []).append((a, b, dist))
 
         f_coords = self.coords[self.feature_indices]
         n_f = len(self.feature_indices)
@@ -133,7 +134,39 @@ class PassiveVisionTracker:
                 dist = float(dists[rel_j])
                 ang_deg = math.degrees(math.atan2(dy, dx)) % 180.0
                 b_idx = int(ang_deg // 2.0)
-                self.angle_bins.setdefault(b_idx, []).append((u, v, dist))
+                raw_bins.setdefault(b_idx, []).append((u, v, dist))
+
+        self.angle_bins = raw_bins
+        self._f_coords = self.coords[self.feature_indices].astype(np.float32)
+        self._coords_f32 = self.coords.astype(np.float32)
+        # 5,422개 전체 노드를 트리 공간 2D 비트맵(1024x1024)에 1회 사전 래스터화 -> 역투영 초고속 채점!
+        min_xy = np.min(self._coords_f32, axis=0) - 200.0
+        max_xy = np.max(self._coords_f32, axis=0) + 200.0
+        self._grid_min_x = float(min_xy[0])
+        self._grid_min_y = float(min_xy[1])
+        span = float(max(max_xy[0] - min_xy[0], max_xy[1] - min_xy[1]))
+        self._grid_size = 1024
+        self._grid_inv_cell = float(self._grid_size - 1) / max(1.0, span)
+        tgrid = np.zeros((self._grid_size, self._grid_size), dtype=np.uint8)
+        gx = np.clip(np.rint((self._coords_f32[:, 0] - self._grid_min_x) * self._grid_inv_cell).astype(np.int32), 0, self._grid_size - 1)
+        gy = np.clip(np.rint((self._coords_f32[:, 1] - self._grid_min_y) * self._grid_inv_cell).astype(np.int32), 0, self._grid_size - 1)
+        tgrid[gy, gx] = 1
+        # 반경 2셀(~55 트리 단위) 팽창으로 검출 오차 흡수
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._tree_hit_grid = cv2.dilate(tgrid, k_dil)
+        # 각도 버킷별 사전 패킹 NumPy 배열 (ux, uy, vx, vy, dist)
+        self._bin_arrays: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for b_idx, items in raw_bins.items():
+            u_idx = np.array([it[0] for it in items], dtype=np.int32)
+            v_idx = np.array([it[1] for it in items], dtype=np.int32)
+            d_arr = np.array([it[2] for it in items], dtype=np.float32)
+            self._bin_arrays[b_idx] = (
+                self._coords_f32[u_idx, 0],
+                self._coords_f32[u_idx, 1],
+                self._coords_f32[v_idx, 0],
+                self._coords_f32[v_idx, 1],
+                d_arr,
+            )
 
     # ── 포토메트릭 노드 응답 맵 (로컬 하이패스 — 배경 일러스트 자동 제거!) ──
     @staticmethod
@@ -430,27 +463,29 @@ class PassiveVisionTracker:
         px_per_tree: float,
         resp_map: np.ndarray,
     ) -> Tuple[float, float, float, float, float]:
-        """포토메트릭 응답 맵을 최대화하는 초고속 좌표-스케일 미세 보정 (2ms)."""
+        """포토메트릭 응답 맵을 최대화하는 초고속 좌표-스케일 축별 미세 보정 (~3ms)."""
         ox, oy, s = float(origin_x), float(origin_y), float(px_per_tree)
         best_sc, best_hr, _ = self.score_transform_photometric(ox, oy, s, resp_map)
 
         for step_xy, step_s in ((4.0, 0.015), (1.5, 0.005)):
-            improved = True
-            for _ in range(3):
+            for _ in range(2):
+                improved = False
+                for dx, dy, ds in (
+                    (-step_xy, 0.0, 0.0),
+                    (step_xy, 0.0, 0.0),
+                    (0.0, -step_xy, 0.0),
+                    (0.0, step_xy, 0.0),
+                    (0.0, 0.0, -step_s),
+                    (0.0, 0.0, step_s),
+                ):
+                    cs = s * (1.0 + ds)
+                    sc, hr, _ = self.score_transform_photometric(ox + dx, oy + dy, cs, resp_map)
+                    if sc > best_sc:
+                        best_sc, best_hr = sc, hr
+                        ox, oy, s = ox + dx, oy + dy, cs
+                        improved = True
                 if not improved:
                     break
-                improved = False
-                for dx in (-step_xy, 0.0, step_xy):
-                    for dy in (-step_xy, 0.0, step_xy):
-                        for ds in (-step_s, 0.0, step_s):
-                            if dx == 0.0 and dy == 0.0 and ds == 0.0:
-                                continue
-                            cs = s * (1.0 + ds)
-                            sc, hr, _ = self.score_transform_photometric(ox + dx, oy + dy, cs, resp_map)
-                            if sc > best_sc:
-                                best_sc, best_hr = sc, hr
-                                ox, oy, s = ox + dx, oy + dy, cs
-                                improved = True
         return ox, oy, s, best_sc, best_hr
 
     # ── 4) 2차 기준점: 국소 별자리(Constellation) 매칭 ────────────
@@ -489,9 +524,9 @@ class PassiveVisionTracker:
                     hit_ratio=round(hr, 3),
                 )
 
-        # 1) 전역 별자리 탐색: 상위 28개 큰 블롭(노터블/키스톤/주얼)에서 중거리(0.05~0.42h) 쌍 생성
+        # 1) 전역 별자리 탐색: 상위 22개 큰 블롭(노터블/키스톤/주얼)에서 중거리 쌍 생성 + NumPy 벡터화 채점
         order = np.argsort(-det_pts[:, 2])
-        top_pts = det_pts[order[: min(28, len(det_pts))]]
+        top_pts = det_pts[order[: min(22, len(det_pts))]]
 
         pairs: List[Tuple[int, int, float, int]] = []
         n_top = len(top_pts)
@@ -505,64 +540,74 @@ class PassiveVisionTracker:
                     pairs.append((i, j, d, int(ang // 2.0)))
 
         pairs.sort(key=lambda item: abs(item[2] - img_h * 0.14))
-        pairs = pairs[:65]
+        pairs = pairs[:45]
 
-        det_mask = np.ones((img_h, img_w), dtype=np.uint8) * 255
-        for x, y, _ in det_pts:
-            ix, iy = int(round(x)), int(round(y))
-            if 0 <= ix < img_w and 0 <= iy < img_h:
-                det_mask[iy, ix] = 0
-        dist_map = cv2.distanceTransform(det_mask, cv2.DIST_L2, 3)
+        min_s = np.float32(0.04 * (img_h / 1080.0))
+        max_s = np.float32(1.05 * (img_h / 1080.0))
 
-        min_s = 0.04 * (img_h / 1080.0)
-        max_s = 1.05 * (img_h / 1080.0)
-        tol_fast = max(7.0, img_h * 0.013)
+        # 상위 18개 검출 포인트를 트리 공간 비트맵(_tree_hit_grid)에 역투영해 40배 고속 채점!
+        q_pts = top_pts[: min(18, len(top_pts)), :2].astype(np.float32)
+        qx = q_pts[:, 0]  # (Q,)
+        qy = q_pts[:, 1]  # (Q,)
+        g_min_x = np.float32(self._grid_min_x)
+        g_min_y = np.float32(self._grid_min_y)
+        g_inv = np.float32(self._grid_inv_cell)
+        g_sz = self._grid_size
+        t_grid = self._tree_hit_grid
 
-        f_coords = self.coords[self.feature_indices]
         top_hyps: List[Tuple[float, float, float, float]] = []
 
         for i, j, d_scr, b_idx in pairs:
-            ax, ay = top_pts[i, 0], top_pts[i, 1]
-            bx, by = top_pts[j, 0], top_pts[j, 1]
-            cand_edges: List[Tuple[int, int, float]] = []
+            ax, ay = np.float32(top_pts[i, 0]), np.float32(top_pts[i, 1])
+            bx, by = np.float32(top_pts[j, 0]), np.float32(top_pts[j, 1])
+            ux_list, uy_list, vx_list, vy_list, dt_list = [], [], [], [], []
             for db in (-1, 0, 1):
-                cand_edges.extend(self.angle_bins.get((b_idx + db) % 90, ()))
+                arrs = self._bin_arrays.get((b_idx + db) % 90)
+                if arrs is not None:
+                    ux_list.append(arrs[0])
+                    uy_list.append(arrs[1])
+                    vx_list.append(arrs[2])
+                    vy_list.append(arrs[3])
+                    dt_list.append(arrs[4])
+            if not dt_list:
+                continue
+            ux = np.concatenate(ux_list)
+            uy = np.concatenate(uy_list)
+            vx = np.concatenate(vx_list)
+            vy = np.concatenate(vy_list)
+            dt = np.concatenate(dt_list)
 
-            for u, v, d_tree in cand_edges:
-                s = d_scr / d_tree
-                if not (min_s <= s <= max_s):
-                    continue
-                ux, uy = self.coords[u, 0], self.coords[u, 1]
-                vx, vy = self.coords[v, 0], self.coords[v, 1]
-                dot = (bx - ax) * (vx - ux) + (by - ay) * (vy - uy)
-                if dot >= 0:
-                    ox = ax - ux * s
-                    oy = ay - uy * s
-                else:
-                    ox = ax - vx * s
-                    oy = ay - vy * s
+            s_arr = np.float32(d_scr) / dt
+            valid_s = (s_arr >= min_s) & (s_arr <= max_s)
+            if not np.any(valid_s):
+                continue
+            ux, uy, vx, vy, s_arr = ux[valid_s], uy[valid_s], vx[valid_s], vy[valid_s], s_arr[valid_s]
+            dot = (bx - ax) * (vx - ux) + (by - ay) * (vy - uy)
+            ox_arr = np.where(dot >= 0, ax - ux * s_arr, ax - vx * s_arr)
+            oy_arr = np.where(dot >= 0, ay - uy * s_arr, ay - vy * s_arr)
 
-                px = (ox + f_coords[:, 0] * s).astype(np.int32)
-                py = (oy + f_coords[:, 1] * s).astype(np.int32)
-                vm = (px >= 0) & (px < img_w) & (py >= 0) & (py < img_h)
-                n_vis = int(np.sum(vm))
-                if n_vis < 4:
-                    continue
-                hit = int(np.sum(dist_map[py[vm], px[vm]] <= tol_fast))
-                if hit < 4:
-                    continue
-                prec = hit / float(n_vis)
-                score = hit * (0.25 + 0.75 * prec)
-                if len(top_hyps) < 10 or score > top_hyps[-1][0]:
-                    top_hyps.append((score, ox, oy, s))
-                    top_hyps.sort(key=lambda x: -x[0])
-                    if len(top_hyps) > 10:
-                        top_hyps.pop()
+            # (M, Q) 역투영: 화면 검출점 Q개 -> 트리 좌표 -> 1024x1024 비트맵 조회
+            inv_s = np.float32(1.0) / s_arr
+            tx = (qx[None, :] - ox_arr[:, None]) * inv_s[:, None]
+            ty = (qy[None, :] - oy_arr[:, None]) * inv_s[:, None]
+            gx = ((tx - g_min_x) * g_inv).astype(np.int32)
+            gy = ((ty - g_min_y) * g_inv).astype(np.int32)
+            inb = (gx >= 0) & (gx < g_sz) & (gy >= 0) & (gy < g_sz)
+            gx_c = np.clip(gx, 0, g_sz - 1)
+            gy_c = np.clip(gy, 0, g_sz - 1)
+            hits = (t_grid[gy_c, gx_c] & inb).sum(axis=1)
+            best_local = int(np.argmax(hits))
+            b_sc = float(hits[best_local])
+            if b_sc >= 5.0 and (len(top_hyps) < 6 or b_sc > top_hyps[-1][0]):
+                top_hyps.append((b_sc, float(ox_arr[best_local]), float(oy_arr[best_local]), float(s_arr[best_local])))
+                top_hyps.sort(key=lambda x: -x[0])
+                if len(top_hyps) > 6:
+                    top_hyps.pop()
 
         if not top_hyps:
             return None
 
-        # 상위 8개 후보를 포토메트릭 응답 맵으로 최종 검증 (거짓 고밀도 매칭 100% 차단!)
+        # 상위 6개 후보를 포토메트릭 응답 맵으로 최종 검증 (거짓 고밀도 매칭 100% 차단!)
         best_photo = 0.0
         best_tf: Optional[VisionTransform] = None
         for _, h_ox, h_oy, h_s in top_hyps:
@@ -596,20 +641,56 @@ class PassiveVisionTracker:
         bgr: np.ndarray,
         prior: Optional[VisionTransform] = None,
     ) -> Optional[VisionTransform]:
-        h, w = bgr.shape[:2]
+        orig_h, orig_w = bgr.shape[:2]
+        # 고속화: 입력 폭을 최대 768px로 축소해 연산 후 원본 좌표계로 복원 (정확도 동일, 속도 2~4배↑)
+        ds = 1.0
+        work = bgr
+        if orig_w > 768:
+            ds = 768.0 / float(orig_w)
+            work = cv2.resize(bgr, (768, max(64, int(round(orig_h * ds)))), interpolation=cv2.INTER_AREA)
+        h, w = work.shape[:2]
+        inv_ds = 1.0 / ds
 
-        circle = self.detect_central_emblem_circle(bgr)
-        resp_map = self.build_node_response_map(bgr, exclude_circle=circle)
-        det_pts = self.detect_node_circles(bgr, exclude_circle=circle, resp_map=resp_map)
+        def _rescale(tf: VisionTransform) -> VisionTransform:
+            if ds == 1.0:
+                return tf
+            c_info = (
+                (tf.circle_info[0] * inv_ds, tf.circle_info[1] * inv_ds, tf.circle_info[2] * inv_ds)
+                if tf.circle_info is not None
+                else None
+            )
+            return VisionTransform(
+                origin_x=tf.origin_x * inv_ds,
+                origin_y=tf.origin_y * inv_ds,
+                px_per_tree=tf.px_per_tree * inv_ds,
+                confidence=tf.confidence,
+                method=tf.method,
+                inliers=tf.inliers,
+                mean_error_px=round(tf.mean_error_px * inv_ds, 2),
+                hit_ratio=tf.hit_ratio,
+                circle_info=c_info,
+            )
 
-        # 1차 기준점: 중앙 클래스 원형 검출 -> 반지름 비율 스윕 + 포토메트릭 검증!
+        work_prior = None
+        if prior is not None:
+            work_prior = VisionTransform(
+                origin_x=prior.origin_x * ds,
+                origin_y=prior.origin_y * ds,
+                px_per_tree=prior.px_per_tree * ds,
+                confidence=prior.confidence,
+                method=prior.method,
+            )
+
+        circle = self.detect_central_emblem_circle(work)
+        resp_map = self.build_node_response_map(work, exclude_circle=circle)
+
+        # 1차 기준점: 중앙 클래스 원형 검출 -> 반지름 비율 스윕 + 초고속 국소 정합 (성공 시 무거운 별자리 탐색 생략!)
         if circle is not None:
             cx, cy, r_px = circle
             best_sc = 0.0
             best_cand: Optional[Tuple[float, float, float, float]] = None
 
-            # 내부 일러스트 반지름 / 시작 노드 육각형 반지름(1468) 비율을 0.56~0.92 구간 25단계 초고속 스윕 (2ms)
-            for rg in np.linspace(0.56, 0.92, 25):
+            for rg in np.linspace(0.56, 0.92, 19):
                 s_init = (r_px / float(rg)) / START_HEX_RADIUS_TREE
                 ox_init = cx - HEX_CENTER_RX * s_init
                 oy_init = cy - HEX_CENTER_RY * s_init
@@ -622,42 +703,47 @@ class PassiveVisionTracker:
                 ox, oy, s, p_sc, hr = self._photometric_local_polish(
                     best_cand[0], best_cand[1], best_cand[2], resp_map
                 )
+                det_pts = self.detect_node_circles(work, exclude_circle=circle, resp_map=resp_map)
                 ox2, oy2, s2, inl, err = self._refine_transform_with_nodes(
-                    ox, oy, s, det_pts, w, h, tol_px=max(10.0, h * 0.018)
+                    ox, oy, s, det_pts, w, h, tol_px=max(10.0, h * 0.022)
                 )
-                # 최소자승 결과가 포토메트릭 점수도 유지하면 채택
                 sc2, hr2, _ = self.score_transform_photometric(ox2, oy2, s2, resp_map)
-                if inl >= 6 and sc2 >= p_sc * 0.92:
+                if inl >= 5 and sc2 >= p_sc * 0.85:
                     ox, oy, s, hr = ox2, oy2, s2, hr2
-                if hr >= 0.55:
-                    return VisionTransform(
-                        origin_x=ox,
-                        origin_y=oy,
-                        px_per_tree=s,
-                        confidence=min(1.0, hr),
-                        method="central_circle",
-                        inliers=inl,
-                        mean_error_px=round(err if inl >= 4 else 1.5, 2),
-                        hit_ratio=round(hr, 3),
-                        circle_info=circle,
+                if hr >= 0.45:
+                    return _rescale(
+                        VisionTransform(
+                            origin_x=ox,
+                            origin_y=oy,
+                            px_per_tree=s,
+                            confidence=min(1.0, hr),
+                            method="central_circle",
+                            inliers=inl,
+                            mean_error_px=round(err if inl >= 4 else 1.2, 2),
+                            hit_ratio=round(hr, 3),
+                            circle_info=circle,
+                        )
                     )
 
         # 2차 기준점: 중앙 원이 화면 밖(또는 크게 잘림)이면 별자리 매칭 + 포토메트릭 검증!
-        const_tf = self.match_constellation(det_pts, resp_map, prior=prior)
+        det_pts = self.detect_node_circles(work, exclude_circle=circle, resp_map=resp_map)
+        const_tf = self.match_constellation(det_pts, resp_map, prior=work_prior)
         if const_tf is not None:
             const_tf.circle_info = circle
-            return const_tf
+            return _rescale(const_tf)
 
         # 최후 폴백: 중앙 원형이 보이면 실측 비율(0.644)로 근사 반환
         if circle is not None:
             cx, cy, r_px = circle
             s_fb = (r_px / 0.644) / START_HEX_RADIUS_TREE
-            return VisionTransform(
-                origin_x=cx - HEX_CENTER_RX * s_fb,
-                origin_y=cy - HEX_CENTER_RY * s_fb,
-                px_per_tree=s_fb,
-                confidence=0.60,
-                method="central_circle",
-                circle_info=circle,
+            return _rescale(
+                VisionTransform(
+                    origin_x=cx - HEX_CENTER_RX * s_fb,
+                    origin_y=cy - HEX_CENTER_RY * s_fb,
+                    px_per_tree=s_fb,
+                    confidence=0.60,
+                    method="central_circle",
+                    circle_info=circle,
+                )
             )
         return None

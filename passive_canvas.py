@@ -146,9 +146,11 @@ def is_point_on_passive_node(
 
 
 def compute_frame_diff(prev_gray: Any, curr_gray: Any) -> float:
-    """두 다운샘플 그레이스케일 프레임 간의 평균 절댓값 픽셀 차이를 계산합니다.
+    """두 다운샘플 그레이스케일 프레임 간의 이동 감지 점수를 계산합니다.
 
-    화면이 정지해 있으면 ~0.0, 스크롤·패닝·줌 중이면 threshold(>1.8)를 크게 초과합니다.
+    POE2 패시브 트리는 80% 이상이 어두운 배경이므로 단순 평균만 보면 작은 이동을 놓칠 수 있습니다.
+    전체 평균 + 상위 5% 변화량(95th percentile) + 변화 픽셀 비율(>10)을 함께 반영해
+    정지 화면은 ~0.0, 5~20px 이동만 발생해도 임계값(1.8)을 확실히 초과하도록 설계했습니다.
     """
     if prev_gray is None or curr_gray is None:
         return 999.0
@@ -159,7 +161,11 @@ def compute_frame_diff(prev_gray: Any, curr_gray: Any) -> float:
         b = np.asarray(curr_gray, dtype=np.float32)
         if a.shape != b.shape or a.size == 0:
             return 999.0
-        return float(np.mean(np.abs(a - b)))
+        abs_diff = np.abs(a - b)
+        mean_diff = float(np.mean(abs_diff))
+        p95_diff = float(np.percentile(abs_diff, 95))
+        changed_pct = float(np.mean(abs_diff > 10.0)) * 100.0
+        return max(mean_diff, p95_diff * 0.25, changed_pct * 0.4)
     except Exception:
         return 999.0
 
@@ -729,7 +735,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
     calibration_saved = QtCore.Signal(dict)
     zoom_factor_learned = QtCore.Signal(float)
     closed_by_user = QtCore.Signal()
-    _vision_ready = QtCore.Signal(object, float, float)  # (VisionTransform|None, cap_scale_x, cap_scale_y)
+    _vision_ready = QtCore.Signal(int, object, float, float, object)  # (gen, tf, img_w, img_h, thumb_gray)
 
     def __init__(self, data_dir: Path, calibration: Optional[Dict[str, Any]] = None) -> None:
         super().__init__()
@@ -763,12 +769,21 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vision_tracker: Any = None
         self._vision_busy: bool = False
         self._vision_status_text: str = ""
-        # 정지 시에만 비전 정합 후 표시 (이동·스크롤·줌 중에는 즉시 숨김)
+        # 정지 시에만 비전 정합 후 표시 (이동·스크롤·줌 중에는 즉시 숨김 + 구 잠금 좌표 완전 초기화)
         self._is_moving: bool = False
         self._needs_vision_relock: bool = True
+        self._vision_gen: int = 0
         self._last_small_gray: Any = None
+        self._locked_thumb: Any = None
         self._last_diff_check_ts: float = 0.0
         self._frame_diff_threshold: float = 1.8
+        # 전용 백그라운드 비전 워커 (최신 1개 프레임만 큐잉, 이전 요청 자동 드롭)
+        self._vision_lock = threading.Lock()
+        self._vision_event = threading.Event()
+        self._vision_stop = False
+        self._pending_vision_job: Optional[Tuple[int, Any, float, float, Any]] = None
+        self._vision_worker_thread = threading.Thread(target=self._vision_worker_loop, daemon=True)
+        self._vision_worker_thread.start()
         self._pan_last_cursor: Optional[Tuple[int, int]] = None
         self._prev_lbtn_down: bool = False
         self._drag_blocked_on_node: bool = False
@@ -798,12 +813,12 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._pulse_timer.timeout.connect(self._tick_pulse)
         self._pulse_timer.start(80)
 
-        # 이동/스크롤/줌/프레임 변화 감지 타이머 (40ms 입력 체크 + 90ms 프레임 차분)
+        # 이동/스크롤/줌/프레임 변화 감지 타이머 (40ms 입력 체크 + 60ms 프레임 차분)
         self._sync_timer = QtCore.QTimer(self)
         self._sync_timer.timeout.connect(self._poll_motion_and_settle)
         self._sync_timer.start(40)
 
-        # 화면 정지 후 150ms 안정화 시 비전 정합 1회 실행 타이머
+        # 화면 정지 후 90ms 안정화 시 비전 정합 1회 실행 타이머
         self._settle_timer = QtCore.QTimer(self)
         self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._on_motion_settled)
@@ -960,10 +975,12 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._live_pan_y = 0.0
         self._live_zoom_mul = 1.0
         self._pan_last_cursor = None
+        self._vision_gen += 1
         self._last_vision_tf = None
         self._is_moving = False
         self._needs_vision_relock = True
         self._last_small_gray = None
+        self._locked_thumb = None
         self.quick_bar.set_vision_locked(False)
         self.update()
         if self.isVisible() and not self.calibration_mode:
@@ -981,15 +998,17 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._last_vision_scale = None
             self._last_vision_tf = None
             self._vision_status_text = ""
+            self._vision_gen += 1
             self._is_moving = False
             self._needs_vision_relock = True
             self._last_small_gray = None
+            self._locked_thumb = None
             self._last_diff_check_ts = 0.0
             self._pan_last_cursor = None
             self._last_sync_ts = time.monotonic()
             self._wheel_listener.drain()
             self._wheel_listener.start()
-            self._settle_timer.start(100)
+            self._settle_timer.start(80)
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
@@ -1003,15 +1022,20 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.calibration_mode = False
         self.cal_bar.setVisible(False)
         self._settle_timer.stop()
+        self._vision_gen += 1
         self._is_moving = False
         self._needs_vision_relock = True
+        self._last_vision_tf = None
         self._last_small_gray = None
+        self._locked_thumb = None
         self._pan_last_cursor = None
         self._wheel_listener.drain()
         self.quick_bar.hide()
         self.hide()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._vision_stop = True
+        self._vision_event.set()
         self._wheel_listener.stop()
         self.quick_bar.close()
         super().closeEvent(event)
@@ -1051,23 +1075,35 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._pulse_phase = (self._pulse_phase + 0.16) % (2.0 * math.pi)
             self.update()
 
-    def _mark_moving(self, settle_ms: int = 150) -> None:
-        """화면 이동·스크롤·줌 감지 시 즉시 테두리를 숨기고 정지 안정화 타이머를 리셋합니다."""
+    def _mark_moving(self, settle_ms: int = 90) -> None:
+        """화면 이동·스크롤·줌 감지 시 구 잠금 좌표를 즉시 지우고 정지 안정화 타이머를 리셋합니다."""
         was_moving = self._is_moving
+        had_lock = self._last_vision_tf is not None
         self._is_moving = True
         self._needs_vision_relock = True
+        self._last_vision_tf = None
+        self._locked_thumb = None
+        self._vision_gen += 1
         self._settle_timer.start(settle_ms)
-        if not was_moving:
+        if not was_moving or had_lock:
             self.quick_bar.set_vision_locked(False, moving=True)
             self.update()
 
     def _on_motion_settled(self) -> None:
-        """화면 이동이 완전히 멈춘 직후(150ms 안정화) 비전 정합을 1회 실행합니다."""
+        """화면 이동이 완전히 멈춘 직후(90ms 안정화) 비전 정합을 1회 실행합니다."""
         self._is_moving = False
         if not self.isVisible() or self.calibration_mode:
             return
         if self._needs_vision_relock:
             self._trigger_vision_sync()
+
+    @staticmethod
+    def _bgr_to_small_gray(bgr: Any) -> Any:
+        import cv2
+
+        small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        return gray[10:82, 8:152].copy()
 
     def _capture_small_gray(self, poe_rect: WindowRectInfo) -> Optional[Any]:
         """프레임 차분(화면 이동 여부) 판별용 초경량 160x90 그레이스케일 캡처."""
@@ -1173,21 +1209,23 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         else:
             self._wheel_listener.drain()
 
-        # 2) 경량 프레임 차분 체크 (90ms 주기 — 키보드/관성 스크롤 등 모든 실제 화면 변화 감지)
-        if not moving_detected and (now - self._last_diff_check_ts) >= 0.09:
+        # 2) 경량 프레임 차분 체크 (60ms 주기 — 연속 프레임 변화 + 마지막 잠금 기준 프레임 대비 누적 이동 모두 감지!)
+        if not moving_detected and (now - self._last_diff_check_ts) >= 0.06:
             self._last_diff_check_ts = now
             poe = self._last_poe_rect
             if poe is not None and not poe.is_minimized:
                 curr_gray = self._capture_small_gray(poe)
                 if curr_gray is not None:
                     if self._last_small_gray is not None:
-                        diff = compute_frame_diff(self._last_small_gray, curr_gray)
-                        if diff > self._frame_diff_threshold:
+                        if compute_frame_diff(self._last_small_gray, curr_gray) > self._frame_diff_threshold:
+                            moving_detected = True
+                    if not moving_detected and self._locked_thumb is not None:
+                        if compute_frame_diff(self._locked_thumb, curr_gray) > self._frame_diff_threshold:
                             moving_detected = True
                     self._last_small_gray = curr_gray
 
         if moving_detected:
-            self._mark_moving(settle_ms=150)
+            self._mark_moving(settle_ms=90)
 
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
@@ -1225,16 +1263,40 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             raw = np.frombuffer(ptr, dtype=np.uint8).reshape((qh, bpl))
             rgba = raw[:, : qw * 4].reshape((qh, qw, 4)).copy()
             bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
-            if qw > 1024:
-                ds = 1024.0 / float(qw)
-                bgr = cv2.resize(bgr, (1024, max(64, int(round(qh * ds)))), interpolation=cv2.INTER_AREA)
+            if qw > 768:
+                ds = 768.0 / float(qw)
+                bgr = cv2.resize(bgr, (768, max(64, int(round(qh * ds)))), interpolation=cv2.INTER_AREA)
             bh, bw = bgr.shape[:2]
             return bgr, float(bw), float(bh)
         except Exception:
             return None
 
+    def _vision_worker_loop(self) -> None:
+        """전용 백그라운드 비전 워커: 최신 1개 프레임만 처리하고 이전 요청은 자동 드롭합니다."""
+        while not self._vision_stop:
+            self._vision_event.wait(timeout=0.5)
+            if self._vision_stop:
+                break
+            with self._vision_lock:
+                job = self._pending_vision_job
+                self._pending_vision_job = None
+                self._vision_event.clear()
+            if job is None:
+                continue
+            gen, bgr, img_w, img_h, thumb_gray = job
+            try:
+                if self._vision_tracker is None:
+                    from passive_vision import PassiveVisionTracker
+
+                    self._vision_tracker = PassiveVisionTracker(self.data_dir)
+                # 이동 후 정지 시 항상 전역 재탐색(prior=None)으로 새 위치를 정확히 찾음!
+                tf = self._vision_tracker.estimate_transform(bgr, prior=None)
+                self._vision_ready.emit(gen, tf, img_w, img_h, thumb_gray)
+            except Exception:
+                self._vision_ready.emit(gen, None, img_w, img_h, thumb_gray)
+
     def _trigger_vision_sync(self) -> None:
-        if not self.isVisible() or self.calibration_mode or self._vision_busy or self._is_moving:
+        if not self.isVisible() or self.calibration_mode or self._is_moving:
             return
         poe = self._last_poe_rect
         if poe is None or poe.is_minimized:
@@ -1243,37 +1305,34 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         if cap is None:
             return
         bgr, img_w, img_h = cap
-        self._vision_busy = True
-        prior = self._last_vision_tf
+        try:
+            thumb_gray = self._bgr_to_small_gray(bgr)
+        except Exception:
+            thumb_gray = None
+        gen = self._vision_gen
+        with self._vision_lock:
+            self._pending_vision_job = (gen, bgr, img_w, img_h, thumb_gray)
+            self._vision_event.set()
 
-        def _worker() -> None:
-            try:
-                if self._vision_tracker is None:
-                    from passive_vision import PassiveVisionTracker
-
-                    self._vision_tracker = PassiveVisionTracker(self.data_dir)
-                tf = self._vision_tracker.estimate_transform(bgr, prior=prior)
-                self._vision_ready.emit(tf, img_w, img_h)
-            except Exception:
-                self._vision_ready.emit(None, img_w, img_h)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_vision_ready(self, tf: Any, img_w: float, img_h: float) -> None:
-        self._vision_busy = False
-        if not self.isVisible() or self.calibration_mode or self._is_moving:
+    def _on_vision_ready(self, gen: int, tf: Any, img_w: float, img_h: float, thumb_gray: Any = None) -> None:
+        # 이동이 발생해 세대(gen)가 바뀐 낡은 결과는 즉시 버림!
+        if gen != self._vision_gen or not self.isVisible() or self.calibration_mode or self._is_moving:
             return
         if tf is None:
-            # 정지 화면에서 잠금 실패 시 허공에 헛그리지 않도록 이전 잠금도 해제하고 600ms 후 1회 재시도
+            # 정지 화면에서 잠금 실패 시 허공에 헛그리지 않도록 잠금 해제 유지 + 450ms 후 재시도
             self._last_vision_tf = None
+            self._locked_thumb = None
             self.quick_bar.set_vision_locked(False)
             self.update()
             if self._needs_vision_relock and not self._settle_timer.isActive():
-                self._settle_timer.start(600)
+                self._settle_timer.start(450)
             return
 
         self._needs_vision_relock = False
         self._last_vision_tf = tf
+        if thumb_gray is not None:
+            self._locked_thumb = thumb_gray
+            self._last_small_gray = thumb_gray
         canvas_ox, canvas_oy, new_eff_scale = vision_to_canvas_transform(
             tf.origin_x,
             tf.origin_y,

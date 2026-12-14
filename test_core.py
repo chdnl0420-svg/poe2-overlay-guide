@@ -471,6 +471,7 @@ Adds 28 to 55 Cold Damage
 
     def test_still_frame_only_hide_while_moving_and_show_on_lock(self) -> None:
         from types import SimpleNamespace
+        import numpy as np
         from PySide6 import QtWidgets
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -478,32 +479,71 @@ Adds 28 to 55 Cold Damage
         try:
             canvas.resize(1280, 720)
             canvas.show()
-            # 이동 시작 -> 즉시 숨김 상태 + 재정합 필요 + 배지 '화면 이동 중'
-            canvas._mark_moving(settle_ms=150)
-            self.assertTrue(canvas._is_moving)
-            self.assertTrue(canvas._needs_vision_relock)
-            self.assertIn("이동 중", canvas.quick_bar.lbl_lock_badge.text())
 
-            # 이동 중 도착한 비전 결과는 무시
-            fake_tf = SimpleNamespace(
-                origin_x=460.0,
+            # 1) 초기 위치 A에서 비전 잠금 성공
+            thumb_a = np.full((72, 144), 20, dtype=np.uint8)
+            tf_a = SimpleNamespace(
+                origin_x=450.0,
                 origin_y=270.0,
-                px_per_tree=0.0708,
+                px_per_tree=0.0664,
                 method="central_circle",
                 mean_error_px=1.2,
             )
-            canvas._on_vision_ready(fake_tf, 1024.0, 615.0)
+            gen_a = canvas._vision_gen
+            canvas._is_moving = False
+            canvas._on_vision_ready(gen_a, tf_a, 768.0, 390.0, thumb_a)
+            self.assertIsNotNone(canvas._last_vision_tf)
+            self.assertIsNotNone(canvas._locked_thumb)
+            pan_a = canvas._live_pan_x
+
+            # 2) 화면 이동 시작 -> 구 잠금 즉시 삭제 + 숨김 + 세대(gen) 증가
+            canvas._mark_moving(settle_ms=90)
+            self.assertTrue(canvas._is_moving)
+            self.assertTrue(canvas._needs_vision_relock)
+            self.assertIsNone(canvas._last_vision_tf)
+            self.assertIsNone(canvas._locked_thumb)
+            self.assertGreater(canvas._vision_gen, gen_a)
+            self.assertIn("이동 중", canvas.quick_bar.lbl_lock_badge.text())
+
+            # 3) 이동 전 세대(gen_a)의 낡은 비전 결과가 뒤늦게 도착해도 즉시 무시!
+            canvas._is_moving = False
+            canvas._on_vision_ready(gen_a, tf_a, 768.0, 390.0, thumb_a)
             self.assertIsNone(canvas._last_vision_tf)
 
-            # 정지 후 비전 잠금 성공 -> 표시 준비 완료 + 자동정렬 ON 배지
-            canvas._is_moving = False
-            canvas._on_vision_ready(fake_tf, 1024.0, 615.0)
+            # 4) 새 위치 B에서 정지 후 새 세대(gen_b) 비전 재매칭 -> 위치 B로 정확히 갱신!
+            thumb_b = np.full((72, 144), 55, dtype=np.uint8)
+            tf_b = SimpleNamespace(
+                origin_x=610.0,
+                origin_y=320.0,
+                px_per_tree=0.0880,
+                method="central_circle",
+                mean_error_px=1.1,
+            )
+            gen_b = canvas._vision_gen
+            canvas._on_vision_ready(gen_b, tf_b, 768.0, 390.0, thumb_b)
             self.assertIsNotNone(canvas._last_vision_tf)
             self.assertFalse(canvas._needs_vision_relock)
+            self.assertNotAlmostEqual(canvas._live_pan_x, pan_a, places=1)
             self.assertIn("자동정렬 ON", canvas.quick_bar.lbl_lock_badge.text())
         finally:
             canvas.close()
             app.processEvents()
+
+    def test_dark_poe2_screenshot_20px_shift_triggers_frame_diff(self) -> None:
+        import cv2
+        import numpy as np
+
+        shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797232734977_0d00e198.jpg"
+        )
+        if not shot.is_file():
+            self.skipTest("실제 POE2 테스트 스크린샷 없음")
+        img = cv2.imread(str(shot))
+        g1 = PassiveTreeOverlayCanvas._bgr_to_small_gray(img)
+        shifted = np.roll(img, 20, axis=1)
+        g2 = PassiveTreeOverlayCanvas._bgr_to_small_gray(shifted)
+        self.assertAlmostEqual(compute_frame_diff(g1, g1), 0.0, places=5)
+        self.assertGreater(compute_frame_diff(g1, g2), 1.8)
 
 
 if __name__ == "__main__":
