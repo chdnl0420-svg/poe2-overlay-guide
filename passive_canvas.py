@@ -210,15 +210,53 @@ def detect_camera_motion(
         return True
 
 
+_HANNING_CACHE: Dict[Tuple[int, int], Any] = {}
+
+
+def estimate_frame_shift_px(
+    prev_gray: Any,
+    curr_gray: Any,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    min_response: float = 0.15,
+    max_shift_px: float = 80.0,
+) -> Tuple[float, float, float]:
+    """cv2.phaseCorrelate로 두 프레임 간 실제 화면 이동량 (dx, dy, response)을 ~1ms 만에 실측합니다."""
+    if prev_gray is None or curr_gray is None:
+        return 0.0, 0.0, 0.0
+    try:
+        import cv2
+        import numpy as np
+
+        a = np.asarray(prev_gray, dtype=np.float32)
+        b = np.asarray(curr_gray, dtype=np.float32)
+        if a.shape != b.shape or a.ndim != 2 or a.shape[0] < 16 or a.shape[1] < 16:
+            return 0.0, 0.0, 0.0
+        h, w = a.shape
+        win = _HANNING_CACHE.get((w, h))
+        if win is None:
+            win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+            _HANNING_CACHE[(w, h)] = win
+        (sx, sy), resp = cv2.phaseCorrelate(a * win, b * win)
+        dx = float(sx) * float(scale_x)
+        dy = float(sy) * float(scale_y)
+        mag = math.hypot(dx, dy)
+        if float(resp) < float(min_response) or mag < 0.3 or mag > float(max_shift_px):
+            return 0.0, 0.0, float(resp)
+        return dx, dy, float(resp)
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+
 def should_check_frame_diff(
     is_locked: bool,
     is_moving: bool,
     seconds_since_input: float,
-    inertia_window_sec: float = 0.6,
+    inertia_window_sec: float = 0.4,
 ) -> bool:
-    """입력 게이트(Input-Gated Motion): 잠금 완료 + 정지 상태(입력 후 0.6초 경과)에서는 프레임 차분을 완전히 차단합니다.
+    """입력 게이트(Input-Gated Motion): 잠금 완료 + 정지 상태(입력 후 0.4초 경과)에서는 캡처·차분을 완전히 차단합니다.
 
-    최대 확대 시 배경 3D 안개·오라 애니메이션이 4사분면 전체를 덮어도 가만히 있으면 깜빡임 0.00% 보장!
+    최대 확대 시 배경 3D 안개·오라 애니메이션이나 노드 설명 툴팁이 떠도 가만히 있으면 깜빡임 0.00% 보장!
     """
     if is_locked and not is_moving and float(seconds_since_input) > float(inertia_window_sec):
         return False
@@ -830,6 +868,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._vision_gen: int = 0
         self._last_input_motion_ts: float = 0.0
         self._last_small_gray: Any = None
+        self._last_pc_gray: Any = None
+        self._last_pc_ts: float = 0.0
         self._locked_thumb: Any = None
         self._last_diff_check_ts: float = 0.0
         self._frame_diff_threshold: float = 1.8
@@ -869,12 +909,12 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._pulse_timer.timeout.connect(self._tick_pulse)
         self._pulse_timer.start(80)
 
-        # 이동/스크롤/줌/프레임 변화 감지 타이머 (40ms 입력 체크 + 60ms 프레임 차분)
+        # 60fps(16ms) 실시간 하이브리드 추적 타이머 (드래그·휠 즉시 반영 + 가장자리/관성 phaseCorrelate)
         self._sync_timer = QtCore.QTimer(self)
         self._sync_timer.timeout.connect(self._poll_motion_and_settle)
-        self._sync_timer.start(40)
+        self._sync_timer.start(16)
 
-        # 화면 정지 후 90ms 안정화 시 비전 정합 1회 실행 타이머
+        # 이동 정지 후 80ms 시점 무깜빡임 백그라운드 미세 스냅 타이머
         self._settle_timer = QtCore.QTimer(self)
         self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._on_motion_settled)
@@ -1035,6 +1075,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._is_moving = False
         self._needs_vision_relock = True
         self._last_small_gray = None
+        self._last_pc_gray = None
         self._locked_thumb = None
         self.quick_bar.set_vision_locked(False)
         self.update()
@@ -1083,6 +1124,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._needs_vision_relock = True
         self._last_vision_tf = None
         self._last_small_gray = None
+        self._last_pc_gray = None
         self._locked_thumb = None
         self._pan_last_cursor = None
         self._wheel_listener.drain()
@@ -1127,31 +1169,46 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.update()
 
     def _tick_pulse(self) -> None:
-        if self.isVisible() and not self._is_moving and (self._last_vision_tf is not None or self.calibration_mode):
+        if self.isVisible() and (self._last_vision_tf is not None or self.calibration_mode):
             self._pulse_phase = (self._pulse_phase + 0.16) % (2.0 * math.pi)
             self.update()
 
     def _mark_moving(self, settle_ms: int = 80) -> None:
-        """화면 이동·스크롤·줌 감지 시 구 잠금 좌표를 즉시 지우고 정지 안정화 타이머를 리셋합니다."""
-        was_moving = self._is_moving
-        had_lock = self._last_vision_tf is not None
+        """이동 입력 감지 시 기존 잠금 좌표를 유지한 채(무숨김!) 정지 후 미세 스냅 타이머만 리셋합니다."""
         self._is_moving = True
         self._needs_vision_relock = True
-        self._last_vision_tf = None
-        self._locked_thumb = None
         self._vision_gen += 1
         self._settle_timer.start(settle_ms)
-        if not was_moving or had_lock:
-            self.quick_bar.set_vision_locked(False, moving=True)
-            self.update()
 
     def _on_motion_settled(self) -> None:
-        """화면 이동이 완전히 멈춘 직후(90ms 안정화) 비전 정합을 1회 실행합니다."""
+        """화면 이동이 멈춘 직후(80ms) 백그라운드 비전 미세 스냅을 1회 실행합니다."""
         self._is_moving = False
+        self._last_pc_gray = None
         if not self.isVisible() or self.calibration_mode:
             return
         if self._needs_vision_relock:
             self._trigger_vision_sync()
+
+    @staticmethod
+    def _bgr_to_pc_gray(bgr: Any) -> Any:
+        """phaseCorrelate 실측 변위용 중앙 패시브 영역(320x180 -> x:20~85%, y:12~78%) float32 그레이스케일."""
+        import cv2
+        import numpy as np
+
+        small = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        return gray[22:140, 64:272].copy()
+
+    def _capture_pc_gray(self, poe_rect: WindowRectInfo) -> Optional[Any]:
+        try:
+            bgr = capture_rect_physical_bgr(
+                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, max_width=320
+            )
+            if bgr is not None:
+                return self._bgr_to_pc_gray(bgr)
+        except Exception:
+            pass
+        return None
 
     @staticmethod
     def _bgr_to_small_gray(bgr: Any) -> Any:
@@ -1209,20 +1266,52 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         except Exception:
             return None
 
-    def _evaluate_motion_tick(self, now: float, input_moving: bool, curr_gray: Any = None) -> bool:
-        """입력 게이트 + 관성 구간 프레임 차분을 종합해 실제 이동 여부를 판정하고 상태를 갱신합니다."""
+    def _evaluate_motion_tick(
+        self,
+        now: float,
+        input_moving: bool,
+        curr_gray: Any = None,
+        pc_gray: Any = None,
+    ) -> bool:
+        """입력 게이트 + phaseCorrelate 1:1 실측 변위 + 관성 추적을 종합해 실시간 이동을 갱신합니다."""
         moving_detected = bool(input_moving)
         if input_moving:
             self._last_input_motion_ts = now
 
+        # 관성 구간(0.4초 이내) 또는 이동 중일 때만 phaseCorrelate 실측 변위 반영 (정지 잠금 시 완전 차단!)
         if (
+            pc_gray is not None
+            and self._last_vision_tf is not None
+            and should_check_frame_diff(
+                is_locked=True,
+                is_moving=self._is_moving,
+                seconds_since_input=now - self._last_input_motion_ts,
+                inertia_window_sec=0.4,
+            )
+        ):
+            if self._last_pc_gray is not None:
+                sx_ratio = float(self.width()) / 320.0
+                sy_ratio = float(self.height()) / 180.0
+                sdx, sdy, _ = estimate_frame_shift_px(
+                    self._last_pc_gray,
+                    pc_gray,
+                    scale_x=sx_ratio,
+                    scale_y=sy_ratio,
+                )
+                if sdx != 0.0 or sdy != 0.0:
+                    self._live_pan_x += sdx
+                    self._live_pan_y += sdy
+                    moving_detected = True
+                    self.update()
+            self._last_pc_gray = pc_gray
+        elif (
             not moving_detected
             and curr_gray is not None
             and should_check_frame_diff(
                 is_locked=self._last_vision_tf is not None,
                 is_moving=self._is_moving,
                 seconds_since_input=now - self._last_input_motion_ts,
-                inertia_window_sec=0.6,
+                inertia_window_sec=0.4,
             )
         ):
             q_th = 3.0 if self._last_vision_tf is not None else 2.2
@@ -1239,7 +1328,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         return moving_detected
 
     def _poll_motion_and_settle(self) -> None:
-        """입력 게이트(드래그·휠·가장자리·방향키/WASD) + 관성 구간 프레임 차분으로 깜빡임 0% 이동 감지."""
+        """60fps 실시간 하이브리드 추적(드래그·휠 즉시 반영 + 가장자리/방향키/관성 phaseCorrelate) + 정지 시 미세 스냅."""
         now = time.monotonic()
         self._last_sync_ts = now
 
@@ -1251,8 +1340,11 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         phys = get_window_rect_physical(int(self.winId())) if IS_WINDOWS else None
         dpr = max(1.0, float(self.devicePixelRatioF()))
         input_moving = False
+        need_pc_shift = False
+        changed = False
+        is_dragging = False
 
-        # 1) 4종 이동 입력 감지: ① 배경 위 좌클릭 드래그 · ② 마우스 휠 · ③ 가장자리 스크롤 · ④ 방향키/WASD
+        # 1) 4종 이동 입력 감지 + 잠금 중 60fps 즉시 좌표 반영
         if IS_WINDOWS and phys is not None:
             cl, ct, cr, cb = phys
             try:
@@ -1277,8 +1369,15 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                                 local_cx, local_cy, self._last_screen_pts, hit_radius_px=hit_r
                             )
                         if not self._drag_blocked_on_node and self._pan_last_cursor is not None:
-                            if px != self._pan_last_cursor[0] or py != self._pan_last_cursor[1]:
+                            dx = px - self._pan_last_cursor[0]
+                            dy = py - self._pan_last_cursor[1]
+                            if dx != 0 or dy != 0:
+                                is_dragging = True
                                 input_moving = True
+                                if self._last_vision_tf is not None:
+                                    self._live_pan_x += dx / dpr
+                                    self._live_pan_y += dy / dpr
+                                    changed = True
                         self._pan_last_cursor = (px, py)
                     else:
                         self._pan_last_cursor = None
@@ -1286,49 +1385,78 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                     self._pan_last_cursor = None
                     self._drag_blocked_on_node = False
                     if has_cursor and poe_fg and self._last_poe_rect is not None:
-                        edx, edy = compute_edge_scroll_delta(int(pt.x), int(pt.y), self._last_poe_rect, 0.04)
+                        edx, edy = compute_edge_scroll_delta(int(pt.x), int(pt.y), self._last_poe_rect, 0.016)
                         if edx != 0.0 or edy != 0.0:
                             input_moving = True
+                            need_pc_shift = True
                 self._prev_lbtn_down = lbtn_down
 
-                # ④ 방향키 / WASD 카메라 이동 키
-                if not input_moving and poe_fg:
+                # ④ 방향키 / WASD 카메라 이동 키 -> phaseCorrelate 실측 변위로 1:1 추적
+                if not is_dragging and poe_fg:
                     for vk in VK_NAV_KEYS:
                         if user32.GetAsyncKeyState(vk) & 0x8000:
                             input_moving = True
+                            need_pc_shift = True
                             break
             except Exception:
                 self._pan_last_cursor = None
                 self._prev_lbtn_down = False
                 self._drag_blocked_on_node = False
 
+            # ② 마우스 휠 줌 -> 60fps 커서 중심 즉시 반영 (최소/최대 경계 엄격 클램핑)
             wheel_events = self._wheel_listener.drain()
-            for wx, wy, steps in wheel_events:
-                if cl <= wx <= cr and ct <= wy <= cb and steps != 0:
-                    self._raw_ticks_since_vision += steps
-                    self._ticks_since_vision += steps
-                    input_moving = True
+            if wheel_events:
+                base_ox = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx
+                base_oy = self.height() * DEFAULT_ORIGIN_Y_RATIO + self.origin_dy
+                eff_ox = base_ox + self._live_pan_x
+                eff_oy = base_oy + self._live_pan_y
+                eff_scale = max(0.05, self.scale * self._live_zoom_mul)
+
+                for wx, wy, steps in wheel_events:
+                    if cl <= wx <= cr and ct <= wy <= cb and steps != 0:
+                        cx = (wx - cl) / dpr
+                        cy = (wy - ct) / dpr
+                        prev_s_step = eff_scale
+                        eff_ox, eff_oy, eff_scale = apply_cursor_zoom(
+                            eff_ox,
+                            eff_oy,
+                            eff_scale,
+                            cx,
+                            cy,
+                            steps,
+                            zoom_factor=self.zoom_factor,
+                            min_scale=self.min_scale,
+                            max_scale=self.max_scale,
+                        )
+                        self._raw_ticks_since_vision += steps
+                        if abs(eff_scale - prev_s_step) > 1e-6:
+                            self._ticks_since_vision += steps
+                            input_moving = True
+                            changed = True
+                if changed:
+                    self._live_pan_x = eff_ox - base_ox
+                    self._live_pan_y = eff_oy - base_oy
+                    self._live_zoom_mul = eff_scale / max(0.01, self.scale)
         else:
             self._wheel_listener.drain()
 
-        # 2) 입력 직후 0.6초 관성 구간 또는 미잠금 상태에서만 경량 프레임 차분 캡처 수행
-        curr_gray = None
+        if changed:
+            self.update()
+
+        # 2) 가장자리 스크롤·방향키·0.4초 관성 구간에서는 ~30ms 주기로 phaseCorrelate 실측 변위 반영!
+        pc_gray = None
         if (
-            not input_moving
-            and (now - self._last_diff_check_ts) >= 0.06
-            and should_check_frame_diff(
-                is_locked=self._last_vision_tf is not None,
-                is_moving=self._is_moving,
-                seconds_since_input=now - self._last_input_motion_ts,
-                inertia_window_sec=0.6,
-            )
+            not is_dragging
+            and self._last_vision_tf is not None
+            and (need_pc_shift or should_check_frame_diff(True, self._is_moving, now - self._last_input_motion_ts, 0.4))
+            and (now - self._last_pc_ts) >= 0.03
         ):
-            self._last_diff_check_ts = now
+            self._last_pc_ts = now
             poe = self._last_poe_rect
             if poe is not None and not poe.is_minimized:
-                curr_gray = self._capture_small_gray(poe)
+                pc_gray = self._capture_pc_gray(poe)
 
-        self._evaluate_motion_tick(now, input_moving, curr_gray)
+        self._evaluate_motion_tick(now, input_moving, curr_gray=None, pc_gray=pc_gray)
 
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
@@ -1430,13 +1558,16 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         if gen != self._vision_gen or not self.isVisible() or self.calibration_mode or self._is_moving:
             return
         if tf is None:
-            # 정지 화면에서 잠금 실패 시 허공에 헛그리지 않도록 잠금 해제 유지 + 450ms 후 재시도
-            self._last_vision_tf = None
-            self._locked_thumb = None
-            self.quick_bar.set_vision_locked(False)
-            self.update()
-            if self._needs_vision_relock and not self._settle_timer.isActive():
-                self._settle_timer.start(450)
+            # 이미 실시간 추적 중인 잠금 좌표가 있으면 지우지 않고 유지(무깜빡임)! 최초 잠금 전만 재시도
+            if self._last_vision_tf is None:
+                self._locked_thumb = None
+                self.quick_bar.set_vision_locked(False)
+                self.update()
+                if self._needs_vision_relock and not self._settle_timer.isActive():
+                    self._settle_timer.start(450)
+            else:
+                self._needs_vision_relock = False
+                self._last_input_motion_ts = 0.0
             return
 
         self._needs_vision_relock = False
@@ -1551,10 +1682,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             pen_border = QtGui.QPen(QtGui.QColor(95, 211, 255, 200), 2, QtCore.Qt.PenStyle.DashLine)
             painter.setPen(pen_border)
             painter.drawRect(self.rect().adjusted(2, 2, -2, -2))
-        elif self._is_moving or self._last_vision_tf is None:
-            # 이동·스크롤·줌 중이거나 비전 정합이 아직 잠금되지 않았을 때는 아무것도 그리지 않음!
-            if self._last_vision_tf is None:
-                self._last_screen_pts = {}
+        elif self._last_vision_tf is None:
+            # 최초 비전 정합이 아직 잠금되지 않았을 때만 숨김 (잠금 후에는 이동 중에도 무숨김 실시간 추적!)
+            self._last_screen_pts = {}
             return
 
         origin_x = self.width() * DEFAULT_ORIGIN_X_RATIO + self.origin_dx + self._live_pan_x

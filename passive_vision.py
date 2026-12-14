@@ -46,6 +46,17 @@ class VisionTransform:
         )
 
 
+def is_valid_central_circle_match(
+    inliers: int,
+    hit_ratio: float,
+    is_clipped: bool = False,
+) -> bool:
+    """중앙 원형 후보의 노드 검증 통과 여부를 판정합니다 (가짜 원 / inliers<=1 원천 차단)."""
+    min_inl = 6 if is_clipped else 4
+    min_hr = 0.50 if is_clipped else 0.40
+    return int(inliers) >= min_inl and float(hit_ratio) >= min_hr
+
+
 def _load_main_tree(data_dir: Path) -> Tuple[np.ndarray, List[str], List[str], List[Tuple[int, int]]]:
     """all_passive_coords.json에서 메인 트리(전직 제외) 노드 좌표 배열과 엣지를 로드합니다."""
     p = data_dir / "all_passive_coords.json"
@@ -185,13 +196,14 @@ class PassiveVisionTracker:
         dark_env = (local_bg < 42.0).astype(np.float32)
         resp = np.clip((gray - local_bg) - 4.0, 0.0, 90.0) * dark_env
 
-        # 상단 배너·하단 오브·우상단 검색창·좌하단 채팅창 마스킹
+        # 상단 배너·하단 오브·우상단 검색창·좌하단 채팅창(가로 긴 채팅줄 포함) 마스킹
         resp[: int(h * 0.075), :] = 0.0
         resp[int(h * 0.89) :, :] = 0.0
         resp[int(h * 0.78) :, : int(w * 0.14)] = 0.0
         resp[int(h * 0.78) :, int(w * 0.86) :] = 0.0
         resp[: int(h * 0.14), int(w * 0.84) :] = 0.0
         resp[int(h * 0.58) :, : int(w * 0.26)] = 0.0
+        resp[int(h * 0.70) :, : int(w * 0.45)] = 0.0
         if exclude_circle is not None:
             ecx, ecy, er = exclude_circle
             cv2.circle(resp, (int(round(ecx)), int(round(ecy))), int(round(er * 1.02)), 0.0, -1)
@@ -536,26 +548,31 @@ class PassiveVisionTracker:
                     hit_ratio=round(hr, 3),
                 )
 
-        # 1) 전역 별자리 탐색: 상위 22개 큰 블롭(노터블/키스톤/주얼)에서 중거리 쌍 생성 + NumPy 벡터화 채점
+        # 1) 전역 별자리 탐색: 상위 24개 피크에서 중거리 + 광폭(확대 화면 대응) 다중 스케일 쌍 생성
         order = np.argsort(-det_pts[:, 2])
-        top_pts = det_pts[order[: min(22, len(det_pts))]]
+        top_pts = det_pts[order[: min(24, len(det_pts))]]
 
-        pairs: List[Tuple[int, int, float, int]] = []
+        med_pairs: List[Tuple[int, int, float, int]] = []
+        wide_pairs: List[Tuple[int, int, float, int]] = []
         n_top = len(top_pts)
         for i in range(n_top):
             for j in range(i + 1, n_top):
                 dx = top_pts[j, 0] - top_pts[i, 0]
                 dy = top_pts[j, 1] - top_pts[i, 1]
                 d = math.hypot(dx, dy)
-                if img_h * 0.05 <= d <= img_h * 0.42:
+                if img_h * 0.05 <= d <= img_h * 0.28:
                     ang = math.degrees(math.atan2(dy, dx)) % 180.0
-                    pairs.append((i, j, d, int(ang // 2.0)))
+                    med_pairs.append((i, j, d, int(ang // 2.0)))
+                elif img_h * 0.28 < d <= img_h * 0.65:
+                    ang = math.degrees(math.atan2(dy, dx)) % 180.0
+                    wide_pairs.append((i, j, d, int(ang // 2.0)))
 
-        pairs.sort(key=lambda item: abs(item[2] - img_h * 0.14))
-        pairs = pairs[:45]
+        med_pairs.sort(key=lambda item: abs(item[2] - img_h * 0.14))
+        wide_pairs.sort(key=lambda item: item[0] + item[1])
+        pairs = med_pairs[:30] + wide_pairs[:25]
 
         min_s = np.float32(0.04 * (img_h / 1080.0))
-        max_s = np.float32(1.05 * (img_h / 1080.0))
+        max_s = np.float32(1.60 * (img_h / 1080.0))
 
         # 상위 18개 검출 포인트를 트리 공간 비트맵(_tree_hit_grid)에 역투영해 40배 고속 채점!
         q_pts = top_pts[: min(18, len(top_pts)), :2].astype(np.float32)
@@ -697,10 +714,12 @@ class PassiveVisionTracker:
 
         circle = self.detect_central_emblem_circle(work)
         resp_map = self.build_node_response_map(work, exclude_circle=circle)
+        peak_pts = self.detect_node_peaks(resp_map, max_peaks=45)
 
-        # 1차 기준점: 중앙 클래스 원형 검출 -> 반지름 비율 스윕 + 초고속 국소 정합 (성공 시 무거운 별자리 탐색 생략!)
+        # 1차 기준점: 중앙 클래스 원형 검출 -> 반지름 비율 스윕 + 실제 주변 노드 엄격 검증 (가짜 원 통과 원천 차단!)
         if circle is not None:
             cx, cy, r_px = circle
+            is_clipped = (cx - r_px < 0.0) or (cy - r_px < 0.0) or (cx + r_px > w) or (cy + r_px > h)
             best_sc = 0.0
             best_cand: Optional[Tuple[float, float, float, float]] = None
 
@@ -713,18 +732,17 @@ class PassiveVisionTracker:
                     best_sc = sc
                     best_cand = (ox_init, oy_init, s_init, hr)
 
-            if best_cand is not None and best_cand[3] >= 0.20:
+            if best_cand is not None and best_cand[3] >= 0.25:
                 ox, oy, s, p_sc, hr = self._photometric_local_polish(
                     best_cand[0], best_cand[1], best_cand[2], resp_map
                 )
-                det_pts = self.detect_node_circles(work, exclude_circle=circle, resp_map=resp_map)
                 ox2, oy2, s2, inl, err = self._refine_transform_with_nodes(
-                    ox, oy, s, det_pts, w, h, tol_px=max(10.0, h * 0.022)
+                    ox, oy, s, peak_pts, w, h, tol_px=max(10.0, h * 0.022)
                 )
                 sc2, hr2, _ = self.score_transform_photometric(ox2, oy2, s2, resp_map)
-                if inl >= 5 and sc2 >= p_sc * 0.85:
+                if inl >= 4 and sc2 >= p_sc * 0.85:
                     ox, oy, s, hr = ox2, oy2, s2, hr2
-                if hr >= 0.45:
+                if is_valid_central_circle_match(inl, hr, is_clipped=is_clipped) and err <= 6.5:
                     return _rescale(
                         VisionTransform(
                             origin_x=ox,
@@ -733,14 +751,13 @@ class PassiveVisionTracker:
                             confidence=min(1.0, hr),
                             method="central_circle",
                             inliers=inl,
-                            mean_error_px=round(err if inl >= 4 else 1.2, 2),
+                            mean_error_px=round(err, 2),
                             hit_ratio=round(hr, 3),
                             circle_info=circle,
                         )
                     )
 
-        # 2차 기준점: 중앙 원이 화면 밖이거나 크게 잘린 확대 화면 -> 1ms 피크 추출 + 별자리 매칭!
-        peak_pts = self.detect_node_peaks(resp_map, max_peaks=45)
+        # 2차 기준점: 중앙 원이 화면 밖·잘림·검증 미달이면 1ms 피크 기반 별자리 매칭 수행!
         const_tf = self.match_constellation(peak_pts, resp_map, prior=work_prior)
         if const_tf is not None:
             const_tf.circle_info = circle
@@ -753,18 +770,5 @@ class PassiveVisionTracker:
             const_tf2.circle_info = circle
             return _rescale(const_tf2)
 
-        # 최후 폴백: 중앙 원형이 보이면 실측 비율(0.644)로 근사 반환
-        if circle is not None:
-            cx, cy, r_px = circle
-            s_fb = (r_px / 0.644) / START_HEX_RADIUS_TREE
-            return _rescale(
-                VisionTransform(
-                    origin_x=cx - HEX_CENTER_RX * s_fb,
-                    origin_y=cy - HEX_CENTER_RY * s_fb,
-                    px_per_tree=s_fb,
-                    confidence=0.60,
-                    method="central_circle",
-                    circle_info=circle,
-                )
-            )
+        # 무검증(inliers=0) 가짜 원 폴백 완전 제거 -> 확실히 검증되지 않으면 None 반환!
         return None

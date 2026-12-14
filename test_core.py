@@ -19,6 +19,7 @@ from passive_canvas import (
     compute_edge_scroll_delta,
     compute_frame_diff,
     detect_camera_motion,
+    estimate_frame_shift_px,
     is_point_on_passive_node,
     learn_zoom_factor,
     load_passive_tree_layout,
@@ -498,21 +499,26 @@ Adds 28 to 55 Cold Damage
             self.assertIsNotNone(canvas._locked_thumb)
             pan_a = canvas._live_pan_x
 
-            # 2) 화면 이동 시작 -> 구 잠금 즉시 삭제 + 숨김 + 세대(gen) 증가
-            canvas._mark_moving(settle_ms=90)
+            # 2) 화면 이동 시작 -> 무숨김 실시간 추적 유지(_last_vision_tf 보존) + 세대(gen) 증가 + 정지 후 재스냅 예약
+            canvas._mark_moving(settle_ms=80)
             self.assertTrue(canvas._is_moving)
             self.assertTrue(canvas._needs_vision_relock)
-            self.assertIsNone(canvas._last_vision_tf)
-            self.assertIsNone(canvas._locked_thumb)
+            self.assertIsNotNone(canvas._last_vision_tf)
             self.assertGreater(canvas._vision_gen, gen_a)
-            self.assertIn("이동 중", canvas.quick_bar.lbl_lock_badge.text())
 
             # 3) 이동 전 세대(gen_a)의 낡은 비전 결과가 뒤늦게 도착해도 즉시 무시!
             canvas._is_moving = False
-            canvas._on_vision_ready(gen_a, tf_a, 768.0, 390.0, thumb_a)
-            self.assertIsNone(canvas._last_vision_tf)
+            tf_stale = SimpleNamespace(
+                origin_x=111.0,
+                origin_y=111.0,
+                px_per_tree=0.0500,
+                method="central_circle",
+                mean_error_px=1.2,
+            )
+            canvas._on_vision_ready(gen_a, tf_stale, 768.0, 390.0, thumb_a)
+            self.assertAlmostEqual(canvas._live_pan_x, pan_a, places=2)
 
-            # 4) 새 위치 B에서 정지 후 새 세대(gen_b) 비전 재매칭 -> 위치 B로 정확히 갱신!
+            # 4) 새 위치 B에서 정지 후 새 세대(gen_b) 비전 미세 스냅 -> 위치 B로 무깜빡임 갱신!
             thumb_b = np.full((72, 144), 55, dtype=np.uint8)
             tf_b = SimpleNamespace(
                 origin_x=610.0,
@@ -662,15 +668,71 @@ Adds 28 to 55 Cold Damage
             self.assertEqual(canvas._live_pan_x, pan_x0)
             self.assertEqual(canvas._live_pan_y, pan_y0)
 
-            # 2) 실제 드래그/휠/가장자리/방향키 입력이 들어오면 즉시 숨김 + 잠금 해제
+            # 2) 실제 드래그/휠/가장자리/방향키 입력이 들어오면 무숨김 실시간 추적 상태로 전환 + 정지 후 재스냅 예약
             moved2 = canvas._evaluate_motion_tick(now=101.0, input_moving=True, curr_gray=None)
             self.assertTrue(moved2)
             self.assertTrue(canvas._is_moving)
-            self.assertIsNone(canvas._last_vision_tf)
+            self.assertIsNotNone(canvas._last_vision_tf)
             self.assertTrue(canvas._needs_vision_relock)
         finally:
             canvas.close()
             app.processEvents()
+
+    def test_phase_correlate_shift_accuracy_and_speed(self) -> None:
+        import time
+        import cv2
+        import numpy as np
+
+        shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797232734977_0d00e198.jpg"
+        )
+        if not shot.is_file():
+            self.skipTest("실제 POE2 테스트 스크린샷 없음")
+        img = cv2.imread(str(shot))
+        h, w = img.shape[:2]
+        shifted = np.roll(np.roll(img, 24, axis=1), -15, axis=0)
+        g1 = PassiveTreeOverlayCanvas._bgr_to_pc_gray(img)
+        g2 = PassiveTreeOverlayCanvas._bgr_to_pc_gray(shifted)
+
+        # 워밍업 1회 후 실측
+        estimate_frame_shift_px(g1, g2, scale_x=w / 320.0, scale_y=h / 180.0)
+        t0 = time.perf_counter()
+        dx, dy, resp = estimate_frame_shift_px(g1, g2, scale_x=w / 320.0, scale_y=h / 180.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertLess(elapsed_ms, 10.0)
+        self.assertGreater(resp, 0.5)
+        self.assertAlmostEqual(dx, 24.0, delta=2.0)
+        self.assertAlmostEqual(dy, -15.0, delta=2.0)
+
+    def test_fake_central_circle_rejected_and_zoomed_in_constellation_locks(self) -> None:
+        import cv2
+        import numpy as np
+        from passive_vision import PassiveVisionTracker, is_valid_central_circle_match
+
+        # 1) 가짜 중앙 원(inliers <= 1 또는 hit_ratio < 0.40)은 절대 거부
+        self.assertFalse(is_valid_central_circle_match(inliers=0, hit_ratio=0.0, is_clipped=False))
+        self.assertFalse(is_valid_central_circle_match(inliers=1, hit_ratio=0.65, is_clipped=False))
+        self.assertFalse(is_valid_central_circle_match(inliers=5, hit_ratio=0.60, is_clipped=True))
+        self.assertTrue(is_valid_central_circle_match(inliers=6, hit_ratio=0.55, is_clipped=True))
+        self.assertTrue(is_valid_central_circle_match(inliers=4, hit_ratio=0.45, is_clipped=False))
+
+        tracker = PassiveVisionTracker(Path(__file__).resolve().parent / "data")
+        # 2) 주변 노드 없는 가짜 잘린 원 이미지는 반드시 None 반환
+        fake = np.full((540, 960, 3), 10, dtype=np.uint8)
+        cv2.circle(fake, (120, 180), 140, (120, 140, 90), -1)
+        self.assertIsNone(tracker.estimate_transform(fake))
+
+        # 3) 실제 확대 + 잘린 중앙 원 스샷(shot2_zoomed_in)에서 constellation이 정확히 잠금
+        shot2 = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797231577874_ccd9d629.jpg"
+        )
+        if shot2.is_file():
+            tf = tracker.estimate_transform(cv2.imread(str(shot2)))
+            self.assertIsNotNone(tf)
+            self.assertEqual(tf.method, "constellation")
+            self.assertGreaterEqual(tf.inliers, 8)
+            self.assertGreaterEqual(tf.hit_ratio, 0.50)
 
 
 if __name__ == "__main__":
