@@ -30,6 +30,7 @@ from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
+from gem_cutting_overlay import GemCuttingOverlay, detect_gem_cutting_panel
 from quest_arrow import QuestFootArrowOverlay
 import updater
 from win_utils import (
@@ -467,6 +468,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
         self.quest_arrow = QuestFootArrowOverlay()
+        self.gem_cutting_overlay = GemCuttingOverlay()
+        self._gem_cutting_miss_streak: int = 0
         self.dubbing_engine = KoreanDubbingEngine(
             enabled=self.dubbing_enabled,
             api_key=self.dubbing_api_key,
@@ -1163,6 +1166,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.quest_minimap_timer.timeout.connect(self._poll_quest_minimap)
         self.quest_minimap_timer.start(250)
 
+        # POE2 젬 가공 창 자동 감지 및 추천 젬 하이라이트 (300ms)
+        self.gem_cutting_timer = QtCore.QTimer(self)
+        self.gem_cutting_timer.timeout.connect(self._poll_gem_cutting_panel)
+        self.gem_cutting_timer.start(300)
+
         # MCP 명령 큐 폴링 (500ms)
         self.mcp_cmd_timer = QtCore.QTimer(self)
         self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
@@ -1509,6 +1517,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.status_pill.hide()
         if self.quest_arrow.isVisible():
             self.quest_arrow.hide()
+        self._gem_cutting_miss_streak = 0
+        if self.gem_cutting_overlay.isVisible():
+            self.gem_cutting_overlay.hide()
         if self.toast_banner.isVisible():
             self.toast_banner.hide()
         if not keep_manual_preview and self.tutorial_banner.isVisible():
@@ -1528,6 +1539,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             and not info.is_minimized
             and self._is_poe2_active_foreground()
             and not self.passive_canvas.isVisible()
+            and not self.gem_cutting_overlay.isVisible()
             and self.quest_arrow.has_active_quest_marker()
         )
         if should_show and info is not None:
@@ -1549,6 +1561,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             or info.is_minimized
             or not self._is_poe2_active_foreground()
             or self.passive_canvas.isVisible()
+            or self.gem_cutting_overlay.isVisible()
         ):
             if self.quest_arrow.isVisible():
                 self.quest_arrow.hide()
@@ -1562,6 +1575,53 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if bgr is not None:
             self.quest_arrow.update_minimap_frame(bgr)
             self._sync_quest_arrow()
+
+    def _poll_gem_cutting_panel(self) -> None:
+        """300ms 주기로 POE2 젬 가공 창을 물리 캡처 감지해 추천 활 스킬젬 하이라이트를 표시합니다."""
+        info = self._last_poe_rect
+        if (
+            not self.guide_active
+            or info is None
+            or info.is_minimized
+            or not self._is_poe2_active_foreground()
+            or self.passive_canvas.isVisible()
+        ):
+            self._gem_cutting_miss_streak = 0
+            if self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.hide()
+            return
+
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cw = crect[2] - crect[0]
+        ch = crect[3] - crect[1]
+        if cw < 300 or ch < 250:
+            return
+
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
+        if bgr is None:
+            return
+
+        bh, bw = bgr.shape[:2]
+        panel = detect_gem_cutting_panel(bgr)
+        if panel is not None:
+            self._gem_cutting_miss_streak = 0
+            px, py, pw, ph = panel
+            sx = float(cw) / float(bw) if bw > 0 else 1.0
+            sy = float(ch) / float(bh) if bh > 0 else 1.0
+            phys_x = int(round(crect[0] + px * sx))
+            phys_y = int(round(crect[1] + py * sy))
+            phys_w = int(round(pw * sx))
+            phys_h = int(round(ph * sy))
+            self.gem_cutting_overlay.set_level(self.current_level)
+            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h)
+            if not self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.show()
+            if self.quest_arrow.isVisible():
+                self.quest_arrow.hide()
+        else:
+            self._gem_cutting_miss_streak += 1
+            if self._gem_cutting_miss_streak >= 2 and self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.hide()
 
     def _sync_status_pill(self) -> None:
         if (
@@ -2382,6 +2442,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.tutorial_banner.close()
         self.status_pill.close()
         self.quest_arrow.close()
+        self.gem_cutting_overlay.close()
         self.dubbing_engine.stop()
         self.close()
         QtWidgets.QApplication.quit()
@@ -2398,5 +2459,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.tutorial_banner.close()
         self.status_pill.close()
         self.quest_arrow.close()
+        self.gem_cutting_overlay.close()
         self.dubbing_engine.stop()
         super().closeEvent(event)
