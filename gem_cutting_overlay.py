@@ -93,6 +93,64 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
     return out
 
 
+def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
+    """현재 캐릭터 레벨에 맞춰 「젬 가공 - 보조 젬」 창 하단에 표시할 추천 보조 젬 가이드를 반환합니다."""
+    lv = max(1, int(level or 1))
+    if lv <= 30:
+        return [
+            {
+                "skill": "번개 화살",
+                "supports": ["빠른 공격 I", "무술 속도", "분산 사격", "번개 주입"],
+                "color": "#5FD3FF",
+            },
+            {
+                "skill": "피뢰침",
+                "supports": ["과충전", "원소 집중", "빠른 공격 I"],
+                "color": "#FFE28A",
+            },
+        ]
+    return [
+        {
+            "skill": "얼음 화살",
+            "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중"],
+            "color": "#5FD3FF",
+        },
+        {
+            "skill": "얼음의 전령",
+            "supports": ["물기", "원시 무장", "치명타 피해"],
+            "color": "#75FFD6",
+        },
+    ]
+
+
+def detect_gem_cutting_mode(
+    bgr: Optional[np.ndarray],
+    panel_rect: Optional[Tuple[int, int, int, int]],
+) -> str:
+    """감지된 「젬 가공」 창이 'skill'(스킬 젬 7행)인지 'support'(보조 젬 5행+상단 3탭)인지 판별합니다."""
+    if bgr is None or panel_rect is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return "skill"
+    h, w = bgr.shape[:2]
+    px, py, pw, ph = panel_rect
+    bx0 = max(0, min(w - 1, px + int(pw * 0.015)))
+    bx1 = max(bx0 + 2, min(w, px + int(pw * 0.080)))
+    by0 = max(0, min(h - 1, py + int(ph * 0.70)))
+    by1 = max(by0 + 2, min(h, py + int(ph * 0.92)))
+    roi = bgr[by0:by1, bx0:bx1]
+    if roi.size == 0:
+        return "skill"
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    gold_soft = cv2.inRange(
+        hsv,
+        np.array([12, 48, 50], dtype=np.uint8),
+        np.array([38, 255, 255], dtype=np.uint8),
+    )
+    bot_gold = int((gold_soft > 0).sum())
+    # 스킬 젬 창은 6·7행(XI, XIII) 로마 숫자 배지가 있어 1,000+ 픽셀 존재, 보조 젬 창은 빈 공간(0 픽셀)
+    min_px = max(20, int(pw * ph * 0.00015))
+    return "skill" if bot_gold >= min_px else "support"
+
+
 def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, int, int]]:
     """POE2 화면에서 「젬 가공」 창이 열려 있는지 ~5ms 만에 감지하고 우측 그리드 사각형 (x, y, w, h)을 반환합니다.
 
@@ -130,6 +188,17 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
     if gw < int(w * 0.25) or gw > int(w * 0.82):
         return None
 
+    # 필수 조건: 좌측 무기 카테고리 패널 여유 공간 존재 (gx0 >= 12% w)
+    if gx0 < int(w * 0.12):
+        return None
+
+    # 필수 조건(전체 화면 w/h >= 1.4): 젬 가공 창은 화면 중앙 영역(중심 x: 0.35~0.72)에 위치
+    # (좌측 끝 소셜/캐릭터 창이나 우측 끝 인벤토리 창 오탐 100% 차단!)
+    if (float(w) / float(h)) >= 1.4:
+        grid_cx_norm = (gx0 + gx1) / (2.0 * float(w))
+        if not (0.35 <= grid_cx_norm <= 0.72):
+            return None
+
     # 2) 상단 황금 가로 테두리 검출 (gx0..gx1 범위 내 y < 0.22*h)
     top_band = (gold[: int(h * 0.22), gx0:gx1] > 0).sum(axis=1)
     top_rows = np.where(top_band >= int(gw * 0.42))[0]
@@ -147,8 +216,8 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
     if gh < 120:
         return None
 
-    # 3) 오탐 방지 3중 시그니처 검증:
-    # (A) 좌측 로마숫자 배지(I, III, V, VII, IX, XI, XIII) 7개 중 최소 5개 존재
+    # 3) 오탐 방지 4중 필수(AND) 시그니처 검증:
+    # (A) 좌측 로마숫자 배지(스킬 7행 I~XIII 또는 보조 5행 I~V) 클러스터가 최소 4개 이상 존재
     badge_x0 = gx0 + max(4, int(gw * 0.015))
     badge_x1 = gx0 + max(12, int(gw * 0.080))
     gold_soft = cv2.inRange(
@@ -156,27 +225,43 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
         np.array([12, 48, 50], dtype=np.uint8),
         np.array([38, 255, 255], dtype=np.uint8),
     )
-    badge_hits = 0
-    for row_idx in range(7):
-        ry0 = int(gh * (ROW_TOP_START + row_idx * ROW_PITCH))
-        ry1 = min(gh, int(gh * (ROW_TOP_START + row_idx * ROW_PITCH + 0.055)))
-        if ry1 > ry0 and int((gold_soft[ry0:ry1, :] > 0).sum()) >= max(8, int(gw * gh * 0.00004)):
-            badge_hits += 1
-    if badge_hits < 5:
+    prof = (gold_soft > 0).sum(axis=1)
+    badge_clusters = 0
+    in_c = False
+    c_start = 0
+    for y_i in range(len(prof)):
+        if prof[y_i] >= 5 and not in_c:
+            c_start = y_i
+            in_c = True
+        elif prof[y_i] < 5 and in_c:
+            if y_i - c_start >= 5:
+                badge_clusters += 1
+            in_c = False
+    if in_c and (len(prof) - c_start) >= 5:
+        badge_clusters += 1
+    if badge_clusters < 4:
         return None
 
-    # (B) 우측 외곽 보라색 수정 장식 또는 우상단 붉은 닫기(X) 버튼 확인
+    # (B) 필수(AND) 조건: 우측 하단(y: 48~96%) 외곽 보라색 수정(크리스탈) 장식 존재!
+    # (소셜/인벤토리/상점/캐릭터/스킬(G) 등 다른 모든 UI에는 보라색 수정이 없으므로 오탐 100% 차단!)
     rx0 = gx1
     rx1 = min(w, gx1 + max(12, int(gw * 0.12)))
-    purple_ok = False
-    if rx1 > rx0:
-        purple = cv2.inRange(
-            hsv[gy0:gy1, rx0:rx1],
-            np.array([115, 45, 55], dtype=np.uint8),
-            np.array([162, 255, 255], dtype=np.uint8),
-        )
-        purple_ok = int((purple > 0).sum()) >= max(25, int(gw * gh * 0.0005))
+    py0 = gy0 + int(gh * 0.48)
+    py1 = min(h, gy0 + int(gh * 0.96))
+    if rx1 <= rx0 or py1 <= py0:
+        return None
+    purple_roi = hsv[py0:py1, rx0:rx1]
+    purple = cv2.inRange(
+        purple_roi,
+        np.array([115, 48, 55], dtype=np.uint8),
+        np.array([162, 255, 255], dtype=np.uint8),
+    )
+    purple_cnt = int((purple > 0).sum())
+    purple_ratio = float(purple_cnt) / float(max(1, purple_roi.shape[0] * purple_roi.shape[1]))
+    if purple_cnt < 40 or purple_ratio < 0.025:
+        return None
 
+    # (C) 필수(AND) 조건: 우상단 붉은 닫기(X) 버튼 존재
     cx0 = max(0, gx1 - int(gw * 0.06))
     cx1 = min(w, gx1 + int(gw * 0.03))
     cy0 = max(0, gy0 - int(gh * 0.05))
@@ -187,11 +272,10 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
         red1 = cv2.inRange(sub_hsv, np.array([0, 90, 70], dtype=np.uint8), np.array([12, 255, 255], dtype=np.uint8))
         red2 = cv2.inRange(sub_hsv, np.array([168, 90, 70], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
         red_ok = int(((red1 | red2) > 0).sum()) >= 8
-
-    if not (purple_ok or red_ok):
+    if not red_ok:
         return None
 
-    # (C) 패널 내부는 어두운 다크 UI 배경 (평균 밝기 12~95)
+    # (D) 패널 내부는 어두운 다크 UI 배경 (평균 밝기 12~95)
     interior_gray = cv2.cvtColor(work[gy0:gy1, gx0:gx1], cv2.COLOR_BGR2GRAY)
     mean_v = float(np.mean(interior_gray))
     if not (12.0 <= mean_v <= 95.0):
@@ -224,7 +308,9 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._level: int = 1
+        self._mode: str = "skill"  # "skill" | "support"
         self._items: List[Dict[str, Any]] = get_recommended_bow_gems(1)
+        self._support_guides: List[Dict[str, Any]] = get_recommended_support_gems(1)
         self._pulse_phase: float = 0.0
 
         self._pulse_timer = QtCore.QTimer(self)
@@ -241,6 +327,13 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         if lv != self._level or not self._items:
             self._level = lv
             self._items = get_recommended_bow_gems(lv)
+            self._support_guides = get_recommended_support_gems(lv)
+            self.update()
+
+    def set_mode(self, mode: str) -> None:
+        norm = "support" if str(mode).lower() == "support" else "skill"
+        if norm != self._mode:
+            self._mode = norm
             self.update()
 
     def sync_to_panel_rect(
@@ -275,6 +368,10 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         w = float(self.width())
         h = float(self.height())
         if w < 50 or h < 50:
+            return
+
+        if self._mode == "support":
+            self._paint_support_guide(painter, w, h)
             return
 
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
@@ -316,3 +413,33 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             painter.drawRoundedRect(badge_rect, 4.0, 4.0)
             painter.setPen(text_c)
             painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge)
+
+    def _paint_support_guide(self, painter: QtGui.QPainter, w: float, h: float) -> None:
+        """보조 젬 창 하단 빈 공간(y: 74~95%)에 5행 보조 젬을 가리지 않는 추천 보조 젬 가이드 패널 렌더링."""
+        pad_x = w * 0.04
+        panel_rect = QtCore.QRectF(pad_x, h * 0.74, w - pad_x * 2.0, h * 0.21)
+
+        painter.setBrush(QtGui.QColor(10, 16, 26, 228))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.8))
+        painter.drawRoundedRect(panel_rect, 10.0, 10.0)
+
+        stage_txt = "초반 번개 구간" if self._level <= 30 else "아이스샷 전환·엔드게임"
+        title = f"💎 추천 보조 젬 가이드 (Lv.{self._level} · {stage_txt})"
+        font_hdr = QtGui.QFont("Malgun Gothic", 11, QtGui.QFont.Weight.Bold)
+        painter.setFont(font_hdr)
+        painter.setPen(QtGui.QColor("#FFE28A"))
+        hdr_rect = QtCore.QRectF(panel_rect.left() + 14, panel_rect.top() + 10, panel_rect.width() - 28, 22)
+        painter.drawText(hdr_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, title)
+
+        font_row = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        painter.setFont(font_row)
+        y_cur = hdr_rect.bottom() + 8.0
+        row_h = max(24.0, (panel_rect.bottom() - y_cur - 10.0) / max(1, len(self._support_guides)))
+        for g in self._support_guides:
+            skill_name = str(g["skill"])
+            sups = "  ·  ".join(str(s) for s in g["supports"])
+            line_txt = f"▸ [{skill_name}]  {sups}"
+            r_rect = QtCore.QRectF(panel_rect.left() + 16, y_cur, panel_rect.width() - 32, row_h)
+            painter.setPen(QtGui.QColor(g["color"]))
+            painter.drawText(r_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, line_txt)
+            y_cur += row_h

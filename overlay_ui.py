@@ -30,7 +30,11 @@ from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
-from gem_cutting_overlay import GemCuttingOverlay, detect_gem_cutting_panel
+from gem_cutting_overlay import (
+    GemCuttingOverlay,
+    detect_gem_cutting_mode,
+    detect_gem_cutting_panel,
+)
 from quest_arrow import QuestFootArrowOverlay
 import updater
 from win_utils import (
@@ -1026,6 +1030,68 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         eq_lay.addLayout(self.equipped_grid)
         c_lay.addWidget(eq_card)
 
+        # 부위별 추천 장비 세팅 가이드라인 카드 (데드아이 아이스샷)
+        guide_card = QtWidgets.QFrame()
+        guide_card.setProperty("class", "Card")
+        g_lay = QtWidgets.QVBoxLayout(guide_card)
+        g_lay.setContentsMargins(14, 12, 14, 12)
+        g_lay.setSpacing(8)
+
+        g_hdr = QtWidgets.QLabel("📖 부위별 추천 장비 세팅 가이드라인 (데드아이 아이스샷)")
+        g_hdr.setProperty("class", "SectionTitle")
+        g_lay.addWidget(g_hdr)
+
+        guide_rows = [
+            (
+                "🏹 활 (Bow)",
+                "Lv.11 감시자 활 → Lv.28+ 이중 시위 활 → 쌍둥이 활 · 핵심: "
+                "<span style='color:#38BDF8; font-weight:bold;'>물리 피해% + 물리/원소 깡딜 + 공속 + 치명타 + 투사체 레벨</span>",
+            ),
+            (
+                "🎯 화살통 (Quiver)",
+                "<span style='color:#38BDF8; font-weight:bold;'>투사체 스킬 레벨 +1~2 · 공속 · 깡딜 · 활 피해 · 치명타</span>",
+            ),
+            (
+                "👢 장화 (Boots)",
+                "<span style='color:#E0B05C; font-weight:bold;'>이동 속도 20~35% 1순위 필수!</span> · 최대 생명력 · 원소 저항",
+            ),
+            (
+                "🛡 갑옷 (Body Armour)",
+                "회피/에쉴 · <span style='color:#E0B05C; font-weight:bold;'>정신력(Spirit) +30~60</span> · 최대 생명력 · 원소 저항 2줄+",
+            ),
+            (
+                "🪖 투구 · 장갑",
+                "투구(<span style='color:#CBD5E1;'>생명력·저항·회피/에쉴</span>) / "
+                "장갑(<span style='color:#38BDF8;'>공속·깡딜·생명력·저항</span>)",
+            ),
+            (
+                "💍 목걸이 · 반지 · 허리띠",
+                "목걸이(<span style='color:#E0B05C;'>정신력·투사체 레벨·능력치</span>) / "
+                "반지(<span style='color:#38BDF8;'>깡딜·생명력·저항 75%·마나 흡수</span>) / "
+                "허리띠(<span style='color:#CBD5E1;'>생명력·저항·부적 슬롯</span>)",
+            ),
+        ]
+        for slot_title, slot_desc in guide_rows:
+            row_lbl = QtWidgets.QLabel(
+                f"<b style='color:#F3DC9B;'>{slot_title}</b>  "
+                f"<span style='color:#E2E8F0;'>{slot_desc}</span>"
+            )
+            row_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+            row_lbl.setWordWrap(True)
+            row_lbl.setStyleSheet("font-size: 12px; padding: 2px 0px;")
+            g_lay.addWidget(row_lbl)
+
+        self.lbl_gear_priority_tip = QtWidgets.QLabel(
+            "⚡ 교체 우선순위: 딜 부족 → 활·화살통·반지 깡딜 / 생존 부족 → 원소 저항 75%·장화 이속·생명력"
+        )
+        self.lbl_gear_priority_tip.setWordWrap(True)
+        self.lbl_gear_priority_tip.setStyleSheet(
+            "background-color: #112333; color: #7DD3FC; border: 1px solid #1E4968; "
+            "border-radius: 6px; padding: 7px 10px; font-size: 12px; font-weight: bold;"
+        )
+        g_lay.addWidget(self.lbl_gear_priority_tip)
+        c_lay.addWidget(guide_card)
+
         c_lay.addStretch(1)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
@@ -1613,6 +1679,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             phys_w = int(round(pw * sx))
             phys_h = int(round(ph * sy))
             self.gem_cutting_overlay.set_level(self.current_level)
+            self.gem_cutting_overlay.set_mode(detect_gem_cutting_mode(bgr, panel))
             self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h)
             if not self.gem_cutting_overlay.isVisible():
                 self.gem_cutting_overlay.show()
