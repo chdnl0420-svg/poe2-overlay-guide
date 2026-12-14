@@ -171,6 +171,44 @@ def compute_frame_diff(prev_gray: Any, curr_gray: Any) -> float:
         return 999.0
 
 
+def detect_camera_motion(
+    prev_gray: Any,
+    curr_gray: Any,
+    quad_threshold: float = 2.4,
+    min_changed_quads: int = 3,
+) -> bool:
+    """중앙 패시브 영역을 4사분면(2x2)으로 나누어 '실제 카메라 이동(패닝·줌)'만 판별합니다.
+
+    - 마우스 커서 이동 / 노드 설명 툴팁 팝업: 1~2개 사분면만 변화 -> False (깜빡임 차단!)
+    - 배경 미세 안개·노드 반짝임: 사분면별 변화량 미달 -> False (깜빡임 차단!)
+    - 실제 드래그·가장자리 스크롤·휠 줌: 최소 3개 이상 사분면 동시 변화 -> True (즉시 숨김 + 재잠금!)
+    """
+    if prev_gray is None or curr_gray is None:
+        return True
+    try:
+        import numpy as np
+
+        a = np.asarray(prev_gray, dtype=np.float32)
+        b = np.asarray(curr_gray, dtype=np.float32)
+        if a.shape != b.shape or a.ndim != 2 or a.shape[0] < 4 or a.shape[1] < 4:
+            return True
+        mh = a.shape[0] // 2
+        mw = a.shape[1] // 2
+        quads = (
+            (a[:mh, :mw], b[:mh, :mw]),
+            (a[:mh, mw:], b[:mh, mw:]),
+            (a[mh:, :mw], b[mh:, :mw]),
+            (a[mh:, mw:], b[mh:, mw:]),
+        )
+        changed = 0
+        for qa, qb in quads:
+            if compute_frame_diff(qa, qb) > quad_threshold:
+                changed += 1
+        return changed >= int(min_changed_quads)
+    except Exception:
+        return True
+
+
 def compute_edge_scroll_delta(
     cursor_x: float,
     cursor_y: float,
@@ -1075,7 +1113,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._pulse_phase = (self._pulse_phase + 0.16) % (2.0 * math.pi)
             self.update()
 
-    def _mark_moving(self, settle_ms: int = 90) -> None:
+    def _mark_moving(self, settle_ms: int = 80) -> None:
         """화면 이동·스크롤·줌 감지 시 구 잠금 좌표를 즉시 지우고 정지 안정화 타이머를 리셋합니다."""
         was_moving = self._is_moving
         had_lock = self._last_vision_tf is not None
@@ -1216,23 +1254,25 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         else:
             self._wheel_listener.drain()
 
-        # 2) 경량 프레임 차분 체크 (60ms 주기 — 연속 프레임 변화 + 마지막 잠금 기준 프레임 대비 누적 이동 모두 감지!)
+        # 2) 4사분면 동시 변화 판정 (60ms 주기 — 커서/노드 툴팁/미세 반짝임 깜빡임 100% 차단, 실제 카메라 이동만 감지!)
         if not moving_detected and (now - self._last_diff_check_ts) >= 0.06:
             self._last_diff_check_ts = now
             poe = self._last_poe_rect
             if poe is not None and not poe.is_minimized:
                 curr_gray = self._capture_small_gray(poe)
                 if curr_gray is not None:
+                    # 잠금 유지 중에는 미세 반짝임에 덜 민감하도록 히스테리시스 임계값 적용
+                    q_th = 3.0 if self._last_vision_tf is not None else 2.2
                     if self._last_small_gray is not None:
-                        if compute_frame_diff(self._last_small_gray, curr_gray) > self._frame_diff_threshold:
+                        if detect_camera_motion(self._last_small_gray, curr_gray, quad_threshold=q_th, min_changed_quads=3):
                             moving_detected = True
                     if not moving_detected and self._locked_thumb is not None:
-                        if compute_frame_diff(self._locked_thumb, curr_gray) > self._frame_diff_threshold:
+                        if detect_camera_motion(self._locked_thumb, curr_gray, quad_threshold=q_th, min_changed_quads=3):
                             moving_detected = True
                     self._last_small_gray = curr_gray
 
         if moving_detected:
-            self._mark_moving(settle_ms=90)
+            self._mark_moving(settle_ms=80)
 
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:

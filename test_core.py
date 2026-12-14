@@ -18,6 +18,7 @@ from passive_canvas import (
     apply_cursor_zoom,
     compute_edge_scroll_delta,
     compute_frame_diff,
+    detect_camera_motion,
     is_point_on_passive_node,
     learn_zoom_factor,
     load_passive_tree_layout,
@@ -593,6 +594,36 @@ Adds 28 to 55 Cold Damage
         bgr = capture_rect_physical_bgr(0, 0, 160, 90, max_width=160)
         self.assertIsNotNone(bgr)
         self.assertEqual(bgr.shape, (90, 160, 3))
+
+    def test_detect_camera_motion_4_quadrants_blocks_tooltip_and_noise_but_catches_pan(self) -> None:
+        import cv2
+        import numpy as np
+
+        shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797232734977_0d00e198.jpg"
+        )
+        if not shot.is_file():
+            self.skipTest("실제 POE2 테스트 스크린샷 없음")
+        img = cv2.imread(str(shot))
+        h, w = img.shape[:2]
+        g_base = PassiveTreeOverlayCanvas._bgr_to_small_gray(img)
+
+        # 1) 노드 설명 툴팁 팝업(화면 면적 ~15% 크기)이 1~2개 사분면에 떠도 카메라 이동 아님(False)!
+        with_tooltip = img.copy()
+        with_tooltip[int(h * 0.16) : int(h * 0.44), int(w * 0.56) : int(w * 0.84)] = (235, 225, 210)
+        g_tooltip = PassiveTreeOverlayCanvas._bgr_to_small_gray(with_tooltip)
+        self.assertFalse(detect_camera_motion(g_base, g_tooltip, quad_threshold=3.0, min_changed_quads=3))
+
+        # 2) 배경 안개·노드 반짝임 수준의 미세 노이즈(±4)에도 카메라 이동 아님(False)!
+        rng = np.random.default_rng(42)
+        noisy = np.clip(img.astype(np.int16) + rng.integers(-4, 5, size=img.shape), 0, 255).astype(np.uint8)
+        g_noisy = PassiveTreeOverlayCanvas._bgr_to_small_gray(noisy)
+        self.assertFalse(detect_camera_motion(g_base, g_noisy, quad_threshold=3.0, min_changed_quads=3))
+
+        # 3) 실제 20px 전체 화면 이동 시에는 3개 이상 사분면 동시 변화 -> 카메라 이동 감지(True)!
+        shifted = np.roll(img, 20, axis=1)
+        g_shifted = PassiveTreeOverlayCanvas._bgr_to_small_gray(shifted)
+        self.assertTrue(detect_camera_motion(g_base, g_shifted, quad_threshold=3.0, min_changed_quads=3))
 
 
 if __name__ == "__main__":

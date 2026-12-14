@@ -1959,7 +1959,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._passive_miss_streak += 1
             self._passive_hit_streak = 0
             if (
-                self._passive_miss_streak >= 2
+                self._passive_miss_streak >= 3
                 and self._passive_auto_opened
                 and not self._passive_manual_open
                 and self.passive_canvas.isVisible()
