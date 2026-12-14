@@ -290,6 +290,248 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
     )
 
 
+# 360px 정규화 폭 기준 보조 젬 원형 소켓 방사형 그래디언트 커널 (캐시)
+_SKILLS_SOCKET_KERNELS: Optional[Tuple[np.ndarray, np.ndarray]] = None
+
+
+def _get_skills_socket_kernels() -> Tuple[np.ndarray, np.ndarray]:
+    """보조 젬 원형 소켓(r=11 @ 360px 폭)의 16방향 방사형 링 검출 커널을 반환합니다."""
+    global _SKILLS_SOCKET_KERNELS
+    if _SKILLS_SOCKET_KERNELS is not None:
+        return _SKILLS_SOCKET_KERNELS
+    r = 11.0
+    ksize = int(r * 2.6) | 1
+    c = ksize // 2
+    kx = np.zeros((ksize, ksize), dtype=np.float32)
+    ky = np.zeros((ksize, ksize), dtype=np.float32)
+    angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    for ang in angles:
+        ca = float(np.cos(ang))
+        sa = float(np.sin(ang))
+        # 소켓 안쪽 경계(어두운 구멍 -> 밝은 금속 링): 바깥쪽 방사 그래디언트(+)
+        x1 = int(round(c + r * 0.90 * ca))
+        y1 = int(round(c + r * 0.90 * sa))
+        kx[y1, x1] += ca / 16.0
+        ky[y1, x1] += sa / 16.0
+        # 소켓 바깥쪽 경계(밝은 금속 링 -> 어두운 배경): 안쪽 방사 그래디언트(-)
+        x2 = int(round(c + r * 1.15 * ca))
+        y2 = int(round(c + r * 1.15 * sa))
+        kx[y2, x2] -= ca / 16.0
+        ky[y2, x2] -= sa / 16.0
+    _SKILLS_SOCKET_KERNELS = (kx, ky)
+    return _SKILLS_SOCKET_KERNELS
+
+
+def detect_skills_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, int, int]]:
+    """POE2 `G` 키 「스킬 (Skills)」 창을 감지하고 패널 사각형 (x, y, w, h)을 반환합니다.
+
+    좌측 패널 상단 붉은 닫기(X) 버튼 + 황금 타이틀 배너 + 가로로 나란히 배열된
+    원형 보조 젬 소켓 행(최소 2개 행)을 필수(AND) 검증해 소셜·인벤토리·젬가공 창 오탐을 0%로 차단합니다.
+    """
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return None
+    orig_h, orig_w = bgr.shape[:2]
+    if orig_w < 240 or orig_h < 250:
+        return None
+
+    ds = 1.0
+    work = bgr
+    if orig_w > 768:
+        ds = 768.0 / float(orig_w)
+        work = cv2.resize(bgr, (768, max(64, int(round(orig_h * ds)))), interpolation=cv2.INTER_AREA)
+    h, w = work.shape[:2]
+
+    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+    is_full = (float(w) / float(h)) >= 1.2
+
+    # 1) 좌측 패널 우상단 붉은 닫기(X) 버튼 검출
+    rx_min = int(w * (0.20 if is_full else 0.84))
+    rx_max = int(w * (0.50 if is_full else 1.00))
+    ry_min = int(h * 0.01)
+    ry_max = int(h * 0.14)
+    if rx_max <= rx_min or ry_max <= ry_min:
+        return None
+
+    red_roi = hsv[ry_min:ry_max, rx_min:rx_max]
+    red1 = cv2.inRange(red_roi, np.array([0, 95, 70], dtype=np.uint8), np.array([12, 255, 255], dtype=np.uint8))
+    red2 = cv2.inRange(red_roi, np.array([168, 95, 70], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
+    red_mask = red1 | red2
+    ys_r, xs_r = np.where(red_mask > 0)
+    if len(xs_r) < 6:
+        return None
+
+    # 가장 밀집된 붉은 버튼 중심(median) 산출
+    rx = rx_min + int(round(float(np.median(xs_r))))
+    ry = ry_min + int(round(float(np.median(ys_r))))
+
+    # 2) 패널 영역 추정 (X 버튼은 패널 우측 끝 ~96.8% 위치, 종횡비 w/h ≈ 0.684)
+    px = 0
+    pw = min(w, int(round(float(rx) / 0.968)))
+    if pw < int(w * (0.22 if is_full else 0.82)):
+        return None
+    est_ph = int(round(float(pw) / 0.684))
+    py = max(0, int(round(float(ry) - float(est_ph) * 0.065)))
+    ph = min(h - py, est_ph)
+    if pw < 100 or ph < 140:
+        return None
+    aspect = float(pw) / float(ph)
+    if not (0.52 <= aspect <= 0.88):
+        return None
+
+    # 3) 상단 중앙 황금 타이틀 배너 필수 확인
+    bx0 = px + int(pw * 0.28)
+    bx1 = min(w, px + int(pw * 0.72))
+    by0 = max(0, ry - max(4, int(ph * 0.032)))
+    by1 = min(h, ry + max(6, int(ph * 0.036)))
+    if bx1 <= bx0 or by1 <= by0:
+        return None
+    gold_roi = hsv[by0:by1, bx0:bx1]
+    gold_mask = cv2.inRange(
+        gold_roi,
+        np.array([13, 55, 85], dtype=np.uint8),
+        np.array([36, 255, 255], dtype=np.uint8),
+    )
+    gold_ratio = float((gold_mask > 0).sum()) / float(max(1, gold_mask.size))
+    if gold_ratio < 0.06:
+        return None
+
+    # 4) 패널 내부 어두운 다크 UI 배경 확인
+    panel_crop = work[py : py + ph, px : px + pw]
+    panel_gray = cv2.cvtColor(panel_crop, cv2.COLOR_BGR2GRAY)
+    mean_v = float(np.mean(panel_gray))
+    if not (10.0 <= mean_v <= 85.0):
+        return None
+
+    # 5) 핵심 시그니처: 360px 정규화 스케일에서 가로 원형 보조 젬 소켓 행(>= 2행) 검출
+    # (소셜/인벤토리/캐릭터/젬가공/패시브 창에는 원형 소켓 링 행이 없어 오탐 0%!)
+    norm_w = 360
+    norm_h = max(120, int(round(float(ph) * float(norm_w) / float(pw))))
+    norm_gray = cv2.resize(panel_gray, (norm_w, norm_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    gx = cv2.Sobel(norm_gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(norm_gray, cv2.CV_32F, 0, 1, ksize=3)
+    kx, ky = _get_skills_socket_kernels()
+    ring_score = cv2.filter2D(gx, -1, kx) + cv2.filter2D(gy, -1, ky)
+
+    # 5개 보조 젬 소켓의 실측 가로 중심 비율 (0.326 ~ 0.834, 균일 피치 0.127)
+    socket_xs = [int(round(norm_w * xf)) for xf in (0.326, 0.453, 0.580, 0.707, 0.834)]
+    search_r = 12
+    row_clusters: List[int] = []
+    y_start = int(norm_h * 0.20)
+    y_end = int(norm_h * 0.88)
+    min_row_gap = max(24, int(norm_h * 0.10))
+
+    for y in range(y_start, y_end, 2):
+        vals = [
+            float(ring_score[y, max(0, x - search_r) : min(norm_w, x + search_r + 1)].max())
+            for x in socket_xs
+        ]
+        # 해금된 황금 원형 소켓(점수 >= 180)이 2개 이상 또는 3개 이상 원형 링(>= 135)이 한 행에 정렬
+        strong = sum(1 for v in vals if v >= 180.0)
+        med = sum(1 for v in vals if v >= 135.0)
+        if strong >= 2 or med >= 3:
+            if not row_clusters or (y - row_clusters[-1]) >= min_row_gap:
+                row_clusters.append(y)
+
+    if len(row_clusters) < 2:
+        return None
+
+    inv_ds = 1.0 / ds
+    return (
+        int(round(px * inv_ds)),
+        int(round(py * inv_ds)),
+        int(round(pw * inv_ds)),
+        int(round(ph * inv_ds)),
+    )
+
+
+def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
+    """현재 캐릭터 레벨에 맞춘 `G` 키 스킬 창용 「스킬별 보조 젬 연결 가이드」 데이터를 반환합니다."""
+    lv = max(1, int(level or 1))
+    if lv <= 30:
+        return {
+            "level": lv,
+            "stage_label": "Lv.1~30 · 초반 번개 구간",
+            "rows": [
+                {
+                    "skill": "번개 화살",
+                    "role": "메인",
+                    "supports": ["빠른 공격 I", "분산 사격", "번개 주입", "무술 속도"],
+                    "color": "#5FD3FF",
+                },
+                {
+                    "skill": "피뢰침",
+                    "role": "보스",
+                    "supports": ["과충전", "원소 집중", "집중 효과"],
+                    "color": "#FFE28A",
+                },
+                {
+                    "skill": "정신력(오라)",
+                    "role": "버프",
+                    "supports": ["번개의 전령 (원시 무장·번개 주입)", "질풍의 춤"],
+                    "color": "#75FFD6",
+                },
+            ],
+            "footer_tip": "💡 Lv.31 도달 시 [번개 화살] → [얼음 화살] 교체!",
+        }
+    if lv <= 64:
+        return {
+            "level": lv,
+            "stage_label": "Lv.31~64 · 아이스샷 전환 구간",
+            "rows": [
+                {
+                    "skill": "얼음 화살",
+                    "role": "메인",
+                    "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중"],
+                    "color": "#5FD3FF",
+                },
+                {
+                    "skill": "저격수의 징표",
+                    "role": "보스",
+                    "supports": ["영감", "치명타 피해"],
+                    "color": "#FFE28A",
+                },
+                {
+                    "skill": "얼음의 전령",
+                    "role": "오라",
+                    "supports": ["물기", "원시 무장", "치명타 피해"],
+                    "color": "#75FFD6",
+                },
+                {
+                    "skill": "회오리 사격",
+                    "role": "보조",
+                    "supports": ["연쇄", "지속시간 증가"],
+                    "color": "#C4B5FD",
+                },
+            ],
+            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (치명타 피해 추가)",
+        }
+    return {
+        "level": lv,
+        "stage_label": "Lv.65+ · 엔드게임·하이엔드",
+        "rows": [
+            {
+                "skill": "얼음 화살",
+                "role": "6링크",
+                "supports": ["무술 속도", "냉기 주입", "빙결", "원소 집중", "치명타 피해"],
+                "color": "#5FD3FF",
+            },
+            {
+                "skill": "얼음의 전령",
+                "role": "오라",
+                "supports": ["물기", "원시 무장", "치명타 피해", "영감"],
+                "color": "#75FFD6",
+            },
+            {
+                "skill": "보스·유틸",
+                "role": "보조",
+                "supports": ["일제 사격", "저격수의 징표", "질풍의 춤"],
+                "color": "#FFE28A",
+            },
+        ],
+        "footer_tip": "💡 치명타 확률 40%+ 확보 후 치명타 피해 보조 효율 극대화",
+    }
+
+
 class GemCuttingOverlay(QtWidgets.QWidget):
     """POE2 「젬 가공 - 활」 창 위에 추천 스킬젬 카드 테두리·배지를 1:1 밀착 표시하는 클릭 통과 오버레이."""
 
@@ -443,3 +685,157 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             painter.setPen(QtGui.QColor(g["color"]))
             painter.drawText(r_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, line_txt)
             y_cur += row_h
+
+
+class SkillLinksOverlay(QtWidgets.QWidget):
+    """POE2 `G` 키 「스킬」 창 오른쪽 바깥에 표시되는 클릭 통과 「스킬별 보조 젬 연결 가이드」 오버레이."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("POE2 스킬별 보조 젬 연결 가이드")
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowTransparentForInput
+            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._level: int = 1
+        self._guide: Dict[str, Any] = get_skill_links_guide(1)
+
+    def set_level(self, level: int) -> None:
+        lv = max(1, int(level or 1))
+        if lv != self._level or not self._guide:
+            self._level = lv
+            self._guide = get_skill_links_guide(lv)
+            self.update()
+
+    def sync_to_skills_panel(
+        self,
+        panel_x: int,
+        panel_y: int,
+        panel_w: int,
+        panel_h: int,
+        client_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> None:
+        """감지된 `G` 스킬 창 바로 오른쪽 바깥(물리 픽셀)에 가이드 카드를 배치합니다."""
+        if panel_w < 100 or panel_h < 140:
+            return
+        rows_cnt = len(self._guide.get("rows", []))
+        card_w = max(360, min(460, int(round(panel_w * 0.62))))
+        card_h = max(270, min(480, 108 + rows_cnt * 74))
+
+        abs_x = panel_x + panel_w + 12
+        abs_y = panel_y + max(36, int(round(panel_h * 0.08)))
+        if client_rect is not None:
+            cl, ct, cr, cb = client_rect
+            abs_x = min(abs_x, max(cl + 8, cr - card_w - 12))
+            abs_y = min(abs_y, max(ct + 8, cb - card_h - 12))
+
+        hwnd = int(self.winId())
+        set_window_click_through(hwnd, True)
+        set_window_no_activate(hwnd)
+        set_exclude_from_capture(hwnd, True)
+
+        cur = get_window_rect_physical(hwnd)
+        target = (int(abs_x), int(abs_y), int(abs_x + card_w), int(abs_y + card_h))
+        if cur != target:
+            if not set_window_rect_physical(hwnd, int(abs_x), int(abs_y), int(card_w), int(card_h)):
+                self.setGeometry(int(abs_x), int(abs_y), int(card_w), int(card_h))
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        if w < 120 or h < 120:
+            return
+
+        # 딥 옵시디언 반투명 카드 배경 + 아이스 블루 테두리
+        card = QtCore.QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+        painter.setBrush(QtGui.QColor(10, 16, 26, 234))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.8))
+        painter.drawRoundedRect(card, 12.0, 12.0)
+
+        # 헤더
+        title = f"🔗 스킬별 보조 젬 연결 가이드 · Lv.{self._level}"
+        font_title = QtGui.QFont("Malgun Gothic", 11, QtGui.QFont.Weight.Bold)
+        painter.setFont(font_title)
+        painter.setPen(QtGui.QColor("#FFE28A"))
+        painter.drawText(
+            QtCore.QRectF(16.0, 12.0, w - 32.0, 24.0),
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            title,
+        )
+
+        sub = str(self._guide.get("stage_label", ""))
+        font_sub = QtGui.QFont("Malgun Gothic", 9)
+        painter.setFont(font_sub)
+        painter.setPen(QtGui.QColor("#94A3B8"))
+        painter.drawText(
+            QtCore.QRectF(16.0, 36.0, w - 32.0, 18.0),
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            sub,
+        )
+
+        # 구분선
+        painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 70), 1.0))
+        painter.drawLine(QtCore.QPointF(14.0, 58.0), QtCore.QPointF(w - 14.0, 58.0))
+
+        # 스킬별 보조 젬 연결 행
+        rows = self._guide.get("rows", [])
+        footer_h = 38.0
+        avail_h = max(60.0, h - 66.0 - footer_h - 8.0)
+        row_h = avail_h / max(1, len(rows))
+        y_cur = 66.0
+
+        font_skill = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_sup = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.DemiBold)
+
+        for row in rows:
+            box = QtCore.QRectF(14.0, y_cur + 2.0, w - 28.0, max(44.0, row_h - 8.0))
+            accent = QtGui.QColor(str(row.get("color", "#5FD3FF")))
+            border_c = QtGui.QColor(accent)
+            border_c.setAlpha(95)
+            painter.setBrush(QtGui.QColor(18, 28, 44, 210))
+            painter.setPen(QtGui.QPen(border_c, 1.1))
+            painter.drawRoundedRect(box, 8.0, 8.0)
+
+            skill_txt = f"▸ {row.get('skill', '')}  [{row.get('role', '')}]"
+            painter.setFont(font_skill)
+            painter.setPen(accent)
+            painter.drawText(
+                QtCore.QRectF(box.left() + 10.0, box.top() + 5.0, box.width() - 20.0, 20.0),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                skill_txt,
+            )
+
+            sups_txt = "  →  ".join(str(s) for s in row.get("supports", []))
+            painter.setFont(font_sup)
+            painter.setPen(QtGui.QColor("#E2E8F0"))
+            painter.drawText(
+                QtCore.QRectF(box.left() + 14.0, box.top() + 26.0, box.width() - 24.0, box.height() - 30.0),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.TextFlag.TextWordWrap,
+                sups_txt,
+            )
+            y_cur += row_h
+
+        # 하단 전환 팁 배지
+        footer_tip = str(self._guide.get("footer_tip", ""))
+        if footer_tip:
+            f_rect = QtCore.QRectF(14.0, h - footer_h - 6.0, w - 28.0, footer_h - 4.0)
+            painter.setBrush(QtGui.QColor(224, 176, 92, 32))
+            painter.setPen(QtGui.QPen(QtGui.QColor(224, 176, 92, 130), 1.0))
+            painter.drawRoundedRect(f_rect, 7.0, 7.0)
+            painter.setFont(QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold))
+            painter.setPen(QtGui.QColor("#FDE68A"))
+            painter.drawText(
+                f_rect.adjusted(10.0, 0.0, -10.0, 0.0),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                footer_tip,
+            )

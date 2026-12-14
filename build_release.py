@@ -41,7 +41,6 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "log_watcher",
     "win_utils",
     "gem_guide",
-    "quest_arrow",
     "korean_dubbing",
     "rare_trade_search",
     "gem_cutting_overlay",

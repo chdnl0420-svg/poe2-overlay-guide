@@ -12,11 +12,14 @@ import numpy as np
 from gem_cutting_overlay import (
     BOW_GEM_POSITIONS,
     GemCuttingOverlay,
+    SkillLinksOverlay,
     detect_gem_cutting_mode,
     detect_gem_cutting_panel,
+    detect_skills_panel,
     get_gem_card_rel_rect,
     get_recommended_bow_gems,
     get_recommended_support_gems,
+    get_skill_links_guide,
 )
 
 GEM_SHOT = Path(
@@ -27,6 +30,12 @@ SKILL_SHOT_2 = Path(
 )
 SUPPORT_SHOT = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797250079938_f0f190fa.jpg"
+)
+SUPPORT_SHOT_2 = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797251656055_993d4e25.jpg"
+)
+SKILLS_PANEL_SHOT = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797251666605_6d73336b.jpg"
 )
 PASSIVE_SHOT = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797232734977_0d00e198.jpg"
@@ -106,16 +115,114 @@ class TestGemCuttingOverlay(unittest.TestCase):
             self.assertIsNotNone(rect_sk)
             self.assertEqual(detect_gem_cutting_mode(bgr_sk, rect_sk), "skill")
 
-        # 2) 보조 젬 창 -> mode == "support"
-        if SUPPORT_SHOT.is_file():
-            bgr_sp = cv2.imread(str(SUPPORT_SHOT))
-            rect_sp = detect_gem_cutting_panel(bgr_sp)
-            self.assertIsNotNone(rect_sp)
-            self.assertEqual(detect_gem_cutting_mode(bgr_sp, rect_sp), "support")
+        # 2) 보조 젬 창 (기존 + 신규 스샷 단독 및 16:9 768w 축소) -> mode == "support"
+        for sp_path in (SUPPORT_SHOT, SUPPORT_SHOT_2):
+            if sp_path.is_file():
+                bgr_sp = cv2.imread(str(sp_path))
+                rect_sp = detect_gem_cutting_panel(bgr_sp)
+                self.assertIsNotNone(rect_sp, f"보조 젬 창 단독 감지 실패: {sp_path.name}")
+                self.assertEqual(detect_gem_cutting_mode(bgr_sp, rect_sp), "support")
+
+                # 16:9 전체 화면(1920x1080) 중앙 배치 + 실제 폴링과 동일한 768w 축소 검증
+                canvas = np.full((1080, 1920, 3), 22, dtype=np.uint8)
+                sh, sw = bgr_sp.shape[:2]
+                sc = min(900.0 / sh, 1020.0 / sw)
+                rz = cv2.resize(bgr_sp, (int(sw * sc), int(sh * sc)))
+                cy, cx = (1080 - rz.shape[0]) // 2, (1920 - rz.shape[1]) // 2
+                canvas[cy : cy + rz.shape[0], cx : cx + rz.shape[1]] = rz
+                ds768 = cv2.resize(canvas, (768, 432), interpolation=cv2.INTER_AREA)
+                rect_full = detect_gem_cutting_panel(ds768)
+                self.assertIsNotNone(rect_full, f"16:9 768w 보조 젬 창 감지 실패: {sp_path.name}")
+                self.assertEqual(detect_gem_cutting_mode(ds768, rect_full), "support")
 
         # 3) 레벨별 보조 젬 추천 목록 확인
         self.assertEqual(get_recommended_support_gems(10)[0]["skill"], "번개 화살")
         self.assertEqual(get_recommended_support_gems(35)[0]["skill"], "얼음 화살")
+
+    def test_detect_skills_panel_g_key_and_reject_social_zero_false_positive(self) -> None:
+        # 1) G 키 스킬 창 단독 + 16:9 좌측 배치 (768w 축소 포함) 정상 감지
+        if SKILLS_PANEL_SHOT.is_file():
+            sk = cv2.imread(str(SKILLS_PANEL_SHOT))
+            t0 = time.perf_counter()
+            rect_solo = detect_skills_panel(sk)
+            ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(rect_solo, "G 키 스킬 창 단독 감지 실패")
+            self.assertLess(ms, 40.0)
+            # 젬 가공 창으로는 오탐되지 않아야 함
+            self.assertIsNone(detect_gem_cutting_panel(sk))
+
+            # 16:9 전체 화면 좌측 배치 + 768w 축소 (실제 _poll_gem_cutting_panel 입력과 동일)
+            canvas = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+            sh, sw = sk.shape[:2]
+            sc = 1040.0 / float(sh)
+            rz = cv2.resize(sk, (int(sw * sc), int(sh * sc)))
+            canvas[0 : rz.shape[0], 0 : rz.shape[1]] = rz
+            ds768 = cv2.resize(canvas, (768, 432), interpolation=cv2.INTER_AREA)
+            rect_16_9 = detect_skills_panel(ds768)
+            self.assertIsNotNone(rect_16_9, "16:9 768w G 키 스킬 창 감지 실패")
+            px, py, pw, ph = rect_16_9
+            self.assertLess(px, 40)
+            self.assertTrue(220 <= pw <= 340, f"비정상 패널 폭: {pw}")
+
+        # 2) 소셜 창 단독 + 16:9 좌측 배치 -> 스킬 창 & 젬 가공 창 둘 다 100% None!
+        if SOCIAL_SHOT.is_file():
+            soc = cv2.imread(str(SOCIAL_SHOT))
+            self.assertIsNone(detect_skills_panel(soc), "소셜 창 단독이 스킬 창으로 오탐됨")
+            self.assertIsNone(detect_gem_cutting_panel(soc))
+
+            canvas_soc = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+            sh, sw = soc.shape[:2]
+            sc = 1040.0 / float(sh)
+            rz = cv2.resize(soc, (int(sw * sc), int(sh * sc)))
+            canvas_soc[0 : rz.shape[0], 0 : rz.shape[1]] = rz
+            ds768_soc = cv2.resize(canvas_soc, (768, 432), interpolation=cv2.INTER_AREA)
+            self.assertIsNone(detect_skills_panel(ds768_soc), "16:9 소셜 창이 스킬 창으로 오탐됨")
+            self.assertIsNone(detect_gem_cutting_panel(ds768_soc))
+
+        # 3) 패시브 트리 / 보조 젬 창 / 빈 화면 -> 스킬 창 100% None!
+        for neg_path in (PASSIVE_SHOT, SUPPORT_SHOT_2):
+            if neg_path.is_file():
+                self.assertIsNone(detect_skills_panel(cv2.imread(str(neg_path))))
+        self.assertIsNone(detect_skills_panel(np.full((432, 768, 3), 18, dtype=np.uint8)))
+
+    def test_skill_links_guide_tiers_and_overlay_gui_smoke(self) -> None:
+        g_early = get_skill_links_guide(12)
+        self.assertIn("번개", g_early["stage_label"])
+        self.assertTrue(any("번개 화살" in r["skill"] for r in g_early["rows"]))
+        self.assertTrue(any("피뢰침" in r["skill"] for r in g_early["rows"]))
+        self.assertIn("Lv.31", g_early["footer_tip"])
+
+        g_mid = get_skill_links_guide(45)
+        self.assertIn("아이스샷", g_mid["stage_label"])
+        self.assertTrue(any("얼음 화살" in r["skill"] for r in g_mid["rows"]))
+        self.assertTrue(any("얼음의 전령" in r["skill"] for r in g_mid["rows"]))
+
+        g_end = get_skill_links_guide(78)
+        self.assertIn("엔드게임", g_end["stage_label"])
+        self.assertTrue(any("얼음 화살" in r["skill"] for r in g_end["rows"]))
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtCore, QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        ov = SkillLinksOverlay()
+        try:
+            self.assertTrue(bool(ov.windowFlags() & QtCore.Qt.WindowType.WindowTransparentForInput))
+            self.assertTrue(bool(ov.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus))
+            ov.set_level(12)
+            ov.resize(390, 460)
+            ov.show()
+            ov.repaint()
+            self.assertTrue(ov.isVisible())
+            ov.set_level(45)
+            ov.repaint()
+            ov.set_level(78)
+            ov.repaint()
+            ov.hide()
+            self.assertFalse(ov.isVisible())
+        finally:
+            ov.close()
+            app.processEvents()
 
     def test_gem_cutting_overlay_gui_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
