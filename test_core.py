@@ -22,6 +22,7 @@ from passive_canvas import (
     is_point_on_passive_node,
     learn_zoom_factor,
     load_passive_tree_layout,
+    should_check_frame_diff,
     tree_to_screen,
     vision_to_canvas_transform,
 )
@@ -624,6 +625,52 @@ Adds 28 to 55 Cold Damage
         shifted = np.roll(img, 20, axis=1)
         g_shifted = PassiveTreeOverlayCanvas._bgr_to_small_gray(shifted)
         self.assertTrue(detect_camera_motion(g_base, g_shifted, quad_threshold=3.0, min_changed_quads=3))
+
+    def test_input_gated_motion_zero_flicker_on_max_zoom_fog_and_tooltip_popup(self) -> None:
+        from types import SimpleNamespace
+        import numpy as np
+        from PySide6 import QtWidgets
+
+        # 순수 게이트 로직 확인
+        self.assertFalse(should_check_frame_diff(is_locked=True, is_moving=False, seconds_since_input=1.0))
+        self.assertTrue(should_check_frame_diff(is_locked=True, is_moving=False, seconds_since_input=0.2))
+        self.assertTrue(should_check_frame_diff(is_locked=False, is_moving=False, seconds_since_input=5.0))
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        canvas = PassiveTreeOverlayCanvas(Path(__file__).resolve().parent / "data")
+        try:
+            canvas.resize(1280, 720)
+            canvas.show()
+            thumb_locked = np.full((59, 104), 25, dtype=np.uint8)
+            tf_locked = SimpleNamespace(
+                origin_x=450.0,
+                origin_y=270.0,
+                px_per_tree=0.18,
+                method="constellation",
+                mean_error_px=1.4,
+            )
+            canvas._is_moving = False
+            canvas._on_vision_ready(canvas._vision_gen, tf_locked, 768.0, 461.0, thumb_locked)
+            pan_x0, pan_y0 = canvas._live_pan_x, canvas._live_pan_y
+
+            # 1) 이동 입력 없이 4사분면 전체에 큰 안개/오라 밝기 변화 + 거대한 노드 설명 팝업이 떠도 잠금 100% 유지(깜빡임 0, 좌표 0px 변화)!
+            giant_fog_and_tooltip = np.full((59, 104), 195, dtype=np.uint8)
+            moved = canvas._evaluate_motion_tick(now=100.0, input_moving=False, curr_gray=giant_fog_and_tooltip)
+            self.assertFalse(moved)
+            self.assertFalse(canvas._is_moving)
+            self.assertIsNotNone(canvas._last_vision_tf)
+            self.assertEqual(canvas._live_pan_x, pan_x0)
+            self.assertEqual(canvas._live_pan_y, pan_y0)
+
+            # 2) 실제 드래그/휠/가장자리/방향키 입력이 들어오면 즉시 숨김 + 잠금 해제
+            moved2 = canvas._evaluate_motion_tick(now=101.0, input_moving=True, curr_gray=None)
+            self.assertTrue(moved2)
+            self.assertTrue(canvas._is_moving)
+            self.assertIsNone(canvas._last_vision_tf)
+            self.assertTrue(canvas._needs_vision_relock)
+        finally:
+            canvas.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

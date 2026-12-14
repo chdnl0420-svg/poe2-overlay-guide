@@ -626,14 +626,16 @@ class PassiveVisionTracker:
             ox, oy, s, inl, err = self._refine_transform_with_nodes(
                 h_ox, h_oy, h_s, det_pts, img_w, img_h, tol_px=max(10.0, img_h * 0.018)
             )
-            if inl < 6:
+            if inl < 7:
                 continue
             ox, oy, s, p_sc, hr = self._photometric_local_polish(ox, oy, s, resp_map)
-            if hr >= 0.40 and p_sc > best_photo:
-                best_photo = p_sc
+            if hr >= 0.45 and p_sc > best_photo:
                 _, _, _, inl2, err2 = self._refine_transform_with_nodes(
                     ox, oy, s, det_pts, img_w, img_h, tol_px=max(8.0, img_h * 0.015)
                 )
+                if min(err, err2) > 6.5:
+                    continue
+                best_photo = p_sc
                 best_tf = VisionTransform(
                     origin_x=ox,
                     origin_y=oy,
