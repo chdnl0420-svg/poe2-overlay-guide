@@ -4,12 +4,13 @@ from __future__ import annotations
 import sys
 from PySide6 import QtWidgets
 
-from overlay_ui import Poe2OverlayWindow
+from overlay_ui import Poe2OverlayWindow, load_app_icon
 
 
 def main() -> int:
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(load_app_icon())
     window = Poe2OverlayWindow()
     window.show()
     return app.exec()

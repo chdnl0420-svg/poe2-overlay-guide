@@ -116,6 +116,14 @@ def register_antigravity_mcp(
     }
 
 
+def resolve_app_icon_path() -> Optional[Path]:
+    for base in (get_resource_dir(), Path(__file__).resolve().parent):
+        cand = base / "assets" / "app_icon.ico"
+        if cand.exists():
+            return cand
+    return None
+
+
 def _ps_escape(text: str) -> str:
     return text.replace("'", "''")
 
@@ -126,6 +134,8 @@ def create_windows_shortcuts(install_dir: Path) -> None:
         return
     target_exe = (Path(install_dir) / OVERLAY_EXE_NAME).resolve()
     workdir = Path(install_dir).resolve()
+    installed_ico = (workdir / "assets" / "app_icon.ico").resolve()
+    icon_loc = f"{installed_ico},0" if installed_ico.exists() else f"{target_exe},0"
 
     desktop_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
     start_menu_dir = (
@@ -147,6 +157,7 @@ def create_windows_shortcuts(install_dir: Path) -> None:
             f"$s = $ws.CreateShortcut('{_ps_escape(str(sc))}'); "
             f"$s.TargetPath = '{_ps_escape(str(target_exe))}'; "
             f"$s.WorkingDirectory = '{_ps_escape(str(workdir))}'; "
+            f"$s.IconLocation = '{_ps_escape(icon_loc)}'; "
             f"$s.Description = 'POE2 레인저 데드아이 아이스샷 오버레이 가이드'; "
             f"$s.Save()"
         )
@@ -409,6 +420,11 @@ def build_installer_window(payload_zip: Optional[Path] = None):
             self.setWindowTitle(f"POE2 가이드 설치 마법사 v{self.version}")
             self.setFixedSize(560, 410)
             self.setStyleSheet(STYLESHEET)
+            icon_path = resolve_app_icon_path()
+            if icon_path is not None:
+                from PySide6.QtGui import QIcon
+
+                self.setWindowIcon(QIcon(str(icon_path)))
 
             root = QVBoxLayout(self)
             root.setContentsMargins(20, 20, 20, 20)
@@ -569,9 +585,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             launch_installed_overlay(Path(res["install_dir"]))
         return 0
 
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
     app = QApplication(sys.argv)
+    icon_path = resolve_app_icon_path()
+    if icon_path is not None:
+        app.setWindowIcon(QIcon(str(icon_path)))
     win = build_installer_window(payload_zip=zip_path)
     win.show()
     return app.exec()

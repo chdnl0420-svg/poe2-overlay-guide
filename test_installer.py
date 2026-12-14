@@ -73,7 +73,7 @@ class TestInstallerPayload(unittest.TestCase):
     def test_build_release_dry_run(self):
         rc = build_release.main(["--dry-run"])
         self.assertEqual(rc, 0)
-        self.assertEqual(load_installer_version(), "1.0.0")
+        self.assertEqual(load_installer_version(), "1.0.1")
 
     def test_parse_installer_args_variants(self):
         a_empty = parse_installer_args([])

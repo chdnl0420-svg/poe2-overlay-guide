@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent
 DIST_DIR = ROOT / "dist"
 BUILD_STAGE_DIR = ROOT / "build_stage"
 DATA_DIR = ROOT / "data"
+ASSETS_DIR = ROOT / "assets"
+APP_ICON_ICO = ASSETS_DIR / "app_icon.ico"
 VERSION_FILE = ROOT / "version.json"
 
 OVERLAY_HIDDEN_IMPORTS: List[str] = [
@@ -47,6 +49,7 @@ def _run(cmd: List[str], dry_run: bool = False) -> None:
 
 def build_overlay_exe(dry_run: bool = False) -> Path:
     """Step 1: Poe2GuideOverlay.exe (--onefile --windowed --uac-admin)."""
+    sep = ";" if sys.platform == "win32" else ":"
     cmd = [
         sys.executable,
         "-m",
@@ -59,6 +62,9 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "--name",
         "Poe2GuideOverlay",
     ]
+    if APP_ICON_ICO.exists():
+        cmd.extend(["--icon", str(APP_ICON_ICO)])
+        cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
     for mod in OVERLAY_HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
     cmd.append(str(ROOT / "main.py"))
@@ -78,6 +84,10 @@ def build_mcp_exe(dry_run: bool = False) -> Path:
         "--console",
         "--name",
         "Poe2GuideMCP",
+    ]
+    if APP_ICON_ICO.exists():
+        cmd.extend(["--icon", str(APP_ICON_ICO)])
+    cmd.extend([
         "--hidden-import",
         "clipboard_eval",
         "--hidden-import",
@@ -87,7 +97,7 @@ def build_mcp_exe(dry_run: bool = False) -> Path:
         "--hidden-import",
         "updater",
         str(ROOT / "mcp_server.py"),
-    ]
+    ])
     _run(cmd, dry_run=dry_run)
     return DIST_DIR / "Poe2GuideMCP.exe"
 
@@ -119,6 +129,11 @@ def create_payload_zip(
                     rel = fp.relative_to(ROOT).as_posix()
                     zf.write(fp, arcname=rel)
 
+        for asset_name in ("app_icon.ico", "app_icon.png"):
+            afp = ASSETS_DIR / asset_name
+            if afp.is_file():
+                zf.write(afp, arcname=f"assets/{asset_name}")
+
     print(f"[ZIP] Done: {out_zip} ({out_zip.stat().st_size:,} bytes)")
     return out_zip
 
@@ -136,6 +151,11 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
         "--windowed",
         "--name",
         "Poe2GuideSetup",
+    ]
+    if APP_ICON_ICO.exists():
+        cmd.extend(["--icon", str(APP_ICON_ICO)])
+        cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
+    cmd.extend([
         "--add-data",
         f"{payload_zip}{sep}.",
         "--add-data",
@@ -143,7 +163,7 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
         "--hidden-import",
         "PySide6",
         str(ROOT / "installer_gui.py"),
-    ]
+    ])
     _run(cmd, dry_run=dry_run)
     return DIST_DIR / "Poe2GuideSetup.exe"
 

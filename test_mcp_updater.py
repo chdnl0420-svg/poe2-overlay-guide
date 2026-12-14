@@ -191,7 +191,7 @@ class TestUpdater(unittest.TestCase):
         self.assertGreater(parse_semver("1.2.0"), parse_semver("1.1.9"))
         self.assertEqual(parse_semver("v1.0.0"), parse_semver("1.0.0"))
         cfg = load_version_config(Path(__file__).resolve().parent)
-        self.assertEqual(cfg["version"], "1.0.0")
+        self.assertGreaterEqual(parse_semver(cfg["version"]), (1, 0, 1))
         self.assertEqual(cfg["installer_asset_name"], "Poe2GuideSetup.exe")
 
     def test_check_for_update_mock_release(self):

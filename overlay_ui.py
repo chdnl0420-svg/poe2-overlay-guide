@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from typing import Any, Dict, List, Optional
@@ -103,8 +104,8 @@ QPushButton#UrlApplyBtn {
     background-color: #38BDF8;
     color: #07131E;
     border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+    border-radius: 8px;
+    padding: 0px 14px;
     font-weight: bold;
 }
 QPushButton#UrlApplyBtn:hover {
@@ -118,8 +119,8 @@ QPushButton#GuideToggleBtn[active="true"] {
     background-color: #34D399;
     color: #062117;
     border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+    border-radius: 8px;
+    padding: 0px 14px;
     font-weight: bold;
 }
 QPushButton#GuideToggleBtn[active="true"]:hover {
@@ -129,16 +130,16 @@ QPushButton#GuideToggleBtn[active="false"] {
     background-color: #3B1C25;
     color: #F87171;
     border: 1px solid #7F3443;
-    border-radius: 7px;
-    padding: 6px 14px;
+    border-radius: 8px;
+    padding: 0px 14px;
     font-weight: bold;
 }
 QLabel#LogPill[connected="true"] {
     background-color: #0F2B24;
     color: #34D399;
     border: 1px solid #1E5B4A;
-    border-radius: 11px;
-    padding: 4px 10px;
+    border-radius: 8px;
+    padding: 0px 12px;
     font-size: 11px;
     font-weight: bold;
 }
@@ -146,8 +147,8 @@ QLabel#LogPill[connected="false"] {
     background-color: #2A2013;
     color: #E0B05C;
     border: 1px solid #5B4320;
-    border-radius: 11px;
-    padding: 4px 10px;
+    border-radius: 8px;
+    padding: 0px 12px;
     font-size: 11px;
     font-weight: bold;
 }
@@ -356,6 +357,29 @@ def create_tray_icon() -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+def load_app_icon() -> QtGui.QIcon:
+    """assets/app_icon.ico(멀티사이즈)를 우선 로드하고, 없으면 내장 create_tray_icon()으로 폴백합니다."""
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "app_icon.ico")
+        candidates.append(Path(meipass) / "assets" / "app_icon.png")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "assets" / "app_icon.ico")
+        candidates.append(exe_dir / "assets" / "app_icon.png")
+    src_dir = Path(__file__).resolve().parent
+    candidates.append(src_dir / "assets" / "app_icon.ico")
+    candidates.append(src_dir / "assets" / "app_icon.png")
+
+    for p in candidates:
+        if p.is_file():
+            icon = QtGui.QIcon(str(p))
+            if not icon.isNull():
+                return icon
+    return create_tray_icon()
+
+
 class Poe2OverlayWindow(QtWidgets.QWidget):
     """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
 
@@ -463,28 +487,33 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         lbl_brand = QtWidgets.QLabel("❄️ POE2 가이드")
         lbl_brand.setObjectName("BrandTitle")
         lbl_brand.setFixedWidth(155)
-        h_lay.addWidget(lbl_brand)
+        h_lay.addWidget(lbl_brand, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         self.txt_build_url = QtWidgets.QLineEdit()
         self.txt_build_url.setObjectName("UrlInput")
+        self.txt_build_url.setFixedHeight(36)
         self.txt_build_url.setPlaceholderText("🔗 빌드 URL 붙여넣기 (Mobalytics / Maxroll...)")
         self.txt_build_url.returnPressed.connect(self._on_import_build_clicked)
-        h_lay.addWidget(self.txt_build_url, 1)
+        h_lay.addWidget(self.txt_build_url, 1, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_import_build = QtWidgets.QPushButton("빌드 자동 적용")
         self.btn_import_build.setObjectName("UrlApplyBtn")
+        self.btn_import_build.setFixedHeight(36)
         self.btn_import_build.clicked.connect(self._on_import_build_clicked)
-        h_lay.addWidget(self.btn_import_build)
+        h_lay.addWidget(self.btn_import_build, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         self.lbl_log_dot = QtWidgets.QLabel("● 로그 대기")
         self.lbl_log_dot.setObjectName("LogPill")
         self.lbl_log_dot.setProperty("connected", "false")
-        h_lay.addWidget(self.lbl_log_dot)
+        self.lbl_log_dot.setFixedHeight(36)
+        self.lbl_log_dot.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        h_lay.addWidget(self.lbl_log_dot, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_guide_toggle = QtWidgets.QPushButton("▶ 가이드 실행 중")
         self.btn_guide_toggle.setObjectName("GuideToggleBtn")
+        self.btn_guide_toggle.setFixedHeight(36)
         self.btn_guide_toggle.clicked.connect(self.toggle_guide_active)
-        h_lay.addWidget(self.btn_guide_toggle)
+        h_lay.addWidget(self.btn_guide_toggle, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         root_layout.addWidget(header)
 
@@ -1851,7 +1880,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     # ── Windows 시스템 트레이 아이콘 & 메뉴 ────────────────────────
     def _setup_system_tray(self) -> None:
-        icon = create_tray_icon()
+        icon = load_app_icon()
         self.setWindowIcon(icon)
         self.tray_icon = QtWidgets.QSystemTrayIcon(icon, self)
         self.tray_icon.setToolTip("POE2 가이드 컨트롤러 (클릭: 창 열기/숨김)")
