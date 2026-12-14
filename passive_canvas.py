@@ -16,6 +16,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from win_utils import (
     WindowRectInfo,
+    capture_rect_physical_bgr,
     get_window_rect_physical,
     move_window_physical,
     set_exclude_from_capture,
@@ -348,7 +349,7 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
             if clean:
                 _make_chip(f"+ {clean}", clean, add_style)
 
-        btn_reset = QtWidgets.QPushButton("↺ 위치 리셋")
+        btn_reset = QtWidgets.QPushButton("↺ 다시 맞추기")
         btn_reset.setFixedHeight(26)
         btn_reset.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         btn_reset.setStyleSheet(reset_style)
@@ -378,7 +379,7 @@ class PassiveQuickSearchBar(QtWidgets.QWidget):
         self.lbl_feedback.setStyleSheet(
             "color: #5FD3FF; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; border: none; background: transparent;"
         )
-        self.lbl_feedback.setText("↺ 패닝/줌 위치 리셋 완료")
+        self.lbl_feedback.setText("↺ 현재 화면 기준으로 다시 맞추는 중...")
         self.bar.adjustSize()
         self.adjustSize()
         self._feedback_timer.start(2000)
@@ -971,10 +972,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.update()
 
     def reset_live_view(self) -> None:
-        self._live_pan_x = 0.0
-        self._live_pan_y = 0.0
-        self._live_zoom_mul = 1.0
+        """'↺ 다시 맞추기' 클릭 시 기본값으로 헛그리지 않고 즉시 현재 정지 화면을 비전 재정렬합니다."""
         self._pan_last_cursor = None
+        self._settle_timer.stop()
         self._vision_gen += 1
         self._last_vision_tf = None
         self._is_moving = False
@@ -984,7 +984,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.quick_bar.set_vision_locked(False)
         self.update()
         if self.isVisible() and not self.calibration_mode:
-            self._settle_timer.start(60)
+            self._trigger_vision_sync()
 
     def open_overlay(self, poe_rect: Optional[WindowRectInfo], calibrate: bool = False) -> None:
         was_visible = self.isVisible()
@@ -1099,15 +1099,23 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
     @staticmethod
     def _bgr_to_small_gray(bgr: Any) -> Any:
+        """채팅창(좌하단)·생명력/마나 오브(하단 양쪽)·상단 바를 제외한 중앙 패시브 영역(x:20~85%, y:12~78%)만 추출."""
         import cv2
 
         small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        return gray[10:82, 8:152].copy()
+        return gray[11:70, 32:136].copy()
 
     def _capture_small_gray(self, poe_rect: WindowRectInfo) -> Optional[Any]:
-        """프레임 차분(화면 이동 여부) 판별용 초경량 160x90 그레이스케일 캡처."""
+        """프레임 차분(화면 이동 여부) 판별용 초경량 중앙 패시브 영역 그레이스케일 캡처."""
         try:
+            # 1차: Win32 GDI 물리 픽셀 StretchBlt (150% DPI 멀티모니터 100% 정확 + 초고속)
+            bgr = capture_rect_physical_bgr(
+                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, max_width=160
+            )
+            if bgr is not None:
+                return self._bgr_to_small_gray(bgr)
+
             import cv2
             import numpy as np
 
@@ -1141,8 +1149,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             rgba = raw[:, : qw * 4].reshape((qh, qw, 4))
             small = cv2.resize(rgba, (160, 90), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(small, cv2.COLOR_RGBA2GRAY)
-            # 상단 UI 배너(10%)와 하단 바(8%)를 제외하고 패시브 트리 영역만 비교
-            return gray[10:82, 8:152].copy()
+            return gray[11:70, 32:136].copy()
         except Exception:
             return None
 
@@ -1230,6 +1237,14 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
     # ── 화면 기반 비전 자동 정렬 (1차 중앙 원형 + 2차 별자리 매칭) ──
     def _capture_poe_bgr(self, poe_rect: WindowRectInfo) -> Optional[Tuple[Any, float, float]]:
         try:
+            # 1차: Win32 GDI 물리 픽셀 StretchBlt (150% DPI 멀티모니터 100% 정확 + WDA_EXCLUDEFROMCAPTURE 적용)
+            bgr_gdi = capture_rect_physical_bgr(
+                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, max_width=768
+            )
+            if bgr_gdi is not None:
+                bh, bw = bgr_gdi.shape[:2]
+                return bgr_gdi, float(bw), float(bh)
+
             import cv2
             import numpy as np
 

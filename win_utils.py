@@ -387,6 +387,117 @@ def set_window_click_through(hwnd: int, enabled: bool) -> bool:
         return False
 
 
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+def capture_rect_physical_bgr(
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+    max_width: int = 768,
+) -> Optional[object]:
+    """Win32 GDI BitBlt/StretchBlt로 물리 픽셀 영역을 초고속 BGR numpy 배열로 캡처합니다.
+
+    - 150% DPI 멀티모니터 좌표계 불일치 원천 제거 (물리 좌표 그대로 캡처)
+    - WDA_EXCLUDEFROMCAPTURE가 적용된 우리 오버레이 창은 Windows가 자동 제외
+    """
+    if not IS_WINDOWS or width < 8 or height < 8:
+        return None
+    try:
+        import numpy as np
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+
+        dst_w = int(width)
+        dst_h = int(height)
+        use_stretch = bool(max_width and width > max_width)
+        if use_stretch:
+            scale = float(max_width) / float(width)
+            dst_w = int(max_width)
+            dst_h = max(8, int(round(height * scale)))
+
+        hdc_scr = user32.GetDC(0)
+        if not hdc_scr:
+            return None
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_scr)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_scr, dst_w, dst_h)
+        if not hdc_mem or not hbmp:
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_scr)
+            return None
+
+        old = gdi32.SelectObject(hdc_mem, hbmp)
+        SRCCOPY = 0x00CC0020
+        try:
+            if use_stretch:
+                # COLORONCOLOR (3): 고속 다운샘플링
+                gdi32.SetStretchBltMode(hdc_mem, 3)
+                ok = gdi32.StretchBlt(
+                    hdc_mem, 0, 0, dst_w, dst_h, hdc_scr, int(left), int(top), int(width), int(height), SRCCOPY
+                )
+            else:
+                ok = gdi32.BitBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_scr, int(left), int(top), SRCCOPY)
+            if not ok:
+                return None
+
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = dst_w
+            bmi.biHeight = -dst_h  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
+
+            buf = np.empty((dst_h, dst_w, 4), dtype=np.uint8)
+            rows = gdi32.GetDIBits(
+                hdc_mem,
+                hbmp,
+                0,
+                dst_h,
+                ctypes.c_void_p(buf.ctypes.data),
+                ctypes.byref(bmi),
+                0,
+            )
+            if rows <= 0:
+                return None
+            return buf[:, :, :3].copy()
+        finally:
+            gdi32.SelectObject(hdc_mem, old)
+            gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_scr)
+    except Exception:
+        return None
+
+
 class SafeGlobalHotkeyPoller:
     """키보드 후킹 없이 GetAsyncKeyState 엣지 감지로 F7/F8/F9를 안전하게 감지합니다.
 

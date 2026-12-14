@@ -545,6 +545,55 @@ Adds 28 to 55 Cold Damage
         self.assertAlmostEqual(compute_frame_diff(g1, g1), 0.0, places=5)
         self.assertGreater(compute_frame_diff(g1, g2), 1.8)
 
+    def test_chat_and_orb_animation_does_not_trigger_frame_diff(self) -> None:
+        import numpy as np
+
+        base = np.full((540, 960, 3), 25, dtype=np.uint8)
+        changed = base.copy()
+        # 좌하단 채팅창 영역(y: 60~85%, x: 0~18%)에 밝은 채팅 메시지 추가
+        changed[340:460, 10:170] = 220
+        # 하단 양쪽 생명력/마나 오브 영역(y: 80~100%, x: 0~18% & 82~100%) 애니메이션 변화
+        changed[430:540, 0:180] = 200
+        changed[430:540, 790:960] = 200
+        # 상단 배너 영역(y: 0~10%) 변화
+        changed[0:50, 300:660] = 180
+
+        g1 = PassiveTreeOverlayCanvas._bgr_to_small_gray(base)
+        g2 = PassiveTreeOverlayCanvas._bgr_to_small_gray(changed)
+        # 중앙 패시브 영역만 비교하므로 채팅·오브·상단 바 변화에도 정지 상태(0.0) 유지!
+        self.assertAlmostEqual(compute_frame_diff(g1, g2), 0.0, places=5)
+
+    def test_reset_live_view_realigns_immediately_without_default_fallback(self) -> None:
+        from types import SimpleNamespace
+        from PySide6 import QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        canvas = PassiveTreeOverlayCanvas(Path(__file__).resolve().parent / "data")
+        try:
+            canvas.resize(1280, 720)
+            canvas.show()
+            canvas._last_vision_tf = SimpleNamespace(origin_x=400.0, origin_y=300.0, px_per_tree=0.1)
+            called = []
+            canvas._trigger_vision_sync = lambda: called.append(True)  # type: ignore[method-assign]
+
+            canvas.reset_live_view()
+            self.assertIsNone(canvas._last_vision_tf)
+            self.assertTrue(canvas._needs_vision_relock)
+            self.assertEqual(len(called), 1)
+        finally:
+            canvas.close()
+            app.processEvents()
+
+    def test_win32_capture_rect_physical_bgr(self) -> None:
+        import sys
+        from win_utils import capture_rect_physical_bgr
+
+        if sys.platform != "win32":
+            self.skipTest("Windows 전용 테스트")
+        bgr = capture_rect_physical_bgr(0, 0, 160, 90, max_width=160)
+        self.assertIsNotNone(bgr)
+        self.assertEqual(bgr.shape, (90, 160, 3))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

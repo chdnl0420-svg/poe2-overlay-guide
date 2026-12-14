@@ -185,12 +185,13 @@ class PassiveVisionTracker:
         dark_env = (local_bg < 42.0).astype(np.float32)
         resp = np.clip((gray - local_bg) - 4.0, 0.0, 90.0) * dark_env
 
-        # 상단 배너·하단 오브·우상단 검색창 마스킹
+        # 상단 배너·하단 오브·우상단 검색창·좌하단 채팅창 마스킹
         resp[: int(h * 0.075), :] = 0.0
         resp[int(h * 0.89) :, :] = 0.0
         resp[int(h * 0.78) :, : int(w * 0.14)] = 0.0
         resp[int(h * 0.78) :, int(w * 0.86) :] = 0.0
         resp[: int(h * 0.14), int(w * 0.84) :] = 0.0
+        resp[int(h * 0.58) :, : int(w * 0.26)] = 0.0
         if exclude_circle is not None:
             ecx, ecy, er = exclude_circle
             cv2.circle(resp, (int(round(ecx)), int(round(ecy))), int(round(er * 1.02)), 0.0, -1)
@@ -309,6 +310,17 @@ class PassiveVisionTracker:
         if not valid:
             return np.zeros((0, 3), dtype=np.float64)
         return np.asarray(valid, dtype=np.float64)
+
+    @staticmethod
+    def detect_node_peaks(resp_map: np.ndarray, max_peaks: int = 45) -> np.ndarray:
+        """포토메트릭 응답 맵의 국소 최댓값(NMS)으로 패시브 노드 중심을 ~1ms에 초고속 추출합니다."""
+        dil = cv2.dilate(resp_map, np.ones((15, 15), np.uint8))
+        ys, xs = np.where((resp_map == dil) & (resp_map >= 3.0))
+        if len(xs) == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        vals = resp_map[ys, xs]
+        order = np.argsort(-vals)[:max_peaks]
+        return np.column_stack([xs[order], ys[order], vals[order]]).astype(np.float64)
 
     # ── 2) 1차 기준점: 중앙 클래스 원형(Class Emblem Circle) 검출 ───
     def detect_central_emblem_circle(self, bgr: np.ndarray) -> Optional[Tuple[float, float, float]]:
@@ -690,7 +702,7 @@ class PassiveVisionTracker:
             best_sc = 0.0
             best_cand: Optional[Tuple[float, float, float, float]] = None
 
-            for rg in np.linspace(0.56, 0.92, 19):
+            for rg in np.linspace(0.45, 0.96, 25):
                 s_init = (r_px / float(rg)) / START_HEX_RADIUS_TREE
                 ox_init = cx - HEX_CENTER_RX * s_init
                 oy_init = cy - HEX_CENTER_RY * s_init
@@ -725,12 +737,19 @@ class PassiveVisionTracker:
                         )
                     )
 
-        # 2차 기준점: 중앙 원이 화면 밖(또는 크게 잘림)이면 별자리 매칭 + 포토메트릭 검증!
-        det_pts = self.detect_node_circles(work, exclude_circle=circle, resp_map=resp_map)
-        const_tf = self.match_constellation(det_pts, resp_map, prior=work_prior)
+        # 2차 기준점: 중앙 원이 화면 밖이거나 크게 잘린 확대 화면 -> 1ms 피크 추출 + 별자리 매칭!
+        peak_pts = self.detect_node_peaks(resp_map, max_peaks=45)
+        const_tf = self.match_constellation(peak_pts, resp_map, prior=work_prior)
         if const_tf is not None:
             const_tf.circle_info = circle
             return _rescale(const_tf)
+
+        # 보조 폴백: 피크 매칭 실패 시 HoughCircles 기반 별자리 매칭 1회 추가 시도
+        det_pts = self.detect_node_circles(work, exclude_circle=circle, resp_map=resp_map)
+        const_tf2 = self.match_constellation(det_pts, resp_map, prior=work_prior)
+        if const_tf2 is not None:
+            const_tf2.circle_info = circle
+            return _rescale(const_tf2)
 
         # 최후 폴백: 중앙 원형이 보이면 실측 비율(0.644)로 근사 반환
         if circle is not None:
