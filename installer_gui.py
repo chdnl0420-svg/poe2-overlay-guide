@@ -229,12 +229,29 @@ def launch_installed_overlay(install_dir: Path) -> bool:
     exe = (Path(install_dir) / OVERLAY_EXE_NAME).resolve()
     if not exe.exists():
         return False
-    creationflags = 0
     if sys.platform == "win32":
-        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True, creationflags=creationflags)
+        import ctypes
+
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                str(exe),
+                None,
+                str(exe.parent),
+                1,
+            )
+            if rc > 32:
+                return True
+        except Exception:
+            pass
+        try:
+            os.startfile(str(exe))
+            return True
+        except Exception:
+            return False
+
+    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True)
     return True
 
 
