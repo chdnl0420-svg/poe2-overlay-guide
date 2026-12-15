@@ -46,7 +46,7 @@ from minimap_stitcher import (
     default_stitched_map_path,
 )
 from npc_dialog_dubber import NpcDialogWatcher
-from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
+from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_bgr, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
 from zone_router import analyze_zone_route
 from gem_cutting_overlay import (
@@ -1978,6 +1978,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             not self.gem_cutting_overlay.isVisible()
             and not self.skill_links_overlay.isVisible()
             and not is_town_zone(self.current_zone_name)
+            and not is_passive_tree_bgr(bgr)
         ):
             self.minimap_stitcher.update(bgr, self.current_zone_name)
             self._sync_live_target_arrow()
@@ -2236,6 +2237,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
         if bgr is not None:
+            if is_passive_tree_bgr(bgr):
+                return
             if not is_town_zone(self.current_zone_name):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
                 self._sync_live_target_arrow()

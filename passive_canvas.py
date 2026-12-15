@@ -812,7 +812,8 @@ def is_passive_tree_screen_open(poe_rect: Optional[WindowRectInfo]) -> bool:
 
         crect = get_client_rect_physical(int(poe_rect.hwnd))
         if crect is not None:
-            cx0, cy0, cw, ch = crect
+            cx0, cy0, cx1, cy1 = crect
+            cw, ch = int(cx1 - cx0), int(cy1 - cy0)
         else:
             cx0, cy0, cw, ch = int(poe_rect.left), int(poe_rect.top), int(poe_rect.width), int(poe_rect.height)
         if cw < 400 or ch < 300:

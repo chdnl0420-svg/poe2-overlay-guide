@@ -1543,8 +1543,11 @@ class MinimapStitcher:
 
         wall_mask, fog_mask, is_tab = extract_map_wall_and_fog_masks(bgr)
         mask = cv2.bitwise_or(wall_mask, fog_mask)
+        outline_px = int((wall_mask > 0).sum()) + int((fog_mask > 0).sum())
         if int((mask > 0).sum()) < 15:
             return (0.0, 0.0)
+        # 코너 미니맵 모자이크 덮어쓰기는 실제 벽+안개 윤곽선이 최소 40px 이상일 때만 허용 (패시브·메뉴 UI 오염 원천 차단)
+        can_paste_corner_mosaic = (not is_tab) and (outline_px >= 40)
 
         # Tab↔코너 미니맵 모드 전환 시 기존 도화지와 다중 스케일 정합으로 끊김 없이 축척 보정
         if self._prev_is_tab is not None and self._prev_is_tab != is_tab:
@@ -1557,9 +1560,9 @@ class MinimapStitcher:
             self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
             self._paste_mask_at(w_scaled, self.pos_x, self.pos_y, allow_decay=False)
             self._paste_fog_mask_at(f_scaled, self.pos_x, self.pos_y, allow_decay=False)
-            if not is_tab:
+            if can_paste_corner_mosaic:
                 self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-            elif abs(shift_x) > 0.0 or abs(shift_y) > 0.0:
+            elif is_tab and (abs(shift_x) > 0.0 or abs(shift_y) > 0.0):
                 # Tab 어시스트는 정합 성공 시에만 빈 곳(priority==0) 채움
                 self._paste_tab_assist_mosaic_at(w_scaled, f_scaled, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=aligned_mask)
@@ -1584,9 +1587,9 @@ class MinimapStitcher:
             self._prev_is_tab = is_tab
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
-            if not is_tab:
+            if can_paste_corner_mosaic:
                 self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-            else:
+            elif is_tab:
                 self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             if not self.trail:
@@ -1606,9 +1609,9 @@ class MinimapStitcher:
         if dist < 0.5:
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
-            if not is_tab:
+            if can_paste_corner_mosaic:
                 self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-            elif response >= 0.25:
+            elif is_tab and response >= 0.25:
                 self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             self._prev_f32 = curr_f32
@@ -1636,9 +1639,9 @@ class MinimapStitcher:
         # 3단계: 1순위 코너 미니맵 원본 최신 덮어쓰기 / 2순위 Tab 빈 곳 어시스트 + 2채널 내부 갱신
         self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and canvas_resp >= 0.14))
         self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
-        if not is_tab:
+        if can_paste_corner_mosaic:
             self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-        elif canvas_resp >= 0.14:
+        elif is_tab and canvas_resp >= 0.14:
             self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
         self.trail.append((self.pos_x, self.pos_y))

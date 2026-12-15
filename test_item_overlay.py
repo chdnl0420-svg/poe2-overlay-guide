@@ -496,6 +496,44 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_is_passive_tree_screen_open_unpacks_client_rect_as_ltrb(self) -> None:
+        """get_client_rect_physical()의 (left, top, right, bottom)을 (x, y, width, height)로 정확히 변환해 캡처해야 함."""
+        from unittest.mock import patch
+        from passive_canvas import is_passive_tree_screen_open
+        from win_utils import WindowRectInfo
+
+        poe_rect = WindowRectInfo(
+            hwnd=99999,
+            title="Path of Exile 2",
+            class_name="POEWindowClass",
+            left=1920,
+            top=40,
+            right=3840,
+            bottom=1120,
+            width=1920,
+            height=1080,
+            is_foreground=True,
+            is_minimized=False,
+        )
+        captured_args = []
+
+        def _fake_capture(x: int, y: int, w: int, h: int, max_width: int = 960):
+            captured_args.append((x, y, w, h, max_width))
+            return None
+
+        with (
+            patch("win_utils.get_client_rect_physical", return_value=(1920, 40, 3840, 1120)),
+            patch("win_utils.capture_rect_physical_bgr", side_effect=_fake_capture),
+        ):
+            is_passive_tree_screen_open(poe_rect)
+
+        self.assertEqual(len(captured_args), 1)
+        x, y, w, h, max_w = captured_args[0]
+        self.assertEqual((x, y), (1920, 40))
+        self.assertEqual(w, 1920, f"right(3840)가 아닌 width(right-left=1920)여야 함: {w}")
+        self.assertEqual(h, 151, f"round((1120-40)*0.14)=151이어야 함: {h}")
+        self.assertEqual(max_w, 960)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

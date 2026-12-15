@@ -843,6 +843,41 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertNotIn("NE", info["open_directions"], f"북동쪽 작은 체크포인트 아이콘이 열린 길로 오인됨: {info}")
         self.assertIn("NE", info["blocked_directions"])
 
+    def test_passive_tree_screenshot_and_sparse_corner_ui_never_pollute_mosaic(self) -> None:
+        """실제 패시브 트리 스샷 및 윤곽선 <40px 비미니맵 UI는 mosaic_bgr에 0px도 오염시키지 않아야 함."""
+        st = MinimapStitcher()
+        real_passive_path = Path(
+            r"C:/Users/NX3GAMES/.gemini/antigravity/brain/4f659f31-bff0-49e8-86b0-a14104f083e6/.user_uploaded/media_1797310542047_1bda02ec.jpg"
+        )
+        if real_passive_path.exists():
+            passive_bgr = cv2.imread(str(real_passive_path))
+            self.assertIsNotNone(passive_bgr)
+            st.update(passive_bgr, "그렐우드")
+            self.assertEqual(
+                int((st.mosaic_priority > 0).sum()),
+                0,
+                "패시브 트리 우상단 UI가 mosaic_bgr에 오염되었습니다",
+            )
+
+        # 합성 테스트: 코너 우상단에 비미니맵 UI 패널 + 작은 파란 잡음(15~39px)이 섞여 있어도 모자이크 오염 0px
+        from unittest.mock import patch
+
+        fake_ui = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        sparse_wall = np.zeros((384, 384), dtype=np.uint8)
+        sparse_wall[100:105, 100:105] = 255  # 25px (< 40px)
+        sparse_fog = np.zeros((384, 384), dtype=np.uint8)
+        st2 = MinimapStitcher()
+        with patch(
+            "minimap_stitcher.extract_map_wall_and_fog_masks",
+            return_value=(sparse_wall, sparse_fog, False),
+        ):
+            st2.update(fake_ui, "그렐우드")
+        self.assertEqual(
+            int((st2.mosaic_priority > 0).sum()),
+            0,
+            "윤곽선 합 40px 미만 코너 UI 프레임이 mosaic_bgr에 오염되었습니다",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
