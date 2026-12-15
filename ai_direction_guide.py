@@ -313,6 +313,10 @@ def query_jev_direction(
     timeout_sec: float = 15.0,
     active_quest: str = "",
     has_stitched_map: bool = False,
+    goal_type: str = "",
+    goal_target: str = "",
+    discovered_portals: str = "",
+    layout_hint: str = "",
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -327,16 +331,31 @@ def query_jev_direction(
         state_obj["screen_image"] = "poe2-screen"
     if (active_quest or "").strip():
         state_obj["active_quest"] = active_quest.strip()
+    if (goal_type or "").strip():
+        state_obj["goal_type"] = goal_type.strip()
+    if (goal_target or "").strip():
+        state_obj["goal_target"] = goal_target.strip()
+    if (discovered_portals or "").strip():
+        state_obj["discovered_portals"] = discovered_portals.strip()
+    if (layout_hint or "").strip():
+        state_obj["layout_hint"] = layout_hint.strip()
 
     if has_stitched_map:
         dir_instructions = (
             "Inspect ONLY the single accumulated stitched full map `minimap_image` from Path of Exile 2 "
-            "(current area: `zone_name`, current objective: `active_quest` if provided). "
+            "(current area: `zone_name`, active quest: `active_quest`, current goal: `goal_type` / `goal_target`, "
+            "discovered portals: `discovered_portals`, layout hint: `layout_hint` if provided). "
             "Legend in `minimap_image`: cyan lines = map wall outlines/boundaries, "
             "green line = already-explored player trail, "
+            "orange square markers with white border = already-discovered zone portals/entrances, "
             "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
-            "Avoid backtracking along the green trail, and choose the single best 8-way compass direction "
-            "from the current crosshair toward an open unexplored corridor/gap in the cyan walls or quest direction. "
+            "Navigation rules: "
+            "(1) If `goal_type`/`goal_target` is a zone entrance, waypoint exit, or backtracking (`맵 입구`, `경유지 출구`, `되돌아가기`) "
+            "and an orange square portal marker (`discovered_portals`) already exists even in an already-visited direction, "
+            "actively prioritize moving toward that discovered portal direction (or toward an unexplored edge if not yet found). "
+            "(2) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
+            "avoid backtracking along the green trail and prioritize open unexplored corridors, wide rooms, and `layout_hint`. "
+            "Choose the single best 8-way compass direction from the current crosshair. "
             "Choose NONE only if the map is nearly empty or no clear open path exists."
         )
         reason_instructions = (
@@ -491,19 +510,35 @@ def query_gemini_vision_direction(
     timeout_sec: float = 20.0,
     active_quest: str = "",
     has_stitched_map: bool = False,
+    goal_type: str = "",
+    goal_target: str = "",
+    discovered_portals: str = "",
+    layout_hint: str = "",
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError("Google AI Studio API 키가 비어 있습니다.")
 
-    quest_clause = f" 현재 진행 중인 퀘스트: {active_quest.strip()}." if (active_quest or "").strip() else ""
+    ctx_bits = []
+    if (active_quest or "").strip():
+        ctx_bits.append(f"현재 퀘스트: {active_quest.strip()}")
+    if (goal_type or "").strip() or (goal_target or "").strip():
+        ctx_bits.append(f"현재 목표: {(goal_type or '').strip()} / {(goal_target or '').strip()}".strip(" /"))
+    if (discovered_portals or "").strip():
+        ctx_bits.append(f"발견된 맵 입구(주황 사각 마커): {discovered_portals.strip()}")
+    if (layout_hint or "").strip():
+        ctx_bits.append(f"지형 힌트: {layout_hint.strip()}")
+    quest_clause = (" " + " · ".join(ctx_bits) + ".") if ctx_bits else ""
+
     if has_stitched_map:
         prompt = (
             f"Path of Exile 2 현재 구역({zone_name or '미상'})에서 지금까지 탐험하며 이어 붙인 누적 매핑 지도 1장입니다.{quest_clause} "
-            "지도 범례: 하늘색 선=벽 윤곽선, 초록 선=이미 지나온 발자취, 빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
-            "이미 가본 초록 발자취는 피하고, 현재 위치에서 하늘색 벽이 끊겨 열려 있는 미탐색 통로·퀘스트 방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르세요. "
-            "지도가 거의 비어 있거나 열린 방향을 알 수 없을 때만 NONE을 반환하세요. "
+            "지도 범례: 하늘색 선=벽 윤곽선, 초록 선=이미 지나온 발자취, 주황색 사각 마커=이미 발견된 맵 입구(구역 출구), "
+            "빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
+            "규칙: (1) 목표가 맵 입구·경유지 출구·되돌아가기이고 이미 발견된 주황색 사각 입구 마커가 있다면 지나온 방향이어도 그 입구 방향을 적극 우선 고려하세요. "
+            "(2) 목표가 몬스터·보스 또는 오브젝트라면 이미 가본 초록 발자취를 피하고 하늘색 벽이 끊겨 열려 있는 미탐색 통로·넓은 방·지형 힌트 방향을 우선 고르세요. "
+            "최적의 8방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르고, 지도가 거의 비어 있을 때만 NONE을 반환하세요. "
             "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
         )
         parts: list[Dict[str, Any]] = [
@@ -653,6 +688,10 @@ class AiDirectionEngine:
         force: bool = False,
         active_quest: str = "",
         stitched_map_bgr: Optional[np.ndarray] = None,
+        goal_type: str = "",
+        goal_target: str = "",
+        discovered_portals: str = "",
+        layout_hint: str = "",
     ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
@@ -710,6 +749,10 @@ class AiDirectionEngine:
                             ts_key,
                             active_quest=active_quest,
                             has_stitched_map=use_stitched,
+                            goal_type=goal_type,
+                            goal_target=goal_target,
+                            discovered_portals=discovered_portals,
+                            layout_hint=layout_hint,
                         )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"
@@ -723,6 +766,10 @@ class AiDirectionEngine:
                             gemini_key,
                             active_quest=active_quest,
                             has_stitched_map=use_stitched,
+                            goal_type=goal_type,
+                            goal_target=goal_target,
+                            discovered_portals=discovered_portals,
+                            layout_hint=layout_hint,
                         )
                     except Exception as exc:
                         last_err = f"Gemini {type(exc).__name__}"

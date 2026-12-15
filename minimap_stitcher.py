@@ -191,6 +191,85 @@ def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, boo
     return _resize_and_denoise_mask(corner_mask, CORNER_MASK_SIZE), False
 
 
+def extract_map_portals(
+    bgr: Optional[np.ndarray],
+    is_tab_map: bool = True,
+) -> List[Tuple[float, float]]:
+    """지도 위 주황색 구역 입구(포털 문) 아이콘 중심 좌표를 정규화 마스크 좌표계로 추출합니다.
+
+    화면 정중앙 근처의 캐릭터 현재 위치 주황 X 마커는 제외하고,
+    채도·밝기가 높고 속이 찬 주황색 문 아이콘만 선별합니다.
+    """
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return []
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 100:
+        return []
+
+    if is_tab_map:
+        cx0, cx1 = int(w * 0.15), int(w * 0.85)
+        cy0, cy1 = int(h * 0.12), int(h * 0.82)
+        crop = bgr[cy0:cy1, cx0:cx1]
+        mw, mh = TAB_MASK_SIZE
+        player_rel_x, player_rel_y, player_excl_r = 0.50, 0.54, 0.11
+    else:
+        mx0, mx1 = int(w * 0.74), int(w * 0.99)
+        my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
+        crop = bgr[my0:my1, mx0:mx1]
+        mw, mh = CORNER_MASK_SIZE
+        player_rel_x, player_rel_y, player_excl_r = 0.50, 0.50, 0.09
+
+    ch, cw = crop.shape[:2]
+    if ch < 20 or cw < 20:
+        return []
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    orange_hsv = cv2.inRange(
+        hsv,
+        np.array([5, 150, 170], dtype=np.uint8),
+        np.array([20, 255, 255], dtype=np.uint8),
+    )
+    b = crop[:, :, 0].astype(np.int16)
+    g = crop[:, :, 1].astype(np.int16)
+    r = crop[:, :, 2].astype(np.int16)
+    orange_bgr = (r >= 175) & ((r - b) >= 95) & (g >= 55) & (g <= 180)
+    mask = np.where((orange_hsv > 0) & orange_bgr, np.uint8(255), np.uint8(0))
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    portals: List[Tuple[float, float]] = []
+    for i in range(1, num_labels):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if area < 8 or area > 900 or bw <= 0 or bh <= 0:
+            continue
+        aspect = float(bw) / float(bh)
+        if not (0.45 <= aspect <= 1.85):
+            continue
+        fill_ratio = float(area) / float(bw * bh)
+        if fill_ratio < 0.50:
+            continue
+
+        cx, cy = float(centroids[i][0]), float(centroids[i][1])
+        rel_x = cx / float(cw)
+        rel_y = cy / float(ch)
+        # 화면 중앙 캐릭터 위치 주황 X 마커 제외
+        if math.hypot(rel_x - player_rel_x, rel_y - player_rel_y) <= player_excl_r:
+            continue
+        portals.append((rel_x * float(mw), rel_y * float(mh)))
+
+    return portals
+
+
+def _vector_to_8dir(dx: float, dy: float) -> str:
+    """도화지 벡터 (dx, dy)를 8방위 문자열(N, NE, E, SE, S, SW, W, NW)로 변환합니다."""
+    angle_deg = math.degrees(math.atan2(dy, dx))
+    # 0=E, 45=SE, 90=S, 135=SW, ±180=W, -135=NW, -90=N, -45=NE
+    dirs = ("E", "SE", "S", "SW", "W", "NW", "N", "NE")
+    idx = int(round(angle_deg / 45.0)) % 8
+    return dirs[idx]
+
+
 class MinimapStitcher:
     """연속 프레임의 미니맵/Tab 지도 윤곽선을 phaseCorrelate로 이어붙여 전체 지도를 구축합니다."""
 
@@ -212,6 +291,7 @@ class MinimapStitcher:
         self.pos_x: float = self.canvas_size * 0.5
         self.pos_y: float = self.canvas_size * 0.5
         self.trail: List[Tuple[float, float]] = []
+        self.portals: List[Tuple[float, float]] = []
         self.zone_name: str = ""
         self.instance_key: str = ""
         self._prev_f32: Optional[np.ndarray] = None
@@ -305,6 +385,11 @@ class MinimapStitcher:
                 if self.trail
                 else np.zeros((0, 2), dtype=np.float64)
             )
+            portals_arr = (
+                np.asarray(self.portals, dtype=np.float64).reshape(-1, 2)
+                if self.portals
+                else np.zeros((0, 2), dtype=np.float64)
+            )
             with tmp_path.open("wb") as f:
                 np.savez_compressed(
                     f,
@@ -312,6 +397,7 @@ class MinimapStitcher:
                     conf=self._conf.astype(np.float32, copy=False),
                     pos=np.array([self.pos_x, self.pos_y], dtype=np.float64),
                     trail=trail_arr,
+                    portals=portals_arr,
                     zone_name=np.array(self.zone_name),
                     instance_key=np.array(self.instance_key),
                     mode_scale=np.array(
@@ -372,6 +458,11 @@ class MinimapStitcher:
                 if pos.size < 2:
                     return False
                 trail_arr = np.asarray(data["trail"], dtype=np.float64).reshape(-1, 2)
+                portals_arr = (
+                    np.asarray(data["portals"], dtype=np.float64).reshape(-1, 2)
+                    if "portals" in data.files
+                    else np.zeros((0, 2), dtype=np.float64)
+                )
                 zone_name = str(data["zone_name"].item())
                 inst_key = str(data["instance_key"].item()) if "instance_key" in data.files else ""
                 ms_arr = np.asarray(data["mode_scale"], dtype=np.float64).reshape(-1)
@@ -383,6 +474,7 @@ class MinimapStitcher:
             self.pos_x = float(max(0.0, min(self.canvas_size - 1.0, pos[0])))
             self.pos_y = float(max(0.0, min(self.canvas_size - 1.0, pos[1])))
             self.trail = [(float(x), float(y)) for x, y in trail_arr]
+            self.portals = [(float(x), float(y)) for x, y in portals_arr][:20]
             self.zone_name = zone_name.strip()
             if inst_key.strip():
                 self.instance_key = _sanitize_instance_key(inst_key)
@@ -410,6 +502,7 @@ class MinimapStitcher:
         self.pos_x = self.canvas_size * 0.5
         self.pos_y = self.canvas_size * 0.5
         self.trail.clear()
+        self.portals.clear()
         self.zone_name = (zone_name or "").strip()
         self._prev_f32 = None
         self._prev_is_tab = None
@@ -548,9 +641,48 @@ class MinimapStitcher:
             "mode_label": mode_label,
             "outline_pixels": int((self.canvas > 0).sum()),
             "trail_points": len(self.trail),
+            "portal_count": len(self.portals),
             "target_dir": self._target_dir,
             "target_conf": self._target_conf,
         }
+
+    def _record_portals_from_frame(
+        self,
+        bgr: Optional[np.ndarray],
+        is_tab: bool,
+        mode_scale: float = 1.0,
+    ) -> None:
+        """현재 프레임에서 감지된 주황색 맵 입구 아이콘을 도화지 월드 좌표에 기록(18px 이내 병합, 최대 20개)합니다."""
+        raw_portals = extract_map_portals(bgr, is_tab_map=is_tab)
+        if not raw_portals:
+            return
+        mw, mh = TAB_MASK_SIZE if is_tab else CORNER_MASK_SIZE
+        sc = float(mode_scale or 1.0)
+        for mx, my in raw_portals:
+            wx = max(8.0, min(self.canvas_size - 8.0, self.pos_x + (mx - mw * 0.5) * sc))
+            wy = max(8.0, min(self.canvas_size - 8.0, self.pos_y + (my - mh * 0.5) * sc))
+            merged = False
+            for idx, (ox, oy) in enumerate(self.portals):
+                if math.hypot(wx - ox, wy - oy) < 18.0:
+                    self.portals[idx] = (ox * 0.7 + wx * 0.3, oy * 0.7 + wy * 0.3)
+                    merged = True
+                    break
+            if not merged and len(self.portals) < 20:
+                self.portals.append((wx, wy))
+
+    def get_portal_directions_summary(self) -> str:
+        """현재 캐릭터 위치 기준으로 기록된 맵 입구들의 8방향·거리를 요약 문자열로 반환합니다."""
+        if not self.portals:
+            return ""
+        items: List[Tuple[float, str]] = []
+        for px, py in self.portals:
+            dx = px - self.pos_x
+            dy = py - self.pos_y
+            dist = math.hypot(dx, dy)
+            d_str = _vector_to_8dir(dx, dy)
+            items.append((dist, f"{d_str}(약 {int(round(dist))}px)"))
+        items.sort(key=lambda t: t[0])
+        return ", ".join(text for _, text in items[:6])
 
     @staticmethod
     def _scale_mask_centered(mask: np.ndarray, scale: float) -> np.ndarray:
@@ -685,6 +817,7 @@ class MinimapStitcher:
             self.pos_x = max(margin, min(self.canvas_size - margin, self.pos_x + shift_x))
             self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
             self._paste_mask_at(aligned_mask, self.pos_x, self.pos_y)
+            self._record_portals_from_frame(bgr, is_tab, self._mode_scale.get(is_tab, 1.0))
             self._prev_f32 = cv2.GaussianBlur(aligned_mask.astype(np.float32), (3, 3), 0.8)
             self._prev_is_tab = is_tab
             self._maybe_auto_save()
@@ -703,6 +836,7 @@ class MinimapStitcher:
             self._prev_f32 = curr_f32
             self._prev_is_tab = is_tab
             self._paste_mask_at(mask, self.pos_x, self.pos_y)
+            self._record_portals_from_frame(bgr, is_tab, mode_sc)
             if not self.trail:
                 self.trail.append((self.pos_x, self.pos_y))
             self._maybe_auto_save()
@@ -717,6 +851,7 @@ class MinimapStitcher:
             return (0.0, 0.0)
         if dist < 0.5:
             self._paste_mask_at(mask, self.pos_x, self.pos_y)
+            self._record_portals_from_frame(bgr, is_tab, mode_sc)
             self._prev_f32 = curr_f32
             self._maybe_auto_save()
             return (0.0, 0.0)
@@ -730,6 +865,7 @@ class MinimapStitcher:
         self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + moved_dy))
 
         self._paste_mask_at(mask, self.pos_x, self.pos_y)
+        self._record_portals_from_frame(bgr, is_tab, mode_sc)
         self.trail.append((self.pos_x, self.pos_y))
         if len(self.trail) > 2000:
             self.trail = self.trail[-2000:]
@@ -758,6 +894,14 @@ class MinimapStitcher:
             max_x = max(max_x, int(math.ceil(max(txs))))
             min_y = min(min_y, int(math.floor(min(tys))))
             max_y = max(max_y, int(math.ceil(max(tys))))
+
+        if self.portals:
+            pxs = [p[0] for p in self.portals]
+            pys = [p[1] for p in self.portals]
+            min_x = min(min_x, int(math.floor(min(pxs))))
+            max_x = max(max_x, int(math.ceil(max(pxs))))
+            min_y = min(min_y, int(math.floor(min(pys))))
+            max_y = max(max_y, int(math.ceil(max(pys))))
 
         target_pt = self.compute_predicted_target() if show_target else None
         if target_pt is not None:
@@ -808,6 +952,16 @@ class MinimapStitcher:
         if len(self.trail) >= 2:
             pts = np.array([_to_px(px, py) for px, py in self.trail], dtype=np.int32).reshape((-1, 1, 2))
             cv2.polylines(img, [pts], isClosed=False, color=(94, 197, 34), thickness=2, lineType=cv2.LINE_AA)
+
+        # 발견된 맵 입구(구역 문) 마커: 선명한 주황색 사각 문(BGR 0, 145, 255) + 흰 테두리 (대시보드 & Jev 입력 모두 표시)
+        for px_w, py_w in self.portals:
+            p_door = _to_px(px_w, py_w)
+            half_w = max(5, int(round(out_size * 0.014)))
+            half_h = max(6, int(round(out_size * 0.017)))
+            pt1 = (p_door[0] - half_w, p_door[1] - half_h)
+            pt2 = (p_door[0] + half_w, p_door[1] + half_h)
+            cv2.rectangle(img, pt1, pt2, (0, 145, 255), -1)
+            cv2.rectangle(img, pt1, pt2, (255, 255, 255), 1, lineType=cv2.LINE_AA)
 
         # 현재 캐릭터 위치 (빨강 외곽 + 노랑 중심 십자/원)
         p_cur = _to_px(self.pos_x, self.pos_y)

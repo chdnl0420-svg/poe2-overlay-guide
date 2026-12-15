@@ -14,6 +14,14 @@ from minimap_stitcher import (
     MinimapStitcher,
     default_stitched_map_path,
     extract_map_outline_mask,
+    extract_map_portals,
+)
+
+PORTAL_SHOT_ZOOM = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797301922360_19119ace.jpg"
+)
+PORTAL_SHOT_FULL = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797302476926_ac17fbf0.jpg"
 )
 
 TAB_MAP_SHOT = Path(
@@ -472,6 +480,54 @@ class TestMinimapStitcher(unittest.TestCase):
         # 2) 1프레임 일시 노이즈는 완전히 소거!
         remaining_noise = int(((stitcher.canvas > 0) & noise_only).sum())
         self.assertEqual(remaining_noise, 0, f"1프레임 일시 노이즈가 남았습니다: {remaining_noise}px")
+
+    def test_extract_map_portals_records_merges_persists_renders_and_summarizes(self) -> None:
+        """주황색 맵 입구 아이콘 감지 -> 중복 병합 기록 -> .npz 저장/복원 -> 렌더링 -> 방향 요약 검증."""
+        if not PORTAL_SHOT_FULL.is_file() or not PORTAL_SHOT_ZOOM.is_file():
+            self.skipTest("실제 맵 입구 참조 스샷 없음")
+
+        bgr_zoom = cv2.imread(str(PORTAL_SHOT_ZOOM))
+        bgr_full = cv2.imread(str(PORTAL_SHOT_FULL))
+
+        # 1) 실제 스샷 2장에서 주황색 맵 입구 아이콘 감지 (중앙 플레이어 주황 X 제외!)
+        portals_zoom = extract_map_portals(bgr_zoom, is_tab_map=True)
+        portals_full = extract_map_portals(bgr_full, is_tab_map=True)
+        self.assertEqual(len(portals_zoom), 1, f"줌 스샷에서 입구 1개만 감지되어야 함(중앙 X 제외): {portals_zoom}")
+        self.assertEqual(len(portals_full), 1, f"전체 스샷에서 입구 1개만 감지되어야 함: {portals_full}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "portal_state.npz"
+            s1 = MinimapStitcher(persist_path=state_path)
+            s1.update(bgr_full, zone_name="붉은 계곡")
+            self.assertEqual(len(s1.portals), 1)
+            p0 = s1.portals[0]
+
+            # 2) 동일 프레임 재입력 시 18px 이내 중복 병합되어 1개 유지
+            s1.update(bgr_full, zone_name="붉은 계곡")
+            self.assertEqual(len(s1.portals), 1)
+
+            # 3) 방향 요약 문자열 검증 (좌상단 그렐우드 입구 -> NW 방향 + 거리 px)
+            summary = s1.get_portal_directions_summary()
+            self.assertIn("NW", summary)
+            self.assertIn("px", summary)
+
+            # 4) 저장 후 새 인스턴스에서 portals 복원 검증
+            self.assertTrue(s1.save_state())
+            s2 = MinimapStitcher(persist_path=state_path)
+            self.assertEqual(len(s2.portals), 1)
+            self.assertAlmostEqual(s2.portals[0][0], p0[0], places=2)
+            self.assertAlmostEqual(s2.portals[0][1], p0[1], places=2)
+
+            # 5) 렌더링 이미지(show_target=False 포함)에 주황색 사각 문 마커(BGR 0,145,255) 포함 검증
+            rendered = s2.render_stitched_map_bgr(512, show_target=False)
+            self.assertIsNotNone(rendered)
+            orange_mask = (rendered[:, :, 2] >= 220) & (rendered[:, :, 1] >= 120) & (rendered[:, :, 1] <= 185) & (rendered[:, :, 0] <= 40)
+            self.assertGreater(int(orange_mask.sum()), 15, "렌더링된 누적 지도에 주황색 맵 입구 마커가 없습니다")
+
+            # 6) reset() 시 portals 초기화
+            s2.reset("클리어펠")
+            self.assertEqual(s2.portals, [])
+            self.assertEqual(s2.get_portal_directions_summary(), "")
 
 
 if __name__ == "__main__":

@@ -460,6 +460,101 @@ class TestAiDirectionGuide(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_jev_and_gemini_include_goal_portals_and_layout_hint_context(self) -> None:
+        """Jev/Gemini 요청에 goal_type, goal_target, discovered_portals, layout_hint가 정확히 전달되어야 함."""
+        bgr = self._make_dummy_bgr(1280, 720)
+        stitched = np.zeros((512, 512, 3), dtype=np.uint8)
+        stitched[100:200, 100:200] = (248, 189, 56)
+
+        captured_jev = []
+
+        def _fake_jev(req, timeout=15.0):
+            captured_jev.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "NW", "confidence": 0.92},
+                        "reason_category": {"type": "choice", "choice": "zone_exit", "confidence": 0.90},
+                    },
+                }
+            )
+
+        results = []
+        engine = AiDirectionEngine(
+            enabled=True,
+            interval_sec=30,
+            typesafe_api_key="ts-key-goal",
+            gemini_api_key="",
+            on_result=results.append,
+        )
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_jev):
+            self.assertTrue(
+                engine.request_judge(
+                    bgr,
+                    "붉은 계곡",
+                    stitched_map_bgr=stitched,
+                    goal_type="맵 입구",
+                    goal_target="그렐우드 입구 (되돌아가기)",
+                    discovered_portals="NW(약 82px)",
+                    layout_hint="북서쪽 외곽에 그렐우드 연결 입구 위치",
+                )
+            )
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+
+        self.assertEqual(len(captured_jev), 1)
+        state = captured_jev[0]["state"]
+        self.assertEqual(state.get("goal_type"), "맵 입구")
+        self.assertEqual(state.get("goal_target"), "그렐우드 입구 (되돌아가기)")
+        self.assertEqual(state.get("discovered_portals"), "NW(약 82px)")
+        self.assertEqual(state.get("layout_hint"), "북서쪽 외곽에 그렐우드 연결 입구 위치")
+        instr = captured_jev[0]["questions"]["best_direction"]["instructions"]
+        self.assertIn("orange square", instr.lower())
+        self.assertEqual(results[0].direction, "NW")
+
+        # Gemini 폴백 프롬프트에도 4개 컨텍스트가 모두 포함되는지 확인
+        captured_gem = []
+
+        def _fake_gem(req, timeout=20.0):
+            captured_gem.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {"direction": "NW", "confidence": 0.88, "reason": "그렐우드 입구"},
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gem):
+            res_g = query_gemini_vision_direction(
+                "",
+                "MAP_ONLY_B64",
+                "붉은 계곡",
+                api_key="gem-key-goal",
+                has_stitched_map=True,
+                goal_type="몬스터·보스",
+                goal_target="가시나무 마녀",
+                discovered_portals="NW(약 82px)",
+                layout_hint="중앙~북동쪽 넓은 공터에 보스 위치",
+            )
+        prompt_g = captured_gem[0]["contents"][0]["parts"][0]["text"]
+        self.assertIn("몬스터·보스", prompt_g)
+        self.assertIn("가시나무 마녀", prompt_g)
+        self.assertIn("NW(약 82px)", prompt_g)
+        self.assertIn("중앙~북동쪽 넓은 공터", prompt_g)
+        self.assertEqual(res_g.direction, "NW")
+
     def _make_textured_minimap_bgr(self, shift_x: int = 0, shift_y: int = 0) -> np.ndarray:
         """우상단 미니맵(x: 72~100%, y: 0~32%)에 뚜렷한 지형 패턴이 그려진 테스트 프레임을 생성합니다."""
         img = np.full((720, 1280, 3), 20, dtype=np.uint8)

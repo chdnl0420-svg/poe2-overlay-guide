@@ -115,6 +115,73 @@ class TestZoneRouter(unittest.TestCase):
         self.assertEqual(town_adv.status, "town")
         self.assertFalse(town_adv.is_wrong_zone)
 
+    def test_overlay_ui_wrong_zone_warning_and_jev_goal_portal_forwarding(self) -> None:
+        """overlay_ui 연동: 붉은 계곡 오진입 경고 배너 표시 + request_judge에 goal/portal/layout_hint 전달 검증."""
+        import os
+        from unittest.mock import patch
+        import numpy as np
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with patch("overlay_ui.save_user_state"):
+            win = Poe2OverlayWindow()
+            try:
+                # 1) 그렐우드 -> 붉은 계곡 오진입 시 즉시 경고 배너 표시
+                win._active_quests = [
+                    {"title": "수수께끼의 그늘", "objective": "그렐우드에 있는 으스스한 덩굴 입구 찾기"}
+                ]
+                win._apply_zone_info("그렐우드", None)
+                win._apply_zone_info("붉은 계곡", None)
+                self.assertEqual(win._prev_zone_name, "그렐우드")
+                self.assertTrue(win.tutorial_banner.isVisible())
+                self.assertIn("⚠️", win.tutorial_banner.lbl_title.text())
+                self.assertIn("붉은 계곡", win.tutorial_banner.lbl_title.text())
+                self.assertIn("그렐우드", win.lbl_next_zone_pill.text())
+
+                # 2) _poll_ai_direction()이 request_judge에 goal_type/goal_target/discovered_portals/layout_hint 전달
+                win.guide_active = True
+                win.ai_nav_enabled = True
+                win._last_poe_rect = WindowRectInfo(
+                    hwnd=12345,
+                    title="Path of Exile 2",
+                    class_name="POEWindowClass",
+                    left=0,
+                    top=0,
+                    right=1280,
+                    bottom=720,
+                    width=1280,
+                    height=720,
+                    is_foreground=True,
+                    is_minimized=False,
+                )
+                win.minimap_stitcher.portals = [(win.minimap_stitcher.pos_x - 60.0, win.minimap_stitcher.pos_y - 60.0)]
+                dummy_bgr = np.full((405, 768, 3), 20, dtype=np.uint8)
+                captured_kwargs = {}
+
+                def _fake_judge(*args, **kwargs):
+                    captured_kwargs.update(kwargs)
+                    return True
+
+                with (
+                    patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1280, 720)),
+                    patch("overlay_ui.capture_rect_physical_bgr", return_value=dummy_bgr),
+                    patch.object(win.ai_direction_engine, "request_judge", side_effect=_fake_judge),
+                ):
+                    win._poll_ai_direction(force=True)
+
+                self.assertEqual(captured_kwargs.get("goal_type"), "맵 입구")
+                self.assertIn("그렐우드 입구", captured_kwargs.get("goal_target", ""))
+                self.assertIn("NW", captured_kwargs.get("discovered_portals", ""))
+                self.assertTrue(len(captured_kwargs.get("layout_hint", "")) > 0)
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

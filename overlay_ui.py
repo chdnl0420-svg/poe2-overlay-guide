@@ -48,6 +48,7 @@ from minimap_stitcher import (
 from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
+from zone_router import analyze_zone_route
 from gem_cutting_overlay import (
     GemCuttingOverlay,
     SkillLinksOverlay,
@@ -489,7 +490,7 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         lay.addWidget(self.lbl_map, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
         bot = QtWidgets.QHBoxLayout()
-        lbl_legend = QtWidgets.QLabel("하늘색=벽  ·  초록=발자취  ·  빨강=현재 위치  ·  금빛 ◎=예측 목적지")
+        lbl_legend = QtWidgets.QLabel("하늘색=벽  ·  초록=발자취  ·  주황 ■=맵 입구  ·  빨강=현재 위치  ·  금빛 ◎=예측 목적지")
         lbl_legend.setStyleSheet("color: #94A3B8; font-size: 11px;")
         bot.addWidget(lbl_legend, stretch=1)
 
@@ -557,6 +558,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.current_level: int = 1
         self.current_zone_name: str = ""
+        self._prev_zone_name: str = ""
         self.current_zone_data: Optional[Dict[str, Any]] = None
         self.manual_stage_override: Optional[str] = None
 
@@ -2218,13 +2220,42 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
             # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
             stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
+            advice = self._compute_zone_route_advice()
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
                 force=force,
                 active_quest=format_active_quest_summary(self._active_quests),
                 stitched_map_bgr=stitched,
+                goal_type=advice.goal_type,
+                goal_target=advice.goal_target,
+                discovered_portals=self.minimap_stitcher.get_portal_directions_summary(),
+                layout_hint=advice.layout_hint,
             )
+
+    def _compute_zone_route_advice(self) -> Any:
+        return analyze_zone_route(
+            self.current_zone_name,
+            self._active_quests,
+            self.store.get_zones(),
+            prev_zone=self._prev_zone_name,
+        )
+
+    def _show_wrong_zone_warning_banner(self, advice: Any) -> None:
+        title = advice.banner_title or f"⚠️ [{self.current_zone_name}] 퀘스트 무관 구역!"
+        body = advice.banner_detail or f"'{advice.next_exit_zone}' 입구로 되돌아가세요."
+        self.tutorial_banner._show_styled(
+            title=title,
+            body=body,
+            bg="rgba(48, 22, 10, 244)",
+            border="#F97316",
+            title_color="#FDBA74",
+            poe_rect=self._last_poe_rect,
+            duration_ms=0,
+            manual_close_only=True,
+        )
+        if hasattr(self, "lbl_next_zone_pill") and advice.next_exit_zone:
+            self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
 
     def _refresh_stitched_map_preview(self) -> None:
         """대시보드 240x240 누적 전체 지도 미리보기와 상태 요약을 갱신합니다."""
@@ -2316,14 +2347,28 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             o1 = str(q1.get("objective") or "").strip()
             sub_quest = f"{t1}: {o1}" if (t1 and o1) else (o1 or t1)
 
+        advice = self._compute_zone_route_advice()
+        if advice.is_wrong_zone:
+            self._show_wrong_zone_warning_banner(advice)
+            return
+
         act = self.current_zone_data.get("act", "?") if isinstance(self.current_zone_data, dict) else "?"
         name_ko = (
             self.current_zone_data.get("name_ko", self.current_zone_name)
             if isinstance(self.current_zone_data, dict)
             else self.current_zone_name
         )
+        todo_text = primary
+        if advice.status == "transit" and advice.next_exit_zone:
+            todo_text = f"🧭 경유지 통과 중 → '{advice.next_exit_zone}' 입구로 이동 ({primary})"
+        elif advice.status == "on_target" and advice.goal_target:
+            todo_text = f"🎯 [{advice.goal_type}] {advice.goal_target} ({primary})"
+        if advice.permanent_reward:
+            todo_text = f"{todo_text}  |  🎁 영구 보상: {advice.permanent_reward}"
+
         next_zone = (
-            sub_quest
+            (f"{advice.next_exit_zone} 입구" if advice.status == "transit" and advice.next_exit_zone else "")
+            or sub_quest
             or (self.current_zone_data.get("next_zone_ko", "") if isinstance(self.current_zone_data, dict) else "")
             or "우측 퀘스트 추적"
         )
@@ -2332,7 +2377,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.tutorial_banner.show_zone_entry(
             act=act,
             zone_name_ko=name_ko or "현재 구역",
-            first_todo=primary,
+            first_todo=todo_text,
             next_zone_ko=next_zone,
             poe_rect=self._last_poe_rect,
             duration_ms=0,
@@ -2461,6 +2506,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         instance_key: str = "",
     ) -> None:
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
+        if zone_changed and (self.current_zone_name or "").strip():
+            self._prev_zone_name = (self.current_zone_name or "").strip()
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
         if is_town_zone(raw_name):
@@ -2489,6 +2536,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             )
             self.lbl_next_zone_pill.setText("다음 이동: 지도(U) 확인")
         self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        if zone_changed and (raw_name or "").strip():
+            advice = self._compute_zone_route_advice()
+            if advice.is_wrong_zone:
+                self._show_wrong_zone_warning_banner(advice)
+            elif advice.permanent_reward and hasattr(self, "lbl_next_zone_pill"):
+                cur_pill = self.lbl_next_zone_pill.text()
+                if "영구 보상" not in cur_pill:
+                    self.lbl_next_zone_pill.setText(f"{cur_pill}  ·  🎁 {advice.permanent_reward}")
 
     def _set_level(self, level: int) -> None:
         self.current_level = max(1, min(100, level))
