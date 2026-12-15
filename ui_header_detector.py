@@ -330,9 +330,22 @@ def detect_ui_headers(
         if int((any_gold > 0).sum()) < 120:
             return UiHeaderState()
 
-    base_scale = float(fh) / 1080.0
-    # 1080p/1440p/4K 및 1280x800 축소 캡처 + 서로 다른 원본 크롭 해상도(1080p/1440p) 모두 커버
-    scales = [base_scale, base_scale * 0.81, base_scale * 0.65, base_scale * 1.05]
+    native_scale = float(fh) / 1494.0
+    scale_1080 = float(fh) / 1080.0
+    raw_scales = [
+        native_scale,
+        1.0,
+        scale_1080,
+        native_scale * 0.90,
+        native_scale * 1.10,
+        scale_1080 * 0.81,
+        scale_1080 * 0.65,
+    ]
+    scales: List[float] = []
+    for sc in raw_scales:
+        sc_clamped = max(0.35, min(2.2, float(sc)))
+        if not any(abs(sc_clamped - prev) < 0.035 for prev in scales):
+            scales.append(sc_clamped)
     templates_id = id(tpl_map)
 
     # 후보: (key, full_score, ink_score, box_xywh, center_x)
@@ -389,8 +402,8 @@ def detect_ui_headers(
     if not candidates:
         return UiHeaderState()
 
-    # 같은 X 영역(|cx1 - cx2| < 140 * base_scale) 클러스터에서 글자 잉크 점수 중심 승자독식(NMS)
-    x_merge_dist = max(90.0, 140.0 * base_scale)
+    # 같은 X 영역(|cx1 - cx2| < x_merge_dist 또는 가로 박스 겹침 >= 35%) 클러스터에서 글자 잉크 점수 중심 승자독식(NMS)
+    x_merge_dist = max(140.0, 140.0 * native_scale)
 
     def _rank_tuple(item: Tuple[str, float, float, Tuple[int, int, int, int], float]) -> Tuple[float, float, int]:
         k, s_full, s_ink, _, _ = item
@@ -404,8 +417,18 @@ def detect_ui_headers(
 
     accepted: List[Tuple[str, float, float, Tuple[int, int, int, int], float]] = []
     for cand in candidates:
-        _, _, _, _, cx = cand
-        if any(abs(cx - acc[4]) < x_merge_dist for acc in accepted):
+        _, _, _, (bx, _, bw, _), cx = cand
+        conflict = False
+        for acc in accepted:
+            _, _, _, (ax, _, aw, _), acx = acc
+            if abs(cx - acx) < x_merge_dist:
+                conflict = True
+                break
+            ov_x = min(bx + bw, ax + aw) - max(bx, ax)
+            if ov_x > 0 and float(ov_x) >= 0.35 * float(min(bw, aw)):
+                conflict = True
+                break
+        if conflict:
             continue
         accepted.append(cand)
 

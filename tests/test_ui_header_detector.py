@@ -261,6 +261,44 @@ class TestUiHeaderDetector(unittest.TestCase):
                     f"실제 QA 스샷({fname}) 오탐/누락: got={st.visible_panels}, scores={st.scores}",
                 )
 
+    def test_native_2560x1494_scale_1_0_detection_and_live_passive_capture(self) -> None:
+        """2560x1494 네이티브 1440p 화면에서 원본 1.0 크기 템플릿 4종(passive/skills/inventory/world) 및 실제 라이브 캡처 정확 검출."""
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        cases = [
+            ("passive", "header_passive.png", 1080, 42),
+            ("skills", "header_skills.png", 260, 42),
+            ("inventory", "header_inventory.png", 1780, 42),
+            ("world", "header_world.png", 1120, 42),
+        ]
+        for expected_key, fname, x, y in cases:
+            frame = _make_dark_frame(2560, 1494)
+            _paste_template(frame, TEMPLATE_DIR / fname, x, y, scale=1.0)
+            st = detect_ui_headers(frame, templates=templates)
+            self.assertEqual(
+                st.visible_panels,
+                {expected_key},
+                f"2560x1494 네이티브 1.0 {expected_key} 감지 실패: got={st.visible_panels}, scores={st.scores}",
+            )
+            self.assertGreaterEqual(st.scores.get(expected_key, 0.0), 0.95)
+
+        live_strip = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\live_passive_2560.jpg"
+        )
+        if live_strip.is_file():
+            strip = cv2.imread(str(live_strip))
+            self.assertIsNotNone(strip)
+            full_2560 = np.zeros((1494, strip.shape[1], 3), dtype=np.uint8)
+            full_2560[: strip.shape[0], : strip.shape[1]] = strip
+            st_live = detect_ui_headers(full_2560, templates=templates)
+            self.assertEqual(
+                st_live.visible_panels,
+                {"passive"},
+                f"실제 2560x1494 라이브 패시브 캡처 감지 실패: {st_live}",
+            )
+            self.assertGreaterEqual(st_live.scores.get("passive", 0.0), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
