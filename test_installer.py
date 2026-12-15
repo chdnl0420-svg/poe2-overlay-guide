@@ -87,6 +87,48 @@ class TestInstallerPayload(unittest.TestCase):
         a_inno = parse_installer_args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
         self.assertTrue(a_inno.silent)
 
+    def test_copy_zip_member_with_retry_recovers_after_permission_errors(self):
+        """Windows exe 핸들 잠금(PermissionError [Errno 13]) 시 대기·kill_cb 재호출 후 3회차에 정상 복사되어야 함."""
+        from unittest.mock import patch
+        from installer_gui import _copy_zip_member_with_retry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            payload_zip = tmp_dir / "payload.zip"
+            dest_file = tmp_dir / OVERLAY_EXE_NAME
+            _create_dummy_payload(payload_zip)
+
+            real_open = Path.open
+            attempts = {"count": 0}
+            kill_calls = []
+
+            def _flaky_open(path_self, mode="r", *args, **kwargs):
+                if path_self == dest_file and "w" in mode:
+                    attempts["count"] += 1
+                    if attempts["count"] <= 2:
+                        raise PermissionError(13, "Permission denied", str(path_self))
+                return real_open(path_self, mode, *args, **kwargs)
+
+            with (
+                zipfile.ZipFile(payload_zip, "r") as zf,
+                patch.object(Path, "open", new=_flaky_open),
+                patch("installer_gui.time.sleep") as mock_sleep,
+            ):
+                member = zf.getinfo(OVERLAY_EXE_NAME)
+                _copy_zip_member_with_retry(
+                    zf,
+                    member,
+                    dest_file,
+                    max_retries=5,
+                    delay_sec=0.1,
+                    kill_cb=lambda: kill_calls.append(attempts["count"]),
+                )
+
+            self.assertEqual(attempts["count"], 3, "첫 2회 PermissionError 후 3회차에 성공해야 함")
+            self.assertEqual(dest_file.read_bytes(), b"dummy-overlay-exe")
+            self.assertGreaterEqual(len(kill_calls), 1, "1회차 실패 시 kill_cb가 재호출되어야 함")
+            self.assertEqual(mock_sleep.call_count, 2)
+
 
 class TestInstallerGUISmoke(unittest.TestCase):
     def test_installer_window_initializes_cleanly(self):

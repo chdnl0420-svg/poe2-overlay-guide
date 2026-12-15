@@ -189,6 +189,36 @@ def create_windows_shortcuts(install_dir: Path) -> None:
         pass
 
 
+def _copy_zip_member_with_retry(
+    zf: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    member_dest: Path,
+    max_retries: int = 10,
+    delay_sec: float = 0.35,
+    kill_cb: Optional[Callable[[], None]] = None,
+) -> None:
+    """Windows exe 핸들 잠금(PermissionError [Errno 13]) 해제를 기다리며 최대 max_retries회 재시도해 안전하게 복사합니다."""
+    total_attempts = max(1, int(max_retries))
+    last_err: Optional[PermissionError] = None
+    for attempt in range(1, total_attempts + 1):
+        try:
+            with zf.open(member, "r") as src, member_dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            if attempt >= total_attempts:
+                raise
+            if kill_cb is not None and attempt in (1, 3):
+                try:
+                    kill_cb()
+                except Exception:
+                    pass
+            time.sleep(max(0.0, float(delay_sec)))
+    if last_err is not None:
+        raise last_err
+
+
 def install_payload(
     payload_zip: Path,
     install_dir: Path,
@@ -228,8 +258,14 @@ def install_payload(
                 member_dest.mkdir(parents=True, exist_ok=True)
             else:
                 member_dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member, "r") as src, member_dest.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                _copy_zip_member_with_retry(
+                    zf,
+                    member,
+                    member_dest,
+                    max_retries=10,
+                    delay_sec=0.35,
+                    kill_cb=(kill_running_overlay if kill_running else None),
+                )
                 extracted_files += 1
             pct = 15 + int((idx / total) * 60)
             emit(pct, f"파일 설치 중 ({idx}/{total}): {member.filename}")
