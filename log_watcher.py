@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 @dataclass
 class LogEvent:
-    kind: str  # "zone" | "level" | "quest"
+    kind: str  # "zone" | "level" | "quest" | "instance"
     value: Any
     raw_line: str = ""
 
@@ -43,6 +43,11 @@ class PoeLogParser:
         re.compile(r":\s*.+?(?:이\(가\)|가|이)\s*(\d+)\s*레벨(?:이 되었습니다|을 달성했습니다)\.?\s*$"),
         re.compile(r":\s*.+?\s+is now level\s+(\d+)\.?\s*$", re.IGNORECASE),
     ]
+    # 실제 POE2 인스턴스 생성 로그: Generating level 4 area "G1_4" with seed 2927898530
+    INSTANCE_SEED_PATTERN = re.compile(
+        r'Generating\s+level\s+\d+\s+area\s+"([^"]+)"\s+with\s+seed\s+(\d+)',
+        re.IGNORECASE,
+    )
     # 퀘스트 완료 · 보스 처치 · 영구 스탯/스킬 포인트 보상 · 거점 활성화 시스템 로그 패턴
     # (반드시 시스템 메시지 ']' 뒤 ': ' 접두사만 매칭해 유저 채팅 #, $, @, %, & 오탐을 100% 차단)
     _SYS_MSG_PREFIX_RE = re.compile(r"\]\s*:\s*(.+)$")
@@ -83,6 +88,20 @@ class PoeLogParser:
         text = line.strip()
         if not text:
             return None
+        inst_m = self.INSTANCE_SEED_PATTERN.search(text)
+        if inst_m:
+            area_code = inst_m.group(1).strip()
+            seed = inst_m.group(2).strip()
+            if area_code and seed:
+                return LogEvent(
+                    kind="instance",
+                    value={
+                        "area_code": area_code,
+                        "seed": seed,
+                        "instance_key": f"{area_code}__{seed}",
+                    },
+                    raw_line=text,
+                )
         for pat in self.zone_patterns:
             m = pat.search(text)
             if m:
@@ -185,11 +204,27 @@ class LogTailWatcher:
         self.on_quest_progress: Optional[Callable[[str], None]] = on_quest_progress
         self._offset: int = 0
         self._initialized: bool = False
+        self.last_area_code: str = ""
+        self.last_area_seed: str = ""
+        self.last_instance_key: str = ""
+
+    @property
+    def current_instance_key(self) -> str:
+        return self.last_instance_key
+
+    def _record_event_state(self, ev: LogEvent) -> None:
+        if ev.kind == "instance" and isinstance(ev.value, dict):
+            self.last_area_code = str(ev.value.get("area_code") or "")
+            self.last_area_seed = str(ev.value.get("seed") or "")
+            self.last_instance_key = str(ev.value.get("instance_key") or "")
 
     def set_path(self, path: Optional[Path]) -> List[LogEvent]:
         self.log_path = path
         self._offset = 0
         self._initialized = False
+        self.last_area_code = ""
+        self.last_area_seed = ""
+        self.last_instance_key = ""
         return self.read_initial_tail()
 
     def read_initial_tail(self, max_bytes: int = 524288) -> List[LogEvent]:
@@ -214,6 +249,7 @@ class LogTailWatcher:
                         pass
                 ev = self.parser.parse_line(line)
                 if ev:
+                    self._record_event_state(ev)
                     events.append(ev)
                     if ev.kind == "quest" and self.on_quest_progress is not None:
                         try:
@@ -251,6 +287,7 @@ class LogTailWatcher:
                         pass
                 ev = self.parser.parse_line(line)
                 if ev:
+                    self._record_event_state(ev)
                     events.append(ev)
                     if ev.kind == "quest" and self.on_quest_progress is not None:
                         try:

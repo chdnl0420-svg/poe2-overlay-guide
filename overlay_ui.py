@@ -38,7 +38,11 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
-from minimap_stitcher import MinimapStitcher
+from minimap_stitcher import (
+    MinimapStitcher,
+    default_stitched_map_dir,
+    default_stitched_map_path,
+)
 from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
@@ -612,7 +616,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
         self.watcher.on_quest_progress = self._on_quest_progress
         self.npc_dialog_watcher = NpcDialogWatcher()
-        self.minimap_stitcher = MinimapStitcher()
+        self.minimap_stitcher = MinimapStitcher(
+            persist_path=default_stitched_map_path(),
+            cache_dir=default_stitched_map_dir(),
+        )
         self.quest_tracker_watcher = QuestTrackerWatcher()
         self._active_quests: List[Dict[str, str]] = []
 
@@ -2200,7 +2207,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_stitched_map_preview.setText("지도 대기 중\n(사냥터 이동 시\n자동 이어붙이기)")
 
     def _on_reset_stitched_map(self) -> None:
-        self.minimap_stitcher.reset(self.current_zone_name)
+        self.minimap_stitcher.reset(self.current_zone_name, clear_instance_cache=True)
         self._refresh_stitched_map_preview()
 
     def _open_stitched_map_viewer(self) -> None:
@@ -2367,18 +2374,27 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _process_log_events(self, events: List[Any], emit_tutorial: bool = True) -> None:
         last_zone = None
         last_level = None
+        last_instance_key = ""
         for ev in events:
             if ev.kind == "zone":
                 last_zone = ev.value
             elif ev.kind == "level":
                 last_level = ev.value
+            elif ev.kind == "instance" and isinstance(ev.value, dict):
+                last_instance_key = str(ev.value.get("instance_key") or "")
+
+        active_inst_key = last_instance_key or getattr(self.watcher, "current_instance_key", "")
 
         if last_zone is not None:
             matched = match_zone(last_zone, self.store.get_zones())
             changed_zone = last_zone != self.current_zone_name
-            self._apply_zone_info(last_zone, matched)
+            self._apply_zone_info(last_zone, matched, instance_key=active_inst_key)
             if emit_tutorial and changed_zone and self.guide_active and self.show_zone_tutorial:
                 self._show_zone_tutorial_banner(last_zone, matched)
+        elif last_instance_key and not is_town_zone(self.current_zone_name):
+            # 같은 구역에 새 시드로 재입장해 instance 이벤트만 먼저 도착한 경우에도 즉시 전환
+            self.minimap_stitcher.switch_instance(self.current_zone_name, last_instance_key)
+            self._refresh_stitched_map_preview()
 
         if last_level is not None:
             new_lv = int(last_level)
@@ -2398,12 +2414,25 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_build_headline.setText(f"{bname}  ({loc})")
         self._sync_status_pill()
 
-    def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
+    def _apply_zone_info(
+        self,
+        raw_name: str,
+        zone_data: Optional[Dict[str, Any]],
+        instance_key: str = "",
+    ) -> None:
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
-        if zone_changed:
+        if is_town_zone(raw_name):
+            # 마을 진입 시에는 직전 사냥터 지도를 디스크에 보존해 두고 재입장 시 시드 일치 여부로 복원/초기화합니다.
+            if int((self.minimap_stitcher.canvas > 0).sum()) > 0:
+                self.minimap_stitcher.save_state()
+        elif instance_key:
+            self.minimap_stitcher.switch_instance(raw_name, instance_key)
+            self._refresh_stitched_map_preview()
+        elif zone_changed:
             self.minimap_stitcher.reset(raw_name)
+            self._refresh_stitched_map_preview()
         self.quest_tracker_watcher.reset()
         if is_town_zone(raw_name) and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
@@ -3190,6 +3219,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_direction_overlay.close()
         self.ai_direction_engine.stop()
         self.dubbing_engine.stop()
+        self.minimap_stitcher.save_state()
         self.close()
         QtWidgets.QApplication.quit()
 
@@ -3209,4 +3239,5 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_direction_overlay.close()
         self.ai_direction_engine.stop()
         self.dubbing_engine.stop()
+        self.minimap_stitcher.save_state()
         super().closeEvent(event)

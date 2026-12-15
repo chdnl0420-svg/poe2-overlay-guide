@@ -97,6 +97,37 @@ class TestPoe2OverlayCore(unittest.TestCase):
             self.assertEqual(new_events[1].kind, "zone")
             self.assertEqual(new_events[1].value, "지구라트 야영지")
 
+    def test_log_instance_seed_parsing_and_watcher_tracking(self) -> None:
+        line = '2026/12/15 11:02:15 123456 [DEBUG Client 143136] Generating level 4 area "G1_4" with seed 2927898530'
+        ev = self.parser.parse_line(line)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.kind, "instance")
+        self.assertEqual(ev.value["area_code"], "G1_4")
+        self.assertEqual(ev.value["seed"], "2927898530")
+        self.assertEqual(ev.value["instance_key"], "G1_4__2927898530")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "KakaoClient.txt"
+            log_file.write_text(
+                line + "\n"
+                "2026/12/15 11:02:18 123459 [INFO Client 143136] : 그렐우드에 진입했습니다.\n",
+                encoding="utf-8",
+            )
+            watcher = LogTailWatcher(self.parser)
+            watcher.set_path(log_file)
+            self.assertEqual(watcher.current_instance_key, "G1_4__2927898530")
+            self.assertEqual(watcher.last_area_code, "G1_4")
+            self.assertEqual(watcher.last_area_seed, "2927898530")
+
+            # 같은 맵이 새 시드로 초기화되어 재입장
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(
+                    '2026/12/15 11:15:00 123999 [DEBUG Client 143136] Generating level 4 area "G1_4" with seed 999888777\n'
+                    "2026/12/15 11:15:02 124001 [INFO Client 143136] : 그렐우드에 진입했습니다.\n"
+                )
+            watcher.poll()
+            self.assertEqual(watcher.current_instance_key, "G1_4__999888777")
+
     def test_passive_stage_matching_and_respec(self) -> None:
         st_early = self.store.match_passive_stage(12)
         st_swap = self.store.match_passive_stage(31)

@@ -1,6 +1,7 @@
 """minimap_stitcher.py 단위 · 실제 스샷 2D SLAM 이어붙이기 · 좌표 부호 · 구역 리셋 테스트."""
 from __future__ import annotations
 
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ import numpy as np
 from minimap_stitcher import (
     CANVAS_SIZE,
     MinimapStitcher,
+    default_stitched_map_path,
     extract_map_outline_mask,
 )
 
@@ -224,6 +226,175 @@ class TestMinimapStitcher(unittest.TestCase):
             win._quitting = True
             win.close()
             app.processEvents()
+
+    def test_extract_map_outline_rejects_large_blue_blobs_and_keeps_thin_walls(self) -> None:
+        """넓은 푸른 안개/번개 이펙트 덩어리는 제거하고 얇은 하늘색 지도 벽선만 추출해야 함."""
+        frame = np.full((720, 1280, 3), 16, dtype=np.uint8)
+        # 1) 우상단 미니맵 영역에 넓은 푸른 번개/안개 덩어리(90x90) 배치
+        cv2.rectangle(frame, (990, 35), (1080, 125), (225, 180, 60), -1)
+        # 2) 우상단 미니맵 영역에 얇은(3px) 진짜 하늘색 벽선 배치
+        cv2.line(frame, (1110, 45), (1240, 45), (225, 180, 60), 3)
+        cv2.line(frame, (1240, 45), (1240, 175), (225, 180, 60), 3)
+
+        mask, is_tab = extract_map_outline_mask(frame)
+        self.assertFalse(is_tab)
+        # 덩어리 중앙부(좌상단 15..55, 15..55 부근)는 비어 있어야 함
+        mh, mw = mask.shape[:2]
+        blob_interior = mask[int(mh * 0.22) : int(mh * 0.50), int(mw * 0.22) : int(mw * 0.42)]
+        self.assertLess(int((blob_interior > 0).sum()), 12, "넓은 푸른 덩어리 내부가 윤곽선으로 남았습니다")
+        # 얇은 벽선(우측 영역)은 선명히 남아야 함
+        wall_region = mask[:, int(mw * 0.55) :]
+        self.assertGreater(int((wall_region > 0).sum()), 25, "얇은 하늘색 지도 벽선이 추출되지 않았습니다")
+
+    def test_confidence_map_erases_transient_noise_and_keeps_real_walls(self) -> None:
+        """1프레임 가짜 노이즈/이전 잔상은 다음 2~3프레임에서 현재 시야에서 자동 소거되고, 진짜 벽선은 유지."""
+        if not TAB_MAP_SHOT.is_file():
+            self.skipTest("실제 Tab 지도 스샷 없음")
+        clean_f = cv2.imread(str(TAB_MAP_SHOT))
+        noisy_f = clean_f.copy()
+        # 우측 빈 검은 영역(x: 68~76%, y: 45~55%)에 일시적 가짜 하늘색 선(노이즈/이펙트) 추가
+        h, w = noisy_f.shape[:2]
+        x0, y0 = int(w * 0.68), int(h * 0.48)
+        x1, y1 = int(w * 0.76), int(h * 0.48)
+        cv2.line(noisy_f, (x0, y0), (x1, y1), (235, 190, 60), 3)
+
+        # 깨끗한 프레임 마스크에서 해당 위치가 비어 있는지 기준 확인
+        clean_mask, _ = extract_map_outline_mask(clean_f)
+        noisy_mask, _ = extract_map_outline_mask(noisy_f)
+        diff_mask = (noisy_mask > 0) & (clean_mask == 0)
+        self.assertGreater(int(diff_mask.sum()), 5, "테스트용 가짜 선이 마스크에 잡혀야 합니다")
+
+        stitcher = MinimapStitcher()
+        stitcher.update(noisy_f, zone_name="그렐우드")
+
+        # 도화지에서 가짜 선이 찍힌 좌표 영역 계산
+        mh, mw = noisy_mask.shape[:2]
+        cx0 = int(round(stitcher.pos_x - mw * 0.5))
+        cy0 = int(round(stitcher.pos_y - mh * 0.5))
+        ys, xs = np.where(diff_mask)
+        fake_after_0 = int((stitcher.canvas[cy0 + ys, cx0 + xs] > 0).sum())
+        self.assertGreater(fake_after_0, 0)
+
+        # 다음 3프레임 동안 깨끗한 프레임 입력 -> 가짜 잔상은 0으로 완전 소거, 진짜 벽선은 유지!
+        for _ in range(3):
+            stitcher.update(clean_f, zone_name="그렐우드")
+
+        fake_after_3 = int((stitcher.canvas[cy0 + ys, cx0 + xs] > 0).sum())
+        self.assertEqual(fake_after_3, 0, f"일시적 잔상이 소거되지 않았습니다: {fake_after_3}px 남음")
+        self.assertGreater(int((stitcher.canvas > 0).sum()), 120, "진짜 고정 벽선은 유지되어야 합니다")
+
+    def test_persistence_save_restore_and_reset_clears_disk_state(self) -> None:
+        """패치·재시작 후에도 누적 지도·위치·발자취·구역·예측 목적지가 복원되고, reset 시 초기화 저장되어야 함."""
+        if not TAB_MAP_SHOT.is_file():
+            self.skipTest("실제 Tab 지도 스샷 없음")
+
+        # 1) 기본 저장 경로는 앱 설치 폴더 바깥의 사용자 영구 데이터 폴더(.npz)여야 함
+        def_path = default_stitched_map_path()
+        self.assertIsInstance(def_path, Path)
+        self.assertEqual(def_path.suffix.lower(), ".npz")
+        self.assertNotIn(Path(__file__).resolve().parent, def_path.parents)
+
+        f0 = cv2.imread(str(TAB_MAP_SHOT))
+        f1 = _shift_image(f0, 25, 15)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "stitched_map_state.npz"
+
+            # 2) 지도 누적 + 예측 목적지 설정 후 저장
+            s1 = MinimapStitcher(persist_path=state_path)
+            s1.update(f0, zone_name="그렐우드")
+            s1.update(f1, zone_name="그렐우드")
+            s1.set_predicted_direction("NE", 0.87)
+            s1._mode_scale[False] = 1.15
+            self.assertTrue(s1.save_state())
+            self.assertTrue(state_path.is_file())
+
+            # 3) 새 인스턴스 생성 시 디스크에서 자동 복원되는지 확인
+            s2 = MinimapStitcher(persist_path=state_path)
+            self.assertEqual(s2.zone_name, "그렐우드")
+            self.assertAlmostEqual(s2.pos_x, s1.pos_x, places=3)
+            self.assertAlmostEqual(s2.pos_y, s1.pos_y, places=3)
+            self.assertEqual(len(s2.trail), len(s1.trail))
+            self.assertTrue(np.array_equal(s2.canvas, s1.canvas))
+            self.assertAlmostEqual(s2._mode_scale[False], 1.15, places=3)
+            self.assertEqual(s2._target_dir, "NE")
+            self.assertAlmostEqual(s2._target_conf, 0.87, places=3)
+
+            # 4) reset() 호출 시 디스크에도 즉시 초기화 상태가 저장되어 재시작 시 빈 도화지로 시작해야 함
+            s2.reset("으스스한 덩굴")
+            s3 = MinimapStitcher(persist_path=state_path)
+            self.assertEqual(s3.zone_name, "으스스한 덩굴")
+            self.assertEqual(int((s3.canvas > 0).sum()), 0)
+            self.assertEqual(len(s3.trail), 0)
+            self.assertEqual(s3._target_dir, "NONE")
+
+            # 5) 파일이 손상되어 있어도 크래시 없이 빈 캔버스로 안전하게 시작해야 함
+            corrupt_path = Path(tmpdir) / "corrupt.npz"
+            corrupt_path.write_bytes(b"not-a-valid-npz-file")
+            s4 = MinimapStitcher(persist_path=corrupt_path)
+            self.assertEqual(int((s4.canvas > 0).sum()), 0)
+            self.assertEqual(s4.zone_name, "")
+
+    def test_instance_seed_switch_restore_reset_and_restart(self) -> None:
+        """맵 이동 초기화 -> 같은 시드 복귀 100% 복원 -> 새 시드(초기화) 빈 맵 -> 재시작 복원 검증."""
+        from minimap_stitcher import default_stitched_map_dir
+
+        def_dir = default_stitched_map_dir()
+        self.assertIsInstance(def_dir, Path)
+        self.assertNotIn(Path(__file__).resolve().parent, def_dir.parents)
+
+        # 합성 미니맵 프레임(외부 스샷 파일 없어도 100% 결정적으로 동작)
+        frame_a = np.full((720, 1280, 3), 16, dtype=np.uint8)
+        cv2.line(frame_a, (1010, 40), (1220, 40), (225, 185, 55), 3)
+        cv2.line(frame_a, (1220, 40), (1220, 190), (225, 185, 55), 3)
+        cv2.line(frame_a, (1010, 40), (1010, 160), (225, 185, 55), 3)
+
+        frame_b = np.full((720, 1280, 3), 16, dtype=np.uint8)
+        cv2.line(frame_b, (1030, 80), (1210, 170), (225, 185, 55), 3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "stitched_maps"
+            st = MinimapStitcher(cache_dir=cache_dir)
+
+            # 1) G1_4__111 입장 후 지도 그리기
+            self.assertFalse(st.switch_instance("그렐우드", "G1_4__111"))
+            st.update(frame_a, zone_name="그렐우드")
+            st.set_predicted_direction("NE", 0.85)
+            canvas_g14 = st.canvas.copy()
+            px_g14 = int((canvas_g14 > 0).sum())
+            self.assertGreater(px_g14, 30)
+
+            # 2) G1_5__222 다른 맵 이동 -> 빈 맵으로 초기화 + 이전 맵 디스크 자동 저장
+            self.assertFalse(st.switch_instance("붉은 계곡", "G1_5__222"))
+            self.assertEqual(st.instance_key, "G1_5__222")
+            self.assertEqual(int((st.canvas > 0).sum()), 0)
+            self.assertTrue((cache_dir / "G1_4__111.npz").is_file())
+            st.update(frame_b, zone_name="붉은 계곡")
+            self.assertGreater(int((st.canvas > 0).sum()), 10)
+
+            # 3) 다시 G1_4__111 (같은 시드!) 복귀 -> 이전 지도 100% 복원
+            self.assertTrue(st.switch_instance("그렐우드", "G1_4__111"))
+            self.assertEqual(st.instance_key, "G1_4__111")
+            self.assertTrue(np.array_equal(st.canvas, canvas_g14))
+            self.assertEqual(st._target_dir, "NE")
+
+            # 4) G1_4__999 (같은 맵이지만 인스턴스 초기화되어 새 시드!) -> 빈 맵으로 새로 시작
+            self.assertFalse(st.switch_instance("그렐우드", "G1_4__999"))
+            self.assertEqual(st.instance_key, "G1_4__999")
+            self.assertEqual(int((st.canvas > 0).sum()), 0)
+            st.update(frame_b, zone_name="그렐우드")
+            canvas_999 = st.canvas.copy()
+            st.save_state()
+
+            # 5) 앱 재시작(새 MinimapStitcher) -> 마지막 활성 맵(G1_4__999) 자동 복원
+            st_restarted = MinimapStitcher(cache_dir=cache_dir)
+            self.assertEqual(st_restarted.instance_key, "G1_4__999")
+            self.assertTrue(np.array_equal(st_restarted.canvas, canvas_999))
+
+            # 6) 수동 [지도 초기화] 시 현재 인스턴스 캐시 파일도 함께 삭제
+            st_restarted.reset("그렐우드", clear_instance_cache=True)
+            self.assertEqual(int((st_restarted.canvas > 0).sum()), 0)
+            self.assertFalse((cache_dir / "G1_4__999.npz").is_file())
 
 
 if __name__ == "__main__":
