@@ -156,6 +156,11 @@ _STAGE_LEVEL_CUTOFFS: List[Tuple[str, int]] = [
     ("stage6_highend_onebutton", 85),
 ]
 
+# Lv.1~13 초반 번개 화살 전용 노드 7개 (Lv.14+ 얼음 화살 전환 시 추천 제외, 이미 찍었으면 리스펙 반환 대상)
+_EARLY_LIGHTNING_ONLY_IDS: frozenset[str] = frozenset(
+    {"27875", "42065", "30372", "31345", "55400", "54176", "55463"}
+)
+
 
 # ── 1. 인앱 패시브 스킬트리 (POE2 1.0 전체 4,481+ 노드 + 실제 게임 스프라이트·아크) ──
 class _TreeSpriteAtlas:
@@ -828,10 +833,12 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         if allocated_ids is not None:
             self.canvas.allocated_ids = {str(x) for x in allocated_ids if str(x) in self.canvas.nodes_dict}
         if remove_ids is not None:
-            self.canvas.remove_ids = {str(x) for x in remove_ids if str(x) in self.canvas.nodes_dict}
+            base_remove = {str(x) for x in remove_ids if str(x) in self.canvas.nodes_dict}
+        else:
+            base_remove = set()
 
         if target_ids is not None:
-            self.canvas.target_ids = {str(x) for x in target_ids if str(x) in self.canvas.nodes_dict}
+            tset = {str(x) for x in target_ids if str(x) in self.canvas.nodes_dict}
         else:
             allowed_stages = {sid for sid, min_lv in _STAGE_LEVEL_CUTOFFS if self._level >= min_lv}
             if not allowed_stages:
@@ -843,8 +850,14 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             }
             if len(tset) <= 1:
                 tset = set(self.canvas.ranger_build_ids) | {self.canvas.origin_id}
-            self.canvas.target_ids = tset
 
+        # Lv.14+ 얼음 화살 구간: 초반 번개 전용 노드 7개 추천 제외 + 이미 찍은 노드는 리스펙 반환(✕) 자동 표시
+        if self._level >= 14:
+            tset -= _EARLY_LIGHTNING_ONLY_IDS
+            base_remove |= (self.canvas.allocated_ids & _EARLY_LIGHTNING_ONLY_IDS)
+
+        self.canvas.target_ids = tset
+        self.canvas.remove_ids = base_remove
         self._recompute_order()
 
     def toggle_node_allocated(self, node_id: str) -> None:

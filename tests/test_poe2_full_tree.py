@@ -215,6 +215,35 @@ class TestPoe2FullTree(unittest.TestCase):
                     self.assertEqual(loaded.get("ai_nav_provider"), "gemini_flash")
                     self.assertTrue(target_path.is_file(), "레거시 user_state.json이 영구 APPDATA 경로로 자동 마이그레이션되어야 함")
 
+    def test_lv14_plus_excludes_early_lightning_only_nodes_and_marks_allocated_for_respec(self) -> None:
+        """Lv.14+ 얼음 화살 구간에서는 초반 번개 전용 노드 7개가 추천에서 제외되고, 이미 찍었으면 리스펙 제거(remove_ids)에 표시되어야 함."""
+        from in_app_game_views import InAppPassiveTreeWidget
+
+        early_lightning_ids = {"27875", "42065", "30372", "31345", "55400", "54176", "55463"}
+        w = InAppPassiveTreeWidget()
+        try:
+            # 1) Lv.10 초반 번개 구간 -> 정상 포함
+            w.set_build_state(level=10, allocated_ids=set())
+            self.assertTrue(
+                bool(early_lightning_ids & w.canvas.target_ids),
+                "Lv.10 초반 번개 구간에서는 번개 전용 노드가 추천에 포함되어야 함",
+            )
+
+            # 2) Lv.16 얼음 화살 구간 -> 7개 번개 전용 노드 전부 제외 + 1-hop 연속 연결 유지
+            w.set_build_state(level=16, allocated_ids=set())
+            leaked_targets = early_lightning_ids & w.canvas.target_ids
+            leaked_order = early_lightning_ids & set(w.unallocated_order.keys())
+            self.assertEqual(leaked_targets, set(), f"Lv.16 추천 target_ids에 번개 전용 노드 잔존: {leaked_targets}")
+            self.assertEqual(leaked_order, set(), f"Lv.16 추천 순서에 번개 전용 노드 잔존: {leaked_order}")
+
+            # 3) 이미 27875(전기 장군)을 찍은 상태로 Lv.16 진입 시 remove_ids(리스펙 반환 ✕)에 자동 추가
+            w.set_build_state(level=16, allocated_ids={"27875", "56651"})
+            self.assertIn("27875", w.canvas.remove_ids, "Lv.16에서 이미 찍은 초반 번개 노드는 remove_ids에 표시되어야 함")
+            self.assertNotIn("56651", w.canvas.remove_ids)
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
