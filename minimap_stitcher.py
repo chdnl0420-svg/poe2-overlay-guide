@@ -294,6 +294,53 @@ def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, boo
     return cv2.bitwise_or(wall_m, fog_m), is_tab
 
 
+def detect_player_cross_offset(corner_bgr: Optional[np.ndarray]) -> Optional[Tuple[float, float]]:
+    """코너 미니맵 BGR 이미지에서 주황/금색 플레이어 × 아이콘의 중심 대비 오프셋 (dx, dy)를 검출합니다."""
+    if corner_bgr is None or not isinstance(corner_bgr, np.ndarray) or corner_bgr.ndim != 3:
+        return None
+    mh, mw = corner_bgr.shape[:2]
+    border = 20
+    if mw <= border * 2 + 10 or mh <= border * 2 + 10:
+        return None
+
+    inner = corner_bgr[border : mh - border, border : mw - border]
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    mask = (
+        (hsv[:, :, 0] >= 8)
+        & (hsv[:, :, 0] <= 24)
+        & (hsv[:, :, 1] >= 165)
+        & (hsv[:, :, 2] >= 185)
+    ).astype(np.uint8) * 255
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    center_x = mw * 0.5
+    center_y = mh * 0.5
+    best_offset: Optional[Tuple[float, float]] = None
+    best_d2 = 1e18
+
+    for i in range(1, num_labels):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if area < 10 or area > 130:
+            continue
+        if bw < 5 or bw > 20 or bh < 5 or bh > 20:
+            continue
+        aspect = float(bw) / float(max(1, bh))
+        if aspect < 0.5 or aspect > 2.0:
+            continue
+        cx = float(border) + float(centroids[i][0])
+        cy = float(border) + float(centroids[i][1])
+        ox = cx - center_x
+        oy = cy - center_y
+        d2 = ox * ox + oy * oy
+        if d2 < best_d2:
+            best_d2 = d2
+            best_offset = (ox, oy)
+
+    return best_offset
+
+
 def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """우상단 코너 미니맵(x: 74~99%, y: 2~30%)의 원본 컬러 BGR 패치(384x384)와 내용 마스크를 추출합니다.
 
@@ -482,6 +529,8 @@ class MinimapStitcher:
         self.mosaic_priority: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.pos_x: float = self.canvas_size * 0.5
         self.pos_y: float = self.canvas_size * 0.5
+        self.player_offset_x: float = 0.0
+        self.player_offset_y: float = 0.0
         self.start_x: float = self.canvas_size * 0.5
         self.start_y: float = self.canvas_size * 0.5
         self._start_recorded: bool = False
@@ -775,6 +824,8 @@ class MinimapStitcher:
         self.mosaic_priority.fill(0)
         self.pos_x = self.canvas_size * 0.5
         self.pos_y = self.canvas_size * 0.5
+        self.player_offset_x = 0.0
+        self.player_offset_y = 0.0
         self.start_x = self.canvas_size * 0.5
         self.start_y = self.canvas_size * 0.5
         self._start_recorded = False
@@ -1193,12 +1244,38 @@ class MinimapStitcher:
             return self._target_world_pos
         return self._compute_frontier_target()
 
+    def get_player_world_pos(self) -> Tuple[float, float]:
+        """미니맵 중심(pos_x, pos_y)에 실제 주황색 플레이어 × 오프셋을 합산한 현재 캐릭터 월드 좌표를 반환합니다."""
+        px = max(0.0, min(self.canvas_size - 1.0, float(self.pos_x + self.player_offset_x)))
+        py = max(0.0, min(self.canvas_size - 1.0, float(self.pos_y + self.player_offset_y)))
+        return (px, py)
+
+    def _update_player_cross_offset(self, bgr: Optional[np.ndarray], mode_scale: float = 1.0) -> None:
+        """코너 미니맵 원본(인페인팅 전)에서 주황색 플레이어 × 오프셋을 검출해 player_offset_x/y를 갱신합니다."""
+        if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+            return
+        h, w = bgr.shape[:2]
+        if w < 100 or h < 100:
+            return
+        mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
+        crop = bgr[my0:my1, mx0:mx1]
+        if crop.size == 0:
+            return
+        interp = cv2.INTER_AREA if max(crop.shape[:2]) > max(CORNER_MASK_SIZE) else cv2.INTER_LINEAR
+        resized = cv2.resize(crop, CORNER_MASK_SIZE, interpolation=interp)
+        off = detect_player_cross_offset(resized)
+        if off is not None:
+            sc = float(mode_scale or 1.0)
+            self.player_offset_x = float(off[0]) * sc
+            self.player_offset_y = float(off[1]) * sc
+
     def get_target_distance_px(self) -> Optional[float]:
         """현재 캐릭터 위치에서 고정된 예상 목적지(◎ TARGET)까지의 거리(px)를 반환합니다."""
         tgt = self.compute_predicted_target()
         if tgt is None:
             return None
-        return float(math.hypot(float(tgt[0]) - self.pos_x, float(tgt[1]) - self.pos_y))
+        px, py = self.get_player_world_pos()
+        return float(math.hypot(float(tgt[0]) - px, float(tgt[1]) - py))
 
     def is_near_target(self, radius_px: float = 70.0) -> bool:
         """현재 캐릭터가 예상 목적지(◎ TARGET) 반경(기본 70px) 이내에 도달했는지 반환합니다."""
@@ -1430,8 +1507,9 @@ class MinimapStitcher:
         tgt = self.compute_predicted_target()
         if tgt is None:
             return None
-        dx = float(tgt[0] - self.pos_x)
-        dy = float(tgt[1] - self.pos_y)
+        px, py = self.get_player_world_pos()
+        dx = float(tgt[0] - px)
+        dy = float(tgt[1] - py)
         dist_px = math.hypot(dx, dy)
         if dist_px < 1.0:
             vec = _DIR_VECTORS[self._target_dir]
@@ -1705,14 +1783,16 @@ class MinimapStitcher:
         ).astype(np.float32)
         if ref_ds.shape[0] < tpl_ds.shape[0] or ref_ds.shape[1] < tpl_ds.shape[1]:
             return None
+        if float(tpl_ds.std()) < 1e-3 or float(ref_ds.std()) < 1e-3:
+            return None
 
-        res_ds = cv2.matchTemplate(ref_ds, tpl_ds, cv2.TM_CCORR)
+        res_ds = cv2.matchTemplate(ref_ds, tpl_ds, cv2.TM_CCOEFF_NORMED)
         max_ds = float(res_ds.max())
-        if max_ds < 6.0:
+        if max_ds < 0.20:
             return None
 
         sr_ds = sr // 2
-        ys_m, xs_m = np.where(res_ds >= max_ds - 0.5)
+        ys_m, xs_m = np.where(res_ds >= max_ds - 0.01)
         best_cdx, best_cdy = 0, 0
         best_d2 = 10**9
         for ry_i, rx_i in zip(ys_m, xs_m):
@@ -2033,6 +2113,10 @@ class MinimapStitcher:
         # 고해상도(896x560)는 1/2 축소 후 블러해 FFT 위상 상관 속도를 4배 높입니다.
         curr_f32, corr_sc = self._make_corr_f32(mask)
 
+        # 코너 미니맵일 때 인페인팅 전 원본에서 주황색 플레이어 × 오프셋을 실시간 갱신
+        if not is_tab:
+            self._update_player_cross_offset(bgr, mode_scale=self._mode_scale.get(is_tab, 1.0))
+
         # 최초 프레임 시 기준 프레임만 설정
         if self._prev_f32 is None or self._prev_f32.shape != curr_f32.shape:
             self._prev_f32 = curr_f32
@@ -2044,16 +2128,19 @@ class MinimapStitcher:
             elif is_tab:
                 self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+            px_w, py_w = self.get_player_world_pos()
             if not self.trail:
-                self.trail.append((self.pos_x, self.pos_y))
-            self._mark_visited(self.pos_x, self.pos_y)
+                self.trail.append((px_w, py_w))
+            self._mark_visited(px_w, py_w)
             self._maybe_auto_save()
             return (0.0, 0.0)
 
-        # 1순위 (코너 미니맵): 직전 프레임에 의존하지 않고 도화지 현재 좌표 주변 ±64px에서 직접 0px 정수 잠금!
+        # 1순위 (코너 미니맵): 일반 보행(±28px) 우선 정밀 잠금 -> 실패 시 빠른 이동기/탈출 사격(±64px) 확장!
         if not is_tab:
             loc_mask = wall_mask if int((wall_mask > 0).sum()) >= 25 else mask
-            loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=64)
+            loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=28)
+            if loc is None:
+                loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=64)
             if loc is not None:
                 new_x, new_y, _score = loc
                 actual_dx = new_x - self.pos_x
@@ -2066,9 +2153,10 @@ class MinimapStitcher:
                 if can_paste_corner_mosaic:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                 self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                px_w, py_w = self.get_player_world_pos()
                 if math.hypot(actual_dx, actual_dy) >= 0.5:
-                    self.trail.append((self.pos_x, self.pos_y))
-                    self._mark_visited(self.pos_x, self.pos_y)
+                    self.trail.append((px_w, py_w))
+                    self._mark_visited(px_w, py_w)
                     if len(self.trail) > 2000:
                         self.trail = self.trail[-2000:]
                 self._prev_f32 = curr_f32
@@ -2320,8 +2408,9 @@ class MinimapStitcher:
                 cv2.rectangle(img, pt1, pt2, (0, 145, 255), -1)
                 cv2.rectangle(img, pt1, pt2, (255, 255, 255), 1, lineType=cv2.LINE_AA)
 
-        # 현재 캐릭터 위치 (빨강 외곽 + 노랑 중심 십자/원)
-        p_cur = _to_px(self.pos_x, self.pos_y)
+        # 현재 캐릭터 위치 (빨강 외곽 + 노랑 중심 십자/원 — 실제 주황 × 오프셋 반영)
+        px_cur, py_cur = self.get_player_world_pos()
+        p_cur = _to_px(px_cur, py_cur)
 
         # Jev 입력용 진입 시작점(START) 마커 (show_start_marker=True일 때만 표시)
         if show_start_marker and (self._start_recorded or len(self.trail) > 0):

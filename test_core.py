@@ -907,7 +907,11 @@ Adds 28 to 55 Cold Damage
         widgets = [TutorialGuideBanner(), UpgradeToastBanner(), PassiveQuickSearchBar()]
         try:
             for w in widgets:
-                self.assertTrue(bool(w.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus))
+                if isinstance(w, UpgradeToastBanner):
+                    # UpgradeToastBanner는 닫기/등록/거래소 버튼 클릭이 먹히지 않도록 WindowDoesNotAcceptFocus 제거 + WA_ShowWithoutActivating/MA_NOACTIVATE 유지
+                    self.assertFalse(bool(w.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus))
+                else:
+                    self.assertTrue(bool(w.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus))
                 self.assertTrue(w.testAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating))
         finally:
             for w in widgets:

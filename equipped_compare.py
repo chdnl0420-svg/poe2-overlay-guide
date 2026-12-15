@@ -1,7 +1,10 @@
 """장착 장비 등록·비교 로직 및 4초 반투명 업그레이드 하이라이트 토스트 배너."""
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass, field
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -233,7 +236,6 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.Tool
-            | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -388,6 +390,58 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             return
         self._last_trade_open_ts = now
         self.open_trade_requested.emit(self._current_trade_url)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.RightButton:
+            self.dismiss_by_user()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _hit_test_banner_button(self, lx: float, ly: float) -> Optional[str]:
+        """배너 로컬 논리 좌표(lx, ly)가 닫기/등록/거래소 버튼(±6px 여유 마진) 안에 있는지 판정합니다."""
+        pt = QtCore.QPoint(int(round(lx)), int(round(ly)))
+        candidates = (
+            ("close_top", self.btn_close_top),
+            ("close_bottom", self.btn_close_bottom),
+            ("register", self.btn_register_eq),
+            ("trade", self.btn_open_trade),
+        )
+        for name, btn in candidates:
+            if not btn.isVisible():
+                continue
+            top_left = btn.mapTo(self, QtCore.QPoint(0, 0))
+            rect = QtCore.QRect(top_left, btn.size()).adjusted(-6, -6, 6, 6)
+            if rect.contains(pt):
+                return name
+        return None
+
+    def nativeEvent(self, eventType: Any, message: Any) -> Tuple[bool, int]:
+        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
+            try:
+                msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if msg.message == 0x0021:  # WM_MOUSEACTIVATE -> 게임 포커스는 안 뺏고 클릭은 그대로 통과
+                    return True, 3  # MA_NOACTIVATE
+                if msg.message == 0x0204:  # WM_RBUTTONDOWN -> 카드 우클릭 즉시 닫기
+                    self.dismiss_by_user()
+                    return True, 0
+                if msg.message == 0x0201:  # WM_LBUTTONDOWN -> 버튼 직접 히트테스트로 누락 원천 차단
+                    raw_x = ctypes.c_short(int(msg.lParam) & 0xFFFF).value
+                    raw_y = ctypes.c_short((int(msg.lParam) >> 16) & 0xFFFF).value
+                    dpr = max(1.0, float(self.devicePixelRatioF()))
+                    hit = self._hit_test_banner_button(raw_x / dpr, raw_y / dpr)
+                    if hit in ("close_top", "close_bottom"):
+                        self.dismiss_by_user()
+                        return True, 0
+                    if hit == "register":
+                        self._on_register_clicked()
+                        return True, 0
+                    if hit == "trade":
+                        self._on_open_trade_clicked()
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def enterEvent(self, event: QtCore.QEvent) -> None:
         self._hide_timer.stop()

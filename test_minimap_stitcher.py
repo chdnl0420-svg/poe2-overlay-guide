@@ -1178,6 +1178,65 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertEqual((dx, dy), (48.0, -32.0))
         self.assertEqual(st._lost_streak, 0)
 
+    def test_long_straight_corridor_with_corner_does_not_slide_25px(self) -> None:
+        """긴 직선 복도 + ㄱ자 코너에서 일반 이동(+6, 0) 시 25px 미끄러짐 없이 0.0px 정밀 잠금되어야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 긴 수평 직선 복도(320px) + 오른쪽 끝 ㄱ자 코너
+        cv2.line(st.canvas, (cx - 160, cy - 26), (cx + 160, cy - 26), 255, 3)
+        cv2.line(st.canvas, (cx - 160, cy + 26), (cx + 120, cy + 26), 255, 3)
+        cv2.line(st.canvas, (cx + 160, cy - 26), (cx + 160, cy + 90), 255, 3)
+        cv2.line(st.canvas, (cx + 120, cy + 26), (cx + 120, cy + 90), 255, 3)
+        st.wall_canvas = st.canvas.copy()
+        st._conf = (st.canvas > 0).astype(np.float32) * 3.0
+
+        h_half = 192
+        mask_0 = st.canvas[cy - h_half : cy + h_half, cx - h_half : cx + h_half].copy()
+        target_x, target_y = cx + 6, cy
+        mask_1 = st.canvas[
+            target_y - h_half : target_y + h_half,
+            target_x - h_half : target_x + h_half,
+        ].copy()
+        empty_fog = np.zeros_like(mask_0)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_0, empty_fog, False)):
+            st.update(dummy_bgr, "오검 마을")
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_1, empty_fog, False)):
+            dx, dy = st.update(dummy_bgr, "오검 마을")
+
+        self.assertEqual((dx, dy), (6.0, 0.0), f"긴 직선 복도에서 미끄러짐 발생: dx={dx}, dy={dy}")
+        self.assertEqual((st.pos_x, st.pos_y), (float(target_x), float(target_y)))
+
+    def test_detect_player_cross_offset_tracks_offcenter_player_marker(self) -> None:
+        """코너 미니맵 내 주황색 플레이어 X 아이콘이 중심에서 (+40, +35) 벗어났을 때 정확히 검출하고 get_player_world_pos에 반영해야 함."""
+        from minimap_stitcher import detect_player_cross_offset
+
+        corner = np.full((384, 384, 3), (24, 22, 22), dtype=np.uint8)
+        cx, cy = 192 + 40, 192 + 35
+        # 밝은 주황/금색 X 아이콘 그리기 (크기 약 10x10px, 면적 ~40px)
+        cv2.line(corner, (cx - 4, cy - 4), (cx + 4, cy + 4), (0, 145, 255), 2)
+        cv2.line(corner, (cx - 4, cy + 4), (cx + 4, cy - 4), (0, 145, 255), 2)
+
+        off = detect_player_cross_offset(corner)
+        self.assertIsNotNone(off, "주황색 플레이어 X 아이콘 오프셋을 검출하지 못함")
+        self.assertAlmostEqual(off[0], 40.0, delta=2.0)
+        self.assertAlmostEqual(off[1], 35.0, delta=2.0)
+
+        # 빈 이미지에서는 None 반환
+        empty = np.full((384, 384, 3), (24, 22, 22), dtype=np.uint8)
+        self.assertIsNone(detect_player_cross_offset(empty))
+
+        # MinimapStitcher.get_player_world_pos() 검증
+        st = MinimapStitcher()
+        st.pos_x, st.pos_y = 1024.0, 1024.0
+        st.player_offset_x, st.player_offset_y = off[0], off[1]
+        px, py = st.get_player_world_pos()
+        self.assertAlmostEqual(px, 1064.0, delta=2.0)
+        self.assertAlmostEqual(py, 1059.0, delta=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

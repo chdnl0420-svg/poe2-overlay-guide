@@ -1389,6 +1389,55 @@ class TestAiDirectionGuide(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_overlay_no_wheel_change_filter_blocks_wheel_on_combo_spin_slider(self) -> None:
+        """앱 전체 QComboBox·QSpinBox·QSlider에 마우스 휠 이벤트를 보내도 값이 전혀 바뀌지 않아야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtCore, QtGui, QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with (
+            patch("overlay_ui.load_user_state", return_value={}),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                self.assertTrue(hasattr(win, "_no_wheel_filter"))
+
+                def _send_wheel(w: QtWidgets.QWidget) -> None:
+                    ev = QtGui.QWheelEvent(
+                        QtCore.QPointF(10.0, 10.0),
+                        QtCore.QPointF(10.0, 10.0),
+                        QtCore.QPoint(0, 0),
+                        QtCore.QPoint(0, 120),
+                        QtCore.Qt.MouseButton.NoButton,
+                        QtCore.Qt.KeyboardModifier.NoModifier,
+                        QtCore.Qt.ScrollPhase.NoScrollPhase,
+                        False,
+                    )
+                    app.sendEvent(w, ev)
+
+                before_combo = win.combo_ai_nav_provider.currentIndex()
+                _send_wheel(win.combo_ai_nav_provider)
+                self.assertEqual(win.combo_ai_nav_provider.currentIndex(), before_combo)
+
+                before_spin = win.spin_ai_nav_interval.value()
+                _send_wheel(win.spin_ai_nav_interval)
+                self.assertEqual(win.spin_ai_nav_interval.value(), before_spin)
+
+                before_conf = win.spin_ai_nav_min_conf.value()
+                _send_wheel(win.spin_ai_nav_min_conf)
+                self.assertEqual(win.spin_ai_nav_min_conf.value(), before_conf)
+
+                for sl in win.findChildren(QtWidgets.QSlider):
+                    before_sl = sl.value()
+                    _send_wheel(sl)
+                    self.assertEqual(sl.value(), before_sl)
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

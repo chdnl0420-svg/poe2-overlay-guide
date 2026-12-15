@@ -232,6 +232,48 @@ class TestUpgradeToastBannerCloseReliability(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_toast_banner_no_focus_block_right_click_and_esc_dismiss(self) -> None:
+        """UpgradeToastBanner는 WindowDoesNotAcceptFocus 없이 WA_ShowWithoutActivating을 유지하고, 우클릭 및 ESC로 즉시 닫혀야 함."""
+        from PySide6 import QtCore, QtGui
+        from overlay_ui import Poe2OverlayWindow
+
+        banner = self._make_banner()
+        try:
+            self.assertFalse(
+                bool(banner.windowFlags() & QtCore.Qt.WindowType.WindowDoesNotAcceptFocus),
+                "UpgradeToastBanner에서 WindowDoesNotAcceptFocus가 제거되어야 클릭이 차단되지 않음",
+            )
+            self.assertTrue(banner.testAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating))
+            banner.show_comparison(_make_sample_comp())
+            self.assertTrue(banner.isVisible())
+
+            # 우클릭 시 즉시 닫힘
+            ev = QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                QtCore.QPointF(20.0, 20.0),
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.MouseButton.RightButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+            )
+            banner.mousePressEvent(ev)
+            self.assertFalse(banner.isVisible(), "카드 우클릭 시 즉시 닫혀야 함")
+        finally:
+            banner.close()
+            self._app.processEvents()
+
+        # ESC 키로 toast_banner 닫힘 검증
+        with patch("overlay_ui.load_user_state", return_value={}):
+            win = Poe2OverlayWindow()
+            try:
+                win.toast_banner.show_comparison(_make_sample_comp())
+                self.assertTrue(win.toast_banner.isVisible())
+                win._handle_hotkey("ESC", poe_fg=True)
+                self.assertFalse(win.toast_banner.isVisible(), "ESC 키로 toast_banner가 즉시 닫혀야 함")
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

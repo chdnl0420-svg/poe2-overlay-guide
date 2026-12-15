@@ -594,6 +594,16 @@ def build_level_buy_recommendations(
     return lines
 
 
+class _NoWheelChangeFilter(QtCore.QObject):
+    """스핀박스·드롭다운·슬라이더 위에서 마우스 휠 스크롤 시 실수로 값이 바뀌는 현상을 원천 차단합니다."""
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if event.type() == QtCore.QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
 class Poe2OverlayWindow(QtWidgets.QWidget):
     """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
 
@@ -736,6 +746,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self._setup_window_flags()
         self._build_ui()
+        self._no_wheel_filter = _NoWheelChangeFilter(self)
+        self.install_no_wheel_filters()
         self._setup_system_tray()
         self._apply_saved_state()
         self._refresh_preset_combo()
@@ -749,6 +761,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if zones and not self.current_zone_name and not self.current_zone_data:
             self._apply_zone_info(zones[0]["name_ko"], zones[0])
         self._refresh_passive_panel()
+
+    def install_no_wheel_filters(self) -> int:
+        """앱 내 모든 스핀박스·드롭다운·슬라이더에 마우스 휠 값 변경 차단 필터를 일괄 설치합니다."""
+        count = 0
+        for cls in (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QSlider):
+            for w in self.findChildren(cls):
+                w.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+                w.installEventFilter(self._no_wheel_filter)
+                count += 1
+        return count
 
     def _setup_window_flags(self) -> None:
         # 일반 Windows 데스크톱 창 (Always-on-Top / Frameless / Tool 없음)
@@ -3675,6 +3697,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     self.switch_page(2, manual=False)
                     self._auto_switched_from_key = "I"
         elif key == "ESC":
+            if self.toast_banner.isVisible():
+                self.toast_banner.dismiss_by_user()
             if self._skills_hotkey_open or self.skill_links_overlay.isVisible():
                 self._skills_hotkey_open = False
                 self.skill_links_overlay.hide()
