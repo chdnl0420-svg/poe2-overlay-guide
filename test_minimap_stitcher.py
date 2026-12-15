@@ -1237,6 +1237,79 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(px, 1064.0, delta=2.0)
         self.assertAlmostEqual(py, 1059.0, delta=2.0)
 
+    def test_detect_player_cross_offset_relaxed_hsv_and_real_screenshot(self) -> None:
+        """얇고 약간 어두운 주황색 X(S=145, V=165, 8x6px)와 실제 사용자 코너 스샷에서 플레이어 X 오프셋을 정상 검출."""
+        from minimap_stitcher import detect_player_cross_offset
+
+        corner = np.full((384, 384, 3), (24, 22, 22), dtype=np.uint8)
+        # HSV (16, 145, 165) -> BGR 변환
+        orange_bgr = tuple(
+            int(v)
+            for v in cv2.cvtColor(np.array([[[16, 145, 165]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+        )
+        cx, cy = 192 - 28, 192 + 18
+        cv2.line(corner, (cx - 3, cy - 2), (cx + 3, cy + 2), orange_bgr, 1)
+        cv2.line(corner, (cx - 3, cy + 2), (cx + 3, cy - 2), orange_bgr, 1)
+
+        off = detect_player_cross_offset(corner)
+        self.assertIsNotNone(off, "완화된 HSV(S=145, V=165, 8x6px) 주황색 X 아이콘 검출 실패")
+        self.assertAlmostEqual(off[0], -28.0, delta=3.0)
+        self.assertAlmostEqual(off[1], 18.0, delta=3.0)
+
+        real_shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797331435229_60dc59ee.jpg"
+        )
+        if real_shot.is_file():
+            img = cv2.imread(str(real_shot))
+            self.assertIsNotNone(img)
+            corner_crop = img[38:, 105:]
+            real_off = detect_player_cross_offset(corner_crop)
+            self.assertIsNotNone(real_off, "실제 사용자 스샷 코너 영역에서 플레이어 X 아이콘 검출 실패")
+
+    def test_4_consecutive_lost_frames_auto_reanchors_new_room_instead_of_freezing(self) -> None:
+        """겹치는 벽이 전혀 없는 새 방 프레임(wall_px >= 400)이 4회 연속 입력되면 먹통되지 않고 새 방으로 자동 재앵커되어야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+
+        # 방 1: 좌상단 작은 L자 벽 (원래 방)
+        room1 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(room1, (40, 40), (140, 40), 255, 4)
+        cv2.line(room1, (40, 40), (40, 150), 255, 4)
+
+        # 방 2: 우하단 전혀 다른 육각형/삼각형 벽 (wall_px >= 400, 방 1과 겹침 0%)
+        room2 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.rectangle(room2, (200, 180), (330, 310), 255, 4)
+        cv2.line(room2, (200, 180), (330, 310), 255, 3)
+
+        # 방 2에서 캐릭터가 (+16, -12) 이동 -> 미니맵 벽은 (-16, +12) 이동
+        room2_moved = np.zeros((384, 384), dtype=np.uint8)
+        cv2.rectangle(room2_moved, (184, 192), (314, 322), 255, 4)
+        cv2.line(room2_moved, (184, 192), (314, 322), 255, 3)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room1, empty_fog, False)):
+            st.update(dummy_bgr, "오검 마을")
+
+        # 새 방 프레임 4회 연속 입력 -> 4회째에 자동 리셋·재앵커!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2, empty_fog, False)):
+            for _ in range(4):
+                st.update(dummy_bgr, "오검 마을")
+
+        # 재앵커 후 방 1의 옛 벽(좌상단)은 지워지고, 새 방 벽(우하단)만 깨끗하게 그려져 있어야 함
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        old_room_roi = st.canvas[cy - 170 : cy - 50, cx - 170 : cx - 50]
+        self.assertEqual(int((old_room_roi > 0).sum()), 0, "4회 연속 위치 상실 후 옛 방 벽이 남아 있음")
+        new_room_roi = st.canvas[cy + 20 : cy + 140, cx + 20 : cx + 140]
+        self.assertGreater(int((new_room_roi > 0).sum()), 200, "4회 연속 위치 상실 후 새 방 벽이 도화지에 재앵커되지 않음")
+
+        # 5회째 이동 시 1순위 _localize_near_pos가 즉시 (+16, -12) 추적!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2_moved, empty_fog, False)):
+            dx, dy = st.update(dummy_bgr, "오검 마을")
+        self.assertAlmostEqual(dx, 16.0, delta=1.5)
+        self.assertAlmostEqual(dy, -12.0, delta=1.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

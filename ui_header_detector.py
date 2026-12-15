@@ -22,6 +22,7 @@ UI_TEMPLATE_FILES: Dict[str, str] = {
     "stash": "header_stash.png",
     "skills": "header_skills.png",
     "passive": "header_passive.png",
+    "passive_refund": "header_passive_refund.png",
     "gem_cutting": "header_gem_cutting.png",
     "gem_cutting_skill": "header_gem_cutting_skill.png",
     "gem_cutting_support": "header_gem_cutting_support.png",
@@ -42,6 +43,7 @@ GEM_CUTTING_SUBMODES: Dict[str, str] = {
 PAUSE_MINIMAP_PANELS: Set[str] = {
     "inventory",
     "passive",
+    "passive_refund",
     "gem_cutting",
     "waypoint",
     "world",
@@ -446,6 +448,10 @@ def detect_ui_headers(
             scores["gem_cutting"] = max(scores.get("gem_cutting", 0.0), scores[key])
             boxes.setdefault("gem_cutting", box)
             gem_mode = GEM_CUTTING_SUBMODES[key]
+        elif key == "passive_refund":
+            visible.add("passive")
+            scores["passive"] = max(scores.get("passive", 0.0), scores[key])
+            boxes.setdefault("passive", box)
 
     return UiHeaderState(
         visible_panels=visible,

@@ -306,11 +306,12 @@ def detect_player_cross_offset(corner_bgr: Optional[np.ndarray]) -> Optional[Tup
     inner = corner_bgr[border : mh - border, border : mw - border]
     hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
     mask = (
-        (hsv[:, :, 0] >= 8)
-        & (hsv[:, :, 0] <= 24)
-        & (hsv[:, :, 1] >= 165)
-        & (hsv[:, :, 2] >= 185)
+        (hsv[:, :, 0] >= 6)
+        & (hsv[:, :, 0] <= 26)
+        & (hsv[:, :, 1] >= 135)
+        & (hsv[:, :, 2] >= 150)
     ).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     center_x = mw * 0.5
@@ -322,9 +323,9 @@ def detect_player_cross_offset(corner_bgr: Optional[np.ndarray]) -> Optional[Tup
         area = int(stats[i, cv2.CC_STAT_AREA])
         bw = int(stats[i, cv2.CC_STAT_WIDTH])
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
-        if area < 10 or area > 130:
+        if area < 6 or area > 140:
             continue
-        if bw < 5 or bw > 20 or bh < 5 or bh > 20:
+        if bw < 4 or bw > 22 or bh < 4 or bh > 22:
             continue
         aspect = float(bw) / float(max(1, bh))
         if aspect < 0.5 or aspect > 2.0:
@@ -2170,16 +2171,38 @@ class MinimapStitcher:
         dist = math.hypot(dx, dy)
 
         # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px + 저신뢰 계단 겹침 방지(response >= 0.22)
-        if response < 0.22 or dist > 180.0:
+        # 코너 미니맵에서 _localize_near_pos(±64px)가 이미 실패했고 phaseCorrelate가 정지(dist<0.5)로 오인한 경우에도 위치 상실로 간주!
+        corner_lost_stationary = (not is_tab) and (dist < 0.5) and (int((wall_mask > 0).sum()) >= 400)
+        if response < 0.22 or dist > 180.0 or corner_lost_stationary:
             reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.42)
             if reloc is None:
                 self._lost_streak += 1
-                if self._lost_streak >= 3:
+                if (not is_tab) and self._lost_streak >= 4 and int((wall_mask > 0).sum()) >= 400:
                     reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
                     if reloc is None:
-                        # 미탐색 영역 워프 등으로 연속 3회 이상 미정합 시 기준 프레임을 재동기화해 영구 동결 방지
+                        # 4프레임(약 1.2초) 이상 연속 위치 상실 + 새 방 벽 충분 -> 옛 방 먹통 대신 새 방으로 자동 리셋·재앵커!
+                        keep_zone = self.zone_name
+                        keep_inst = self.instance_key
+                        self.reset(keep_zone)
+                        self.instance_key = keep_inst
                         self._prev_f32 = curr_f32
+                        self._prev_is_tab = is_tab
                         self._lost_streak = 0
+                        self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
+                        self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
+                        if can_paste_corner_mosaic:
+                            self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                        self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                        px_w, py_w = self.get_player_world_pos()
+                        self.trail.append((px_w, py_w))
+                        self._mark_visited(px_w, py_w)
+                        self._maybe_auto_save()
+                        return (0.0, 0.0)
+                elif self._lost_streak >= 3:
+                    reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
+                    if reloc is None:
+                        # 미탐색 영역 워프 3회 연속 시 기준 프레임 선행 재동기화 (4회차 완전 상실 시 위 새 방 재앵커로 전환)
+                        self._prev_f32 = curr_f32
                         return (0.0, 0.0)
             if reloc is not None:
                 rx, ry = reloc

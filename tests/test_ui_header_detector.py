@@ -40,7 +40,7 @@ class TestUiHeaderDetector(unittest.TestCase):
         from ui_header_detector import detect_ui_headers, load_ui_templates
 
         templates = load_ui_templates()
-        self.assertEqual(len(templates), 13, f"13종 템플릿 로드 실패: {sorted(templates.keys())}")
+        self.assertEqual(len(templates), 14, f"14종 템플릿 로드 실패: {sorted(templates.keys())}")
 
         blank = _make_dark_frame(1920, 1080)
         t0 = time.perf_counter()
@@ -298,6 +298,18 @@ class TestUiHeaderDetector(unittest.TestCase):
                 f"실제 2560x1494 라이브 패시브 캡처 감지 실패: {st_live}",
             )
             self.assertGreaterEqual(st_live.scores.get("passive", 0.0), 0.95)
+
+    def test_passive_refund_banner_activates_passive_and_pauses_minimap(self) -> None:
+        """2560x1494 프레임에 '패시브 스킬 반환'(header_passive_refund.png) 배치 시 passive와 passive_refund 모두 검출."""
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        frame = _make_dark_frame(2560, 1494)
+        _paste_template(frame, TEMPLATE_DIR / "header_passive_refund.png", 1040, 42, scale=1.0)
+        st = detect_ui_headers(frame, templates=templates)
+        self.assertIn("passive_refund", st.visible_panels, f"passive_refund 누락: {st}")
+        self.assertIn("passive", st.visible_panels, f"passive_refund 시 passive도 함께 활성화되어야 함: {st}")
+        self.assertTrue(st.pause_minimap)
 
 
 if __name__ == "__main__":
