@@ -1034,6 +1034,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         cnav.addWidget(self.lbl_ai_nav_status)
 
         self.lbl_ai_nav_cost = QtWidgets.QLabel("")
+        self.lbl_ai_nav_cost.setWordWrap(True)
         self.lbl_ai_nav_cost.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         cnav.addWidget(self.lbl_ai_nav_cost)
         self._refresh_jev_cost_label()
@@ -2178,7 +2179,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.ai_direction_overlay.hide()
             return
 
-        if result.direction == "NONE" or result.confidence < 0.45:
+        if result.direction == "NONE" or result.confidence < 0.10:
             if self.ai_direction_overlay.isVisible():
                 self.ai_direction_overlay.hide()
             return

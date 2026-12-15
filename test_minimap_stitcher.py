@@ -152,9 +152,11 @@ class TestMinimapStitcher(unittest.TestCase):
         stitcher.update(f1, zone_name="그렐우드")
         stitcher.update(f2, zone_name="그렐우드")
 
-        # 신뢰도 미만 또는 NONE -> 목적지 없음
-        stitcher.set_predicted_direction("NE", 0.30)
+        # 신뢰도 미만(< 0.10) -> 목적지 없음, 10% 이상(>= 0.10) -> 목적지 표시
+        stitcher.set_predicted_direction("NE", 0.05)
         self.assertIsNone(stitcher.compute_predicted_target())
+        stitcher.set_predicted_direction("NE", 0.15)
+        self.assertIsNotNone(stitcher.compute_predicted_target())
 
         # 고신뢰 NE -> 현재 위치 기준 북동쪽(tx > pos_x, ty < pos_y) 프론티어 반환
         stitcher.set_predicted_direction("NE", 0.85)
@@ -395,6 +397,81 @@ class TestMinimapStitcher(unittest.TestCase):
             st_restarted.reset("그렐우드", clear_instance_cache=True)
             self.assertEqual(int((st_restarted.canvas > 0).sum()), 0)
             self.assertFalse((cache_dir / "G1_4__999.npz").is_file())
+
+    def test_extract_map_outline_filters_3d_waypoint_checkpoint_and_keeps_lavender_and_cyan_walls(self) -> None:
+        """구멍 뚫린 3D 파란 거점·체크포인트 덩어리는 제거하고 얇은 하늘색+연보라 지도 윤곽선만 추출해야 함."""
+        frame = np.full((800, 1024, 3), 24, dtype=np.uint8)
+
+        # 1) 우측 3D 거점(Waypoint) 파란 포털 덩어리 (짙은 파랑 H~109, B-G~65, 룬 구멍 포함)
+        cv2.circle(frame, (820, 400), 65, (215, 148, 82), -1)
+        cv2.circle(frame, (820, 400), 30, (24, 24, 24), 4)
+        cv2.line(frame, (770, 400), (870, 400), (24, 24, 24), 3)
+
+        # 2) 상단 중앙 3D 체크포인트(Checkpoint) 기둥 (H~113, B-G~55, 룬 무늬)
+        cv2.rectangle(frame, (485, 140), (535, 260), (205, 130, 75), -1)
+        for yy in range(155, 255, 16):
+            cv2.line(frame, (492, yy), (528, yy), (24, 24, 24), 3)
+
+        # 3) 중앙 아래쪽 진짜 지도 외곽 하늘색 선 (H~102, B-G~20, 두께 3px)
+        cv2.line(frame, (520, 520), (680, 520), (165, 145, 105), 3)
+        cv2.line(frame, (680, 520), (680, 430), (165, 145, 105), 3)
+
+        # 4) 중앙 왼쪽 진짜 지도 얇은 연보라/청회 선 (H~124, S~52, V~150, 두께 2px)
+        cv2.line(frame, (330, 410), (500, 480), (155, 125, 132), 2)
+
+        mask, is_tab = extract_map_outline_mask(frame)
+        self.assertTrue(is_tab)
+        mh, mw = mask.shape[:2]
+
+        # 거점 영역 (원본 x=755..885 -> center_crop x 15..85% 내 우측 끝)
+        wp_region = mask[int(mh * 0.35) : int(mh * 0.65), int(mw * 0.85) :]
+        self.assertLess(int((wp_region > 0).sum()), 8, f"거점 3D 덩어리가 오탐됨: {int((wp_region > 0).sum())}px")
+
+        # 체크포인트 기둥 영역 (원본 x=485..535, y=140..260 -> center_crop 상단 중앙)
+        cp_region = mask[: int(mh * 0.30), int(mw * 0.42) : int(mw * 0.58)]
+        self.assertLess(int((cp_region > 0).sum()), 8, f"체크포인트 3D 기둥이 오탐됨: {int((cp_region > 0).sum())}px")
+
+        # 진짜 하늘색 + 연보라 지도 윤곽선 영역 (하단 중앙~좌측)은 선명하게 남아야 함
+        cyan_region = mask[int(mh * 0.55) : int(mh * 0.82), int(mw * 0.50) : int(mw * 0.80)]
+        lav_region = mask[int(mh * 0.45) : int(mh * 0.72), int(mw * 0.22) : int(mw * 0.52)]
+        self.assertGreater(int((cyan_region > 0).sum()), 25, "하늘색 지도 외곽선이 누락되었습니다")
+        self.assertGreater(int((lav_region > 0).sum()), 15, "연보라/청회 얇은 지도 윤곽선이 누락되었습니다")
+
+    def test_confirmed_walls_permanently_locked_against_jitter_and_empty_frames(self) -> None:
+        """2프레임 이상 확인된 진짜 벽선은 이후 10프레임의 1px 어긋남·빈 프레임에도 절대 지워지지 않아야 함."""
+        stitcher = MinimapStitcher()
+        mh, mw = 160, 256
+        base_mask = np.zeros((mh, mw), dtype=np.uint8)
+        cv2.line(base_mask, (40, 80), (200, 80), 255, 2)
+        cv2.line(base_mask, (200, 80), (200, 140), 255, 2)
+
+        # 2프레임 연속 동일 벽선 입력 -> conf >= 0.85 영구 잠금
+        stitcher._paste_mask_at(base_mask, stitcher.pos_x, stitcher.pos_y)
+        stitcher._paste_mask_at(base_mask, stitcher.pos_x, stitcher.pos_y)
+        locked_canvas = stitcher.canvas.copy()
+        locked_px = int((locked_canvas > 0).sum())
+        self.assertGreater(locked_px, 100)
+
+        # 1프레임 일시 노이즈(멀리 떨어진 위치) 추가 -> 다음 2프레임에 깨끗이 소거되어야 함
+        noisy_mask = base_mask.copy()
+        cv2.line(noisy_mask, (30, 20), (60, 20), 255, 2)
+        stitcher._paste_mask_at(noisy_mask, stitcher.pos_x, stitcher.pos_y)
+        noise_only = (stitcher.canvas > 0) & (locked_canvas == 0)
+        self.assertGreater(int(noise_only.sum()), 10)
+
+        # 이후 10프레임: 1px 어긋난 벽선 + 빈 프레임 혼합 입력
+        jitter_mask = np.roll(base_mask, shift=1, axis=0)
+        empty_mask = np.zeros((mh, mw), dtype=np.uint8)
+        for i in range(10):
+            m = empty_mask if (i % 3 == 2) else jitter_mask
+            stitcher._paste_mask_at(m, stitcher.pos_x, stitcher.pos_y)
+
+        # 1) 2프레임 확정 벽선은 단 1픽셀도 지워지지 않고 100% 보존!
+        preserved_ratio = int(((stitcher.canvas > 0) & (locked_canvas > 0)).sum()) / locked_px
+        self.assertEqual(preserved_ratio, 1.0, f"확정 벽선이 지워졌습니다: 보존율 {preserved_ratio:.2%}")
+        # 2) 1프레임 일시 노이즈는 완전히 소거!
+        remaining_noise = int(((stitcher.canvas > 0) & noise_only).sum())
+        self.assertEqual(remaining_noise, 0, f"1프레임 일시 노이즈가 남았습니다: {remaining_noise}px")
 
 
 if __name__ == "__main__":

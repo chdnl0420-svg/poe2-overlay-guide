@@ -210,9 +210,17 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertEqual(ov.current_direction, "NE")
             ov.repaint()
 
-            # 저신뢰(< 0.45) -> 자동 숨김
+            # 10% 이상(>= 0.10) -> 표시됨!
             ov.apply_result(
-                DirectionResult(direction="NE", confidence=0.32, reason="불확실", provider="jev"),
+                DirectionResult(direction="NE", confidence=0.15, reason="열린 통로", provider="jev"),
+                client_rect=(0, 0, 1280, 720),
+            )
+            self.assertTrue(ov.isVisible())
+            self.assertEqual(ov.current_direction, "NE")
+
+            # 초저신뢰(< 0.10) -> 자동 숨김
+            ov.apply_result(
+                DirectionResult(direction="NE", confidence=0.05, reason="불확실", provider="jev"),
                 client_rect=(0, 0, 1280, 720),
             )
             self.assertFalse(ov.isVisible())
@@ -441,6 +449,7 @@ class TestAiDirectionGuide(unittest.TestCase):
                 self.assertIn("이번 실행 $0.0000", txt)
                 self.assertIn("남은 $18.0000", txt)
                 self.assertIn("약 3,571시간", txt)
+                self.assertTrue(win.lbl_ai_nav_cost.wordWrap())
 
                 # 주기 60초로 변경 시 예상 사용 가능 시간이 약 2배로 즉시 재계산
                 win.spin_ai_nav_interval.setValue(60)
@@ -536,6 +545,31 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertTrue(engine.request_judge(moved_bgr, "그렐우드", force=False))
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
             self.assertEqual(len(api_calls), 4)
+
+    def test_jev_picks_best_non_none_direction_when_prob_at_least_10_percent(self) -> None:
+        """Jev가 NONE을 1위로 뽑더라도 8방향 중 최고 확률이 10% 이상이면 그 방향을 채택해야 함."""
+        fake_resp = _FakeHttpResponse(
+            {
+                "answers": {
+                    "best_direction": {
+                        "type": "choice",
+                        "choice": "NONE",
+                        "confidence": 0.62,
+                        "probabilities": {
+                            "NONE": 0.62,
+                            "NE": 0.19,
+                            "E": 0.08,
+                            "N": 0.05,
+                        },
+                    },
+                    "reason_category": {"type": "choice", "choice": "unexplored_edge", "confidence": 0.55},
+                }
+            }
+        )
+        with patch("ai_direction_guide.urllib.request.urlopen", return_value=fake_resp):
+            res = query_jev_direction("AAAA", "BBBB", "그렐우드", api_key="ts-key")
+        self.assertEqual(res.direction, "NE")
+        self.assertAlmostEqual(res.confidence, 0.19, places=2)
 
 
 if __name__ == "__main__":

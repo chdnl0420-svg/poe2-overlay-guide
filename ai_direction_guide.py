@@ -50,7 +50,7 @@ GEMINI_VISION_ENDPOINT_TEMPLATE = (
 DEFAULT_INTERVAL_SEC = 30
 MIN_INTERVAL_SEC = 5
 MAX_INTERVAL_SEC = 120
-MIN_DISPLAY_CONFIDENCE = 0.45
+MIN_DISPLAY_CONFIDENCE = 0.10
 MINIMAP_MOTION_THRESHOLD = 3.5
 
 JEV_INPUT_USD_PER_1M_TOKENS = 0.042
@@ -426,8 +426,25 @@ def query_jev_direction(
     dir_ans = answers.get("best_direction") or {}
     direction = _normalize_direction(dir_ans.get("choice"))
     confidence = _clamp_confidence(dir_ans.get("confidence"))
-    if confidence == 0.0 and isinstance(dir_ans.get("probabilities"), dict):
-        confidence = _clamp_confidence(dir_ans["probabilities"].get(direction, 0.0))
+    probs = dir_ans.get("probabilities") if isinstance(dir_ans.get("probabilities"), dict) else {}
+    if confidence == 0.0 and probs:
+        confidence = _clamp_confidence(probs.get(direction, 0.0))
+
+    # NONE이 1위이거나 신뢰도가 10% 미만이라도, 8방향 중 최고 확률이 10%(MIN_DISPLAY_CONFIDENCE) 이상이면 그 방향을 채택
+    if (direction == "NONE" or confidence < MIN_DISPLAY_CONFIDENCE) and probs:
+        best_dir = "NONE"
+        best_prob = 0.0
+        for cand_k, cand_v in probs.items():
+            norm_d = _normalize_direction(cand_k)
+            if norm_d == "NONE":
+                continue
+            p = _clamp_confidence(cand_v)
+            if p > best_prob:
+                best_prob = p
+                best_dir = norm_d
+        if best_dir != "NONE" and best_prob >= MIN_DISPLAY_CONFIDENCE:
+            direction = best_dir
+            confidence = best_prob
 
     reason_ans = answers.get("reason_category") or {}
     reason_key = str(reason_ans.get("choice") or "none").strip().lower()

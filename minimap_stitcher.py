@@ -21,7 +21,7 @@ import numpy as np
 CANVAS_SIZE = 1024
 TAB_MASK_SIZE = (256, 160)  # (w, h)
 CORNER_MASK_SIZE = (192, 192)  # (w, h)
-MIN_TARGET_CONFIDENCE = 0.45
+MIN_TARGET_CONFIDENCE = 0.10
 _STATE_VERSION = 1
 
 
@@ -58,32 +58,91 @@ _DIR_VECTORS: Dict[str, Tuple[float, float]] = {
     "NW": (-_INV_SQRT2, -_INV_SQRT2),
 }
 
-# 실제 POE2 하늘색 지도 윤곽선 엄격 HSV + BGR 우세 범위 (밤 숲 배경·안개·보라/회색 노이즈 차단)
-_MAP_OUTLINE_HSV_LOW = np.array([92, 75, 105], dtype=np.uint8)
-_MAP_OUTLINE_HSV_HIGH = np.array([114, 255, 255], dtype=np.uint8)
-_BLOB_OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+# 3D 파란 오브젝트(거점 포털·체크포인트 기둥)의 짙은 파랑(H 107~115, B-G > 40)을 차단하고
+# 실제 POE2 지도 외곽 하늘색(H 92~106, B-G <= 38) + 얇은 연보라/청회 선(H 116~135)을 분리 추출하기 위한 커널
+_BLOB_OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+_DENSE_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+_GUARD_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+
+def _filter_thin_map_lines(raw_mask: np.ndarray) -> np.ndarray:
+    """형태·밀도 기반 필터로 구멍 뚫린 3D 파란 덩어리(거점·체크포인트)를 제거하고 얇은 지도선만 남깁니다."""
+    # 1) 9x9 타원 오프닝(Top-Hat)으로 굵은 단색 내부 제거
+    blobs = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, _BLOB_OPEN_KERNEL)
+    thin = cv2.bitwise_and(raw_mask, cv2.bitwise_not(blobs))
+
+    # 2) 로컬 17x17 밀도 > 0.36인 밀집 덩어리(룬 구멍이 있는 거점 포털·체크포인트 기둥) 차단
+    density = cv2.boxFilter((raw_mask > 0).astype(np.float32), -1, (17, 17), normalize=True)
+    dense_mask = cv2.dilate((density > 0.36).astype(np.uint8) * 255, _DENSE_DILATE_KERNEL)
+    thin = cv2.bitwise_and(thin, cv2.bitwise_not(dense_mask))
+
+    # 3) 연결 요소 단위 평균 두께(area / perimeter > 2.8) 덩어리 및 6px 미만 점 노이즈 제거
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(thin, connectivity=8)
+    if num_labels <= 1:
+        return thin
+    out = np.zeros_like(thin)
+    for idx in range(1, num_labels):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if area < 6:
+            continue
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        x0 = int(stats[idx, cv2.CC_STAT_LEFT])
+        y0 = int(stats[idx, cv2.CC_STAT_TOP])
+        comp = (labels[y0 : y0 + bh, x0 : x0 + bw] == idx).astype(np.uint8) * 255
+        cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        perim = sum(cv2.arcLength(c, True) for c in cnts)
+        if (area / max(perim, 1.0)) > 2.8:
+            continue
+        out[y0 : y0 + bh, x0 : x0 + bw][comp > 0] = 255
+    return out
 
 
 def _extract_thin_cyan_mask(crop_bgr: np.ndarray) -> np.ndarray:
-    """원본 크롭에서 엄격한 시안 색 조건 + Top-Hat 두께 필터로 얇은(1~7px) 지도 벽선만 추출합니다."""
+    """실제 POE2 스샷 실측 기반으로 3D 파란 오브젝트를 배제하고 하늘색·연보라 지도 윤곽선만 추출합니다."""
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
-    hsv_mask = cv2.inRange(hsv, _MAP_OUTLINE_HSV_LOW, _MAP_OUTLINE_HSV_HIGH)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     b = crop_bgr[:, :, 0].astype(np.int16)
     g = crop_bgr[:, :, 1].astype(np.int16)
     r = crop_bgr[:, :, 2].astype(np.int16)
-    bgr_ok = ((b - r) > 28) & ((g - r) > 12)
 
-    raw_mask = np.where((hsv_mask > 0) & bgr_ok, np.uint8(255), np.uint8(0))
-    # 11x11 타원 오프닝으로 넓은 푸른 안개·번개 이펙트 덩어리를 분리해 제거 (Top-Hat)
-    blobs = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, _BLOB_OPEN_KERNEL)
-    return cv2.bitwise_and(raw_mask, cv2.bitwise_not(blobs))
+    # 1) 외곽 하늘색 지도선: H 92~106, 채도 40~220, B-G <= 50 (짙은 3D 파란 빛 H 107~115 차단)
+    cyan_ok = (
+        (h >= 92)
+        & (h <= 106)
+        & (s >= 40)
+        & (s <= 220)
+        & (v >= 95)
+        & ((b - r) >= 20)
+        & ((g - r) >= 10)
+        & ((b - g) <= 50)
+    )
+
+    # 2) 내부·좌측 얇은 연보라/청회 지도선(갈 수 없는 땅·나무 장애물 링 포함):
+    #    H 116~135, 낮은~중간 채도(26~100) + 밝은 나무 기둥 위에서도 끊기지 않도록 릿지 임계 10.0 적용
+    gray = v.astype(np.float32)
+    bg_blur = cv2.GaussianBlur(gray, (15, 15), 0)
+    ridge = (gray - bg_blur) > 10.0
+    lavender_ok = (
+        (h >= 116)
+        & (h <= 135)
+        & (s >= 26)
+        & (s <= 100)
+        & (v >= 85)
+        & ((b - r) >= 10)
+        & ((b - g) >= 12)
+        & ridge
+    )
+
+    raw_mask = np.where(cyan_ok | lavender_ok, np.uint8(255), np.uint8(0))
+    return _filter_thin_map_lines(raw_mask)
 
 
 def _resize_and_denoise_mask(raw_mask: np.ndarray, target_size: Tuple[int, int]) -> np.ndarray:
-    """윤곽선 마스크를 정규화 크기로 축소하고 고임계(90) + 1~2px 고립 점 노이즈를 제거합니다."""
+    """윤곽선 마스크를 정규화 크기로 축소하고 얇은 연보라선까지 보존하면서 1~2px 고립 점 노이즈를 제거합니다."""
     resized = cv2.resize(raw_mask, target_size, interpolation=cv2.INTER_AREA)
-    _, binary = cv2.threshold(resized, 90, 255, cv2.THRESH_BINARY)
+    _, binary = cv2.threshold(resized, 55, 255, cv2.THRESH_BINARY)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     if num_labels <= 1:
         return binary
@@ -119,7 +178,7 @@ def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, boo
     if excl_x < tab_check.shape[1] and excl_y > 0:
         tab_check[:excl_y, excl_x:] = 0
     center_px = int((tab_check > 0).sum())
-    min_tab_px = max(120, int(center_mask.size * 0.0018))
+    min_tab_px = max(120, int(center_mask.size * 0.0010))
 
     if center_px >= min_tab_px:
         return _resize_and_denoise_mask(center_mask, TAB_MASK_SIZE), True
@@ -591,11 +650,20 @@ class MinimapStitcher:
 
         patch = mask[src_y0:src_y1, src_x0:src_x1]
         present = patch > 0
+        present_count = int(present.sum())
         conf_roi = self._conf[dst_y0:dst_y1, dst_x0:dst_x1]
-        conf_roi[present] = np.minimum(1.0, conf_roi[present] + 0.55)
-        absent = ~present
-        conf_roi[absent] *= 0.55
-        conf_roi[conf_roi < 0.25] = 0.0
+
+        # 1) 현재 프레임 검출 픽셀: 신뢰도 +0.50 (1프레임=0.50 표시, 2프레임 이상=1.0 영구 잠금)
+        conf_roi[present] = np.minimum(1.0, conf_roi[present] + 0.50)
+
+        # 2) 저밀도/빈 프레임(< 25px, Tab 끄거나 UI 가림)에서는 기존 벽선 감쇠 금지
+        if present_count >= 25:
+            # 3) 5x5 팽창 보호대(1~2px 서브픽셀 흔들림 보호) + 2프레임 확정 벽선(conf >= 0.85) 영구 잠금
+            protected = cv2.dilate(present.astype(np.uint8) * 255, _GUARD_DILATE_KERNEL) > 0
+            decay_mask = (~protected) & (conf_roi < 0.85)
+            conf_roi[decay_mask] *= 0.55
+            conf_roi[(conf_roi < 0.25) & decay_mask] = 0.0
+
         self.canvas[dst_y0:dst_y1, dst_x0:dst_x1] = (conf_roi >= 0.45).astype(np.uint8) * 255
 
     def update(self, bgr: Optional[np.ndarray], zone_name: str = "") -> Tuple[float, float]:
