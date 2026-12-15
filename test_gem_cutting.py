@@ -454,6 +454,53 @@ class TestGemCuttingOverlay(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_spirit_gem_mode_detection_and_side_card_recommendations(self) -> None:
+        """정신력 스킬 젬(mode='spirit') 감지, 레벨별 TOP 3 추천, 우측 바깥 사이드 카드 배치 검증."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import numpy as np
+        from PySide6 import QtWidgets
+        from gem_cutting_overlay import (
+            GemCuttingOverlay,
+            detect_gem_cutting_mode,
+            get_recommended_spirit_gems,
+        )
+
+        # 1) 부제목 텍스트 기반 spirit 모드 감지
+        dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertEqual(detect_gem_cutting_mode(dummy, (300, 80, 600, 560), subtitle_text="정신력 스킬 젬"), "spirit")
+        self.assertEqual(detect_gem_cutting_mode(dummy, (300, 80, 600, 560), subtitle_text="Spirit Skill Gems"), "spirit")
+
+        # 2) 레벨별 TOP 3 추천 검증
+        early = get_recommended_spirit_gems(level=14)
+        self.assertEqual(len(early), 3)
+        self.assertIn("천둥의 전령", early[0]["name"])
+        self.assertIn("바람", early[1]["name"])
+        self.assertIn("얼음의 전령", early[2]["name"])
+
+        ice = get_recommended_spirit_gems(level=28)
+        self.assertEqual(len(ice), 3)
+        self.assertIn("얼음의 전령", ice[0]["name"])
+        self.assertIn("바람", ice[1]["name"])
+        self.assertIn("천둥의 전령", ice[2]["name"])
+
+        # 3) spirit 모드 사이드 카드가 젬 가공 창 오른쪽 바깥에 겹침 0%로 배치·렌더링되는지 검증
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        ov = GemCuttingOverlay()
+        try:
+            ov.set_level(14)
+            ov.set_mode("spirit")
+            self.assertEqual(ov._mode, "spirit")
+            ov.show()
+            panel_x, panel_y, panel_w, panel_h = 500, 100, 820, 800
+            ov.sync_to_panel_rect(panel_x, panel_y, panel_w, panel_h, bounds_rect=(0, 0, 1920, 1080))
+            ov.repaint()
+            rect = ov._last_target_rect
+            self.assertIsNotNone(rect)
+            self.assertGreaterEqual(rect[0], panel_x + panel_w + 10, f"우측 바깥 배치 실패: {rect}")
+        finally:
+            ov.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

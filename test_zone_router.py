@@ -277,6 +277,55 @@ class TestZoneRouter(unittest.TestCase):
         self.assertEqual(adv_altar.goal_type, "오브젝트")
         self.assertEqual(adv_altar.goal_target, "의식 제단")
 
+    def test_rank_quests_for_current_zone_sorts_by_priority_and_overlay_selection_switches_target(self) -> None:
+        """이 맵 목표(100) > 바로 연결 출구(75) > 경유 이동(50) > 마을 복귀(20) 순 정렬 및 클릭 선택 반영 검증."""
+        from zone_router import rank_quests_for_current_zone
+
+        quests = [
+            {"title": "소집", "objective": "클리어펠 야영지(으)로 이동하기"},
+            {"title": "피로 벼려지다", "objective": "집정관의 무덤(으)로 이동하기"},
+            {"title": "오검 마을", "objective": "오검 마을로 이동하기"},
+            {"title": "불길한 제단", "objective": "의식 제단을 찾아 정화하기"},
+        ]
+        # 오검 농지 기준: '의식 제단'=100(이 맵 목표), '오검 마을'=75(바로 연결 출구), '집정관의 능묘'=50(경유 이동), '클리어펠 야영지'=20(마을 복귀)
+        ranked = rank_quests_for_current_zone("오검 농지", quests, self.zones)
+        self.assertEqual(len(ranked), 4)
+        self.assertEqual([r["score"] for r in ranked], [100, 75, 50, 20])
+        self.assertIn("이 맵 목표", ranked[0]["badge"])
+        self.assertIn("바로 연결 출구", ranked[1]["badge"])
+        self.assertIn("경유 이동", ranked[2]["badge"])
+        self.assertIn("마을 복귀", ranked[3]["badge"])
+
+        # overlay_ui 대시보드 QListWidget 클릭 선택 시 AI 탐색 목표가 즉시 전환되는지 검증
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.current_zone_name = "오검 농지"
+            win._active_quests = list(quests)
+            win._refresh_ai_quest_list()
+            self.assertEqual(win.list_ai_quests.count(), 4)
+            # 기본 자동 선택은 1순위('의식 제단')
+            adv_default = win._compute_zone_route_advice()
+            self.assertEqual(adv_default.goal_target, "의식 제단")
+
+            # 사용자가 2순위('오검 마을') 클릭 -> 즉시 탐색 목표가 오검 마을로 전환!
+            item_1 = win.list_ai_quests.item(1)
+            win.list_ai_quests.setCurrentItem(item_1)
+            win._on_ai_quest_selected(item_1)
+            adv_clicked = win._compute_zone_route_advice()
+            self.assertIn("오검 마을", adv_clicked.goal_target)
+            self.assertIn("오검 마을", win.lbl_ai_nav_target.text())
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

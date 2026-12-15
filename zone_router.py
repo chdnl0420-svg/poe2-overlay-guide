@@ -542,3 +542,116 @@ def analyze_zone_route(
         banner_detail="  |  ".join(detail_parts),
         is_wrong_zone=False,
     )
+
+
+def _extract_quest_title_and_objective(item: Any) -> Tuple[str, str, str]:
+    """문자열 또는 dict/객체 퀘스트 항목에서 (title, objective, combined_line)을 추출합니다."""
+    if isinstance(item, str):
+        s = item.strip()
+        return ("", s, s)
+    if isinstance(item, dict):
+        t = str(item.get("title") or "").strip()
+        o = str(item.get("objective") or "").strip()
+        comb = f"{t} {o}".strip() if (t and o) else (o or t)
+        return (t, o, comb)
+    t = str(getattr(item, "title", "") or "").strip()
+    o = str(getattr(item, "objective", "") or "").strip()
+    comb = f"{t} {o}".strip() if (t and o) else (o or t)
+    return (t, o, comb)
+
+
+def rank_quests_for_current_zone(
+    current_zone: str,
+    active_quests: Sequence[Any],
+    zones: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """활성 퀘스트를 현재 구역 기준 가능성 높은 순(이 맵 목표 100 > 바로 연결 출구 75 > 경유 이동 50 > 마을 복귀 20)으로 정렬합니다."""
+    display_current = (current_zone or "").strip() or "현재 구역"
+    _, by_canonical, search_pairs = _build_name_index(zones)
+    cur_canon = resolve_zone_name(display_current, zones)
+
+    ranked: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, raw_q in enumerate(active_quests or ()):
+        title, objective, line = _extract_quest_title_and_objective(raw_q)
+        if not line:
+            continue
+        key = f"{title}::{objective}".strip(":") or line
+        mentioned = _extract_zones_in_order(line, search_pairs)
+        primaries = _pick_primary_quest_zone(line, mentioned)
+        g_type, g_target = _extract_goal_type_and_target(line, mentioned, cur_meta=None)
+
+        score = 50
+        badge = "📍 [경유 이동]"
+        next_exit_zone = ""
+
+        # 1) 마을 복귀 / NPC 보고 판정 (단, '오검 마을'처럼 is_town=False인 필드 구역이 명시된 경우 제외!)
+        has_field_primary = any(
+            not bool(by_canonical.get(tz, {}).get("is_town", False)) for tz in primaries
+        )
+        all_town_primaries = bool(primaries) and not has_field_primary
+        if all_town_primaries or (g_type == "마을 복귀" and not has_field_primary):
+            score = 20
+            badge = "🏠 [마을 복귀]"
+            if primaries and cur_canon:
+                p = find_shortest_path(cur_canon, primaries[0], zones)
+                if len(p) >= 2:
+                    next_exit_zone = p[1]
+            g_type = "마을 복귀"
+            if not g_target:
+                g_target = objective or title or line
+        # 2) 현재 맵 내부 목표 (보스·몬스터 처치 / 의식 제단·오브젝트 찾기·정화)
+        elif (not mentioned or (cur_canon and cur_canon in mentioned)) and g_type in ("몬스터·보스", "오브젝트"):
+            score = 100
+            badge = "★ [이 맵 목표]"
+            next_exit_zone = ""
+        # 3) 다른 구역 이동 퀘스트 (BFS 거리 0 / 1 / 2+)
+        elif primaries:
+            field_primaries = [
+                tz for tz in primaries if not bool(by_canonical.get(tz, {}).get("is_town", False))
+            ] or primaries
+            best_path: List[str] = []
+            best_tz = field_primaries[0]
+            if cur_canon:
+                for tz in field_primaries:
+                    p = find_shortest_path(cur_canon, tz, zones)
+                    if p and (not best_path or len(p) < len(best_path)):
+                        best_path = p
+                        best_tz = tz
+            hops = (len(best_path) - 1) if best_path else 99
+            if hops == 0:
+                score = 100
+                badge = "★ [이 맵 목표]"
+                next_exit_zone = ""
+            elif hops == 1:
+                score = 75
+                badge = "→ [바로 연결 출구]"
+                next_exit_zone = best_path[1]
+                g_type = "맵 입구"
+                g_target = f"{next_exit_zone} 입구"
+            else:
+                score = 50
+                badge = "📍 [경유 이동]"
+                next_exit_zone = best_path[1] if len(best_path) >= 2 else best_tz
+                g_type = "경유지 출구"
+                g_target = f"{next_exit_zone} 입구"
+        else:
+            score = 100 if g_type in ("몬스터·보스", "오브젝트") else 60
+            badge = "★ [이 맵 목표]"
+
+        body = f"{title}: {objective}" if (title and objective and title != objective) else (objective or title or line)
+        entry: Dict[str, Any] = {
+            "key": key,
+            "title": title,
+            "objective": objective,
+            "badge": badge,
+            "score": score,
+            "goal_type": g_type,
+            "goal_target": g_target,
+            "next_exit_zone": next_exit_zone,
+            "display_text": f"{badge} {body}",
+            "_raw": raw_q,
+        }
+        ranked.append((-score, idx, entry))
+
+    ranked.sort(key=lambda t: (t[0], t[1]))
+    return [item[2] for item in ranked]

@@ -54,7 +54,7 @@ from minimap_stitcher import (
 from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_bgr, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
-from zone_router import analyze_zone_route
+from zone_router import analyze_zone_route, rank_quests_for_current_zone
 from gem_cutting_overlay import (
     GemCuttingOverlay,
     SkillLinksOverlay,
@@ -663,6 +663,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
         self.quest_tracker_watcher = QuestTrackerWatcher()
         self._active_quests: List[Dict[str, str]] = []
+        self._selected_quest_key: str = ""
+        self._ranked_quests: List[Dict[str, Any]] = []
 
         self.ai_direction_overlay = AiDirectionOverlay()
         self.ai_direction_engine = AiDirectionEngine(
@@ -1103,6 +1105,18 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_ai_nav_target.setWordWrap(True)
         self.lbl_ai_nav_target.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: bold;")
         cnav.addWidget(self.lbl_ai_nav_target)
+
+        self.list_ai_quests = QtWidgets.QListWidget()
+        self.list_ai_quests.setMaximumHeight(108)
+        self.list_ai_quests.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.list_ai_quests.setStyleSheet(
+            "QListWidget { background: rgba(15, 23, 42, 190); border: 1px solid #334155; border-radius: 6px; "
+            "color: #E2E8F0; font-size: 11px; padding: 2px; }"
+            "QListWidget::item { padding: 3px 6px; border-radius: 4px; }"
+            "QListWidget::item:selected { background: #1D4ED8; color: #FFFFFF; font-weight: bold; }"
+        )
+        self.list_ai_quests.itemClicked.connect(self._on_ai_quest_selected)
+        cnav.addWidget(self.list_ai_quests)
 
         self.lbl_ai_nav_countdown = QtWidgets.QLabel("")
         self.lbl_ai_nav_countdown.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
@@ -2383,7 +2397,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 bgr,
                 self.current_zone_name,
                 force=force,
-                active_quest=format_active_quest_summary(self._active_quests),
+                active_quest=format_active_quest_summary(self._get_prioritized_quests()),
                 stitched_map_bgr=stitched,
                 goal_type=advice.goal_type,
                 goal_target=advice.goal_target,
@@ -2394,10 +2408,65 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 exploration_context=exploration_ctx,
             )
 
+    def _get_prioritized_quests(self) -> List[Any]:
+        """사용자가 목록에서 선택한 퀘스트를 최우선(단독/맨 앞)으로 정렬한 활성 퀘스트 목록을 반환합니다."""
+        if not self._active_quests:
+            return []
+        ranked = rank_quests_for_current_zone(
+            self.current_zone_name,
+            self._active_quests,
+            self.store.get_zones(),
+        )
+        self._ranked_quests = ranked
+        if not ranked:
+            return list(self._active_quests)
+        if self._selected_quest_key:
+            for entry in ranked:
+                if entry["key"] == self._selected_quest_key:
+                    return [entry["_raw"]]
+        return [entry["_raw"] for entry in ranked]
+
+    def _refresh_ai_quest_list(self) -> None:
+        """대시보드 퀘스트 우선순위 목록(list_ai_quests)을 현재 구역 기준으로 갱신합니다."""
+        ranked = rank_quests_for_current_zone(
+            self.current_zone_name,
+            self._active_quests,
+            self.store.get_zones(),
+        )
+        self._ranked_quests = ranked
+        if not hasattr(self, "list_ai_quests"):
+            return
+        self.list_ai_quests.blockSignals(True)
+        try:
+            self.list_ai_quests.clear()
+            selected_row = -1
+            for idx, entry in enumerate(ranked):
+                it = QtWidgets.QListWidgetItem(entry["display_text"])
+                it.setData(QtCore.Qt.ItemDataRole.UserRole, entry["key"])
+                self.list_ai_quests.addItem(it)
+                if self._selected_quest_key and entry["key"] == self._selected_quest_key:
+                    selected_row = idx
+            if ranked:
+                if selected_row < 0:
+                    selected_row = 0
+                    self._selected_quest_key = ranked[0]["key"]
+                self.list_ai_quests.setCurrentRow(selected_row)
+            else:
+                self._selected_quest_key = ""
+        finally:
+            self.list_ai_quests.blockSignals(False)
+        self._refresh_ai_nav_target()
+
+    def _on_ai_quest_selected(self, item: QtWidgets.QListWidgetItem) -> None:
+        if item is None:
+            return
+        self._selected_quest_key = str(item.data(QtCore.Qt.ItemDataRole.UserRole) or "")
+        self._refresh_ai_nav_target()
+
     def _compute_zone_route_advice(self) -> Any:
         return analyze_zone_route(
             self.current_zone_name,
-            self._active_quests,
+            self._get_prioritized_quests(),
             self.store.get_zones(),
             prev_zone=self._prev_zone_name,
         )
@@ -2426,7 +2495,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if not hasattr(self, "ai_direction_engine"):
             return "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중"
         adv = advice if advice is not None else self._compute_zone_route_advice()
-        quest_hint = format_active_quest_summary(self._active_quests)
+        quest_hint = format_active_quest_summary(self._get_prioritized_quests())
         return self.ai_direction_engine.get_search_target_text(
             goal_type=getattr(adv, "goal_type", ""),
             goal_target=getattr(adv, "goal_target", ""),
@@ -2530,6 +2599,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if not quests:
             return
         self._active_quests = list(quests)
+        self._refresh_ai_quest_list()
         lines: List[str] = []
         for q in self._active_quests:
             qt = str(q.get("title") or "").strip()
@@ -2714,6 +2784,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
         if zone_changed:
             self._last_ai_dir_result = None
+            self._selected_quest_key = ""
+            self._refresh_ai_quest_list()
         if zone_changed and (self.current_zone_name or "").strip():
             self._prev_zone_name = (self.current_zone_name or "").strip()
         self.current_zone_name = raw_name

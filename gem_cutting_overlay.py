@@ -123,19 +123,97 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
     ]
 
 
+def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
+    """현재 캐릭터 레벨에 맞춰 「젬 가공 - 정신력 스킬 젬」 창 오른쪽 바깥에 표시할 추천 정신력 젬 TOP 3를 반환합니다."""
+    lv = max(1, int(level or 1))
+    reason_by_name: Dict[str, str] = {}
+    try:
+        import json
+        from pathlib import Path
+
+        guide_path = Path(__file__).resolve().parent / "data" / "skill_gem_guide.json"
+        if guide_path.is_file():
+            data = json.loads(guide_path.read_text(encoding="utf-8"))
+            for g in data.get("gems", []):
+                if str(g.get("role", "")).lower() == "spirit":
+                    nko = str(g.get("name_ko", "")).strip()
+                    rsn = str(g.get("reason", "")).strip()
+                    if nko and rsn:
+                        reason_by_name[nko] = rsn
+    except Exception:
+        pass
+
+    if lv <= 21:
+        return [
+            {
+                "rank": 1,
+                "name": "천둥의 전령 (Lv.14)",
+                "desc": reason_by_name.get(
+                    "천둥의 전령",
+                    "1순위 · 감전 처치 시 번개 낙하, 잡몹 정리 최강",
+                ),
+                "color": "#FFE28A",
+            },
+            {
+                "rank": 2,
+                "name": "바람의 무희 / 바람 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "color": "#5FD3FF",
+            },
+            {
+                "rank": 3,
+                "name": "얼음의 전령 (Lv.14)",
+                "desc": "아이스샷 전환 시 필수 · 동결 연쇄 폭발",
+                "color": "#A78BFA",
+            },
+        ]
+    return [
+        {
+            "rank": 1,
+            "name": "얼음의 전령 (Lv.14)",
+            "desc": reason_by_name.get(
+                "얼음의 전령",
+                "1순위 · 동결 적 연쇄 폭발, 아이스샷 핵심 맵핑 전령",
+            ),
+            "color": "#5FD3FF",
+        },
+        {
+            "rank": 2,
+            "name": "바람의 무희 / 바람 무희 (Lv.14)",
+            "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+            "color": "#6EE7B7",
+        },
+        {
+            "rank": 3,
+            "name": "천둥의 전령 (Lv.14)",
+            "desc": reason_by_name.get(
+                "천둥의 전령",
+                "감전 처치 시 번개 낙하 · 보조 맵핑",
+            ),
+            "color": "#FFE28A",
+        },
+    ]
+
+
 def detect_gem_cutting_mode(
     bgr: Optional[np.ndarray],
     panel_rect: Optional[Tuple[int, int, int, int]],
+    subtitle_text: str = "",
 ) -> str:
-    """감지된 「젬 가공」 창이 'skill'(스킬 젬 7행)인지 'support'(보조 젬 추천/모든 젬 탭)인지 판별합니다."""
+    """감지된 「젬 가공」 창이 'skill'(스킬 젬) / 'spirit'(정신력 스킬 젬) / 'support'(보조 젬)인지 판별합니다."""
+    sub_low = (subtitle_text or "").strip().lower()
+    if "정신력" in sub_low or "spirit" in sub_low:
+        return "spirit"
+    if "보조" in sub_low or "support" in sub_low:
+        return "support"
+
     if bgr is None or panel_rect is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         return "skill"
     h, w = bgr.shape[:2]
     px, py, pw, ph = panel_rect
-    # 좌측 6~7행 로마숫자 배지(XI, XIII) 영역만 정밀 검사 (x: 1.5~6.8%, y: 68~95%)
-    # 스킬 젬 창은 XI/XIII 황금 배지 행이 50행+ 존재, 보조 젬 창(추천 및 [모든 젬] 탭 포함)은 0행!
     bx0 = max(0, min(w - 1, px + int(pw * 0.015)))
     bx1 = max(bx0 + 2, min(w, px + int(pw * 0.068)))
+    # 1) 좌측 6~7행 로마숫자 배지(XI, XIII) 영역(y: 68~95%): 스킬 젬 창만 존재
     by0 = max(0, min(h - 1, py + int(ph * 0.68)))
     by1 = max(by0 + 2, min(h, py + int(ph * 0.95)))
     roi = bgr[by0:by1, bx0:bx1]
@@ -552,9 +630,10 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._level: int = 1
-        self._mode: str = "skill"  # "skill" | "support"
+        self._mode: str = "skill"  # "skill" | "support" | "spirit"
         self._items: List[Dict[str, Any]] = get_recommended_bow_gems(1)
         self._support_guides: List[Dict[str, Any]] = get_recommended_support_gems(1)
+        self._spirit_guides: List[Dict[str, Any]] = get_recommended_spirit_gems(1)
         self._pulse_phase: float = 0.0
         self._last_target_rect: Optional[Tuple[int, int, int, int]] = None
 
@@ -573,10 +652,12 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             self._level = lv
             self._items = get_recommended_bow_gems(lv)
             self._support_guides = get_recommended_support_gems(lv)
+            self._spirit_guides = get_recommended_spirit_gems(lv)
             self.update()
 
     def set_mode(self, mode: str) -> None:
-        norm = "support" if str(mode).lower() == "support" else "skill"
+        raw = str(mode).strip().lower()
+        norm = raw if raw in ("skill", "support", "spirit") else "skill"
         if norm != self._mode:
             self._mode = norm
             self.update()
@@ -700,7 +781,7 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         base_x = (poe_rect.left + panel_x) if poe_rect is not None else panel_x
         base_y = (poe_rect.top + panel_y) if poe_rect is not None else panel_y
 
-        if self._mode == "support":
+        if self._mode in ("support", "spirit"):
             eff_bounds = bounds_rect
             if eff_bounds is None and poe_rect is not None:
                 eff_bounds = (poe_rect.left, poe_rect.top, poe_rect.right, poe_rect.bottom)
@@ -737,6 +818,9 @@ class GemCuttingOverlay(QtWidgets.QWidget):
 
         if self._mode == "support":
             self._paint_support_guide(painter, w, h)
+            return
+        if self._mode == "spirit":
+            self._paint_spirit_guide(painter, w, h)
             return
 
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
@@ -815,6 +899,69 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             painter.setFont(font_sups)
             painter.setPen(QtGui.QColor("#E2E8F0"))
             painter.drawText(row["sp_rect"], wrap_flags, row["sups_txt"])
+
+    def _paint_spirit_guide(self, painter: QtGui.QPainter, w: float, h: float) -> None:
+        """정신력 스킬 젬 가공 창 바깥쪽에 추천 정신력 스킬 젬 TOP 3 사이드 카드를 렌더링합니다."""
+        font_hdr = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_sub = QtGui.QFont("Malgun Gothic", 8)
+        font_name = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
+        font_desc = QtGui.QFont("Malgun Gothic", 8)
+        fm_hdr = QtGui.QFontMetrics(font_hdr)
+        fm_sub = QtGui.QFontMetrics(font_sub)
+        fm_name = QtGui.QFontMetrics(font_name)
+        fm_desc = QtGui.QFontMetrics(font_desc)
+        wrap_flags = int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap)
+
+        bg_rect = QtCore.QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+        painter.setBrush(QtGui.QColor(11, 14, 28, 236))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#A78BFA"), 1.8))
+        painter.drawRoundedRect(bg_rect, 10.0, 10.0)
+
+        inner_w = max(120, int(w - 28.0))
+        stage_txt = "번개 구간" if self._level <= 21 else "아이스샷 구간"
+        title = f"🔮 추천 정신력 스킬 젬 · Lv.{self._level}"
+        title_h = max(20, fm_hdr.boundingRect(0, 0, inner_w, 120, wrap_flags, title).height() + 2)
+        title_rect = QtCore.QRectF(14.0, 12.0, float(inner_w), float(title_h))
+        painter.setFont(font_hdr)
+        painter.setPen(QtGui.QColor("#DDD6FE"))
+        painter.drawText(title_rect, wrap_flags, title)
+
+        sub = f"{stage_txt} TOP 3 추천 (정신력 30 점유)"
+        sub_h = max(16, fm_sub.boundingRect(0, 0, inner_w, 100, wrap_flags, sub).height() + 2)
+        sub_rect = QtCore.QRectF(14.0, title_rect.bottom() + 2.0, float(inner_w), float(sub_h))
+        painter.setFont(font_sub)
+        painter.setPen(QtGui.QColor("#94A3B8"))
+        painter.drawText(sub_rect, wrap_flags, sub)
+
+        div_y = sub_rect.bottom() + 8.0
+        painter.setPen(QtGui.QPen(QtGui.QColor(167, 139, 250, 95), 1.0))
+        painter.drawLine(QtCore.QPointF(14.0, div_y), QtCore.QPointF(w - 14.0, div_y))
+
+        y_cur = div_y + 10.0
+        box_w = max(120.0, w - 24.0)
+        text_w = max(100, int(box_w - 20.0))
+        for item in self._spirit_guides:
+            rank = int(item.get("rank", 1))
+            name_txt = f"{rank}. {item.get('name', '')}"
+            desc_txt = str(item.get("desc", ""))
+            n_h = max(18, fm_name.boundingRect(0, 0, text_w, 120, wrap_flags, name_txt).height() + 2)
+            d_h = max(16, fm_desc.boundingRect(0, 0, text_w, 200, wrap_flags, desc_txt).height() + 2)
+            box_h = float(n_h + d_h + 18)
+            box_rect = QtCore.QRectF(12.0, y_cur, box_w, box_h)
+            accent = QtGui.QColor(str(item.get("color", "#A78BFA")))
+            painter.setBrush(QtGui.QColor(18, 22, 42, 220))
+            painter.setPen(QtGui.QPen(QtGui.QColor(accent.red(), accent.green(), accent.blue(), 160), 1.2))
+            painter.drawRoundedRect(box_rect, 7.0, 7.0)
+
+            n_rect = QtCore.QRectF(box_rect.left() + 10.0, box_rect.top() + 7.0, float(text_w), float(n_h))
+            d_rect = QtCore.QRectF(box_rect.left() + 10.0, n_rect.bottom() + 4.0, float(text_w), float(d_h))
+            painter.setFont(font_name)
+            painter.setPen(accent)
+            painter.drawText(n_rect, wrap_flags, name_txt)
+            painter.setFont(font_desc)
+            painter.setPen(QtGui.QColor("#E2E8F0"))
+            painter.drawText(d_rect, wrap_flags, desc_txt)
+            y_cur = box_rect.bottom() + 8.0
 
 
 class SkillLinksOverlay(QtWidgets.QWidget):
