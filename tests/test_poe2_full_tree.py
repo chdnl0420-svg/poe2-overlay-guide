@@ -90,6 +90,64 @@ class TestPoe2FullTree(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_passive_order_starts_at_50459_and_every_step_is_directly_connected(self) -> None:
+        """실제 4,481노드 전체 트리에서 1번은 반드시 50459 인접 노드이고, 모든 k번은 {50459}∪{1..k-1}와 직접 연결되어야 함."""
+        from in_app_game_views import InAppPassiveTreeWidget
+        from passive_canvas import compute_unallocated_node_order
+
+        w = InAppPassiveTreeWidget()
+        try:
+            w.set_build_state(level=20, allocated_ids=set(), stage_summary="2단계 아이스샷 전환")
+            order_map = dict(w.unallocated_order)
+            self.assertGreater(len(order_map), 10)
+
+            # 전체 그래프 인접 리스트 구성
+            adj = {}
+            for e in w.canvas.edges:
+                u, v = str(e["u"]), str(e["v"])
+                adj.setdefault(u, set()).add(v)
+                adj.setdefault(v, set()).add(u)
+
+            by_rank = sorted(order_map.items(), key=lambda kv: kv[1])
+            first_nid, first_rank = by_rank[0]
+            self.assertEqual(first_rank, 1)
+            self.assertIn(
+                first_nid,
+                adj.get("50459", set()),
+                f"1번 노드({first_nid})가 레인저 시작점 50459와 직접 연결되어 있지 않음!",
+            )
+
+            # 모든 k = 1..N이 {50459} ∪ {1..k-1} 중 최소 1개와 직접 연결(1-hop)되어야 함!
+            taken = {"50459"}
+            for nid, rank in by_rank:
+                neighbors = adj.get(nid, set())
+                self.assertTrue(
+                    bool(neighbors & taken),
+                    f"{rank}번 노드({nid})가 이전 노드({len(taken)}개)와 연결되지 않아 게임에서 바로 찍을 수 없음!",
+                )
+                taken.add(nid)
+
+            # 1번 노드 클릭 할당 -> 기존 2번이 새 1번이 되어야 함!
+            second_nid = by_rank[1][0]
+            w.toggle_node_allocated(first_nid)
+            new_order = dict(w.unallocated_order)
+            self.assertNotIn(first_nid, new_order)
+            self.assertEqual(new_order.get(second_nid), 1, f"1번 할당 후 기존 2번({second_nid})이 새 1번이 되어야 함: got={new_order.get(second_nid)}")
+
+            # dict 형식 edges 직접 전달도 정상 동작해야 함
+            direct_order = compute_unallocated_node_order(
+                target_ids=w.canvas.target_ids,
+                allocated_ids=set(),
+                nodes_dict=w.canvas.nodes_dict,
+                edges=w.canvas.edges,
+                start_node_id="50459",
+            )
+            direct_first = min(direct_order.items(), key=lambda kv: kv[1])[0]
+            self.assertIn(direct_first, adj.get("50459", set()))
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

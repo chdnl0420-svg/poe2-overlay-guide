@@ -969,19 +969,33 @@ def compute_unallocated_node_order(
     next_ids: Optional[Iterable[str]] = None,
     add_ids: Optional[Iterable[str]] = None,
     remove_ids: Optional[Iterable[str]] = None,
+    start_node_id: Optional[str] = None,
 ) -> Dict[str, int]:
-    """이미 배운 노드와 제거 노드를 제외하고, 빌드 서브그래프(target_ids | allocated_ids) 우선 BFS 홉 순으로 1, 2, 3... 번호를 계산합니다."""
-    target_set: Set[str] = set(target_ids or ())
-    alloc_set: Set[str] = set(allocated_ids or ())
-    rem_set: Set[str] = set(remove_ids or ())
-    next_set: Set[str] = set(next_ids or ())
-    add_set: Set[str] = set(add_ids or ())
+    """시작점/이미 배운 노드로부터 실제 게임에서 1칸씩 바로 찍을 수 있는 1-hop 연결 순서(1, 2, 3...)를 계산합니다."""
+    target_set: Set[str] = set(str(x) for x in (target_ids or ()))
+    alloc_set: Set[str] = set(str(x) for x in (allocated_ids or ()))
+    rem_set: Set[str] = set(str(x) for x in (remove_ids or ()))
+    next_set: Set[str] = set(str(x) for x in (next_ids or ()))
+    add_set: Set[str] = set(str(x) for x in (add_ids or ()))
 
-    origin_ids: Set[str] = {
-        nid
-        for nid, nd in nodes_dict.items()
-        if str(nd.get("kind", "")).lower() in ("start", "origin")
-    }
+    if start_node_id and str(start_node_id) in nodes_dict:
+        origin_ids: Set[str] = {str(start_node_id)}
+    else:
+        origin_ids = {
+            nid
+            for nid, nd in nodes_dict.items()
+            if str(nd.get("kind", "")).lower() in ("start", "origin")
+        }
+        if not origin_ids:
+            if "50459" in nodes_dict:
+                origin_ids = {"50459"}
+            else:
+                origin_ids = {
+                    nid
+                    for nid, nd in nodes_dict.items()
+                    if str(nd.get("kind", "")).lower() == "class_start"
+                }
+
     excluded = alloc_set | rem_set | origin_ids
     remaining = [nid for nid in target_set if nid not in excluded and nid in nodes_dict]
     if not remaining:
@@ -991,9 +1005,15 @@ def compute_unallocated_node_order(
     sub_adj: Dict[str, Set[str]] = {}
     full_adj: Dict[str, Set[str]] = {}
     for edge in edges or ():
-        if not isinstance(edge, (list, tuple)) or len(edge) < 2:
+        if isinstance(edge, dict):
+            u = str(edge.get("u", "") or "")
+            v = str(edge.get("v", "") or "")
+        elif isinstance(edge, (list, tuple)) and len(edge) >= 2:
+            u, v = str(edge[0]), str(edge[1])
+        else:
             continue
-        u, v = str(edge[0]), str(edge[1])
+        if not u or not v or u == v:
+            continue
         full_adj.setdefault(u, set()).add(v)
         full_adj.setdefault(v, set()).add(u)
         if u in build_nodes and v in build_nodes:
@@ -1001,7 +1021,7 @@ def compute_unallocated_node_order(
             sub_adj.setdefault(v, set()).add(u)
 
     seeds = alloc_set | origin_ids
-    # 1단계: 빌드 경로 서브그래프 내부 BFS (비빌드 지름길 점프 원천 차단!)
+    # 1단계: 빌드 경로 서브그래프 내부 BFS로 시작/할당 노드 기준 최단 홉 거리 계산
     dist: Dict[str, int] = {}
     q: deque[str] = deque()
     for s in seeds:
@@ -1016,7 +1036,7 @@ def compute_unallocated_node_order(
                 dist[nxt] = cur_d + 1
                 q.append(nxt)
 
-    # 2단계: 서브그래프에서 단절된 원거리 클러스터가 있으면 전체 그래프 BFS로 폴백(오프셋 +1000으로 후순위 배치)
+    # 2단계: 서브그래프에서 단절된 원거리 클러스터가 있으면 전체 그래프 BFS로 폴백(+1000 오프셋)
     unreached = [nid for nid in remaining if nid not in dist]
     if unreached:
         full_dist: Dict[str, int] = {}
@@ -1035,16 +1055,45 @@ def compute_unallocated_node_order(
             if nid in full_dist:
                 dist[nid] = 1000 + full_dist[nid]
 
-    def _sort_key(nid: str) -> Tuple[int, int, int, float, str]:
-        nd = nodes_dict.get(nid, {})
-        kind = str(nd.get("kind", "small")).lower()
-        hop = dist.get(nid, 9999)
-        prio_flag = 0 if (nid in add_set or nid in next_set) else 1
-        big_flag = 0 if kind in ("notable", "keystone") else 1
-        origin_dist = math.hypot(float(nd.get("rx", 0.0)), float(nd.get("ry", 0.0)))
-        return (hop, prio_flag, big_flag, origin_dist, str(nid))
+    def _stage_rank(nid: str) -> int:
+        stg = str(nodes_dict.get(nid, {}).get("stage_id", "") or "").lower()
+        for idx in range(1, 10):
+            if stg.startswith(f"stage{idx}") or stg.startswith(f"stage_{idx}"):
+                return idx
+        return 99
 
-    ordered = sorted(remaining, key=_sort_key)
+    # 3단계: 실제 인게임 찍기 순서 보장 — 매 스텝 현재 찍힌 영역(taken)과 1-hop 직접 연결된 후보만 선택!
+    taken: Set[str] = set(seeds)
+    remaining_set: Set[str] = set(remaining)
+    ordered: List[str] = []
+    last_picked: Optional[str] = None
+
+    while remaining_set:
+        frontier = [nid for nid in remaining_set if bool(sub_adj.get(nid, set()) & taken)]
+        if frontier:
+            def _frontier_key(nid: str) -> Tuple[int, int, int, int, int, str]:
+                nd = nodes_dict.get(nid, {})
+                kind = str(nd.get("kind", "small")).lower()
+                s_rank = _stage_rank(nid)
+                prio_flag = 0 if (nid in add_set or nid in next_set) else 1
+                cont_flag = 0 if (last_picked is not None and last_picked in sub_adj.get(nid, set())) else 1
+                hop = dist.get(nid, 9999)
+                big_flag = 0 if kind in ("notable", "keystone") else 1
+                return (s_rank, prio_flag, cont_flag, hop, big_flag, str(nid))
+
+            best = min(frontier, key=_frontier_key)
+        else:
+            # 단절된 섬이 남아 있으면 전체 그래프 기준 가장 가까운 노드부터 이어서 부여
+            best = min(
+                remaining_set,
+                key=lambda nid: (dist.get(nid, 9999), _stage_rank(nid), str(nid)),
+            )
+
+        ordered.append(best)
+        taken.add(best)
+        remaining_set.remove(best)
+        last_picked = best
+
     return {nid: idx + 1 for idx, nid in enumerate(ordered)}
 
 

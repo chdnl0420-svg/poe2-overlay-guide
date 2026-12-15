@@ -686,8 +686,9 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             target_ids=self.canvas.target_ids,
             allocated_ids=self.canvas.allocated_ids,
             nodes_dict=self.canvas.nodes_dict,
-            edges=self.canvas._edge_pairs,
+            edges=self.canvas.edges,
             remove_ids=self.canvas.remove_ids,
+            start_node_id=self.canvas.origin_id,
         )
         n_alloc = len(self.canvas.allocated_ids)
         n_rem = len(self.canvas.unallocated_order)
