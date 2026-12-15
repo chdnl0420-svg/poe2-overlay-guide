@@ -612,6 +612,23 @@ class TutorialGuideBanner(QtWidgets.QWidget):
     def has_pending_manual_banner(self) -> bool:
         return bool(self._pending_manual_close)
 
+    @staticmethod
+    def compute_bottom_center_pos(
+        area_left: int,
+        area_top: int,
+        area_width: int,
+        area_height: int,
+        banner_w: int,
+        banner_h: int,
+    ) -> Tuple[int, int]:
+        """상단 적·보스 체력 바와 하단 스킬 바를 모두 피한 화면 하단 중앙 좌표를 계산합니다."""
+        tx = area_left + (area_width - banner_w) // 2
+        bottom_margin = max(130, int(round(area_height * 0.14)))
+        ty = area_top + area_height - banner_h - bottom_margin
+        tx = max(area_left + 8, min(max(area_left + 8, area_left + area_width - banner_w - 8), tx))
+        ty = max(area_top + 16, min(max(area_top + 16, area_top + area_height - banner_h - 16), ty))
+        return (int(tx), int(ty))
+
     def _position_banner(self, poe_rect: Optional[WindowRectInfo], click_through: bool) -> None:
         hwnd = int(self.winId())
         set_window_click_through(hwnd, click_through)
@@ -621,15 +638,20 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         if poe_rect and not poe_rect.is_minimized and poe_rect.width >= 300:
             phys = get_window_rect_physical(hwnd)
             phys_w = (phys[2] - phys[0]) if phys else self.width()
-            tx = poe_rect.left + (poe_rect.width - phys_w) // 2
-            ty = poe_rect.top + 38
+            phys_h = (phys[3] - phys[1]) if phys else self.height()
+            tx, ty = self.compute_bottom_center_pos(
+                poe_rect.left, poe_rect.top, poe_rect.width, poe_rect.height, phys_w, phys_h
+            )
+            self._last_placed_pos = (tx, ty)
             if not move_window_physical(hwnd, tx, ty):
                 self.move(int(tx), int(ty))
         else:
             screen = QtGui.QGuiApplication.primaryScreen()
             g = screen.geometry() if screen else QtCore.QRect(0, 0, 1920, 1080)
-            tx = g.left() + (g.width() - self.width()) // 2
-            ty = g.top() + 38
+            tx, ty = self.compute_bottom_center_pos(
+                g.left(), g.top(), g.width(), g.height(), self.width(), self.height()
+            )
+            self._last_placed_pos = (tx, ty)
             self.move(int(tx), int(ty))
 
     def restore_if_pending(self, poe_rect: Optional[WindowRectInfo]) -> None:

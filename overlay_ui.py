@@ -39,6 +39,7 @@ from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_
 import mcp_server
 from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
+from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
 from gem_cutting_overlay import (
     GemCuttingOverlay,
     SkillLinksOverlay,
@@ -426,6 +427,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     dubbing_status_changed = QtCore.Signal(str)
     ai_direction_result_ready = QtCore.Signal(object)
     ai_direction_status_changed = QtCore.Signal(str)
+    active_quests_changed = QtCore.Signal(list)
 
     def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
         super().__init__()
@@ -500,6 +502,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
         self.watcher.on_quest_progress = self._on_quest_progress
         self.npc_dialog_watcher = NpcDialogWatcher()
+        self.quest_tracker_watcher = QuestTrackerWatcher()
+        self._active_quests: List[Dict[str, str]] = []
 
         self.ai_direction_overlay = AiDirectionOverlay()
         self.ai_direction_engine = AiDirectionEngine(
@@ -519,6 +523,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.dubbing_status_changed.connect(self._on_dubbing_status_changed)
         self.ai_direction_result_ready.connect(self._on_ai_direction_result)
         self.ai_direction_status_changed.connect(self._on_ai_direction_status_changed)
+        self.active_quests_changed.connect(self._on_active_quests_changed)
 
         self._setup_window_flags()
         self._build_ui()
@@ -1326,6 +1331,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_nav_timer.timeout.connect(self._poll_ai_direction)
         self.ai_nav_timer.start(self.ai_nav_interval_sec * 1000)
 
+        # POE2 우측 퀘스트 추적창 실시간 동기화 타이머 (4초 주기, 텍스트 변화 시에만 추출)
+        self.quest_tracker_timer = QtCore.QTimer(self)
+        self.quest_tracker_timer.timeout.connect(self._poll_quest_tracker)
+        self.quest_tracker_timer.start(4000)
+
         # MCP 명령 큐 폴링 (500ms)
         self.mcp_cmd_timer = QtCore.QTimer(self)
         self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
@@ -1848,6 +1858,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             next_zone = "지도(U)에서 다음 지역 확인"
         if self._is_zone_completed(raw_name, zone_data):
             first_todo = f"✓ 이미 완료한 구역 · 다음 이동: {next_zone}"
+        elif self._active_quests:
+            q0 = self._active_quests[0]
+            qt = q0.get("title", "")
+            qo = q0.get("objective", "")
+            first_todo = f"📌 {qt} · {qo}" if (qt and qo) else f"📌 {qo or qt}"
         self.tutorial_banner.show_zone_entry(
             act=act,
             zone_name_ko=name_ko,
@@ -1856,6 +1871,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             poe_rect=self._last_poe_rect,
             duration_ms=7000,
         )
+        # 구역 입장 직후 0.9초 뒤 우측 실제 퀘스트 추적창을 즉시 읽어 상단 배너를 동기화합니다.
+        QtCore.QTimer.singleShot(900, self._poll_quest_tracker)
 
     def _show_level_tutorial_banner(self, level: int) -> None:
         # 레벨업 안내는 사용자가 [× 닫기] 버튼을 누를 때까지 닫히지 않도록 수동 닫기 전용(duration_ms=0)!
@@ -1966,7 +1983,88 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
         if bgr is not None:
-            self.ai_direction_engine.request_judge(bgr, self.current_zone_name, force=force)
+            self.ai_direction_engine.request_judge(
+                bgr,
+                self.current_zone_name,
+                force=force,
+                active_quest=format_active_quest_summary(self._active_quests),
+            )
+
+    def _poll_quest_tracker(self) -> None:
+        """4초 주기 및 구역 이동 직후 POE2 우측 퀘스트 추적창 변화를 감지해 실제 퀘스트를 동기화합니다."""
+        info = self._last_poe_rect
+        if (
+            not self.guide_active
+            or not self.dubbing_api_key
+            or info is None
+            or info.is_minimized
+            or not self._is_poe2_active_foreground()
+            or self.passive_canvas.isVisible()
+            or self.gem_cutting_overlay.isVisible()
+            or self.skill_links_overlay.isVisible()
+        ):
+            return
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cw = crect[2] - crect[0]
+        ch = crect[3] - crect[1]
+        if cw < 300 or ch < 250:
+            return
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=1024)
+        if bgr is not None:
+            self.quest_tracker_watcher.process_frame(
+                bgr,
+                self.dubbing_api_key,
+                self.active_quests_changed.emit,
+            )
+
+    def _on_active_quests_changed(self, quests: List[Dict[str, str]]) -> None:
+        """우측 게임 퀘스트 추적창에서 실제 퀘스트가 추출/변경되면 상단 배너와 할 일 목록을 즉시 갱신합니다."""
+        if not quests:
+            return
+        self._active_quests = list(quests)
+        lines: List[str] = []
+        for q in self._active_quests:
+            qt = str(q.get("title") or "").strip()
+            qo = str(q.get("objective") or "").strip()
+            if qt and qo:
+                lines.append(f"• [{qt}] {qo}")
+            elif qo or qt:
+                lines.append(f"• {qo or qt}")
+        if lines and hasattr(self, "lbl_todo_list"):
+            self.lbl_todo_list.setText("\n".join(lines))
+
+        q0 = self._active_quests[0]
+        t0 = str(q0.get("title") or "").strip()
+        o0 = str(q0.get("objective") or "").strip()
+        primary = f"📌 {t0} · {o0}" if (t0 and o0) else f"📌 {o0 or t0}"
+        sub_quest = ""
+        if len(self._active_quests) >= 2:
+            q1 = self._active_quests[1]
+            t1 = str(q1.get("title") or "").strip()
+            o1 = str(q1.get("objective") or "").strip()
+            sub_quest = f"{t1}: {o1}" if (t1 and o1) else (o1 or t1)
+
+        act = self.current_zone_data.get("act", "?") if isinstance(self.current_zone_data, dict) else "?"
+        name_ko = (
+            self.current_zone_data.get("name_ko", self.current_zone_name)
+            if isinstance(self.current_zone_data, dict)
+            else self.current_zone_name
+        )
+        next_zone = (
+            sub_quest
+            or (self.current_zone_data.get("next_zone_ko", "") if isinstance(self.current_zone_data, dict) else "")
+            or "우측 퀘스트 추적"
+        )
+        if hasattr(self, "lbl_next_zone_pill") and o0:
+            self.lbl_next_zone_pill.setText(f"현재 퀘스트: {o0}")
+        self.tutorial_banner.show_zone_entry(
+            act=act,
+            zone_name_ko=name_ko or "현재 구역",
+            first_todo=primary,
+            next_zone_ko=next_zone,
+            poe_rect=self._last_poe_rect,
+            duration_ms=0,
+        )
 
     def _on_ai_nav_judge_now(self) -> None:
         self._on_ai_nav_config_changed()
@@ -2078,6 +2176,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
+        self.quest_tracker_watcher.reset()
         if is_town_zone(raw_name) and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
         self._update_build_headline()

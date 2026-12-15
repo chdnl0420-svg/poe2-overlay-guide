@@ -64,16 +64,16 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
     lv = max(1, int(level or 1))
     if lv <= 30:
         specs = [
-            ("번개 화살", "★ 1순위 · 메인", "#38BDF8", "#A6ECFF"),
-            ("피뢰침", "★ 2순위 · 보스", "#38BDF8", "#A6ECFF"),
-            ("저격수의 징표", "★ 3순위 · 징표", "#E0B05C", "#FFE28A"),
-            ("얼음 화살", "⏳ Lv.31 전환용", "#C8A96A", "#F3DC9B"),
+            ("번개 화살", "★ 1순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
+            ("피뢰침", "★ 2순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
+            ("저격수의 징표", "★ 3순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
+            ("얼음 화살", "⏳ V (Lv.14 해금)", "#C8A96A", "#F3DC9B"),
         ]
     else:
         specs = [
-            ("얼음 화살", "★ 1순위 · 메인", "#38BDF8", "#A6ECFF"),
-            ("저격수의 징표", "★ 2순위 · 보스", "#E0B05C", "#FFE28A"),
-            ("회오리 사격", "★ 3순위 · 보조", "#34D399", "#75FFD6"),
+            ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
+            ("저격수의 징표", "★ 2순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
+            ("회오리 사격", "★ 3순위 · XI (Lv.41)", "#34D399", "#75FFD6"),
         ]
 
     out: List[Dict[str, Any]] = []
@@ -94,30 +94,30 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
 
 
 def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
-    """현재 캐릭터 레벨에 맞춰 「젬 가공 - 보조 젬」 창 하단에 표시할 추천 보조 젬 가이드를 반환합니다."""
+    """현재 캐릭터 레벨에 맞춰 「젬 가공 - 보조 젬」 창 상단에 표시할 추천 보조 젬 가이드를 반환합니다."""
     lv = max(1, int(level or 1))
     if lv <= 30:
         return [
             {
-                "skill": "번개 화살",
-                "supports": ["빠른 공격 I", "다중 사격 I", "번개 조율", "원소 무장 I"],
+                "skill": "번개 화살(Lv.1)",
+                "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 무장 I(Lv.14)"],
                 "color": "#5FD3FF",
             },
             {
-                "skill": "피뢰침",
-                "supports": ["과증폭", "원소 집중", "효과 집중"],
+                "skill": "피뢰침(Lv.1)",
+                "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "효과 집중(Lv.14)"],
                 "color": "#FFE28A",
             },
         ]
     return [
         {
-            "skill": "얼음 화살",
-            "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"],
+            "skill": "얼음 화살(Lv.14)",
+            "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)"],
             "color": "#5FD3FF",
         },
         {
-            "skill": "얼음의 전령",
-            "supports": ["살을 에는 서리", "원소 무장 I", "초치명타"],
+            "skill": "얼음의 전령(Lv.14)",
+            "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
             "color": "#75FFD6",
         },
     ]
@@ -127,28 +127,29 @@ def detect_gem_cutting_mode(
     bgr: Optional[np.ndarray],
     panel_rect: Optional[Tuple[int, int, int, int]],
 ) -> str:
-    """감지된 「젬 가공」 창이 'skill'(스킬 젬 7행)인지 'support'(보조 젬 5행+상단 3탭)인지 판별합니다."""
+    """감지된 「젬 가공」 창이 'skill'(스킬 젬 7행)인지 'support'(보조 젬 추천/모든 젬 탭)인지 판별합니다."""
     if bgr is None or panel_rect is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         return "skill"
     h, w = bgr.shape[:2]
     px, py, pw, ph = panel_rect
+    # 좌측 6~7행 로마숫자 배지(XI, XIII) 영역만 정밀 검사 (x: 1.5~6.8%, y: 68~95%)
+    # 스킬 젬 창은 XI/XIII 황금 배지 행이 50행+ 존재, 보조 젬 창(추천 및 [모든 젬] 탭 포함)은 0행!
     bx0 = max(0, min(w - 1, px + int(pw * 0.015)))
-    bx1 = max(bx0 + 2, min(w, px + int(pw * 0.080)))
-    by0 = max(0, min(h - 1, py + int(ph * 0.70)))
-    by1 = max(by0 + 2, min(h, py + int(ph * 0.92)))
+    bx1 = max(bx0 + 2, min(w, px + int(pw * 0.068)))
+    by0 = max(0, min(h - 1, py + int(ph * 0.68)))
+    by1 = max(by0 + 2, min(h, py + int(ph * 0.95)))
     roi = bgr[by0:by1, bx0:bx1]
     if roi.size == 0:
         return "skill"
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    gold_soft = cv2.inRange(
+    gold_strict = cv2.inRange(
         hsv,
-        np.array([12, 48, 50], dtype=np.uint8),
-        np.array([38, 255, 255], dtype=np.uint8),
+        np.array([15, 65, 75], dtype=np.uint8),
+        np.array([35, 255, 255], dtype=np.uint8),
     )
-    bot_gold = int((gold_soft > 0).sum())
-    # 스킬 젬 창은 6·7행(XI, XIII) 로마 숫자 배지가 있어 1,000+ 픽셀 존재, 보조 젬 창은 빈 공간(0 픽셀)
-    min_px = max(20, int(pw * ph * 0.00015))
-    return "skill" if bot_gold >= min_px else "support"
+    badge_rows = int(((gold_strict > 0).sum(axis=1) >= 3).sum())
+    min_rows = max(6, int(ph * 0.025))
+    return "skill" if badge_rows >= min_rows else "support"
 
 
 def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, int, int]]:
@@ -217,7 +218,8 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
         return None
 
     # 3) 오탐 방지 4중 필수(AND) 시그니처 검증:
-    # (A) 좌측 로마숫자 배지(스킬 7행 I~XIII 또는 보조 5행 I~V) 클러스터가 최소 4개 이상 존재
+    # (A) 좌측 로마숫자 배지 클러스터 최소 1개 이상 존재
+    # (스킬 젬 7행 I~XIII, 추천 보조 젬 5행 I~V, 그리고 [모든 젬 / 유효한 모든 항목] 탭의 상단 'I' 배지 1개 모두 지원)
     badge_x0 = gx0 + max(4, int(gw * 0.015))
     badge_x1 = gx0 + max(12, int(gw * 0.080))
     gold_soft = cv2.inRange(
@@ -230,16 +232,16 @@ def detect_gem_cutting_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, i
     in_c = False
     c_start = 0
     for y_i in range(len(prof)):
-        if prof[y_i] >= 5 and not in_c:
+        if prof[y_i] >= 4 and not in_c:
             c_start = y_i
             in_c = True
-        elif prof[y_i] < 5 and in_c:
-            if y_i - c_start >= 5:
+        elif prof[y_i] < 4 and in_c:
+            if y_i - c_start >= 4:
                 badge_clusters += 1
             in_c = False
-    if in_c and (len(prof) - c_start) >= 5:
+    if in_c and (len(prof) - c_start) >= 4:
         badge_clusters += 1
-    if badge_clusters < 4:
+    if badge_clusters < 1:
         return None
 
     # (B) 필수(AND) 조건: 우측 하단(y: 48~96%) 외곽 보라색 수정(크리스탈) 장식 존재!
@@ -453,25 +455,25 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             "stage_label": "Lv.1~30 · 초반 번개 구간",
             "rows": [
                 {
-                    "skill": "번개 화살",
+                    "skill": "번개 화살(Lv.1)",
                     "role": "메인",
-                    "supports": ["빠른 공격 I", "다중 사격 I", "번개 조율", "원소 무장 I"],
+                    "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 무장 I(Lv.14)"],
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "피뢰침",
+                    "skill": "피뢰침(Lv.1)",
                     "role": "보스",
-                    "supports": ["과증폭", "원소 집중", "효과 집중"],
+                    "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "효과 집중(Lv.14)"],
                     "color": "#FFE28A",
                 },
                 {
                     "skill": "정신력(오라)",
                     "role": "버프",
-                    "supports": ["천둥의 전령 (원소 무장 I·번개 조율)", "바람 무희"],
+                    "supports": ["천둥의 전령(Lv.14) (원소 무장 I·번개 조율)", "바람 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
             ],
-            "footer_tip": "💡 Lv.31 도달 시 [번개 화살] → [얼음 화살] 교체!",
+            "footer_tip": "💡 Lv.31 도달 시 [번개 화살(Lv.1)] → [얼음 화살(Lv.14)] 교체!",
         }
     if lv <= 64:
         return {
@@ -479,56 +481,56 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             "stage_label": "Lv.31~64 · 아이스샷 전환 구간",
             "rows": [
                 {
-                    "skill": "얼음 화살",
+                    "skill": "얼음 화살(Lv.14)",
                     "role": "메인",
-                    "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"],
+                    "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)"],
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "저격수의 징표",
+                    "skill": "저격수의 징표(Lv.22)",
                     "role": "보스",
-                    "supports": ["효율 I", "초치명타"],
+                    "supports": ["효율 I(Lv.14)", "초치명타(Lv.31)"],
                     "color": "#FFE28A",
                 },
                 {
-                    "skill": "얼음의 전령",
+                    "skill": "얼음의 전령(Lv.14)",
                     "role": "오라",
-                    "supports": ["살을 에는 서리", "원소 무장 I", "초치명타"],
+                    "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
                     "color": "#75FFD6",
                 },
                 {
-                    "skill": "회오리 사격",
+                    "skill": "회오리 사격(Lv.41)",
                     "role": "보조",
-                    "supports": ["연쇄 I", "지속시간 연장 I"],
+                    "supports": ["연쇄 I(Lv.14)", "지속시간 연장 I(Lv.14)"],
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타 추가)",
+            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타(Lv.31) 추가)",
         }
     return {
         "level": lv,
         "stage_label": "Lv.65+ · 엔드게임·하이엔드",
         "rows": [
             {
-                "skill": "얼음 화살",
+                "skill": "얼음 화살(Lv.14)",
                 "role": "6링크",
-                "supports": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I", "초치명타"],
+                "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
                 "color": "#5FD3FF",
             },
             {
-                "skill": "얼음의 전령",
+                "skill": "얼음의 전령(Lv.14)",
                 "role": "오라",
-                "supports": ["살을 에는 서리", "원소 무장 I", "초치명타", "효율 I"],
+                "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)", "효율 I(Lv.14)"],
                 "color": "#75FFD6",
             },
             {
                 "skill": "보스·유틸",
                 "role": "보조",
-                "supports": ["연발 사격", "저격수의 징표", "바람 무희"],
+                "supports": ["연발 사격(Lv.14)", "저격수의 징표(Lv.22)", "바람 무희(Lv.14)"],
                 "color": "#FFE28A",
             },
         ],
-        "footer_tip": "💡 치명타 확률 40%+ 확보 후 초치명타 보조 효율 극대화",
+        "footer_tip": "💡 치명타 확률 40%+ 확보 후 초치명타(Lv.31) 보조 효율 극대화",
     }
 
 
@@ -657,31 +659,37 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge)
 
     def _paint_support_guide(self, painter: QtGui.QPainter, w: float, h: float) -> None:
-        """보조 젬 창 하단 빈 공간(y: 74~95%)에 5행 보조 젬을 가리지 않는 추천 보조 젬 가이드 패널 렌더링."""
-        pad_x = w * 0.04
-        panel_rect = QtCore.QRectF(pad_x, h * 0.74, w - pad_x * 2.0, h * 0.21)
+        """보조 젬 창 최상단 컴팩트 반투명 바(y: 0.8%~13.5%)에 추천 보조 젬 가이드를 표시합니다.
 
-        painter.setBrush(QtGui.QColor(10, 16, 26, 228))
-        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.8))
-        painter.drawRoundedRect(panel_rect, 10.0, 10.0)
+        [모든 젬 / 유효한 모든 항목] 탭에서도 하단 7행 보조 젬 카드를 가리지 않도록
+        상단 탭 바 영역에 얇고 세련된 1~2줄 컴팩트 카드로 렌더링합니다.
+        """
+        pad_x = max(8.0, w * 0.025)
+        bar_h = min(104.0, max(76.0, h * 0.135))
+        panel_rect = QtCore.QRectF(pad_x, 6.0, w - pad_x * 2.0, bar_h)
 
-        stage_txt = "초반 번개 구간" if self._level <= 30 else "아이스샷 전환·엔드게임"
-        title = f"💎 추천 보조 젬 가이드 (Lv.{self._level} · {stage_txt})"
-        font_hdr = QtGui.QFont("Malgun Gothic", 11, QtGui.QFont.Weight.Bold)
+        painter.setBrush(QtGui.QColor(9, 15, 25, 214))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.6))
+        painter.drawRoundedRect(panel_rect, 8.0, 8.0)
+
+        stage_txt = "초반 번개" if self._level <= 30 else "아이스샷"
+        title = f"💎 추천 보조 젬 (Lv.{self._level} · {stage_txt})"
+        font_hdr = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
         painter.setFont(font_hdr)
         painter.setPen(QtGui.QColor("#FFE28A"))
-        hdr_rect = QtCore.QRectF(panel_rect.left() + 14, panel_rect.top() + 10, panel_rect.width() - 28, 22)
+        hdr_rect = QtCore.QRectF(panel_rect.left() + 12, panel_rect.top() + 5, panel_rect.width() - 24, 18)
         painter.drawText(hdr_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, title)
 
-        font_row = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_row = QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold)
         painter.setFont(font_row)
-        y_cur = hdr_rect.bottom() + 8.0
-        row_h = max(24.0, (panel_rect.bottom() - y_cur - 10.0) / max(1, len(self._support_guides)))
-        for g in self._support_guides:
+        y_cur = hdr_rect.bottom() + 2.0
+        rows = self._support_guides[:3]
+        row_h = max(16.0, (panel_rect.bottom() - y_cur - 5.0) / max(1, len(rows)))
+        for g in rows:
             skill_name = str(g["skill"])
-            sups = "  ·  ".join(str(s) for s in g["supports"])
-            line_txt = f"▸ [{skill_name}]  {sups}"
-            r_rect = QtCore.QRectF(panel_rect.left() + 16, y_cur, panel_rect.width() - 32, row_h)
+            sups = " · ".join(str(s) for s in g["supports"])
+            line_txt = f"▸ [{skill_name}] {sups}"
+            r_rect = QtCore.QRectF(panel_rect.left() + 12, y_cur, panel_rect.width() - 24, row_h)
             painter.setPen(QtGui.QColor(g["color"]))
             painter.drawText(r_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, line_txt)
             y_cur += row_h
@@ -714,6 +722,86 @@ class SkillLinksOverlay(QtWidgets.QWidget):
             self._guide = get_skill_links_guide(lv)
             self.update()
 
+    def _compute_layout(self, w: float) -> Dict[str, Any]:
+        """주어진 논리 폭 w에서 QFontMetrics.boundingRect 기반으로 겹침 0% 동적 레이아웃을 계산합니다."""
+        font_title = QtGui.QFont("Malgun Gothic", 11, QtGui.QFont.Weight.Bold)
+        font_sub = QtGui.QFont("Malgun Gothic", 9)
+        font_skill = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_sup = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.DemiBold)
+        font_foot = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
+
+        fm_title = QtGui.QFontMetrics(font_title)
+        fm_sub = QtGui.QFontMetrics(font_sub)
+        fm_skill = QtGui.QFontMetrics(font_skill)
+        fm_sup = QtGui.QFontMetrics(font_sup)
+        fm_foot = QtGui.QFontMetrics(font_foot)
+
+        wrap_flags = int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap)
+        inner_w = max(120, int(w - 32.0))
+
+        title = f"🔗 스킬별 보조 젬 연결 가이드 · Lv.{self._level}"
+        title_h = max(22, fm_title.boundingRect(0, 0, inner_w, 200, wrap_flags, title).height() + 2)
+        title_rect = QtCore.QRectF(16.0, 12.0, float(inner_w), float(title_h))
+
+        sub = str(self._guide.get("stage_label", ""))
+        sub_h = max(18, fm_sub.boundingRect(0, 0, inner_w, 200, wrap_flags, sub).height() + 2)
+        sub_rect = QtCore.QRectF(16.0, title_rect.bottom() + 2.0, float(inner_w), float(sub_h))
+
+        div_y = sub_rect.bottom() + 8.0
+        y_cur = div_y + 10.0
+
+        box_w = max(120.0, w - 28.0)
+        text_w = max(100, int(box_w - 24.0))
+        row_layouts: List[Dict[str, Any]] = []
+        for row in self._guide.get("rows", []):
+            skill_txt = f"▸ {row.get('skill', '')}  [{row.get('role', '')}]"
+            sups_txt = "  →  ".join(str(s) for s in row.get("supports", []))
+
+            sk_h = max(20, fm_skill.boundingRect(0, 0, text_w, 200, wrap_flags, skill_txt).height() + 2)
+            sp_h = max(20, fm_sup.boundingRect(0, 0, text_w, 400, wrap_flags, sups_txt).height() + 4)
+
+            box_h = 8.0 + float(sk_h) + 6.0 + float(sp_h) + 8.0
+            box_rect = QtCore.QRectF(14.0, y_cur, box_w, box_h)
+            skill_rect = QtCore.QRectF(box_rect.left() + 12.0, box_rect.top() + 8.0, float(text_w), float(sk_h))
+            sup_rect = QtCore.QRectF(box_rect.left() + 12.0, skill_rect.bottom() + 6.0, float(text_w), float(sp_h))
+            row_layouts.append(
+                {
+                    "box": box_rect,
+                    "skill_rect": skill_rect,
+                    "sup_rect": sup_rect,
+                    "skill_txt": skill_txt,
+                    "sups_txt": sups_txt,
+                    "color": str(row.get("color", "#5FD3FF")),
+                }
+            )
+            y_cur = box_rect.bottom() + 10.0
+
+        footer_tip = str(self._guide.get("footer_tip", ""))
+        footer_rect: Optional[QtCore.QRectF] = None
+        footer_text_rect: Optional[QtCore.QRectF] = None
+        if footer_tip:
+            ft_w = max(100, int(box_w - 20.0))
+            ft_h = max(20, fm_foot.boundingRect(0, 0, ft_w, 200, wrap_flags, footer_tip).height() + 4)
+            f_box_h = float(ft_h) + 14.0
+            footer_rect = QtCore.QRectF(14.0, y_cur + 2.0, box_w, f_box_h)
+            footer_text_rect = footer_rect.adjusted(10.0, 6.0, -10.0, -6.0)
+            y_cur = footer_rect.bottom() + 12.0
+
+        total_h = max(300.0, y_cur + 4.0)
+        return {
+            "total_h": total_h,
+            "title": title,
+            "title_rect": title_rect,
+            "sub": sub,
+            "sub_rect": sub_rect,
+            "div_y": div_y,
+            "rows": row_layouts,
+            "footer_tip": footer_tip,
+            "footer_rect": footer_rect,
+            "footer_text_rect": footer_text_rect,
+            "fonts": (font_title, font_sub, font_skill, font_sup, font_foot),
+        }
+
     def sync_to_skills_panel(
         self,
         panel_x: int,
@@ -722,15 +810,20 @@ class SkillLinksOverlay(QtWidgets.QWidget):
         panel_h: int,
         client_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        """감지된 `G` 스킬 창 바로 오른쪽 바깥(물리 픽셀)에 가이드 카드를 배치합니다."""
+        """감지된 `G` 스킬 창 우측 끝에서 +28px 바깥(물리 픽셀)에 겹침 없이 가이드 카드를 배치합니다."""
         if panel_w < 100 or panel_h < 140:
             return
-        rows_cnt = len(self._guide.get("rows", []))
-        card_w = max(360, min(460, int(round(panel_w * 0.62))))
-        card_h = max(270, min(480, 108 + rows_cnt * 74))
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        logical_w = 430.0
+        layout = self._compute_layout(logical_w)
+        logical_h = float(layout["total_h"])
 
-        abs_x = panel_x + panel_w + 12
-        abs_y = panel_y + max(36, int(round(panel_h * 0.08)))
+        card_w = int(round(logical_w * dpr))
+        card_h = int(round(logical_h * dpr))
+
+        # 스킬 창 우측 테두리에서 최소 +28 물리 픽셀 이상 여유를 두고 배치
+        abs_x = panel_x + panel_w + 28
+        abs_y = panel_y + max(32, int(round(panel_h * 0.06)))
         if client_rect is not None:
             cl, ct, cr, cb = client_rect
             abs_x = min(abs_x, max(cl + 8, cr - card_w - 12))
@@ -745,7 +838,7 @@ class SkillLinksOverlay(QtWidgets.QWidget):
         target = (int(abs_x), int(abs_y), int(abs_x + card_w), int(abs_y + card_h))
         if cur != target:
             if not set_window_rect_physical(hwnd, int(abs_x), int(abs_y), int(card_w), int(card_h)):
-                self.setGeometry(int(abs_x), int(abs_y), int(card_w), int(card_h))
+                self.setGeometry(int(abs_x), int(abs_y), int(logical_w), int(logical_h))
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -756,86 +849,52 @@ class SkillLinksOverlay(QtWidgets.QWidget):
         if w < 120 or h < 120:
             return
 
+        layout = self._compute_layout(w)
+        font_title, font_sub, font_skill, font_sup, font_foot = layout["fonts"]
+        wrap_flags = QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.TextFlag.TextWordWrap
+
         # 딥 옵시디언 반투명 카드 배경 + 아이스 블루 테두리
         card = QtCore.QRectF(2.0, 2.0, w - 4.0, h - 4.0)
-        painter.setBrush(QtGui.QColor(10, 16, 26, 234))
+        painter.setBrush(QtGui.QColor(10, 16, 26, 236))
         painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.8))
         painter.drawRoundedRect(card, 12.0, 12.0)
 
         # 헤더
-        title = f"🔗 스킬별 보조 젬 연결 가이드 · Lv.{self._level}"
-        font_title = QtGui.QFont("Malgun Gothic", 11, QtGui.QFont.Weight.Bold)
         painter.setFont(font_title)
         painter.setPen(QtGui.QColor("#FFE28A"))
-        painter.drawText(
-            QtCore.QRectF(16.0, 12.0, w - 32.0, 24.0),
-            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            title,
-        )
+        painter.drawText(layout["title_rect"], wrap_flags, layout["title"])
 
-        sub = str(self._guide.get("stage_label", ""))
-        font_sub = QtGui.QFont("Malgun Gothic", 9)
         painter.setFont(font_sub)
         painter.setPen(QtGui.QColor("#94A3B8"))
-        painter.drawText(
-            QtCore.QRectF(16.0, 36.0, w - 32.0, 18.0),
-            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            sub,
-        )
+        painter.drawText(layout["sub_rect"], wrap_flags, layout["sub"])
 
         # 구분선
         painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 70), 1.0))
-        painter.drawLine(QtCore.QPointF(14.0, 58.0), QtCore.QPointF(w - 14.0, 58.0))
+        painter.drawLine(QtCore.QPointF(14.0, layout["div_y"]), QtCore.QPointF(w - 14.0, layout["div_y"]))
 
-        # 스킬별 보조 젬 연결 행
-        rows = self._guide.get("rows", [])
-        footer_h = 38.0
-        avail_h = max(60.0, h - 66.0 - footer_h - 8.0)
-        row_h = avail_h / max(1, len(rows))
-        y_cur = 66.0
-
-        font_skill = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
-        font_sup = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.DemiBold)
-
-        for row in rows:
-            box = QtCore.QRectF(14.0, y_cur + 2.0, w - 28.0, max(44.0, row_h - 8.0))
-            accent = QtGui.QColor(str(row.get("color", "#5FD3FF")))
+        # 동적 높이 계산된 스킬별 보조 젬 연결 행 (겹침 0%)
+        for r in layout["rows"]:
+            box = r["box"]
+            accent = QtGui.QColor(r["color"])
             border_c = QtGui.QColor(accent)
             border_c.setAlpha(95)
-            painter.setBrush(QtGui.QColor(18, 28, 44, 210))
+            painter.setBrush(QtGui.QColor(18, 28, 44, 212))
             painter.setPen(QtGui.QPen(border_c, 1.1))
             painter.drawRoundedRect(box, 8.0, 8.0)
 
-            skill_txt = f"▸ {row.get('skill', '')}  [{row.get('role', '')}]"
             painter.setFont(font_skill)
             painter.setPen(accent)
-            painter.drawText(
-                QtCore.QRectF(box.left() + 10.0, box.top() + 5.0, box.width() - 20.0, 20.0),
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-                skill_txt,
-            )
+            painter.drawText(r["skill_rect"], wrap_flags, r["skill_txt"])
 
-            sups_txt = "  →  ".join(str(s) for s in row.get("supports", []))
             painter.setFont(font_sup)
             painter.setPen(QtGui.QColor("#E2E8F0"))
-            painter.drawText(
-                QtCore.QRectF(box.left() + 14.0, box.top() + 26.0, box.width() - 24.0, box.height() - 30.0),
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.TextFlag.TextWordWrap,
-                sups_txt,
-            )
-            y_cur += row_h
+            painter.drawText(r["sup_rect"], wrap_flags, r["sups_txt"])
 
         # 하단 전환 팁 배지
-        footer_tip = str(self._guide.get("footer_tip", ""))
-        if footer_tip:
-            f_rect = QtCore.QRectF(14.0, h - footer_h - 6.0, w - 28.0, footer_h - 4.0)
+        if layout["footer_rect"] is not None and layout["footer_text_rect"] is not None:
             painter.setBrush(QtGui.QColor(224, 176, 92, 32))
             painter.setPen(QtGui.QPen(QtGui.QColor(224, 176, 92, 130), 1.0))
-            painter.drawRoundedRect(f_rect, 7.0, 7.0)
-            painter.setFont(QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold))
+            painter.drawRoundedRect(layout["footer_rect"], 7.0, 7.0)
+            painter.setFont(font_foot)
             painter.setPen(QtGui.QColor("#FDE68A"))
-            painter.drawText(
-                f_rect.adjusted(10.0, 0.0, -10.0, 0.0),
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-                footer_tip,
-            )
+            painter.drawText(layout["footer_text_rect"], wrap_flags, layout["footer_tip"])

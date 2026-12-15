@@ -37,6 +37,9 @@ SUPPORT_SHOT_2 = Path(
 SUPPORT_SHOT_3 = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797252406207_168947df.jpg"
 )
+SUPPORT_ALL_GEMS_SHOT = Path(
+    r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797298330118_816c099b.jpg"
+)
 SKILLS_PANEL_SHOT = Path(
     r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797251666605_6d73336b.jpg"
 )
@@ -65,10 +68,12 @@ class TestGemCuttingOverlay(unittest.TestCase):
         early = get_recommended_bow_gems(10)
         early_names = [x["name"] for x in early]
         self.assertEqual(early_names, ["번개 화살", "피뢰침", "저격수의 징표", "얼음 화살"])
+        self.assertTrue(all("Lv." in x["badge"] for x in early))
 
         mid = get_recommended_bow_gems(35)
         mid_names = [x["name"] for x in mid]
         self.assertEqual(mid_names, ["얼음 화살", "저격수의 징표", "회오리 사격"])
+        self.assertTrue(all("Lv." in x["badge"] for x in mid))
 
     def test_detect_gem_cutting_panel_on_real_screenshot_and_reject_passive_tree(self) -> None:
         if GEM_SHOT.is_file():
@@ -141,9 +146,15 @@ class TestGemCuttingOverlay(unittest.TestCase):
                 self.assertIsNotNone(rect_full, f"16:9 768w 보조 젬 창 감지 실패: {sp_path.name}")
                 self.assertEqual(detect_gem_cutting_mode(ds768, rect_full), "support")
 
-        # 3) 레벨별 보조 젬 추천 목록 확인
-        self.assertEqual(get_recommended_support_gems(10)[0]["skill"], "번개 화살")
-        self.assertEqual(get_recommended_support_gems(35)[0]["skill"], "얼음 화살")
+        # 3) 레벨별 보조 젬 추천 목록 및 획득 가능 레벨(Lv.) 표기 확인
+        sup_early = get_recommended_support_gems(10)
+        self.assertIn("번개 화살", sup_early[0]["skill"])
+        self.assertIn("Lv.1", sup_early[0]["skill"])
+        self.assertTrue(all("Lv." in s for s in sup_early[0]["supports"]))
+        sup_mid = get_recommended_support_gems(35)
+        self.assertIn("얼음 화살", sup_mid[0]["skill"])
+        self.assertIn("Lv.14", sup_mid[0]["skill"])
+        self.assertTrue(all("Lv." in s for s in sup_mid[0]["supports"]))
 
     def test_detect_skills_panel_g_key_and_reject_social_zero_false_positive(self) -> None:
         # 1) G 키 스킬 창 단독 + 16:9 좌측 배치 (768w 축소 포함) 정상 감지
@@ -218,6 +229,29 @@ class TestGemCuttingOverlay(unittest.TestCase):
             ds = cv2.resize(canvas, (768, 405), interpolation=cv2.INTER_AREA)
             self.assertIsNotNone(detect_skills_panel(ds), "2048x1080(768x405) G 스킬 창 감지 실패")
             self.assertIsNone(detect_gem_cutting_panel(ds))
+
+    def test_detect_support_all_gems_tab_solo_and_wide_2048(self) -> None:
+        """보조 젬 [모든 젬 / 유효한 모든 항목] 탭(좌측 I 배지 1개 + 4x7 꽉 찬 그리드) 100% 감지 및 support 모드 판별."""
+        if not SUPPORT_ALL_GEMS_SHOT.is_file():
+            self.skipTest("SUPPORT_ALL_GEMS_SHOT 없음")
+
+        bgr = cv2.imread(str(SUPPORT_ALL_GEMS_SHOT))
+        rect_solo = detect_gem_cutting_panel(bgr)
+        self.assertIsNotNone(rect_solo, "보조 젬 [모든 젬] 탭 단독 감지 실패")
+        self.assertEqual(detect_gem_cutting_mode(bgr, rect_solo), "support")
+        self.assertIsNone(detect_skills_panel(bgr))
+
+        sh, sw = bgr.shape[:2]
+        for frac in (0.72, 0.76, 0.85):
+            canvas = np.full((1080, 2048, 3), 26, dtype=np.uint8)
+            sc = (1080.0 * frac) / float(sh)
+            rz = cv2.resize(bgr, (int(sw * sc), int(sh * sc)))
+            cy, cx = (1080 - rz.shape[0]) // 2, (2048 - rz.shape[1]) // 2
+            canvas[cy : cy + rz.shape[0], cx : cx + rz.shape[1]] = rz
+            ds = cv2.resize(canvas, (768, 405), interpolation=cv2.INTER_AREA)
+            rect = detect_gem_cutting_panel(ds)
+            self.assertIsNotNone(rect, f"2048x1080(768x405) frac={frac} 보조 젬 [모든 젬] 탭 감지 실패")
+            self.assertEqual(detect_gem_cutting_mode(ds, rect), "support")
 
     def test_skill_links_guide_tiers_and_overlay_gui_smoke(self) -> None:
         g_early = get_skill_links_guide(12)

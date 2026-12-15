@@ -240,19 +240,24 @@ def query_jev_direction(
     zone_name: str,
     api_key: str,
     timeout_sec: float = 15.0,
+    active_quest: str = "",
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError("TypeSafe API 키가 비어 있습니다.")
 
+    state_obj: Dict[str, Any] = {
+        "zone_name": zone_name or "알 수 없는 구역",
+        "screen_image": "poe2-screen",
+        "minimap_image": "poe2-minimap",
+    }
+    if (active_quest or "").strip():
+        state_obj["active_quest"] = active_quest.strip()
+
     payload: Dict[str, Any] = {
         "model": TYPESAFE_DEFAULT_MODEL,
-        "state": {
-            "zone_name": zone_name or "알 수 없는 구역",
-            "screen_image": "poe2-screen",
-            "minimap_image": "poe2-minimap",
-        },
+        "state": state_obj,
         "assets": {
             "poe2-screen": {
                 "type": "image",
@@ -270,8 +275,9 @@ def query_jev_direction(
                 "type": "choice",
                 "instructions": (
                     "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
-                    "(current area: `zone_name`). Choose the single best 8-way compass direction the player "
-                    "should move next to reach a quest marker, zone exit, or unexplored corridor. "
+                    "(current area: `zone_name`, current objective: `active_quest` if provided). "
+                    "Choose the single best 8-way compass direction the player should move next to reach "
+                    "the active quest objective, quest marker, zone exit, or unexplored corridor. "
                     "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
                 ),
                 "criteria": {
@@ -342,15 +348,17 @@ def query_gemini_vision_direction(
     zone_name: str,
     api_key: str,
     timeout_sec: float = 20.0,
+    active_quest: str = "",
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError("Google AI Studio API 키가 비어 있습니다.")
 
+    quest_clause = f" 현재 진행 중인 퀘스트: {active_quest.strip()}." if (active_quest or "").strip() else ""
     prompt = (
-        f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다. "
-        "퀘스트 마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
+        f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다.{quest_clause} "
+        "퀘스트 목표·마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
         "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
         "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
     )
@@ -482,7 +490,13 @@ class AiDirectionEngine:
             except Exception:
                 pass
 
-    def request_judge(self, bgr: np.ndarray, zone_name: str = "", force: bool = False) -> bool:
+    def request_judge(
+        self,
+        bgr: np.ndarray,
+        zone_name: str = "",
+        force: bool = False,
+        active_quest: str = "",
+    ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
         자동 주기 호출(force=False)에서 같은 구역이고 미니맵 지형 변화가 임계값 미만이면
@@ -530,13 +544,17 @@ class AiDirectionEngine:
 
                 if ts_key:
                     try:
-                        result = query_jev_direction(screen_b64, minimap_b64, zone_name, ts_key)
+                        result = query_jev_direction(
+                            screen_b64, minimap_b64, zone_name, ts_key, active_quest=active_quest
+                        )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"
 
                 if result is None and gemini_key:
                     try:
-                        result = query_gemini_vision_direction(screen_b64, minimap_b64, zone_name, gemini_key)
+                        result = query_gemini_vision_direction(
+                            screen_b64, minimap_b64, zone_name, gemini_key, active_quest=active_quest
+                        )
                     except Exception as exc:
                         last_err = f"Gemini {type(exc).__name__}"
 
