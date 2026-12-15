@@ -1613,34 +1613,49 @@ class MinimapStitcher:
         cur_corr_f32: Optional[np.ndarray] = None,
         corr_scale: float = 1.0,
     ) -> Tuple[float, float, float]:
-        """예상 위치(est_x, est_y) 주변의 실제 누적 도화지와 직접 phaseCorrelate해 누적 드리프트를 0px로 보정합니다."""
+        """예상 위치(est_x, est_y) 주변 29x29 정수 격자에서 cv2.matchTemplate(TM_CCORR)로 기존 벽 1:1 겹침을 최대화해 0px 정수 잠금 보정합니다."""
         mh, mw = mask.shape[:2]
         cx, cy = int(round(est_x)), int(round(est_y))
-        x0, y0 = cx - mw // 2, cy - mh // 2
-        x1, y1 = x0 + mw, y0 + mh
+        search_r = 14
+        x0, y0 = cx - mw // 2 - search_r, cy - mh // 2 - search_r
+        ref_h, ref_w = mh + 2 * search_r, mw + 2 * search_r
 
-        canvas_patch = np.zeros((mh, mw), dtype=np.uint8)
+        ref_search = np.zeros((ref_h, ref_w), dtype=np.float32)
         sx0, sy0 = max(0, x0), max(0, y0)
-        sx1, sy1 = min(self.canvas_size, x1), min(self.canvas_size, y1)
+        sx1, sy1 = min(self.canvas_size, x0 + ref_w), min(self.canvas_size, y0 + ref_h)
         if sx1 > sx0 and sy1 > sy0:
-            canvas_patch[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = self.canvas[sy0:sy1, sx0:sx1]
+            ref_search[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = (
+                self.canvas[sy0:sy1, sx0:sx1] > 0
+            ).astype(np.float32)
 
-        if int((canvas_patch > 0).sum()) < 40:
+        ref_px = int((ref_search > 0.0).sum())
+        tpl_bin = mask > 0
+        tpl_px = int(tpl_bin.sum())
+        if ref_px < 25 or tpl_px < 15:
             return 0.0, 0.0, 0.0
 
-        ref_f32, sc_ref = self._make_corr_f32(canvas_patch)
-        if cur_corr_f32 is not None and cur_corr_f32.shape == ref_f32.shape:
-            cur_f32 = cur_corr_f32
-            sc = corr_scale
-        else:
-            cur_f32, sc = self._make_corr_f32(mask)
-        hann = self._get_hann(ref_f32.shape)
-        (dx, dy), resp = cv2.phaseCorrelate(ref_f32, cur_f32, hann)
-        dx *= sc
-        dy *= sc
-        if resp >= 0.08 and abs(dx) <= 18.0 and abs(dy) <= 18.0:
-            return -float(dx), -float(dy), float(resp)
-        return 0.0, 0.0, float(resp)
+        tpl = tpl_bin.astype(np.float32)
+        res = cv2.matchTemplate(ref_search, tpl, cv2.TM_CCORR)
+        max_overlap = float(res.max())
+        if max_overlap < 25.0:
+            return 0.0, 0.0, 0.0
+
+        # 동점 피크 발생 시 추정 위치(0, 0)에 가장 가까운 정수 오프셋 우선
+        ys_max, xs_max = np.where(res >= max_overlap - 0.5)
+        best_dx, best_dy = 0, 0
+        best_d2 = 10**9
+        for ry_i, rx_i in zip(ys_max, xs_max):
+            ddx = int(rx_i) - search_r
+            ddy = int(ry_i) - search_r
+            d2 = ddx * ddx + ddy * ddy
+            if d2 < best_d2:
+                best_d2 = d2
+                best_dx, best_dy = ddx, ddy
+
+        overlap_score = max_overlap / float(max(1, min(ref_px, tpl_px)))
+        locked_x = float(cx + best_dx)
+        locked_y = float(cy + best_dy)
+        return locked_x - float(est_x), locked_y - float(est_y), float(overlap_score)
 
     def _paste_mask_at(
         self,

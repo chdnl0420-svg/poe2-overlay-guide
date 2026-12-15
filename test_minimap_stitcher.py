@@ -1053,6 +1053,35 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertGreaterEqual(live_ang, 30.0, f"get_live_target_bearing이 벽 우회 BFS 각도를 쓰지 않음: {live_ang:.1f}")
         self.assertLessEqual(live_ang, 150.0)
 
+    def test_align_to_canvas_integer_1px_lock_zero_drift_with_heavy_new_terrain(self) -> None:
+        """앞쪽에 새로운 벽이 대량 추가된 프레임에서 (+4.3, -3.7) 어긋난 추정 좌표로 _align_to_canvas 호출 시 정확히 0.0px 정수 잠금."""
+        st = MinimapStitcher()
+        true_x, true_y = 1024, 1024
+        # 도화지에 기존 ㄱ자 + 십자 벽 패턴 그리기
+        cv2.line(st.canvas, (true_x - 80, true_y - 60), (true_x + 40, true_y - 60), 255, 2)
+        cv2.line(st.canvas, (true_x - 80, true_y - 60), (true_x - 80, true_y + 70), 255, 2)
+        cv2.line(st.canvas, (true_x - 20, true_y - 20), (true_x + 30, true_y - 20), 255, 2)
+        cv2.line(st.canvas, (true_x + 5, true_y - 45), (true_x + 5, true_y + 15), 255, 2)
+        st.wall_canvas = st.canvas.copy()
+        st._conf = (st.canvas > 0).astype(np.float32) * 3.0
+
+        # 현재 프레임 마스크: 기존 벽 + 우측/하단에 대량의 새 지형 벽 추가 (phaseCorrelate라면 새 지형 쪽으로 끌림!)
+        h_half = 192
+        mask = st.canvas[true_y - h_half : true_y + h_half, true_x - h_half : true_x + h_half].copy()
+        cv2.line(mask, (h_half + 70, h_half - 120), (h_half + 160, h_half - 120), 255, 3)
+        cv2.line(mask, (h_half + 160, h_half - 120), (h_half + 160, h_half + 130), 255, 3)
+        cv2.line(mask, (h_half + 50, h_half + 130), (h_half + 160, h_half + 130), 255, 3)
+
+        est_x = float(true_x) + 4.3
+        est_y = float(true_y) - 3.7
+        corr_dx, corr_dy, score = st._align_to_canvas(mask, est_x, est_y)
+        locked_x = est_x + corr_dx
+        locked_y = est_y + corr_dy
+
+        self.assertGreater(score, 0.25)
+        self.assertAlmostEqual(locked_x, float(true_x), places=4, msg=f"X 정수 잠금 실패: {locked_x} != {true_x}")
+        self.assertAlmostEqual(locked_y, float(true_y), places=4, msg=f"Y 정수 잠금 실패: {locked_y} != {true_y}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
