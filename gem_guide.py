@@ -139,13 +139,55 @@ def _parse_gem_clipboard_fields(text: str) -> Dict[str, Any]:
     # 이름에서 '(레벨 9)' 등 꼬리표 제거
     clean_name = re.sub(r"\s*\((?:레벨|level)\s*[:.]?\s*\d+\)\s*", "", gem_name, flags=re.IGNORECASE).strip()
 
+    # 퀄리티 파싱: '퀄리티: +20%', '퀄리티: +20% (augmented)', 'Quality: +18%'
+    quality = 0
+    for ln in lines:
+        m_q = re.match(r"^(?:퀄리티|품질|quality)\s*:\s*\+?(\d+)\s*%", ln, re.IGNORECASE)
+        if m_q:
+            quality = int(m_q.group(1))
+            break
+
+    # 홈(보조 젬 슬롯) 개수 파싱: '홈: G G G', 'Sockets: G-G-G-G', '보조 홈: 4'
+    gem_sockets: Optional[int] = None
+    for ln in lines:
+        m_sock = re.match(r"^(?:보조\s*)?(?:홈|소켓|sockets?)\s*:\s*(.+)$", ln, re.IGNORECASE)
+        if m_sock:
+            val = m_sock.group(1).strip()
+            m_num = re.match(r"^(\d+)\s*(?:개)?$", val)
+            if m_num:
+                gem_sockets = int(m_num.group(1))
+            else:
+                tokens = re.findall(r"[A-Za-z●○]", val)
+                if tokens:
+                    gem_sockets = len(tokens)
+            break
+
+    # 타락 여부 파싱: 독립된 줄에 '타락' / '타락함' / 'Corrupted'가 표기됨
+    corrupted = any(ln.lower() in ("타락", "타락함", "corrupted") for ln in lines)
+
     return {
         "item_class": item_class,
         "rarity": rarity,
         "raw_name": gem_name,
         "gem_name": clean_name or gem_name,
         "gem_level": gem_level,
+        "quality": quality,
+        "gem_sockets": gem_sockets,
+        "corrupted": corrupted,
     }
+
+
+def parse_gem_clipboard(text: str) -> Optional[Dict[str, Any]]:
+    """클립보드 젬 텍스트의 핵심 속성(이름·레벨·퀄리티·홈·타락·미가공 여부)을 파싱해 반환합니다."""
+    if not is_gem_clipboard(text):
+        return None
+    parsed = _parse_gem_clipboard_fields(text)
+    uncut_kind = _detect_uncut_kind(parsed["item_class"], parsed["gem_name"])
+    gem_category = _detect_gem_category(parsed["item_class"], parsed["gem_name"])
+    parsed["uncut_kind"] = uncut_kind
+    parsed["is_uncut"] = uncut_kind is not None
+    parsed["gem_category"] = gem_category
+    return parsed
 
 
 def _find_stage_for_level(guide: Dict[str, Any], level: int) -> Dict[str, Any]:
@@ -238,8 +280,17 @@ def evaluate_gem_clipboard(
             "is_uncut": True,
             "uncut_kind": uncut_kind,
             "gem_name": f"{gem_name}{lv_tag}",
+            "raw_gem_name": gem_name,
+            "name_en": {
+                "skill": "Uncut Skill Gem",
+                "support": "Uncut Support Gem",
+                "spirit": "Uncut Spirit Gem",
+            }.get(uncut_kind, "Uncut Skill Gem"),
             "gem_category": gem_category,
             "gem_level": gem_level,
+            "quality": parsed["quality"],
+            "gem_sockets": parsed["gem_sockets"],
+            "corrupted": parsed["corrupted"],
             "verdict_badge": f"✅ 지금 깎기 추천 ({kind_ko} TOP 3)",
             "verdict_kind": "equip",
             "where_to_socket": first.get("socket_target", f"1순위 [{first.get('name_ko', '')}] 장착"),
@@ -257,8 +308,13 @@ def evaluate_gem_clipboard(
             "is_uncut": False,
             "uncut_kind": None,
             "gem_name": gem_name,
+            "raw_gem_name": gem_name,
+            "name_en": "",
             "gem_category": gem_category,
             "gem_level": gem_level,
+            "quality": parsed["quality"],
+            "gem_sockets": parsed["gem_sockets"],
+            "corrupted": parsed["corrupted"],
             "verdict_badge": "⏭️ 이 빌드 불필요 (보관·판매)",
             "verdict_kind": "skip",
             "where_to_socket": "장착 불필요 (데드아이 아이스샷 빌드 미사용)",
@@ -324,8 +380,13 @@ def evaluate_gem_clipboard(
         "is_uncut": False,
         "uncut_kind": None,
         "gem_name": f"{display_name} ({name_en})" if name_en else display_name,
+        "raw_gem_name": gem_name,
+        "name_en": name_en,
         "gem_category": gem_category,
         "gem_level": gem_level,
+        "quality": parsed["quality"],
+        "gem_sockets": parsed["gem_sockets"],
+        "corrupted": parsed["corrupted"],
         "verdict_badge": verdict_badge,
         "verdict_kind": verdict_kind,
         "where_to_socket": socket_target,

@@ -278,6 +278,17 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             banner.btn_close.click()
             self.assertFalse(banner.isVisible())
             self.assertFalse(banner.has_pending_manual_banner())
+
+            # 6) 하단 중앙 배치: 경험치 바(최하단 1.5~2%) 바로 위 여백(2.5~4%) 검증
+            bx_1080, by_1080 = banner.compute_bottom_center_pos(0, 0, 1920, 1080, 540, 88)
+            gap_1080 = 1080 - (by_1080 + 88)
+            self.assertEqual(bx_1080, (1920 - 540) // 2)
+            self.assertEqual(gap_1080, 30)  # round(1080 * 0.028) = 30
+
+            bx_1550, by_1550 = banner.compute_bottom_center_pos(0, 0, 2560, 1550, 540, 88)
+            gap_1550 = 1550 - (by_1550 + 88)
+            self.assertEqual(bx_1550, (2560 - 540) // 2)
+            self.assertEqual(gap_1550, 43)  # round(1550 * 0.028) = 43
         finally:
             banner.close()
             app.processEvents()

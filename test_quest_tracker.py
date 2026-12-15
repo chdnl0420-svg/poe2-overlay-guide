@@ -176,10 +176,11 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             self.assertIn("수수께끼의 그늘", win.lbl_todo_list.text())
             self.assertIn("으스스한 덩굴", win.tutorial_banner.lbl_body.text())
 
-            # 액트 가이드 배너가 상단 적 체력 바를 가리지 않고 화면 하반부(하단 스킬 바 위)에 배치되는지 검증
+            # 액트 가이드 배너가 상단 적 체력 바를 가리지 않고 화면 최하단 경험치 바 살짝 위(하단 2.5~4% 여백)에 배치되는지 검증
             bx, by = win.tutorial_banner.compute_bottom_center_pos(0, 0, 1920, 1080, 540, 88)
-            self.assertGreater(by, 1080 * 0.5)
-            self.assertLess(by + 88, 1080 - 120)
+            bottom_gap = 1080 - (by + 88)
+            self.assertGreaterEqual(bottom_gap, 26)
+            self.assertLessEqual(bottom_gap, 45)
             self.assertEqual(bx, (1920 - 540) // 2)
         finally:
             win._quitting = True

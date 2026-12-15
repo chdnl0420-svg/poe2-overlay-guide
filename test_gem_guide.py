@@ -174,6 +174,54 @@ class TestGemGuide(unittest.TestCase):
         self.assertIn("천둥의 전령", res["replace_target"])
         self.assertIn("정신력", res["where_to_socket"])
 
+    def test_parse_quality_sockets_and_corrupted_korean_and_english(self) -> None:
+        from gem_guide import parse_gem_clipboard
+
+        ko_gem = (
+            "아이템 종류: 스킬 젬\n"
+            "아이템 희귀도: 젬\n"
+            "번개 화살\n"
+            "--------\n"
+            "레벨: 19\n"
+            "퀄리티: +20% (augmented)\n"
+            "홈: G G G G\n"
+            "--------\n"
+            "타락\n"
+        )
+        parsed_ko = parse_gem_clipboard(ko_gem)
+        self.assertIsNotNone(parsed_ko)
+        self.assertEqual(parsed_ko["gem_name"], "번개 화살")
+        self.assertEqual(parsed_ko["gem_level"], 19)
+        self.assertEqual(parsed_ko["quality"], 20)
+        self.assertEqual(parsed_ko["gem_sockets"], 4)
+        self.assertTrue(parsed_ko["corrupted"])
+
+        en_gem = (
+            "Item Class: Skill Gems\n"
+            "Rarity: Gem\n"
+            "Ice Shot\n"
+            "--------\n"
+            "Level: 20\n"
+            "Quality: +18%\n"
+            "Sockets: G-G-G-G-G\n"
+            "--------\n"
+            "Corrupted\n"
+        )
+        parsed_en = parse_gem_clipboard(en_gem)
+        self.assertIsNotNone(parsed_en)
+        self.assertEqual(parsed_en["gem_name"], "Ice Shot")
+        self.assertEqual(parsed_en["gem_level"], 20)
+        self.assertEqual(parsed_en["quality"], 18)
+        self.assertEqual(parsed_en["gem_sockets"], 5)
+        self.assertTrue(parsed_en["corrupted"])
+
+        # evaluate_gem_clipboard 결과에도 quality / gem_sockets / corrupted가 포함되어야 함
+        eval_res = evaluate_gem_clipboard(ko_gem, level=80)
+        self.assertIsNotNone(eval_res)
+        self.assertEqual(eval_res["quality"], 20)
+        self.assertEqual(eval_res["gem_sockets"], 4)
+        self.assertTrue(eval_res["corrupted"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

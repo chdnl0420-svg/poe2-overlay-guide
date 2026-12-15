@@ -596,6 +596,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.passive_canvas.zoom_factor_learned.connect(self._on_zoom_factor_learned)
         self.toast_banner = UpgradeToastBanner()
         self.toast_banner.register_equipped_requested.connect(self._on_toast_register_equipped)
+        self.toast_banner.open_trade_requested.connect(self._open_trade_url)
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
         self.gem_cutting_overlay = GemCuttingOverlay()
@@ -2633,8 +2634,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 level=self.current_level,
                 guide_path=self.store.data_dir / "skill_gem_guide.json",
             )
-            if gem_res and self.guide_active and self.show_item_toast:
-                self.toast_banner.show_gem_guide(gem_res, self._last_poe_rect, duration_ms=9000)
+            if gem_res:
+                self._evaluate_and_display_gem(text, gem_res)
             return
         if ItemClipboardEvaluator.is_poe_item_text(text):
             self._evaluate_and_display_item(text, switch_page=False)
@@ -2715,6 +2716,90 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if switch_page:
             self.switch_page(2)
 
+    def _evaluate_and_display_gem(self, text: str, gem_res: Dict[str, Any]) -> None:
+        """젬 Ctrl+C 시 0ms로 빌드 가이드를 표시하고 백그라운드에서 공식 거래소 시세를 조회합니다."""
+        cat = str(gem_res.get("gem_category", "스킬 젬"))
+        gname = str(gem_res.get("gem_name", "젬"))
+        glv = gem_res.get("gem_level")
+        qual = int(gem_res.get("quality") or 0)
+        socks = gem_res.get("gem_sockets")
+        corrupted = bool(gem_res.get("corrupted", False))
+
+        # 1) 메인 앱 '장비 비교 · 시세' 탭 즉시(0ms) 갱신
+        self.lbl_item_grade.setText("💎")
+        self.lbl_item_grade.setStyleSheet(
+            "background-color: #12364A; color: #5FD3FF; border: 2px solid #38BDF8; "
+            "font-size: 22px; font-weight: bold; border-radius: 10px;"
+        )
+        self.lbl_item_name.setText(f"[{cat}] {gname}")
+        meta_parts: List[str] = []
+        if glv is not None:
+            meta_parts.append(f"레벨: {glv}")
+        if qual > 0:
+            meta_parts.append(f"퀄리티: +{qual}%")
+        if socks is not None:
+            meta_parts.append(f"홈: {socks}개")
+        if corrupted:
+            meta_parts.append("타락")
+        self.lbl_item_meta.setText("  |  ".join(meta_parts) if meta_parts else f"분류: {cat}")
+        self.lbl_item_verdict.setText(str(gem_res.get("verdict_badge", "💎 젬 가이드")))
+        self.lbl_req_warning.setVisible(False)
+
+        stage_lbl = str(gem_res.get("stage_label", ""))
+        if stage_lbl:
+            self.lbl_item_context.setText(f"🎯 적용 구간: {stage_lbl}")
+            self.lbl_item_context.setVisible(True)
+        else:
+            self.lbl_item_context.setVisible(False)
+
+        rec_sup = list(gem_res.get("recommended_supports") or [])
+        self.lbl_item_tip.setText(
+            f"💡 추천 보조젬: {', '.join(rec_sup[:5])}" if rec_sup else ""
+        )
+        summary_lines = [str(x) for x in (gem_res.get("summary_lines") or []) if str(x).strip()]
+        self.lbl_item_mods.setText("\n".join(summary_lines) if summary_lines else "-")
+
+        self._last_item_eval = None
+        self.btn_register_equipped.setEnabled(False)
+        self.lbl_compare_head.setStyleSheet("color: #5FD3FF; font-weight: bold;")
+        self.lbl_compare_head.setText(f"📍 장착 위치: {gem_res.get('where_to_socket', '-')}")
+        self.lbl_compare_detail.setText(f"🔄 교체 안내: {gem_res.get('replace_target', '-')}")
+
+        # 2) 인게임 오버레이 카드 즉시(0ms) 표시
+        if self.guide_active and self.show_item_toast:
+            self.toast_banner.show_gem_guide(
+                gem_res,
+                self._last_poe_rect,
+                duration_ms=9000,
+                price_line="💰 거래소 시세: 조회 중...",
+            )
+
+        # 3) 백그라운드 스레드에서 공식 거래소 시세 조회 시작
+        self._start_async_gem_price_lookup(text, gem_res)
+
+    def _start_async_gem_price_lookup(self, raw_text: str, gem_res: Dict[str, Any]) -> None:
+        self._price_req_seq += 1
+        req_id = self._price_req_seq
+        self.lbl_price_summary.setText("💰 거래소 시세: 조회 중...")
+        guide_path = self.store.data_dir / "skill_gem_guide.json"
+
+        def _worker() -> None:
+            try:
+                from gem_trade_price import fetch_gem_trade_price  # type: ignore
+
+                est = fetch_gem_trade_price(
+                    raw_text=raw_text,
+                    gem_info=gem_res,
+                    guide_path=guide_path,
+                )
+                self.price_quote_ready.emit(req_id, est)
+            except ImportError:
+                self.price_quote_ready.emit(req_id, None)
+            except Exception as exc:
+                self.price_quote_ready.emit(req_id, {"error": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _start_async_price_lookup(self, ev: ItemEvaluation, raw_text: str = "") -> None:
         self._price_req_seq += 1
         req_id = self._price_req_seq
@@ -2760,10 +2845,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if self.toast_banner.isVisible():
             self.toast_banner.update_price_quote(quote, f"💰 거래소 시세: {summary}")
 
-    def _open_trade_url(self) -> None:
-        url = self._current_trade_url or "https://poe.game.daum.net/trade2"
+    def _open_trade_url(self, url: Any = None) -> None:
+        # QPushButton.clicked는 bool을 넘기므로 str일 때만 인자 URL을 우선 사용합니다.
+        target = url if isinstance(url, str) and url.strip() else (self._current_trade_url or "https://poe.game.daum.net/trade2")
         try:
-            webbrowser.open(url)
+            webbrowser.open(target)
         except Exception:
             pass
 

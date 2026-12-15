@@ -198,6 +198,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
     """게임 내 Ctrl+C 직후 우측 상단에 뜨는 클릭 가능한 인게임 아이템 판정 · 장비 비교 카드."""
 
     register_equipped_requested = QtCore.Signal()
+    open_trade_requested = QtCore.Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -207,6 +208,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_duration_ms: int = 9000
         self._is_already_equipped: bool = False
+        self._current_trade_url: str = ""
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
@@ -309,6 +311,18 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self.btn_register_eq.clicked.connect(self._on_register_clicked)
         btn_row.addWidget(self.btn_register_eq, 1)
 
+        self.btn_open_trade = QtWidgets.QPushButton("🌐 거래소에서 보기")
+        self.btn_open_trade.setFixedHeight(28)
+        self.btn_open_trade.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_open_trade.setStyleSheet(
+            "QPushButton { background-color: #2B2412; color: #FDE68A; border: 1px solid #C99846; "
+            "border-radius: 6px; padding: 3px 10px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #3F3319; color: #FFFFFF; }"
+        )
+        self.btn_open_trade.clicked.connect(self._on_open_trade_clicked)
+        self.btn_open_trade.setVisible(False)
+        btn_row.addWidget(self.btn_open_trade)
+
         self.btn_close_bottom = QtWidgets.QPushButton("닫기")
         self.btn_close_bottom.setFixedHeight(28)
         self.btn_close_bottom.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -333,6 +347,10 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self.register_equipped_requested.emit()
         self._hide_timer.stop()
         QtCore.QTimer.singleShot(350, self.hide)
+
+    def _on_open_trade_clicked(self) -> None:
+        if self._current_trade_url:
+            self.open_trade_requested.emit(self._current_trade_url)
 
     def enterEvent(self, event: QtCore.QEvent) -> None:
         self._hide_timer.stop()
@@ -449,6 +467,9 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         else:
             self.lbl_price.setVisible(False)
 
+        self._current_trade_url = str(getattr(quote, "trade_url", "") or "")
+        self.btn_open_trade.setVisible(bool(self._current_trade_url))
+
         self.setFixedWidth(440)
         self.adjustSize()
         self.show()
@@ -463,11 +484,14 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self.adjustSize()
 
     def update_price_quote(self, quote: Any, price_line: str = "") -> None:
-        """비동기 시세 도착 시 가격 줄과 3단 결론 배지를 함께 갱신합니다."""
+        """비동기 시세 도착 시 가격 줄과 3단 결론 배지, 거래소 열기 버튼을 함께 갱신합니다."""
         self._last_quote = quote
         if price_line:
             self.lbl_price.setText(price_line)
             self.lbl_price.setVisible(True)
+        trade_url = str(getattr(quote, "trade_url", "") or "")
+        self._current_trade_url = trade_url
+        self.btn_open_trade.setVisible(bool(trade_url))
         if self._last_comp is not None and not self._is_already_equipped:
             verdict = decide_item_action(self._last_ev, self._last_comp, quote)
             self._apply_verdict_style(verdict)
@@ -480,6 +504,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         result: Dict[str, Any],
         poe_rect: Optional[WindowRectInfo] = None,
         duration_ms: int = 9000,
+        price_line: str = "",
     ) -> None:
         """스킬젬·정신력젬·보조젬·미가공 젬 Ctrl+C 시 인게임 가이드 카드를 표시합니다."""
         self._last_ev = None
@@ -535,8 +560,14 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         else:
             self.lbl_context.setVisible(False)
 
-        self.lbl_price.setVisible(False)
-        # 젬 카드에서는 장비 등록 버튼 숨김 ([닫기]만 표시)
+        if price_line:
+            self.lbl_price.setText(price_line)
+            self.lbl_price.setVisible(True)
+        else:
+            self.lbl_price.setVisible(False)
+        self._current_trade_url = str(result.get("trade_url") or "")
+        self.btn_open_trade.setVisible(bool(self._current_trade_url))
+        # 젬 카드에서는 장비 등록 버튼 숨김 ([🌐 거래소에서 보기] + [닫기] 표시)
         self.btn_register_eq.setVisible(False)
 
         self.setFixedWidth(440)
@@ -621,9 +652,9 @@ class TutorialGuideBanner(QtWidgets.QWidget):
         banner_w: int,
         banner_h: int,
     ) -> Tuple[int, int]:
-        """상단 적·보스 체력 바와 하단 스킬 바를 모두 피한 화면 하단 중앙 좌표를 계산합니다."""
+        """상단 적·보스 체력 바를 피하고 최하단 경험치 바(하단 약 1.5~2%) 살짝 위에 배치할 좌표를 계산합니다."""
         tx = area_left + (area_width - banner_w) // 2
-        bottom_margin = max(130, int(round(area_height * 0.14)))
+        bottom_margin = max(26, int(round(area_height * 0.028)))
         ty = area_top + area_height - banner_h - bottom_margin
         tx = max(area_left + 8, min(max(area_left + 8, area_left + area_width - banner_w - 8), tx))
         ty = max(area_top + 16, min(max(area_top + 16, area_top + area_height - banner_h - 16), ty))
