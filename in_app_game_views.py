@@ -21,6 +21,11 @@ from gem_cutting_overlay import (
     get_skill_links_guide,
 )
 from passive_canvas import compute_unallocated_node_order
+from poe2_full_tree import (
+    FRAME_KEYS_BY_KIND,
+    load_full_passive_tree,
+    resolve_tree_asset_path,
+)
 
 
 def _resolve_data_file(filename: str) -> Path:
@@ -48,9 +53,81 @@ _STAGE_LEVEL_CUTOFFS: List[Tuple[str, int]] = [
 ]
 
 
-# ── 1. 인앱 패시브 스킬트리 ─────────────────────────────────────────────
+# ── 1. 인앱 패시브 스킬트리 (POE2 1.0 전체 4,481+ 노드 + 실제 게임 스프라이트·아크) ──
+class _TreeSpriteAtlas:
+    """실제 POE2 1.0 스프라이트 시트(skills/frame/group-background/background-ranger) 프로세스 공용 캐시."""
+
+    _loaded: bool = False
+    skills_pm: Optional[QtGui.QPixmap] = None
+    frame_pm: Optional[QtGui.QPixmap] = None
+    group_bg_pm: Optional[QtGui.QPixmap] = None
+    ranger_bg_pm: Optional[QtGui.QPixmap] = None
+    _circle_icon_cache: Dict[str, QtGui.QPixmap] = {}
+    _frame_crop_cache: Dict[str, QtGui.QPixmap] = {}
+
+    @classmethod
+    def ensure_loaded(cls) -> None:
+        if cls._loaded:
+            return
+        cls._loaded = True
+        for attr, fname in (
+            ("skills_pm", "skills.webp"),
+            ("frame_pm", "frame.webp"),
+            ("group_bg_pm", "group-background.webp"),
+            ("ranger_bg_pm", "background-ranger.webp"),
+        ):
+            p = resolve_tree_asset_path(fname)
+            if p.is_file():
+                pm = QtGui.QPixmap(str(p))
+                if not pm.isNull():
+                    setattr(cls, attr, pm)
+
+    @classmethod
+    def get_circle_icon(cls, icon_key: str, uv_map: Dict[str, List[int]]) -> Optional[QtGui.QPixmap]:
+        if not icon_key or cls.skills_pm is None:
+            return None
+        cached = cls._circle_icon_cache.get(icon_key)
+        if cached is not None:
+            return cached
+        uv = uv_map.get(icon_key)
+        if not uv or len(uv) < 4:
+            return None
+        x, y, w, h = int(uv[0]), int(uv[1]), int(uv[2]), int(uv[3])
+        if w <= 0 or h <= 0:
+            return None
+        raw = cls.skills_pm.copy(x, y, w, h)
+        circ = QtGui.QPixmap(w, h)
+        circ.fill(QtCore.Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(circ)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        path = QtGui.QPainterPath()
+        path.addEllipse(QtCore.QRectF(1.0, 1.0, w - 2.0, h - 2.0))
+        p.setClipPath(path)
+        p.drawPixmap(0, 0, raw)
+        p.end()
+        cls._circle_icon_cache[icon_key] = circ
+        return circ
+
+    @classmethod
+    def get_frame_pixmap(cls, frame_key: str, uv_map: Dict[str, List[int]]) -> Optional[QtGui.QPixmap]:
+        if not frame_key or cls.frame_pm is None:
+            return None
+        cached = cls._frame_crop_cache.get(frame_key)
+        if cached is not None:
+            return cached
+        uv = uv_map.get(frame_key)
+        if not uv or len(uv) < 4:
+            return None
+        x, y, w, h = int(uv[0]), int(uv[1]), int(uv[2]), int(uv[3])
+        if w <= 0 or h <= 0:
+            return None
+        crop = cls.frame_pm.copy(x, y, w, h)
+        cls._frame_crop_cache[frame_key] = crop
+        return crop
+
+
 class _PassiveTreeCanvas(QtWidgets.QWidget):
-    """실제 POE2 패시브 트리 좌표를 앱 안에 렌더링하는 인터랙티브 2D 캔버스."""
+    """POE2 1.0 전체 패시브 트리(4,481+ 노드 · 곡선 아크 · 실제 스프라이트 · 60fps 뷰포트 컬링) 캔버스."""
 
     node_clicked = QtCore.Signal(str)
 
@@ -61,7 +138,11 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
 
         self.nodes_dict: Dict[str, Dict[str, Any]] = {}
-        self.edges: List[Tuple[str, str]] = []
+        self.edges: List[Dict[str, Any]] = []
+        self._edge_pairs: List[Tuple[str, str]] = []
+        self.group_circles: List[List[Any]] = []
+        self.sprites: Dict[str, Dict[str, List[int]]] = {}
+        self.ranger_build_ids: Set[str] = set()
         self.origin_id: str = "50459"
 
         self.allocated_ids: Set[str] = set()
@@ -83,18 +164,16 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         self._hovered_id: Optional[str] = None
         self._hover_pos: QtCore.QPointF = QtCore.QPointF()
 
-    def load_layout(self, layout_data: Dict[str, Any]) -> None:
-        self.nodes_dict.clear()
-        self.edges.clear()
-        self.origin_id = str(layout_data.get("origin_node_id", "50459"))
-        for n in layout_data.get("nodes", []):
-            nid = str(n.get("id", ""))
-            if not nid:
-                continue
-            self.nodes_dict[nid] = dict(n)
-        for e in layout_data.get("edges", []):
-            if isinstance(e, (list, tuple)) and len(e) >= 2:
-                self.edges.append((str(e[0]), str(e[1])))
+        _TreeSpriteAtlas.ensure_loaded()
+
+    def load_full_tree(self, tree_data: Dict[str, Any]) -> None:
+        self.nodes_dict = dict(tree_data.get("nodes") or {})
+        self.edges = list(tree_data.get("edges") or ())
+        self._edge_pairs = [(e["u"], e["v"]) for e in self.edges if isinstance(e, dict)]
+        self.group_circles = list(tree_data.get("group_circles") or ())
+        self.sprites = dict(tree_data.get("sprites") or {})
+        self.ranger_build_ids = set(str(x) for x in (tree_data.get("ranger_build_ids") or ()))
+        self.origin_id = str(tree_data.get("origin_node_id", "50459"))
         if self.origin_id in self.nodes_dict:
             self._origin_x = float(self.nodes_dict[self.origin_id].get("x", 0.0))
             self._origin_y = float(self.nodes_dict[self.origin_id].get("y", 0.0))
@@ -107,23 +186,43 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         sy = cy + (wy - self._origin_y) * self.zoom + self.pan_y
         return sx, sy
 
-    def fit_to_tree(self) -> None:
-        if not self.nodes_dict:
+    def _screen_to_world(self, sx: float, sy: float) -> Tuple[float, float]:
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        z = max(1e-5, self.zoom)
+        wx = (sx - cx - self.pan_x) / z + self._origin_x
+        wy = (sy - cy - self.pan_y) / z + self._origin_y
+        return wx, wy
+
+    def _fit_node_subset(self, node_ids: Iterable[str], min_zoom: float = 0.015, max_zoom: float = 0.24) -> None:
+        pts = [self.nodes_dict[nid] for nid in node_ids if nid in self.nodes_dict]
+        if not pts:
+            pts = list(self.nodes_dict.values())
+        if not pts:
             return
-        xs = [float(n.get("x", 0.0)) for n in self.nodes_dict.values()]
-        ys = [float(n.get("y", 0.0)) for n in self.nodes_dict.values()]
+        xs = [float(n.get("x", 0.0)) for n in pts]
+        ys = [float(n.get("y", 0.0)) for n in pts]
         min_x, max_x = min(xs), max(xs)
         min_y, max_y = min(ys), max(ys)
-        span_x = max(100.0, max_x - min_x)
-        span_y = max(100.0, max_y - min_y)
-        w = max(320.0, float(self.width() or 700))
-        h = max(320.0, float(self.height() or 460))
-        self.zoom = max(0.03, min(0.35, min((w - 80.0) / span_x, (h - 80.0) / span_y)))
+        span_x = max(200.0, max_x - min_x)
+        span_y = max(200.0, max_y - min_y)
+        w = max(320.0, float(self.width() or 760))
+        h = max(320.0, float(self.height() or 480))
+        self.zoom = max(min_zoom, min(max_zoom, min((w - 80.0) / span_x, (h - 80.0) / span_y)))
         mid_x = (min_x + max_x) * 0.5
         mid_y = (min_y + max_y) * 0.5
         self.pan_x = -(mid_x - self._origin_x) * self.zoom
         self.pan_y = -(mid_y - self._origin_y) * self.zoom
         self.update()
+
+    def fit_to_tree(self) -> None:
+        """레인저 시작점 + 추천 빌드 구간에 딱 맞게 카메라를 맞춥니다."""
+        subset = self.target_ids if len(self.target_ids) >= 3 else (self.ranger_build_ids or self.nodes_dict.keys())
+        self._fit_node_subset(subset, min_zoom=0.055, max_zoom=0.22)
+
+    def fit_full_tree(self) -> None:
+        """POE2 전체 수천 개 패시브 트리가 한눈에 보이도록 카메라를 축소합니다."""
+        self._fit_node_subset(self.nodes_dict.keys(), min_zoom=0.012, max_zoom=0.08)
 
     def focus_node(self, node_id: str) -> None:
         nd = self.nodes_dict.get(node_id)
@@ -131,30 +230,35 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             return
         wx = float(nd.get("x", 0.0))
         wy = float(nd.get("y", 0.0))
-        self.zoom = max(self.zoom, 0.14)
+        self.zoom = max(self.zoom, 0.16)
         self.pan_x = -(wx - self._origin_x) * self.zoom
         self.pan_y = -(wy - self._origin_y) * self.zoom
         self.update()
 
-    def _node_radius(self, kind: str) -> float:
-        k = (kind or "small").lower()
-        if k in ("start", "origin"):
-            return 16.0
+    def _node_world_radius(self, kind: str) -> float:
+        k = (kind or "normal").lower()
+        if k in ("class_start", "start", "origin"):
+            return 64.0
+        if k == "keystone":
+            return 68.0
         if k == "notable":
-            return 11.0
-        if k == "jewel":
-            return 10.0
-        return 6.5
+            return 50.0
+        if k in ("socket", "jewel"):
+            return 44.0
+        return 33.0
 
     def _hit_test(self, pos: QtCore.QPointF) -> Optional[str]:
+        wx, wy = self._screen_to_world(pos.x(), pos.y())
         best_id: Optional[str] = None
-        best_dist = 18.0
-        px, py = pos.x(), pos.y()
+        best_dist = max(85.0, 22.0 / max(1e-4, self.zoom))
         for nid, nd in self.nodes_dict.items():
-            sx, sy = self._world_to_screen(float(nd.get("x", 0.0)), float(nd.get("y", 0.0)))
-            r = self._node_radius(str(nd.get("kind", "small"))) + 5.0
-            d = math.hypot(px - sx, py - sy)
-            if d <= max(r, 11.0) and d < best_dist:
+            nx = float(nd.get("x", 0.0))
+            ny = float(nd.get("y", 0.0))
+            if abs(nx - wx) > best_dist or abs(ny - wy) > best_dist:
+                continue
+            r = self._node_world_radius(str(nd.get("kind", "normal"))) * 1.25
+            d = math.hypot(wx - nx, wy - ny)
+            if d <= max(r, 14.0 / max(1e-4, self.zoom)) and d < best_dist:
                 best_dist = d
                 best_id = nid
         return best_id
@@ -163,10 +267,9 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         delta = event.angleDelta().y()
         if delta == 0:
             return
-        factor = 1.15 if delta > 0 else (1.0 / 1.15)
+        factor = 1.18 if delta > 0 else (1.0 / 1.18)
         old_zoom = self.zoom
-        # 사용자 체감 기준 0.35x ~ 2.6x 범위 (월드 좌표 스케일 보정)
-        new_zoom = max(0.025, min(0.45, old_zoom * factor))
+        new_zoom = max(0.012, min(0.55, old_zoom * factor))
         if abs(new_zoom - old_zoom) < 1e-6:
             return
         pos = event.position()
@@ -232,12 +335,13 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
 
         rect = self.rect()
-        # 다크 별자리 배경
-        grad = QtGui.QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.7)
-        grad.setColorAt(0.0, QtGui.QColor("#0D1522"))
-        grad.setColorAt(1.0, QtGui.QColor("#070B12"))
+        # 1) 깊은 어두운 별자리 배경
+        grad = QtGui.QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.75)
+        grad.setColorAt(0.0, QtGui.QColor("#0B101A"))
+        grad.setColorAt(1.0, QtGui.QColor("#06090F"))
         painter.fillRect(rect, grad)
         painter.setPen(QtGui.QPen(QtGui.QColor("#8C6D38"), 1.5))
         painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
@@ -247,39 +351,125 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, "패시브 트리 데이터를 불러오는 중...")
             return
 
-        screen_pos: Dict[str, Tuple[float, float]] = {}
-        for nid, nd in self.nodes_dict.items():
-            screen_pos[nid] = self._world_to_screen(float(nd.get("x", 0.0)), float(nd.get("y", 0.0)))
+        # 60fps 뷰포트 월드 사각형 컬링
+        wx0, wy0 = self._screen_to_world(-60.0, -60.0)
+        wx1, wy1 = self._screen_to_world(rect.width() + 60.0, rect.height() + 60.0)
+        v_min_x, v_max_x = min(wx0, wx1) - 350.0, max(wx0, wx1) + 350.0
+        v_min_y, v_max_y = min(wy0, wy1) - 350.0, max(wy0, wy1) + 350.0
+        z = self.zoom
+        cx_scr = self.width() * 0.5
+        cy_scr = self.height() * 0.5
+        ox, oy = self._origin_x, self._origin_y
+        px_off, py_off = self.pan_x, self.pan_y
 
-        # 1) 연결선 (황금: 찍은 연결 / 하늘색: 추천 경로 / 어두운 회색: 기타)
+        # 2) 중앙 레인저 원형 엠블럼 (background-ranger.webp -> classRanger:Class0)
+        if _TreeSpriteAtlas.ranger_bg_pm is not None:
+            ruv = self.sprites.get("background_ranger", {}).get("classRanger:Class0")
+            if ruv and (-1200.0 <= v_max_x and 1200.0 >= v_min_x and -1200.0 <= v_max_y and 1200.0 >= v_min_y):
+                rsx = cx_scr + (0.0 - ox) * z + px_off
+                rsy = cy_scr + (0.0 - oy) * z + py_off
+                rr = 1480.0 * z
+                painter.save()
+                painter.setOpacity(0.82)
+                painter.drawPixmap(
+                    QtCore.QRectF(rsx - rr, rsy - rr, rr * 2.0, rr * 2.0),
+                    _TreeSpriteAtlas.ranger_bg_pm,
+                    QtCore.QRectF(ruv[0], ruv[1], ruv[2], ruv[3]),
+                )
+                painter.restore()
+
+        # 3) 클러스터 원형 배경 (group-background.webp -> BGTree)
+        if z >= 0.04 and _TreeSpriteAtlas.group_bg_pm is not None:
+            guv = self.sprites.get("group_background", {}).get("BGTree")
+            if guv:
+                src_g = QtCore.QRectF(guv[0], guv[1], guv[2], guv[3])
+                painter.save()
+                painter.setOpacity(0.24)
+                for gcx, gcy, gr in self.group_circles:
+                    if gcx + gr < v_min_x or gcx - gr > v_max_x or gcy + gr < v_min_y or gcy - gr > v_max_y:
+                        continue
+                    gsx = cx_scr + (gcx - ox) * z + px_off
+                    gsy = cy_scr + (gcy - oy) * z + py_off
+                    gsr = gr * z
+                    painter.drawPixmap(QtCore.QRectF(gsx - gsr, gsy - gsr, gsr * 2.0, gsr * 2.0), _TreeSpriteAtlas.group_bg_pm, src_g)
+                painter.restore()
+
+        # 4) 연결선 (같은 궤도 = QPainterPath.arcTo 곡선 아크, 나머지 = 직선)
         alloc_or_origin = self.allocated_ids | {self.origin_id}
-        for u, v in self.edges:
-            if u not in screen_pos or v not in screen_pos:
-                continue
-            x1, y1 = screen_pos[u]
-            x2, y2 = screen_pos[v]
-            if u in alloc_or_origin and v in alloc_or_origin:
-                painter.setPen(QtGui.QPen(QtGui.QColor(246, 211, 101, 75), 6.0, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap))
-                painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
-                painter.setPen(QtGui.QPen(QtGui.QColor("#F6D365"), 2.8, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap))
-                painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
-            elif (u in self.target_ids or u in alloc_or_origin) and (v in self.target_ids or v in alloc_or_origin):
-                painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 130), 2.0))
-                painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
-            else:
-                painter.setPen(QtGui.QPen(QtGui.QColor(71, 85, 105, 105), 1.2))
-                painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+        pen_unalloc = QtGui.QPen(QtGui.QColor("#3D3428"), max(1.0, 8.0 * z))
+        pen_path = QtGui.QPen(QtGui.QColor(56, 189, 248, 165), max(1.8, 12.0 * z))
+        pen_alloc_glow = QtGui.QPen(QtGui.QColor(245, 210, 122, 85), max(4.2, 24.0 * z), QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap)
+        pen_alloc = QtGui.QPen(QtGui.QColor("#F5D27A"), max(2.2, 13.0 * z), QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap)
 
-        # 2) 노드 렌더링
-        font_badge = QtGui.QFont("Malgun Gothic", 7, QtGui.QFont.Weight.Bold)
-        font_label = QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold)
-        for nid, nd in self.nodes_dict.items():
-            sx, sy = screen_pos[nid]
-            if sx < -40 or sx > rect.width() + 40 or sy < -40 or sy > rect.height() + 40:
+        for e in self.edges:
+            u, v = e["u"], e["v"]
+            nu = self.nodes_dict.get(u)
+            nv = self.nodes_dict.get(v)
+            if nu is None or nv is None:
                 continue
-            kind = str(nd.get("kind", "small")).lower()
-            r = self._node_radius(kind)
-            is_origin = nid == self.origin_id or kind in ("start", "origin")
+            ux, uy = nu["x"], nu["y"]
+            vx, vy = nv["x"], nv["y"]
+            if (ux < v_min_x and vx < v_min_x) or (ux > v_max_x and vx > v_max_x):
+                continue
+            if (uy < v_min_y and vy < v_min_y) or (uy > v_max_y and vy > v_max_y):
+                continue
+
+            is_alloc_edge = u in alloc_or_origin and v in alloc_or_origin
+            is_path_edge = (not is_alloc_edge) and (
+                (u in self.target_ids or u in alloc_or_origin) and (v in self.target_ids or v in alloc_or_origin)
+            )
+
+            if e.get("arc") and e.get("r", 0.0) > 1.0:
+                acx = cx_scr + (e["cx"] - ox) * z + px_off
+                acy = cy_scr + (e["cy"] - oy) * z + py_off
+                ar = e["r"] * z
+                arc_rect = QtCore.QRectF(acx - ar, acy - ar, ar * 2.0, ar * 2.0)
+                path = QtGui.QPainterPath()
+                path.arcMoveTo(arc_rect, e["start_deg"])
+                path.arcTo(arc_rect, e["start_deg"], e["span_deg"])
+                if is_alloc_edge:
+                    painter.setPen(pen_alloc_glow)
+                    painter.drawPath(path)
+                    painter.setPen(pen_alloc)
+                    painter.drawPath(path)
+                elif is_path_edge:
+                    painter.setPen(pen_path)
+                    painter.drawPath(path)
+                else:
+                    painter.setPen(pen_unalloc)
+                    painter.drawPath(path)
+            else:
+                x1 = cx_scr + (ux - ox) * z + px_off
+                y1 = cy_scr + (uy - oy) * z + py_off
+                x2 = cx_scr + (vx - ox) * z + px_off
+                y2 = cy_scr + (vy - oy) * z + py_off
+                if is_alloc_edge:
+                    painter.setPen(pen_alloc_glow)
+                    painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+                    painter.setPen(pen_alloc)
+                    painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+                elif is_path_edge:
+                    painter.setPen(pen_path)
+                    painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+                else:
+                    painter.setPen(pen_unalloc)
+                    painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+
+        # 5) 노드 아이콘(skills.webp) + 실제 게임 프레임(frame.webp) 렌더링
+        skills_uv = self.sprites.get("skills", {})
+        frame_uv = self.sprites.get("frame", {})
+        font_badge = QtGui.QFont("Arial", 7, QtGui.QFont.Weight.Bold)
+        font_label = QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold)
+        detailed = z >= 0.042
+
+        for nid, nd in self.nodes_dict.items():
+            nx, ny = nd["x"], nd["y"]
+            if nx < v_min_x or nx > v_max_x or ny < v_min_y or ny > v_max_y:
+                continue
+            sx = cx_scr + (nx - ox) * z + px_off
+            sy = cy_scr + (ny - oy) * z + py_off
+            kind = str(nd.get("kind", "normal")).lower()
+            r_scr = max(2.2, self._node_world_radius(kind) * z)
             is_alloc = nid in self.allocated_ids
             is_remove = nid in self.remove_ids
             order_num = self.unallocated_order.get(nid)
@@ -288,64 +478,100 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             if is_search:
                 painter.setPen(QtGui.QPen(QtGui.QColor("#FBBF24"), 3.0))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r + 6.0, r + 6.0)
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr + 6.0, r_scr + 6.0)
 
-            if is_origin:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#F6D365"), 2.5))
-                painter.setBrush(QtGui.QColor("#14532D"))
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
-                painter.setFont(font_badge)
-                painter.setPen(QtGui.QColor("#FEF08A"))
-                painter.drawText(QtCore.QRectF(sx - r, sy - r, r * 2, r * 2), QtCore.Qt.AlignmentFlag.AlignCenter, "활")
-            elif is_alloc:
-                painter.setPen(QtGui.QPen(QtGui.QColor(246, 211, 101, 90), 5.0))
+            if not detailed:
+                # 전체 트리 광역 조망(60fps 경량 모드)
+                if is_alloc:
+                    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                    painter.setBrush(QtGui.QColor("#F5D27A"))
+                elif order_num is not None:
+                    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                    painter.setBrush(QtGui.QColor("#38BDF8"))
+                elif kind in ("keystone", "notable"):
+                    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                    painter.setBrush(QtGui.QColor("#8C6D38"))
+                else:
+                    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                    painter.setBrush(QtGui.QColor("#475569"))
+                painter.drawEllipse(QtCore.QPointF(sx, sy), max(1.8, r_scr * 0.9), max(1.8, r_scr * 0.9))
+                continue
+
+            # 추천 경로 / 할당 / 리스펙 외곽 링 (아이콘을 가리지 않도록 프레임 바깥에 그림!)
+            if is_alloc:
+                painter.setPen(QtGui.QPen(QtGui.QColor(245, 210, 122, 130), 3.0))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r + 2.0, r + 2.0)
-                painter.setPen(QtGui.QPen(QtGui.QColor("#F6D365"), 2.2))
-                painter.setBrush(QtGui.QColor("#A16207"))
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 1.25, r_scr * 1.25)
             elif is_remove:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#F87171"), 2.2))
-                painter.setBrush(QtGui.QColor("#450A0A"))
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
-                painter.setFont(font_badge)
-                painter.setPen(QtGui.QColor("#FECACA"))
-                painter.drawText(QtCore.QRectF(sx - r, sy - r, r * 2, r * 2), QtCore.Qt.AlignmentFlag.AlignCenter, "✕")
+                painter.setPen(QtGui.QPen(QtGui.QColor("#F87171"), 2.6))
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 1.28, r_scr * 1.28)
             elif order_num is not None:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 2.0))
-                painter.setBrush(QtGui.QColor("#0C2438"))
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
-                if order_num <= 99:
-                    painter.setFont(font_badge)
-                    painter.setPen(QtGui.QColor("#E0F2FE"))
-                    painter.drawText(
-                        QtCore.QRectF(sx - r - 4, sy - r - 4, (r + 4) * 2, (r + 4) * 2),
-                        QtCore.Qt.AlignmentFlag.AlignCenter,
-                        str(order_num),
-                    )
-            else:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#475569"), 1.2))
-                painter.setBrush(QtGui.QColor("#111827"))
-                painter.drawEllipse(QtCore.QPointF(sx, sy), r, r)
+                painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 2.4))
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 1.28, r_scr * 1.28)
 
-            # 주요 노드(notable/jewel) 이름 표기 (확대 시 또는 검색 일치 시)
-            if kind in ("notable", "jewel") and (self.zoom >= 0.095 or is_search):
+            # 실제 게임 아이콘 (skills.webp 원형 클리핑)
+            icon_pm = _TreeSpriteAtlas.get_circle_icon(nd.get("icon", ""), skills_uv)
+            if icon_pm is not None:
+                icon_r = r_scr * 0.92
+                painter.drawPixmap(QtCore.QRectF(sx - icon_r, sy - icon_r, icon_r * 2.0, icon_r * 2.0), icon_pm, QtCore.QRectF(icon_pm.rect()))
+            else:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor("#1A2230"))
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 0.9, r_scr * 0.9)
+
+            # 실제 게임 테두리 프레임 (frame.webp)
+            state_key = "alloc" if is_alloc else ("path" if order_num is not None else "unalloc")
+            fkey = FRAME_KEYS_BY_KIND.get(kind, FRAME_KEYS_BY_KIND["normal"]).get(state_key, "PSSkillFrame")
+            frame_pm = _TreeSpriteAtlas.get_frame_pixmap(fkey, frame_uv)
+            if frame_pm is not None:
+                fr = r_scr * 1.32
+                painter.drawPixmap(QtCore.QRectF(sx - fr, sy - fr, fr * 2.0, fr * 2.0), frame_pm, QtCore.QRectF(frame_pm.rect()))
+
+            # 미할당 추천 노드 우측 상단 작은 순서 번호 배지 (충분히 확대 시 표시해 아이콘 100% 보존!)
+            if order_num is not None and order_num <= 99 and z >= 0.075:
+                bx = sx + r_scr * 0.92
+                by = sy - r_scr * 0.92
+                br = max(7.0, min(10.0, r_scr * 0.48))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#7DD3FC"), 1.2))
+                painter.setBrush(QtGui.QColor("#0B253C"))
+                painter.drawEllipse(QtCore.QPointF(bx, by), br, br)
+                painter.setFont(font_badge)
+                painter.setPen(QtGui.QColor("#F0F9FF"))
+                painter.drawText(QtCore.QRectF(bx - br, by - br, br * 2.0, br * 2.0), QtCore.Qt.AlignmentFlag.AlignCenter, str(order_num))
+            elif is_remove:
+                bx = sx + r_scr * 0.85
+                by = sy - r_scr * 0.85
+                br = 8.0
+                painter.setPen(QtGui.QPen(QtGui.QColor("#FCA5A5"), 1.2))
+                painter.setBrush(QtGui.QColor("#7F1D1D"))
+                painter.drawEllipse(QtCore.QPointF(bx, by), br, br)
+                painter.setFont(font_badge)
+                painter.setPen(QtGui.QColor("#FFFFFF"))
+                painter.drawText(QtCore.QRectF(bx - br, by - br, br * 2.0, br * 2.0), QtCore.Qt.AlignmentFlag.AlignCenter, "✕")
+
+            # 주요/핵심 노드 이름 (충분히 확대 시 또는 검색 일치 시)
+            if kind in ("notable", "keystone", "socket") and (z >= 0.13 or is_search):
                 painter.setFont(font_label)
-                lbl = str(nd.get("name_ko", ""))
-                painter.setPen(QtGui.QColor("#FDE68A") if is_alloc else QtGui.QColor("#CBD5E1"))
+                lbl = str(nd.get("name_ko") or nd.get("name", ""))
+                painter.setPen(QtGui.QColor("#FDE68A") if is_alloc else QtGui.QColor("#E2E8F0"))
                 painter.drawText(
-                    QtCore.QRectF(sx - 60, sy + r + 2, 120, 16),
+                    QtCore.QRectF(sx - 68, sy + r_scr * 1.25, 136, 16),
                     QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignTop,
                     lbl,
                 )
 
-        # 3) 호버 시 실제 게임 스타일 황금 테두리 툴팁
+        # 6) 호버 시 실제 게임 스타일 황금 테두리 툴팁 (공식 한글명 + 실제 stats 효과)
         if self._hovered_id and self._hovered_id in self.nodes_dict:
             nd = self.nodes_dict[self._hovered_id]
-            name_ko = str(nd.get("name_ko", ""))
-            kind_ko = {"notable": "주요 패시브", "jewel": "주얼 소켓", "origin": "시작점", "start": "시작점"}.get(
-                str(nd.get("kind", "small")).lower(), "소형 패시브"
-            )
+            name_ko = str(nd.get("name_ko") or nd.get("name", ""))
+            kind_ko = {
+                "notable": "주요 패시브",
+                "keystone": "핵심 패시브",
+                "socket": "주얼 소켓",
+                "class_start": "클래스 시작점",
+            }.get(str(nd.get("kind", "normal")).lower(), "소형 패시브")
             if self._hovered_id in self.allocated_ids:
                 status_txt = "✅ 찍음 (클릭 시 해제)"
             elif self._hovered_id in self.remove_ids:
@@ -355,23 +581,31 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             else:
                 status_txt = "클릭 시 찍음 토글"
 
-            tip_w, tip_h = 220, 56
-            tx = min(rect.width() - tip_w - 10, max(10, int(self._hover_pos.x()) + 14))
+            stats = list(nd.get("stats") or ())[:4]
+            tip_w = 285
+            tip_h = 54 + len(stats) * 16 + (6 if stats else 0)
+            tx = min(rect.width() - tip_w - 10, max(10, int(self._hover_pos.x()) + 16))
             ty = min(rect.height() - tip_h - 10, max(10, int(self._hover_pos.y()) - tip_h - 8))
             tip_rect = QtCore.QRectF(tx, ty, tip_w, tip_h)
-            painter.setPen(QtGui.QPen(QtGui.QColor("#C99846"), 1.5))
-            painter.setBrush(QtGui.QColor(11, 16, 26, 240))
+            painter.setPen(QtGui.QPen(QtGui.QColor("#C99846"), 1.6))
+            painter.setBrush(QtGui.QColor(10, 14, 21, 245))
             painter.drawRoundedRect(tip_rect, 6, 6)
             painter.setFont(QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold))
             painter.setPen(QtGui.QColor("#FDE68A"))
-            painter.drawText(tip_rect.adjusted(8, 6, -8, -26), QtCore.Qt.AlignmentFlag.AlignLeft, f"{name_ko}  [{kind_ko}]")
+            painter.drawText(QtCore.QRectF(tx + 10, ty + 6, tip_w - 20, 18), QtCore.Qt.AlignmentFlag.AlignLeft, f"{name_ko}  [{kind_ko}]")
             painter.setFont(QtGui.QFont("Malgun Gothic", 8))
-            painter.setPen(QtGui.QColor("#93C5FD"))
-            painter.drawText(tip_rect.adjusted(8, 28, -8, -6), QtCore.Qt.AlignmentFlag.AlignLeft, status_txt)
+            painter.setPen(QtGui.QColor("#7DD3FC"))
+            painter.drawText(QtCore.QRectF(tx + 10, ty + 26, tip_w - 20, 16), QtCore.Qt.AlignmentFlag.AlignLeft, status_txt)
+            if stats:
+                painter.setPen(QtGui.QColor("#CBD5E1"))
+                sy_t = ty + 46
+                for st in stats:
+                    painter.drawText(QtCore.QRectF(tx + 10, sy_t, tip_w - 20, 16), QtCore.Qt.AlignmentFlag.AlignLeft, f"• {st}")
+                    sy_t += 16
 
 
 class InAppPassiveTreeWidget(QtWidgets.QWidget):
-    """🌳 패시브 추천 탭용 인앱 인터랙티브 패시브 스킬트리 위젯."""
+    """🌳 패시브 추천 탭용 POE2 1.0 전체 패시브 스킬트리 인터랙티브 위젯."""
 
     def __init__(
         self,
@@ -391,19 +625,23 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         # 상단 미니 툴바
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(6)
-        self.lbl_summary = QtWidgets.QLabel("🌳 패시브 트리 준비 완료 (노드 클릭=찍음 토글 · 드래그=이동 · 휠=줌)")
+        self.lbl_summary = QtWidgets.QLabel("🌳 POE2 전체 패시브 트리 준비 완료")
         self.lbl_summary.setStyleSheet("color: #FDE68A; font-weight: bold; font-size: 12px;")
         bar.addWidget(self.lbl_summary, 1)
 
         self.txt_search = QtWidgets.QLineEdit()
-        self.txt_search.setPlaceholderText("🔍 한글 패시브 검색 (예: 화살 장인)")
+        self.txt_search.setPlaceholderText("🔍 한글/영문 패시브 검색 (예: 화살 장인)")
         self.txt_search.setFixedWidth(200)
         self.txt_search.textChanged.connect(self.search_nodes)
         bar.addWidget(self.txt_search)
 
-        self.btn_fit = QtWidgets.QPushButton("🎯 경로 맞춤")
+        self.btn_fit = QtWidgets.QPushButton("🎯 추천 경로 맞춤")
         self.btn_fit.clicked.connect(self.fit_to_tree)
         bar.addWidget(self.btn_fit)
+
+        self.btn_fit_all = QtWidgets.QPushButton("🌍 전체 트리 보기")
+        self.btn_fit_all.clicked.connect(self.fit_full_tree)
+        bar.addWidget(self.btn_fit_all)
 
         self.btn_reset_alloc = QtWidgets.QPushButton("🔄 체크 초기화")
         self.btn_reset_alloc.clicked.connect(self.reset_allocated)
@@ -416,7 +654,7 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
 
         # 범례 바
         legend = QtWidgets.QLabel(
-            "🟡 황금=내가 찍은 노드   🔵 하늘+번호=추천 순서   🔴 ✕=리스펙 제거   |   좌클릭=찍음/해제 · 드래그=이동 · 마우스 휠=확대/축소"
+            "🟡 황금 프레임=내가 찍은 노드   🔵 하늘 링+번호=추천 순서   🔴 ✕=리스펙 제거   |   좌클릭=찍음/해제 · 드래그=이동 · 휠=확대/축소"
         )
         legend.setStyleSheet("color: #94A3B8; font-size: 11px;")
         lay.addWidget(legend)
@@ -436,13 +674,11 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         return self.canvas.unallocated_order
 
     def _load_default_layout(self) -> None:
-        p = _resolve_data_file("passive_tree_layout.json")
-        if p.is_file():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8-sig"))
-                self.canvas.load_layout(data)
-            except Exception:
-                pass
+        try:
+            tree = load_full_passive_tree()
+            self.canvas.load_full_tree(tree)
+        except Exception:
+            pass
         self.set_build_state(level=1, allocated_ids=set())
 
     def _recompute_order(self) -> None:
@@ -450,7 +686,7 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             target_ids=self.canvas.target_ids,
             allocated_ids=self.canvas.allocated_ids,
             nodes_dict=self.canvas.nodes_dict,
-            edges=self.canvas.edges,
+            edges=self.canvas._edge_pairs,
             remove_ids=self.canvas.remove_ids,
         )
         n_alloc = len(self.canvas.allocated_ids)
@@ -458,7 +694,7 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         prefix = f"Lv.{self._level}"
         if self._stage_summary:
             prefix = f"{prefix} · {self._stage_summary}"
-        self.lbl_summary.setText(f"🌳 {prefix}  |  찍음 {n_alloc}개 · 남은 추천 {n_rem}개")
+        self.lbl_summary.setText(f"🌳 {prefix}  |  전체 {len(self.canvas.nodes_dict):,}노드 · 찍음 {n_alloc}개 · 남은 추천 {n_rem}개")
         self.canvas.update()
 
     def set_build_state(
@@ -483,14 +719,13 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             allowed_stages = {sid for sid, min_lv in _STAGE_LEVEL_CUTOFFS if self._level >= min_lv}
             if not allowed_stages:
                 allowed_stages = {"stage1_act1_2_lightning"}
-            # 최소 1단계 + 현재 레벨 단계까지의 노드를 추천 목표로 설정
             tset = {
                 nid
                 for nid, nd in self.canvas.nodes_dict.items()
                 if str(nd.get("stage_id", "")) in allowed_stages or nid == self.canvas.origin_id
             }
             if len(tset) <= 1:
-                tset = set(self.canvas.nodes_dict.keys())
+                tset = set(self.canvas.ranger_build_ids) | {self.canvas.origin_id}
             self.canvas.target_ids = tset
 
         self._recompute_order()
@@ -515,6 +750,9 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
 
     def fit_to_tree(self) -> None:
         self.canvas.fit_to_tree()
+
+    def fit_full_tree(self) -> None:
+        self.canvas.fit_full_tree()
 
     def search_nodes(self, query: str) -> None:
         q = (query or "").strip().lower()

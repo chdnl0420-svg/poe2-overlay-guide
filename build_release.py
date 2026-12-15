@@ -52,6 +52,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "zone_router",
     "ui_header_detector",
     "in_app_game_views",
+    "poe2_full_tree",
 ]
 
 
