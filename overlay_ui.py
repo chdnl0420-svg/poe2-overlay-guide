@@ -27,15 +27,18 @@ from equipped_compare import (
     item_eval_to_equipped_record,
 )
 from ai_direction_guide import (
+    DEFAULT_MIN_CONFIDENCE_PCT,
     DIRECTION_KO_LABELS,
     JEV_DEFAULT_BUDGET_USD,
     AiDirectionEngine,
     AiDirectionOverlay,
     DirectionResult,
     clamp_interval_sec,
+    clamp_min_confidence_pct,
     format_jev_budget_summary,
     is_town_zone,
     resolve_typesafe_api_key,
+    should_display_direction,
 )
 import gem_guide
 from korean_dubbing import KoreanDubbingEngine
@@ -589,6 +592,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         default_ai_nav = self._typesafe_env_src == "env"
         self.ai_nav_enabled: bool = bool(self.user_state.get("ai_nav_enabled", default_ai_nav))
         self.ai_nav_interval_sec: int = clamp_interval_sec(self.user_state.get("ai_nav_interval_sec", 30))
+        self.ai_nav_min_confidence_pct: int = clamp_min_confidence_pct(
+            self.user_state.get("ai_nav_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
+        )
+        self._last_ai_dir_result: Optional[DirectionResult] = None
         self.typesafe_api_key: str = str(self.user_state.get("typesafe_api_key", "") or "")
         self.jev_budget_usd: float = float(self.user_state.get("jev_budget_usd", JEV_DEFAULT_BUDGET_USD) or JEV_DEFAULT_BUDGET_USD)
         self.jev_spent_usd: float = float(self.user_state.get("jev_spent_usd", 0.0) or 0.0)
@@ -1020,10 +1027,24 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.spin_ai_nav_interval.setRange(5, 120)
         self.spin_ai_nav_interval.setValue(self.ai_nav_interval_sec)
         self.spin_ai_nav_interval.setSuffix(" 초")
-        self.spin_ai_nav_interval.setFixedWidth(84)
+        self.spin_ai_nav_interval.setFixedWidth(78)
         self.spin_ai_nav_interval.setFixedHeight(30)
         self.spin_ai_nav_interval.valueChanged.connect(self._on_ai_nav_config_changed)
         nav_top.addWidget(self.spin_ai_nav_interval)
+
+        lbl_min_c = QtWidgets.QLabel("최소 확률:")
+        lbl_min_c.setProperty("class", "Muted")
+        nav_top.addWidget(lbl_min_c)
+
+        self.spin_ai_nav_min_conf = QtWidgets.QSpinBox()
+        self.spin_ai_nav_min_conf.setRange(0, 100)
+        self.spin_ai_nav_min_conf.setValue(self.ai_nav_min_confidence_pct)
+        self.spin_ai_nav_min_conf.setSuffix("%")
+        self.spin_ai_nav_min_conf.setFixedWidth(74)
+        self.spin_ai_nav_min_conf.setFixedHeight(30)
+        self.spin_ai_nav_min_conf.setToolTip("설정한 확률(%) 이상일 때만 화살표와 지도 TARGET을 표시합니다.")
+        self.spin_ai_nav_min_conf.valueChanged.connect(self._on_ai_nav_config_changed)
+        nav_top.addWidget(self.spin_ai_nav_min_conf)
 
         self.btn_ai_nav_now = QtWidgets.QPushButton("🧭 지금 방향 판단")
         self.btn_ai_nav_now.setFixedHeight(30)
@@ -2157,15 +2178,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.ai_nav_interval_sec,
             self.typesafe_api_key,
             self.dubbing_api_key,
+            min_confidence_pct=self.ai_nav_min_confidence_pct,
         )
+        self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
 
     def _on_ai_nav_config_changed(self) -> None:
         self.ai_nav_enabled = self.chk_ai_nav.isChecked()
         self.ai_nav_interval_sec = clamp_interval_sec(self.spin_ai_nav_interval.value())
+        if hasattr(self, "spin_ai_nav_min_conf"):
+            self.ai_nav_min_confidence_pct = clamp_min_confidence_pct(self.spin_ai_nav_min_conf.value())
         if self.txt_typesafe_api_key is not None:
             self.typesafe_api_key = self.txt_typesafe_api_key.text().strip()
         self.user_state["ai_nav_enabled"] = self.ai_nav_enabled
         self.user_state["ai_nav_interval_sec"] = self.ai_nav_interval_sec
+        self.user_state["ai_nav_min_confidence_pct"] = self.ai_nav_min_confidence_pct
         self.user_state["typesafe_api_key"] = self.typesafe_api_key
         save_user_state(self.user_state)
 
@@ -2174,12 +2200,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.ai_nav_interval_sec,
             self.typesafe_api_key,
             self.dubbing_api_key,
+            min_confidence_pct=self.ai_nav_min_confidence_pct,
         )
+        self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
         if hasattr(self, "ai_nav_timer"):
             self.ai_nav_timer.setInterval(self.ai_nav_interval_sec * 1000)
         self._refresh_jev_cost_label()
         if not self.ai_nav_enabled and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
+        elif self._last_ai_dir_result is not None:
+            self._apply_ai_direction_display(self._last_ai_dir_result)
 
     def _refresh_jev_cost_label(self) -> None:
         if not hasattr(self, "lbl_ai_nav_cost"):
@@ -2206,24 +2236,31 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self.lbl_ai_nav_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
-    def _on_ai_direction_result(self, result: Any) -> None:
-        if not isinstance(result, DirectionResult):
+    def _apply_ai_direction_display(self, result: DirectionResult) -> None:
+        """사용자 설정 최소 확률(%) 기준에 따라 인게임 화살표·지도 TARGET·대시보드 상태를 즉시 반영합니다."""
+        min_pct = self.ai_nav_min_confidence_pct
+        self.ai_direction_overlay.set_min_confidence_pct(min_pct)
+        if not should_display_direction(result, min_pct):
+            self.minimap_stitcher.set_predicted_direction("NONE", 0.0)
+            self._refresh_stitched_map_preview()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            if result.direction != "NONE":
+                ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
+                conf_pct = int(round(result.confidence * 100.0))
+                self._on_ai_direction_status_changed(
+                    f"🧭 Jev 결과: {ko} ({conf_pct}%) — 설정 기준({min_pct}%) 미만으로 숨김"
+                )
             return
-        # Jev 호출 비용(방금 1회 · 이번 실행 · 누적 · 남은 잔액 · 예상 시간) 갱신 및 영구 저장
-        if result.provider == "jev" or float(getattr(result, "cost_usd", 0.0) or 0.0) > 0.0:
-            call_cost = max(0.0, float(getattr(result, "cost_usd", 0.0) or 0.0))
-            self._jev_last_call_usd = call_cost
-            self._jev_session_spent_usd += call_cost
-            self.jev_spent_usd += call_cost
-            self.jev_call_count += 1
-            self.user_state["jev_budget_usd"] = self.jev_budget_usd
-            self.user_state["jev_spent_usd"] = self.jev_spent_usd
-            self.user_state["jev_call_count"] = self.jev_call_count
-            save_user_state(self.user_state)
-            self._refresh_jev_cost_label()
-        # 누적 지도 위 예측 목적지 마커(◎)를 즉시 갱신
+
+        # 기준 충족: 누적 지도 위 예측 목적지 마커(◎) 갱신
         self.minimap_stitcher.set_predicted_direction(result.direction, result.confidence)
         self._refresh_stitched_map_preview()
+        ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
+        conf_pct = int(round(result.confidence * 100.0))
+        reason_part = f" · {result.reason}" if result.reason else ""
+        self._on_ai_direction_status_changed(f"🧭 Jev 결과: {ko} ({conf_pct}%){reason_part}")
+
         info = self._last_poe_rect
         if (
             not self.guide_active
@@ -2239,17 +2276,30 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.ai_direction_overlay.hide()
             return
 
-        if result.direction == "NONE" or result.confidence < 0.10:
-            if self.ai_direction_overlay.isVisible():
-                self.ai_direction_overlay.hide()
-            return
-
         crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
         if not self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.show()
         self.ai_direction_overlay.sync_to_poe_client_rect(*crect)
         self.ai_direction_overlay.set_result(result)
         self._sync_live_target_arrow()
+
+    def _on_ai_direction_result(self, result: Any) -> None:
+        if not isinstance(result, DirectionResult):
+            return
+        self._last_ai_dir_result = result
+        # Jev 호출 비용(방금 1회 · 이번 실행 · 누적 · 남은 잔액 · 예상 시간) 갱신 및 영구 저장
+        if result.provider == "jev" or float(getattr(result, "cost_usd", 0.0) or 0.0) > 0.0:
+            call_cost = max(0.0, float(getattr(result, "cost_usd", 0.0) or 0.0))
+            self._jev_last_call_usd = call_cost
+            self._jev_session_spent_usd += call_cost
+            self.jev_spent_usd += call_cost
+            self.jev_call_count += 1
+            self.user_state["jev_budget_usd"] = self.jev_budget_usd
+            self.user_state["jev_spent_usd"] = self.jev_spent_usd
+            self.user_state["jev_call_count"] = self.jev_call_count
+            save_user_state(self.user_state)
+            self._refresh_jev_cost_label()
+        self._apply_ai_direction_display(result)
 
     def _sync_live_target_arrow(self) -> None:
         """추가 API 비용 없이 현재 캐릭터 이동에 맞춰 예상 목적지(◎ TARGET) 방향으로 화살표를 실시간 회전합니다."""

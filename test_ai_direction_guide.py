@@ -917,6 +917,99 @@ class TestAiDirectionGuide(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_min_confidence_pct_clamping_and_should_display_direction(self) -> None:
+        """clamp_min_confidence_pct() 보정 및 should_display_direction() 판정 검증."""
+        from ai_direction_guide import (
+            DEFAULT_MIN_CONFIDENCE_PCT,
+            clamp_min_confidence_pct,
+            should_display_direction,
+        )
+
+        self.assertEqual(DEFAULT_MIN_CONFIDENCE_PCT, 10)
+        self.assertEqual(clamp_min_confidence_pct(-5), 0)
+        self.assertEqual(clamp_min_confidence_pct(0), 0)
+        self.assertEqual(clamp_min_confidence_pct(35), 35)
+        self.assertEqual(clamp_min_confidence_pct(150), 100)
+        self.assertEqual(clamp_min_confidence_pct("bad"), DEFAULT_MIN_CONFIDENCE_PCT)
+        self.assertEqual(clamp_min_confidence_pct(None), DEFAULT_MIN_CONFIDENCE_PCT)
+
+        res_18 = DirectionResult(direction="NE", confidence=0.18, reason="미탐색", provider="jev")
+        res_30 = DirectionResult(direction="NE", confidence=0.30, reason="미탐색", provider="jev")
+        res_none = DirectionResult(direction="NONE", confidence=0.95, reason="", provider="jev")
+
+        self.assertFalse(should_display_direction(None, 10))
+        self.assertFalse(should_display_direction(res_none, 0))
+        self.assertTrue(should_display_direction(res_18, 10))
+        self.assertFalse(should_display_direction(res_18, 30))
+        self.assertTrue(should_display_direction(res_30, 30))
+
+        engine = AiDirectionEngine(enabled=True, interval_sec=30, typesafe_api_key="ts-key")
+        engine.set_config(True, 30, "ts-key", "", min_confidence_pct=45)
+        self.assertEqual(engine.min_confidence_pct, 45)
+        self.assertAlmostEqual(engine.min_confidence, 0.45, places=4)
+
+    def test_overlay_spin_min_conf_hides_below_shows_above_and_saves_user_state(self) -> None:
+        """대시보드 최소 확률 SpinBox 변경 시 user_state 저장 + 직전 Jev 결과 즉시 재적용(기준 미만 숨김 / 기준 이상 표시)."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QApplication.instance() or QApplication([])
+        with patch("overlay_ui.save_user_state") as mock_save:
+            win = Poe2OverlayWindow()
+            try:
+                self.assertTrue(hasattr(win, "spin_ai_nav_min_conf"))
+                self.assertEqual(win.spin_ai_nav_min_conf.minimum(), 0)
+                self.assertEqual(win.spin_ai_nav_min_conf.maximum(), 100)
+                self.assertEqual(win.spin_ai_nav_min_conf.suffix(), "%")
+
+                win.guide_active = True
+                win.current_zone_name = "그렐우드"
+                win._last_poe_rect = WindowRectInfo(
+                    hwnd=12345,
+                    title="Path of Exile 2",
+                    class_name="POEWindowClass",
+                    left=0,
+                    top=0,
+                    right=1920,
+                    bottom=1080,
+                    width=1920,
+                    height=1080,
+                    is_foreground=True,
+                    is_minimized=False,
+                )
+
+                res_25 = DirectionResult(direction="NE", confidence=0.25, reason="미탐색 통로", provider="jev")
+                with (
+                    patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                    patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                ):
+                    # 1) 기준 10%일 때 25% 결과 -> 오버레이 표시 + 지도 TARGET 설정
+                    win.spin_ai_nav_min_conf.setValue(10)
+                    win._on_ai_direction_result(res_25)
+                    self.assertTrue(win.ai_direction_overlay.isVisible())
+                    self.assertEqual(win.minimap_stitcher._target_dir, "NE")
+
+                    # 2) 사용자가 기준을 40%로 올림 -> user_state 저장 + 즉시 화살표 숨김 + 지도 TARGET 해제 + 상태 안내
+                    win.spin_ai_nav_min_conf.setValue(40)
+                    self.assertEqual(win.user_state.get("ai_nav_min_confidence_pct"), 40)
+                    self.assertTrue(mock_save.called)
+                    self.assertFalse(win.ai_direction_overlay.isVisible())
+                    self.assertEqual(win.minimap_stitcher._target_dir, "NONE")
+                    self.assertIn("40%", win.lbl_ai_nav_status.text())
+                    self.assertIn("미만", win.lbl_ai_nav_status.text())
+
+                    # 3) 사용자가 기준을 다시 20%로 낮춤 -> 직전 25% 결과 즉시 재표시!
+                    win.spin_ai_nav_min_conf.setValue(20)
+                    self.assertEqual(win.user_state.get("ai_nav_min_confidence_pct"), 20)
+                    self.assertTrue(win.ai_direction_overlay.isVisible())
+                    self.assertEqual(win.minimap_stitcher._target_dir, "NE")
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

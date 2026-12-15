@@ -50,6 +50,7 @@ GEMINI_VISION_ENDPOINT_TEMPLATE = (
 DEFAULT_INTERVAL_SEC = 30
 MIN_INTERVAL_SEC = 5
 MAX_INTERVAL_SEC = 120
+DEFAULT_MIN_CONFIDENCE_PCT = 10
 MIN_DISPLAY_CONFIDENCE = 0.10
 MINIMAP_MOTION_THRESHOLD = 3.5
 
@@ -286,6 +287,32 @@ def clamp_interval_sec(value: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_INTERVAL_SEC
     return max(MIN_INTERVAL_SEC, min(MAX_INTERVAL_SEC, sec))
+
+
+def clamp_min_confidence_pct(value: Any) -> int:
+    """사용자 지정 최소 표시 확률(%)을 0~100 정수 범위로 안전하게 보정합니다 (기본 10%)."""
+    try:
+        if isinstance(value, bool):
+            return DEFAULT_MIN_CONFIDENCE_PCT
+        pct = int(round(float(value)))
+    except (TypeError, ValueError):
+        return DEFAULT_MIN_CONFIDENCE_PCT
+    return max(0, min(100, pct))
+
+
+def should_display_direction(
+    result: Optional[DirectionResult],
+    min_confidence_pct: int = DEFAULT_MIN_CONFIDENCE_PCT,
+) -> bool:
+    """Jev/AI 방향 결과가 사용자 지정 최소 확률(%) 기준을 충족해 화면에 표시해야 하는지 판정합니다."""
+    if result is None:
+        return False
+    norm_d = _normalize_direction(getattr(result, "direction", "NONE"))
+    if norm_d == "NONE" or norm_d not in DIRECTION_ANGLES_DEG:
+        return False
+    threshold_pct = float(clamp_min_confidence_pct(min_confidence_pct))
+    conf_pct = _clamp_confidence(getattr(result, "confidence", 0.0)) * 100.0
+    return (conf_pct + 1e-9) >= threshold_pct
 
 
 def resolve_typesafe_api_key(explicit_key: str = "") -> Tuple[str, str]:
@@ -789,6 +816,17 @@ class AiDirectionEngine:
         self._last_req_ts: float = 0.0
         self._stationary_paused: bool = False
         self._last_search_target: str = ""
+        self._min_confidence_pct: int = DEFAULT_MIN_CONFIDENCE_PCT
+
+    @property
+    def min_confidence_pct(self) -> int:
+        with self._lock:
+            return self._min_confidence_pct
+
+    @property
+    def min_confidence(self) -> float:
+        with self._lock:
+            return float(self._min_confidence_pct) / 100.0
 
     @property
     def last_search_target(self) -> str:
@@ -836,12 +874,15 @@ class AiDirectionEngine:
         interval_sec: int,
         typesafe_api_key: str,
         gemini_api_key: str,
+        min_confidence_pct: Optional[int] = None,
     ) -> None:
         with self._lock:
             self._enabled = bool(enabled)
             self._interval_sec = clamp_interval_sec(interval_sec)
             self._typesafe_api_key = (typesafe_api_key or "").strip()
             self._gemini_api_key = (gemini_api_key or "").strip()
+            if min_confidence_pct is not None:
+                self._min_confidence_pct = clamp_min_confidence_pct(min_confidence_pct)
             if not self._enabled:
                 self._stationary_paused = False
 
@@ -1090,15 +1131,19 @@ class AiDirectionOverlay(QtWidgets.QWidget):
             if not set_window_rect_physical(hwnd, x, y, self.OVERLAY_SIZE, self.OVERLAY_SIZE):
                 self.setGeometry(x, y, self.OVERLAY_SIZE, self.OVERLAY_SIZE)
 
+    def set_min_confidence_pct(self, pct: int) -> None:
+        """오버레이 화살표 최소 표시 확률(%) 기준을 갱신합니다."""
+        self._min_confidence_pct = clamp_min_confidence_pct(pct)
+        if not should_display_direction(self._result, self._min_confidence_pct):
+            if self.isVisible():
+                self.hide()
+
     def set_result(self, result: Optional[DirectionResult]) -> None:
-        """판단 결과만 갱신합니다. NONE 또는 신뢰도 10% 미만이면 자동으로 숨깁니다."""
+        """판단 결과만 갱신합니다. NONE 또는 설정된 최소 확률 기준 미만이면 자동으로 숨깁니다."""
         self._result = result
         self._live_angle_deg = None
-        if (
-            result is None
-            or result.direction not in DIRECTION_ANGLES_DEG
-            or result.confidence < MIN_DISPLAY_CONFIDENCE
-        ):
+        min_pct = getattr(self, "_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
+        if not should_display_direction(result, min_pct):
             if self.isVisible():
                 self.hide()
             return
@@ -1108,7 +1153,8 @@ class AiDirectionOverlay(QtWidgets.QWidget):
         """고정된 예상 목적지(◎ TARGET)를 향해 캐릭터 이동에 맞춰 360° 실시간 화살표 각도를 갱신합니다."""
         norm_d = _normalize_direction(dir8)
         conf = _clamp_confidence(confidence)
-        if norm_d not in DIRECTION_ANGLES_DEG or conf < MIN_DISPLAY_CONFIDENCE:
+        min_pct = getattr(self, "_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
+        if norm_d not in DIRECTION_ANGLES_DEG or (conf * 100.0 + 1e-9) < float(min_pct):
             return
         self._live_angle_deg = float(angle_deg)
         if self._result is None:
@@ -1129,14 +1175,11 @@ class AiDirectionOverlay(QtWidgets.QWidget):
         result: Optional[DirectionResult],
         client_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        """AI 판단 결과를 반영합니다. NONE 또는 신뢰도 10% 미만이면 자동으로 숨깁니다."""
+        """AI 판단 결과를 반영합니다. NONE 또는 설정된 최소 확률 기준 미만이면 자동으로 숨깁니다."""
         self._result = result
         self._live_angle_deg = None
-        if (
-            result is None
-            or result.direction not in DIRECTION_ANGLES_DEG
-            or result.confidence < MIN_DISPLAY_CONFIDENCE
-        ):
+        min_pct = getattr(self, "_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
+        if not should_display_direction(result, min_pct):
             if self.isVisible():
                 self.hide()
             return
@@ -1150,7 +1193,8 @@ class AiDirectionOverlay(QtWidgets.QWidget):
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         """궤도 원과 배경 박스 없이 슬림 반투명 셰브론 화살표 하나 + 은은한 방향 텍스트만 그립니다."""
         res = self._result
-        if res is None or res.direction not in DIRECTION_ANGLES_DEG or res.confidence < MIN_DISPLAY_CONFIDENCE:
+        min_pct = getattr(self, "_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
+        if not should_display_direction(res, min_pct):
             return
 
         painter = QtGui.QPainter(self)
