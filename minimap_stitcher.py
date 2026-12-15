@@ -830,7 +830,7 @@ class MinimapStitcher:
             ty = max(24.0, min(self.canvas_size - 24.0, start_y))
             return (tx, ty)
 
-        # 이미 밝혀진 영역(mosaic_priority > 0)을 벗어나 미탐색 경계 바로 바깥 근처(+25~45px, 최소 플레이어에서 48px)에 안착
+        # 이미 밝혀진 영역(mosaic_priority > 0)을 벗어나 미탐색 경계 바로 바깥 근처(+25~45px, 플레이어 기준 48~240px)에 안착
         unexplored_run = 0.0
         best_x, best_y = start_x, start_y
         for step_d in range(6, 220, 6):
@@ -840,6 +840,8 @@ class MinimapStitcher:
                 break
             ix, iy = int(round(cx_t)), int(round(cy_t))
             dist_from_player = math.hypot(cx_t - self.pos_x, cy_t - self.pos_y)
+            if dist_from_player > 240.0:
+                break
             if int(self.mosaic_priority[iy, ix]) == 0:
                 unexplored_run += 6.0
                 best_x, best_y = cx_t, cy_t
@@ -847,6 +849,16 @@ class MinimapStitcher:
                     break
             else:
                 unexplored_run = 0.0
+        # 플레이어 기준 최대 240px · 최소 48px 합리적 범위로 클램프해 벽 너머 먼 공백 튕김 방지
+        ddx, ddy = best_x - self.pos_x, best_y - self.pos_y
+        dd = math.hypot(ddx, ddy)
+        if dd > 240.0:
+            scale_d = 240.0 / dd
+            best_x = self.pos_x + ddx * scale_d
+            best_y = self.pos_y + ddy * scale_d
+        elif dd < 48.0:
+            best_x = self.pos_x + vx * 60.0
+            best_y = self.pos_y + vy * 60.0
         tx = max(24.0, min(self.canvas_size - 24.0, best_x))
         ty = max(24.0, min(self.canvas_size - 24.0, best_y))
         return (tx, ty)
@@ -1018,8 +1030,19 @@ class MinimapStitcher:
                     if len(pts) >= min_sector_px:
                         open_dirs.append(d)
                         arr = np.asarray(pts, dtype=np.float64)
-                        wx = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 0]))))
-                        wy = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 1]))))
+                        dists = np.hypot(arr[:, 0] - self.pos_x, arr[:, 1] - self.pos_y)
+                        # 400px 먼 벽 너머 안개보다 가장 가깝고 유효한 하늘색 안개 호(40~240px 우선) 선택
+                        near_mask = (dists >= 40.0) & (dists <= 240.0)
+                        if int(near_mask.sum()) >= 5:
+                            near_arr = arr[near_mask]
+                            near_d = dists[near_mask]
+                            closest_mask = near_d <= (float(near_d.min()) + 45.0)
+                            chosen = near_arr[closest_mask] if int(closest_mask.sum()) >= 3 else near_arr
+                        else:
+                            closest_mask = dists <= (float(dists.min()) + 45.0)
+                            chosen = arr[closest_mask] if int(closest_mask.sum()) >= 3 else arr
+                        wx = max(24.0, min(self.canvas_size - 24.0, float(np.median(chosen[:, 0]))))
+                        wy = max(24.0, min(self.canvas_size - 24.0, float(np.median(chosen[:, 1]))))
                         frontier_points[d] = (wx, wy)
                     else:
                         blocked_dirs.append(d)
@@ -1535,6 +1558,59 @@ class MinimapStitcher:
             bgr_roi[fill_fog] = (240, 200, 75)  # 밝은 하늘색 안개선
             prio_roi[fill_fog] = 1
 
+    def _relocalize_on_canvas(
+        self,
+        mask: np.ndarray,
+        curr_f32: Optional[np.ndarray] = None,
+        corr_scale: float = 1.0,
+    ) -> Optional[Tuple[float, float]]:
+        """체크포인트/거점 워프나 빠른 이동으로 정합이 끊겼을 때 전체 canvas에서 현재 미니맵 위치를 1/4 축소 템플릿 매칭으로 재탐색합니다."""
+        ys, xs = np.where(self.canvas > 0)
+        if len(xs) < 250 or int((mask > 0).sum()) < 40:
+            return None
+        mh, mw = mask.shape[:2]
+        pad = max(mh, mw) // 2 + 16
+        x0 = max(0, int(xs.min()) - pad)
+        x1 = min(self.canvas_size, int(xs.max()) + pad)
+        y0 = max(0, int(ys.min()) - pad)
+        y1 = min(self.canvas_size, int(ys.max()) + pad)
+        roi = self.canvas[y0:y1, x0:x1]
+        if roi.shape[0] < mh or roi.shape[1] < mw:
+            return None
+
+        ds = 4
+        roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
+        mask_blur = cv2.GaussianBlur(mask, (5, 5), 0)
+        roi_ds = cv2.resize(
+            roi_blur,
+            (max(16, roi.shape[1] // ds), max(16, roi.shape[0] // ds)),
+            interpolation=cv2.INTER_AREA,
+        )
+        mask_ds = cv2.resize(
+            mask_blur,
+            (max(8, mw // ds), max(8, mh // ds)),
+            interpolation=cv2.INTER_AREA,
+        )
+        if roi_ds.shape[0] < mask_ds.shape[0] or roi_ds.shape[1] < mask_ds.shape[1]:
+            return None
+        if float(mask_ds.std()) < 1e-3 or float(roi_ds.std()) < 1e-3:
+            return None
+
+        res = cv2.matchTemplate(roi_ds, mask_ds, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if float(max_val) < 0.32:
+            return None
+
+        margin = 64.0
+        est_x = max(margin, min(self.canvas_size - margin, float(x0 + max_loc[0] * ds + mw * 0.5)))
+        est_y = max(margin, min(self.canvas_size - margin, float(y0 + max_loc[1] * ds + mh * 0.5)))
+        corr_dx, corr_dy, _ = self._align_to_canvas(
+            mask, est_x, est_y, cur_corr_f32=curr_f32, corr_scale=corr_scale
+        )
+        rx = max(margin, min(self.canvas_size - margin, est_x + corr_dx))
+        ry = max(margin, min(self.canvas_size - margin, est_y + corr_dy))
+        return (rx, ry)
+
     def update(self, bgr: Optional[np.ndarray], zone_name: str = "") -> Tuple[float, float]:
         """새 프레임을 받아 코너 미니맵 원본 모자이크(1순위) + Tab 빈 곳 어시스트(2순위)로 누적합니다."""
         clean_zone = (zone_name or "").strip()
@@ -1611,6 +1687,23 @@ class MinimapStitcher:
 
         # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px
         if response < 0.15 or dist > 180.0:
+            reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc)
+            if reloc is not None:
+                rx, ry = reloc
+                actual_dx = rx - self.pos_x
+                actual_dy = ry - self.pos_y
+                self.pos_x = rx
+                self.pos_y = ry
+                self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, allow_decay=False)
+                self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
+                if can_paste_corner_mosaic:
+                    self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                self._prev_f32 = curr_f32
+                self.trail.append((self.pos_x, self.pos_y))
+                if len(self.trail) > 2000:
+                    self.trail = self.trail[-2000:]
+                self._maybe_auto_save()
+                return (actual_dx, actual_dy)
             return (0.0, 0.0)
         if dist < 0.5:
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))

@@ -1039,11 +1039,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_ai_nav_status.setProperty("class", "Muted")
         cnav.addWidget(self.lbl_ai_nav_status)
 
+        self.lbl_ai_nav_countdown = QtWidgets.QLabel("")
+        self.lbl_ai_nav_countdown.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
+        cnav.addWidget(self.lbl_ai_nav_countdown)
+
         self.lbl_ai_nav_cost = QtWidgets.QLabel("")
         self.lbl_ai_nav_cost.setWordWrap(True)
         self.lbl_ai_nav_cost.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         cnav.addWidget(self.lbl_ai_nav_cost)
         self._refresh_jev_cost_label()
+        self._refresh_ai_nav_countdown()
 
         # 실시간 누적 전체 지도 미리보기 (클릭 시 720x720 큰 화면 확대) + 상태 요약 + 초기화 버튼
         map_row = QtWidgets.QHBoxLayout()
@@ -2307,8 +2312,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if hasattr(self, "lbl_next_zone_pill") and advice.next_exit_zone:
             self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
 
+    def _refresh_ai_nav_countdown(self) -> None:
+        if not hasattr(self, "lbl_ai_nav_countdown") or not hasattr(self, "ai_direction_engine"):
+            return
+        text, rem = self.ai_direction_engine.get_next_call_status()
+        self.lbl_ai_nav_countdown.setText(text)
+        if rem is None:
+            self.lbl_ai_nav_countdown.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        elif "분석 중" in text:
+            self.lbl_ai_nav_countdown.setStyleSheet("color: #FACC15; font-size: 11px; font-weight: bold;")
+        else:
+            self.lbl_ai_nav_countdown.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
+
     def _refresh_stitched_map_preview(self) -> None:
         """대시보드 240x240 누적 전체 지도 미리보기와 상태 요약을 갱신합니다."""
+        self._refresh_ai_nav_countdown()
         if not hasattr(self, "lbl_stitched_map_preview") or not hasattr(self, "lbl_stitched_map_stats"):
             return
         stats = self.minimap_stitcher.get_stats()

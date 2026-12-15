@@ -918,6 +918,84 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertEqual(int((content[:, :22] > 0).sum()), 0, "좌측 22px 테두리 잔상이 차단되지 않음")
         self.assertEqual(int((content[:, -22:] > 0).sum()), 0, "우측 22px 테두리 잔상이 차단되지 않음")
 
+    def test_compute_predicted_target_prefers_near_fog_arc_over_distant_400px_fog_and_clamps_distance(self) -> None:
+        """400px 먼 안개와 90px 가까운 열린 안개가 같은 방향(E)에 있을 때, 90px 가까운 안개를 우선 선택하고 최대 거리 <=260px 유지."""
+        import math
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # E 방향 90px에 가까운 유효 안개 호 (길이 60px)
+        cv2.line(st.fog_canvas, (cx + 90, cy - 30), (cx + 90, cy + 30), 255, 4)
+        # 같은 E 방향 400px에 훨씬 큰 먼 안개 호 (길이 220px)
+        cv2.line(st.fog_canvas, (cx + 400, cy - 110), (cx + 400, cy + 110), 255, 5)
+        st._fog_conf = (st.fog_canvas > 0).astype(np.float32)
+        st.canvas = st.fog_canvas.copy()
+        st._conf = st._fog_conf.copy()
+
+        open_info = st.analyze_open_directions()
+        self.assertIn("E", open_info["frontier_points"])
+        fx, fy = open_info["frontier_points"]["E"]
+        f_dist = math.hypot(fx - st.pos_x, fy - st.pos_y)
+        self.assertLessEqual(f_dist, 160.0, f"400px 먼 안개 대신 90px 가까운 안개를 골라야 함: dist={f_dist:.1f}")
+
+        st.set_predicted_direction("E", 0.85)
+        tgt = st.compute_predicted_target()
+        self.assertIsNotNone(tgt)
+        t_dist = math.hypot(tgt[0] - st.pos_x, tgt[1] - st.pos_y)
+        self.assertLessEqual(t_dist, 260.0, f"◎ TARGET이 260px 너머로 튕겨 나감: dist={t_dist:.1f}")
+        self.assertGreaterEqual(t_dist, 48.0)
+
+    def test_checkpoint_warp_relocalizes_player_position_on_canvas(self) -> None:
+        """맵의 A(좌하단)와 B(우상단)가 그려진 상태에서 A -> B 체크포인트 워프 시 pos_x, pos_y가 B로 즉시 재동기화되어야 함."""
+        import math
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # A 지점(좌하단: cx-280, cy+260)에 고유한 L자 방 패턴
+        ax, ay = cx - 280, cy + 260
+        cv2.line(st.canvas, (ax - 90, ay - 70), (ax - 90, ay + 80), 255, 4)
+        cv2.line(st.canvas, (ax - 90, ay + 80), (ax + 90, ay + 80), 255, 4)
+        cv2.circle(st.canvas, (ax - 30, ay - 10), 26, 255, 3)
+
+        # B 지점(우상단: cx+310, cy-270)에 전혀 다른 T자+삼각형 교차로 패턴
+        bx, by = cx + 310, cy - 270
+        cv2.line(st.canvas, (bx - 100, by - 50), (bx + 100, by - 50), 255, 4)
+        cv2.line(st.canvas, (bx, by - 50), (bx, by + 95), 255, 4)
+        cv2.line(st.canvas, (bx + 30, by + 10), (bx + 110, by + 70), 255, 4)
+        cv2.line(st.canvas, (bx + 110, by + 70), (bx + 30, by + 70), 255, 4)
+        st.wall_canvas = st.canvas.copy()
+        st._conf = (st.canvas > 0).astype(np.float32) * 3.0
+
+        # A 지점과 B 지점의 384x384 코너 미니맵 마스크 추출
+        h_half = 192
+        mask_a = st.canvas[ay - h_half : ay + h_half, ax - h_half : ax + h_half].copy()
+        mask_b = st.canvas[by - h_half : by + h_half, bx - h_half : bx + h_half].copy()
+        empty_fog = np.zeros_like(mask_a)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        # 1) 현재 캐릭터는 A 지점에 서 있음
+        st.pos_x, st.pos_y = float(ax), float(ay)
+        with patch(
+            "minimap_stitcher.extract_map_wall_and_fog_masks",
+            return_value=(mask_a, empty_fog, False),
+        ):
+            st.update(dummy_bgr, "그렐우드")
+
+        # 2) 다음 프레임에 갑자기 B 지점으로 체크포인트 순간이동(워프, ~790px 점프!)
+        with patch(
+            "minimap_stitcher.extract_map_wall_and_fog_masks",
+            return_value=(mask_b, empty_fog, False),
+        ):
+            st.update(dummy_bgr, "그렐우드")
+
+        err = math.hypot(st.pos_x - bx, st.pos_y - by)
+        self.assertLessEqual(
+            err,
+            14.0,
+            f"체크포인트 워프 후 B({bx},{by})로 재동기화되지 않음: pos=({st.pos_x:.1f},{st.pos_y:.1f}), err={err:.1f}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

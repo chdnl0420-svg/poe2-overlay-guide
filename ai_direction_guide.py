@@ -157,7 +157,7 @@ def apply_blocked_direction_filter(
     blocked_set = {_normalize_direction(d) for d in (blocked_directions or []) if _normalize_direction(d) != "NONE"}
     if blocked_set and open_set and not allow_backtrack:
         for bd in blocked_set:
-            if bd in scores:
+            if bd in scores and scores[bd] < 0.55:
                 scores[bd] = scores[bd] * 0.08
 
     best_dir, best_prob = max(scores.items(), key=lambda kv: kv[1])
@@ -436,6 +436,9 @@ def query_jev_direction(
             "orange square/doorway icon (if visible) = zone entrance/portal, "
             "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
             "Navigation rules: "
+            "(0) TOP PRIORITY — VISIBLE QUEST LABELS & ICONS: If Korean place labels already visible on `minimap_image` "
+            "(e.g. `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), orange zone doorway icons, or yellow/gold quest icons "
+            "match or relate to `active_quest` or `goal_target`, ALWAYS choose the direction toward that visible label/icon as #1 priority over distant unexplored fog! "
             "(1) CRITICAL — distinguish impassable vs unexplored: lavender line + black behind it = DEAD END / WALL (blocked); bright cyan arc + black behind it = OPEN UNEXPLORED PASSAGE. "
             "NEVER choose any direction listed in `blocked_directions`; ALWAYS prefer `open_directions` where bright cyan fog-of-war arcs lead into the unexplored black area beyond them. "
             "(2) Do NOT pick a direction that stays only inside already-explored gray floor unless backtracking; extend toward the bright cyan fog-of-war boundary into unseen territory! "
@@ -649,7 +652,8 @@ def query_gemini_vision_direction(
             "연보라색 선 너머 검정 영역=갈 수 없는 막힌 벽·절벽(절대 선택 금지!), "
             "밝은 하늘색 둥근 선(호) 너머 검정 영역=아직 보이진 않지만 더 갈 수 있는 미탐색 통로(반드시 이 밝은 하늘색 호가 열린 방향으로 진행!), "
             "빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
-            "규칙: (1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. "
+            "규칙: (0) 최우선 — 지도 이미지 위에 이미 보이는 한글 지명 라벨(예: `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), 주황색 구역 문 아이콘, 노란/황금색 퀘스트 아이콘이 현재 퀘스트·목표와 일치하거나 관련이 있다면 멀리 있는 미탐색 안개보다 그 지명·아이콘이 위치한 방향을 1순위로 선택하세요! "
+            "(1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. "
             "(2) 연보라색 벽선으로 막힌 방향은 절대 선택하지 마세요. "
             "최적의 8방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르고, 지도가 거의 비어 있을 때만 NONE을 반환하세요. "
             "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
@@ -749,6 +753,8 @@ class AiDirectionEngine:
         self._last_zone_name: Optional[str] = None
         self._last_direction: str = "NONE"
         self._minimap_motion_threshold: float = MINIMAP_MOTION_THRESHOLD
+        self._last_req_ts: float = 0.0
+        self._stationary_paused: bool = False
 
     def stop(self) -> None:
         """엔진을 중지해 이후 백그라운드 결과 콜백이 발행되지 않도록 막습니다."""
@@ -778,6 +784,28 @@ class AiDirectionEngine:
             self._interval_sec = clamp_interval_sec(interval_sec)
             self._typesafe_api_key = (typesafe_api_key or "").strip()
             self._gemini_api_key = (gemini_api_key or "").strip()
+            if not self._enabled:
+                self._stationary_paused = False
+
+    def get_next_call_status(self, now: Optional[float] = None) -> Tuple[str, Optional[int]]:
+        """다음 Jev/AI 탐색까지 남은 시간과 상태 문구 `(label, remaining_sec)`를 반환합니다."""
+        now_ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self._in_flight:
+                return ("🔄 Jev 분석 중...", 0)
+            if not self._enabled:
+                return ("⏸ 자동 탐색 꺼짐", None)
+            interval = float(self._interval_sec)
+            last_ts = self._last_req_ts
+            paused = self._stationary_paused
+        if last_ts > 0.0:
+            rem_f = max(0.0, interval - (now_ts - last_ts))
+            rem = int(math.ceil(rem_f))
+        else:
+            rem = 0
+        if paused and rem == 0:
+            return ("⏸ 이동 대기 중 (움직이면 즉시 탐색)", 0)
+        return (f"⏳ 다음 탐색: {rem}초", rem)
 
     def _emit_status(self, message: str) -> None:
         cb = self._on_status
@@ -836,8 +864,11 @@ class AiDirectionEngine:
                 and compute_minimap_motion(self._last_minimap_thumb, curr_thumb) < self._minimap_motion_threshold
             ):
                 stationary_skip = True
+                self._stationary_paused = True
             else:
                 self._in_flight = True
+                self._stationary_paused = False
+                self._last_req_ts = time.monotonic()
                 self._idle_event.clear()
 
         if stationary_skip:
@@ -927,6 +958,7 @@ class AiDirectionEngine:
             finally:
                 with self._lock:
                     self._in_flight = False
+                    self._last_req_ts = time.monotonic()
                 self._idle_event.set()
 
         threading.Thread(target=_worker, name="AiDirectionWorker", daemon=True).start()

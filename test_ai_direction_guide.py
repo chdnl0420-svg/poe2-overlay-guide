@@ -744,6 +744,81 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertEqual(captured["body"]["state"].get("open_directions"), ["E", "NE"])
         self.assertEqual(captured["body"]["state"].get("blocked_directions"), ["W", "NW"])
 
+    def test_engine_next_call_status_countdown_busy_disabled_and_stationary(self) -> None:
+        """AiDirectionEngine.get_next_call_status()가 비활성/분석 중/쿨다운 카운트다운/이동 대기 상태를 정확히 반환해야 함."""
+        engine = AiDirectionEngine(enabled=False, interval_sec=30)
+        txt, rem = engine.get_next_call_status(now=100.0)
+        self.assertIn("꺼짐", txt)
+        self.assertIsNone(rem)
+
+        engine.set_config(enabled=True, interval_sec=30, typesafe_api_key="ts-key", gemini_api_key="")
+        engine._last_req_ts = 100.0
+        txt, rem = engine.get_next_call_status(now=112.4)
+        self.assertEqual(rem, 18)
+        self.assertIn("18초", txt)
+        self.assertIn("다음 탐색", txt)
+
+        # 분석 중
+        engine._in_flight = True
+        txt_busy, rem_busy = engine.get_next_call_status(now=115.0)
+        self.assertIn("분석 중", txt_busy)
+        self.assertEqual(rem_busy, 0)
+        engine._in_flight = False
+
+        # 쿨다운 완료 + 정지 대기 중
+        engine._stationary_paused = True
+        txt_wait, rem_wait = engine.get_next_call_status(now=140.0)
+        self.assertIn("이동 대기", txt_wait)
+        self.assertEqual(rem_wait, 0)
+
+    def test_quest_label_top_priority_in_prompt_and_high_confidence_bypass_blocked_filter(self) -> None:
+        """지도 위 한글 퀘스트 지명·아이콘 최우선 규칙이 프롬프트에 포함되고, prob>=0.55 고신뢰 시 blocked 페널티 예외가 동작해야 함."""
+        from ai_direction_guide import apply_blocked_direction_filter
+
+        # 1) 고신뢰(0.68 >= 0.55) 방향 W는 blocked_directions에 있어도 강제 차단되지 않고 유지
+        d, p = apply_blocked_direction_filter(
+            {"W": 0.68, "E": 0.20, "N": 0.12},
+            open_directions=["E"],
+            blocked_directions=["W", "N"],
+            allow_backtrack=False,
+        )
+        self.assertEqual(d, "W", "prob>=0.55 고신뢰 퀘스트 지명 방향은 blocked 페널티에서 예외 처리되어야 함")
+        self.assertAlmostEqual(p, 0.68, places=2)
+
+        # 2) Jev 프롬프트에 지도 위 한글 지명·퀘스트 아이콘 최우선 판독 규칙 포함 확인
+        captured = {}
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHttpResponse(
+                {
+                    "answers": {
+                        "best_direction": {
+                            "type": "choice",
+                            "choice": "W",
+                            "confidence": 0.72,
+                            "probabilities": {"W": 0.72, "E": 0.18},
+                        },
+                        "reason_category": {"type": "choice", "choice": "quest_marker", "confidence": 0.85},
+                    }
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = query_jev_direction(
+                "",
+                "MAP_B64",
+                "그렐우드",
+                api_key="ts-key",
+                active_quest="우나의 집 찾기",
+                has_stitched_map=True,
+                open_directions=["E"],
+                blocked_directions=["W"],
+            )
+        instr = captured["body"]["questions"]["best_direction"]["instructions"]
+        self.assertIn("우나의 집", instr)
+        self.assertEqual(res.direction, "W")
+
 
 if __name__ == "__main__":
     unittest.main()
