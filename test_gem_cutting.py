@@ -67,10 +67,10 @@ class TestGemCuttingOverlay(unittest.TestCase):
     def test_recommended_gems_by_level_early_vs_mid(self) -> None:
         early = get_recommended_bow_gems(10)
         early_names = [x["name"] for x in early]
-        self.assertEqual(early_names, ["번개 화살", "피뢰침", "저격수의 징표", "얼음 화살"])
+        self.assertEqual(early_names, ["번개 화살", "피뢰침", "탈출 사격", "얼음 화살"])
         self.assertTrue(all("Lv." in x["badge"] for x in early))
 
-        mid = get_recommended_bow_gems(35)
+        mid = get_recommended_bow_gems(55)
         mid_names = [x["name"] for x in mid]
         self.assertEqual(mid_names, ["얼음 화살", "저격수의 징표", "회오리 사격"])
         self.assertTrue(all("Lv." in x["badge"] for x in mid))
@@ -264,7 +264,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         self.assertIn("천둥의 전령", early_sups)
         self.assertIn("바람 무희", early_sups)
         self.assertNotIn("분산 사격", early_sups)
-        self.assertIn("Lv.31", g_early["footer_tip"])
+        self.assertIn("Lv.14", g_early["footer_tip"])
 
         g_mid = get_skill_links_guide(45)
         self.assertIn("아이스샷", g_mid["stage_label"])
@@ -275,12 +275,13 @@ class TestGemCuttingOverlay(unittest.TestCase):
         self.assertIn("냉기 조율", mid_sups)
         self.assertIn("살을 에는 서리", mid_sups)
         self.assertIn("원소 무장 I", mid_sups)
-        self.assertIn("초치명타", mid_sups)
+        self.assertIn("저격수의 징표", mid_sups)
 
         g_end = get_skill_links_guide(78)
         self.assertIn("엔드게임", g_end["stage_label"])
         self.assertTrue(any("얼음 화살" in r["skill"] for r in g_end["rows"]))
         end_sups = " ".join(" ".join(r["supports"]) for r in g_end["rows"])
+        self.assertIn("초치명타", end_sups)
         self.assertIn("연발 사격", end_sups)
         self.assertIn("바람 무희", end_sups)
 
@@ -470,14 +471,14 @@ class TestGemCuttingOverlay(unittest.TestCase):
         self.assertEqual(detect_gem_cutting_mode(dummy, (300, 80, 600, 560), subtitle_text="정신력 스킬 젬"), "spirit")
         self.assertEqual(detect_gem_cutting_mode(dummy, (300, 80, 600, 560), subtitle_text="Spirit Skill Gems"), "spirit")
 
-        # 2) 레벨별 TOP 3 추천 검증
-        early = get_recommended_spirit_gems(level=14)
+        # 2) 레벨별 TOP 3 추천 검증 (최신 1.0: Lv.1~13 번개, Lv.14+ 얼음의 전령 1순위)
+        early = get_recommended_spirit_gems(level=10)
         self.assertEqual(len(early), 3)
         self.assertIn("천둥의 전령", early[0]["name"])
         self.assertIn("바람", early[1]["name"])
         self.assertIn("얼음의 전령", early[2]["name"])
 
-        ice = get_recommended_spirit_gems(level=28)
+        ice = get_recommended_spirit_gems(level=15)
         self.assertEqual(len(ice), 3)
         self.assertIn("얼음의 전령", ice[0]["name"])
         self.assertIn("바람", ice[1]["name"])
@@ -549,6 +550,77 @@ class TestGemCuttingOverlay(unittest.TestCase):
             win._quitting = True
             win.close()
             app.processEvents()
+
+    def test_lv15_poe2_1_0_iceshot_passive_skill_spirit_and_links_alignment(self) -> None:
+        """최신 POE2 1.0 기준 Lv.14 해금 -> Lv.15에서 패시브·스킬젬·정신력젬·보조젬·스킬 링크 모두 얼음 화살 전환 구간이어야 함."""
+        from data_loader import GuideDataStore
+        from gem_cutting_overlay import get_recommended_spirit_gems
+        from gem_guide import evaluate_gem_clipboard
+
+        # 1) 패시브 단계: Lv.1~13 번개, Lv.15는 즉시 Stage 2 (얼음 화살 전환 + 번개 리스펙)
+        store = GuideDataStore()
+        st13 = store.match_passive_stage(13)
+        st15 = store.match_passive_stage(15)
+        self.assertEqual(st13["id"], "stage1_act1_2_lightning")
+        self.assertEqual(st13["level_max"], 13)
+        self.assertEqual(st15["id"], "stage2_act3_iceshot_swap")
+        self.assertEqual(st15["level_min"], 14)
+        self.assertTrue(len(st15.get("respec_remove", [])) >= 1)
+
+        # 2) 스킬 젬 가공 추천: Lv.15에서 1순위는 얼음 화살
+        bow15 = get_recommended_bow_gems(15)
+        self.assertEqual(bow15[0]["name"], "얼음 화살")
+
+        # 3) 정신력 젬 가공 추천: Lv.10 천둥의 전령 1순위, Lv.15 얼음의 전령 1순위
+        spirit10 = get_recommended_spirit_gems(10)
+        spirit15 = get_recommended_spirit_gems(15)
+        self.assertIn("천둥의 전령", spirit10[0]["name"])
+        self.assertIn("얼음의 전령", spirit15[0]["name"])
+
+        # 4) 보조 젬 추천 & G키 스킬 링크 가이드: Lv.15에서 지금 배울 수 있는 스킬만 포함, 미해금 고레벨 스킬 제외!
+        sup15 = get_recommended_support_gems(15)
+        self.assertIn("얼음 화살", sup15[0]["skill"])
+        links15 = get_skill_links_guide(15)
+        self.assertIn("얼음 화살", links15["stage_label"])
+        all_link_text = " ".join(
+            r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"]
+        )
+        for kw in ("얼음 화살", "빙결 일제 사격", "저격", "탈출 사격", "얼음의 전령", "바람 무희"):
+            self.assertIn(kw, all_link_text, f"Lv.15 스킬 링크 가이드에 {kw} 누락: {all_link_text}")
+        for locked_kw in ("전투 격분", "회오리 사격", "혼의 춤", "초치명타"):
+            self.assertNotIn(locked_kw, all_link_text, f"Lv.15 미해금 스킬({locked_kw})이 섞여 있음: {all_link_text}")
+            self.assertFalse(
+                any(locked_kw in s["name"] for s in spirit15),
+                f"Lv.15 정신력 추천에 미해금({locked_kw})이 섞여 있음",
+            )
+
+        # 5) Ctrl+C 젬 평가: Lv.15에서 얼음 화살은 즉시 교체 추천
+        res = evaluate_gem_clipboard(
+            "아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n얼음 화살\n--------\n레벨: 5\n",
+            level=15,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["verdict_kind"], "replace")
+
+        # 6) 현재 레벨 맞춤 구매 추천 장비(build_level_buy_recommendations): 장착 중 vs 구매 추천 + 미해금 고레벨 제외
+        from overlay_ui import build_level_buy_recommendations
+
+        recs_lv15 = build_level_buy_recommendations(
+            15,
+            {"bow": {"name": "과부우박 (Widowhail)"}},
+        )
+        joined15 = "\n".join(recs_lv15)
+        self.assertIn("✅ 장착 중", joined15)
+        self.assertIn("과부우박", joined15)
+        self.assertIn("🛒 지금 구매 추천", joined15)
+        self.assertIn("방랑벽", joined15)
+        self.assertNotIn("록토니얼", joined15, "Lv.15에 Lv.16+ 록토니얼의 손길이 추천되면 안 됨")
+        self.assertNotIn("전율강철", joined15, "Lv.15에 Lv.27+ 전율강철이 추천되면 안 됨")
+
+        recs_lv28 = build_level_buy_recommendations(28, {})
+        joined28 = "\n".join(recs_lv28)
+        self.assertIn("록토니얼의 손길", joined28)
+        self.assertIn("전율강철", joined28)
 
 
 if __name__ == "__main__":

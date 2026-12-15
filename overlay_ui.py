@@ -554,6 +554,46 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
             self.lbl_map.setText("사냥터에서 이동하면 미니맵이 자동으로 이어붙여집니다.")
 
 
+# 현재 레벨 기준 핵심 유니크/레벨링 구매 추천 테이블 (공식 카카오 POE2 한글 명칭)
+LEVEL_BUY_RECOMMENDATION_CATALOG: List[Dict[str, Any]] = [
+    {"name": "과부우박", "aliases": ("과부우박", "widowhail"), "slot": "활", "min_level": 1, "note": "화살통 옵션 최대 250% 증폭 · 캠페인 종결급"},
+    {"name": "금테", "aliases": ("금테", "goldrim"), "slot": "투구", "min_level": 1, "note": "모든 원소 저항 대폭 확보"},
+    {"name": "여우 그림자", "aliases": ("여우 그림자", "여우그림자", "foxshade"), "slot": "갑옷", "min_level": 1, "note": "최대 생명력 시 이동 속도 +10% · 회피"},
+    {"name": "유령의 몸서리", "aliases": ("유령의 몸서리", "유령의몸서리", "ghostwrithe"), "slot": "갑옷", "min_level": 11, "note": "생명력 50%→ES 전환 생존 갑옷"},
+    {"name": "방랑벽", "aliases": ("방랑벽", "wanderlust"), "slot": "장화", "min_level": 1, "note": "이동 속도 +20% · 감속 면역"},
+    {"name": "검은 심장", "aliases": ("검은 심장", "검은심장", "blackheart"), "slot": "반지", "min_level": 1, "note": "초반 깡딜·위협 효과 보강"},
+    {"name": "록토니얼의 손길", "aliases": ("록토니얼", "록토니얼의 손길", "loctonial"), "slot": "장갑", "min_level": 16, "note": "공격 속도 +15% · 처치 시 생명력/마나"},
+    {"name": "전율강철", "aliases": ("전율강철", "thrillsteel"), "slot": "투구", "min_level": 27, "note": "상시 맹공(공속·이속 +15%)"},
+]
+
+
+def build_level_buy_recommendations(
+    level: int,
+    equipped_items: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """현재 캐릭터 레벨(level)에서 즉시 착용 가능한 핵심 장비만 골라 장착 중 / 지금 구매 추천 목록을 반환합니다."""
+    lv = max(1, int(level or 1))
+    eq_map = equipped_items if isinstance(equipped_items, dict) else {}
+    equipped_names_blob = " ".join(
+        str(rec.get("name", "") if isinstance(rec, dict) else rec).lower()
+        for rec in eq_map.values()
+    )
+
+    lines: List[str] = []
+    for item in LEVEL_BUY_RECOMMENDATION_CATALOG:
+        min_lv = int(item["min_level"])
+        if lv < min_lv:
+            continue
+        aliases = item.get("aliases", (item["name"],))
+        is_equipped = any(str(a).lower() in equipped_names_blob for a in aliases)
+        lv_tag = f"Lv.{min_lv}+" if min_lv > 1 else "Lv.1+"
+        if is_equipped:
+            lines.append(f"✅ 장착 중 · [{item['slot']}] {item['name']} ({lv_tag})")
+        else:
+            lines.append(f"🛒 지금 구매 추천 · [{item['slot']}] {item['name']} ({lv_tag}) — {item['note']}")
+    return lines
+
+
 class Poe2OverlayWindow(QtWidgets.QWidget):
     """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
 
@@ -1442,6 +1482,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         g_hdr = QtWidgets.QLabel("📖 부위별 추천 장비 세팅 가이드라인 (데드아이 아이스샷)")
         g_hdr.setProperty("class", "SectionTitle")
         g_lay.addWidget(g_hdr)
+
+        self.lbl_level_buy_guide = QtWidgets.QLabel("")
+        self.lbl_level_buy_guide.setWordWrap(True)
+        self.lbl_level_buy_guide.setStyleSheet(
+            "background-color: #102032; border: 1px solid #2A4B6C; border-radius: 7px; "
+            "padding: 8px 10px; color: #E2E8F0; font-size: 11px; line-height: 1.45;"
+        )
+        g_lay.addWidget(self.lbl_level_buy_guide)
+        self._refresh_level_buy_guide()
 
         guide_rows = [
             (
@@ -2886,6 +2935,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.spn_sim_lv.blockSignals(False)
         self._update_build_headline()
         self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        self._refresh_level_buy_guide()
         if self.manual_stage_override is None:
             self._refresh_passive_panel()
 
@@ -3456,6 +3506,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 row.addWidget(lbl, 1)
 
             self.equipped_grid.addWidget(cell, idx // 2, idx % 2)
+        self._refresh_level_buy_guide()
+
+    def _refresh_level_buy_guide(self) -> None:
+        """장비 비교 탭의 현재 레벨 맞춤 구매 추천 목록을 갱신합니다."""
+        if not hasattr(self, "lbl_level_buy_guide"):
+            return
+        eq_map: Dict[str, Any] = self.user_state.get("equipped_items", {}) or {}
+        recs = build_level_buy_recommendations(self.current_level, eq_map)
+        header = f"<b>🛒 현재 Lv.{self.current_level} 기준 즉시 착용·구매 추천 장비</b>"
+        body = "<br>".join(recs) if recs else "현재 레벨 맞춤 추천 항목 없음"
+        self.lbl_level_buy_guide.setText(f"{header}<br>{body}")
 
     def _unregister_equipped_slot(self, slot_key: str) -> None:
         equipped_map = self.user_state.setdefault("equipped_items", {})

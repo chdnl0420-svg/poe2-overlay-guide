@@ -62,12 +62,26 @@ def get_gem_card_rel_rect(gem_name: str) -> Optional[Tuple[float, float, float, 
 def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
     """현재 캐릭터 레벨에 맞춰 「젬 가공 - 활」 창에서 하이라이트할 추천 스킬젬 목록을 반환합니다."""
     lv = max(1, int(level or 1))
-    if lv <= 30:
+    if lv <= 13:
         specs = [
             ("번개 화살", "★ 1순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
             ("피뢰침", "★ 2순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
-            ("저격수의 징표", "★ 3순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
+            ("탈출 사격", "★ 3순위 · I (Lv.1)", "#E0B05C", "#FFE28A"),
             ("얼음 화살", "⏳ V (Lv.14 해금)", "#C8A96A", "#F3DC9B"),
+        ]
+    elif lv <= 25:
+        specs = [
+            ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
+            ("얼어붙는 포화", "★ 2순위 · III (Lv.6)", "#34D399", "#75FFD6"),
+            ("저격", "★ 3순위 · III (Lv.6)", "#E0B05C", "#FFE28A"),
+            ("탈출 사격", "★ 유틸 · I (Lv.1)", "#A78BFA", "#DDD6FE"),
+        ]
+    elif lv <= 51:
+        specs = [
+            ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
+            ("저격수의 징표", "★ 2순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
+            ("얼어붙는 포화", "★ 3순위 · III (Lv.6)", "#34D399", "#75FFD6"),
+            ("연발 사격", "★ 보스 · V (Lv.14)", "#A78BFA", "#DDD6FE"),
         ]
     else:
         specs = [
@@ -96,7 +110,7 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
 def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
     """현재 캐릭터 레벨에 맞춰 「젬 가공 - 보조 젬」 창 상단에 표시할 추천 보조 젬 가이드를 반환합니다."""
     lv = max(1, int(level or 1))
-    if lv <= 30:
+    if lv <= 13:
         return [
             {
                 "skill": "번개 화살(Lv.1)",
@@ -112,12 +126,17 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
     return [
         {
             "skill": "얼음 화살(Lv.14)",
-            "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)"],
+            "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "관통 I(Lv.1)", "원소 무장 I(Lv.14)"],
             "color": "#5FD3FF",
         },
         {
+            "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
+            "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)"],
+            "color": "#FFE28A",
+        },
+        {
             "skill": "얼음의 전령(Lv.14)",
-            "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
+            "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "냉기 조율(Lv.1)"],
             "color": "#75FFD6",
         },
     ]
@@ -143,7 +162,7 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
     except Exception:
         pass
 
-    if lv <= 21:
+    if lv < 14:
         return [
             {
                 "rank": 1,
@@ -163,8 +182,62 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
             {
                 "rank": 3,
                 "name": "얼음의 전령 (Lv.14)",
-                "desc": "아이스샷 전환 시 필수 · 동결 연쇄 폭발",
+                "desc": "Lv.14 아이스샷 전환 시 최우선 · 동결 연쇄 폭발",
                 "color": "#A78BFA",
+            },
+        ]
+    if lv <= 25:
+        return [
+            {
+                "rank": 1,
+                "name": "얼음의 전령 (Lv.14)",
+                "desc": reason_by_name.get(
+                    "얼음의 전령",
+                    "1순위 · 동결 적 연쇄 폭발, 아이스샷 핵심 맵핑 전령",
+                ),
+                "color": "#5FD3FF",
+            },
+            {
+                "rank": 2,
+                "name": "바람의 무희 / 바람 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "color": "#6EE7B7",
+            },
+            {
+                "rank": 3,
+                "name": "천둥의 전령 (Lv.14)",
+                "desc": reason_by_name.get(
+                    "천둥의 전령",
+                    "감전 처치 시 번개 낙하 · 보조 맵핑",
+                ),
+                "color": "#FFE28A",
+            },
+        ]
+    if lv <= 57:
+        return [
+            {
+                "rank": 1,
+                "name": "얼음의 전령 (Lv.14)",
+                "desc": reason_by_name.get(
+                    "얼음의 전령",
+                    "1순위 · 동결 적 연쇄 폭발, 아이스샷 핵심 맵핑 전령",
+                ),
+                "color": "#5FD3FF",
+            },
+            {
+                "rank": 2,
+                "name": "바람의 무희 / 바람 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "color": "#6EE7B7",
+            },
+            {
+                "rank": 3,
+                "name": "전투 격분 (Lv.26)",
+                "desc": reason_by_name.get(
+                    "전투 격분",
+                    "동결 시 격분 충전 자동 수급 · 연발 사격 시너지",
+                ),
+                "color": "#FFE28A",
             },
         ]
     return [
@@ -179,18 +252,15 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
         },
         {
             "rank": 2,
-            "name": "바람의 무희 / 바람 무희 (Lv.14)",
-            "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
-            "color": "#6EE7B7",
+            "name": "혼의 춤 (Lv.58)",
+            "desc": reason_by_name.get("혼의 춤", "회피 비례 에너지 보호막 즉시 회복"),
+            "color": "#C4B5FD",
         },
         {
             "rank": 3,
-            "name": "천둥의 전령 (Lv.14)",
-            "desc": reason_by_name.get(
-                "천둥의 전령",
-                "감전 처치 시 번개 낙하 · 보조 맵핑",
-            ),
-            "color": "#FFE28A",
+            "name": "바람의 무희 / 바람 무희 (Lv.14)",
+            "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+            "color": "#6EE7B7",
         },
     ]
 
@@ -527,10 +597,10 @@ def detect_skills_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, i
 def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
     """현재 캐릭터 레벨에 맞춘 `G` 키 스킬 창용 「스킬별 보조 젬 연결 가이드」 데이터를 반환합니다."""
     lv = max(1, int(level or 1))
-    if lv <= 30:
+    if lv <= 13:
         return {
             "level": lv,
-            "stage_label": "Lv.1~30 · 초반 번개 구간",
+            "stage_label": "Lv.1~13 · 초반 번개 구간",
             "rows": [
                 {
                     "skill": "번개 화살(Lv.1)",
@@ -551,12 +621,44 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#75FFD6",
                 },
             ],
-            "footer_tip": "💡 Lv.31 도달 시 [번개 화살(Lv.1)] → [얼음 화살(Lv.14)] 교체!",
+            "footer_tip": "💡 Lv.14(5레벨 젬) 도달 시 [번개 화살(Lv.1)] → [얼음 화살(Lv.14)] 즉시 교체!",
+        }
+    if lv <= 25:
+        return {
+            "level": lv,
+            "stage_label": "Lv.14~25 · 얼음 화살 초반 전환 구간",
+            "rows": [
+                {
+                    "skill": "얼음 화살(Lv.14)",
+                    "role": "메인",
+                    "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "관통 I(Lv.1)", "결빙(Lv.1)"],
+                    "color": "#5FD3FF",
+                },
+                {
+                    "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
+                    "role": "보스",
+                    "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 무장 I(Lv.14)"],
+                    "color": "#FFE28A",
+                },
+                {
+                    "skill": "얼음의 전령(Lv.14)",
+                    "role": "오라",
+                    "supports": ["냉기 조율(Lv.1)", "원소 무장 I(Lv.14)", "바람 무희(Lv.14)"],
+                    "color": "#75FFD6",
+                },
+                {
+                    "skill": "탈출 사격(Lv.1)",
+                    "role": "유틸",
+                    "supports": ["결빙(Lv.1)", "효율 I(Lv.14)"],
+                    "color": "#C4B5FD",
+                },
+            ],
+            "footer_tip": "💡 지금 레벨(Lv.14~25) 즉시 장착 가능 스킬만 표시! Lv.26+ 전투 격분 해금",
         }
     if lv <= 64:
         return {
             "level": lv,
-            "stage_label": "Lv.31~64 · 아이스샷 전환 구간",
+            "stage_label": "Lv.26~64 · 아이스샷 중반 완성 구간",
             "rows": [
                 {
                     "skill": "얼음 화살(Lv.14)",
@@ -565,25 +667,25 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "저격수의 징표(Lv.22)",
+                    "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
                     "role": "보스",
-                    "supports": ["효율 I(Lv.14)", "초치명타(Lv.31)"],
+                    "supports": ["모래시계(Lv.1)", "저격수의 징표(Lv.22)", "연발 사격(Lv.22)"],
                     "color": "#FFE28A",
                 },
                 {
-                    "skill": "얼음의 전령(Lv.14)",
+                    "skill": "얼음의 전령(Lv.14) · 전투 격분(Lv.26)",
                     "role": "오라",
-                    "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
+                    "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "바람 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
-                    "skill": "회오리 사격(Lv.41)",
-                    "role": "보조",
-                    "supports": ["연쇄 I(Lv.14)", "지속시간 연장 I(Lv.14)"],
+                    "skill": "탈출 사격(Lv.1)",
+                    "role": "유틸",
+                    "supports": ["결빙(Lv.1)", "효율 I(Lv.14)"],
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타(Lv.31) 추가)",
+            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타·혼의 춤 추가)",
         }
     return {
         "level": lv,

@@ -60,15 +60,15 @@ class TestGemGuide(unittest.TestCase):
         self.assertIn("메인 공격", res["where_to_socket"])
         self.assertGreaterEqual(len(res["recommended_supports"]), 3)
 
-    def test_lv20_ice_shot_keep_for_later(self) -> None:
+    def test_lv10_ice_shot_keep_for_later(self) -> None:
         en_text = (
             "Item Class: Skill Gems\n"
             "Rarity: Gem\n"
             "Ice Shot\n"
             "--------\n"
-            "Level: 9\n"
+            "Level: 5\n"
         )
-        res = evaluate_gem_clipboard(en_text, level=20)
+        res = evaluate_gem_clipboard(en_text, level=10)
         self.assertIsNotNone(res)
         self.assertEqual(res["verdict_kind"], "keep")
         self.assertIn("나중에 사용", res["verdict_badge"])
