@@ -363,6 +363,46 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_inventory_ctrl_c_item_preserves_i_and_esc_dashboard_return(self):
+        """I로 인벤토리 열기 -> Ctrl+C 아이템 평가(switch_page=True) -> I 또는 ESC로 닫을 때 대시보드(0) 자동 복귀."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.show_item_toast = False
+            with patch.object(win, "_start_async_price_lookup"):
+                # 1) I 열기 -> Ctrl+C 아이템 평가 -> I 닫기 -> 대시보드(0) 복귀
+                win._handle_hotkey("I", poe_fg=True)
+                self.assertEqual(win.stack.currentIndex(), 2)
+                self.assertEqual(win._auto_switched_from_key, "I")
+
+                win._evaluate_and_display_item(KAKAO_RARE_BOW_GOOD, switch_page=True)
+                self.assertEqual(win.stack.currentIndex(), 2)
+                self.assertEqual(win._auto_switched_from_key, "I")
+
+                win._handle_hotkey("I", poe_fg=True)
+                self.assertEqual(win.stack.currentIndex(), 0)
+                self.assertIsNone(win._auto_switched_from_key)
+
+                # 2) I 열기 -> Ctrl+C 아이템 평가 -> ESC 닫기 -> 대시보드(0) 복귀
+                win._handle_hotkey("I", poe_fg=True)
+                self.assertEqual(win.stack.currentIndex(), 2)
+                win._evaluate_and_display_item(KAKAO_RARE_BOW_GOOD, switch_page=True)
+                self.assertEqual(win._auto_switched_from_key, "I")
+
+                win._handle_hotkey("ESC", poe_fg=True)
+                self.assertEqual(win.stack.currentIndex(), 0)
+                self.assertIsNone(win._auto_switched_from_key)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

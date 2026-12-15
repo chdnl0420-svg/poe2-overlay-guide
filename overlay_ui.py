@@ -2880,9 +2880,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self._start_async_price_lookup(ev, raw_text=text)
         if switch_page:
-            self.switch_page(2)
+            self.switch_page(2, manual=False)
+            if self._auto_switched_from_key is None and self._is_poe2_active_foreground():
+                self._auto_switched_from_key = "I"
 
-    def _evaluate_and_display_gem(self, text: str, gem_res: Dict[str, Any]) -> None:
+    def _evaluate_and_display_gem(
+        self,
+        text: str,
+        gem_res: Dict[str, Any],
+        switch_page: bool = False,
+    ) -> None:
         """젬 Ctrl+C 시 0ms로 빌드 가이드를 표시하고 백그라운드에서 공식 거래소 시세를 조회합니다."""
         cat = str(gem_res.get("gem_category", "스킬 젬"))
         gname = str(gem_res.get("gem_name", "젬"))
@@ -2942,6 +2949,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         # 3) 백그라운드 스레드에서 공식 거래소 시세 조회 시작
         self._start_async_gem_price_lookup(text, gem_res)
+        if switch_page:
+            self.switch_page(2, manual=False)
+            if self._auto_switched_from_key is None and self._is_poe2_active_foreground():
+                self._auto_switched_from_key = "I"
 
     def _start_async_gem_price_lookup(self, raw_text: str, gem_res: Dict[str, Any]) -> None:
         self._price_req_seq += 1
@@ -3217,7 +3228,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._auto_switched_from_key = "P"
         elif key == "I":
             if poe_fg:
-                if self._auto_switched_from_key == "I" and self.stack.currentIndex() == 2:
+                if self.stack.currentIndex() == 2:
                     self._auto_switched_from_key = None
                     self.switch_page(0, manual=False)
                 else:
