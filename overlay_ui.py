@@ -1133,12 +1133,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         cnav.addWidget(self.lbl_ai_nav_target)
 
         self.list_ai_quests = QtWidgets.QListWidget()
-        self.list_ai_quests.setMaximumHeight(108)
+        self.list_ai_quests.setMaximumHeight(92)
+        self.list_ai_quests.setSpacing(1)
+        self.list_ai_quests.setWordWrap(False)
+        self.list_ai_quests.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
         self.list_ai_quests.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.list_ai_quests.setStyleSheet(
             "QListWidget { background: rgba(15, 23, 42, 190); border: 1px solid #334155; border-radius: 6px; "
             "color: #E2E8F0; font-size: 11px; padding: 2px; }"
-            "QListWidget::item { padding: 3px 6px; border-radius: 4px; }"
+            "QListWidget::item { padding: 2px 6px; margin: 0px; min-height: 18px; border-radius: 4px; }"
             "QListWidget::item:selected { background: #1D4ED8; color: #FFFFFF; font-weight: bold; }"
         )
         self.list_ai_quests.itemClicked.connect(self._on_ai_quest_selected)

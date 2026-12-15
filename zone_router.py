@@ -544,18 +544,23 @@ def analyze_zone_route(
     )
 
 
+def _normalize_single_line(text: Any) -> str:
+    """줄바꿈(\r, \n) 및 연속 공백을 단일 공백으로 정규화해 깔끔한 1줄 문자열로 만듭니다."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
 def _extract_quest_title_and_objective(item: Any) -> Tuple[str, str, str]:
     """문자열 또는 dict/객체 퀘스트 항목에서 (title, objective, combined_line)을 추출합니다."""
     if isinstance(item, str):
-        s = item.strip()
+        s = _normalize_single_line(item)
         return ("", s, s)
     if isinstance(item, dict):
-        t = str(item.get("title") or "").strip()
-        o = str(item.get("objective") or "").strip()
+        t = _normalize_single_line(item.get("title") or "")
+        o = _normalize_single_line(item.get("objective") or "")
         comb = f"{t} {o}".strip() if (t and o) else (o or t)
         return (t, o, comb)
-    t = str(getattr(item, "title", "") or "").strip()
-    o = str(getattr(item, "objective", "") or "").strip()
+    t = _normalize_single_line(getattr(item, "title", "") or "")
+    o = _normalize_single_line(getattr(item, "objective", "") or "")
     comb = f"{t} {o}".strip() if (t and o) else (o or t)
     return (t, o, comb)
 
@@ -639,6 +644,7 @@ def rank_quests_for_current_zone(
             badge = "★ [이 맵 목표]"
 
         body = f"{title}: {objective}" if (title and objective and title != objective) else (objective or title or line)
+        display_text = _normalize_single_line(f"{badge} {body}")
         entry: Dict[str, Any] = {
             "key": key,
             "title": title,
@@ -648,7 +654,7 @@ def rank_quests_for_current_zone(
             "goal_type": g_type,
             "goal_target": g_target,
             "next_exit_zone": next_exit_zone,
-            "display_text": f"{badge} {body}",
+            "display_text": display_text,
             "_raw": raw_q,
         }
         ranked.append((-score, idx, entry))

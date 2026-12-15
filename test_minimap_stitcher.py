@@ -1082,6 +1082,50 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(locked_x, float(true_x), places=4, msg=f"X 정수 잠금 실패: {locked_x} != {true_x}")
         self.assertAlmostEqual(locked_y, float(true_y), places=4, msg=f"Y 정수 잠금 실패: {locked_y} != {true_y}")
 
+    def test_warp_to_unexplored_area_recovers_after_3_lost_frames_and_resumes_updating(self) -> None:
+        """순간이동 후 미탐색 영역 프레임이 3회 연속 미정합돼도 영구 동결되지 않고 기준 프레임을 재동기화해 다음 이동을 정상 추적해야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+
+        # 1) 초기 위치 패턴 A (좌상단 직사각형 + 대각선)
+        mask_a = np.zeros((384, 384), dtype=np.uint8)
+        cv2.rectangle(mask_a, (60, 60), (150, 140), 255, 3)
+        cv2.line(mask_a, (60, 140), (180, 220), 255, 3)
+
+        # 2) 순간이동 후 전혀 다른 미탐색 영역 패턴 B (우하단 원 + 십자)
+        mask_b = np.zeros((384, 384), dtype=np.uint8)
+        cv2.circle(mask_b, (250, 240), 42, 255, 3)
+        cv2.line(mask_b, (210, 240), (290, 240), 255, 3)
+        cv2.line(mask_b, (250, 200), (250, 280), 255, 3)
+
+        # 3) 패턴 B에서 캐릭터가 동쪽(+20, +10)으로 이동 -> 미니맵 패턴은 (-20, -10) 이동
+        mask_b_moved = np.zeros((384, 384), dtype=np.uint8)
+        cv2.circle(mask_b_moved, (230, 230), 42, 255, 3)
+        cv2.line(mask_b_moved, (190, 230), (270, 230), 255, 3)
+        cv2.line(mask_b_moved, (230, 190), (230, 270), 255, 3)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_a, empty_fog, False)):
+            st.update(dummy_bgr, "그렐우드")
+
+        # 미탐색 영역 패턴 B가 3회 연속 유입 (순간이동 직후)
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_b, empty_fog, False)):
+            st.update(dummy_bgr, "그렐우드")
+            st.update(dummy_bgr, "그렐우드")
+            st.update(dummy_bgr, "그렐우드")
+
+        # 4번째 프레임: 이동 발생 -> 영구 멈춤 없이 정상 갱신되어야 함!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_b_moved, empty_fog, False)):
+            dx, dy = st.update(dummy_bgr, "그렐우드")
+
+        self.assertGreater(
+            abs(dx) + abs(dy),
+            8.0,
+            f"순간이동 후 3회 미정합 뒤에도 미니맵이 영구 동결됨: dx={dx:.2f}, dy={dy:.2f}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

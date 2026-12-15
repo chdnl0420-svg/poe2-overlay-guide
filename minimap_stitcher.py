@@ -494,6 +494,7 @@ class MinimapStitcher:
         self.instance_key: str = ""
         self._prev_f32: Optional[np.ndarray] = None
         self._prev_is_tab: Optional[bool] = None
+        self._lost_streak: int = 0
         self._hann_cache: dict[Tuple[int, int], np.ndarray] = {}
         self._mode_scale: Dict[bool, float] = {True: 1.0, False: 1.0}
         self._target_dir: str = "NONE"
@@ -752,6 +753,7 @@ class MinimapStitcher:
                 )
             self._prev_f32 = None
             self._prev_is_tab = None
+            self._lost_streak = 0
             return True
         except Exception:
             return False
@@ -783,6 +785,7 @@ class MinimapStitcher:
         self.zone_name = (zone_name or "").strip()
         self._prev_f32 = None
         self._prev_is_tab = None
+        self._lost_streak = 0
         self._mode_scale = {True: 1.0, False: 1.0}
         self._target_dir = "NONE"
         self._target_conf = 0.0
@@ -1853,6 +1856,7 @@ class MinimapStitcher:
         mask: np.ndarray,
         curr_f32: Optional[np.ndarray] = None,
         corr_scale: float = 1.0,
+        min_score: float = 0.42,
     ) -> Optional[Tuple[float, float]]:
         """체크포인트/거점 워프나 빠른 이동으로 정합이 끊겼을 때 전체 canvas에서 현재 미니맵 위치를 1/4 축소 템플릿 매칭으로 재탐색합니다."""
         ys, xs = np.where(self.canvas > 0)
@@ -1888,7 +1892,7 @@ class MinimapStitcher:
 
         res = cv2.matchTemplate(roi_ds, mask_ds, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if float(max_val) < 0.62:
+        if float(max_val) < float(min_score):
             return None
 
         margin = 64.0
@@ -1978,7 +1982,16 @@ class MinimapStitcher:
 
         # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px + 저신뢰 계단 겹침 방지(response >= 0.22)
         if response < 0.22 or dist > 180.0:
-            reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc)
+            reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.42)
+            if reloc is None:
+                self._lost_streak += 1
+                if self._lost_streak >= 3:
+                    reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
+                    if reloc is None:
+                        # 미탐색 영역 워프 등으로 연속 3회 이상 미정합 시 기준 프레임을 재동기화해 영구 동결 방지
+                        self._prev_f32 = curr_f32
+                        self._lost_streak = 0
+                        return (0.0, 0.0)
             if reloc is not None:
                 rx, ry = reloc
                 actual_dx = rx - self.pos_x
@@ -1990,6 +2003,7 @@ class MinimapStitcher:
                 if can_paste_corner_mosaic:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                 self._prev_f32 = curr_f32
+                self._lost_streak = 0
                 self.trail.append((self.pos_x, self.pos_y))
                 self._mark_visited(self.pos_x, self.pos_y)
                 if len(self.trail) > 2000:
@@ -1997,6 +2011,7 @@ class MinimapStitcher:
                 self._maybe_auto_save()
                 return (actual_dx, actual_dy)
             return (0.0, 0.0)
+        self._lost_streak = 0
         if dist < 0.5:
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)

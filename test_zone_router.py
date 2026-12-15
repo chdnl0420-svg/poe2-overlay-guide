@@ -326,6 +326,51 @@ class TestZoneRouter(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_rank_quests_normalizes_multiline_and_list_ai_quests_compact(self) -> None:
+        """퀘스트 문구의 줄바꿈·연속 공백을 1줄로 정규화하고 list_ai_quests가 컴팩트 1줄 설정인지 검증."""
+        from zone_router import rank_quests_for_current_zone
+
+        quests = [
+            {
+                "title": "불길한\n  제단",
+                "objective": "의식 제단을\r\n찾아   정화하기",
+            },
+            "오검\n마을로   이동하기",
+        ]
+        ranked = rank_quests_for_current_zone("오검 농지", quests, self.zones)
+        self.assertEqual(len(ranked), 2)
+        for entry in ranked:
+            for field in ("title", "objective", "display_text"):
+                val = entry[field]
+                self.assertNotIn("\n", val)
+                self.assertNotIn("\r", val)
+                self.assertNotIn("  ", val)
+        self.assertEqual(ranked[0]["title"], "불길한 제단")
+        self.assertEqual(ranked[0]["objective"], "의식 제단을 찾아 정화하기")
+
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtCore
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            lw = win.list_ai_quests
+            self.assertEqual(lw.maximumHeight(), 92)
+            self.assertEqual(lw.spacing(), 1)
+            self.assertFalse(lw.wordWrap())
+            self.assertEqual(lw.textElideMode(), QtCore.Qt.TextElideMode.ElideRight)
+            ss = lw.styleSheet()
+            self.assertIn("padding: 2px 6px", ss)
+            self.assertIn("min-height: 18px", ss)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
