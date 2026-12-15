@@ -339,10 +339,11 @@ def extract_and_translate_dialog(
     body = {
         "contents": [
             {
+                "role": "user",
                 "parts": [
                     {"text": _TRANSLATE_PROMPT},
                     {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                ]
+                ],
             }
         ],
         "generationConfig": {
@@ -350,7 +351,12 @@ def extract_and_translate_dialog(
             "responseMimeType": "application/json",
         },
     }
-    url = f"{GEMINI_FLASH_ENDPOINT}?key={api_key}"
+    endpoint = (
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
+        if api_key.startswith("AQ.")
+        else GEMINI_FLASH_ENDPOINT
+    )
+    url = f"{endpoint}?key={api_key}"
     poster = http_post or _default_http_post
     try:
         raw_bytes = poster(url, json.dumps(body).encode("utf-8"), timeout)

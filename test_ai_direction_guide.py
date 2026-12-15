@@ -1142,6 +1142,7 @@ class TestAiDirectionGuide(unittest.TestCase):
                 model="gemini-2.5-flash",
             )
         self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_urls[0])
+        self.assertEqual(captured_bodies[0]["contents"][0].get("role"), "user")
         gen_cfg = captured_bodies[0]["generationConfig"]
         self.assertEqual(gen_cfg.get("thinkingConfig"), {"thinkingBudget": 0})
         parts = captured_bodies[0]["contents"][0]["parts"]
@@ -1292,6 +1293,89 @@ class TestAiDirectionGuide(unittest.TestCase):
             "프레이쏜",
         ):
             self.assertFalse(is_town_zone(field), f"사냥터를 마을로 오인함: {field}")
+
+    def test_arrival_hides_overlay_and_recalls_after_arrival_delay_sec_and_spinbox_widths(self) -> None:
+        """목적지 근처 도달 시 화살표 자동 숨김 + arrival_recall_sec(기본 5초) 경과 시 재호출 + 3초 경과 시 차단 + 스핀박스 폭/저장 검증."""
+        from ai_direction_guide import DEFAULT_ARRIVAL_RECALL_SEC, clamp_arrival_recall_sec
+        from minimap_stitcher import MinimapStitcher
+
+        self.assertEqual(DEFAULT_ARRIVAL_RECALL_SEC, 5)
+        self.assertEqual(clamp_arrival_recall_sec(0), 1)
+        self.assertEqual(clamp_arrival_recall_sec(99), 60)
+
+        # 1) MinimapStitcher.is_near_target 거리 판정
+        st = MinimapStitcher()
+        st._target_dir = "E"
+        st._target_conf = 0.85
+        st._target_world_pos = (st.pos_x + 50.0, st.pos_y)
+        self.assertAlmostEqual(st.get_target_distance_px(), 50.0, places=1)
+        self.assertTrue(st.is_near_target(70.0))
+        st._target_world_pos = (st.pos_x + 120.0, st.pos_y)
+        self.assertFalse(st.is_near_target(70.0))
+
+        # 2) near_target=True일 때 3초 경과 -> 차단, 5초 경과 -> interval=30초여도 즉시 재호출!
+        calls = []
+
+        def _fake_call(req, timeout=20.0):
+            calls.append(getattr(req, "full_url", str(req)))
+            return _FakeHttpResponse(
+                {
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.85},
+                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.8},
+                    }
+                }
+            )
+
+        eng = AiDirectionEngine(
+            enabled=True,
+            interval_sec=30,
+            typesafe_api_key="ts-key",
+            arrival_recall_sec=5,
+        )
+        bgr = self._make_dummy_bgr(1280, 720)
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_call):
+            eng._last_req_ts = 100.0
+            # 3초 경과 -> 차단
+            self.assertFalse(eng.request_judge(bgr, "오검 농지", near_target=True, now=103.0))
+            self.assertEqual(len(calls), 0)
+            # 5초 경과 -> 즉시 재호출 허용
+            self.assertTrue(eng.request_judge(bgr, "오검 농지", near_target=True, now=105.0))
+            self.assertTrue(eng.wait_until_idle(timeout_sec=3.0))
+            self.assertEqual(len(calls), 1)
+
+        # 3) overlay_ui: 목적지 도달 시 화살표 자동 숨김 + spin_ai_nav_arrival_delay 저장 + 3개 스핀박스 폭 >= 96px
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            self.assertGreaterEqual(win.spin_ai_nav_interval.minimumWidth(), 96)
+            self.assertGreaterEqual(win.spin_ai_nav_min_conf.minimumWidth(), 96)
+            self.assertGreaterEqual(win.spin_ai_nav_arrival_delay.minimumWidth(), 96)
+
+            with patch("overlay_ui.save_user_state") as mock_save:
+                win.spin_ai_nav_arrival_delay.setValue(8)
+                self.assertEqual(win.user_state.get("ai_nav_arrival_delay_sec"), 8)
+                self.assertEqual(win.ai_direction_engine.arrival_recall_sec, 8)
+                self.assertTrue(mock_save.called)
+
+            # 목적지 근처 도달 시 화살표 즉시 자동 숨김
+            win.ai_nav_enabled = True
+            win.ai_direction_overlay.show()
+            win.minimap_stitcher._target_dir = "E"
+            win.minimap_stitcher._target_conf = 0.85
+            win.minimap_stitcher._target_world_pos = (win.minimap_stitcher.pos_x + 30.0, win.minimap_stitcher.pos_y)
+            with patch.object(win, "_poll_ai_direction") as mock_poll:
+                win._sync_live_target_arrow()
+                self.assertFalse(win.ai_direction_overlay.isVisible(), "목적지 근처 도달 시 화살표가 자동 숨김되어야 함")
+                mock_poll.assert_called_once()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

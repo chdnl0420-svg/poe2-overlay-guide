@@ -28,12 +28,14 @@ from equipped_compare import (
 )
 from ai_direction_guide import (
     AI_NAV_PROVIDERS,
+    DEFAULT_ARRIVAL_RECALL_SEC,
     DEFAULT_MIN_CONFIDENCE_PCT,
     DIRECTION_KO_LABELS,
     JEV_DEFAULT_BUDGET_USD,
     AiDirectionEngine,
     AiDirectionOverlay,
     DirectionResult,
+    clamp_arrival_recall_sec,
     clamp_interval_sec,
     clamp_min_confidence_pct,
     format_jev_budget_summary,
@@ -594,6 +596,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         default_ai_nav = self._typesafe_env_src == "env"
         self.ai_nav_enabled: bool = bool(self.user_state.get("ai_nav_enabled", default_ai_nav))
         self.ai_nav_interval_sec: int = clamp_interval_sec(self.user_state.get("ai_nav_interval_sec", 30))
+        self.ai_nav_arrival_delay_sec: int = clamp_arrival_recall_sec(
+            self.user_state.get("ai_nav_arrival_delay_sec", DEFAULT_ARRIVAL_RECALL_SEC)
+        )
         self.ai_nav_min_confidence_pct: int = clamp_min_confidence_pct(
             self.user_state.get("ai_nav_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
         )
@@ -649,6 +654,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.skill_links_overlay = SkillLinksOverlay()
         self._skill_links_hit_streak: int = 0
         self._skill_links_miss_streak: int = 0
+        self._skills_hotkey_open: bool = False
         self.dubbing_engine = KoreanDubbingEngine(
             enabled=self.dubbing_enabled,
             api_key=self.dubbing_api_key,
@@ -675,6 +681,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             on_result=self.ai_direction_result_ready.emit,
             on_status=self.ai_direction_status_changed.emit,
             provider_mode=self.ai_nav_provider,
+            arrival_recall_sec=self.ai_nav_arrival_delay_sec,
         )
 
         self.price_quote_ready.connect(self._on_price_quote_ready)
@@ -1029,38 +1036,57 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.chk_ai_nav.toggled.connect(self._on_ai_nav_config_changed)
         nav_top.addWidget(self.chk_ai_nav, 1)
 
-        lbl_int = QtWidgets.QLabel("자동 판단 주기:")
-        lbl_int.setProperty("class", "Muted")
-        nav_top.addWidget(lbl_int)
-
-        self.spin_ai_nav_interval = QtWidgets.QSpinBox()
-        self.spin_ai_nav_interval.setRange(5, 120)
-        self.spin_ai_nav_interval.setValue(self.ai_nav_interval_sec)
-        self.spin_ai_nav_interval.setSuffix(" 초")
-        self.spin_ai_nav_interval.setFixedWidth(78)
-        self.spin_ai_nav_interval.setFixedHeight(30)
-        self.spin_ai_nav_interval.valueChanged.connect(self._on_ai_nav_config_changed)
-        nav_top.addWidget(self.spin_ai_nav_interval)
-
-        lbl_min_c = QtWidgets.QLabel("최소 확률:")
-        lbl_min_c.setProperty("class", "Muted")
-        nav_top.addWidget(lbl_min_c)
-
-        self.spin_ai_nav_min_conf = QtWidgets.QSpinBox()
-        self.spin_ai_nav_min_conf.setRange(0, 100)
-        self.spin_ai_nav_min_conf.setValue(self.ai_nav_min_confidence_pct)
-        self.spin_ai_nav_min_conf.setSuffix("%")
-        self.spin_ai_nav_min_conf.setFixedWidth(74)
-        self.spin_ai_nav_min_conf.setFixedHeight(30)
-        self.spin_ai_nav_min_conf.setToolTip("설정한 확률(%) 이상일 때만 화살표와 지도 TARGET을 표시합니다.")
-        self.spin_ai_nav_min_conf.valueChanged.connect(self._on_ai_nav_config_changed)
-        nav_top.addWidget(self.spin_ai_nav_min_conf)
-
         self.btn_ai_nav_now = QtWidgets.QPushButton("🧭 지금 방향 판단")
         self.btn_ai_nav_now.setFixedHeight(30)
         self.btn_ai_nav_now.clicked.connect(self._on_ai_nav_judge_now)
         nav_top.addWidget(self.btn_ai_nav_now)
         cnav.addLayout(nav_top)
+
+        # 숫자·단위(120초, 100%, 5초)가 ▲▼ 버튼에 잘리지 않도록 별도 설정 줄 + 최소 폭 96px 확보
+        nav_params = QtWidgets.QHBoxLayout()
+        nav_params.setSpacing(8)
+        lbl_int = QtWidgets.QLabel("자동 판단 주기:")
+        lbl_int.setProperty("class", "Muted")
+        nav_params.addWidget(lbl_int)
+
+        self.spin_ai_nav_interval = QtWidgets.QSpinBox()
+        self.spin_ai_nav_interval.setRange(5, 120)
+        self.spin_ai_nav_interval.setValue(self.ai_nav_interval_sec)
+        self.spin_ai_nav_interval.setSuffix(" 초")
+        self.spin_ai_nav_interval.setMinimumWidth(96)
+        self.spin_ai_nav_interval.setFixedHeight(30)
+        self.spin_ai_nav_interval.valueChanged.connect(self._on_ai_nav_config_changed)
+        nav_params.addWidget(self.spin_ai_nav_interval)
+
+        lbl_min_c = QtWidgets.QLabel("최소 확률:")
+        lbl_min_c.setProperty("class", "Muted")
+        nav_params.addWidget(lbl_min_c)
+
+        self.spin_ai_nav_min_conf = QtWidgets.QSpinBox()
+        self.spin_ai_nav_min_conf.setRange(0, 100)
+        self.spin_ai_nav_min_conf.setValue(self.ai_nav_min_confidence_pct)
+        self.spin_ai_nav_min_conf.setSuffix("%")
+        self.spin_ai_nav_min_conf.setMinimumWidth(96)
+        self.spin_ai_nav_min_conf.setFixedHeight(30)
+        self.spin_ai_nav_min_conf.setToolTip("설정한 확률(%) 이상일 때만 화살표와 지도 TARGET을 표시합니다.")
+        self.spin_ai_nav_min_conf.valueChanged.connect(self._on_ai_nav_config_changed)
+        nav_params.addWidget(self.spin_ai_nav_min_conf)
+
+        lbl_arr = QtWidgets.QLabel("도착 재탐색:")
+        lbl_arr.setProperty("class", "Muted")
+        nav_params.addWidget(lbl_arr)
+
+        self.spin_ai_nav_arrival_delay = QtWidgets.QSpinBox()
+        self.spin_ai_nav_arrival_delay.setRange(1, 60)
+        self.spin_ai_nav_arrival_delay.setValue(self.ai_nav_arrival_delay_sec)
+        self.spin_ai_nav_arrival_delay.setSuffix(" 초")
+        self.spin_ai_nav_arrival_delay.setMinimumWidth(96)
+        self.spin_ai_nav_arrival_delay.setFixedHeight(30)
+        self.spin_ai_nav_arrival_delay.setToolTip("목적지(◎ TARGET) 근처 도달 시 자동 재탐색 최소 딜레이(초)")
+        self.spin_ai_nav_arrival_delay.valueChanged.connect(self._on_ai_nav_config_changed)
+        nav_params.addWidget(self.spin_ai_nav_arrival_delay)
+        nav_params.addStretch(1)
+        cnav.addLayout(nav_params)
 
         nav_eng = QtWidgets.QHBoxLayout()
         nav_eng.setSpacing(8)
@@ -1967,6 +1993,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.gem_cutting_overlay.hide()
         self._skill_links_hit_streak = 0
         self._skill_links_miss_streak = 0
+        self._skills_hotkey_open = False
         if self.skill_links_overlay.isVisible():
             self.skill_links_overlay.hide()
         if self.ai_direction_overlay.isVisible():
@@ -2078,7 +2105,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self._skill_links_hit_streak = 0
             self._skill_links_miss_streak += 1
-            if self._skill_links_miss_streak >= 2 and self.skill_links_overlay.isVisible():
+            if (
+                not self._skills_hotkey_open
+                and self._skill_links_miss_streak >= 2
+                and self.skill_links_overlay.isVisible()
+            ):
                 self.skill_links_overlay.hide()
 
         # 추가 캡처 비용 0: 사냥터(마을 제외) + 패시브·젬·스킬 창 닫힘 시 2D SLAM 누적 전체 지도 갱신
@@ -2219,6 +2250,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.dubbing_api_key,
             min_confidence_pct=self.ai_nav_min_confidence_pct,
             provider_mode=self.ai_nav_provider,
+            arrival_recall_sec=self.ai_nav_arrival_delay_sec,
         )
         self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
 
@@ -2227,6 +2259,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_nav_interval_sec = clamp_interval_sec(self.spin_ai_nav_interval.value())
         if hasattr(self, "spin_ai_nav_min_conf"):
             self.ai_nav_min_confidence_pct = clamp_min_confidence_pct(self.spin_ai_nav_min_conf.value())
+        if hasattr(self, "spin_ai_nav_arrival_delay"):
+            self.ai_nav_arrival_delay_sec = clamp_arrival_recall_sec(self.spin_ai_nav_arrival_delay.value())
         if hasattr(self, "combo_ai_nav_provider"):
             self.ai_nav_provider = normalize_ai_nav_provider(
                 self.combo_ai_nav_provider.currentData(),
@@ -2237,6 +2271,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["ai_nav_enabled"] = self.ai_nav_enabled
         self.user_state["ai_nav_interval_sec"] = self.ai_nav_interval_sec
         self.user_state["ai_nav_min_confidence_pct"] = self.ai_nav_min_confidence_pct
+        self.user_state["ai_nav_arrival_delay_sec"] = self.ai_nav_arrival_delay_sec
         self.user_state["ai_nav_provider"] = self.ai_nav_provider
         self.user_state["typesafe_api_key"] = self.typesafe_api_key
         save_user_state(self.user_state)
@@ -2248,6 +2283,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.dubbing_api_key,
             min_confidence_pct=self.ai_nav_min_confidence_pct,
             provider_mode=self.ai_nav_provider,
+            arrival_recall_sec=self.ai_nav_arrival_delay_sec,
         )
         self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
         if hasattr(self, "ai_nav_timer"):
@@ -2348,8 +2384,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._refresh_jev_cost_label()
         self._apply_ai_direction_display(result)
 
-    def _sync_live_target_arrow(self) -> None:
+    def _sync_live_target_arrow(self, allow_arrival_poll: bool = True) -> None:
         """추가 API 비용 없이 현재 캐릭터 이동에 맞춰 예상 목적지(◎ TARGET) 방향으로 화살표를 실시간 회전합니다."""
+        # 목적지(◎ TARGET) 근처 도달 시 기존 화살표 즉시 자동 숨김 + 최소 딜레이 경과 후 자동 재탐색
+        if self.minimap_stitcher.is_near_target(70.0):
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+                self._on_ai_direction_status_changed("✅ 목적지 근처 도달 — 다음 방향 재탐색 대기")
+            if allow_arrival_poll and self.ai_nav_enabled:
+                self._poll_ai_direction(force=False)
+            return
         if not self.ai_direction_overlay.isVisible():
             return
         bearing = self.minimap_stitcher.get_live_target_bearing()
@@ -2386,13 +2430,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return
             if not is_town_zone(self.current_zone_name):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
-                self._sync_live_target_arrow()
+                self._sync_live_target_arrow(allow_arrival_poll=False)
             # Jev 입력용에는 show_target=False, show_start_marker=True로 호출해 이전 예측 오염을 막고 시작 입구(START)를 구분
             stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False, show_start_marker=True)
             advice = self._compute_zone_route_advice()
             self._refresh_ai_nav_target(advice=advice)
             path_info = self.minimap_stitcher.analyze_open_directions()
             exploration_ctx = self.minimap_stitcher.get_exploration_context_text()
+            near_target = self.minimap_stitcher.is_near_target(70.0)
+            if near_target and self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+                self._on_ai_direction_status_changed("✅ 목적지 근처 도달 — 다음 방향 재탐색 대기")
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
@@ -2406,6 +2454,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 open_directions=path_info["open_directions"],
                 blocked_directions=path_info["blocked_directions"],
                 exploration_context=exploration_ctx,
+                near_target=near_target,
             )
 
     def _get_prioritized_quests(self) -> List[Any]:
@@ -3512,6 +3561,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self.guide_active and self.show_passive_overlay:
                 self.toggle_passive_calibration()
         elif key == "P":
+            if self._skills_hotkey_open or self.skill_links_overlay.isVisible():
+                self._skills_hotkey_open = False
+                self.skill_links_overlay.hide()
             if self.passive_canvas.isVisible():
                 self._passive_auto_opened = False
                 self._passive_manual_open = False
@@ -3521,6 +3573,35 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.toggle_passive_canvas()
                 self.switch_page(1, manual=False)
                 self._auto_switched_from_key = "P"
+        elif key == "G":
+            if poe_fg and self.guide_active:
+                self._skills_hotkey_open = not self._skills_hotkey_open
+                if self._skills_hotkey_open:
+                    info = self._last_poe_rect
+                    if info is not None and not info.is_minimized:
+                        crect = get_client_rect_physical(int(info.hwnd)) or (
+                            info.left,
+                            info.top,
+                            info.right,
+                            info.bottom,
+                        )
+                        cw = max(300, int(crect[2] - crect[0]))
+                        ch = max(250, int(crect[3] - crect[1]))
+                        self.skill_links_overlay.set_level(self.current_level)
+                        if not self.skill_links_overlay.isVisible():
+                            self.skill_links_overlay.show()
+                        self.skill_links_overlay.sync_to_skills_panel(
+                            int(crect[0]),
+                            int(crect[1]),
+                            int(cw * 0.38),
+                            int(ch),
+                            client_rect=crect,
+                        )
+                        self.skill_links_overlay.update()
+                        if self.ai_direction_overlay.isVisible():
+                            self.ai_direction_overlay.hide()
+                else:
+                    self.skill_links_overlay.hide()
         elif key == "I":
             if poe_fg:
                 if self.stack.currentIndex() == 2:
@@ -3530,6 +3611,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     self.switch_page(2, manual=False)
                     self._auto_switched_from_key = "I"
         elif key == "ESC":
+            if self._skills_hotkey_open or self.skill_links_overlay.isVisible():
+                self._skills_hotkey_open = False
+                self.skill_links_overlay.hide()
             if self.passive_canvas.isVisible():
                 self._passive_auto_opened = False
                 self._passive_manual_open = False

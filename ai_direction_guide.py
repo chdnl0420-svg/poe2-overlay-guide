@@ -110,6 +110,9 @@ def extract_quest_panel_jpg_b64(bgr: Optional[np.ndarray], max_width: int = 384)
 DEFAULT_INTERVAL_SEC = 30
 MIN_INTERVAL_SEC = 5
 MAX_INTERVAL_SEC = 120
+DEFAULT_ARRIVAL_RECALL_SEC = 5
+MIN_ARRIVAL_RECALL_SEC = 1
+MAX_ARRIVAL_RECALL_SEC = 60
 DEFAULT_MIN_CONFIDENCE_PCT = 10
 MIN_DISPLAY_CONFIDENCE = 0.10
 MINIMAP_MOTION_THRESHOLD = 3.5
@@ -359,6 +362,15 @@ def clamp_interval_sec(value: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_INTERVAL_SEC
     return max(MIN_INTERVAL_SEC, min(MAX_INTERVAL_SEC, sec))
+
+
+def clamp_arrival_recall_sec(value: Any) -> int:
+    """목적지 근처 도달 시 자동 재탐색 최소 딜레이를 1~60초 범위로 안전하게 보정합니다 (기본 5초)."""
+    try:
+        sec = int(round(float(value)))
+    except (TypeError, ValueError):
+        return DEFAULT_ARRIVAL_RECALL_SEC
+    return max(MIN_ARRIVAL_RECALL_SEC, min(MAX_ARRIVAL_RECALL_SEC, sec))
 
 
 def clamp_min_confidence_pct(value: Any) -> int:
@@ -848,6 +860,7 @@ def query_gemini_vision_direction(
     payload: Dict[str, Any] = {
         "contents": [
             {
+                "role": "user",
                 "parts": parts,
             }
         ],
@@ -943,10 +956,12 @@ class AiDirectionEngine:
         on_result: Optional[Callable[[DirectionResult], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
         provider_mode: str = "jev",
+        arrival_recall_sec: int = DEFAULT_ARRIVAL_RECALL_SEC,
     ) -> None:
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
         self._interval_sec = clamp_interval_sec(interval_sec)
+        self._arrival_recall_sec = clamp_arrival_recall_sec(arrival_recall_sec)
         self._typesafe_api_key = (typesafe_api_key or "").strip()
         self._gemini_api_key = (gemini_api_key or "").strip()
         self._provider_mode = normalize_ai_nav_provider(provider_mode, default="jev")
@@ -1016,6 +1031,11 @@ class AiDirectionEngine:
             return self._interval_sec
 
     @property
+    def arrival_recall_sec(self) -> int:
+        with self._lock:
+            return self._arrival_recall_sec
+
+    @property
     def provider_mode(self) -> str:
         with self._lock:
             return self._provider_mode
@@ -1028,6 +1048,7 @@ class AiDirectionEngine:
         gemini_api_key: str,
         min_confidence_pct: Optional[int] = None,
         provider_mode: Optional[str] = None,
+        arrival_recall_sec: Optional[int] = None,
     ) -> None:
         with self._lock:
             self._enabled = bool(enabled)
@@ -1038,6 +1059,8 @@ class AiDirectionEngine:
                 self._min_confidence_pct = clamp_min_confidence_pct(min_confidence_pct)
             if provider_mode is not None:
                 self._provider_mode = normalize_ai_nav_provider(provider_mode, default=self._provider_mode)
+            if arrival_recall_sec is not None:
+                self._arrival_recall_sec = clamp_arrival_recall_sec(arrival_recall_sec)
             if not self._enabled:
                 self._stationary_paused = False
 
@@ -1091,14 +1114,18 @@ class AiDirectionEngine:
         open_directions: Optional[List[str]] = None,
         blocked_directions: Optional[List[str]] = None,
         exploration_context: str = "",
+        near_target: bool = False,
+        now: Optional[float] = None,
     ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
         자동 주기 호출(force=False)에서 같은 구역이고 미니맵 지형 변화가 임계값 미만이면
         API 호출을 생략하고 기존 화살표를 그대로 유지한 채 False를 반환합니다.
+        목적지 근처 도달(near_target=True) 시 arrival_recall_sec(기본 5초) 이상 경과했으면 즉시 재호출합니다.
         """
         curr_thumb = extract_minimap_thumb(bgr)
         stationary_skip = False
+        now_ts = time.monotonic() if now is None else float(now)
 
         with self._lock:
             if self._stopped or self._in_flight:
@@ -1110,8 +1137,22 @@ class AiDirectionEngine:
             ts_key, ts_src = resolve_typesafe_api_key(explicit_ts)
             if not ts_key and not gemini_key:
                 return False
+            # 목적지 근처 도달 자동 재호출: 최소 딜레이(arrival_recall_sec) 미만이면 연타 차단
+            if near_target and not force:
+                if self._last_req_ts > 0.0 and (now_ts - self._last_req_ts) < float(self._arrival_recall_sec):
+                    return False
+                self._in_flight = True
+                self._stationary_paused = False
+                self._last_req_ts = now_ts
+                self._last_search_target = format_jev_search_target(
+                    goal_type=goal_type,
+                    goal_target=goal_target,
+                    quest_hint=active_quest,
+                    zone_name=zone_name,
+                )
+                self._idle_event.clear()
             # 캐릭터 위치(미니맵) 불변 시 불필요한 API 호출 차단 + 기존 화살표 유지
-            if (
+            elif (
                 not force
                 and self._last_minimap_thumb is not None
                 and zone_name == self._last_zone_name
@@ -1123,7 +1164,7 @@ class AiDirectionEngine:
             else:
                 self._in_flight = True
                 self._stationary_paused = False
-                self._last_req_ts = time.monotonic()
+                self._last_req_ts = now_ts
                 self._last_search_target = format_jev_search_target(
                     goal_type=goal_type,
                     goal_target=goal_target,

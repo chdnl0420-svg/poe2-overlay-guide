@@ -17,6 +17,17 @@ GEMINI_FLASH_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     "gemini-2.5-flash:generateContent"
 )
+VERTEX_FLASH_ENDPOINT = (
+    "https://aiplatform.googleapis.com/v1/publishers/google/models/"
+    "gemini-2.5-flash:generateContent"
+)
+
+
+def build_gemini_quest_endpoint(api_key: str) -> str:
+    """Vertex AI Express(AQ.) 키와 Google AI Studio(AIza) 키에 맞는 Gemini 2.5 Flash 엔드포인트를 반환합니다."""
+    clean_key = str(api_key or "").strip()
+    base = VERTEX_FLASH_ENDPOINT if clean_key.startswith("AQ.") else GEMINI_FLASH_ENDPOINT
+    return f"{base}?key={clean_key}"
 
 _QUEST_OCR_PROMPT = (
     "이 이미지는 패스 오브 엑자일 2(Path of Exile 2) 게임 화면의 우측 퀘스트 추적창입니다.\n"
@@ -96,18 +107,20 @@ def extract_active_quests(
     body = {
         "contents": [
             {
+                "role": "user",
                 "parts": [
                     {"text": _QUEST_OCR_PROMPT},
                     {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                ]
+                ],
             }
         ],
         "generationConfig": {
             "temperature": 0.1,
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
-    url = f"{GEMINI_FLASH_ENDPOINT}?key={api_key}"
+    url = build_gemini_quest_endpoint(api_key)
     poster = http_post or _default_http_post
     try:
         raw_bytes = poster(url, json.dumps(body).encode("utf-8"), timeout)

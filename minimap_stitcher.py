@@ -1190,6 +1190,18 @@ class MinimapStitcher:
             return self._target_world_pos
         return self._compute_frontier_target()
 
+    def get_target_distance_px(self) -> Optional[float]:
+        """현재 캐릭터 위치에서 고정된 예상 목적지(◎ TARGET)까지의 거리(px)를 반환합니다."""
+        tgt = self.compute_predicted_target()
+        if tgt is None:
+            return None
+        return float(math.hypot(float(tgt[0]) - self.pos_x, float(tgt[1]) - self.pos_y))
+
+    def is_near_target(self, radius_px: float = 70.0) -> bool:
+        """현재 캐릭터가 예상 목적지(◎ TARGET) 반경(기본 70px) 이내에 도달했는지 반환합니다."""
+        dist = self.get_target_distance_px()
+        return dist is not None and dist <= float(radius_px)
+
     def _mark_visited(self, x: float, y: float) -> None:
         """내부 전용 방문 히트맵(반경 36px)을 갱신하고 최초 스티칭 위치를 START로 기록합니다."""
         ix = max(0, min(self.canvas_size - 1, int(round(x))))

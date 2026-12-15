@@ -28,6 +28,7 @@ VK_F8 = 0x77
 VK_F9 = 0x78
 VK_P = 0x50
 VK_I = 0x49
+VK_G = 0x47
 VK_ESCAPE = 0x1B
 VK_MENU = 0x12  # Alt key
 
@@ -581,6 +582,7 @@ class SafeGlobalHotkeyPoller:
             "F9": VK_F9,
             "P": VK_P,
             "I": VK_I,
+            "G": VK_G,
             "ESC": VK_ESCAPE,
         }
         self._prev_down: Dict[str, bool] = {name: False for name in self.vk_codes}

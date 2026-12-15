@@ -501,6 +501,55 @@ class TestGemCuttingOverlay(unittest.TestCase):
             ov.close()
             app.processEvents()
 
+    def test_g_hotkey_immediately_toggles_skill_links_overlay_and_protects_from_vision_miss(self) -> None:
+        """SafeGlobalHotkeyPoller에 G 키 포함 + POE2 포그라운드 G 키 토글 시 SkillLinksOverlay 즉시 표시/ESC 닫힘 검증."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest.mock import patch
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import SafeGlobalHotkeyPoller, VK_G, WindowRectInfo
+
+        poller = SafeGlobalHotkeyPoller()
+        self.assertEqual(poller.vk_codes.get("G"), VK_G)
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+            with patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)):
+                win._handle_hotkey("G", poe_fg=True)
+                self.assertTrue(win._skills_hotkey_open)
+                self.assertTrue(win.skill_links_overlay.isVisible(), "G 키 입력 시 SkillLinksOverlay가 즉시 표시되어야 함")
+
+                # 다시 G 키 -> 즉시 닫힘
+                win._handle_hotkey("G", poe_fg=True)
+                self.assertFalse(win._skills_hotkey_open)
+                self.assertFalse(win.skill_links_overlay.isVisible())
+
+                # 다시 G 키로 연 뒤 ESC 키 -> 즉시 닫힘
+                win._handle_hotkey("G", poe_fg=True)
+                self.assertTrue(win.skill_links_overlay.isVisible())
+                win._handle_hotkey("ESC", poe_fg=True)
+                self.assertFalse(win._skills_hotkey_open)
+                self.assertFalse(win.skill_links_overlay.isVisible())
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -252,6 +252,75 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_vertex_aq_key_uses_aiplatform_and_role_user_for_quest_and_npc_dubber(self) -> None:
+        """AQ. Vertex AI Express 키 전달 시 quest_tracker_ocr과 npc_dialog_dubber가 aiplatform.googleapis.com 및 role='user'를 사용해야 함."""
+        import json
+        import numpy as np
+        from quest_tracker_ocr import build_gemini_quest_endpoint, extract_active_quests
+        from npc_dialog_dubber import extract_and_translate_dialog
+
+        # 1) build_gemini_quest_endpoint 분기 확인
+        self.assertIn(
+            "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=AQ.TestVertexKey",
+            build_gemini_quest_endpoint("AQ.TestVertexKey"),
+        )
+        self.assertIn(
+            "generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaTestStudioKey",
+            build_gemini_quest_endpoint("AIzaTestStudioKey"),
+        )
+
+        # 2) extract_active_quests: AQ. 키 -> aiplatform URL + role='user' + thinkingBudget=0
+        crop = np.full((120, 240, 3), 24, dtype=np.uint8)
+        captured_q = {}
+
+        def _fake_q_post(url: str, payload: bytes, timeout: float) -> bytes:
+            captured_q["url"] = url
+            captured_q["body"] = json.loads(payload.decode("utf-8"))
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": '[{"title": "불길한 제단", "objective": "의식 제단을 찾아 정화하기"}]'}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+        res_q = extract_active_quests(crop, "AQ.TestVertexKey", http_post=_fake_q_post)
+        self.assertEqual(len(res_q), 1)
+        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_q["url"])
+        self.assertEqual(captured_q["body"]["contents"][0].get("role"), "user")
+        self.assertEqual(captured_q["body"]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
+
+        # 3) npc_dialog_dubber.extract_and_translate_dialog: AQ. 키 -> aiplatform URL + role='user'
+        captured_npc = {}
+
+        def _fake_npc_post(url: str, payload: bytes, timeout: float) -> bytes:
+            captured_npc["url"] = url
+            captured_npc["body"] = json.loads(payload.decode("utf-8"))
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": '{"speaker": "바릭", "korean_text": "어서 오게, 유배자."}'}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+        res_npc = extract_and_translate_dialog(crop, "AQ.TestVertexKey", http_post=_fake_npc_post)
+        self.assertEqual(res_npc, ("바릭", "어서 오게, 유배자."))
+        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_npc["url"])
+        self.assertEqual(captured_npc["body"]["contents"][0].get("role"), "user")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
