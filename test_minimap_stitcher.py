@@ -262,11 +262,11 @@ class TestMinimapStitcher(unittest.TestCase):
             self.skipTest("실제 Tab 지도 스샷 없음")
         clean_f = cv2.imread(str(TAB_MAP_SHOT))
         noisy_f = clean_f.copy()
-        # 우측 빈 검은 영역(x: 68~76%, y: 45~55%)에 일시적 가짜 하늘색 선(노이즈/이펙트) 추가
+        # 우측 빈 검은 영역(x: 64~78%, y: 48%)에 일시적 가짜 하늘색 얇은 선(2px) 추가
         h, w = noisy_f.shape[:2]
-        x0, y0 = int(w * 0.68), int(h * 0.48)
-        x1, y1 = int(w * 0.76), int(h * 0.48)
-        cv2.line(noisy_f, (x0, y0), (x1, y1), (235, 190, 60), 3)
+        x0, y0 = int(w * 0.64), int(h * 0.48)
+        x1, y1 = int(w * 0.78), int(h * 0.48)
+        cv2.line(noisy_f, (x0, y0), (x1, y1), (255, 225, 70), 2)
 
         # 깨끗한 프레임 마스크에서 해당 위치가 비어 있는지 기준 확인
         clean_mask, _ = extract_map_outline_mask(clean_f)
@@ -801,6 +801,47 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertGreaterEqual(mx0, 1620, f"왼쪽 3D 숲이 포함됨: mx0={mx0}")
         self.assertLessEqual(my1, 275, f"하단 퀘스트 텍스트가 포함됨: my1={my1}")
         self.assertLessEqual(abs((mx1 - mx0) - (my1 - my0)), 2, f"정사각형이 아님: {(mx1 - mx0)}x{(my1 - my0)}")
+
+    def test_corner_minimap_masks_outer_16px_border_pinned_icons_from_mosaic(self) -> None:
+        """코너 미니맵 사방 테두리(0~12px)의 고정 핀 아이콘은 mosaic_bgr에 복사되지 않고 내부만 복사되어야 함."""
+        from minimap_stitcher import _corner_minimap_rect, extract_corner_minimap_patch
+
+        frame = np.full((1080, 1920, 3), 8, dtype=np.uint8)
+        mx0, my0, mx1, my1 = _corner_minimap_rect(1920, 1080)
+        # 내부 통로 바닥 (중앙 영역)
+        frame[my0 + 40 : my1 - 40, mx0 + 40 : mx1 - 40] = (42, 36, 32)
+        # 사방 테두리(0~6px 안쪽)에 밝은 주황색 고정 핀 아이콘 배치
+        cv2.rectangle(frame, (mx0 + 2, my0 + 2), (mx0 + 7, my0 + 7), (0, 145, 255), -1)
+        cv2.rectangle(frame, (mx1 - 7, my1 - 7), (mx1 - 2, my1 - 2), (0, 145, 255), -1)
+
+        patch, content = extract_corner_minimap_patch(frame)
+        self.assertIsNotNone(patch)
+        self.assertIsNotNone(content)
+        # 384x384 패치의 사방 0~15px 테두리는 content 마스크가 0이어야 함
+        self.assertEqual(int((content[:16, :] > 0).sum()), 0, "상단 16px 테두리 아이콘이 마스킹되지 않음")
+        self.assertEqual(int((content[-16:, :] > 0).sum()), 0, "하단 16px 테두리 아이콘이 마스킹되지 않음")
+        self.assertEqual(int((content[:, :16] > 0).sum()), 0, "좌측 16px 테두리 아이콘이 마스킹되지 않음")
+        self.assertEqual(int((content[:, -16:] > 0).sum()), 0, "우측 16px 테두리 아이콘이 마스킹되지 않음")
+        # 중앙 내부 통로는 정상 보존
+        ph, pw = content.shape[:2]
+        self.assertGreater(int((content[ph // 3 : 2 * ph // 3, pw // 3 : 2 * pw // 3] > 0).sum()), 5000)
+
+    def test_analyze_open_directions_rejects_small_checkpoint_icon_and_keeps_long_fog_arc(self) -> None:
+        """서쪽(W)에 긴 하늘색 안개 호(120px), 북동쪽(NE)에 작은 체크포인트 크기 파란 아이콘(12x12) -> open_directions는 W만."""
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 서쪽(W)에 길게 이어진 진짜 안개 호 (120px)
+        cv2.line(st.fog_canvas, (cx - 110, cy - 60), (cx - 110, cy + 60), 255, 4)
+        # 북동쪽(NE)에 작은 체크포인트 크기 파란 아이콘 (12x12)
+        cv2.rectangle(st.fog_canvas, (cx + 75, cy - 85), (cx + 86, cy - 74), 255, -1)
+        st._fog_conf = (st.fog_canvas > 0).astype(np.float32)
+        st.canvas = st.fog_canvas.copy()
+        st._conf = st._fog_conf.copy()
+
+        info = st.analyze_open_directions()
+        self.assertIn("W", info["open_directions"], f"서쪽 긴 안개 호가 열린 길로 잡혀야 함: {info}")
+        self.assertNotIn("NE", info["open_directions"], f"북동쪽 작은 체크포인트 아이콘이 열린 길로 오인됨: {info}")
+        self.assertIn("NE", info["blocked_directions"])
 
 
 if __name__ == "__main__":

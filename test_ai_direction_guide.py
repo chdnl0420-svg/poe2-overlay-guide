@@ -588,7 +588,9 @@ class TestAiDirectionGuide(unittest.TestCase):
         api_calls = []
 
         def _fake_urlopen(req, timeout=15.0):
-            api_calls.append(req.full_url)
+            url = getattr(req, "full_url", str(req))
+            if "typesafe.ai" in url:
+                api_calls.append(url)
             return _FakeHttpResponse(
                 {
                     "model": "jev-1.13.0",

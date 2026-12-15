@@ -190,6 +190,35 @@ def _resize_and_denoise_mask(raw_mask: np.ndarray, target_size: Tuple[int, int])
     return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
 
+def _filter_long_fog_arcs(
+    fog_mask: np.ndarray,
+    min_span: int = 22,
+    min_arc: float = 36.0,
+) -> np.ndarray:
+    """체크포인트·거점 같은 작은 파란 아이콘을 제외하고 길게 이어진 하늘색 안개 호만 남깁니다."""
+    if fog_mask is None or fog_mask.size == 0 or int((fog_mask > 0).sum()) == 0:
+        return fog_mask
+    # 나무·아이콘으로 2~3px 끊긴 긴 안개 호가 파편으로 오인되지 않도록 측정용 클로징 후 원본 마스크와 교집합
+    bridged = cv2.morphologyEx(fog_mask, cv2.MORPH_CLOSE, _LINE_CLOSE_KERNEL)
+    contours, _ = cv2.findContours(bridged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return np.zeros_like(fog_mask)
+    out = np.zeros_like(fog_mask)
+    for cnt in contours:
+        _, _, bw, bh = cv2.boundingRect(cnt)
+        span = max(bw, bh)
+        if span >= min_span:
+            cv2.drawContours(out, [cnt], -1, 255, thickness=cv2.FILLED)
+            continue
+        # 얇은 호(fill_ratio < 0.45)이면서 둘레/길이가 충분한 경우만 보존 (작고 꽉 찬 체크포인트 아이콘 차단)
+        arc_len = float(cv2.arcLength(cnt, False))
+        area = float(cv2.contourArea(cnt))
+        fill_ratio = area / float(max(1, bw * bh))
+        if arc_len >= min_arc and fill_ratio < 0.45:
+            cv2.drawContours(out, [cnt], -1, 255, thickness=cv2.FILLED)
+    return cv2.bitwise_and(fog_mask, out)
+
+
 def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, bool]:
     """POE2 화면에서 (연보라 벽선 wall_mask, 하늘색 안개선 fog_mask, is_tab_map)을 분리 추출합니다."""
     empty_corner = np.zeros((CORNER_MASK_SIZE[1], CORNER_MASK_SIZE[0]), dtype=np.uint8)
@@ -230,7 +259,7 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
 
     if center_px >= min_tab_px:
         w_res = _resize_and_denoise_mask(wall_raw, TAB_MASK_SIZE)
-        f_res = _resize_and_denoise_mask(fog_raw, TAB_MASK_SIZE)
+        f_res = _filter_long_fog_arcs(_resize_and_denoise_mask(fog_raw, TAB_MASK_SIZE))
         w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
         return w_res, f_res, True
 
@@ -239,7 +268,7 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     corner_crop = bgr[my0:my1, mx0:mx1]
     cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
     w_res = _resize_and_denoise_mask(cw_raw, CORNER_MASK_SIZE)
-    f_res = _resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE)
+    f_res = _filter_long_fog_arcs(_resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE))
     w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
     return w_res, f_res, False
 
@@ -306,11 +335,12 @@ def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np
     max_ch = patch.max(axis=2)
     content = (max_ch >= 18).astype(np.uint8) * 255
     content = cv2.morphologyEx(content, cv2.MORPH_OPEN, _TIGHT_GUARD_KERNEL)
-    # UI 테두리 직선 유입 차단 (바깥 6px 제외)
-    content[:6, :] = 0
-    content[-6:, :] = 0
-    content[:, :6] = 0
-    content[:, -6:] = 0
+    # UI 테두리 직선 및 미니맵 경계에 핀 고정된 퀘스트/문 아이콘 잔상 차단 (사방 16px / 6% 여백 제외)
+    border = max(16, int(round(min(ph, pw) * 0.06)))
+    content[:border, :] = 0
+    content[-border:, :] = 0
+    content[:, :border] = 0
+    content[:, -border:] = 0
     return patch, content
 
 
@@ -962,39 +992,47 @@ class MinimapStitcher:
         }
         all_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
-        # 1순위: POE2 실제 하늘색 미탐색 안개선(fog_canvas)이 있으면 안개선이 있는 방향 = 100% 열린 길!
+        # 1순위: POE2 실제 하늘색 미탐색 안개선(fog_canvas)에서 체크포인트 등 작은 아이콘을 걸러낸 뒤 긴 안개 호 기준 판별
         fy_raw, fx_raw = np.where(self.fog_canvas > 0)
         if len(fx_raw) >= 15:
-            sector_fog: Dict[str, List[Tuple[float, float]]] = {d: [] for d in all_8}
-            for px_f, py_f in zip(fx_raw, fy_raw):
-                d8 = _vector_to_8dir(float(px_f - self.pos_x), float(py_f - self.pos_y))
-                sector_fog[d8].append((float(px_f), float(py_f)))
+            x0_f, x1_f = int(fx_raw.min()), int(fx_raw.max()) + 1
+            y0_f, y1_f = int(fy_raw.min()), int(fy_raw.max()) + 1
+            fog_roi = _filter_long_fog_arcs(self.fog_canvas[y0_f:y1_f, x0_f:x1_f])
+            fy_clean, fx_clean = np.where(fog_roi > 0)
+            if len(fx_clean) >= 15:
+                sector_fog: Dict[str, List[Tuple[float, float]]] = {d: [] for d in all_8}
+                for px_f, py_f in zip(fx_clean + x0_f, fy_clean + y0_f):
+                    d8 = _vector_to_8dir(float(px_f - self.pos_x), float(py_f - self.pos_y))
+                    sector_fog[d8].append((float(px_f), float(py_f)))
 
-            open_dirs: List[str] = []
-            blocked_dirs: List[str] = []
-            frontier_points: Dict[str, Tuple[float, float]] = {}
-            for d in all_8:
-                pts = sector_fog[d]
-                if len(pts) >= 6:
-                    open_dirs.append(d)
-                    arr = np.asarray(pts, dtype=np.float64)
-                    wx = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 0]))))
-                    wy = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 1]))))
-                    frontier_points[d] = (wx, wy)
-                else:
-                    blocked_dirs.append(d)
+                max_sector_px = max((len(v) for v in sector_fog.values()), default=0)
+                min_sector_px = max(25, int(round(max_sector_px * 0.12)))
 
-            parts: List[str] = []
-            if open_dirs:
-                parts.append(f"열린 길: {'·'.join(open_dirs)}")
-            if blocked_dirs:
-                parts.append(f"막힌 길: {'·'.join(blocked_dirs)}")
-            return {
-                "open_directions": open_dirs,
-                "blocked_directions": blocked_dirs,
-                "frontier_points": frontier_points,
-                "summary_ko": " | ".join(parts),
-            }
+                open_dirs: List[str] = []
+                blocked_dirs: List[str] = []
+                frontier_points: Dict[str, Tuple[float, float]] = {}
+                for d in all_8:
+                    pts = sector_fog[d]
+                    if len(pts) >= min_sector_px:
+                        open_dirs.append(d)
+                        arr = np.asarray(pts, dtype=np.float64)
+                        wx = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 0]))))
+                        wy = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 1]))))
+                        frontier_points[d] = (wx, wy)
+                    else:
+                        blocked_dirs.append(d)
+
+                if open_dirs:
+                    parts: List[str] = []
+                    parts.append(f"열린 길: {'·'.join(open_dirs)}")
+                    if blocked_dirs:
+                        parts.append(f"막힌 길: {'·'.join(blocked_dirs)}")
+                    return {
+                        "open_directions": open_dirs,
+                        "blocked_directions": blocked_dirs,
+                        "frontier_points": frontier_points,
+                        "summary_ko": " | ".join(parts),
+                    }
 
         # 2순위(폴백): 안개선 없는 벽 전용 지도 -> 2D Flood-Fill로 열린 프론티어 계산
         ys, xs = np.where(self.canvas > 0)
