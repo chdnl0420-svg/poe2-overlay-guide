@@ -996,6 +996,63 @@ class TestMinimapStitcher(unittest.TestCase):
             f"체크포인트 워프 후 B({bx},{by})로 재동기화되지 않음: pos=({st.pos_x:.1f},{st.pos_y:.1f}), err={err:.1f}",
         )
 
+    def test_detect_orange_doors_distinguishes_start_entrance_vs_new_exit(self) -> None:
+        """모자이크 위 주황색 구역 문 아이콘을 감지하고 START 110px 이내 시작 입구와 새 출구를 구분해야 함."""
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        st.start_x, st.start_y = float(cx - 200), float(cy)
+        st._start_recorded = True
+        st.mosaic_priority[cy - 260 : cy + 260, cx - 260 : cx + 260] = 2
+        st.mosaic_bgr[cy - 260 : cy + 260, cx - 260 : cx + 260] = (32, 28, 26)
+        # 1) 시작점 근처(30px) 주황색 문 아이콘 (10x12 = 120px) -> is_near_start=True
+        cv2.rectangle(st.mosaic_bgr, (cx - 175, cy - 6), (cx - 165, cy + 6), (0, 140, 255), -1)
+        # 2) 동쪽 멀리(200px, 시작점에서 400px) 새 출구 주황색 문 아이콘 -> is_near_start=False
+        cv2.rectangle(st.mosaic_bgr, (cx + 195, cy - 6), (cx + 205, cy + 6), (0, 140, 255), -1)
+
+        doors = st.detect_orange_doors_on_mosaic()
+        self.assertEqual(len(doors), 2, f"주황색 문 2개가 감지되어야 함: {doors}")
+        new_doors = [d for d in doors if not d[4]]
+        start_doors = [d for d in doors if d[4]]
+        self.assertEqual(len(new_doors), 1)
+        self.assertEqual(len(start_doors), 1)
+        self.assertEqual(new_doors[0][2], "E")
+        self.assertEqual(start_doors[0][2], "W")
+
+        ctx = st.get_exploration_context_text()
+        self.assertIn("START", ctx)
+        self.assertIn("E", ctx)
+
+    def test_walkable_path_bfs_routes_around_wall_and_live_bearing_uses_it(self) -> None:
+        """직선 동쪽(E)이 세로 벽으로 막혀 있고 남쪽(S) 우회 통로가 열려 있을 때 BFS가 남쪽(S/SE) 우회 각도를 반환해야 함."""
+        import math
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 탐색된 보행 가능 영역 (400x400)
+        st.mosaic_priority[cy - 200 : cy + 200, cx - 200 : cx + 200] = 2
+        st.mosaic_bgr[cy - 200 : cy + 200, cx - 200 : cx + 200] = (35, 32, 30)
+        # 동쪽 40px 앞에 세로 벽(y: cy-180 .. cy+90) 설치 -> 남쪽(y > cy+90)으로만 돌아갈 수 있음!
+        cv2.line(st.wall_canvas, (cx + 40, cy - 180), (cx + 40, cy + 90), 255, 8)
+        st.canvas = st.wall_canvas.copy()
+        st._conf = (st.wall_canvas > 0).astype(np.float32) * 3.0
+
+        # 목표는 벽 너머 동쪽(cx+140, cy)
+        bearing = st.compute_walkable_path_bearing(float(cx + 140), float(cy))
+        self.assertIsNotNone(bearing)
+        # 남쪽(90°) ~ 남동쪽(45~135°) 방향이어야 하며 직선 동쪽(0°)이 아님
+        self.assertGreaterEqual(bearing, 30.0, f"벽을 뚫고 동쪽(0°)으로 가면 안 됨: bearing={bearing:.1f}")
+        self.assertLessEqual(bearing, 150.0, f"남쪽 우회 방향이어야 함: bearing={bearing:.1f}")
+
+        # get_live_target_bearing도 벽이 막고 있을 때 BFS 우회 각도를 사용해야 함
+        st._target_dir = "E"
+        st._target_conf = 0.85
+        st._target_world_pos = (float(cx + 140), float(cy))
+        live = st.get_live_target_bearing()
+        self.assertIsNotNone(live)
+        live_ang = live[0] % 360.0
+        self.assertGreaterEqual(live_ang, 30.0, f"get_live_target_bearing이 벽 우회 BFS 각도를 쓰지 않음: {live_ang:.1f}")
+        self.assertLessEqual(live_ang, 150.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

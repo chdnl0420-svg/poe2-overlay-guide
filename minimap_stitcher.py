@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import os
@@ -481,6 +482,11 @@ class MinimapStitcher:
         self.mosaic_priority: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.pos_x: float = self.canvas_size * 0.5
         self.pos_y: float = self.canvas_size * 0.5
+        self.start_x: float = self.canvas_size * 0.5
+        self.start_y: float = self.canvas_size * 0.5
+        self._start_recorded: bool = False
+        # 내부 전용 방문 히트맵 (사용자 화면에는 그리지 않고 BFS 보행 가능 영역·컨텍스트 계산에만 사용)
+        self.visited_mask: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.trail: List[Tuple[float, float]] = []
         self.portals: List[Tuple[float, float]] = []
         self._portal_candidates: List[Tuple[float, float, int]] = []
@@ -592,6 +598,8 @@ class MinimapStitcher:
                     mosaic_bgr=self.mosaic_bgr,
                     mosaic_priority=self.mosaic_priority,
                     pos=np.array([self.pos_x, self.pos_y], dtype=np.float64),
+                    start_pos=np.array([self.start_x, self.start_y], dtype=np.float64),
+                    visited_mask=self.visited_mask,
                     trail=trail_arr,
                     portals=portals_arr,
                     zone_name=np.array(self.zone_name),
@@ -692,6 +700,17 @@ class MinimapStitcher:
                     if "target_world_pos" in data.files
                     else np.zeros((0,), dtype=np.float64)
                 )
+                start_pos_arr = (
+                    np.asarray(data["start_pos"], dtype=np.float64).reshape(-1)
+                    if "start_pos" in data.files
+                    else np.zeros((0,), dtype=np.float64)
+                )
+                if "visited_mask" in data.files:
+                    v_mask = np.asarray(data["visited_mask"], dtype=np.uint8)
+                    if v_mask.shape != (self.canvas_size, self.canvas_size):
+                        v_mask = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
+                else:
+                    v_mask = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
 
             self._conf = np.clip(conf, 0.0, 1.0).astype(np.float32)
             self.wall_canvas = (self._conf >= 0.45).astype(np.uint8) * 255
@@ -703,6 +722,20 @@ class MinimapStitcher:
             self.pos_x = float(max(0.0, min(self.canvas_size - 1.0, pos[0])))
             self.pos_y = float(max(0.0, min(self.canvas_size - 1.0, pos[1])))
             self.trail = [(float(x), float(y)) for x, y in trail_arr]
+            if start_pos_arr.size >= 2:
+                self.start_x = float(max(0.0, min(self.canvas_size - 1.0, start_pos_arr[0])))
+                self.start_y = float(max(0.0, min(self.canvas_size - 1.0, start_pos_arr[1])))
+                self._start_recorded = True
+            elif self.trail:
+                self.start_x, self.start_y = self.trail[0]
+                self._start_recorded = True
+            else:
+                self.start_x, self.start_y = self.pos_x, self.pos_y
+                self._start_recorded = False
+            self.visited_mask = v_mask
+            if int((self.visited_mask > 0).sum()) == 0 and self.trail:
+                for tx_v, ty_v in self.trail:
+                    cv2.circle(self.visited_mask, (int(round(tx_v)), int(round(ty_v))), 36, 255, -1)
             self.portals = [(float(x), float(y)) for x, y in portals_arr][:20]
             self.zone_name = zone_name.strip()
             if inst_key.strip():
@@ -740,6 +773,10 @@ class MinimapStitcher:
         self.mosaic_priority.fill(0)
         self.pos_x = self.canvas_size * 0.5
         self.pos_y = self.canvas_size * 0.5
+        self.start_x = self.canvas_size * 0.5
+        self.start_y = self.canvas_size * 0.5
+        self._start_recorded = False
+        self.visited_mask.fill(0)
         self.trail.clear()
         self.portals.clear()
         self._portal_candidates.clear()
@@ -1153,6 +1190,226 @@ class MinimapStitcher:
             return self._target_world_pos
         return self._compute_frontier_target()
 
+    def _mark_visited(self, x: float, y: float) -> None:
+        """내부 전용 방문 히트맵(반경 36px)을 갱신하고 최초 스티칭 위치를 START로 기록합니다."""
+        ix = max(0, min(self.canvas_size - 1, int(round(x))))
+        iy = max(0, min(self.canvas_size - 1, int(round(y))))
+        cv2.circle(self.visited_mask, (ix, iy), 36, 255, -1)
+        if not self._start_recorded:
+            self.start_x = float(x)
+            self.start_y = float(y)
+            self._start_recorded = True
+
+    def detect_orange_doors_on_mosaic(self) -> List[Tuple[float, float, str, float, bool]]:
+        """누적 모자이크(self.mosaic_bgr)에서 주황색 구역 문 아이콘을 검출해 (cx, cy, dir8, dist_px, is_near_start) 목록을 반환합니다."""
+        ys, xs = np.where(self.mosaic_priority > 0)
+        if len(xs) < 20:
+            return []
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        roi_bgr = self.mosaic_bgr[y0:y1, x0:x1]
+        roi_prio = self.mosaic_priority[y0:y1, x0:x1] > 0
+
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        orange = (
+            (hsv[:, :, 0] >= 8)
+            & (hsv[:, :, 0] <= 24)
+            & (hsv[:, :, 1] >= 140)
+            & (hsv[:, :, 2] >= 150)
+            & roi_prio
+        ).astype(np.uint8) * 255
+
+        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(orange, connectivity=8)
+        doors: List[Tuple[float, float, str, float, bool]] = []
+        for i in range(1, num_labels):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < 18 or area > 450:
+                continue
+            cx = float(x0) + float(centroids[i][0])
+            cy = float(y0) + float(centroids[i][1])
+            dx = cx - self.pos_x
+            dy = cy - self.pos_y
+            dist_px = math.hypot(dx, dy)
+            bearing = _vector_to_8dir(dx, dy) if dist_px >= 1.0 else "N"
+            is_near_start = math.hypot(cx - self.start_x, cy - self.start_y) <= 110.0
+            doors.append((cx, cy, bearing, dist_px, is_near_start))
+
+        doors.sort(key=lambda item: (item[4], item[3]))
+        return doors
+
+    def get_exploration_context_text(self) -> str:
+        """시작 입구(START), 주황색 구역 입구(새 출구 vs 시작 입구), 8방향 미탐색 안개량 상위를 1~2줄 한국어로 요약합니다."""
+        parts: List[str] = []
+        sdx = self.start_x - self.pos_x
+        sdy = self.start_y - self.pos_y
+        sdist = math.hypot(sdx, sdy)
+        if sdist >= 25.0:
+            parts.append(f"시작 입구(START): {_vector_to_8dir(sdx, sdy)}({int(round(sdist))}px)")
+        else:
+            parts.append("시작 입구(START): 현재 위치 근처")
+
+        doors = self.detect_orange_doors_on_mosaic()
+        new_doors = [d for d in doors if not d[4]]
+        start_doors = [d for d in doors if d[4]]
+        if new_doors:
+            parts.append(
+                "새 구역 입구(주황 문): "
+                + ", ".join(f"{b}({int(round(dist))}px)" for _, _, b, dist, _ in new_doors[:3])
+            )
+        if start_doors:
+            parts.append(
+                "시작 입구 문(되돌아가기 금지): "
+                + ", ".join(f"{b}({int(round(dist))}px)" for _, _, b, dist, _ in start_doors[:2])
+            )
+
+        fy, fx = np.where(self.fog_canvas > 0)
+        if len(fx) >= 15:
+            counts: Dict[str, int] = {}
+            for px_f, py_f in zip(fx, fy):
+                d8 = _vector_to_8dir(float(px_f - self.pos_x), float(py_f - self.pos_y))
+                counts[d8] = counts.get(d8, 0) + 1
+            total_fog = float(len(fx))
+            ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+            top_fog = [
+                f"{d} {int(round(cnt * 100.0 / total_fog))}%"
+                for d, cnt in ranked[:3]
+                if (cnt * 100.0 / total_fog) >= 5.0
+            ]
+            if top_fog:
+                parts.append("미탐색 안개량 상위: " + ", ".join(top_fog))
+
+        return " | ".join(parts)
+
+    def _is_straight_line_blocked(self, target_x: float, target_y: float) -> bool:
+        """현재 위치에서 목표까지 직선 경로에 wall_canvas 벽 픽셀이 가로막고 있는지 확인합니다."""
+        dx = target_x - self.pos_x
+        dy = target_y - self.pos_y
+        dist = math.hypot(dx, dy)
+        if dist < 16.0:
+            return False
+        steps = max(4, int(dist // 4.0))
+        for i in range(2, steps):
+            t = float(i) / float(steps)
+            ix = int(round(self.pos_x + dx * t))
+            iy = int(round(self.pos_y + dy * t))
+            if 0 <= ix < self.canvas_size and 0 <= iy < self.canvas_size:
+                if self.wall_canvas[iy, ix] > 0:
+                    return True
+        return False
+
+    def compute_walkable_path_bearing(self, target_x: float, target_y: float) -> Optional[float]:
+        """1/4 축소 그리드(512x512)에서 벽 장애물을 피해 목표까지 고속 BFS 길찾기를 수행하고 다음 코너 각도(0~360°)를 반환합니다."""
+        walk_full = (self.mosaic_priority > 0) | (self.visited_mask > 0)
+        ys, xs = np.where(walk_full)
+        if len(xs) < 40:
+            return None
+
+        ds = 4
+        gw = max(16, self.canvas_size // ds)
+        gh = max(16, self.canvas_size // ds)
+        sx = max(0, min(gw - 1, int(round(self.pos_x / ds))))
+        sy = max(0, min(gh - 1, int(round(self.pos_y / ds))))
+        tx = max(0, min(gw - 1, int(round(target_x / ds))))
+        ty = max(0, min(gh - 1, int(round(target_y / ds))))
+        if sx == tx and sy == ty:
+            return None
+
+        # 탐색된 영역 + 시작/목표를 포함하는 최소 ROI로 축소해 <3ms 보장
+        rx0 = max(0, min(int(xs.min()) // ds, sx, tx) - 12)
+        rx1 = min(gw, max(int(xs.max()) // ds, sx, tx) + 13)
+        ry0 = max(0, min(int(ys.min()) // ds, sy, ty) - 12)
+        ry1 = min(gh, max(int(ys.max()) // ds, sy, ty) + 13)
+        rw, rh = rx1 - rx0, ry1 - ry0
+        if rw < 3 or rh < 3:
+            return None
+
+        # ROI 단위로 1/4 축소 (MAX 풀링으로 얇은 벽선 보존)
+        wy0, wy1 = ry0 * ds, min(self.canvas_size, ry1 * ds)
+        wx0, wx1 = rx0 * ds, min(self.canvas_size, rx1 * ds)
+        wall_roi = self.wall_canvas[wy0:wy1, wx0:wx1]
+        walk_roi = walk_full[wy0:wy1, wx0:wx1].astype(np.uint8) * 255
+        wall_ds = cv2.resize(wall_roi, (rw, rh), interpolation=cv2.INTER_AREA)
+        wall_bin = (wall_ds > 12).astype(np.uint8) * 255
+        blocked = cv2.dilate(wall_bin, np.ones((3, 3), dtype=np.uint8), iterations=1) > 0
+        walk_ds = cv2.resize(walk_roi, (rw, rh), interpolation=cv2.INTER_AREA) > 10
+
+        lsx, lsy = sx - rx0, sy - ry0
+        ltx, lty = tx - rx0, ty - ry0
+        # 시작 위치 주변 2셀은 탈출 가능하도록 벽 차단 해제
+        blocked[max(0, lsy - 2) : min(rh, lsy + 3), max(0, lsx - 2) : min(rw, lsx + 3)] = False
+        passable = walk_ds & (~blocked)
+        passable[lsy, lsx] = True
+
+        parent = np.full((rh, rw, 2), -1, dtype=np.int16)
+        visited = np.zeros((rh, rw), dtype=np.bool_)
+        visited[lsy, lsx] = True
+        q: deque[Tuple[int, int]] = deque([(lsx, lsy)])
+
+        best_x, best_y = lsx, lsy
+        best_d2 = (lsx - ltx) ** 2 + (lsy - lty) ** 2
+        neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        expanded = 0
+        max_expand = 14000
+
+        while q and expanded < max_expand:
+            cx_g, cy_g = q.popleft()
+            expanded += 1
+            if cx_g == ltx and cy_g == lty:
+                best_x, best_y = cx_g, cy_g
+                break
+            d2 = (cx_g - ltx) ** 2 + (cy_g - lty) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_x, best_y = cx_g, cy_g
+            for ndx, ndy in neighbors:
+                nx, ny = cx_g + ndx, cy_g + ndy
+                if 0 <= nx < rw and 0 <= ny < rh and not visited[ny, nx] and passable[ny, nx]:
+                    visited[ny, nx] = True
+                    parent[ny, nx, 0] = cx_g
+                    parent[ny, nx, 1] = cy_g
+                    q.append((nx, ny))
+
+        if best_x == lsx and best_y == lsy:
+            return None
+
+        # 경로 역추적 (시작점 -> 목표 최근접 도달 셀)
+        path_rev: List[Tuple[int, int]] = []
+        cur_x, cur_y = best_x, best_y
+        guard = rw * rh + 1
+        while not (cur_x == lsx and cur_y == lsy) and guard > 0:
+            path_rev.append((cur_x, cur_y))
+            px_g = int(parent[cur_y, cur_x, 0])
+            py_g = int(parent[cur_y, cur_x, 1])
+            if px_g < 0 or py_g < 0:
+                break
+            cur_x, cur_y = px_g, py_g
+            guard -= 1
+        if not path_rev:
+            return None
+        path = list(reversed(path_rev))
+
+        # 현재 위치에서 36~84px 앞의 다음 코너 웨이포인트 선택
+        chosen_wx, chosen_wy = None, None
+        for gx, gy in path:
+            wx = (rx0 + gx + 0.5) * ds
+            wy = (ry0 + gy + 0.5) * ds
+            d_w = math.hypot(wx - self.pos_x, wy - self.pos_y)
+            if 36.0 <= d_w <= 84.0:
+                chosen_wx, chosen_wy = wx, wy
+                break
+            if d_w > 84.0:
+                chosen_wx, chosen_wy = wx, wy
+                break
+        if chosen_wx is None:
+            gx, gy = path[-1]
+            chosen_wx = (rx0 + gx + 0.5) * ds
+            chosen_wy = (ry0 + gy + 0.5) * ds
+            if math.hypot(chosen_wx - self.pos_x, chosen_wy - self.pos_y) < 12.0:
+                return None
+
+        ang = math.degrees(math.atan2(chosen_wy - self.pos_y, chosen_wx - self.pos_x)) % 360.0
+        return ang
+
     def get_live_target_bearing(self) -> Optional[Tuple[float, str, float]]:
         """현재 캐릭터 위치 -> 고정된 예상 목적지(◎ TARGET)의 실시간 (angle_deg, dir8, dist_px)를 반환합니다."""
         tgt = self.compute_predicted_target()
@@ -1164,6 +1421,12 @@ class MinimapStitcher:
         if dist_px < 1.0:
             vec = _DIR_VECTORS[self._target_dir]
             return (math.degrees(math.atan2(vec[1], vec[0])), self._target_dir, dist_px)
+        # 직선 경로가 벽에 가로막힌 경우 고속 BFS 우회 각도를 우선 사용
+        if self._is_straight_line_blocked(tgt[0], tgt[1]):
+            bfs_ang = self.compute_walkable_path_bearing(tgt[0], tgt[1])
+            if bfs_ang is not None:
+                rad = math.radians(bfs_ang)
+                return (bfs_ang, _vector_to_8dir(math.cos(rad), math.sin(rad)), dist_px)
         return (math.degrees(math.atan2(dy, dx)), _vector_to_8dir(dx, dy), dist_px)
 
     def get_stats(self) -> Dict[str, Any]:
@@ -1676,6 +1939,7 @@ class MinimapStitcher:
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             if not self.trail:
                 self.trail.append((self.pos_x, self.pos_y))
+            self._mark_visited(self.pos_x, self.pos_y)
             self._maybe_auto_save()
             return (0.0, 0.0)
 
@@ -1700,6 +1964,7 @@ class MinimapStitcher:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                 self._prev_f32 = curr_f32
                 self.trail.append((self.pos_x, self.pos_y))
+                self._mark_visited(self.pos_x, self.pos_y)
                 if len(self.trail) > 2000:
                     self.trail = self.trail[-2000:]
                 self._maybe_auto_save()
@@ -1744,6 +2009,7 @@ class MinimapStitcher:
             self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
         self.trail.append((self.pos_x, self.pos_y))
+        self._mark_visited(self.pos_x, self.pos_y)
         if len(self.trail) > 2000:
             self.trail = self.trail[-2000:]
         self._prev_f32 = curr_f32
@@ -1756,6 +2022,7 @@ class MinimapStitcher:
         show_target: bool = True,
         show_portals: bool = False,
         show_trail: bool = False,
+        show_start_marker: bool = False,
     ) -> Optional[np.ndarray]:
         """누적된 전체 지도(원본 모자이크/4색 지형 + 빨강/노랑 현재 위치 + 선택적 예측 목적지 + 방위)를 렌더링합니다.
 
@@ -1912,6 +2179,15 @@ class MinimapStitcher:
 
         # 현재 캐릭터 위치 (빨강 외곽 + 노랑 중심 십자/원)
         p_cur = _to_px(self.pos_x, self.pos_y)
+
+        # Jev 입력용 진입 시작점(START) 마커 (show_start_marker=True일 때만 표시)
+        if show_start_marker and (self._start_recorded or len(self.trail) > 0):
+            p_start = _to_px(self.start_x, self.start_y)
+            if 4 <= p_start[0] <= out_size - 4 and 4 <= p_start[1] <= out_size - 4:
+                cv2.circle(img, p_start, 6, (255, 220, 120), 2, lineType=cv2.LINE_AA)
+                sx_lbl = max(6, min(out_size - 48, p_start[0] - 18))
+                sy_lbl = max(24, p_start[1] - 10)
+                cv2.putText(img, "START", (sx_lbl, sy_lbl), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 235, 160), 1, cv2.LINE_AA)
 
         # 예측 목적지 마커 (대시보드 미리보기 전용: 금빛 점선 화살표 + 이중 타깃 원 ◎ + TARGET 라벨)
         if target_pt is not None:

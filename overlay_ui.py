@@ -2340,11 +2340,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if not is_town_zone(self.current_zone_name):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
                 self._sync_live_target_arrow()
-            # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
-            stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
+            # Jev 입력용에는 show_target=False, show_start_marker=True로 호출해 이전 예측 오염을 막고 시작 입구(START)를 구분
+            stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False, show_start_marker=True)
             advice = self._compute_zone_route_advice()
             self._refresh_ai_nav_target(advice=advice)
             path_info = self.minimap_stitcher.analyze_open_directions()
+            exploration_ctx = self.minimap_stitcher.get_exploration_context_text()
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
@@ -2357,6 +2358,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 layout_hint=advice.layout_hint,
                 open_directions=path_info["open_directions"],
                 blocked_directions=path_info["blocked_directions"],
+                exploration_context=exploration_ctx,
             )
 
     def _compute_zone_route_advice(self) -> Any:

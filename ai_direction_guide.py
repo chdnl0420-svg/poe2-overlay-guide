@@ -451,6 +451,7 @@ def query_jev_direction(
     previous_direction: str = "NONE",
     open_directions: Optional[List[str]] = None,
     blocked_directions: Optional[List[str]] = None,
+    exploration_context: str = "",
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -483,6 +484,8 @@ def query_jev_direction(
         state_obj["open_directions"] = clean_open
     if clean_blocked:
         state_obj["blocked_directions"] = clean_blocked
+    if (exploration_context or "").strip():
+        state_obj["exploration_context"] = exploration_context.strip()
 
     if has_stitched_map:
         dir_instructions = (
@@ -508,6 +511,8 @@ def query_jev_direction(
             "avoid backtracking into already-explored gray floor and prioritize bright cyan fog-of-war arcs and `layout_hint`. "
             "(5) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
             "(already-explored path); prefer an unexplored cyan-arc direction instead. "
+            "(6) ENTRY START vs NEW EXIT: NEVER backtrack toward the entry `START` marker/entrance listed in `exploration_context` "
+            "(unless `goal_target` explicitly says `되돌아가기`); prioritize newly detected orange exit doorways and top unexplored fog-ratio directions! "
             "Choose the single best 8-way compass direction from the current crosshair. "
             "Choose NONE only if the map is nearly empty or no clear open path exists."
         )
@@ -688,6 +693,7 @@ def query_gemini_vision_direction(
     previous_direction: str = "NONE",
     open_directions: Optional[List[str]] = None,
     blocked_directions: Optional[List[str]] = None,
+    exploration_context: str = "",
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -703,6 +709,8 @@ def query_gemini_vision_direction(
         ctx_bits.append(f"발견된 맵 입구(주황 사각 마커): {discovered_portals.strip()}")
     if (layout_hint or "").strip():
         ctx_bits.append(f"지형 힌트: {layout_hint.strip()}")
+    if (exploration_context or "").strip():
+        ctx_bits.append(f"탐험 요약: {exploration_context.strip()}")
     quest_clause = (" " + " · ".join(ctx_bits) + ".") if ctx_bits else ""
 
     if has_stitched_map:
@@ -715,6 +723,7 @@ def query_gemini_vision_direction(
             "규칙: (0) 최우선 — 지도 이미지 위에 이미 보이는 한글 지명 라벨(예: `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), 주황색 구역 문 아이콘, 노란/황금색 퀘스트 아이콘이 현재 퀘스트·목표와 일치하거나 관련이 있다면 멀리 있는 미탐색 안개보다 그 지명·아이콘이 위치한 방향을 1순위로 선택하세요! "
             "(1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. "
             "(2) 연보라색 벽선으로 막힌 방향은 절대 선택하지 마세요. "
+            "(3) 진입 시작 입구(START)로 되돌아가지 말고, 새로 감지된 주황색 출구와 미탐색 안개량 상위 방향을 우선 선택하세요. "
             "최적의 8방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르고, 지도가 거의 비어 있을 때만 NONE을 반환하세요. "
             "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
         )
@@ -935,6 +944,7 @@ class AiDirectionEngine:
         layout_hint: str = "",
         open_directions: Optional[List[str]] = None,
         blocked_directions: Optional[List[str]] = None,
+        exploration_context: str = "",
     ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
@@ -1011,6 +1021,7 @@ class AiDirectionEngine:
                             previous_direction=prev_dir_for_req,
                             open_directions=open_directions,
                             blocked_directions=blocked_directions,
+                            exploration_context=exploration_context,
                         )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"
@@ -1028,6 +1039,7 @@ class AiDirectionEngine:
                             goal_target=goal_target,
                             discovered_portals=discovered_portals,
                             layout_hint=layout_hint,
+                            exploration_context=exploration_context,
                         )
                     except Exception as exc:
                         last_err = f"Gemini {type(exc).__name__}"

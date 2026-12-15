@@ -1010,6 +1010,41 @@ class TestAiDirectionGuide(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_exploration_context_injected_into_jev_and_gemini_prompts(self) -> None:
+        """exploration_context(START/주황 출구/미탐색 안개량 요약)가 Jev state와 프롬프트 규칙에 주입되어야 함."""
+        captured = {}
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHttpResponse(
+                {
+                    "answers": {
+                        "best_direction": {
+                            "type": "choice",
+                            "choice": "NE",
+                            "confidence": 0.78,
+                            "probabilities": {"NE": 0.78, "W": 0.10},
+                        },
+                        "reason_category": {"type": "choice", "choice": "zone_exit", "confidence": 0.82},
+                    }
+                }
+            )
+
+        ctx_text = "시작 입구(START): W(210px) | 새 구역 입구(주황 문): NE(180px) | 미탐색 안개량 상위: NE 55%, N 30%"
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = query_jev_direction(
+                "",
+                "MAP_B64",
+                "그렐우드",
+                api_key="ts-key",
+                has_stitched_map=True,
+                exploration_context=ctx_text,
+            )
+        self.assertEqual(res.direction, "NE")
+        self.assertEqual(captured["body"]["state"].get("exploration_context"), ctx_text)
+        instr = captured["body"]["questions"]["best_direction"]["instructions"]
+        self.assertIn("START", instr)
+
 
 if __name__ == "__main__":
     unittest.main()
