@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -840,6 +840,135 @@ def tree_to_screen(
     return sx, sy
 
 
+def _calc_node_radius_px(kind: str, px_per_tree: float) -> float:
+    k = (kind or "small").lower()
+    if k == "keystone":
+        return max(8.0, 108.0 * px_per_tree)
+    if k in ("notable", "jewel"):
+        return max(6.2, 74.0 * px_per_tree)
+    return max(3.6, 50.0 * px_per_tree)
+
+
+def detect_allocated_node_ids_from_bgr(
+    bgr: Optional[Any],
+    screen_pts: Dict[str, Tuple[float, float]],
+    nodes_dict: Dict[str, Dict[str, Any]],
+    px_per_tree: float,
+    threshold: float = 0.14,
+) -> Set[str]:
+    """패시브 스킬트리 BGR 프레임에서 따뜻한 금색/주황색 링(이미 배운 노드)을 자동 감지해 노드 ID 집합을 반환합니다."""
+    allocated: Set[str] = set()
+    for nid in screen_pts:
+        nd = nodes_dict.get(nid, {})
+        if str(nd.get("kind", "")).lower() in ("start", "origin"):
+            allocated.add(nid)
+
+    if bgr is None or not hasattr(bgr, "ndim") or bgr.ndim != 3:
+        return allocated
+    h, w = bgr.shape[:2]
+    if h < 16 or w < 16 or px_per_tree <= 0.0:
+        return allocated
+
+    import numpy as np
+
+    for nid, (sx, sy) in screen_pts.items():
+        if nid in allocated:
+            continue
+        nd = nodes_dict.get(nid, {})
+        kind = str(nd.get("kind", "small")).lower()
+        r = _calc_node_radius_px(kind, float(px_per_tree))
+        r_in = r * 0.85
+        r_out = r * 1.35
+        pad = int(math.ceil(r_out)) + 1
+        cx_i, cy_i = int(round(sx)), int(round(sy))
+        if cx_i < 0 or cx_i >= w or cy_i < 0 or cy_i >= h:
+            continue
+        x0 = max(0, cx_i - pad)
+        x1 = min(w, cx_i + pad + 1)
+        y0 = max(0, cy_i - pad)
+        y1 = min(h, cy_i + pad + 1)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            continue
+
+        roi = bgr[y0:y1, x0:x1]
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        dist2 = (xx.astype(np.float32) - float(sx)) ** 2 + (yy.astype(np.float32) - float(sy)) ** 2
+        ring_mask = (dist2 >= r_in * r_in) & (dist2 <= r_out * r_out)
+        ring_count = int(ring_mask.sum())
+        if ring_count < 6:
+            continue
+
+        b_ch = roi[:, :, 0].astype(np.int16)
+        g_ch = roi[:, :, 1].astype(np.int16)
+        r_ch = roi[:, :, 2].astype(np.int16)
+        gold_mask = ring_mask & (r_ch >= 150) & (g_ch >= 105) & ((r_ch - b_ch) >= 45)
+        if float(gold_mask.sum()) / float(ring_count) >= float(threshold):
+            allocated.add(nid)
+
+    return allocated
+
+
+def compute_unallocated_node_order(
+    target_ids: Iterable[str],
+    allocated_ids: Iterable[str],
+    nodes_dict: Dict[str, Dict[str, Any]],
+    edges: Iterable[Any],
+    next_ids: Optional[Iterable[str]] = None,
+    add_ids: Optional[Iterable[str]] = None,
+    remove_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, int]:
+    """이미 배운 노드와 제거 노드를 제외하고, 시작 프론티어 기준 BFS 홉 순으로 찍을 번호(1, 2, 3...)를 계산합니다."""
+    alloc_set: Set[str] = set(allocated_ids or ())
+    rem_set: Set[str] = set(remove_ids or ())
+    next_set: Set[str] = set(next_ids or ())
+    add_set: Set[str] = set(add_ids or ())
+
+    origin_ids: Set[str] = {
+        nid
+        for nid, nd in nodes_dict.items()
+        if str(nd.get("kind", "")).lower() in ("start", "origin")
+    }
+    excluded = alloc_set | rem_set | origin_ids
+    remaining = [nid for nid in target_ids if nid not in excluded and nid in nodes_dict]
+    if not remaining:
+        return {}
+
+    adj: Dict[str, Set[str]] = {}
+    for edge in edges or ():
+        if not isinstance(edge, (list, tuple)) or len(edge) < 2:
+            continue
+        u, v = str(edge[0]), str(edge[1])
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+
+    seeds = alloc_set | origin_ids
+    dist: Dict[str, int] = {}
+    q: deque[str] = deque()
+    for s in seeds:
+        dist[s] = 0
+        q.append(s)
+
+    while q:
+        cur = q.popleft()
+        cur_d = dist[cur]
+        for nxt in adj.get(cur, ()):
+            if nxt not in dist:
+                dist[nxt] = cur_d + 1
+                q.append(nxt)
+
+    def _sort_key(nid: str) -> Tuple[int, int, int, float, str]:
+        nd = nodes_dict.get(nid, {})
+        kind = str(nd.get("kind", "small")).lower()
+        hop = dist.get(nid, 9999)
+        prio_flag = 0 if (nid in add_set or nid in next_set) else 1
+        big_flag = 0 if kind in ("notable", "keystone") else 1
+        origin_dist = math.hypot(float(nd.get("rx", 0.0)), float(nd.get("ry", 0.0)))
+        return (hop, prio_flag, big_flag, origin_dist, str(nid))
+
+    ordered = sorted(remaining, key=_sort_key)
+    return {nid: idx + 1 for idx, nid in enumerate(ordered)}
+
+
 # 외부 JSON(passive_tree_layout.json / all_passive_coords.json) 미존재 시 내장 폴백 트리
 FALLBACK_TREE_LAYOUT: Dict[str, Any] = {
     "nodes": [
@@ -1036,6 +1165,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._prev_lbtn_down: bool = False
         self._drag_blocked_on_node: bool = False
         self._last_screen_pts: Dict[str, Tuple[float, float]] = {}
+        self._detected_allocated_ids: Set[str] = set()
         self._last_poe_rect: Optional[WindowRectInfo] = None
         self._last_sync_ts: float = time.monotonic()
         self._wheel_listener = _ReadOnlyWheelListener(on_event=self._mouse_hook_ping.emit)
@@ -1915,6 +2045,22 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                     self._vision_tracker = PassiveVisionTracker(self.data_dir)
                 # 이동 후 정지 시 항상 전역 재탐색(prior=None)으로 새 위치를 정확히 찾음!
                 tf = self._vision_tracker.estimate_transform(bgr, prior=None)
+                if tf is not None and bgr is not None:
+                    nodes_dict = self.layout_data.get("nodes", {})
+                    t_ids = self.taken_ids | self.next_ids | self.remove_ids | self.add_ids
+                    bgr_pts: Dict[str, Tuple[float, float]] = {}
+                    bh_i, bw_i = bgr.shape[:2]
+                    for nid in t_ids:
+                        nd = nodes_dict.get(nid)
+                        if not nd:
+                            continue
+                        bx = float(tf.origin_x) + float(nd["rx"]) * float(tf.px_per_tree)
+                        by = float(tf.origin_y) + float(nd["ry"]) * float(tf.px_per_tree)
+                        if -20.0 <= bx <= bw_i + 20.0 and -20.0 <= by <= bh_i + 20.0:
+                            bgr_pts[nid] = (bx, by)
+                    self._detected_allocated_ids = detect_allocated_node_ids_from_bgr(
+                        bgr, bgr_pts, nodes_dict, float(tf.px_per_tree)
+                    )
                 self._vision_ready.emit(gen, tf, img_w, img_h, thumb_gray)
             except Exception:
                 self._vision_ready.emit(gen, None, img_w, img_h, thumb_gray)
@@ -2115,8 +2261,24 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             painter.setPen(fg)
             painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, text)
 
-        # 찍어야 할 빌드 패시브 노드 아이콘에만 정교한 이중 테두리 링 표시 (연결선·배경 점 없음!)
-        # 링과 라벨을 분리해 라벨이 링에 잘리지 않게 최상단에 배치
+        # 찍어야 할 빌드 패시브 노드 아이콘에만 정교한 이중 테두리 링 + 미학습 순서 숫자 배지 표시
+        # 링 -> 숫자 배지 -> 라벨 순으로 분리해 서로 가려지지 않게 배치
+        allocated_ids: Set[str] = set(self._detected_allocated_ids)
+        for nid in target_ids:
+            nd_chk = nodes.get(nid, {})
+            if str(nd_chk.get("kind", "")).lower() in ("start", "origin"):
+                allocated_ids.add(nid)
+        order_map = compute_unallocated_node_order(
+            target_ids=target_ids,
+            allocated_ids=allocated_ids,
+            nodes_dict=nodes,
+            edges=self.layout_data.get("edges", []),
+            next_ids=self.next_ids,
+            add_ids=self.add_ids,
+            remove_ids=self.remove_ids,
+        )
+
+        pending_badges: List[Tuple[float, float, float, int]] = []
         pending_labels: List[Tuple[float, float, str, QtGui.QColor]] = []
         pen_scale = max(0.65, min(1.25, px_per_tree / 0.14))
         w_glow = 3.8 * pen_scale
@@ -2132,6 +2294,21 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             is_big = kind in ("notable", "keystone", "jewel")
             r = self._node_icon_radius(kind, px_per_tree)
             name_ko = nd.get("name_ko", nid)
+            is_allocated = (nid in allocated_ids) and (nid not in self.remove_ids)
+
+            if is_allocated:
+                if kind in ("start", "origin"):
+                    if self.calibration_mode:
+                        painter.setPen(QtGui.QPen(QtGui.QColor("#E0B05C"), w_ring))
+                        painter.drawEllipse(pt, r, r)
+                        pending_labels.append((sx, sy + r + 14, "★ 레인저 시작점", QtGui.QColor("#E0B05C")))
+                    continue
+                # 이미 배운 노드: 시선을 뺏지 않도록 은은한 반투명 링만 표시 (숫자 배지 제외)
+                painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 45), w_glow * 0.7))
+                painter.drawEllipse(pt, r + r_pad * 0.6, r + r_pad * 0.6)
+                painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 90), w_ring * 0.8))
+                painter.drawEllipse(pt, r, r)
+                continue
 
             if nid in self.remove_ids:
                 # 리스펙 빼야 할 노드: 붉은색(#EF4444) 이중 점선 테두리 링
@@ -2164,17 +2341,35 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
 
             elif nid in self.taken_ids:
                 # 빌드 소노드(small): 실제 아이콘 외곽선에 딱 맞는 얇고 선명한 시안(#38BDF8) 이중 링
-                if kind in ("start", "origin"):
-                    if self.calibration_mode:
-                        painter.setPen(QtGui.QPen(QtGui.QColor("#E0B05C"), w_ring))
-                        painter.drawEllipse(pt, r, r)
-                        pending_labels.append((sx, sy + r + 14, "★ 레인저 시작점", QtGui.QColor("#E0B05C")))
-                    continue
                 painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 80), w_glow * 0.85))
                 painter.drawEllipse(pt, r + r_pad * 0.8, r + r_pad * 0.8)
                 painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 235), w_ring * 0.9))
                 painter.drawEllipse(pt, r, r)
 
+            order_num = order_map.get(nid)
+            if order_num is not None:
+                pending_badges.append((sx + r * 0.72, sy - r * 0.72, r, order_num))
+
+        # 미학습 대상 노드 원형 숫자 배지 렌더링 (1번=금색 강조, 2번+=네이비+시안)
+        font_badge = QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold)
+        painter.setFont(font_badge)
+        for bx, by, node_r, num in sorted(pending_badges, key=lambda item: item[3]):
+            br = max(9.5, min(13.0, node_r * 0.55)) if num == 1 else max(8.5, min(11.5, node_r * 0.48))
+            badge_rect = QtCore.QRectF(bx - br, by - br, br * 2.0, br * 2.0)
+            placed_label_rects.append(badge_rect)
+            if num == 1:
+                painter.setBrush(QtGui.QColor("#F59E0B"))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#FEF3C7"), 1.4))
+                painter.drawEllipse(badge_rect)
+                painter.setPen(QtGui.QColor("#0B1120"))
+            else:
+                painter.setBrush(QtGui.QColor(15, 23, 42, 235))
+                painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.2))
+                painter.drawEllipse(badge_rect)
+                painter.setPen(QtGui.QColor("#F8FAFC"))
+            painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, str(num))
+
+        painter.setFont(font_lbl)
         for lx, ly, ltxt, lfg in pending_labels:
             _draw_non_overlapping_label(lx, ly, ltxt, lfg)
 
