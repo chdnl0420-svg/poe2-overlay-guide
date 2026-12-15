@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
@@ -28,15 +29,15 @@ _QUEST_OCR_PROMPT = (
 
 
 def crop_quest_tracker_region(bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
-    """POE2 전체 화면에서 우측 퀘스트 추적창 영역(x: 68~100%, y: 22~60%)을 크롭합니다."""
+    """POE2 전체 화면에서 우측 퀘스트 추적창 영역(x: 66~100%, y: 18~66%)을 크롭합니다."""
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         return None
     h, w = bgr.shape[:2]
     if w < 100 or h < 100:
         return None
-    x0 = int(w * 0.68)
-    y0 = int(h * 0.22)
-    y1 = max(y0 + 32, int(h * 0.60))
+    x0 = int(w * 0.66)
+    y0 = int(h * 0.18)
+    y1 = max(y0 + 32, int(h * 0.66))
     crop = bgr[y0:y1, x0:w]
     return crop if crop.size > 0 else None
 
@@ -153,16 +154,20 @@ class QuestTrackerWatcher:
     def __init__(
         self,
         extractor: Optional[Callable[[np.ndarray, str], List[Dict[str, str]]]] = None,
+        max_stale_sec: float = 20.0,
     ) -> None:
         self._extractor = extractor or extract_active_quests
+        self._max_stale_sec = max(0.0, float(max_stale_sec))
         self._lock = threading.Lock()
         self._last_sig: Optional[str] = None
+        self._last_success_ts: float = 0.0
         self._last_quests: List[Dict[str, str]] = []
         self._busy: bool = False
 
     def reset(self) -> None:
         with self._lock:
             self._last_sig = None
+            self._last_success_ts = 0.0
 
     def process_frame(
         self,
@@ -173,7 +178,7 @@ class QuestTrackerWatcher:
         force: bool = False,
         blocking: bool = False,
     ) -> bool:
-        """현재 프레임의 우측 퀘스트 추적창을 확인해 텍스트가 바뀌었을 때만 비동기 추출합니다."""
+        """현재 프레임의 우측 퀘스트 추적창을 확인해 변경되었거나 주기(max_stale_sec) 경과 시 비동기 추출합니다."""
         if not str(gemini_api_key or "").strip() or bgr is None:
             return False
 
@@ -186,21 +191,29 @@ class QuestTrackerWatcher:
         if not sig:
             return False
 
+        now = time.monotonic()
         with self._lock:
             if self._busy:
                 return False
-            if not force and sig == self._last_sig:
+            is_stale = (
+                self._max_stale_sec > 0.0
+                and self._last_success_ts > 0.0
+                and (now - self._last_success_ts) >= self._max_stale_sec
+            )
+            if not force and not is_stale and sig == self._last_sig:
                 return False
             self._busy = True
-            self._last_sig = sig
 
         def _worker() -> None:
             try:
                 quests = self._extractor(crop, gemini_api_key)
                 if not quests:
+                    # 실패/빈 응답 시에는 _last_sig를 고정하지 않아 다음 폴링에서 즉시 재시도 허용
                     return
                 changed = False
                 with self._lock:
+                    self._last_sig = sig
+                    self._last_success_ts = time.monotonic()
                     if quests != self._last_quests:
                         self._last_quests = quests
                         changed = True

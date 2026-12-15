@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 API_BASE = "https://api.poe2scout.com"
-TRADE_BASE = "https://www.pathofexile.com/trade2/search/poe2"
+TRADE_BASE = "https://poe.game.daum.net/trade2/search/poe2"
 DEFAULT_LEAGUE = "Conquerors of Wraeclast"
 DEFAULT_USER_AGENT = "poe2-overlay-guide/1.0 (local desktop overlay)"
 

@@ -94,7 +94,7 @@ class TestTradePriceOffline(unittest.TestCase):
         self.assertEqual(client.translate_name("위도우헤일"), "Widowhail")
         self.assertEqual(client.translate_name("별의 보석"), "Astramentis")
         self.assertEqual(q.source, "공식 거래소 링크")
-        self.assertIn("pathofexile.com/trade2/search/poe2/", q.trade_url)
+        self.assertIn("poe.game.daum.net/trade2/search/poe2/", q.trade_url)
         # 리그 정보만 1회 조회, Uniques/Currencies 호출 없음
         self.assertFalse(any("/Uniques/" in u or "/Currencies/" in u for u in calls))
 

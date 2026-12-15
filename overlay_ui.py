@@ -624,7 +624,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             api_key=self.dubbing_api_key,
             on_status=self.dubbing_status_changed.emit,
         )
-        self.watcher.on_raw_line = self.dubbing_engine.on_log_line
+        self.watcher.on_raw_line = self._on_raw_log_line
         self.watcher.on_quest_progress = self._on_quest_progress
         self.npc_dialog_watcher = NpcDialogWatcher()
         self.minimap_stitcher = MinimapStitcher(
@@ -2022,8 +2022,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return True
         return False
 
+    def _on_raw_log_line(self, line: str) -> None:
+        """로그 원문 수신 시 더빙 엔진에 전달하고, NPC/보스 대사 감지 시 퀘스트 추적창을 즉시 리셋합니다."""
+        if self.dubbing_engine.on_log_line(line):
+            self.quest_tracker_watcher.reset()
+
     def _on_quest_progress(self, event_text: str) -> None:
         """퀘스트 완료·보스 처치·영구 보상 로그 감지 시 현재 구역을 완료 기록하고 상단 배너를 즉시 갱신합니다."""
+        self.quest_tracker_watcher.reset()
         zone_ko = (
             str(self.current_zone_data.get("name_ko", self.current_zone_name))
             if self.current_zone_data
@@ -3037,6 +3043,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _open_trade_url(self, url: Any = None) -> None:
         # QPushButton.clicked는 bool을 넘기므로 str일 때만 인자 URL을 우선 사용합니다.
         target = url if isinstance(url, str) and url.strip() else (self._current_trade_url or "https://poe.game.daum.net/trade2")
+        # 어떤 경로로 들어온 URL이든 글로벌 POE2 거래소 링크는 카카오 POE2 거래소로 자동 치환
+        for global_prefix in (
+            "https://www.pathofexile.com/trade2",
+            "https://pathofexile.com/trade2",
+        ):
+            if target.startswith(global_prefix):
+                target = "https://poe.game.daum.net/trade2" + target[len(global_prefix) :]
+                break
         try:
             webbrowser.open(target)
         except Exception:

@@ -56,11 +56,11 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             crop = np.full((340, 740, 3), 18, dtype=np.uint8)
             cv2.putText(crop, "Quest Line 1", (360, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (220, 210, 180), 2)
 
-        # 1) 16:9 전체 화면에서 우측 퀘스트 추적창 크롭(x: 68~100%, y: 22~60%) 확인
+        # 1) 16:9 전체 화면에서 우측 퀘스트 추적창 크롭(x: 66~100%, y: 18~66%) 확인
         full = np.full((1080, 1920, 3), 20, dtype=np.uint8)
         roi = crop_quest_tracker_region(full)
-        self.assertEqual(roi.shape[1], 1920 - int(1920 * 0.68))
-        self.assertEqual(roi.shape[0], int(1080 * 0.60) - int(1080 * 0.22))
+        self.assertEqual(roi.shape[1], 1920 - int(1920 * 0.66))
+        self.assertEqual(roi.shape[0], int(1080 * 0.66) - int(1080 * 0.18))
 
         # 2) 목 Gemini JSON 응답 파싱 + 빈 키/빈 응답 폴백
         sample_quests = [
@@ -158,6 +158,61 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             res = query_jev_direction("AAAA", "BBBB", "그렐우드", api_key="ts-key", active_quest=q_summary)
         self.assertEqual(res.direction, "NE")
         self.assertIn("으스스한 덩굴", captured["body"]["state"].get("active_quest", ""))
+
+    def test_watcher_retries_after_empty_failure_and_refreshes_after_max_stale_sec(self) -> None:
+        """1차 추출 실패/빈 응답 후 같은 sig여도 재시도 성공 + max_stale_sec 경과 시 같은 sig여도 강제 재추출."""
+        import time
+
+        crop = np.full((340, 640, 3), 18, dtype=np.uint8)
+        cv2.putText(crop, "Quest A", (320, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (220, 210, 180), 2)
+
+        calls = []
+        delivered = []
+
+        def flaky_extractor(_img: np.ndarray, _key: str):
+            calls.append(1)
+            if len(calls) == 1:
+                return []  # 1차 일시 실패/빈 응답
+            if len(calls) == 2:
+                return [{"title": "슬픔의 그림자", "objective": "라클란 처치"}]
+            return [{"title": "슬픔의 그림자", "objective": "라클란 백작의 반지를 우나에게 가져오기"}]
+
+        watcher = QuestTrackerWatcher(extractor=flaky_extractor, max_stale_sec=0.05)
+        # 1차 실패 -> _last_sig 고정되지 않아야 함
+        watcher.process_frame(crop, "fake-key", delivered.append, already_cropped=True, blocking=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(delivered), 0)
+
+        # 2차 같은 프레임(같은 sig) -> 재시도 성공!
+        watcher.process_frame(crop, "fake-key", delivered.append, already_cropped=True, blocking=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("라클란 처치", delivered[-1][0]["objective"])
+
+        # max_stale_sec(0.05초) 경과 후 같은 sig여도 강제 재추출 -> 새 퀘스트 목표 갱신!
+        time.sleep(0.07)
+        watcher.process_frame(crop, "fake-key", delivered.append, already_cropped=True, blocking=True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(delivered), 2)
+        self.assertIn("우나에게 가져오기", delivered[-1][0]["objective"])
+
+    def test_open_trade_url_normalizes_global_to_kakao_poe2(self) -> None:
+        """_open_trade_url()은 글로벌 pathofexile.com/trade2 링크가 들어와도 카카오 poe.game.daum.net/trade2로 치환해 열어야 함."""
+        from overlay_ui import Poe2OverlayWindow
+
+        opened = []
+        win = Poe2OverlayWindow()
+        try:
+            with patch("overlay_ui.webbrowser.open", side_effect=opened.append):
+                win._open_trade_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123")
+            self.assertEqual(
+                opened,
+                ["https://poe.game.daum.net/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123"],
+            )
+        finally:
+            win._quitting = True
+            win.close()
+            self._app.processEvents()
 
         # overlay_ui.py GUI 스모크: on_quests_changed 수신 시 상단 배너 즉시 갱신
         from overlay_ui import Poe2OverlayWindow
