@@ -1126,6 +1126,58 @@ class TestMinimapStitcher(unittest.TestCase):
             f"순간이동 후 3회 미정합 뒤에도 미니맵이 영구 동결됨: dx={dx:.2f}, dy={dy:.2f}",
         )
 
+    def test_localize_near_pos_handles_escape_shot_jump_with_zero_error_despite_corrupted_prev_frame(self) -> None:
+        """직전 프레임(_prev_f32)이 노이즈로 오염돼 있어도 (+48, -32) 탈출 사격 점프 시 ±64px 도화지 직접 잠금으로 0.0px 오차 정합해야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 비대칭 미로 패턴을 도화지에 배치
+        cv2.line(st.canvas, (cx - 110, cy - 80), (cx + 120, cy - 80), 255, 3)
+        cv2.line(st.canvas, (cx - 110, cy - 80), (cx - 110, cy + 95), 255, 3)
+        cv2.line(st.canvas, (cx + 30, cy - 80), (cx + 30, cy + 50), 255, 3)
+        cv2.circle(st.canvas, (cx - 45, cy + 25), 28, 255, 3)
+        cv2.line(st.canvas, (cx + 30, cy + 50), (cx + 135, cy + 10), 255, 3)
+        st.wall_canvas = st.canvas.copy()
+        st._conf = (st.canvas > 0).astype(np.float32) * 3.0
+
+        h_half = 192
+        mask_0 = st.canvas[cy - h_half : cy + h_half, cx - h_half : cx + h_half].copy()
+        # 캐릭터가 (+48, -32)로 순간 점프 -> 새 중심 (cx+48, cy-32)
+        target_x, target_y = cx + 48, cy - 32
+        mask_jump = st.canvas[
+            target_y - h_half : target_y + h_half,
+            target_x - h_half : target_x + h_half,
+        ].copy()
+        empty_fog = np.zeros_like(mask_0)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_0, empty_fog, False)):
+            st.update(dummy_bgr, "오검 마을")
+
+        # 1) _localize_near_pos 직접 호출 검증 (0.0px 오차 정수 좌표 반환)
+        loc = st._localize_near_pos(mask_jump, float(cx), float(cy), search_r=64)
+        self.assertIsNotNone(loc)
+        self.assertEqual(loc[0], float(target_x))
+        self.assertEqual(loc[1], float(target_y))
+        self.assertGreaterEqual(loc[2], 0.25)
+
+        # 2) 직전 프레임(_prev_f32)이 무작위 노이즈로 오염되어 있어도 전역 재탐색(_relocalize_on_canvas) 없이
+        #    1순위 _localize_near_pos만으로 (+48, -32) 점프를 0.0px 오차로 잠금해야 함!
+        rng = np.random.default_rng(42)
+        st._prev_f32 = rng.uniform(0.0, 255.0, size=st._prev_f32.shape).astype(np.float32)
+
+        with (
+            patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(mask_jump, empty_fog, False)),
+            patch.object(st, "_relocalize_on_canvas", side_effect=AssertionError("1순위 _localize_near_pos가 먼저 잡아야 함")),
+        ):
+            dx, dy = st.update(dummy_bgr, "오검 마을")
+
+        self.assertEqual(st.pos_x, float(target_x), f"X 좌표 0px 잠금 실패: got={st.pos_x}, expected={target_x}")
+        self.assertEqual(st.pos_y, float(target_y), f"Y 좌표 0px 잠금 실패: got={st.pos_y}, expected={target_y}")
+        self.assertEqual((dx, dy), (48.0, -32.0))
+        self.assertEqual(st._lost_streak, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

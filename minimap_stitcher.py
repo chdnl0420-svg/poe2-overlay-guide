@@ -1615,13 +1615,14 @@ class MinimapStitcher:
         est_y: float,
         cur_corr_f32: Optional[np.ndarray] = None,
         corr_scale: float = 1.0,
+        search_r: int = 14,
     ) -> Tuple[float, float, float]:
-        """예상 위치(est_x, est_y) 주변 29x29 정수 격자에서 cv2.matchTemplate(TM_CCORR)로 기존 벽 1:1 겹침을 최대화해 0px 정수 잠금 보정합니다."""
+        """예상 위치(est_x, est_y) 주변 (2*search_r+1) 정수 격자에서 cv2.matchTemplate(TM_CCORR)로 기존 벽 1:1 겹침을 최대화해 0px 정수 잠금 보정합니다."""
         mh, mw = mask.shape[:2]
         cx, cy = int(round(est_x)), int(round(est_y))
-        search_r = 14
-        x0, y0 = cx - mw // 2 - search_r, cy - mh // 2 - search_r
-        ref_h, ref_w = mh + 2 * search_r, mw + 2 * search_r
+        sr = max(1, int(search_r))
+        x0, y0 = cx - mw // 2 - sr, cy - mh // 2 - sr
+        ref_h, ref_w = mh + 2 * sr, mw + 2 * sr
 
         ref_search = np.zeros((ref_h, ref_w), dtype=np.float32)
         sx0, sy0 = max(0, x0), max(0, y0)
@@ -1648,8 +1649,8 @@ class MinimapStitcher:
         best_dx, best_dy = 0, 0
         best_d2 = 10**9
         for ry_i, rx_i in zip(ys_max, xs_max):
-            ddx = int(rx_i) - search_r
-            ddy = int(ry_i) - search_r
+            ddx = int(rx_i) - sr
+            ddy = int(ry_i) - sr
             d2 = ddx * ddx + ddy * ddy
             if d2 < best_d2:
                 best_d2 = d2
@@ -1659,6 +1660,81 @@ class MinimapStitcher:
         locked_x = float(cx + best_dx)
         locked_y = float(cy + best_dy)
         return locked_x - float(est_x), locked_y - float(est_y), float(overlap_score)
+
+    def _localize_near_pos(
+        self,
+        wall_mask: np.ndarray,
+        est_x: float,
+        est_y: float,
+        search_r: int = 64,
+    ) -> Optional[Tuple[float, float, float]]:
+        """직전 프레임에 의존하지 않고 누적 도화지(self.canvas>0) 위 (est_x, est_y) 주변 ±search_r에서 2단계로 0px 정수 잠금합니다.
+
+        - 1단계 (1/2 축소 빠른 탐색, ~0.3ms): TM_CCORR로 대략적인 정수 오프셋 산출
+        - 2단계 (원본 1:1 정수 잠금, ~0.3ms): _align_to_canvas(..., search_r=6)로 0.0px 정밀 잠금
+        """
+        mh, mw = wall_mask.shape[:2]
+        cur_wall_px = int((wall_mask > 0).sum())
+        if cur_wall_px < 25 or mh < 16 or mw < 16:
+            return None
+
+        sr = max(8, int(search_r))
+        cx, cy = int(round(est_x)), int(round(est_y))
+        x0, y0 = cx - mw // 2 - sr, cy - mh // 2 - sr
+        ref_h, ref_w = mh + 2 * sr, mw + 2 * sr
+
+        ref_search = np.zeros((ref_h, ref_w), dtype=np.float32)
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(self.canvas_size, x0 + ref_w), min(self.canvas_size, y0 + ref_h)
+        if sx1 > sx0 and sy1 > sy0:
+            ref_search[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = (
+                self.canvas[sy0:sy1, sx0:sx1] > 0
+            ).astype(np.float32)
+
+        roi_wall_px = int((ref_search > 0.0).sum())
+        if roi_wall_px < 25:
+            return None
+
+        # 1단계: 1/2 축소 빠른 탐색 (INTER_AREA 후 >0.1 이진화로 얇은 벽선 보존)
+        ref_ds = (
+            cv2.resize(ref_search, (max(8, ref_w // 2), max(8, ref_h // 2)), interpolation=cv2.INTER_AREA) > 0.1
+        ).astype(np.float32)
+        tpl_ds = (
+            cv2.resize((wall_mask > 0).astype(np.float32), (max(4, mw // 2), max(4, mh // 2)), interpolation=cv2.INTER_AREA)
+            > 0.1
+        ).astype(np.float32)
+        if ref_ds.shape[0] < tpl_ds.shape[0] or ref_ds.shape[1] < tpl_ds.shape[1]:
+            return None
+
+        res_ds = cv2.matchTemplate(ref_ds, tpl_ds, cv2.TM_CCORR)
+        max_ds = float(res_ds.max())
+        if max_ds < 6.0:
+            return None
+
+        sr_ds = sr // 2
+        ys_m, xs_m = np.where(res_ds >= max_ds - 0.5)
+        best_cdx, best_cdy = 0, 0
+        best_d2 = 10**9
+        for ry_i, rx_i in zip(ys_m, xs_m):
+            ddx = int(rx_i) - sr_ds
+            ddy = int(ry_i) - sr_ds
+            d2 = ddx * ddx + ddy * ddy
+            if d2 < best_d2:
+                best_d2 = d2
+                best_cdx, best_cdy = ddx, ddy
+
+        coarse_x = float(cx + best_cdx * 2)
+        coarse_y = float(cy + best_cdy * 2)
+
+        # 2단계: 원본 1:1 정수 픽셀 잠금 (±6px 미세 보정)
+        corr_dx, corr_dy, score = self._align_to_canvas(wall_mask, coarse_x, coarse_y, search_r=6)
+        if score < 0.25:
+            return None
+
+        margin = 64.0
+        new_x = float(round(max(margin, min(self.canvas_size - margin, coarse_x + corr_dx))))
+        new_y = float(round(max(margin, min(self.canvas_size - margin, coarse_y + corr_dy))))
+        return (new_x, new_y, float(score))
 
     def _paste_mask_at(
         self,
@@ -1973,6 +2049,31 @@ class MinimapStitcher:
             self._mark_visited(self.pos_x, self.pos_y)
             self._maybe_auto_save()
             return (0.0, 0.0)
+
+        # 1순위 (코너 미니맵): 직전 프레임에 의존하지 않고 도화지 현재 좌표 주변 ±64px에서 직접 0px 정수 잠금!
+        if not is_tab:
+            loc_mask = wall_mask if int((wall_mask > 0).sum()) >= 25 else mask
+            loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=64)
+            if loc is not None:
+                new_x, new_y, _score = loc
+                actual_dx = new_x - self.pos_x
+                actual_dy = new_y - self.pos_y
+                self.pos_x = new_x
+                self.pos_y = new_y
+                self._lost_streak = 0
+                self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=False)
+                self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
+                if can_paste_corner_mosaic:
+                    self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                if math.hypot(actual_dx, actual_dy) >= 0.5:
+                    self.trail.append((self.pos_x, self.pos_y))
+                    self._mark_visited(self.pos_x, self.pos_y)
+                    if len(self.trail) > 2000:
+                        self.trail = self.trail[-2000:]
+                self._prev_f32 = curr_f32
+                self._maybe_auto_save()
+                return (actual_dx, actual_dy)
 
         hann = self._get_hann(curr_f32.shape)
         (dx, dy), response = cv2.phaseCorrelate(self._prev_f32, curr_f32, hann)
