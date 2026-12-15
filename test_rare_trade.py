@@ -146,7 +146,7 @@ class TestRareTradeSearch(unittest.TestCase):
         self.assertIsNotNone(est.min_amount)
         self.assertGreater(est.min_amount or 0, 0)
         self.assertIn("실제 거래소 최저", est.summary)
-        self.assertTrue(est.trade_url.startswith("https://poe.game.daum.net/trade2/search/poe2/"))
+        self.assertTrue(est.trade_url.startswith("https://poe2.kakaogames.com/trade2/search/poe2/"))
 
     def test_trade_price_client_integration_and_fallback(self) -> None:
         from unittest.mock import patch

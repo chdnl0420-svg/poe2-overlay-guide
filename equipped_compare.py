@@ -209,6 +209,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._last_duration_ms: int = 9000
         self._is_already_equipped: bool = False
         self._current_trade_url: str = ""
+        self._dismissed_by_user: bool = False
+        self._styled_hwnd: int = 0
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
@@ -244,7 +246,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             "border-radius: 5px; font-size: 14px; font-weight: bold; }"
             "QPushButton:hover { background: rgba(248,113,113,120); color: #FFFFFF; }"
         )
-        self.btn_close_top.clicked.connect(self.hide)
+        self.btn_close_top.pressed.connect(self.dismiss_by_user)
+        self.btn_close_top.clicked.connect(self.dismiss_by_user)
         top_row.addWidget(self.btn_close_top)
         lay.addLayout(top_row)
 
@@ -331,7 +334,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             "border-radius: 6px; padding: 3px 12px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
             "QPushButton:hover { border-color: #94A3B8; color: #FFFFFF; }"
         )
-        self.btn_close_bottom.clicked.connect(self.hide)
+        self.btn_close_bottom.pressed.connect(self.dismiss_by_user)
+        self.btn_close_bottom.clicked.connect(self.dismiss_by_user)
         btn_row.addWidget(self.btn_close_bottom)
         lay.addLayout(btn_row)
 
@@ -340,6 +344,12 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._hide_timer = QtCore.QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
+
+    def dismiss_by_user(self) -> None:
+        """사용자가 닫기(×/닫기) 버튼을 눌렀을 때 즉시 타이머를 멈추고 카드를 숨깁니다."""
+        self._hide_timer.stop()
+        self._dismissed_by_user = True
+        self.hide()
 
     def _on_register_clicked(self) -> None:
         self.btn_register_eq.setText("✅ 등록 완료!")
@@ -372,9 +382,12 @@ class UpgradeToastBanner(QtWidgets.QWidget):
 
     def _place_card(self, poe_rect: Optional[WindowRectInfo]) -> None:
         hwnd = int(self.winId())
-        set_window_click_through(hwnd, False)
-        set_window_no_activate(hwnd)
-        set_exclude_from_capture(hwnd, True)
+        # 반복 Ctrl+C / 비동기 시세 갱신 시 SetWindowLong 연타로 히트테스트가 꼬이지 않도록 hwnd당 1회만 적용
+        if hwnd != self._styled_hwnd:
+            set_window_click_through(hwnd, False)
+            set_window_no_activate(hwnd)
+            set_exclude_from_capture(hwnd, True)
+            self._styled_hwnd = hwnd
 
         phys = get_window_rect_physical(hwnd)
         phys_w = (phys[2] - phys[0]) if phys else self.width()
@@ -412,6 +425,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._last_poe_rect = poe_rect
         self._last_duration_ms = max(4000, int(duration_ms))
         self._is_already_equipped = bool(is_already_equipped)
+        self._dismissed_by_user = False
+        self._hide_timer.stop()
 
         if self._is_already_equipped:
             verdict = ActionVerdict(
@@ -477,7 +492,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._hide_timer.start(self._last_duration_ms)
 
     def update_price_line(self, price_line: str) -> None:
-        if not price_line:
+        if not price_line or self._dismissed_by_user or not self.isVisible():
             return
         self.lbl_price.setText(price_line)
         self.lbl_price.setVisible(True)
@@ -485,6 +500,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
 
     def update_price_quote(self, quote: Any, price_line: str = "") -> None:
         """비동기 시세 도착 시 가격 줄과 3단 결론 배지, 거래소 열기 버튼을 함께 갱신합니다."""
+        if self._dismissed_by_user or not self.isVisible():
+            return
         self._last_quote = quote
         q_found = bool(getattr(quote, "found", False))
         q_summary = str(getattr(quote, "summary", "") or "").strip()
@@ -501,7 +518,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             verdict = decide_item_action(self._last_ev, self._last_comp, quote)
             self._apply_verdict_style(verdict)
         self.adjustSize()
-        if self.isVisible():
+        if self.isVisible() and not self._dismissed_by_user:
             self._place_card(self._last_poe_rect)
 
     def show_gem_guide(
@@ -517,6 +534,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._last_quote = None
         self._last_poe_rect = poe_rect
         self._last_duration_ms = max(4000, int(duration_ms))
+        self._dismissed_by_user = False
+        self._hide_timer.stop()
 
         v_kind = str(result.get("verdict_kind", "skip"))
         palette = {

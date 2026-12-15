@@ -197,7 +197,7 @@ class TestQuestTrackerAndSync(unittest.TestCase):
         self.assertIn("우나에게 가져오기", delivered[-1][0]["objective"])
 
     def test_open_trade_url_normalizes_global_to_kakao_poe2(self) -> None:
-        """_open_trade_url()은 글로벌 pathofexile.com/trade2 링크가 들어와도 카카오 poe.game.daum.net/trade2로 치환해 열어야 함."""
+        """_open_trade_url()은 글로벌·구 도메인 trade2 링크가 들어와도 공식 카카오 poe2.kakaogames.com/trade2로 치환해 열어야 함."""
         from overlay_ui import Poe2OverlayWindow
 
         opened = []
@@ -205,9 +205,13 @@ class TestQuestTrackerAndSync(unittest.TestCase):
         try:
             with patch("overlay_ui.webbrowser.open", side_effect=opened.append):
                 win._open_trade_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123")
+                win._open_trade_url("https://poe.game.daum.net/trade2/search/poe2/Conquerors%20of%20Wraeclast/xyz789")
             self.assertEqual(
                 opened,
-                ["https://poe.game.daum.net/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123"],
+                [
+                    "https://poe2.kakaogames.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123",
+                    "https://poe2.kakaogames.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/xyz789",
+                ],
             )
         finally:
             win._quitting = True
