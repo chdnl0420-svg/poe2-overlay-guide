@@ -293,6 +293,63 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             banner.close()
             app.processEvents()
 
+    def test_hotkey_auto_tab_switch_and_dashboard_return(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.show_passive_overlay = True
+            self.assertEqual(win.stack.currentIndex(), 0)
+
+            # 1) I 첫 입력 -> 장비 탭(2), I 두 번째 입력 -> 대시보드(0) 복귀
+            win._handle_hotkey("I", poe_fg=True)
+            self.assertEqual(win.stack.currentIndex(), 2)
+            self.assertEqual(win._auto_switched_from_key, "I")
+            win._handle_hotkey("I", poe_fg=True)
+            self.assertEqual(win.stack.currentIndex(), 0)
+            self.assertIsNone(win._auto_switched_from_key)
+
+            # 2) I 첫 입력 -> 장비 탭(2), ESC 입력 -> 대시보드(0) 복귀
+            win._handle_hotkey("I", poe_fg=True)
+            self.assertEqual(win.stack.currentIndex(), 2)
+            win._handle_hotkey("ESC", poe_fg=True)
+            self.assertEqual(win.stack.currentIndex(), 0)
+            self.assertIsNone(win._auto_switched_from_key)
+
+            # 3-a) P 열기 -> 패시브 탭(1), P 닫기 -> 대시보드(0) 복귀
+            win._handle_hotkey("P", poe_fg=True)
+            self.assertTrue(win.passive_canvas.isVisible())
+            self.assertEqual(win.stack.currentIndex(), 1)
+            self.assertEqual(win._auto_switched_from_key, "P")
+            win._handle_hotkey("P", poe_fg=True)
+            self.assertFalse(win.passive_canvas.isVisible())
+            self.assertEqual(win.stack.currentIndex(), 0)
+            self.assertIsNone(win._auto_switched_from_key)
+
+            # 3-b) P 열기 -> 패시브 탭(1), ESC 닫기 -> 대시보드(0) 복귀
+            win._handle_hotkey("P", poe_fg=True)
+            self.assertTrue(win.passive_canvas.isVisible())
+            self.assertEqual(win.stack.currentIndex(), 1)
+            win._handle_hotkey("ESC", poe_fg=True)
+            self.assertFalse(win.passive_canvas.isVisible())
+            self.assertEqual(win.stack.currentIndex(), 0)
+            self.assertIsNone(win._auto_switched_from_key)
+
+            # 4) 수동 탭 클릭 후 ESC -> 사용자가 고른 탭 유지
+            win.nav_buttons[2].click()
+            self.assertEqual(win.stack.currentIndex(), 2)
+            self.assertIsNone(win._auto_switched_from_key)
+            win._handle_hotkey("ESC", poe_fg=True)
+            self.assertEqual(win.stack.currentIndex(), 2)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

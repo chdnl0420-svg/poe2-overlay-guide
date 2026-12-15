@@ -583,6 +583,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._passive_hit_streak: int = 0
         self._passive_miss_streak: int = 0
         self._passive_auto_opened: bool = False
+        self._auto_switched_from_key: Optional[str] = None
         self._passive_manual_open: bool = False
         self._manual_preview_until: float = 0.0
         self._mcp_cmd_path: Path = updater.get_app_base_dir() / "mcp_commands.json"
@@ -761,13 +762,22 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         root_layout.addLayout(body_row, 1)
 
-    def switch_page(self, index: int) -> None:
+    def switch_page(self, index: int, manual: bool = True) -> None:
         if 0 <= index < self.stack.count():
+            if manual:
+                # 사용자가 직접 사이드바 등으로 탭을 고르면 자동 복귀 플래그를 해제해 수동 선택을 존중합니다.
+                self._auto_switched_from_key = None
             self.stack.setCurrentIndex(index)
             for i, btn in enumerate(self.nav_buttons):
                 btn.setProperty("selected", "true" if i == index else "false")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
+
+    def _return_to_dashboard_if_auto_switched(self, expected_keys: Tuple[str, ...] = ("P", "I")) -> None:
+        """P/I 단축키로 자동 전환된 탭이 열려 있었을 때만 대시보드(0)로 자동 복귀합니다."""
+        if self._auto_switched_from_key in expected_keys:
+            self._auto_switched_from_key = None
+            self.switch_page(0, manual=False)
 
     # ── 페이지 0: 🏠 대시보드 · 튜토리얼 ────────────────────────────
     def _build_dashboard_page(self) -> QtWidgets.QWidget:
@@ -2995,6 +3005,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._passive_auto_opened and self.passive_canvas.isVisible():
                 self._passive_auto_opened = False
                 self.passive_canvas.close_overlay()
+                self._return_to_dashboard_if_auto_switched(("P",))
             return
 
         if is_passive_tree_screen_open(info):
@@ -3015,32 +3026,50 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             ):
                 self._passive_auto_opened = False
                 self.passive_canvas.close_overlay()
+                self._return_to_dashboard_if_auto_switched(("P",))
 
     def _poll_hotkeys(self) -> None:
         poe_fg = bool(self._last_poe_rect and self._last_poe_rect.is_foreground)
         for key in self.hotkeys.poll_triggered():
-            if key == "ALT+P":
-                if self.guide_active and self.show_passive_overlay:
-                    self.toggle_passive_calibration()
-            elif key == "P":
-                if self.passive_canvas.isVisible():
-                    self.passive_canvas.close_overlay()
-                elif poe_fg and self.guide_active and self.show_passive_overlay:
-                    self.toggle_passive_canvas()
-            elif key == "I":
-                if poe_fg:
-                    self.switch_page(2)
-            elif key == "ESC":
-                if self.passive_canvas.isVisible():
-                    self.passive_canvas.close_overlay()
-            elif key == "F9":
-                self.toggle_visibility()
+            self._handle_hotkey(key, poe_fg=poe_fg)
+
+    def _handle_hotkey(self, key: str, poe_fg: bool) -> None:
+        if key == "ALT+P":
+            if self.guide_active and self.show_passive_overlay:
+                self.toggle_passive_calibration()
+        elif key == "P":
+            if self.passive_canvas.isVisible():
+                self._passive_auto_opened = False
+                self._passive_manual_open = False
+                self.passive_canvas.close_overlay()
+                self._return_to_dashboard_if_auto_switched(("P",))
+            elif poe_fg and self.guide_active and self.show_passive_overlay:
+                self.toggle_passive_canvas()
+                self.switch_page(1, manual=False)
+                self._auto_switched_from_key = "P"
+        elif key == "I":
+            if poe_fg:
+                if self._auto_switched_from_key == "I" and self.stack.currentIndex() == 2:
+                    self._auto_switched_from_key = None
+                    self.switch_page(0, manual=False)
+                else:
+                    self.switch_page(2, manual=False)
+                    self._auto_switched_from_key = "I"
+        elif key == "ESC":
+            if self.passive_canvas.isVisible():
+                self._passive_auto_opened = False
+                self._passive_manual_open = False
+                self.passive_canvas.close_overlay()
+            self._return_to_dashboard_if_auto_switched(("P", "I"))
+        elif key == "F9":
+            self.toggle_visibility()
 
     def toggle_passive_canvas(self) -> None:
         if self.passive_canvas.isVisible():
             self._passive_auto_opened = False
             self._passive_manual_open = False
             self.passive_canvas.close_overlay()
+            self._return_to_dashboard_if_auto_switched(("P",))
         else:
             self._passive_auto_opened = False
             self._passive_manual_open = True
