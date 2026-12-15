@@ -236,6 +236,16 @@ class TestAiDirectionGuide(unittest.TestCase):
                 client_rect=(0, 0, 1280, 720),
             )
             self.assertFalse(ov.isVisible())
+
+            # 실시간 360도 각도 갱신(set_live_angle) 검증
+            ov.apply_result(
+                DirectionResult(direction="E", confidence=0.80, reason="출구", provider="jev"),
+                client_rect=(0, 0, 1280, 720),
+            )
+            ov.set_live_angle(-32.5, "NE", 0.80)
+            self.assertAlmostEqual(ov._live_angle_deg, -32.5, places=2)
+            self.assertEqual(ov.current_direction, "NE")
+            ov.repaint()
         finally:
             ov.close()
 
@@ -665,6 +675,25 @@ class TestAiDirectionGuide(unittest.TestCase):
             res = query_jev_direction("AAAA", "BBBB", "그렐우드", api_key="ts-key")
         self.assertEqual(res.direction, "NE")
         self.assertAlmostEqual(res.confidence, 0.19, places=2)
+
+    def test_anti_oscillation_blocks_180_ping_pong_unless_overwhelming_or_backtrack_allowed(self) -> None:
+        """직전 방향 E에서 비압도적 정반대 W(0.25) vs 미탐색 N(0.22)이면 핑퐁을 차단하고 N을 선택해야 함."""
+        from ai_direction_guide import apply_anti_oscillation
+
+        probs = {"W": 0.25, "N": 0.22, "NE": 0.15, "NONE": 0.38}
+        best_d, best_p = apply_anti_oscillation(probs, prev_direction="E", allow_backtrack=False)
+        self.assertEqual(best_d, "N")
+        self.assertAlmostEqual(best_p, 0.22, places=2)
+
+        # allow_backtrack=True(되돌아가기 목표)이면 정반대 W 정상 허용
+        bt_d, bt_p = apply_anti_oscillation(probs, prev_direction="E", allow_backtrack=True)
+        self.assertEqual(bt_d, "W")
+        self.assertAlmostEqual(bt_p, 0.25, places=2)
+
+        # 정반대 W가 압도적(0.65 >= 0.50)이면 정상 허용
+        dom_d, dom_p = apply_anti_oscillation({"W": 0.65, "N": 0.15}, prev_direction="E", allow_backtrack=False)
+        self.assertEqual(dom_d, "W")
+        self.assertAlmostEqual(dom_p, 0.65, places=2)
 
 
 if __name__ == "__main__":

@@ -498,11 +498,16 @@ class TestMinimapStitcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "portal_state.npz"
             s1 = MinimapStitcher(persist_path=state_path)
+            # 1프레임: 후보 등록(오탐 방지 위해 아직 확정 portals=0)
+            s1.update(bgr_full, zone_name="붉은 계곡")
+            self.assertEqual(len(s1.portals), 0)
+
+            # 2프레임: 같은 월드 좌표(14px 이내)에 고정 확인 -> 확정 portals 1개 승격!
             s1.update(bgr_full, zone_name="붉은 계곡")
             self.assertEqual(len(s1.portals), 1)
             p0 = s1.portals[0]
 
-            # 2) 동일 프레임 재입력 시 18px 이내 중복 병합되어 1개 유지
+            # 3프레임: 동일 프레임 재입력 시 중복 병합되어 1개 유지
             s1.update(bgr_full, zone_name="붉은 계곡")
             self.assertEqual(len(s1.portals), 1)
 
@@ -528,6 +533,67 @@ class TestMinimapStitcher(unittest.TestCase):
             s2.reset("클리어펠")
             self.assertEqual(s2.portals, [])
             self.assertEqual(s2.get_portal_directions_summary(), "")
+
+    def test_hd_canvas_global_alignment_zero_drift_and_portal_false_positive_filter(self) -> None:
+        """고해상도(1536/512x320) · 도화지 직접 정합(0px 드리프트) · 포털 오탐 차단(중앙/허공/1프레임) 검증."""
+        from minimap_stitcher import CANVAS_SIZE, CORNER_MASK_SIZE, TAB_MASK_SIZE
+
+        self.assertEqual(CANVAS_SIZE, 2048)
+        self.assertEqual(TAB_MASK_SIZE, (896, 560))
+        self.assertEqual(CORNER_MASK_SIZE, (384, 384))
+
+        # 1) 도화지 직접 정합(_align_to_canvas): 의도적으로 5px 드리프트 주입 시 1px 이내로 자동 스냅 보정
+        st = MinimapStitcher()
+        mask = np.zeros((320, 512), dtype=np.uint8)
+        cv2.line(mask, (80, 90), (420, 90), 255, 2)
+        cv2.line(mask, (420, 90), (420, 240), 255, 2)
+        cv2.circle(mask, (200, 180), 35, 255, 2)
+        st._paste_mask_at(mask, st.pos_x, st.pos_y)
+        st._paste_mask_at(mask, st.pos_x, st.pos_y)
+
+        corr_dx, corr_dy, resp = st._align_to_canvas(mask, st.pos_x + 5.0, st.pos_y - 4.0)
+        self.assertGreaterEqual(resp, 0.08)
+        self.assertAlmostEqual(corr_dx, -5.0, delta=1.5)
+        self.assertAlmostEqual(corr_dy, 4.0, delta=1.5)
+
+        # 2) 포털 오탐 차단: 허공의 주황 불꽃(벽선 없음) & 캐릭터 중앙 주황 날개는 0건, 벽선 인접 2프레임 고정 문만 1건!
+        frame = np.full((720, 1280, 3), 18, dtype=np.uint8)
+        # 지도 벽선(좌하단 영역)
+        cv2.line(frame, (260, 480), (460, 480), (165, 145, 105), 3)
+        cv2.line(frame, (460, 480), (460, 340), (165, 145, 105), 3)
+        # (a) 캐릭터 중앙 황금 날개/불꽃 (중앙 제외 영역) -> 차단되어야 함
+        cv2.rectangle(frame, (630, 360), (650, 380), (10, 140, 245), -1)
+        # (b) 허공(우상단 벽 없는 곳) 횃불 -> 벽선 인접 필터로 차단되어야 함
+        cv2.rectangle(frame, (950, 160), (968, 178), (10, 140, 245), -1)
+        # (c) 진짜 주황 문 아이콘 (벽선 바로 옆) -> 2프레임 고정 시에만 1개 승격
+        cv2.rectangle(frame, (446, 462), (462, 480), (10, 140, 245), -1)
+
+        wall_mask, is_tab = extract_map_outline_mask(frame)
+        self.assertTrue(is_tab)
+        found_portals = extract_map_portals(frame, is_tab_map=True, wall_mask=wall_mask)
+        self.assertEqual(len(found_portals), 1, f"벽 인접 진짜 입구 1개만 남아야 함: {found_portals}")
+
+    def test_target_world_pos_anchored_and_live_bearing_rotates_on_player_move(self) -> None:
+        """Jev가 동쪽(E) 목적지를 찍은 뒤 캐릭터가 남쪽으로 이동하면 실시간 방위가 북동(NE, ~-45°)으로 자동 회전해야 함."""
+        st = MinimapStitcher()
+        st.set_predicted_direction("E", 0.80)
+        anchored = st.compute_predicted_target()
+        self.assertIsNotNone(anchored)
+        tx, ty = anchored
+        self.assertGreater(tx, st.pos_x)
+        self.assertAlmostEqual(ty, st.pos_y, delta=10.0)
+
+        # 캐릭터가 남쪽(+y)으로 이동해도 예상 목적지 좌표는 맵에 고정되어 있어야 함
+        dx_init = tx - st.pos_x
+        st.pos_y += dx_init
+        self.assertEqual(st.compute_predicted_target(), anchored)
+
+        bearing = st.get_live_target_bearing()
+        self.assertIsNotNone(bearing)
+        angle_deg, dir8, dist_px = bearing
+        self.assertEqual(dir8, "NE")
+        self.assertAlmostEqual(angle_deg, -45.0, delta=8.0)
+        self.assertGreater(dist_px, 50.0)
 
 
 if __name__ == "__main__":

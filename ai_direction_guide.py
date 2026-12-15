@@ -94,6 +94,47 @@ DIRECTION_ANGLES_DEG: Dict[str, float] = {
     "NW": -135.0,
 }
 
+OPPOSITE_DIR: Dict[str, str] = {
+    "N": "S",
+    "S": "N",
+    "E": "W",
+    "W": "E",
+    "NE": "SW",
+    "SW": "NE",
+    "NW": "SE",
+    "SE": "NW",
+}
+
+
+def apply_anti_oscillation(
+    probabilities: Dict[str, Any],
+    prev_direction: str = "NONE",
+    allow_backtrack: bool = False,
+) -> Tuple[str, float]:
+    """직전 진행 방향의 180도 정반대(핑퐁) 확률이 압도적이지 않으면 0.30 페널티를 적용해 미탐색 방향을 선택합니다."""
+    scores: Dict[str, float] = {}
+    for k, v in (probabilities or {}).items():
+        d = _normalize_direction(k)
+        if d == "NONE":
+            continue
+        scores[d] = max(scores.get(d, 0.0), _clamp_confidence(v))
+
+    if not scores:
+        return ("NONE", 0.0)
+
+    prev_norm = _normalize_direction(prev_direction)
+    opp = OPPOSITE_DIR.get(prev_norm, "")
+    if opp and opp in scores and not allow_backtrack:
+        opp_prob = scores[opp]
+        runner_up = max((p for d, p in scores.items() if d != opp), default=0.0)
+        if opp_prob < 0.50 and (opp_prob - runner_up) < 0.20:
+            scores[opp] = opp_prob * 0.30
+
+    best_dir, best_prob = max(scores.items(), key=lambda kv: kv[1])
+    if best_prob < MIN_DISPLAY_CONFIDENCE:
+        return ("NONE", best_prob)
+    return (best_dir, best_prob)
+
 JEV_REASON_KO_MAP: Dict[str, str] = {
     "quest_marker": "퀘스트 마커 방향",
     "zone_exit": "구역 출구 방향",
@@ -317,6 +358,7 @@ def query_jev_direction(
     goal_target: str = "",
     discovered_portals: str = "",
     layout_hint: str = "",
+    previous_direction: str = "NONE",
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -339,6 +381,10 @@ def query_jev_direction(
         state_obj["discovered_portals"] = discovered_portals.strip()
     if (layout_hint or "").strip():
         state_obj["layout_hint"] = layout_hint.strip()
+    prev_dir_norm = _normalize_direction(previous_direction)
+    allow_backtrack = "되돌아가기" in (goal_target or "")
+    if prev_dir_norm != "NONE":
+        state_obj["previous_direction"] = prev_dir_norm
 
     if has_stitched_map:
         dir_instructions = (
@@ -355,6 +401,8 @@ def query_jev_direction(
             "actively prioritize moving toward that discovered portal direction (or toward an unexplored edge if not yet found). "
             "(2) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
             "avoid backtracking along the green trail and prioritize open unexplored corridors, wide rooms, and `layout_hint`. "
+            "(3) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
+            "(already-explored path); prefer an unexplored side corridor instead. "
             "Choose the single best 8-way compass direction from the current crosshair. "
             "Choose NONE only if the map is nearly empty or no clear open path exists."
         )
@@ -449,21 +497,21 @@ def query_jev_direction(
     if confidence == 0.0 and probs:
         confidence = _clamp_confidence(probs.get(direction, 0.0))
 
-    # NONE이 1위이거나 신뢰도가 10% 미만이라도, 8방향 중 최고 확률이 10%(MIN_DISPLAY_CONFIDENCE) 이상이면 그 방향을 채택
-    if (direction == "NONE" or confidence < MIN_DISPLAY_CONFIDENCE) and probs:
-        best_dir = "NONE"
-        best_prob = 0.0
-        for cand_k, cand_v in probs.items():
-            norm_d = _normalize_direction(cand_k)
-            if norm_d == "NONE":
-                continue
-            p = _clamp_confidence(cand_v)
-            if p > best_prob:
-                best_prob = p
-                best_dir = norm_d
-        if best_dir != "NONE" and best_prob >= MIN_DISPLAY_CONFIDENCE:
-            direction = best_dir
-            confidence = best_prob
+    # NONE이 1위이거나 신뢰도가 10% 미만, 또는 직전 방향과 180도 핑퐁 가능성이 있으면 anti-oscillation 적용
+    if probs:
+        if (
+            direction == "NONE"
+            or confidence < MIN_DISPLAY_CONFIDENCE
+            or (prev_dir_norm != "NONE" and not allow_backtrack and direction == OPPOSITE_DIR.get(prev_dir_norm, ""))
+        ):
+            adj_dir, adj_prob = apply_anti_oscillation(
+                probs,
+                prev_direction=prev_dir_norm,
+                allow_backtrack=allow_backtrack,
+            )
+            if adj_dir != "NONE" and adj_prob >= MIN_DISPLAY_CONFIDENCE:
+                direction = adj_dir
+                confidence = adj_prob
 
     reason_ans = answers.get("reason_category") or {}
     reason_key = str(reason_ans.get("choice") or "none").strip().lower()
@@ -514,6 +562,7 @@ def query_gemini_vision_direction(
     goal_target: str = "",
     discovered_portals: str = "",
     layout_hint: str = "",
+    previous_direction: str = "NONE",
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -634,6 +683,7 @@ class AiDirectionEngine:
         self._idle_event.set()
         self._last_minimap_thumb: Optional[np.ndarray] = None
         self._last_zone_name: Optional[str] = None
+        self._last_direction: str = "NONE"
         self._minimap_motion_threshold: float = MINIMAP_MOTION_THRESHOLD
 
     def stop(self) -> None:
@@ -740,6 +790,9 @@ class AiDirectionEngine:
                 result: Optional[DirectionResult] = None
                 last_err = ""
 
+                with self._lock:
+                    prev_dir_for_req = self._last_direction if zone_name == self._last_zone_name else "NONE"
+
                 if ts_key:
                     try:
                         result = query_jev_direction(
@@ -753,6 +806,7 @@ class AiDirectionEngine:
                             goal_target=goal_target,
                             discovered_portals=discovered_portals,
                             layout_hint=layout_hint,
+                            previous_direction=prev_dir_for_req,
                         )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"
@@ -777,10 +831,15 @@ class AiDirectionEngine:
                 with self._lock:
                     if self._stopped:
                         return
-                    # 판단 성공 시점의 미니맵·구역을 기준점으로 저장 (실패 시 다음 주기에 재시도 허용)
-                    if result is not None and curr_thumb is not None:
-                        self._last_minimap_thumb = curr_thumb
-                        self._last_zone_name = zone_name
+                    # 판단 성공 시점의 미니맵·구역·진행 방향을 기준점으로 저장 (구역 변경 시 직전 방향 리셋)
+                    if result is not None:
+                        if zone_name != self._last_zone_name:
+                            self._last_direction = "NONE"
+                        if curr_thumb is not None:
+                            self._last_minimap_thumb = curr_thumb
+                            self._last_zone_name = zone_name
+                        if result.direction != "NONE" and result.confidence >= MIN_DISPLAY_CONFIDENCE:
+                            self._last_direction = result.direction
 
                 elapsed = time.monotonic() - t0
                 if result is not None:
@@ -830,6 +889,7 @@ class AiDirectionOverlay(QtWidgets.QWidget):
         self.resize(self.OVERLAY_SIZE, self.OVERLAY_SIZE)
 
         self._result: Optional[DirectionResult] = None
+        self._live_angle_deg: Optional[float] = None
         self._pulse_phase: float = 0.0
         self._pulse_timer = QtCore.QTimer(self)
         self._pulse_timer.timeout.connect(self._tick_pulse)
@@ -867,8 +927,9 @@ class AiDirectionOverlay(QtWidgets.QWidget):
                 self.setGeometry(x, y, self.OVERLAY_SIZE, self.OVERLAY_SIZE)
 
     def set_result(self, result: Optional[DirectionResult]) -> None:
-        """판단 결과만 갱신합니다. NONE 또는 신뢰도 45% 미만이면 자동으로 숨깁니다."""
+        """판단 결과만 갱신합니다. NONE 또는 신뢰도 10% 미만이면 자동으로 숨깁니다."""
         self._result = result
+        self._live_angle_deg = None
         if (
             result is None
             or result.direction not in DIRECTION_ANGLES_DEG
@@ -879,13 +940,34 @@ class AiDirectionOverlay(QtWidgets.QWidget):
             return
         self.update()
 
+    def set_live_angle(self, angle_deg: float, dir8: str, confidence: float) -> None:
+        """고정된 예상 목적지(◎ TARGET)를 향해 캐릭터 이동에 맞춰 360° 실시간 화살표 각도를 갱신합니다."""
+        norm_d = _normalize_direction(dir8)
+        conf = _clamp_confidence(confidence)
+        if norm_d not in DIRECTION_ANGLES_DEG or conf < MIN_DISPLAY_CONFIDENCE:
+            return
+        self._live_angle_deg = float(angle_deg)
+        if self._result is None:
+            self._result = DirectionResult(direction=norm_d, confidence=conf, reason="", provider="jev")
+        else:
+            self._result = DirectionResult(
+                direction=norm_d,
+                confidence=max(conf, self._result.confidence),
+                reason=self._result.reason,
+                provider=self._result.provider,
+                input_tokens=self._result.input_tokens,
+                cost_usd=self._result.cost_usd,
+            )
+        self.update()
+
     def apply_result(
         self,
         result: Optional[DirectionResult],
         client_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        """AI 판단 결과를 반영합니다. NONE 또는 신뢰도 45% 미만이면 자동으로 숨깁니다."""
+        """AI 판단 결과를 반영합니다. NONE 또는 신뢰도 10% 미만이면 자동으로 숨깁니다."""
         self._result = result
+        self._live_angle_deg = None
         if (
             result is None
             or result.direction not in DIRECTION_ANGLES_DEG
@@ -912,7 +994,11 @@ class AiDirectionOverlay(QtWidgets.QWidget):
 
         cx = float(self.width()) * 0.5
         cy = float(self.height()) * 0.5
-        angle_deg = DIRECTION_ANGLES_DEG[res.direction]
+        angle_deg = (
+            self._live_angle_deg
+            if self._live_angle_deg is not None
+            else DIRECTION_ANGLES_DEG[res.direction]
+        )
         angle_rad = math.radians(angle_deg)
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
 

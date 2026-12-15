@@ -1916,7 +1916,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if cw < 300 or ch < 250:
             return
 
-        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
         if bgr is None:
             return
 
@@ -1978,6 +1978,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             and not is_town_zone(self.current_zone_name)
         ):
             self.minimap_stitcher.update(bgr, self.current_zone_name)
+            self._sync_live_target_arrow()
 
         # 추가 캡처 비용 0: 패시브·젬 가공·스킬 창이 모두 닫혀 있을 때 동일 프레임으로 NPC 대화 팝업 감지
         if (
@@ -2191,6 +2192,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.ai_direction_overlay.show()
         self.ai_direction_overlay.sync_to_poe_client_rect(*crect)
         self.ai_direction_overlay.set_result(result)
+        self._sync_live_target_arrow()
+
+    def _sync_live_target_arrow(self) -> None:
+        """추가 API 비용 없이 현재 캐릭터 이동에 맞춰 예상 목적지(◎ TARGET) 방향으로 화살표를 실시간 회전합니다."""
+        if not self.ai_direction_overlay.isVisible():
+            return
+        bearing = self.minimap_stitcher.get_live_target_bearing()
+        if bearing is None:
+            return
+        angle_deg, dir8, _dist = bearing
+        self.ai_direction_overlay.set_live_angle(angle_deg, dir8, self.minimap_stitcher._target_conf)
 
     def _poll_ai_direction(self, force: bool = False) -> None:
         info = self._last_poe_rect
@@ -2214,10 +2226,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ch = crect[3] - crect[1]
         if cw < 300 or ch < 250:
             return
-        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
         if bgr is not None:
             if not is_town_zone(self.current_zone_name):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
+                self._sync_live_target_arrow()
             # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
             stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
             advice = self._compute_zone_route_advice()
