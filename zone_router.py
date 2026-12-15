@@ -74,10 +74,19 @@ _ENTRANCE_KEYWORDS: Tuple[str, ...] = (
 )
 
 _TOWN_KEYWORDS: Tuple[str, ...] = (
+    "우나에게",
+    "핀에게",
+    "렌리에게",
+    "신에게",
+    "바릭에게",
+    "가져가기",
+    "전달",
+    "돌아가기",
+    "대화하기",
     "대화",
     "보고",
     "반납",
-    "마을",
+    "마을로",
 )
 
 
@@ -240,11 +249,25 @@ def _extract_goal_type_and_target(
     mentioned_zones: List[str],
     cur_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
-    """퀘스트 목표 문장에서 목표 유형(맵 입구/몬스터·보스/오브젝트)과 구체적 대상 이름을 추출합니다."""
+    """퀘스트 목표 문장에서 목표 유형(마을 복귀/맵 입구/몬스터·보스/오브젝트/탐색)과 구체적 대상 이름을 추출합니다.
+
+    - objective 문장이 비어 있지 않을 때는 절대 cur_meta['default_goal_target']으로 덮어쓰지 않습니다.
+    - '우나에게 류트 가져가기' 같은 NPC 보고·전달 패턴을 오브젝트보다 먼저 판별해 '마을 복귀'로 분류합니다.
+    """
     text = (objective or "").strip()
+    if not text:
+        if cur_meta:
+            g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
+            g_target = str(cur_meta.get("default_goal_target") or "")
+            return g_type, g_target
+        return "탐색", ""
     low = text.lower()
 
-    # 1) 맵 입구 패턴: 'X에 있는 Y 입구 찾기' / 'Y 입구 찾기' / 'Y로 이동'
+    # 1) 마을 NPC 보고·전달 패턴 최우선 판별 ('우나에게 류트 가져가기'가 '류트' 오브젝트로 오판되지 않도록!)
+    if any(kw in low for kw in _TOWN_KEYWORDS):
+        return "마을 복귀", text
+
+    # 2) 맵 입구 패턴: 'X에 있는 Y 입구 찾기' / 'Y 입구 찾기' / 'Y로 이동'
     if any(kw in low for kw in _ENTRANCE_KEYWORDS):
         m_ent = re.search(r"(?:있는\s+|에서\s+)?([가-힣A-Za-z0-9\s]+?입구)", text)
         if m_ent:
@@ -258,7 +281,7 @@ def _extract_goal_type_and_target(
             return "맵 입구", f"{mentioned_zones[0]} 입구"
         return "맵 입구", text
 
-    # 2) 몬스터·보스 패턴: 'X에서 Y 처치' / 'Y 쓰러뜨리기'
+    # 3) 몬스터·보스 패턴: 'X에서 Y 처치' / 'Y 쓰러뜨리기'
     if any(kw in low for kw in _BOSS_KEYWORDS):
         cleaned = re.sub(r"^.+?(?:에서|에\s*있는)\s+", "", text).strip()
         m_boss = re.search(r"^(.+?)\s*(?:처치|쓰러뜨|격파|사냥)", cleaned)
@@ -266,11 +289,9 @@ def _extract_goal_type_and_target(
             target = m_boss.group(1).strip("을를이가 ")
             if target:
                 return "몬스터·보스", target
-        if cur_meta and cur_meta.get("default_goal_target"):
-            return "몬스터·보스", str(cur_meta["default_goal_target"])
         return "몬스터·보스", cleaned or text
 
-    # 3) 오브젝트 패턴: 'X에서 Y 회수/찾기/수집' / 제단·유물·열쇠·류트 등
+    # 4) 오브젝트 패턴: 'X에서 Y 회수/찾기/수집' / 제단·유물·열쇠·류트 등
     if any(kw in low for kw in _OBJECT_KEYWORDS):
         cleaned = re.sub(r"^.+?(?:에서|에\s*있는)\s+", "", text).strip()
         m_obj = re.search(r"^(.+?)\s*(?:회수|수집|획득|찾기|정화|활성화|해방)", cleaned)
@@ -278,18 +299,8 @@ def _extract_goal_type_and_target(
             target = m_obj.group(1).strip("을를이가 ")
             if target:
                 return "오브젝트", target
-        if cur_meta and cur_meta.get("default_goal_target"):
-            return "오브젝트", str(cur_meta["default_goal_target"])
         return "오브젝트", cleaned or text
 
-    # 4) 마을 복귀 패턴
-    if any(kw in low for kw in _TOWN_KEYWORDS):
-        return "마을 복귀", text
-
-    if cur_meta:
-        g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
-        g_target = str(cur_meta.get("default_goal_target") or text or "")
-        return g_type, g_target
     return "탐색", text
 
 
@@ -364,10 +375,45 @@ def analyze_zone_route(
             is_wrong_zone=False,
         )
 
-    # 3) 활성 퀘스트에 특정 목표 구역이 없으면 오탐 방지를 위해 neutral 반환
+    # 2-b) 1순위: 현재 맵 내부 목표(보스 처치·오브젝트)가 있으면 다른 맵 이동 퀘스트보다 무조건 최우선!
+    #      (단, 다른 구역명이 명시된 보스/오브젝트 퀘스트는 해당 구역으로 이동해야 하므로 제외)
+    for line in quest_lines:
+        mentioned = _extract_zones_in_order(line, search_pairs)
+        if mentioned and (not cur_canon or cur_canon not in mentioned):
+            continue
+        g_type, g_target = _extract_goal_type_and_target(line, mentioned, cur_meta=None)
+        if g_type in ("몬스터·보스", "오브젝트"):
+            detail_parts = [f"목표({g_type}): {g_target}" if g_target else f"목표: {g_type}"]
+            if perm_reward:
+                detail_parts.append(f"🎁 영구 보상: {perm_reward}")
+            if layout_hint:
+                detail_parts.append(layout_hint)
+            return ZoneRouteAdvice(
+                status="on_target",
+                current_zone=display_current,
+                target_zones=target_zones or ([cur_canon] if cur_canon else []),
+                shortest_path=[cur_canon] if cur_canon else [],
+                next_exit_zone="",
+                goal_type=g_type,
+                goal_target=g_target,
+                permanent_reward=perm_reward,
+                layout_hint=layout_hint,
+                banner_title=f"🎯 퀘스트 목표 지역: [{display_current}]",
+                banner_detail="  |  ".join(detail_parts),
+                is_wrong_zone=False,
+            )
+
+    # 3) 활성 퀘스트에 특정 목표 구역이 없으면:
+    #    - quest_lines가 존재하면 실제 현재 퀘스트 문장을 최우선 파싱 (절대 정적 default_goal_target으로 덮어쓰지 않음!)
+    #    - quest_lines가 완전히 비어 있을 때만 정적 default_goal_target 폴백
     if not target_zones:
-        g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
-        g_target = str(cur_meta.get("default_goal_target") or "")
+        if quest_lines:
+            parsed_goals = [_extract_goal_type_and_target(ql, [], cur_meta=None) for ql in quest_lines]
+            field_goals = [g for g in parsed_goals if g[0] != "마을 복귀"]
+            g_type, g_target = field_goals[0] if field_goals else parsed_goals[0]
+        else:
+            g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
+            g_target = str(cur_meta.get("default_goal_target") or "")
         detail_parts = [p for p in (layout_hint, f"🎁 영구 보상: {perm_reward}" if perm_reward else "") if p]
         return ZoneRouteAdvice(
             status="neutral",
@@ -408,10 +454,12 @@ def analyze_zone_route(
             is_wrong_zone=False,
         )
 
-    # 5) 목표 구역이 아닌 경우: 현재 구역 -> 가장 가까운 목표 구역 BFS 최단 경로 계산
+    # 5) 목표 구역이 아닌 경우: 필드 구역에 있다면 필드 진행 목표 구역(is_town=False)을 마을 보고 구역보다 우선
+    field_targets = [tz for tz in target_zones if not bool(by_canonical.get(tz, {}).get("is_town", False))]
+    candidate_targets = field_targets if field_targets else target_zones
     best_path = []
     best_target = ""
-    for tz in target_zones:
+    for tz in candidate_targets:
         p = find_shortest_path(cur_canon, tz, zones)
         if p and (not best_path or len(p) < len(best_path)):
             best_path = p

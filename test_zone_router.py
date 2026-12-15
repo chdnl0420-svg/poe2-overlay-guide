@@ -182,6 +182,85 @@ class TestZoneRouter(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_active_quest_overrides_static_default_goal_target_in_ogham_farmlands(self) -> None:
+        """실제 현재 퀘스트가 있으면 정적 default_goal_target('우나의 류트')을 덮어쓰지 않고 실제 퀘스트를 최우선 분석해야 함."""
+        # 1) 우나의 류트를 이미 회수해 '우나에게 류트 가져가기'로 바뀐 상태 -> 마을 복귀 (절대 '우나의 류트' 아님!)
+        adv1 = analyze_zone_route(
+            "오검 농지",
+            ["우나에게 류트 가져가기"],
+            self.zones,
+        )
+        self.assertEqual(adv1.goal_type, "마을 복귀")
+        self.assertEqual(adv1.goal_target, "우나에게 류트 가져가기")
+        self.assertNotEqual(adv1.goal_target, "우나의 류트")
+
+        # 2) 마을 보고('우나에게 류트 가져가기') + 필드 진행('오검 마을로 이동하기') 동시 존재 -> 필드 진행(오검 마을 입구) 우선!
+        adv2 = analyze_zone_route(
+            "오검 농지",
+            ["우나에게 류트 가져가기", "오검 마을로 이동하기"],
+            self.zones,
+        )
+        self.assertEqual(adv2.next_exit_zone, "오검 마을")
+        self.assertIn("오검 마을", adv2.goal_target)
+        self.assertNotIn("우나의 류트", adv2.goal_target)
+
+        # 2-b) 마을 구역('클리어펠 야영지')과 필드 구역('오검 마을')이 모두 target_zones에 있어도 필드에서 필드 진행 우선!
+        adv2b = analyze_zone_route(
+            "오검 농지",
+            ["클리어펠 야영지의 우나에게 류트 가져가기", "오검 마을로 이동하기"],
+            self.zones,
+        )
+        self.assertEqual(adv2b.next_exit_zone, "오검 마을")
+        self.assertIn("오검 마을", adv2b.goal_target)
+
+        # 3) 구역명 없는 보스 처치 퀘스트('처형자 처치') -> 정적 '우나의 류트' 대신 ('몬스터·보스', '처형자')
+        adv3 = analyze_zone_route(
+            "오검 농지",
+            ["처형자 처치"],
+            self.zones,
+        )
+        self.assertEqual(adv3.goal_type, "몬스터·보스")
+        self.assertEqual(adv3.goal_target, "처형자")
+
+        # 4) 활성 퀘스트가 완전히 비어 있을 때만 정적 default_goal_target('우나의 류트') 폴백 사용
+        adv4 = analyze_zone_route(
+            "오검 농지",
+            [],
+            self.zones,
+        )
+        self.assertEqual(adv4.goal_type, "오브젝트")
+        self.assertEqual(adv4.goal_target, "우나의 류트")
+
+    def test_current_map_boss_or_object_prioritized_over_next_map_transition(self) -> None:
+        """현재 맵 내부 목표(보스·오브젝트)가 1순위, 다음 맵 이동이 2순위, 마을 보고가 3순위로 동작해야 함."""
+        # 1) 다른 맵 이동('오검 마을로 이동하기') + 현재 맵 보스('처형자 처치') 공존 -> 1순위 보스('처형자') 선택!
+        adv_boss = analyze_zone_route(
+            "오검 농지",
+            ["오검 마을로 이동하기", "처형자 처치", "우나에게 류트 가져가기"],
+            self.zones,
+        )
+        self.assertEqual(adv_boss.status, "on_target")
+        self.assertEqual(adv_boss.goal_type, "몬스터·보스")
+        self.assertEqual(adv_boss.goal_target, "처형자")
+
+        # 2) 보스 퀘스트 완료 후 사라지면 -> 자동으로 2순위 다음 맵 이동('오검 마을 입구') 선택!
+        adv_next = analyze_zone_route(
+            "오검 농지",
+            ["오검 마을로 이동하기", "우나에게 류트 가져가기"],
+            self.zones,
+        )
+        self.assertEqual(adv_next.next_exit_zone, "오검 마을")
+        self.assertIn("오검 마을", adv_next.goal_target)
+
+        # 3) 다른 구역명이 명시된 보스 퀘스트('사냥터에서 크로우벨 처치')는 현재 맵 내부 목표가 아닌 경유지 이동(2순위)
+        adv_other_boss = analyze_zone_route(
+            "오검 농지",
+            ["사냥터에서 크로우벨 처치"],
+            self.zones,
+        )
+        self.assertEqual(adv_other_boss.next_exit_zone, "사냥터")
+        self.assertIn("사냥터", adv_other_boss.goal_target)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

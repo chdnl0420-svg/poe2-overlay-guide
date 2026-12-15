@@ -1085,10 +1085,37 @@ class AiDirectionEngine:
         return self._idle_event.wait(timeout=timeout_sec)
 
 
+def compute_direction_label_rect(
+    cx: float,
+    cy: float,
+    radius: float,
+    angle_deg: float,
+    text_w: float,
+    text_h: float,
+    canvas_w: float,
+    canvas_h: float,
+) -> Tuple[float, float, float, float]:
+    """화살표(ax±12, ay±12)와 단 1px도 겹치지 않는 방향·확률 라벨 사각형 (left, top, right, bottom)을 계산합니다."""
+    rad = math.radians(angle_deg)
+    ca = math.cos(rad)
+    sa = math.sin(rad)
+    arrow_pad = 15.0
+    gap = 8.0
+    proj_half = abs(ca) * (text_w * 0.5) + abs(sa) * (text_h * 0.5)
+    label_r = float(radius) + arrow_pad + gap + proj_half
+
+    lcx = float(cx) + ca * label_r
+    lcy = float(cy) + sa * label_r
+    margin = 4.0
+    left = max(margin, min(float(canvas_w) - float(text_w) - margin, lcx - float(text_w) * 0.5))
+    top = max(margin, min(float(canvas_h) - float(text_h) - margin, lcy - float(text_h) * 0.5))
+    return (left, top, left + float(text_w), top + float(text_h))
+
+
 class AiDirectionOverlay(QtWidgets.QWidget):
     """궤도 원·배경 박스 없이 슬림 반투명 셰브론 화살표 + 작은 방향 텍스트만 표시하는 클릭 통과 오버레이."""
 
-    OVERLAY_SIZE = 260
+    OVERLAY_SIZE = 320
 
     def __init__(self) -> None:
         super().__init__()
@@ -1261,11 +1288,18 @@ class AiDirectionOverlay(QtWidgets.QWidget):
         tw = float(fm.horizontalAdvance(label))
         th = float(fm.height())
 
-        label_r = radius + 24.0
-        lx = cx + math.cos(angle_rad) * label_r - tw * 0.5
-        ly = cy + math.sin(angle_rad) * label_r + th * 0.35
-        lx = max(4.0, min(float(self.width()) - tw - 4.0, lx))
-        ly = max(th + 2.0, min(float(self.height()) - 4.0, ly))
+        l_left, l_top, l_right, l_bottom = compute_direction_label_rect(
+            cx,
+            cy,
+            radius,
+            angle_deg,
+            tw,
+            th,
+            float(self.width()),
+            float(self.height()),
+        )
+        lx = l_left
+        ly = l_top + float(fm.ascent())
 
         # 그림자
         painter.setPen(QtGui.QColor(5, 10, 18, 185))

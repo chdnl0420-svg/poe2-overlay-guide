@@ -1045,6 +1045,39 @@ class TestAiDirectionGuide(unittest.TestCase):
         instr = captured["body"]["questions"]["best_direction"]["instructions"]
         self.assertIn("START", instr)
 
+    def test_direction_label_rect_never_overlaps_arrow_at_all_angles(self) -> None:
+        """0°~345°(15° 간격 전 24개 각도)에서 화살표 사각형(ax±12, ay±12)과 확률 라벨 사각형이 단 1px도 겹치지 않아야 함."""
+        import math
+        from ai_direction_guide import AiDirectionOverlay, compute_direction_label_rect
+
+        self.assertGreaterEqual(AiDirectionOverlay.OVERLAY_SIZE, 320)
+        size = float(AiDirectionOverlay.OVERLAY_SIZE)
+        cx, cy = size * 0.5, size * 0.5
+        radius = 77.5
+        text_w, text_h = 56.0, 18.0
+
+        for deg in range(0, 360, 15):
+            rad = math.radians(deg)
+            ax = cx + math.cos(rad) * radius
+            ay = cy + math.sin(rad) * radius
+            a_left, a_top, a_right, a_bottom = ax - 12.0, ay - 12.0, ax + 12.0, ay + 12.0
+
+            l_left, l_top, l_right, l_bottom = compute_direction_label_rect(
+                cx, cy, radius, float(deg), text_w, text_h, size, size
+            )
+            self.assertGreaterEqual(l_left, 0.0)
+            self.assertGreaterEqual(l_top, 0.0)
+            self.assertLessEqual(l_right, size)
+            self.assertLessEqual(l_bottom, size)
+            overlaps = not (
+                l_right <= a_left or l_left >= a_right or l_bottom <= a_top or l_top >= a_bottom
+            )
+            self.assertFalse(
+                overlaps,
+                f"각도 {deg}°에서 화살표({a_left:.1f},{a_top:.1f},{a_right:.1f},{a_bottom:.1f})와 "
+                f"라벨({l_left:.1f},{l_top:.1f},{l_right:.1f},{l_bottom:.1f})이 겹침",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
