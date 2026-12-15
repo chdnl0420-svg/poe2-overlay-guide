@@ -2153,7 +2153,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._passive_auto_opened = True
                 self._passive_manual_open = False
                 self._refresh_passive_panel()
-                self.passive_canvas.open_for_poe_window(info, interactive=False)
+                self.passive_canvas.open_overlay(info, calibrate=False)
             return
 
         # 패시브 창이 닫힌 경우 자동 열렸던 패시브 오버레이 자동 숨김

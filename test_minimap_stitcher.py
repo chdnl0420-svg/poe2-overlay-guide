@@ -1310,6 +1310,52 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(dx, 16.0, delta=1.5)
         self.assertAlmostEqual(dy, -12.0, delta=1.5)
 
+    def test_tab_map_calibrates_position_only_without_modifying_canvas_or_mosaic(self) -> None:
+        """allow_tab_assist=False 기본 모드에서 Tab 전체 지도는 도화지/모자이크를 0px도 수정하지 않고 pos_x, pos_y만 보정해야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        self.assertFalse(st.allow_tab_assist)
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+
+        # 코너 미니맵으로 이미 그려진 도화지 벽 + 모자이크
+        cv2.line(st.canvas, (cx - 120, cy - 80), (cx + 100, cy - 80), 255, 4)
+        cv2.line(st.canvas, (cx - 120, cy - 80), (cx - 120, cy + 90), 255, 4)
+        cv2.circle(st.canvas, (cx + 20, cy + 25), 32, 255, 3)
+        st.wall_canvas = st.canvas.copy()
+        st._conf = (st.canvas > 0).astype(np.float32) * 3.0
+        st.mosaic_bgr[cy - 50 : cy + 50, cx - 50 : cx + 50] = (40, 50, 60)
+        st.mosaic_priority[cy - 50 : cy + 50, cx - 50 : cx + 50] = 2
+
+        wall_before = st.wall_canvas.copy()
+        canvas_before = st.canvas.copy()
+        mosaic_before = st.mosaic_bgr.copy()
+
+        # 캐릭터가 실제 (+30, -24) 위치로 이동한 상태의 Tab 전체 지도 벽 마스크
+        target_x, target_y = cx + 30, cy - 24
+        tab_h, tab_w = 384, 384
+        tab_wall = st.canvas[
+            target_y - tab_h // 2 : target_y + tab_h // 2,
+            target_x - tab_w // 2 : target_x + tab_w // 2,
+        ].copy()
+        # Tab 지도에 새 벽도 함께 포함돼 있어도 도화지에는 절대 그려지면 안 됨!
+        cv2.rectangle(tab_wall, (310, 310), (360, 360), 255, 3)
+        empty_fog = np.zeros_like(tab_wall)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(tab_wall, empty_fog, True)):
+            dx, dy = st.update(dummy_bgr, "오검 마을")
+
+        # 1) 도화지·모자이크는 단 1픽셀도 변하지 않아야 함!
+        self.assertTrue(np.array_equal(st.wall_canvas, wall_before), "Tab 모드에서 wall_canvas가 오염됨")
+        self.assertTrue(np.array_equal(st.canvas, canvas_before), "Tab 모드에서 canvas가 오염됨")
+        self.assertTrue(np.array_equal(st.mosaic_bgr, mosaic_before), "Tab 모드에서 mosaic_bgr가 오염됨")
+        # 2) 플레이어 좌표는 (+30, -24) 근처로 정확히 보정되어야 함!
+        self.assertAlmostEqual(st.pos_x, float(target_x), delta=4.0, msg=f"Tab X 좌표 보정 실패: {st.pos_x} != {target_x}")
+        self.assertAlmostEqual(st.pos_y, float(target_y), delta=4.0, msg=f"Tab Y 좌표 보정 실패: {st.pos_y} != {target_y}")
+        self.assertAlmostEqual(dx, 30.0, delta=4.0)
+        self.assertAlmostEqual(dy, -24.0, delta=4.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

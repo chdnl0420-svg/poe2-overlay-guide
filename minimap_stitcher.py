@@ -2062,6 +2062,90 @@ class MinimapStitcher:
         ry = max(margin, min(self.canvas_size - margin, est_y + corr_dy))
         return (rx, ry)
 
+    def _calibrate_pos_from_tab(
+        self,
+        bgr: Optional[np.ndarray],
+        wall_mask: np.ndarray,
+        fog_mask: np.ndarray,
+    ) -> Tuple[float, float]:
+        """Tab 전체 지도는 오직 플레이어 좌표(pos_x, pos_y) 보정 전용으로만 사용하고 도화지·모자이크는 0px도 덮어쓰지 않습니다."""
+        if int((self.canvas > 0).sum()) < 25:
+            return (0.0, 0.0)
+        tab_mask = wall_mask if int((wall_mask > 0).sum()) >= 25 else cv2.bitwise_or(wall_mask, fog_mask)
+        if int((tab_mask > 0).sum()) < 25:
+            return (0.0, 0.0)
+
+        mh, mw = tab_mask.shape[:2]
+        cx, cy = int(round(self.pos_x)), int(round(self.pos_y))
+        search_r = 96
+        rx0, ry0 = cx - mw // 2 - search_r, cy - mh // 2 - search_r
+        rx1, ry1 = rx0 + mw + search_r * 2, ry0 + mh + search_r * 2
+
+        ref_roi = np.zeros((mh + search_r * 2, mw + search_r * 2), dtype=np.uint8)
+        sx0, sy0 = max(0, rx0), max(0, ry0)
+        sx1, sy1 = min(self.canvas_size, rx1), min(self.canvas_size, ry1)
+        if sx1 > sx0 and sy1 > sy0:
+            ref_roi[sy0 - ry0 : sy1 - ry0, sx0 - rx0 : sx1 - rx0] = self.canvas[sy0:sy1, sx0:sx1]
+        if int((ref_roi > 0).sum()) < 25:
+            return (0.0, 0.0)
+
+        ds = 2
+        ref_blur = cv2.GaussianBlur(ref_roi, (5, 5), 0)
+        ref_ds = cv2.resize(
+            ref_blur,
+            (max(16, ref_roi.shape[1] // ds), max(16, ref_roi.shape[0] // ds)),
+            interpolation=cv2.INTER_AREA,
+        )
+        if float(ref_ds.std()) < 1e-3:
+            return (0.0, 0.0)
+
+        best_score = -1.0
+        best_shift = (0.0, 0.0)
+        for sc in (0.75, 0.90, 1.0, 1.15, 1.35):
+            cand = self._scale_mask_centered(tab_mask, sc) if abs(sc - 1.0) >= 0.02 else tab_mask
+            cand_blur = cv2.GaussianBlur(cand, (5, 5), 0)
+            cand_ds = cv2.resize(
+                cand_blur,
+                (max(8, mw // ds), max(8, mh // ds)),
+                interpolation=cv2.INTER_AREA,
+            )
+            if ref_ds.shape[0] < cand_ds.shape[0] or ref_ds.shape[1] < cand_ds.shape[1]:
+                continue
+            if float(cand_ds.std()) < 1e-3:
+                continue
+            res = cv2.matchTemplate(ref_ds, cand_ds, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            val = float(max_val)
+            if val > best_score:
+                best_score = val
+                shift_x = float(max_loc[0] * ds - search_r)
+                shift_y = float(max_loc[1] * ds - search_r)
+                best_shift = (shift_x, shift_y)
+
+        if best_score < 0.28:
+            return (0.0, 0.0)
+
+        shift_x, shift_y = best_shift
+        margin = 64.0
+        new_x = max(margin, min(self.canvas_size - margin, self.pos_x + shift_x))
+        new_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
+        actual_dx = new_x - self.pos_x
+        actual_dy = new_y - self.pos_y
+        self.pos_x = new_x
+        self.pos_y = new_y
+        self.player_offset_x = 0.0
+        self.player_offset_y = 0.0
+        self._lost_streak = 0
+        self._prev_is_tab = False
+        px_w, py_w = self.get_player_world_pos()
+        if math.hypot(actual_dx, actual_dy) >= 0.5:
+            self.trail.append((px_w, py_w))
+            self._mark_visited(px_w, py_w)
+            if len(self.trail) > 2000:
+                self.trail = self.trail[-2000:]
+        self._maybe_auto_save()
+        return (actual_dx, actual_dy)
+
     def update(self, bgr: Optional[np.ndarray], zone_name: str = "") -> Tuple[float, float]:
         """새 프레임을 받아 코너 미니맵 원본 모자이크(1순위) + Tab 빈 곳 어시스트(2순위)로 누적합니다."""
         clean_zone = (zone_name or "").strip()
@@ -2071,10 +2155,10 @@ class MinimapStitcher:
             self.zone_name = clean_zone
 
         wall_mask, fog_mask, is_tab = extract_map_wall_and_fog_masks(bgr)
-        # 기본 모드(allow_tab_assist=False)에서는 Tab 전체 지도 외곽선 어시스트를 사용하지 않고
-        # 깨끗한 우상단 코너 미니맵 원본 컬러 모자이크만 누적해 엉킨 선 오염을 원천 차단합니다.
+        # 기본 모드(allow_tab_assist=False): Tab 전체 지도는 플레이어 좌표 계산 전용(도화지·모자이크 그리기 0px 금지),
+        # 실제 지도 그리기는 오직 우측 상단 코너 미니맵으로만 수행합니다.
         if is_tab and not self.allow_tab_assist:
-            return (0.0, 0.0)
+            return self._calibrate_pos_from_tab(bgr, wall_mask, fog_mask)
         mask = cv2.bitwise_or(wall_mask, fog_mask)
         outline_px = int((wall_mask > 0).sum()) + int((fog_mask > 0).sum())
         if int((mask > 0).sum()) < 15:

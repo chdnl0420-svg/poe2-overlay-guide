@@ -1477,7 +1477,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._wheel_listener.drain()
             self._wheel_listener.start()
             self._settle_timer.start(80)
-            self._alloc_rescan_timer.start(1200)
+            self._alloc_rescan_timer.start(900)
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
@@ -2180,21 +2180,35 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._vision_event.set()
 
     def _rescan_visible_allocations(self) -> None:
-        """패시브 창이 열려 있고 정지 잠금 상태일 때 1.2초 주기로 화면 내 포인트 할당 변화만 초경량 재스캔합니다."""
+        """패시브 창이 열려 있고 정지 잠금 상태일 때 900ms 주기로 화면 변화 감지 및 포인트 할당 상태를 재스캔합니다."""
         if (
             not self.isVisible()
             or self.calibration_mode
             or self._is_moving
-            or self._last_vision_tf is None
         ):
             return
         poe = self._last_poe_rect
         if poe is None or poe.is_minimized:
             return
+        if self._last_vision_tf is None:
+            self._trigger_vision_sync()
+            return
         cap = self._capture_poe_bgr(poe)
         if cap is None:
             return
         bgr, _img_w, _img_h = cap
+        if self._locked_thumb is not None:
+            try:
+                import numpy as _np
+
+                curr_thumb = self._bgr_to_small_gray(bgr)
+                if curr_thumb.shape == self._locked_thumb.shape:
+                    mad = float(_np.abs(curr_thumb.astype(_np.float32) - self._locked_thumb.astype(_np.float32)).mean())
+                    if mad > 9.0:
+                        self._trigger_vision_sync()
+                        return
+            except Exception:
+                pass
         tf = self._last_vision_tf
         nodes_dict = self.layout_data.get("nodes", {})
         t_ids = self.taken_ids | self.next_ids | self.remove_ids | self.add_ids

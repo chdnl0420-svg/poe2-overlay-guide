@@ -169,5 +169,68 @@ class TestPassiveNodeNumbering(unittest.TestCase):
         self.assertEqual(order2.get("n4"), 3)
 
 
+class TestPassiveCanvasRescanSync(unittest.TestCase):
+    def test_rescan_visible_allocations_triggers_vision_sync_on_thumb_change_or_no_tf(self) -> None:
+        """_rescan_visible_allocations()가 _last_vision_tf is None이거나 썸네일 diff>9.0일 때 _trigger_vision_sync()를 자동 호출."""
+        import os
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from pathlib import Path
+        from PySide6 import QtWidgets
+        from passive_canvas import PassiveTreeOverlayCanvas
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        canvas = PassiveTreeOverlayCanvas(Path(__file__).resolve().parent / "data")
+        try:
+            poe = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+            canvas._last_poe_rect = poe
+            canvas.calibration_mode = False
+            canvas._is_moving = False
+
+            # 1) _last_vision_tf is None -> _trigger_vision_sync() 1회 자동 재시도!
+            canvas._last_vision_tf = None
+            with (
+                patch.object(canvas, "isVisible", return_value=True),
+                patch.object(canvas, "_trigger_vision_sync") as mock_sync,
+            ):
+                canvas._rescan_visible_allocations()
+                mock_sync.assert_called_once()
+
+            # 2) _last_vision_tf가 있지만 화면 썸네일 평균 절대차 > 9.0 -> _trigger_vision_sync() 자동 실행!
+            class _DummyTf:
+                origin_x = 960.0
+                origin_y = 540.0
+                px_per_tree = 1.0
+
+            canvas._last_vision_tf = _DummyTf()
+            dark_bgr = np.full((360, 640, 3), 20, dtype=np.uint8)
+            bright_bgr = np.full((360, 640, 3), 90, dtype=np.uint8)
+            canvas._locked_thumb = canvas._bgr_to_small_gray(dark_bgr)
+            with (
+                patch.object(canvas, "isVisible", return_value=True),
+                patch.object(canvas, "_capture_poe_bgr", return_value=(bright_bgr, 640, 360)),
+                patch.object(canvas, "_trigger_vision_sync") as mock_sync2,
+            ):
+                canvas._rescan_visible_allocations()
+                mock_sync2.assert_called_once()
+        finally:
+            canvas.close()
+            app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

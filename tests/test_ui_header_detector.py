@@ -311,6 +311,46 @@ class TestUiHeaderDetector(unittest.TestCase):
         self.assertIn("passive", st.visible_panels, f"passive_refund 시 passive도 함께 활성화되어야 함: {st}")
         self.assertTrue(st.pause_minimap)
 
+    def test_poll_gem_cutting_panel_opens_passive_overlay_via_open_overlay(self) -> None:
+        """_poll_gem_cutting_panel에서 passive 배너 감지 시 open_for_poe_window AttributeError 없이 open_overlay를 호출해야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.show_passive_overlay = True
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=2560,
+                bottom=1494,
+                width=2560,
+                height=1494,
+                is_foreground=True,
+                is_minimized=False,
+            )
+            passive_frame = _make_dark_frame(2560, 1494)
+            _paste_template(passive_frame, TEMPLATE_DIR / "header_passive.png", 1080, 42, scale=1.0)
+            with (
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 2560, 1494)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=passive_frame),
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch.object(win.passive_canvas, "open_overlay") as mock_open,
+            ):
+                win._poll_gem_cutting_panel()
+                mock_open.assert_called_once()
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

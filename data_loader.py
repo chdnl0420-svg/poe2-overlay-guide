@@ -47,7 +47,7 @@ DEFAULT_ACTS_ZONES: Dict[str, Any] = {
             "level_range": "1-4",
             "todo": [
                 "상점에서 이동속도 장화·물리/번개 피해 활 확인",
-                "번개 화살 + 피뢰침 스킬 젬 세팅 (Lv.31 전까지 번개 육성)",
+                "번개 화살 + 피뢰침 스킬 젬 세팅 (Lv.14 전까지 번개 육성)",
             ],
             "next_zone_ko": "클리어펠 → 그렐우드",
             "tip": "초반에는 번개 화살 + 피뢰침 조합이 아이스샷보다 훨씬 빠릅니다.",
@@ -111,7 +111,7 @@ DEFAULT_ACTS_ZONES: Dict[str, Any] = {
             "name_en": "Ziggurat Encampment",
             "level_range": "31-35",
             "todo": [
-                "★ Lv.31 전환 타이밍! 9티어 젬으로 '얼음 화살(Ice Shot)' 해금",
+                "★ Lv.14(5레벨 젬) 전환 타이밍! '얼음 화살(Ice Shot)' + '얼어붙는 포화' 해금",
                 "천둥의 전령 → '얼음의 전령(Herald of Ice)' 교체",
                 "저격(Snipe) + 동결의 징표(Freezing Mark) 세팅 (무기 세트 2 활용)",
                 "Lv.33 광신도 활(Cultist Bow) / 쌍줄 활(Dualstring Bow) 교체",
@@ -184,7 +184,7 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "title": "1단계: 액트 1~2 번개 스타팅 (Lv.1~30)",
             "level_min": 1,
             "level_max": 30,
-            "summary": "Lv.31 아이스샷 해금 전까지 투사체 피해·공격 속도·번개/원소 피해 위주로 빠르게 밀어 올립니다.",
+            "summary": "Lv.14(5레벨 젬) 아이스샷 해금 전까지 투사체 피해·공격 속도·번개/원소 피해 위주로 빠르게 밀어 올립니다.",
             "take_next": [
                 {"name_ko": "기민함 (Honed Instincts)", "name_en": "Honed Instincts", "reason": "초반 투사체 피해 및 공격 속도 확보"},
                 {"name_ko": "매의 기술 (Falcon Technique)", "name_en": "Falcon Technique", "reason": "민첩 비례 공격 속도로 쾌적한 샷감"},
@@ -198,10 +198,10 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
         },
         {
             "id": "stage_2_iceshot_swap",
-            "title": "2단계: Lv.31 아이스샷 전환 & 리스펙 (Lv.31~44)",
-            "level_min": 31,
+            "title": "2단계: Lv.14 아이스샷 전환 & 리스펙 (Lv.14~44)",
+            "level_min": 14,
             "level_max": 44,
-            "summary": "9티어 젬으로 얼음 화살·저격·얼음의 전령에 진입하는 핵심 분기점! 초반 번개 전용 노드를 빼고 냉기·동결 축적 노드로 바꿔 찍습니다.",
+            "summary": "5레벨 젬(Lv.14)으로 얼음 화살·얼어붙는 포화·얼음의 전령에 진입하는 핵심 분기점! 초반 번개 전용 노드를 빼고 냉기·동결 축적 노드로 바꿔 찍습니다.",
             "take_next": [
                 {"name_ko": "혹한의 손길 (Cold Penetration / Chill)", "name_en": "Heart of Ice", "reason": "냉기 피해 및 냉기 저항 관통 확보"},
                 {"name_ko": "동결 축적 (Freeze Buildup)", "name_en": "Endless Blizzard", "reason": "잡몹 즉시 동결 → 얼음의 전령 연쇄 시폭 발동"},
@@ -451,7 +451,7 @@ class GuideDataStore:
         if level < 14:
             return "Lv.1~13: 번개 화살 + 피뢰침으로 액트 1 초반 돌파! Lv.14(5레벨 젬) 도달 시 얼음 화살 즉시 전환."
         if level <= 25:
-            return "★ Lv.14~25 아이스샷 전환 구간! 얼음 화살 + 빙결 일제 사격 + 저격 + 얼음의 전령·바람 무희 세팅."
+            return "★ Lv.14~25 아이스샷 전환 구간! 얼음 화살 + 얼어붙는 포화 + 저격 + 얼음의 전령·바람의 무희 세팅."
         if level < 45:
             return "Lv.26~44: 얼음 화살 + 얼음의 전령 + 전투 격분! 보스는 저격수의 징표 → 동결 → 저격 차징."
         if level < 56:

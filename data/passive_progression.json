@@ -39,7 +39,7 @@
       "title": "② 캠페인 (Lv.14~40) 얼음 화살(아이스샷) 본격 전환 구간",
       "level_min": 14,
       "level_max": 40,
-      "summary": "Lv.14(5레벨 젬)부터 얼음 화살 + 빙결 일제 사격 + 얼음의 전령으로 즉시 전환! 기존 번개/감전 전용 노드는 냉기·동결·투사체·공속 노드로 전환하세요.",
+      "summary": "Lv.14(5레벨 젬)부터 얼음 화살 + 얼어붙는 포화 + 얼음의 전령으로 즉시 전환! 기존 번개/감전 전용 노드는 냉기·동결·투사체·공속 노드로 전환하세요.",
       "take_next": [
         {
           "name_ko": "깊은 동결",
@@ -213,7 +213,7 @@
         {
           "name_ko": "교묘한 가면 / 영혼 보호막 / ES 노드",
           "name_en": "Subterfuge Mask / Spectral Ward / ES Nodes",
-          "reason": "혼의 춤(Ghost Dance) + 바람 무희(Wind Dancer) 생존 루프 완성"
+          "reason": "혼의 춤(Ghost Dance) + 바람의 무희(Wind Dancer) 생존 루프 완성"
         }
       ],
       "ascendancy_tip": "데드아이 8포인트 고정 유지. 치명타 전환 후에도 근접 사격 + 끝없는 탄약 + 순풍 시너지가 최강입니다.",

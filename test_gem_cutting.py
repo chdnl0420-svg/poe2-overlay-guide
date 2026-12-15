@@ -262,7 +262,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         self.assertIn("다중 사격 I", early_sups)
         self.assertIn("번개 조율", early_sups)
         self.assertIn("천둥의 전령", early_sups)
-        self.assertIn("바람 무희", early_sups)
+        self.assertIn("바람의 무희", early_sups)
         self.assertNotIn("분산 사격", early_sups)
         self.assertIn("Lv.14", g_early["footer_tip"])
 
@@ -283,7 +283,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         end_sups = " ".join(" ".join(r["supports"]) for r in g_end["rows"])
         self.assertIn("초치명타", end_sups)
         self.assertIn("연발 사격", end_sups)
-        self.assertIn("바람 무희", end_sups)
+        self.assertIn("바람의 무희", end_sups)
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6 import QtCore, QtWidgets
@@ -579,7 +579,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         all_link_text = " ".join(
             r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"]
         )
-        for kw in ("얼음 화살", "빙결 일제 사격", "저격", "탈출 사격", "얼음의 전령", "바람 무희"):
+        for kw in ("얼음 화살", "얼어붙는 포화", "저격", "탈출 사격", "얼음의 전령", "바람의 무희"):
             self.assertIn(kw, all_link_text, f"Lv.15 스킬 링크 가이드에 {kw} 누락: {all_link_text}")
         for locked_kw in ("전투 격분", "회오리 사격", "혼의 춤", "초치명타"):
             self.assertNotIn(locked_kw, all_link_text, f"Lv.15 미해금 스킬({locked_kw})이 섞여 있음: {all_link_text}")
@@ -615,6 +615,23 @@ class TestGemCuttingOverlay(unittest.TestCase):
         joined28 = "\n".join(recs_lv28)
         self.assertIn("록토니얼의 손길", joined28)
         self.assertIn("전율강철", joined28)
+
+    def test_official_poe2_korean_gem_names_zero_legacy_freezing_salvo(self) -> None:
+        """data/skill_gem_guide.json, gem_cutting_overlay.py, data_loader.py에서 공식 한글명(얼어붙는 포화·바람의 무희) 통일 및 빙결 일제 사격 잔존 0건."""
+        root = Path(__file__).resolve().parent
+        for rel in ("data/skill_gem_guide.json", "gem_cutting_overlay.py", "data_loader.py"):
+            txt = (root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("빙결 일제 사격", txt, f"{rel}에 구명칭 '빙결 일제 사격' 잔존")
+            self.assertNotIn("빙결 일제사격", txt, f"{rel}에 구명칭 '빙결 일제사격' 잔존")
+
+        from gem_cutting_overlay import get_recommended_spirit_gems
+
+        spirit15 = get_recommended_spirit_gems(15)
+        self.assertEqual(spirit15[1]["name"], "바람의 무희 (Lv.14)")
+        links15 = get_skill_links_guide(15)
+        all_txt = " ".join(r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"])
+        self.assertIn("얼어붙는 포화", all_txt)
+        self.assertIn("바람의 무희", all_txt)
 
 
 if __name__ == "__main__":

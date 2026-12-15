@@ -130,7 +130,7 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
             "color": "#5FD3FF",
         },
         {
-            "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
+            "skill": "얼어붙는 포화(Lv.6) · 저격(Lv.6)",
             "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)"],
             "color": "#FFE28A",
         },
@@ -175,8 +175,8 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
             },
             {
                 "rank": 2,
-                "name": "바람의 무희 / 바람 무희 (Lv.14)",
-                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "name": "바람의 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람의 무희", "생존·회피 최강"),
                 "color": "#5FD3FF",
             },
             {
@@ -199,8 +199,8 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
             },
             {
                 "rank": 2,
-                "name": "바람의 무희 / 바람 무희 (Lv.14)",
-                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "name": "바람의 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람의 무희", "생존·회피 최강"),
                 "color": "#6EE7B7",
             },
             {
@@ -226,8 +226,8 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
             },
             {
                 "rank": 2,
-                "name": "바람의 무희 / 바람 무희 (Lv.14)",
-                "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+                "name": "바람의 무희 (Lv.14)",
+                "desc": reason_by_name.get("바람의 무희", "생존·회피 최강"),
                 "color": "#6EE7B7",
             },
             {
@@ -258,8 +258,8 @@ def get_recommended_spirit_gems(level: int = 1) -> List[Dict[str, Any]]:
         },
         {
             "rank": 3,
-            "name": "바람의 무희 / 바람 무희 (Lv.14)",
-            "desc": reason_by_name.get("바람 무희", "생존·회피 최강"),
+            "name": "바람의 무희 (Lv.14)",
+            "desc": reason_by_name.get("바람의 무희", "생존·회피 최강"),
             "color": "#6EE7B7",
         },
     ]
@@ -617,7 +617,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "정신력(오라)",
                     "role": "버프",
-                    "supports": ["천둥의 전령(Lv.14) (원소 무장 I·번개 조율)", "바람 무희(Lv.14)"],
+                    "supports": ["천둥의 전령(Lv.14) (원소 무장 I·번개 조율)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
             ],
@@ -635,7 +635,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
+                    "skill": "얼어붙는 포화(Lv.6) · 저격(Lv.6)",
                     "role": "보스",
                     "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 무장 I(Lv.14)"],
                     "color": "#FFE28A",
@@ -643,7 +643,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음의 전령(Lv.14)",
                     "role": "오라",
-                    "supports": ["냉기 조율(Lv.1)", "원소 무장 I(Lv.14)", "바람 무희(Lv.14)"],
+                    "supports": ["냉기 조율(Lv.1)", "원소 무장 I(Lv.14)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
@@ -667,7 +667,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "빙결 일제 사격(Lv.6) · 저격(Lv.6)",
+                    "skill": "얼어붙는 포화(Lv.6) · 저격(Lv.6)",
                     "role": "보스",
                     "supports": ["모래시계(Lv.1)", "저격수의 징표(Lv.22)", "연발 사격(Lv.22)"],
                     "color": "#FFE28A",
@@ -675,7 +675,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음의 전령(Lv.14) · 전투 격분(Lv.26)",
                     "role": "오라",
-                    "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "바람 무희(Lv.14)"],
+                    "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
@@ -706,7 +706,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             {
                 "skill": "보스·유틸",
                 "role": "보조",
-                "supports": ["연발 사격(Lv.14)", "저격수의 징표(Lv.22)", "바람 무희(Lv.14)"],
+                "supports": ["연발 사격(Lv.14)", "저격수의 징표(Lv.22)", "바람의 무희(Lv.14)"],
                 "color": "#FFE28A",
             },
         ],
