@@ -273,8 +273,8 @@ class TestGemCuttingOverlay(unittest.TestCase):
         mid_sups = " ".join(" ".join(r["supports"]) for r in g_mid["rows"])
         self.assertIn("빠른 공격 I", mid_sups)
         self.assertIn("냉기 조율", mid_sups)
-        self.assertIn("살을 에는 서리", mid_sups)
-        self.assertIn("원소 무장 I", mid_sups)
+        self.assertIn("살을 에는 서리 I", mid_sups)
+        self.assertIn("원소 병기 I", mid_sups)
         self.assertIn("저격수의 징표", mid_sups)
 
         g_end = get_skill_links_guide(78)
@@ -392,6 +392,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         win = Poe2OverlayWindow()
         try:
             win.guide_active = True
+            win.show_ingame_ui_overlays = True
             win._last_poe_rect = WindowRectInfo(
                 hwnd=12345,
                 title="Path of Exile 2",
@@ -518,6 +519,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         win = Poe2OverlayWindow()
         try:
             win.guide_active = True
+            win.show_ingame_ui_overlays = True
             win._last_poe_rect = WindowRectInfo(
                 hwnd=12345,
                 title="Path of Exile 2",

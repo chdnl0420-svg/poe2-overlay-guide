@@ -137,6 +137,7 @@ class TestUiHeaderDetector(unittest.TestCase):
         win = Poe2OverlayWindow()
         try:
             win.guide_active = True
+            win.show_ingame_ui_overlays = True
             win.current_zone_name = "그렐우드"
             win._last_poe_rect = WindowRectInfo(
                 hwnd=12345,

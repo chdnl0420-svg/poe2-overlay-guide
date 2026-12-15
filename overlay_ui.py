@@ -57,6 +57,11 @@ from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_bgr, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
 from ui_header_detector import UiHeaderState, detect_ui_headers, has_ui_header_templates
+from in_app_game_views import (
+    InAppEquipmentPaperdollWidget,
+    InAppPassiveTreeWidget,
+    InAppSkillGuideWidget,
+)
 from zone_router import analyze_zone_route, rank_quests_for_current_zone
 from gem_cutting_overlay import (
     GemCuttingOverlay,
@@ -638,7 +643,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.guide_active: bool = bool(self.user_state.get("guide_active", True))
         self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial", True))
-        self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
+        # v1.0.68: 게임 화면 위 패시브/스킬/젬가공 투명 오버레이 자동 갱신 기본 OFF (앱 왼쪽 전용 탭 사용)
+        self.show_ingame_ui_overlays: bool = bool(self.user_state.get("show_ingame_ui_overlays", False))
+        self.show_passive_overlay: bool = self.show_ingame_ui_overlays
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
         self.show_status_pill: bool = bool(self.user_state.get("show_status_pill_v2", False))
         self.dubbing_enabled: bool = bool(self.user_state.get("dubbing_enabled", False))
@@ -851,10 +858,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.nav_buttons: List[QtWidgets.QPushButton] = []
         nav_items = [
-            "🏠 대시보드 · 튜토리얼",
-            "🗺️ 패시브 · 리스펙",
-            "⚔️ 장비 비교 · 시세",
-            "🔌 MCP · 업데이트",
+            "🏠 대시보드 · 지도",
+            "⚔️ 스킬 추천",
+            "🌳 패시브 추천",
+            "🛡️ 아이템 추천",
+            "⚙️ MCP · 업데이트",
         ]
         for idx, text in enumerate(nav_items):
             btn = QtWidgets.QPushButton(text)
@@ -878,6 +886,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self.stack = QtWidgets.QStackedWidget(self.root)
         self.stack.addWidget(self._build_dashboard_page())
+        self.stack.addWidget(self._build_skill_page())
         self.stack.addWidget(self._build_passive_page())
         self.stack.addWidget(self._build_item_page())
         self.stack.addWidget(self._build_mcp_update_page())
@@ -1296,7 +1305,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         pills_row.addStretch(1)
         btn_go_mcp = QtWidgets.QPushButton("MCP · 업데이트 관리 →")
-        btn_go_mcp.clicked.connect(lambda: self.switch_page(3))
+        btn_go_mcp.clicked.connect(lambda: self.switch_page(4))
         pills_row.addWidget(btn_go_mcp)
         c3.addLayout(pills_row)
         lay.addWidget(card3)
@@ -1305,7 +1314,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         scroll.setWidget(page)
         return scroll
 
-    # ── 페이지 1: 🗺️ 패시브 · 리스펙 ───────────────────────────────
+    # ── 페이지 1: ⚔️ 스킬 추천 ──────────────────────────────────────
+    def _build_skill_page(self) -> QtWidgets.QWidget:
+        self.in_app_skill_view = InAppSkillGuideWidget()
+        self.in_app_skill_view.set_level(self.current_level)
+        return self.in_app_skill_view
+
+    # ── 페이지 2: 🌳 패시브 추천 ────────────────────────────────────
     def _build_passive_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
@@ -1332,8 +1347,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         top_row.addWidget(self.btn_passive_cal)
         layout.addLayout(top_row)
 
+        self.in_app_passive_tree = InAppPassiveTreeWidget(
+            on_allocated_changed=self._on_in_app_passive_allocated_changed
+        )
+        saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
+        self.in_app_passive_tree.set_build_state(level=self.current_level, allocated_ids=saved_alloc)
+        layout.addWidget(self.in_app_passive_tree, 3)
+
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(220)
         self.passive_container = QtWidgets.QWidget()
         self.passive_layout = QtWidgets.QVBoxLayout(self.passive_container)
         self.passive_layout.setContentsMargins(2, 2, 4, 4)
@@ -1342,7 +1365,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         layout.addWidget(scroll, 1)
         return page
 
-    # ── 페이지 2: ⚔️ 장비 비교 · 시세 ──────────────────────────────
+    def _on_in_app_passive_allocated_changed(self, allocated_ids: set) -> None:
+        self.user_state["allocated_passive_ids"] = sorted(str(x) for x in allocated_ids)
+        save_user_state(self.user_state)
+
+    # ── 페이지 3: 🛡️ 아이템 추천 · 장비 비교 · 시세 ───────────────────
     def _build_item_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
@@ -1363,6 +1390,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ctrl_row.addWidget(btn_bow)
         ctrl_row.addWidget(btn_boots)
         layout.addLayout(ctrl_row)
+
+        self.in_app_equipment_view = InAppEquipmentPaperdollWidget()
+        self.in_app_equipment_view.update_gear(
+            level=self.current_level,
+            equipped_items=self.user_state.get("equipped_items", {}) or {},
+        )
+        layout.addWidget(self.in_app_equipment_view)
 
         # 장착 장비 비교 + 거래소 시세 2열 카드
         top_cards = QtWidgets.QHBoxLayout()
@@ -2019,16 +2053,23 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _on_tutorial_option_changed(self) -> None:
         self.show_zone_tutorial = self.chk_zone_tutorial.isChecked()
-        self.show_passive_overlay = self.chk_passive_overlay.isChecked()
+        self.show_ingame_ui_overlays = self.chk_passive_overlay.isChecked()
+        self.show_passive_overlay = self.show_ingame_ui_overlays
         self.show_item_toast = self.chk_item_toast.isChecked()
         self.show_status_pill = self.chk_status_pill.isChecked()
         self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
+        self.user_state["show_ingame_ui_overlays"] = self.show_ingame_ui_overlays
         self.user_state["show_passive_overlay"] = self.show_passive_overlay
         self.user_state["show_item_toast"] = self.show_item_toast
         self.user_state["show_status_pill_v2"] = self.show_status_pill
         save_user_state(self.user_state)
-        if not self.show_passive_overlay and self.passive_canvas.isVisible():
-            self.passive_canvas.close_overlay()
+        if not self.show_ingame_ui_overlays:
+            if self.passive_canvas.isVisible():
+                self.passive_canvas.close_overlay()
+            if self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.hide()
+            if self.skill_links_overlay.isVisible():
+                self.skill_links_overlay.hide()
         self._sync_status_pill()
 
     def _build_status_pill_text(self) -> str:
@@ -2127,14 +2168,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._last_ui_headers = hdr
         self._ui_pause_minimap = bool(hdr.pause_minimap)
 
-        # 2) 패시브 스킬 창 감지 (템플릿 로드 시 오직 'passive' 배너로만 판정 -> 세계(U) 등 레거시 색상 오탐 0% 차단)
-        passive_open = (
-            ("passive" in hdr.visible_panels)
-            if has_tpl
-            else (("passive" in hdr.visible_panels) or is_passive_tree_bgr(bgr))
-        )
-        if passive_open:
-            self._ui_pause_minimap = True
+        # v1.0.68: 게임 화면 위 패시브/스킬/젬가공 투명 오버레이가 꺼져 있으면(기본 OFF)
+        # 미니맵 오염 방지(pause_minimap)와 AI 방향 화살표만 유지하고 게임 위 UI 오버레이는 절대 띄우지 않습니다.
+        allow_ingame_ui = bool(self.show_ingame_ui_overlays or self.show_passive_overlay)
+        if not allow_ingame_ui:
             self._gem_cutting_hit_streak = 0
             self._gem_cutting_miss_streak = 0
             if self.gem_cutting_overlay.isVisible():
@@ -2143,25 +2180,22 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._skill_links_miss_streak = 0
             if self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
-            if self.ai_direction_overlay.isVisible():
-                self.ai_direction_overlay.hide()
-            if (
-                "passive" in hdr.visible_panels
-                and self.show_passive_overlay
-                and not self.passive_canvas.isVisible()
-            ):
-                self._passive_auto_opened = True
-                self._passive_manual_open = False
-                self._refresh_passive_panel()
-                self.passive_canvas.open_overlay(info, calibrate=False)
-            return
-
-        # 패시브 창이 닫힌 경우 자동 열렸던 패시브 오버레이 자동 숨김
-        if self.passive_canvas.isVisible():
-            if self._passive_auto_opened and not self._passive_manual_open:
+            if self._passive_auto_opened and self.passive_canvas.isVisible():
                 self._passive_auto_opened = False
                 self.passive_canvas.close_overlay()
-            else:
+            if self._ui_pause_minimap:
+                if self.ai_direction_overlay.isVisible():
+                    self.ai_direction_overlay.hide()
+                return
+        else:
+            # 2) 패시브 스킬 창 감지 (템플릿 로드 시 오직 'passive' 배너로만 판정 -> 세계(U) 등 레거시 색상 오탐 0% 차단)
+            passive_open = (
+                ("passive" in hdr.visible_panels)
+                if has_tpl
+                else (("passive" in hdr.visible_panels) or is_passive_tree_bgr(bgr))
+            )
+            if passive_open:
+                self._ui_pause_minimap = True
                 self._gem_cutting_hit_streak = 0
                 self._gem_cutting_miss_streak = 0
                 if self.gem_cutting_overlay.isVisible():
@@ -2172,90 +2206,117 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     self.skill_links_overlay.hide()
                 if self.ai_direction_overlay.isVisible():
                     self.ai_direction_overlay.hide()
+                if (
+                    "passive" in hdr.visible_panels
+                    and allow_ingame_ui
+                    and not self.passive_canvas.isVisible()
+                ):
+                    self._passive_auto_opened = True
+                    self._passive_manual_open = False
+                    self._refresh_passive_panel()
+                    self.passive_canvas.open_overlay(info, calibrate=False)
                 return
 
-        bh, bw = bgr.shape[:2]
-        sx = float(cw) / float(bw) if bw > 0 else 1.0
-        sy = float(ch) / float(bh) if bh > 0 else 1.0
-
-        # 3) 젬 가공 창 감지 (템플릿 로드 시 오직 'gem_cutting' 배너로만 활성화; 조기 return 없이 스킬 창과 독립 동기화)
-        header_gem_open = "gem_cutting" in hdr.visible_panels
-        panel = detect_gem_cutting_panel(bgr) if (header_gem_open or not has_tpl) else None
-        gem_active = header_gem_open if has_tpl else (panel is not None)
-        if gem_active:
-            self._gem_cutting_hit_streak = (
-                max(2, self._gem_cutting_hit_streak + 1) if header_gem_open else (self._gem_cutting_hit_streak + 1)
-            )
-            self._gem_cutting_miss_streak = 0
-            if self._gem_cutting_hit_streak >= 2:
-                if panel is not None:
-                    px, py, pw, ph = panel
-                    phys_x = int(round(crect[0] + px * sx))
-                    phys_y = int(round(crect[1] + py * sy))
-                    phys_w = int(round(pw * sx))
-                    phys_h = int(round(ph * sy))
+            # 패시브 창이 닫힌 경우 자동 열렸던 패시브 오버레이 자동 숨김
+            if self.passive_canvas.isVisible():
+                if self._passive_auto_opened and not self._passive_manual_open:
+                    self._passive_auto_opened = False
+                    self.passive_canvas.close_overlay()
                 else:
-                    phys_x = int(round(crect[0] + cw * 0.25))
-                    phys_y = int(round(crect[1] + ch * 0.12))
-                    phys_w = int(round(cw * 0.50))
-                    phys_h = int(round(ch * 0.78))
-                mode = (
-                    hdr.gem_cutting_mode
-                    if (header_gem_open and hdr.gem_cutting_mode)
-                    else (detect_gem_cutting_mode(bgr, panel) if panel is not None else "skill")
+                    self._gem_cutting_hit_streak = 0
+                    self._gem_cutting_miss_streak = 0
+                    if self.gem_cutting_overlay.isVisible():
+                        self.gem_cutting_overlay.hide()
+                    self._skill_links_hit_streak = 0
+                    self._skill_links_miss_streak = 0
+                    if self.skill_links_overlay.isVisible():
+                        self.skill_links_overlay.hide()
+                    if self.ai_direction_overlay.isVisible():
+                        self.ai_direction_overlay.hide()
+                    return
+
+            bh, bw = bgr.shape[:2]
+            sx = float(cw) / float(bw) if bw > 0 else 1.0
+            sy = float(ch) / float(bh) if bh > 0 else 1.0
+
+            # 3) 젬 가공 창 감지 (템플릿 로드 시 오직 'gem_cutting' 배너로만 활성화; 조기 return 없이 스킬 창과 독립 동기화)
+            header_gem_open = "gem_cutting" in hdr.visible_panels
+            panel = detect_gem_cutting_panel(bgr) if (header_gem_open or not has_tpl) else None
+            gem_active = header_gem_open if has_tpl else (panel is not None)
+            if gem_active:
+                self._gem_cutting_hit_streak = (
+                    max(2, self._gem_cutting_hit_streak + 1) if header_gem_open else (self._gem_cutting_hit_streak + 1)
                 )
-                self.gem_cutting_overlay.set_level(self.current_level)
-                self.gem_cutting_overlay.set_mode(mode)
-                if not self.gem_cutting_overlay.isVisible():
-                    self.gem_cutting_overlay.show()
-                self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h, bounds_rect=crect)
-                self.gem_cutting_overlay.update()
+                self._gem_cutting_miss_streak = 0
+                if self._gem_cutting_hit_streak >= 2:
+                    if panel is not None:
+                        px, py, pw, ph = panel
+                        phys_x = int(round(crect[0] + px * sx))
+                        phys_y = int(round(crect[1] + py * sy))
+                        phys_w = int(round(pw * sx))
+                        phys_h = int(round(ph * sy))
+                    else:
+                        phys_x = int(round(crect[0] + cw * 0.25))
+                        phys_y = int(round(crect[1] + ch * 0.12))
+                        phys_w = int(round(cw * 0.50))
+                        phys_h = int(round(ch * 0.78))
+                    mode = (
+                        hdr.gem_cutting_mode
+                        if (header_gem_open and hdr.gem_cutting_mode)
+                        else (detect_gem_cutting_mode(bgr, panel) if panel is not None else "skill")
+                    )
+                    self.gem_cutting_overlay.set_level(self.current_level)
+                    self.gem_cutting_overlay.set_mode(mode)
+                    if not self.gem_cutting_overlay.isVisible():
+                        self.gem_cutting_overlay.show()
+                    self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h, bounds_rect=crect)
+                    self.gem_cutting_overlay.update()
+                    if self.ai_direction_overlay.isVisible():
+                        self.ai_direction_overlay.hide()
+            else:
+                self._gem_cutting_hit_streak = 0
+                self._gem_cutting_miss_streak += 1
+                if self._gem_cutting_miss_streak >= 2 and self.gem_cutting_overlay.isVisible():
+                    self.gem_cutting_overlay.hide()
+
+            # 4) 스킬 창(G) 감지 (젬 가공과 독립적으로 항상 도달하여 SkillLinksOverlay 정상 동기화)
+            header_skills_open = "skills" in hdr.visible_panels
+            skills_panel = detect_skills_panel(bgr) if (not gem_active) else None
+            if (not gem_active) and (header_skills_open or skills_panel is not None):
+                self._skill_links_hit_streak = (
+                    max(2, self._skill_links_hit_streak + 1) if header_skills_open else (self._skill_links_hit_streak + 1)
+                )
+                self._skill_links_miss_streak = 0
+                if self._skill_links_hit_streak >= 2:
+                    if skills_panel is not None:
+                        spx, spy, spw, sph = skills_panel
+                        phys_x = int(round(crect[0] + spx * sx))
+                        phys_y = int(round(crect[1] + spy * sy))
+                        phys_w = int(round(spw * sx))
+                        phys_h = int(round(sph * sy))
+                    else:
+                        phys_x = int(crect[0])
+                        phys_y = int(crect[1])
+                        phys_w = int(round(cw * 0.38))
+                        phys_h = int(ch)
+                    self.skill_links_overlay.set_level(self.current_level)
+                    if not self.skill_links_overlay.isVisible():
+                        self.skill_links_overlay.show()
+                    self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
+                    self.skill_links_overlay.update()
+                    if self.ai_direction_overlay.isVisible():
+                        self.ai_direction_overlay.hide()
+            else:
+                self._skill_links_hit_streak = 0
+                self._skill_links_miss_streak += 1
+                if (gem_active or self._skill_links_miss_streak >= 2) and self.skill_links_overlay.isVisible():
+                    self.skill_links_overlay.hide()
+
+            # 5) pause_minimap UI(인벤·세계·순간이동·설정·소셜·도전과제 등) 열림 시 미니맵 일시정지 & 화살표 자동 숨김
+            if self._ui_pause_minimap:
                 if self.ai_direction_overlay.isVisible():
                     self.ai_direction_overlay.hide()
-        else:
-            self._gem_cutting_hit_streak = 0
-            self._gem_cutting_miss_streak += 1
-            if self._gem_cutting_miss_streak >= 2 and self.gem_cutting_overlay.isVisible():
-                self.gem_cutting_overlay.hide()
-
-        # 4) 스킬 창(G) 감지 (젬 가공과 독립적으로 항상 도달하여 SkillLinksOverlay 정상 동기화)
-        header_skills_open = "skills" in hdr.visible_panels
-        skills_panel = detect_skills_panel(bgr) if (not gem_active) else None
-        if (not gem_active) and (header_skills_open or skills_panel is not None):
-            self._skill_links_hit_streak = (
-                max(2, self._skill_links_hit_streak + 1) if header_skills_open else (self._skill_links_hit_streak + 1)
-            )
-            self._skill_links_miss_streak = 0
-            if self._skill_links_hit_streak >= 2:
-                if skills_panel is not None:
-                    spx, spy, spw, sph = skills_panel
-                    phys_x = int(round(crect[0] + spx * sx))
-                    phys_y = int(round(crect[1] + spy * sy))
-                    phys_w = int(round(spw * sx))
-                    phys_h = int(round(sph * sy))
-                else:
-                    phys_x = int(crect[0])
-                    phys_y = int(crect[1])
-                    phys_w = int(round(cw * 0.38))
-                    phys_h = int(ch)
-                self.skill_links_overlay.set_level(self.current_level)
-                if not self.skill_links_overlay.isVisible():
-                    self.skill_links_overlay.show()
-                self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
-                self.skill_links_overlay.update()
-                if self.ai_direction_overlay.isVisible():
-                    self.ai_direction_overlay.hide()
-        else:
-            self._skill_links_hit_streak = 0
-            self._skill_links_miss_streak += 1
-            if (gem_active or self._skill_links_miss_streak >= 2) and self.skill_links_overlay.isVisible():
-                self.skill_links_overlay.hide()
-
-        # 5) pause_minimap UI(인벤·세계·순간이동·설정·소셜·도전과제 등) 열림 시 미니맵 일시정지 & 화살표 자동 숨김
-        if self._ui_pause_minimap:
-            if self.ai_direction_overlay.isVisible():
-                self.ai_direction_overlay.hide()
-            return
+                return
 
         # 추가 캡처 비용 0: 사냥터(마을 제외) + 패시브·젬·스킬·메뉴 창 모두 닫힘 시 2D SLAM 누적 전체 지도 갱신
         if (
@@ -3029,6 +3090,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._update_build_headline()
         self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
         self._refresh_level_buy_guide()
+        if hasattr(self, "in_app_skill_view"):
+            self.in_app_skill_view.set_level(self.current_level)
+        if hasattr(self, "in_app_equipment_view"):
+            self.in_app_equipment_view.update_gear(
+                level=self.current_level,
+                equipped_items=self.user_state.get("equipped_items", {}) or {},
+            )
         if self.manual_stage_override is None:
             self._refresh_passive_panel()
 
@@ -3103,6 +3171,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     self.cmb_stage.setCurrentIndex(i)
                     self.cmb_stage.blockSignals(False)
                     break
+
+        if hasattr(self, "in_app_passive_tree"):
+            saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
+            self.in_app_passive_tree.set_build_state(
+                level=self.current_level,
+                allocated_ids=saved_alloc,
+                stage_summary=str(stage.get("title", "")),
+            )
 
         while self.passive_layout.count():
             item = self.passive_layout.takeAt(0)
@@ -3352,7 +3428,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self._start_async_price_lookup(ev, raw_text=text)
         if switch_page:
-            self.switch_page(2, manual=False)
+            self.switch_page(3, manual=False)
             if self._auto_switched_from_key is None and self._is_poe2_active_foreground():
                 self._auto_switched_from_key = "I"
 
@@ -3422,7 +3498,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         # 3) 백그라운드 스레드에서 공식 거래소 시세 조회 시작
         self._start_async_gem_price_lookup(text, gem_res)
         if switch_page:
-            self.switch_page(2, manual=False)
+            self.switch_page(3, manual=False)
             if self._auto_switched_from_key is None and self._is_poe2_active_foreground():
                 self._auto_switched_from_key = "I"
 
@@ -3558,6 +3634,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             ("belt", "허리띠 (Belt)"),
         ]
         equipped_map: Dict[str, Any] = self.user_state.get("equipped_items", {}) or {}
+        if hasattr(self, "in_app_equipment_view"):
+            self.in_app_equipment_view.update_gear(level=self.current_level, equipped_items=equipped_map)
         # 등록된 부위를 먼저 위로, 미등록 부위를 뒤로 정렬
         ordered = sorted(slots, key=lambda pair: (0 if pair[0] in equipped_map else 1))
 
@@ -3670,9 +3748,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._sync_status_pill()
 
     def _poll_passive_tree_screen(self) -> None:
-        if not self.guide_active or not self.show_passive_overlay:
+        if not self.guide_active or not (self.show_ingame_ui_overlays or self.show_passive_overlay):
             self._passive_hit_streak = 0
             self._passive_miss_streak = 0
+            if self._passive_auto_opened and self.passive_canvas.isVisible():
+                self._passive_auto_opened = False
+                self.passive_canvas.close_overlay()
             return
         if self.passive_canvas.calibration_mode:
             return
@@ -3698,7 +3779,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._passive_auto_opened = True
                 self._passive_manual_open = False
                 self.passive_canvas.open_overlay(info, calibrate=False)
-                self.switch_page(1, manual=False)
+                self.switch_page(2, manual=False)
                 self._auto_switched_from_key = "P"
         else:
             self._passive_miss_streak += 1
@@ -3719,8 +3800,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._handle_hotkey(key, poe_fg=poe_fg)
 
     def _handle_hotkey(self, key: str, poe_fg: bool) -> None:
+        allow_ingame_ui = bool(self.show_ingame_ui_overlays or self.show_passive_overlay)
         if key == "ALT+P":
-            if self.guide_active and self.show_passive_overlay:
+            if self.guide_active and allow_ingame_ui:
                 self.toggle_passive_calibration()
         elif key == "P":
             if self._skills_hotkey_open or self.skill_links_overlay.isVisible():
@@ -3731,21 +3813,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._passive_manual_open = False
                 self.passive_canvas.close_overlay()
                 self._return_to_dashboard_if_auto_switched(("P",))
-            elif poe_fg and self.guide_active and self.show_passive_overlay:
+            elif poe_fg and self.guide_active and allow_ingame_ui:
                 self.toggle_passive_canvas()
-                self.switch_page(1, manual=False)
+                self.switch_page(2, manual=False)
                 self._auto_switched_from_key = "P"
         elif key == "G":
-            if poe_fg and self.guide_active:
+            if poe_fg and self.guide_active and allow_ingame_ui:
                 # 블라인드 토글 금지: 180ms 뒤 실제 화면 상단 배너 감시 1회를 앞당겨 싱크 뒤집힘 원천 차단
                 QtCore.QTimer.singleShot(180, self._poll_ui_headers)
         elif key == "I":
             if poe_fg:
-                if self.stack.currentIndex() == 2:
+                if self.stack.currentIndex() == 3:
                     self._auto_switched_from_key = None
                     self.switch_page(0, manual=False)
                 else:
-                    self.switch_page(2, manual=False)
+                    self.switch_page(3, manual=False)
                     self._auto_switched_from_key = "I"
         elif key == "ESC":
             if self.toast_banner.isVisible():

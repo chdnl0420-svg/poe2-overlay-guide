@@ -18,7 +18,7 @@
       "max_level": 25,
       "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "저격", "탈출 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희"],
-      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"]
+      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"]
     },
     {
       "id": "mid_iceshot_swap",
@@ -27,7 +27,7 @@
       "max_level": 64,
       "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "저격수의 징표", "연발 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희", "전투 격분"],
-      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 무장 I"]
+      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"]
     },
     {
       "id": "endgame_iceshot",
@@ -36,7 +36,7 @@
       "max_level": 100,
       "recommended_uncut_skill": ["얼음 화살", "연발 사격", "회오리 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "혼의 춤", "바람의 무희"],
-      "recommended_uncut_support": ["원소 무장 I", "초치명타", "다중 사격 I"]
+      "recommended_uncut_support": ["원소 병기 I", "초치명타", "다중 사격 I"]
     }
   ],
   "gems": [
@@ -82,7 +82,7 @@
       "socket_target": "메인 공격 스킬 슬롯 (주력기 1번 자리)",
       "replaces": "Lv.14(5레벨 젬) 전환 시 [번개 화살]과 교체",
       "replace_action": "replace",
-      "recommended_supports": ["빠른 공격 I", "냉기 조율", "원소 무장 I", "다중 사격 I", "결빙"],
+      "recommended_supports": ["빠른 공격 I", "냉기 조율", "원소 병기 I", "다중 사격 I", "결빙"],
       "reason": "빌드 핵심 주력기입니다. Lv.14(5레벨 젬)부터 냉기 파편 폭발 + 얼음의 전령 연쇄로 맵핑 속도가 압도적입니다."
     },
     {
@@ -112,7 +112,7 @@
       "socket_target": "보스 동결 후 사용하는 차징 폭딜 스킬 슬롯",
       "replaces": "빈 스킬 슬롯에 장착",
       "replace_action": "equip",
-      "recommended_supports": ["모래시계", "냉기 조율", "원소 무장 I"],
+      "recommended_supports": ["모래시계", "냉기 조율", "원소 병기 I"],
       "reason": "얼음 화살·얼어붙는 포화로 동결시킨 보스에게 완벽 타이밍으로 쏘면 확정 치명타 폭딜이 들어갑니다."
     },
     {
@@ -217,7 +217,7 @@
       "socket_target": "정신력(버프) 슬롯 (정신력 30 점유)",
       "replaces": "Lv.14 전환 시 [천둥의 전령]과 교체",
       "replace_action": "replace",
-      "recommended_supports": ["냉기 조율", "결빙", "살을 에는 서리"],
+      "recommended_supports": ["냉기 조율", "결빙", "살을 에는 서리 I"],
       "reason": "동결된 적을 산산조각 내어 화면 전체 연쇄 폭발을 일으키는 필수 버프입니다."
     },
     {
@@ -342,9 +342,9 @@
     },
     {
       "id": "biting_frost",
-      "name_ko": "살을 에는 서리",
+      "name_ko": "살을 에는 서리 I",
       "name_en": "Biting Frost",
-      "aliases": ["살을 에는 서리 I", "살을 에는 서리 II", "물기", "물기 서리", "biting frost"],
+      "aliases": ["살을 에는 서리", "살을 에는 서리 II", "물기", "물기 서리", "biting frost"],
       "role": "support",
       "min_level": 14,
       "max_level": 100,
@@ -357,9 +357,9 @@
     },
     {
       "id": "primal_armament",
-      "name_ko": "원소 무장 I",
+      "name_ko": "원소 병기 I",
       "name_en": "Elemental Armament I",
-      "aliases": ["원소 무장", "원소 무장 II", "원시 무장", "원시무장", "primal armament", "elemental armament", "elemental armament i", "elemental armament ii"],
+      "aliases": ["원소 병기", "원소 병기 II", "원소 무장 I", "원소 무장", "원소 무장 II", "원시 무장", "원시무장", "primal armament", "elemental armament", "elemental armament i", "elemental armament ii"],
       "role": "support",
       "min_level": 14,
       "max_level": 100,
@@ -380,7 +380,7 @@
       "max_level": 13,
       "stage_range": "Lv.1~13 (초반 임시 딜 보조 — 아이스샷엔 비추천)",
       "socket_target": "초반 [피뢰침] 링크에만 임시 장착 (얼음 화살 금지!)",
-      "replaces": "Lv.14 이후 [원소 무장 I] 또는 [냉기 조율]으로 교체",
+      "replaces": "Lv.14 이후 [원소 병기 I] 또는 [냉기 조율]으로 교체",
       "replace_action": "equip",
       "recommended_supports": [],
       "reason": "원소 상태이상(동결)을 막으므로 얼음 화살에는 절대 끼지 말고 초반 임시로만 쓰세요."

@@ -1,0 +1,244 @@
+"""v1.0.68 인앱 게임 UI 3종(패시브 트리 · 스킬/젬 가공 · 장비 종이인형) + 5탭 + 공식 한글명 TDD 테스트."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestOfficialKoreanNames(unittest.TestCase):
+    def test_passive_tree_layout_has_zero_english_only_and_official_notable_names(self) -> None:
+        """data/passive_tree_layout.json의 137개 노드 중 영문-only name_ko가 0건이고 주요 28개 노드가 공식 한글명이어야 함."""
+        layout_path = ROOT / "data" / "passive_tree_layout.json"
+        data = json.loads(layout_path.read_text(encoding="utf-8"))
+        nodes = data.get("nodes", [])
+        self.assertGreaterEqual(len(nodes), 137)
+
+        hangul_re = re.compile(r"[가-힣]")
+        english_only = [
+            (n.get("id"), n.get("name_ko"))
+            for n in nodes
+            if not hangul_re.search(str(n.get("name_ko", "")))
+        ]
+        self.assertEqual(english_only, [], f"영문만 남은 패시브 노드 발견: {english_only[:10]}")
+
+        by_id = {str(n["id"]): str(n["name_ko"]) for n in nodes}
+        expected_notables = {
+            "4709": "근시",
+            "9421": "관통하는 얼음",
+            "12611": "원소 조종",
+            "16142": "깊은 동결",
+            "19337": "정밀 포화",
+            "21380": "선제적 타격",
+            "26107": "연 날리기",
+            "26363": "지친 여행자",
+            "27875": "전기 장군",
+            "28992": "숙련된 본능",
+            "30341": "화살 장인",
+            "32683": "산의 정수",
+            "34233": "몰입 상태",
+            "34324": "영체 수호",
+            "36931": "충격적인 공격",
+            "38329": "살을 에는 서리",
+            "42065": "쇄도하는 전류",
+            "42781": "깔끔한 사격",
+            "44756": "날렵한 징표",
+            "48198": "안개 같은 걸음",
+            "48974": "뇌화학적 변화",
+            "49220": "물 같은 흐름",
+            "51606": "이동의 자유",
+            "51707": "강화 반사신경",
+            "55193": "기만의 가면",
+            "62984": "주의 깊은 인지",
+            "63759": "중첩되는 독소",
+            "63830": "질병의 징표",
+        }
+        for nid, expected_ko in expected_notables.items():
+            self.assertEqual(by_id.get(nid), expected_ko, f"노드 {nid} 공식 한글명 불일치")
+
+    def test_data_loader_passive_progression_uses_official_korean_names(self) -> None:
+        """data_loader.py 내장 패시브 가이드가 공식 한글명을 사용해야 함."""
+        import data_loader
+
+        blob = json.dumps(data_loader.DEFAULT_PASSIVE_PROGRESSION, ensure_ascii=False)
+        for official in (
+            "숙련된 본능",
+            "매의 기술",
+            "얼음의 심장",
+            "끝없는 눈보라",
+            "중량 탄약",
+            "치명적인 힘",
+            "강화 반사신경",
+            "화살 장인",
+            "기만의 가면",
+            "영체 수호",
+        ):
+            self.assertIn(official, blob, f"data_loader 패시브 가이드에 공식명 누락: {official}")
+
+
+class TestInAppGameViews(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PySide6 import QtWidgets
+
+        cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_in_app_passive_tree_widget_loads_toggles_and_recomputes_order(self) -> None:
+        """InAppPassiveTreeWidget가 137개 노드를 로드하고 노드 클릭 토글 시 콜백·순서번호 재계산이 동작해야 함."""
+        from in_app_game_views import InAppPassiveTreeWidget
+
+        saved_calls = []
+        w = InAppPassiveTreeWidget(on_allocated_changed=lambda ids: saved_calls.append(set(ids)))
+        try:
+            self.assertGreaterEqual(w.minimumHeight(), 460)
+            self.assertGreaterEqual(len(w.nodes_dict), 137)
+            self.assertEqual(w.nodes_dict["30341"]["name_ko"], "화살 장인")
+
+            w.set_build_state(
+                level=20,
+                allocated_ids=set(),
+                stage_summary="2단계 아이스샷 전환",
+            )
+            order_before = dict(w.unallocated_order)
+            self.assertTrue(len(order_before) > 0, "미할당 추천 노드 순서 번호가 계산되어야 함")
+
+            first_nid = min(order_before.items(), key=lambda kv: kv[1])[0]
+            w.toggle_node_allocated(first_nid)
+            self.assertIn(first_nid, w.allocated_ids)
+            self.assertEqual(len(saved_calls), 1)
+            self.assertIn(first_nid, saved_calls[0])
+            self.assertNotIn(first_nid, w.unallocated_order)
+
+            # 다시 클릭 시 해제
+            w.toggle_node_allocated(first_nid)
+            self.assertNotIn(first_nid, w.allocated_ids)
+            self.assertIn(first_nid, w.unallocated_order)
+        finally:
+            w.close()
+            self._app.processEvents()
+
+    def test_in_app_skill_guide_widget_renders_sockets_bow_grid_and_spirit_cards(self) -> None:
+        """InAppSkillGuideWidget가 레벨별 스킬 소켓 + 7행 활 젬 가공 그리드(23개) + 정신력 젬 카드를 공식 한글명으로 표시해야 함."""
+        from in_app_game_views import InAppSkillGuideWidget
+
+        w = InAppSkillGuideWidget()
+        try:
+            w.set_level(20)
+            self.assertEqual(len(w.bow_gem_cards), 24, "활 젬 가공 그리드 24개 카드가 모두 렌더링되어야 함")
+            self.assertIn("얼어붙는 포화", w.bow_gem_cards)
+            self.assertIn("얼음 화살", w.bow_gem_cards)
+            self.assertTrue(w.is_bow_gem_recommended("얼음 화살"))
+            self.assertTrue(w.is_bow_gem_recommended("얼어붙는 포화"))
+
+            spirit_names = [c.property("gem_name") for c in w.spirit_cards]
+            self.assertTrue(any("바람의 무희" in str(n) for n in spirit_names))
+            self.assertTrue(any("얼음의 전령" in str(n) for n in spirit_names))
+            self.assertGreaterEqual(len(w.skill_rows), 3)
+        finally:
+            w.close()
+            self._app.processEvents()
+
+    def test_in_app_equipment_paperdoll_widget_10_slots_and_equipped_vs_recommended(self) -> None:
+        """InAppEquipmentPaperdollWidget가 10개 장비 슬롯을 배치하고 장착 중(✅)과 추천(🛒)을 구분해 표시해야 함."""
+        from in_app_game_views import InAppEquipmentPaperdollWidget
+
+        w = InAppEquipmentPaperdollWidget()
+        try:
+            self.assertEqual(len(w.slot_widgets), 10)
+            for key in ("helmet", "amulet", "bow", "body", "quiver", "gloves", "ring1", "belt", "ring2", "boots"):
+                self.assertIn(key, w.slot_widgets)
+
+            w.update_gear(
+                level=20,
+                equipped_items={
+                    "bow": {"name": "과부우박 조잡한 활", "score": 92, "grade": "S"},
+                },
+            )
+            bow_text = w.slot_widgets["bow"].text()
+            boots_text = w.slot_widgets["boots"].text()
+            self.assertIn("✅", bow_text)
+            self.assertIn("과부우박", bow_text)
+            self.assertIn("🛒", boots_text)
+            self.assertIn("방랑벽", boots_text)
+
+            w.select_slot("boots")
+            self.assertIn("방랑벽", w.lbl_slot_detail.text())
+        finally:
+            w.close()
+            self._app.processEvents()
+
+    def test_overlay_ui_5_tabs_and_ingame_ui_overlays_disabled_by_default(self) -> None:
+        """앱 왼쪽 사이드바가 5탭이고, 기존 show_passive_overlay=True여도 새 기본값 show_ingame_ui_overlays=False로 게임 위 자동 오버레이가 꺼져 있어야 함."""
+        from overlay_ui import Poe2OverlayWindow
+        from ui_header_detector import UiHeaderState
+        from win_utils import WindowRectInfo
+
+        legacy_state = {"show_passive_overlay": True}
+        with patch("overlay_ui.load_user_state", return_value=dict(legacy_state)):
+            win = Poe2OverlayWindow()
+        try:
+            # 1) 5개 사이드바 탭 검증
+            self.assertEqual(len(win.nav_buttons), 5)
+            self.assertEqual(win.stack.count(), 5)
+            labels = [b.text() for b in win.nav_buttons]
+            self.assertIn("대시보드", labels[0])
+            self.assertIn("스킬 추천", labels[1])
+            self.assertIn("패시브 추천", labels[2])
+            self.assertIn("아이템 추천", labels[3])
+            self.assertIn("MCP", labels[4])
+
+            # 2) 게임 위 자동 UI 오버레이 기본 OFF 검증
+            self.assertFalse(win.show_ingame_ui_overlays)
+            self.assertFalse(win.show_passive_overlay)
+
+            # 3) 폴링 시 게임 위 패시브/젬가공/스킬 오버레이가 절대 표시되지 않음
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_minimized=False,
+                is_foreground=True,
+            )
+            dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            hdr_passive = UiHeaderState(visible_panels={"passive", "gem_cutting", "skills"}, pause_minimap=True)
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=dummy_bgr),
+                patch("overlay_ui.has_ui_header_templates", return_value=True),
+                patch("overlay_ui.detect_ui_headers", return_value=hdr_passive),
+            ):
+                win._poll_gem_cutting_panel()
+                win._poll_passive_tree_screen()
+                self.assertTrue(win._ui_pause_minimap, "미니맵 오염 방지용 pause_minimap은 유지되어야 함")
+                self.assertFalse(win.passive_canvas.isVisible())
+                self.assertFalse(win.gem_cutting_overlay.isVisible())
+                self.assertFalse(win.skill_links_overlay.isVisible())
+
+            # 4) P / G 키는 show_ingame_ui_overlays=False일 때 게임 위 오버레이를 띄우지 않음
+            win._handle_hotkey("P", poe_fg=True)
+            win._handle_hotkey("G", poe_fg=True)
+            self.assertFalse(win.passive_canvas.isVisible())
+            self.assertFalse(win.skill_links_overlay.isVisible())
+        finally:
+            win.close()
+            self._app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

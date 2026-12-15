@@ -114,19 +114,19 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
         return [
             {
                 "skill": "번개 화살(Lv.1)",
-                "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 무장 I(Lv.14)"],
+                "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
                 "color": "#5FD3FF",
             },
             {
                 "skill": "피뢰침(Lv.1)",
-                "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "효과 집중(Lv.14)"],
+                "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "범위 집중(Lv.14)"],
                 "color": "#FFE28A",
             },
         ]
     return [
         {
             "skill": "얼음 화살(Lv.14)",
-            "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "관통 I(Lv.1)", "원소 무장 I(Lv.14)"],
+            "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "관통 I(Lv.1)", "원소 병기 I(Lv.14)"],
             "color": "#5FD3FF",
         },
         {
@@ -136,7 +136,7 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
         },
         {
             "skill": "얼음의 전령(Lv.14)",
-            "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "냉기 조율(Lv.1)"],
+            "supports": ["살을 에는 서리 I(Lv.14)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
             "color": "#75FFD6",
         },
     ]
@@ -605,19 +605,19 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "번개 화살(Lv.1)",
                     "role": "메인",
-                    "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 무장 I(Lv.14)"],
+                    "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
                     "color": "#5FD3FF",
                 },
                 {
                     "skill": "피뢰침(Lv.1)",
                     "role": "보스",
-                    "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "효과 집중(Lv.14)"],
+                    "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "범위 집중(Lv.14)"],
                     "color": "#FFE28A",
                 },
                 {
                     "skill": "정신력(오라)",
                     "role": "버프",
-                    "supports": ["천둥의 전령(Lv.14) (원소 무장 I·번개 조율)", "바람의 무희(Lv.14)"],
+                    "supports": ["천둥의 전령(Lv.14) (원소 병기 I·번개 조율)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
             ],
@@ -637,13 +637,13 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼어붙는 포화(Lv.6) · 저격(Lv.6)",
                     "role": "보스",
-                    "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 무장 I(Lv.14)"],
+                    "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)"],
                     "color": "#FFE28A",
                 },
                 {
                     "skill": "얼음의 전령(Lv.14)",
                     "role": "오라",
-                    "supports": ["냉기 조율(Lv.1)", "원소 무장 I(Lv.14)", "바람의 무희(Lv.14)"],
+                    "supports": ["냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
@@ -663,7 +663,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음 화살(Lv.14)",
                     "role": "메인",
-                    "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)"],
+                    "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 병기 I(Lv.14)"],
                     "color": "#5FD3FF",
                 },
                 {
@@ -675,7 +675,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음의 전령(Lv.14) · 전투 격분(Lv.26)",
                     "role": "오라",
-                    "supports": ["살을 에는 서리(Lv.14)", "원소 무장 I(Lv.14)", "바람의 무희(Lv.14)"],
+                    "supports": ["살을 에는 서리 I(Lv.14)", "원소 병기 I(Lv.14)", "바람의 무희(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
@@ -694,13 +694,13 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             {
                 "skill": "얼음 화살(Lv.14)",
                 "role": "6링크",
-                "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)"],
+                "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)"],
                 "color": "#5FD3FF",
             },
             {
                 "skill": "얼음의 전령(Lv.14)",
                 "role": "오라",
-                "supports": ["살을 에는 서리(Lv.31)", "원소 무장 I(Lv.14)", "초치명타(Lv.31)", "효율 I(Lv.14)"],
+                "supports": ["살을 에는 서리 I(Lv.31)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)", "효율 I(Lv.14)"],
                 "color": "#75FFD6",
             },
             {

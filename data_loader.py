@@ -186,7 +186,7 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "level_max": 30,
             "summary": "Lv.14(5레벨 젬) 아이스샷 해금 전까지 투사체 피해·공격 속도·번개/원소 피해 위주로 빠르게 밀어 올립니다.",
             "take_next": [
-                {"name_ko": "기민함 (Honed Instincts)", "name_en": "Honed Instincts", "reason": "초반 투사체 피해 및 공격 속도 확보"},
+                {"name_ko": "숙련된 본능 (Honed Instincts)", "name_en": "Honed Instincts", "reason": "초반 투사체 피해 및 공격 속도 확보"},
                 {"name_ko": "매의 기술 (Falcon Technique)", "name_en": "Falcon Technique", "reason": "민첩 비례 공격 속도로 쾌적한 샷감"},
                 {"name_ko": "관통하는 화살 (Piercing Shot)", "name_en": "Piercing Shot", "reason": "번개 화살·피뢰침 잡몹 정리 효율 극대화"},
                 {"name_ko": "원소 집중 노드 (Elemental Focus)", "name_en": "Elemental Damage Cluster", "reason": "액트 3 냉기 전환 후에도 그대로 유지되는 공용 딜"},
@@ -203,9 +203,9 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "level_max": 44,
             "summary": "5레벨 젬(Lv.14)으로 얼음 화살·얼어붙는 포화·얼음의 전령에 진입하는 핵심 분기점! 초반 번개 전용 노드를 빼고 냉기·동결 축적 노드로 바꿔 찍습니다.",
             "take_next": [
-                {"name_ko": "혹한의 손길 (Cold Penetration / Chill)", "name_en": "Heart of Ice", "reason": "냉기 피해 및 냉기 저항 관통 확보"},
-                {"name_ko": "동결 축적 (Freeze Buildup)", "name_en": "Endless Blizzard", "reason": "잡몹 즉시 동결 → 얼음의 전령 연쇄 시폭 발동"},
-                {"name_ko": "저격수 본능 (Sniper's Precision)", "name_en": "Heavy Ammunition", "reason": "저격(Snipe) 보스전 한 방 화력 극대화"},
+                {"name_ko": "얼음의 심장 (Heart of Ice)", "name_en": "Heart of Ice", "reason": "냉기 피해 및 냉기 저항 관통 확보"},
+                {"name_ko": "끝없는 눈보라 (Endless Blizzard)", "name_en": "Endless Blizzard", "reason": "잡몹 즉시 동결 → 얼음의 전령 연쇄 시폭 발동"},
+                {"name_ko": "중량 탄약 (Heavy Ammunition)", "name_en": "Heavy Ammunition", "reason": "저격(Snipe) 보스전 한 방 화력 극대화"},
             ],
             "respec_remove": [
                 {"name_ko": "번개 전용 피해 노드", "name_en": "Lightning Damage / Shock Nodes", "reason": "번개 화살·피뢰침 졸업으로 불필요"},
@@ -225,9 +225,9 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "level_max": 60,
             "summary": "치명타 확률과 치명타 피해 배율을 끌어올려 보스도 안정적으로 얼리고 저격으로 삭제하는 구간입니다.",
             "take_next": [
-                {"name_ko": "치명타 확률 & 배율 (Deadly Force)", "name_en": "Deadly Force", "reason": "치명타 = 확정 동결 축적 + 저격 폭딜"},
-                {"name_ko": "회피 & 이동속도 방어 클러스터", "name_en": "Enhanced Reflexes", "reason": "액트 5~6 고화력 구간 생존력 확보"},
-                {"name_ko": "활 치명타 특화 (Master Fletching)", "name_en": "Master Fletching", "reason": "화살통 옵션 보너스 증폭으로 가성비 최고"},
+                {"name_ko": "치명적인 힘 (Deadly Force)", "name_en": "Deadly Force", "reason": "치명타 = 확정 동결 축적 + 저격 폭딜"},
+                {"name_ko": "강화 반사신경 (Enhanced Reflexes)", "name_en": "Enhanced Reflexes", "reason": "액트 5~6 고화력 구간 생존력 확보"},
+                {"name_ko": "화살 장인 (Master Fletching)", "name_en": "Master Fletching", "reason": "화살통 옵션 보너스 증폭으로 가성비 최고"},
             ],
             "respec_remove": [
                 {"name_ko": "초반 깡명중/임시 능력치 노드", "name_en": "Early Flat Accuracy / Temp Stat Nodes", "reason": "장비에서 능력치 해결 후 딜·치명타로 회수"},
@@ -245,8 +245,8 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "level_max": 100,
             "summary": "아틀라스 초반 맵핑 진입 후 순수 회피에서 회피 + 에너지 보호막(ES) 하이브리드 방어 구조로 전환합니다.",
             "take_next": [
-                {"name_ko": "회피/에너지 보호막 하이브리드 (Subterfuge Mask)", "name_en": "Subterfuge Mask", "reason": "투구 회피/ES 시너지로 원샷 방지"},
-                {"name_ko": "스펙트럴 수호 (Spectral Ward)", "name_en": "Spectral Ward", "reason": "갑옷 회피 기반 추가 에너지 보호막 확보"},
+                {"name_ko": "기만의 가면 (Subterfuge Mask)", "name_en": "Subterfuge Mask", "reason": "투구 회피/ES 시너지로 원샷 방지"},
+                {"name_ko": "영체 수호 (Spectral Ward)", "name_en": "Spectral Ward", "reason": "갑옷 회피 기반 추가 에너지 보호막 확보"},
                 {"name_ko": "주얼 소켓 개방", "name_en": "Jewel Sockets", "reason": "냉기 피해·공속·치명타·동결 축적 주얼 장착"},
             ],
             "respec_remove": [

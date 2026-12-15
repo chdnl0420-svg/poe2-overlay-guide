@@ -9,12 +9,12 @@
       "summary": "5레벨 젬 얼음 화살 해금(Lv.14) 전까지 번개 화살 + 피뢰침으로 액트 1 초반을 빠르게 미는 구간입니다. 치명타는 찍지 말고 순수 투사체·공속·회피에 집중하세요.",
       "take_next": [
         {
-          "name_ko": "연마된 본능",
+          "name_ko": "숙련된 본능",
           "name_en": "Honed Instincts",
           "reason": "초반 명중률과 공격 속도를 동시에 챙겨 쾌적한 사냥 보장"
         },
         {
-          "name_ko": "흐르는 물처럼",
+          "name_ko": "물 같은 흐름",
           "name_en": "Flow Like Water",
           "reason": "공격 속도와 마나 재생/회복을 보강해 초반 마나 부족 해소"
         },
@@ -52,7 +52,7 @@
           "reason": "동결의 징표(Freezing Mark) 효율을 끌어올려 단일 보스 딜 강화"
         },
         {
-          "name_ko": "원소 지배",
+          "name_ko": "원소 조종",
           "name_en": "Harness the Elements",
           "reason": "냉기/원소 피해 배율을 크게 높여 얼음의 전령 연쇄 폭발 강화"
         }
@@ -92,17 +92,17 @@
       "summary": "아이스샷 + 얼음의 전령 맵핑과 동결의 징표 + 저격(Snipe) 보스 콤보를 완성하는 구간입니다. 4~6액트 급증하는 몹 딜에 대비해 회피와 이동 속도를 단단히 챙깁니다.",
       "take_next": [
         {
-          "name_ko": "징표의 민첩함",
+          "name_ko": "날렵한 징표",
           "name_en": "Marked Agility",
           "reason": "징표 대상 전투 시 공격·이동 속도와 회피 효율을 함께 확보"
         },
         {
-          "name_ko": "흐름 상태",
+          "name_ko": "몰입 상태",
           "name_en": "Flow State",
           "reason": "스킬 사용 속도와 마나 관리 효율 상승"
         },
         {
-          "name_ko": "충격 공격",
+          "name_ko": "충격적인 공격",
           "name_en": "Concussive Attack",
           "reason": "단일 보스전 저격(Snipe) 및 기절/동결 연계 화력 보강"
         },
@@ -167,7 +167,7 @@
         }
       ],
       "ascendancy_tip": "4차 전직(8포인트) 완료 시 생존·유틸 또는 추가 투사체/표식 시너지 노드로 마무리.",
-      "anoint_tip": "목걸이 성유 추천: 생존 부족 시 '교묘한 가면(Subterfuge Mask)', 딜 부족 시 외곽 투사체/냉기 관통 노터블."
+      "anoint_tip": "목걸이 성유 추천: 생존 부족 시 '기만의 가면(Subterfuge Mask)', 딜 부족 시 외곽 투사체/냉기 관통 노터블."
     },
     {
       "id": "stage5_endgame_crit_hybrid_swap",
@@ -177,12 +177,12 @@
       "summary": "피나클 보스·15티어 고강도 맵핑을 위한 핵심 대격변! 치명타 활과 고ES 투구, 회피 갑옷이 준비되면 비치명타 노드를 빼고 치명타 + 회피/ES 하이브리드(혼의 춤)로 완전 전환합니다.",
       "take_next": [
         {
-          "name_ko": "교묘한 가면",
+          "name_ko": "기만의 가면",
           "name_en": "Subterfuge Mask",
           "reason": "고ES 투구의 에너지 보호막 1당 회피를 대량 획득하는 하이브리드 핵심"
         },
         {
-          "name_ko": "영혼 보호막",
+          "name_ko": "영체 수호",
           "name_en": "Spectral Ward",
           "reason": "고회피 갑옷(히리의 진노 등)의 회피를 최대 ES로 전환해 혼의 춤 버퍼 확보"
         },
@@ -211,13 +211,13 @@
           "reason": "치명타율 50~70%+ 확보로 얼음 화살과 저격(Snipe)의 극딜 완성"
         },
         {
-          "name_ko": "교묘한 가면 / 영혼 보호막 / ES 노드",
+          "name_ko": "기만의 가면 / 영체 수호 / ES 노드",
           "name_en": "Subterfuge Mask / Spectral Ward / ES Nodes",
           "reason": "혼의 춤(Ghost Dance) + 바람의 무희(Wind Dancer) 생존 루프 완성"
         }
       ],
       "ascendancy_tip": "데드아이 8포인트 고정 유지. 치명타 전환 후에도 근접 사격 + 끝없는 탄약 + 순풍 시너지가 최강입니다.",
-      "anoint_tip": "목걸이 성유 종결 후보: '영혼 보호막(Spectral Ward - 질투+공포+고통)', '교묘한 가면(Subterfuge Mask - 편집증+질투+고통)', 또는 '인내의 장벽(Patient Barrier - 고통+고립+공포)'."
+      "anoint_tip": "목걸이 성유 종결 후보: '영체 수호(Spectral Ward - 질투+공포+고통)', '기만의 가면(Subterfuge Mask - 편집증+질투+고통)', 또는 '인내의 장벽(Patient Barrier - 고통+고립+공포)'."
     },
     {
       "id": "stage6_highend_onebutton",

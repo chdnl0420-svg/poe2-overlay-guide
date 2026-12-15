@@ -6,7 +6,7 @@
   "nodes": [
     {
       "id": "144",
-      "name_ko": "Elemental Damage and Freeze Buildup",
+      "name_ko": "원소 피해 및 동결 축적",
       "name_en": "Elemental Damage and Freeze Buildup",
       "x": 4880.36,
       "y": 280.56,
@@ -15,7 +15,7 @@
     },
     {
       "id": "722",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8480.84,
       "y": -5302.14,
@@ -24,7 +24,7 @@
     },
     {
       "id": "2582",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8909.42,
       "y": 2283.78,
@@ -33,7 +33,7 @@
     },
     {
       "id": "4709",
-      "name_ko": "근시안 (근거리 치명타)",
+      "name_ko": "근시",
       "name_en": "Near Sighted",
       "x": 6201.39,
       "y": -80.89,
@@ -42,7 +42,7 @@
     },
     {
       "id": "5390",
-      "name_ko": "Freeze Buildup",
+      "name_ko": "동결 축적",
       "name_en": "Freeze Buildup",
       "x": 9249.92,
       "y": 1985.84,
@@ -51,7 +51,7 @@
     },
     {
       "id": "5704",
-      "name_ko": "Accuracy and Attack Speed",
+      "name_ko": "정확도 및 공격 속도",
       "name_en": "Accuracy and Attack Speed",
       "x": 4185.96,
       "y": 1996.14,
@@ -60,7 +60,7 @@
     },
     {
       "id": "6772",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2081.2,
       "y": 174.15,
@@ -69,7 +69,7 @@
     },
     {
       "id": "6951",
-      "name_ko": "Poison Damage",
+      "name_ko": "중독 피해",
       "name_en": "Poison Damage",
       "x": 4591.51,
       "y": 2090.24,
@@ -78,7 +78,7 @@
     },
     {
       "id": "8456",
-      "name_ko": "Attack Cold Damage and Freeze Buildup",
+      "name_ko": "공격 냉기 피해 및 동결 축적",
       "name_en": "Attack Cold Damage and Freeze Buildup",
       "x": 7230.2,
       "y": 628.27,
@@ -87,7 +87,7 @@
     },
     {
       "id": "9275",
-      "name_ko": "Accuracy and Attack Speed",
+      "name_ko": "정확도 및 공격 속도",
       "name_en": "Accuracy and Attack Speed",
       "x": 3905.36,
       "y": 1996.14,
@@ -96,7 +96,7 @@
     },
     {
       "id": "9421",
-      "name_ko": "관통하는 얼음 (냉기 관통)",
+      "name_ko": "관통하는 얼음",
       "name_en": "Piercing Ice",
       "x": 4876.5,
       "y": -115.39,
@@ -105,7 +105,7 @@
     },
     {
       "id": "10267",
-      "name_ko": "Attack Cold Damage and Freeze Buildup",
+      "name_ko": "공격 냉기 피해 및 동결 축적",
       "name_en": "Attack Cold Damage and Freeze Buildup",
       "x": 6887.33,
       "y": 536.4,
@@ -114,7 +114,7 @@
     },
     {
       "id": "10944",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 4784.87,
       "y": -1305.66,
@@ -123,7 +123,7 @@
     },
     {
       "id": "11604",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 3396.44,
       "y": -3432.65,
@@ -132,7 +132,7 @@
     },
     {
       "id": "12078",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 6424.57,
       "y": -3640.72,
@@ -141,7 +141,7 @@
     },
     {
       "id": "12120",
-      "name_ko": "Slow Effect on You",
+      "name_ko": "감속 효과 감소",
       "name_en": "Slow Effect on You",
       "x": 4756.07,
       "y": 2938.98,
@@ -150,7 +150,7 @@
     },
     {
       "id": "12253",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6719.57,
       "y": -735.84,
@@ -159,7 +159,7 @@
     },
     {
       "id": "12498",
-      "name_ko": "Quiver Effect",
+      "name_ko": "화살통 효과",
       "name_en": "Quiver Effect",
       "x": 3678.97,
       "y": 1651.45,
@@ -168,7 +168,7 @@
     },
     {
       "id": "12611",
-      "name_ko": "원소 지배",
+      "name_ko": "원소 조종",
       "name_en": "Harness the Elements",
       "x": 4307.05,
       "y": 611.56,
@@ -177,7 +177,7 @@
     },
     {
       "id": "13411",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 1763.33,
       "y": -1340.69,
@@ -186,7 +186,7 @@
     },
     {
       "id": "14262",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8773.92,
       "y": -735.84,
@@ -195,7 +195,7 @@
     },
     {
       "id": "14267",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 9424.32,
       "y": -1794.19,
@@ -204,7 +204,7 @@
     },
     {
       "id": "14539",
-      "name_ko": "Deflection and Evasion",
+      "name_ko": "회피 및 편향",
       "name_en": "Deflection and Evasion",
       "x": 8663.36,
       "y": 291.86,
@@ -213,7 +213,7 @@
     },
     {
       "id": "14658",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 5813.97,
       "y": -735.84,
@@ -222,7 +222,7 @@
     },
     {
       "id": "14725",
-      "name_ko": "Skill Speed",
+      "name_ko": "스킬 속도",
       "name_en": "Skill Speed",
       "x": 1316.61,
       "y": -2737.8,
@@ -231,7 +231,7 @@
     },
     {
       "id": "15301",
-      "name_ko": "Reduced Accuracy",
+      "name_ko": "정확도 감소",
       "name_en": "Reduced Accuracy",
       "x": 6315.94,
       "y": 117.52,
@@ -249,7 +249,7 @@
     },
     {
       "id": "15671",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 9714.92,
       "y": -735.84,
@@ -258,7 +258,7 @@
     },
     {
       "id": "15775",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8817.02,
       "y": -4070.68,
@@ -267,7 +267,7 @@
     },
     {
       "id": "15975",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 1618.95,
       "y": -2274.21,
@@ -285,7 +285,7 @@
     },
     {
       "id": "16387",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 4897.72,
       "y": -4299.42,
@@ -294,7 +294,7 @@
     },
     {
       "id": "16460",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 1806.84,
       "y": -199.78,
@@ -303,7 +303,7 @@
     },
     {
       "id": "17088",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 4165.06,
       "y": -3876.42,
@@ -312,7 +312,7 @@
     },
     {
       "id": "18548",
-      "name_ko": "Attack Speed",
+      "name_ko": "공격 속도",
       "name_en": "Attack Speed",
       "x": 955.57,
       "y": 254.67,
@@ -321,7 +321,7 @@
     },
     {
       "id": "19337",
-      "name_ko": "정밀 일제 사격 (비치명타)",
+      "name_ko": "정밀 포화",
       "name_en": "Precision Salvo",
       "x": 4045.66,
       "y": 1915.14,
@@ -330,7 +330,7 @@
     },
     {
       "id": "20787",
-      "name_ko": "Freeze Buildup",
+      "name_ko": "동결 축적",
       "name_en": "Freeze Buildup",
       "x": 9197.94,
       "y": 1590.99,
@@ -339,7 +339,7 @@
     },
     {
       "id": "21336",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 1504.4,
       "y": -2472.62,
@@ -348,7 +348,7 @@
     },
     {
       "id": "21380",
-      "name_ko": "선제 타격 (치명타 배율)",
+      "name_ko": "선제적 타격",
       "name_en": "Preemptive Strike",
       "x": 4850.92,
       "y": -371.58,
@@ -357,7 +357,7 @@
     },
     {
       "id": "22795",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 1657.22,
       "y": 423.62,
@@ -366,7 +366,7 @@
     },
     {
       "id": "23608",
-      "name_ko": "Poison Damage",
+      "name_ko": "중독 피해",
       "name_en": "Poison Damage",
       "x": 4867.14,
       "y": 1964.74,
@@ -375,7 +375,7 @@
     },
     {
       "id": "23915",
-      "name_ko": "Critical Damage",
+      "name_ko": "치명타 피해",
       "name_en": "Critical Damage",
       "x": 4673.44,
       "y": -549.06,
@@ -384,7 +384,7 @@
     },
     {
       "id": "24287",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 7611.57,
       "y": 5406.03,
@@ -393,7 +393,7 @@
     },
     {
       "id": "24401",
-      "name_ko": "Poison Damage",
+      "name_ko": "중독 피해",
       "name_en": "Poison Damage",
       "x": 4917.01,
       "y": 1800.12,
@@ -402,7 +402,7 @@
     },
     {
       "id": "24647",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2440.2,
       "y": -2409.2,
@@ -411,7 +411,7 @@
     },
     {
       "id": "24786",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6903.24,
       "y": 6114.36,
@@ -420,7 +420,7 @@
     },
     {
       "id": "24825",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2096.74,
       "y": -445.3,
@@ -429,7 +429,7 @@
     },
     {
       "id": "25700",
-      "name_ko": "Elemental Damage and Shock Chance",
+      "name_ko": "원소 피해 및 감전 확률",
       "name_en": "Elemental Damage and Shock Chance",
       "x": 4060.55,
       "y": 1038.51,
@@ -438,7 +438,7 @@
     },
     {
       "id": "26034",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 6642.55,
       "y": -5907.9,
@@ -447,7 +447,7 @@
     },
     {
       "id": "26107",
-      "name_ko": "Kite Runner",
+      "name_ko": "연 날리기",
       "name_en": "Kite Runner",
       "x": 6595.91,
       "y": -4280.16,
@@ -456,7 +456,7 @@
     },
     {
       "id": "26363",
-      "name_ko": "Weary Traveller",
+      "name_ko": "지친 여행자",
       "name_en": "Weary Traveller",
       "x": 5584.49,
       "y": -1385.81,
@@ -465,7 +465,7 @@
     },
     {
       "id": "26598",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 4372.3,
       "y": -735.33,
@@ -474,7 +474,7 @@
     },
     {
       "id": "27705",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 9146.12,
       "y": 1394.23,
@@ -483,7 +483,7 @@
     },
     {
       "id": "27875",
-      "name_ko": "번개 공속·감전 (임시 번개)",
+      "name_ko": "전기 장군",
       "name_en": "General Electric",
       "x": 5040.38,
       "y": -1719.0,
@@ -492,7 +492,7 @@
     },
     {
       "id": "27910",
-      "name_ko": "Attack Damage",
+      "name_ko": "공격 피해",
       "name_en": "Attack Damage",
       "x": 2580.51,
       "y": -3328.77,
@@ -501,7 +501,7 @@
     },
     {
       "id": "28050",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 3009.56,
       "y": 1737.56,
@@ -510,7 +510,7 @@
     },
     {
       "id": "28086",
-      "name_ko": "Cold Penetration",
+      "name_ko": "냉기 저항 관통",
       "name_en": "Cold Penetration",
       "x": 4935.8,
       "y": 105.91,
@@ -519,7 +519,7 @@
     },
     {
       "id": "28258",
-      "name_ko": "Mark Effect",
+      "name_ko": "징표 효과",
       "name_en": "Mark Effect",
       "x": 6739.64,
       "y": 7444.7,
@@ -528,7 +528,7 @@
     },
     {
       "id": "28992",
-      "name_ko": "연마된 본능",
+      "name_ko": "숙련된 본능",
       "name_en": "Honed Instincts",
       "x": 1214.4,
       "y": 256.77,
@@ -537,7 +537,7 @@
     },
     {
       "id": "29479",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2591.24,
       "y": -735.42,
@@ -546,7 +546,7 @@
     },
     {
       "id": "30341",
-      "name_ko": "화살 제작의 대가",
+      "name_ko": "화살 장인",
       "name_en": "Master Fletching",
       "x": 3678.97,
       "y": 1400.45,
@@ -555,7 +555,7 @@
     },
     {
       "id": "30372",
-      "name_ko": "Lightning Penetration",
+      "name_ko": "번개 저항 관통",
       "name_en": "Lightning Penetration",
       "x": 4720.12,
       "y": 871.01,
@@ -564,7 +564,7 @@
     },
     {
       "id": "30657",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6156.26,
       "y": 6861.32,
@@ -573,7 +573,7 @@
     },
     {
       "id": "30808",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 9147.32,
       "y": -2858.62,
@@ -582,7 +582,7 @@
     },
     {
       "id": "31345",
-      "name_ko": "Lightning Penetration",
+      "name_ko": "번개 저항 관통",
       "name_en": "Lightning Penetration",
       "x": 4803.98,
       "y": 1183.97,
@@ -600,7 +600,7 @@
     },
     {
       "id": "31765",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8237.9,
       "y": -6233.15,
@@ -609,7 +609,7 @@
     },
     {
       "id": "32155",
-      "name_ko": "Elemental Damage and Shock Chance",
+      "name_ko": "원소 피해 및 감전 확률",
       "name_en": "Elemental Damage and Shock Chance",
       "x": 4089.68,
       "y": 737.06,
@@ -618,7 +618,7 @@
     },
     {
       "id": "32683",
-      "name_ko": "산의 정수 (추가 냉기·동결)",
+      "name_ko": "산의 정수",
       "name_en": "Essence of the Mountain",
       "x": 2117.38,
       "y": -1640.01,
@@ -627,7 +627,7 @@
     },
     {
       "id": "32701",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 3611.29,
       "y": -735.42,
@@ -636,7 +636,7 @@
     },
     {
       "id": "33366",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 4659.37,
       "y": -926.29,
@@ -654,7 +654,7 @@
     },
     {
       "id": "34015",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8252.94,
       "y": 4764.65,
@@ -663,7 +663,7 @@
     },
     {
       "id": "34136",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2015.94,
       "y": -1059.01,
@@ -672,7 +672,7 @@
     },
     {
       "id": "34233",
-      "name_ko": "흐름 상태",
+      "name_ko": "몰입 상태",
       "name_en": "Flow State",
       "x": 1397.61,
       "y": -2878.1,
@@ -681,7 +681,7 @@
     },
     {
       "id": "34324",
-      "name_ko": "영혼 보호막",
+      "name_ko": "영체 수호",
       "name_en": "Spectral Ward",
       "x": 6475.05,
       "y": -6691.02,
@@ -690,7 +690,7 @@
     },
     {
       "id": "35234",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 495.75,
       "y": 64.21,
@@ -699,7 +699,7 @@
     },
     {
       "id": "35660",
-      "name_ko": "Attack Speed",
+      "name_ko": "공격 속도",
       "name_en": "Attack Speed",
       "x": 696.27,
       "y": 285.65,
@@ -708,7 +708,7 @@
     },
     {
       "id": "35696",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6719.57,
       "y": 417.36,
@@ -717,7 +717,7 @@
     },
     {
       "id": "35901",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 4358.41,
       "y": 2515.98,
@@ -726,7 +726,7 @@
     },
     {
       "id": "36931",
-      "name_ko": "충격 공격 (저격 연계)",
+      "name_ko": "충격적인 공격",
       "name_en": "Concussive Attack",
       "x": 2580.51,
       "y": -3497.77,
@@ -744,7 +744,7 @@
     },
     {
       "id": "38329",
-      "name_ko": "매서운 서리 (동결 폭딜)",
+      "name_ko": "살을 에는 서리",
       "name_en": "Biting Frost",
       "x": 7012.83,
       "y": 753.77,
@@ -753,7 +753,7 @@
     },
     {
       "id": "38676",
-      "name_ko": "Attack Damage",
+      "name_ko": "공격 피해",
       "name_en": "Attack Damage",
       "x": 2580.51,
       "y": -3164.77,
@@ -762,7 +762,7 @@
     },
     {
       "id": "38728",
-      "name_ko": "Deflection and Evasion",
+      "name_ko": "회피 및 편향",
       "name_en": "Deflection and Evasion",
       "x": 8445.99,
       "y": 166.36,
@@ -771,7 +771,7 @@
     },
     {
       "id": "40068",
-      "name_ko": "Freeze Buildup",
+      "name_ko": "동결 축적",
       "name_en": "Freeze Buildup",
       "x": 1785.27,
       "y": -1581.45,
@@ -780,7 +780,7 @@
     },
     {
       "id": "41017",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 7938.24,
       "y": -738.27,
@@ -789,7 +789,7 @@
     },
     {
       "id": "41096",
-      "name_ko": "Elemental Damage and Shock Chance",
+      "name_ko": "원소 피해 및 감전 확률",
       "name_en": "Elemental Damage and Shock Chance",
       "x": 4307.05,
       "y": 1273.56,
@@ -798,7 +798,7 @@
     },
     {
       "id": "41529",
-      "name_ko": "Critical Damage",
+      "name_ko": "치명타 피해",
       "name_en": "Critical Damage",
       "x": 4829.92,
       "y": -590.99,
@@ -807,7 +807,7 @@
     },
     {
       "id": "41877",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 5999.03,
       "y": -3049.03,
@@ -816,7 +816,7 @@
     },
     {
       "id": "42065",
-      "name_ko": "밀려오는 전류 (임시 번개)",
+      "name_ko": "쇄도하는 전류",
       "name_en": "Surging Currents",
       "x": 4605.57,
       "y": 1069.42,
@@ -834,7 +834,7 @@
     },
     {
       "id": "42805",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 6726.05,
       "y": -6198.02,
@@ -843,7 +843,7 @@
     },
     {
       "id": "44756",
-      "name_ko": "징표의 민첩함",
+      "name_ko": "날렵한 징표",
       "name_en": "Marked Agility",
       "x": 6502.76,
       "y": 7681.58,
@@ -852,7 +852,7 @@
     },
     {
       "id": "44776",
-      "name_ko": "Evasion",
+      "name_ko": "회피",
       "name_en": "Evasion",
       "x": 9107.99,
       "y": 417.36,
@@ -861,7 +861,7 @@
     },
     {
       "id": "45390",
-      "name_ko": "Mark Use Speed",
+      "name_ko": "징표 사용 속도",
       "name_en": "Mark Use Speed",
       "x": 6896.12,
       "y": 7486.63,
@@ -870,7 +870,7 @@
     },
     {
       "id": "45709",
-      "name_ko": "Life Flask Charges",
+      "name_ko": "생명력 플라스크 충전",
       "name_en": "Life Flask Charges",
       "x": 5407.01,
       "y": -1459.33,
@@ -879,7 +879,7 @@
     },
     {
       "id": "48116",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 8551.38,
       "y": 3583.26,
@@ -888,7 +888,7 @@
     },
     {
       "id": "48198",
-      "name_ko": "Step Like Mist",
+      "name_ko": "안개 같은 걸음",
       "name_en": "Step Like Mist",
       "x": 1111.12,
       "y": -1960.49,
@@ -897,7 +897,7 @@
     },
     {
       "id": "48773",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 9407.32,
       "y": 416.22,
@@ -906,7 +906,7 @@
     },
     {
       "id": "48974",
-      "name_ko": "Altered Brain Chemistry",
+      "name_ko": "뇌화학적 변화",
       "name_en": "Altered Brain Chemistry",
       "x": 5881.96,
       "y": -2277.28,
@@ -915,7 +915,7 @@
     },
     {
       "id": "49220",
-      "name_ko": "흐르는 물처럼",
+      "name_ko": "물 같은 흐름",
       "name_en": "Flow Like Water",
       "x": 973.62,
       "y": -2185.29,
@@ -924,7 +924,7 @@
     },
     {
       "id": "49291",
-      "name_ko": "Life Flask Recovery",
+      "name_ko": "생명력 플라스크 회복",
       "name_en": "Life Flask Recovery",
       "x": 5578.87,
       "y": -1012.69,
@@ -942,7 +942,7 @@
     },
     {
       "id": "50469",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 3101.26,
       "y": -735.42,
@@ -951,7 +951,7 @@
     },
     {
       "id": "51606",
-      "name_ko": "자유로운 움직임",
+      "name_ko": "이동의 자유",
       "name_en": "Freedom of Movement",
       "x": 4664.12,
       "y": 3185.48,
@@ -960,7 +960,7 @@
     },
     {
       "id": "51707",
-      "name_ko": "강화된 반사 신경",
+      "name_ko": "강화 반사신경",
       "name_en": "Enhanced Reflexes",
       "x": 8114.99,
       "y": -155.95,
@@ -969,7 +969,7 @@
     },
     {
       "id": "51741",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 5630.38,
       "y": -4722.42,
@@ -978,7 +978,7 @@
     },
     {
       "id": "52361",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 6710.46,
       "y": -4165.61,
@@ -987,7 +987,7 @@
     },
     {
       "id": "53149",
-      "name_ko": "Freeze Buildup",
+      "name_ko": "동결 축적",
       "name_en": "Freeze Buildup",
       "x": 2334.15,
       "y": -1898.34,
@@ -996,7 +996,7 @@
     },
     {
       "id": "53771",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 6832.79,
       "y": -4043.28,
@@ -1005,7 +1005,7 @@
     },
     {
       "id": "53958",
-      "name_ko": "Mana Flask Recovery",
+      "name_ko": "마나 플라스크 회복",
       "name_en": "Mana Flask Recovery",
       "x": 5909.81,
       "y": -2715.42,
@@ -1014,7 +1014,7 @@
     },
     {
       "id": "54176",
-      "name_ko": "Lightning Damage",
+      "name_ko": "번개 피해",
       "name_en": "Lightning Damage",
       "x": 4373.34,
       "y": -1139.65,
@@ -1023,7 +1023,7 @@
     },
     {
       "id": "54557",
-      "name_ko": "Cold Penetration",
+      "name_ko": "냉기 저항 관통",
       "name_en": "Cold Penetration",
       "x": 5097.8,
       "y": -174.69,
@@ -1032,7 +1032,7 @@
     },
     {
       "id": "55193",
-      "name_ko": "교묘한 가면",
+      "name_ko": "기만의 가면",
       "name_en": "Subterfuge Mask",
       "x": 4855.88,
       "y": -1102.66,
@@ -1041,7 +1041,7 @@
     },
     {
       "id": "55235",
-      "name_ko": "Mark Mastery",
+      "name_ko": "징표 숙련",
       "name_en": "Mark Mastery",
       "x": 6810.65,
       "y": 7485.7,
@@ -1050,7 +1050,7 @@
     },
     {
       "id": "55400",
-      "name_ko": "Lightning Penetration",
+      "name_ko": "번개 저항 관통",
       "name_en": "Lightning Penetration",
       "x": 4918.53,
       "y": 985.56,
@@ -1059,7 +1059,7 @@
     },
     {
       "id": "55463",
-      "name_ko": "Lightning Damage",
+      "name_ko": "번개 피해",
       "name_en": "Lightning Damage",
       "x": 4629.89,
       "y": -1495.51,
@@ -1068,7 +1068,7 @@
     },
     {
       "id": "56045",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2581.91,
       "y": -2962.44,
@@ -1077,7 +1077,7 @@
     },
     {
       "id": "56651",
-      "name_ko": "Projectile Damage",
+      "name_ko": "투사체 피해",
       "name_en": "Projectile Damage",
       "x": 261.09,
       "y": -7.86,
@@ -1086,7 +1086,7 @@
     },
     {
       "id": "56838",
-      "name_ko": "Evasion and Energy Shield",
+      "name_ko": "회피 및 에너지 보호막",
       "name_en": "Evasion and Energy Shield",
       "x": 6642.55,
       "y": -6488.14,
@@ -1095,7 +1095,7 @@
     },
     {
       "id": "57088",
-      "name_ko": "Cold Penetration",
+      "name_ko": "냉기 저항 관통",
       "name_en": "Cold Penetration",
       "x": 5157.1,
       "y": 46.61,
@@ -1104,7 +1104,7 @@
     },
     {
       "id": "57821",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6904.87,
       "y": -5463.54,
@@ -1113,7 +1113,7 @@
     },
     {
       "id": "57945",
-      "name_ko": "Life Flask Recovery",
+      "name_ko": "생명력 플라스크 회복",
       "name_en": "Life Flask Recovery",
       "x": 5401.39,
       "y": -939.17,
@@ -1122,7 +1122,7 @@
     },
     {
       "id": "59064",
-      "name_ko": "Mark Effect",
+      "name_ko": "징표 효과",
       "name_en": "Mark Effect",
       "x": 6502.76,
       "y": 7207.82,
@@ -1131,7 +1131,7 @@
     },
     {
       "id": "60505",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 2614.05,
       "y": 1054.85,
@@ -1140,7 +1140,7 @@
     },
     {
       "id": "61246",
-      "name_ko": "Elemental Damage and Freeze Buildup",
+      "name_ko": "원소 피해 및 동결 축적",
       "name_en": "Elemental Damage and Freeze Buildup",
       "x": 4800.05,
       "y": 611.56,
@@ -1149,7 +1149,7 @@
     },
     {
       "id": "61356",
-      "name_ko": "Quiver Effect",
+      "name_ko": "화살통 효과",
       "name_en": "Quiver Effect",
       "x": 3678.97,
       "y": 1902.45,
@@ -1158,7 +1158,7 @@
     },
     {
       "id": "62166",
-      "name_ko": "Accuracy and Attack Speed",
+      "name_ko": "정확도 및 공격 속도",
       "name_en": "Accuracy and Attack Speed",
       "x": 4045.66,
       "y": 1753.14,
@@ -1167,7 +1167,7 @@
     },
     {
       "id": "62984",
-      "name_ko": "세심한 인지 (회피/ES)",
+      "name_ko": "주의 깊은 인지",
       "name_en": "Mindful Awareness",
       "x": 1801.18,
       "y": -2511.69,
@@ -1176,7 +1176,7 @@
     },
     {
       "id": "63517",
-      "name_ko": "Mana Flask Recovery",
+      "name_ko": "마나 플라스크 회복",
       "name_en": "Mana Flask Recovery",
       "x": 5915.51,
       "y": -2532.13,
@@ -1185,7 +1185,7 @@
     },
     {
       "id": "63759",
-      "name_ko": "Stacking Toxins",
+      "name_ko": "중첩되는 독소",
       "name_en": "Stacking Toxins",
       "x": 5084.51,
       "y": 1755.24,
@@ -1203,7 +1203,7 @@
     },
     {
       "id": "63888",
-      "name_ko": "Attribute",
+      "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 3680.7,
       "y": 2125.85,
@@ -1212,7 +1212,7 @@
     },
     {
       "id": "64056",
-      "name_ko": "Stun Buildup",
+      "name_ko": "기절 축적",
       "name_en": "Stun Buildup",
       "x": 2742.51,
       "y": -3246.77,
@@ -1221,7 +1221,7 @@
     },
     {
       "id": "64064",
-      "name_ko": "Accuracy",
+      "name_ko": "정확도",
       "name_en": "Accuracy",
       "x": 6357.87,
       "y": -38.96,
@@ -1230,7 +1230,7 @@
     },
     {
       "id": "64213",
-      "name_ko": "Elemental Damage and Freeze Buildup",
+      "name_ko": "원소 피해 및 동결 축적",
       "name_en": "Elemental Damage and Freeze Buildup",
       "x": 4524.42,
       "y": 737.06,
