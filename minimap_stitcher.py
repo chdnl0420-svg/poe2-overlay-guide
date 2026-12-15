@@ -65,6 +65,8 @@ _DENSE_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 _GUARD_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _TIGHT_GUARD_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _HALO_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+_LINE_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+_SMALL_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 
 def _filter_thin_map_lines(raw_mask: np.ndarray) -> np.ndarray:
@@ -111,42 +113,69 @@ def _extract_thin_cyan_mask(crop_bgr: np.ndarray) -> np.ndarray:
     g = crop_bgr[:, :, 1].astype(np.int16)
     r = crop_bgr[:, :, 2].astype(np.int16)
 
-    # 1) 외곽 하늘색 지도선: H 92~106, 채도 40~220, B-G <= 50 (짙은 3D 파란 빛 H 107~115 차단)
-    cyan_ok = (
-        (h >= 92)
-        & (h <= 106)
-        & (s >= 40)
-        & (s <= 220)
-        & (v >= 95)
+def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """POE2 지도의 연보라 벽선(wall_mask)과 밝은 하늘색 미탐색 안개 경계선(fog_mask)을 별도 채널로 분리 추출합니다."""
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    b = crop_bgr[:, :, 0].astype(np.int16)
+    g = crop_bgr[:, :, 1].astype(np.int16)
+    r = crop_bgr[:, :, 2].astype(np.int16)
+
+    # 1) 밝은 하늘색/청록색 미탐색 안개 경계선 (FOG OF WAR EDGE: H 90~108, S >= 55, V >= 100, B-G <= 50)
+    fog_raw = np.where(
+        (h >= 90)
+        & (h <= 108)
+        & (s >= 55)
+        & (s <= 230)
+        & (v >= 100)
         & ((b - r) >= 20)
         & ((g - r) >= 10)
-        & ((b - g) <= 50)
+        & ((b - g) <= 50),
+        np.uint8(255),
+        np.uint8(0),
     )
 
-    # 2) 내부·좌측 얇은 연보라/청회 지도선(갈 수 없는 땅·나무 장애물 링 포함):
-    #    H 116~135, 낮은~중간 채도(26~100) + 밝은 나무 기둥 위에서도 끊기지 않도록 릿지 임계 10.0 적용
     gray = v.astype(np.float32)
-    bg_blur = cv2.GaussianBlur(gray, (15, 15), 0)
+    gh, gw = gray.shape[:2]
+    if max(gh, gw) > 400:
+        small_g = cv2.resize(gray, (max(16, gw // 2), max(16, gh // 2)), interpolation=cv2.INTER_AREA)
+        bg_blur = cv2.resize(cv2.GaussianBlur(small_g, (9, 9), 0), (gw, gh), interpolation=cv2.INTER_LINEAR)
+    else:
+        bg_blur = cv2.GaussianBlur(gray, (15, 15), 0)
     ridge = (gray - bg_blur) > 10.0
-    lavender_ok = (
-        (h >= 116)
-        & (h <= 135)
-        & (s >= 26)
-        & (s <= 100)
-        & (v >= 85)
-        & ((b - r) >= 10)
-        & ((b - g) >= 12)
+
+    # 2) 얇은 연보라/청회색 진짜 벽·장애물 링 (SOLID WALL: H 112~135 + 얇은 전이선 H 108~112, 릿지 > 10)
+    wall_raw = np.where(
+        (
+            ((h >= 112) & (h <= 135) & (s >= 24) & (s <= 115) & (v >= 80) & ((b - r) >= 10) & ((b - g) >= 10))
+            | ((h >= 108) & (h < 112) & (s >= 26) & (s <= 100) & (v >= 80) & ((b - r) >= 12) & ((b - g) <= 44))
+        )
         & ridge
+        & (fog_raw == 0),
+        np.uint8(255),
+        np.uint8(0),
     )
 
-    raw_mask = np.where(cyan_ok | lavender_ok, np.uint8(255), np.uint8(0))
-    return _filter_thin_map_lines(raw_mask)
+    combined_raw = cv2.bitwise_or(wall_raw, fog_raw)
+    thin = _filter_thin_map_lines(combined_raw)
+    fog_thin = cv2.morphologyEx(cv2.bitwise_and(thin, fog_raw), cv2.MORPH_CLOSE, _SMALL_CLOSE_KERNEL)
+    wall_thin = cv2.morphologyEx(cv2.bitwise_and(thin, wall_raw), cv2.MORPH_CLOSE, _SMALL_CLOSE_KERNEL)
+    # 두 채널이 겹치지 않도록 안개선 우선 분리
+    wall_thin = cv2.bitwise_and(wall_thin, cv2.bitwise_not(fog_thin))
+    return wall_thin, fog_thin
+
+
+def _extract_thin_cyan_mask(crop_bgr: np.ndarray) -> np.ndarray:
+    """하위 호환 헬퍼: 연보라 벽선과 하늘색 안개선의 합집합 마스크를 반환합니다."""
+    wall_m, fog_m = _extract_wall_and_fog_raw(crop_bgr)
+    return cv2.bitwise_or(wall_m, fog_m)
 
 
 def _resize_and_denoise_mask(raw_mask: np.ndarray, target_size: Tuple[int, int]) -> np.ndarray:
     """윤곽선 마스크를 정규화 크기로 축소하고 얇은 연보라선까지 보존하면서 1~2px 고립 점 노이즈를 제거합니다."""
     resized = cv2.resize(raw_mask, target_size, interpolation=cv2.INTER_AREA)
-    _, binary = cv2.threshold(resized, 55, 255, cv2.THRESH_BINARY)
+    _, binary = cv2.threshold(resized, 45, 255, cv2.THRESH_BINARY)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     if num_labels <= 1:
         return binary
@@ -156,43 +185,65 @@ def _resize_and_denoise_mask(raw_mask: np.ndarray, target_size: Tuple[int, int])
     return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
 
-def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, bool]:
-    """POE2 화면에서 하늘색 지도 윤곽선 이진 마스크와 Tab 전체 지도 여부를 반환합니다.
-
-    1) 중앙 영역(x: 15~85%, y: 12~82%)에 얇은 하늘색 윤곽선 픽셀이 충분하면 Tab 전체 지도(is_tab_map=True)
-    2) 아니면 우측 상단 작은 미니맵(x: 74~99%, y: 2~30%)에서 추출(is_tab_map=False)
-    """
+def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """POE2 화면에서 (연보라 벽선 wall_mask, 하늘색 안개선 fog_mask, is_tab_map)을 분리 추출합니다."""
+    empty_corner = np.zeros((CORNER_MASK_SIZE[1], CORNER_MASK_SIZE[0]), dtype=np.uint8)
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
-        return np.zeros((CORNER_MASK_SIZE[1], CORNER_MASK_SIZE[0]), dtype=np.uint8), False
+        return empty_corner, empty_corner.copy(), False
 
     h, w = bgr.shape[:2]
     if w < 100 or h < 100:
-        return np.zeros((CORNER_MASK_SIZE[1], CORNER_MASK_SIZE[0]), dtype=np.uint8), False
+        return empty_corner, empty_corner.copy(), False
 
-    # 1) 중앙 Tab 전체 오버레이 지도 확인 (우측 상단 작은 미니맵 영역 x>=72%, y<=32%를 제외한 순수 중앙부로 판별)
-    cx0, cx1 = int(w * 0.15), int(w * 0.85)
-    cy0, cy1 = int(h * 0.12), int(h * 0.82)
+    # 1) 넓은 Tab 전체 오버레이 지도 확인 (상단/우측 끝 잘림 방지: x 4~96%, y 2~86%)
+    cx0, cx1 = int(w * 0.04), int(w * 0.96)
+    cy0, cy1 = int(h * 0.02), int(h * 0.86)
     center_crop = bgr[cy0:cy1, cx0:cx1]
-    center_mask = _extract_thin_cyan_mask(center_crop)
+    wall_raw, fog_raw = _extract_wall_and_fog_raw(center_crop)
 
-    # 우상단 미니맵과 겹치는 우상 귀퉁이를 제외한 영역에서 Tab 지도 픽셀 수를 계산
+    # 좌하단 생명력/에너지보호막 구슬·우하단 마나 구슬(y>76%, x<15% or x>85%) 오탐 마스킹
+    ch, cw = wall_raw.shape[:2]
+    globe_y = max(0, int(h * 0.76) - cy0)
+    globe_lx = max(0, int(w * 0.15) - cx0)
+    globe_rx = max(0, int(w * 0.85) - cx0)
+    if globe_y < ch:
+        if globe_lx > 0:
+            wall_raw[globe_y:, :globe_lx] = 0
+            fog_raw[globe_y:, :globe_lx] = 0
+        if globe_rx < cw:
+            wall_raw[globe_y:, globe_rx:] = 0
+            fog_raw[globe_y:, globe_rx:] = 0
+
+    center_combined = cv2.bitwise_or(wall_raw, fog_raw)
     excl_x = max(0, int(w * 0.72) - cx0)
     excl_y = max(0, int(h * 0.32) - cy0)
-    tab_check = center_mask.copy()
+    tab_check = center_combined.copy()
     if excl_x < tab_check.shape[1] and excl_y > 0:
         tab_check[:excl_y, excl_x:] = 0
     center_px = int((tab_check > 0).sum())
-    min_tab_px = max(120, int(center_mask.size * 0.0010))
+    min_tab_px = max(120, int(center_combined.size * 0.0008))
 
     if center_px >= min_tab_px:
-        return _resize_and_denoise_mask(center_mask, TAB_MASK_SIZE), True
+        w_res = _resize_and_denoise_mask(wall_raw, TAB_MASK_SIZE)
+        f_res = _resize_and_denoise_mask(fog_raw, TAB_MASK_SIZE)
+        w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
+        return w_res, f_res, True
 
     # 2) 우측 상단 작은 미니맵 추출
     mx0, mx1 = int(w * 0.74), int(w * 0.99)
     my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
     corner_crop = bgr[my0:my1, mx0:mx1]
-    corner_mask = _extract_thin_cyan_mask(corner_crop)
-    return _resize_and_denoise_mask(corner_mask, CORNER_MASK_SIZE), False
+    cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
+    w_res = _resize_and_denoise_mask(cw_raw, CORNER_MASK_SIZE)
+    f_res = _resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE)
+    w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
+    return w_res, f_res, False
+
+
+def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, bool]:
+    """하위 호환 헬퍼: (벽선 | 안개선 합집합 마스크, is_tab_map)을 반환합니다."""
+    wall_m, fog_m, is_tab = extract_map_wall_and_fog_masks(bgr)
+    return cv2.bitwise_or(wall_m, fog_m), is_tab
 
 
 def extract_map_portals(
@@ -212,12 +263,13 @@ def extract_map_portals(
         return []
 
     if is_tab_map:
-        cx0, cx1 = int(w * 0.15), int(w * 0.85)
-        cy0, cy1 = int(h * 0.12), int(h * 0.82)
+        cx0, cx1 = int(w * 0.04), int(w * 0.96)
+        cy0, cy1 = int(h * 0.02), int(h * 0.86)
         crop = bgr[cy0:cy1, cx0:cx1]
         mw, mh = TAB_MASK_SIZE
-        player_rel_x, player_rel_y = 0.50, 0.54
-        excl_rx, excl_ry, player_excl_r = 0.08, 0.10, 0.11
+        # 넓은 Tab 크롭(x 4~96%, y 2~86%) 기준 캐릭터 위치는 (0.50, 0.58) 부근
+        player_rel_x, player_rel_y = 0.50, 0.58
+        excl_rx, excl_ry, player_excl_r = 0.065, 0.085, 0.085
     else:
         mx0, mx1 = int(w * 0.74), int(w * 0.99)
         my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
@@ -255,10 +307,11 @@ def extract_map_portals(
         area = int(stats[i, cv2.CC_STAT_AREA])
         bw = int(stats[i, cv2.CC_STAT_WIDTH])
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
-        if area < 8 or area > 900 or bw <= 0 or bh <= 0:
+        if area < 10 or area > 550 or bw <= 0 or bh <= 0:
             continue
-        aspect = float(bw) / float(bh)
-        if not (0.45 <= aspect <= 1.85):
+        # 문 아이콘의 세로 직사각형 형태(0.68 <= h/w <= 2.2)만 허용해 가로 불꽃·이펙트 차단
+        h_over_w = float(bh) / float(bw)
+        if not (0.68 <= h_over_w <= 2.2):
             continue
         fill_ratio = float(area) / float(bw * bh)
         if fill_ratio < 0.50:
@@ -319,6 +372,9 @@ class MinimapStitcher:
         self._save_interval_sec: float = 3.0
         self._last_save_ts: float = 0.0
         self._conf: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
+        self.wall_canvas: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
+        self._fog_conf: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
+        self.fog_canvas: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.canvas: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.pos_x: float = self.canvas_size * 0.5
         self.pos_y: float = self.canvas_size * 0.5
@@ -429,6 +485,7 @@ class MinimapStitcher:
                     f,
                     version=np.int32(_STATE_VERSION),
                     conf=self._conf.astype(np.float32, copy=False),
+                    fog_conf=self._fog_conf.astype(np.float32, copy=False),
                     pos=np.array([self.pos_x, self.pos_y], dtype=np.float64),
                     trail=trail_arr,
                     portals=portals_arr,
@@ -493,6 +550,12 @@ class MinimapStitcher:
                 conf = np.asarray(data["conf"], dtype=np.float32)
                 if conf.shape != (self.canvas_size, self.canvas_size):
                     return False
+                if "fog_conf" in data.files:
+                    fog_conf = np.asarray(data["fog_conf"], dtype=np.float32)
+                    if fog_conf.shape != (self.canvas_size, self.canvas_size):
+                        fog_conf = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
+                else:
+                    fog_conf = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
                 pos = np.asarray(data["pos"], dtype=np.float64).reshape(-1)
                 if pos.size < 2:
                     return False
@@ -514,7 +577,10 @@ class MinimapStitcher:
                 )
 
             self._conf = np.clip(conf, 0.0, 1.0).astype(np.float32)
-            self.canvas = (self._conf >= 0.45).astype(np.uint8) * 255
+            self.wall_canvas = (self._conf >= 0.45).astype(np.uint8) * 255
+            self._fog_conf = np.clip(fog_conf, 0.0, 1.0).astype(np.float32)
+            self.fog_canvas = (self._fog_conf >= 0.45).astype(np.uint8) * 255
+            self.canvas = cv2.bitwise_or(self.wall_canvas, self.fog_canvas)
             self.pos_x = float(max(0.0, min(self.canvas_size - 1.0, pos[0])))
             self.pos_y = float(max(0.0, min(self.canvas_size - 1.0, pos[1])))
             self.trail = [(float(x), float(y)) for x, y in trail_arr]
@@ -547,6 +613,9 @@ class MinimapStitcher:
 
     def _clear_canvas_in_memory(self, zone_name: str = "") -> None:
         self._conf.fill(0.0)
+        self.wall_canvas.fill(0)
+        self._fog_conf.fill(0.0)
+        self.fog_canvas.fill(0)
         self.canvas.fill(0)
         self.pos_x = self.canvas_size * 0.5
         self.pos_y = self.canvas_size * 0.5
@@ -680,12 +749,180 @@ class MinimapStitcher:
         ty = max(24.0, min(self.canvas_size - 24.0, self.pos_y + vy * best_dist))
         return (tx, ty)
 
+    def _compute_semantic_grid(
+        self,
+        rx0: int,
+        ry0: int,
+        rx1: int,
+        ry1: int,
+        grid_size: int = 256,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]]:
+        """지정 ROI를 256x256 그리드에서 2D Flood-Fill해 (walkable, blocked_interior, frontier, gx, gy)를 반환합니다."""
+        roi = self.canvas[ry0:ry1, rx0:rx1]
+        if roi.size == 0 or int((roi > 0).sum()) < 80:
+            return None
+
+        G = int(grid_size)
+        grid = cv2.resize(roi, (G, G), interpolation=cv2.INTER_AREA)
+        wall = (grid > 15).astype(np.uint8) * 255
+        wall_closed = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, _LINE_CLOSE_KERNEL)
+        wall_thick = cv2.dilate(wall_closed, _TIGHT_GUARD_KERNEL)
+
+        wy, wx = np.where(wall_thick > 0)
+        if len(wx) < 20:
+            return None
+
+        hull = cv2.convexHull(np.stack([wx, wy], axis=1).astype(np.int32))
+        hull_mask = np.zeros((G, G), dtype=np.uint8)
+        cv2.fillConvexPoly(hull_mask, hull, 255)
+        hull_inner = cv2.erode(hull_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        hull_border = (hull_mask > 0) & (hull_inner == 0)
+
+        rw = max(1, rx1 - rx0)
+        rh = max(1, ry1 - ry0)
+        gx = max(1, min(G - 2, int(round((self.pos_x - rx0) * G / rw))))
+        gy = max(1, min(G - 2, int(round((self.pos_y - ry0) * G / rh))))
+
+        barrier = np.where((wall_thick > 0) | (hull_mask == 0), np.uint8(255), np.uint8(0))
+        if barrier[gy, gx] != 0:
+            # 캐릭터 시작 픽셀이 우연히 벽선 위라면 반경 12셀 내 가장 가까운 빈 픽셀에서 시작
+            found = False
+            for r in range(1, 13):
+                for dy in range(-r, r + 1):
+                    for dx in range(-r, r + 1):
+                        nx, ny = gx + dx, gy + dy
+                        if 0 <= nx < G and 0 <= ny < G and barrier[ny, nx] == 0:
+                            gx, gy = nx, ny
+                            found = True
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+            if not found:
+                return None
+
+        ff = barrier.copy()
+        cv2.floodFill(ff, None, (gx, gy), 128)
+        reachable = ff == 128
+        blocked_interior = (hull_mask > 0) & (~reachable) & (wall_thick == 0)
+        frontier = reachable & hull_border
+        return (reachable, blocked_interior, frontier, gx, gy)
+
+    def analyze_open_directions(self) -> Dict[str, Any]:
+        """하늘색 안개선(fog_canvas) 우선 + 2D Flood-Fill 폴백으로 8방향 열린 길 / 막힌 길 / 프론티어 좌표를 판별합니다."""
+        empty_res: Dict[str, Any] = {
+            "open_directions": [],
+            "blocked_directions": [],
+            "frontier_points": {},
+            "summary_ko": "",
+        }
+        all_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+        # 1순위: POE2 실제 하늘색 미탐색 안개선(fog_canvas)이 있으면 안개선이 있는 방향 = 100% 열린 길!
+        fy_raw, fx_raw = np.where(self.fog_canvas > 0)
+        if len(fx_raw) >= 15:
+            sector_fog: Dict[str, List[Tuple[float, float]]] = {d: [] for d in all_8}
+            for px_f, py_f in zip(fx_raw, fy_raw):
+                d8 = _vector_to_8dir(float(px_f - self.pos_x), float(py_f - self.pos_y))
+                sector_fog[d8].append((float(px_f), float(py_f)))
+
+            open_dirs: List[str] = []
+            blocked_dirs: List[str] = []
+            frontier_points: Dict[str, Tuple[float, float]] = {}
+            for d in all_8:
+                pts = sector_fog[d]
+                if len(pts) >= 6:
+                    open_dirs.append(d)
+                    arr = np.asarray(pts, dtype=np.float64)
+                    wx = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 0]))))
+                    wy = max(24.0, min(self.canvas_size - 24.0, float(np.median(arr[:, 1]))))
+                    frontier_points[d] = (wx, wy)
+                else:
+                    blocked_dirs.append(d)
+
+            parts: List[str] = []
+            if open_dirs:
+                parts.append(f"열린 길: {'·'.join(open_dirs)}")
+            if blocked_dirs:
+                parts.append(f"막힌 길: {'·'.join(blocked_dirs)}")
+            return {
+                "open_directions": open_dirs,
+                "blocked_directions": blocked_dirs,
+                "frontier_points": frontier_points,
+                "summary_ko": " | ".join(parts),
+            }
+
+        # 2순위(폴백): 안개선 없는 벽 전용 지도 -> 2D Flood-Fill로 열린 프론티어 계산
+        ys, xs = np.where(self.canvas > 0)
+        if len(xs) < 80:
+            return empty_res
+
+        pad = 40
+        x0 = max(0, min(int(xs.min()), int(self.pos_x)) - pad)
+        y0 = max(0, min(int(ys.min()), int(self.pos_y)) - pad)
+        x1 = min(self.canvas_size, max(int(xs.max()), int(self.pos_x)) + pad)
+        y1 = min(self.canvas_size, max(int(ys.max()), int(self.pos_y)) + pad)
+        span = max(64, max(x1 - x0, y1 - y0))
+        cx_b, cy_b = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        rx0 = max(0, int(round(cx_b - span * 0.5)))
+        ry0 = max(0, int(round(cy_b - span * 0.5)))
+        rx1 = min(self.canvas_size, rx0 + span)
+        ry1 = min(self.canvas_size, ry0 + span)
+
+        G = 256
+        sem = self._compute_semantic_grid(rx0, ry0, rx1, ry1, grid_size=G)
+        if sem is None:
+            return empty_res
+        _reachable, _blocked, frontier, gx, gy = sem
+
+        fy, fx = np.where(frontier)
+        sector_pts: Dict[str, List[Tuple[int, int]]] = {d: [] for d in all_8}
+        for px_f, py_f in zip(fx, fy):
+            d8 = _vector_to_8dir(float(px_f - gx), float(py_f - gy))
+            sector_pts[d8].append((int(px_f), int(py_f)))
+
+        rw = max(1, rx1 - rx0)
+        rh = max(1, ry1 - ry0)
+        open_dirs = []
+        blocked_dirs = []
+        frontier_points = {}
+
+        for d in all_8:
+            pts = sector_pts[d]
+            if len(pts) >= 5:
+                open_dirs.append(d)
+                arr = np.asarray(pts, dtype=np.float64)
+                mx = float(np.median(arr[:, 0]))
+                my = float(np.median(arr[:, 1]))
+                wx = max(24.0, min(self.canvas_size - 24.0, rx0 + mx * rw / G))
+                wy = max(24.0, min(self.canvas_size - 24.0, ry0 + my * rh / G))
+                frontier_points[d] = (wx, wy)
+            else:
+                blocked_dirs.append(d)
+
+        parts = []
+        if open_dirs:
+            parts.append(f"열린 길: {'·'.join(open_dirs)}")
+        if blocked_dirs:
+            parts.append(f"막힌 길: {'·'.join(blocked_dirs)}")
+        return {
+            "open_directions": open_dirs,
+            "blocked_directions": blocked_dirs,
+            "frontier_points": frontier_points,
+            "summary_ko": " | ".join(parts),
+        }
+
     def compute_predicted_target(self) -> Optional[Tuple[float, float]]:
-        """고정된 예상 목적지 월드 좌표(tx, ty)를 반환합니다(없으면 현재 위치 기준으로 산출)."""
+        """고정된 예상 목적지 월드 좌표(tx, ty)를 반환합니다(열린 프론티어가 있으면 실제 출구 끝에 배치)."""
         if self._target_dir not in _DIR_VECTORS or self._target_conf < MIN_TARGET_CONFIDENCE:
             return None
         if self._target_world_pos is not None:
             return self._target_world_pos
+        open_info = self.analyze_open_directions()
+        fp = open_info["frontier_points"].get(self._target_dir)
+        if fp is not None:
+            return fp
         return self._compute_frontier_target()
 
     def get_live_target_bearing(self) -> Optional[Tuple[float, str, float]]:
@@ -727,15 +964,21 @@ class MinimapStitcher:
         mode_scale: float = 1.0,
         wall_mask: Optional[np.ndarray] = None,
     ) -> None:
-        """현재 프레임에서 벽선 인접 주황 입구 후보를 수집하고, 2프레임 이상 같은 위치(14px 이내)에 고정된 후보만 확정합니다."""
+        """벽선 인접 세로 주황 문 아이콘 후보를 수집해, 4프레임 이상 <=6px 고정(발자취 22px 외곽) 시에만 확정합니다."""
         raw_portals = extract_map_portals(bgr, is_tab_map=is_tab, wall_mask=wall_mask)
         if not raw_portals:
             return
         mw, mh = TAB_MASK_SIZE if is_tab else CORNER_MASK_SIZE
         sc = float(mode_scale or 1.0)
+        recent_trail = self.trail[-120:] if self.trail else []
+
         for mx, my in raw_portals:
             wx = max(8.0, min(self.canvas_size - 8.0, self.pos_x + (mx - mw * 0.5) * sc))
             wy = max(8.0, min(self.canvas_size - 8.0, self.pos_y + (my - mh * 0.5) * sc))
+
+            # 캐릭터 발자취(trail) 반경 22px 이내에 겹치는 이동 이펙트/캐릭터 X 오탐 차단
+            if any(math.hypot(wx - tx_p, wy - ty_p) <= 22.0 for tx_p, ty_p in recent_trail):
+                continue
 
             # 1) 이미 확정된 포털과 22px 이내면 위치 EMA 보정
             merged = False
@@ -747,14 +990,14 @@ class MinimapStitcher:
             if merged:
                 continue
 
-            # 2) 후보 목록에서 14px 이내 재확인 시 2프레임 확정 승격 (일시적 스킬 불꽃·드롭 이펙트 100% 차단)
+            # 2) 후보 목록에서 6px 이내 4프레임 연속 고정 확인 시에만 확정 승격
             cand_matched = False
             for c_idx, (cx_p, cy_p, hits) in enumerate(self._portal_candidates):
-                if math.hypot(wx - cx_p, wy - cy_p) <= 14.0:
+                if math.hypot(wx - cx_p, wy - cy_p) <= 6.0:
                     nx = cx_p * 0.5 + wx * 0.5
                     ny = cy_p * 0.5 + wy * 0.5
                     new_hits = hits + 1
-                    if new_hits >= 2:
+                    if new_hits >= 4:
                         if len(self.portals) < 20:
                             self.portals.append((nx, ny))
                         self._portal_candidates.pop(c_idx)
@@ -953,28 +1196,79 @@ class MinimapStitcher:
                 conf_roi[halo] *= 0.45
                 conf_roi[(conf_roi < 0.25) & halo] = 0.0
 
-        self.canvas[dst_y0:dst_y1, dst_x0:dst_x1] = (conf_roi >= 0.45).astype(np.uint8) * 255
+        self.wall_canvas[dst_y0:dst_y1, dst_x0:dst_x1] = (conf_roi >= 0.45).astype(np.uint8) * 255
+        self.canvas[dst_y0:dst_y1, dst_x0:dst_x1] = cv2.bitwise_or(
+            self.wall_canvas[dst_y0:dst_y1, dst_x0:dst_x1],
+            self.fog_canvas[dst_y0:dst_y1, dst_x0:dst_x1],
+        )
+
+    def _paste_fog_mask_at(
+        self,
+        fog_mask: np.ndarray,
+        cx: float,
+        cy: float,
+        allow_decay: bool = True,
+    ) -> None:
+        """하늘색 미탐색 안개 경계선 채널(fog_canvas)을 갱신합니다. 현재 시야 안에서 안개가 걷히면 즉시 소거됩니다."""
+        mh, mw = fog_mask.shape[:2]
+        x0 = int(round(cx - mw * 0.5))
+        y0 = int(round(cy - mh * 0.5))
+        x1 = x0 + mw
+        y1 = y0 + mh
+
+        dst_x0 = max(0, x0)
+        dst_y0 = max(0, y0)
+        dst_x1 = min(self.canvas_size, x1)
+        dst_y1 = min(self.canvas_size, y1)
+        if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+            return
+
+        src_x0 = dst_x0 - x0
+        src_y0 = dst_y0 - y0
+        src_x1 = src_x0 + (dst_x1 - dst_x0)
+        src_y1 = src_y0 + (dst_y1 - dst_y0)
+
+        patch = fog_mask[src_y0:src_y1, src_x0:src_x1]
+        present = patch > 0
+        fog_roi = self._fog_conf[dst_y0:dst_y1, dst_x0:dst_x1]
+        fog_roi[present] = np.minimum(1.0, fog_roi[present] + 0.60)
+        if allow_decay:
+            # 현재 시야에서 사라진 안개선(플레이어가 걸어가서 밝혀낸 안개)은 즉시 감쇠·소거!
+            absent = ~present
+            fog_roi[absent] *= 0.35
+            fog_roi[fog_roi < 0.25] = 0.0
+
+        self.fog_canvas[dst_y0:dst_y1, dst_x0:dst_x1] = (fog_roi >= 0.45).astype(np.uint8) * 255
+        self.canvas[dst_y0:dst_y1, dst_x0:dst_x1] = cv2.bitwise_or(
+            self.wall_canvas[dst_y0:dst_y1, dst_x0:dst_x1],
+            self.fog_canvas[dst_y0:dst_y1, dst_x0:dst_x1],
+        )
 
     def update(self, bgr: Optional[np.ndarray], zone_name: str = "") -> Tuple[float, float]:
-        """새 프레임을 받아 이동량을 추적하고 도화지 직접 정합으로 0px 드리프트 누적 지도를 구축합니다."""
+        """새 프레임을 받아 연보라 벽선·하늘색 안개선 2채널을 분리 추출하고 0px 드리프트로 누적합니다."""
         clean_zone = (zone_name or "").strip()
         if clean_zone and self.zone_name and clean_zone != self.zone_name:
             self.reset(clean_zone)
         elif clean_zone and not self.zone_name:
             self.zone_name = clean_zone
 
-        mask, is_tab = extract_map_outline_mask(bgr)
+        wall_mask, fog_mask, is_tab = extract_map_wall_and_fog_masks(bgr)
+        mask = cv2.bitwise_or(wall_mask, fog_mask)
         if int((mask > 0).sum()) < 15:
             return (0.0, 0.0)
 
         # Tab↔코너 미니맵 모드 전환 시 기존 도화지와 다중 스케일 정합으로 끊김 없이 축척 보정
         if self._prev_is_tab is not None and self._prev_is_tab != is_tab:
             aligned_mask, shift_x, shift_y = self._align_mode_switch_mask(mask, is_tab)
+            mode_sc = self._mode_scale.get(is_tab, 1.0)
+            w_scaled = self._scale_mask_centered(wall_mask, mode_sc) if abs(mode_sc - 1.0) >= 0.02 else wall_mask
+            f_scaled = self._scale_mask_centered(fog_mask, mode_sc) if abs(mode_sc - 1.0) >= 0.02 else fog_mask
             margin = 64.0
             self.pos_x = max(margin, min(self.canvas_size - margin, self.pos_x + shift_x))
             self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
-            self._paste_mask_at(aligned_mask, self.pos_x, self.pos_y, allow_decay=False)
-            self._record_portals_from_frame(bgr, is_tab, self._mode_scale.get(is_tab, 1.0), wall_mask=aligned_mask)
+            self._paste_mask_at(w_scaled, self.pos_x, self.pos_y, allow_decay=False)
+            self._paste_fog_mask_at(f_scaled, self.pos_x, self.pos_y, allow_decay=False)
+            self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=aligned_mask)
             self._prev_f32, _ = self._make_corr_f32(aligned_mask)
             self._prev_is_tab = is_tab
             self._maybe_auto_save()
@@ -983,7 +1277,9 @@ class MinimapStitcher:
         # 학습된 모드별 월드 축척이 있으면 일관 적용
         mode_sc = self._mode_scale.get(is_tab, 1.0)
         if abs(mode_sc - 1.0) >= 0.02:
-            mask = self._scale_mask_centered(mask, mode_sc)
+            wall_mask = self._scale_mask_centered(wall_mask, mode_sc)
+            fog_mask = self._scale_mask_centered(fog_mask, mode_sc)
+            mask = cv2.bitwise_or(wall_mask, fog_mask)
 
         # 고해상도(896x560)는 1/2 축소 후 블러해 FFT 위상 상관 속도를 4배 높입니다.
         curr_f32, corr_sc = self._make_corr_f32(mask)
@@ -992,7 +1288,8 @@ class MinimapStitcher:
         if self._prev_f32 is None or self._prev_f32.shape != curr_f32.shape:
             self._prev_f32 = curr_f32
             self._prev_is_tab = is_tab
-            self._paste_mask_at(mask, self.pos_x, self.pos_y)
+            self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
+            self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             if not self.trail:
                 self.trail.append((self.pos_x, self.pos_y))
@@ -1009,7 +1306,8 @@ class MinimapStitcher:
         if response < 0.15 or dist > 180.0:
             return (0.0, 0.0)
         if dist < 0.5:
-            self._paste_mask_at(mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
+            self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
+            self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             self._prev_f32 = curr_f32
             self._maybe_auto_save()
@@ -1033,8 +1331,9 @@ class MinimapStitcher:
         self.pos_x = new_x
         self.pos_y = new_y
 
-        # 3단계: 고신뢰 Tab 정합 시 이중 잔선 정리하며 단일 선 누적
-        self._paste_mask_at(mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and canvas_resp >= 0.14))
+        # 3단계: 연보라 벽선 영구 누적 + 하늘색 안개선 실시간 걷어내기
+        self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and canvas_resp >= 0.14))
+        self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
         self.trail.append((self.pos_x, self.pos_y))
         if len(self.trail) > 2000:
@@ -1043,7 +1342,12 @@ class MinimapStitcher:
         self._maybe_auto_save()
         return (actual_dx, actual_dy)
 
-    def render_stitched_map_bgr(self, size: int = 512, show_target: bool = True) -> Optional[np.ndarray]:
+    def render_stitched_map_bgr(
+        self,
+        size: int = 512,
+        show_target: bool = True,
+        show_portals: bool = False,
+    ) -> Optional[np.ndarray]:
         """누적된 전체 지도(하늘색 벽 + 초록 발자취 + 빨강/노랑 현재 위치 + 선택적 예측 목적지 + 방위)를 렌더링합니다.
 
         주의: Jev API 입력용으로 호출할 때는 반드시 show_target=False를 전달해 이전 예측 마커가
@@ -1091,26 +1395,79 @@ class MinimapStitcher:
         x1 = x0 + span
         y1 = y0 + span
 
-        # 도화지 경계 밖 패딩을 포함한 정사각형 크롭
-        square = np.zeros((span, span), dtype=np.uint8)
+        # 도화지 경계 밖 패딩을 포함한 정사각형 크롭 (벽 채널 / 안개 채널 분리)
+        wall_sq = np.zeros((span, span), dtype=np.uint8)
+        fog_sq = np.zeros((span, span), dtype=np.uint8)
         sx0 = max(0, x0)
         sy0 = max(0, y0)
         sx1 = min(self.canvas_size, x1)
         sy1 = min(self.canvas_size, y1)
         if sx1 > sx0 and sy1 > sy0:
-            square[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = self.canvas[sy0:sy1, sx0:sx1]
+            # 외부 테스트가 self.canvas에 직접 그린 경우에도 벽 채널로 인식되도록 폴백 지원
+            w_src = self.wall_canvas[sy0:sy1, sx0:sx1]
+            f_src = self.fog_canvas[sy0:sy1, sx0:sx1]
+            if int((w_src > 0).sum()) == 0 and int((f_src > 0).sum()) == 0:
+                w_src = self.canvas[sy0:sy1, sx0:sx1]
+            wall_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = w_src
+            fog_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = f_src
 
         out_size = max(128, int(size))
-        # 확대 시 INTER_NEAREST로 1~2px 칼같은 선 유지, 축소 시 INTER_AREA로 깔끔하게 리샘플링
         interp = cv2.INTER_NEAREST if out_size > span else cv2.INTER_AREA
-        scaled_mask = cv2.resize(square, (out_size, out_size), interpolation=interp)
+        scaled_wall = cv2.resize(wall_sq, (out_size, out_size), interpolation=interp)
+        scaled_fog = cv2.resize(fog_sq, (out_size, out_size), interpolation=interp)
 
-        # 검은 배경 + 밝은 하늘색(#38BDF8 -> BGR 248, 189, 56) 누적 지도 벽 윤곽선
-        img = np.zeros((out_size, out_size, 3), dtype=np.uint8)
-        wall_alpha = np.clip(scaled_mask.astype(np.float32) / 140.0, 0.0, 1.0)
-        img[:, :, 0] = np.clip(wall_alpha * 248.0, 0, 255).astype(np.uint8)
-        img[:, :, 1] = np.clip(wall_alpha * 189.0, 0, 255).astype(np.uint8)
-        img[:, :, 2] = np.clip(wall_alpha * 56.0, 0, 255).astype(np.uint8)
+        # 스타크래프트/디아블로식 안개 걷어내기(Fog-of-War Reveal) 렌더링:
+        # 1) 기본 배경 전체 = 은은한 청회 미탐색 안개색 BGR (44, 38, 30)
+        img = np.full((out_size, out_size, 3), (44, 38, 30), dtype=np.uint8)
+
+        # 2) 2D Flood-Fill로 안개가 걷힌 통로(어두운 바닥) / 벽·장애물 안쪽(어두운 붉은 톤) / 열린 출구 경계 구분
+        has_fog_channel = int((fog_sq > 0).sum()) >= 15
+        sem = self._compute_semantic_grid(sx0, sy0, sx1, sy1, grid_size=256)
+        if sem is not None and sx1 > sx0 and sy1 > sy0:
+            reachable_g, blocked_g, frontier_g, _, _ = sem
+            dx0_sq = int(round((sx0 - x0) * float(out_size) / float(span)))
+            dy0_sq = int(round((sy0 - y0) * float(out_size) / float(span)))
+            dx1_sq = int(round((sx1 - x0) * float(out_size) / float(span)))
+            dy1_sq = int(round((sy1 - y0) * float(out_size) / float(span)))
+            dw_sq = max(1, dx1_sq - dx0_sq)
+            dh_sq = max(1, dy1_sq - dy0_sq)
+
+            sub = img[max(0, dy0_sq) : min(out_size, dy1_sq), max(0, dx0_sq) : min(out_size, dx1_sq)]
+            sh, sw = sub.shape[:2]
+            if sh > 0 and sw > 0:
+                blk_r = cv2.resize(blocked_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+                wlk_r = cv2.resize(reachable_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+                fr_dil = cv2.dilate(frontier_g.astype(np.uint8) * 255, _TIGHT_GUARD_KERNEL)
+                fr_r = cv2.resize(fr_dil, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+
+                ox_c = max(0, -dx0_sq)
+                oy_c = max(0, -dy0_sq)
+                blk_c = blk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+                wlk_c = wlk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+                fr_c = fr_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+
+                sub[blk_c] = (28, 20, 52)      # 벽·장애물 안쪽 (어두운 붉은/자주 톤)
+                sub[wlk_c] = (14, 14, 18)      # 안개가 걷힌 걸어갈 수 있는 통로 (깨끗한 어두운 바닥)
+                if not has_fog_channel:
+                    sub[fr_c] = (110, 255, 130)  # 안개 채널 없는 맵에서는 Flood-Fill 열린 경계선 하이라이트
+
+        # 3) 연보라 벽·장애물 선 (SOLID WALL: BGR 225, 165, 180)
+        wall_alpha = np.clip(scaled_wall.astype(np.float32) / 140.0, 0.0, 1.0)
+        wall_m = wall_alpha > 0.05
+        if np.any(wall_m):
+            a = wall_alpha[wall_m]
+            img[wall_m, 0] = np.clip(img[wall_m, 0] * (1.0 - a) + 225.0 * a, 0, 255).astype(np.uint8)
+            img[wall_m, 1] = np.clip(img[wall_m, 1] * (1.0 - a) + 165.0 * a, 0, 255).astype(np.uint8)
+            img[wall_m, 2] = np.clip(img[wall_m, 2] * (1.0 - a) + 180.0 * a, 0, 255).astype(np.uint8)
+
+        # 4) 밝은 형광 하늘색 미탐색 안개 경계선 (FOG OF WAR EDGE: BGR 255, 235, 45)
+        fog_alpha = np.clip(scaled_fog.astype(np.float32) / 130.0, 0.0, 1.0)
+        fog_m = fog_alpha > 0.05
+        if np.any(fog_m):
+            a = fog_alpha[fog_m]
+            img[fog_m, 0] = np.clip(img[fog_m, 0] * (1.0 - a) + 255.0 * a, 0, 255).astype(np.uint8)
+            img[fog_m, 1] = np.clip(img[fog_m, 1] * (1.0 - a) + 235.0 * a, 0, 255).astype(np.uint8)
+            img[fog_m, 2] = np.clip(img[fog_m, 2] * (1.0 - a) + 45.0 * a, 0, 255).astype(np.uint8)
 
         scale_pt = float(out_size) / float(span)
 
@@ -1125,15 +1482,16 @@ class MinimapStitcher:
             pts = np.array([_to_px(px, py) for px, py in self.trail], dtype=np.int32).reshape((-1, 1, 2))
             cv2.polylines(img, [pts], isClosed=False, color=(94, 197, 34), thickness=2, lineType=cv2.LINE_AA)
 
-        # 발견된 맵 입구(구역 문) 마커: 세련된 소형 주황색 문 아이콘(BGR 0, 145, 255) + 얇은 흰 테두리
-        for px_w, py_w in self.portals:
-            p_door = _to_px(px_w, py_w)
-            half_w = max(3, int(round(out_size * 0.008)))
-            half_h = max(4, int(round(out_size * 0.010)))
-            pt1 = (p_door[0] - half_w, p_door[1] - half_h)
-            pt2 = (p_door[0] + half_w, p_door[1] + half_h)
-            cv2.rectangle(img, pt1, pt2, (0, 145, 255), -1)
-            cv2.rectangle(img, pt1, pt2, (255, 255, 255), 1, lineType=cv2.LINE_AA)
+        # 포털 마커는 기본 비표시(show_portals=False)로 정체모를 주황 사각형 시각 노이즈를 완전히 제거
+        if show_portals:
+            for px_w, py_w in self.portals:
+                p_door = _to_px(px_w, py_w)
+                half_w = max(3, int(round(out_size * 0.008)))
+                half_h = max(4, int(round(out_size * 0.010)))
+                pt1 = (p_door[0] - half_w, p_door[1] - half_h)
+                pt2 = (p_door[0] + half_w, p_door[1] + half_h)
+                cv2.rectangle(img, pt1, pt2, (0, 145, 255), -1)
+                cv2.rectangle(img, pt1, pt2, (255, 255, 255), 1, lineType=cv2.LINE_AA)
 
         # 현재 캐릭터 위치 (빨강 외곽 + 노랑 중심 십자/원)
         p_cur = _to_px(self.pos_x, self.pos_y)

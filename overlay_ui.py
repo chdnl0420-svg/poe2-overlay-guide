@@ -490,7 +490,9 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         lay.addWidget(self.lbl_map, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
         bot = QtWidgets.QHBoxLayout()
-        lbl_legend = QtWidgets.QLabel("하늘색=벽  ·  초록=발자취  ·  주황 ■=맵 입구  ·  빨강=현재 위치  ·  금빛 ◎=예측 목적지")
+        lbl_legend = QtWidgets.QLabel(
+            "청회=미탐색 안개 · 어두운 바닥=열린 통로 · 연보라선=벽/장애물 · 밝은 하늘색선=안개 경계(진행!) · 금빛 ◎=목적지"
+        )
         lbl_legend.setStyleSheet("color: #94A3B8; font-size: 11px;")
         bot.addWidget(lbl_legend, stretch=1)
 
@@ -1063,7 +1065,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         map_info_col.addWidget(self.lbl_stitched_map_stats)
 
         lbl_map_hint = QtWidgets.QLabel(
-            "• 하늘색: 누적 벽 윤곽선  ·  초록: 지나온 길\n"
+            "• 연보라선: 벽/장애물  ·  밝은 하늘색선: 미탐색 안개 경계\n"
             "• 빨강 +: 내 위치  ·  금빛 ◎: AI 예측 목적지\n"
             "• 지도를 클릭하면 720×720 큰 화면으로 확대됩니다."
         )
@@ -2234,6 +2236,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
             stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
             advice = self._compute_zone_route_advice()
+            path_info = self.minimap_stitcher.analyze_open_directions()
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
@@ -2244,6 +2247,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 goal_target=advice.goal_target,
                 discovered_portals=self.minimap_stitcher.get_portal_directions_summary(),
                 layout_hint=advice.layout_hint,
+                open_directions=path_info["open_directions"],
+                blocked_directions=path_info["blocked_directions"],
             )
 
     def _compute_zone_route_advice(self) -> Any:
@@ -2276,11 +2281,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         stats = self.minimap_stitcher.get_stats()
         tgt_txt = ""
-        if stats["target_dir"] != "NONE" and stats["target_conf"] >= 0.45:
+        if stats["target_dir"] != "NONE" and stats["target_conf"] >= 0.10:
             ko = DIRECTION_KO_LABELS.get(stats["target_dir"], stats["target_dir"])
             tgt_txt = f" · 목표: {ko}({int(round(stats['target_conf'] * 100))}%)"
+        path_info = self.minimap_stitcher.analyze_open_directions()
+        open_txt = ""
+        if path_info["open_directions"] or path_info["blocked_directions"]:
+            op = "·".join(path_info["open_directions"][:3]) or "-"
+            bl = "·".join(path_info["blocked_directions"][:3]) or "-"
+            open_txt = f" · 열린:{op} / 막힘:{bl}"
         self.lbl_stitched_map_stats.setText(
-            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
+            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}{open_txt}"
         )
         bgr = self.minimap_stitcher.render_stitched_map_bgr(240, show_target=True)
         pm = _bgr_to_qpixmap(bgr)

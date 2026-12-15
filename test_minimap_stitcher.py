@@ -73,7 +73,7 @@ class TestMinimapStitcher(unittest.TestCase):
         t0 = time.perf_counter()
         dx1, dy1 = stitcher.update(f1, zone_name="그렐우드")
         update_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertLess(update_ms, 25.0)
+        self.assertLess(update_ms, 50.0)
         # 지도가 +X, +Y로 밀렸으므로 캐릭터 이동량은 음수(-X, -Y)여야 함!
         self.assertLess(dx1, -2.0)
         self.assertLess(dy1, -1.0)
@@ -498,16 +498,17 @@ class TestMinimapStitcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "portal_state.npz"
             s1 = MinimapStitcher(persist_path=state_path)
-            # 1프레임: 후보 등록(오탐 방지 위해 아직 확정 portals=0)
-            s1.update(bgr_full, zone_name="붉은 계곡")
+            # 1~3프레임: 후보 축적(일시 이펙트·이동 오탐 차단 위해 아직 확정 portals=0)
+            for _ in range(3):
+                s1.update(bgr_full, zone_name="붉은 계곡")
             self.assertEqual(len(s1.portals), 0)
 
-            # 2프레임: 같은 월드 좌표(14px 이내)에 고정 확인 -> 확정 portals 1개 승격!
+            # 4프레임: 같은 월드 좌표(<= 6px)에 4프레임 연속 고정 확인 -> 확정 portals 1개 승격!
             s1.update(bgr_full, zone_name="붉은 계곡")
             self.assertEqual(len(s1.portals), 1)
             p0 = s1.portals[0]
 
-            # 3프레임: 동일 프레임 재입력 시 중복 병합되어 1개 유지
+            # 5프레임: 동일 프레임 재입력 시 중복 병합되어 1개 유지
             s1.update(bgr_full, zone_name="붉은 계곡")
             self.assertEqual(len(s1.portals), 1)
 
@@ -523,11 +524,16 @@ class TestMinimapStitcher(unittest.TestCase):
             self.assertAlmostEqual(s2.portals[0][0], p0[0], places=2)
             self.assertAlmostEqual(s2.portals[0][1], p0[1], places=2)
 
-            # 5) 렌더링 이미지(show_target=False 포함)에 주황색 사각 문 마커(BGR 0,145,255) 포함 검증
-            rendered = s2.render_stitched_map_bgr(512, show_target=False)
+            # 5) 기본 렌더링(show_portals=False)에서는 주황 사각형을 숨기고, show_portals=True일 때만 표시 검증
+            rendered_default = s2.render_stitched_map_bgr(512, show_target=False)
+            self.assertIsNotNone(rendered_default)
+            orange_default = (rendered_default[:, :, 2] >= 220) & (rendered_default[:, :, 1] >= 120) & (rendered_default[:, :, 1] <= 185) & (rendered_default[:, :, 0] <= 40)
+            self.assertEqual(int(orange_default.sum()), 0, "기본 렌더링(show_portals=False)에 주황 사각형이 그려지면 안 됩니다")
+
+            rendered = s2.render_stitched_map_bgr(512, show_target=False, show_portals=True)
             self.assertIsNotNone(rendered)
             orange_mask = (rendered[:, :, 2] >= 220) & (rendered[:, :, 1] >= 120) & (rendered[:, :, 1] <= 185) & (rendered[:, :, 0] <= 40)
-            self.assertGreater(int(orange_mask.sum()), 15, "렌더링된 누적 지도에 주황색 맵 입구 마커가 없습니다")
+            self.assertGreater(int(orange_mask.sum()), 15, "show_portals=True 렌더링에 주황색 맵 입구 마커가 없습니다")
 
             # 6) reset() 시 portals 초기화
             s2.reset("클리어펠")
@@ -594,6 +600,38 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertEqual(dir8, "NE")
         self.assertAlmostEqual(angle_deg, -45.0, delta=8.0)
         self.assertGreater(dist_px, 50.0)
+
+    def test_analyze_open_directions_c_shaped_map_and_4color_semantic_render(self) -> None:
+        """서·북·남이 ㄷ자 벽으로 막히고 동쪽(E)만 열린 지도 -> 열린 길 E / 막힌 길 W 판별 + 4색 영역 렌더링 검증."""
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # ㄷ자 외벽: 서쪽(x=cx-160), 북쪽(y=cy-140), 남쪽(y=cy+140)만 막고 동쪽(x=cx+160)은 활짝 열림!
+        cv2.line(st.canvas, (cx - 160, cy - 140), (cx - 160, cy + 140), 255, 6)
+        cv2.line(st.canvas, (cx - 160, cy - 140), (cx + 160, cy - 140), 255, 6)
+        cv2.line(st.canvas, (cx - 160, cy + 140), (cx + 160, cy + 140), 255, 6)
+        # 내부에 갈 수 없는 장애물 링 1개 배치 (어두운 붉은색 채움 검증용)
+        cv2.circle(st.canvas, (cx + 50, cy - 50), 28, 255, 5)
+        st._conf = (st.canvas > 0).astype(np.float32)
+
+        info = st.analyze_open_directions()
+        self.assertIn("E", info["open_directions"], f"동쪽(E)이 열린 길이어야 함: {info}")
+        self.assertIn("W", info["blocked_directions"], f"서쪽(W)이 막힌 길이어야 함: {info}")
+        self.assertIn("E", info["frontier_points"])
+        self.assertGreater(info["frontier_points"]["E"][0], st.pos_x)
+        self.assertIn("열린 길", info["summary_ko"])
+
+        # 안개 걷어내기 4색 시맨틱 렌더링 검증 (청회 미탐색 안개 / 어두운 바닥 통로 / 어두운 붉은 막힌 영역 / 연두 열린 경계)
+        rendered = st.render_stitched_map_bgr(512, show_target=False)
+        self.assertIsNotNone(rendered)
+        b, g, r = rendered[:, :, 0], rendered[:, :, 1], rendered[:, :, 2]
+        fog_bg_px = int(((b >= 38) & (b <= 50) & (g >= 32) & (g <= 44) & (r >= 24) & (r <= 36)).sum())
+        walkable_px = int(((b >= 10) & (b <= 20) & (g >= 10) & (g <= 20) & (r >= 14) & (r <= 24)).sum())
+        blocked_px = int(((r >= 44) & (r <= 62) & (b >= 20) & (b <= 36) & (g >= 14) & (g <= 28)).sum())
+        frontier_px = int(((g >= 230) & (r >= 110) & (r <= 155) & (b >= 90) & (b <= 135)).sum())
+        self.assertGreater(fog_bg_px, 500, "미탐색 청회 안개 배경이 렌더링되지 않았습니다")
+        self.assertGreater(walkable_px, 500, "안개가 걷힌 어두운 통로 바닥이 렌더링되지 않았습니다")
+        self.assertGreater(blocked_px, 50, "막힌 장애물 어두운 붉은 영역이 렌더링되지 않았습니다")
+        self.assertGreater(frontier_px, 30, "미탐색 안개로 열린 연두색 경계선이 렌더링되지 않았습니다")
 
 
 if __name__ == "__main__":

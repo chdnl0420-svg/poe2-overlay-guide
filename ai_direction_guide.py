@@ -135,6 +135,36 @@ def apply_anti_oscillation(
         return ("NONE", best_prob)
     return (best_dir, best_prob)
 
+
+def apply_blocked_direction_filter(
+    probabilities: Dict[str, Any],
+    open_directions: Optional[List[str]] = None,
+    blocked_directions: Optional[List[str]] = None,
+    allow_backtrack: bool = False,
+) -> Tuple[str, float]:
+    """벽으로 막힌 방향(blocked_directions)에 0.08 강한 페널티를 적용해 열린 길 중 최고 방향을 선택합니다."""
+    scores: Dict[str, float] = {}
+    for k, v in (probabilities or {}).items():
+        d = _normalize_direction(k)
+        if d == "NONE":
+            continue
+        scores[d] = max(scores.get(d, 0.0), _clamp_confidence(v))
+
+    if not scores:
+        return ("NONE", 0.0)
+
+    open_set = {_normalize_direction(d) for d in (open_directions or []) if _normalize_direction(d) != "NONE"}
+    blocked_set = {_normalize_direction(d) for d in (blocked_directions or []) if _normalize_direction(d) != "NONE"}
+    if blocked_set and open_set and not allow_backtrack:
+        for bd in blocked_set:
+            if bd in scores:
+                scores[bd] = scores[bd] * 0.08
+
+    best_dir, best_prob = max(scores.items(), key=lambda kv: kv[1])
+    if best_prob < MIN_DISPLAY_CONFIDENCE:
+        return ("NONE", best_prob)
+    return (best_dir, best_prob)
+
 JEV_REASON_KO_MAP: Dict[str, str] = {
     "quest_marker": "퀘스트 마커 방향",
     "zone_exit": "구역 출구 방향",
@@ -359,6 +389,8 @@ def query_jev_direction(
     discovered_portals: str = "",
     layout_hint: str = "",
     previous_direction: str = "NONE",
+    open_directions: Optional[List[str]] = None,
+    blocked_directions: Optional[List[str]] = None,
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -385,23 +417,34 @@ def query_jev_direction(
     allow_backtrack = "되돌아가기" in (goal_target or "")
     if prev_dir_norm != "NONE":
         state_obj["previous_direction"] = prev_dir_norm
+    clean_open = [_normalize_direction(d) for d in (open_directions or []) if _normalize_direction(d) != "NONE"]
+    clean_blocked = [_normalize_direction(d) for d in (blocked_directions or []) if _normalize_direction(d) != "NONE"]
+    if clean_open:
+        state_obj["open_directions"] = clean_open
+    if clean_blocked:
+        state_obj["blocked_directions"] = clean_blocked
 
     if has_stitched_map:
         dir_instructions = (
             "Inspect ONLY the single accumulated stitched full map `minimap_image` from Path of Exile 2 "
             "(current area: `zone_name`, active quest: `active_quest`, current goal: `goal_type` / `goal_target`, "
             "discovered portals: `discovered_portals`, layout hint: `layout_hint` if provided). "
-            "Legend in `minimap_image`: cyan lines = map wall outlines/boundaries, "
+            "Legend in `minimap_image`: slate-gray background = unexplored fog of war, "
+            "dark floor = explored walkable corridor (fog cleared), "
+            "dark crimson/plum interior = blocked wall/obstacle interior (impassable), "
+            "lavender lines = solid walls & obstacles (blocked), "
+            "bright glowing cyan lines = unexplored fog-of-war edge (MOVE TOWARD THIS!), "
             "green line = already-explored player trail, "
             "orange square markers with white border = already-discovered zone portals/entrances, "
             "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
             "Navigation rules: "
-            "(1) If `goal_type`/`goal_target` is a zone entrance, waypoint exit, or backtracking (`맵 입구`, `경유지 출구`, `되돌아가기`) "
+            "(1) NEVER choose any direction listed in `blocked_directions` (completely walled off); prefer `open_directions` where bright cyan fog-of-war edges exist. "
+            "(2) If `goal_type`/`goal_target` is a zone entrance, waypoint exit, or backtracking (`맵 입구`, `경유지 출구`, `되돌아가기`) "
             "and an orange square portal marker (`discovered_portals`) already exists even in an already-visited direction, "
-            "actively prioritize moving toward that discovered portal direction (or toward an unexplored edge if not yet found). "
-            "(2) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
-            "avoid backtracking along the green trail and prioritize open unexplored corridors, wide rooms, and `layout_hint`. "
-            "(3) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
+            "actively prioritize moving toward that discovered portal direction (or toward an unexplored cyan fog edge if not yet found). "
+            "(3) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
+            "avoid backtracking along the green trail and prioritize bright cyan fog-of-war edges, open corridors, and `layout_hint`. "
+            "(4) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
             "(already-explored path); prefer an unexplored side corridor instead. "
             "Choose the single best 8-way compass direction from the current crosshair. "
             "Choose NONE only if the map is nearly empty or no clear open path exists."
@@ -497,15 +540,33 @@ def query_jev_direction(
     if confidence == 0.0 and probs:
         confidence = _clamp_confidence(probs.get(direction, 0.0))
 
-    # NONE이 1위이거나 신뢰도가 10% 미만, 또는 직전 방향과 180도 핑퐁 가능성이 있으면 anti-oscillation 적용
+    # 1) 막힌 길 하드 가드: blocked_directions에 페널티(×0.08)를 적용해 막힌 길 오선택 차단
+    if probs and clean_blocked and clean_open and not allow_backtrack:
+        filt_dir, filt_prob = apply_blocked_direction_filter(
+            probs,
+            open_directions=clean_open,
+            blocked_directions=clean_blocked,
+            allow_backtrack=allow_backtrack,
+        )
+        if filt_dir != "NONE" and filt_prob >= MIN_DISPLAY_CONFIDENCE:
+            direction = filt_dir
+            confidence = filt_prob
+
+    # 2) NONE이 1위이거나 신뢰도가 10% 미만, 또는 직전 방향과 180도 핑퐁 가능성이 있으면 anti-oscillation 적용
     if probs:
         if (
             direction == "NONE"
             or confidence < MIN_DISPLAY_CONFIDENCE
             or (prev_dir_norm != "NONE" and not allow_backtrack and direction == OPPOSITE_DIR.get(prev_dir_norm, ""))
         ):
+            # 막힌 길 페널티가 반영된 확률 맵 위에서 anti-oscillation 수행
+            adj_probs = dict(probs)
+            if clean_blocked and clean_open and not allow_backtrack:
+                for bd in clean_blocked:
+                    if bd in adj_probs:
+                        adj_probs[bd] = _clamp_confidence(adj_probs[bd]) * 0.08
             adj_dir, adj_prob = apply_anti_oscillation(
-                probs,
+                adj_probs,
                 prev_direction=prev_dir_norm,
                 allow_backtrack=allow_backtrack,
             )
@@ -563,6 +624,8 @@ def query_gemini_vision_direction(
     discovered_portals: str = "",
     layout_hint: str = "",
     previous_direction: str = "NONE",
+    open_directions: Optional[List[str]] = None,
+    blocked_directions: Optional[List[str]] = None,
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -742,6 +805,8 @@ class AiDirectionEngine:
         goal_target: str = "",
         discovered_portals: str = "",
         layout_hint: str = "",
+        open_directions: Optional[List[str]] = None,
+        blocked_directions: Optional[List[str]] = None,
     ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
@@ -807,6 +872,8 @@ class AiDirectionEngine:
                             discovered_portals=discovered_portals,
                             layout_hint=layout_hint,
                             previous_direction=prev_dir_for_req,
+                            open_directions=open_directions,
+                            blocked_directions=blocked_directions,
                         )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"

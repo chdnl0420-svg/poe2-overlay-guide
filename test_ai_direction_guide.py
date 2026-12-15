@@ -695,6 +695,53 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertEqual(dom_d, "W")
         self.assertAlmostEqual(dom_p, 0.65, places=2)
 
+    def test_blocked_direction_filter_overrides_blocked_top1_to_open_direction(self) -> None:
+        """Jev가 막힌 방향 W(0.42)를 1위로 뽑더라도 열린 방향 E(0.28)로 자동 교정해야 함."""
+        from ai_direction_guide import apply_blocked_direction_filter
+
+        d, p = apply_blocked_direction_filter(
+            {"W": 0.42, "E": 0.28, "N": 0.15, "NONE": 0.15},
+            open_directions=["E", "NE"],
+            blocked_directions=["W", "NW", "N"],
+            allow_backtrack=False,
+        )
+        self.assertEqual(d, "E")
+        self.assertAlmostEqual(p, 0.28, places=2)
+
+        # query_jev_direction 통합 검증: state에 open_directions/blocked_directions 포함 + 막힌 W -> 열린 E 교정
+        captured = {}
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHttpResponse(
+                {
+                    "answers": {
+                        "best_direction": {
+                            "type": "choice",
+                            "choice": "W",
+                            "confidence": 0.42,
+                            "probabilities": {"W": 0.42, "E": 0.28, "N": 0.15, "NONE": 0.15},
+                        },
+                        "reason_category": {"type": "choice", "choice": "unexplored_edge", "confidence": 0.60},
+                    }
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = query_jev_direction(
+                "AAAA",
+                "BBBB",
+                "그렐우드",
+                api_key="ts-key",
+                has_stitched_map=True,
+                open_directions=["E", "NE"],
+                blocked_directions=["W", "NW"],
+            )
+        self.assertEqual(res.direction, "E")
+        self.assertAlmostEqual(res.confidence, 0.28, places=2)
+        self.assertEqual(captured["body"]["state"].get("open_directions"), ["E", "NE"])
+        self.assertEqual(captured["body"]["state"].get("blocked_directions"), ["W", "NW"])
+
 
 if __name__ == "__main__":
     unittest.main()
