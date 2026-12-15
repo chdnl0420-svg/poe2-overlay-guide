@@ -666,8 +666,11 @@ class TestMinimapStitcher(unittest.TestCase):
             ren_cave = st_cave.render_stitched_map_bgr(512, show_target=False)
             if ren_cave is not None:
                 bc, gc, rc = ren_cave[:, :, 0], ren_cave[:, :, 1], ren_cave[:, :, 2]
-                cave_fog_ratio = float(((bc >= 38) & (bc <= 50) & (gc >= 32) & (gc <= 44) & (rc >= 24) & (rc <= 36)).mean())
-                self.assertGreater(cave_fog_ratio, 0.60, f"첫 입장 동굴에서 안개가 과잉 걷힘: {cave_fog_ratio:.2%}")
+                # 원본 모자이크 배경(BGR 10,10,12) 또는 안개 배경(BGR 44,38,30) 비율이 60% 이상 유지되어야 함
+                is_mosaic_bg = (bc <= 18) & (gc <= 18) & (rc <= 20)
+                is_slate_fog = (bc >= 38) & (bc <= 50) & (gc >= 32) & (gc <= 44) & (rc >= 24) & (rc <= 36)
+                cave_fog_ratio = float((is_mosaic_bg | is_slate_fog).mean())
+                self.assertGreater(cave_fog_ratio, 0.60, f"첫 입장 동굴에서 미탐색 배경이 과잉 오염됨: {cave_fog_ratio:.2%}")
 
         # 3) 실제 거점(Waypoint) 원형 파란 룬 스샷에서 3D 파란 광원 후광(거점·체크포인트)은 0px 차단, 우하단 진짜 지도는 보존 검증
         wp_shot = Path(
@@ -684,6 +687,81 @@ class TestMinimapStitcher(unittest.TestCase):
             # 우하단 진짜 연보라 벽선 + 밝은 하늘색 안개선 보존
             self.assertGreaterEqual(int((wm_wp > 0).sum()), 1200)
             self.assertGreaterEqual(int((fm_wp > 0).sum()), 300)
+
+    def test_corner_minimap_mosaic_latest_overwrites_and_tab_assist_never_overwrites_corner(self) -> None:
+        """1순위 코너 미니맵 원본 컬러 최신순 덮어쓰기(priority=2) + 2순위 Tab 어시스트는 빈 곳(priority=0)만 채움(priority=1)."""
+        st = MinimapStitcher()
+        self.assertTrue(hasattr(st, "mosaic_bgr"))
+        self.assertTrue(hasattr(st, "mosaic_priority"))
+        self.assertEqual(st.mosaic_bgr.shape, (st.canvas_size, st.canvas_size, 3))
+        self.assertEqual(st.mosaic_priority.shape, (st.canvas_size, st.canvas_size))
+
+        # 1) 첫 번째 코너 미니맵 프레임: 회색 통로 + 연보라 벽 + 오른쪽 하늘색 안개 호
+        f1 = np.full((720, 1280, 3), 6, dtype=np.uint8)
+        mx0, my0 = int(1280 * 0.74), int(720 * 0.02)
+        mw_c, mh_c = int(1280 * 0.25), int(720 * 0.28)
+        mini1 = np.full((mh_c, mw_c, 3), 6, dtype=np.uint8)
+        cv2.rectangle(mini1, (40, 40), (mw_c - 40, mh_c - 40), (28, 24, 19), -1)  # 탐색된 회색 바닥
+        cv2.rectangle(mini1, (40, 40), (mw_c - 40, mh_c - 40), (210, 170, 185), 3)  # 연보라 벽
+        cv2.line(mini1, (mw_c - 40, 50), (mw_c - 40, mh_c - 50), (240, 200, 60), 4)  # 오른쪽 하늘색 안개선
+        f1[my0 : my0 + mh_c, mx0 : mx0 + mw_c] = mini1
+
+        st.update(f1, zone_name="으스스한 덩굴")
+        self.assertGreater(int((st.mosaic_priority == 2).sum()), 1000)
+
+        # 2) 두 번째 코너 미니맵 프레임: 같은 위치의 하늘색 안개선이 걷히고 회색 바닥(BGR 28,24,19)으로 최신 덮어쓰기!
+        f2 = f1.copy()
+        mini2 = mini1.copy()
+        cv2.line(mini2, (mw_c - 40, 50), (mw_c - 40, mh_c - 50), (28, 24, 19), 6)
+        f2[my0 : my0 + mh_c, mx0 : mx0 + mw_c] = mini2
+        st.update(f2, zone_name="으스스한 덩굴")
+
+        # 코너 영역 스냅샷 저장 (Tab 어시스트가 절대 덮어쓰지 않아야 함!)
+        p2_mask = st.mosaic_priority == 2
+        p2_before = st.mosaic_bgr[p2_mask].copy()
+
+        # 3) Tab 어시스트 프레임: 기존 코너 영역과 겹치면서 바깥 미탐색 영역까지 뻗은 연보라 벽선
+        f_tab = np.full((720, 1280, 3), 6, dtype=np.uint8)
+        cv2.rectangle(f_tab, (160, 120), (1100, 560), (210, 170, 185), 3)
+        cv2.line(f_tab, (220, 180), (980, 180), (240, 200, 60), 3)
+        st.update(f_tab, zone_name="으스스한 덩굴")
+
+        # priority == 2 영역은 1픽셀도 변조되지 않고 그대로 유지!
+        self.assertTrue(np.array_equal(st.mosaic_bgr[p2_mask], p2_before))
+        self.assertTrue(np.all(st.mosaic_priority[p2_mask] == 2))
+
+        # 영구 저장 / 복원 시에도 mosaic_bgr / mosaic_priority 유지 확인
+        with tempfile.TemporaryDirectory() as tmpdir:
+            save_p = Path(tmpdir) / "mosaic_test.npz"
+            st.persist_path = save_p
+            st.save_state()
+            st2 = MinimapStitcher(persist_path=save_p)
+            self.assertEqual(int((st2.mosaic_priority == 2).sum()), int((st.mosaic_priority == 2).sum()))
+
+    def test_predicted_target_projects_beyond_fog_edge_into_unexplored_area(self) -> None:
+        """◎ TARGET이 이미 밝혀진 바닥(priority>0) 안이 아니라 하늘색 안개선 너머 미탐색 영역(priority==0)에 투사됨을 검증."""
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 반경 80px 밝혀진 바닥(priority=2) + 동쪽(cx+75, cy)에 하늘색 안개 호
+        cv2.circle(st.mosaic_priority, (cx, cy), 80, 2, -1)
+        cv2.circle(st.mosaic_bgr, (cx, cy), 80, (28, 24, 19), -1)
+        cv2.line(st.fog_canvas, (cx + 75, cy - 30), (cx + 75, cy + 30), 255, 4)
+        st._fog_conf = (st.fog_canvas > 0).astype(np.float32)
+        st.canvas = st.fog_canvas.copy()
+        st._conf = st._fog_conf.copy()
+
+        st.set_predicted_direction("E", 0.75)
+        tgt = st.compute_predicted_target()
+        self.assertIsNotNone(tgt)
+        tx, ty = tgt
+        # 안개선(cx+75) 바로 바깥 근처(+25~45px, priority==0)에 안착해야 함!
+        self.assertGreater(tx, cx + 95.0, f"TARGET이 안개선 바깥으로 충분히 투사되지 않음: tx={tx}, cx={cx}")
+        self.assertLessEqual(tx, cx + 150.0, f"TARGET이 안개선 경계에서 너무 멀리 떨어짐: tx={tx}, cx={cx}")
+        self.assertEqual(
+            int(st.mosaic_priority[int(round(ty)), int(round(tx))]),
+            0,
+            "TARGET이 이미 밝혀진 바닥 안쪽에 찍힘 (미탐색 안개 영역 priority==0 이어야 함)",
+        )
 
 
 if __name__ == "__main__":

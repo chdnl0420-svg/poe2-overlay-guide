@@ -251,6 +251,57 @@ def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, boo
     return cv2.bitwise_or(wall_m, fog_m), is_tab
 
 
+def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """우상단 코너 미니맵(x: 74~99%, y: 2~30%)의 원본 컬러 BGR 패치(384x384)와 내용 마스크를 추출합니다.
+
+    - 바깥 6px UI 테두리 제외
+    - 탐색된 회색 바닥(V>=18)·연보라 벽·하늘색 안개 호·체크포인트/거점 아이콘만 content_mask로 포함
+    - 중앙 캐릭터 주황 X 마커는 주변 바닥색으로 인페인팅해 이동 시 잔상을 남기지 않음
+    """
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return None, None
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 100:
+        return None, None
+
+    mx0, mx1 = int(w * 0.74), int(w * 0.99)
+    my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
+    crop = bgr[my0:my1, mx0:mx1]
+    if crop.size == 0:
+        return None, None
+
+    interp = cv2.INTER_AREA if max(crop.shape[:2]) > max(CORNER_MASK_SIZE) else cv2.INTER_LINEAR
+    patch = cv2.resize(crop, CORNER_MASK_SIZE, interpolation=interp)
+
+    # 1) 중앙 캐릭터 주황 X 마커(±44px 영역 내 주황/노랑 픽셀) 제거 -> 이동 시 잔상 원천 차단
+    ph, pw = patch.shape[:2]
+    cx, cy = pw // 2, ph // 2
+    r_box = 44
+    sub = patch[max(0, cy - r_box) : min(ph, cy + r_box), max(0, cx - r_box) : min(pw, cx + r_box)]
+    sub_hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    x_marker = (
+        (sub_hsv[:, :, 0] >= 5)
+        & (sub_hsv[:, :, 0] <= 32)
+        & (sub_hsv[:, :, 1] >= 110)
+        & (sub_hsv[:, :, 2] >= 110)
+    )
+    if int(x_marker.sum()) > 0:
+        x_u8 = cv2.dilate(x_marker.astype(np.uint8) * 255, _TIGHT_GUARD_KERNEL)
+        sub_clean = cv2.inpaint(sub, x_u8, 3, cv2.INPAINT_TELEA)
+        patch[max(0, cy - r_box) : min(ph, cy + r_box), max(0, cx - r_box) : min(pw, cx + r_box)] = sub_clean
+
+    # 2) 탐색된 미니맵 내용 마스크 (회색 통로 V>=18 + 벽 + 안개 호 + 아이콘; 순수 검정 미탐색 외곽 제외)
+    max_ch = patch.max(axis=2)
+    content = (max_ch >= 18).astype(np.uint8) * 255
+    content = cv2.morphologyEx(content, cv2.MORPH_OPEN, _TIGHT_GUARD_KERNEL)
+    # UI 테두리 직선 유입 차단 (바깥 6px 제외)
+    content[:6, :] = 0
+    content[-6:, :] = 0
+    content[:, :6] = 0
+    content[:, -6:] = 0
+    return patch, content
+
+
 def extract_map_portals(
     bgr: Optional[np.ndarray],
     is_tab_map: bool = True,
@@ -381,6 +432,9 @@ class MinimapStitcher:
         self._fog_conf: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
         self.fog_canvas: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.canvas: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
+        # 원본 컬러 모자이크 도화지: priority 0=미탐색 빈 곳, 1=Tab 어시스트, 2=코너 미니맵 원본(최우선)
+        self.mosaic_bgr: np.ndarray = np.zeros((self.canvas_size, self.canvas_size, 3), dtype=np.uint8)
+        self.mosaic_priority: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
         self.pos_x: float = self.canvas_size * 0.5
         self.pos_y: float = self.canvas_size * 0.5
         self.trail: List[Tuple[float, float]] = []
@@ -491,6 +545,8 @@ class MinimapStitcher:
                     version=np.int32(_STATE_VERSION),
                     conf=self._conf.astype(np.float32, copy=False),
                     fog_conf=self._fog_conf.astype(np.float32, copy=False),
+                    mosaic_bgr=self.mosaic_bgr,
+                    mosaic_priority=self.mosaic_priority,
                     pos=np.array([self.pos_x, self.pos_y], dtype=np.float64),
                     trail=trail_arr,
                     portals=portals_arr,
@@ -561,6 +617,18 @@ class MinimapStitcher:
                         fog_conf = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
                 else:
                     fog_conf = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
+                if "mosaic_bgr" in data.files and "mosaic_priority" in data.files:
+                    m_bgr = np.asarray(data["mosaic_bgr"], dtype=np.uint8)
+                    m_prio = np.asarray(data["mosaic_priority"], dtype=np.uint8)
+                    if (
+                        m_bgr.shape != (self.canvas_size, self.canvas_size, 3)
+                        or m_prio.shape != (self.canvas_size, self.canvas_size)
+                    ):
+                        m_bgr = np.zeros((self.canvas_size, self.canvas_size, 3), dtype=np.uint8)
+                        m_prio = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
+                else:
+                    m_bgr = np.zeros((self.canvas_size, self.canvas_size, 3), dtype=np.uint8)
+                    m_prio = np.zeros((self.canvas_size, self.canvas_size), dtype=np.uint8)
                 pos = np.asarray(data["pos"], dtype=np.float64).reshape(-1)
                 if pos.size < 2:
                     return False
@@ -586,6 +654,8 @@ class MinimapStitcher:
             self._fog_conf = np.clip(fog_conf, 0.0, 1.0).astype(np.float32)
             self.fog_canvas = (self._fog_conf >= 0.45).astype(np.uint8) * 255
             self.canvas = cv2.bitwise_or(self.wall_canvas, self.fog_canvas)
+            self.mosaic_bgr = m_bgr
+            self.mosaic_priority = m_prio
             self.pos_x = float(max(0.0, min(self.canvas_size - 1.0, pos[0])))
             self.pos_y = float(max(0.0, min(self.canvas_size - 1.0, pos[1])))
             self.trail = [(float(x), float(y)) for x, y in trail_arr]
@@ -622,6 +692,8 @@ class MinimapStitcher:
         self._fog_conf.fill(0.0)
         self.fog_canvas.fill(0)
         self.canvas.fill(0)
+        self.mosaic_bgr.fill(0)
+        self.mosaic_priority.fill(0)
         self.pos_x = self.canvas_size * 0.5
         self.pos_y = self.canvas_size * 0.5
         self.trail.clear()
@@ -706,14 +778,53 @@ class MinimapStitcher:
             self._target_dir = "NONE"
             self._target_conf = 0.0
 
+    def _project_beyond_fog(self, start_x: float, start_y: float, vx: float, vy: float) -> Tuple[float, float]:
+        """시작점(하늘색 안개 경계 또는 현재 위치)에서 (vx, vy) 방향으로 미탐색 빈 영역(mosaic_priority==0)으로 +90~150px 투사합니다."""
+        has_mosaic = int((self.mosaic_priority > 0).sum()) >= 50
+        if not has_mosaic:
+            tx = max(24.0, min(self.canvas_size - 24.0, start_x))
+            ty = max(24.0, min(self.canvas_size - 24.0, start_y))
+            return (tx, ty)
+
+        # 이미 밝혀진 영역(mosaic_priority > 0)을 벗어나 미탐색 경계 바로 바깥 근처(+25~45px, 최소 플레이어에서 48px)에 안착
+        unexplored_run = 0.0
+        best_x, best_y = start_x, start_y
+        for step_d in range(6, 220, 6):
+            cx_t = start_x + vx * float(step_d)
+            cy_t = start_y + vy * float(step_d)
+            if not (24.0 <= cx_t <= self.canvas_size - 24.0 and 24.0 <= cy_t <= self.canvas_size - 24.0):
+                break
+            ix, iy = int(round(cx_t)), int(round(cy_t))
+            dist_from_player = math.hypot(cx_t - self.pos_x, cy_t - self.pos_y)
+            if int(self.mosaic_priority[iy, ix]) == 0:
+                unexplored_run += 6.0
+                best_x, best_y = cx_t, cy_t
+                if unexplored_run >= 30.0 and dist_from_player >= 48.0:
+                    break
+            else:
+                unexplored_run = 0.0
+        tx = max(24.0, min(self.canvas_size - 24.0, best_x))
+        ty = max(24.0, min(self.canvas_size - 24.0, best_y))
+        return (tx, ty)
+
     def _compute_frontier_target(self) -> Optional[Tuple[float, float]]:
-        """현재 캐릭터 도화지 위치에서 예측 8방향의 미탐색 프론티어 목적지 좌표 (tx, ty)를 계산합니다."""
+        """현재 캐릭터 도화지 위치에서 예측 8방향의 미탐색 안개 너머 목적지 좌표 (tx, ty)를 계산합니다."""
         vec = _DIR_VECTORS.get(self._target_dir)
         if vec is None or self._target_conf < MIN_TARGET_CONFIDENCE:
             return None
         vx, vy = vec
 
-        # 누적 윤곽선 경계(미탐색 프론티어)에서 발자취와 겹치지 않는 열린 지점을 45~180px 범위에서 탐색
+        # 1) 열린 하늘색 안개선(frontier_points)이 있으면 그 경계에서 안개 너머 미탐색 영역으로 투사!
+        open_info = self.analyze_open_directions()
+        fp = open_info["frontier_points"].get(self._target_dir)
+        if fp is not None:
+            return self._project_beyond_fog(fp[0], fp[1], vx, vy)
+
+        # 2) 모자이크 도화지가 있으면 현재 위치에서 예측 방향으로 미탐색 영역(priority==0)까지 +90~150px 투사
+        if int((self.mosaic_priority > 0).sum()) >= 50:
+            return self._project_beyond_fog(self.pos_x, self.pos_y, vx, vy)
+
+        # 3) 폴백(합성 테스트 등): 누적 윤곽선 경계에서 발자취와 겹치지 않는 열린 지점을 48~180px 범위에서 탐색
         ys, xs = np.where(self.canvas > 0)
         if len(xs) >= 10:
             min_x, max_x = float(xs.min()), float(xs.max())
@@ -731,18 +842,15 @@ class MinimapStitcher:
             cand_y = self.pos_y + vy * float(d)
             if not (24.0 <= cand_x <= self.canvas_size - 24.0 and 24.0 <= cand_y <= self.canvas_size - 24.0):
                 continue
-            # 이미 지나온 발자취와 멀수록(미탐색 방향일수록) 가산점
             min_trail_d = 999.0
             for tx_p, ty_p in recent_trail:
                 td = math.hypot(cand_x - tx_p, cand_y - ty_p)
                 if td < min_trail_d:
                     min_trail_d = td
-            # 현재까지 알려진 지도 외곽(프론티어) 부근에 안착하도록 보너스 부여
             near_frontier = (
                 (min_x - 36.0 <= cand_x <= max_x + 36.0) and (min_y - 36.0 <= cand_y <= max_y + 36.0)
             )
             frontier_bonus = 25.0 if near_frontier else -0.35 * abs(float(d) - 110.0)
-            # 벽 픽셀 바로 위는 살짝 감점 (열린 통로 끝지점 선호)
             ix, iy = int(round(cand_x)), int(round(cand_y))
             wall_pen = -18.0 if self.canvas[iy, ix] > 0 else 0.0
             score = min(min_trail_d, 110.0) * 0.6 + frontier_bonus + wall_pen - abs(float(d) - 110.0) * 0.15
@@ -963,15 +1071,11 @@ class MinimapStitcher:
         }
 
     def compute_predicted_target(self) -> Optional[Tuple[float, float]]:
-        """고정된 예상 목적지 월드 좌표(tx, ty)를 반환합니다(열린 프론티어가 있으면 실제 출구 끝에 배치)."""
+        """고정된 예상 목적지 월드 좌표(tx, ty)를 반환합니다(하늘색 안개 경계 너머 미탐색 영역에 투사)."""
         if self._target_dir not in _DIR_VECTORS or self._target_conf < MIN_TARGET_CONFIDENCE:
             return None
         if self._target_world_pos is not None:
             return self._target_world_pos
-        open_info = self.analyze_open_directions()
-        fp = open_info["frontier_points"].get(self._target_dir)
-        if fp is not None:
-            return fp
         return self._compute_frontier_target()
 
     def get_live_target_bearing(self) -> Optional[Tuple[float, str, float]]:
@@ -1293,8 +1397,94 @@ class MinimapStitcher:
             self.fog_canvas[dst_y0:dst_y1, dst_x0:dst_x1],
         )
 
+    def _paste_corner_mosaic_at(
+        self,
+        bgr: Optional[np.ndarray],
+        cx: float,
+        cy: float,
+        scale: float = 1.0,
+    ) -> None:
+        """1순위 메인: 우상단 코너 미니맵 원본 컬러 이미지를 최신순 덮어쓰기(priority=2)로 배치합니다."""
+        patch_bgr, content_mask = extract_corner_minimap_patch(bgr)
+        if patch_bgr is None or content_mask is None:
+            return
+        if abs(scale - 1.0) >= 0.02:
+            mh, mw = patch_bgr.shape[:2]
+            nw = max(16, int(round(mw * scale)))
+            nh = max(16, int(round(mh * scale)))
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            s_bgr = cv2.resize(patch_bgr, (nw, nh), interpolation=interp)
+            s_msk = cv2.resize(content_mask, (nw, nh), interpolation=cv2.INTER_NEAREST)
+            out_bgr = np.zeros_like(patch_bgr)
+            out_msk = np.zeros_like(content_mask)
+            ox, oy = (mw - nw) // 2, (mh - nh) // 2
+            dx0, dy0 = max(0, ox), max(0, oy)
+            dx1, dy1 = min(mw, ox + nw), min(mh, oy + nh)
+            if dx1 > dx0 and dy1 > dy0:
+                out_bgr[dy0:dy1, dx0:dx1] = s_bgr[dy0 - oy : dy1 - oy, dx0 - ox : dx1 - ox]
+                out_msk[dy0:dy1, dx0:dx1] = s_msk[dy0 - oy : dy1 - oy, dx0 - ox : dx1 - ox]
+            patch_bgr, content_mask = out_bgr, out_msk
+
+        mh, mw = patch_bgr.shape[:2]
+        x0 = int(round(cx - mw * 0.5))
+        y0 = int(round(cy - mh * 0.5))
+        x1, y1 = x0 + mw, y0 + mh
+
+        dst_x0, dst_y0 = max(0, x0), max(0, y0)
+        dst_x1, dst_y1 = min(self.canvas_size, x1), min(self.canvas_size, y1)
+        if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+            return
+
+        src_x0, src_y0 = dst_x0 - x0, dst_y0 - y0
+        src_x1, src_y1 = src_x0 + (dst_x1 - dst_x0), src_y0 + (dst_y1 - dst_y0)
+
+        valid = content_mask[src_y0:src_y1, src_x0:src_x1] > 0
+        if not np.any(valid):
+            return
+        bgr_roi = self.mosaic_bgr[dst_y0:dst_y1, dst_x0:dst_x1]
+        prio_roi = self.mosaic_priority[dst_y0:dst_y1, dst_x0:dst_x1]
+        bgr_roi[valid] = patch_bgr[src_y0:src_y1, src_x0:src_x1][valid]
+        prio_roi[valid] = 2
+
+    def _paste_tab_assist_mosaic_at(
+        self,
+        wall_mask: np.ndarray,
+        fog_mask: np.ndarray,
+        cx: float,
+        cy: float,
+    ) -> None:
+        """2순위 어시스트: Tab 전체 지도는 코너 미니맵으로 채워지지 않은 빈 곳(priority==0)만 보조 채움(priority=1)합니다."""
+        mh, mw = wall_mask.shape[:2]
+        x0 = int(round(cx - mw * 0.5))
+        y0 = int(round(cy - mh * 0.5))
+        x1, y1 = x0 + mw, y0 + mh
+
+        dst_x0, dst_y0 = max(0, x0), max(0, y0)
+        dst_x1, dst_y1 = min(self.canvas_size, x1), min(self.canvas_size, y1)
+        if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+            return
+
+        src_x0, src_y0 = dst_x0 - x0, dst_y0 - y0
+        src_x1, src_y1 = src_x0 + (dst_x1 - dst_x0), src_y0 + (dst_y1 - dst_y0)
+
+        w_patch = wall_mask[src_y0:src_y1, src_x0:src_x1] > 0
+        f_patch = fog_mask[src_y0:src_y1, src_x0:src_x1] > 0
+        bgr_roi = self.mosaic_bgr[dst_y0:dst_y1, dst_x0:dst_x1]
+        prio_roi = self.mosaic_priority[dst_y0:dst_y1, dst_x0:dst_x1]
+
+        # 절대 priority == 2(코너 미니맵 원본)를 덮어쓰지 않고, 빈 곳(priority == 0)에만 채움!
+        empty = prio_roi == 0
+        fill_wall = empty & w_patch
+        if np.any(fill_wall):
+            bgr_roi[fill_wall] = (215, 175, 190)  # 연보라 벽선
+            prio_roi[fill_wall] = 1
+        fill_fog = (prio_roi == 0) & f_patch
+        if np.any(fill_fog):
+            bgr_roi[fill_fog] = (240, 200, 75)  # 밝은 하늘색 안개선
+            prio_roi[fill_fog] = 1
+
     def update(self, bgr: Optional[np.ndarray], zone_name: str = "") -> Tuple[float, float]:
-        """새 프레임을 받아 연보라 벽선·하늘색 안개선 2채널을 분리 추출하고 0px 드리프트로 누적합니다."""
+        """새 프레임을 받아 코너 미니맵 원본 모자이크(1순위) + Tab 빈 곳 어시스트(2순위)로 누적합니다."""
         clean_zone = (zone_name or "").strip()
         if clean_zone and self.zone_name and clean_zone != self.zone_name:
             self.reset(clean_zone)
@@ -1317,6 +1507,11 @@ class MinimapStitcher:
             self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
             self._paste_mask_at(w_scaled, self.pos_x, self.pos_y, allow_decay=False)
             self._paste_fog_mask_at(f_scaled, self.pos_x, self.pos_y, allow_decay=False)
+            if not is_tab:
+                self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+            elif abs(shift_x) > 0.0 or abs(shift_y) > 0.0:
+                # Tab 어시스트는 정합 성공 시에만 빈 곳(priority==0) 채움
+                self._paste_tab_assist_mosaic_at(w_scaled, f_scaled, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=aligned_mask)
             self._prev_f32, _ = self._make_corr_f32(aligned_mask)
             self._prev_is_tab = is_tab
@@ -1339,6 +1534,10 @@ class MinimapStitcher:
             self._prev_is_tab = is_tab
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
+            if not is_tab:
+                self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+            else:
+                self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             if not self.trail:
                 self.trail.append((self.pos_x, self.pos_y))
@@ -1357,6 +1556,10 @@ class MinimapStitcher:
         if dist < 0.5:
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
+            if not is_tab:
+                self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+            elif response >= 0.25:
+                self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             self._prev_f32 = curr_f32
             self._maybe_auto_save()
@@ -1380,9 +1583,13 @@ class MinimapStitcher:
         self.pos_x = new_x
         self.pos_y = new_y
 
-        # 3단계: 연보라 벽선 영구 누적 + 하늘색 안개선 실시간 걷어내기
+        # 3단계: 1순위 코너 미니맵 원본 최신 덮어쓰기 / 2순위 Tab 빈 곳 어시스트 + 2채널 내부 갱신
         self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and canvas_resp >= 0.14))
         self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
+        if not is_tab:
+            self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+        elif canvas_resp >= 0.14:
+            self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
         self.trail.append((self.pos_x, self.pos_y))
         if len(self.trail) > 2000:
@@ -1402,7 +1609,11 @@ class MinimapStitcher:
         주의: Jev API 입력용으로 호출할 때는 반드시 show_target=False를 전달해 이전 예측 마커가
         다음 방향 판단을 오염시키지 않도록 하세요.
         """
-        ys, xs = np.where(self.canvas > 0)
+        has_mosaic = int((self.mosaic_priority > 0).sum()) >= 50
+        if has_mosaic:
+            ys, xs = np.where((self.mosaic_priority > 0) | (self.canvas > 0))
+        else:
+            ys, xs = np.where(self.canvas > 0)
         if len(xs) < 10:
             return None
 
@@ -1444,79 +1655,83 @@ class MinimapStitcher:
         x1 = x0 + span
         y1 = y0 + span
 
-        # 도화지 경계 밖 패딩을 포함한 정사각형 크롭 (벽 채널 / 안개 채널 분리)
-        wall_sq = np.zeros((span, span), dtype=np.uint8)
-        fog_sq = np.zeros((span, span), dtype=np.uint8)
         sx0 = max(0, x0)
         sy0 = max(0, y0)
         sx1 = min(self.canvas_size, x1)
         sy1 = min(self.canvas_size, y1)
-        if sx1 > sx0 and sy1 > sy0:
-            # 외부 테스트가 self.canvas에 직접 그린 경우에도 벽 채널로 인식되도록 폴백 지원
-            w_src = self.wall_canvas[sy0:sy1, sx0:sx1]
-            f_src = self.fog_canvas[sy0:sy1, sx0:sx1]
-            if int((w_src > 0).sum()) == 0 and int((f_src > 0).sum()) == 0:
-                w_src = self.canvas[sy0:sy1, sx0:sx1]
-            wall_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = w_src
-            fog_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = f_src
-
         out_size = max(128, int(size))
-        interp = cv2.INTER_NEAREST if out_size > span else cv2.INTER_AREA
-        scaled_wall = cv2.resize(wall_sq, (out_size, out_size), interpolation=interp)
-        scaled_fog = cv2.resize(fog_sq, (out_size, out_size), interpolation=interp)
+        if has_mosaic:
+            # 1:1 POE2 원본 컬러 모자이크 렌더링 (1순위 코너 미니맵 원본 + 2순위 Tab 빈 곳 어시스트)
+            mosaic_sq = np.full((span, span, 3), (10, 10, 12), dtype=np.uint8)
+            if sx1 > sx0 and sy1 > sy0:
+                p_src = self.mosaic_priority[sy0:sy1, sx0:sx1] > 0
+                b_src = self.mosaic_bgr[sy0:sy1, sx0:sx1]
+                dst_patch = mosaic_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0]
+                dst_patch[p_src] = b_src[p_src]
+            interp_m = cv2.INTER_AREA if out_size < span else cv2.INTER_LINEAR
+            img = cv2.resize(mosaic_sq, (out_size, out_size), interpolation=interp_m)
+        else:
+            # 합성/레거시 테스트 하위 호환 폴백 (self.canvas 직접 조작 시)
+            wall_sq = np.zeros((span, span), dtype=np.uint8)
+            fog_sq = np.zeros((span, span), dtype=np.uint8)
+            if sx1 > sx0 and sy1 > sy0:
+                w_src = self.wall_canvas[sy0:sy1, sx0:sx1]
+                f_src = self.fog_canvas[sy0:sy1, sx0:sx1]
+                if int((w_src > 0).sum()) == 0 and int((f_src > 0).sum()) == 0:
+                    w_src = self.canvas[sy0:sy1, sx0:sx1]
+                wall_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = w_src
+                fog_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = f_src
 
-        # 스타크래프트/디아블로식 안개 걷어내기(Fog-of-War Reveal) 렌더링:
-        # 1) 기본 배경 전체 = 은은한 청회 미탐색 안개색 BGR (44, 38, 30)
-        img = np.full((out_size, out_size, 3), (44, 38, 30), dtype=np.uint8)
+            interp = cv2.INTER_NEAREST if out_size > span else cv2.INTER_AREA
+            scaled_wall = cv2.resize(wall_sq, (out_size, out_size), interpolation=interp)
+            scaled_fog = cv2.resize(fog_sq, (out_size, out_size), interpolation=interp)
 
-        # 2) 2D Flood-Fill로 안개가 걷힌 통로(어두운 바닥) / 벽·장애물 안쪽(어두운 붉은 톤) / 열린 출구 경계 구분
-        has_fog_channel = int((fog_sq > 0).sum()) >= 15
-        sem = self._compute_semantic_grid(sx0, sy0, sx1, sy1, grid_size=256)
-        if sem is not None and sx1 > sx0 and sy1 > sy0:
-            reachable_g, blocked_g, frontier_g, _, _ = sem
-            dx0_sq = int(round((sx0 - x0) * float(out_size) / float(span)))
-            dy0_sq = int(round((sy0 - y0) * float(out_size) / float(span)))
-            dx1_sq = int(round((sx1 - x0) * float(out_size) / float(span)))
-            dy1_sq = int(round((sy1 - y0) * float(out_size) / float(span)))
-            dw_sq = max(1, dx1_sq - dx0_sq)
-            dh_sq = max(1, dy1_sq - dy0_sq)
+            img = np.full((out_size, out_size, 3), (44, 38, 30), dtype=np.uint8)
+            has_fog_channel = int((fog_sq > 0).sum()) >= 15
+            sem = self._compute_semantic_grid(sx0, sy0, sx1, sy1, grid_size=256)
+            if sem is not None and sx1 > sx0 and sy1 > sy0:
+                reachable_g, blocked_g, frontier_g, _, _ = sem
+                dx0_sq = int(round((sx0 - x0) * float(out_size) / float(span)))
+                dy0_sq = int(round((sy0 - y0) * float(out_size) / float(span)))
+                dx1_sq = int(round((sx1 - x0) * float(out_size) / float(span)))
+                dy1_sq = int(round((sy1 - y0) * float(out_size) / float(span)))
+                dw_sq = max(1, dx1_sq - dx0_sq)
+                dh_sq = max(1, dy1_sq - dy0_sq)
 
-            sub = img[max(0, dy0_sq) : min(out_size, dy1_sq), max(0, dx0_sq) : min(out_size, dx1_sq)]
-            sh, sw = sub.shape[:2]
-            if sh > 0 and sw > 0:
-                blk_r = cv2.resize(blocked_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
-                wlk_r = cv2.resize(reachable_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
-                fr_dil = cv2.dilate(frontier_g.astype(np.uint8) * 255, _TIGHT_GUARD_KERNEL)
-                fr_r = cv2.resize(fr_dil, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+                sub = img[max(0, dy0_sq) : min(out_size, dy1_sq), max(0, dx0_sq) : min(out_size, dx1_sq)]
+                sh, sw = sub.shape[:2]
+                if sh > 0 and sw > 0:
+                    blk_r = cv2.resize(blocked_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+                    wlk_r = cv2.resize(reachable_g.astype(np.uint8) * 255, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
+                    fr_dil = cv2.dilate(frontier_g.astype(np.uint8) * 255, _TIGHT_GUARD_KERNEL)
+                    fr_r = cv2.resize(fr_dil, (dw_sq, dh_sq), interpolation=cv2.INTER_NEAREST)
 
-                ox_c = max(0, -dx0_sq)
-                oy_c = max(0, -dy0_sq)
-                blk_c = blk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
-                wlk_c = wlk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
-                fr_c = fr_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+                    ox_c = max(0, -dx0_sq)
+                    oy_c = max(0, -dy0_sq)
+                    blk_c = blk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+                    wlk_c = wlk_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
+                    fr_c = fr_r[oy_c : oy_c + sh, ox_c : ox_c + sw] > 0
 
-                sub[blk_c] = (28, 20, 52)      # 벽·장애물 안쪽 (어두운 붉은/자주 톤)
-                sub[wlk_c] = (14, 14, 18)      # 안개가 걷힌 걸어갈 수 있는 통로 (깨끗한 어두운 바닥)
-                if not has_fog_channel:
-                    sub[fr_c] = (110, 255, 130)  # 안개 채널 없는 맵에서는 Flood-Fill 열린 경계선 하이라이트
+                    sub[blk_c] = (28, 20, 52)
+                    sub[wlk_c] = (14, 14, 18)
+                    if not has_fog_channel:
+                        sub[fr_c] = (110, 255, 130)
 
-        # 3) 연보라 벽·장애물 선 (SOLID WALL: BGR 225, 165, 180)
-        wall_alpha = np.clip(scaled_wall.astype(np.float32) / 140.0, 0.0, 1.0)
-        wall_m = wall_alpha > 0.05
-        if np.any(wall_m):
-            a = wall_alpha[wall_m]
-            img[wall_m, 0] = np.clip(img[wall_m, 0] * (1.0 - a) + 225.0 * a, 0, 255).astype(np.uint8)
-            img[wall_m, 1] = np.clip(img[wall_m, 1] * (1.0 - a) + 165.0 * a, 0, 255).astype(np.uint8)
-            img[wall_m, 2] = np.clip(img[wall_m, 2] * (1.0 - a) + 180.0 * a, 0, 255).astype(np.uint8)
+            wall_alpha = np.clip(scaled_wall.astype(np.float32) / 140.0, 0.0, 1.0)
+            wall_m = wall_alpha > 0.05
+            if np.any(wall_m):
+                a = wall_alpha[wall_m]
+                img[wall_m, 0] = np.clip(img[wall_m, 0] * (1.0 - a) + 225.0 * a, 0, 255).astype(np.uint8)
+                img[wall_m, 1] = np.clip(img[wall_m, 1] * (1.0 - a) + 165.0 * a, 0, 255).astype(np.uint8)
+                img[wall_m, 2] = np.clip(img[wall_m, 2] * (1.0 - a) + 180.0 * a, 0, 255).astype(np.uint8)
 
-        # 4) 밝은 형광 하늘색 미탐색 안개 경계선 (FOG OF WAR EDGE: BGR 255, 235, 45)
-        fog_alpha = np.clip(scaled_fog.astype(np.float32) / 130.0, 0.0, 1.0)
-        fog_m = fog_alpha > 0.05
-        if np.any(fog_m):
-            a = fog_alpha[fog_m]
-            img[fog_m, 0] = np.clip(img[fog_m, 0] * (1.0 - a) + 255.0 * a, 0, 255).astype(np.uint8)
-            img[fog_m, 1] = np.clip(img[fog_m, 1] * (1.0 - a) + 235.0 * a, 0, 255).astype(np.uint8)
-            img[fog_m, 2] = np.clip(img[fog_m, 2] * (1.0 - a) + 45.0 * a, 0, 255).astype(np.uint8)
+            fog_alpha = np.clip(scaled_fog.astype(np.float32) / 130.0, 0.0, 1.0)
+            fog_m = fog_alpha > 0.05
+            if np.any(fog_m):
+                a = fog_alpha[fog_m]
+                img[fog_m, 0] = np.clip(img[fog_m, 0] * (1.0 - a) + 255.0 * a, 0, 255).astype(np.uint8)
+                img[fog_m, 1] = np.clip(img[fog_m, 1] * (1.0 - a) + 235.0 * a, 0, 255).astype(np.uint8)
+                img[fog_m, 2] = np.clip(img[fog_m, 2] * (1.0 - a) + 45.0 * a, 0, 255).astype(np.uint8)
 
         scale_pt = float(out_size) / float(span)
 
