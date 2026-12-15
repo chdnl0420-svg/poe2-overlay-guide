@@ -1939,7 +1939,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if not self.gem_cutting_overlay.isVisible():
                 self.gem_cutting_overlay.show()
             # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
-            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h)
+            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h, bounds_rect=crect)
             self.gem_cutting_overlay.update()
             self._skill_links_miss_streak = 0
             if self.skill_links_overlay.isVisible():

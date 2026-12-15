@@ -329,6 +329,55 @@ class TestGemCuttingOverlay(unittest.TestCase):
             ov.close()
             app.processEvents()
 
+    def test_support_mode_places_side_card_outside_panel_without_overlap(self) -> None:
+        """보조 젬 모드(support)에서는 추천 가이드가 젬 가공 창 오른쪽 바깥(>= panel_right + 10)에 배치되어 목록을 가리지 않아야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        ov = GemCuttingOverlay()
+        try:
+            ov.set_level(24)
+            ov.set_mode("support")
+            ov.show()
+            # 1920x1080 게임 창 중앙(x=540..1380)에 젬 가공 창 배치 -> 오른쪽 바깥 공간 충분
+            panel_x, panel_y, panel_w, panel_h = 540, 120, 840, 820
+            ov.sync_to_panel_rect(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                bounds_rect=(0, 0, 1920, 1080),
+            )
+            ov.repaint()
+            rect = ov._last_target_rect
+            self.assertIsNotNone(rect)
+            ov_l, ov_t, ov_r, ov_b = rect
+            self.assertGreaterEqual(
+                ov_l,
+                panel_x + panel_w + 10,
+                f"보조 젬 추천 카드가 젬 가공 창 오른쪽 바깥에 배치되지 않음: overlay={rect}, panel_right={panel_x + panel_w}",
+            )
+            self.assertLessEqual(ov_r, 1920)
+
+            # 오른쪽 공간이 부족하면 왼쪽 바깥(ov_r <= panel_x - 10)으로 자동 폴백
+            ov.sync_to_panel_rect(
+                1050,
+                120,
+                840,
+                820,
+                bounds_rect=(0, 0, 1920, 1080),
+            )
+            rect_left = ov._last_target_rect
+            self.assertLessEqual(
+                rect_left[2],
+                1050 - 10,
+                f"우측 공간 부족 시 왼쪽 바깥 폴백 실패: overlay={rect_left}",
+            )
+        finally:
+            ov.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

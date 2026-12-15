@@ -129,15 +129,15 @@ class TestMinimapStitcher(unittest.TestCase):
 
         # Tab 지도 -> 코너 미니맵 전용 화면으로 전환 (중앙 비어 있고 우상단 미니맵만 존재)
         corner_frame = np.full((720, 1280, 3), 16, dtype=np.uint8)
-        # 기존 도화지 중앙 주변을 축소/확대해 우상단 미니맵 영역에 배치 (배율 차이 모사)
+        # 기존 도화지 중앙 주변을 축소/확대해 우상단 정사각형 코너 미니맵 영역(x=1107..1274, y=10..177)에 배치
         cx, cy = int(round(before_x)), int(round(before_y))
-        patch = stitcher.canvas[cy - 180 : cy + 180, cx - 180 : cx + 180]
-        mini_rgb = np.zeros((180, 260, 3), dtype=np.uint8)
-        resized_p = cv2.resize(patch, (220, 160), interpolation=cv2.INTER_AREA)
-        mini_rgb[10:170, 20:240, 0] = np.where(resized_p > 0, 220, 16)
-        mini_rgb[10:170, 20:240, 1] = np.where(resized_p > 0, 175, 16)
-        mini_rgb[10:170, 20:240, 2] = np.where(resized_p > 0, 65, 16)
-        corner_frame[20:200, 980:1240] = mini_rgb
+        patch = stitcher.canvas[cy - 240 : cy + 240, cx - 240 : cx + 240]
+        mini_rgb = np.full((160, 160, 3), 16, dtype=np.uint8)
+        resized_p = cv2.resize(patch, (140, 140), interpolation=cv2.INTER_AREA)
+        mini_rgb[10:150, 10:150, 0] = np.where(resized_p > 0, 220, 16)
+        mini_rgb[10:150, 10:150, 1] = np.where(resized_p > 0, 175, 16)
+        mini_rgb[10:150, 10:150, 2] = np.where(resized_p > 0, 65, 16)
+        corner_frame[14:174, 1110:1270] = mini_rgb
 
         dx, dy = stitcher.update(corner_frame, zone_name="그렐우드")
         # 전환 시 좌표가 폭주하지 않고(<= 45px) 코너 미니맵 모드로 매끄럽게 전환되어야 함
@@ -240,11 +240,11 @@ class TestMinimapStitcher(unittest.TestCase):
     def test_extract_map_outline_rejects_large_blue_blobs_and_keeps_thin_walls(self) -> None:
         """넓은 푸른 안개/번개 이펙트 덩어리는 제거하고 얇은 하늘색 지도 벽선만 추출해야 함."""
         frame = np.full((720, 1280, 3), 16, dtype=np.uint8)
-        # 1) 우상단 미니맵 영역에 넓은 푸른 번개/안개 덩어리(90x90) 배치
-        cv2.rectangle(frame, (990, 35), (1080, 125), (225, 180, 60), -1)
-        # 2) 우상단 미니맵 영역에 얇은(3px) 진짜 하늘색 벽선 배치
-        cv2.line(frame, (1110, 45), (1240, 45), (225, 180, 60), 3)
-        cv2.line(frame, (1240, 45), (1240, 175), (225, 180, 60), 3)
+        # 1) 우상단 코너 미니맵 영역(x=1107..1274, y=10..177) 좌측에 넓은 푸른 번개/안개 덩어리(60x60) 배치
+        cv2.rectangle(frame, (1122, 35), (1182, 95), (225, 180, 60), -1)
+        # 2) 우상단 코너 미니맵 영역 우측에 얇은(3px) 진짜 하늘색 벽선 배치
+        cv2.line(frame, (1205, 35), (1260, 35), (225, 180, 60), 3)
+        cv2.line(frame, (1260, 35), (1260, 155), (225, 180, 60), 3)
 
         mask, is_tab = extract_map_outline_mask(frame)
         self.assertFalse(is_tab)
@@ -353,14 +353,14 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertIsInstance(def_dir, Path)
         self.assertNotIn(Path(__file__).resolve().parent, def_dir.parents)
 
-        # 합성 미니맵 프레임(외부 스샷 파일 없어도 100% 결정적으로 동작)
+        # 합성 미니맵 프레임(외부 스샷 파일 없어도 100% 결정적으로 동작, 우상단 정사각형 x=1107..1274, y=10..177)
         frame_a = np.full((720, 1280, 3), 16, dtype=np.uint8)
-        cv2.line(frame_a, (1010, 40), (1220, 40), (225, 185, 55), 3)
-        cv2.line(frame_a, (1220, 40), (1220, 190), (225, 185, 55), 3)
-        cv2.line(frame_a, (1010, 40), (1010, 160), (225, 185, 55), 3)
+        cv2.line(frame_a, (1125, 35), (1255, 35), (225, 185, 55), 3)
+        cv2.line(frame_a, (1255, 35), (1255, 155), (225, 185, 55), 3)
+        cv2.line(frame_a, (1125, 35), (1125, 145), (225, 185, 55), 3)
 
         frame_b = np.full((720, 1280, 3), 16, dtype=np.uint8)
-        cv2.line(frame_b, (1030, 80), (1210, 170), (225, 185, 55), 3)
+        cv2.line(frame_b, (1135, 60), (1250, 150), (225, 185, 55), 3)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_dir = Path(tmpdir) / "stitched_maps"
@@ -792,6 +792,15 @@ class TestMinimapStitcher(unittest.TestCase):
             40,
             "show_trail=True 명시 시 초록 발자취 선이 그려져야 합니다",
         )
+
+    def test_corner_minimap_rect_is_height_based_square_excluding_forest_and_quest_text(self) -> None:
+        """와이드 1920x1080에서 우상단 코너 미니맵 크롭은 왼쪽 3D 숲과 하단 퀘스트 글자를 제외한 정사각형이어야 함."""
+        from minimap_stitcher import _corner_minimap_rect
+
+        mx0, my0, mx1, my1 = _corner_minimap_rect(1920, 1080)
+        self.assertGreaterEqual(mx0, 1620, f"왼쪽 3D 숲이 포함됨: mx0={mx0}")
+        self.assertLessEqual(my1, 275, f"하단 퀘스트 텍스트가 포함됨: my1={my1}")
+        self.assertLessEqual(abs((mx1 - mx0) - (my1 - my0)), 2, f"정사각형이 아님: {(mx1 - mx0)}x{(my1 - my0)}")
 
 
 if __name__ == "__main__":

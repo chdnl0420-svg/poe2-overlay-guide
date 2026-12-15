@@ -556,6 +556,7 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         self._items: List[Dict[str, Any]] = get_recommended_bow_gems(1)
         self._support_guides: List[Dict[str, Any]] = get_recommended_support_gems(1)
         self._pulse_phase: float = 0.0
+        self._last_target_rect: Optional[Tuple[int, int, int, int]] = None
 
         self._pulse_timer = QtCore.QTimer(self)
         self._pulse_timer.timeout.connect(self._tick_pulse)
@@ -580,6 +581,106 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             self._mode = norm
             self.update()
 
+    def _compute_support_layout(self, w: float) -> Dict[str, Any]:
+        """보조 젬 사이드 카드용 QFontMetrics.boundingRect 기반 겹침 0% 동적 레이아웃을 계산합니다."""
+        font_hdr = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.Bold)
+        font_sub = QtGui.QFont("Malgun Gothic", 8)
+        font_skill = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
+        font_sups = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.DemiBold)
+
+        fm_hdr = QtGui.QFontMetrics(font_hdr)
+        fm_sub = QtGui.QFontMetrics(font_sub)
+        fm_skill = QtGui.QFontMetrics(font_skill)
+        fm_sups = QtGui.QFontMetrics(font_sups)
+
+        wrap_flags = int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap)
+        inner_w = max(120, int(w - 28.0))
+
+        stage_txt = "초반 번개" if self._level <= 30 else "아이스샷"
+        title = f"💎 추천 보조 젬 · Lv.{self._level}"
+        title_h = max(20, fm_hdr.boundingRect(0, 0, inner_w, 160, wrap_flags, title).height() + 2)
+        title_rect = QtCore.QRectF(14.0, 12.0, float(inner_w), float(title_h))
+
+        sub = f"{stage_txt} 추천 세팅 (젬 가공 창 우측 안내)"
+        sub_h = max(16, fm_sub.boundingRect(0, 0, inner_w, 120, wrap_flags, sub).height() + 2)
+        sub_rect = QtCore.QRectF(14.0, title_rect.bottom() + 2.0, float(inner_w), float(sub_h))
+
+        div_y = sub_rect.bottom() + 8.0
+        y_cur = div_y + 10.0
+
+        box_w = max(120.0, w - 24.0)
+        text_w = max(100, int(box_w - 20.0))
+        row_layouts: List[Dict[str, Any]] = []
+        for g in self._support_guides:
+            skill_txt = f"▸ [{g['skill']}]"
+            sups_txt = " · ".join(str(s) for s in g.get("supports", []))
+            sk_h = max(18, fm_skill.boundingRect(0, 0, text_w, 160, wrap_flags, skill_txt).height() + 2)
+            sp_h = max(18, fm_sups.boundingRect(0, 0, text_w, 260, wrap_flags, sups_txt).height() + 2)
+            box_h = float(sk_h + sp_h + 18)
+            box_rect = QtCore.QRectF(12.0, y_cur, box_w, box_h)
+            sk_rect = QtCore.QRectF(box_rect.left() + 10.0, box_rect.top() + 7.0, float(text_w), float(sk_h))
+            sp_rect = QtCore.QRectF(box_rect.left() + 10.0, sk_rect.bottom() + 4.0, float(text_w), float(sp_h))
+            row_layouts.append(
+                {
+                    "box_rect": box_rect,
+                    "sk_rect": sk_rect,
+                    "sp_rect": sp_rect,
+                    "skill_txt": skill_txt,
+                    "sups_txt": sups_txt,
+                    "color": str(g.get("color", "#38BDF8")),
+                }
+            )
+            y_cur = box_rect.bottom() + 8.0
+
+        total_h = max(210.0, y_cur + 6.0)
+        return {
+            "total_h": total_h,
+            "title": title,
+            "title_rect": title_rect,
+            "sub": sub,
+            "sub_rect": sub_rect,
+            "div_y": div_y,
+            "rows": row_layouts,
+            "fonts": (font_hdr, font_sub, font_skill, font_sups),
+        }
+
+    def compute_support_side_rect(
+        self,
+        panel_x: int,
+        panel_y: int,
+        panel_w: int,
+        panel_h: int,
+        bounds_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Tuple[int, int, int, int]:
+        """보조 젬 가공 창을 단 1px도 가리지 않도록 오른쪽 바깥(+28px) -> 왼쪽 바깥 -> 우상단 여백 순으로 배치합니다."""
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        logical_w = 320.0
+        layout = self._compute_support_layout(logical_w)
+        logical_h = float(layout["total_h"])
+
+        card_w = int(round(logical_w * dpr))
+        card_h = int(round(logical_h * dpr))
+
+        gap = 28
+        right_x = panel_x + panel_w + gap
+        left_x = panel_x - card_w - gap
+        abs_y = panel_y + max(20, int(round(panel_h * 0.04)))
+
+        if bounds_rect is not None:
+            cl, ct, cr, cb = bounds_rect
+            if right_x + card_w + 10 <= cr:
+                abs_x = right_x
+            elif left_x >= cl + 8:
+                abs_x = left_x
+            else:
+                abs_x = max(cl + 8, cr - card_w - 12)
+                abs_y = ct + 12
+            abs_y = max(ct + 8, min(abs_y, max(ct + 8, cb - card_h - 12)))
+        else:
+            abs_x = right_x
+
+        return (int(abs_x), int(abs_y), int(card_w), int(card_h))
+
     def sync_to_panel_rect(
         self,
         panel_x: int,
@@ -587,12 +688,31 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         panel_w: int,
         panel_h: int,
         poe_rect: Optional[WindowRectInfo] = None,
+        bounds_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        """감지된 젬 그리드 패널 사각형(물리 픽셀)에 오버레이를 1:1 배치합니다."""
+        """감지된 젬 가공 창에 오버레이를 배치합니다.
+
+        - skill 모드: 젬 가공 패널 1:1 밀착(추천 스킬젬 카드 테두리 하이라이트)
+        - support 모드: 젬 가공 창 오른쪽 바깥(+28px) 사이드 카드(보조 젬 목록 가림 0%)
+        """
         if panel_w < 120 or panel_h < 120:
             return
-        abs_x = (poe_rect.left + panel_x) if poe_rect is not None else panel_x
-        abs_y = (poe_rect.top + panel_y) if poe_rect is not None else panel_y
+        base_x = (poe_rect.left + panel_x) if poe_rect is not None else panel_x
+        base_y = (poe_rect.top + panel_y) if poe_rect is not None else panel_y
+
+        if self._mode == "support":
+            eff_bounds = bounds_rect
+            if eff_bounds is None and poe_rect is not None:
+                eff_bounds = (poe_rect.left, poe_rect.top, poe_rect.right, poe_rect.bottom)
+            abs_x, abs_y, target_w, target_h = self.compute_support_side_rect(
+                int(base_x),
+                int(base_y),
+                int(panel_w),
+                int(panel_h),
+                bounds_rect=eff_bounds,
+            )
+        else:
+            abs_x, abs_y, target_w, target_h = int(base_x), int(base_y), int(panel_w), int(panel_h)
 
         hwnd = int(self.winId())
         set_window_click_through(hwnd, True)
@@ -600,10 +720,11 @@ class GemCuttingOverlay(QtWidgets.QWidget):
         set_exclude_from_capture(hwnd, True)
 
         cur = get_window_rect_physical(hwnd)
-        target = (int(abs_x), int(abs_y), int(abs_x + panel_w), int(abs_y + panel_h))
+        target = (int(abs_x), int(abs_y), int(abs_x + target_w), int(abs_y + target_h))
+        self._last_target_rect = target
         if cur != target:
-            if not set_window_rect_physical(hwnd, int(abs_x), int(abs_y), int(panel_w), int(panel_h)):
-                self.setGeometry(int(abs_x), int(abs_y), int(panel_w), int(panel_h))
+            if not set_window_rect_physical(hwnd, int(abs_x), int(abs_y), int(target_w), int(target_h)):
+                self.setGeometry(int(abs_x), int(abs_y), int(target_w), int(target_h))
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -659,40 +780,41 @@ class GemCuttingOverlay(QtWidgets.QWidget):
             painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge)
 
     def _paint_support_guide(self, painter: QtGui.QPainter, w: float, h: float) -> None:
-        """보조 젬 창 최상단 컴팩트 반투명 바(y: 0.8%~13.5%)에 추천 보조 젬 가이드를 표시합니다.
+        """젬 가공 창 바깥쪽에 겹침 0% 동적 줄바꿈 사이드 카드로 추천 보조 젬 가이드를 렌더링합니다."""
+        layout = self._compute_support_layout(w)
+        font_hdr, font_sub, font_skill, font_sups = layout["fonts"]
+        wrap_flags = int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap)
 
-        [모든 젬 / 유효한 모든 항목] 탭에서도 하단 7행 보조 젬 카드를 가리지 않도록
-        상단 탭 바 영역에 얇고 세련된 1~2줄 컴팩트 카드로 렌더링합니다.
-        """
-        pad_x = max(8.0, w * 0.025)
-        bar_h = min(104.0, max(76.0, h * 0.135))
-        panel_rect = QtCore.QRectF(pad_x, 6.0, w - pad_x * 2.0, bar_h)
+        bg_rect = QtCore.QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+        painter.setBrush(QtGui.QColor(9, 15, 25, 232))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.8))
+        painter.drawRoundedRect(bg_rect, 10.0, 10.0)
 
-        painter.setBrush(QtGui.QColor(9, 15, 25, 214))
-        painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 1.6))
-        painter.drawRoundedRect(panel_rect, 8.0, 8.0)
-
-        stage_txt = "초반 번개" if self._level <= 30 else "아이스샷"
-        title = f"💎 추천 보조 젬 (Lv.{self._level} · {stage_txt})"
-        font_hdr = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
         painter.setFont(font_hdr)
         painter.setPen(QtGui.QColor("#FFE28A"))
-        hdr_rect = QtCore.QRectF(panel_rect.left() + 12, panel_rect.top() + 5, panel_rect.width() - 24, 18)
-        painter.drawText(hdr_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, title)
+        painter.drawText(layout["title_rect"], wrap_flags, layout["title"])
 
-        font_row = QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold)
-        painter.setFont(font_row)
-        y_cur = hdr_rect.bottom() + 2.0
-        rows = self._support_guides[:3]
-        row_h = max(16.0, (panel_rect.bottom() - y_cur - 5.0) / max(1, len(rows)))
-        for g in rows:
-            skill_name = str(g["skill"])
-            sups = " · ".join(str(s) for s in g["supports"])
-            line_txt = f"▸ [{skill_name}] {sups}"
-            r_rect = QtCore.QRectF(panel_rect.left() + 12, y_cur, panel_rect.width() - 24, row_h)
-            painter.setPen(QtGui.QColor(g["color"]))
-            painter.drawText(r_rect, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, line_txt)
-            y_cur += row_h
+        painter.setFont(font_sub)
+        painter.setPen(QtGui.QColor("#94A3B8"))
+        painter.drawText(layout["sub_rect"], wrap_flags, layout["sub"])
+
+        div_y = float(layout["div_y"])
+        painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 85), 1.0))
+        painter.drawLine(QtCore.QPointF(14.0, div_y), QtCore.QPointF(w - 14.0, div_y))
+
+        for row in layout["rows"]:
+            accent = QtGui.QColor(row["color"])
+            painter.setBrush(QtGui.QColor(15, 23, 38, 215))
+            painter.setPen(QtGui.QPen(QtGui.QColor(accent.red(), accent.green(), accent.blue(), 150), 1.2))
+            painter.drawRoundedRect(row["box_rect"], 7.0, 7.0)
+
+            painter.setFont(font_skill)
+            painter.setPen(accent)
+            painter.drawText(row["sk_rect"], wrap_flags, row["skill_txt"])
+
+            painter.setFont(font_sups)
+            painter.setPen(QtGui.QColor("#E2E8F0"))
+            painter.drawText(row["sp_rect"], wrap_flags, row["sups_txt"])
 
 
 class SkillLinksOverlay(QtWidgets.QWidget):

@@ -234,15 +234,28 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
         w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
         return w_res, f_res, True
 
-    # 2) 우측 상단 작은 미니맵 추출
-    mx0, mx1 = int(w * 0.74), int(w * 0.99)
-    my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
+    # 2) 우측 상단 작은 미니맵 추출 (세로 높이 기준 정사각형 정밀 크롭)
+    mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
     corner_crop = bgr[my0:my1, mx0:mx1]
     cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
     w_res = _resize_and_denoise_mask(cw_raw, CORNER_MASK_SIZE)
     f_res = _resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE)
     w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
     return w_res, f_res, False
+
+
+def _corner_minimap_rect(w: int, h: int) -> Tuple[int, int, int, int]:
+    """POE2 우상단 코너 미니맵의 세로 높이(h) 기준 정사각형 영역 (mx0, my0, mx1, my1)을 반환합니다.
+
+    와이드 화면(16:9 / 2048x1080)에서도 왼쪽 3D 숲과 하단 퀘스트 텍스트를 잘라내지 않도록
+    가로 폭 비율 대신 세로 높이 비율(box = h * 0.232)로 정교하게 크롭합니다.
+    """
+    box = min(w, max(64, int(round(h * 0.232))))
+    mx1 = w - max(4, int(round(h * 0.008)))
+    mx0 = max(0, mx1 - box)
+    my0 = max(4, int(round(h * 0.014)))
+    my1 = min(h, my0 + box)
+    return mx0, my0, mx1, my1
 
 
 def extract_map_outline_mask(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, bool]:
@@ -264,8 +277,7 @@ def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np
     if w < 100 or h < 100:
         return None, None
 
-    mx0, mx1 = int(w * 0.74), int(w * 0.99)
-    my0, my1 = int(h * 0.02), max(int(h * 0.02) + 32, int(h * 0.30))
+    mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
     crop = bgr[my0:my1, mx0:mx1]
     if crop.size == 0:
         return None, None
