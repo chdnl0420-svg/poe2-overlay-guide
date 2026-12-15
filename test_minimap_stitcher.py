@@ -1279,22 +1279,30 @@ class TestMinimapStitcher(unittest.TestCase):
         cv2.line(room1, (40, 40), (140, 40), 255, 4)
         cv2.line(room1, (40, 40), (40, 150), 255, 4)
 
-        # 방 2: 우하단 전혀 다른 육각형/삼각형 벽 (wall_px >= 400, 방 1과 겹침 0%)
+        # 방 2: 우하단 전혀 다른 3중 원형/호 벽 (wall_px >= 400, 방 1의 직선 L자와 상관 0에 가까움)
         room2 = np.zeros((384, 384), dtype=np.uint8)
-        cv2.rectangle(room2, (200, 180), (330, 310), 255, 4)
-        cv2.line(room2, (200, 180), (330, 310), 255, 3)
+        cv2.circle(room2, (265, 255), 58, 255, 4)
+        cv2.circle(room2, (265, 255), 34, 255, 3)
+        cv2.circle(room2, (265, 255), 14, 255, 3)
 
         # 방 2에서 캐릭터가 (+16, -12) 이동 -> 미니맵 벽은 (-16, +12) 이동
         room2_moved = np.zeros((384, 384), dtype=np.uint8)
-        cv2.rectangle(room2_moved, (184, 192), (314, 322), 255, 4)
-        cv2.line(room2_moved, (184, 192), (314, 322), 255, 3)
+        cv2.circle(room2_moved, (249, 267), 58, 255, 4)
+        cv2.circle(room2_moved, (249, 267), 34, 255, 3)
+        cv2.circle(room2_moved, (249, 267), 14, 255, 3)
 
         with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room1, empty_fog, False)):
             st.update(dummy_bgr, "오검 마을")
 
-        # 새 방 프레임 4회 연속 입력 -> 4회째에 자동 리셋·재앵커!
+        # 새 방 프레임 3회 연속 입력 -> 먼저 Tab 재동기화 안내 플래그가 켜지고 기존 도화지 보존!
         with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2, empty_fog, False)):
-            for _ in range(4):
+            for _ in range(3):
+                st.update(dummy_bgr, "오검 마을")
+        self.assertTrue(st.needs_tab_recalibration, "3회 연속 위치 상실 시 needs_tab_recalibration=True여야 함")
+
+        # 총 20회 연속 상실 -> Tab을 안 눌렀을 때 최후 안전망으로 자동 리셋·재앵커!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2, empty_fog, False)):
+            for _ in range(17):
                 st.update(dummy_bgr, "오검 마을")
 
         # 재앵커 후 방 1의 옛 벽(좌상단)은 지워지고, 새 방 벽(우하단)만 깨끗하게 그려져 있어야 함
@@ -1385,6 +1393,112 @@ class TestMinimapStitcher(unittest.TestCase):
             lw, lf, l_tab = extract_map_wall_and_fog_masks(img)
             self.assertFalse(l_tab, "실제 저택 성벽 스샷에서 is_tab=True로 오탐됨")
             self.assertGreater(int((lw > 0).sum()), 200, f"저택 성벽 코너 벽 픽셀 부족: {int((lw > 0).sum())}")
+
+    def test_lost_3_frames_sets_needs_tab_recalibration_and_banner_sync(self) -> None:
+        """3회 연속 위치 상실 시 needs_tab_recalibration=True -> Tab 보정/reset 시 False, overlay_ui MapSyncAlertBanner 조건별 표시·숨김 검증."""
+        import os
+        import time
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        self.assertFalse(st.needs_tab_recalibration)
+        self.assertFalse(st.get_stats()["needs_tab_recalibration"])
+
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+
+        # 초기 방 벽
+        room1 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(room1, (60, 60), (260, 60), 255, 4)
+        cv2.line(room1, (60, 60), (60, 260), 255, 4)
+        cv2.circle(room1, (160, 160), 34, 255, 3)
+
+        # 전혀 다른 방 벽 (3회 연속 미정합 유도 — 3중 원형 패턴으로 room1과 상관 없음)
+        room2 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.circle(room2, (270, 270), 56, 255, 4)
+        cv2.circle(room2, (270, 270), 32, 255, 3)
+        cv2.circle(room2, (270, 270), 12, 255, 3)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room1, empty_fog, False)):
+            st.update(dummy_bgr, "오검 마을")
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2, empty_fog, False)):
+            for _ in range(3):
+                st.update(dummy_bgr, "오검 마을")
+
+        self.assertTrue(st.needs_tab_recalibration)
+        self.assertTrue(st.get_stats()["needs_tab_recalibration"])
+
+        # Tab 전체 지도로 재동기화 성공 시 needs_tab_recalibration=False + last_tab_recalibrated_ts 갱신
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room1, empty_fog, True)):
+            st.update(dummy_bgr, "오검 마을")
+        self.assertFalse(st.needs_tab_recalibration)
+        self.assertGreater(st.last_tab_recalibrated_ts, 0.0)
+
+        # 다시 3회 상실 후 reset() 시 즉시 False
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room2, empty_fog, False)):
+            for _ in range(3):
+                st.update(dummy_bgr, "오검 마을")
+        self.assertTrue(st.needs_tab_recalibration)
+        st.reset("오검 마을")
+        self.assertFalse(st.needs_tab_recalibration)
+
+        # overlay_ui MapSyncAlertBanner 표시/숨김 조건 검증
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from overlay_ui import MapSyncAlertBanner, Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            self.assertIsInstance(win.map_sync_banner, MapSyncAlertBanner)
+            win.guide_active = True
+            win.current_zone_name = "오검 마을"
+            win._ui_pause_minimap = False
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+
+            # 1) 사냥터 + POE2 활성 + needs_tab_recalibration=True -> [Tab] 알림 표시!
+            win.minimap_stitcher.needs_tab_recalibration = True
+            with patch.object(win, "_is_poe2_active_foreground", return_value=True):
+                win._sync_map_recalibration_banner()
+            self.assertTrue(win.map_sync_banner.isVisible())
+            self.assertIn("[Tab]", win.map_sync_banner.lbl_text.text())
+
+            # 2) 마을 진입 시 즉시 숨김
+            win.current_zone_name = "클리어펠 야영지"
+            with patch.object(win, "_is_poe2_active_foreground", return_value=True):
+                win._sync_map_recalibration_banner()
+            self.assertFalse(win.map_sync_banner.isVisible())
+
+            # 3) 사냥터 복귀 + POE2 비활성 -> 숨김
+            win.current_zone_name = "오검 마을"
+            with patch.object(win, "_is_poe2_active_foreground", return_value=False):
+                win._sync_map_recalibration_banner()
+            self.assertFalse(win.map_sync_banner.isVisible())
+
+            # 4) Tab 재동기화 완료 직후 (1.5초 이내) -> 초록 완료 문구 표시
+            win.minimap_stitcher.needs_tab_recalibration = False
+            win.minimap_stitcher.last_tab_recalibrated_ts = time.monotonic()
+            with patch.object(win, "_is_poe2_active_foreground", return_value=True):
+                win._sync_map_recalibration_banner()
+            self.assertTrue(win.map_sync_banner.isVisible())
+            self.assertIn("재동기화 완료", win.map_sync_banner.lbl_text.text())
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
 
 
 if __name__ == "__main__":

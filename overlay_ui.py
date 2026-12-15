@@ -80,6 +80,9 @@ from win_utils import (
     get_client_rect_physical,
     get_cursor_pos_physical,
     is_window_foreground,
+    set_exclude_from_capture,
+    set_window_click_through,
+    set_window_no_activate,
 )
 
 
@@ -610,6 +613,89 @@ class _NoWheelChangeFilter(QtCore.QObject):
         return super().eventFilter(obj, event)
 
 
+class MapSyncAlertBanner(QtWidgets.QWidget):
+    """매핑 기준점 상실 시 POE2 게임 화면 상단 중앙에 클릭-통과로 [Tab] 재동기화 안내를 띄우는 초경량 배너."""
+
+    TEXT_NEED_TAB = "🗺️ 지도 기준점을 놓쳤습니다 — [Tab] 키를 잠깐 눌렀다 떼면 위치가 재동기화됩니다"
+    TEXT_SYNCED = "✅ [Tab] 지도 위치 재동기화 완료!"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("POE2 지도 재동기화 안내")
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._mode: str = ""
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.card = QtWidgets.QFrame()
+        card_lay = QtWidgets.QHBoxLayout(self.card)
+        card_lay.setContentsMargins(16, 8, 16, 8)
+        self.lbl_text = QtWidgets.QLabel(self.TEXT_NEED_TAB)
+        self.lbl_text.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        card_lay.addWidget(self.lbl_text)
+        lay.addWidget(self.card)
+        self._apply_style("need_tab")
+
+    def _apply_style(self, mode: str) -> None:
+        if self._mode == mode:
+            return
+        self._mode = mode
+        if mode == "synced":
+            self.card.setStyleSheet(
+                "QFrame { background-color: rgba(10, 26, 20, 228); border: 1.8px solid #34D399; border-radius: 9px; }"
+            )
+            self.lbl_text.setStyleSheet(
+                "color: #A7F3D0; font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; background: transparent; border: none;"
+            )
+            self.lbl_text.setText(self.TEXT_SYNCED)
+        else:
+            self.card.setStyleSheet(
+                "QFrame { background-color: rgba(14, 18, 28, 228); border: 1.8px solid #E0B05C; border-radius: 9px; }"
+            )
+            self.lbl_text.setStyleSheet(
+                "color: #FDE68A; font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; background: transparent; border: none;"
+            )
+            self.lbl_text.setText(self.TEXT_NEED_TAB)
+        self.adjustSize()
+
+    def _place_top_center(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        self.adjustSize()
+        w = max(320, self.width())
+        h = max(34, self.height())
+        if poe_rect is not None and poe_rect.width >= 300:
+            x = int(poe_rect.left + (poe_rect.width - w) // 2)
+            y = int(poe_rect.top + 72)
+        else:
+            x, y = 400, 72
+        self.move(x, y)
+        try:
+            hwnd = int(self.winId())
+            set_window_no_activate(hwnd)
+            set_window_click_through(hwnd, True)
+            set_exclude_from_capture(hwnd, True)
+        except Exception:
+            pass
+
+    def show_need_tab(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        self._apply_style("need_tab")
+        if not self.isVisible():
+            self.show()
+        self._place_top_center(poe_rect)
+
+    def show_synced(self, poe_rect: Optional[WindowRectInfo]) -> None:
+        self._apply_style("synced")
+        if not self.isVisible():
+            self.show()
+        self._place_top_center(poe_rect)
+
+
 class Poe2OverlayWindow(QtWidgets.QWidget):
     """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
 
@@ -706,6 +792,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner.open_trade_requested.connect(self._open_trade_url)
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
+        self.map_sync_banner = MapSyncAlertBanner()
         self.gem_cutting_overlay = GemCuttingOverlay()
         self._gem_cutting_hit_streak: int = 0
         self._gem_cutting_miss_streak: int = 0
@@ -2150,6 +2237,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.skill_links_overlay.hide()
             if self.ai_direction_overlay.isVisible():
                 self.ai_direction_overlay.hide()
+            if self.map_sync_banner.isVisible():
+                self.map_sync_banner.hide()
             return
 
         crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
@@ -2316,6 +2405,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._ui_pause_minimap:
                 if self.ai_direction_overlay.isVisible():
                     self.ai_direction_overlay.hide()
+                if self.map_sync_banner.isVisible():
+                    self.map_sync_banner.hide()
                 return
 
         # 추가 캡처 비용 0: 사냥터(마을 제외) + 패시브·젬·스킬·메뉴 창 모두 닫힘 시 2D SLAM 누적 전체 지도 갱신
@@ -2326,6 +2417,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ):
             self.minimap_stitcher.update(bgr, self.current_zone_name)
             self._sync_live_target_arrow()
+        self._sync_map_recalibration_banner()
 
         # 추가 캡처 비용 0: 패시브·젬 가공·스킬 창이 모두 닫혀 있을 때 동일 프레임으로 NPC 대화 팝업 감지
         if (
@@ -2339,6 +2431,37 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.dubbing_api_key,
                 on_dialogue_ready=self.dubbing_engine.speak_dialogue,
             )
+
+    def _sync_map_recalibration_banner(self) -> None:
+        """매핑 기준점 상실 시 POE2 화면 상단 중앙에 [Tab] 안내 배너를 표시하고, 재동기화 완료 시 1.5초간 초록 완료 배너를 표시합니다."""
+        info = self._last_poe_rect
+        can_show = (
+            self.guide_active
+            and info is not None
+            and not info.is_minimized
+            and self._is_poe2_active_foreground()
+            and not self._ui_pause_minimap
+            and not self.passive_canvas.isVisible()
+            and not self.gem_cutting_overlay.isVisible()
+            and not self.skill_links_overlay.isVisible()
+            and not is_town_zone(self.current_zone_name)
+        )
+        if not can_show:
+            if self.map_sync_banner.isVisible():
+                self.map_sync_banner.hide()
+            return
+
+        if getattr(self.minimap_stitcher, "needs_tab_recalibration", False):
+            self.map_sync_banner.show_need_tab(info)
+            return
+
+        synced_ts = float(getattr(self.minimap_stitcher, "last_tab_recalibrated_ts", 0.0) or 0.0)
+        if synced_ts > 0.0 and (time.monotonic() - synced_ts) <= 1.5:
+            self.map_sync_banner.show_synced(info)
+            return
+
+        if self.map_sync_banner.isVisible():
+            self.map_sync_banner.hide()
 
     def _sync_status_pill(self) -> None:
         if (
@@ -2562,6 +2685,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ):
             if self.ai_direction_overlay.isVisible():
                 self.ai_direction_overlay.hide()
+            if self.map_sync_banner.isVisible():
+                self.map_sync_banner.hide()
             return
 
         crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
@@ -2623,6 +2748,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ):
             if self.ai_direction_overlay.isVisible():
                 self.ai_direction_overlay.hide()
+            if self.map_sync_banner.isVisible():
+                self.map_sync_banner.hide()
             return
 
         crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
@@ -3964,6 +4091,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner.close()
         self.tutorial_banner.close()
         self.status_pill.close()
+        self.map_sync_banner.close()
         self.gem_cutting_overlay.close()
         self.skill_links_overlay.close()
         self.ai_direction_overlay.close()
@@ -3984,6 +4112,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner.close()
         self.tutorial_banner.close()
         self.status_pill.close()
+        self.map_sync_banner.close()
         self.gem_cutting_overlay.close()
         self.skill_links_overlay.close()
         self.ai_direction_overlay.close()

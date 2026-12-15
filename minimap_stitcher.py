@@ -552,6 +552,8 @@ class MinimapStitcher:
         self._prev_f32: Optional[np.ndarray] = None
         self._prev_is_tab: Optional[bool] = None
         self._lost_streak: int = 0
+        self.needs_tab_recalibration: bool = False
+        self.last_tab_recalibrated_ts: float = 0.0
         self._hann_cache: dict[Tuple[int, int], np.ndarray] = {}
         self._mode_scale: Dict[bool, float] = {True: 1.0, False: 1.0}
         self._target_dir: str = "NONE"
@@ -811,6 +813,7 @@ class MinimapStitcher:
             self._prev_f32 = None
             self._prev_is_tab = None
             self._lost_streak = 0
+            self.needs_tab_recalibration = False
             return True
         except Exception:
             return False
@@ -845,6 +848,7 @@ class MinimapStitcher:
         self._prev_f32 = None
         self._prev_is_tab = None
         self._lost_streak = 0
+        self.needs_tab_recalibration = False
         self._mode_scale = {True: 1.0, False: 1.0}
         self._target_dir = "NONE"
         self._target_conf = 0.0
@@ -1547,6 +1551,7 @@ class MinimapStitcher:
             "portal_count": len(self.portals),
             "target_dir": self._target_dir,
             "target_conf": self._target_conf,
+            "needs_tab_recalibration": bool(self.needs_tab_recalibration),
         }
 
     def _record_portals_from_frame(
@@ -2143,6 +2148,8 @@ class MinimapStitcher:
         self.player_offset_x = 0.0
         self.player_offset_y = 0.0
         self._lost_streak = 0
+        self.needs_tab_recalibration = False
+        self.last_tab_recalibrated_ts = time.monotonic()
         self._prev_is_tab = False
         px_w, py_w = self.get_player_world_pos()
         if math.hypot(actual_dx, actual_dy) >= 0.5:
@@ -2240,6 +2247,7 @@ class MinimapStitcher:
                 self.pos_x = new_x
                 self.pos_y = new_y
                 self._lost_streak = 0
+                self.needs_tab_recalibration = False
                 self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=False)
                 self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
                 if can_paste_corner_mosaic:
@@ -2262,16 +2270,22 @@ class MinimapStitcher:
         dist = math.hypot(dx, dy)
 
         # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px + 저신뢰 계단 겹침 방지(response >= 0.22)
-        # 코너 미니맵에서 _localize_near_pos(±64px)가 이미 실패했고 phaseCorrelate가 정지(dist<0.5)로 오인한 경우에도 위치 상실로 간주!
-        corner_lost_stationary = (not is_tab) and (dist < 0.5) and (int((wall_mask > 0).sum()) >= 400)
-        if response < 0.22 or dist > 180.0 or corner_lost_stationary:
+        # 코너 미니맵에서 1순위 _localize_near_pos(±64px)가 이미 실패했다면, 정지 오인(dist<0.5) 또는 저신뢰(response<0.42)·장거리(dist>64)도 위치 상실로 간주!
+        corner_lost = (not is_tab) and (
+            (dist < 0.5 and int((wall_mask > 0).sum()) >= 400)
+            or response < 0.42
+            or dist > 64.0
+        )
+        if response < 0.22 or dist > 180.0 or corner_lost:
             reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.42)
             if reloc is None:
                 self._lost_streak += 1
-                if (not is_tab) and self._lost_streak >= 4 and int((wall_mask > 0).sum()) >= 400:
+                if self._lost_streak >= 3:
+                    self.needs_tab_recalibration = True
+                if (not is_tab) and self._lost_streak >= 20 and int((wall_mask > 0).sum()) >= 400:
                     reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
                     if reloc is None:
-                        # 4프레임(약 1.2초) 이상 연속 위치 상실 + 새 방 벽 충분 -> 옛 방 먹통 대신 새 방으로 자동 리셋·재앵커!
+                        # 20프레임(약 6초) 이상 Tab 보정 없이 완전 위치 상실 -> 최후 안전망으로 새 방 자동 리셋·재앵커!
                         keep_zone = self.zone_name
                         keep_inst = self.instance_key
                         self.reset(keep_zone)
@@ -2279,6 +2293,7 @@ class MinimapStitcher:
                         self._prev_f32 = curr_f32
                         self._prev_is_tab = is_tab
                         self._lost_streak = 0
+                        self.needs_tab_recalibration = False
                         self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
                         self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
                         if can_paste_corner_mosaic:
@@ -2292,7 +2307,7 @@ class MinimapStitcher:
                 elif self._lost_streak >= 3:
                     reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
                     if reloc is None:
-                        # 미탐색 영역 워프 3회 연속 시 기준 프레임 선행 재동기화 (4회차 완전 상실 시 위 새 방 재앵커로 전환)
+                        # 미탐색 영역 워프 3회 연속 시 Tab 재동기화 안내 플래그 유지 + 기준 프레임 선행 재동기화
                         self._prev_f32 = curr_f32
                         return (0.0, 0.0)
             if reloc is not None:
@@ -2307,6 +2322,7 @@ class MinimapStitcher:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                 self._prev_f32 = curr_f32
                 self._lost_streak = 0
+                self.needs_tab_recalibration = False
                 self.trail.append((self.pos_x, self.pos_y))
                 self._mark_visited(self.pos_x, self.pos_y)
                 if len(self.trail) > 2000:
@@ -2315,6 +2331,7 @@ class MinimapStitcher:
                 return (actual_dx, actual_dy)
             return (0.0, 0.0)
         self._lost_streak = 0
+        self.needs_tab_recalibration = False
         if dist < 0.5:
             self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
