@@ -27,10 +27,12 @@ from equipped_compare import (
 )
 from ai_direction_guide import (
     DIRECTION_KO_LABELS,
+    JEV_DEFAULT_BUDGET_USD,
     AiDirectionEngine,
     AiDirectionOverlay,
     DirectionResult,
     clamp_interval_sec,
+    format_jev_budget_summary,
     is_town_zone,
     resolve_typesafe_api_key,
 )
@@ -570,6 +572,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_nav_enabled: bool = bool(self.user_state.get("ai_nav_enabled", default_ai_nav))
         self.ai_nav_interval_sec: int = clamp_interval_sec(self.user_state.get("ai_nav_interval_sec", 30))
         self.typesafe_api_key: str = str(self.user_state.get("typesafe_api_key", "") or "")
+        self.jev_budget_usd: float = float(self.user_state.get("jev_budget_usd", JEV_DEFAULT_BUDGET_USD) or JEV_DEFAULT_BUDGET_USD)
+        self.jev_spent_usd: float = float(self.user_state.get("jev_spent_usd", 0.0) or 0.0)
+        self.jev_call_count: int = int(self.user_state.get("jev_call_count", 0) or 0)
+        self._jev_session_spent_usd: float = 0.0
+        self._jev_last_call_usd: float = 0.0
         self.auto_update_enabled: bool = bool(self.user_state.get("auto_update_enabled", True))
         self._update_downloading: bool = False
         self._update_auto_silent: bool = False
@@ -1021,10 +1028,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             cnav.addWidget(self.txt_typesafe_api_key)
 
         self.lbl_ai_nav_status = QtWidgets.QLabel(
-            f"사냥터에서 {self.ai_nav_interval_sec}초마다 미니맵·화면을 분석해 8방향 화살표를 표시합니다."
+            f"사냥터에서 {self.ai_nav_interval_sec}초마다 누적 매핑 지도를 분석해 8방향 화살표를 표시합니다."
         )
         self.lbl_ai_nav_status.setProperty("class", "Muted")
         cnav.addWidget(self.lbl_ai_nav_status)
+
+        self.lbl_ai_nav_cost = QtWidgets.QLabel("")
+        self.lbl_ai_nav_cost.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+        cnav.addWidget(self.lbl_ai_nav_cost)
+        self._refresh_jev_cost_label()
 
         # 실시간 누적 전체 지도 미리보기 (클릭 시 720x720 큰 화면 확대) + 상태 요약 + 초기화 버튼
         map_row = QtWidgets.QHBoxLayout()
@@ -2104,8 +2116,23 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
         if hasattr(self, "ai_nav_timer"):
             self.ai_nav_timer.setInterval(self.ai_nav_interval_sec * 1000)
+        self._refresh_jev_cost_label()
         if not self.ai_nav_enabled and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
+
+    def _refresh_jev_cost_label(self) -> None:
+        if not hasattr(self, "lbl_ai_nav_cost"):
+            return
+        self.lbl_ai_nav_cost.setText(
+            format_jev_budget_summary(
+                budget_usd=self.jev_budget_usd,
+                total_spent_usd=self.jev_spent_usd,
+                interval_sec=self.ai_nav_interval_sec,
+                call_count=self.jev_call_count,
+                last_call_usd=self._jev_last_call_usd,
+                session_spent_usd=self._jev_session_spent_usd,
+            )
+        )
 
     def _on_ai_direction_status_changed(self, message: str) -> None:
         if not hasattr(self, "lbl_ai_nav_status"):
@@ -2121,6 +2148,18 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _on_ai_direction_result(self, result: Any) -> None:
         if not isinstance(result, DirectionResult):
             return
+        # Jev 호출 비용(방금 1회 · 이번 실행 · 누적 · 남은 잔액 · 예상 시간) 갱신 및 영구 저장
+        if result.provider == "jev" or float(getattr(result, "cost_usd", 0.0) or 0.0) > 0.0:
+            call_cost = max(0.0, float(getattr(result, "cost_usd", 0.0) or 0.0))
+            self._jev_last_call_usd = call_cost
+            self._jev_session_spent_usd += call_cost
+            self.jev_spent_usd += call_cost
+            self.jev_call_count += 1
+            self.user_state["jev_budget_usd"] = self.jev_budget_usd
+            self.user_state["jev_spent_usd"] = self.jev_spent_usd
+            self.user_state["jev_call_count"] = self.jev_call_count
+            save_user_state(self.user_state)
+            self._refresh_jev_cost_label()
         # 누적 지도 위 예측 목적지 마커(◎)를 즉시 갱신
         self.minimap_stitcher.set_predicted_direction(result.direction, result.confidence)
         self._refresh_stitched_map_preview()

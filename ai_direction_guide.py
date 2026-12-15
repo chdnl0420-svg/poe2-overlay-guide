@@ -53,6 +53,11 @@ MAX_INTERVAL_SEC = 120
 MIN_DISPLAY_CONFIDENCE = 0.45
 MINIMAP_MOTION_THRESHOLD = 3.5
 
+JEV_INPUT_USD_PER_1M_TOKENS = 0.042
+JEV_DEFAULT_BUDGET_USD = 18.0
+JEV_EST_TOKENS_STITCHED = 1000
+JEV_EST_TOKENS_DUAL = 1800
+
 VALID_DIRECTIONS: Tuple[str, ...] = ("N", "NE", "E", "SE", "S", "SW", "W", "NW", "NONE")
 
 DIRECTION_KO_LABELS: Dict[str, str] = {
@@ -124,6 +129,50 @@ class DirectionResult:
     confidence: float  # 0.0 ~ 1.0
     reason: str = ""
     provider: str = "jev"  # "jev" | "gemini"
+    input_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+def estimate_jev_remaining_hours(
+    budget_usd: float,
+    spent_usd: float,
+    interval_sec: float,
+    call_count: int = 0,
+) -> float:
+    """현재 예산·누적 사용액·호출 주기 기준으로 남은 Jev 사용 가능 시간(시간 단위)을 계산합니다."""
+    remaining = max(0.0, float(budget_usd or 0.0) - max(0.0, float(spent_usd or 0.0)))
+    if remaining <= 0.0:
+        return 0.0
+    if call_count > 0 and float(spent_usd or 0.0) > 0.0:
+        avg_cost = float(spent_usd) / float(call_count)
+    else:
+        avg_cost = JEV_EST_TOKENS_STITCHED * JEV_INPUT_USD_PER_1M_TOKENS / 1_000_000.0
+    calls_per_hour = 3600.0 / max(5.0, float(interval_sec or DEFAULT_INTERVAL_SEC))
+    return remaining / max(1e-12, avg_cost * calls_per_hour)
+
+
+def format_jev_budget_summary(
+    budget_usd: float,
+    total_spent_usd: float,
+    interval_sec: float,
+    call_count: int = 0,
+    last_call_usd: float = 0.0,
+    session_spent_usd: float = 0.0,
+) -> str:
+    """대시보드 상태 줄에 표시할 Jev 4항목(방금 1회 · 이번 실행 · 남은 잔액 · 예상 사용 가능 시간)을 포맷합니다."""
+    total_spent = max(0.0, float(total_spent_usd or 0.0))
+    last_call = max(0.0, float(last_call_usd or 0.0))
+    session_spent = max(0.0, float(session_spent_usd or 0.0))
+    remaining = max(0.0, float(budget_usd or 0.0) - total_spent)
+    hours = estimate_jev_remaining_hours(budget_usd, total_spent, interval_sec, call_count=call_count)
+    if hours >= 100.0:
+        hours_str = f"약 {int(round(hours)):,}시간"
+    else:
+        hours_str = f"약 {hours:.1f}시간"
+    return (
+        f"💰 방금 ${last_call:.5f} · 이번 실행 ${session_spent:.4f} "
+        f"· 남은 ${remaining:.4f} · {hours_str}"
+    )
 
 
 def clamp_interval_sec(value: Any) -> int:
@@ -194,17 +243,36 @@ def compute_minimap_motion(
 
 
 def prepare_nav_images(
-    bgr: np.ndarray,
+    bgr: Optional[np.ndarray],
     stitched_map_bgr: Optional[np.ndarray] = None,
 ) -> Tuple[str, str]:
-    """POE2 전체 화면(768w Q75)과 누적 전체 지도(512x512 Q85, 없으면 우상단 미니맵 크롭 384x384)를 base64 JPEG 2장으로 인코딩합니다."""
+    """누적 전체 지도(512x512 Q85 단독) 또는 폴백용 POE2 전체 화면(768w Q75)+우상단 미니맵(384x384)을 base64 JPEG로 인코딩합니다."""
+    has_valid_stitched = (
+        stitched_map_bgr is not None
+        and isinstance(stitched_map_bgr, np.ndarray)
+        and stitched_map_bgr.ndim == 3
+        and stitched_map_bgr.shape[0] >= 64
+        and stitched_map_bgr.shape[1] >= 64
+    )
+
+    if has_valid_stitched:
+        # 누적 매핑 지도가 있으면 게임 전체 화면 인코딩을 건너뛰어 CPU/메모리·전송량 절약
+        if stitched_map_bgr.shape[0] != 512 or stitched_map_bgr.shape[1] != 512:
+            minimap = cv2.resize(stitched_map_bgr, (512, 512), interpolation=cv2.INTER_AREA)
+        else:
+            minimap = stitched_map_bgr
+        ok2, buf2 = cv2.imencode(".jpg", minimap, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok2:
+            raise RuntimeError("누적 지도 JPEG 인코딩 실패")
+        return "", base64.b64encode(buf2.tobytes()).decode("ascii")
+
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         raise ValueError("유효한 BGR 이미지가 아닙니다.")
     h, w = bgr.shape[:2]
     if w < 100 or h < 100:
         raise ValueError("이미지 크기가 너무 작습니다.")
 
-    # 1) 전체 화면 768w 축소 (JPEG Q75, Jev 최소 치수 보장: 세로 >= 320px)
+    # 1) 폴백 모드: 전체 화면 768w 축소 (JPEG Q75, Jev 최소 치수 보장: 세로 >= 320px)
     if w > 768:
         scale = 768.0 / float(w)
         sh = max(320, int(round(h * scale)))
@@ -223,23 +291,11 @@ def prepare_nav_images(
         raise RuntimeError("전체 화면 JPEG 인코딩 실패")
     screen_b64 = base64.b64encode(buf1.tobytes()).decode("ascii")
 
-    # 2) 누적 전체 지도(stitched_map_bgr)가 있으면 512x512 JPEG Q85로 사용, 없으면 우상단 미니맵 크롭(384x384)
-    if (
-        stitched_map_bgr is not None
-        and isinstance(stitched_map_bgr, np.ndarray)
-        and stitched_map_bgr.ndim == 3
-        and stitched_map_bgr.shape[0] >= 64
-        and stitched_map_bgr.shape[1] >= 64
-    ):
-        if stitched_map_bgr.shape[0] != 512 or stitched_map_bgr.shape[1] != 512:
-            minimap = cv2.resize(stitched_map_bgr, (512, 512), interpolation=cv2.INTER_AREA)
-        else:
-            minimap = stitched_map_bgr
-    else:
-        mx0 = int(w * 0.72)
-        my1 = max(32, int(h * 0.32))
-        minimap = bgr[0:my1, mx0:w]
-        minimap = cv2.resize(minimap, (384, 384), interpolation=cv2.INTER_CUBIC)
+    # 2) 폴백 모드: 우상단 미니맵 크롭(384x384)
+    mx0 = int(w * 0.72)
+    my1 = max(32, int(h * 0.32))
+    minimap = bgr[0:my1, mx0:w]
+    minimap = cv2.resize(minimap, (384, 384), interpolation=cv2.INTER_CUBIC)
 
     ok2, buf2 = cv2.imencode(".jpg", minimap, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     if not ok2:
@@ -265,22 +321,34 @@ def query_jev_direction(
 
     state_obj: Dict[str, Any] = {
         "zone_name": zone_name or "알 수 없는 구역",
-        "screen_image": "poe2-screen",
         "minimap_image": "poe2-minimap",
     }
+    if not has_stitched_map:
+        state_obj["screen_image"] = "poe2-screen"
     if (active_quest or "").strip():
         state_obj["active_quest"] = active_quest.strip()
 
     if has_stitched_map:
         dir_instructions = (
-            "Inspect `screen_image` and the accumulated stitched full map `minimap_image` from Path of Exile 2 "
+            "Inspect ONLY the single accumulated stitched full map `minimap_image` from Path of Exile 2 "
             "(current area: `zone_name`, current objective: `active_quest` if provided). "
-            "In `minimap_image`: cyan lines = map walls/boundaries, green line = already-explored player trail, "
+            "Legend in `minimap_image`: cyan lines = map wall outlines/boundaries, "
+            "green line = already-explored player trail, "
             "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
             "Avoid backtracking along the green trail, and choose the single best 8-way compass direction "
-            "from the current crosshair toward an open unexplored gap in the cyan walls, quest marker, or zone exit. "
-            "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
+            "from the current crosshair toward an open unexplored corridor/gap in the cyan walls or quest direction. "
+            "Choose NONE only if the map is nearly empty or no clear open path exists."
         )
+        reason_instructions = (
+            "What is the primary map cue in `minimap_image` supporting the best movement direction?"
+        )
+        assets_obj: Dict[str, Any] = {
+            "poe2-minimap": {
+                "type": "image",
+                "format": "jpeg",
+                "data_base64": minimap_jpg_b64,
+            },
+        }
     else:
         dir_instructions = (
             "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
@@ -289,11 +357,11 @@ def query_jev_direction(
             "the active quest objective, quest marker, zone exit, or unexplored corridor. "
             "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
         )
-
-    payload: Dict[str, Any] = {
-        "model": TYPESAFE_DEFAULT_MODEL,
-        "state": state_obj,
-        "assets": {
+        reason_instructions = (
+            "What is the primary visual cue in `minimap_image` and `screen_image` supporting "
+            "the best movement direction?"
+        )
+        assets_obj = {
             "poe2-screen": {
                 "type": "image",
                 "format": "jpeg",
@@ -304,13 +372,18 @@ def query_jev_direction(
                 "format": "jpeg",
                 "data_base64": minimap_jpg_b64,
             },
-        },
+        }
+
+    payload: Dict[str, Any] = {
+        "model": TYPESAFE_DEFAULT_MODEL,
+        "state": state_obj,
+        "assets": assets_obj,
         "questions": {
             "best_direction": {
                 "type": "choice",
                 "instructions": dir_instructions,
                 "criteria": {
-                    "N": "North (straight up on screen/minimap)",
+                    "N": "North (straight up on map)",
                     "NE": "Northeast (up-right)",
                     "E": "East (straight right)",
                     "SE": "Southeast (down-right)",
@@ -318,15 +391,12 @@ def query_jev_direction(
                     "SW": "Southwest (down-left)",
                     "W": "West (straight left)",
                     "NW": "Northwest (up-left)",
-                    "NONE": "Menu, loading screen, town UI, or unclear direction",
+                    "NONE": "Empty/unclear map, menu, loading screen, or town UI",
                 },
             },
             "reason_category": {
                 "type": "choice",
-                "instructions": (
-                    "What is the primary visual cue in `minimap_image` and `screen_image` supporting "
-                    "the best movement direction?"
-                ),
+                "instructions": reason_instructions,
                 "criteria": {
                     "quest_marker": "Quest icon or yellow/orange objective marker on the minimap",
                     "zone_exit": "Zone transition, doorway, bridge, or area exit path",
@@ -363,11 +433,36 @@ def query_jev_direction(
     reason_key = str(reason_ans.get("choice") or "none").strip().lower()
     reason = JEV_REASON_KO_MAP.get(reason_key, "")
 
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    raw_tokens = (
+        usage.get("input_tokens")
+        or usage.get("prompt_tokens")
+        or usage.get("total_tokens")
+    )
+    try:
+        input_tokens = int(raw_tokens) if raw_tokens is not None else 0
+    except (TypeError, ValueError):
+        input_tokens = 0
+    if input_tokens <= 0:
+        input_tokens = JEV_EST_TOKENS_STITCHED if has_stitched_map else JEV_EST_TOKENS_DUAL
+
+    raw_cost = data.get("cost_usd")
+    if raw_cost is None and isinstance(usage, dict):
+        raw_cost = usage.get("cost_usd")
+    try:
+        cost_usd = float(raw_cost) if raw_cost is not None else -1.0
+    except (TypeError, ValueError):
+        cost_usd = -1.0
+    if cost_usd < 0.0:
+        cost_usd = float(input_tokens) * JEV_INPUT_USD_PER_1M_TOKENS / 1_000_000.0
+
     return DirectionResult(
         direction=direction,
         confidence=confidence,
         reason=reason,
         provider="jev",
+        input_tokens=input_tokens,
+        cost_usd=cost_usd,
     )
 
 
@@ -388,13 +483,16 @@ def query_gemini_vision_direction(
     quest_clause = f" 현재 진행 중인 퀘스트: {active_quest.strip()}." if (active_quest or "").strip() else ""
     if has_stitched_map:
         prompt = (
-            f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면(1번째 이미지)과 "
-            f"지금까지 탐험하며 이어 붙인 전체 지도(2번째 이미지)입니다.{quest_clause} "
-            "2번째 지도에서 하늘색 선=벽, 초록 선=이미 지나온 발자취, 빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위입니다. "
-            "이미 가본 초록 발자취는 피하고, 현재 위치에서 하늘색 벽이 끊겨 열려 있는 미탐색 출구·퀘스트 방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
-            "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
+            f"Path of Exile 2 현재 구역({zone_name or '미상'})에서 지금까지 탐험하며 이어 붙인 누적 매핑 지도 1장입니다.{quest_clause} "
+            "지도 범례: 하늘색 선=벽 윤곽선, 초록 선=이미 지나온 발자취, 빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
+            "이미 가본 초록 발자취는 피하고, 현재 위치에서 하늘색 벽이 끊겨 열려 있는 미탐색 통로·퀘스트 방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르세요. "
+            "지도가 거의 비어 있거나 열린 방향을 알 수 없을 때만 NONE을 반환하세요. "
             "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
         )
+        parts: list[Dict[str, Any]] = [
+            {"text": prompt},
+            {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
+        ]
     else:
         prompt = (
             f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다.{quest_clause} "
@@ -402,15 +500,16 @@ def query_gemini_vision_direction(
             "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
             "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
         )
+        parts = [
+            {"text": prompt},
+            {"inline_data": {"mime_type": "image/jpeg", "data": screen_jpg_b64}},
+            {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
+        ]
 
     payload: Dict[str, Any] = {
         "contents": [
             {
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": screen_jpg_b64}},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
-                ]
+                "parts": parts,
             }
         ],
         "generationConfig": {

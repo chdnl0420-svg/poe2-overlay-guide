@@ -14,6 +14,10 @@ from PySide6 import QtWidgets
 
 from ai_direction_guide import (
     DEFAULT_INTERVAL_SEC,
+    JEV_DEFAULT_BUDGET_USD,
+    JEV_EST_TOKENS_DUAL,
+    JEV_EST_TOKENS_STITCHED,
+    JEV_INPUT_USD_PER_1M_TOKENS,
     MAX_INTERVAL_SEC,
     MIN_INTERVAL_SEC,
     MINIMAP_MOTION_THRESHOLD,
@@ -23,7 +27,9 @@ from ai_direction_guide import (
     DirectionResult,
     clamp_interval_sec,
     compute_minimap_motion,
+    estimate_jev_remaining_hours,
     extract_minimap_thumb,
+    format_jev_budget_summary,
     prepare_nav_images,
     query_gemini_vision_direction,
     query_jev_direction,
@@ -234,7 +240,8 @@ class TestAiDirectionGuide(unittest.TestCase):
         stitched = np.zeros((512, 512, 3), dtype=np.uint8)
         stitched[100:200, 100:200] = (248, 189, 56)  # cyan wall
 
-        _, map_b64 = prepare_nav_images(bgr, stitched_map_bgr=stitched)
+        screen_b64, map_b64 = prepare_nav_images(bgr, stitched_map_bgr=stitched)
+        self.assertEqual(screen_b64, "", "누적 지도가 있으면 전체 화면 JPEG 인코딩을 생략해야 합니다")
         raw_bytes = base64.b64decode(map_b64)
         dec = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertIsNotNone(dec)
@@ -267,12 +274,182 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
 
         self.assertEqual(len(captured_bodies), 1)
-        instr = captured_bodies[0]["questions"]["best_direction"]["instructions"]
+        body = captured_bodies[0]
+        self.assertEqual(set(body["assets"].keys()), {"poe2-minimap"}, "누적 지도 사용 시 poe2-screen 없이 poe2-minimap 1장만 전송해야 합니다")
+        self.assertNotIn("screen_image", body["state"])
+        instr = body["questions"]["best_direction"]["instructions"]
+        self.assertNotIn("screen_image", instr)
         self.assertIn("cyan lines", instr)
         self.assertIn("green line", instr)
         self.assertIn("crosshair", instr)
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].direction, "E")
+
+    def test_stitched_map_bgr_sent_to_gemini_excludes_screen_image(self) -> None:
+        """누적 전체 지도(has_stitched_map=True) 사용 시 Gemini 요청 parts에는 지도 이미지 1장만 포함되어야 함."""
+        captured_bodies = []
+
+        def _fake_urlopen(req, timeout=20.0):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "direction": "SE",
+                                                "confidence": 0.91,
+                                                "reason": "남동쪽 열린 통로",
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = query_gemini_vision_direction(
+                "",
+                "MAP_ONLY_B64",
+                "그렐우드",
+                api_key="gem-secret-key",
+                has_stitched_map=True,
+            )
+
+        self.assertEqual(len(captured_bodies), 1)
+        parts = captured_bodies[0]["contents"][0]["parts"]
+        img_parts = [p for p in parts if "inline_data" in p]
+        self.assertEqual(len(img_parts), 1, "누적 지도 단독 모드에서는 이미지가 1장만 전송되어야 합니다")
+        self.assertEqual(img_parts[0]["inline_data"]["data"], "MAP_ONLY_B64")
+        prompt_text = parts[0]["text"]
+        self.assertIn("하늘색", prompt_text)
+        self.assertNotIn("전체 화면", prompt_text)
+        self.assertEqual(res.direction, "SE")
+        self.assertEqual(res.provider, "gemini")
+
+    def test_jev_cost_calculation_and_budget_summary(self) -> None:
+        """Jev 호출의 실제 usage/추정 토큰 비용 계산 및 남은 금액·잔여 시간 포맷이 정확해야 함."""
+        self.assertAlmostEqual(JEV_INPUT_USD_PER_1M_TOKENS, 0.042, places=6)
+        self.assertAlmostEqual(JEV_DEFAULT_BUDGET_USD, 18.0, places=4)
+        self.assertEqual(JEV_EST_TOKENS_STITCHED, 1000)
+        self.assertEqual(JEV_EST_TOKENS_DUAL, 1800)
+
+        # 1) 응답에 usage.input_tokens가 있는 경우 실제 토큰 기반 비용 계산
+        def _fake_with_usage(req, timeout=15.0):
+            return _FakeHttpResponse(
+                {
+                    "model": "jev-1.14.0",
+                    "usage": {"input_tokens": 2500},
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "N", "confidence": 0.9},
+                    },
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_with_usage):
+            r_usage = query_jev_direction("", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=True)
+        self.assertEqual(r_usage.input_tokens, 2500)
+        self.assertAlmostEqual(r_usage.cost_usd, 2500 * 0.042 / 1_000_000.0, places=9)
+
+        # 2) 응답에 usage가 없는 경우: stitched=True -> 1000 토큰, False -> 1800 토큰 추정
+        def _fake_no_usage(req, timeout=15.0):
+            return _FakeHttpResponse(
+                {
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "NE", "confidence": 0.85},
+                    },
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_no_usage):
+            r_stitched = query_jev_direction("", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=True)
+            r_dual = query_jev_direction("SCR_B64", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=False)
+
+        self.assertEqual(r_stitched.input_tokens, 1000)
+        self.assertAlmostEqual(r_stitched.cost_usd, 0.000042, places=9)
+        self.assertEqual(r_dual.input_tokens, 1800)
+        self.assertAlmostEqual(r_dual.cost_usd, 1800 * 0.042 / 1_000_000.0, places=9)
+
+        # 3) 잔여 시간 및 요약 문구 검증 ($18, 30초 간격, $0.000042/회 -> 약 3,571시간)
+        hrs = estimate_jev_remaining_hours(budget_usd=18.0, spent_usd=0.0, interval_sec=30, call_count=0)
+        self.assertAlmostEqual(hrs, 18.0 / (0.000042 * 120.0), places=2)
+        self.assertGreater(hrs, 3570.0)
+        self.assertLess(hrs, 3573.0)
+
+        summary_big = format_jev_budget_summary(
+            budget_usd=18.0,
+            total_spent_usd=0.0012,
+            interval_sec=30,
+            call_count=28,
+            last_call_usd=0.000042,
+            session_spent_usd=0.0012,
+        )
+        self.assertIn("방금 $0.00004", summary_big)
+        self.assertIn("이번 실행 $0.0012", summary_big)
+        self.assertIn("남은 $17.9988", summary_big)
+        self.assertIn("약 3,500시간", summary_big)
+
+        # 4) 100시간 미만일 때는 소수 1자리 표시 (예: 남은 $0.0504, 30초 간격 -> 10.0시간)
+        summary_small = format_jev_budget_summary(
+            budget_usd=0.0504,
+            total_spent_usd=0.0,
+            interval_sec=30,
+            call_count=0,
+            last_call_usd=0.0,
+            session_spent_usd=0.0,
+        )
+        self.assertIn("방금 $0.00000", summary_small)
+        self.assertIn("이번 실행 $0.0000", summary_small)
+        self.assertIn("남은 $0.0504", summary_small)
+        self.assertIn("약 10.0시간", summary_small)
+
+    def test_overlay_jev_cost_label_updates_on_result_and_interval_change(self) -> None:
+        """Jev 방향 결과 수신 및 주기 변경 시 대시보드 lbl_ai_nav_cost가 4항목으로 즉시 갱신되어야 함."""
+        from overlay_ui import Poe2OverlayWindow
+
+        with patch("overlay_ui.save_user_state"):
+            win = Poe2OverlayWindow()
+            try:
+                self.assertTrue(hasattr(win, "lbl_ai_nav_cost"))
+                win.jev_budget_usd = 18.0
+                win.jev_spent_usd = 0.0
+                win.jev_call_count = 0
+                win._jev_session_spent_usd = 0.0
+                win._jev_last_call_usd = 0.0
+                win.spin_ai_nav_interval.setValue(30)
+
+                win._on_ai_direction_result(
+                    DirectionResult(
+                        direction="NE",
+                        confidence=0.86,
+                        reason="미탐험 통로",
+                        provider="jev",
+                        input_tokens=1000,
+                        cost_usd=0.000042,
+                    )
+                )
+                txt = win.lbl_ai_nav_cost.text()
+                self.assertIn("방금 $0.00004", txt)
+                self.assertIn("이번 실행 $0.0000", txt)
+                self.assertIn("남은 $18.0000", txt)
+                self.assertIn("약 3,571시간", txt)
+
+                # 주기 60초로 변경 시 예상 사용 가능 시간이 약 2배로 즉시 재계산
+                win.spin_ai_nav_interval.setValue(60)
+                txt2 = win.lbl_ai_nav_cost.text()
+                self.assertIn("약 7,143시간", txt2)
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
 
     def _make_textured_minimap_bgr(self, shift_x: int = 0, shift_y: int = 0) -> np.ndarray:
         """우상단 미니맵(x: 72~100%, y: 0~32%)에 뚜렷한 지형 패턴이 그려진 테스트 프레임을 생성합니다."""
