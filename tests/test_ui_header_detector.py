@@ -201,6 +201,66 @@ class TestUiHeaderDetector(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_white_windows_titlebar_zero_false_positives_and_world_never_triggers_passive(self) -> None:
+        """상단 흰색 Windows 타이틀바에서 gem_cutting 오탐 0건 + 세계(U)에서 passive 오탐 0건 + 스킬/소지품창에서 gem_cutting 오탐 0건."""
+        from ui_header_detector import detect_ui_headers, has_ui_header_templates, load_ui_templates
+
+        self.assertTrue(has_ui_header_templates())
+        templates = load_ui_templates()
+
+        # (a) 상단 흰색 Windows 타이틀바(y=0..24) + 어두운 게임 배경 -> 오탐 0건!
+        titlebar_frame = _make_dark_frame(1280, 800)
+        titlebar_frame[0:24, :] = (245, 245, 245)
+        st_blank = detect_ui_headers(titlebar_frame, templates=templates)
+        self.assertEqual(
+            st_blank.visible_panels,
+            set(),
+            f"흰색 타이틀바에서 오탐 발생: {st_blank}",
+        )
+
+        # (b) 흰색 타이틀바 + 세계(world) 배너 -> 오직 {'world'}만 감지, passive/gem_cutting 오탐 0건!
+        world_frame = titlebar_frame.copy()
+        _paste_template(world_frame, TEMPLATE_DIR / "header_world.png", 520, 30, scale=0.775)
+        st_world = detect_ui_headers(world_frame, templates=templates)
+        self.assertEqual(st_world.visible_panels, {"world"}, f"world 화면 오탐: {st_world}")
+        self.assertNotIn("passive", st_world.visible_panels)
+        self.assertNotIn("gem_cutting", st_world.visible_panels)
+
+        # (c) 흰색 타이틀바 + 스킬(G) 배너 -> 오직 {'skills'}만 감지, gem_cutting 오탐 0건!
+        skills_frame = _make_dark_frame(1920, 1080)
+        skills_frame[0:28, :] = (245, 245, 245)
+        _paste_template(skills_frame, TEMPLATE_DIR / "header_skills.png", 180, 36)
+        st_skills = detect_ui_headers(skills_frame, templates=templates)
+        self.assertEqual(st_skills.visible_panels, {"skills"}, f"skills 화면 오탐: {st_skills}")
+        self.assertNotIn("gem_cutting", st_skills.visible_panels)
+
+        # (d) 흰색 타이틀바 + 소지품창(I) 배너 -> 오직 {'inventory'}만 감지, gem_cutting 오탐 0건!
+        inv_frame = _make_dark_frame(1920, 1080)
+        inv_frame[0:28, :] = (245, 245, 245)
+        _paste_template(inv_frame, TEMPLATE_DIR / "header_inventory.png", 1260, 36)
+        st_inv = detect_ui_headers(inv_frame, templates=templates)
+        self.assertEqual(st_inv.visible_panels, {"inventory"}, f"inventory 화면 오탐: {st_inv}")
+        self.assertNotIn("gem_cutting", st_inv.visible_panels)
+
+        # (e) 실제 라이브 QA 스크린샷이 존재하면 직접 검증 (세계/패시브/빈 마을)
+        qa_dir = Path(r"C:\Users\NX3GAMES\.gemini\antigravity\computer-use\screenshots")
+        qa_cases = [
+            ("screen_1797328641177.jpg", set()),         # 빈 마을 화면
+            ("screen_1797328650951.jpg", {"world"}),     # 세계(U) 지도
+            ("screen_1797328484449.jpg", {"passive"}),   # 패시브 스킬(P)
+        ]
+        for fname, expected in qa_cases:
+            fp = qa_dir / fname
+            if fp.is_file():
+                img = cv2.imread(str(fp))
+                self.assertIsNotNone(img)
+                st = detect_ui_headers(img, templates=templates)
+                self.assertEqual(
+                    st.visible_panels,
+                    expected,
+                    f"실제 QA 스샷({fname}) 오탐/누락: got={st.visible_panels}, scores={st.scores}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -466,6 +466,9 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             win.switch_page(0, manual=True)
             self.assertEqual(win.stack.currentIndex(), 0)
 
+            from ui_header_detector import UiHeaderState
+
+            win._last_ui_headers = UiHeaderState(visible_panels={"passive"}, pause_minimap=True)
             with (
                 patch.object(win, "_is_poe2_active_foreground", return_value=True),
                 patch("overlay_ui.is_passive_tree_screen_open", return_value=True),
@@ -479,6 +482,7 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
                 self.assertEqual(win._auto_switched_from_key, "P")
 
             # 창 닫힘 감지(3회 미검출) -> 오버레이 닫힘 + 대시보드(0) 자동 복귀
+            win._last_ui_headers = UiHeaderState()
             with (
                 patch.object(win, "_is_poe2_active_foreground", return_value=True),
                 patch("overlay_ui.is_passive_tree_screen_open", return_value=False),

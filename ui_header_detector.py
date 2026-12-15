@@ -1,7 +1,10 @@
-"""13종 POE2 인게임 UI 상단 금색 배너 고속 템플릿 감지기 (`ui_header_detector.py`).
+"""13종 POE2 인게임 UI 상단 금색 배너 고속 3중 정밀 템플릿 감지기 (`ui_header_detector.py`).
 
-키보드 단축키 추측 토글 대신 실제 게임 화면 상단 0~19% 스트립의 금색 헤더 배너를
-멀티스케일 + 중앙 텍스트 영역 승자독식(NMS)으로 매칭해 오탐·교차혼동 0%로 판별합니다.
+1차 멀티스케일 그레이스케일 매칭 후,
+(1) 금색 배너 HSV 색상 게이트 (흰색/회색 Windows 타이틀바 100% 차단),
+(2) 금색 바 내부 검은 한글 글자 잉크(Dark-Ink) 정밀 대조 (교차 오탐 0%),
+(3) 젬 가공 3종 상단 금색 바 + 하단 자막 이중 검증
+을 모두 통과한 후보만 채택합니다.
 """
 from __future__ import annotations
 
@@ -47,7 +50,16 @@ PAUSE_MINIMAP_PANELS: Set[str] = {
     "challenges",
 }
 
+# 각 템플릿의 금색 바 상대 Y 구간 (y0_ratio, y1_ratio) 기본값 (BGR 로드 시 자동 실측 보강)
+_DEFAULT_GOLD_BANDS: Dict[str, Tuple[float, float]] = {
+    "inventory": (0.45, 0.82),
+    "gem_cutting_skill": (0.04, 0.52),
+    "gem_cutting_support": (0.04, 0.52),
+    "gem_cutting_spirit": (0.05, 0.54),
+}
+
 _DEFAULT_TEMPLATES_CACHE: Optional[Dict[str, np.ndarray]] = None
+_GOLD_BANDS_CACHE: Dict[str, Tuple[float, float]] = dict(_DEFAULT_GOLD_BANDS)
 _SCALED_TPL_CACHE: Dict[Tuple[int, str, float], Tuple[np.ndarray, np.ndarray]] = {}
 
 
@@ -77,18 +89,38 @@ def resolve_ui_templates_dir() -> Optional[Path]:
     return None
 
 
-def _imread_gray_unicode(path: Path) -> Optional[np.ndarray]:
+def _imread_bgr_unicode(path: Path) -> Optional[np.ndarray]:
     try:
         raw = np.fromfile(str(path), dtype=np.uint8)
         if raw.size == 0:
             return None
-        return cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+        return cv2.imdecode(raw, cv2.IMREAD_COLOR)
     except Exception:
         return None
 
 
+def _measure_gold_band_ratios(bgr: np.ndarray, key: str) -> Tuple[float, float]:
+    """템플릿 BGR에서 실제 금색 배너 바의 Y 비율 (y0, y1)을 측정합니다."""
+    if key in _DEFAULT_GOLD_BANDS:
+        return _DEFAULT_GOLD_BANDS[key]
+    h = bgr.shape[0]
+    if h < 10:
+        return (0.15, 0.85)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gold = cv2.inRange(
+        hsv,
+        np.array([10, 45, 115], dtype=np.uint8),
+        np.array([42, 255, 255], dtype=np.uint8),
+    )
+    row_ratio = (gold > 0).mean(axis=1)
+    ys = np.where(row_ratio >= 0.22)[0]
+    if len(ys) < 4:
+        return (0.15, 0.85)
+    return (max(0.0, float(ys[0]) / float(h)), min(1.0, float(ys[-1] + 1) / float(h)))
+
+
 def load_ui_templates(template_dir: Optional[Path] = None) -> Dict[str, np.ndarray]:
-    """13종 UI 헤더 템플릿을 그레이스케일 ndarray로 로드합니다."""
+    """13종 UI 헤더 템플릿을 그레이스케일 ndarray로 로드하고 금색 바 구간을 캐시합니다."""
     global _DEFAULT_TEMPLATES_CACHE
     if template_dir is None and _DEFAULT_TEMPLATES_CACHE is not None:
         return _DEFAULT_TEMPLATES_CACHE
@@ -102,13 +134,19 @@ def load_ui_templates(template_dir: Optional[Path] = None) -> Dict[str, np.ndarr
         fp = base_dir / fname
         if not fp.is_file():
             continue
-        img = _imread_gray_unicode(fp)
-        if img is not None and img.size > 0:
-            loaded[key] = img
+        bgr = _imread_bgr_unicode(fp)
+        if bgr is not None and bgr.size > 0:
+            loaded[key] = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            _GOLD_BANDS_CACHE[key] = _measure_gold_band_ratios(bgr, key)
 
     if template_dir is None and loaded:
         _DEFAULT_TEMPLATES_CACHE = loaded
     return loaded
+
+
+def has_ui_header_templates() -> bool:
+    """13종 UI 헤더 템플릿이 정상 로드 가능한지 반환합니다."""
+    return len(load_ui_templates()) > 0
 
 
 def _get_scaled_template(
@@ -118,7 +156,7 @@ def _get_scaled_template(
     scale: float,
     coarse_ratio: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """원본 스케일 템플릿(정밀 중앙 텍스트 검증용)과 1/2 축소 템플릿(고속 1차 매칭용)을 캐시 반환합니다."""
+    """원본 스케일 템플릿(정밀 검증용)과 1/2 축소 템플릿(고속 1차 매칭용)을 캐시 반환합니다."""
     s_key = round(float(scale), 3)
     ckey = (templates_id, key, s_key)
     cached = _SCALED_TPL_CACHE.get(ckey)
@@ -138,43 +176,111 @@ def _get_scaled_template(
     ch = max(4, int(round(full.shape[0] * coarse_ratio)))
     coarse = cv2.resize(full, (cw, ch), interpolation=cv2.INTER_AREA)
 
-    if len(_SCALED_TPL_CACHE) > 256:
+    if len(_SCALED_TPL_CACHE) > 512:
         _SCALED_TPL_CACHE.clear()
     _SCALED_TPL_CACHE[ckey] = (full, coarse)
     return full, coarse
 
 
-def _center_text_score(strip_gray: np.ndarray, tpl_full: np.ndarray, x: int, y: int) -> float:
-    """같은 X 영역 후보 간 교차 혼동 방지를 위해 중앙 텍스트 영역(가로 45%, 세로 65%) 정밀 상관을 계산합니다."""
+def _gold_banner_ratio(strip_hsv: Optional[np.ndarray], key: str, box: Tuple[int, int, int, int]) -> float:
+    """매칭 박스 내 금색 배너 바 영역에서 실제 금색(HSV H 10~42, S>=45, V>=115) 픽셀 비율을 반환합니다."""
+    if strip_hsv is None:
+        return 1.0
+    sh, sw = strip_hsv.shape[:2]
+    bx, by, bw, bh = box
+    gy0_r, gy1_r = _GOLD_BANDS_CACHE.get(key, (0.15, 0.85))
+    y0 = max(0, min(sh, by + int(round(bh * gy0_r))))
+    y1 = max(y0 + 1, min(sh, by + int(round(bh * gy1_r))))
+    x0 = max(0, min(sw, bx + int(round(bw * 0.08))))
+    x1 = max(x0 + 1, min(sw, bx + int(round(bw * 0.92))))
+    roi = strip_hsv[y0:y1, x0:x1]
+    if roi.size == 0:
+        return 0.0
+    gold = cv2.inRange(
+        roi,
+        np.array([10, 45, 115], dtype=np.uint8),
+        np.array([42, 255, 255], dtype=np.uint8),
+    )
+    return float((gold > 0).mean())
+
+
+def _dark_ink_map(gray: np.ndarray) -> np.ndarray:
+    """금색 배경 무늬를 제거하고 어두운 한글 글자 획(Dark-Ink)만 강조한 float32 맵을 생성합니다."""
+    f = gray.astype(np.float32)
+    local_bg = cv2.GaussianBlur(f, (0, 0), 3.0)
+    diff = np.clip(local_bg - f, 0.0, 255.0)
+    dark_boost = np.where(gray < 95, 1.35, 1.0).astype(np.float32)
+    return diff * dark_boost
+
+
+def _dark_ink_text_score(
+    strip_gray: np.ndarray,
+    tpl_full: np.ndarray,
+    key: str,
+    x: int,
+    y: int,
+) -> float:
+    """금색 바 중앙 텍스트 영역(가로 18~82%)에서 검은 한글 글자 잉크 간 정밀 상관을 계산합니다."""
     sh, sw = strip_gray.shape[:2]
     th, tw = tpl_full.shape[:2]
-    if tw < 10 or th < 8:
+    if tw < 12 or th < 8:
         return 0.0
 
-    # 가로 중앙 45% (27.5% ~ 72.5%), 세로 중앙 65% (17.5% ~ 82.5%)
-    cx0 = int(round(tw * 0.275))
-    cx1 = max(cx0 + 4, int(round(tw * 0.725)))
-    cy0 = int(round(th * 0.175))
-    cy1 = max(cy0 + 4, int(round(th * 0.825)))
+    gy0_r, gy1_r = _GOLD_BANDS_CACHE.get(key, (0.15, 0.85))
+    cx0 = int(round(tw * 0.18))
+    cx1 = max(cx0 + 6, int(round(tw * 0.82)))
+    cy0 = int(round(th * gy0_r))
+    cy1 = max(cy0 + 4, int(round(th * gy1_r)))
 
-    tpl_center = tpl_full[cy0:cy1, cx0:cx1]
-    ch, cw = tpl_center.shape[:2]
-    if cw < 4 or ch < 4:
+    tpl_patch = tpl_full[cy0:cy1, cx0:cx1]
+    ph, pw = tpl_patch.shape[:2]
+    if pw < 6 or ph < 4:
         return 0.0
 
-    # 1차 축소 매칭의 ±3px 양자화 오차를 보정하기 위해 소폭 탐색 창(±4px) 내에서 최대 상관 측정
     pad = 4
     rx0 = max(0, x + cx0 - pad)
     ry0 = max(0, y + cy0 - pad)
     rx1 = min(sw, x + cx1 + pad)
     ry1 = min(sh, y + cy1 + pad)
     roi = strip_gray[ry0:ry1, rx0:rx1]
-    if roi.shape[0] < ch or roi.shape[1] < cw:
-        return 0.0
-    if float(roi.std()) < 1.0 or float(tpl_center.std()) < 1.0:
+    if roi.shape[0] < ph or roi.shape[1] < pw:
         return 0.0
 
-    res = cv2.matchTemplate(roi, tpl_center, cv2.TM_CCOEFF_NORMED)
+    tpl_ink = _dark_ink_map(tpl_patch)
+    roi_ink = _dark_ink_map(roi)
+    if float(tpl_ink.std()) < 1.0 or float(roi_ink.std()) < 1.0:
+        return 0.0
+
+    res = cv2.matchTemplate(roi_ink, tpl_ink, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, _ = cv2.minMaxLoc(res)
+    return float(max_val)
+
+
+def _gem_subtitle_score(strip_gray: np.ndarray, tpl_full: np.ndarray, x: int, y: int) -> float:
+    """젬 가공 3종 템플릿 하단 자막 영역(높이 52~98%, 가로 15~85%)의 정밀 상관을 검증합니다."""
+    sh, sw = strip_gray.shape[:2]
+    th, tw = tpl_full.shape[:2]
+    sx0 = int(round(tw * 0.15))
+    sx1 = max(sx0 + 6, int(round(tw * 0.85)))
+    sy0 = int(round(th * 0.52))
+    sy1 = max(sy0 + 4, int(round(th * 0.98)))
+    tpl_sub = tpl_full[sy0:sy1, sx0:sx1]
+    ph, pw = tpl_sub.shape[:2]
+    if pw < 6 or ph < 4:
+        return 0.0
+
+    pad = 4
+    rx0 = max(0, x + sx0 - pad)
+    ry0 = max(0, y + sy0 - pad)
+    rx1 = min(sw, x + sx1 + pad)
+    ry1 = min(sh, y + sy1 + pad)
+    roi = strip_gray[ry0:ry1, rx0:rx1]
+    if roi.shape[0] < ph or roi.shape[1] < pw:
+        return 0.0
+    if float(tpl_sub.std()) < 1.5 or float(roi.std()) < 1.5:
+        return 0.0
+
+    res = cv2.matchTemplate(roi, tpl_sub, cv2.TM_CCOEFF_NORMED)
     _, max_val, _, _ = cv2.minMaxLoc(res)
     return float(max_val)
 
@@ -184,7 +290,7 @@ def detect_ui_headers(
     templates: Optional[Dict[str, np.ndarray]] = None,
     threshold: float = 0.72,
 ) -> UiHeaderState:
-    """POE2 게임 프레임 상단 스트립에서 13종 UI 배너를 고속 감지합니다."""
+    """POE2 게임 프레임 상단 스트립에서 13종 UI 배너를 3중 정밀 검증으로 고속 감지합니다."""
     if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim < 2:
         return UiHeaderState()
 
@@ -196,30 +302,41 @@ def detect_ui_headers(
     if not tpl_map:
         return UiHeaderState()
 
-    # 상단 0 ~ 19% 스트립 크롭 (1080p 기준 205px -> 117px 배너 여유 있게 포함)
+    # 상단 0 ~ 19% 스트립 크롭
     strip_h = max(120, min(fh, int(round(fh * 0.19))))
     strip = frame_bgr[:strip_h, :]
     if strip.ndim == 3:
         strip_gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        strip_hsv: Optional[np.ndarray] = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
     else:
         strip_gray = strip
+        strip_hsv = None
 
-    # 1/2 축소 스트립으로 1차 고속 탐색
     coarse_ratio = 0.5
     c_w = max(64, int(round(fw * coarse_ratio)))
     c_h = max(32, int(round(strip_h * coarse_ratio)))
     strip_coarse = cv2.resize(strip_gray, (c_w, c_h), interpolation=cv2.INTER_AREA)
 
-    base_scale = float(fh) / 1080.0
-    # 기준 해상도(1080p/1440p/4K) 우선 탐색 후 필요 시 ±6% 보정 스케일 탐색
-    scales = [base_scale, base_scale * 0.94, base_scale * 1.06]
-    templates_id = id(tpl_map)
-
-    # 후보 수집: (key, coarse_score, center_score, box_xywh, center_x)
-    candidates: List[Tuple[str, float, float, Tuple[int, int, int, int], float]] = []
-    # 저대비 빈 프레임 빠른 스킵: 상단 스트립에 밝은 금색/흰색 글자 픽셀이 거의 없으면 즉시 종료
     if float(strip_coarse.std()) < 6.0:
         return UiHeaderState()
+
+    # 빠른 사전 컷: 컬러 프레임 상단 스트립 전체에 금색 픽셀 자체가 거의 없으면(예: 흰 타이틀바 + 어두운 빈 화면) 즉시 종료
+    if strip_hsv is not None:
+        any_gold = cv2.inRange(
+            strip_hsv,
+            np.array([10, 45, 115], dtype=np.uint8),
+            np.array([42, 255, 255], dtype=np.uint8),
+        )
+        if int((any_gold > 0).sum()) < 120:
+            return UiHeaderState()
+
+    base_scale = float(fh) / 1080.0
+    # 1080p/1440p/4K 및 1280x800 축소 캡처 + 서로 다른 원본 크롭 해상도(1080p/1440p) 모두 커버
+    scales = [base_scale, base_scale * 0.81, base_scale * 0.65, base_scale * 1.05]
+    templates_id = id(tpl_map)
+
+    # 후보: (key, full_score, ink_score, box_xywh, center_x)
+    candidates: List[Tuple[str, float, float, Tuple[int, int, int, int], float]] = []
 
     for key, tpl_gray in tpl_map.items():
         best_score = -1.0
@@ -234,61 +351,72 @@ def detect_ui_headers(
             res = cv2.matchTemplate(strip_coarse, tpl_coarse, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             val = float(max_val)
+            if val < float(threshold):
+                continue
+
+            bx = int(round(max_loc[0] / coarse_ratio))
+            by = int(round(max_loc[1] / coarse_ratio))
+            box = (bx, by, int(tpl_full.shape[1]), int(tpl_full.shape[0]))
+
+            # (1) 금색 배너 색상 게이트: 실제 금색 픽셀 비율 >= 0.25 (흰 타이틀바 100% 탈락!)
+            if _gold_banner_ratio(strip_hsv, key, box) < 0.25:
+                continue
+
             if val > best_score:
                 best_score = val
-                bx = int(round(max_loc[0] / coarse_ratio))
-                by = int(round(max_loc[1] / coarse_ratio))
-                best_box = (bx, by, int(tpl_full.shape[1]), int(tpl_full.shape[0]))
+                best_box = box
                 best_full = tpl_full
-            if val >= 0.88:
+            if val >= 0.90:
                 break
 
         if best_score >= float(threshold) and best_box is not None and best_full is not None:
             bx, by, bw, bh = best_box
-            c_score = _center_text_score(strip_gray, best_full, bx, by)
-            # 중앙 텍스트 영역까지 일정 수준 이상 일치해야 진짜 매칭으로 인정 (빈 틀 오탐 차단)
-            if c_score >= max(0.55, float(threshold) - 0.10):
-                cx = float(bx) + float(bw) * 0.5
-                candidates.append((key, best_score, c_score, best_box, cx))
+            # (2) 검은 한글 글자 잉크(Dark-Ink) 정밀 대조 (>= 0.50 필수)
+            ink_score = _dark_ink_text_score(strip_gray, best_full, key, bx, by)
+            if ink_score < 0.50:
+                continue
+
+            # (3) 젬 가공 3종 자막 이중 검증 (상단 '젬 가공' + 하단 자막 모두 일치)
+            if key in GEM_CUTTING_SUBMODES:
+                sub_score = _gem_subtitle_score(strip_gray, best_full, bx, by)
+                if sub_score < 0.55:
+                    continue
+                ink_score = 0.55 * ink_score + 0.45 * sub_score
+
+            cx = float(bx) + float(bw) * 0.5
+            candidates.append((key, best_score, ink_score, best_box, cx))
 
     if not candidates:
         return UiHeaderState()
 
-    # 같은 X 영역(|cx1 - cx2| < 140 * base_scale) 클러스터링 후 중앙 텍스트 점수 승자독식(NMS)
+    # 같은 X 영역(|cx1 - cx2| < 140 * base_scale) 클러스터에서 글자 잉크 점수 중심 승자독식(NMS)
     x_merge_dist = max(90.0, 140.0 * base_scale)
-    # 1) 중앙 텍스트 점수 우선, 동률 시 전체 점수 우선 정렬
-    # 단, gem_cutting 서브모드가 기본 gem_cutting보다 우선되도록 약간의 보정 가중치 부여
+
     def _rank_tuple(item: Tuple[str, float, float, Tuple[int, int, int, int], float]) -> Tuple[float, float, int]:
-        k, s_full, s_center, _, _ = item
+        k, s_full, s_ink, _, _ = item
         is_submode = 1 if k in GEM_CUTTING_SUBMODES else 0
-        # 중앙 텍스트 점수(70%) + 전체 점수(30%) 종합
-        combined = s_center * 0.70 + s_full * 0.30
+        combined = 0.65 * s_ink + 0.35 * s_full
         if k == "gem_cutting":
             combined -= 0.08
-        return (round(combined, 4), round(s_center, 4), is_submode)
+        return (round(combined, 4), round(s_ink, 4), is_submode)
 
     candidates.sort(key=_rank_tuple, reverse=True)
 
     accepted: List[Tuple[str, float, float, Tuple[int, int, int, int], float]] = []
     for cand in candidates:
-        c_key, _, _, _, cx = cand
-        conflict = False
-        for acc in accepted:
-            a_key, _, _, _, ax = acc
-            if abs(cx - ax) < x_merge_dist:
-                conflict = True
-                break
-        if not conflict:
-            accepted.append(cand)
+        _, _, _, _, cx = cand
+        if any(abs(cx - acc[4]) < x_merge_dist for acc in accepted):
+            continue
+        accepted.append(cand)
 
     visible: Set[str] = set()
     scores: Dict[str, float] = {}
     boxes: Dict[str, Tuple[int, int, int, int]] = {}
     gem_mode = ""
 
-    for key, s_full, s_center, box, _ in accepted:
+    for key, s_full, s_ink, box, _ in accepted:
         visible.add(key)
-        scores[key] = round(max(s_full, s_center), 4)
+        scores[key] = round(max(s_full, s_ink), 4)
         boxes[key] = box
         if key in GEM_CUTTING_SUBMODES:
             visible.add("gem_cutting")

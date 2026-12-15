@@ -431,9 +431,10 @@ class TestGemCuttingOverlay(unittest.TestCase):
             win.skill_links_overlay.hide()
             win._skill_links_hit_streak = 0
 
-            # 2) 젬 가공 창 1프레임 단발 감지 -> show() 안 됨, 2프레임 연속 -> 정상 표시
+            # 2) 젬 가공 창(레거시 폴백 경로) 1프레임 단발 감지 -> show() 안 됨, 2프레임 연속 -> 정상 표시
             with (
                 patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.has_ui_header_templates", return_value=False),
                 patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
                 patch("overlay_ui.capture_rect_physical_bgr", return_value=fake_bgr),
                 patch("overlay_ui.is_passive_tree_bgr", return_value=False),
