@@ -748,83 +748,78 @@ class _ReadOnlyWheelListener:
             self._running = False
 
 
-def is_passive_tree_screen_open(poe_rect: Optional[WindowRectInfo]) -> bool:
-    """메모리 읽기 없이 순수 PySide6 화면 캡처로 POE2 '패시브 스킬' 창 열림 여부를 감지합니다.
+def is_passive_tree_bgr(bgr: Optional["np.ndarray"]) -> bool:
+    """순수 BGR 이미지(전체 화면 또는 상단 14% 띠)에서 POE2 '패시브 스킬' 창 열림 여부를 판별합니다."""
+    if bgr is None or not hasattr(bgr, "ndim") or bgr.ndim != 3:
+        return False
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 16:
+        return False
 
-    관리자 권한(Elevated) POE2에서도 UIPI 영향 없이 100% 동작합니다.
-    """
+    # 전체 화면(h/w > 0.35)이 들어오면 상단 14% 띠만 잘라 동일 좌표계로 분석
+    if float(h) / float(w) > 0.35:
+        top = bgr[: max(20, int(h * 0.14)), :]
+    else:
+        top = bgr
+    ih, iw = top.shape[:2]
+    if iw < 100 or ih < 16:
+        return False
+
+    def _roi_stats(x0f: float, x1f: float, y0f: float, y1f: float) -> Tuple[float, float, float]:
+        x0 = max(0, min(iw - 1, int(iw * x0f)))
+        x1 = max(x0 + 1, min(iw, int(iw * x1f)))
+        y0 = max(0, min(ih - 1, int(ih * y0f / 0.14)))
+        y1 = max(y0 + 1, min(ih, int(ih * y1f / 0.14)))
+        roi = top[y0:y1, x0:x1]
+        b = roi[:, :, 0].astype("int16")
+        g = roi[:, :, 1].astype("int16")
+        r = roi[:, :, 2].astype("int16")
+        gold = float(((r >= 130) & (g >= 95) & (b <= 125) & ((r - b) >= 28)).mean())
+        bright_gold = float(((r >= 165) & (g >= 135) & (b <= 145) & ((r - b) >= 30)).mean())
+        dark = float(((r <= 55) & (g <= 55) & (b <= 65)).mean())
+        return gold, bright_gold, dark
+
+    # 1) 상단 중앙 황금색 '패시브 스킬' 배너 (x: 42~58%, y: 0.0~4.5%)
+    c_gold, c_bgold, _ = _roi_stats(0.42, 0.58, 0.00, 0.045)
+    if c_gold < 0.08 or c_bgold < 0.06:
+        return False
+
+    # 2) 배너 좌우 여백(x: 20~40%, 60~80%)은 황금색이 없어야 함 (전체 폭 밝은 화면·보스바·메뉴 오탐 차단)
+    l_gold, _, _ = _roi_stats(0.20, 0.40, 0.00, 0.045)
+    rf_gold, _, _ = _roi_stats(0.60, 0.80, 0.00, 0.045)
+    if l_gold >= 0.05 or rf_gold >= 0.05:
+        return False
+
+    # 3) 배너 바로 아래 어두운 패시브 트리 배경 (x: 42~58%, y: 4.5~11.5%)
+    _, _, below_dark = _roi_stats(0.42, 0.58, 0.045, 0.115)
+    if below_dark < 0.55:
+        return False
+
+    # 4) 우상단 스킬 포인트/검색창 어두운 패널 (x: 85~99%, y: 0.0~12.0%)
+    _, _, r_dark = _roi_stats(0.85, 0.99, 0.00, 0.120)
+    if r_dark < 0.50:
+        return False
+
+    return True
+
+
+def is_passive_tree_screen_open(poe_rect: Optional[WindowRectInfo]) -> bool:
+    """Win32 물리 좌표 상단 14% 띠 캡처(DPI 100~200% 정확)로 POE2 '패시브 스킬' 창 열림 여부를 감지합니다."""
     if not poe_rect or poe_rect.is_minimized or poe_rect.width < 400 or poe_rect.height < 300:
         return False
     try:
-        screens = QtGui.QGuiApplication.screens()
-        if not screens:
+        from win_utils import capture_rect_physical_bgr, get_client_rect_physical
+
+        crect = get_client_rect_physical(int(poe_rect.hwnd))
+        if crect is not None:
+            cx0, cy0, cw, ch = crect
+        else:
+            cx0, cy0, cw, ch = int(poe_rect.left), int(poe_rect.top), int(poe_rect.width), int(poe_rect.height)
+        if cw < 400 or ch < 300:
             return False
-        best_scr = QtGui.QGuiApplication.primaryScreen() or screens[0]
-        cx = (poe_rect.left + poe_rect.right) // 2
-        cy = (poe_rect.top + poe_rect.bottom) // 2
-        for scr in screens:
-            dpr = scr.devicePixelRatio()
-            g = scr.geometry()
-            px_l, px_t = g.left(), g.top()
-            px_r = px_l + int(round(g.width() * dpr))
-            px_b = px_t + int(round(g.height() * dpr))
-            if px_l <= cx <= px_r and px_t <= cy <= px_b:
-                best_scr = scr
-                break
-
-        dpr = best_scr.devicePixelRatio()
-        sg = best_scr.geometry()
-        lx = int(round((poe_rect.left - sg.left()) / dpr))
-        ly = int(round((poe_rect.top - sg.top()) / dpr))
-        lw = max(10, int(round(poe_rect.width / dpr)))
-        lh = max(10, int(round(poe_rect.height / dpr)))
-
-        # 상단 14% 띠 영역만 초경량 캡처
-        cap_h = max(20, int(lh * 0.14))
-        pm = best_scr.grabWindow(0, lx, ly, lw, cap_h)
-        if pm.isNull():
-            return False
-        img = pm.toImage()
-        iw, ih = img.width(), img.height()
-        if iw < 100 or ih < 16:
-            return False
-
-        def _sample_region(x0f: float, x1f: float, y0f: float, y1f: float, step: int = 3):
-            x0, x1 = int(iw * x0f), int(iw * x1f)
-            y0, y1 = int(ih * y0f / 0.14), int(ih * y1f / 0.14)
-            x1 = min(iw, max(x0 + 1, x1))
-            y1 = min(ih, max(y0 + 1, y1))
-            tot = gold = red = dark = 0
-            for y in range(y0, y1, step):
-                for x in range(x0, x1, step):
-                    c = img.pixelColor(x, y)
-                    r, g_, b = c.red(), c.green(), c.blue()
-                    tot += 1
-                    if r >= 120 and g_ >= 85 and b <= 115 and (r - b) >= 28:
-                        gold += 1
-                    if r >= 95 and g_ <= 65 and b <= 65 and (r - g_) >= 35:
-                        red += 1
-                    if r <= 55 and g_ <= 55 and b <= 65:
-                        dark += 1
-            denom = max(1, tot)
-            return gold / denom, red / denom, dark / denom
-
-        # 1) 상단 중앙 황금색 '패시브 스킬' 배너 + 어두운 헤더
-        c_gold, _, c_dark = _sample_region(0.40, 0.60, 0.015, 0.095, step=3)
-        if c_gold < 0.035 or c_dark < 0.30:
-            return False
-
-        # 2) 오른쪽 붉은 닫기(X) 버튼 (x: 61%~66%)
-        _, x_red, _ = _sample_region(0.61, 0.66, 0.015, 0.095, step=2)
-        if x_red < 0.008:
-            return False
-
-        # 3) 우상단 검색창/스킬 포인트 어두운 패널 (x: 84%~99%)
-        _, _, r_dark = _sample_region(0.84, 0.99, 0.015, 0.130, step=4)
-        if r_dark < 0.50:
-            return False
-
-        return True
+        ch_top = max(24, int(round(ch * 0.14)))
+        top_bgr = capture_rect_physical_bgr(cx0, cy0, cw, ch_top, max_width=960)
+        return is_passive_tree_bgr(top_bgr)
     except Exception:
         return False
 

@@ -3194,6 +3194,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._passive_auto_opened = True
                 self._passive_manual_open = False
                 self.passive_canvas.open_overlay(info, calibrate=False)
+                self.switch_page(1, manual=False)
+                self._auto_switched_from_key = "P"
         else:
             self._passive_miss_streak += 1
             self._passive_hit_streak = 0

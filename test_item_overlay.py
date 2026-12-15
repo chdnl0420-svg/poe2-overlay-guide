@@ -403,6 +403,99 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_is_passive_tree_bgr_detects_real_passive_screen_and_rejects_gameplay(self):
+        """순수 BGR 판별 함수 is_passive_tree_bgr이 실제 패시브 스킬 창은 True, 일반 게임 화면·전체 밝은 배너는 False를 반환해야 함."""
+        import cv2
+        import numpy as np
+        from pathlib import Path
+        from passive_canvas import is_passive_tree_bgr
+
+        # 1) 합성 패시브 스킬 상단 14% 띠 (중앙 황금 배너 + 아래/우상단 어두운 배경) -> True
+        band = np.full((150, 1280, 3), (18, 16, 14), dtype=np.uint8)
+        band[4:38, int(1280 * 0.43) : int(1280 * 0.57)] = (85, 165, 210)  # BGR 황금색 배너
+        self.assertTrue(is_passive_tree_bgr(band))
+
+        # 2) 화면 전체 폭에 걸쳐 밝은 황금색이 퍼진 비패시브 UI -> False
+        wide_gold = band.copy()
+        wide_gold[4:38, int(1280 * 0.15) : int(1280 * 0.85)] = (85, 165, 210)
+        self.assertFalse(is_passive_tree_bgr(wide_gold))
+
+        # 3) 실제 패시브 스킬 창 스샷(전체 + 상단 14% 띠 모두 True)
+        passive_shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797234892153_95a9b14d.jpg"
+        )
+        if passive_shot.is_file():
+            img_p = cv2.imread(str(passive_shot))
+            self.assertTrue(is_passive_tree_bgr(img_p), "실제 패시브 스킬 창 전체 이미지를 감지하지 못함")
+            top_p = img_p[: max(20, int(img_p.shape[0] * 0.14)), :]
+            self.assertTrue(is_passive_tree_bgr(top_p), "실제 패시브 스킬 창 상단 14% 띠를 감지하지 못함")
+
+        # 4) 실제 일반 게임 화면 2장 -> False (오탐 0%)
+        for fname in ("media_1797306958399_51162105.jpg", "media_1797306219060_3bcaebfc.jpg"):
+            gpath = Path(r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded") / fname
+            if gpath.is_file():
+                img_g = cv2.imread(str(gpath))
+                self.assertFalse(is_passive_tree_bgr(img_g), f"일반 게임 화면을 패시브 창으로 오탐: {fname}")
+
+    def test_mouse_passive_auto_detect_opens_overlay_switches_tab_and_returns_dashboard(self):
+        """마우스 +1 버튼 등으로 패시브 창이 자동 감지되면 오버레이 열림 + 패시브 탭(1) 전환, 닫히면 대시보드(0) 복귀."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.show_passive_overlay = True
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+            win.switch_page(0, manual=True)
+            self.assertEqual(win.stack.currentIndex(), 0)
+
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.is_passive_tree_screen_open", return_value=True),
+                patch.object(win.passive_canvas, "open_overlay") as mock_open,
+                patch.object(win.passive_canvas, "isVisible", return_value=False),
+            ):
+                win._poll_passive_tree_screen()
+                win._poll_passive_tree_screen()
+                mock_open.assert_called_once()
+                self.assertEqual(win.stack.currentIndex(), 1, "마우스 자동 감지 시 패시브 탭(1)으로 전환되어야 함")
+                self.assertEqual(win._auto_switched_from_key, "P")
+
+            # 창 닫힘 감지(3회 미검출) -> 오버레이 닫힘 + 대시보드(0) 자동 복귀
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.is_passive_tree_screen_open", return_value=False),
+                patch.object(win.passive_canvas, "close_overlay") as mock_close,
+                patch.object(win.passive_canvas, "isVisible", return_value=True),
+            ):
+                win._poll_passive_tree_screen()
+                win._poll_passive_tree_screen()
+                win._poll_passive_tree_screen()
+                mock_close.assert_called_once()
+                self.assertEqual(win.stack.currentIndex(), 0, "패시브 창 닫힘 시 대시보드(0)로 자동 복귀해야 함")
+                self.assertIsNone(win._auto_switched_from_key)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
