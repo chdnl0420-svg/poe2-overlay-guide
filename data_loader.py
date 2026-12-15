@@ -6,6 +6,7 @@ data/ 폴더의 JSON 파일이 존재하면 우선 로드하고,
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -16,7 +17,17 @@ BASE_DIR = (
     else Path(__file__).resolve().parent
 )
 DATA_DIR = BASE_DIR / "data"
-STATE_FILE = BASE_DIR / "user_state.json"
+
+
+def default_user_state_path() -> Path:
+    """업데이트/재설치 시에도 사용자 설정이 유지되는 영구 user_state.json 경로를 반환합니다."""
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        return Path(appdata) / "Poe2Guide" / "user_state.json"
+    return BASE_DIR / "user_state.json"
+
+
+STATE_FILE = default_user_state_path()
 
 
 DEFAULT_ACTS_ZONES: Dict[str, Any] = {
@@ -474,6 +485,16 @@ def load_user_state() -> Dict[str, Any]:
         "auto_update_enabled": True,
     }
     if not STATE_FILE.exists():
+        legacy_file = BASE_DIR / "user_state.json"
+        if legacy_file != STATE_FILE and legacy_file.is_file():
+            try:
+                legacy_data = json.loads(legacy_file.read_text(encoding="utf-8"))
+                if isinstance(legacy_data, dict):
+                    defaults.update(legacy_data)
+                    save_user_state(defaults)
+                    return defaults
+            except Exception:
+                pass
         return defaults
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -487,6 +508,7 @@ def load_user_state() -> Dict[str, Any]:
 
 def save_user_state(state: Dict[str, Any]) -> None:
     try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass

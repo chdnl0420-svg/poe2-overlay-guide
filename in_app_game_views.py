@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -40,6 +41,109 @@ def _resolve_data_file(filename: str) -> Path:
         if p.is_file():
             return p
     return candidates[0]
+
+
+def _resolve_data_subdir(subdir: str) -> Path:
+    candidates = [
+        Path(__file__).resolve().parent / "data" / subdir,
+        Path(sys.executable).resolve().parent / "data" / subdir,
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "data" / subdir)
+    for p in candidates:
+        if p.is_dir():
+            return p
+    return candidates[0]
+
+
+_GEM_ICON_INDEX: Optional[Dict[str, str]] = None
+_ITEM_ICON_INDEX: Optional[Dict[str, str]] = None
+_GEM_PM_CACHE: Dict[str, QtGui.QPixmap] = {}
+_ITEM_PM_CACHE: Dict[str, QtGui.QPixmap] = {}
+
+
+def _clean_gem_lookup_name(raw: str) -> str:
+    s = str(raw or "").strip()
+    # "얼어붙는 포화(Lv.6) · 저격(Lv.6)" -> "얼어붙는 포화"
+    if "·" in s:
+        s = s.split("·", 1)[0].strip()
+    # "(Lv.14)" 등 괄호 부가정보 제거
+    s = re.sub(r"\s*\([^)]*\)", "", s).strip()
+    return s
+
+
+def resolve_gem_icon_pixmap(gem_name: str) -> Optional[QtGui.QPixmap]:
+    """실제 POE2 젬 아이콘(data/gem_icons/*.webp)을 QPixmap으로 로드·캐시해 반환합니다."""
+    global _GEM_ICON_INDEX
+    gem_dir = _resolve_data_subdir("gem_icons")
+    if _GEM_ICON_INDEX is None:
+        idx_path = gem_dir / "index.json"
+        try:
+            _GEM_ICON_INDEX = json.loads(idx_path.read_text(encoding="utf-8-sig")) if idx_path.is_file() else {}
+        except Exception:
+            _GEM_ICON_INDEX = {}
+
+    key = _clean_gem_lookup_name(gem_name)
+    if not key:
+        return None
+    if key in _GEM_PM_CACHE:
+        return _GEM_PM_CACHE[key]
+
+    fname = _GEM_ICON_INDEX.get(key)
+    if not fname:
+        # 부분 매칭 (예: "빠른 공격" -> "빠른 공격 I", "살을 에는 서리" -> "살을 에는 서리 I")
+        for k, v in _GEM_ICON_INDEX.items():
+            if k == key or k.startswith(key) or key.startswith(k):
+                fname = v
+                break
+    if not fname:
+        return None
+    p = gem_dir / fname
+    if not p.is_file():
+        return None
+    pm = QtGui.QPixmap(str(p))
+    if pm.isNull():
+        return None
+    _GEM_PM_CACHE[key] = pm
+    return pm
+
+
+def resolve_item_icon_pixmap(item_name: str = "", slot_key: str = "") -> Optional[QtGui.QPixmap]:
+    """실제 POE2 아이템 이미지(data/item_icons/*.webp)를 QPixmap으로 로드·캐시해 반환합니다."""
+    global _ITEM_ICON_INDEX
+    item_dir = _resolve_data_subdir("item_icons")
+    if _ITEM_ICON_INDEX is None:
+        idx_path = item_dir / "index.json"
+        try:
+            _ITEM_ICON_INDEX = json.loads(idx_path.read_text(encoding="utf-8-sig")) if idx_path.is_file() else {}
+        except Exception:
+            _ITEM_ICON_INDEX = {}
+
+    clean_name = str(item_name or "").strip()
+    cache_key = f"{clean_name}|{slot_key}"
+    if cache_key in _ITEM_PM_CACHE:
+        return _ITEM_PM_CACHE[cache_key]
+
+    fname = _ITEM_ICON_INDEX.get(clean_name)
+    if not fname and clean_name:
+        for k, v in _ITEM_ICON_INDEX.items():
+            if not k.startswith("_slot_") and (k in clean_name or clean_name in k):
+                fname = v
+                break
+    if not fname and slot_key:
+        slot_norm = "ring" if slot_key in ("ring1", "ring2") else slot_key
+        fname = _ITEM_ICON_INDEX.get(f"_slot_{slot_norm}")
+    if not fname:
+        return None
+    p = item_dir / fname
+    if not p.is_file():
+        return None
+    pm = QtGui.QPixmap(str(p))
+    if pm.isNull():
+        return None
+    _ITEM_PM_CACHE[cache_key] = pm
+    return pm
 
 
 # 단계 순서 (레벨별 추천 패시브 목표 자동 필터용)
@@ -581,27 +685,39 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             else:
                 status_txt = "클릭 시 찍음 토글"
 
-            stats = list(nd.get("stats") or ())[:4]
-            tip_w = 285
-            tip_h = 54 + len(stats) * 16 + (6 if stats else 0)
+            stats = list(nd.get("stats") or ())[:5]
+            tip_w = 320
+            font_title = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
+            font_body = QtGui.QFont("Malgun Gothic", 8)
+            fm_body = QtGui.QFontMetrics(font_body)
+            wrap_w = tip_w - 22
+            stat_heights: List[int] = []
+            for st in stats:
+                br = fm_body.boundingRect(0, 0, wrap_w, 200, int(QtCore.Qt.TextFlag.TextWordWrap), f"• {st}")
+                stat_heights.append(max(16, br.height() + 2))
+            tip_h = 54 + sum(stat_heights) + (8 if stats else 0)
             tx = min(rect.width() - tip_w - 10, max(10, int(self._hover_pos.x()) + 16))
             ty = min(rect.height() - tip_h - 10, max(10, int(self._hover_pos.y()) - tip_h - 8))
             tip_rect = QtCore.QRectF(tx, ty, tip_w, tip_h)
             painter.setPen(QtGui.QPen(QtGui.QColor("#C99846"), 1.6))
             painter.setBrush(QtGui.QColor(10, 14, 21, 245))
             painter.drawRoundedRect(tip_rect, 6, 6)
-            painter.setFont(QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold))
+            painter.setFont(font_title)
             painter.setPen(QtGui.QColor("#FDE68A"))
             painter.drawText(QtCore.QRectF(tx + 10, ty + 6, tip_w - 20, 18), QtCore.Qt.AlignmentFlag.AlignLeft, f"{name_ko}  [{kind_ko}]")
-            painter.setFont(QtGui.QFont("Malgun Gothic", 8))
+            painter.setFont(font_body)
             painter.setPen(QtGui.QColor("#7DD3FC"))
             painter.drawText(QtCore.QRectF(tx + 10, ty + 26, tip_w - 20, 16), QtCore.Qt.AlignmentFlag.AlignLeft, status_txt)
             if stats:
                 painter.setPen(QtGui.QColor("#CBD5E1"))
                 sy_t = ty + 46
-                for st in stats:
-                    painter.drawText(QtCore.QRectF(tx + 10, sy_t, tip_w - 20, 16), QtCore.Qt.AlignmentFlag.AlignLeft, f"• {st}")
-                    sy_t += 16
+                for st, sh in zip(stats, stat_heights):
+                    painter.drawText(
+                        QtCore.QRectF(tx + 10, sy_t, wrap_w, sh),
+                        QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap,
+                        f"• {st}",
+                    )
+                    sy_t += sh
 
 
 class InAppPassiveTreeWidget(QtWidgets.QWidget):
@@ -907,14 +1023,20 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             role = str(row_data.get("role", "스킬"))
             skill_name = str(row_data.get("skill", ""))
 
-            # 좌측: 원형 스킬 젬 배지 + 이름
-            gem_dot = QtWidgets.QLabel(role[:2])
-            gem_dot.setFixedSize(36, 36)
+            # 좌측: 실제 POE2 스킬 젬 아이콘(36x36) + 이름
+            gem_dot = QtWidgets.QLabel()
+            gem_dot.setFixedSize(40, 40)
             gem_dot.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            gem_dot.setStyleSheet(
-                f"background-color: #162336; color: {accent}; border: 2px solid {accent}; "
-                "border-radius: 18px; font-weight: bold; font-size: 11px;"
-            )
+            sk_pm = resolve_gem_icon_pixmap(skill_name)
+            if sk_pm is not None:
+                gem_dot.setPixmap(sk_pm.scaled(34, 34, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation))
+                gem_dot.setStyleSheet(f"background-color: #101A28; border: 2px solid {accent}; border-radius: 20px;")
+            else:
+                gem_dot.setText(role[:2])
+                gem_dot.setStyleSheet(
+                    f"background-color: #162336; color: {accent}; border: 2px solid {accent}; "
+                    "border-radius: 20px; font-weight: bold; font-size: 11px;"
+                )
             r_lay.addWidget(gem_dot)
 
             lbl_sk = QtWidgets.QLabel(skill_name)
@@ -923,25 +1045,31 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             lbl_sk.setStyleSheet(f"color: {accent}; font-weight: bold; font-size: 12px; border: none;")
             r_lay.addWidget(lbl_sk)
 
-            # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯
+            # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯 (실제 보조 젬 아이콘 30x30)
             supports = list(row_data.get("supports", []))
             for idx in range(5):
                 slot_box = QtWidgets.QVBoxLayout()
                 slot_box.setSpacing(2)
                 slot_box.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 has_sup = idx < len(supports)
-                circle = QtWidgets.QLabel(str(idx + 1) if has_sup else "")
-                circle.setFixedSize(26, 26)
+                circle = QtWidgets.QLabel()
+                circle.setFixedSize(34, 34)
                 circle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 if has_sup:
-                    circle.setStyleSheet(
-                        "background-color: #1A2F48; color: #E0F2FE; border: 2px solid #60A5FA; "
-                        "border-radius: 13px; font-weight: bold; font-size: 10px;"
-                    )
+                    sup_pm = resolve_gem_icon_pixmap(supports[idx])
+                    if sup_pm is not None:
+                        circle.setPixmap(sup_pm.scaled(28, 28, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation))
+                        circle.setStyleSheet("background-color: #122033; border: 2px solid #60A5FA; border-radius: 17px;")
+                    else:
+                        circle.setText(str(idx + 1))
+                        circle.setStyleSheet(
+                            "background-color: #1A2F48; color: #E0F2FE; border: 2px solid #60A5FA; "
+                            "border-radius: 17px; font-weight: bold; font-size: 10px;"
+                        )
                 else:
                     circle.setStyleSheet(
                         "background-color: #090E16; color: #334155; border: 1px dashed #334155; "
-                        "border-radius: 13px;"
+                        "border-radius: 17px;"
                     )
                 slot_box.addWidget(circle, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
 
@@ -986,7 +1114,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             for gname in gems:
                 rec = self._recommended_bow_map.get(gname)
                 card = QtWidgets.QFrame()
-                card.setFixedSize(156, 54)
+                card.setFixedSize(172, 58)
                 card.setProperty("gem_name", gname)
                 if rec is not None:
                     bcol = str(rec.get("border_color", "#38BDF8"))
@@ -1002,18 +1130,31 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     )
                     badge_txt = ""
 
-                c_lay = QtWidgets.QVBoxLayout(card)
-                c_lay.setContentsMargins(8, 5, 8, 5)
-                c_lay.setSpacing(2)
+                c_lay = QtWidgets.QHBoxLayout(card)
+                c_lay.setContentsMargins(6, 4, 6, 4)
+                c_lay.setSpacing(6)
+                bpm = resolve_gem_icon_pixmap(gname)
+                if bpm is not None:
+                    lbl_ic = QtWidgets.QLabel()
+                    lbl_ic.setFixedSize(36, 36)
+                    lbl_ic.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    lbl_ic.setStyleSheet("border: none; background: transparent;")
+                    lbl_ic.setPixmap(bpm.scaled(34, 34, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation))
+                    c_lay.addWidget(lbl_ic)
+
+                txt_v = QtWidgets.QVBoxLayout()
+                txt_v.setContentsMargins(0, 0, 0, 0)
+                txt_v.setSpacing(2)
                 lbl_n = QtWidgets.QLabel(gname)
-                lbl_n.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                lbl_n.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
                 lbl_n.setStyleSheet(f"color: {tcol}; font-weight: bold; font-size: 11px; border: none;")
-                c_lay.addWidget(lbl_n)
+                txt_v.addWidget(lbl_n)
                 if badge_txt:
                     lbl_b = QtWidgets.QLabel(badge_txt)
-                    lbl_b.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    lbl_b.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
                     lbl_b.setStyleSheet("color: #FDE68A; font-size: 9px; font-weight: bold; border: none;")
-                    c_lay.addWidget(lbl_b)
+                    txt_v.addWidget(lbl_b)
+                c_lay.addLayout(txt_v, 1)
 
                 row_h.addWidget(card)
                 self.bow_gem_cards[gname] = card
@@ -1032,16 +1173,28 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             card.setStyleSheet(
                 f"QFrame {{ background-color: #101C2B; border: 1.5px solid {col}; border-radius: 8px; }}"
             )
-            c_lay = QtWidgets.QVBoxLayout(card)
+            c_lay = QtWidgets.QHBoxLayout(card)
             c_lay.setContentsMargins(10, 8, 10, 8)
-            c_lay.setSpacing(4)
+            c_lay.setSpacing(8)
+            spm = resolve_gem_icon_pixmap(gname)
+            if spm is not None:
+                lbl_sp_ic = QtWidgets.QLabel()
+                lbl_sp_ic.setFixedSize(38, 38)
+                lbl_sp_ic.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                lbl_sp_ic.setStyleSheet("border: none; background: transparent;")
+                lbl_sp_ic.setPixmap(spm.scaled(36, 36, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation))
+                c_lay.addWidget(lbl_sp_ic, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+            sp_txt = QtWidgets.QVBoxLayout()
+            sp_txt.setContentsMargins(0, 0, 0, 0)
+            sp_txt.setSpacing(4)
             lbl_t = QtWidgets.QLabel(f"★ {sp.get('rank', 1)}순위 · {gname}")
             lbl_t.setStyleSheet(f"color: {col}; font-weight: bold; font-size: 12px; border: none;")
-            c_lay.addWidget(lbl_t)
+            sp_txt.addWidget(lbl_t)
             lbl_d = QtWidgets.QLabel(str(sp.get("desc", "")))
             lbl_d.setWordWrap(True)
             lbl_d.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
-            c_lay.addWidget(lbl_d)
+            sp_txt.addWidget(lbl_d)
+            c_lay.addLayout(sp_txt, 1)
             self._spirit_cards_row.addWidget(card, 1)
             self.spirit_cards.append(card)
 
@@ -1159,25 +1312,30 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         grid.setSpacing(8)
 
         layout_specs = [
-            # (slot_key, row, col, row_span, col_span, min_h)
-            ("helmet", 0, 2, 1, 2, 62),
-            ("amulet", 0, 4, 1, 2, 62),
-            ("bow", 1, 0, 2, 2, 134),
-            ("body", 1, 2, 2, 2, 134),
-            ("quiver", 1, 4, 2, 2, 134),
-            ("gloves", 3, 0, 1, 1, 66),
-            ("ring1", 3, 1, 1, 1, 66),
-            ("belt", 3, 2, 1, 2, 66),
-            ("ring2", 3, 4, 1, 1, 66),
-            ("boots", 3, 5, 1, 1, 66),
+            # (slot_key, row, col, row_span, col_span, min_h, icon_w, icon_h)
+            ("helmet", 0, 2, 1, 2, 92, 48, 48),
+            ("amulet", 0, 4, 1, 2, 92, 42, 42),
+            ("bow", 1, 0, 2, 2, 176, 66, 118),
+            ("body", 1, 2, 2, 2, 176, 76, 104),
+            ("quiver", 1, 4, 2, 2, 176, 62, 114),
+            ("gloves", 3, 0, 1, 1, 96, 46, 46),
+            ("ring1", 3, 1, 1, 1, 96, 38, 38),
+            ("belt", 3, 2, 1, 2, 96, 64, 38),
+            ("ring2", 3, 4, 1, 1, 96, 38, 38),
+            ("boots", 3, 5, 1, 1, 96, 46, 46),
         ]
-        for skey, r, c, rs, cs, min_h in layout_specs:
-            btn = QtWidgets.QPushButton("")
+        self._slot_icon_sizes: Dict[str, Tuple[int, int]] = {}
+        for skey, r, c, rs, cs, min_h, iw, ih in layout_specs:
+            btn = QtWidgets.QToolButton()
+            btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
             btn.setMinimumHeight(min_h)
+            btn.setIconSize(QtCore.QSize(iw, ih))
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, k=skey: self.select_slot(k))
             grid.addWidget(btn, r, c, rs, cs)
             self.slot_widgets[skey] = btn
+            self._slot_icon_sizes[skey] = (iw, ih)
 
         f_lay.addLayout(grid)
 
@@ -1223,26 +1381,38 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
                 score = eq.get("score", "")
                 extra = f" ({grade}/{score}점)" if grade else ""
                 btn.setText(f"[{label}]\n✅ {ename}{extra}")
+                ipm = resolve_item_icon_pixmap(ename, slot_key=skey)
+                if ipm is not None:
+                    iw, ih = self._slot_icon_sizes.get(skey, (48, 48))
+                    btn.setIcon(QtGui.QIcon(ipm.scaled(iw, ih, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation)))
                 btn.setStyleSheet(
-                    "QPushButton { background-color: #0D2920; color: #A7F3D0; border: 1.5px solid #34D399; "
-                    "border-radius: 7px; padding: 6px; font-weight: bold; font-size: 11px; text-align: center; }"
-                    "QPushButton:hover { background-color: #133B2E; }"
+                    "QToolButton { background-color: #0D2920; color: #A7F3D0; border: 1.5px solid #34D399; "
+                    "border-radius: 7px; padding: 6px; font-weight: bold; font-size: 11px; }"
+                    "QToolButton:hover { background-color: #133B2E; }"
                 )
             elif rec_u is not None:
                 min_lv, uname, _note = rec_u
                 lv_tag = f"Lv.{min_lv}+" if min_lv > 1 else "Lv.1+"
-                btn.setText(f"[{label}]\n🛒 {uname}\n({lv_tag})")
+                btn.setText(f"[{label}]\n🛒 {uname} ({lv_tag})")
+                ipm = resolve_item_icon_pixmap(uname, slot_key=skey)
+                if ipm is not None:
+                    iw, ih = self._slot_icon_sizes.get(skey, (48, 48))
+                    btn.setIcon(QtGui.QIcon(ipm.scaled(iw, ih, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation)))
                 btn.setStyleSheet(
-                    "QPushButton { background-color: #211A0E; color: #FDE68A; border: 1.5px solid #C99846; "
-                    "border-radius: 7px; padding: 6px; font-weight: bold; font-size: 11px; text-align: center; }"
-                    "QPushButton:hover { background-color: #302514; }"
+                    "QToolButton { background-color: #211A0E; color: #FDE68A; border: 1.5px solid #C99846; "
+                    "border-radius: 7px; padding: 6px; font-weight: bold; font-size: 11px; }"
+                    "QToolButton:hover { background-color: #302514; }"
                 )
             else:
-                btn.setText(f"[{label}]\n레어 추천\n{meta['core_stats'][:14]}...")
+                btn.setText(f"[{label}]\n레어 추천")
+                ipm = resolve_item_icon_pixmap("", slot_key=skey)
+                if ipm is not None:
+                    iw, ih = self._slot_icon_sizes.get(skey, (48, 48))
+                    btn.setIcon(QtGui.QIcon(ipm.scaled(iw, ih, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation)))
                 btn.setStyleSheet(
-                    "QPushButton { background-color: #111926; color: #CBD5E1; border: 1px solid #334155; "
-                    "border-radius: 7px; padding: 6px; font-size: 11px; text-align: center; }"
-                    "QPushButton:hover { background-color: #182334; border-color: #5FD3FF; }"
+                    "QToolButton { background-color: #111926; color: #CBD5E1; border: 1px solid #334155; "
+                    "border-radius: 7px; padding: 6px; font-size: 11px; }"
+                    "QToolButton:hover { background-color: #182334; border-color: #5FD3FF; }"
                 )
 
         self.select_slot(self._selected_slot)

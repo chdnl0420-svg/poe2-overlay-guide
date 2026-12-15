@@ -148,6 +148,73 @@ class TestPoe2FullTree(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_full_tree_4481_nodes_korean_localization_and_clean_stats(self) -> None:
+        """전체 4,481개 패시브 노드의 95% 이상이 한글화되고, 12611(원소 조종) 설명이 실제 게임 한글이며 마크업이 제거되어야 함."""
+        import re
+        from poe2_full_tree import load_full_passive_tree
+
+        tree = load_full_passive_tree(force_reload=True)
+        nodes = tree["nodes"]
+        hangul = re.compile(r"[가-힣]")
+
+        ko_count = sum(1 for n in nodes.values() if hangul.search(str(n.get("name_ko", ""))))
+        ratio = ko_count / float(max(1, len(nodes)))
+        self.assertGreaterEqual(ratio, 0.95, f"전체 노드 한글화 비율이 95% 미만: {ko_count}/{len(nodes)} ({ratio:.1%})")
+
+        n12611 = nodes["12611"]
+        self.assertEqual(n12611["name_ko"], "원소 조종")
+        stats_blob = " ".join(n12611.get("stats", []))
+        self.assertIn("원소 상태 이상", stats_blob, f"12611 실제 한글 설명 누락: {stats_blob}")
+        self.assertNotIn("[ElementalAilments|", stats_blob, "POE2 링크 마크업이 남아 있으면 안 됨")
+
+    def test_gem_and_item_real_game_icons_exist_and_load_in_qt(self) -> None:
+        """data/gem_icons 및 data/item_icons에 핵심 실제 게임 아이콘이 존재하고 QPixmap으로 정상 로드되어야 함."""
+        from PySide6 import QtGui
+        from in_app_game_views import resolve_gem_icon_pixmap, resolve_item_icon_pixmap
+
+        for gname in ("얼음 화살", "얼어붙는 포화", "번개 화살", "피뢰침", "얼음의 전령", "바람의 무희", "빠른 공격 I", "원소 병기 I"):
+            pm = resolve_gem_icon_pixmap(gname)
+            self.assertIsNotNone(pm, f"젬 아이콘 누락: {gname}")
+            self.assertFalse(pm.isNull(), f"젬 아이콘 로드 실패: {gname}")
+            self.assertGreater(pm.width(), 16)
+
+        for iname in ("과부우박", "금테", "여우 그림자", "유령의 몸서리", "방랑벽", "검은 심장", "록토니얼의 손길", "전율강철"):
+            pm = resolve_item_icon_pixmap(iname)
+            self.assertIsNotNone(pm, f"아이템 아이콘 누락: {iname}")
+            self.assertFalse(pm.isNull(), f"아이템 아이콘 로드 실패: {iname}")
+            self.assertGreater(pm.width(), 16)
+
+    def test_user_state_persists_in_appdata_and_migrates_legacy_file(self) -> None:
+        """default_user_state_path()가 %APPDATA%\\Poe2Guide\\user_state.json을 반환하고 기존 BASE_DIR 설정을 자동 마이그레이션해야 함."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+        import data_loader
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_appdata = Path(td) / "AppData"
+            fake_base = Path(td) / "InstallDir"
+            fake_base.mkdir(parents=True, exist_ok=True)
+            legacy_file = fake_base / "user_state.json"
+            legacy_file.write_text(
+                json.dumps({"ai_nav_interval_sec": 12, "ai_nav_min_confidence_pct": 25, "ai_nav_provider": "gemini_flash"}),
+                encoding="utf-8",
+            )
+
+            with patch.dict(os.environ, {"APPDATA": str(fake_appdata)}):
+                target_path = data_loader.default_user_state_path()
+                self.assertEqual(target_path, fake_appdata / "Poe2Guide" / "user_state.json")
+
+                with (
+                    patch.object(data_loader, "BASE_DIR", fake_base),
+                    patch.object(data_loader, "STATE_FILE", target_path),
+                ):
+                    loaded = data_loader.load_user_state()
+                    self.assertEqual(loaded.get("ai_nav_interval_sec"), 12)
+                    self.assertEqual(loaded.get("ai_nav_min_confidence_pct"), 25)
+                    self.assertEqual(loaded.get("ai_nav_provider"), "gemini_flash")
+                    self.assertTrue(target_path.is_file(), "레거시 user_state.json이 영구 APPDATA 경로로 자동 마이그레이션되어야 함")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
