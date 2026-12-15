@@ -298,7 +298,7 @@ class TestAiDirectionGuide(unittest.TestCase):
         instr = body["questions"]["best_direction"]["instructions"]
         self.assertNotIn("screen_image", instr)
         self.assertIn("cyan lines", instr)
-        self.assertIn("green line", instr)
+        self.assertNotIn("green line", instr)
         self.assertIn("crosshair", instr)
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].direction, "E")

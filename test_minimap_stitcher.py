@@ -763,6 +763,36 @@ class TestMinimapStitcher(unittest.TestCase):
             "TARGET이 이미 밝혀진 바닥 안쪽에 찍힘 (미탐색 안개 영역 priority==0 이어야 함)",
         )
 
+    def test_render_hides_green_trail_by_default_and_shows_only_when_requested(self) -> None:
+        """기본 렌더링(show_trail=False)에서는 초록 발자취 선을 그리지 않고, show_trail=True일 때만 그려야 함."""
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        cv2.line(st.wall_canvas, (cx - 120, cy - 80), (cx + 120, cy - 80), 255, 3)
+        st.canvas = st.wall_canvas.copy()
+        st._conf = (st.wall_canvas > 0).astype(np.float32)
+        st.trail = [(cx - 90.0, cy), (cx - 45.0, cy), (float(cx), float(cy))]
+
+        def _count_green_trail_px(img: np.ndarray) -> int:
+            b, g, r = img[:, :, 0], img[:, :, 1], img[:, :, 2]
+            # 초록 발자취 BGR(94, 197, 34) 전용 검출
+            return int(((g >= 175) & (g <= 215) & (b >= 70) & (b <= 115) & (r >= 15) & (r <= 55)).sum())
+
+        img_default = st.render_stitched_map_bgr(512, show_target=False)
+        self.assertIsNotNone(img_default)
+        self.assertEqual(
+            _count_green_trail_px(img_default),
+            0,
+            "기본 렌더링(show_trail=False)에 초록 발자취 선이 그려졌습니다",
+        )
+
+        img_with_trail = st.render_stitched_map_bgr(512, show_target=False, show_trail=True)
+        self.assertIsNotNone(img_with_trail)
+        self.assertGreater(
+            _count_green_trail_px(img_with_trail),
+            40,
+            "show_trail=True 명시 시 초록 발자취 선이 그려져야 합니다",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

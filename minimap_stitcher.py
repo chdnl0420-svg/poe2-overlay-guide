@@ -1603,8 +1603,9 @@ class MinimapStitcher:
         size: int = 512,
         show_target: bool = True,
         show_portals: bool = False,
+        show_trail: bool = False,
     ) -> Optional[np.ndarray]:
-        """누적된 전체 지도(하늘색 벽 + 초록 발자취 + 빨강/노랑 현재 위치 + 선택적 예측 목적지 + 방위)를 렌더링합니다.
+        """누적된 전체 지도(원본 모자이크/4색 지형 + 빨강/노랑 현재 위치 + 선택적 예측 목적지 + 방위)를 렌더링합니다.
 
         주의: Jev API 입력용으로 호출할 때는 반드시 show_target=False를 전달해 이전 예측 마커가
         다음 방향 판단을 오염시키지 않도록 하세요.
@@ -1741,8 +1742,8 @@ class MinimapStitcher:
                 int(round((py - y0) * scale_pt)),
             )
 
-        # 지나온 발자취 (초록색 선 #22C55E -> BGR 94, 197, 34)
-        if len(self.trail) >= 2:
+        # 지나온 발자취는 기본 비표시(show_trail=False)로 지도 가림 제거 (명시 요청 시에만 표시)
+        if show_trail and len(self.trail) >= 2:
             pts = np.array([_to_px(px, py) for px, py in self.trail], dtype=np.int32).reshape((-1, 1, 2))
             cv2.polylines(img, [pts], isClosed=False, color=(94, 197, 34), thickness=2, lineType=cv2.LINE_AA)
 
