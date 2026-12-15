@@ -246,6 +246,39 @@ def format_jev_budget_summary(
     )
 
 
+def format_jev_search_target(
+    goal_type: str = "",
+    goal_target: str = "",
+    quest_hint: str = "",
+    zone_name: str = "",
+) -> str:
+    """현재 Jev가 탐색 중인 목표(오브젝트·맵 입구·보스·퀘스트·미탐색 구역)를 한 줄 한글 문구로 포맷합니다."""
+    def _clip(text: str, max_len: int) -> str:
+        s = " ".join((text or "").split()).strip()
+        if len(s) <= max_len:
+            return s
+        return s[: max(1, max_len - 1)].rstrip() + "…"
+
+    gt = " ".join((goal_type or "").split()).strip()
+    target = " ".join((goal_target or "").split()).strip()
+    qh = " ".join((quest_hint or "").split()).strip()
+    zn = " ".join((zone_name or "").split()).strip()
+
+    if target:
+        core = f"[{gt}] {target}" if gt else target
+        if qh:
+            t_norm = target.replace(" ", "")
+            q_norm = qh.replace(" ", "")
+            if t_norm not in q_norm and q_norm not in t_norm:
+                core = f"{core} ({_clip(qh, 28)})"
+        return f"🎯 찾는 대상: {core}"
+    if qh:
+        return f"🎯 찾는 대상: {_clip(qh, 48)}"
+    if zn:
+        return f"🎯 찾는 대상: {zn} 미탐색 구역 / 출구"
+    return "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중"
+
+
 def clamp_interval_sec(value: Any) -> int:
     """자동 판단 주기를 5~120초 범위로 안전하게 보정합니다 (기본 30초)."""
     try:
@@ -755,6 +788,31 @@ class AiDirectionEngine:
         self._minimap_motion_threshold: float = MINIMAP_MOTION_THRESHOLD
         self._last_req_ts: float = 0.0
         self._stationary_paused: bool = False
+        self._last_search_target: str = ""
+
+    @property
+    def last_search_target(self) -> str:
+        with self._lock:
+            return self._last_search_target
+
+    def get_search_target_text(
+        self,
+        goal_type: str = "",
+        goal_target: str = "",
+        quest_hint: str = "",
+        zone_name: str = "",
+    ) -> str:
+        """현재 Jev가 찾고 있는 대상 문구를 반환합니다(인자가 주어지면 즉시 포맷, 없으면 마지막 호출 기준)."""
+        if any((goal_type or "").strip() or (goal_target or "").strip() or (quest_hint or "").strip() or (zone_name or "").strip() for _ in (0,)):
+            return format_jev_search_target(
+                goal_type=goal_type,
+                goal_target=goal_target,
+                quest_hint=quest_hint,
+                zone_name=zone_name,
+            )
+        with self._lock:
+            cached = self._last_search_target
+        return cached if cached else format_jev_search_target()
 
     def stop(self) -> None:
         """엔진을 중지해 이후 백그라운드 결과 콜백이 발행되지 않도록 막습니다."""
@@ -869,6 +927,12 @@ class AiDirectionEngine:
                 self._in_flight = True
                 self._stationary_paused = False
                 self._last_req_ts = time.monotonic()
+                self._last_search_target = format_jev_search_target(
+                    goal_type=goal_type,
+                    goal_target=goal_target,
+                    quest_hint=active_quest,
+                    zone_name=zone_name,
+                )
                 self._idle_event.clear()
 
         if stationary_skip:

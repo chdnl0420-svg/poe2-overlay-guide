@@ -460,12 +460,14 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         stitcher: MinimapStitcher,
         on_reset: Any,
         parent: Optional[QtWidgets.QWidget] = None,
+        get_search_target: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
         self._stitcher = stitcher
         self._on_reset = on_reset
+        self._get_search_target = get_search_target
         self.setWindowTitle("🗺️ 실시간 누적 전체 지도 (720×720)")
-        self.resize(760, 820)
+        self.resize(760, 845)
         self.setStyleSheet(
             "QDialog { background-color: #0B1018; color: #E2E8F0; font-family: 'Malgun Gothic'; }"
             "QPushButton { background-color: #162233; color: #E2E8F0; border: 1px solid #2A3F5C; "
@@ -480,6 +482,11 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         self.lbl_header = QtWidgets.QLabel("🗺️ 누적 전체 지도 대기 중")
         self.lbl_header.setStyleSheet("color: #5FD3FF; font-size: 13px; font-weight: bold;")
         lay.addWidget(self.lbl_header)
+
+        self.lbl_target = QtWidgets.QLabel("🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중")
+        self.lbl_target.setWordWrap(True)
+        self.lbl_target.setStyleSheet("color: #FCD34D; font-size: 12px; font-weight: bold;")
+        lay.addWidget(self.lbl_target)
 
         self.lbl_map = QtWidgets.QLabel("사냥터에서 이동하면 미니맵이 자동으로 이어붙여집니다.")
         self.lbl_map.setFixedSize(720, 720)
@@ -524,6 +531,11 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         self.lbl_header.setText(
             f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
         )
+        if callable(self._get_search_target):
+            try:
+                self.lbl_target.setText(str(self._get_search_target() or ""))
+            except Exception:
+                pass
         bgr = self._stitcher.render_stitched_map_bgr(720, show_target=True)
         pm = _bgr_to_qpixmap(bgr)
         if pm is not None and not pm.isNull():
@@ -1039,6 +1051,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_ai_nav_status.setProperty("class", "Muted")
         cnav.addWidget(self.lbl_ai_nav_status)
 
+        self.lbl_ai_nav_target = QtWidgets.QLabel("🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중")
+        self.lbl_ai_nav_target.setWordWrap(True)
+        self.lbl_ai_nav_target.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: bold;")
+        cnav.addWidget(self.lbl_ai_nav_target)
+
         self.lbl_ai_nav_countdown = QtWidgets.QLabel("")
         self.lbl_ai_nav_countdown.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
         cnav.addWidget(self.lbl_ai_nav_countdown)
@@ -1048,6 +1065,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_ai_nav_cost.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         cnav.addWidget(self.lbl_ai_nav_cost)
         self._refresh_jev_cost_label()
+        self._refresh_ai_nav_target()
         self._refresh_ai_nav_countdown()
 
         # 실시간 누적 전체 지도 미리보기 (클릭 시 720x720 큰 화면 확대) + 상태 요약 + 초기화 버튼
@@ -2273,6 +2291,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
             stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
             advice = self._compute_zone_route_advice()
+            self._refresh_ai_nav_target(advice=advice)
             path_info = self.minimap_stitcher.analyze_open_directions()
             self.ai_direction_engine.request_judge(
                 bgr,
@@ -2312,7 +2331,27 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if hasattr(self, "lbl_next_zone_pill") and advice.next_exit_zone:
             self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
 
+    def _current_jev_search_target_text(self, advice: Optional[Any] = None) -> str:
+        if not hasattr(self, "ai_direction_engine"):
+            return "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중"
+        adv = advice if advice is not None else self._compute_zone_route_advice()
+        quest_hint = format_active_quest_summary(self._active_quests)
+        return self.ai_direction_engine.get_search_target_text(
+            goal_type=getattr(adv, "goal_type", ""),
+            goal_target=getattr(adv, "goal_target", ""),
+            quest_hint=quest_hint,
+            zone_name=self.current_zone_name,
+        )
+
+    def _refresh_ai_nav_target(self, advice: Optional[Any] = None) -> None:
+        text = self._current_jev_search_target_text(advice=advice)
+        if hasattr(self, "lbl_ai_nav_target"):
+            self.lbl_ai_nav_target.setText(text)
+        if getattr(self, "_stitched_map_dialog", None) is not None and self._stitched_map_dialog.isVisible():
+            self._stitched_map_dialog.lbl_target.setText(text)
+
     def _refresh_ai_nav_countdown(self) -> None:
+        self._refresh_ai_nav_target()
         if not hasattr(self, "lbl_ai_nav_countdown") or not hasattr(self, "ai_direction_engine"):
             return
         text, rem = self.ai_direction_engine.get_next_call_status()
@@ -2361,6 +2400,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.minimap_stitcher,
                 on_reset=self._on_reset_stitched_map,
                 parent=self,
+                get_search_target=self._current_jev_search_target_text,
             )
         self._stitched_map_dialog.refresh()
         self._stitched_map_dialog.show()
@@ -2422,6 +2462,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             sub_quest = f"{t1}: {o1}" if (t1 and o1) else (o1 or t1)
 
         advice = self._compute_zone_route_advice()
+        self._refresh_ai_nav_target(advice=advice)
         if advice.is_wrong_zone:
             self._show_wrong_zone_warning_banner(advice)
             return
@@ -2610,8 +2651,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             )
             self.lbl_next_zone_pill.setText("다음 이동: 지도(U) 확인")
         self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        advice_now = self._compute_zone_route_advice()
+        self._refresh_ai_nav_target(advice=advice_now)
         if zone_changed and (raw_name or "").strip():
-            advice = self._compute_zone_route_advice()
+            advice = advice_now
             if advice.is_wrong_zone:
                 self._show_wrong_zone_warning_banner(advice)
             elif advice.permanent_reward and hasattr(self, "lbl_next_zone_pill"):

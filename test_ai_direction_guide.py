@@ -819,6 +819,104 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertIn("우나의 집", instr)
         self.assertEqual(res.direction, "W")
 
+    def test_format_jev_search_target_and_engine_tracking(self) -> None:
+        """format_jev_search_target() 포맷 규칙과 AiDirectionEngine.last_search_target / get_search_target_text() 추적 검증."""
+        from ai_direction_guide import format_jev_search_target
+
+        # 1) goal_type + goal_target 모두 있을 때
+        t1 = format_jev_search_target(goal_type="오브젝트", goal_target="우나의 류트")
+        self.assertEqual(t1, "🎯 찾는 대상: [오브젝트] 우나의 류트")
+
+        # 2) 중복되지 않는 추가 quest_hint가 있으면 괄호로 짧게 병기
+        t2 = format_jev_search_target(
+            goal_type="오브젝트",
+            goal_target="우나의 류트",
+            quest_hint="슬픔의 현악기: 오두막 내부 수색",
+        )
+        self.assertIn("[오브젝트] 우나의 류트", t2)
+        self.assertIn("(", t2)
+        self.assertIn("오두막", t2)
+
+        # 3) goal_target 없이 quest_hint만 있을 때 (48자 초과 시 깔끔하게 자르기)
+        long_q = "으스스한 덩굴 깊숙한 곳에 숨겨진 아주 길고 복잡한 퀘스트 목표 설명 문자열 테스트용 패딩 텍스트"
+        t3 = format_jev_search_target(quest_hint=long_q)
+        self.assertTrue(t3.startswith("🎯 찾는 대상: "))
+        body3 = t3[len("🎯 찾는 대상: ") :]
+        self.assertLessEqual(len(body3), 48)
+        self.assertTrue(body3.endswith("…"))
+
+        # 4) goal_target·quest_hint 모두 비어 있고 zone_name만 있을 때
+        t4 = format_jev_search_target(zone_name="사냥터")
+        self.assertEqual(t4, "🎯 찾는 대상: 사냥터 미탐색 구역 / 출구")
+
+        # 5) 모두 비어 있을 때 기본 문구
+        t5 = format_jev_search_target()
+        self.assertEqual(t5, "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중")
+
+        # 6) AiDirectionEngine.last_search_target 및 get_search_target_text()
+        engine = AiDirectionEngine(enabled=True, interval_sec=30, typesafe_api_key="ts-key")
+        self.assertEqual(engine.last_search_target, "")
+        # Jev 첫 호출 전에도 인자로 현재 구역/목표를 넘기면 즉시 포맷 반환
+        self.assertEqual(
+            engine.get_search_target_text(goal_type="맵 입구", goal_target="사냥터", zone_name="그렐우드"),
+            "🎯 찾는 대상: [맵 입구] 사냥터",
+        )
+
+        # request_judge() 호출 시 last_search_target이 자동 갱신됨
+        bgr = self._make_dummy_bgr(1280, 720)
+        with patch(
+            "ai_direction_guide.urllib.request.urlopen",
+            return_value=_FakeHttpResponse(
+                {
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.8},
+                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.7},
+                    }
+                }
+            ),
+        ):
+            ok = engine.request_judge(
+                bgr,
+                "오감 농지",
+                force=True,
+                active_quest="우나의 류트 찾기",
+                goal_type="오브젝트",
+                goal_target="우나의 류트",
+            )
+            self.assertTrue(ok)
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+
+        self.assertIn("[오브젝트] 우나의 류트", engine.last_search_target)
+        self.assertEqual(engine.get_search_target_text(), engine.last_search_target)
+
+    def test_overlay_dashboard_and_viewer_dialog_show_jev_search_target(self) -> None:
+        """대시보드 AI 가이드 카드(lbl_ai_nav_target)와 큰 지도 팝업(StitchedMapViewerDialog)에 Jev 탐색 대상이 즉시 표시되어야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            self.assertTrue(hasattr(win, "lbl_ai_nav_target"))
+            win.current_zone_name = "오감 농지"
+            win._active_quests = [{"title": "슬픔의 현악기", "objective": "우나의 류트 찾기"}]
+            win._refresh_ai_nav_target()
+            txt = win.lbl_ai_nav_target.text()
+            self.assertTrue(txt.startswith("🎯 찾는 대상:"), f"대시보드 목표 라벨 형식 오류: {txt}")
+            self.assertIn("우나의 류트", txt)
+
+            win._open_stitched_map_viewer()
+            self.assertIsNotNone(win._stitched_map_dialog)
+            self.assertTrue(hasattr(win._stitched_map_dialog, "lbl_target"))
+            self.assertIn("우나의 류트", win._stitched_map_dialog.lbl_target.text())
+        finally:
+            if win._stitched_map_dialog is not None:
+                win._stitched_map_dialog.close()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
