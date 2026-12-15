@@ -131,7 +131,7 @@ class TestMinimapStitcher(unittest.TestCase):
         corner_frame = np.full((720, 1280, 3), 16, dtype=np.uint8)
         # 기존 도화지 중앙 주변을 축소/확대해 우상단 미니맵 영역에 배치 (배율 차이 모사)
         cx, cy = int(round(before_x)), int(round(before_y))
-        patch = stitcher.canvas[cy - 70 : cy + 70, cx - 70 : cx + 70]
+        patch = stitcher.canvas[cy - 180 : cy + 180, cx - 180 : cx + 180]
         mini_rgb = np.zeros((180, 260, 3), dtype=np.uint8)
         resized_p = cv2.resize(patch, (220, 160), interpolation=cv2.INTER_AREA)
         mini_rgb[10:170, 20:240, 0] = np.where(resized_p > 0, 220, 16)
@@ -632,6 +632,58 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertGreater(walkable_px, 500, "안개가 걷힌 어두운 통로 바닥이 렌더링되지 않았습니다")
         self.assertGreater(blocked_px, 50, "막힌 장애물 어두운 붉은 영역이 렌더링되지 않았습니다")
         self.assertGreater(frontier_px, 30, "미탐색 안개로 열린 연두색 경계선이 렌더링되지 않았습니다")
+
+    def test_cave_glare_rejected_and_stray_noise_never_creates_giant_convex_hull(self) -> None:
+        """멀리 떨어진 노이즈 파편이 있어도 거대한 검은 볼록 껍질이 안개를 뚫지 않고, 동굴 푸른 반사광을 차단해야 함."""
+        from minimap_stitcher import extract_map_wall_and_fog_masks
+
+        # 1) 멀리 떨어진 노이즈 파편 3개가 삼각형을 이루어도 볼록 껍질로 거대한 검은 영역이 생기면 안 됨
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        cv2.line(st.wall_canvas, (cx - 40, cy - 30), (cx + 40, cy - 30), 255, 3)
+        cv2.line(st.wall_canvas, (cx - 350, cy - 300), (cx - 310, cy - 300), 255, 3)
+        cv2.line(st.wall_canvas, (cx + 350, cy - 300), (cx + 310, cy - 300), 255, 3)
+        cv2.line(st.wall_canvas, (cx, cy + 350), (cx + 40, cy + 350), 255, 3)
+        st.canvas = st.wall_canvas.copy()
+        st._conf = (st.wall_canvas > 0).astype(np.float32)
+
+        rendered = st.render_stitched_map_bgr(512, show_target=False)
+        self.assertIsNotNone(rendered)
+        b, g, r = rendered[:, :, 0], rendered[:, :, 1], rendered[:, :, 2]
+        fog_ratio = float(((b >= 38) & (b <= 50) & (g >= 32) & (g <= 44) & (r >= 24) & (r <= 36)).mean())
+        self.assertGreater(fog_ratio, 0.55, f"볼록 껍질 과잉 안개 걷힘 발생: 미탐색 안개 비율 {fog_ratio:.2%}")
+
+        # 2) 실제 동굴 첫 입장 스샷(으스스한 덩굴)에서 동굴 푸른 반사광 파편 차단 + 과잉 안개 걷힘 없음 검증
+        cave_shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797306219060_3bcaebfc.jpg"
+        )
+        if cave_shot.is_file():
+            img = cv2.imread(str(cave_shot))
+            wm, fm, _is_tab = extract_map_wall_and_fog_masks(img)
+            self.assertLess(int((fm > 0).sum()), 180, f"동굴 푸른 반사광이 fog_mask에 과다 유입됨: {int((fm > 0).sum())}px")
+            st_cave = MinimapStitcher()
+            st_cave.update(img, zone_name="으스스한 덩굴")
+            ren_cave = st_cave.render_stitched_map_bgr(512, show_target=False)
+            if ren_cave is not None:
+                bc, gc, rc = ren_cave[:, :, 0], ren_cave[:, :, 1], ren_cave[:, :, 2]
+                cave_fog_ratio = float(((bc >= 38) & (bc <= 50) & (gc >= 32) & (gc <= 44) & (rc >= 24) & (rc <= 36)).mean())
+                self.assertGreater(cave_fog_ratio, 0.60, f"첫 입장 동굴에서 안개가 과잉 걷힘: {cave_fog_ratio:.2%}")
+
+        # 3) 실제 거점(Waypoint) 원형 파란 룬 스샷에서 3D 파란 광원 후광(거점·체크포인트)은 0px 차단, 우하단 진짜 지도는 보존 검증
+        wp_shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797306469252_a7b021f1.jpg"
+        )
+        if wp_shot.is_file():
+            wp_img = cv2.imread(str(wp_shot))
+            wm_wp, fm_wp, is_tab_wp = extract_map_wall_and_fog_masks(wp_img)
+            self.assertTrue(is_tab_wp)
+            mh_w, mw_w = wm_wp.shape[:2]
+            # 중앙 좌측 거점 원형 룬 영역(x: 28~58%, y: 20~56%)에 오탐 픽셀 0개!
+            wp_roi = (wm_wp | fm_wp)[int(mh_w * 0.20) : int(mh_w * 0.56), int(mw_w * 0.28) : int(mw_w * 0.58)]
+            self.assertEqual(int((wp_roi > 0).sum()), 0, f"거점 파란 룬이 지도로 오탐됨: {int((wp_roi > 0).sum())}px")
+            # 우하단 진짜 연보라 벽선 + 밝은 하늘색 안개선 보존
+            self.assertGreaterEqual(int((wm_wp > 0).sum()), 1200)
+            self.assertGreaterEqual(int((fm_wp > 0).sum()), 300)
 
 
 if __name__ == "__main__":

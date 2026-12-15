@@ -80,41 +80,34 @@ def _filter_thin_map_lines(raw_mask: np.ndarray) -> np.ndarray:
     dense_mask = cv2.dilate((density > 0.36).astype(np.uint8) * 255, _DENSE_DILATE_KERNEL)
     thin = cv2.bitwise_and(thin, cv2.bitwise_not(dense_mask))
 
-    # 3) 연결 요소 단위 평균 두께(area / perimeter > 2.8) 덩어리 및 6px 미만 점 노이즈 제거
+    # 3) 연결 요소 단위 파편 노이즈(area < 16 또는 max(w,h) < 10 또는 둘레 < 20) 및 굵은 덩어리(area/perim > 2.8) 제거
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(thin, connectivity=8)
     if num_labels <= 1:
         return thin
     out = np.zeros_like(thin)
     for idx in range(1, num_labels):
         area = int(stats[idx, cv2.CC_STAT_AREA])
-        if area < 6:
-            continue
         bw = int(stats[idx, cv2.CC_STAT_WIDTH])
         bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if area < 16 or max(bw, bh) < 10:
+            continue
         x0 = int(stats[idx, cv2.CC_STAT_LEFT])
         y0 = int(stats[idx, cv2.CC_STAT_TOP])
         comp = labels[y0 : y0 + bh, x0 : x0 + bw] == idx
-        # 폭 또는 높이가 5px 이하인 얇은 선분은 수학적으로 두께(area/perim) <= 2.5이므로 findContours 생략(속도 2x)
         if bw > 5 and bh > 5:
             cnts, _ = cv2.findContours(comp.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
             perim = sum(cv2.arcLength(c, True) for c in cnts)
-            if (area / max(perim, 1.0)) > 2.8:
+            if perim < 20.0 or (area / max(perim, 1.0)) > 2.8:
                 continue
         out[y0 : y0 + bh, x0 : x0 + bw][comp] = 255
     return out
 
 
-def _extract_thin_cyan_mask(crop_bgr: np.ndarray) -> np.ndarray:
-    """실제 POE2 스샷 실측 기반으로 3D 파란 오브젝트를 배제하고 하늘색·연보라 지도 윤곽선만 추출합니다."""
-    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
-    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-
-    b = crop_bgr[:, :, 0].astype(np.int16)
-    g = crop_bgr[:, :, 1].astype(np.int16)
-    r = crop_bgr[:, :, 2].astype(np.int16)
-
 def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """POE2 지도의 연보라 벽선(wall_mask)과 밝은 하늘색 미탐색 안개 경계선(fog_mask)을 별도 채널로 분리 추출합니다."""
+    """POE2 지도의 연보라 벽선(wall_mask)과 밝은 하늘색 미탐색 안개 경계선(fog_mask)을 분리 추출합니다.
+
+    - 동굴 폭포(H 90~94) 및 어두운 푸른 뿌리 반사광(B<130, V<125, G>R+8)은 정밀 차단합니다.
+    """
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
@@ -122,16 +115,23 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
     g = crop_bgr[:, :, 1].astype(np.int16)
     r = crop_bgr[:, :, 2].astype(np.int16)
 
-    # 1) 밝은 하늘색/청록색 미탐색 안개 경계선 (FOG OF WAR EDGE: H 90~108, S >= 55, V >= 100, B-G <= 50)
+    # 3D 파란 광원 후광(거점 포털 원형 룬·체크포인트 기둥·동굴 파란 조명/폭포) 차단:
+    # 3D 광원은 주변 35x35 평균 (B-R)이 25~130으로 높지만, 2~3px 얇은 2D 지도선은 < 20!
+    b_minus_r = np.clip((b - r).astype(np.float32), 0.0, 255.0)
+    blue_glow_halo = cv2.blur(b_minus_r, (35, 35)) > 24.0
+
+    # 1) 밝은 하늘색/청록색 미탐색 안개 경계선 (FOG OF WAR EDGE: 실측 H 95~107, 3D 파란 광원 후광 제외)
     fog_raw = np.where(
-        (h >= 90)
-        & (h <= 108)
-        & (s >= 55)
-        & (s <= 230)
-        & (v >= 100)
-        & ((b - r) >= 20)
-        & ((g - r) >= 10)
-        & ((b - g) <= 50),
+        (h >= 95)
+        & (h <= 107)
+        & (s >= 60)
+        & (s <= 235)
+        & (v >= 115)
+        & (b >= 120)
+        & (g >= 105)
+        & ((b - r) >= 40)
+        & ((b - g) <= 50)
+        & (~blue_glow_halo),
         np.uint8(255),
         np.uint8(0),
     )
@@ -145,13 +145,18 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
         bg_blur = cv2.GaussianBlur(gray, (15, 15), 0)
     ridge = (gray - bg_blur) > 10.0
 
-    # 2) 얇은 연보라/청회색 진짜 벽·장애물 링 (SOLID WALL: H 112~135 + 얇은 전이선 H 108~112, 릿지 > 10)
+    # 2) 얇은 연보라/청회색 진짜 벽·장애물 링 (SOLID WALL: H 114~135, 3D 파란 광원 후광 및 푸른 뿌리 반사광 차단)
     wall_raw = np.where(
-        (
-            ((h >= 112) & (h <= 135) & (s >= 24) & (s <= 115) & (v >= 80) & ((b - r) >= 10) & ((b - g) >= 10))
-            | ((h >= 108) & (h < 112) & (s >= 26) & (s <= 100) & (v >= 80) & ((b - r) >= 12) & ((b - g) <= 44))
-        )
+        (h >= 114)
+        & (h <= 135)
+        & (s >= 24)
+        & (s <= 110)
+        & (v >= 85)
+        & ((b - r) >= 10)
+        & ((b - g) >= 12)
+        & ((r - g) >= -8)
         & ridge
+        & (~blue_glow_halo)
         & (fog_raw == 0),
         np.uint8(255),
         np.uint8(0),
@@ -757,7 +762,7 @@ class MinimapStitcher:
         ry1: int,
         grid_size: int = 256,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]]:
-        """지정 ROI를 256x256 그리드에서 2D Flood-Fill해 (walkable, blocked_interior, frontier, gx, gy)를 반환합니다."""
+        """Convex Hull 없이 실제 탐험 반경(발자취+현재 위치+벽선 인접 로컬 영역) 기반 2D Flood-Fill로 3영역을 계산합니다."""
         roi = self.canvas[ry0:ry1, rx0:rx1]
         if roi.size == 0 or int((roi > 0).sum()) < 80:
             return None
@@ -768,30 +773,37 @@ class MinimapStitcher:
         wall_closed = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, _LINE_CLOSE_KERNEL)
         wall_thick = cv2.dilate(wall_closed, _TIGHT_GUARD_KERNEL)
 
-        wy, wx = np.where(wall_thick > 0)
-        if len(wx) < 20:
-            return None
-
-        hull = cv2.convexHull(np.stack([wx, wy], axis=1).astype(np.int32))
-        hull_mask = np.zeros((G, G), dtype=np.uint8)
-        cv2.fillConvexPoly(hull_mask, hull, 255)
-        hull_inner = cv2.erode(hull_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        hull_border = (hull_mask > 0) & (hull_inner == 0)
-
         rw = max(1, rx1 - rx0)
         rh = max(1, ry1 - ry0)
         gx = max(1, min(G - 2, int(round((self.pos_x - rx0) * G / rw))))
         gy = max(1, min(G - 2, int(round((self.pos_y - ry0) * G / rh))))
 
-        barrier = np.where((wall_thick > 0) | (hull_mask == 0), np.uint8(255), np.uint8(0))
-        if barrier[gy, gx] != 0:
-            # 캐릭터 시작 픽셀이 우연히 벽선 위라면 반경 12셀 내 가장 가까운 빈 픽셀에서 시작
+        # 1) 실제 탐험 브러시 마스크 (Convex Hull 완전 제거 -> 멀리 튄 노이즈로 거대한 검은 6각형 생성 원천 차단!)
+        explored_mask = np.zeros((G, G), dtype=np.uint8)
+        brush_r = max(12, min(G // 4, int(round(90.0 * G / rw))))
+        cv2.circle(explored_mask, (gx, gy), brush_r, 255, -1)
+        if self.trail:
+            step = max(1, len(self.trail) // 120)
+            for tx_p, ty_p in self.trail[::step]:
+                tx_g = int(round((tx_p - rx0) * G / rw))
+                ty_g = int(round((ty_p - ry0) * G / rh))
+                if 0 <= tx_g < G and 0 <= ty_g < G:
+                    cv2.circle(explored_mask, (tx_g, ty_g), brush_r, 255, -1)
+
+        # 넓은 Tab 지도가 이미 잘 그려진 경우 실제 벽선·안개선 주변 로컬 통로(반경 ~11셀)도 자연스럽게 연결
+        if int((wall_thick > 0).sum()) >= 450:
+            local_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))
+            local_env = cv2.dilate(wall_thick, local_k)
+            explored_mask = cv2.bitwise_or(explored_mask, local_env)
+
+        # 2) 벽만 막고 Flood-Fill한 순수 도달 가능 영역(reachable_free) + 탐험 브러시 교집합(reachable)
+        if wall_thick[gy, gx] != 0:
             found = False
             for r in range(1, 13):
                 for dy in range(-r, r + 1):
                     for dx in range(-r, r + 1):
                         nx, ny = gx + dx, gy + dy
-                        if 0 <= nx < G and 0 <= ny < G and barrier[ny, nx] == 0:
+                        if 0 <= nx < G and 0 <= ny < G and wall_thick[ny, nx] == 0:
                             gx, gy = nx, ny
                             found = True
                             break
@@ -802,11 +814,22 @@ class MinimapStitcher:
             if not found:
                 return None
 
-        ff = barrier.copy()
-        cv2.floodFill(ff, None, (gx, gy), 128)
-        reachable = ff == 128
-        blocked_interior = (hull_mask > 0) & (~reachable) & (wall_thick == 0)
-        frontier = reachable & hull_border
+        ff_free = wall_thick.copy()
+        cv2.floodFill(ff_free, None, (gx, gy), 128)
+        reachable_free = ff_free == 128
+        reachable = reachable_free & (explored_mask > 0)
+
+        # 3) 닫힌 장애물 링 안쪽(blocked_interior): 외부(0,0)에서도 못 들어가고 플레이어도 못 들어가는 순수 폐곡선 내부만!
+        pad_w = np.zeros((G + 2, G + 2), dtype=np.uint8)
+        pad_w[1 : G + 1, 1 : G + 1] = wall_thick
+        cv2.floodFill(pad_w, None, (0, 0), 128)
+        exterior = pad_w[1 : G + 1, 1 : G + 1] == 128
+        blocked_interior = (~exterior) & (~reachable_free) & (wall_thick == 0)
+
+        # 4) 열린 출구 경계(frontier): reachable이 미탐색 외곽(explored_mask == 0)과 직접 맞닿고 벽 너머가 아닌 경계
+        exp_inner = cv2.erode(explored_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        exp_border = (explored_mask > 0) & (exp_inner == 0)
+        frontier = reachable & exp_border & exterior
         return (reachable, blocked_interior, frontier, gx, gy)
 
     def analyze_open_directions(self) -> Dict[str, Any]:
@@ -876,6 +899,13 @@ class MinimapStitcher:
             return empty_res
         _reachable, _blocked, frontier, gx, gy = sem
 
+        # 벽 전용 지도에서는 8방향 섹터별 레이캐스트로 벽 막힘 여부를 교차 검증해 C자 벽 뒤 감싸기 오탐 방지
+        roi_w = cv2.resize(self.canvas[ry0:ry1, rx0:rx1], (G, G), interpolation=cv2.INTER_AREA)
+        wall_g = cv2.dilate(
+            cv2.morphologyEx((roi_w > 15).astype(np.uint8) * 255, cv2.MORPH_CLOSE, _LINE_CLOSE_KERNEL),
+            _TIGHT_GUARD_KERNEL,
+        )
+
         fy, fx = np.where(frontier)
         sector_pts: Dict[str, List[Tuple[int, int]]] = {d: [] for d in all_8}
         for px_f, py_f in zip(fx, fy):
@@ -889,8 +919,27 @@ class MinimapStitcher:
         frontier_points = {}
 
         for d in all_8:
+            vx, vy = _DIR_VECTORS[d]
+            base_ang = math.atan2(vy, vx)
+            sector_escaped = False
+            for off_deg in (-12.0, 0.0, 12.0):
+                ang = base_ang + math.radians(off_deg)
+                ca, sa = math.cos(ang), math.sin(ang)
+                hit_wall = False
+                for step_r in range(6, G):
+                    rx_i = int(round(gx + ca * step_r))
+                    ry_i = int(round(gy + sa * step_r))
+                    if rx_i < 0 or rx_i >= G or ry_i < 0 or ry_i >= G:
+                        break
+                    if wall_g[ry_i, rx_i] > 0:
+                        hit_wall = True
+                        break
+                if not hit_wall:
+                    sector_escaped = True
+                    break
+
             pts = sector_pts[d]
-            if len(pts) >= 5:
+            if sector_escaped and len(pts) >= 5:
                 open_dirs.append(d)
                 arr = np.asarray(pts, dtype=np.float64)
                 mx = float(np.median(arr[:, 0]))
