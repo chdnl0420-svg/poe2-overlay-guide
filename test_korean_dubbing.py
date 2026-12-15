@@ -347,7 +347,7 @@ class TestKoreanDubbing(unittest.TestCase):
                 engine.stop()
 
     def test_same_speaker_log_and_popup_within_short_window_plays_once(self) -> None:
-        """2) 같은 NPC 대사가 로그(log)와 화면 팝업(npc_popup)에서 3초 차이로 들어오면(번역 표현 달라도) 1번만 재생."""
+        """2) 같은 NPC가 영어 원문(log) + 한글 번역(npc_popup)을 3초 차이로 말하면 1번만 재생되어야 함."""
         raw_pcm = b"\x01\x02" * 240
         fake_payload = {
             "candidates": [
@@ -374,25 +374,87 @@ class TestKoreanDubbing(unittest.TestCase):
                 play_audio=False,
             )
             try:
+                with (
+                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
+                ):
+                    # 1) 로그(영어 원문) 1차 재생
+                    self.assertTrue(
+                        engine.speak_dialogue(
+                            "바릭",
+                            "The Vanguard is made of tribesmen who gladly fight for the Count.",
+                            source="log",
+                        )
+                    )
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                    # 2) 3초 뒤 화면 OCR 한글 번역본이 들어오면 같은 대사의 이중 발화로 차단!
+                    self.assertFalse(
+                        engine.speak_dialogue(
+                            "바릭",
+                            "선봉대는 백작을 위해 기꺼이 무기를 드는 부족민들로 이루어져 있소.",
+                            source="npc_popup",
+                        )
+                    )
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                self.assertEqual(len(played_paths), 1, "같은 NPC의 영문 로그+한글 팝업 이중 발화는 1회만 재생되어야 합니다")
+            finally:
+                engine.stop()
+
+    def test_same_speaker_consecutive_different_korean_lines_both_play(self) -> None:
+        """3) 같은 NPC(잃어버린 자 라클란)가 서로 다른 한글 대사를 연속으로 말하면(log->popup, popup->popup) 모두 재생."""
+        raw_pcm = b"\x01\x02" * 240
+        fake_payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/L16;rate=24000",
+                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        played_paths = []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = KoreanDubbingEngine(
+                enabled=True,
+                api_key="test-key-seq",
+                cache_dir=Path(tmp) / "dub_cache",
+                play_audio=False,
+            )
+            try:
                 log_line = (
-                    "2026/12/15 10:01:00 12345 [INFO Client 1234] "
-                    "바릭: 선봉대는 백작을 위해 기꺼이 무기를 드는 부족민들이오."
+                    "2026/12/15 10:02:00 12345 [INFO Client 1234] "
+                    "잃어버린 자 라클란: 뭐...? 뭐죠? 대체 무슨 일이 벌어진 겁니까?"
                 )
                 with (
                     patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
                     patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
                 ):
+                    # 1) 로그 1번 대사 -> 팝업에 완전히 다른 2번 대사 -> 둘 다 정상 재생!
                     self.assertTrue(engine.on_log_line(log_line))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                    # 3초 뒤 화면 OCR 번역 경로에서 같은 화자(바릭) 대사가 다른 번역 문장으로 들어와도 중복 차단!
-                    self.assertFalse(
+                    self.assertTrue(
                         engine.speak_dialogue(
-                            "바릭",
-                            "전위대는 백작을 섬기며 싸우는 여러 부족 전사들로 구성되어 있네.",
+                            "잃어버린 자 라클란",
+                            "그 망할 폭군, 집정관 드레이븐이 우리 가족을 모두 빼앗아 갔소!",
+                            source="npc_popup",
+                        )
+                    )
+                    # 2) '계속' 눌러 팝업에서 또 다른 3번 대사 -> 역시 정상 재생!
+                    self.assertTrue(
+                        engine.speak_dialogue(
+                            "잃어버린 자 라클란",
+                            "부디 묘지 깊은 곳의 열쇠를 찾아 저주를 끝내 주시오.",
+                            source="npc_popup",
                         )
                     )
                     self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                self.assertEqual(len(played_paths), 1, "같은 NPC의 로그+화면 팝업 이중 발화는 1회만 재생되어야 합니다")
+                self.assertEqual(len(played_paths), 3, "같은 NPC의 서로 다른 연속 한글 대사는 모두 재생되어야 합니다")
             finally:
                 engine.stop()
 

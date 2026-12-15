@@ -516,25 +516,29 @@ class KoreanDubbingEngine:
             entry for entry in self._recent_utterances if (now - entry[0]) <= keep_horizon
         ]
 
+        curr_has_ko = bool(_HANGUL_RE.search(norm_text))
         for ts, prev_speaker, prev_text, prev_source in self._recent_utterances:
             age = now - ts
             # 1) 최근 25초 이내 동일/유사 텍스트 중복 차단
             if self._dedup_window_sec > 0.0 and age <= self._dedup_window_sec:
                 if _texts_are_similar(norm_text, prev_text):
                     return True
-            # 2) 최근 8초 이내 동일 화자 교차경로(log <-> npc_popup) 또는 현재 발화/대기 중 중복 차단
+            # 2) 최근 8초 이내 동일 화자 교차경로·중복 발화 차단:
+            #    - 한쪽이 영어 원문(비한글), 다른 한쪽이 한글 번역본인 교차경로(log <-> npc_popup) 이중 발화 차단
+            #    - 둘 다 한글이지만 유사도 >= 0.55인 유사 문장 재발화 차단
+            #    - 둘 다 한글이면서 완전히 다른 새 대사(유사도 < 0.55)는 연속 대사('계속' 등)이므로 정상 재생 허용!
             if (
                 self._same_speaker_window_sec > 0.0
                 and age <= self._same_speaker_window_sec
                 and norm_speaker
                 and prev_speaker == norm_speaker
             ):
-                if (
-                    source != prev_source
-                    or norm_speaker == self._active_speaker
-                    or norm_speaker in self._queued_speakers
-                ):
+                prev_has_ko = bool(_HANGUL_RE.search(prev_text))
+                if source != prev_source and curr_has_ko != prev_has_ko:
                     return True
+                if min(len(norm_text), len(prev_text)) >= 6:
+                    if difflib.SequenceMatcher(None, norm_text, prev_text).ratio() >= 0.55:
+                        return True
         return False
 
     def _enqueue(
