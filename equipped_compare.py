@@ -486,12 +486,17 @@ class UpgradeToastBanner(QtWidgets.QWidget):
     def update_price_quote(self, quote: Any, price_line: str = "") -> None:
         """비동기 시세 도착 시 가격 줄과 3단 결론 배지, 거래소 열기 버튼을 함께 갱신합니다."""
         self._last_quote = quote
-        if price_line:
+        q_found = bool(getattr(quote, "found", False))
+        q_summary = str(getattr(quote, "summary", "") or "").strip()
+        if price_line and (q_found or q_summary):
             self.lbl_price.setText(price_line)
             self.lbl_price.setVisible(True)
+        else:
+            # 비거래 아이템·매물 0건일 때는 거슬리는 실패 문구 대신 시세 줄을 깔끔히 숨김
+            self.lbl_price.setVisible(False)
         trade_url = str(getattr(quote, "trade_url", "") or "")
         self._current_trade_url = trade_url
-        self.btn_open_trade.setVisible(bool(trade_url))
+        self.btn_open_trade.setVisible(bool(trade_url) and (q_found or bool(q_summary)))
         if self._last_comp is not None and not self._is_already_equipped:
             verdict = decide_item_action(self._last_ev, self._last_comp, quote)
             self._apply_verdict_style(verdict)

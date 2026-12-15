@@ -2774,6 +2774,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         comp = compare_with_equipped(ev, eq_rec)
         self._render_comparison_card(comp)
 
+        from trade_price import is_non_tradeable_item
+
+        non_tradeable = is_non_tradeable_item(ev.rarity, ev.item_class)
         if self.guide_active and self.show_item_toast:
             ctx_line = (
                 f"⚠ {ev.req_level_warning}"
@@ -2785,12 +2788,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self._last_poe_rect,
                 duration_ms=9000,
                 context_line=ctx_line,
-                price_line="💰 거래소 시세: 조회 중...",
+                price_line="" if non_tradeable else "💰 거래소 시세: 조회 중...",
                 ev=ev,
                 is_already_equipped=is_same_as_equipped(ev, eq_rec),
             )
 
-        self._start_async_price_lookup(ev, raw_text=text)
+        if non_tradeable:
+            # 일반·마법·플라스크 등 비거래 아이템은 시세 조회를 생략하고 깔끔하게 안내
+            self._price_req_seq += 1
+            self.lbl_price_summary.setText("상점 판매·분해 또는 직접 착용 대상")
+        else:
+            self._start_async_price_lookup(ev, raw_text=text)
         if switch_page:
             self.switch_page(2)
 
@@ -2909,15 +2917,27 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         if quote is None or (isinstance(quote, dict) and "error" in quote):
             self._current_trade_url = "https://poe.game.daum.net/trade2"
-            self.lbl_price_summary.setText("💰 거래소 시세: 공식 거래소 버튼으로 바로 확인")
+            self.lbl_price_summary.setText("거래소 매물 없음 — 공식 거래소 버튼으로 확인")
             if self.toast_banner.isVisible():
-                self.toast_banner.update_price_line("💰 시세: 공식 거래소에서 직접 확인 가능")
+                self.toast_banner.lbl_price.setVisible(False)
+                self.toast_banner.adjustSize()
             return
 
-        summary = getattr(quote, "summary", "") or "시세 정보 없음"
+        found = bool(getattr(quote, "found", False))
+        summary = (getattr(quote, "summary", "") or "").strip()
         trade_url = getattr(quote, "trade_url", "") or "https://poe.game.daum.net/trade2"
-        source = getattr(quote, "source", "")
+        source = (getattr(quote, "source", "") or "").strip()
         self._current_trade_url = trade_url
+
+        if not found and not summary:
+            if source == "거래 비대상":
+                self.lbl_price_summary.setText("상점 판매·분해 또는 직접 착용 대상")
+            else:
+                self.lbl_price_summary.setText("거래소 매물 없음 — 공식 거래소 버튼으로 확인")
+            if self.toast_banner.isVisible():
+                self.toast_banner.update_price_quote(quote, "")
+            return
+
         src_tag = f" ({source})" if source else ""
         self.lbl_price_summary.setText(f"💰 거래소 시세: {summary}{src_tag}")
         if self.toast_banner.isVisible():

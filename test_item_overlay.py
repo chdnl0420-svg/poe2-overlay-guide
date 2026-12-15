@@ -232,6 +232,19 @@ class TestInGameItemCardGUISmoke(unittest.TestCase):
         self.assertIn("현재 장착 중인 내 장비", card.lbl_badge.text())
         self.assertFalse(card.btn_register_eq.isVisible())
 
+        # 비거래/빈 시세 도착 시 인게임 카드에서 시세 줄이 깔끔히 숨겨지는지 검증
+        empty_q = PriceQuote(
+            found=False,
+            summary="",
+            divine_value=None,
+            exalt_value=None,
+            source="거래 비대상",
+            trade_url="",
+            league="Conquerors of Wraeclast",
+        )
+        card.update_price_quote(empty_q, "")
+        self.assertFalse(card.lbl_price.isVisible())
+
         card.close()
         app.processEvents()
 

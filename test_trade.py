@@ -108,6 +108,70 @@ class TestTradePriceOffline(unittest.TestCase):
         self.assertEqual(q.league, DEFAULT_LEAGUE)
         self.assertEqual(q.source, "공식 거래소 링크")
         self.assertIn("Headhunter", q.trade_url)
+        self.assertNotIn("시세 데이터 미등록", q.summary)
+
+    def test_non_tradeable_normal_magic_flask_returns_empty_summary_without_unregistered_text(self):
+        from trade_price import is_non_tradeable_item
+
+        self.assertTrue(is_non_tradeable_item("일반", "활"))
+        self.assertTrue(is_non_tradeable_item("마법", "장화"))
+        self.assertTrue(is_non_tradeable_item("일반", "생명력 플라스크"))
+        self.assertTrue(is_non_tradeable_item("마법", "Life Flasks"))
+        self.assertTrue(is_non_tradeable_item("일반", "부적"))
+        self.assertFalse(is_non_tradeable_item("고유", "허리띠"))
+        self.assertFalse(is_non_tradeable_item("화폐", "화폐"))
+        self.assertFalse(is_non_tradeable_item("희귀", "활"))
+
+        client, calls = self._make_mock_client()
+        for name, rarity, cls, slot in (
+            ("조잡한 활", "일반", "활", "bow"),
+            ("신속의 장화", "마법", "장화", "boots"),
+            ("소형 생명력 플라스크", "일반", "생명력 플라스크", "flask"),
+            ("고유 플라스크", "고유", "Life Flasks", "flask"),
+        ):
+            q = client.lookup(name, rarity=rarity, item_class=cls, slot_key=slot)
+            self.assertFalse(q.found)
+            self.assertEqual(q.summary, "")
+            self.assertEqual(q.source, "거래 비대상")
+            self.assertNotIn("미등록", q.summary)
+
+    def test_official_trade2_secondary_lookup_when_poe2scout_misses(self):
+        client, _ = self._make_mock_client()
+        trade2_calls = []
+
+        def fake_trade2(url: str, payload, timeout: float):
+            trade2_calls.append((url, payload))
+            if "/search/poe2/" in url:
+                return {"id": "q_sec_1", "total": 18, "result": ["r1", "r2", "r3"]}
+            if "/fetch/" in url:
+                return {
+                    "result": [
+                        {"listing": {"price": {"amount": 4, "currency": "exalted"}}, "item": {"name": "Goldrim"}},
+                        {"listing": {"price": {"amount": 5, "currency": "exalted"}}, "item": {"name": "Goldrim"}},
+                        {"listing": {"price": {"amount": 6, "currency": "exalted"}}, "item": {"name": "Goldrim"}},
+                    ]
+                }
+            raise AssertionError(f"Unexpected trade2 URL: {url}")
+
+        client._trade2_http = fake_trade2
+        # poe2scout mock에는 '금테'(Goldrim)가 없으므로 공식 Trade2 API 2차 조회로 찾아야 함
+        q = client.lookup("금테", rarity="고유", item_class="투구", slot_key="helmet")
+        self.assertTrue(q.found)
+        self.assertIn("엑잘", q.summary)
+        self.assertIn("q_sec_1", q.trade_url)
+        self.assertGreaterEqual(len(trade2_calls), 2)
+
+        # 2차 조회에서도 매물 0건일 때 절대 '시세 데이터 미등록'을 반환하지 않음
+        def fake_trade2_empty(url: str, payload, timeout: float):
+            if "/search/poe2/" in url:
+                return {"id": "q_zero", "total": 0, "result": []}
+            return {"result": []}
+
+        client._trade2_http = fake_trade2_empty
+        q_empty = client.lookup("없는고유템XYZ", rarity="고유", item_class="투구", slot_key="helmet")
+        self.assertFalse(q_empty.found)
+        self.assertEqual(q_empty.summary, "")
+        self.assertNotIn("시세 데이터 미등록", q_empty.summary)
 
 
 class TestTradePriceLiveAPI(unittest.TestCase):

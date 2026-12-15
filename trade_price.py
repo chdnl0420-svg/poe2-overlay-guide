@@ -47,6 +47,20 @@ KO_TO_EN_UNIQUES: Dict[str, str] = {
     "마법사의 피": "Mageblood",
     "죽음의 하프": "Death's Harp",
     "퀼 레인": "Quill Rain",
+    "금테": "Goldrim",
+    "방랑벽": "Wanderlust",
+    "여우의 그늘": "Foxshade",
+    "유령의 몸부림": "Ghostwrithe",
+    "기둥의 우리": "Pillar of the Caged God",
+    "검은 태양 문장": "Black Sun Crest",
+    "영원의 시선": "The Everlasting Gaze",
+    "심연의 눈": "Eye of Chayula",
+    "천둥주먹": "Thunderfist",
+    "서리숨결": "Frostbreath",
+    "아츠리의 경멸": "Atziri's Disdain",
+    "생명의 줄기": "Lifesprig",
+    "붉은부리": "Redbeak",
+    "은가지": "Silverbranch",
 }
 
 KO_TO_EN_CURRENCIES: Dict[str, str] = {
@@ -75,7 +89,103 @@ KO_TO_EN_CURRENCIES: Dict[str, str] = {
     "세공사의 프리즘": "Gemcutter's Prism",
     "유리직공의 방울": "Glassblower's Bauble",
     "신비학자의 식각액": "Arcanist's Etcher",
+    # 룬 (Runes)
+    "철 룬": "Iron Rune",
+    "빙하 룬": "Glacial Rune",
+    "폭풍 룬": "Storm Rune",
+    "사막 룬": "Desert Rune",
+    "영감의 룬": "Inspiration Rune",
+    "육신의 룬": "Body Rune",
+    "정신의 룬": "Mind Rune",
+    "환생의 룬": "Rebirth Rune",
+    "돌 룬": "Stone Rune",
+    "시야의 룬": "Vision Rune",
+    # 에센스 (Essences)
+    "생명력의 에센스": "Essence of the Body",
+    "마나의 에센스": "Essence of the Mind",
+    "강화의 에센스": "Essence of Enhancement",
+    "고통의 에센스": "Essence of Torment",
+    "화염의 에센스": "Essence of Flames",
+    "얼음의 에센스": "Essence of Ice",
+    "전기의 에센스": "Essence of Electricity",
+    "파멸의 에센스": "Essence of Ruin",
+    "전투의 에센스": "Essence of Battle",
+    "마법의 에센스": "Essence of Sorcery",
+    "신속의 에센스": "Essence of Haste",
+    "무한의 에센스": "Essence of the Infinite",
+    # 영혼핵 (Soul Cores)
+    "타카티의 영혼핵": "Soul Core of Tacati",
+    "오필로티의 영혼핵": "Soul Core of Opiloti",
+    "지콰니의 영혼핵": "Soul Core of Jiquani",
+    "잘라틀의 영혼핵": "Soul Core of Zalatl",
+    "시타콸로틀의 영혼핵": "Soul Core of Citaqualotl",
+    "푸후아르테의 영혼핵": "Soul Core of Puhuarte",
+    "짜폴로틀의 영혼핵": "Soul Core of Tzamoto",
+    "초포텍의 영혼핵": "Soul Core of Xopec",
+    "아즈카파의 영혼핵": "Soul Core of Azcapa",
+    "토포탄테의 영혼핵": "Soul Core of Topotante",
+    "퀴폴라틀의 영혼핵": "Soul Core of Quipolatl",
+    "티카바의 영혼핵": "Soul Core of Ticaba",
+    "아토모카의 영혼핵": "Soul Core of Atmohua",
+    "촐로틀의 영혼핵": "Soul Core of Cholotl",
+    "자모틀의 영혼핵": "Soul Core of Zantipi",
+    # 증류된 감정 (Distilled Emotions)
+    "증류된 분노": "Distilled Ire",
+    "증류된 죄책감": "Distilled Guilt",
+    "증류된 탐욕": "Distilled Greed",
+    "증류된 편집증": "Distilled Paranoia",
+    "증류된 시기심": "Distilled Envy",
+    "증류된 혐오감": "Distilled Disgust",
+    "증류된 절망": "Distilled Despair",
+    "증류된 두려움": "Distilled Fear",
+    "증류된 고통": "Distilled Suffering",
+    "증류된 고립": "Distilled Isolation",
 }
+
+_NON_TRADEABLE_CLASS_KEYWORDS: Tuple[str, ...] = (
+    "플라스크",
+    "flask",
+    "부적",
+    "charm",
+    "퀘스트",
+    "quest",
+)
+
+_TRADEABLE_NORMAL_CLASS_KEYWORDS: Tuple[str, ...] = (
+    "화폐",
+    "currency",
+    "소켓 가능",
+    "socketable",
+    "룬",
+    "rune",
+    "영혼핵",
+    "soul core",
+    "에센스",
+    "essence",
+    "징조",
+    "omen",
+    "경로석",
+    "waystone",
+    "서판",
+    "tablet",
+    "촉매",
+    "catalyst",
+    "증류",
+    "distilled",
+)
+
+
+def is_non_tradeable_item(rarity: str = "", item_class: str = "") -> bool:
+    """일반·마법 장비, 플라스크, 부적, 퀘스트 아이템 등 거래소 시세 조회 비대상인지 판별합니다."""
+    rarity_low = (rarity or "").strip().lower()
+    class_low = (item_class or "").strip().lower()
+    if any(kw in class_low for kw in _NON_TRADEABLE_CLASS_KEYWORDS):
+        return True
+    if rarity_low in ("일반", "normal", "마법", "magic"):
+        if any(kw in class_low for kw in _TRADEABLE_NORMAL_CLASS_KEYWORDS):
+            return False
+        return True
+    return False
 
 KO_TO_EN_ALL: Dict[str, str] = {**KO_TO_EN_UNIQUES, **KO_TO_EN_CURRENCIES}
 KO_TO_EN_PRICE_NAMES: Dict[str, str] = KO_TO_EN_ALL
@@ -150,11 +260,22 @@ class TradePriceClient:
         cache_ttl: float = 600.0,
         default_league: str = DEFAULT_LEAGUE,
         fetcher: Optional[Callable[[str, float], Any]] = None,
+        trade2_http: Optional[Callable[[str, Optional[Dict[str, Any]], float], Any]] = None,
     ) -> None:
         self.timeout = timeout
         self.cache_ttl = cache_ttl
         self.default_league = default_league
         self._fetcher = fetcher or _default_http_get_json
+        if trade2_http is not None:
+            self._trade2_http: Optional[Callable[[str, Optional[Dict[str, Any]], float], Any]] = trade2_http
+        elif fetcher is None:
+            # 실사용 환경에서는 poe2scout 누락 아이템을 공식 POE2 Trade2 API로 2차 조회
+            from rare_trade_search import _default_http_request
+
+            self._trade2_http = _default_http_request
+        else:
+            # 단위 테스트에서 fetcher만 모킹한 경우 의도치 않은 실네트워크 호출 방지
+            self._trade2_http = None
         self._lock = threading.Lock()
         self._cache: Dict[str, Tuple[float, Any]] = {}
 
@@ -298,6 +419,125 @@ class TradePriceClient:
 
         return None
 
+    def _search_official_trade2(
+        self,
+        league: str,
+        en_name: str,
+        is_unique: bool,
+        divine_rate: Optional[float],
+    ) -> Optional[PriceQuote]:
+        """poe2scout에 없는 고유·화폐·룬·에센스 등을 공식 POE2 Trade2 API로 2차 실시간 조회합니다."""
+        if self._trade2_http is None or not en_name:
+            return None
+
+        cache_key = f"trade2_sec:{league}:{int(is_unique)}:{en_name.lower()}"
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
+        from rare_trade_search import TRADE2_API_BASE, _format_amount, currency_to_ko
+        import statistics
+
+        lq = urllib.parse.quote(league, safe="")
+        search_url = f"{TRADE2_API_BASE}/search/poe2/{lq}"
+        primary_query = (
+            {"status": {"option": "online"}, "name": en_name}
+            if is_unique
+            else {"status": {"option": "online"}, "type": en_name}
+        )
+        candidates = [
+            {"query": primary_query, "sort": {"price": "asc"}},
+            {"query": {"status": {"option": "online"}, "term": en_name}, "sort": {"price": "asc"}},
+        ]
+
+        query_id = ""
+        total = 0
+        result_ids: List[str] = []
+        for payload in candidates:
+            try:
+                srch = self._trade2_http(search_url, payload, max(self.timeout, 5.0))
+                if isinstance(srch, dict):
+                    query_id = str(srch.get("id") or "")
+                    total = int(srch.get("total") or 0)
+                    result_ids = [str(x) for x in (srch.get("result") or [])[:5] if x]
+                    if result_ids and query_id:
+                        break
+            except Exception:
+                continue
+
+        if not result_ids or not query_id:
+            self._cache_set(cache_key, None)
+            return None
+
+        try:
+            fetch_url = (
+                f"{TRADE2_API_BASE}/fetch/{','.join(result_ids)}"
+                f"?query={urllib.parse.quote(query_id, safe='')}"
+            )
+            fetched = self._trade2_http(fetch_url, None, max(self.timeout, 5.0))
+            prices: List[Tuple[float, str]] = []
+            for entry in (fetched.get("result") or []) if isinstance(fetched, dict) else []:
+                if not isinstance(entry, dict):
+                    continue
+                price = (entry.get("listing") or {}).get("price")
+                if not isinstance(price, dict):
+                    continue
+                amt_raw = price.get("amount")
+                curr = str(price.get("currency") or "").strip().lower()
+                if amt_raw is None or not curr:
+                    continue
+                try:
+                    amt = float(amt_raw)
+                except (TypeError, ValueError):
+                    continue
+                if amt > 0:
+                    prices.append((amt, curr))
+
+            if not prices:
+                self._cache_set(cache_key, None)
+                return None
+
+            min_amt, min_curr = prices[0]
+            mid_amt, mid_curr = prices[len(prices) // 2]
+            same_curr = [a for a, c in prices if c == mid_curr]
+            med_amt = float(statistics.median(same_curr)) if same_curr else mid_amt
+
+            min_ko = currency_to_ko(min_curr)
+            mid_ko = currency_to_ko(mid_curr)
+            min_fmt = _format_amount(min_amt)
+            med_fmt = _format_amount(med_amt)
+            if min_curr == mid_curr and min_fmt == med_fmt:
+                summary = f"약 {min_fmt} {min_ko} (매물 {total:,}건)"
+            elif min_curr == mid_curr:
+                summary = f"약 {min_fmt}~{med_fmt} {min_ko} (매물 {total:,}건)"
+            else:
+                summary = f"최저 {min_fmt} {min_ko} · 중앙 {med_fmt} {mid_ko} (매물 {total:,}건)"
+
+            ex_val: Optional[float] = None
+            div_val: Optional[float] = None
+            if min_curr == "divine":
+                div_val = round(min_amt, 2)
+                if divine_rate and divine_rate > 0:
+                    ex_val = round(min_amt * divine_rate, 2)
+            elif min_curr == "exalted":
+                ex_val = round(min_amt, 2)
+                if divine_rate and divine_rate > 0:
+                    div_val = round(min_amt / divine_rate, 2)
+
+            quote = PriceQuote(
+                found=True,
+                summary=summary,
+                divine_value=div_val,
+                exalt_value=ex_val,
+                source="공식 거래소",
+                trade_url=f"{TRADE_BASE}/{lq}/{query_id}",
+                league=league,
+            )
+            self._cache_set(cache_key, quote)
+            return quote
+        except Exception:
+            return None
+
     def lookup(
         self,
         item_name: str,
@@ -306,7 +546,22 @@ class TradePriceClient:
         slot_key: str = "",
         raw_text: str = "",
     ) -> PriceQuote:
-        """아이템 시세 조회 메인 진입점 (예외 미발생 보장)."""
+        """아이템 시세 조회 메인 진입점 (예외 미발생 보장, '시세 데이터 미등록' 문구 미노출)."""
+        rarity_low = (rarity or "").strip().lower()
+        class_low = (item_class or "").strip().lower()
+
+        # 0) 일반·마법 장비, 플라스크, 부적, 퀘스트 아이템은 거래소 시세 조회 비대상 -> 빈 요약 반환(UI 시세 줄 숨김)
+        if is_non_tradeable_item(rarity=rarity, item_class=item_class):
+            return PriceQuote(
+                found=False,
+                summary="",
+                divine_value=None,
+                exalt_value=None,
+                source="거래 비대상",
+                trade_url=f"{TRADE_BASE}/{urllib.parse.quote(self.default_league, safe='')}",
+                league=self.default_league,
+            )
+
         league, divine_rate = self.get_current_league_info()
         trade_url = self.build_trade_url(item_name, rarity=rarity, league=league)
 
@@ -314,7 +569,7 @@ class TradePriceClient:
         if not en_name:
             return PriceQuote(
                 found=False,
-                summary="아이템 이름을 인식하지 못했습니다",
+                summary="",
                 divine_value=None,
                 exalt_value=None,
                 source="공식 거래소 링크",
@@ -322,11 +577,8 @@ class TradePriceClient:
                 league=league,
             )
 
-        rarity_low = (rarity or "").strip().lower()
-        class_low = (item_class or "").strip().lower()
-
-        # 1) 일반/마법/희귀 장비: 원문(raw_text)이 있으면 공식 거래소(api/trade2) 유사 매물 실시간 조회
-        if rarity_low in ("희귀", "rare", "마법", "magic", "일반", "normal"):
+        # 1) 희귀 장비: 원문(raw_text)이 있으면 공식 거래소(api/trade2) 유사 매물 실시간 조회
+        if rarity_low in ("희귀", "rare"):
             if (raw_text or "").strip():
                 try:
                     import rare_trade_search
@@ -349,9 +601,18 @@ class TradePriceClient:
                         )
                 except Exception:
                     pass
+                return PriceQuote(
+                    found=False,
+                    summary="거래소 유사 매물 없음 (직접 착용·상점 분해 권장)",
+                    divine_value=None,
+                    exalt_value=None,
+                    source="공식 거래소 링크",
+                    trade_url=trade_url,
+                    league=league,
+                )
             return PriceQuote(
                 found=False,
-                summary="희귀/일반 장비는 옵션별 시세 상이 (위 빌드 점수·장착 비교 참고)",
+                summary="희귀 장비는 옵션별 시세 상이 (위 빌드 점수·장착 비교 참고)",
                 divine_value=None,
                 exalt_value=None,
                 source="공식 거래소 링크",
@@ -363,10 +624,11 @@ class TradePriceClient:
             rarity_low in ("화폐", "currency")
             or "화폐" in class_low
             or "currency" in class_low
+            or any(kw in class_low for kw in _TRADEABLE_NORMAL_CLASS_KEYWORDS)
             or en_name in KO_TO_EN_CURRENCIES.values()
         )
 
-        # 2) 화폐 시세 조회
+        # 2) 화폐·룬·에센스·영혼핵 시세 조회 (1차 poe2scout -> 2차 공식 Trade2 API)
         if is_currency:
             if en_name.lower() == "exalted orb":
                 div_val = round(1.0 / divine_rate, 4) if divine_rate else None
@@ -414,17 +676,25 @@ class TradePriceClient:
                         league=league,
                     )
             except Exception:
-                return PriceQuote(
-                    found=False,
-                    summary="실시간 시세 조회 실패 — 공식 거래소에서 확인",
-                    divine_value=None,
-                    exalt_value=None,
-                    source="공식 거래소 링크",
-                    trade_url=trade_url,
-                    league=league,
-                )
+                pass
 
-        # 3) 고유 아이템 시세 조회 (희귀도가 비어있는 일반 장비는 옵션별 시세 상이로 안내)
+            sec_quote = self._search_official_trade2(
+                league=league, en_name=en_name, is_unique=False, divine_rate=divine_rate
+            )
+            if sec_quote is not None:
+                return sec_quote
+
+            return PriceQuote(
+                found=False,
+                summary="",
+                divine_value=None,
+                exalt_value=None,
+                source="공식 거래소 링크",
+                trade_url=trade_url,
+                league=league,
+            )
+
+        # 3) 고유 아이템 시세 조회 (1차 poe2scout -> 2차 공식 Trade2 API)
         is_unique = rarity_low in ("고유", "unique") or en_name in KO_TO_EN_UNIQUES.values()
         if not is_unique and slot_key in SLOT_TO_UNIQUE_CATEGORIES:
             return PriceQuote(
@@ -452,19 +722,18 @@ class TradePriceClient:
                     league=league,
                 )
         except Exception:
-            return PriceQuote(
-                found=False,
-                summary="실시간 시세 조회 실패 — 공식 거래소에서 확인",
-                divine_value=None,
-                exalt_value=None,
-                source="공식 거래소 링크",
-                trade_url=trade_url,
-                league=league,
-            )
+            pass
 
+        sec_quote = self._search_official_trade2(
+            league=league, en_name=en_name, is_unique=is_unique, divine_rate=divine_rate
+        )
+        if sec_quote is not None:
+            return sec_quote
+
+        # 매물이 정말 0건이거나 오프라인이면 빈 요약 반환 (인게임 시세 줄 숨김, '시세 데이터 미등록' 금지)
         return PriceQuote(
             found=False,
-            summary="시세 데이터 미등록 — 공식 거래소에서 직접 확인",
+            summary="",
             divine_value=None,
             exalt_value=None,
             source="공식 거래소 링크",

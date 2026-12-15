@@ -173,7 +173,8 @@ class TestRareTradeSearch(unittest.TestCase):
         with patch("rare_trade_search.fetch_rare_trade_price", return_value={"found": False}):
             q_fb = client.lookup("폭풍 발걸음", rarity="희귀", item_class="장화", slot_key="boots", raw_text=SAMPLE_KO_BOOTS)
             self.assertFalse(q_fb.found)
-            self.assertIn("희귀/일반 장비는 옵션별 시세 상이", q_fb.summary)
+            self.assertIn("거래소 유사 매물 없음", q_fb.summary)
+            self.assertNotIn("시세 데이터 미등록", q_fb.summary)
 
 
 if __name__ == "__main__":
