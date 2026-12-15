@@ -50,6 +50,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "npc_dialog_dubber",
     "minimap_stitcher",
     "zone_router",
+    "ui_header_detector",
 ]
 
 

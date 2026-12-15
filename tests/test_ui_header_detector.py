@@ -1,0 +1,206 @@
+"""13종 POE2 인게임 UI 배너 템플릿 자동 감시(`ui_header_detector.py`) 및 `overlay_ui.py` 연동 단위 테스트."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+TEMPLATE_DIR = ROOT / "data" / "ui_templates"
+
+
+def _make_dark_frame(w: int = 1920, h: int = 1080) -> np.ndarray:
+    rng = np.random.default_rng(42)
+    frame = rng.integers(8, 26, size=(h, w, 3), dtype=np.uint8)
+    return frame
+
+
+def _paste_template(frame: np.ndarray, tpl_path: Path, x: int, y: int, scale: float = 1.0) -> None:
+    tpl = cv2.imread(str(tpl_path), cv2.IMREAD_COLOR)
+    assert tpl is not None, f"템플릿 로드 실패: {tpl_path}"
+    if abs(scale - 1.0) > 1e-3:
+        nw = max(4, int(round(tpl.shape[1] * scale)))
+        nh = max(4, int(round(tpl.shape[0] * scale)))
+        tpl = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
+    th, tw = tpl.shape[:2]
+    frame[y : y + th, x : x + tw] = tpl
+
+
+class TestUiHeaderDetector(unittest.TestCase):
+    def test_load_all_13_templates_and_empty_dark_frame(self) -> None:
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        self.assertEqual(len(templates), 13, f"13종 템플릿 로드 실패: {sorted(templates.keys())}")
+
+        blank = _make_dark_frame(1920, 1080)
+        t0 = time.perf_counter()
+        state = detect_ui_headers(blank, templates=templates)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(state.visible_panels, set())
+        self.assertEqual(state.gem_cutting_mode, "")
+        self.assertFalse(state.pause_minimap)
+        self.assertLess(elapsed_ms, 80.0, f"빈 프레임 감지 지연 과다: {elapsed_ms:.1f}ms")
+
+    def test_single_panels_zero_cross_confusion(self) -> None:
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        cases = [
+            ("skills", "header_skills.png", 180, 32, False),
+            ("inventory", "header_inventory.png", 1250, 32, True),
+            ("stash", "header_stash.png", 180, 36, False),
+            ("passive", "header_passive.png", 760, 28, True),
+            ("waypoint", "header_waypoint.png", 770, 30, True),
+            ("world", "header_world.png", 810, 26, True),
+            ("options", "header_options.png", 720, 32, True),
+            ("social", "header_social.png", 750, 32, True),
+            ("challenges", "header_challenges.png", 750, 32, True),
+        ]
+        for expected_key, fname, x, y, expected_pause in cases:
+            frame = _make_dark_frame(1920, 1080)
+            _paste_template(frame, TEMPLATE_DIR / fname, x, y)
+            state = detect_ui_headers(frame, templates=templates)
+            self.assertEqual(
+                state.visible_panels,
+                {expected_key},
+                f"{expected_key} 단독 프레임 오탐/누락: got={state.visible_panels}, scores={state.scores}",
+            )
+            self.assertEqual(state.pause_minimap, expected_pause, f"{expected_key} pause_minimap 불일치")
+
+    def test_dual_left_right_panels_detected_simultaneously(self) -> None:
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+
+        # 1) 스킬(좌) + 소지품창(우) 동시 오픈
+        f1 = _make_dark_frame(1920, 1080)
+        _paste_template(f1, TEMPLATE_DIR / "header_skills.png", 180, 30)
+        _paste_template(f1, TEMPLATE_DIR / "header_inventory.png", 1260, 30)
+        s1 = detect_ui_headers(f1, templates=templates)
+        self.assertEqual(s1.visible_panels, {"skills", "inventory"})
+        self.assertTrue(s1.pause_minimap)
+
+        # 2) 보관함(좌) + 소지품창(우) 동시 오픈
+        f2 = _make_dark_frame(1920, 1080)
+        _paste_template(f2, TEMPLATE_DIR / "header_stash.png", 180, 36)
+        _paste_template(f2, TEMPLATE_DIR / "header_inventory.png", 1260, 30)
+        s2 = detect_ui_headers(f2, templates=templates)
+        self.assertEqual(s2.visible_panels, {"stash", "inventory"})
+        self.assertTrue(s2.pause_minimap)
+
+    def test_gem_cutting_3_modes_distinguished_accurately(self) -> None:
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        mode_cases = [
+            ("gem_cutting_skill", "header_gem_cutting_skill.png", "skill"),
+            ("gem_cutting_support", "header_gem_cutting_support.png", "support"),
+            ("gem_cutting_spirit", "header_gem_cutting_spirit.png", "spirit"),
+        ]
+        for key, fname, expected_mode in mode_cases:
+            frame = _make_dark_frame(1920, 1080)
+            _paste_template(frame, TEMPLATE_DIR / fname, 780, 26)
+            state = detect_ui_headers(frame, templates=templates)
+            self.assertIn("gem_cutting", state.visible_panels, f"{key}에서 gem_cutting 누락: {state}")
+            self.assertIn(key, state.visible_panels, f"{key} 누락: {state}")
+            self.assertEqual(state.gem_cutting_mode, expected_mode, f"{key} 모드 불일치: {state}")
+            self.assertTrue(state.pause_minimap)
+
+    def test_multiscale_1440p_detection(self) -> None:
+        from ui_header_detector import detect_ui_headers, load_ui_templates
+
+        templates = load_ui_templates()
+        scale = 1440.0 / 1080.0
+        frame = _make_dark_frame(2560, 1440)
+        _paste_template(frame, TEMPLATE_DIR / "header_skills.png", 240, 40, scale=scale)
+        state = detect_ui_headers(frame, templates=templates)
+        self.assertIn("skills", state.visible_panels, f"1440p 멀티스케일 skills 감지 실패: {state}")
+
+    def test_overlay_ui_syncs_with_screen_headers_without_blind_g_toggle(self) -> None:
+        """G 키가 블라인드 토글하지 않고 실제 화면 배너 감지에 따라 SkillLinksOverlay·미니맵 일시정지가 동기화되어야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.current_zone_name = "그렐우드"
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+
+            # 1) G 키 입력 시 블라인드 토글로 즉시 표시되지 않음 (화면 감지 예약만 수행)
+            with patch("overlay_ui.QtCore.QTimer.singleShot") as mock_shot:
+                win._handle_hotkey("G", poe_fg=True)
+                self.assertFalse(
+                    win.skill_links_overlay.isVisible(),
+                    "G 키가 블라인드 토글로 SkillLinksOverlay를 즉시 켜면 안 됨",
+                )
+                self.assertTrue(mock_shot.called, "G 키 입력 시 화면 감시 singleShot이 예약되어야 함")
+
+            # 2) 실제 화면에 '스킬' 배너가 보이면 즉시 SkillLinksOverlay 자동 표시
+            skills_frame = _make_dark_frame(1920, 1080)
+            _paste_template(skills_frame, TEMPLATE_DIR / "header_skills.png", 180, 30)
+            with (
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=skills_frame),
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+            ):
+                win._poll_ui_headers()
+            self.assertTrue(win.skill_links_overlay.isVisible(), "skills 배너 감지 시 SkillLinksOverlay가 자동 표시되어야 함")
+
+            # 3) '스킬' 배너가 사라진 빈 화면 -> 자동 숨김
+            blank_frame = _make_dark_frame(1920, 1080)
+            with (
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=blank_frame),
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+            ):
+                win._poll_ui_headers()
+                win._poll_ui_headers()
+            self.assertFalse(win.skill_links_overlay.isVisible(), "skills 배너가 사라지면 SkillLinksOverlay가 자동 숨겨져야 함")
+
+            # 4) '세계(world)' 배너가 보이면 pause_minimap=True -> minimap_stitcher.update 차단 + ai_direction_overlay 숨김
+            world_frame = _make_dark_frame(1920, 1080)
+            _paste_template(world_frame, TEMPLATE_DIR / "header_world.png", 810, 26)
+            win.ai_direction_overlay.show()
+            with (
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=world_frame),
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch.object(win.minimap_stitcher, "update") as mock_stitch,
+            ):
+                win._poll_ui_headers()
+            self.assertFalse(mock_stitch.called, "world UI 열림 시 미니맵 스티칭이 일시정지되어야 함")
+            self.assertFalse(win.ai_direction_overlay.isVisible(), "pause_minimap 시 AiDirectionOverlay가 자동 숨겨져야 함")
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

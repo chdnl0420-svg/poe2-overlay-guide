@@ -530,22 +530,15 @@ class TestGemCuttingOverlay(unittest.TestCase):
                 is_foreground=True,
                 is_minimized=False,
             )
-            with patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)):
+            with patch("overlay_ui.QtCore.QTimer.singleShot") as mock_shot:
                 win._handle_hotkey("G", poe_fg=True)
-                self.assertTrue(win._skills_hotkey_open)
-                self.assertTrue(win.skill_links_overlay.isVisible(), "G 키 입력 시 SkillLinksOverlay가 즉시 표시되어야 함")
+                self.assertFalse(win.skill_links_overlay.isVisible(), "G 키가 블라인드 토글로 즉시 표시되면 안 됨")
+                self.assertTrue(mock_shot.called, "G 키 입력 시 화면 감시 singleShot이 예약되어야 함")
 
-                # 다시 G 키 -> 즉시 닫힘
-                win._handle_hotkey("G", poe_fg=True)
-                self.assertFalse(win._skills_hotkey_open)
-                self.assertFalse(win.skill_links_overlay.isVisible())
-
-                # 다시 G 키로 연 뒤 ESC 키 -> 즉시 닫힘
-                win._handle_hotkey("G", poe_fg=True)
-                self.assertTrue(win.skill_links_overlay.isVisible())
-                win._handle_hotkey("ESC", poe_fg=True)
-                self.assertFalse(win._skills_hotkey_open)
-                self.assertFalse(win.skill_links_overlay.isVisible())
+            # ESC 키 -> 열려 있던 스킬 링크 오버레이 즉시 닫힘
+            win.skill_links_overlay.show()
+            win._handle_hotkey("ESC", poe_fg=True)
+            self.assertFalse(win.skill_links_overlay.isVisible())
         finally:
             win._quitting = True
             win.close()
