@@ -16,7 +16,7 @@ import numpy as np
 
 GEMINI_FLASH_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:generateContent"
+    "gemini-flash-latest:generateContent"
 )
 
 _TRANSLATE_PROMPT = (
@@ -351,12 +351,7 @@ def extract_and_translate_dialog(
             "responseMimeType": "application/json",
         },
     }
-    endpoint = (
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent"
-        if api_key.startswith("AQ.")
-        else GEMINI_FLASH_ENDPOINT
-    )
-    url = f"{endpoint}?key={api_key}"
+    url = f"{GEMINI_FLASH_ENDPOINT}?key={api_key}"
     poster = http_post or _default_http_post
     try:
         raw_bytes = poster(url, json.dumps(body).encode("utf-8"), timeout)

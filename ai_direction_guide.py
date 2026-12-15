@@ -41,15 +41,11 @@ TYPESAFE_ENV_KEYS: Tuple[str, ...] = (
     "TYPESAFE_KEY",
 )
 
-GEMINI_VISION_MODEL = "gemini-2.5-flash"
-GEMINI_VISION_LITE_MODEL = "gemini-2.5-flash-lite"
+GEMINI_VISION_MODEL = "gemini-flash-latest"
+GEMINI_VISION_LITE_MODEL = "gemini-flash-lite-latest"
 GEMINI_VISION_ENDPOINT_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_VISION_MODEL}:generateContent?key={{api_key}}"
-)
-VERTEX_EXPRESS_ENDPOINT_TEMPLATE = (
-    "https://aiplatform.googleapis.com/v1/publishers/google/models/"
-    "{model}:generateContent?key={api_key}"
 )
 AI_STUDIO_ENDPOINT_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -57,12 +53,14 @@ AI_STUDIO_ENDPOINT_TEMPLATE = (
 )
 
 AI_NAV_PROVIDERS: Tuple[Tuple[str, str], ...] = (
-    ("gemini_flash", "Gemini 2.5 Flash (고정확도)"),
-    ("gemini_flash_lite", "Gemini 2.5 Flash-Lite (가성비)"),
+    ("gemini_flash", "Gemini Flash (고정확도)"),
+    ("gemini_flash_lite", "Gemini Flash-Lite (가성비)"),
     ("jev", "Jev (초저가)"),
 )
 _VALID_AI_NAV_PROVIDER_KEYS = frozenset(k for k, _ in AI_NAV_PROVIDERS)
 GEMINI_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "gemini-flash-latest": (0.30, 2.50),
+    "gemini-flash-lite-latest": (0.10, 0.40),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
 }
@@ -77,12 +75,10 @@ def normalize_ai_nav_provider(raw: Any, default: str = "jev") -> str:
 
 
 def build_gemini_vision_endpoint(model: str, api_key: str) -> str:
-    """API 키 접두어(AQ. = Vertex AI Express, 그 외 = AI Studio)에 따라 Gemini 엔드포인트 URL을 생성합니다."""
+    """실측 200 OK 검증된 generativelanguage.googleapis.com Gemini 엔드포인트 URL을 생성합니다 (AQ./AIza 모두 지원)."""
     clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
     clean_key = (api_key or "").strip()
     quoted_key = urllib.parse.quote(clean_key, safe="")
-    if clean_key.startswith("AQ."):
-        return VERTEX_EXPRESS_ENDPOINT_TEMPLATE.format(model=clean_model, api_key=quoted_key)
     return AI_STUDIO_ENDPOINT_TEMPLATE.format(model=clean_model, api_key=quoted_key)
 
 
@@ -857,6 +853,25 @@ def query_gemini_vision_direction(
         if has_quest_panel:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": quest_panel_jpg_b64}})
 
+    clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
+    gen_config: Dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "enum": list(VALID_DIRECTIONS)},
+                "confidence": {"type": "NUMBER"},
+                "reason": {"type": "STRING"},
+                "target": {"type": "STRING"},
+            },
+            "required": ["direction", "confidence", "reason"],
+        },
+        "temperature": 0.1,
+    }
+    # gemini-flash-lite-latest는 thinkingConfig 전달 시 HTTP 400을 반환하므로 lite가 아닐 때만 포함
+    if "lite" not in clean_model.lower():
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
     payload: Dict[str, Any] = {
         "contents": [
             {
@@ -864,24 +879,9 @@ def query_gemini_vision_direction(
                 "parts": parts,
             }
         ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "direction": {"type": "STRING", "enum": list(VALID_DIRECTIONS)},
-                    "confidence": {"type": "NUMBER"},
-                    "reason": {"type": "STRING"},
-                    "target": {"type": "STRING"},
-                },
-                "required": ["direction", "confidence", "reason"],
-            },
-            "temperature": 0.1,
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
+        "generationConfig": gen_config,
     }
 
-    clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
     url = build_gemini_vision_endpoint(clean_model, clean_key)
     req = urllib.request.Request(
         url,

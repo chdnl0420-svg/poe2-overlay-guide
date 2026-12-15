@@ -175,7 +175,7 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
 
         self.assertEqual(len(captured_urls), 1)
-        self.assertIn("gemini-2.5-flash:generateContent", captured_urls[0])
+        self.assertIn("gemini-flash-latest:generateContent", captured_urls[0])
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].direction, "NW")
         self.assertAlmostEqual(results[0].confidence, 0.78, places=2)
@@ -966,6 +966,7 @@ class TestAiDirectionGuide(unittest.TestCase):
 
                 win.guide_active = True
                 win.current_zone_name = "그렐우드"
+                win.minimap_stitcher.reset("그렐우드")
                 win._last_poe_rect = WindowRectInfo(
                     hwnd=12345,
                     title="Path of Exile 2",
@@ -1086,14 +1087,14 @@ class TestAiDirectionGuide(unittest.TestCase):
             normalize_ai_nav_provider,
         )
 
-        # 1) 엔드포인트 자동 분기 (AQ. -> Vertex AI Express, AIza -> AI Studio)
-        ep_aq = build_gemini_vision_endpoint("gemini-2.5-flash", "AQ.Ab8RN6TestKey")
+        # 1) AQ. 키와 AIza 키 모두 실측 200 OK인 generativelanguage.googleapis.com 엔드포인트 사용
+        ep_aq = build_gemini_vision_endpoint("gemini-flash-latest", "AQ.Ab8RN6TestKey")
         self.assertTrue(
-            ep_aq.startswith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=")
+            ep_aq.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=")
         )
-        ep_aiza = build_gemini_vision_endpoint("gemini-2.5-flash-lite", "AIzaSyTestKey123")
+        ep_aiza = build_gemini_vision_endpoint("gemini-flash-lite-latest", "AIzaSyTestKey123")
         self.assertTrue(
-            ep_aiza.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=")
+            ep_aiza.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=")
         )
 
         # 2) provider 정규화
@@ -1139,12 +1140,23 @@ class TestAiDirectionGuide(unittest.TestCase):
                 "오검 농지",
                 api_key="AQ.Ab8TestVertex",
                 has_stitched_map=False,
-                model="gemini-2.5-flash",
+                model="gemini-flash-latest",
             )
-        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_urls[0])
+            # Flash-Lite 호출 시에는 thinkingConfig를 생략해야 HTTP 400이 안 남!
+            query_gemini_vision_direction(
+                "",
+                "MINIMAP_ONLY_B64",
+                "오검 농지",
+                api_key="AQ.Ab8TestVertex",
+                has_stitched_map=False,
+                model="gemini-flash-lite-latest",
+            )
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_urls[0])
         self.assertEqual(captured_bodies[0]["contents"][0].get("role"), "user")
         gen_cfg = captured_bodies[0]["generationConfig"]
         self.assertEqual(gen_cfg.get("thinkingConfig"), {"thinkingBudget": 0})
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent", captured_urls[1])
+        self.assertNotIn("thinkingConfig", captured_bodies[1]["generationConfig"], "lite 모델에는 thinkingConfig를 생략해야 함")
         parts = captured_bodies[0]["contents"][0]["parts"]
         # screen_jpg_b64가 비어 있으면 텍스트 1개 + 미니맵 이미지 1개만 전송
         self.assertEqual(len(parts), 2)
@@ -1176,7 +1188,7 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertTrue(engine.request_judge(bgr, "오검 농지", force=True))
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
         self.assertEqual(len(called_endpoints), 1)
-        self.assertIn("aiplatform.googleapis.com", called_endpoints[0])
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", called_endpoints[0])
         self.assertEqual(results[0].provider, "gemini")
 
         # 5) quest_panel_jpg_b64 첨부 시 이미지 2장(미니맵 + 우측 퀘스트 목록 크롭) 전송 + JSON target -> resolved_target 파싱

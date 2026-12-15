@@ -1873,7 +1873,7 @@ class MinimapStitcher:
 
         res = cv2.matchTemplate(roi_ds, mask_ds, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if float(max_val) < 0.32:
+        if float(max_val) < 0.62:
             return None
 
         margin = 64.0
@@ -1961,8 +1961,8 @@ class MinimapStitcher:
         dy *= corr_sc
         dist = math.hypot(dx, dy)
 
-        # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px
-        if response < 0.15 or dist > 180.0:
+        # 원본 고해상도(896x560) 기준 최대 단일 프레임 이동 상한 180px + 저신뢰 계단 겹침 방지(response >= 0.22)
+        if response < 0.22 or dist > 180.0:
             reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc)
             if reloc is not None:
                 rx, ry = reloc

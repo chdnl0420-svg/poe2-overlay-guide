@@ -259,13 +259,13 @@ class TestQuestTrackerAndSync(unittest.TestCase):
         from quest_tracker_ocr import build_gemini_quest_endpoint, extract_active_quests
         from npc_dialog_dubber import extract_and_translate_dialog
 
-        # 1) build_gemini_quest_endpoint 분기 확인
+        # 1) build_gemini_quest_endpoint 통일 확인 (AQ. / AIza 모두 generativelanguage gemini-flash-latest)
         self.assertIn(
-            "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=AQ.TestVertexKey",
+            "generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=AQ.TestVertexKey",
             build_gemini_quest_endpoint("AQ.TestVertexKey"),
         )
         self.assertIn(
-            "generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaTestStudioKey",
+            "generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=AIzaTestStudioKey",
             build_gemini_quest_endpoint("AIzaTestStudioKey"),
         )
 
@@ -292,7 +292,7 @@ class TestQuestTrackerAndSync(unittest.TestCase):
 
         res_q = extract_active_quests(crop, "AQ.TestVertexKey", http_post=_fake_q_post)
         self.assertEqual(len(res_q), 1)
-        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_q["url"])
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_q["url"])
         self.assertEqual(captured_q["body"]["contents"][0].get("role"), "user")
         self.assertEqual(captured_q["body"]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
 
@@ -318,7 +318,7 @@ class TestQuestTrackerAndSync(unittest.TestCase):
 
         res_npc = extract_and_translate_dialog(crop, "AQ.TestVertexKey", http_post=_fake_npc_post)
         self.assertEqual(res_npc, ("바릭", "어서 오게, 유배자."))
-        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_npc["url"])
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_npc["url"])
         self.assertEqual(captured_npc["body"]["contents"][0].get("role"), "user")
 
 
