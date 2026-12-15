@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import json
 import re
 import threading
+import time
 import urllib.request
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -242,10 +244,10 @@ def detect_npc_dialog_box(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int,
     return (rx, ry, rw, rh)
 
 
-def dialog_signature(crop_bgr: Optional[np.ndarray]) -> str:
-    """대화창 대사 영역의 노이즈 내성 소형 시그니처 해시를 반환합니다(동일 대사 중복 번역 차단)."""
+def _dialog_text_patch(crop_bgr: Optional[np.ndarray]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """대화창 대사 영역의 48x18 그레이스케일 + 이진 비트맵 패치를 반환합니다."""
     if crop_bgr is None or not isinstance(crop_bgr, np.ndarray) or crop_bgr.size == 0:
-        return ""
+        return None
     h, w = crop_bgr.shape[:2]
     # 화자 이름표 + 본문 대사 영역 집중 크롭
     roi = crop_bgr[
@@ -257,7 +259,48 @@ def dialog_signature(crop_bgr: Optional[np.ndarray]) -> str:
     # 어두운 배경 대비 밝은 대사 픽셀만 이진화(median + 28)해 ±1~5 밝기 노이즈에도 동일 해시 유지
     thresh = float(np.median(small)) + 28.0
     bits = (small.astype(np.float32) >= thresh).astype(np.uint8)
+    return small, bits
+
+
+def dialog_patches_similar(
+    patch_a: Optional[Tuple[np.ndarray, np.ndarray]],
+    patch_b: Optional[Tuple[np.ndarray, np.ndarray]],
+) -> bool:
+    """두 대화창 패치가 배경·커서 미세 변동 수준의 동일 대화창인지 판별합니다."""
+    if patch_a is None or patch_b is None:
+        return False
+    small_a, bits_a = patch_a
+    small_b, bits_b = patch_b
+    if small_a.shape != small_b.shape or bits_a.shape != bits_b.shape:
+        return False
+    bit_diff = float((bits_a != bits_b).mean())
+    gray_mad = float(np.abs(small_a.astype(np.float32) - small_b.astype(np.float32)).mean())
+    return bit_diff <= 0.045 and gray_mad <= 6.5
+
+
+def dialog_signature(crop_bgr: Optional[np.ndarray]) -> str:
+    """대화창 대사 영역의 노이즈 내성 소형 시그니처 해시를 반환합니다(동일 대사 중복 번역 차단)."""
+    patch = _dialog_text_patch(crop_bgr)
+    if patch is None:
+        return ""
+    _, bits = patch
     return hashlib.sha1(bits.tobytes()).hexdigest()[:16]
+
+
+def _normalize_dialog_text(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def _dialog_texts_similar(norm_a: str, norm_b: str) -> bool:
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    if min(len(norm_a), len(norm_b)) < 10:
+        return False
+    if len(norm_a) >= 20 and len(norm_b) >= 20 and norm_a[:20] == norm_b[:20]:
+        return True
+    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.78
 
 
 def _default_http_post(url: str, payload: bytes, timeout: float) -> bytes:
@@ -334,15 +377,39 @@ class NpcDialogWatcher:
     def __init__(
         self,
         translator: Optional[Callable[[np.ndarray, str], Optional[Tuple[str, str]]]] = None,
+        text_dedup_ttl_sec: float = 30.0,
     ) -> None:
         self._translator = translator or extract_and_translate_dialog
+        self._text_dedup_ttl_sec = max(0.0, float(text_dedup_ttl_sec))
         self._lock = threading.Lock()
         self._last_sig: Optional[str] = None
+        self._last_patch: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._recent_texts: List[Tuple[float, str, str]] = []
         self._busy: bool = False
 
     def reset(self) -> None:
         with self._lock:
             self._last_sig = None
+            self._last_patch = None
+            self._recent_texts.clear()
+
+    def _is_recent_text_locked(self, now: float, speaker: str, korean_text: str) -> bool:
+        if self._text_dedup_ttl_sec <= 0.0:
+            return False
+        self._recent_texts = [
+            entry for entry in self._recent_texts if (now - entry[0]) <= self._text_dedup_ttl_sec
+        ]
+        norm_spk = _normalize_dialog_text(speaker)
+        norm_txt = _normalize_dialog_text(korean_text)
+        if not norm_txt:
+            return True
+        for _, prev_spk, prev_txt in self._recent_texts:
+            if _dialog_texts_similar(norm_txt, prev_txt) and (
+                not norm_spk or not prev_spk or norm_spk == prev_spk
+            ):
+                return True
+        self._recent_texts.append((now, norm_spk, norm_txt))
+        return False
 
     def process_frame(
         self,
@@ -359,19 +426,26 @@ class NpcDialogWatcher:
         if rect is None:
             with self._lock:
                 self._last_sig = None
+                self._last_patch = None
             return False
 
         x, y, w, h = rect
         crop = bgr[y : y + h, x : x + w].copy()
-        sig = dialog_signature(crop)
-        if not sig:
+        patch = _dialog_text_patch(crop)
+        if patch is None:
             return False
+        sig = hashlib.sha1(patch[1].tobytes()).hexdigest()[:16]
 
         with self._lock:
-            if self._busy or sig == self._last_sig:
+            if (
+                self._busy
+                or sig == self._last_sig
+                or dialog_patches_similar(self._last_patch, patch)
+            ):
                 return False
             self._busy = True
             self._last_sig = sig
+            self._last_patch = patch
 
         def _worker() -> None:
             try:
@@ -379,6 +453,10 @@ class NpcDialogWatcher:
                 if res is not None:
                     speaker, korean_text = res
                     if korean_text:
+                        now = time.monotonic()
+                        with self._lock:
+                            if self._is_recent_text_locked(now, speaker, korean_text):
+                                return
                         on_dialogue_ready(speaker, korean_text)
             finally:
                 with self._lock:

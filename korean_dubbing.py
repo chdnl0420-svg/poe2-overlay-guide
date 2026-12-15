@@ -7,6 +7,7 @@ API 호출 없이 0ms 즉시 무료 재생합니다.
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import io
 import json
@@ -16,12 +17,13 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Callable, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 try:
     import winsound
@@ -43,8 +45,31 @@ GEMINI_TTS_ENDPOINT_TEMPLATE = (
 DEFAULT_SAMPLE_RATE = 24000
 DEFAULT_CHANNELS = 1
 DEFAULT_SAMPLE_WIDTH = 2  # 16-bit PCM
+DEFAULT_DEDUP_WINDOW_SEC = 25.0
+DEFAULT_SAME_SPEAKER_WINDOW_SEC = 8.0
 
 DEFAULT_DUB_CACHE_DIR = BASE_DIR / "dub_cache"
+
+
+def _normalize_dub_text(text: str) -> str:
+    """중복 비교를 위해 공백·문장부호·대소문자를 정규화합니다."""
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def _texts_are_similar(norm_a: str, norm_b: str) -> bool:
+    """두 정규화 대사가 동일하거나 앞 20자 일치·포함·높은 유사도(>=0.72)인지 판별합니다."""
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    if min(len(norm_a), len(norm_b)) < 10:
+        return False
+    if len(norm_a) >= 20 and len(norm_b) >= 20 and norm_a[:20] == norm_b[:20]:
+        return True
+    shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
+    if shorter in longer:
+        return True
+    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.72
 
 # 화자별 Gemini TTS 음성 매핑 키워드
 # 주의: "여왕"이 "왕"을 포함하므로 여성 키워드를 남성/보스 키워드보다 먼저 검사합니다.
@@ -419,8 +444,11 @@ class KoreanDubbingEngine:
         on_status: Optional[Callable[[str], None]] = None,
         models: Sequence[str] = GEMINI_TTS_FALLBACK_MODELS,
         sapi_fallback: bool = True,
+        dedup_window_sec: float = DEFAULT_DEDUP_WINDOW_SEC,
+        same_speaker_window_sec: float = DEFAULT_SAME_SPEAKER_WINDOW_SEC,
     ) -> None:
         self._lock = threading.Lock()
+        self._play_lock = threading.Lock()
         self._enabled = bool(enabled)
         self._api_key = (api_key or "").strip()
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_DUB_CACHE_DIR
@@ -430,6 +458,13 @@ class KoreanDubbingEngine:
         self._on_status = on_status
         self._models: Tuple[str, ...] = tuple(models) or GEMINI_TTS_FALLBACK_MODELS
         self._sapi_fallback = bool(sapi_fallback)
+        self._dedup_window_sec = max(0.0, float(dedup_window_sec))
+        self._same_speaker_window_sec = max(0.0, float(same_speaker_window_sec))
+
+        # (monotonic_ts, norm_speaker, norm_text, source)
+        self._recent_utterances: List[Tuple[float, str, str, str]] = []
+        self._active_speaker: str = ""
+        self._queued_speakers: List[str] = []
 
         self._queue: queue.Queue[Optional[Tuple[str, str]]] = queue.Queue(
             maxsize=self._max_queue_size
@@ -465,23 +500,90 @@ class KoreanDubbingEngine:
         if self._enabled and self._api_key:
             self._start_worker()
 
-    def _enqueue(self, speaker: str, dialogue: str) -> bool:
-        """최대 3개 대기 큐에 대사를 추가합니다. 가득 차면 가장 오래된 항목을 밀어냅니다."""
+    def _is_duplicate_locked(
+        self,
+        now: float,
+        norm_speaker: str,
+        norm_text: str,
+        source: str,
+    ) -> bool:
+        """최근 25초 동일/유사 대사 및 최근 8초 동일 화자 교차경로·중복 발화를 차단합니다."""
+        keep_horizon = max(self._dedup_window_sec, self._same_speaker_window_sec)
+        if keep_horizon <= 0.0:
+            return False
+
+        self._recent_utterances = [
+            entry for entry in self._recent_utterances if (now - entry[0]) <= keep_horizon
+        ]
+
+        for ts, prev_speaker, prev_text, prev_source in self._recent_utterances:
+            age = now - ts
+            # 1) 최근 25초 이내 동일/유사 텍스트 중복 차단
+            if self._dedup_window_sec > 0.0 and age <= self._dedup_window_sec:
+                if _texts_are_similar(norm_text, prev_text):
+                    return True
+            # 2) 최근 8초 이내 동일 화자 교차경로(log <-> npc_popup) 또는 현재 발화/대기 중 중복 차단
+            if (
+                self._same_speaker_window_sec > 0.0
+                and age <= self._same_speaker_window_sec
+                and norm_speaker
+                and prev_speaker == norm_speaker
+            ):
+                if (
+                    source != prev_source
+                    or norm_speaker == self._active_speaker
+                    or norm_speaker in self._queued_speakers
+                ):
+                    return True
+        return False
+
+    def _enqueue(
+        self,
+        speaker: str,
+        dialogue: str,
+        source: str = "log",
+        bypass_dedup: bool = False,
+    ) -> bool:
+        """최대 3개 대기 큐에 대사를 추가합니다. 중복 대사/화자는 즉시 드롭합니다."""
+        clean_speaker = (speaker or "").strip()
+        clean_dialogue = (dialogue or "").strip()
+        if not clean_dialogue:
+            return False
+
+        norm_speaker = _normalize_dub_text(clean_speaker)
+        norm_text = _normalize_dub_text(clean_dialogue)
+        now = time.monotonic()
+
+        with self._lock:
+            if not bypass_dedup and self._is_duplicate_locked(now, norm_speaker, norm_text, source):
+                return False
+            if not bypass_dedup:
+                self._recent_utterances.append((now, norm_speaker, norm_text, source))
+            self._queued_speakers.append(norm_speaker)
+
         self._start_worker()
-        item = (speaker, dialogue)
+        item = (clean_speaker, clean_dialogue)
         try:
             self._queue.put_nowait(item)
             return True
         except queue.Full:
             try:
-                self._queue.get_nowait()
+                dropped = self._queue.get_nowait()
                 self._queue.task_done()
+                if dropped is not None:
+                    with self._lock:
+                        dropped_spk = _normalize_dub_text(dropped[0])
+                        if dropped_spk in self._queued_speakers:
+                            self._queued_speakers.remove(dropped_spk)
             except queue.Empty:
                 pass
             try:
                 self._queue.put_nowait(item)
                 return True
             except queue.Full:
+                with self._lock:
+                    if norm_speaker in self._queued_speakers:
+                        self._queued_speakers.remove(norm_speaker)
                 return False
 
     def on_log_line(self, line: str) -> bool:
@@ -497,7 +599,7 @@ class KoreanDubbingEngine:
             return False
 
         speaker, dialogue = extracted
-        return self._enqueue(speaker, dialogue)
+        return self._enqueue(speaker, dialogue, source="log")
 
     def test_speak(self, text: str, speaker: str = "안내") -> bool:
         """설정 화면 등에서 테스트 대사를 즉시 더빙 재생 큐에 넣습니다."""
@@ -506,9 +608,9 @@ class KoreanDubbingEngine:
             api_key = self._api_key
         if not api_key or not clean_text:
             return False
-        return self._enqueue(speaker, clean_text)
+        return self._enqueue(speaker, clean_text, source="test", bypass_dedup=True)
 
-    def speak_dialogue(self, speaker: str, text: str) -> bool:
+    def speak_dialogue(self, speaker: str, text: str, source: str = "npc_popup") -> bool:
         """이미 추출·번역된 NPC 대화창 대사를 길이 필터 없이 즉시 성우 매핑·캐시·재생 큐에 넣습니다."""
         clean_text = (text or "").strip()
         with self._lock:
@@ -516,7 +618,7 @@ class KoreanDubbingEngine:
             api_key = self._api_key
         if not enabled or not api_key or not clean_text:
             return False
-        return self._enqueue((speaker or "NPC").strip() or "NPC", clean_text)
+        return self._enqueue((speaker or "NPC").strip() or "NPC", clean_text, source=source)
 
     def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
         """캐시를 우선 확인하고, 없을 때만 Gemini TTS(폴백 체인 + Windows SAPI 폴백)로 .wav를 생성합니다."""
@@ -584,11 +686,12 @@ class KoreanDubbingEngine:
     def _play_wav_file(self, wav_path: Path) -> None:
         if not self._play_audio or winsound is None:
             return
-        try:
-            flags = winsound.SND_FILENAME | getattr(winsound, "SND_NODEFAULT", 0)
-            winsound.PlaySound(str(wav_path.resolve()), flags)
-        except Exception as exc:
-            self._emit_status(f"⚠ 오디오 재생 오류: {type(exc).__name__}")
+        with self._play_lock:
+            try:
+                flags = winsound.SND_FILENAME | getattr(winsound, "SND_NODEFAULT", 0)
+                winsound.PlaySound(str(wav_path.resolve()), flags)
+            except Exception as exc:
+                self._emit_status(f"⚠ 오디오 재생 오류: {type(exc).__name__}")
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -602,6 +705,11 @@ class KoreanDubbingEngine:
                 break
 
             speaker, dialogue = item
+            norm_speaker = _normalize_dub_text(speaker)
+            with self._lock:
+                if norm_speaker in self._queued_speakers:
+                    self._queued_speakers.remove(norm_speaker)
+                self._active_speaker = norm_speaker
             try:
                 if not self._stop_event.is_set():
                     wav_path = self.synthesize_to_cache(dialogue, speaker=speaker)
@@ -610,6 +718,9 @@ class KoreanDubbingEngine:
             except Exception:
                 pass
             finally:
+                with self._lock:
+                    if self._active_speaker == norm_speaker:
+                        self._active_speaker = ""
                 self._queue.task_done()
 
     def wait_until_idle(self, timeout_sec: float = 5.0) -> bool:

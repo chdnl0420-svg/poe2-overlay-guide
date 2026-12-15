@@ -152,6 +152,60 @@ class TestNpcDialogDubber(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(delivered[-1], ("바릭", "번역 대사 #2"))
 
+    def test_watcher_ignores_subtle_background_flicker_on_same_dialog(self) -> None:
+        """3) 대화창 배경/가장자리가 미세하게 변해 재캡처되어도 같은 대화창이면 중복 번역/재생하지 않아야 함."""
+        if not NPC_DIALOG_SHOT.is_file():
+            self.skipTest("NPC 대화 스샷 없음")
+        bgr = cv2.imread(str(NPC_DIALOG_SHOT))
+
+        # 배경 애니메이션·커서 깜빡임처럼 대화창 내부 일부 픽셀이 미세 변동해 exact SHA-1이 바뀌는 프레임 생성
+        rect = detect_npc_dialog_box(bgr)
+        self.assertIsNotNone(rect)
+        rx, ry, rw, rh = rect
+        flickered = bgr.copy()
+        cv2.circle(flickered, (rx + int(rw * 0.15), ry + int(rh * 0.50)), 14, (235, 225, 200), -1)
+        crop1 = bgr[ry : ry + rh, rx : rx + rw]
+        crop2 = flickered[ry : ry + rh, rx : rx + rw]
+        self.assertNotEqual(dialog_signature(crop1), dialog_signature(crop2))
+
+        calls = []
+        delivered = []
+
+        def fake_translate(_crop: np.ndarray, _key: str):
+            calls.append(1)
+            return ("바릭", "선봉대는 백작을 위해 기꺼이 무기를 드는 부족민들이오.")
+
+        watcher = NpcDialogWatcher(translator=fake_translate)
+        self.assertTrue(
+            watcher.process_frame(bgr, "fake-key", lambda spk, txt: delivered.append((spk, txt)), blocking=True)
+        )
+        # 미세 깜빡임 프레임은 같은 대화창으로 간주해 번역기 재호출 없이 차단!
+        self.assertFalse(
+            watcher.process_frame(flickered, "fake-key", lambda spk, txt: delivered.append((spk, txt)), blocking=True)
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(delivered), 1)
+
+    def test_watcher_blocks_same_translated_text_within_30s_ttl(self) -> None:
+        """4) 대화창이 깜빡여 재호출되더라도 번역 텍스트가 최근 30초 내 이미 재생된 내용이면 콜백 차단."""
+        if not NPC_DIALOG_SHOT.is_file():
+            self.skipTest("NPC 대화 스샷 없음")
+        bgr = cv2.imread(str(NPC_DIALOG_SHOT))
+        blank = np.full((720, 1280, 3), 16, dtype=np.uint8)
+
+        delivered = []
+
+        def fake_translate(_crop: np.ndarray, _key: str):
+            return ("바릭", "선봉대는 백작을 위해 기꺼이 무기를 드는 부족민들이오.")
+
+        watcher = NpcDialogWatcher(translator=fake_translate)
+        watcher.process_frame(bgr, "fake-key", lambda spk, txt: delivered.append((spk, txt)), blocking=True)
+        # 1프레임 대화창 감지 유실(깜빡임) 후 다시 같은 대화창 등장
+        watcher.process_frame(blank, "fake-key", lambda spk, txt: delivered.append((spk, txt)), blocking=True)
+        watcher.process_frame(bgr, "fake-key", lambda spk, txt: delivered.append((spk, txt)), blocking=True)
+
+        self.assertEqual(len(delivered), 1, "최근 30초 내 이미 발화한 번역 대사는 재전달되면 안 됩니다")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

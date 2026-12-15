@@ -154,6 +154,8 @@ class TestKoreanDubbing(unittest.TestCase):
                 api_key="test-api-key-123",
                 cache_dir=cache_dir,
                 play_audio=False,
+                dedup_window_sec=0.0,
+                same_speaker_window_sec=0.0,
             )
             try:
                 log_line = (
@@ -290,6 +292,107 @@ class TestKoreanDubbing(unittest.TestCase):
                 # Gemini 영구 캐시에는 폴백 파일이 저장되지 않아야 함
                 expected_gemini_cache = build_cache_path(cache_dir, "Puck", "할당량 테스트 대사입니다.")
                 self.assertFalse(expected_gemini_cache.exists())
+            finally:
+                engine.stop()
+
+    def test_duplicate_same_text_within_window_plays_once(self) -> None:
+        """1) 동일 대사가 5초 내 2번 들어오면 1번만 재생되어야 함."""
+        raw_pcm = b"\x01\x02" * 240
+        fake_payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/L16;rate=24000",
+                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        played_paths = []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = KoreanDubbingEngine(
+                enabled=True,
+                api_key="test-key-dedup",
+                cache_dir=Path(tmp) / "dub_cache",
+                play_audio=False,
+            )
+            try:
+                log_line = (
+                    "2026/12/15 10:00:00 12345 [INFO Client 1234] "
+                    "우나: 어둠이 숲 전체를 덮고 있으니 부디 조심하세요."
+                )
+                with (
+                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
+                ):
+                    self.assertTrue(engine.on_log_line(log_line))
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                    # 5초 이내 동일 대사(문장부호만 살짝 달라도) 재입수 -> 즉시 차단(False)
+                    self.assertFalse(engine.on_log_line(log_line))
+                    self.assertFalse(
+                        engine.on_log_line(
+                            "2026/12/15 10:00:03 12346 [INFO Client 1234] "
+                            "우나: 어둠이 숲 전체를 덮고 있으니 부디 조심하세요!"
+                        )
+                    )
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                self.assertEqual(len(played_paths), 1, "동일 대사는 최근 25초 내 1회만 재생되어야 합니다")
+            finally:
+                engine.stop()
+
+    def test_same_speaker_log_and_popup_within_short_window_plays_once(self) -> None:
+        """2) 같은 NPC 대사가 로그(log)와 화면 팝업(npc_popup)에서 3초 차이로 들어오면(번역 표현 달라도) 1번만 재생."""
+        raw_pcm = b"\x01\x02" * 240
+        fake_payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/L16;rate=24000",
+                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        played_paths = []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = KoreanDubbingEngine(
+                enabled=True,
+                api_key="test-key-cross",
+                cache_dir=Path(tmp) / "dub_cache",
+                play_audio=False,
+            )
+            try:
+                log_line = (
+                    "2026/12/15 10:01:00 12345 [INFO Client 1234] "
+                    "바릭: 선봉대는 백작을 위해 기꺼이 무기를 드는 부족민들이오."
+                )
+                with (
+                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
+                ):
+                    self.assertTrue(engine.on_log_line(log_line))
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                    # 3초 뒤 화면 OCR 번역 경로에서 같은 화자(바릭) 대사가 다른 번역 문장으로 들어와도 중복 차단!
+                    self.assertFalse(
+                        engine.speak_dialogue(
+                            "바릭",
+                            "전위대는 백작을 섬기며 싸우는 여러 부족 전사들로 구성되어 있네.",
+                        )
+                    )
+                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+                self.assertEqual(len(played_paths), 1, "같은 NPC의 로그+화면 팝업 이중 발화는 1회만 재생되어야 합니다")
             finally:
                 engine.stop()
 
