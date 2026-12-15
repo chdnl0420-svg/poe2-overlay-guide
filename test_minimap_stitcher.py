@@ -64,7 +64,7 @@ class TestMinimapStitcher(unittest.TestCase):
         f1 = _shift_image(f0, 25, 15)
         f2 = _shift_image(f0, 50, 30)
 
-        stitcher = MinimapStitcher()
+        stitcher = MinimapStitcher(allow_tab_assist=True)
         d0 = stitcher.update(f0, zone_name="그렐우드")
         self.assertEqual(d0, (0.0, 0.0))
         px_after_0 = int((stitcher.canvas > 0).sum())
@@ -103,7 +103,7 @@ class TestMinimapStitcher(unittest.TestCase):
         f0 = cv2.imread(str(TAB_MAP_SHOT))
         f1 = _shift_image(f0, 25, 15)
 
-        stitcher = MinimapStitcher()
+        stitcher = MinimapStitcher(allow_tab_assist=True)
         stitcher.update(f0, zone_name="그렐우드")
         # 정지 상태 (동일 프레임) -> 이동량 (0, 0), 발자취 중복 추가 없음
         self.assertEqual(stitcher.update(f0, zone_name="그렐우드"), (0.0, 0.0))
@@ -122,7 +122,7 @@ class TestMinimapStitcher(unittest.TestCase):
         if not TAB_MAP_SHOT.is_file():
             self.skipTest("실제 Tab 지도 스샷 없음")
         f0 = cv2.imread(str(TAB_MAP_SHOT))
-        stitcher = MinimapStitcher()
+        stitcher = MinimapStitcher(allow_tab_assist=True)
         stitcher.update(f0, zone_name="그렐우드")
         before_x, before_y = stitcher.pos_x, stitcher.pos_y
         before_px = int((stitcher.canvas > 0).sum())
@@ -155,7 +155,7 @@ class TestMinimapStitcher(unittest.TestCase):
         f1 = _shift_image(f0, 25, 15)
         f2 = _shift_image(f0, 50, 30)
 
-        stitcher = MinimapStitcher()
+        stitcher = MinimapStitcher(allow_tab_assist=True)
         stitcher.update(f0, zone_name="그렐우드")
         stitcher.update(f1, zone_name="그렐우드")
         stitcher.update(f2, zone_name="그렐우드")
@@ -205,6 +205,7 @@ class TestMinimapStitcher(unittest.TestCase):
 
             if TAB_MAP_SHOT.is_file():
                 f0 = cv2.imread(str(TAB_MAP_SHOT))
+                win.minimap_stitcher.allow_tab_assist = True
                 win.minimap_stitcher.update(f0, zone_name="그렐우드")
             win.minimap_stitcher.set_predicted_direction("NE", 0.84)
             win._refresh_stitched_map_preview()
@@ -274,7 +275,7 @@ class TestMinimapStitcher(unittest.TestCase):
         diff_mask = (noisy_mask > 0) & (clean_mask == 0)
         self.assertGreater(int(diff_mask.sum()), 5, "테스트용 가짜 선이 마스크에 잡혀야 합니다")
 
-        stitcher = MinimapStitcher()
+        stitcher = MinimapStitcher(allow_tab_assist=True)
         stitcher.update(noisy_f, zone_name="그렐우드")
 
         # 도화지에서 가짜 선이 찍힌 좌표 영역 계산
@@ -311,7 +312,7 @@ class TestMinimapStitcher(unittest.TestCase):
             state_path = Path(tmpdir) / "stitched_map_state.npz"
 
             # 2) 지도 누적 + 예측 목적지 설정 후 저장
-            s1 = MinimapStitcher(persist_path=state_path)
+            s1 = MinimapStitcher(persist_path=state_path, allow_tab_assist=True)
             s1.update(f0, zone_name="그렐우드")
             s1.update(f1, zone_name="그렐우드")
             s1.set_predicted_direction("NE", 0.87)
@@ -497,7 +498,7 @@ class TestMinimapStitcher(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "portal_state.npz"
-            s1 = MinimapStitcher(persist_path=state_path)
+            s1 = MinimapStitcher(persist_path=state_path, allow_tab_assist=True)
             # 1~3프레임: 후보 축적(일시 이펙트·이동 오탐 차단 위해 아직 확정 portals=0)
             for _ in range(3):
                 s1.update(bgr_full, zone_name="붉은 계곡")
@@ -877,6 +878,45 @@ class TestMinimapStitcher(unittest.TestCase):
             0,
             "윤곽선 합 40px 미만 코너 UI 프레임이 mosaic_bgr에 오염되었습니다",
         )
+
+    def test_default_stitcher_skips_tab_frames_and_preserves_clean_corner_mosaic(self) -> None:
+        """기본 모드(allow_tab_assist=False)에서는 Tab 프레임이 들어와도 mosaic/canvas에 0px도 그리지 않아야 함."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        tab_wall = np.zeros((560, 896), dtype=np.uint8)
+        cv2.line(tab_wall, (100, 100), (700, 100), 255, 4)
+        tab_fog = np.zeros((560, 896), dtype=np.uint8)
+        cv2.line(tab_fog, (100, 400), (700, 400), 255, 4)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch(
+            "minimap_stitcher.extract_map_wall_and_fog_masks",
+            return_value=(tab_wall, tab_fog, True),
+        ):
+            dx, dy = st.update(dummy_bgr, "그렐우드")
+
+        self.assertEqual((dx, dy), (0.0, 0.0))
+        self.assertEqual(int((st.mosaic_priority > 0).sum()), 0, "기본 모드에서 Tab 어시스트가 모자이크에 그려짐")
+        self.assertEqual(int((st.canvas > 0).sum()), 0, "기본 모드에서 Tab 외곽선이 캔버스에 그려짐")
+
+    def test_corner_minimap_masks_outer_22px_border_orange_door_icon(self) -> None:
+        """코너 미니맵 사방 22px 테두리 안쪽에 핀 고정된 주황 문 아이콘은 content_mask에서 0으로 차단되어야 함."""
+        from minimap_stitcher import _corner_minimap_rect, extract_corner_minimap_patch
+
+        frame = np.full((1080, 1920, 3), 8, dtype=np.uint8)
+        mx0, my0, mx1, my1 = _corner_minimap_rect(1920, 1080)
+        frame[my0 + 40 : my1 - 40, mx0 + 40 : mx1 - 40] = (45, 38, 34)
+        # 패치(384x384) 기준 ~19px 위치에 해당하는 주황 문 아이콘 배치
+        frame[my0 + 10 : my0 + 15, mx0 + 80 : mx0 + 95] = (0, 145, 255)
+
+        patch, content = extract_corner_minimap_patch(frame)
+        self.assertIsNotNone(patch)
+        self.assertIsNotNone(content)
+        self.assertEqual(int((content[:22, :] > 0).sum()), 0, "상단 22px 테두리 주황 문 잔상이 차단되지 않음")
+        self.assertEqual(int((content[-22:, :] > 0).sum()), 0, "하단 22px 테두리 잔상이 차단되지 않음")
+        self.assertEqual(int((content[:, :22] > 0).sum()), 0, "좌측 22px 테두리 잔상이 차단되지 않음")
+        self.assertEqual(int((content[:, -22:] > 0).sum()), 0, "우측 22px 테두리 잔상이 차단되지 않음")
 
 
 if __name__ == "__main__":

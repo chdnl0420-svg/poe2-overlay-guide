@@ -378,6 +378,82 @@ class TestGemCuttingOverlay(unittest.TestCase):
             ov.close()
             app.processEvents()
 
+    def test_poll_gem_cutting_and_skills_require_2_consecutive_hits_debounce(self) -> None:
+        """스킬/젬 추천 오버레이는 1프레임 단발 오탐에서는 뜨지 않고 2프레임 연속 감지 시에만 표시되어야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest.mock import patch
+        import numpy as np
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+        from win_utils import WindowRectInfo
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win._last_poe_rect = WindowRectInfo(
+                hwnd=12345,
+                title="Path of Exile 2",
+                class_name="POEWindowClass",
+                left=0,
+                top=0,
+                right=1920,
+                bottom=1080,
+                width=1920,
+                height=1080,
+                is_foreground=True,
+                is_minimized=False,
+            )
+            fake_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+            # 1) 스킬 창 1프레임 단발 감지 -> show() 안 됨
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=fake_bgr),
+                patch("overlay_ui.is_passive_tree_bgr", return_value=False),
+                patch("overlay_ui.detect_gem_cutting_panel", return_value=None),
+                patch("overlay_ui.detect_skills_panel", return_value=(40, 80, 520, 760)),
+            ):
+                win._poll_gem_cutting_panel()
+                self.assertFalse(
+                    win.skill_links_overlay.isVisible(),
+                    "1프레임 단발 감지에서 skill_links_overlay가 뜨면 안 됩니다",
+                )
+                # 2프레임 연속 감지 -> 정상 표시
+                win._poll_gem_cutting_panel()
+                self.assertTrue(
+                    win.skill_links_overlay.isVisible(),
+                    "2프레임 연속 감지 시 skill_links_overlay가 표시되어야 합니다",
+                )
+
+            win.skill_links_overlay.hide()
+            win._skill_links_hit_streak = 0
+
+            # 2) 젬 가공 창 1프레임 단발 감지 -> show() 안 됨, 2프레임 연속 -> 정상 표시
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.get_client_rect_physical", return_value=(0, 0, 1920, 1080)),
+                patch("overlay_ui.capture_rect_physical_bgr", return_value=fake_bgr),
+                patch("overlay_ui.is_passive_tree_bgr", return_value=False),
+                patch("overlay_ui.detect_gem_cutting_panel", return_value=(500, 120, 840, 820)),
+                patch("overlay_ui.detect_gem_cutting_mode", return_value="support"),
+            ):
+                win._poll_gem_cutting_panel()
+                self.assertFalse(
+                    win.gem_cutting_overlay.isVisible(),
+                    "1프레임 단발 감지에서 gem_cutting_overlay가 뜨면 안 됩니다",
+                )
+                win._poll_gem_cutting_panel()
+                self.assertTrue(
+                    win.gem_cutting_overlay.isVisible(),
+                    "2프레임 연속 감지 시 gem_cutting_overlay가 표시되어야 합니다",
+                )
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

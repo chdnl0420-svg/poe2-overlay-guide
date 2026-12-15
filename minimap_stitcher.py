@@ -335,8 +335,8 @@ def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np
     max_ch = patch.max(axis=2)
     content = (max_ch >= 18).astype(np.uint8) * 255
     content = cv2.morphologyEx(content, cv2.MORPH_OPEN, _TIGHT_GUARD_KERNEL)
-    # UI 테두리 직선 및 미니맵 경계에 핀 고정된 퀘스트/문 아이콘 잔상 차단 (사방 16px / 6% 여백 제외)
-    border = max(16, int(round(min(ph, pw) * 0.06)))
+    # UI 테두리 직선 및 미니맵 경계에 핀 고정된 퀘스트/주황 문 아이콘 잔상 차단 (사방 24px / 8.5% 여백 제외)
+    border = max(24, int(round(min(ph, pw) * 0.085)))
     content[:border, :] = 0
     content[-border:, :] = 0
     content[:, :border] = 0
@@ -462,11 +462,13 @@ class MinimapStitcher:
         persist_path: Optional[Path] = None,
         cache_dir: Optional[Path] = None,
         max_cached_instances: int = 12,
+        allow_tab_assist: bool = False,
     ) -> None:
         self.canvas_size = int(canvas_size)
         self.persist_path: Optional[Path] = Path(persist_path) if persist_path is not None else None
         self.cache_dir: Optional[Path] = Path(cache_dir) if cache_dir is not None else None
         self.max_cached_instances: int = max(1, int(max_cached_instances))
+        self.allow_tab_assist: bool = bool(allow_tab_assist)
         self._save_interval_sec: float = 3.0
         self._last_save_ts: float = 0.0
         self._conf: np.ndarray = np.zeros((self.canvas_size, self.canvas_size), dtype=np.float32)
@@ -1542,6 +1544,10 @@ class MinimapStitcher:
             self.zone_name = clean_zone
 
         wall_mask, fog_mask, is_tab = extract_map_wall_and_fog_masks(bgr)
+        # 기본 모드(allow_tab_assist=False)에서는 Tab 전체 지도 외곽선 어시스트를 사용하지 않고
+        # 깨끗한 우상단 코너 미니맵 원본 컬러 모자이크만 누적해 엉킨 선 오염을 원천 차단합니다.
+        if is_tab and not self.allow_tab_assist:
+            return (0.0, 0.0)
         mask = cv2.bitwise_or(wall_mask, fog_mask)
         outline_px = int((wall_mask > 0).sum()) + int((fog_mask > 0).sum())
         if int((mask > 0).sum()) < 15:

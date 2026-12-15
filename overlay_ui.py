@@ -616,8 +616,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
         self.gem_cutting_overlay = GemCuttingOverlay()
+        self._gem_cutting_hit_streak: int = 0
         self._gem_cutting_miss_streak: int = 0
         self.skill_links_overlay = SkillLinksOverlay()
+        self._skill_links_hit_streak: int = 0
         self._skill_links_miss_streak: int = 0
         self.dubbing_engine = KoreanDubbingEngine(
             enabled=self.dubbing_enabled,
@@ -1874,9 +1876,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         """POE2가 비활성(Unity/브라우저 등 다른 앱 포그라운드)일 때 모든 인게임 오버레이를 즉시 숨깁니다."""
         if self.status_pill.isVisible():
             self.status_pill.hide()
+        self._gem_cutting_hit_streak = 0
         self._gem_cutting_miss_streak = 0
         if self.gem_cutting_overlay.isVisible():
             self.gem_cutting_overlay.hide()
+        self._skill_links_hit_streak = 0
         self._skill_links_miss_streak = 0
         if self.skill_links_overlay.isVisible():
             self.skill_links_overlay.hide()
@@ -1902,9 +1906,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             or not self._is_poe2_active_foreground()
             or self.passive_canvas.isVisible()
         ):
+            self._gem_cutting_hit_streak = 0
             self._gem_cutting_miss_streak = 0
             if self.gem_cutting_overlay.isVisible():
                 self.gem_cutting_overlay.hide()
+            self._skill_links_hit_streak = 0
             self._skill_links_miss_streak = 0
             if self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
@@ -1921,6 +1927,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
         if bgr is None:
             return
+        if is_passive_tree_bgr(bgr):
+            self._gem_cutting_hit_streak = 0
+            self._gem_cutting_miss_streak = 0
+            if self.gem_cutting_overlay.isVisible():
+                self.gem_cutting_overlay.hide()
+            self._skill_links_hit_streak = 0
+            self._skill_links_miss_streak = 0
+            if self.skill_links_overlay.isVisible():
+                self.skill_links_overlay.hide()
+            return
 
         bh, bw = bgr.shape[:2]
         sx = float(cw) / float(bw) if bw > 0 else 1.0
@@ -1928,47 +1944,54 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         panel = detect_gem_cutting_panel(bgr)
         if panel is not None:
+            self._gem_cutting_hit_streak += 1
             self._gem_cutting_miss_streak = 0
-            px, py, pw, ph = panel
-            phys_x = int(round(crect[0] + px * sx))
-            phys_y = int(round(crect[1] + py * sy))
-            phys_w = int(round(pw * sx))
-            phys_h = int(round(ph * sy))
-            self.gem_cutting_overlay.set_level(self.current_level)
-            self.gem_cutting_overlay.set_mode(detect_gem_cutting_mode(bgr, panel))
-            if not self.gem_cutting_overlay.isVisible():
-                self.gem_cutting_overlay.show()
-            # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
-            self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h, bounds_rect=crect)
-            self.gem_cutting_overlay.update()
-            self._skill_links_miss_streak = 0
-            if self.skill_links_overlay.isVisible():
-                self.skill_links_overlay.hide()
-            if self.ai_direction_overlay.isVisible():
-                self.ai_direction_overlay.hide()
+            self._skill_links_hit_streak = 0
+            if self._gem_cutting_hit_streak >= 2:
+                px, py, pw, ph = panel
+                phys_x = int(round(crect[0] + px * sx))
+                phys_y = int(round(crect[1] + py * sy))
+                phys_w = int(round(pw * sx))
+                phys_h = int(round(ph * sy))
+                self.gem_cutting_overlay.set_level(self.current_level)
+                self.gem_cutting_overlay.set_mode(detect_gem_cutting_mode(bgr, panel))
+                if not self.gem_cutting_overlay.isVisible():
+                    self.gem_cutting_overlay.show()
+                # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
+                self.gem_cutting_overlay.sync_to_panel_rect(phys_x, phys_y, phys_w, phys_h, bounds_rect=crect)
+                self.gem_cutting_overlay.update()
+                self._skill_links_miss_streak = 0
+                if self.skill_links_overlay.isVisible():
+                    self.skill_links_overlay.hide()
+                if self.ai_direction_overlay.isVisible():
+                    self.ai_direction_overlay.hide()
             return
 
+        self._gem_cutting_hit_streak = 0
         self._gem_cutting_miss_streak += 1
         if self._gem_cutting_miss_streak >= 2 and self.gem_cutting_overlay.isVisible():
             self.gem_cutting_overlay.hide()
 
         skills_panel = detect_skills_panel(bgr)
         if skills_panel is not None:
+            self._skill_links_hit_streak += 1
             self._skill_links_miss_streak = 0
-            spx, spy, spw, sph = skills_panel
-            phys_x = int(round(crect[0] + spx * sx))
-            phys_y = int(round(crect[1] + spy * sy))
-            phys_w = int(round(spw * sx))
-            phys_h = int(round(sph * sy))
-            self.skill_links_overlay.set_level(self.current_level)
-            if not self.skill_links_overlay.isVisible():
-                self.skill_links_overlay.show()
-            # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
-            self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
-            self.skill_links_overlay.update()
-            if self.ai_direction_overlay.isVisible():
-                self.ai_direction_overlay.hide()
+            if self._skill_links_hit_streak >= 2:
+                spx, spy, spw, sph = skills_panel
+                phys_x = int(round(crect[0] + spx * sx))
+                phys_y = int(round(crect[1] + spy * sy))
+                phys_w = int(round(spw * sx))
+                phys_h = int(round(sph * sy))
+                self.skill_links_overlay.set_level(self.current_level)
+                if not self.skill_links_overlay.isVisible():
+                    self.skill_links_overlay.show()
+                # show() 이후 물리 좌표를 적용해야 Qt 첫 표시 시 기본 크기/좌표로 덮어쓰는 현상을 방지합니다.
+                self.skill_links_overlay.sync_to_skills_panel(phys_x, phys_y, phys_w, phys_h, client_rect=crect)
+                self.skill_links_overlay.update()
+                if self.ai_direction_overlay.isVisible():
+                    self.ai_direction_overlay.hide()
         else:
+            self._skill_links_hit_streak = 0
             self._skill_links_miss_streak += 1
             if self._skill_links_miss_streak >= 2 and self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
