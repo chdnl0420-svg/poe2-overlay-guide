@@ -108,6 +108,123 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(stitcher.pos_y, CANVAS_SIZE * 0.5, places=1)
         self.assertEqual(len(stitcher.trail), 1)
 
+    def test_mode_switch_tab_to_corner_minimap_aligns_without_jump(self) -> None:
+        if not TAB_MAP_SHOT.is_file():
+            self.skipTest("실제 Tab 지도 스샷 없음")
+        f0 = cv2.imread(str(TAB_MAP_SHOT))
+        stitcher = MinimapStitcher()
+        stitcher.update(f0, zone_name="그렐우드")
+        before_x, before_y = stitcher.pos_x, stitcher.pos_y
+        before_px = int((stitcher.canvas > 0).sum())
+
+        # Tab 지도 -> 코너 미니맵 전용 화면으로 전환 (중앙 비어 있고 우상단 미니맵만 존재)
+        corner_frame = np.full((720, 1280, 3), 16, dtype=np.uint8)
+        # 기존 도화지 중앙 주변을 축소/확대해 우상단 미니맵 영역에 배치 (배율 차이 모사)
+        cx, cy = int(round(before_x)), int(round(before_y))
+        patch = stitcher.canvas[cy - 70 : cy + 70, cx - 70 : cx + 70]
+        mini_rgb = np.zeros((180, 260, 3), dtype=np.uint8)
+        resized_p = cv2.resize(patch, (220, 160), interpolation=cv2.INTER_AREA)
+        mini_rgb[10:170, 20:240, 0] = np.where(resized_p > 0, 220, 16)
+        mini_rgb[10:170, 20:240, 1] = np.where(resized_p > 0, 175, 16)
+        mini_rgb[10:170, 20:240, 2] = np.where(resized_p > 0, 65, 16)
+        corner_frame[20:200, 980:1240] = mini_rgb
+
+        dx, dy = stitcher.update(corner_frame, zone_name="그렐우드")
+        # 전환 시 좌표가 폭주하지 않고(<= 45px) 코너 미니맵 모드로 매끄럽게 전환되어야 함
+        self.assertLessEqual(abs(stitcher.pos_x - before_x), 45.0)
+        self.assertLessEqual(abs(stitcher.pos_y - before_y), 45.0)
+        self.assertGreaterEqual(int((stitcher.canvas > 0).sum()), before_px)
+        stats = stitcher.get_stats()
+        self.assertEqual(stats["mode_label"], "코너 미니맵")
+        self.assertEqual(stats["zone_name"], "그렐우드")
+
+    def test_predicted_target_frontier_and_render_show_target_toggle(self) -> None:
+        if not TAB_MAP_SHOT.is_file():
+            self.skipTest("실제 Tab 지도 스샷 없음")
+        f0 = cv2.imread(str(TAB_MAP_SHOT))
+        f1 = _shift_image(f0, 25, 15)
+        f2 = _shift_image(f0, 50, 30)
+
+        stitcher = MinimapStitcher()
+        stitcher.update(f0, zone_name="그렐우드")
+        stitcher.update(f1, zone_name="그렐우드")
+        stitcher.update(f2, zone_name="그렐우드")
+
+        # 신뢰도 미만 또는 NONE -> 목적지 없음
+        stitcher.set_predicted_direction("NE", 0.30)
+        self.assertIsNone(stitcher.compute_predicted_target())
+
+        # 고신뢰 NE -> 현재 위치 기준 북동쪽(tx > pos_x, ty < pos_y) 프론티어 반환
+        stitcher.set_predicted_direction("NE", 0.85)
+        tgt = stitcher.compute_predicted_target()
+        self.assertIsNotNone(tgt)
+        tx, ty = tgt
+        self.assertGreater(tx, stitcher.pos_x)
+        self.assertLess(ty, stitcher.pos_y)
+        dist = float(np.hypot(tx - stitcher.pos_x, ty - stitcher.pos_y))
+        self.assertTrue(40.0 <= dist <= 190.0, f"예측 목적지 거리 비정상: {dist:.1f}")
+
+        img_with = stitcher.render_stitched_map_bgr(512, show_target=True)
+        img_without = stitcher.render_stitched_map_bgr(512, show_target=False)
+        self.assertIsNotNone(img_with)
+        self.assertIsNotNone(img_without)
+        # Jev 입력용(show_target=False)에는 타깃 마커가 없고, 대시보드용(show_target=True)에는 그려져야 함
+        self.assertGreater(int(np.abs(img_with.astype(np.int16) - img_without.astype(np.int16)).sum()), 5000)
+
+        stats = stitcher.get_stats()
+        self.assertEqual(stats["target_dir"], "NE")
+        self.assertAlmostEqual(stats["target_conf"], 0.85, places=2)
+        self.assertGreater(stats["outline_pixels"], 100)
+
+    def test_overlay_dashboard_stitched_map_preview_and_reset_button_gui_smoke(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets
+        from ai_direction_guide import DirectionResult
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Poe2OverlayWindow()
+        try:
+            self.assertTrue(hasattr(win, "lbl_stitched_map_preview"))
+            self.assertTrue(hasattr(win, "lbl_stitched_map_stats"))
+            self.assertTrue(hasattr(win, "btn_reset_stitched_map"))
+
+            if TAB_MAP_SHOT.is_file():
+                f0 = cv2.imread(str(TAB_MAP_SHOT))
+                win.minimap_stitcher.update(f0, zone_name="그렐우드")
+            win.minimap_stitcher.set_predicted_direction("NE", 0.84)
+            win._refresh_stitched_map_preview()
+            pm = win.lbl_stitched_map_preview.pixmap()
+            self.assertIsNotNone(pm)
+            self.assertFalse(pm.isNull())
+            self.assertIn("그렐우드", win.lbl_stitched_map_stats.text())
+            self.assertIn("북동", win.lbl_stitched_map_stats.text())
+
+            # 클릭 시 720x720 큰 화면 뷰어 다이얼로그 정상 열림/렌더링 확인
+            win._open_stitched_map_viewer()
+            self.assertIsNotNone(win._stitched_map_dialog)
+            self.assertTrue(win._stitched_map_dialog.isVisible())
+            pm_big = win._stitched_map_dialog.lbl_map.pixmap()
+            self.assertIsNotNone(pm_big)
+            self.assertEqual(pm_big.width(), 720)
+            win._stitched_map_dialog.close()
+
+            # _on_ai_direction_result가 stitched_map의 예측 목적지를 갱신하는지 확인
+            win._on_ai_direction_result(
+                DirectionResult(direction="SE", confidence=0.91, reason="출구", provider="jev")
+            )
+            self.assertEqual(win.minimap_stitcher.get_stats()["target_dir"], "SE")
+
+            # [🔄 지도 초기화] 버튼 클릭 시 도화지 초기화
+            win.btn_reset_stitched_map.click()
+            self.assertEqual(int((win.minimap_stitcher.canvas > 0).sum()), 0)
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

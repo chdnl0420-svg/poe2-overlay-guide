@@ -26,6 +26,7 @@ from equipped_compare import (
     item_eval_to_equipped_record,
 )
 from ai_direction_guide import (
+    DIRECTION_KO_LABELS,
     AiDirectionEngine,
     AiDirectionOverlay,
     DirectionResult,
@@ -415,6 +416,112 @@ def load_app_icon() -> QtGui.QIcon:
             if not icon.isNull():
                 return icon
     return create_tray_icon()
+
+
+def _bgr_to_qpixmap(bgr: Optional[Any]) -> Optional[QtGui.QPixmap]:
+    """OpenCV BGR numpy 배열을 복사 안전한 Qt QPixmap으로 변환합니다."""
+    if bgr is None or not hasattr(bgr, "shape") or len(bgr.shape) != 3:
+        return None
+    h, w, ch = bgr.shape
+    if w <= 0 or h <= 0 or ch < 3:
+        return None
+    rgb = bgr[:, :, ::-1].copy()
+    qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format.Format_RGB888)
+    return QtGui.QPixmap.fromImage(qimg.copy())
+
+
+class _ClickableMapLabel(QtWidgets.QLabel):
+    """클릭 시 큰 화면 전체 지도 뷰어를 여는 미리보기 라벨."""
+
+    clicked = QtCore.Signal()
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class StitchedMapViewerDialog(QtWidgets.QDialog):
+    """누적 전체 지도를 720x720 큰 화면으로 실시간(1초 갱신) 확인하는 팝업 뷰어."""
+
+    def __init__(
+        self,
+        stitcher: MinimapStitcher,
+        on_reset: Any,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._stitcher = stitcher
+        self._on_reset = on_reset
+        self.setWindowTitle("🗺️ 실시간 누적 전체 지도 (720×720)")
+        self.resize(760, 820)
+        self.setStyleSheet(
+            "QDialog { background-color: #0B1018; color: #E2E8F0; font-family: 'Malgun Gothic'; }"
+            "QPushButton { background-color: #162233; color: #E2E8F0; border: 1px solid #2A3F5C; "
+            "border-radius: 6px; padding: 6px 14px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #1E3048; border-color: #38BDF8; }"
+        )
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
+
+        self.lbl_header = QtWidgets.QLabel("🗺️ 누적 전체 지도 대기 중")
+        self.lbl_header.setStyleSheet("color: #5FD3FF; font-size: 13px; font-weight: bold;")
+        lay.addWidget(self.lbl_header)
+
+        self.lbl_map = QtWidgets.QLabel("사냥터에서 이동하면 미니맵이 자동으로 이어붙여집니다.")
+        self.lbl_map.setFixedSize(720, 720)
+        self.lbl_map.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_map.setStyleSheet(
+            "background-color: #05080E; border: 1px solid #223349; border-radius: 8px; color: #64748B;"
+        )
+        lay.addWidget(self.lbl_map, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        bot = QtWidgets.QHBoxLayout()
+        lbl_legend = QtWidgets.QLabel("하늘색=벽  ·  초록=발자취  ·  빨강=현재 위치  ·  금빛 ◎=예측 목적지")
+        lbl_legend.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        bot.addWidget(lbl_legend, stretch=1)
+
+        btn_reset = QtWidgets.QPushButton("🔄 지도 초기화")
+        btn_reset.clicked.connect(self._handle_reset)
+        bot.addWidget(btn_reset)
+
+        btn_close = QtWidgets.QPushButton("닫기")
+        btn_close.clicked.connect(self.close)
+        bot.addWidget(btn_close)
+        lay.addLayout(bot)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(1000)
+        self.refresh()
+
+    def _handle_reset(self) -> None:
+        if callable(self._on_reset):
+            self._on_reset()
+        self.refresh()
+
+    def refresh(self) -> None:
+        stats = self._stitcher.get_stats()
+        tgt_txt = ""
+        if stats["target_dir"] != "NONE" and stats["target_conf"] >= 0.45:
+            ko = DIRECTION_KO_LABELS.get(stats["target_dir"], stats["target_dir"])
+            tgt_txt = f" · 목표: {ko}({int(round(stats['target_conf'] * 100))}%)"
+        self.lbl_header.setText(
+            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
+        )
+        bgr = self._stitcher.render_stitched_map_bgr(720, show_target=True)
+        pm = _bgr_to_qpixmap(bgr)
+        if pm is not None and not pm.isNull():
+            self.lbl_map.setPixmap(pm)
+        else:
+            self.lbl_map.setPixmap(QtGui.QPixmap())
+            self.lbl_map.setText("사냥터에서 이동하면 미니맵이 자동으로 이어붙여집니다.")
 
 
 class Poe2OverlayWindow(QtWidgets.QWidget):
@@ -900,6 +1007,54 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
         self.lbl_ai_nav_status.setProperty("class", "Muted")
         cnav.addWidget(self.lbl_ai_nav_status)
+
+        # 실시간 누적 전체 지도 미리보기 (클릭 시 720x720 큰 화면 확대) + 상태 요약 + 초기화 버튼
+        map_row = QtWidgets.QHBoxLayout()
+        map_row.setSpacing(12)
+        self.lbl_stitched_map_preview = _ClickableMapLabel("지도 대기 중\n(사냥터 이동 시\n자동 이어붙이기)")
+        self.lbl_stitched_map_preview.setFixedSize(240, 240)
+        self.lbl_stitched_map_preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_stitched_map_preview.setToolTip("클릭하면 큰 화면(720×720)으로 확대해서 봅니다")
+        self.lbl_stitched_map_preview.setStyleSheet(
+            "background-color: #05080E; border: 1px solid #223349; border-radius: 8px; "
+            "color: #64748B; font-size: 11px;"
+        )
+        self.lbl_stitched_map_preview.clicked.connect(self._open_stitched_map_viewer)
+        map_row.addWidget(self.lbl_stitched_map_preview, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
+
+        map_info_col = QtWidgets.QVBoxLayout()
+        map_info_col.setSpacing(6)
+        self.lbl_stitched_map_stats = QtWidgets.QLabel("🗺️ 대기 중 · 벽 0px · 이동 시 자동 누적")
+        self.lbl_stitched_map_stats.setWordWrap(True)
+        self.lbl_stitched_map_stats.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: bold;")
+        map_info_col.addWidget(self.lbl_stitched_map_stats)
+
+        lbl_map_hint = QtWidgets.QLabel(
+            "• 하늘색: 누적 벽 윤곽선  ·  초록: 지나온 길\n"
+            "• 빨강 +: 내 위치  ·  금빛 ◎: AI 예측 목적지\n"
+            "• 지도를 클릭하면 720×720 큰 화면으로 확대됩니다."
+        )
+        lbl_map_hint.setWordWrap(True)
+        lbl_map_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        map_info_col.addWidget(lbl_map_hint)
+
+        map_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_reset_stitched_map = QtWidgets.QPushButton("🔄 지도 초기화")
+        self.btn_reset_stitched_map.setFixedHeight(28)
+        self.btn_reset_stitched_map.clicked.connect(self._on_reset_stitched_map)
+        map_btn_row.addWidget(self.btn_reset_stitched_map)
+
+        btn_expand_map = QtWidgets.QPushButton("🔍 크게 보기")
+        btn_expand_map.setFixedHeight(28)
+        btn_expand_map.clicked.connect(self._open_stitched_map_viewer)
+        map_btn_row.addWidget(btn_expand_map)
+        map_btn_row.addStretch(1)
+        map_info_col.addLayout(map_btn_row)
+        map_info_col.addStretch(1)
+
+        map_row.addLayout(map_info_col, stretch=1)
+        cnav.addLayout(map_row)
+        self._stitched_map_dialog: Optional[StitchedMapViewerDialog] = None
         lay.addWidget(card_nav)
 
         # 카드 3: 연동 상태 요약
@@ -1337,6 +1492,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.quest_tracker_timer = QtCore.QTimer(self)
         self.quest_tracker_timer.timeout.connect(self._poll_quest_tracker)
         self.quest_tracker_timer.start(4000)
+
+        # 대시보드 누적 전체 지도 미리보기 1초 주기 갱신 타이머
+        self.stitched_map_ui_timer = QtCore.QTimer(self)
+        self.stitched_map_ui_timer.timeout.connect(self._refresh_stitched_map_preview)
+        self.stitched_map_ui_timer.start(1000)
 
         # MCP 명령 큐 폴링 (500ms)
         self.mcp_cmd_timer = QtCore.QTimer(self)
@@ -1943,6 +2103,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _on_ai_direction_result(self, result: Any) -> None:
         if not isinstance(result, DirectionResult):
             return
+        # 누적 지도 위 예측 목적지 마커(◎)를 즉시 갱신
+        self.minimap_stitcher.set_predicted_direction(result.direction, result.confidence)
+        self._refresh_stitched_map_preview()
         info = self._last_poe_rect
         if (
             not self.guide_active
@@ -1995,7 +2158,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if bgr is not None:
             if not is_town_zone(self.current_zone_name):
                 self.minimap_stitcher.update(bgr, self.current_zone_name)
-            stitched = self.minimap_stitcher.render_stitched_map_bgr(512)
+            # Jev 입력용에는 show_target=False로 호출해 이전 예측 마커가 다음 판단을 오염시키지 않도록 함
+            stitched = self.minimap_stitcher.render_stitched_map_bgr(512, show_target=False)
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
@@ -2003,6 +2167,42 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 active_quest=format_active_quest_summary(self._active_quests),
                 stitched_map_bgr=stitched,
             )
+
+    def _refresh_stitched_map_preview(self) -> None:
+        """대시보드 240x240 누적 전체 지도 미리보기와 상태 요약을 갱신합니다."""
+        if not hasattr(self, "lbl_stitched_map_preview") or not hasattr(self, "lbl_stitched_map_stats"):
+            return
+        stats = self.minimap_stitcher.get_stats()
+        tgt_txt = ""
+        if stats["target_dir"] != "NONE" and stats["target_conf"] >= 0.45:
+            ko = DIRECTION_KO_LABELS.get(stats["target_dir"], stats["target_dir"])
+            tgt_txt = f" · 목표: {ko}({int(round(stats['target_conf'] * 100))}%)"
+        self.lbl_stitched_map_stats.setText(
+            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
+        )
+        bgr = self.minimap_stitcher.render_stitched_map_bgr(240, show_target=True)
+        pm = _bgr_to_qpixmap(bgr)
+        if pm is not None and not pm.isNull():
+            self.lbl_stitched_map_preview.setPixmap(pm)
+        else:
+            self.lbl_stitched_map_preview.setPixmap(QtGui.QPixmap())
+            self.lbl_stitched_map_preview.setText("지도 대기 중\n(사냥터 이동 시\n자동 이어붙이기)")
+
+    def _on_reset_stitched_map(self) -> None:
+        self.minimap_stitcher.reset(self.current_zone_name)
+        self._refresh_stitched_map_preview()
+
+    def _open_stitched_map_viewer(self) -> None:
+        if self._stitched_map_dialog is None:
+            self._stitched_map_dialog = StitchedMapViewerDialog(
+                self.minimap_stitcher,
+                on_reset=self._on_reset_stitched_map,
+                parent=self,
+            )
+        self._stitched_map_dialog.refresh()
+        self._stitched_map_dialog.show()
+        self._stitched_map_dialog.raise_()
+        self._stitched_map_dialog.activateWindow()
 
     def _poll_quest_tracker(self) -> None:
         """4초 주기 및 구역 이동 직후 POE2 우측 퀘스트 추적창 변화를 감지해 실제 퀘스트를 동기화합니다."""
