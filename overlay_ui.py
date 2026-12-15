@@ -22,6 +22,7 @@ from equipped_compare import (
     TutorialGuideBanner,
     UpgradeToastBanner,
     compare_with_equipped,
+    is_cursor_in_equipped_slot_area,
     is_same_as_equipped,
     item_eval_to_equipped_record,
 )
@@ -64,6 +65,7 @@ from win_utils import (
     capture_rect_physical_bgr,
     find_poe2_window,
     get_client_rect_physical,
+    get_cursor_pos_physical,
     is_window_foreground,
 )
 
@@ -580,7 +582,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial", True))
         self.show_passive_overlay: bool = bool(self.user_state.get("show_passive_overlay", True))
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
-        self.show_status_pill: bool = bool(self.user_state.get("show_status_pill", True))
+        self.show_status_pill: bool = bool(self.user_state.get("show_status_pill_v2", False))
         self.dubbing_enabled: bool = bool(self.user_state.get("dubbing_enabled", False))
         self.dubbing_api_key: str = str(self.user_state.get("dubbing_api_key", "") or "")
         _, self._typesafe_env_src = resolve_typesafe_api_key("")
@@ -1860,7 +1862,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
         self.user_state["show_passive_overlay"] = self.show_passive_overlay
         self.user_state["show_item_toast"] = self.show_item_toast
-        self.user_state["show_status_pill"] = self.show_status_pill
+        self.user_state["show_status_pill_v2"] = self.show_status_pill
         save_user_state(self.user_state)
         if not self.show_passive_overlay and self.passive_canvas.isVisible():
             self.passive_canvas.close_overlay()
@@ -2944,6 +2946,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.btn_register_equipped.setEnabled(ev.slot_key != "unknown")
         equipped_map = self.user_state.setdefault("equipped_items", {})
         eq_rec = equipped_map.get(ev.slot_key)
+        already_eq = is_same_as_equipped(ev, eq_rec)
+        auto_registered_equipped = False
+        if (
+            self._is_poe2_active_foreground()
+            and ev.slot_key != "unknown"
+            and is_cursor_in_equipped_slot_area(get_cursor_pos_physical(), self._last_poe_rect)
+        ):
+            if not already_eq:
+                equipped_map[ev.slot_key] = item_eval_to_equipped_record(ev)
+                eq_rec = equipped_map[ev.slot_key]
+                save_user_state(self.user_state)
+                self._refresh_equipped_overview()
+                auto_registered_equipped = True
+            already_eq = True
+
         comp = compare_with_equipped(ev, eq_rec)
         self._render_comparison_card(comp)
 
@@ -2952,9 +2969,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         non_tradeable = is_non_tradeable_item(ev.rarity, ev.item_class)
         if self.guide_active and self.show_item_toast:
             ctx_line = (
-                f"⚠ {ev.req_level_warning}"
-                if ev.req_level_warning
-                else (f"🎯 {ev.context_summary}" if ev.context_summary else "")
+                "✅ 장착 칸 감지 → 내 현재 장비 자동 등록됨"
+                if auto_registered_equipped
+                else (
+                    f"⚠ {ev.req_level_warning}"
+                    if ev.req_level_warning
+                    else (f"🎯 {ev.context_summary}" if ev.context_summary else "")
+                )
             )
             self.toast_banner.show_comparison(
                 comp,
@@ -2963,7 +2984,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 context_line=ctx_line,
                 price_line="" if non_tradeable else "💰 거래소 시세: 조회 중...",
                 ev=ev,
-                is_already_equipped=is_same_as_equipped(ev, eq_rec),
+                is_already_equipped=already_eq,
             )
 
         if non_tradeable:

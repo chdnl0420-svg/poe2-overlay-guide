@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -37,6 +38,21 @@ class ActionVerdict:
     bg_color: str
     border_color: str
     accent_color: str
+
+
+def is_cursor_in_equipped_slot_area(
+    cursor_xy: Optional[Tuple[int, int]],
+    poe_rect: Optional[WindowRectInfo],
+) -> bool:
+    """커서 물리 좌표가 POE2 인벤토리(I) 우측 상단 장착 슬롯 영역(x: 62~99%, y: 8~50%) 안인지 판별합니다."""
+    if cursor_xy is None or poe_rect is None or poe_rect.is_minimized:
+        return False
+    if poe_rect.width < 300 or poe_rect.height < 250:
+        return False
+    cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
+    rel_x = (cx - int(poe_rect.left)) / float(poe_rect.width)
+    rel_y = (cy - int(poe_rect.top)) / float(poe_rect.height)
+    return (0.62 <= rel_x <= 0.99) and (0.08 <= rel_y <= 0.50)
 
 
 def is_same_as_equipped(
@@ -211,6 +227,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self._current_trade_url: str = ""
         self._dismissed_by_user: bool = False
         self._styled_hwnd: int = 0
+        self._last_trade_open_ts: float = 0.0
 
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
@@ -220,6 +237,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -311,6 +329,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             "QPushButton:hover { background-color: #16557A; }"
             "QPushButton:disabled { background-color: #1E293B; color: #64748B; border-color: #334155; }"
         )
+        self.btn_register_eq.pressed.connect(self._on_register_clicked)
         self.btn_register_eq.clicked.connect(self._on_register_clicked)
         btn_row.addWidget(self.btn_register_eq, 1)
 
@@ -322,6 +341,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             "border-radius: 6px; padding: 3px 10px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
             "QPushButton:hover { background-color: #3F3319; color: #FFFFFF; }"
         )
+        self.btn_open_trade.pressed.connect(self._on_open_trade_clicked)
         self.btn_open_trade.clicked.connect(self._on_open_trade_clicked)
         self.btn_open_trade.setVisible(False)
         btn_row.addWidget(self.btn_open_trade)
@@ -352,6 +372,8 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         self.hide()
 
     def _on_register_clicked(self) -> None:
+        if not self.btn_register_eq.isEnabled():
+            return
         self.btn_register_eq.setText("✅ 등록 완료!")
         self.btn_register_eq.setEnabled(False)
         self.register_equipped_requested.emit()
@@ -359,8 +381,13 @@ class UpgradeToastBanner(QtWidgets.QWidget):
         QtCore.QTimer.singleShot(350, self.hide)
 
     def _on_open_trade_clicked(self) -> None:
-        if self._current_trade_url:
-            self.open_trade_requested.emit(self._current_trade_url)
+        if not self._current_trade_url:
+            return
+        now = time.monotonic()
+        if (now - self._last_trade_open_ts) < 0.5:
+            return
+        self._last_trade_open_ts = now
+        self.open_trade_requested.emit(self._current_trade_url)
 
     def enterEvent(self, event: QtCore.QEvent) -> None:
         self._hide_timer.stop()
@@ -407,6 +434,7 @@ class UpgradeToastBanner(QtWidgets.QWidget):
             tx = g.right() - self.width() - 24
             ty = g.top() + 68
             self.move(int(tx), int(ty))
+        self.raise_()
 
     def show_comparison(
         self,

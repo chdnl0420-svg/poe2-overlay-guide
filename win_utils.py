@@ -18,7 +18,10 @@ WS_EX_NOACTIVATE = 0x08000000
 
 HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 VK_F7 = 0x76
 VK_F8 = 0x77
@@ -402,20 +405,40 @@ def set_exclude_from_capture(hwnd: int, exclude: bool = True) -> bool:
         return False
 
 
+def _get_window_long_ptr_funcs():
+    """64비트/32비트 Windows에서 argtypes/restype이 정확히 지정된 GetWindowLongPtrW/SetWindowLongPtrW를 반환합니다."""
+    user32 = ctypes.windll.user32
+    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+    set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+    get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
+    return get_long, set_long
+
+
 def set_window_click_through(hwnd: int, enabled: bool) -> bool:
     """Windows API로 창 클릭 통과(잠금) 모드를 전환합니다. 게임 입력을 방해하지 않습니다."""
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        user32 = ctypes.windll.user32
-        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        style = get_long(hwnd, GWL_EXSTYLE)
+        get_long, set_long = _get_window_long_ptr_funcs()
+        style = int(get_long(int(hwnd), GWL_EXSTYLE))
         if enabled:
             new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
             new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
-        set_long(hwnd, GWL_EXSTYLE, new_style)
+        set_long(int(hwnd), GWL_EXSTYLE, new_style)
+        _get_set_window_pos()(
+            int(hwnd),
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
         return True
     except Exception:
         return False
@@ -426,12 +449,9 @@ def set_window_no_activate(hwnd: int) -> bool:
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        user32 = ctypes.windll.user32
-        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
-        get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
-        set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
-        style = int(get_long(hwnd, GWL_EXSTYLE))
-        set_long(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
+        get_long, set_long = _get_window_long_ptr_funcs()
+        style = int(get_long(int(hwnd), GWL_EXSTYLE))
+        set_long(int(hwnd), GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
         return True
     except Exception:
         return False
