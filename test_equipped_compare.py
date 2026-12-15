@@ -100,7 +100,7 @@ class TestUpgradeToastBannerCloseReliability(unittest.TestCase):
                     divine_value=0.17,
                     exalt_value=25.0,
                     source="poe2scout",
-                    trade_url="https://poe2.kakaogames.com/trade2/search/poe2",
+                    trade_url="https://poe2.kakaogames.com/trade/search/poe2",
                     league="Conquerors of Wraeclast",
                 )
                 for _ in range(3):
@@ -126,7 +126,7 @@ class TestUpgradeToastBannerCloseReliability(unittest.TestCase):
                 divine_value=0.20,
                 exalt_value=30.0,
                 source="poe2scout",
-                trade_url="https://poe2.kakaogames.com/trade2/search/poe2",
+                trade_url="https://poe2.kakaogames.com/trade/search/poe2",
                 league="Conquerors of Wraeclast",
             )
             with (

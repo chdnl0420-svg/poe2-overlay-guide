@@ -55,7 +55,7 @@ class TestTradePriceOffline(unittest.TestCase):
         self.assertAlmostEqual(q.exalt_value, 25000.0)
         self.assertAlmostEqual(q.divine_value, 200.0)
         self.assertIn("200 디바인", q.summary)
-        self.assertIn("trade2/search/poe2/Conquerors%20of%20Wraeclast", q.trade_url)
+        self.assertIn("poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast", q.trade_url)
         self.assertIn("Headhunter", q.trade_url)
 
         # 캐시 히트 확인: 두 번째 호출은 HTTP 호출 증가 없음
@@ -94,7 +94,7 @@ class TestTradePriceOffline(unittest.TestCase):
         self.assertEqual(client.translate_name("위도우헤일"), "Widowhail")
         self.assertEqual(client.translate_name("별의 보석"), "Astramentis")
         self.assertEqual(q.source, "공식 거래소 링크")
-        self.assertIn("poe2.kakaogames.com/trade2/search/poe2/", q.trade_url)
+        self.assertIn("poe2.kakaogames.com/trade/search/poe2/", q.trade_url)
         # 리그 정보만 1회 조회, Uniques/Currencies 호출 없음
         self.assertFalse(any("/Uniques/" in u or "/Currencies/" in u for u in calls))
 

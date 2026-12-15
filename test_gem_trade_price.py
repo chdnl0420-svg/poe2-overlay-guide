@@ -152,7 +152,7 @@ class TestGemTradePriceCore(unittest.TestCase):
         self.assertFalse(est.found)
         self.assertEqual(est.error, "HTTP 429")
         self.assertIn("429", est.summary)
-        self.assertIn("poe2.kakaogames.com/trade2/search/poe2", est.trade_url)
+        self.assertIn("poe2.kakaogames.com/trade/search/poe2", est.trade_url)
 
     def test_ui_smoke_gem_card_price_and_trade_button(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

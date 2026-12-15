@@ -604,7 +604,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._last_item_eval: Optional[ItemEvaluation] = None
         self._price_req_seq: int = 0
         self._price_client: Any = None
-        self._current_trade_url: str = "https://poe2.kakaogames.com/trade2"
+        self._current_trade_url: str = "https://poe2.kakaogames.com/trade/search/poe2"
         self._quitting: bool = False
         self._shown_hide_notice: bool = False
         self._passive_hit_streak: int = 0
@@ -3100,7 +3100,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if req_id != self._price_req_seq:
             return
         if quote is None or (isinstance(quote, dict) and "error" in quote):
-            self._current_trade_url = "https://poe2.kakaogames.com/trade2"
+            self._current_trade_url = "https://poe2.kakaogames.com/trade/search/poe2"
             self.lbl_price_summary.setText("거래소 매물 없음 — 공식 거래소 버튼으로 확인")
             if self.toast_banner.isVisible():
                 self.toast_banner.lbl_price.setVisible(False)
@@ -3109,7 +3109,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         found = bool(getattr(quote, "found", False))
         summary = (getattr(quote, "summary", "") or "").strip()
-        trade_url = getattr(quote, "trade_url", "") or "https://poe2.kakaogames.com/trade2"
+        trade_url = getattr(quote, "trade_url", "") or "https://poe2.kakaogames.com/trade/search/poe2"
         source = (getattr(quote, "source", "") or "").strip()
         self._current_trade_url = trade_url
 
@@ -3129,16 +3129,23 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _open_trade_url(self, url: Any = None) -> None:
         # QPushButton.clicked는 bool을 넘기므로 str일 때만 인자 URL을 우선 사용합니다.
-        target = url if isinstance(url, str) and url.strip() else (self._current_trade_url or "https://poe2.kakaogames.com/trade2")
-        # 어떤 경로로 들어온 URL이든 글로벌·구 도메인 POE2 거래소 링크는 공식 카카오 POE2 거래소로 자동 치환
+        target = (
+            url
+            if isinstance(url, str) and url.strip()
+            else (self._current_trade_url or "https://poe2.kakaogames.com/trade/search/poe2")
+        )
+        # 어떤 경로로 들어온 URL이든 글로벌·구 도메인·/trade2 링크는 공식 카카오 POE2 웹 경로(/trade/...)로 자동 치환
         for legacy_prefix in (
             "https://www.pathofexile.com/trade2",
             "https://pathofexile.com/trade2",
             "https://poe.game.daum.net/trade2",
+            "https://poe2.kakaogames.com/trade2",
         ):
             if target.startswith(legacy_prefix):
-                target = "https://poe2.kakaogames.com/trade2" + target[len(legacy_prefix) :]
+                target = "https://poe2.kakaogames.com/trade" + target[len(legacy_prefix) :]
                 break
+        if target.rstrip("/") == "https://poe2.kakaogames.com/trade":
+            target = "https://poe2.kakaogames.com/trade/search/poe2"
         try:
             webbrowser.open(target)
         except Exception:
