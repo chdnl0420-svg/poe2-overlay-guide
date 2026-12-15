@@ -1356,6 +1356,36 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(dx, 30.0, delta=4.0)
         self.assertAlmostEqual(dy, -24.0, delta=4.0)
 
+    def test_corner_minimap_takes_priority_over_blue_moonlit_floor_noise_and_live_shot(self) -> None:
+        """중앙에 달빛 돌바닥 푸른 노이즈가 가득해도 우측 상단 코너 미니맵이 있으면 is_tab=False로 코너 미니맵을 최우선 추출해야 함."""
+        from minimap_stitcher import _corner_minimap_rect, extract_map_wall_and_fog_masks
+
+        frame = np.full((1080, 1920, 3), (26, 22, 20), dtype=np.uint8)
+        # 중앙에 달빛 비친 푸른 젖은 돌바닥 노이즈 선 대량 배치 (기존 코드에선 is_tab=True로 오탐!)
+        for y in range(240, 760, 24):
+            cv2.line(frame, (300, y), (1100, y + 10), (225, 170, 95), 2)
+
+        # 우측 상단 코너 미니맵 (어두운 미니맵 배경 + 선명한 코너 미니맵 윤곽선)
+        mx0, my0, mx1, my1 = _corner_minimap_rect(1920, 1080)
+        frame[my0:my1, mx0:mx1] = (18, 16, 16)
+        cv2.rectangle(frame, (mx0 + 40, my0 + 40), (mx1 - 40, my1 - 40), (210, 165, 65), 3)
+        cv2.line(frame, (mx0 + 40, my0 + 120), (mx1 - 40, my0 + 120), (210, 165, 65), 3)
+        cv2.line(frame, (mx0 + 120, my0 + 40), (mx0 + 120, my1 - 40), (210, 165, 65), 3)
+
+        w_mask, f_mask, is_tab = extract_map_wall_and_fog_masks(frame)
+        self.assertFalse(is_tab, "우측 상단 코너 미니맵이 있는데 중앙 달빛 노이즈 때문에 is_tab=True로 오탐됨")
+        self.assertGreater(int((w_mask > 0).sum()) + int((f_mask > 0).sum()), 200)
+
+        live_shot = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\live_minimap_check.jpg"
+        )
+        if live_shot.is_file():
+            img = cv2.imread(str(live_shot))
+            self.assertIsNotNone(img)
+            lw, lf, l_tab = extract_map_wall_and_fog_masks(img)
+            self.assertFalse(l_tab, "실제 저택 성벽 스샷에서 is_tab=True로 오탐됨")
+            self.assertGreater(int((lw > 0).sum()), 200, f"저택 성벽 코너 벽 픽셀 부족: {int((lw > 0).sum())}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

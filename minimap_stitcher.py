@@ -230,7 +230,21 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     if w < 100 or h < 100:
         return empty_corner, empty_corner.copy(), False
 
-    # 1) 넓은 Tab 전체 오버레이 지도 확인 (상단/우측 끝 잘림 방지: x 4~96%, y 2~86%)
+    # 1) 우측 상단 코너 미니맵 최우선 추출 (POE2에서 코너 미니맵과 Tab 전체 지도는 상호 배타적!)
+    # 중앙 달빛 비친 돌바닥·푸른 스킬 이펙트가 Tab 지도로 오탐돼 코너 미니맵을 건너뛰는 문제를 원천 차단합니다.
+    mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
+    corner_crop = bgr[my0:my1, mx0:mx1]
+    cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
+    w_corner = _resize_and_denoise_mask(cw_raw, CORNER_MASK_SIZE)
+    f_corner = _filter_long_fog_arcs(_resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE))
+    w_corner = cv2.bitwise_and(w_corner, cv2.bitwise_not(f_corner))
+    corner_outline_px = int((w_corner > 0).sum()) + int((f_corner > 0).sum())
+    if corner_outline_px >= 120:
+        corner_v = cv2.cvtColor(corner_crop, cv2.COLOR_BGR2HSV)[:, :, 2]
+        if float(np.median(corner_v)) < 85.0:
+            return w_corner, f_corner, False
+
+    # 2) 우측 상단 코너 미니맵이 없거나 벽선이 부족할 때(Tab 켜짐)만 넓은 Tab 전체 오버레이 지도 확인
     cx0, cx1 = int(w * 0.04), int(w * 0.96)
     cy0, cy1 = int(h * 0.02), int(h * 0.86)
     center_crop = bgr[cy0:cy1, cx0:cx1]
@@ -264,14 +278,7 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
         w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
         return w_res, f_res, True
 
-    # 2) 우측 상단 작은 미니맵 추출 (세로 높이 기준 정사각형 정밀 크롭)
-    mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
-    corner_crop = bgr[my0:my1, mx0:mx1]
-    cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
-    w_res = _resize_and_denoise_mask(cw_raw, CORNER_MASK_SIZE)
-    f_res = _filter_long_fog_arcs(_resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE))
-    w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
-    return w_res, f_res, False
+    return w_corner, f_corner, False
 
 
 def _corner_minimap_rect(w: int, h: int) -> Tuple[int, int, int, int]:
