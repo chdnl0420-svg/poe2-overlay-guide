@@ -89,6 +89,85 @@ class TestPassiveNodeNumbering(unittest.TestCase):
         self.assertEqual(order.get("n3"), 2, "n2 다음 연결된 n3가 2번이어야 함")
         self.assertEqual(order.get("n4"), 3, "n3 다음 연결된 n4가 3번이어야 함")
 
+    def test_detect_allocated_node_ids_via_glowing_gold_edges_and_soft_inner(self) -> None:
+        """링이 얇거나 어두워도 금색 발광 연결선(edge)이 있는 이미 배운 노드는 100% 감지하고 미학습 노드는 제외해야 함."""
+        bgr = np.full((600, 800, 3), (20, 18, 16), dtype=np.uint8)
+        px_per_tree = 0.25
+
+        # origin_0(100,200) -> n1(220,200) -> n2(340,200) : 밝은 금색/크림색 발광 연결선 (BGR: 70, 165, 220)
+        cv2.line(bgr, (100, 200), (220, 200), (70, 165, 220), 4)
+        cv2.line(bgr, (220, 200), (340, 200), (70, 165, 220), 4)
+        # n2(340,200) -> n3(460,200) : 어두운 미학습 연결선 (BGR: 60, 58, 55)
+        cv2.line(bgr, (340, 200), (460, 200), (60, 58, 55), 3)
+
+        # 노드 링은 모두 어둡게 그려 기존 링 단독 검출(gold_old)로는 안 잡히게 설정
+        for cx in (220, 340, 460):
+            cv2.circle(bgr, (cx, 200), 14, (62, 60, 58), 3)
+
+        nodes_dict = {
+            "origin_0": {"kind": "origin", "rx": 0.0, "ry": 0.0},
+            "n1": {"kind": "small", "rx": 480.0, "ry": 0.0},
+            "n2": {"kind": "small", "rx": 960.0, "ry": 0.0},
+            "n3": {"kind": "small", "rx": 1440.0, "ry": 0.0},
+        }
+        screen_pts = {
+            "origin_0": (100.0, 200.0),
+            "n1": (220.0, 200.0),
+            "n2": (340.0, 200.0),
+            "n3": (460.0, 200.0),
+        }
+        edges = [["origin_0", "n1"], ["n1", "n2"], ["n2", "n3"]]
+
+        detected = detect_allocated_node_ids_from_bgr(bgr, screen_pts, nodes_dict, px_per_tree, edges=edges)
+        self.assertIn("origin_0", detected)
+        self.assertIn("n1", detected, "금색 발광 연결선으로 이어진 n1이 감지되어야 함")
+        self.assertIn("n2", detected, "금색 발광 연결선으로 이어진 n2가 감지되어야 함")
+        self.assertNotIn("n3", detected, "어두운 연결선만 있는 미학습 n3가 오탐됨")
+
+    def test_compute_unallocated_node_order_follows_build_subgraph_not_non_build_shortcuts(self) -> None:
+        """빌드 경로 서브그래프(target_ids | allocated_ids)를 따라 1->2->3->4 순서를 매기고 비빌드 지름길 점프를 막아야 함."""
+        nodes_dict = {
+            "start": {"kind": "origin", "rx": 0.0, "ry": 0.0},
+            "n1": {"kind": "small", "rx": 100.0, "ry": 0.0},
+            "n2": {"kind": "small", "rx": 200.0, "ry": 0.0},
+            "n3": {"kind": "small", "rx": 300.0, "ry": 0.0},
+            "n4": {"kind": "notable", "rx": 400.0, "ry": 0.0},
+            # 비빌드 지름길 노드: start -> shortcut -> n4 (2홉)지만 빌드 대상이 아님!
+            "other_shortcut": {"kind": "small", "rx": 200.0, "ry": -80.0},
+        }
+        edges = [
+            ["start", "n1"],
+            ["n1", "n2"],
+            ["n2", "n3"],
+            ["n3", "n4"],
+            ["start", "other_shortcut"],
+            ["other_shortcut", "n4"],
+        ]
+        target_ids = {"start", "n1", "n2", "n3", "n4"}
+
+        order = compute_unallocated_node_order(
+            target_ids=target_ids,
+            allocated_ids={"start"},
+            nodes_dict=nodes_dict,
+            edges=edges,
+        )
+        self.assertEqual(order.get("n1"), 1)
+        self.assertEqual(order.get("n2"), 2)
+        self.assertEqual(order.get("n3"), 3)
+        self.assertEqual(order.get("n4"), 4, "비빌드 지름길(other_shortcut)로 n4가 2번으로 점프하면 안 됨")
+
+        # n1을 배운 뒤에는 n1 제외 + n2=1, n3=2, n4=3으로 자동 갱신
+        order2 = compute_unallocated_node_order(
+            target_ids=target_ids,
+            allocated_ids={"start", "n1"},
+            nodes_dict=nodes_dict,
+            edges=edges,
+        )
+        self.assertNotIn("n1", order2)
+        self.assertEqual(order2.get("n2"), 1)
+        self.assertEqual(order2.get("n3"), 2)
+        self.assertEqual(order2.get("n4"), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

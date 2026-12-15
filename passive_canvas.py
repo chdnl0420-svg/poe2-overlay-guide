@@ -855,8 +855,9 @@ def detect_allocated_node_ids_from_bgr(
     nodes_dict: Dict[str, Dict[str, Any]],
     px_per_tree: float,
     threshold: float = 0.14,
+    edges: Optional[Iterable[Any]] = None,
 ) -> Set[str]:
-    """패시브 스킬트리 BGR 프레임에서 따뜻한 금색/주황색 링(이미 배운 노드)을 자동 감지해 노드 ID 집합을 반환합니다."""
+    """패시브 스킬트리 BGR 프레임에서 금색 발광 연결선(edge) + 링/내부 색으로 이미 배운 노드를 정밀 감지합니다."""
     allocated: Set[str] = set()
     for nid in screen_pts:
         nd = nodes_dict.get(nid, {})
@@ -871,14 +872,58 @@ def detect_allocated_node_ids_from_bgr(
 
     import numpy as np
 
+    # 화면 내 노드들 사이의 인접 엣지 맵 구축 (연결선 금색 발광 판정용)
+    vis_adj: Dict[str, List[str]] = {}
+    if edges is not None:
+        for edge in edges:
+            if not isinstance(edge, (list, tuple)) or len(edge) < 2:
+                continue
+            u, v = str(edge[0]), str(edge[1])
+            if u in screen_pts and v in screen_pts:
+                vis_adj.setdefault(u, []).append(v)
+                vis_adj.setdefault(v, []).append(u)
+
+    edge_ts = (0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
+
     for nid, (sx, sy) in screen_pts.items():
         if nid in allocated:
             continue
+
+        # 1순위: 인접 이웃과의 연결선 구간(t in [0.25, 0.75] 11점, 5x5 패치)에 금색/크림색 발광 비율 >= 0.65
+        best_edge = 0.0
+        for nb in vis_adj.get(nid, ()):
+            nx, ny = screen_pts[nb]
+            hits = 0
+            valid_samples = 0
+            for t in edge_ts:
+                px_i = int(round(sx + (nx - sx) * t))
+                py_i = int(round(sy + (ny - sy) * t))
+                if px_i < 0 or px_i >= w or py_i < 0 or py_i >= h:
+                    continue
+                valid_samples += 1
+                ex0, ex1 = max(0, px_i - 2), min(w, px_i + 3)
+                ey0, ey1 = max(0, py_i - 2), min(h, py_i + 3)
+                patch = bgr[ey0:ey1, ex0:ex1]
+                pb = patch[:, :, 0].astype(np.int16)
+                pg = patch[:, :, 1].astype(np.int16)
+                pr = patch[:, :, 2].astype(np.int16)
+                if np.any((pr >= 155) & (pg >= 115) & ((pr - pb) >= 35)):
+                    hits += 1
+            if valid_samples >= 5:
+                ratio = float(hits) / float(valid_samples)
+                if ratio > best_edge:
+                    best_edge = ratio
+        if best_edge >= 0.65:
+            allocated.add(nid)
+            continue
+
+        # 2순위: 노드 링 + 내부 밝기 결합 판정
         nd = nodes_dict.get(nid, {})
         kind = str(nd.get("kind", "small")).lower()
         r = _calc_node_radius_px(kind, float(px_per_tree))
         r_in = r * 0.85
         r_out = r * 1.35
+        r_inner_max = r * 0.95
         pad = int(math.ceil(r_out)) + 1
         cx_i, cy_i = int(round(sx)), int(round(sy))
         if cx_i < 0 or cx_i >= w or cy_i < 0 or cy_i >= h:
@@ -901,8 +946,16 @@ def detect_allocated_node_ids_from_bgr(
         b_ch = roi[:, :, 0].astype(np.int16)
         g_ch = roi[:, :, 1].astype(np.int16)
         r_ch = roi[:, :, 2].astype(np.int16)
-        gold_mask = ring_mask & (r_ch >= 150) & (g_ch >= 105) & ((r_ch - b_ch) >= 45)
-        if float(gold_mask.sum()) / float(ring_count) >= float(threshold):
+        gold_old = float((ring_mask & (r_ch >= 150) & (g_ch >= 105) & ((r_ch - b_ch) >= 45)).sum()) / float(ring_count)
+        warm_soft = float((ring_mask & (r_ch >= 120) & (g_ch >= 85) & ((r_ch - b_ch) >= 25)).sum()) / float(ring_count)
+        inner_mask = dist2 <= r_inner_max * r_inner_max
+        inner_count = int(inner_mask.sum())
+        bright_inner = (
+            float((inner_mask & ((g_ch >= 110) | (r_ch >= 125))).sum()) / float(inner_count)
+            if inner_count >= 4
+            else 0.0
+        )
+        if gold_old >= float(threshold) or (warm_soft >= 0.14 and bright_inner >= 0.35):
             allocated.add(nid)
 
     return allocated
@@ -917,7 +970,8 @@ def compute_unallocated_node_order(
     add_ids: Optional[Iterable[str]] = None,
     remove_ids: Optional[Iterable[str]] = None,
 ) -> Dict[str, int]:
-    """이미 배운 노드와 제거 노드를 제외하고, 시작 프론티어 기준 BFS 홉 순으로 찍을 번호(1, 2, 3...)를 계산합니다."""
+    """이미 배운 노드와 제거 노드를 제외하고, 빌드 서브그래프(target_ids | allocated_ids) 우선 BFS 홉 순으로 1, 2, 3... 번호를 계산합니다."""
+    target_set: Set[str] = set(target_ids or ())
     alloc_set: Set[str] = set(allocated_ids or ())
     rem_set: Set[str] = set(remove_ids or ())
     next_set: Set[str] = set(next_ids or ())
@@ -929,19 +983,25 @@ def compute_unallocated_node_order(
         if str(nd.get("kind", "")).lower() in ("start", "origin")
     }
     excluded = alloc_set | rem_set | origin_ids
-    remaining = [nid for nid in target_ids if nid not in excluded and nid in nodes_dict]
+    remaining = [nid for nid in target_set if nid not in excluded and nid in nodes_dict]
     if not remaining:
         return {}
 
-    adj: Dict[str, Set[str]] = {}
+    build_nodes: Set[str] = (target_set | alloc_set | origin_ids) - rem_set
+    sub_adj: Dict[str, Set[str]] = {}
+    full_adj: Dict[str, Set[str]] = {}
     for edge in edges or ():
         if not isinstance(edge, (list, tuple)) or len(edge) < 2:
             continue
         u, v = str(edge[0]), str(edge[1])
-        adj.setdefault(u, set()).add(v)
-        adj.setdefault(v, set()).add(u)
+        full_adj.setdefault(u, set()).add(v)
+        full_adj.setdefault(v, set()).add(u)
+        if u in build_nodes and v in build_nodes:
+            sub_adj.setdefault(u, set()).add(v)
+            sub_adj.setdefault(v, set()).add(u)
 
     seeds = alloc_set | origin_ids
+    # 1단계: 빌드 경로 서브그래프 내부 BFS (비빌드 지름길 점프 원천 차단!)
     dist: Dict[str, int] = {}
     q: deque[str] = deque()
     for s in seeds:
@@ -951,10 +1011,29 @@ def compute_unallocated_node_order(
     while q:
         cur = q.popleft()
         cur_d = dist[cur]
-        for nxt in adj.get(cur, ()):
+        for nxt in sub_adj.get(cur, ()):
             if nxt not in dist:
                 dist[nxt] = cur_d + 1
                 q.append(nxt)
+
+    # 2단계: 서브그래프에서 단절된 원거리 클러스터가 있으면 전체 그래프 BFS로 폴백(오프셋 +1000으로 후순위 배치)
+    unreached = [nid for nid in remaining if nid not in dist]
+    if unreached:
+        full_dist: Dict[str, int] = {}
+        fq: deque[str] = deque()
+        for s in seeds:
+            full_dist[s] = 0
+            fq.append(s)
+        while fq:
+            cur = fq.popleft()
+            cur_d = full_dist[cur]
+            for nxt in full_adj.get(cur, ()):
+                if nxt not in full_dist:
+                    full_dist[nxt] = cur_d + 1
+                    fq.append(nxt)
+        for nid in unreached:
+            if nid in full_dist:
+                dist[nid] = 1000 + full_dist[nid]
 
     def _sort_key(nid: str) -> Tuple[int, int, int, float, str]:
         nd = nodes_dict.get(nid, {})
@@ -1204,6 +1283,9 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self._settle_timer.setSingleShot(True)
         self._settle_timer.timeout.connect(self._on_motion_settled)
 
+        self._alloc_rescan_timer = QtCore.QTimer(self)
+        self._alloc_rescan_timer.timeout.connect(self._rescan_visible_allocations)
+
     def _setup_window(self) -> None:
         self.setWindowTitle("POE2 패시브 트리 투명 오버레이")
         self.setWindowFlags(
@@ -1355,6 +1437,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         """'↺ 다시 맞추기' 클릭 시 기본값으로 헛그리지 않고 즉시 현재 정지 화면을 비전 재정렬합니다."""
         self._pan_last_cursor = None
         self._settle_timer.stop()
+        self._alloc_rescan_timer.stop()
+        self._detected_allocated_ids.clear()
         self._vision_gen += 1
         self._last_vision_tf = None
         self._is_moving = False
@@ -1393,6 +1477,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             self._wheel_listener.drain()
             self._wheel_listener.start()
             self._settle_timer.start(80)
+            self._alloc_rescan_timer.start(1200)
         self.show()
         self.raise_()
         self.set_calibration_mode(calibrate, save=False)
@@ -1406,6 +1491,8 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         self.calibration_mode = False
         self.cal_bar.setVisible(False)
         self._settle_timer.stop()
+        self._alloc_rescan_timer.stop()
+        self._detected_allocated_ids.clear()
         self._vision_gen += 1
         self._is_moving = False
         self._needs_vision_relock = True
@@ -2058,9 +2145,17 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
                         by = float(tf.origin_y) + float(nd["ry"]) * float(tf.px_per_tree)
                         if -20.0 <= bx <= bw_i + 20.0 and -20.0 <= by <= bh_i + 20.0:
                             bgr_pts[nid] = (bx, by)
-                    self._detected_allocated_ids = detect_allocated_node_ids_from_bgr(
-                        bgr, bgr_pts, nodes_dict, float(tf.px_per_tree)
+                    newly_detected = detect_allocated_node_ids_from_bgr(
+                        bgr,
+                        bgr_pts,
+                        nodes_dict,
+                        float(tf.px_per_tree),
+                        edges=self.layout_data.get("edges", []),
                     )
+                    # 화면 내 보이는 노드(bgr_pts)만 갱신하고 화면 밖 이미 배운 노드는 세션 동안 유지
+                    self._detected_allocated_ids = (
+                        self._detected_allocated_ids - set(bgr_pts.keys())
+                    ) | newly_detected
                 self._vision_ready.emit(gen, tf, img_w, img_h, thumb_gray)
             except Exception:
                 self._vision_ready.emit(gen, None, img_w, img_h, thumb_gray)
@@ -2083,6 +2178,49 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         with self._vision_lock:
             self._pending_vision_job = (gen, bgr, img_w, img_h, thumb_gray)
             self._vision_event.set()
+
+    def _rescan_visible_allocations(self) -> None:
+        """패시브 창이 열려 있고 정지 잠금 상태일 때 1.2초 주기로 화면 내 포인트 할당 변화만 초경량 재스캔합니다."""
+        if (
+            not self.isVisible()
+            or self.calibration_mode
+            or self._is_moving
+            or self._last_vision_tf is None
+        ):
+            return
+        poe = self._last_poe_rect
+        if poe is None or poe.is_minimized:
+            return
+        cap = self._capture_poe_bgr(poe)
+        if cap is None:
+            return
+        bgr, _img_w, _img_h = cap
+        tf = self._last_vision_tf
+        nodes_dict = self.layout_data.get("nodes", {})
+        t_ids = self.taken_ids | self.next_ids | self.remove_ids | self.add_ids
+        bh_i, bw_i = bgr.shape[:2]
+        bgr_pts: Dict[str, Tuple[float, float]] = {}
+        for nid in t_ids:
+            nd = nodes_dict.get(nid)
+            if not nd:
+                continue
+            bx = float(tf.origin_x) + float(nd["rx"]) * float(tf.px_per_tree)
+            by = float(tf.origin_y) + float(nd["ry"]) * float(tf.px_per_tree)
+            if -20.0 <= bx <= bw_i + 20.0 and -20.0 <= by <= bh_i + 20.0:
+                bgr_pts[nid] = (bx, by)
+        if not bgr_pts:
+            return
+        newly_detected = detect_allocated_node_ids_from_bgr(
+            bgr,
+            bgr_pts,
+            nodes_dict,
+            float(tf.px_per_tree),
+            edges=self.layout_data.get("edges", []),
+        )
+        updated = (self._detected_allocated_ids - set(bgr_pts.keys())) | newly_detected
+        if updated != self._detected_allocated_ids:
+            self._detected_allocated_ids = updated
+            self.update()
 
     def _on_vision_ready(self, gen: int, tf: Any, img_w: float, img_h: float, thumb_gray: Any = None) -> None:
         # 이동이 발생해 세대(gen)가 바뀐 낡은 결과는 즉시 버림!

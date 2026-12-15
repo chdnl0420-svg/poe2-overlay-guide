@@ -1261,6 +1261,38 @@ class TestAiDirectionGuide(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_is_town_zone_whitelist_matches_all_poe2_towns_and_hideouts_only(self) -> None:
+        """is_town_zone()은 POE2 실제 마을·은신처 화이트리스트만 True를 반환하고 '오검 마을' 등 사냥터는 False여야 함."""
+        from ai_direction_guide import is_town_zone
+
+        for town in (
+            "클리어펠 야영지",
+            "Clearfell Encampment",
+            "아르두라 카라반",
+            "아르두라 대상",
+            "The Ardura Caravan",
+            "지구라트 야영지",
+            "Ziggurat Encampment",
+            "킹스마치",
+            "Kingsmarch",
+            "지구라트 피난처",
+            "The Ziggurat Refuge",
+            "해안 은신처",
+            "Shoreline Hideout",
+        ):
+            self.assertTrue(is_town_zone(town), f"마을/은신처로 판정되어야 함: {town}")
+
+        for field in (
+            "오검 마을",
+            "Ogham Village",
+            "사냥터",
+            "오검 농지",
+            "그렐우드",
+            "붉은 계곡",
+            "프레이쏜",
+        ):
+            self.assertFalse(is_town_zone(field), f"사냥터를 마을로 오인함: {field}")
+
 
 if __name__ == "__main__":
     unittest.main()

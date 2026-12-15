@@ -234,25 +234,36 @@ JEV_REASON_KO_MAP: Dict[str, str] = {
     "none": "",
 }
 
-_TOWN_ZONE_KEYWORDS: Tuple[str, ...] = (
-    "야영지",
-    "대상",
+POE2_TOWN_ZONES: Tuple[str, ...] = (
+    "클리어펠 야영지",
+    "clearfell encampment",
+    "아르두라 카라반",
+    "아르두라 대상",
+    "ardura caravan",
+    "the ardura caravan",
+    "지구라트 야영지",
+    "ziggurat encampment",
+    "킹스마치",
+    "kingsmarch",
+    "지구라트 피난처",
+    "ziggurat refuge",
+    "the ziggurat refuge",
+)
+
+POE2_HIDEOUT_SUFFIXES: Tuple[str, ...] = (
     "은신처",
-    "마을",
-    "encampment",
-    "caravan",
     "hideout",
-    "town",
-    "refuge",
 )
 
 
 def is_town_zone(zone_name: str) -> bool:
-    """현재 구역명이 마을·야영지·은신처인지 판별합니다."""
-    low = (zone_name or "").strip().lower()
+    """POE2 실제 마을·은신처 화이트리스트에 해당하는 구역만 True를 반환합니다 ('오검 마을' 등 사냥터는 False)."""
+    low = " ".join((zone_name or "").strip().lower().split())
     if not low:
         return False
-    return any(kw in low for kw in _TOWN_ZONE_KEYWORDS)
+    if any(suf in low for suf in POE2_HIDEOUT_SUFFIXES):
+        return True
+    return any(town in low for town in POE2_TOWN_ZONES)
 
 
 @dataclass
