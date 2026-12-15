@@ -261,6 +261,22 @@ class TestZoneRouter(unittest.TestCase):
         self.assertEqual(adv_other_boss.next_exit_zone, "사냥터")
         self.assertIn("사냥터", adv_other_boss.goal_target)
 
+        # 4) 5개 퀘스트 동시 존재 시 '의식 제단을 찾아 정화하기'가 1순위 오브젝트('의식 제단')로 깔끔 추출
+        adv_altar = analyze_zone_route(
+            "프레이쏜",
+            [
+                {"title": "대장간 찾기", "objective": "오검 마을로 가기"},
+                {"title": "타락의 흔적", "objective": "오검 농지(으)로 이동하기"},
+                {"title": "소집", "objective": "클리어펠 야영지(으)로 이동하기"},
+                {"title": "피로 벼려지다", "objective": "집정관의 능묘(으)로 이동하기"},
+                {"title": "불길한 제단", "objective": "의식 제단을 찾아 정화하기"},
+            ],
+            self.zones,
+        )
+        self.assertEqual(adv_altar.status, "on_target")
+        self.assertEqual(adv_altar.goal_type, "오브젝트")
+        self.assertEqual(adv_altar.goal_target, "의식 제단")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

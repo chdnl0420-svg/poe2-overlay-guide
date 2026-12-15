@@ -27,6 +27,7 @@ from equipped_compare import (
     item_eval_to_equipped_record,
 )
 from ai_direction_guide import (
+    AI_NAV_PROVIDERS,
     DEFAULT_MIN_CONFIDENCE_PCT,
     DIRECTION_KO_LABELS,
     JEV_DEFAULT_BUDGET_USD,
@@ -37,6 +38,7 @@ from ai_direction_guide import (
     clamp_min_confidence_pct,
     format_jev_budget_summary,
     is_town_zone,
+    normalize_ai_nav_provider,
     resolve_typesafe_api_key,
     should_display_direction,
 )
@@ -595,6 +597,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_nav_min_confidence_pct: int = clamp_min_confidence_pct(
             self.user_state.get("ai_nav_min_confidence_pct", DEFAULT_MIN_CONFIDENCE_PCT)
         )
+        default_provider = "gemini_flash" if self.dubbing_api_key.strip() else "jev"
+        self.ai_nav_provider: str = normalize_ai_nav_provider(
+            self.user_state.get("ai_nav_provider"),
+            default=default_provider,
+        )
         self._last_ai_dir_result: Optional[DirectionResult] = None
         self.typesafe_api_key: str = str(self.user_state.get("typesafe_api_key", "") or "")
         self.jev_budget_usd: float = float(self.user_state.get("jev_budget_usd", JEV_DEFAULT_BUDGET_USD) or JEV_DEFAULT_BUDGET_USD)
@@ -665,6 +672,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             gemini_api_key=self.dubbing_api_key,
             on_result=self.ai_direction_result_ready.emit,
             on_status=self.ai_direction_status_changed.emit,
+            provider_mode=self.ai_nav_provider,
         )
 
         self.price_quote_ready.connect(self._on_price_quote_ready)
@@ -1051,6 +1059,23 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.btn_ai_nav_now.clicked.connect(self._on_ai_nav_judge_now)
         nav_top.addWidget(self.btn_ai_nav_now)
         cnav.addLayout(nav_top)
+
+        nav_eng = QtWidgets.QHBoxLayout()
+        nav_eng.setSpacing(8)
+        lbl_eng = QtWidgets.QLabel("엔진:")
+        lbl_eng.setProperty("class", "Muted")
+        nav_eng.addWidget(lbl_eng)
+
+        self.combo_ai_nav_provider = QtWidgets.QComboBox()
+        self.combo_ai_nav_provider.setFixedHeight(28)
+        for p_key, p_label in AI_NAV_PROVIDERS:
+            self.combo_ai_nav_provider.addItem(p_label, p_key)
+        p_idx = self.combo_ai_nav_provider.findData(self.ai_nav_provider)
+        if p_idx >= 0:
+            self.combo_ai_nav_provider.setCurrentIndex(p_idx)
+        self.combo_ai_nav_provider.currentIndexChanged.connect(self._on_ai_nav_config_changed)
+        nav_eng.addWidget(self.combo_ai_nav_provider, 1)
+        cnav.addLayout(nav_eng)
 
         if self._typesafe_env_src == "env":
             self.lbl_typesafe_env = QtWidgets.QLabel("✓ 환경변수에서 Jev 키 자동 감지됨 (별도 입력 불필요)")
@@ -2179,6 +2204,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.typesafe_api_key,
             self.dubbing_api_key,
             min_confidence_pct=self.ai_nav_min_confidence_pct,
+            provider_mode=self.ai_nav_provider,
         )
         self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
 
@@ -2187,11 +2213,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_nav_interval_sec = clamp_interval_sec(self.spin_ai_nav_interval.value())
         if hasattr(self, "spin_ai_nav_min_conf"):
             self.ai_nav_min_confidence_pct = clamp_min_confidence_pct(self.spin_ai_nav_min_conf.value())
+        if hasattr(self, "combo_ai_nav_provider"):
+            self.ai_nav_provider = normalize_ai_nav_provider(
+                self.combo_ai_nav_provider.currentData(),
+                default=self.ai_nav_provider,
+            )
         if self.txt_typesafe_api_key is not None:
             self.typesafe_api_key = self.txt_typesafe_api_key.text().strip()
         self.user_state["ai_nav_enabled"] = self.ai_nav_enabled
         self.user_state["ai_nav_interval_sec"] = self.ai_nav_interval_sec
         self.user_state["ai_nav_min_confidence_pct"] = self.ai_nav_min_confidence_pct
+        self.user_state["ai_nav_provider"] = self.ai_nav_provider
         self.user_state["typesafe_api_key"] = self.typesafe_api_key
         save_user_state(self.user_state)
 
@@ -2201,6 +2233,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.typesafe_api_key,
             self.dubbing_api_key,
             min_confidence_pct=self.ai_nav_min_confidence_pct,
+            provider_mode=self.ai_nav_provider,
         )
         self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
         if hasattr(self, "ai_nav_timer"):
@@ -2386,6 +2419,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
 
     def _current_jev_search_target_text(self, advice: Optional[Any] = None) -> str:
+        last_res = getattr(self, "_last_ai_dir_result", None)
+        resolved = (getattr(last_res, "resolved_target", "") or "").strip() if last_res is not None else ""
+        if resolved:
+            return f"🎯 찾는 대상: {resolved}"
         if not hasattr(self, "ai_direction_engine"):
             return "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중"
         adv = advice if advice is not None else self._compute_zone_route_advice()
@@ -2675,6 +2712,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         instance_key: str = "",
     ) -> None:
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
+        if zone_changed:
+            self._last_ai_dir_result = None
         if zone_changed and (self.current_zone_name or "").strip():
             self._prev_zone_name = (self.current_zone_name or "").strip()
         self.current_zone_name = raw_name

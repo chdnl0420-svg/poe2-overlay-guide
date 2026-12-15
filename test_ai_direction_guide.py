@@ -1078,6 +1078,189 @@ class TestAiDirectionGuide(unittest.TestCase):
                 f"라벨({l_left:.1f},{l_top:.1f},{l_right:.1f},{l_bottom:.1f})이 겹침",
             )
 
+    def test_gemini_endpoint_routing_thinking_budget_cost_and_provider_priority(self) -> None:
+        """AQ. Vertex AI Express vs AIza AI Studio 엔드포인트 분기, thinkingBudget=0, 미니맵 단독, 비용 계산, provider_mode 우선순위 검증."""
+        from ai_direction_guide import (
+            AI_NAV_PROVIDERS,
+            build_gemini_vision_endpoint,
+            normalize_ai_nav_provider,
+        )
+
+        # 1) 엔드포인트 자동 분기 (AQ. -> Vertex AI Express, AIza -> AI Studio)
+        ep_aq = build_gemini_vision_endpoint("gemini-2.5-flash", "AQ.Ab8RN6TestKey")
+        self.assertTrue(
+            ep_aq.startswith("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=")
+        )
+        ep_aiza = build_gemini_vision_endpoint("gemini-2.5-flash-lite", "AIzaSyTestKey123")
+        self.assertTrue(
+            ep_aiza.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=")
+        )
+
+        # 2) provider 정규화
+        self.assertEqual(len(AI_NAV_PROVIDERS), 3)
+        self.assertEqual(normalize_ai_nav_provider("gemini_flash"), "gemini_flash")
+        self.assertEqual(normalize_ai_nav_provider("gemini_flash_lite"), "gemini_flash_lite")
+        self.assertEqual(normalize_ai_nav_provider("jev"), "jev")
+        self.assertEqual(normalize_ai_nav_provider("unknown", default="gemini_flash"), "gemini_flash")
+
+        # 3) query_gemini_vision_direction: thinkingBudget=0 + 미니맵 단독(screen_jpg_b64="") + usageMetadata 비용 계산
+        captured_urls = []
+        captured_bodies = []
+
+        def _fake_gemini(req, timeout=20.0):
+            captured_urls.append(getattr(req, "full_url", str(req)))
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {"direction": "SE", "confidence": 0.88, "reason": "남동쪽 안개 출구"}
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 1000,
+                        "candidatesTokenCount": 40,
+                    },
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gemini):
+            res = query_gemini_vision_direction(
+                "",
+                "MINIMAP_ONLY_B64",
+                "오검 농지",
+                api_key="AQ.Ab8TestVertex",
+                has_stitched_map=False,
+                model="gemini-2.5-flash",
+            )
+        self.assertIn("aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", captured_urls[0])
+        gen_cfg = captured_bodies[0]["generationConfig"]
+        self.assertEqual(gen_cfg.get("thinkingConfig"), {"thinkingBudget": 0})
+        parts = captured_bodies[0]["contents"][0]["parts"]
+        # screen_jpg_b64가 비어 있으면 텍스트 1개 + 미니맵 이미지 1개만 전송
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(res.direction, "SE")
+        self.assertEqual(res.provider, "gemini")
+        self.assertEqual(res.input_tokens, 1000)
+        # Flash: (1000 * 0.30 + 40 * 2.50) / 1_000_000 = 0.0004
+        self.assertAlmostEqual(res.cost_usd, 0.0004, places=6)
+
+        # 4) AiDirectionEngine provider_mode="gemini_flash" -> Jev 키가 같이 있어도 Gemini 1순위 호출!
+        called_endpoints = []
+
+        def _fake_both(req, timeout=20.0):
+            url = getattr(req, "full_url", str(req))
+            called_endpoints.append(url)
+            return _fake_gemini(req, timeout=timeout)
+
+        results = []
+        engine = AiDirectionEngine(
+            enabled=True,
+            interval_sec=30,
+            typesafe_api_key="ts-key-ignored-when-gemini-first",
+            gemini_api_key="AQ.Ab8PrimaryKey",
+            provider_mode="gemini_flash",
+            on_result=results.append,
+        )
+        bgr = self._make_dummy_bgr(1280, 720)
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_both):
+            self.assertTrue(engine.request_judge(bgr, "오검 농지", force=True))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+        self.assertEqual(len(called_endpoints), 1)
+        self.assertIn("aiplatform.googleapis.com", called_endpoints[0])
+        self.assertEqual(results[0].provider, "gemini")
+
+        # 5) quest_panel_jpg_b64 첨부 시 이미지 2장(미니맵 + 우측 퀘스트 목록 크롭) 전송 + JSON target -> resolved_target 파싱
+        captured_q_bodies = []
+
+        def _fake_gemini_with_quest_img(req, timeout=20.0):
+            captured_q_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "direction": "N",
+                                                "confidence": 0.91,
+                                                "reason": "북쪽 의식 제단",
+                                                "target": "의식 제단",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 1400, "candidatesTokenCount": 50},
+                }
+            )
+
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gemini_with_quest_img):
+            res_q = query_gemini_vision_direction(
+                "",
+                "MINIMAP_B64",
+                "프레이쏜",
+                api_key="AQ.Ab8QuestImg",
+                has_stitched_map=True,
+                quest_panel_jpg_b64="QUEST_PANEL_B64",
+            )
+        q_parts = captured_q_bodies[0]["contents"][0]["parts"]
+        img_parts = [p for p in q_parts if "inline_data" in p]
+        self.assertEqual(len(img_parts), 2, "미니맵 + 우측 퀘스트 목록 크롭 이미지 2장이 함께 전송되어야 함")
+        self.assertEqual(img_parts[0]["inline_data"]["data"], "MINIMAP_B64")
+        self.assertEqual(img_parts[1]["inline_data"]["data"], "QUEST_PANEL_B64")
+        self.assertEqual(res_q.resolved_target, "의식 제단")
+
+    def test_overlay_combo_ai_nav_provider_defaults_saves_and_switches(self) -> None:
+        """대시보드 combo_ai_nav_provider가 dubbing_api_key 유무에 따라 기본 선택되고 변경 시 user_state 및 엔진에 즉시 반영되어야 함."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        # dubbing_api_key가 이미 있고 ai_nav_provider 미설정 시 자동으로 gemini_flash 선택
+        fake_state = {"dubbing_api_key": "AQ.Ab8ExistingKey"}
+        with (
+            patch("overlay_ui.load_user_state", return_value=fake_state),
+            patch("overlay_ui.save_user_state") as mock_save,
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                self.assertTrue(hasattr(win, "combo_ai_nav_provider"))
+                self.assertEqual(win.combo_ai_nav_provider.currentData(), "gemini_flash")
+                self.assertEqual(win.ai_direction_engine.provider_mode, "gemini_flash")
+
+                # Flash-Lite로 전환 -> user_state 저장 + 엔진 즉시 반영
+                idx_lite = win.combo_ai_nav_provider.findData("gemini_flash_lite")
+                self.assertGreaterEqual(idx_lite, 0)
+                win.combo_ai_nav_provider.setCurrentIndex(idx_lite)
+                self.assertEqual(win.user_state.get("ai_nav_provider"), "gemini_flash_lite")
+                self.assertEqual(win.ai_direction_engine.provider_mode, "gemini_flash_lite")
+                self.assertTrue(mock_save.called)
+
+                # Jev로 전환 -> user_state 저장 + 엔진 즉시 반영
+                idx_jev = win.combo_ai_nav_provider.findData("jev")
+                self.assertGreaterEqual(idx_jev, 0)
+                win.combo_ai_nav_provider.setCurrentIndex(idx_jev)
+                self.assertEqual(win.user_state.get("ai_nav_provider"), "jev")
+                self.assertEqual(win.ai_direction_engine.provider_mode, "jev")
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

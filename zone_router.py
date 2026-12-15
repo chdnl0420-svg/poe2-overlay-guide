@@ -291,10 +291,10 @@ def _extract_goal_type_and_target(
                 return "몬스터·보스", target
         return "몬스터·보스", cleaned or text
 
-    # 4) 오브젝트 패턴: 'X에서 Y 회수/찾기/수집' / 제단·유물·열쇠·류트 등
+    # 4) 오브젝트 패턴: 'X에서 Y 회수/찾기/수집' / '의식 제단을 찾아 정화하기' 등
     if any(kw in low for kw in _OBJECT_KEYWORDS):
         cleaned = re.sub(r"^.+?(?:에서|에\s*있는)\s+", "", text).strip()
-        m_obj = re.search(r"^(.+?)\s*(?:회수|수집|획득|찾기|정화|활성화|해방)", cleaned)
+        m_obj = re.search(r"^(.+?)\s*(?:찾아\s*)?(?:회수|수집|획득|찾기|정화|활성화|해방)", cleaned)
         if m_obj:
             target = m_obj.group(1).strip("을를이가 ")
             if target:

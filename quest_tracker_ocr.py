@@ -133,12 +133,12 @@ def extract_active_quests(
         return []
 
 
-def format_active_quest_summary(quests: Optional[List[Dict[str, str]]]) -> str:
-    """활성 퀘스트 목록을 Jev 방향 판단·배너용 짧은 한 줄 요약으로 변환합니다."""
+def format_active_quest_summary(quests: Optional[List[Dict[str, str]]], max_items: int = 6) -> str:
+    """활성 퀘스트 전체 목록(최대 6개)을 AI 방향 판단·배너용 요약 문자열로 변환합니다."""
     if not quests:
         return ""
     parts: List[str] = []
-    for q in quests[:2]:
+    for q in quests[: max(1, int(max_items))]:
         t = str(q.get("title") or "").strip()
         obj = str(q.get("objective") or "").strip()
         if t and obj:
