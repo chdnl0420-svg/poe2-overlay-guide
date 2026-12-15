@@ -193,8 +193,11 @@ def compute_minimap_motion(
     return float(np.mean(diff))
 
 
-def prepare_nav_images(bgr: np.ndarray) -> Tuple[str, str]:
-    """POE2 전체 화면(768w Q75)과 우상단 미니맵 크롭(Q85)을 base64 JPEG 2장으로 인코딩합니다."""
+def prepare_nav_images(
+    bgr: np.ndarray,
+    stitched_map_bgr: Optional[np.ndarray] = None,
+) -> Tuple[str, str]:
+    """POE2 전체 화면(768w Q75)과 누적 전체 지도(512x512 Q85, 없으면 우상단 미니맵 크롭 384x384)를 base64 JPEG 2장으로 인코딩합니다."""
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         raise ValueError("유효한 BGR 이미지가 아닙니다.")
     h, w = bgr.shape[:2]
@@ -220,11 +223,23 @@ def prepare_nav_images(bgr: np.ndarray) -> Tuple[str, str]:
         raise RuntimeError("전체 화면 JPEG 인코딩 실패")
     screen_b64 = base64.b64encode(buf1.tobytes()).decode("ascii")
 
-    # 2) 우측 상단 미니맵 크롭 (x: 72~100%, y: 0~32%) -> Jev 비전 호환 384x384 JPEG Q85
-    mx0 = int(w * 0.72)
-    my1 = max(32, int(h * 0.32))
-    minimap = bgr[0:my1, mx0:w]
-    minimap = cv2.resize(minimap, (384, 384), interpolation=cv2.INTER_CUBIC)
+    # 2) 누적 전체 지도(stitched_map_bgr)가 있으면 512x512 JPEG Q85로 사용, 없으면 우상단 미니맵 크롭(384x384)
+    if (
+        stitched_map_bgr is not None
+        and isinstance(stitched_map_bgr, np.ndarray)
+        and stitched_map_bgr.ndim == 3
+        and stitched_map_bgr.shape[0] >= 64
+        and stitched_map_bgr.shape[1] >= 64
+    ):
+        if stitched_map_bgr.shape[0] != 512 or stitched_map_bgr.shape[1] != 512:
+            minimap = cv2.resize(stitched_map_bgr, (512, 512), interpolation=cv2.INTER_AREA)
+        else:
+            minimap = stitched_map_bgr
+    else:
+        mx0 = int(w * 0.72)
+        my1 = max(32, int(h * 0.32))
+        minimap = bgr[0:my1, mx0:w]
+        minimap = cv2.resize(minimap, (384, 384), interpolation=cv2.INTER_CUBIC)
 
     ok2, buf2 = cv2.imencode(".jpg", minimap, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     if not ok2:
@@ -241,6 +256,7 @@ def query_jev_direction(
     api_key: str,
     timeout_sec: float = 15.0,
     active_quest: str = "",
+    has_stitched_map: bool = False,
 ) -> DirectionResult:
     """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -254,6 +270,25 @@ def query_jev_direction(
     }
     if (active_quest or "").strip():
         state_obj["active_quest"] = active_quest.strip()
+
+    if has_stitched_map:
+        dir_instructions = (
+            "Inspect `screen_image` and the accumulated stitched full map `minimap_image` from Path of Exile 2 "
+            "(current area: `zone_name`, current objective: `active_quest` if provided). "
+            "In `minimap_image`: cyan lines = map walls/boundaries, green line = already-explored player trail, "
+            "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
+            "Avoid backtracking along the green trail, and choose the single best 8-way compass direction "
+            "from the current crosshair toward an open unexplored gap in the cyan walls, quest marker, or zone exit. "
+            "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
+        )
+    else:
+        dir_instructions = (
+            "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
+            "(current area: `zone_name`, current objective: `active_quest` if provided). "
+            "Choose the single best 8-way compass direction the player should move next to reach "
+            "the active quest objective, quest marker, zone exit, or unexplored corridor. "
+            "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
+        )
 
     payload: Dict[str, Any] = {
         "model": TYPESAFE_DEFAULT_MODEL,
@@ -273,13 +308,7 @@ def query_jev_direction(
         "questions": {
             "best_direction": {
                 "type": "choice",
-                "instructions": (
-                    "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
-                    "(current area: `zone_name`, current objective: `active_quest` if provided). "
-                    "Choose the single best 8-way compass direction the player should move next to reach "
-                    "the active quest objective, quest marker, zone exit, or unexplored corridor. "
-                    "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
-                ),
+                "instructions": dir_instructions,
                 "criteria": {
                     "N": "North (straight up on screen/minimap)",
                     "NE": "Northeast (up-right)",
@@ -349,6 +378,7 @@ def query_gemini_vision_direction(
     api_key: str,
     timeout_sec: float = 20.0,
     active_quest: str = "",
+    has_stitched_map: bool = False,
 ) -> DirectionResult:
     """Google AI Studio Gemini 2.5 Flash 비전 API로 8방향 JSON 판단을 수행합니다."""
     clean_key = (api_key or "").strip()
@@ -356,12 +386,22 @@ def query_gemini_vision_direction(
         raise ValueError("Google AI Studio API 키가 비어 있습니다.")
 
     quest_clause = f" 현재 진행 중인 퀘스트: {active_quest.strip()}." if (active_quest or "").strip() else ""
-    prompt = (
-        f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다.{quest_clause} "
-        "퀘스트 목표·마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
-        "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
-        "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
-    )
+    if has_stitched_map:
+        prompt = (
+            f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면(1번째 이미지)과 "
+            f"지금까지 탐험하며 이어 붙인 전체 지도(2번째 이미지)입니다.{quest_clause} "
+            "2번째 지도에서 하늘색 선=벽, 초록 선=이미 지나온 발자취, 빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위입니다. "
+            "이미 가본 초록 발자취는 피하고, 현재 위치에서 하늘색 벽이 끊겨 열려 있는 미탐색 출구·퀘스트 방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
+            "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
+            "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
+        )
+    else:
+        prompt = (
+            f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다.{quest_clause} "
+            "퀘스트 목표·마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
+            "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
+            "reason은 12자 이내 짧은 한국어 한 줄로 적으세요."
+        )
 
     payload: Dict[str, Any] = {
         "contents": [
@@ -496,6 +536,7 @@ class AiDirectionEngine:
         zone_name: str = "",
         force: bool = False,
         active_quest: str = "",
+        stitched_map_bgr: Optional[np.ndarray] = None,
     ) -> bool:
         """비동기 8방향 AI 판단을 요청합니다.
 
@@ -533,19 +574,26 @@ class AiDirectionEngine:
             return False
 
         frame_copy = bgr.copy()
+        stitched_copy = stitched_map_bgr.copy() if isinstance(stitched_map_bgr, np.ndarray) else None
+        use_stitched = stitched_copy is not None
 
         def _worker() -> None:
             t0 = time.monotonic()
             try:
                 self._emit_status("🧭 AI 방향 분석 중...")
-                screen_b64, minimap_b64 = prepare_nav_images(frame_copy)
+                screen_b64, minimap_b64 = prepare_nav_images(frame_copy, stitched_map_bgr=stitched_copy)
                 result: Optional[DirectionResult] = None
                 last_err = ""
 
                 if ts_key:
                     try:
                         result = query_jev_direction(
-                            screen_b64, minimap_b64, zone_name, ts_key, active_quest=active_quest
+                            screen_b64,
+                            minimap_b64,
+                            zone_name,
+                            ts_key,
+                            active_quest=active_quest,
+                            has_stitched_map=use_stitched,
                         )
                     except Exception as exc:
                         last_err = f"Jev {type(exc).__name__}"
@@ -553,7 +601,12 @@ class AiDirectionEngine:
                 if result is None and gemini_key:
                     try:
                         result = query_gemini_vision_direction(
-                            screen_b64, minimap_b64, zone_name, gemini_key, active_quest=active_quest
+                            screen_b64,
+                            minimap_b64,
+                            zone_name,
+                            gemini_key,
+                            active_quest=active_quest,
+                            has_stitched_map=use_stitched,
                         )
                     except Exception as exc:
                         last_err = f"Gemini {type(exc).__name__}"

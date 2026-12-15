@@ -37,6 +37,7 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
+from minimap_stitcher import MinimapStitcher
 from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
@@ -502,6 +503,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.watcher.on_raw_line = self.dubbing_engine.on_log_line
         self.watcher.on_quest_progress = self._on_quest_progress
         self.npc_dialog_watcher = NpcDialogWatcher()
+        self.minimap_stitcher = MinimapStitcher()
         self.quest_tracker_watcher = QuestTrackerWatcher()
         self._active_quests: List[Dict[str, str]] = []
 
@@ -1776,6 +1778,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._skill_links_miss_streak >= 2 and self.skill_links_overlay.isVisible():
                 self.skill_links_overlay.hide()
 
+        # 추가 캡처 비용 0: 사냥터(마을 제외) + 패시브·젬·스킬 창 닫힘 시 2D SLAM 누적 전체 지도 갱신
+        if (
+            not self.gem_cutting_overlay.isVisible()
+            and not self.skill_links_overlay.isVisible()
+            and not is_town_zone(self.current_zone_name)
+        ):
+            self.minimap_stitcher.update(bgr, self.current_zone_name)
+
         # 추가 캡처 비용 0: 패시브·젬 가공·스킬 창이 모두 닫혀 있을 때 동일 프레임으로 NPC 대화 팝업 감지
         if (
             self.dubbing_enabled
@@ -1983,11 +1993,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=768)
         if bgr is not None:
+            if not is_town_zone(self.current_zone_name):
+                self.minimap_stitcher.update(bgr, self.current_zone_name)
+            stitched = self.minimap_stitcher.render_stitched_map_bgr(512)
             self.ai_direction_engine.request_judge(
                 bgr,
                 self.current_zone_name,
                 force=force,
                 active_quest=format_active_quest_summary(self._active_quests),
+                stitched_map_bgr=stitched,
             )
 
     def _poll_quest_tracker(self) -> None:
@@ -2174,8 +2188,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._sync_status_pill()
 
     def _apply_zone_info(self, raw_name: str, zone_data: Optional[Dict[str, Any]]) -> None:
+        zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
         self.current_zone_name = raw_name
         self.current_zone_data = zone_data
+        if zone_changed:
+            self.minimap_stitcher.reset(raw_name)
         self.quest_tracker_watcher.reset()
         if is_town_zone(raw_name) and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()

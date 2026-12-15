@@ -225,6 +225,55 @@ class TestAiDirectionGuide(unittest.TestCase):
         finally:
             ov.close()
 
+    def test_stitched_map_bgr_sent_to_jev_with_full_map_legend_prompt(self) -> None:
+        """누적 전체 지도(stitched_map_bgr)가 전달되면 512x512 JPEG + 범례 프롬프트로 Jev에 전송되어야 함."""
+        import base64
+        import cv2
+
+        bgr = self._make_dummy_bgr(1280, 720)
+        stitched = np.zeros((512, 512, 3), dtype=np.uint8)
+        stitched[100:200, 100:200] = (248, 189, 56)  # cyan wall
+
+        _, map_b64 = prepare_nav_images(bgr, stitched_map_bgr=stitched)
+        raw_bytes = base64.b64decode(map_b64)
+        dec = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec.shape[:2], (512, 512))
+
+        captured_bodies = []
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.88},
+                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.82},
+                    },
+                }
+            )
+
+        results = []
+        engine = AiDirectionEngine(
+            enabled=True,
+            interval_sec=30,
+            typesafe_api_key="ts-key-stitched",
+            gemini_api_key="",
+            on_result=results.append,
+        )
+        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+            self.assertTrue(engine.request_judge(bgr, "그렐우드", stitched_map_bgr=stitched))
+            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
+
+        self.assertEqual(len(captured_bodies), 1)
+        instr = captured_bodies[0]["questions"]["best_direction"]["instructions"]
+        self.assertIn("cyan lines", instr)
+        self.assertIn("green line", instr)
+        self.assertIn("crosshair", instr)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].direction, "E")
+
     def _make_textured_minimap_bgr(self, shift_x: int = 0, shift_y: int = 0) -> np.ndarray:
         """우상단 미니맵(x: 72~100%, y: 0~32%)에 뚜렷한 지형 패턴이 그려진 테스트 프레임을 생성합니다."""
         img = np.full((720, 1280, 3), 20, dtype=np.uint8)

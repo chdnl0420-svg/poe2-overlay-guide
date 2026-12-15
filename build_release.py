@@ -47,6 +47,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "quest_tracker_ocr",
     "ai_direction_guide",
     "npc_dialog_dubber",
+    "minimap_stitcher",
 ]
 
 
