@@ -74,6 +74,16 @@ def normalize_ai_nav_provider(raw: Any, default: str = "jev") -> str:
     return default if default in _VALID_AI_NAV_PROVIDER_KEYS else "jev"
 
 
+def get_ai_nav_provider_display_name(provider_mode: str) -> str:
+    """AI 방향 가이드 엔진 키를 사용자 표시명(Gemini Flash / Gemini Flash-Lite / Jev)으로 변환합니다."""
+    val = str(provider_mode or "").strip().lower()
+    if val in ("gemini_flash", "gemini"):
+        return "Gemini Flash"
+    if val in ("gemini_flash_lite", "gemini-flash-lite", "flash_lite"):
+        return "Gemini Flash-Lite"
+    return "Jev"
+
+
 def build_gemini_vision_endpoint(model: str, api_key: str) -> str:
     """실측 200 OK 검증된 generativelanguage.googleapis.com Gemini 엔드포인트 URL을 생성합니다 (AQ./AIza 모두 지원)."""
     clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
@@ -1073,7 +1083,7 @@ class AiDirectionEngine:
         now_ts = time.monotonic() if now is None else float(now)
         with self._lock:
             if self._in_flight:
-                return ("🔄 Jev 분석 중...", 0)
+                return (f"🔄 {get_ai_nav_provider_display_name(self._provider_mode)} 분석 중...", 0)
             if not self._enabled:
                 return ("⏸ 자동 탐색 꺼짐", None)
             interval = float(self._interval_sec)

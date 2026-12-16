@@ -39,6 +39,7 @@ from ai_direction_guide import (
     clamp_interval_sec,
     clamp_min_confidence_pct,
     format_jev_budget_summary,
+    get_ai_nav_provider_display_name,
     is_town_zone,
     normalize_ai_nav_provider,
     resolve_typesafe_api_key,
@@ -2826,8 +2827,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if result.direction != "NONE":
                 ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
                 conf_pct = int(round(result.confidence * 100.0))
+                eng_name = get_ai_nav_provider_display_name(getattr(result, "provider", "") or self.ai_nav_provider)
                 self._on_ai_direction_status_changed(
-                    f"🧭 Jev 결과: {ko} ({conf_pct}%) — 설정 기준({min_pct}%) 미만으로 숨김"
+                    f"🧭 {eng_name} 결과: {ko} ({conf_pct}%) — 설정 기준({min_pct}%) 미만으로 숨김"
                 )
             return
 
@@ -2836,8 +2838,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._refresh_stitched_map_preview()
         ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
         conf_pct = int(round(result.confidence * 100.0))
+        eng_name = get_ai_nav_provider_display_name(getattr(result, "provider", "") or self.ai_nav_provider)
         reason_part = f" · {result.reason}" if result.reason else ""
-        self._on_ai_direction_status_changed(f"🧭 Jev 결과: {ko} ({conf_pct}%){reason_part}")
+        self._on_ai_direction_status_changed(f"🧭 {eng_name} 결과: {ko} ({conf_pct}%){reason_part}")
 
         info = self._last_poe_rect
         if (

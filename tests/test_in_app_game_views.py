@@ -908,8 +908,9 @@ class TestInAppGameViews(unittest.TestCase):
         with patch("overlay_ui.save_user_state", side_effect=lambda s: saved_states.append(dict(s))):
             win = Poe2OverlayWindow()
             try:
-                if hasattr(win, "watcher_timer"):
-                    win.watcher_timer.stop()
+                for _tattr in ("log_timer", "watcher_timer", "poe_timer"):
+                    if hasattr(win, _tattr):
+                        getattr(win, _tattr).stop()
                 qg = win.in_app_quest_guide
                 self.assertIsInstance(qg.flow_graph, _ActQuestFlowGraphWidget)
                 self.assertTrue(hasattr(qg, "lbl_next_step_banner"))

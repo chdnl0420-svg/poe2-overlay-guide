@@ -1487,6 +1487,52 @@ class TestAiDirectionGuide(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_ai_nav_provider_display_name_in_status_and_result(self) -> None:
+        """엔진별 표시명(Gemini Flash / Gemini Flash-Lite / Jev)이 분석 중 상태와 결과 상태바에 정확히 반영되어야 함."""
+        from ai_direction_guide import AiDirectionEngine, get_ai_nav_provider_display_name
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+
+        self.assertEqual(get_ai_nav_provider_display_name("gemini_flash"), "Gemini Flash")
+        self.assertEqual(get_ai_nav_provider_display_name("gemini_flash_lite"), "Gemini Flash-Lite")
+        self.assertEqual(get_ai_nav_provider_display_name("jev"), "Jev")
+        self.assertEqual(get_ai_nav_provider_display_name("unknown"), "Jev")
+
+        eng = AiDirectionEngine()
+        eng.set_config(True, 15, "", "dummy_key", provider_mode="gemini_flash")
+        eng._in_flight = True
+        txt_gf, rem_gf = eng.get_next_call_status()
+        self.assertEqual(txt_gf, "🔄 Gemini Flash 분석 중...")
+        self.assertEqual(rem_gf, 0)
+
+        eng.set_config(True, 15, "", "dummy_key", provider_mode="gemini_flash_lite")
+        txt_gfl, _ = eng.get_next_call_status()
+        self.assertEqual(txt_gfl, "🔄 Gemini Flash-Lite 분석 중...")
+
+        eng.set_config(True, 15, "dummy_ts", "", provider_mode="jev")
+        txt_jev, _ = eng.get_next_call_status()
+        self.assertEqual(txt_jev, "🔄 Jev 분석 중...")
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with patch("overlay_ui.save_user_state"):
+            win = Poe2OverlayWindow()
+            try:
+                win.ai_nav_provider = "gemini_flash"
+                win.ai_nav_min_confidence_pct = 20
+                win._on_ai_direction_result(
+                    DirectionResult(
+                        direction="NE",
+                        confidence=0.82,
+                        reason="열린 길",
+                        provider="gemini_flash",
+                    )
+                )
+                self.assertIn("🧭 Gemini Flash 결과:", win.lbl_ai_nav_status.text())
+            finally:
+                win._quitting = True
+                win.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
