@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 
 DEFAULT_PRESET_ID = "default_deadeye_iceshot"
+ACTIVE_BUILD_PROFILE_FILE = "active_build_profile.json"
 ACTIVE_BUILD_FILES = (
     "passive_progression.json",
     "passive_tree_layout.json",
@@ -855,6 +856,18 @@ def switch_build_preset(preset_id: str, data_dir: Path) -> BuildImportResult:
         if src.is_file():
             shutil.copy2(src, data_dir / fname)
 
+    active_profile_dest = data_dir / ACTIVE_BUILD_PROFILE_FILE
+    if preset_id == DEFAULT_PRESET_ID:
+        if active_profile_dest.is_file():
+            try:
+                active_profile_dest.unlink()
+            except OSError:
+                pass
+    else:
+        src_prof = preset_dir / ACTIVE_BUILD_PROFILE_FILE
+        if src_prof.is_file():
+            shutil.copy2(src_prof, active_profile_dest)
+
     meta: Dict[str, Any] = {}
     meta_file = preset_dir / "meta.json"
     if meta_file.is_file():
@@ -908,6 +921,11 @@ def apply_imported_build(
         }
         (preset_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        profile = _build_active_profile(parsed, gen, preset_id)
+        prof_json = json.dumps(profile, ensure_ascii=False, indent=2)
+        (preset_dir / ACTIVE_BUILD_PROFILE_FILE).write_text(prof_json, encoding="utf-8")
+        (data_dir / ACTIVE_BUILD_PROFILE_FILE).write_text(prof_json, encoding="utf-8")
+
         return BuildImportResult(
             ok=True,
             build_name=parsed.build_name,
@@ -932,3 +950,136 @@ def apply_imported_build(
             preset_id="",
             message=f"빌드 가져오기 실패: {exc}",
         )
+
+
+_KNOWN_SKILL_CATALOG: Tuple[Tuple[str, Tuple[str, ...], str, List[str], str], ...] = (
+    ("얼음 화살", ("ice shot", "얼음 화살"), "메인", ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"], "#5FD3FF"),
+    ("번개 화살", ("lightning arrow", "번개 화살"), "메인", ["빠른 공격 I", "다중 사격 I", "번개 조율", "원소 병기 I"], "#5FD3FF"),
+    ("피뢰침", ("lightning rod", "피뢰침"), "보스", ["과증폭", "원소 집중", "범위 집중"], "#FFE28A"),
+    ("얼어붙는 포화", ("freezing salvo", "얼어붙는 포화"), "보스", ["모래시계", "냉기 조율", "원소 병기 I"], "#FFE28A"),
+    ("저격", ("snipe", "저격"), "보스", ["모래시계", "원소 병기 I", "초치명타"], "#FFE28A"),
+    ("불꽃 (Spark)", ("spark", "불꽃"), "메인", ["관통 I", "번개 조율", "효율 I", "원소 집중"], "#5FD3FF"),
+    ("폭풍의 보주 (Orb of Storms)", ("orb of storms", "폭풍의 보주"), "보스", ["과증폭", "범위 집중", "번개 조율"], "#FFE28A"),
+    ("번개 전도체 (Lightning Conduit)", ("lightning conduit", "번개 전도체"), "보스", ["원소 집중", "과증폭", "효율 I"], "#FFE28A"),
+    ("서리 폭탄 (Frost Bomb)", ("frost bomb", "서리 폭탄"), "보스", ["범위 집중", "냉기 조율", "효율 I"], "#7DD3FC"),
+    ("화염구 (Fireball)", ("fireball", "화염구"), "메인", ["다중 사격 I", "원소 집중", "과증폭"], "#FB923C"),
+    ("가스 화살", ("gas arrow", "가스 화살"), "메인", ["다중 사격 I", "빠른 공격 I", "범위 집중"], "#34D399"),
+    ("화살비", ("rain of arrows", "화살비"), "메인", ["빠른 공격 I", "범위 집중", "원소 병기 I"], "#5FD3FF"),
+    ("폭발 화살", ("explosive shot", "detonating arrow", "폭발 화살"), "메인", ["다중 사격 I", "원소 병기 I", "빠른 공격 I"], "#FB923C"),
+)
+
+_KNOWN_SPIRIT_CATALOG: Tuple[Tuple[str, Tuple[str, ...], str, str], ...] = (
+    ("얼음의 전령", ("herald of ice", "얼음의 전령"), "동결 적 연쇄 폭발 · 맵핑 핵심 전령", "#5FD3FF"),
+    ("천둥의 전령", ("herald of thunder", "천둥의 전령"), "감전 적 처치 시 번개 낙하 · 맵핑 보조", "#FFE28A"),
+    ("바람의 무희", ("wind dancer", "바람의 무희"), "회피 대폭 증가 · 근접 피격 반격", "#6EE7B7"),
+    ("혼의 춤", ("ghost dance", "혼의 춤"), "회피 비례 에너지 보호막 즉시 회복", "#C4B5FD"),
+    ("전투 격분", ("combat frenzy", "전투 격분"), "상태 이상 부여 시 격분 충전 자동 수급", "#FDE68A"),
+    ("대마법사 (Archmage)", ("archmage", "대마법사"), "최대 마나 비례 번개 주문 피해 추가", "#5FD3FF"),
+    ("얼음의 장벽 / 마나 잔존물", ("mana remnants", "마나 잔존물"), "감전/처치 시 마나 잔존물 생성 및 회복", "#7DD3FC"),
+)
+
+_KNOWN_UNIQUE_CATALOG: Tuple[Tuple[str, int, str, Tuple[str, ...], str], ...] = (
+    ("bow", 1, "과부우박", ("widowhail", "과부우박"), "화살통 옵션 최대 250% 증폭"),
+    ("helmet", 1, "금테", ("goldrim", "금테"), "모든 원소 저항 대폭 확보"),
+    ("helmet", 27, "전율강철", ("thrillsteel", "전율강철"), "상시 맹공(공속·이속 +15%)"),
+    ("body", 1, "여우 그림자", ("foxshade", "여우 그림자"), "최대 생명력 시 이동 속도 +10%"),
+    ("body", 11, "유령의 몸서리", ("ghostwrithe", "유령의 몸서리"), "생명력 50%→에너지 보호막 전환"),
+    ("boots", 1, "방랑벽", ("wanderlust", "방랑벽"), "이동 속도 +20% · 감속 면역"),
+    ("ring1", 1, "검은 심장", ("blackheart", "검은 심장"), "초반 플랫 피해 · 위협 효과"),
+    ("gloves", 16, "록토니얼의 손길", ("lochtonial", "록토니얼"), "공격 속도 +15% · 처치 시 회복"),
+)
+
+
+def _build_active_profile(parsed: ParsedBuildInfo, gen: Dict[str, Any], preset_id: str) -> Dict[str, Any]:
+    """임포트된 URL 빌드에서 스킬/정신력 젬/유니크/슬롯 핵심 스탯/패시브 프로필을 생성합니다."""
+    blob = f"{parsed.build_name} {parsed.class_name} {parsed.ascendancy} {parsed.summary_text}".lower()
+
+    skills: List[Dict[str, Any]] = []
+    for name, aliases, role, supports, color in _KNOWN_SKILL_CATALOG:
+        if any(a in blob for a in aliases):
+            skills.append({"skill": name, "role": role, "supports": list(supports), "color": color})
+    if not skills:
+        dmg = ", ".join(parsed.damage_profile[:2]) if parsed.damage_profile else "핵심 피해"
+        skills.append(
+            {
+                "skill": parsed.build_name,
+                "role": "메인",
+                "supports": ["빠른 공격 I", "원소 병기 I", "원소 집중", "효율 I"],
+                "color": "#5FD3FF",
+            }
+        )
+        skills.append(
+            {
+                "skill": f"{parsed.ascendancy} 보조/보스 스킬 ({dmg})",
+                "role": "보스",
+                "supports": ["과증폭", "범위 집중", "모래시계"],
+                "color": "#FFE28A",
+            }
+        )
+
+    spirit_gems: List[Dict[str, Any]] = []
+    for name, aliases, desc, color in _KNOWN_SPIRIT_CATALOG:
+        if any(a in blob for a in aliases):
+            spirit_gems.append({"rank": len(spirit_gems) + 1, "name": name, "desc": desc, "color": color})
+    if not spirit_gems:
+        spirit_gems.append(
+            {"rank": 1, "name": "바람의 무희", "desc": f"{parsed.ascendancy} 생존/유틸 추천 정신력 젬", "color": "#6EE7B7"}
+        )
+
+    recommended_uniques: Dict[str, List[List[Any]]] = {}
+    for slot_key, min_lv, ko_name, aliases, note in _KNOWN_UNIQUE_CATALOG:
+        if any(a in blob for a in aliases):
+            recommended_uniques.setdefault(slot_key, []).append([min_lv, ko_name, note])
+
+    slot_core_stats: Dict[str, str] = {}
+    rules_slots = (gen.get("item_eval_rules.json") or {}).get("slots", {})
+    slot_map = {
+        "bow": "bow",
+        "quiver": "quiver",
+        "helmet": "helmet",
+        "body_armour": "body",
+        "gloves": "gloves",
+        "boots": "boots",
+        "amulet": "amulet",
+        "ring": "ring1",
+        "belt": "belt",
+    }
+    for rule_k, pd_k in slot_map.items():
+        cfg = rules_slots.get(rule_k)
+        if isinstance(cfg, dict):
+            mods = [str(m.get("label", "")) for m in (cfg.get("good_mods") or [])[:4] if m.get("label")]
+            if mods:
+                slot_core_stats[pd_k] = " + ".join(mods)
+
+    layout = gen.get("passive_tree_layout.json") or {}
+    return {
+        "is_default": False,
+        "preset_id": preset_id,
+        "build_name": parsed.build_name,
+        "class_name": parsed.class_name,
+        "ascendancy": parsed.ascendancy,
+        "weapon_type": parsed.weapon_type,
+        "damage_profile": list(parsed.damage_profile),
+        "defense_profile": list(parsed.defense_profile),
+        "source_url": parsed.url,
+        "skills": skills[:5],
+        "spirit_gems": spirit_gems[:3],
+        "recommended_uniques": recommended_uniques,
+        "slot_core_stats": slot_core_stats,
+        "origin_node_id": str(layout.get("origin_node_id", "50459")),
+        "path_node_ids": [str(n.get("id")) for n in (layout.get("nodes") or []) if n.get("id")],
+    }
+
+
+def load_active_build_profile(data_dir: Path) -> Optional[Dict[str, Any]]:
+    """현재 활성 커스텀 빌드 프로필(data/active_build_profile.json)을 로드합니다. 기본 빌드면 None 반환."""
+    p = Path(data_dir) / ACTIVE_BUILD_PROFILE_FILE
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict) and not raw.get("is_default", False):
+            return raw
+    except Exception:
+        pass
+    return None

@@ -1478,13 +1478,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         ctrl_row.addWidget(btn_boots)
         layout.addLayout(ctrl_row)
 
-        self.in_app_equipment_view = InAppEquipmentPaperdollWidget()
-        self.in_app_equipment_view.update_gear(
-            level=self.current_level,
-            equipped_items=self.user_state.get("equipped_items", {}) or {},
-        )
-        layout.addWidget(self.in_app_equipment_view)
-
         # 장착 장비 비교 + 거래소 시세 2열 카드
         top_cards = QtWidgets.QHBoxLayout()
         top_cards.setSpacing(10)
@@ -1537,6 +1530,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         c_lay = QtWidgets.QVBoxLayout(content)
         c_lay.setContentsMargins(2, 2, 4, 4)
         c_lay.setSpacing(10)
+
+        self.in_app_equipment_view = InAppEquipmentPaperdollWidget()
+        self.in_app_equipment_view.update_gear(
+            level=self.current_level,
+            equipped_items=self.user_state.get("equipped_items", {}) or {},
+        )
+        c_lay.addWidget(self.in_app_equipment_view)
 
         hdr_card = QtWidgets.QFrame()
         hdr_card.setProperty("class", "Card")
@@ -3270,7 +3270,24 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._populate_passive_stages()
         matched = match_zone(self.current_zone_name, self.store.get_zones())
         self._apply_zone_info(self.current_zone_name, matched)
+        self._sync_in_app_build_views()
         self._refresh_passive_panel()
+
+    def _sync_in_app_build_views(self) -> None:
+        """빌드 URL 임포트·프리셋 전환 시 스킬·패시브·아이템 3개 인앱 탭을 모두 즉시 갱신합니다."""
+        profile = build_importer.load_active_build_profile(self.store.data_dir)
+        if hasattr(self, "in_app_skill_view"):
+            self.in_app_skill_view.set_custom_build_profile(profile)
+        if hasattr(self, "in_app_equipment_view"):
+            self.in_app_equipment_view.set_custom_build_profile(profile)
+        if hasattr(self, "in_app_passive_tree"):
+            layout_file = self.store.data_dir / "passive_tree_layout.json"
+            if layout_file.is_file():
+                try:
+                    layout_data = json.loads(layout_file.read_text(encoding="utf-8-sig"))
+                    self.in_app_passive_tree.reload_from_layout(layout_data, level=self.current_level)
+                except Exception:
+                    pass
 
     # ── 패시브 & 리스펙 렌더링 ─────────────────────────────────────
     def _on_stage_combo_changed(self, idx: int) -> None:

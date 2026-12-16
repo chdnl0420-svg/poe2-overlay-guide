@@ -239,6 +239,152 @@ class TestInAppGameViews(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_equipment_paperdoll_zero_pixel_overlap_between_all_slots_and_detail(self) -> None:
+        """InAppEquipmentPaperdollWidget의 10개 슬롯 버튼과 하단 상세 설명 박스 간 겹침이 0px이어야 함."""
+        from in_app_game_views import InAppEquipmentPaperdollWidget
+
+        w = InAppEquipmentPaperdollWidget()
+        try:
+            w.resize(860, 560)
+            w.show()
+            self._app.processEvents()
+
+            # 모든 슬롯 + 상세 박스의 글로벌(위젯 기준) geometry 수집
+            rects = {}
+            for skey, btn in w.slot_widgets.items():
+                tl = btn.mapTo(w, btn.rect().topLeft())
+                rects[skey] = btn.rect().translated(tl)
+            tl_det = w.lbl_slot_detail.mapTo(w, w.lbl_slot_detail.rect().topLeft())
+            rects["lbl_slot_detail"] = w.lbl_slot_detail.rect().translated(tl_det)
+
+            self.assertGreaterEqual(rects["helmet"].height(), 112)
+            self.assertGreaterEqual(rects["bow"].height(), 168)
+            self.assertGreaterEqual(rects["boots"].height(), 112)
+            self.assertGreaterEqual(rects["lbl_slot_detail"].height(), 64)
+
+            keys = list(rects.keys())
+            for i in range(len(keys)):
+                for j in range(i + 1, len(keys)):
+                    ka, kb = keys[i], keys[j]
+                    self.assertFalse(
+                        rects[ka].intersects(rects[kb]),
+                        f"슬롯 겹침 발생: {ka}={rects[ka]} vs {kb}={rects[kb]}",
+                    )
+        finally:
+            w.close()
+            self._app.processEvents()
+
+    def test_custom_build_profile_updates_skill_passive_and_equipment_tabs_and_restores_default(self) -> None:
+        """커스텀 빌드 URL 적용 시 스킬·패시브·아이템 3개 탭이 즉시 갱신되고, 기본 프리셋 복원 시 아이스샷으로 원복되어야 함."""
+        import tempfile
+        import build_importer
+        from in_app_game_views import (
+            InAppEquipmentPaperdollWidget,
+            InAppPassiveTreeWidget,
+            InAppSkillGuideWidget,
+        )
+
+        custom_profile = {
+            "is_default": False,
+            "build_name": "번개 창 스파크 아크메이지",
+            "class_name": "Sorceress",
+            "ascendancy": "Stormweaver",
+            "weapon_type": "staff",
+            "skills": [
+                {
+                    "skill": "불꽃 (Spark)",
+                    "role": "메인",
+                    "supports": ["빠른 시전", "관통 I", "번개 조율"],
+                    "color": "#5FD3FF",
+                },
+                {
+                    "skill": "폭풍의 보주 (Orb of Storms)",
+                    "role": "보스",
+                    "supports": ["과증폭", "범위 집중"],
+                    "color": "#FFE28A",
+                },
+            ],
+            "spirit_gems": [
+                {"rank": 1, "name": "대마법사 (Archmage)", "desc": "최대 마나 비례 번개 피해 추가", "color": "#5FD3FF"},
+            ],
+            "recommended_uniques": {
+                "helmet": [(1, "금테", "모든 원소 저항 확보")],
+                "body": [(11, "유령의 몸서리", "에너지 보호막 대폭 확보")],
+            },
+            "slot_core_stats": {
+                "bow": "번개 주문 스킬 레벨 + / 주문 피해 + 시전 속도",
+            },
+        }
+
+        # 1) 스킬 탭 커스텀 전환 + 원복
+        sk = InAppSkillGuideWidget()
+        try:
+            sk.set_custom_build_profile(custom_profile)
+            self.assertIn("번개 창 스파크 아크메이지", sk.lbl_skills_banner.text())
+            self.assertEqual(len(sk.skill_rows), 2)
+            sk.set_custom_build_profile(None)
+            self.assertNotIn("번개 창 스파크 아크메이지", sk.lbl_skills_banner.text())
+        finally:
+            sk.close()
+
+        # 2) 아이템 탭 커스텀 전환 + 원복
+        eq = InAppEquipmentPaperdollWidget()
+        try:
+            eq.set_custom_build_profile(custom_profile)
+            self.assertIn("번개 창 스파크 아크메이지", eq.lbl_header.text())
+            eq.select_slot("bow")
+            self.assertIn("시전 속도", eq.lbl_slot_detail.text())
+            eq.set_custom_build_profile(None)
+            eq.select_slot("bow")
+            self.assertIn("과부우박", eq.lbl_slot_detail.text())
+        finally:
+            eq.close()
+
+        # 3) 패시브 탭 reload_from_layout 검증
+        pt = InAppPassiveTreeWidget()
+        try:
+            custom_layout = {
+                "origin_node_id": "50459",
+                "nodes": [
+                    {"id": "50459", "stage_id": "stage1_act1_2_lightning"},
+                    {"id": "56651", "stage_id": "stage1_act1_2_lightning"},
+                    {"id": "6772", "stage_id": "stage1_act1_2_lightning"},
+                ],
+            }
+            pt.reload_from_layout(custom_layout, level=20)
+            self.assertEqual(pt.canvas.target_ids, {"50459", "56651", "6772"})
+            self.assertIn("56651", pt.unallocated_order)
+        finally:
+            pt.close()
+
+        # 4) build_importer.apply_imported_build -> active_build_profile.json 생성 및 기본 프리셋 복원 검증
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            # 기본 파일 복사
+            for fn in ("passive_progression.json", "passive_tree_layout.json", "item_eval_rules.json", "all_passive_coords.json"):
+                src = ROOT / "data" / fn
+                if src.is_file():
+                    (data_dir / fn).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+            fake_html = "<html><title>Spark Stormweaver Sorceress Endgame Build</title><body>Spark Archmage Orb of Storms Goldrim Ghostwrithe Lightning Spell Energy Shield</body></html>"
+            res = build_importer.apply_imported_build(
+                "https://mobalytics.gg/poe-2/builds/spark-stormweaver",
+                data_dir=data_dir,
+                fetcher=lambda _u: fake_html,
+            )
+            self.assertTrue(res.ok, res.message)
+            prof_path = data_dir / "active_build_profile.json"
+            self.assertTrue(prof_path.is_file(), "커스텀 빌드 임포트 시 active_build_profile.json이 생성되어야 함")
+            prof = json.loads(prof_path.read_text(encoding="utf-8"))
+            self.assertFalse(prof.get("is_default", True))
+
+            # 기본 프리셋 복원 시 is_default=True 또는 파일 제거
+            res_def = build_importer.switch_build_preset(build_importer.DEFAULT_PRESET_ID, data_dir)
+            self.assertTrue(res_def.ok)
+            if prof_path.is_file():
+                prof2 = json.loads(prof_path.read_text(encoding="utf-8"))
+                self.assertTrue(prof2.get("is_default", False))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

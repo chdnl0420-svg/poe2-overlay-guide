@@ -884,6 +884,41 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
     def fit_full_tree(self) -> None:
         self.canvas.fit_full_tree()
 
+    def reload_from_layout(self, layout_data: Optional[Dict[str, Any]], level: Optional[int] = None) -> None:
+        """빌드 URL 임포트/프리셋 전환 시 새 passive_tree_layout.json의 시작점·추천 노드 경로를 즉시 반영합니다."""
+        if not isinstance(layout_data, dict):
+            return
+        new_origin = str(layout_data.get("origin_node_id", "") or "").strip()
+        if new_origin and new_origin in self.canvas.nodes_dict:
+            self.canvas.origin_id = new_origin
+            self.canvas._origin_x = float(self.canvas.nodes_dict[new_origin].get("x", 0.0))
+            self.canvas._origin_y = float(self.canvas.nodes_dict[new_origin].get("y", 0.0))
+
+        # 기존 노드의 stage_id 초기화 후 새 레이아웃 노드 반영
+        for nd in self.canvas.nodes_dict.values():
+            nd["stage_id"] = ""
+
+        new_targets: Set[str] = set()
+        for n in layout_data.get("nodes", []):
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id", "") or "")
+            if nid and nid in self.canvas.nodes_dict:
+                new_targets.add(nid)
+                stg = str(n.get("stage_id", "") or "")
+                if stg:
+                    self.canvas.nodes_dict[nid]["stage_id"] = stg
+
+        if self.canvas.origin_id in self.canvas.nodes_dict:
+            new_targets.add(self.canvas.origin_id)
+        if new_targets:
+            self.canvas.ranger_build_ids = set(new_targets)
+        self.set_build_state(
+            level=self._level if level is None else int(level),
+            target_ids=new_targets if new_targets else None,
+        )
+        self.fit_to_tree()
+
     def search_nodes(self, query: str) -> None:
         q = (query or "").strip().lower()
         if not q:
@@ -909,6 +944,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._level: int = 1
+        self._custom_profile: Optional[Dict[str, Any]] = None
         self._recommended_bow_map: Dict[str, Dict[str, Any]] = {}
         self.skill_rows: List[QtWidgets.QFrame] = []
         self.bow_gem_cards: Dict[str, QtWidgets.QFrame] = {}
@@ -1016,14 +1052,33 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
         self._rebuild_bow_grid()
         self._rebuild_spirit_cards()
 
+    def set_custom_build_profile(self, profile: Optional[Dict[str, Any]]) -> None:
+        """커스텀 빌드 URL 프로필을 스킬/정신력 젬 추천에 즉시 반영합니다. None 또는 기본 빌드면 아이스샷으로 원복."""
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            self._custom_profile = dict(profile)
+        else:
+            self._custom_profile = None
+        self._rebuild_skill_rows()
+        self._rebuild_bow_grid()
+        self._rebuild_spirit_cards()
+
     def _rebuild_skill_rows(self) -> None:
         self._clear_layout(self._skill_rows_box)
         self.skill_rows.clear()
-        guide = get_skill_links_guide(self._level)
-        self.lbl_skills_banner.setText(f"⚔️ 스킬 (G)  ·  {guide.get('stage_label', '')}")
-        self.lbl_skills_footer.setText(str(guide.get("footer_tip", "")))
+        if self._custom_profile and self._custom_profile.get("skills"):
+            bname = str(self._custom_profile.get("build_name", "커스텀 빌드"))
+            asc = str(self._custom_profile.get("ascendancy", ""))
+            tag = f"{bname} ({asc})" if asc else bname
+            self.lbl_skills_banner.setText(f"⚔️ 스킬 (G)  ·  {tag}")
+            self.lbl_skills_footer.setText("💡 URL에서 자동 추출된 커스텀 빌드 스킬·보조 젬 구성입니다.")
+            rows_data = list(self._custom_profile.get("skills") or [])
+        else:
+            guide = get_skill_links_guide(self._level)
+            self.lbl_skills_banner.setText(f"⚔️ 스킬 (G)  ·  {guide.get('stage_label', '')}")
+            self.lbl_skills_footer.setText(str(guide.get("footer_tip", "")))
+            rows_data = list(guide.get("rows", []))
 
-        for row_data in guide.get("rows", []):
+        for row_data in rows_data:
             row_frame = QtWidgets.QFrame()
             row_frame.setStyleSheet(
                 "QFrame { background-color: #101826; border: 1px solid #26364D; border-radius: 8px; }"
@@ -1178,7 +1233,12 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
     def _rebuild_spirit_cards(self) -> None:
         self._clear_layout(self._spirit_cards_row)
         self.spirit_cards.clear()
-        for sp in get_recommended_spirit_gems(self._level):
+        items = (
+            list(self._custom_profile.get("spirit_gems") or [])
+            if (self._custom_profile and self._custom_profile.get("spirit_gems"))
+            else get_recommended_spirit_gems(self._level)
+        )
+        for sp in items:
             card = QtWidgets.QFrame()
             col = str(sp.get("color", "#5FD3FF"))
             gname = str(sp.get("name", ""))
@@ -1297,9 +1357,13 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._level: int = 1
+        self._custom_profile: Optional[Dict[str, Any]] = None
         self._equipped_items: Dict[str, Any] = {}
-        self.slot_widgets: Dict[str, QtWidgets.QPushButton] = {}
+        self.slot_widgets: Dict[str, QtWidgets.QToolButton] = {}
         self._selected_slot: str = "bow"
+
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
+        self.setMinimumHeight(520)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1311,7 +1375,7 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         )
         f_lay = QtWidgets.QVBoxLayout(frame)
         f_lay.setContentsMargins(14, 12, 14, 12)
-        f_lay.setSpacing(10)
+        f_lay.setSpacing(12)
 
         self.lbl_header = QtWidgets.QLabel("🛡️ 소지품창 장비 추천 (실제 인게임 10슬롯 배치 · 슬롯 클릭 시 상세 팁)")
         self.lbl_header.setStyleSheet(
@@ -1320,29 +1384,30 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         )
         f_lay.addWidget(self.lbl_header)
 
-        # 실제 POE2 소지품창 2D 그리드 (6열 x 4행)
+        # 실제 POE2 소지품창 2D 3행 6열 그리드 (고정 행 높이 + 충분한 간격으로 0px 겹침 보장)
         grid = QtWidgets.QGridLayout()
-        grid.setSpacing(8)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(12)
 
         layout_specs = [
-            # (slot_key, row, col, row_span, col_span, min_h, icon_w, icon_h)
-            ("helmet", 0, 2, 1, 2, 92, 48, 48),
-            ("amulet", 0, 4, 1, 2, 92, 42, 42),
-            ("bow", 1, 0, 2, 2, 176, 66, 118),
-            ("body", 1, 2, 2, 2, 176, 76, 104),
-            ("quiver", 1, 4, 2, 2, 176, 62, 114),
-            ("gloves", 3, 0, 1, 1, 96, 46, 46),
-            ("ring1", 3, 1, 1, 1, 96, 38, 38),
-            ("belt", 3, 2, 1, 2, 96, 64, 38),
-            ("ring2", 3, 4, 1, 1, 96, 38, 38),
-            ("boots", 3, 5, 1, 1, 96, 46, 46),
+            # (slot_key, row, col, row_span, col_span, fixed_h, icon_w, icon_h)
+            ("helmet", 0, 2, 1, 2, 112, 48, 48),
+            ("amulet", 0, 4, 1, 2, 112, 48, 48),
+            ("bow", 1, 0, 1, 2, 168, 68, 104),
+            ("body", 1, 2, 1, 2, 168, 72, 96),
+            ("quiver", 1, 4, 1, 2, 168, 68, 104),
+            ("gloves", 2, 0, 1, 1, 112, 46, 46),
+            ("ring1", 2, 1, 1, 1, 112, 46, 46),
+            ("belt", 2, 2, 1, 2, 112, 46, 46),
+            ("ring2", 2, 4, 1, 1, 112, 46, 46),
+            ("boots", 2, 5, 1, 1, 112, 46, 46),
         ]
         self._slot_icon_sizes: Dict[str, Tuple[int, int]] = {}
-        for skey, r, c, rs, cs, min_h, iw, ih in layout_specs:
+        for skey, r, c, rs, cs, fixed_h, iw, ih in layout_specs:
             btn = QtWidgets.QToolButton()
             btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
-            btn.setMinimumHeight(min_h)
+            btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+            btn.setFixedHeight(fixed_h)
             btn.setIconSize(QtCore.QSize(iw, ih))
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, k=skey: self.select_slot(k))
@@ -1354,6 +1419,8 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
 
         self.lbl_slot_detail = QtWidgets.QLabel("슬롯을 클릭하면 추천 옵션과 유니크 구매 팁을 보여줍니다.")
         self.lbl_slot_detail.setWordWrap(True)
+        self.lbl_slot_detail.setMinimumHeight(64)
+        self.lbl_slot_detail.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
         self.lbl_slot_detail.setStyleSheet(
             "background-color: #101A28; color: #E2E8F0; border: 1px solid #334E68; "
             "border-radius: 7px; padding: 8px 12px; font-size: 12px;"
@@ -1362,6 +1429,29 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         outer.addWidget(frame)
 
         self.update_gear(level=1, equipped_items={})
+
+    def set_custom_build_profile(self, profile: Optional[Dict[str, Any]]) -> None:
+        """커스텀 빌드 URL 프로필을 장비 추천 슬롯에 즉시 반영합니다. None 또는 기본 빌드면 아이스샷으로 원복."""
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            self._custom_profile = dict(profile)
+        else:
+            self._custom_profile = None
+        self.update_gear(level=self._level, equipped_items=self._equipped_items)
+
+    def _slot_core_stats_text(self, slot_key: str) -> str:
+        if self._custom_profile:
+            custom_map = self._custom_profile.get("slot_core_stats") or {}
+            if slot_key in custom_map and str(custom_map[slot_key]).strip():
+                return str(custom_map[slot_key]).strip()
+        return str(_PAPERDOLL_SLOT_META[slot_key]["core_stats"])
+
+    def _slot_uniques_list(self, slot_key: str) -> List[Tuple[int, str, str]]:
+        if self._custom_profile:
+            custom_u = (self._custom_profile.get("recommended_uniques") or {}).get(slot_key)
+            if isinstance(custom_u, list):
+                return [(int(u[0]), str(u[1]), str(u[2])) for u in custom_u if len(u) >= 3]
+            return []
+        return list(_PAPERDOLL_SLOT_META[slot_key]["uniques"])
 
     def _find_equipped_for_slot(self, slot_key: str) -> Optional[Dict[str, Any]]:
         meta = _PAPERDOLL_SLOT_META[slot_key]
@@ -1372,16 +1462,20 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         return None
 
     def _recommended_unique_for_slot(self, slot_key: str) -> Optional[Tuple[int, str, str]]:
-        meta = _PAPERDOLL_SLOT_META[slot_key]
-        elig = [u for u in meta["uniques"] if self._level >= u[0]]
+        uniques = self._slot_uniques_list(slot_key)
+        elig = [u for u in uniques if self._level >= u[0]]
         if elig:
             return elig[-1]
-        return meta["uniques"][0] if meta["uniques"] else None
+        return uniques[0] if uniques else None
 
     def update_gear(self, level: int = 1, equipped_items: Optional[Dict[str, Any]] = None) -> None:
         self._level = max(1, int(level or 1))
         self._equipped_items = dict(equipped_items or {})
-        self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} 기준 · 초록=장착 중 · 금색=추천 장비)")
+        if self._custom_profile:
+            bname = str(self._custom_profile.get("build_name", "커스텀 빌드"))
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 · {bname} (Lv.{self._level} · 초록=장착 중 · 금색=추천)")
+        else:
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} 기준 · 초록=장착 중 · 금색=추천 장비)")
 
         for skey, btn in self.slot_widgets.items():
             meta = _PAPERDOLL_SLOT_META[skey]
@@ -1436,10 +1530,11 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self._selected_slot = slot_key
         meta = _PAPERDOLL_SLOT_META[slot_key]
         eq = self._find_equipped_for_slot(slot_key)
-        lines = [f"📌 [{meta['label']}] 핵심 추천 스탯: {meta['core_stats']}"]
+        uniques = self._slot_uniques_list(slot_key)
+        lines = [f"📌 [{meta['label']}] 핵심 추천 스탯: {self._slot_core_stats_text(slot_key)}"]
         if eq is not None:
             lines.append(f"✅ 현재 장착 중: {eq.get('name', '')} ({eq.get('score', 0)}점 / {eq.get('grade', '-')})")
-        if meta["uniques"]:
-            u_str = "  |  ".join(f"🛒 {name} (Lv.{lv}+): {note}" for lv, name, note in meta["uniques"])
+        if uniques:
+            u_str = "  |  ".join(f"🛒 {name} (Lv.{lv}+): {note}" for lv, name, note in uniques)
             lines.append(u_str)
         self.lbl_slot_detail.setText("\n".join(lines))
