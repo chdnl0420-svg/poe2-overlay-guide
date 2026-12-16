@@ -1725,6 +1725,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             completed_rewards=self.user_state.get("completed_reward_quests", []),
             on_refresh_requested=self._on_quest_guide_refresh_requested,
             on_reward_toggled=self._on_reward_quest_toggled,
+            completed_steps=self.user_state.get("completed_quest_steps", []),
+            on_step_toggled=self._on_quest_step_toggled,
         )
         lay.addWidget(self.in_app_quest_guide, 1)
         scroll.setWidget(page)
@@ -1751,6 +1753,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             current_act=self._resolve_current_act(),
             route_advice=adv,
             completed_rewards=self.user_state.get("completed_reward_quests", []),
+            completed_steps=self.user_state.get("completed_quest_steps", []),
         )
 
     def _on_quest_guide_refresh_requested(self) -> None:
@@ -1764,6 +1767,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         elif not checked and reward_id in cur:
             cur = [x for x in cur if x != reward_id]
         self.user_state["completed_reward_quests"] = cur
+        save_user_state(self.user_state)
+
+    def _on_quest_step_toggled(self, step_id: str, checked: bool) -> None:
+        cur = [str(x) for x in (self.user_state.get("completed_quest_steps") or []) if str(x).strip()]
+        if checked and step_id not in cur:
+            cur.append(step_id)
+        elif not checked and step_id in cur:
+            cur = [x for x in cur if x != step_id]
+        self.user_state["completed_quest_steps"] = cur
         save_user_state(self.user_state)
 
     # ── 페이지 5: 🔌 MCP · 업데이트 ────────────────────────────────

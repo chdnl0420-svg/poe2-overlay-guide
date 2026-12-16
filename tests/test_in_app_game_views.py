@@ -859,6 +859,113 @@ class TestInAppGameViews(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_act_quest_flow_graph_state_rendering_and_toggle_persistence(self) -> None:
+        """compute_quest_flow_state() 현재/다음 단계 판별 + _ActQuestFlowGraphWidget 렌더링·토글 및 user_state['completed_quest_steps'] 영구 저장 검증."""
+        from in_app_game_views import (
+            _ACT_QUEST_FLOW_GRAPHS,
+            _ActQuestFlowGraphWidget,
+            InAppQuestGuideWidget,
+            compute_quest_flow_state,
+        )
+        from overlay_ui import Poe2OverlayWindow
+
+        # 1) 액트 1~3 그래프 데이터 구조 검증
+        self.assertEqual(set(_ACT_QUEST_FLOW_GRAPHS.keys()), {1, 2, 3})
+        self.assertEqual(len(_ACT_QUEST_FLOW_GRAPHS[1]["steps"]), 9)
+        self.assertEqual(len(_ACT_QUEST_FLOW_GRAPHS[2]["steps"]), 10)
+        self.assertEqual(len(_ACT_QUEST_FLOW_GRAPHS[3]["steps"]), 8)
+
+        # 2) Act 2 '케스' 상태 계산 검증 -> current_step='케스', next_step='뼈 구덩이'
+        st2 = compute_quest_flow_state(act=2, current_zone="케스", active_quests=[], completed_step_ids=set())
+        self.assertIsNotNone(st2["current_step"])
+        self.assertIn("케스", st2["current_step"]["zone"])
+        self.assertIsNotNone(st2["next_step"])
+        self.assertIn("뼈 구덩이", st2["next_step"]["zone"])
+        self.assertIn("🎯 바로 다음 할 일", st2["next_action_summary"])
+
+        # 뼈 구덩이를 완료 체크하면 다음 단계가 '거인의 계곡'으로 자동 이동!
+        next_id = st2["next_step"]["id"]
+        st2_after = compute_quest_flow_state(
+            act=2, current_zone="케스", active_quests=[], completed_step_ids={next_id}
+        )
+        self.assertIsNotNone(st2_after["next_step"])
+        self.assertNotEqual(st2_after["next_step"]["id"], next_id)
+
+        # 3) _ActQuestFlowGraphWidget 렌더링 + InAppQuestGuideWidget 통합 + 토글 영구 저장
+        saved_states = []
+        with patch("overlay_ui.save_user_state", side_effect=lambda s: saved_states.append(dict(s))):
+            win = Poe2OverlayWindow()
+            try:
+                if hasattr(win, "watcher_timer"):
+                    win.watcher_timer.stop()
+                qg = win.in_app_quest_guide
+                self.assertIsInstance(qg.flow_graph, _ActQuestFlowGraphWidget)
+                self.assertTrue(hasattr(qg, "lbl_next_step_banner"))
+                self.assertEqual(set(qg.act_flow_buttons.keys()), {1, 2, 3})
+
+                win.current_zone_name = "케스"
+                win.current_zone_data = {"act": 2, "name": "케스"}
+                win._refresh_quest_guide_view()
+                self._app.processEvents()
+
+                self.assertIn("케스", qg.lbl_next_step_banner.text())
+                self.assertIn("뼈 구덩이", qg.lbl_next_step_banner.text())
+
+                # 렌더링 스모크 (예외 없이 그려짐)
+                qg.flow_graph.resize(780, 240)
+                qg.flow_graph.grab()
+
+                # 다음 단계(뼈 구덩이) 토글 -> user_state["completed_quest_steps"] 저장 + 다음 단계 자동 이동
+                qg.flow_graph.toggle_step(next_id)
+                self._app.processEvents()
+                self.assertIn(next_id, win.user_state.get("completed_quest_steps", []))
+                self.assertTrue(saved_states)
+                self.assertNotIn("뼈 구덩이", qg.lbl_next_step_banner.text().split("▶")[-1])
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
+    def test_widowhail_iceshot_lv19_boosts_biting_frost_storm_swell_wrapped_quiver_and_defers_deep_freeze_poison(self) -> None:
+        """Lv.19 얼음 화살(과부우박)에서 살을 에는 서리(38329)·폭풍 팽창(336)·감싼 화살통(30132)이 1-hop 포함되고 깊은 동결(16142)·중독(63759)은 제외되어야 함."""
+        from collections import deque
+        from in_app_game_views import InAppPassiveTreeWidget, build_passive_node_reason
+
+        w = InAppPassiveTreeWidget()
+        try:
+            w.set_build_state(level=19, allocated_ids=set())
+            c = w.canvas
+            for nid in ("38329", "336", "30132"):
+                self.assertIn(nid, c.target_ids, f"Lv.19 추천 경로에 핵심 노드 {nid}가 누락됨")
+                reason = build_passive_node_reason(
+                    nid, c.nodes_dict[nid], c.target_ids, c.allocated_ids, c.remove_ids, c.nodes_dict, c.edges
+                )
+                self.assertTrue(len(reason) >= 12)
+
+            # 깊은 동결 7칸 이동 길목(Lv.41+로 연기) 및 무관한 중독 클러스터 제외 확인
+            for deferred_or_poison in ("16142", "41017", "14262", "63759", "6951", "23608", "24401"):
+                self.assertNotIn(deferred_or_poison, c.target_ids, f"Lv.19에서 제외돼야 할 노드 {deferred_or_poison}가 포함됨")
+
+            # 전체 target_ids가 origin_id로부터 1-hop 연결 유지
+            adj: dict[str, set[str]] = {nid: set() for nid in c.target_ids}
+            for e in c.edges:
+                u, v = str(e.get("u", "")), str(e.get("v", ""))
+                if u in adj and v in adj:
+                    adj[u].add(v)
+                    adj[v].add(u)
+            visited = {c.origin_id}
+            q = deque([c.origin_id])
+            while q:
+                cur = q.popleft()
+                for nxt in adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+            self.assertEqual(visited, c.target_ids, "과부우박 얼음 화살 최적화 후 고립 노드가 발생함")
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
