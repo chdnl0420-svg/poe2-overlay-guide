@@ -186,15 +186,16 @@ class TestInAppGameViews(unittest.TestCase):
         with patch("overlay_ui.load_user_state", return_value=dict(legacy_state)):
             win = Poe2OverlayWindow()
         try:
-            # 1) 5개 사이드바 탭 검증
-            self.assertEqual(len(win.nav_buttons), 5)
-            self.assertEqual(win.stack.count(), 5)
+            # 1) 6개 사이드바 탭 검증
+            self.assertEqual(len(win.nav_buttons), 6)
+            self.assertEqual(win.stack.count(), 6)
             labels = [b.text() for b in win.nav_buttons]
             self.assertIn("대시보드", labels[0])
             self.assertIn("스킬 추천", labels[1])
             self.assertIn("패시브 추천", labels[2])
             self.assertIn("아이템 추천", labels[3])
-            self.assertIn("MCP", labels[4])
+            self.assertIn("퀘스트 가이드", labels[4])
+            self.assertIn("MCP", labels[5])
 
             # 2) 게임 위 자동 UI 오버레이 기본 OFF 검증
             self.assertFalse(win.show_ingame_ui_overlays)
@@ -801,6 +802,62 @@ class TestInAppGameViews(unittest.TestCase):
         finally:
             w.close()
             self._app.processEvents()
+
+    def test_quest_guide_tab_lookup_cards_and_reward_checklist(self) -> None:
+        """📜 퀘스트 가이드 탭: 내장 액트 1~3 공략 조회, 활성 퀘스트 카드 즉시 렌더링, 영구 보상 체크리스트 저장 검증."""
+        from in_app_game_views import InAppQuestGuideWidget, lookup_quest_guide
+        from overlay_ui import Poe2OverlayWindow
+
+        # 1) 고대의 맹세 공략 검증 (유물 2개 위치 + 거인의 계곡 제단 + 마나 플라스크 +15% 추천)
+        g_vows = lookup_quest_guide("고대의 맹세", "유물의 용도 알아내기", "거인의 계곡")
+        self.assertEqual(g_vows["badge"], "영구 보상 필수!")
+        steps_txt = "\n".join(g_vows["steps"])
+        self.assertIn("케스", steps_txt)
+        self.assertIn("뼈 구덩이", steps_txt)
+        self.assertIn("거인의 계곡", steps_txt)
+        self.assertIn("마나", steps_txt)
+        self.assertIn("15%", steps_txt)
+
+        # 2) 미등록 퀘스트 폴백 공략 자동 생성 검증
+        g_unk = lookup_quest_guide("새로운 수수께끼", "어두운 숲에서 석판 찾기", "어두운 숲")
+        self.assertTrue(len(g_unk["steps"]) >= 1)
+        self.assertIn("어두운 숲", "\n".join(g_unk["steps"]))
+
+        # 3) 앱 6탭 연동 + _on_active_quests_changed 시 카드 2개 즉시 렌더링 + 영구 보상 체크리스트 저장
+        saved_calls = []
+        with (
+            patch("overlay_ui.load_user_state", return_value={"completed_reward_quests": []}),
+            patch("overlay_ui.save_user_state", side_effect=lambda st: saved_calls.append(dict(st))),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                self.assertEqual(len(win.nav_buttons), 6)
+                self.assertIn("퀘스트 가이드", win.nav_buttons[4].text())
+                self.assertIsInstance(win.in_app_quest_guide, InAppQuestGuideWidget)
+
+                win.current_zone_name = "거인의 계곡"
+                win._on_active_quests_changed(
+                    [
+                        {"title": "고대의 맹세", "objective": "유물의 용도 알아내기"},
+                        {"title": "타락의 흔적", "objective": "아르듀라의 세케마와 대화하기"},
+                    ]
+                )
+                self.assertEqual(len(win.in_app_quest_guide.quest_cards), 2)
+
+                win.switch_page(4, manual=True)
+                self.assertEqual(win.stack.currentIndex(), 4)
+
+                # 영구 보상 체크박스 토글 -> user_state["completed_reward_quests"] 저장
+                self.assertGreaterEqual(len(win.in_app_quest_guide.reward_checkboxes), 1)
+                first_id, first_cb = next(iter(win.in_app_quest_guide.reward_checkboxes.items()))
+                first_cb.setChecked(True)
+                self._app.processEvents()
+                self.assertIn(first_id, win.user_state.get("completed_reward_quests", []))
+                self.assertTrue(saved_calls)
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ from ui_header_detector import UiHeaderState, detect_ui_headers, has_ui_header_t
 from in_app_game_views import (
     InAppEquipmentPaperdollWidget,
     InAppPassiveTreeWidget,
+    InAppQuestGuideWidget,
     InAppSkillGuideWidget,
 )
 from zone_router import analyze_zone_route, rank_quests_for_current_zone
@@ -958,6 +959,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "⚔️ 스킬 추천",
             "🌳 패시브 추천",
             "🛡️ 아이템 추천",
+            "📜 퀘스트 가이드",
             "⚙️ MCP · 업데이트",
         ]
         for idx, text in enumerate(nav_items):
@@ -985,6 +987,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.stack.addWidget(self._build_skill_page())
         self.stack.addWidget(self._build_passive_page())
         self.stack.addWidget(self._build_item_page())
+        self.stack.addWidget(self._build_quest_page())
         self.stack.addWidget(self._build_mcp_update_page())
         body_row.addWidget(self.stack, 1)
 
@@ -1002,6 +1005,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 btn.style().polish(btn)
             if index == 2 and hasattr(self, "in_app_passive_tree"):
                 self.in_app_passive_tree.focus_next_node()
+            elif index == 4 and hasattr(self, "in_app_quest_guide"):
+                self._refresh_quest_guide_view()
 
     def _return_to_dashboard_if_auto_switched(self, expected_keys: Tuple[str, ...] = ("P", "I")) -> None:
         """P/I 단축키로 자동 전환된 탭이 열려 있었을 때만 대시보드(0)로 자동 복귀합니다."""
@@ -1403,7 +1408,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         pills_row.addStretch(1)
         btn_go_mcp = QtWidgets.QPushButton("MCP · 업데이트 관리 →")
-        btn_go_mcp.clicked.connect(lambda: self.switch_page(4))
+        btn_go_mcp.clicked.connect(lambda: self.switch_page(5))
         pills_row.addWidget(btn_go_mcp)
         c3.addLayout(pills_row)
         lay.addWidget(card3)
@@ -1707,7 +1712,61 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         layout.addWidget(scroll, 1)
         return page
 
-    # ── 페이지 3: 🔌 MCP · 업데이트 ────────────────────────────────
+    # ── 페이지 4: 📜 퀘스트 가이드 ─────────────────────────────────
+    def _build_quest_page(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
+
+        self.in_app_quest_guide = InAppQuestGuideWidget(
+            completed_rewards=self.user_state.get("completed_reward_quests", []),
+            on_refresh_requested=self._on_quest_guide_refresh_requested,
+            on_reward_toggled=self._on_reward_quest_toggled,
+        )
+        lay.addWidget(self.in_app_quest_guide, 1)
+        scroll.setWidget(page)
+        return scroll
+
+    def _resolve_current_act(self) -> int:
+        if isinstance(self.current_zone_data, dict):
+            try:
+                act = int(self.current_zone_data.get("act", 1) or 1)
+                if act in (1, 2, 3):
+                    return act
+            except Exception:
+                pass
+        return 1
+
+    def _refresh_quest_guide_view(self, advice: Optional[Any] = None) -> None:
+        if not hasattr(self, "in_app_quest_guide"):
+            return
+        adv = advice if advice is not None else self._compute_zone_route_advice()
+        all_quests = list(self._ranked_quests) if self._ranked_quests else list(self._active_quests)
+        self.in_app_quest_guide.update_state(
+            active_quests=all_quests,
+            current_zone=self.current_zone_name,
+            current_act=self._resolve_current_act(),
+            route_advice=adv,
+            completed_rewards=self.user_state.get("completed_reward_quests", []),
+        )
+
+    def _on_quest_guide_refresh_requested(self) -> None:
+        self.quest_tracker_watcher.reset()
+        self._refresh_quest_guide_view()
+
+    def _on_reward_quest_toggled(self, reward_id: str, checked: bool) -> None:
+        cur = [str(x) for x in (self.user_state.get("completed_reward_quests") or []) if str(x).strip()]
+        if checked and reward_id not in cur:
+            cur.append(reward_id)
+        elif not checked and reward_id in cur:
+            cur = [x for x in cur if x != reward_id]
+        self.user_state["completed_reward_quests"] = cur
+        save_user_state(self.user_state)
+
+    # ── 페이지 5: 🔌 MCP · 업데이트 ────────────────────────────────
     def _build_mcp_update_page(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -3107,6 +3166,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         advice = self._compute_zone_route_advice()
         self._refresh_ai_nav_target(advice=advice)
+        self._refresh_quest_guide_view(advice=advice)
         if advice.is_wrong_zone:
             self._show_wrong_zone_warning_banner(advice)
             return
@@ -3302,6 +3362,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
         advice_now = self._compute_zone_route_advice()
         self._refresh_ai_nav_target(advice=advice_now)
+        self._refresh_quest_guide_view(advice=advice_now)
         if zone_changed and (raw_name or "").strip():
             advice = advice_now
             if advice.is_wrong_zone:
