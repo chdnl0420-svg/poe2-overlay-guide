@@ -880,10 +880,10 @@ class TestMinimapStitcher(unittest.TestCase):
         )
 
     def test_default_stitcher_skips_tab_frames_and_preserves_clean_corner_mosaic(self) -> None:
-        """기본 모드(allow_tab_assist=False)에서는 Tab 프레임이 들어와도 mosaic/canvas에 0px도 그리지 않아야 함."""
+        """allow_tab_assist=False 모드에서는 Tab 프레임이 들어와도 mosaic/canvas에 0px도 그리지 않아야 함."""
         from unittest.mock import patch
 
-        st = MinimapStitcher()
+        st = MinimapStitcher(allow_tab_assist=False)
         tab_wall = np.zeros((560, 896), dtype=np.uint8)
         cv2.line(tab_wall, (100, 100), (700, 100), 255, 4)
         tab_fog = np.zeros((560, 896), dtype=np.uint8)
@@ -1319,10 +1319,10 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertAlmostEqual(dy, -12.0, delta=1.5)
 
     def test_tab_map_calibrates_position_only_without_modifying_canvas_or_mosaic(self) -> None:
-        """allow_tab_assist=False 기본 모드에서 Tab 전체 지도는 도화지/모자이크를 0px도 수정하지 않고 pos_x, pos_y만 보정해야 함."""
+        """allow_tab_assist=False 모드에서 Tab 전체 지도는 도화지/모자이크를 0px도 수정하지 않고 pos_x, pos_y만 보정해야 함."""
         from unittest.mock import patch
 
-        st = MinimapStitcher()
+        st = MinimapStitcher(allow_tab_assist=False)
         self.assertFalse(st.allow_tab_assist)
         cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
 
@@ -1545,50 +1545,119 @@ class TestMinimapStitcher(unittest.TestCase):
         self.assertEqual(st.subfloor_index, 0, f"1층 자동 복귀 실패: subfloor_index={st.subfloor_index}")
         self.assertGreaterEqual(int((st.canvas > 0).sum()), f1_canvas_px)
 
-    def test_inertia_edge_camera_lock_and_tab_scale_learning(self) -> None:
-        """관성 기반 정반대 저신뢰 튐 기각 + 맵 가장자리(|offset|>4) 카메라 0px 잠금 + Tab 비율 학습 1순위 재사용 검증."""
+    def test_real_screenshots_tab_vs_corner_and_hybrid_tab_to_corner_zero_smear(self) -> None:
+        """실제 스샷 A(Tab ON) vs B(코너 미니맵 ON) 100% 구분 + 하이브리드 기본 활성화 + 촛불 오프셋에서도 0px 무겹침 추적 검증."""
+        from pathlib import Path
         from unittest.mock import patch
+        from minimap_stitcher import extract_map_wall_and_fog_masks
 
+        # 1) 하이브리드 모드(allow_tab_assist=True) 기본 활성화 확인
         st = MinimapStitcher()
+        self.assertTrue(st.allow_tab_assist, "v1.0.80부터 Tab+코너 하이브리드 매핑(allow_tab_assist=True)이 기본값이어야 함")
+
+        # 2) 실제 스샷 A(Tab 전체 지도 ON) & 스샷 B(코너 미니맵 ON + 달빛 돌바닥) 판별 검증
+        shot_a = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797389521531_03ef2676.jpg"
+        )
+        if shot_a.exists():
+            img_a = cv2.imread(str(shot_a))
+            wa, fa, is_tab_a = extract_map_wall_and_fog_masks(img_a)
+            self.assertTrue(is_tab_a, "실제 Tab 전체 지도 스샷 A가 is_tab=True로 판별되어야 함")
+            self.assertGreater(int((wa > 0).sum()), 500, "스샷 A 벽 픽셀은 500px 초과여야 함")
+            mh_a, mw_a = wa.shape[:2]
+            tr_wall = int((wa[: int(mh_a * 0.22), int(mw_a * 0.80) :] > 0).sum())
+            self.assertEqual(tr_wall, 0, "Tab 지도 우상단 구역명 텍스트 영역(x>80%, y<22%)은 0px 마스킹되어야 함")
+
+        shot_b = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\live_minimap_check.jpg"
+        )
+        if shot_b.exists():
+            img_b = cv2.imread(str(shot_b))
+            wb, fb, is_tab_b = extract_map_wall_and_fog_masks(img_b)
+            self.assertFalse(is_tab_b, "실제 코너 미니맵 스샷 B(달빛 돌바닥)는 is_tab=False로 판별되어야 함")
+            self.assertGreater(int((wb > 0).sum()), 1000, "스샷 B 벽 픽셀은 1000px 초과여야 함")
+
+        # 3) 촛불 주황색 오탐으로 player_offset > 4.0이 잡혀도 제자리 0px 강제 잠금(스미어) 없이 (+12, -8) 정확히 추적!
         cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
         dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+        empty_fog_c = np.zeros((384, 384), dtype=np.uint8)
+        world = np.zeros((900, 900), dtype=np.uint8)
+        cv2.line(world, (240, 260), (620, 260), 255, 4)
+        cv2.line(world, (240, 260), (240, 620), 255, 4)
+        cv2.circle(world, (430, 440), 42, 255, 3)
+        cv2.line(world, (480, 360), (610, 520), 255, 4)
 
-        # 도화지 패턴 구성
-        room = np.zeros((384, 384), dtype=np.uint8)
-        cv2.line(room, (70, 70), (260, 70), 255, 4)
-        cv2.line(room, (70, 70), (70, 260), 255, 4)
-        cv2.circle(room, (180, 180), 34, 255, 3)
+        def crop_at(wx: int, wy: int, half: int = 192) -> np.ndarray:
+            return world[wy - half : wy + half, wx - half : wx + half].copy()
 
-        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room, empty_fog, False)):
+        f0 = crop_at(450, 450)
+        f1 = crop_at(462, 442)  # (+12, -8) 이동
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(f0, empty_fog_c, False)):
             st.update(dummy_bgr, "오검 저택")
-
-        # 1) 맵 가장자리(주황 X 오프셋 |offset| > 4.0)에서 카메라 0px 자동 잠금
         st.player_offset_x = 26.0
         st.player_offset_y = -14.0
-        # 벽이 1px만 미세 흔들린 프레임 -> 가장자리 카메라 0px 잠금으로 pos_x, pos_y 불변!
-        room_jitter = np.roll(room, 1, axis=1)
         with (
-            patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room_jitter, empty_fog, False)),
+            patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(f1, empty_fog_c, False)),
             patch.object(st, "_update_player_cross_offset"),
         ):
             dx, dy = st.update(dummy_bgr, "오검 저택")
-        self.assertEqual((dx, dy), (0.0, 0.0), f"맵 가장자리(|offset|>4)에서 카메라가 흔들림: dx={dx}, dy={dy}")
-        self.assertEqual((st.pos_x, st.pos_y), (float(cx), float(cy)))
+        self.assertEqual((dx, dy), (12.0, -8.0), f"촛불 오프셋 상태에서 강제 0px 잠금 스미어 발생: got={(dx, dy)}")
+        self.assertEqual((st.pos_x, st.pos_y), (float(cx + 12), float(cy - 8)))
 
-        # 2) 관성 정반대 18px+ 저신뢰 튐 기각 헬퍼 검증
-        st._vel_x, st._vel_y = 12.0, 0.0
-        self.assertTrue(st._is_velocity_jump_rejected(-22.0, 0.0, score=0.45))
-        self.assertFalse(st._is_velocity_jump_rejected(-22.0, 0.0, score=0.72))
-        self.assertFalse(st._is_velocity_jump_rejected(14.0, 0.0, score=0.45))
+        # 4) Tab 전체 지도로 시작 -> Tab 이동 -> 코너 미니맵 전환 하이브리드 매핑 무겹침 검증
+        st_hyb = MinimapStitcher()
+        empty_fog_t = np.zeros((560, 896), dtype=np.uint8)
+        tab_world = np.zeros((1100, 1400), dtype=np.uint8)
+        cv2.line(tab_world, (320, 320), (980, 320), 255, 4)
+        cv2.line(tab_world, (320, 320), (320, 780), 255, 4)
+        cv2.circle(tab_world, (640, 540), 54, 255, 3)
+        cv2.line(tab_world, (720, 420), (940, 680), 255, 4)
 
-        # 3) Tab 전체 지도 비율 학습 및 1순위 재사용 검증
-        st.player_offset_x, st.player_offset_y = 0.0, 0.0
-        tab_scaled = st._scale_mask_centered(room, 1.0 / 1.15)
-        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(tab_scaled, empty_fog, True)):
-            st.update(dummy_bgr, "오검 저택")
-        self.assertTrue(st._tab_scale_learned)
-        self.assertAlmostEqual(st._mode_scale[True], 1.15, delta=0.06)
+        t0 = tab_world[550 - 280 : 550 + 280, 700 - 448 : 700 + 448].copy()
+        t1 = tab_world[540 - 280 : 540 + 280, 716 - 448 : 716 + 448].copy()  # (+16, -10)
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(t0, empty_fog_t, True)):
+            st_hyb.update(dummy_bgr, "오검 저택")
+        self.assertGreater(int((st_hyb.wall_canvas > 0).sum()), 500, "하이브리드 기본 모드에서 Tab 시작 시 즉시 벽이 그려져야 함")
+        self.assertGreater(int((st_hyb.mosaic_priority == 1).sum()), 500, "Tab 어시스트 모자이크(priority=1)가 깔끔히 그려져야 함")
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(t1, empty_fog_t, True)):
+            tdx, tdy = st_hyb.update(dummy_bgr, "오검 저택")
+        self.assertEqual((tdx, tdy), (16.0, -10.0), f"Tab 연속 이동 0px 정수 잠금 실패: got={(tdx, tdy)}")
+
+        # Tab -> 코너 전환 시 같은 위치에서 끊김 없이 이어서 그림
+        c_switch = tab_world[540 - 192 : 540 + 192, 716 - 192 : 716 + 192].copy()
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(c_switch, empty_fog_c, False)):
+            st_hyb.update(dummy_bgr, "오검 저택")
+        self.assertGreater(int((st_hyb.wall_canvas > 0).sum()), 500)
+
+    def test_tab_scale_learning_persists_and_reuses_on_switch(self) -> None:
+        """Tab 전체 지도 비율 학습 및 디스크 영구 저장·재사용이 정상 유지되는지 검증."""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from minimap_stitcher import extract_map_wall_and_fog_masks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            st = MinimapStitcher(cache_dir=cache_dir, allow_tab_assist=False)
+            dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            empty_fog = np.zeros((384, 384), dtype=np.uint8)
+            room = np.zeros((384, 384), dtype=np.uint8)
+            cv2.line(room, (70, 70), (260, 70), 255, 4)
+            cv2.line(room, (70, 70), (70, 260), 255, 4)
+            cv2.circle(room, (180, 180), 34, 255, 3)
+
+            with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room, empty_fog, False)):
+                st.update(dummy_bgr, "오검 저택")
+            tab_scaled = st._scale_mask_centered(room, 1.0 / 1.15)
+            with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(tab_scaled, empty_fog, True)):
+                st.update(dummy_bgr, "오검 저택")
+            self.assertTrue(st._tab_scale_learned)
+            self.assertAlmostEqual(st._mode_scale[True], 1.15, delta=0.06)
+
+            st2 = MinimapStitcher(cache_dir=cache_dir)
+            self.assertTrue(st2._tab_scale_learned)
+            self.assertAlmostEqual(st2._mode_scale[True], st._mode_scale[True], delta=0.01)
 
 
 if __name__ == "__main__":

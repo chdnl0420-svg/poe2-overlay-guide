@@ -814,6 +814,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.minimap_stitcher = MinimapStitcher(
             persist_path=default_stitched_map_path(),
             cache_dir=default_stitched_map_dir(),
+            allow_tab_assist=True,
         )
         self.quest_tracker_watcher = QuestTrackerWatcher()
         self._active_quests: List[Dict[str, str]] = []

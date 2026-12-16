@@ -240,9 +240,21 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     w_corner = cv2.bitwise_and(w_corner, cv2.bitwise_not(f_corner))
     corner_outline_px = int((w_corner > 0).sum()) + int((f_corner > 0).sum())
     if corner_outline_px >= 120:
-        corner_v = cv2.cvtColor(corner_crop, cv2.COLOR_BGR2HSV)[:, :, 2]
+        corner_hsv = cv2.cvtColor(corner_crop, cv2.COLOR_BGR2HSV)
+        corner_v = corner_hsv[:, :, 2]
         if float(np.median(corner_v)) < 85.0:
-            return w_corner, f_corner, False
+            # 경계선 픽셀이 적을 때(120~260px) Tab 화면 우상단의 노란색 구역명·레벨 텍스트 오탐 차단
+            if corner_outline_px < 260:
+                yellow_text = (
+                    (corner_hsv[:, :, 0] >= 16)
+                    & (corner_hsv[:, :, 0] <= 38)
+                    & (corner_hsv[:, :, 1] >= 75)
+                    & (corner_hsv[:, :, 2] >= 140)
+                )
+                if int(yellow_text.sum()) < 220:
+                    return w_corner, f_corner, False
+            else:
+                return w_corner, f_corner, False
 
     # 2) 우측 상단 코너 미니맵이 없거나 벽선이 부족할 때(Tab 켜짐)만 넓은 Tab 전체 오버레이 지도 확인
     cx0, cx1 = int(w * 0.04), int(w * 0.96)
@@ -250,8 +262,14 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     center_crop = bgr[cy0:cy1, cx0:cx1]
     wall_raw, fog_raw = _extract_wall_and_fog_raw(center_crop)
 
-    # 좌하단 생명력/에너지보호막 구슬·우하단 마나 구슬(y>76%, x<15% or x>85%) 오탐 마스킹
+    # Tab 전체 지도 우측 상단 구역명/몬스터 레벨 텍스트(x>80%, y<22%) 및 좌하단/우하단 오브(y>76%) 마스킹
     ch, cw = wall_raw.shape[:2]
+    tr_x = max(0, int(w * 0.80) - cx0)
+    tr_y = max(0, int(h * 0.22) - cy0)
+    if tr_x < cw and tr_y > 0:
+        wall_raw[:tr_y, tr_x:] = 0
+        fog_raw[:tr_y, tr_x:] = 0
+
     globe_y = max(0, int(h * 0.76) - cy0)
     globe_lx = max(0, int(w * 0.15) - cx0)
     globe_rx = max(0, int(w * 0.85) - cx0)
@@ -518,7 +536,7 @@ class MinimapStitcher:
         persist_path: Optional[Path] = None,
         cache_dir: Optional[Path] = None,
         max_cached_instances: int = 12,
-        allow_tab_assist: bool = False,
+        allow_tab_assist: bool = True,
     ) -> None:
         self.canvas_size = int(canvas_size)
         self.persist_path: Optional[Path] = Path(persist_path) if persist_path is not None else None
@@ -1850,7 +1868,12 @@ class MinimapStitcher:
         best_dx = 0.0
         best_dy = 0.0
 
-        for sc in (0.75, 0.90, 1.0, 1.15, 1.35):
+        scale_candidates: List[float] = [0.75, 0.90, 1.0, 1.15, 1.35]
+        if is_tab and self._tab_scale_learned:
+            learned_sc = float(self._mode_scale.get(True, 1.0))
+            scale_candidates = [learned_sc] + [s for s in scale_candidates if abs(s - learned_sc) >= 0.03]
+
+        for sc in scale_candidates:
             cand = self._scale_mask_centered(mask, sc)
             if int((cand > 0).sum()) < 15:
                 continue
@@ -1865,6 +1888,9 @@ class MinimapStitcher:
 
         if best_resp >= 0.14:
             self._mode_scale[is_tab] = best_scale
+            if is_tab:
+                self._tab_scale_learned = True
+                self._save_persisted_tab_scale()
             return best_mask, best_dx, best_dy
         return mask, 0.0, 0.0
 
@@ -2453,20 +2479,34 @@ class MinimapStitcher:
             w_scaled = self._scale_mask_centered(wall_mask, mode_sc) if abs(mode_sc - 1.0) >= 0.02 else wall_mask
             f_scaled = self._scale_mask_centered(fog_mask, mode_sc) if abs(mode_sc - 1.0) >= 0.02 else fog_mask
             margin = 64.0
-            self.pos_x = max(margin, min(self.canvas_size - margin, self.pos_x + shift_x))
-            self.pos_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
-            self._paste_mask_at(w_scaled, self.pos_x, self.pos_y, allow_decay=False)
-            self._paste_fog_mask_at(f_scaled, self.pos_x, self.pos_y, allow_decay=False)
-            if can_paste_corner_mosaic:
-                self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-            elif is_tab and (abs(shift_x) > 0.0 or abs(shift_y) > 0.0):
-                # Tab 어시스트는 정합 성공 시에만 빈 곳(priority==0) 채움
-                self._paste_tab_assist_mosaic_at(w_scaled, f_scaled, self.pos_x, self.pos_y)
-            self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=aligned_mask)
-            self._prev_f32, _ = self._make_corr_f32(aligned_mask)
-            self._prev_is_tab = is_tab
-            self._maybe_auto_save()
-            return (shift_x, shift_y)
+            est_x = max(margin, min(self.canvas_size - margin, self.pos_x + shift_x))
+            est_y = max(margin, min(self.canvas_size - margin, self.pos_y + shift_y))
+            cdx, cdy, cscore = self._align_to_canvas(aligned_mask, est_x, est_y, search_r=8)
+            if cscore >= 0.25 or abs(shift_x) > 0.0 or abs(shift_y) > 0.0:
+                if cscore >= 0.25:
+                    est_x = float(round(max(margin, min(self.canvas_size - margin, est_x + cdx))))
+                    est_y = float(round(max(margin, min(self.canvas_size - margin, est_y + cdy))))
+                actual_dx = est_x - self.pos_x
+                actual_dy = est_y - self.pos_y
+                self.pos_x = est_x
+                self.pos_y = est_y
+                self._lost_streak = 0
+                self.needs_tab_recalibration = False
+                if is_tab:
+                    self.last_tab_recalibrated_ts = time.monotonic()
+                self._paste_mask_at(w_scaled, self.pos_x, self.pos_y, allow_decay=False)
+                self._paste_fog_mask_at(f_scaled, self.pos_x, self.pos_y, allow_decay=False)
+                if can_paste_corner_mosaic:
+                    self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                elif is_tab:
+                    # Tab 어시스트는 빈 곳(priority==0)만 얇은 연보라 벽 + 하늘색 안개선으로 채움
+                    self._paste_tab_assist_mosaic_at(w_scaled, f_scaled, self.pos_x, self.pos_y)
+                self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=aligned_mask)
+                self._update_landmarks()
+                self._prev_f32, _ = self._make_corr_f32(aligned_mask)
+                self._prev_is_tab = is_tab
+                self._maybe_auto_save()
+                return (actual_dx, actual_dy)
 
         # 학습된 모드별 월드 축척이 있으면 일관 적용
         mode_sc = self._mode_scale.get(is_tab, 1.0)
@@ -2500,40 +2540,13 @@ class MinimapStitcher:
             self._maybe_auto_save()
             return (0.0, 0.0)
 
-        # 1순위 (코너 미니맵): (a) 맵 가장자리 카메라 0px 잠금 -> (b) 관성 예측(±18px) -> ±36px -> ±64px 정밀 잠금!
+        # 1순위 (코너 미니맵): 깔끔한 1:1 정수 잠금 (±28px -> 실패 시 ±64px 대시/탈출사격 대응)
+        # (Tab 896x560 고해상도 프레임은 아래 1/2 축소 phaseCorrelate + _align_to_canvas 0px 정수 잠금으로 ~12ms 고속 처리)
         if not is_tab:
             loc_mask = wall_mask if int((wall_mask > 0).sum()) >= 25 else mask
-            loc: Optional[Tuple[float, float, float]] = None
-
-            # (a) 맵 가장자리(주황 ×가 중심에서 >4px 벗어남): 카메라가 고정된 상태이므로 0px 겹침이 충분하면 카메라 흔들림 0px 잠금!
-            if math.hypot(self.player_offset_x, self.player_offset_y) > 4.0:
-                edge_score = self._score_at_exact_pos(loc_mask, self.pos_x, self.pos_y)
-                if edge_score >= 0.45:
-                    loc = (float(self.pos_x), float(self.pos_y), float(edge_score))
-
-            # (b) 이동 속도·방향 관성 예측(±18px) -> ±36px -> ±64px 순차 탐색 + 정반대 저신뢰 튐 기각
-            # 좁은 반경에서 고신뢰(>=0.55)로 잠기면 즉시 채택하고, 저신뢰(<0.55)이면 넓은 반경(대시/탈출사격)과 점수 비교!
+            loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=28)
             if loc is None:
-                pred_x = self.pos_x + self._vel_x
-                pred_y = self.pos_y + self._vel_y
-                best_cand: Optional[Tuple[float, float, float]] = None
-                for est_xy, sr, early_accept in (
-                    ((pred_x, pred_y), 18, 0.55),
-                    ((self.pos_x, self.pos_y), 36, 0.62),
-                    ((self.pos_x, self.pos_y), 64, 0.0),
-                ):
-                    cand = self._localize_near_pos(loc_mask, est_xy[0], est_xy[1], search_r=sr)
-                    if cand is None:
-                        continue
-                    cdx = cand[0] - self.pos_x
-                    cdy = cand[1] - self.pos_y
-                    if self._is_velocity_jump_rejected(cdx, cdy, cand[2]):
-                        continue
-                    if best_cand is None or cand[2] >= best_cand[2] + 0.08:
-                        best_cand = cand
-                    if early_accept > 0.0 and best_cand[2] >= early_accept:
-                        break
-                loc = best_cand
+                loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=64)
 
             if loc is not None:
                 new_x, new_y, _score = loc
@@ -2541,13 +2554,6 @@ class MinimapStitcher:
                 actual_dy = new_y - self.pos_y
                 self.pos_x = new_x
                 self.pos_y = new_y
-                # 관성 속도 EMA 갱신
-                if math.hypot(actual_dx, actual_dy) >= 0.5:
-                    self._vel_x = 0.5 * self._vel_x + 0.5 * actual_dx
-                    self._vel_y = 0.5 * self._vel_y + 0.5 * actual_dy
-                else:
-                    self._vel_x *= 0.3
-                    self._vel_y *= 0.3
                 self._lost_streak = 0
                 self.needs_tab_recalibration = False
                 self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=False)
