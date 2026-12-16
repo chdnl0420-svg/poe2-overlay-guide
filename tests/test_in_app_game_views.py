@@ -828,7 +828,7 @@ class TestInAppGameViews(unittest.TestCase):
         steps_txt = "\n".join(g_vows["steps"])
         self.assertIn("케스", steps_txt)
         self.assertIn("뼈 구덩이", steps_txt)
-        self.assertIn("거인의 계곡", steps_txt)
+        self.assertIn("거신의 계곡", steps_txt)
         self.assertIn("마나", steps_txt)
         self.assertIn("15%", steps_txt)
 
@@ -1136,7 +1136,7 @@ class TestInAppGameViews(unittest.TestCase):
         self.assertEqual(g_ocr["canonical_title"], "고대의 맹세")
         fsteps = g_ocr["flow_steps"]
         self.assertEqual(len(fsteps), 4)
-        self.assertEqual([s["zone"] for s in fsteps], ["케스", "뼈 구덩이", "거인의 계곡", "보상 선택"])
+        self.assertEqual([s["zone"] for s in fsteps], ["케스", "뼈 구덩이", "거신의 계곡", "보상 선택"])
         self.assertIn("🔗", g_ocr.get("linked_quests", ""))
         self.assertIn("플라스크 마나 회복 +15%", g_ocr.get("action_now", ""))
 
@@ -1171,7 +1171,7 @@ class TestInAppGameViews(unittest.TestCase):
             self.assertGreaterEqual(qg.quest_mini_flows[0].minimumHeight(), 124)
             card_texts = "\n".join(lbl.text() for lbl in qg.quest_cards[0].findChildren(QtWidgets.QLabel))
             self.assertIn("🔗", card_texts)
-            self.assertIn("거인의 계곡", card_texts)
+            self.assertIn("거신의 계곡", card_texts)
             self.assertIn("고대 제단", card_texts)
             self.assertIn("플라스크 마나 회복 +15%", card_texts)
         finally:
@@ -1222,6 +1222,54 @@ class TestInAppGameViews(unittest.TestCase):
                 win._quitting = True
                 win.close()
                 self._app.processEvents()
+
+    def test_v1095_official_support_gems_no_incompatible_aura_supports_and_titan_valley_spelling(self) -> None:
+        """Lv.14/Lv.29 스킬 링크에서 장착 불가 보조 젬(오라 효율 I 등)이 0건이고 공식 보조젬·툴팁·'거신의 계곡' 표기가 정확해야 함."""
+        from gem_cutting_overlay import get_skill_links_guide
+        from in_app_game_views import _ACT_QUEST_FLOW_GRAPHS, build_gem_tooltip, lookup_quest_guide
+
+        for lv in (14, 29):
+            rows_by_skill = {
+                str(r["skill"]).split("(")[0].strip(): list(r.get("supports") or [])
+                for r in get_skill_links_guide(lv)["rows"]
+            }
+            # 1) 바람의 무희: 효율 I 금지, 고정·힘줄 절단·눈부신 효력 포함
+            wd_sups = rows_by_skill["바람의 무희"]
+            self.assertFalse(any("효율" in s for s in wd_sups), f"Lv.{lv} 바람의 무희에 장착 불가 '효율' 잔존: {wd_sups}")
+            for req in ("고정", "힘줄 절단", "눈부신 효력"):
+                self.assertTrue(any(req in s for s in wd_sups), f"Lv.{lv} 바람의 무희에 '{req}' 누락: {wd_sups}")
+
+            # 2) 얼음의 전령: 범위 집중 금지, 범위 확대 I 포함
+            hoi_sups = rows_by_skill["얼음의 전령"]
+            self.assertFalse(any("범위 집중" in s for s in hoi_sups), f"Lv.{lv} 얼음의 전령에 '범위 집중' 잔존: {hoi_sups}")
+            self.assertTrue(any("범위 확대 I" in s for s in hoi_sups), f"Lv.{lv} 얼음의 전령에 '범위 확대 I' 누락: {hoi_sups}")
+
+        # 3) Lv.29 전투 격분 & 연발 사격 검증
+        rows_29 = {
+            str(r["skill"]).split("(")[0].strip(): list(r.get("supports") or [])
+            for r in get_skill_links_guide(29)["rows"]
+        }
+        cf_sups = rows_29["전투 격분"]
+        self.assertFalse(any("효율" in s for s in cf_sups), f"전투 격분에 장착 불가 '효율' 잔존: {cf_sups}")
+        self.assertTrue(any("넘치는 충전 I" in s for s in cf_sups), f"전투 격분에 '넘치는 충전 I' 누락: {cf_sups}")
+
+        br_sups = rows_29["연발 사격"]
+        self.assertFalse(any("모래시계" in s for s in br_sups), f"연발 사격에 '모래시계' 잔존: {br_sups}")
+        self.assertTrue(any("재사용 대기시간 회복 I" in s for s in br_sups), f"연발 사격에 '재사용 대기시간 회복 I' 누락: {br_sups}")
+
+        # 4) 신규 공식 보조 젬 8종 툴팁 모두 등록·비어있지 않음 검증
+        for gname in ("고정", "힘줄 절단", "눈부신 효력", "넘치는 충전 I", "범위 확대 I", "재사용 대기시간 회복 I", "식인 I", "명상 I"):
+            tip = build_gem_tooltip(gname, role="보조 젬")
+            self.assertIn(gname, tip)
+            self.assertNotIn("현재 레벨 구간에 맞춰", tip, f"'{gname}'이 _GEM_TOOLTIP_DB에 미등록됨: {tip}")
+
+        # 5) 액트2 공식 구역명 '거신의 계곡' 통일 검증
+        vows = lookup_quest_guide("고대의 맹세", "유물", "거신의 계곡")
+        self.assertIn("거신의 계곡", vows["action_now"])
+        self.assertTrue(any("거신의 계곡" in s for s in vows["steps"]))
+        act2_zones = [s["zone"] for s in _ACT_QUEST_FLOW_GRAPHS[2]["steps"]]
+        self.assertIn("거신의 계곡", act2_zones)
+        self.assertNotIn("거인의 계곡", act2_zones)
 
 
 if __name__ == "__main__":

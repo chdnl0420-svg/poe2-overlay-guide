@@ -629,7 +629,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "바람의 무희(Lv.14)",
                     "role": "오라",
-                    "supports": ["효율 I(Lv.14)"],
+                    "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
             ],
@@ -661,13 +661,13 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "얼음의 전령(Lv.14)",
                     "role": "오라",
-                    "supports": ["냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
+                    "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "바람의 무희(Lv.14)",
                     "role": "오라",
-                    "supports": ["효율 I(Lv.14)"],
+                    "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
                 {
@@ -711,25 +711,25 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 {
                     "skill": "연발 사격(Lv.14)",
                     "role": "보스",
-                    "supports": ["모래시계(Lv.1)", "효율 I(Lv.14)"],
+                    "supports": ["재사용 대기시간 회복 I(Lv.14)", "효율 I(Lv.14)"],
                     "color": "#A78BFA",
                 },
                 {
                     "skill": "얼음의 전령(Lv.14)",
                     "role": "오라",
-                    "supports": ["살을 에는 서리 I(Lv.14)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
+                    "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "바람의 무희(Lv.14)",
                     "role": "오라",
-                    "supports": ["효율 I(Lv.14)"],
+                    "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
                 {
                     "skill": "전투 격분(Lv.26)",
                     "role": "오라",
-                    "supports": ["효율 I(Lv.14)"],
+                    "supports": ["넘치는 충전 I(Lv.14)"],
                     "color": "#FCD34D",
                 },
                 {
@@ -766,13 +766,13 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             {
                 "skill": "연발 사격(Lv.14)",
                 "role": "보스",
-                "supports": ["모래시계(Lv.1)", "효율 I(Lv.14)"],
+                "supports": ["재사용 대기시간 회복 I(Lv.14)", "효율 I(Lv.14)"],
                 "color": "#A78BFA",
             },
             {
                 "skill": "얼음의 전령(Lv.14)",
                 "role": "오라",
-                "supports": ["살을 에는 서리 I(Lv.31)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)", "효율 I(Lv.14)"],
+                "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)", "냉기 조율(Lv.1)"],
                 "color": "#75FFD6",
             },
             {
@@ -784,7 +784,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             {
                 "skill": "바람의 무희(Lv.14)",
                 "role": "오라",
-                "supports": ["효율 I(Lv.14)"],
+                "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                 "color": "#6EE7B7",
             },
         ],
