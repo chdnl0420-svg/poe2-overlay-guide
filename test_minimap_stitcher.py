@@ -1741,6 +1741,92 @@ class TestMinimapStitcher(unittest.TestCase):
         lavender = (rendered[:, :, 0] >= 180) & (rendered[:, :, 2] >= 160) & (rendered[:, :, 1] >= 140)
         self.assertGreater(int(lavender.sum()), 200)
 
+    def test_tab_zone_text_never_falls_back_to_corner_even_with_low_center_px_and_blocks_corner_patch(self) -> None:
+        """Tab 우상단 노란 구역 정보 텍스트가 있으면 중앙 벽이 0px이어도 절대 is_tab=False로 폴백하지 않고 코너 패치도 차단해야 함."""
+        from pathlib import Path
+        from minimap_stitcher import TAB_MASK_SIZE, extract_corner_minimap_patch, extract_map_wall_and_fog_masks
+
+        h, w = 1080, 1920
+        frame = np.full((h, w, 3), (20, 20, 25), dtype=np.uint8)
+        for row_i in range(4):
+            y_txt = int(h * (0.045 + row_i * 0.032))
+            cv2.line(frame, (int(w * 0.84), y_txt), (int(w * 0.97), y_txt), (45, 200, 235), 2)
+            cv2.line(frame, (int(w * 0.85), y_txt + 4), (int(w * 0.96), y_txt + 4), (45, 200, 235), 2)
+
+        wm, fm, is_tab = extract_map_wall_and_fog_masks(frame)
+        self.assertTrue(is_tab, "has_tab_zone_text=True인데 center_px 부족 시 is_tab=False로 폴백됨")
+        self.assertEqual(wm.shape, (TAB_MASK_SIZE[1], TAB_MASK_SIZE[0]))
+        self.assertEqual(fm.shape, (TAB_MASK_SIZE[1], TAB_MASK_SIZE[0]))
+
+        patch_bgr, content = extract_corner_minimap_patch(frame)
+        self.assertIsNone(patch_bgr, "Tab 구역 텍스트 화면에서 extract_corner_minimap_patch가 (None, None)을 반환해야 함")
+        self.assertIsNone(content)
+
+        # 실제 전체화면 Tab 스샷(media_1797389521531_03ef2676.jpg)에서도 코너 패치 차단 확인
+        shot_tab_full = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797389521531_03ef2676.jpg"
+        )
+        if shot_tab_full.is_file():
+            img_tf = cv2.imread(str(shot_tab_full))
+            if img_tf is not None:
+                _wt, _ft, is_tab_tf = extract_map_wall_and_fog_masks(img_tf)
+                self.assertTrue(is_tab_tf)
+                p_tf, c_tf = extract_corner_minimap_patch(img_tf)
+                self.assertIsNone(p_tf)
+                self.assertIsNone(c_tf)
+
+    def test_act2_red_sand_tab_wall_extraction_and_live_tab_decay(self) -> None:
+        """액트2 붉은/분홍 사막 위 Tab 벽선(sand_wall) 추출 + 걷힌 Tab 안개선 자동 정리(allow_decay=True) 검증."""
+        from pathlib import Path
+        from minimap_stitcher import extract_corner_minimap_patch, extract_map_wall_and_fog_masks
+
+        # 1) 실제 액트2 사막 Tab 스샷 검증
+        shot_sand = Path(
+            r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\.user_uploaded\media_1797396149112_2a8e299b.jpg"
+        )
+        if shot_sand.is_file():
+            img_s = cv2.imread(str(shot_sand))
+            if img_s is not None:
+                ws, _fs, is_tab_s = extract_map_wall_and_fog_masks(img_s)
+                self.assertTrue(is_tab_s, "액트2 사막 Tab 스샷이 is_tab=True로 판별되어야 함")
+                self.assertGreaterEqual(int((ws > 0).sum()), 300, f"붉은 사막 위 Tab 벽선 추출 부족: {int((ws > 0).sum())}px")
+
+        # 2) 합성 분홍/붉은 사막 배경 위 반투명 분홍-보라 벽선(H~145, B < R) 추출 검증
+        h, w = 720, 1280
+        sand = np.full((h, w, 3), (115, 118, 168), dtype=np.uint8)
+        for row_i in range(4):
+            y_txt = int(h * (0.045 + row_i * 0.032))
+            cv2.line(sand, (int(w * 0.84), y_txt), (int(w * 0.97), y_txt), (45, 200, 235), 2)
+            cv2.line(sand, (int(w * 0.85), y_txt + 4), (int(w * 0.96), y_txt + 4), (45, 200, 235), 2)
+        # 분홍-보라 반투명 벽선: BGR=(148, 126, 166) -> H≈144, B<R이지만 db=+33, dr=-2, dg=+8 -> db-dr=+35
+        cv2.line(sand, (260, 200), (760, 200), (148, 126, 166), 3)
+        cv2.line(sand, (260, 200), (260, 500), (148, 126, 166), 3)
+        wm_s, _fm_s, is_tab_syn = extract_map_wall_and_fog_masks(sand)
+        self.assertTrue(is_tab_syn)
+        self.assertGreater(int((wm_s > 0).sum()), 120, "붉은 사막 위 분홍-보라 벽선(sand_wall)이 추출되어야 함")
+
+        # 3) _paste_tab_assist_mosaic_at(allow_decay=True): 코너 원본(priority==2)은 보존하고 걷힌 Tab 안개(priority==1)는 소거
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        w_m = np.zeros((384, 384), dtype=np.uint8)
+        f_m = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(f_m, (80, 120), (240, 120), 255, 4)
+        st._paste_tab_assist_mosaic_at(w_m, f_m, float(cx), float(cy), allow_decay=True)
+        # 코너 원본 보호 픽셀 설정
+        st.mosaic_bgr[cy - 10 : cy + 10, cx - 10 : cx + 10] = (99, 88, 77)
+        st.mosaic_priority[cy - 10 : cy + 10, cx - 10 : cx + 10] = 2
+        self.assertGreater(int((st.mosaic_priority == 1).sum()), 100)
+
+        # 다음 프레임에서 안개가 걷힘(f_m=0) + 벽 추가 -> 이전 priority==1 안개는 0으로 정리, priority==2는 불변
+        w_m2 = np.zeros((384, 384), dtype=np.uint8)
+        f_m2 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(w_m2, (80, 220), (240, 220), 255, 4)
+        st._paste_tab_assist_mosaic_at(w_m2, f_m2, float(cx), float(cy), allow_decay=True)
+        # 옛 안개 라인(y=cy-72)이 정리되었는지 확인
+        old_fog_row = st.mosaic_priority[cy - 74 : cy - 70, cx - 100 : cx + 40]
+        self.assertEqual(int((old_fog_row == 1).sum()), 0, "걷힌 Tab 안개선이 allow_decay=True로 정리되지 않음")
+        self.assertTrue(np.all(st.mosaic_priority[cy - 10 : cy + 10, cx - 10 : cx + 10] == 2))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

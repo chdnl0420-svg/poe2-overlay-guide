@@ -236,6 +236,8 @@ JEV_REASON_KO_MAP: Dict[str, str] = {
 POE2_TOWN_ZONES: Tuple[str, ...] = (
     "클리어펠 야영지",
     "clearfell encampment",
+    "아르듀라 카라반",
+    "아르듀라 대상",
     "아르두라 카라반",
     "아르두라 대상",
     "ardura caravan",

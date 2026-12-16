@@ -997,6 +997,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 btn.setProperty("selected", "true" if i == index else "false")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
+            if index == 2 and hasattr(self, "in_app_passive_tree"):
+                self.in_app_passive_tree.focus_next_node()
 
     def _return_to_dashboard_if_auto_switched(self, expected_keys: Tuple[str, ...] = ("P", "I")) -> None:
         """P/I 단축키로 자동 전환된 탭이 열려 있었을 때만 대시보드(0)로 자동 복귀합니다."""

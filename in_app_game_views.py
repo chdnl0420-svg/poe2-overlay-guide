@@ -275,6 +275,7 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         self._last_pos: QtCore.QPointF = QtCore.QPointF()
         self._hovered_id: Optional[str] = None
         self._hover_pos: QtCore.QPointF = QtCore.QPointF()
+        self._focused_node_id: Optional[str] = None
 
         _TreeSpriteAtlas.ensure_loaded()
 
@@ -336,15 +337,16 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         """POE2 전체 수천 개 패시브 트리가 한눈에 보이도록 카메라를 축소합니다."""
         self._fit_node_subset(self.nodes_dict.keys(), min_zoom=0.012, max_zoom=0.08)
 
-    def focus_node(self, node_id: str) -> None:
+    def focus_node(self, node_id: str, min_zoom: float = 0.22) -> None:
         nd = self.nodes_dict.get(node_id)
         if not nd:
             return
         wx = float(nd.get("x", 0.0))
         wy = float(nd.get("y", 0.0))
-        self.zoom = max(self.zoom, 0.16)
+        self.zoom = max(self.zoom, float(min_zoom))
         self.pan_x = -(wx - self._origin_x) * self.zoom
         self.pan_y = -(wy - self._origin_y) * self.zoom
+        self._focused_node_id = str(node_id)
         self.update()
 
     def _node_world_radius(self, kind: str) -> float:
@@ -592,6 +594,13 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr + 6.0, r_scr + 6.0)
 
+            if self._focused_node_id and nid == self._focused_node_id:
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                painter.setPen(QtGui.QPen(QtGui.QColor("#22D3EE"), 3.2))
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr + 9.0, r_scr + 9.0)
+                painter.setPen(QtGui.QPen(QtGui.QColor("#FDE047"), 2.2))
+                painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr + 4.5, r_scr + 4.5)
+
             if not detailed:
                 # 전체 트리 광역 조망(60fps 경량 모드)
                 if is_alloc:
@@ -759,6 +768,10 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self.txt_search.textChanged.connect(self.search_nodes)
         bar.addWidget(self.txt_search)
 
+        self.btn_focus_next = QtWidgets.QPushButton("🎯 다음 노드(1번)")
+        self.btn_focus_next.clicked.connect(self.focus_next_node)
+        bar.addWidget(self.btn_focus_next)
+
         self.btn_fit = QtWidgets.QPushButton("🎯 추천 경로 맞춤")
         self.btn_fit.clicked.connect(self.fit_to_tree)
         bar.addWidget(self.btn_fit)
@@ -784,6 +797,23 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         lay.addWidget(legend)
 
         self._load_default_layout()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self.focus_next_node)
+
+    def focus_next_node(self, zoom: float = 0.22) -> Optional[str]:
+        """지금 찍어야 할 1번 추천 노드(없으면 리스펙 노드 -> 시작점)로 확대 포커싱합니다."""
+        target_id: Optional[str] = None
+        if self.canvas.unallocated_order:
+            target_id = min(self.canvas.unallocated_order.items(), key=lambda kv: kv[1])[0]
+        elif self.canvas.remove_ids:
+            target_id = sorted(self.canvas.remove_ids)[0]
+        elif self.canvas.origin_id in self.canvas.nodes_dict:
+            target_id = self.canvas.origin_id
+        if target_id:
+            self.canvas.focus_node(target_id, min_zoom=zoom)
+        return target_id
 
     @property
     def nodes_dict(self) -> Dict[str, Dict[str, Any]]:

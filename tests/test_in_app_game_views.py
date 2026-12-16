@@ -620,6 +620,47 @@ class TestInAppGameViews(unittest.TestCase):
                 win3.close()
                 self._app.processEvents()
 
+    def test_passive_tab_focuses_next_unallocated_node_1_with_zoom_and_toolbar_button(self) -> None:
+        """패시브 추천 탭 진입 및 focus_next_node 호출 시 1번 추천 노드로 zoom>=0.22 확대 포커싱 및 툴바 버튼 존재 검증."""
+        from in_app_game_views import InAppPassiveTreeWidget
+        from overlay_ui import Poe2OverlayWindow
+
+        w = InAppPassiveTreeWidget()
+        try:
+            w.resize(860, 560)
+            w.set_build_state(level=15, allocated_ids=set())
+            self.assertTrue(hasattr(w, "btn_focus_next"), "툴바에 '🎯 다음 노드(1번)' 버튼이 있어야 함")
+            self.assertTrue(hasattr(w, "focus_next_node"), "InAppPassiveTreeWidget.focus_next_node 메서드가 있어야 함")
+
+            expected_first = min(w.unallocated_order.items(), key=lambda kv: kv[1])[0]
+            focused = w.focus_next_node()
+            self.assertEqual(focused, expected_first)
+            self.assertGreaterEqual(w.canvas.zoom, 0.22)
+            self.assertEqual(getattr(w.canvas, "_focused_node_id", None), expected_first)
+
+            nd = w.nodes_dict[expected_first]
+            exp_pan_x = -(float(nd["x"]) - w.canvas._origin_x) * w.canvas.zoom
+            exp_pan_y = -(float(nd["y"]) - w.canvas._origin_y) * w.canvas.zoom
+            self.assertAlmostEqual(w.canvas.pan_x, exp_pan_x, delta=1.0)
+            self.assertAlmostEqual(w.canvas.pan_y, exp_pan_y, delta=1.0)
+        finally:
+            w.close()
+            self._app.processEvents()
+
+        # overlay_ui.switch_page(2)로 패시브 추천 탭 전환 시 자동 1번 노드 확대 포커싱 검증
+        with patch("overlay_ui.save_user_state"):
+            win = Poe2OverlayWindow()
+            try:
+                win.in_app_passive_tree.canvas.zoom = 0.05
+                win.switch_page(2, manual=True)
+                self._app.processEvents()
+                self.assertGreaterEqual(win.in_app_passive_tree.canvas.zoom, 0.22)
+                self.assertIsNotNone(getattr(win.in_app_passive_tree.canvas, "_focused_node_id", None))
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

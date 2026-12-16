@@ -1438,6 +1438,13 @@ class TestAiDirectionGuide(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_ardura_caravan_korean_spelling_variants_recognized_as_town(self) -> None:
+        """액트2 마을 표기 '아르듀라 카라반'·'아르듀라 대상' 및 기존 '아르두라' 변형 모두 마을로 판정되어야 함."""
+        from ai_direction_guide import is_town_zone
+
+        for name in ("아르듀라 카라반", "아르듀라 대상", "아르두라 카라반", "아르두라 대상"):
+            self.assertTrue(is_town_zone(name), f"{name}이 마을(is_town_zone=True)로 판정되지 않음")
+
 
 if __name__ == "__main__":
     unittest.main()

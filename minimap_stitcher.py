@@ -163,6 +163,51 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
         np.uint8(0),
     )
 
+    # 2-b) 액트2 붉은/분홍 사막 위 반투명 연보라 전체맵 벽선(H 130~172, B<R) 지역 파랑 대비 융기 추출
+    b_f = crop_bgr[:, :, 0].astype(np.float32)
+    g_f = crop_bgr[:, :, 1].astype(np.float32)
+    r_f = crop_bgr[:, :, 2].astype(np.float32)
+    if max(gh, gw) > 400:
+        sw_s, sh_s = max(16, gw // 2), max(16, gh // 2)
+        bg_b = cv2.resize(
+            cv2.GaussianBlur(cv2.resize(b_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
+            (gw, gh),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        bg_g = cv2.resize(
+            cv2.GaussianBlur(cv2.resize(g_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
+            (gw, gh),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        bg_r = cv2.resize(
+            cv2.GaussianBlur(cv2.resize(r_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
+            (gw, gh),
+            interpolation=cv2.INTER_LINEAR,
+        )
+    else:
+        bg_b = cv2.GaussianBlur(b_f, (15, 15), 0)
+        bg_g = cv2.GaussianBlur(g_f, (15, 15), 0)
+        bg_r = cv2.GaussianBlur(r_f, (15, 15), 0)
+    db = b_f - bg_b
+    dg = g_f - bg_g
+    dr = r_f - bg_r
+    sand_wall = np.where(
+        (h >= 130)
+        & (h <= 172)
+        & (s >= 20)
+        & (s <= 155)
+        & (v >= 95)
+        & ((b - g) >= 8)
+        & (db >= 11.0)
+        & ((db - dr) >= 10.0)
+        & ((db - dg) >= 5.0)
+        & (~blue_glow_halo)
+        & (fog_raw == 0),
+        np.uint8(255),
+        np.uint8(0),
+    )
+    wall_raw = cv2.bitwise_or(wall_raw, sand_wall)
+
     combined_raw = cv2.bitwise_or(wall_raw, fog_raw)
     thin = _filter_thin_map_lines(combined_raw)
     fog_thin = cv2.morphologyEx(cv2.bitwise_and(thin, fog_raw), cv2.MORPH_CLOSE, _SMALL_CLOSE_KERNEL)
@@ -220,6 +265,29 @@ def _filter_long_fog_arcs(
     return cv2.bitwise_and(fog_mask, out)
 
 
+def _has_tab_zone_text(bgr: Optional[np.ndarray]) -> bool:
+    """Tab 전체 지도 전용 우측 상단 노란/황금색 구역 정보 텍스트(구역명·몬스터 레벨·리그·서버) 존재 여부를 판정합니다."""
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+        return False
+    h, w = bgr.shape[:2]
+    if w < 100 or h < 100:
+        return False
+    tr_y0, tr_y1 = int(h * 0.03), int(h * 0.19)
+    tr_x0, tr_x1 = int(w * 0.82), int(w * 0.99)
+    if tr_y1 <= tr_y0 + 8 or tr_x1 <= tr_x0 + 8:
+        return False
+    tr_hsv = cv2.cvtColor(bgr[tr_y0:tr_y1, tr_x0:tr_x1], cv2.COLOR_BGR2HSV)
+    tr_yellow = (
+        (tr_hsv[:, :, 0] >= 12)
+        & (tr_hsv[:, :, 0] <= 34)
+        & (tr_hsv[:, :, 1] >= 85)
+        & (tr_hsv[:, :, 2] >= 115)
+    )
+    tr_yellow_px = int(tr_yellow.sum())
+    tr_row_hits = int((tr_yellow.sum(axis=1) >= 4).sum())
+    return (tr_yellow_px >= 60) and (tr_row_hits >= 6)
+
+
 def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, bool]:
     """POE2 화면에서 (연보라 벽선 wall_mask, 하늘색 안개선 fog_mask, is_tab_map)을 분리 추출합니다."""
     empty_corner = np.zeros((CORNER_MASK_SIZE[1], CORNER_MASK_SIZE[0]), dtype=np.uint8)
@@ -230,22 +298,8 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     if w < 100 or h < 100:
         return empty_corner, empty_corner.copy(), False
 
-    # 0) Tab 전체 지도 전용 우측 상단 노란/황금색 구역 정보 텍스트(구역명·몬스터 레벨·리그·서버) 감지
-    # POE2에서 코너 미니맵이 켜져 있을 때는 그 자리가 어두운 미니맵 박스이므로 다중 행 노란 텍스트가 존재하지 않습니다.
-    tr_y0, tr_y1 = int(h * 0.03), int(h * 0.19)
-    tr_x0, tr_x1 = int(w * 0.82), int(w * 0.99)
-    has_tab_zone_text = False
-    if tr_y1 > tr_y0 + 8 and tr_x1 > tr_x0 + 8:
-        tr_hsv = cv2.cvtColor(bgr[tr_y0:tr_y1, tr_x0:tr_x1], cv2.COLOR_BGR2HSV)
-        tr_yellow = (
-            (tr_hsv[:, :, 0] >= 12)
-            & (tr_hsv[:, :, 0] <= 34)
-            & (tr_hsv[:, :, 1] >= 85)
-            & (tr_hsv[:, :, 2] >= 115)
-        )
-        tr_yellow_px = int(tr_yellow.sum())
-        tr_row_hits = int((tr_yellow.sum(axis=1) >= 4).sum())
-        has_tab_zone_text = (tr_yellow_px >= 60) and (tr_row_hits >= 6)
+    # 0) Tab 전체 지도 전용 우측 상단 노란/황금색 구역 정보 텍스트 감지
+    has_tab_zone_text = _has_tab_zone_text(bgr)
 
     # 1) 우측 상단 코너 미니맵 최우선 추출 (단, Tab 구역 정보 텍스트가 감지되면 코너 오탐 0% 차단!)
     mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
@@ -295,7 +349,7 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     center_px = int((tab_check > 0).sum())
     min_tab_px = max(120, int(center_combined.size * 0.0008))
 
-    if center_px >= min_tab_px:
+    if center_px >= min_tab_px or (has_tab_zone_text and center_px >= 40):
         w_res = _resize_and_denoise_mask(wall_raw, TAB_MASK_SIZE)
         f_res = _filter_long_fog_arcs(_resize_and_denoise_mask(fog_raw, TAB_MASK_SIZE))
         res_right_cut = int(w_res.shape[1] * 0.78)
@@ -304,6 +358,11 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
         f_res[:res_right_y, res_right_cut:] = 0
         w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
         return w_res, f_res, True
+
+    # Tab 구역 정보 텍스트가 감지되었으면 절대 코너 미니맵(is_tab=False)으로 폴백하지 않음!
+    if has_tab_zone_text:
+        empty_tab = np.zeros((TAB_MASK_SIZE[1], TAB_MASK_SIZE[0]), dtype=np.uint8)
+        return empty_tab, empty_tab.copy(), True
 
     return w_corner, f_corner, False
 
@@ -387,6 +446,9 @@ def extract_corner_minimap_patch(bgr: Optional[np.ndarray]) -> Tuple[Optional[np
         return None, None
     h, w = bgr.shape[:2]
     if w < 100 or h < 100:
+        return None, None
+    # 이중 안전가드: Tab 전체 지도 우상단 구역 정보 텍스트가 감지되면 코너 미니맵 패치 추출 즉시 차단
+    if _has_tab_zone_text(bgr):
         return None, None
 
     mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
@@ -2256,8 +2318,9 @@ class MinimapStitcher:
         fog_mask: np.ndarray,
         cx: float,
         cy: float,
+        allow_decay: bool = True,
     ) -> None:
-        """2순위 어시스트: Tab 전체 지도는 코너 미니맵으로 채워지지 않은 빈 곳(priority==0)만 보조 채움(priority=1)합니다."""
+        """2순위 어시스트: Tab 전체 지도는 코너 미니맵 원본(priority==2)을 보존하면서 나머지 영역을 실시간 갱신합니다."""
         mh, mw = wall_mask.shape[:2]
         x0 = int(round(cx - mw * 0.5))
         y0 = int(round(cy - mh * 0.5))
@@ -2276,13 +2339,19 @@ class MinimapStitcher:
         bgr_roi = self.mosaic_bgr[dst_y0:dst_y1, dst_x0:dst_x1]
         prio_roi = self.mosaic_priority[dst_y0:dst_y1, dst_x0:dst_x1]
 
-        # 절대 priority == 2(코너 미니맵 원본)를 덮어쓰지 않고, 빈 곳(priority == 0)에만 채움!
-        empty = prio_roi == 0
-        fill_wall = empty & w_patch
+        # 절대 priority == 2(코너 미니맵 원본)를 덮어쓰지 않음!
+        if allow_decay:
+            stale = (prio_roi == 1) & (~w_patch) & (~f_patch)
+            if np.any(stale):
+                bgr_roi[stale] = (0, 0, 0)
+                prio_roi[stale] = 0
+
+        non_corner = prio_roi != 2
+        fill_wall = non_corner & w_patch
         if np.any(fill_wall):
             bgr_roi[fill_wall] = (215, 175, 190)  # 연보라 벽선
             prio_roi[fill_wall] = 1
-        fill_fog = (prio_roi == 0) & f_patch
+        fill_fog = non_corner & f_patch & (~w_patch)
         if np.any(fill_fog):
             bgr_roi[fill_fog] = (240, 200, 75)  # 밝은 하늘색 안개선
             prio_roi[fill_fog] = 1
@@ -2700,6 +2769,9 @@ class MinimapStitcher:
                 self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
                 if can_paste_corner_mosaic:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                elif is_tab:
+                    self.last_tab_recalibrated_ts = time.monotonic()
+                    self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y, allow_decay=False)
                 self._prev_f32 = curr_f32
                 self._lost_streak = 0
                 self.needs_tab_recalibration = False
@@ -2713,11 +2785,12 @@ class MinimapStitcher:
         self._lost_streak = 0
         self.needs_tab_recalibration = False
         if dist < 0.5:
-            self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=(is_tab and response >= 0.25))
+            self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=is_tab)
             self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
             if can_paste_corner_mosaic:
                 self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-            elif is_tab and response >= 0.25:
+            elif is_tab:
+                self.last_tab_recalibrated_ts = time.monotonic()
                 self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
             self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
             self._prev_f32 = curr_f32
