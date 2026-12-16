@@ -447,22 +447,36 @@ class TestInAppGameViews(unittest.TestCase):
         self.assertEqual(q_r["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"], 17)
         self.assertEqual(q_r["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "rare")
 
-        # 3) 슬롯 클릭 시 on_open_trade_url 콜백 1회 호출 + 툴팁 검증
+        # 3) 슬롯 클릭 시 비동기 resolve_slot_trade_url -> on_open_trade_url 콜백 1회 호출 + 툴팁 검증
+        import time
+
         opened_urls = []
         w = InAppEquipmentPaperdollWidget(on_open_trade_url=lambda u: opened_urls.append(u))
         try:
-            w.update_gear(level=17, equipped_items={})
-            self.assertIn("거래소", w.slot_widgets["bow"].toolTip())
-            w.slot_widgets["bow"].click()
-            self.assertEqual(len(opened_urls), 1)
-            self.assertTrue(opened_urls[0].startswith("https://poe2.kakaogames.com/trade/search/poe2/"))
-            q_click = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(opened_urls[0]).query)["q"][0])
-            self.assertEqual(q_click["query"]["name"], "과부우박")
+            with patch(
+                "in_app_game_views.resolve_slot_trade_url",
+                side_effect=lambda sk, lv, recommended_unique="", league="", **kw: (
+                    f"https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sI_{sk}_{recommended_unique or 'rare'}"
+                ),
+            ):
+                w.update_gear(level=17, equipped_items={})
+                self.assertIn("거래소", w.slot_widgets["bow"].toolTip())
+                w.slot_widgets["bow"].click()
+                deadline = time.monotonic() + 2.0
+                while len(opened_urls) < 1 and time.monotonic() < deadline:
+                    self._app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(len(opened_urls), 1)
+                self.assertTrue(opened_urls[0].startswith("https://poe2.kakaogames.com/trade/search/poe2/"))
+                self.assertIn("H4sI_bow_과부우박", opened_urls[0])
 
-            w.slot_widgets["quiver"].click()
-            self.assertEqual(len(opened_urls), 2)
-            q_q = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(opened_urls[1]).query)["q"][0])
-            self.assertEqual(q_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.quiver")
+                w.slot_widgets["quiver"].click()
+                deadline = time.monotonic() + 2.0
+                while len(opened_urls) < 2 and time.monotonic() < deadline:
+                    self._app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(len(opened_urls), 2)
+                self.assertIn("H4sI_quiver_rare", opened_urls[1])
         finally:
             w.close()
             self._app.processEvents()
@@ -1033,6 +1047,82 @@ class TestInAppGameViews(unittest.TestCase):
                 win._quitting = True
                 win.close()
                 self._app.processEvents()
+
+    def test_slot_trade_payload_and_resolve_slot_trade_url_with_fallback(self) -> None:
+        """build_slot_trade_payload() 슬롯별 스탯 필터 페이로드 생성 및 resolve_slot_trade_url() H4sI 검색 ID 발급·0건 폴백 검증."""
+        from in_app_game_views import build_slot_trade_payload, resolve_slot_trade_url
+
+        # 1) quiver Lv.27 페이로드 검증
+        pq = build_slot_trade_payload("quiver", 27)
+        self.assertEqual(pq["query"]["status"]["option"], "securable")
+        self.assertEqual(pq["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.quiver")
+        self.assertEqual(pq["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"], 27)
+        self.assertEqual(pq["query"]["filters"]["trade_filters"]["filters"]["price"], {"option": "exalted", "max": 5})
+        q_stat_ids = [f["id"] for f in pq["query"]["stats"][0]["filters"]]
+        self.assertEqual(q_stat_ids, ["explicit.stat_1202301673", "explicit.stat_1368271171"])
+
+        # 2) amulet Lv.27 (정신력>=30) vs Lv.18 (정신력>=15) 검증
+        pa27 = build_slot_trade_payload("amulet", 27)
+        self.assertEqual(pa27["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "accessory.amulet")
+        self.assertEqual(pa27["query"]["stats"][0]["filters"][0]["id"], "explicit.stat_3981240776")
+        self.assertEqual(pa27["query"]["stats"][0]["filters"][0]["value"]["min"], 30)
+
+        pa18 = build_slot_trade_payload("amulet", 18)
+        self.assertEqual(pa18["query"]["stats"][0]["filters"][0]["value"]["min"], 15)
+
+        # 3) recommended_unique 페이로드 검증
+        pu = build_slot_trade_payload("bow", 17, recommended_unique="과부우박")
+        self.assertEqual(pu["query"]["name"], "과부우박")
+        self.assertEqual(pu["query"]["status"]["option"], "securable")
+
+        # 4) resolve_slot_trade_url 정상 응답 (H4sI 검색 ID URL 반환)
+        class _FakeResp:
+            def __init__(self, body: dict):
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+
+        def fake_urlopen_ok(req, timeout=6.0):
+            calls.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeResp({"id": "H4sITest123", "total": 12, "result": ["a1"]})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_ok):
+            url_ok = resolve_slot_trade_url("quiver", 27, league="Conquerors of Wraeclast")
+        self.assertEqual(
+            url_ok,
+            "https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sITest123",
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("poe2.kakaogames.com/api/trade/search/poe2/", calls[0][0])
+
+        # 5) 1차 상세 stats 검색이 total==0이면 stats 제거한 카테고리 기본 페이로드로 1회 폴백 재요청
+        fb_calls = []
+
+        def fake_urlopen_fallback(req, timeout=6.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            fb_calls.append(payload)
+            if payload.get("query", {}).get("stats"):
+                return _FakeResp({"id": "H4sIEmpty", "total": 0, "result": []})
+            return _FakeResp({"id": "H4sIFallback456", "total": 55, "result": ["b1"]})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_fallback):
+            url_fb = resolve_slot_trade_url("quiver", 27, league="Conquerors of Wraeclast")
+        self.assertEqual(len(fb_calls), 2)
+        self.assertTrue(bool(fb_calls[0]["query"].get("stats")))
+        self.assertFalse(bool(fb_calls[1]["query"].get("stats")))
+        self.assertEqual(
+            url_fb,
+            "https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sIFallback456",
+        )
 
 
 if __name__ == "__main__":

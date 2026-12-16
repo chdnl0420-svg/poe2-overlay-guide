@@ -12,8 +12,10 @@ import math
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.parse
+import urllib.request
 import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -1889,6 +1891,160 @@ _SLOT_TO_POE2_TRADE_CATEGORY: Dict[str, str] = {
 }
 
 
+_KAKAO_TRADE_API_SEARCH_BASE = "https://poe2.kakaogames.com/api/trade/search/poe2"
+
+_SLOT_TO_API_CATEGORY: Dict[str, str] = {
+    "bow": "weapon.bow",
+    "활": "weapon.bow",
+    "quiver": "armour.quiver",
+    "화살통": "armour.quiver",
+    "helmet": "armour.helmet",
+    "투구": "armour.helmet",
+    "body": "armour.chest",
+    "갑옷": "armour.chest",
+    "gloves": "armour.gloves",
+    "장갑": "armour.gloves",
+    "boots": "armour.boots",
+    "장화": "armour.boots",
+    "amulet": "accessory.amulet",
+    "목걸이": "accessory.amulet",
+    "belt": "accessory.belt",
+    "허리띠": "accessory.belt",
+    "ring": "accessory.ring",
+    "ring1": "accessory.ring",
+    "ring2": "accessory.ring",
+    "반지": "accessory.ring",
+    "반지 1": "accessory.ring",
+    "반지 2": "accessory.ring",
+}
+
+
+def build_slot_trade_payload(
+    slot_key: str,
+    level: int = 1,
+    recommended_unique: str = "",
+    include_stats: bool = True,
+) -> Dict[str, Any]:
+    """카카오 POE2 거래소 POST API(/api/trade/search/poe2/{league})용 슬롯별 실제 필터 페이로드를 생성합니다."""
+    clean_unique = (recommended_unique or "").strip()
+    if clean_unique:
+        return {
+            "query": {
+                "name": clean_unique,
+                "status": {"option": "securable"},
+            },
+            "sort": {"price": "asc"},
+        }
+
+    sk_raw = (slot_key or "").strip()
+    sk_low = sk_raw.lower()
+    cat = _SLOT_TO_API_CATEGORY.get(sk_low) or _SLOT_TO_API_CATEGORY.get(sk_raw) or "armour"
+    lv = max(1, int(level or 1))
+
+    query_obj: Dict[str, Any] = {
+        "status": {"option": "securable"},
+        "filters": {
+            "type_filters": {"filters": {"category": {"option": cat}}},
+            "req_filters": {"filters": {"lvl": {"max": lv}}},
+            "trade_filters": {"filters": {"price": {"option": "exalted", "max": 5}}},
+        },
+    }
+
+    if include_stats:
+        stat_filters: List[Dict[str, Any]] = []
+        if sk_low in ("quiver", "화살통"):
+            stat_filters = [
+                {"id": "explicit.stat_1202301673", "value": {"min": 1}},
+                {"id": "explicit.stat_1368271171", "value": {"min": 3}},
+            ]
+        elif sk_low in ("amulet", "목걸이"):
+            stat_filters = [
+                {"id": "explicit.stat_3981240776", "value": {"min": 30 if lv >= 24 else 15}},
+            ]
+        elif sk_low in ("gloves", "장갑"):
+            stat_filters = [
+                {"id": "explicit.stat_3299347043", "value": {"min": 20}},
+                {"id": "explicit.stat_681332047", "value": {"min": 5}},
+            ]
+        elif sk_low in ("ring", "ring1", "ring2", "반지", "반지 1", "반지 2"):
+            stat_filters = [
+                {"id": "explicit.stat_3299347043", "value": {"min": 20}},
+            ]
+        if stat_filters:
+            query_obj["stats"] = [{"type": "and", "filters": stat_filters}]
+
+    return {"query": query_obj, "sort": {"price": "asc"}}
+
+
+def resolve_slot_trade_url(
+    slot_key: str,
+    level: int = 1,
+    recommended_unique: str = "",
+    league: str = "",
+    timeout: float = 6.0,
+) -> str:
+    """카카오 POE2 거래소 POST API로 실제 H4sI 검색 ID를 발급받아 필터가 채워진 거래소 URL을 반환합니다."""
+    lg = (league or "").strip() or _TRADE_DEFAULT_LEAGUE
+    lq = urllib.parse.quote(lg, safe="")
+    api_url = f"{_KAKAO_TRADE_API_SEARCH_BASE}/{lq}"
+
+    def _post(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Poe2GuideOverlay/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+
+    primary = build_slot_trade_payload(
+        slot_key,
+        level=level,
+        recommended_unique=recommended_unique,
+        include_stats=True,
+    )
+    has_stats = bool((primary.get("query") or {}).get("stats"))
+    primary_id = ""
+    try:
+        res1 = _post(primary)
+        if res1 is not None:
+            sid1 = str(res1.get("id") or "").strip()
+            tot1 = int(res1.get("total") or 0)
+            if sid1 and (tot1 > 0 or not has_stats):
+                return f"{_KAKAO_TRADE_BASE}/{lq}/{sid1}"
+            primary_id = sid1
+    except Exception:
+        pass
+
+    if has_stats:
+        try:
+            fallback_payload = build_slot_trade_payload(
+                slot_key,
+                level=level,
+                recommended_unique=recommended_unique,
+                include_stats=False,
+            )
+            res2 = _post(fallback_payload)
+            if res2 is not None:
+                sid2 = str(res2.get("id") or "").strip()
+                if sid2:
+                    return f"{_KAKAO_TRADE_BASE}/{lq}/{sid2}"
+        except Exception:
+            pass
+
+    if primary_id:
+        return f"{_KAKAO_TRADE_BASE}/{lq}/{primary_id}"
+    return build_slot_trade_url(slot_key, item_name=recommended_unique, level=level, league=lg)
+
+
 def build_slot_trade_url(
     slot: str,
     item_name: str = "",
@@ -1932,12 +2088,15 @@ def build_slot_trade_url(
 class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
     """🛡️ 아이템 추천 탭용 실제 POE2 소지품창 10슬롯 2D 종이인형(Paperdoll) 위젯."""
 
+    _trade_url_resolved = QtCore.Signal(str, str)
+
     def __init__(
         self,
         on_open_trade_url: Optional[Callable[[str], None]] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._trade_url_resolved.connect(self._on_trade_url_resolved)
         self._level: int = 1
         self._league: str = ""
         self._on_open_trade_url: Callable[[str], None] = on_open_trade_url or (lambda u: webbrowser.open(u))
@@ -2125,16 +2284,41 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self.lbl_slot_detail.setText("\n".join(lines))
 
     def on_slot_clicked(self, slot_key: str) -> None:
-        """슬롯 클릭 시 상세 정보를 갱신하고 카카오 POE2 거래소 검색 페이지를 즉시 엽니다."""
+        """슬롯 클릭 시 상세 정보를 갱신하고 백그라운드에서 H4sI 필터 URL을 발급받아 카카오 거래소를 엽니다."""
         if slot_key not in _PAPERDOLL_SLOT_META:
             return
         self.select_slot(slot_key)
         meta = _PAPERDOLL_SLOT_META[slot_key]
         rec_u = self._recommended_unique_for_slot(slot_key)
         item_name = rec_u[1] if rec_u is not None else ""
-        url = build_slot_trade_url(slot_key, item_name=item_name, level=self._level, league=self._league)
         target_label = f"{item_name} (유니크)" if item_name else f"{meta['label']} 레어 (Lv.{self._level} 이하)"
-        self.lbl_slot_detail.setText(f"{self.lbl_slot_detail.text()}\n🔗 카카오 거래소 열림: {target_label}")
+        self.lbl_slot_detail.setText(f"{self.lbl_slot_detail.text()}\n⏳ 카카오 거래소 필터 생성 중... ({target_label})")
+
+        level_snap = int(self._level)
+        league_snap = str(self._league)
+
+        def _worker() -> None:
+            url = resolve_slot_trade_url(
+                slot_key,
+                level_snap,
+                recommended_unique=item_name,
+                league=league_snap,
+            )
+            try:
+                self._trade_url_resolved.emit(url, target_label)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_trade_url_resolved(self, url: str, target_label: str) -> None:
+        cur_txt = self.lbl_slot_detail.text()
+        loading_line = f"⏳ 카카오 거래소 필터 생성 중... ({target_label})"
+        done_line = f"🔗 카카오 거래소 열림: {target_label}"
+        if loading_line in cur_txt:
+            self.lbl_slot_detail.setText(cur_txt.replace(loading_line, done_line))
+        else:
+            self.lbl_slot_detail.setText(f"{cur_txt}\n{done_line}")
         try:
             self._on_open_trade_url(url)
         except Exception:
