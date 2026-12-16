@@ -12,8 +12,11 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+import urllib.parse
+import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from trade_price import DEFAULT_LEAGUE as _TRADE_DEFAULT_LEAGUE, TRADE_BASE as _KAKAO_TRADE_BASE
 
 from gem_cutting_overlay import (
     BOW_GEM_GRID,
@@ -1370,12 +1373,85 @@ _PAPERDOLL_SLOT_META: Dict[str, Dict[str, Any]] = {
 }
 
 
+_SLOT_TO_POE2_TRADE_CATEGORY: Dict[str, str] = {
+    "bow": "weapon.bow",
+    "활": "weapon.bow",
+    "quiver": "armour.quiver",
+    "화살통": "armour.quiver",
+    "helmet": "armour.helmet",
+    "투구": "armour.helmet",
+    "body": "armour.chest",
+    "body_armour": "armour.chest",
+    "갑옷": "armour.chest",
+    "gloves": "armour.gloves",
+    "장갑": "armour.gloves",
+    "boots": "armour.boots",
+    "장화": "armour.boots",
+    "amulet": "accessory.amulet",
+    "목걸이": "accessory.amulet",
+    "ring": "accessory.ring",
+    "ring1": "accessory.ring",
+    "ring2": "accessory.ring",
+    "반지": "accessory.ring",
+    "반지 1": "accessory.ring",
+    "반지 2": "accessory.ring",
+    "belt": "accessory.belt",
+    "허리띠": "accessory.belt",
+}
+
+
+def build_slot_trade_url(
+    slot: str,
+    item_name: str = "",
+    level: int = 1,
+    league: str = "",
+) -> str:
+    """장비 슬롯 및 추천 아이템명으로 즉시 검색되는 카카오 POE2 거래소 URL을 생성합니다."""
+    lg = (league or "").strip() or _TRADE_DEFAULT_LEAGUE
+    clean_name = (item_name or "").strip()
+    if clean_name:
+        payload: Dict[str, Any] = {
+            "query": {
+                "status": {"option": "online"},
+                "name": clean_name,
+            },
+            "sort": {"price": "asc"},
+        }
+    else:
+        cat = _SLOT_TO_POE2_TRADE_CATEGORY.get((slot or "").strip().lower(), "") or _SLOT_TO_POE2_TRADE_CATEGORY.get(
+            (slot or "").strip(), "armour"
+        )
+        type_filters: Dict[str, Any] = {
+            "category": {"option": cat},
+            "rarity": {"option": "rare"},
+        }
+        payload = {
+            "query": {
+                "status": {"option": "online"},
+                "filters": {
+                    "type_filters": {"filters": type_filters},
+                    "req_filters": {"filters": {"lvl": {"max": max(1, int(level or 1))}}},
+                },
+            },
+            "sort": {"price": "asc"},
+        }
+
+    q_str = urllib.parse.quote(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    return f"{_KAKAO_TRADE_BASE}/{urllib.parse.quote(lg)}?q={q_str}"
+
+
 class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
     """🛡️ 아이템 추천 탭용 실제 POE2 소지품창 10슬롯 2D 종이인형(Paperdoll) 위젯."""
 
-    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+    def __init__(
+        self,
+        on_open_trade_url: Optional[Callable[[str], None]] = None,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self._level: int = 1
+        self._league: str = ""
+        self._on_open_trade_url: Callable[[str], None] = on_open_trade_url or (lambda u: webbrowser.open(u))
         self._custom_profile: Optional[Dict[str, Any]] = None
         self._equipped_items: Dict[str, Any] = {}
         self.slot_widgets: Dict[str, QtWidgets.QToolButton] = {}
@@ -1429,7 +1505,8 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
             btn.setFixedHeight(fixed_h)
             btn.setIconSize(QtCore.QSize(iw, ih))
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, k=skey: self.select_slot(k))
+            btn.setToolTip("클릭 시 카카오 POE2 거래소 바로 열기")
+            btn.clicked.connect(lambda _=False, k=skey: self.on_slot_clicked(k))
             grid.addWidget(btn, r, c, rs, cs)
             self.slot_widgets[skey] = btn
             self._slot_icon_sizes[skey] = (iw, ih)
@@ -1492,9 +1569,9 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self._equipped_items = dict(equipped_items or {})
         if self._custom_profile:
             bname = str(self._custom_profile.get("build_name", "커스텀 빌드"))
-            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 · {bname} (Lv.{self._level} · 초록=장착 중 · 금색=추천)")
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 · {bname} (Lv.{self._level} · 클릭 시 카카오 거래소 바로 열기)")
         else:
-            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} 기준 · 초록=장착 중 · 금색=추천 장비)")
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} 기준 · 클릭 시 카카오 거래소 바로 열기)")
 
         for skey, btn in self.slot_widgets.items():
             meta = _PAPERDOLL_SLOT_META[skey]
@@ -1557,3 +1634,19 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
             u_str = "  |  ".join(f"🛒 {name} (Lv.{lv}+): {note}" for lv, name, note in uniques)
             lines.append(u_str)
         self.lbl_slot_detail.setText("\n".join(lines))
+
+    def on_slot_clicked(self, slot_key: str) -> None:
+        """슬롯 클릭 시 상세 정보를 갱신하고 카카오 POE2 거래소 검색 페이지를 즉시 엽니다."""
+        if slot_key not in _PAPERDOLL_SLOT_META:
+            return
+        self.select_slot(slot_key)
+        meta = _PAPERDOLL_SLOT_META[slot_key]
+        rec_u = self._recommended_unique_for_slot(slot_key)
+        item_name = rec_u[1] if rec_u is not None else ""
+        url = build_slot_trade_url(slot_key, item_name=item_name, level=self._level, league=self._league)
+        target_label = f"{item_name} (유니크)" if item_name else f"{meta['label']} 레어 (Lv.{self._level} 이하)"
+        self.lbl_slot_detail.setText(f"{self.lbl_slot_detail.text()}\n🔗 카카오 거래소 열림: {target_label}")
+        try:
+            self._on_open_trade_url(url)
+        except Exception:
+            pass

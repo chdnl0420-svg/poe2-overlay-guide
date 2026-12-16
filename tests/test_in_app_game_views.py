@@ -424,6 +424,48 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_build_slot_trade_url_and_paperdoll_slot_click_opens_kakao_trade(self) -> None:
+        """build_slot_trade_url이 유니크/레어 카카오 POE2 거래소 URL을 정확히 생성하고, 슬롯 클릭 시 콜백이 즉시 호출되어야 함."""
+        import urllib.parse
+        from in_app_game_views import InAppEquipmentPaperdollWidget, build_slot_trade_url
+
+        # 1) 유니크 추천 아이템 URL
+        url_u = build_slot_trade_url("활", "과부우박", level=17)
+        self.assertTrue(url_u.startswith("https://poe2.kakaogames.com/trade/search/poe2/"))
+        self.assertNotIn("/trade2/", url_u)
+        parsed_u = urllib.parse.urlparse(url_u)
+        q_u = json.loads(urllib.parse.parse_qs(parsed_u.query)["q"][0])
+        self.assertEqual(q_u["query"]["name"], "과부우박")
+
+        # 2) 레어 추천 슬롯 URL (카테고리 + 레벨 제한 + rarity=rare)
+        url_r = build_slot_trade_url("화살통", "", level=17)
+        self.assertTrue(url_r.startswith("https://poe2.kakaogames.com/trade/search/poe2/"))
+        parsed_r = urllib.parse.urlparse(url_r)
+        q_r = json.loads(urllib.parse.parse_qs(parsed_r.query)["q"][0])
+        self.assertEqual(q_r["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.quiver")
+        self.assertEqual(q_r["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"], 17)
+        self.assertEqual(q_r["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "rare")
+
+        # 3) 슬롯 클릭 시 on_open_trade_url 콜백 1회 호출 + 툴팁 검증
+        opened_urls = []
+        w = InAppEquipmentPaperdollWidget(on_open_trade_url=lambda u: opened_urls.append(u))
+        try:
+            w.update_gear(level=17, equipped_items={})
+            self.assertIn("거래소", w.slot_widgets["bow"].toolTip())
+            w.slot_widgets["bow"].click()
+            self.assertEqual(len(opened_urls), 1)
+            self.assertTrue(opened_urls[0].startswith("https://poe2.kakaogames.com/trade/search/poe2/"))
+            q_click = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(opened_urls[0]).query)["q"][0])
+            self.assertEqual(q_click["query"]["name"], "과부우박")
+
+            w.slot_widgets["quiver"].click()
+            self.assertEqual(len(opened_urls), 2)
+            q_q = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(opened_urls[1]).query)["q"][0])
+            self.assertEqual(q_q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.quiver")
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

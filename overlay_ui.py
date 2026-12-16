@@ -1531,7 +1531,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         c_lay.setContentsMargins(2, 2, 4, 4)
         c_lay.setSpacing(10)
 
-        self.in_app_equipment_view = InAppEquipmentPaperdollWidget()
+        self.in_app_equipment_view = InAppEquipmentPaperdollWidget(
+            on_open_trade_url=self._open_trade_url
+        )
         self.in_app_equipment_view.update_gear(
             level=self.current_level,
             equipped_items=self.user_state.get("equipped_items", {}) or {},
