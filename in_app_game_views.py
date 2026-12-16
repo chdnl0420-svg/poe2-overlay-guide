@@ -971,6 +971,194 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
 
 
 # ── 2. 인앱 스킬 추천 (스킬 G창 + 젬 가공 활 7행 + 정신력 젬) ──────────────
+EMPTY_SOCKET_TOOLTIP = "빈 소켓\n하급/상급/완벽한 쥬얼러의 오브로 보조 젬 슬롯을 개방할 수 있습니다."
+
+_GEM_TOOLTIP_DB: Dict[str, Tuple[str, str]] = {
+    # ── 액티브 · 활 스킬 젬 ──
+    "얼음 화살": (
+        "물리 피해를 냉기 피해로 전환하고 적중 시 원뿔형 냉기 파편을 방출해 광역 빙결·처치를 수행합니다.",
+        "메인 주력 맵핑·보스전 딜링 스킬",
+    ),
+    "얼어붙는 포화": (
+        "시간에 따라 충전되는 얼음 화살을 한꺼번에 집중 발사해 단일 대상에 막대한 냉기 폭딜과 빙결 축적을 가합니다.",
+        "보스·희귀 몬스터 폭딜 서브 스킬",
+    ),
+    "저격": (
+        "집중 조준 후 완벽 타이밍에 발사하면 확정 치명타와 동결된 적 대상 초대형 폭발 피해를 입힙니다.",
+        "빙결된 보스 마무리 한 방 폭딜 스킬",
+    ),
+    "탈출 사격": (
+        "뒤로 도약하며 지면에 냉기 폭발 화살을 쏘아 적을 감속·빙결시키고 위험에서 즉시 벗어납니다.",
+        "생존 회피기 + 긴급 빙결 유틸리티",
+    ),
+    "번개 화살": (
+        "적중 시 주변 적에게 번개 줄기를 연쇄시켜 초반 액트 1~2 구간 빠른 광역 사냥을 담당합니다.",
+        "Lv.1~13 초반 레벨링 주력 스킬",
+    ),
+    "피뢰침": (
+        "지면에 피뢰침 화살을 꽂아 번개 화살과 연계 시 강력한 연쇄 폭발 피해를 발생시킵니다.",
+        "Lv.1~13 초반 보스전 콤보 스킬",
+    ),
+    "연발 사격": (
+        "다음 활 공격의 투사체를 여러 발 연속 발사하도록 강화해 순간 화력을 극대화합니다.",
+        "보스전 순간 폭딜 버프 스킬",
+    ),
+    "독성 성장": (
+        "지면에 폭발성 독 포자를 심어 중독과 범위 지속 피해를 주는 독 빌드용 스킬입니다.",
+        "독 활 빌드 전용 (아이스샷 빌드 미사용)",
+    ),
+    "회오리 사격": (
+        "회오리를 생성해 지나가는 투사체를 사방으로 복제·분산시킵니다.",
+        "후반 단일 대상 투사체 증폭 유틸",
+    ),
+    "서리 쐐기": (
+        "지면에 얼음 결정을 생성해 냉기 스킬로 파괴 시 추가 폭발을 일으킵니다.",
+        "냉기 콤보 보조 스킬",
+    ),
+    # ── 정신력 · 오라 젬 ──
+    "얼음의 전령": (
+        "빙결된 적을 처치하면 주변에 강력한 냉기 산산조각 폭발을 일으켜 무리 전체를 연쇄 정리합니다.",
+        "필수 1순위 정신력 오라 · 맵핑 속도 핵심",
+    ),
+    "바람의 무희": (
+        "시간이 지날수록 회피 중첩을 쌓고, 근접 피격 시 중첩을 소모해 주변 적을 밀쳐내며 피해를 줍니다.",
+        "생존 핵심 정신력 오라 · 회피 극대화",
+    ),
+    "전투 격분": (
+        "적을 빙결·감전·고정시킬 때 격분 충전을 자동 획득해 공격 속도와 스킬 화력을 끌어올립니다.",
+        "격분 충전 자동 수급 정신력 오라",
+    ),
+    "번개의 전령": (
+        "감전된 적 처치 시 주변에 번개 낙뢰를 떨어뜨려 광역 정리력을 높입니다.",
+        "초반 번개 구간 또는 이중 전령 세팅",
+    ),
+    "유령 무희": (
+        "피격 시 유령 장막을 소모해 회피 수치에 비례한 에너지 보호막을 즉시 회복합니다.",
+        "후반 회피+에너지 보호막 하이브리드 생존기",
+    ),
+    # ── 보조 젬 ──
+    "빠른 공격 I": (
+        "보조 대상 스킬의 공격 속도를 크게 높여 사냥 템포와 빙결 축적 속도를 향상합니다.",
+        "메인 스킬 DPS·조작감 최우선 보조 젬",
+    ),
+    "빠른 공격 II": (
+        "공격 속도를 더욱 크게 증폭해 후반 공속 스케일링을 극대화합니다.",
+        "후반 메인 스킬 상위 공격 속도 보조 젬",
+    ),
+    "냉기 조율": (
+        "스킬 피해의 일정 비율을 추가 냉기 피해로 획득해 빙결 축적과 총 화력을 끌어올립니다.",
+        "모든 냉기 스킬·얼음의 전령 핵심 증폭 보조 젬",
+    ),
+    "관통 I": (
+        "투사체가 적을 관통해 뒤쪽 무리까지 동시에 타격·빙결시킬 수 있게 합니다.",
+        "얼음 화살 광역 맵핑 필수 보조 젬",
+    ),
+    "관통 II": (
+        "더 많은 적을 안정적으로 관통해 밀집된 맵에서 정리 속도를 극대화합니다.",
+        "후반 광역 맵핑 강화 관통 보조 젬",
+    ),
+    "결빙": (
+        "스킬의 빙결 축적량을 크게 증가시켜 희귀 몬스터와 보스를 훨씬 빠르게 얼립니다.",
+        "얼음 화살 빙결·안정성 강화 보조 젬",
+    ),
+    "모래시계": (
+        "재사용 대기시간이 추가되는 대신 스킬의 최종 피해를 대폭 증폭합니다.",
+        "얼어붙는 포화·저격 등 쿨다운 폭딜 스킬 핵심 보조 젬",
+    ),
+    "원소 병기 I": (
+        "공격 스킬의 원소 피해(냉기·번개·화염)를 곱연산으로 크게 증폭합니다.",
+        "주력 공격·보스전 스킬 범용 최상위 딜 보조 젬",
+    ),
+    "원소 병기 II": (
+        "원소 공격 피해를 한층 더 높여 엔드게임 화력을 끌어올립니다.",
+        "후반 원소 공격 핵심 증폭 보조 젬",
+    ),
+    "범위 집중": (
+        "효과 범위가 줄어드는 대신 범위 피해량을 크게 증폭합니다.",
+        "얼어붙는 포화·얼음의 전령 폭딜 강화 보조 젬",
+    ),
+    "살을 에는 서리 I": (
+        "빙결된 적을 타격할 때 빙결을 소모하는 대신 막대한 추가 피해를 입힙니다.",
+        "저격·보스 마무리 한 방 폭딜 핵심 보조 젬",
+    ),
+    "살을 에는 서리 II": (
+        "빙결된 적 대상 마무리 피해를 더욱 극대화합니다.",
+        "후반 보스전 마무리 특화 보조 젬",
+    ),
+    "원소 집중": (
+        "원소 상태 이상을 유발하지 않는 대신 스킬의 원소 피해를 크게 증폭합니다.",
+        "이미 얼어붙은 적을 마무리하는 보스전 폭딜 보조 젬",
+    ),
+    "효율 I": (
+        "스킬의 마나 소모량 및 자원 부담을 줄여 안정적인 전투 유지를 돕습니다.",
+        "유틸·오라 스킬 자원 효율 보조 젬",
+    ),
+    "효율 II": (
+        "마나 소모 감소를 더욱 강화해 고레벨 스킬 유지력을 높입니다.",
+        "후반 마나 관리 보조 젬",
+    ),
+    "무예 속도": (
+        "공격 속도를 대폭 증가시켜 스킬 시전 반응성과 초당 타격 횟수를 끌어올립니다.",
+        "공격 스킬 속도 핵심 보조 젬",
+    ),
+    "원시 병기": (
+        "공격의 원소 피해를 크게 증폭합니다.",
+        "원소 활 공격 딜 증폭 보조 젬",
+    ),
+    "냉기 주입": (
+        "스킬에 추가 냉기 피해를 부여해 빙결 및 냉기 화력을 강화합니다.",
+        "냉기 딜·빙결 보강 보조 젬",
+    ),
+    "갈래": (
+        "적중 시 투사체가 양옆으로 갈라져 화면 전체 광역 정리력을 높입니다.",
+        "후반 얼음 화살 맵핑 극대화 보조 젬",
+    ),
+    "사슬": (
+        "투사체가 적중 후 주변의 다른 적으로 연쇄 튕겨 광역 커버력을 넓힙니다.",
+        "광역 연쇄 타격 보조 젬",
+    ),
+    "치명타 피해 증가": (
+        "치명타 적중 시 치명타 피해 배율을 크게 높입니다.",
+        "후반 치명타 전환 구간 핵심 딜 보조 젬",
+    ),
+    "다중 투사체": (
+        "발사하는 투사체 개수를 늘려 넓은 범위를 한 번에 타격합니다.",
+        "광역 커버력 확장 보조 젬",
+    ),
+}
+
+
+def build_gem_tooltip(gem_label: str, role: str = "", extra_desc: str = "") -> str:
+    """스킬·보조·정신력 젬 마우스 오버 툴팁(한글명 · 요구 레벨 · 효과 설명 · 빌드 역할)을 생성합니다."""
+    raw = (gem_label or "").strip()
+    if not raw or raw == "빈 소켓":
+        return EMPTY_SOCKET_TOOLTIP
+    m_lv = re.search(r"\((Lv\.?\s*\d+[^)]*)\)", raw, re.IGNORECASE)
+    req_lv = m_lv.group(1).strip() if m_lv else ""
+    clean_name = _clean_gem_lookup_name(raw) or raw
+    entry = _GEM_TOOLTIP_DB.get(clean_name)
+    if entry is None:
+        # 로마 숫자 접미사(I/II/III) 제거 후 2차 조회
+        base_no_tier = re.sub(r"\s+[IVX]+$", "", clean_name).strip()
+        entry = _GEM_TOOLTIP_DB.get(base_no_tier)
+
+    header = f"💎 {clean_name}"
+    if req_lv:
+        header += f" ({req_lv})"
+    lines = [header]
+    if entry is not None:
+        effect_desc, build_role = entry
+        lines.append(f"• 효과: {effect_desc}")
+        lines.append(f"• 역할: {role or build_role}")
+    else:
+        fallback_eff = (extra_desc or "").strip() or f"{clean_name} 젬 효과를 스킬에 적용해 화력·유틸을 보강합니다."
+        lines.append(f"• 효과: {fallback_eff}")
+        lines.append(f"• 역할: {role or '추천 빌드 구성 젬'}")
+    if extra_desc and entry is not None and extra_desc.strip() not in lines[1]:
+        lines.append(f"• 참고: {extra_desc.strip()}")
+    return "\n".join(lines)
+
+
 class InAppSkillGuideWidget(QtWidgets.QWidget):
     """⚔️ 스킬 추천 탭용 실제 POE2 스킬(G) + 젬 가공(활) + 정신력 젬 UI 위젯."""
 
@@ -1138,24 +1326,36 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     f"background-color: #162336; color: {accent}; border: 2px solid {accent}; "
                     "border-radius: 20px; font-weight: bold; font-size: 11px;"
                 )
+            skill_tip = build_gem_tooltip(skill_name, role=role)
+            gem_dot.setToolTip(skill_tip)
             r_lay.addWidget(gem_dot)
 
             lbl_sk = QtWidgets.QLabel(skill_name)
             lbl_sk.setMinimumWidth(165)
             lbl_sk.setWordWrap(True)
             lbl_sk.setStyleSheet(f"color: {accent}; font-weight: bold; font-size: 12px; border: none;")
+            lbl_sk.setToolTip(skill_tip)
             r_lay.addWidget(lbl_sk)
 
-            # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯 (실제 보조 젬 아이콘 30x30)
+            # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯 (실제 보조 젬 아이콘 30x30 + 마우스 오버 툴팁)
             supports = list(row_data.get("supports", []))
             for idx in range(5):
-                slot_box = QtWidgets.QVBoxLayout()
+                has_sup = idx < len(supports)
+                sup_label = supports[idx] if has_sup else "빈 소켓"
+                sup_tip = build_gem_tooltip(sup_label, role="보조 젬") if has_sup else EMPTY_SOCKET_TOOLTIP
+
+                slot_w = QtWidgets.QWidget()
+                slot_w.setStyleSheet("background: transparent; border: none;")
+                slot_w.setToolTip(sup_tip)
+                slot_box = QtWidgets.QVBoxLayout(slot_w)
+                slot_box.setContentsMargins(0, 0, 0, 0)
                 slot_box.setSpacing(2)
                 slot_box.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                has_sup = idx < len(supports)
+
                 circle = QtWidgets.QLabel()
                 circle.setFixedSize(34, 34)
                 circle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                circle.setToolTip(sup_tip)
                 if has_sup:
                     sup_pm = resolve_gem_icon_pixmap(supports[idx])
                     if sup_pm is not None:
@@ -1174,17 +1374,18 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     )
                 slot_box.addWidget(circle, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
 
-                lbl_sup = QtWidgets.QLabel(supports[idx] if has_sup else "빈 소켓")
+                lbl_sup = QtWidgets.QLabel(sup_label)
                 lbl_sup.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 lbl_sup.setWordWrap(True)
                 lbl_sup.setFixedWidth(96)
+                lbl_sup.setToolTip(sup_tip)
                 lbl_sup.setStyleSheet(
                     "color: #E2E8F0; font-size: 10px; border: none;"
                     if has_sup
                     else "color: #475569; font-size: 9px; border: none;"
                 )
                 slot_box.addWidget(lbl_sup)
-                r_lay.addLayout(slot_box)
+                r_lay.addWidget(slot_w)
 
             r_lay.addStretch(1)
             self._skill_rows_box.addWidget(row_frame)
@@ -1239,11 +1440,13 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     )
                     badge_txt = ""
 
+                base_tip = build_gem_tooltip(gname, role=badge_txt or "활 스킬 젬")
                 if sup_list:
                     clean_sups = [_clean_gem_lookup_name(s) for s in sup_list]
-                    card.setToolTip(f"[{gname}] 추천 보조 젬:\n• " + "\n• ".join(sup_list))
+                    card.setToolTip(base_tip + f"\n\n[{gname}] 추천 보조 젬:\n• " + "\n• ".join(sup_list))
                 else:
                     clean_sups = []
+                    card.setToolTip(base_tip)
 
                 c_lay = QtWidgets.QHBoxLayout(card)
                 c_lay.setContentsMargins(6, 4, 6, 4)
@@ -1295,6 +1498,13 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             col = str(sp.get("color", "#5FD3FF"))
             gname = str(sp.get("name", ""))
             card.setProperty("gem_name", gname)
+            card.setToolTip(
+                build_gem_tooltip(
+                    gname,
+                    role=f"정신력 오라 · {sp.get('rank', 1)}순위",
+                    extra_desc=str(sp.get("desc", "")),
+                )
+            )
             card.setStyleSheet(
                 f"QFrame {{ background-color: #101C2B; border: 1.5px solid {col}; border-radius: 8px; }}"
             )

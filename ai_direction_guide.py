@@ -585,12 +585,13 @@ def query_jev_direction(
             "(e.g. `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), orange zone doorway icons, or yellow/gold quest icons "
             "match or relate to `active_quest` or `goal_target`, ALWAYS choose the direction toward that visible label/icon as #1 priority over distant unexplored fog! "
             "(1) CRITICAL — distinguish impassable vs unexplored: lavender line + black behind it = DEAD END / WALL (blocked); bright cyan arc + black behind it = OPEN UNEXPLORED PASSAGE. "
-            "NEVER choose any direction listed in `blocked_directions`; ALWAYS prefer `open_directions` where bright cyan fog-of-war arcs lead into the unexplored black area beyond them. "
+            "NEVER choose any direction listed in `blocked_directions`; whenever `open_directions` is non-empty, STRONGLY prioritize choosing one of the listed `open_directions` where bright cyan fog-of-war arcs lead into the unexplored black area beyond them. "
             "(2) Do NOT pick a direction that stays only inside already-explored gray floor unless backtracking; extend toward the bright cyan fog-of-war boundary into unseen territory! "
             "(3) If `goal_type`/`goal_target` is a zone entrance, waypoint exit, or backtracking (`맵 입구`, `경유지 출구`, `되돌아가기`) "
             "and `discovered_portals` already lists a matching exit direction, prioritize moving toward that exit (or toward an unexplored cyan arc if not yet found). "
             "(4) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
             "avoid backtracking into already-explored gray floor and prioritize bright cyan fog-of-war arcs and `layout_hint`. "
+            "Ignore optional side bosses with no main quest requirement or permanent reward (passive points, spirit, resistance, life, ascendancy) and prioritize the next main zone exit instead. "
             "(5) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
             "(already-explored path); prefer an unexplored cyan-arc direction instead. "
             "(6) ENTRY START vs NEW EXIT: NEVER backtrack toward the entry `START` marker/entrance listed in `exploration_context` "
@@ -810,6 +811,7 @@ def query_gemini_vision_direction(
         "자율 퀘스트 우선순위 규칙(매우 중요!): "
         "전달된 현재 활성 퀘스트 전체 목록과 현재 구역명을 스스로 비교·분석해 이 맵에서 지금 가장 먼저 찾아야 할 대상을 결정하고 JSON의 `target` 필드에 짧게 적으세요(예: `의식 제단`, `오검 마을 입구`, `처형자`). "
         "우선순위: ① 현재 맵 내부 목표(의식 제단 정화, 보스/몬스터 처치, 퀘스트 오브젝트 회수) → ② 현재 맵에서 연결된 다음 퀘스트 구역 입구 → ③ 마을 복귀/NPC 보고. "
+        "단, 메인 퀘스트 필수 보스나 영구 보상(패시브 포인트·정신력·저항·생명력·전직 해금)이 없는 보상 없는 선택 보스는 무시하고 다음 메인 구역 출구를 우선 안내하세요. "
     )
     if has_quest_panel:
         quest_self_rule += (
@@ -827,7 +829,7 @@ def query_gemini_vision_direction(
             "밝은 하늘색 둥근 선(호) 너머 검정 영역=아직 보이진 않지만 더 갈 수 있는 미탐색 통로(반드시 이 밝은 하늘색 호가 열린 방향으로 진행!), "
             "빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
             "탐색 규칙: (0) 최우선 — 지도 이미지 위에 이미 보이는 한글 지명 라벨(예: `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), 주황색 구역 문 아이콘, 노란/황금색 퀘스트 아이콘이 현재 퀘스트·목표와 일치하면 멀리 있는 미탐색 안개보다 그 방향을 1순위로 선택하세요! "
-            "(1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. "
+            "(1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. `열린 미탐색 방향` 목록이 주어지면 반드시 그중 하나를 우선 선택하세요. "
             "(2) 연보라색 벽선으로 막힌 방향은 절대 선택하지 마세요. "
             "(3) 진입 시작 입구(START)로 되돌아가지 말고, 새로 감지된 주황색 출구와 미탐색 안개량 상위 방향을 우선 선택하세요. "
             "최적의 8방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르고, 지도가 거의 비어 있을 때만 NONE을 반환하세요. "

@@ -478,7 +478,7 @@ def load_user_state() -> Dict[str, Any]:
         "equipped_items": {},
         "passive_cal": {"dx": 0.0, "dy": 0.0, "scale": 1.0},
         "guide_active": True,
-        "show_zone_tutorial": True,
+        "show_zone_tutorial": False,
         "show_passive_overlay": True,
         "show_item_toast": True,
         "show_status_pill": True,

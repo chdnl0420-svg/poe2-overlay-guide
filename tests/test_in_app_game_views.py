@@ -661,6 +661,51 @@ class TestInAppGameViews(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_skill_tab_gem_and_support_socket_tooltips_and_empty_socket_tooltip(self) -> None:
+        """스킬 추천 탭의 스킬·보조젬 소켓·빈 소켓·활/정신력 카드에 한글 이름·효과 설명 툴팁이 연결되어야 함."""
+        from PySide6 import QtWidgets
+        from in_app_game_views import InAppSkillGuideWidget, build_gem_tooltip
+
+        tt = build_gem_tooltip("빠른 공격 I(Lv.1)", role="보조 젬")
+        self.assertIn("빠른 공격 I", tt)
+        self.assertIn("Lv.1", tt)
+        self.assertIn("공격 속도", tt)
+
+        w = InAppSkillGuideWidget()
+        try:
+            w.set_level(15)
+            self.assertGreaterEqual(len(w.skill_rows), 5)
+
+            found_support_tt = {}
+            found_empty_tt = []
+            for row_frame in w.skill_rows:
+                for lbl in row_frame.findChildren(QtWidgets.QLabel):
+                    txt = lbl.text().strip()
+                    if txt == "빈 소켓":
+                        found_empty_tt.append(lbl.toolTip())
+                    elif "빠른 공격" in txt or "냉기 조율" in txt or "모래시계" in txt:
+                        found_support_tt[txt] = lbl.toolTip()
+
+            self.assertGreaterEqual(len(found_support_tt), 3, f"보조 젬 소켓 라벨 탐색 실패: {found_support_tt}")
+            for label_txt, tip in found_support_tt.items():
+                base_name = label_txt.split("(")[0].strip()
+                self.assertIn(base_name, tip, f"보조 젬 '{label_txt}' 툴팁에 젬 이름이 없음: {tip}")
+                self.assertGreater(len(tip), 20, f"보조 젬 '{label_txt}' 툴팁 설명이 너무 짧음: {tip}")
+
+            self.assertTrue(found_empty_tt, "빈 소켓 라벨이 존재해야 함")
+            self.assertTrue(
+                any("쥬얼러의 오브" in tip for tip in found_empty_tt),
+                f"빈 소켓 툴팁에 쥬얼러의 오브 안내가 없음: {found_empty_tt}",
+            )
+
+            # 활 젬 카드(미추천 카드 포함 전체)와 정신력 카드에도 툴팁 존재
+            self.assertTrue(w.bow_gem_cards["얼음 화살"].toolTip())
+            self.assertTrue(all(c.toolTip() for c in w.bow_gem_cards.values()))
+            self.assertTrue(all(c.toolTip() for c in w.spirit_cards))
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

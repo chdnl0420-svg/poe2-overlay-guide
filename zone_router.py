@@ -47,6 +47,27 @@ _BOSS_KEYWORDS: Tuple[str, ...] = (
     "아시니아",
 )
 
+# 메인 스토리 진행상 반드시 처치해야 하는 필수 보스 키워드
+MAIN_STORY_BOSS_KEYWORDS: Tuple[str, ...] = (
+    "부풀어 오른 방앗간 주인",
+    "방앗간 주인",
+    "라클란",
+    "드래븐",
+    "아시니아",
+    "처형자",
+    "지오노르",
+    "라스브레이커",
+    "발발라",
+    "루드자",
+    "자만라",
+    "야만라",
+    "블랙조",
+    "바이퍼 나푸아치",
+    "나푸아치",
+    "도리아니",
+    "시련의 대가",
+)
+
 _OBJECT_KEYWORDS: Tuple[str, ...] = (
     "제단",
     "유물",
@@ -244,6 +265,50 @@ def _extract_zones_in_order(text: str, search_pairs: List[Tuple[str, str]]) -> L
     return ordered
 
 
+def is_optional_no_reward_boss(
+    goal_target: str,
+    permanent_reward: str = "",
+    objective_text: str = "",
+) -> bool:
+    """메인 스토리 필수 보스도 아니고 영구 보상도 없으며 활성 퀘스트 문구에도 명시되지 않은 '보상 없는 선택 보스' 여부."""
+    target = (goal_target or "").strip()
+    if not target:
+        return False
+    low_target = target.lower()
+    if any(kw.lower() in low_target for kw in MAIN_STORY_BOSS_KEYWORDS):
+        return False
+    if (permanent_reward or "").strip():
+        return False
+    obj_low = (objective_text or "").strip().lower()
+    if obj_low:
+        if low_target in obj_low:
+            return False
+        # 2글자 이상 핵심 단어 매칭 시 활성 퀘스트에 명시된 보스로 인정
+        for tok in re.findall(r"[가-힣a-z0-9]{2,}", low_target):
+            if tok in obj_low:
+                return False
+    return True
+
+
+def _fallback_next_exit_or_explore(
+    cur_meta: Optional[Dict[str, Any]],
+    by_canonical: Optional[Dict[str, Dict[str, Any]]] = None,
+    prev_canon: str = "",
+) -> Tuple[str, str]:
+    """보상 없는 선택 보스를 제외했을 때 다음 연결 메인 구역 출구 또는 탐색으로 대체합니다."""
+    if not cur_meta:
+        return "탐색", ""
+    connected = [str(z).strip() for z in (cur_meta.get("connected_zones") or []) if str(z).strip()]
+    if not connected:
+        return "탐색", ""
+    non_prev = [z for z in connected if z != prev_canon] or connected
+    if by_canonical:
+        non_town = [z for z in non_prev if not bool(by_canonical.get(z, {}).get("is_town", False))]
+        if non_town:
+            return "맵 입구", f"{non_town[0]} 입구"
+    return "맵 입구", f"{non_prev[0]} 입구"
+
+
 def _extract_goal_type_and_target(
     objective: str,
     mentioned_zones: List[str],
@@ -259,6 +324,9 @@ def _extract_goal_type_and_target(
         if cur_meta:
             g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
             g_target = str(cur_meta.get("default_goal_target") or "")
+            perm_reward = str(cur_meta.get("permanent_reward") or "").strip()
+            if g_type == "몬스터·보스" and is_optional_no_reward_boss(g_target, perm_reward, ""):
+                return _fallback_next_exit_or_explore(cur_meta)
             return g_type, g_target
         return "탐색", ""
     low = text.lower()
@@ -414,6 +482,8 @@ def analyze_zone_route(
         else:
             g_type = _DEFAULT_GOAL_TYPE_KO.get(str(cur_meta.get("default_goal_type") or ""), "탐색")
             g_target = str(cur_meta.get("default_goal_target") or "")
+            if g_type == "몬스터·보스" and is_optional_no_reward_boss(g_target, perm_reward, ""):
+                g_type, g_target = _fallback_next_exit_or_explore(cur_meta, by_canonical, prev_canon)
         detail_parts = [p for p in (layout_hint, f"🎁 영구 보상: {perm_reward}" if perm_reward else "") if p]
         return ZoneRouteAdvice(
             status="neutral",
@@ -434,6 +504,8 @@ def analyze_zone_route(
     if cur_canon in target_zones:
         obj_line, mentioned = zone_to_objective.get(cur_canon, ("", [cur_canon]))
         g_type, g_target = _extract_goal_type_and_target(obj_line, mentioned, cur_meta=cur_meta)
+        if g_type == "몬스터·보스" and is_optional_no_reward_boss(g_target, perm_reward, obj_line):
+            g_type, g_target = _fallback_next_exit_or_explore(cur_meta, by_canonical, prev_canon)
         detail_parts = [f"목표({g_type}): {g_target}" if g_target else f"목표: {g_type}"]
         if perm_reward:
             detail_parts.append(f"🎁 영구 보상: {perm_reward}")

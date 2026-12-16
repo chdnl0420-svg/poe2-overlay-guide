@@ -945,6 +945,8 @@ Adds 28 to 55 Cold Damage
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         w = Poe2OverlayWindow(data_store=self.store)
         try:
+            self.assertFalse(w.show_zone_tutorial)
+            w.show_zone_tutorial = True
             zones = self.store.get_zones()
             clearfell = next(z for z in zones if z.get("name_ko") == "클리어펠")
             w._apply_zone_info("클리어펠", clearfell)
@@ -960,6 +962,37 @@ Adds 28 to 55 Cold Damage
         finally:
             w.close()
             app.processEvents()
+
+    def test_main_single_instance_mutex_blocks_duplicate_launch(self) -> None:
+        """단일 인스턴스 뮤텍스가 중복 실행을 차단하고 기존 창을 전면 활성화한 뒤 즉시 종료해야 함."""
+        import uuid
+        from unittest.mock import patch
+        import main as app_main
+
+        mutex_name = f"Local\\Poe2GuideOverlayTestMutex_{uuid.uuid4().hex}"
+        h1, already1 = app_main.acquire_single_instance_mutex(mutex_name)
+        try:
+            self.assertFalse(already1)
+            self.assertIsNotNone(h1)
+
+            h2, already2 = app_main.acquire_single_instance_mutex(mutex_name)
+            self.assertTrue(already2)
+            self.assertIsNone(h2)
+        finally:
+            app_main.release_single_instance_mutex(h1)
+
+        # 이미 실행 중이면 QApplication/Poe2OverlayWindow 생성 없이 기존 창 포커스 후 return 0
+        with (
+            patch.object(app_main, "acquire_single_instance_mutex", return_value=(None, True)),
+            patch.object(app_main, "focus_existing_controller_window", return_value=True) as mock_focus,
+            patch.object(app_main.QtWidgets, "QApplication") as mock_qapp,
+            patch.object(app_main, "Poe2OverlayWindow") as mock_win,
+        ):
+            rc = app_main.main()
+            self.assertEqual(rc, 0)
+            mock_focus.assert_called_once()
+            mock_qapp.assert_not_called()
+            mock_win.assert_not_called()
 
 
 if __name__ == "__main__":

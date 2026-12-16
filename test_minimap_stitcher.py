@@ -755,9 +755,9 @@ class TestMinimapStitcher(unittest.TestCase):
         tgt = st.compute_predicted_target()
         self.assertIsNotNone(tgt)
         tx, ty = tgt
-        # 안개선(cx+75) 바로 바깥 근처(+25~45px, priority==0)에 안착해야 함!
-        self.assertGreater(tx, cx + 95.0, f"TARGET이 안개선 바깥으로 충분히 투사되지 않음: tx={tx}, cx={cx}")
-        self.assertLessEqual(tx, cx + 150.0, f"TARGET이 안개선 경계에서 너무 멀리 떨어짐: tx={tx}, cx={cx}")
+        # 안개선(cx+75) 자체 또는 바깥 최대 +12px 이내(priority==0)에 정확히 고정되어야 함!
+        self.assertGreaterEqual(tx, cx + 75.0, f"TARGET이 안개선 안쪽으로 후퇴함: tx={tx}, cx={cx}")
+        self.assertLessEqual(tx, cx + 92.0, f"TARGET이 안개선 경계(+12px)에서 너무 멀리 튕김: tx={tx}, cx={cx}")
         self.assertEqual(
             int(st.mosaic_priority[int(round(ty)), int(round(tx))]),
             0,
@@ -1842,6 +1842,35 @@ class TestMinimapStitcher(unittest.TestCase):
         old_fog_row = st.mosaic_priority[cy - 74 : cy - 70, cx - 100 : cx + 40]
         self.assertEqual(int((old_fog_row == 1).sum()), 0, "걷힌 Tab 안개선이 allow_decay=True로 정리되지 않음")
         self.assertTrue(np.all(st.mosaic_priority[cy - 10 : cy + 10, cx - 10 : cx + 10] == 2))
+
+    def test_frontier_target_stays_pinned_near_fog_edge_without_jumping_beyond_wall(self) -> None:
+        """열린 하늘색 안개 경계(fp)가 있을 때 벽 너머 90~150px 먼 검은 공백으로 튕기지 않고 fp 자체(최대 +12px)에 고정되어야 함."""
+        import math
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        # 반경 120px 밝혀진 바닥(priority=2) + 동쪽(cx+80, cy)에 열린 하늘색 안개 경계선
+        cv2.circle(st.mosaic_priority, (cx, cy), 120, 2, -1)
+        cv2.circle(st.mosaic_bgr, (cx, cy), 120, (28, 24, 19), -1)
+        cv2.line(st.fog_canvas, (cx + 80, cy - 30), (cx + 80, cy + 30), 255, 4)
+        st._fog_conf = (st.fog_canvas > 0).astype(np.float32)
+        st.canvas = st.fog_canvas.copy()
+        st._conf = st._fog_conf.copy()
+
+        open_info = st.analyze_open_directions()
+        self.assertIn("E", open_info["frontier_points"])
+        fx, fy = open_info["frontier_points"]["E"]
+
+        st.set_predicted_direction("E", 0.85)
+        tgt = st.compute_predicted_target()
+        self.assertIsNotNone(tgt)
+        tx, ty = tgt
+        dist_from_fp = math.hypot(tx - fx, ty - fy)
+        self.assertLessEqual(
+            dist_from_fp,
+            12.5,
+            f"◎ TARGET이 열린 안개 경계 fp({fx:.1f},{fy:.1f})에서 +12px 이상 멀리 튕김: ({tx:.1f},{ty:.1f}), dist={dist_from_fp:.1f}",
+        )
 
 
 if __name__ == "__main__":

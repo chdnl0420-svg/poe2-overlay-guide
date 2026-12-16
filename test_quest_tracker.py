@@ -229,6 +229,8 @@ class TestQuestTrackerAndSync(unittest.TestCase):
 
         win = Poe2OverlayWindow()
         try:
+            self.assertFalse(win.show_zone_tutorial)
+            win.show_zone_tutorial = True
             win.current_zone_name = "그렐우드"
             win.current_zone_data = match_zone("그렐우드", win.store.get_zones())
             win._on_active_quests_changed(

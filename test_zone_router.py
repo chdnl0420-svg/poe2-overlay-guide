@@ -130,13 +130,21 @@ class TestZoneRouter(unittest.TestCase):
         with patch("overlay_ui.save_user_state"):
             win = Poe2OverlayWindow()
             try:
-                # 1) 그렐우드 -> 붉은 계곡 오진입 시 즉시 경고 배너 표시
+                # 0) 기본값(show_zone_tutorial=False): 무관 구역 경고 배너도 하단에 뜨지 않음 (대시보드 텍스트만 갱신)
+                self.assertFalse(win.show_zone_tutorial)
                 win._active_quests = [
                     {"title": "수수께끼의 그늘", "objective": "그렐우드에 있는 으스스한 덩굴 입구 찾기"}
                 ]
                 win._apply_zone_info("그렐우드", None)
                 win._apply_zone_info("붉은 계곡", None)
                 self.assertEqual(win._prev_zone_name, "그렐우드")
+                self.assertFalse(win.tutorial_banner.isVisible())
+                self.assertIn("그렐우드", win.lbl_next_zone_pill.text())
+
+                # 1) show_zone_tutorial=True 명시 활성화 시 경고 배너 표시
+                win.show_zone_tutorial = True
+                win._apply_zone_info("그렐우드", None)
+                win._apply_zone_info("붉은 계곡", None)
                 self.assertTrue(win.tutorial_banner.isVisible())
                 self.assertIn("⚠️", win.tutorial_banner.lbl_title.text())
                 self.assertIn("붉은 계곡", win.tutorial_banner.lbl_title.text())
@@ -370,6 +378,27 @@ class TestZoneRouter(unittest.TestCase):
             win._quitting = True
             win.close()
             app.processEvents()
+
+    def test_optional_no_reward_boss_excluded_while_main_and_reward_bosses_kept(self) -> None:
+        """메인 퀘스트 필수 보스·영구 보상 보스·활성 퀘스트 명시 보스는 유지하고, 보상 없는 선택 보스는 찾는 대상에서 제외해 다음 출구로 전환."""
+        from zone_router import MAIN_STORY_BOSS_KEYWORDS, is_optional_no_reward_boss
+
+        self.assertTrue(len(MAIN_STORY_BOSS_KEYWORDS) >= 5)
+        # 보상 없는 선택 보스 (진흙 토굴 포식자 등, 활성 퀘스트 미언급) -> 제외 대상(True)
+        self.assertTrue(is_optional_no_reward_boss("포식자", "", ""))
+        # 메인 스토리 필수 보스 -> 유지(False)
+        self.assertFalse(is_optional_no_reward_boss("지오노르", "", ""))
+        self.assertFalse(is_optional_no_reward_boss("도리아니", "", ""))
+        # 영구 보상 보스 -> 유지(False)
+        self.assertFalse(is_optional_no_reward_boss("부패한 무리 베이라", "냉기 저항 +10%", ""))
+        # 활성 퀘스트에 명시된 보스 -> 유지(False)
+        self.assertFalse(is_optional_no_reward_boss("포식자", "", "진흙 토굴에서 포식자 처치"))
+
+        # 실제 진흙 토굴(영구 보상 없음, default_goal_type='boss', default_goal_target='포식자')에 퀘스트 없이 진입 시
+        adv = analyze_zone_route("진흙 토굴", [], self.zones)
+        self.assertNotEqual(adv.goal_type, "몬스터·보스")
+        self.assertNotIn("포식자", adv.goal_target)
+        self.assertIn(adv.goal_type, ("맵 입구", "탐색"))
 
 
 if __name__ == "__main__":

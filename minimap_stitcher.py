@@ -1230,11 +1230,24 @@ class MinimapStitcher:
             return None
         vx, vy = vec
 
-        # 1) 열린 하늘색 안개선(frontier_points)이 있으면 그 경계에서 안개 너머 미탐색 영역으로 투사!
+        # 1) 열린 하늘색 안개선(frontier_points)이 있으면 벽 너머 먼 검은 공백으로 튕기지 않고
+        #    실제 열린 안개 경계 fp 자체(또는 안개 바깥 최대 +12px 이내)에 정확히 고정!
         open_info = self.analyze_open_directions()
         fp = open_info["frontier_points"].get(self._target_dir)
         if fp is not None:
-            return self._project_beyond_fog(fp[0], fp[1], vx, vy)
+            fx, fy = float(fp[0]), float(fp[1])
+            best_x, best_y = fx, fy
+            if int((self.mosaic_priority > 0).sum()) >= 50:
+                for step_d in (4.0, 8.0, 10.0, 12.0):
+                    cand_x = max(24.0, min(self.canvas_size - 24.0, fx + vx * step_d))
+                    cand_y = max(24.0, min(self.canvas_size - 24.0, fy + vy * step_d))
+                    ix, iy = int(round(cand_x)), int(round(cand_y))
+                    if int(self.mosaic_priority[iy, ix]) == 0:
+                        best_x, best_y = cand_x, cand_y
+                        break
+            tx = max(24.0, min(self.canvas_size - 24.0, best_x))
+            ty = max(24.0, min(self.canvas_size - 24.0, best_y))
+            return (tx, ty)
 
         # 2) 모자이크 도화지가 있으면 현재 위치에서 예측 방향으로 미탐색 영역(priority==0)까지 +90~150px 투사
         if int((self.mosaic_priority > 0).sum()) >= 50:

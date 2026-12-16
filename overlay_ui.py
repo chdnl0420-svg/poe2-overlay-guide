@@ -729,7 +729,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.manual_stage_override: Optional[str] = None
 
         self.guide_active: bool = bool(self.user_state.get("guide_active", True))
-        self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial", True))
+        # v1.0.86: 하단 가이드 배너(TutorialGuideBanner) 기본 비활성화 (기존 user_state의 show_zone_tutorial=true도 기본 OFF 전환)
+        self.show_zone_tutorial: bool = bool(self.user_state.get("show_zone_tutorial_v2", False))
         # v1.0.68: 게임 화면 위 패시브/스킬/젬가공 투명 오버레이 자동 갱신 기본 OFF (앱 왼쪽 전용 탭 사용)
         self.show_ingame_ui_overlays: bool = bool(self.user_state.get("show_ingame_ui_overlays", False))
         self.show_passive_overlay: bool = self.show_ingame_ui_overlays
@@ -2229,11 +2230,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_item_toast = self.chk_item_toast.isChecked()
         self.show_status_pill = self.chk_status_pill.isChecked()
         self.user_state["show_zone_tutorial"] = self.show_zone_tutorial
+        self.user_state["show_zone_tutorial_v2"] = self.show_zone_tutorial
         self.user_state["show_ingame_ui_overlays"] = self.show_ingame_ui_overlays
         self.user_state["show_passive_overlay"] = self.show_passive_overlay
         self.user_state["show_item_toast"] = self.show_item_toast
         self.user_state["show_status_pill_v2"] = self.show_status_pill
         save_user_state(self.user_state)
+        if not self.show_zone_tutorial and self.tutorial_banner.isVisible():
+            self.tutorial_banner.hide()
         if not self.show_ingame_ui_overlays:
             if self.passive_canvas.isVisible():
                 self.passive_canvas.close_overlay()
@@ -2948,6 +2952,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
 
     def _show_wrong_zone_warning_banner(self, advice: Any) -> None:
+        if hasattr(self, "lbl_next_zone_pill") and advice.next_exit_zone:
+            self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
+        if not self.show_zone_tutorial:
+            return
         title = advice.banner_title or f"⚠️ [{self.current_zone_name}] 퀘스트 무관 구역!"
         body = advice.banner_detail or f"'{advice.next_exit_zone}' 입구로 되돌아가세요."
         self.tutorial_banner._show_styled(
@@ -2960,8 +2968,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             duration_ms=0,
             manual_close_only=True,
         )
-        if hasattr(self, "lbl_next_zone_pill") and advice.next_exit_zone:
-            self.lbl_next_zone_pill.setText(f"⚠️ 되돌아가기: {advice.next_exit_zone} 입구")
 
     def _current_jev_search_target_text(self, advice: Optional[Any] = None) -> str:
         last_res = getattr(self, "_last_ai_dir_result", None)
@@ -3127,14 +3133,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         )
         if hasattr(self, "lbl_next_zone_pill") and o0:
             self.lbl_next_zone_pill.setText(f"현재 퀘스트: {o0}")
-        self.tutorial_banner.show_zone_entry(
-            act=act,
-            zone_name_ko=name_ko or "현재 구역",
-            first_todo=todo_text,
-            next_zone_ko=next_zone,
-            poe_rect=self._last_poe_rect,
-            duration_ms=0,
-        )
+        if self.guide_active and self.show_zone_tutorial:
+            self.tutorial_banner.show_zone_entry(
+                act=act,
+                zone_name_ko=name_ko or "현재 구역",
+                first_todo=todo_text,
+                next_zone_ko=next_zone,
+                poe_rect=self._last_poe_rect,
+                duration_ms=0,
+            )
 
     def _on_ai_nav_judge_now(self) -> None:
         self._on_ai_nav_config_changed()
