@@ -772,6 +772,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._price_client: Any = None
         self._current_trade_url: str = "https://poe2.kakaogames.com/trade/search/poe2"
         self._quitting: bool = False
+        self._geom_restore_done: bool = False
+        self._geom_save_timer = QtCore.QTimer(self)
+        self._geom_save_timer.setSingleShot(True)
+        self._geom_save_timer.timeout.connect(self._save_window_geometry)
         self._shown_hide_notice: bool = False
         self._passive_hit_streak: int = 0
         self._passive_miss_streak: int = 0
@@ -1795,8 +1799,79 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     # ── 데이터 / 상태 초기화 ───────────────────────────────────────
     def _apply_saved_state(self) -> None:
+        self.restore_window_geometry()
+        self._geom_restore_done = True
         self._update_guide_toggle_style()
         self._sync_tray_menu_states()
+
+    def restore_window_geometry(self) -> None:
+        """저장된 앱 창 위치·크기·최대화 상태를 복원(연결 해제된 모니터 좌표는 주 모니터로 안전 보정)."""
+        screens = QtGui.QGuiApplication.screens()
+        primary = QtGui.QGuiApplication.primaryScreen()
+        g = self.user_state.get("window_geometry")
+        if isinstance(g, dict):
+            try:
+                w = max(self.minimumWidth(), int(g.get("w", self.width()) or self.width()))
+                h = max(self.minimumHeight(), int(g.get("h", self.height()) or self.height()))
+                x = int(g.get("x", self.x()))
+                y = int(g.get("y", self.y()))
+            except Exception:
+                return
+            rect = QtCore.QRect(x, y, w, h)
+            on_screen = False
+            for s in screens:
+                inter = rect.intersected(s.availableGeometry())
+                if inter.width() >= 80 and inter.height() >= 60:
+                    on_screen = True
+                    break
+            if on_screen:
+                self.setGeometry(x, y, w, h)
+            elif primary is not None:
+                avail = primary.availableGeometry()
+                cw = max(self.minimumWidth(), min(w, avail.width()))
+                ch = max(self.minimumHeight(), min(h, avail.height()))
+                cx = avail.x() + max(0, (avail.width() - cw) // 2)
+                cy = avail.y() + max(0, (avail.height() - ch) // 2)
+                self.setGeometry(cx, cy, cw, ch)
+            if bool(g.get("maximized", False)):
+                self.setWindowState(self.windowState() | QtCore.Qt.WindowState.WindowMaximized)
+            return
+
+        # 하위 호환: 구버전 pos([x, y])만 저장된 경우
+        legacy_pos = self.user_state.get("pos")
+        if isinstance(legacy_pos, (list, tuple)) and len(legacy_pos) >= 2:
+            try:
+                lx, ly = int(legacy_pos[0]), int(legacy_pos[1])
+            except Exception:
+                return
+            rect = QtCore.QRect(lx, ly, self.width(), self.height())
+            for s in screens:
+                inter = rect.intersected(s.availableGeometry())
+                if inter.width() >= 80 and inter.height() >= 60:
+                    self.move(lx, ly)
+                    return
+
+    def _save_window_geometry(self) -> None:
+        """현재 창 크기·위치·최대화 상태를 user_state.json에 영구 저장."""
+        if not getattr(self, "_geom_restore_done", False) or self.isMinimized():
+            return
+        is_max = bool(self.isMaximized())
+        rect = self.normalGeometry() if is_max else self.geometry()
+        if rect.width() <= 0 or rect.height() <= 0:
+            rect = QtCore.QRect(self.x(), self.y(), self.width(), self.height())
+        w = max(self.minimumWidth(), int(rect.width()))
+        h = max(self.minimumHeight(), int(rect.height()))
+        x = int(rect.x())
+        y = int(rect.y())
+        self.user_state["window_geometry"] = {
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "maximized": is_max,
+        }
+        self.user_state["pos"] = [x, y]
+        save_user_state(self.user_state)
 
     def _init_log_connection(self) -> None:
         saved = self.user_state.get("log_path", "")
@@ -2095,6 +2170,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
         try:
+            self._save_window_geometry()
             updater.launch_installer_and_exit(
                 Path(path_str),
                 silent=self._update_auto_silent,
@@ -4105,8 +4181,28 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         super().showEvent(event)
         self.apply_native_icon()
 
+    def moveEvent(self, event: QtGui.QMoveEvent) -> None:
+        super().moveEvent(event)
+        if getattr(self, "_geom_restore_done", False) and not self.isMinimized():
+            self._geom_save_timer.start(400)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "_geom_restore_done", False) and not self.isMinimized():
+            self._geom_save_timer.start(400)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QtCore.QEvent.Type.WindowStateChange
+            and getattr(self, "_geom_restore_done", False)
+            and not self.isMinimized()
+        ):
+            self._geom_save_timer.start(400)
+
     def quit_app(self) -> None:
         self._quitting = True
+        self._save_window_geometry()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         self.passive_canvas.close()
@@ -4124,6 +4220,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         QtWidgets.QApplication.quit()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._save_window_geometry()
         if not self._quitting and hasattr(self, "tray_icon") and self.tray_icon.isVisible():
             event.ignore()
             self.hide_to_tray()

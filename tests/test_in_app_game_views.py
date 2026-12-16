@@ -501,6 +501,125 @@ class TestInAppGameViews(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_window_geometry_saves_restores_and_clamps_offscreen(self) -> None:
+        """창 크기·위치·최대화 상태가 영구 저장되고 재실행 시 그대로 복원되며, 화면 밖 좌표는 주 모니터 안으로 안전 보정되어야 함."""
+        from PySide6 import QtCore, QtGui
+        from overlay_ui import Poe2OverlayWindow
+
+        screen = QtGui.QGuiApplication.primaryScreen()
+        self.assertIsNotNone(screen)
+        avail = screen.availableGeometry()
+
+        saved_states = []
+        with (
+            patch("overlay_ui.load_user_state", return_value={}),
+            patch("overlay_ui.save_user_state", side_effect=lambda st: saved_states.append(dict(st))),
+        ):
+            win1 = Poe2OverlayWindow()
+            try:
+                self.assertTrue(getattr(win1, "_geom_restore_done", False))
+                self.assertTrue(hasattr(win1, "_geom_save_timer"))
+                target_x = avail.x() + 60
+                target_y = avail.y() + 50
+                target_w = min(1060, max(win1.minimumWidth(), avail.width() - 120))
+                target_h = min(740, max(win1.minimumHeight(), avail.height() - 100))
+                win1.setGeometry(target_x, target_y, target_w, target_h)
+                self._app.processEvents()
+                win1._save_window_geometry()
+
+                self.assertTrue(saved_states, "save_user_state가 호출되어야 함")
+                geom = win1.user_state.get("window_geometry")
+                self.assertIsInstance(geom, dict)
+                self.assertEqual(geom["x"], target_x)
+                self.assertEqual(geom["y"], target_y)
+                self.assertEqual(geom["w"], target_w)
+                self.assertEqual(geom["h"], target_h)
+                self.assertFalse(geom["maximized"])
+                self.assertEqual(win1.user_state.get("pos"), [target_x, target_y])
+            finally:
+                win1._quitting = True
+                win1.close()
+                self._app.processEvents()
+
+        # 2) 저장된 크기/위치 그대로 새 창 복원 검증
+        saved_geom_state = {
+            "window_geometry": {
+                "x": target_x,
+                "y": target_y,
+                "w": target_w,
+                "h": target_h,
+                "maximized": False,
+            }
+        }
+        with (
+            patch("overlay_ui.load_user_state", return_value=saved_geom_state),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win2 = Poe2OverlayWindow()
+            try:
+                self._app.processEvents()
+                g2 = win2.geometry()
+                self.assertEqual(g2.width(), target_w)
+                self.assertEqual(g2.height(), target_h)
+                self.assertEqual(g2.x(), target_x)
+                self.assertEqual(g2.y(), target_y)
+                self.assertFalse(win2.isMaximized())
+            finally:
+                win2._quitting = True
+                win2.close()
+                self._app.processEvents()
+
+        # 3) maximized=True 복원 검증
+        saved_max_state = {
+            "window_geometry": {
+                "x": target_x,
+                "y": target_y,
+                "w": target_w,
+                "h": target_h,
+                "maximized": True,
+            }
+        }
+        with (
+            patch("overlay_ui.load_user_state", return_value=saved_max_state),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win_max = Poe2OverlayWindow()
+            try:
+                self._app.processEvents()
+                self.assertTrue(bool(win_max.windowState() & QtCore.Qt.WindowState.WindowMaximized))
+            finally:
+                win_max._quitting = True
+                win_max.close()
+                self._app.processEvents()
+
+        # 4) 화면 밖(연결 해제된 모니터 등) 좌표는 주 모니터 availableGeometry 안으로 안전 보정
+        offscreen_state = {
+            "window_geometry": {
+                "x": 99999,
+                "y": 99999,
+                "w": 960,
+                "h": 680,
+                "maximized": False,
+            }
+        }
+        with (
+            patch("overlay_ui.load_user_state", return_value=offscreen_state),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win3 = Poe2OverlayWindow()
+            try:
+                self._app.processEvents()
+                rect3 = QtCore.QRect(win3.x(), win3.y(), win3.width(), win3.height())
+                inter = rect3.intersected(avail)
+                self.assertGreaterEqual(inter.width(), 80)
+                self.assertGreaterEqual(inter.height(), 60)
+                self.assertLess(win3.x(), avail.right())
+                self.assertLess(win3.y(), avail.bottom())
+            finally:
+                win3._quitting = True
+                win3.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
