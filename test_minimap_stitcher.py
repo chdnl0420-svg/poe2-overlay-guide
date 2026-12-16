@@ -1659,6 +1659,88 @@ class TestMinimapStitcher(unittest.TestCase):
             self.assertTrue(st2._tab_scale_learned)
             self.assertAlmostEqual(st2._mode_scale[True], st._mode_scale[True], delta=0.01)
 
+    def test_bastiri_red_desert_and_yellow_zone_text_forces_tab_and_zero_desert_mosaic_pollution(self) -> None:
+        """바스티리 외곽(붉은 사막 + 우상단 노란 구역 정보 텍스트)에서 Tab 100% 확정 + 우측 x>=78% 마스킹 + 사막 배경 0px 오염 차단 검증."""
+        from minimap_stitcher import extract_map_wall_and_fog_masks
+
+        h, w = 1080, 1920
+        frame = np.full((h, w, 3), (25, 35, 65), dtype=np.uint8)  # 붉은/갈색 사막 톤 어두운 배경
+        # 우측 상단 코너 영역에 간헐적 오탐 유발용 연보라/하늘 파편(~160px) + 노란 구역 정보 텍스트 4줄 배치
+        cv2.line(frame, (int(w * 0.86), int(h * 0.06)), (int(w * 0.94), int(h * 0.06)), (215, 165, 185), 2)
+        cv2.line(frame, (int(w * 0.86), int(h * 0.14)), (int(w * 0.94), int(h * 0.14)), (215, 165, 185), 2)
+        for row_i in range(4):
+            y_txt = int(h * (0.045 + row_i * 0.032))
+            cv2.line(frame, (int(w * 0.84), y_txt), (int(w * 0.97), y_txt), (45, 200, 235), 2)
+            cv2.line(frame, (int(w * 0.85), y_txt + 4), (int(w * 0.96), y_txt + 4), (45, 200, 235), 2)
+
+        # 우측 퀘스트 목록(x>=78%, y=28~45%) 텍스트 잡음
+        cv2.line(frame, (int(w * 0.81), int(h * 0.30)), (int(w * 0.95), int(h * 0.30)), (230, 180, 195), 3)
+        cv2.line(frame, (int(w * 0.81), int(h * 0.36)), (int(w * 0.94), int(h * 0.36)), (240, 210, 70), 3)
+
+        # 중앙 Tab 전체 지도 벽선 + 하늘색 안개선
+        cv2.line(frame, (340, 240), (1120, 240), (225, 175, 195), 4)
+        cv2.line(frame, (340, 240), (340, 740), (225, 175, 195), 4)
+        cv2.circle(frame, (720, 480), 95, (225, 175, 195), 3)
+        cv2.line(frame, (1120, 240), (1120, 620), (245, 210, 65), 4)
+
+        w_mask, f_mask, is_tab = extract_map_wall_and_fog_masks(frame)
+        self.assertTrue(is_tab, "우상단 노란 구역 텍스트가 있는 바스티리 외곽 화면이 코너 미니맵으로 오탐됨")
+        self.assertGreater(int((w_mask > 0).sum()), 300)
+
+        # Tab 지도 우측 구역명·퀘스트 목록 영역(x>=78%, y<52%) 완전 마스킹 확인
+        mh, mw = w_mask.shape[:2]
+        right_start = int(mw * 0.78)
+        right_end_y = int(mh * 0.52)
+        self.assertEqual(int((w_mask[:right_end_y, right_start:] > 0).sum()), 0, "Tab 우측(x>=78%, y<52%) 벽 노이즈가 남아있음")
+        self.assertEqual(int((f_mask[:right_end_y, right_start:] > 0).sum()), 0, "Tab 우측(x>=78%, y<52%) 안개 노이즈가 남아있음")
+
+        # MinimapStitcher 업데이트 시 사막 3D 배경(priority==2)이 단 1픽셀도 오염되지 않아야 함
+        st = MinimapStitcher()
+        st.update(frame, "바스티리 외곽")
+        self.assertEqual(int((st.mosaic_priority == 2).sum()), 0, "Tab 화면에서 코너 모자이크(사막 배경)가 덮어씌워짐")
+        self.assertGreater(int((st.mosaic_priority == 1).sum()), 300)
+
+    def test_tab_full_map_3frame_continuous_move_zero_px_sync_paste(self) -> None:
+        """Tab 전체맵 3프레임 연속 이동 입력 시 0px 정수 싱크로 누적 붙여넣기 및 선명한 렌더링 검증."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        world_w = np.zeros((1100, 1500), dtype=np.uint8)
+        world_f = np.zeros((1100, 1500), dtype=np.uint8)
+        cv2.line(world_w, (320, 300), (1100, 300), 255, 4)
+        cv2.line(world_w, (320, 300), (320, 800), 255, 4)
+        cv2.circle(world_w, (680, 540), 60, 255, 3)
+        cv2.line(world_w, (780, 420), (1020, 680), 255, 4)
+        cv2.line(world_f, (1100, 300), (1100, 740), 255, 4)
+
+        def crop_tab(wx: int, wy: int) -> Tuple[np.ndarray, np.ndarray]:
+            return (
+                world_w[wy - 280 : wy + 280, wx - 448 : wx + 448].copy(),
+                world_f[wy - 280 : wy + 280, wx - 448 : wx + 448].copy(),
+            )
+
+        w0, f0 = crop_tab(700, 550)
+        w1, f1 = crop_tab(714, 542)  # (+14, -8)
+        w2, f2 = crop_tab(732, 554)  # (+18, +12)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(w0, f0, True)):
+            st.update(dummy_bgr, "바스티리 외곽")
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(w1, f1, True)):
+            d1 = st.update(dummy_bgr, "바스티리 외곽")
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(w2, f2, True)):
+            d2 = st.update(dummy_bgr, "바스티리 외곽")
+
+        self.assertEqual(d1, (14.0, -8.0), f"Tab 2프레임 0px 싱크 실패: got={d1}")
+        self.assertEqual(d2, (18.0, 12.0), f"Tab 3프레임 0px 싱크 실패: got={d2}")
+        self.assertGreater(int((st.mosaic_priority == 1).sum()), 600)
+        rendered = st.render_stitched_map_bgr(size=512, show_target=False)
+        self.assertIsNotNone(rendered)
+        assert rendered is not None
+        # 선명한 연보라 벽선 픽셀이 렌더링 결과에 충분히 존재해야 함
+        lavender = (rendered[:, :, 0] >= 180) & (rendered[:, :, 2] >= 160) & (rendered[:, :, 1] >= 140)
+        self.assertGreater(int(lavender.sum()), 200)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

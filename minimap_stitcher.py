@@ -230,8 +230,24 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     if w < 100 or h < 100:
         return empty_corner, empty_corner.copy(), False
 
-    # 1) 우측 상단 코너 미니맵 최우선 추출 (POE2에서 코너 미니맵과 Tab 전체 지도는 상호 배타적!)
-    # 중앙 달빛 비친 돌바닥·푸른 스킬 이펙트가 Tab 지도로 오탐돼 코너 미니맵을 건너뛰는 문제를 원천 차단합니다.
+    # 0) Tab 전체 지도 전용 우측 상단 노란/황금색 구역 정보 텍스트(구역명·몬스터 레벨·리그·서버) 감지
+    # POE2에서 코너 미니맵이 켜져 있을 때는 그 자리가 어두운 미니맵 박스이므로 다중 행 노란 텍스트가 존재하지 않습니다.
+    tr_y0, tr_y1 = int(h * 0.03), int(h * 0.19)
+    tr_x0, tr_x1 = int(w * 0.82), int(w * 0.99)
+    has_tab_zone_text = False
+    if tr_y1 > tr_y0 + 8 and tr_x1 > tr_x0 + 8:
+        tr_hsv = cv2.cvtColor(bgr[tr_y0:tr_y1, tr_x0:tr_x1], cv2.COLOR_BGR2HSV)
+        tr_yellow = (
+            (tr_hsv[:, :, 0] >= 12)
+            & (tr_hsv[:, :, 0] <= 34)
+            & (tr_hsv[:, :, 1] >= 85)
+            & (tr_hsv[:, :, 2] >= 115)
+        )
+        tr_yellow_px = int(tr_yellow.sum())
+        tr_row_hits = int((tr_yellow.sum(axis=1) >= 4).sum())
+        has_tab_zone_text = (tr_yellow_px >= 60) and (tr_row_hits >= 6)
+
+    # 1) 우측 상단 코너 미니맵 최우선 추출 (단, Tab 구역 정보 텍스트가 감지되면 코너 오탐 0% 차단!)
     mx0, my0, mx1, my1 = _corner_minimap_rect(w, h)
     corner_crop = bgr[my0:my1, mx0:mx1]
     cw_raw, cf_raw = _extract_wall_and_fog_raw(corner_crop)
@@ -239,22 +255,11 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     f_corner = _filter_long_fog_arcs(_resize_and_denoise_mask(cf_raw, CORNER_MASK_SIZE))
     w_corner = cv2.bitwise_and(w_corner, cv2.bitwise_not(f_corner))
     corner_outline_px = int((w_corner > 0).sum()) + int((f_corner > 0).sum())
-    if corner_outline_px >= 120:
+    if (not has_tab_zone_text) and corner_outline_px >= 120:
         corner_hsv = cv2.cvtColor(corner_crop, cv2.COLOR_BGR2HSV)
         corner_v = corner_hsv[:, :, 2]
         if float(np.median(corner_v)) < 85.0:
-            # 경계선 픽셀이 적을 때(120~260px) Tab 화면 우상단의 노란색 구역명·레벨 텍스트 오탐 차단
-            if corner_outline_px < 260:
-                yellow_text = (
-                    (corner_hsv[:, :, 0] >= 16)
-                    & (corner_hsv[:, :, 0] <= 38)
-                    & (corner_hsv[:, :, 1] >= 75)
-                    & (corner_hsv[:, :, 2] >= 140)
-                )
-                if int(yellow_text.sum()) < 220:
-                    return w_corner, f_corner, False
-            else:
-                return w_corner, f_corner, False
+            return w_corner, f_corner, False
 
     # 2) 우측 상단 코너 미니맵이 없거나 벽선이 부족할 때(Tab 켜짐)만 넓은 Tab 전체 오버레이 지도 확인
     cx0, cx1 = int(w * 0.04), int(w * 0.96)
@@ -262,13 +267,13 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     center_crop = bgr[cy0:cy1, cx0:cx1]
     wall_raw, fog_raw = _extract_wall_and_fog_raw(center_crop)
 
-    # Tab 전체 지도 우측 상단 구역명/몬스터 레벨 텍스트(x>80%, y<22%) 및 좌하단/우하단 오브(y>76%) 마스킹
+    # Tab 전체 지도 우측 상단·중단 구역명·퀘스트 목록 영역(x>=78%, y<52%) 및 좌하단/우하단 오브(y>76%) 완전 마스킹
     ch, cw = wall_raw.shape[:2]
-    tr_x = max(0, int(w * 0.80) - cx0)
-    tr_y = max(0, int(h * 0.22) - cy0)
-    if tr_x < cw and tr_y > 0:
-        wall_raw[:tr_y, tr_x:] = 0
-        fog_raw[:tr_y, tr_x:] = 0
+    right_cut = max(0, int(w * 0.78) - cx0)
+    right_cut_y = max(0, int(h * 0.52) - cy0)
+    if right_cut < cw and right_cut_y > 0:
+        wall_raw[:right_cut_y, right_cut:] = 0
+        fog_raw[:right_cut_y, right_cut:] = 0
 
     globe_y = max(0, int(h * 0.76) - cy0)
     globe_lx = max(0, int(w * 0.15) - cx0)
@@ -293,6 +298,10 @@ def extract_map_wall_and_fog_masks(bgr: Optional[np.ndarray]) -> Tuple[np.ndarra
     if center_px >= min_tab_px:
         w_res = _resize_and_denoise_mask(wall_raw, TAB_MASK_SIZE)
         f_res = _filter_long_fog_arcs(_resize_and_denoise_mask(fog_raw, TAB_MASK_SIZE))
+        res_right_cut = int(w_res.shape[1] * 0.78)
+        res_right_y = int(w_res.shape[0] * 0.52)
+        w_res[:res_right_y, res_right_cut:] = 0
+        f_res[:res_right_y, res_right_cut:] = 0
         w_res = cv2.bitwise_and(w_res, cv2.bitwise_not(f_res))
         return w_res, f_res, True
 
@@ -2586,6 +2595,43 @@ class MinimapStitcher:
             or dist > 64.0
         )
         if response < 0.22 or dist > 180.0 or corner_lost:
+            # Tab 전체 지도에서 phaseCorrelate가 흔들려도 기존 도화지 ±36px -> ±80px 직접 정수 잠금 우선 시도
+            if is_tab:
+                loc_tab = self._localize_near_pos(
+                    wall_mask if int((wall_mask > 0).sum()) >= 25 else mask,
+                    self.pos_x,
+                    self.pos_y,
+                    search_r=36,
+                )
+                if loc_tab is None:
+                    loc_tab = self._localize_near_pos(
+                        wall_mask if int((wall_mask > 0).sum()) >= 25 else mask,
+                        self.pos_x,
+                        self.pos_y,
+                        search_r=80,
+                    )
+                if loc_tab is not None:
+                    new_x, new_y, _sc = loc_tab
+                    actual_dx = new_x - self.pos_x
+                    actual_dy = new_y - self.pos_y
+                    self.pos_x = new_x
+                    self.pos_y = new_y
+                    self._lost_streak = 0
+                    self.needs_tab_recalibration = False
+                    self.last_tab_recalibrated_ts = time.monotonic()
+                    self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=True)
+                    self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
+                    self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
+                    self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                    self._update_landmarks()
+                    if math.hypot(actual_dx, actual_dy) >= 0.5:
+                        self.trail.append((self.pos_x, self.pos_y))
+                        self._mark_visited(self.pos_x, self.pos_y)
+                        if len(self.trail) > 2000:
+                            self.trail = self.trail[-2000:]
+                    self._prev_f32 = curr_f32
+                    self._maybe_auto_save()
+                    return (actual_dx, actual_dy)
             reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.42)
             if reloc is None:
                 self._lost_streak += 1
@@ -2701,7 +2747,8 @@ class MinimapStitcher:
         self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=True)
         if can_paste_corner_mosaic:
             self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
-        elif is_tab and canvas_resp >= 0.14:
+        elif is_tab:
+            self.last_tab_recalibrated_ts = time.monotonic()
             self._paste_tab_assist_mosaic_at(wall_mask, fog_mask, self.pos_x, self.pos_y)
         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
         self.trail.append((self.pos_x, self.pos_y))
@@ -2777,13 +2824,22 @@ class MinimapStitcher:
         sy1 = min(self.canvas_size, y1)
         out_size = max(128, int(size))
         if has_mosaic:
-            # 1:1 POE2 원본 컬러 모자이크 렌더링 (1순위 코너 미니맵 원본 + 2순위 Tab 빈 곳 어시스트)
+            # 1:1 POE2 원본 컬러 모자이크 렌더링 (1순위 코너 미니맵 원본 + 2순위 Tab 누적 선명 벽·안개)
             mosaic_sq = np.full((span, span, 3), (10, 10, 12), dtype=np.uint8)
             if sx1 > sx0 and sy1 > sy0:
-                p_src = self.mosaic_priority[sy0:sy1, sx0:sx1] > 0
+                prio_src = self.mosaic_priority[sy0:sy1, sx0:sx1]
+                p_src = prio_src > 0
                 b_src = self.mosaic_bgr[sy0:sy1, sx0:sx1]
                 dst_patch = mosaic_sq[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0]
                 dst_patch[p_src] = b_src[p_src]
+                # 코너 미니맵 원본(priority==2)은 100% 보존하고, Tab 누적 영역(priority!=2)은 최신 벽선·안개선으로 선명하게 보강
+                non_corner = prio_src != 2
+                w_tab = non_corner & (self.wall_canvas[sy0:sy1, sx0:sx1] > 0)
+                if np.any(w_tab):
+                    dst_patch[w_tab] = (225, 175, 195)
+                f_tab = non_corner & (self.fog_canvas[sy0:sy1, sx0:sx1] > 0) & (~w_tab)
+                if np.any(f_tab):
+                    dst_patch[f_tab] = (250, 215, 70)
             interp_m = cv2.INTER_AREA if out_size < span else cv2.INTER_LINEAR
             img = cv2.resize(mosaic_sq, (out_size, out_size), interpolation=interp_m)
         else:
