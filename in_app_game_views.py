@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -159,10 +160,181 @@ _STAGE_LEVEL_CUTOFFS: List[Tuple[str, int]] = [
     ("stage6_highend_onebutton", 85),
 ]
 
-# Lv.1~13 초반 번개 화살 전용 노드 7개 (Lv.14+ 얼음 화살 전환 시 추천 제외, 이미 찍었으면 리스펙 반환 대상)
+# Lv.1~13 초반 번개 화살 전용 노드 7개 + 아래쪽 번개 클러스터 막다른 이동 길목 6개
+# (Lv.14+ 얼음 화살 전환 시 추천 제외, 이미 찍었으면 리스펙 반환 대상)
 _EARLY_LIGHTNING_ONLY_IDS: frozenset[str] = frozenset(
-    {"27875", "42065", "30372", "31345", "55400", "54176", "55463"}
+    {
+        "27875",
+        "42065",
+        "30372",
+        "31345",
+        "55400",
+        "54176",
+        "55463",
+        "6772",
+        "60505",
+        "28050",
+        "63888",
+        "35901",
+        "41096",
+    }
 )
+
+_NOTABLE_REASON_MAP: Dict[str, str] = {
+    "12611": "얼음 화살(냉각·동결) + 원소 피해로 상태 이상 2~3종 유발 시 피해 +40~60% 핵심 딜 노드",
+    "49220": "스킬 속도 +8%로 얼음 화살 연사력·기동력 대폭 상승",
+    "42781": "투사체 관통 + 피해 증가로 얼음 화살 몹 무리 정리 속도 극대화",
+    "62984": "회피 + 에너지 보호막 동시 상승으로 초반 생존력 보강",
+}
+
+
+def _is_attribute_node(nd: Dict[str, Any]) -> bool:
+    name_low = str(nd.get("name", "") or "").strip().lower()
+    if name_low == "attribute" or "능력치" in str(nd.get("name_ko", "") or ""):
+        return True
+    stats_txt = " ".join(str(s) for s in (nd.get("stats") or ())).lower()
+    return ("아무 능력치" in stats_txt) or ("choose an attribute" in stats_txt)
+
+
+def _prune_dead_end_travel_nodes(
+    target_ids: Iterable[str],
+    nodes_dict: Dict[str, Dict[str, Any]],
+    edges: Iterable[Dict[str, Any]],
+    origin_id: str,
+    prune_lightning: bool = True,
+) -> Set[str]:
+    """target_ids 서브그래프에서 origin_id가 아닌 막다른 normal 리프(Attribute / 번개 전용)를 반복 가지치기합니다."""
+    remaining: Set[str] = {str(x) for x in target_ids if str(x) in nodes_dict}
+    if not remaining:
+        return remaining
+
+    adj: Dict[str, Set[str]] = {nid: set() for nid in remaining}
+    for e in edges:
+        if not isinstance(e, dict):
+            continue
+        u = str(e.get("u", ""))
+        v = str(e.get("v", ""))
+        if u in adj and v in adj and u != v:
+            adj[u].add(v)
+            adj[v].add(u)
+
+    origin = str(origin_id)
+    while True:
+        to_remove: List[str] = []
+        for nid in list(remaining):
+            if nid == origin:
+                continue
+            if len(adj.get(nid, ())) > 1:
+                continue
+            nd = nodes_dict.get(nid) or {}
+            kind = str(nd.get("kind", "normal") or "normal").lower()
+            if kind != "normal":
+                continue
+            stats_txt = " ".join(str(s) for s in (nd.get("stats") or ())).lower()
+            name_txt = f"{nd.get('name_ko', '')} {nd.get('name', '')}".lower()
+            combined = f"{name_txt} {stats_txt}"
+            is_attr = _is_attribute_node(nd)
+            is_light_only = prune_lightning and (
+                any(k in combined for k in ("감전", "번개", "lightning", "shock"))
+                and not any(k in combined for k in ("냉기", "얼음", "원소", "cold", "elemental"))
+            )
+            if is_attr or is_light_only:
+                to_remove.append(nid)
+        if not to_remove:
+            break
+        for nid in to_remove:
+            remaining.discard(nid)
+            for nb in list(adj.get(nid, ())):
+                adj[nb].discard(nid)
+            adj.pop(nid, None)
+    return remaining
+
+
+def build_passive_node_reason(
+    node_id: str,
+    nd: Dict[str, Any],
+    target_ids: Set[str],
+    allocated_ids: Set[str],
+    remove_ids: Set[str],
+    nodes_dict: Dict[str, Dict[str, Any]],
+    edges: Iterable[Dict[str, Any]],
+) -> str:
+    """얼음 화살 레인저 빌드 관점에서 모든 패시브 노드의 구체적인 한국어 추천/선택 이유를 생성합니다."""
+    nid = str(node_id)
+    if nid in remove_ids:
+        return "Lv.14+ 얼음 화살 전환 후 불필요한 초반 번개/이동 노드 — 반환 권장"
+    if nid in _NOTABLE_REASON_MAP:
+        return _NOTABLE_REASON_MAP[nid]
+
+    kind = str(nd.get("kind", "normal") or "normal").lower()
+    if kind in ("class_start", "start", "origin"):
+        return "레인저 패시브 스킬트리 시작점 (모든 추천 경로의 출발 노드)"
+    if kind in ("socket", "jewel"):
+        return "주얼 소켓 — 화살통·냉기·공격 속도·생존 옵션을 챙기는 핵심 확장 슬롯"
+
+    stats_list = [str(s) for s in (nd.get("stats") or ())]
+    stats_txt = " ".join(stats_list).lower()
+    name_ko = str(nd.get("name_ko") or nd.get("name", "") or "").strip()
+
+    # Attribute 이동 길목 노드: target_ids 안에서 BFS로 가장 가까운 추천 주요/핵심 패시브 탐색
+    if _is_attribute_node(nd):
+        if nid in target_ids:
+            adj: Dict[str, List[str]] = {}
+            for e in edges:
+                if not isinstance(e, dict):
+                    continue
+                u, v = str(e.get("u", "")), str(e.get("v", ""))
+                if u in target_ids and v in target_ids:
+                    adj.setdefault(u, []).append(v)
+                    adj.setdefault(v, []).append(u)
+            visited: Set[str] = {nid}
+            q: deque[str] = deque([nid])
+            nearest_notable: Optional[str] = None
+            while q:
+                cur = q.popleft()
+                if cur != nid:
+                    cnd = nodes_dict.get(cur) or {}
+                    ck = str(cnd.get("kind", "normal") or "normal").lower()
+                    if ck in ("notable", "keystone"):
+                        nearest_notable = str(cnd.get("name_ko") or cnd.get("name", "") or cur).strip()
+                        break
+                for nxt in adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+            if nearest_notable:
+                return f"'{nearest_notable}' 주요 패시브로 가는 최단 이동 길목 (+5 능력치로 젬·장비 요구치 보충)"
+        return "다음 패시브 클러스터로 이동하며 젬·장비 요구 능력치(+5)를 보충하는 길목 노드"
+
+    # 스탯 키워드 기반 맞춤형 이유 생성 (얼음 화살 레인저 기준)
+    if any(k in stats_txt for k in ("화살통", "quiver")):
+        return "화살통 보너스 증폭으로 활 빌드 최상위 화력·공속 효율을 끌어올리는 핵심 노드"
+    if any(k in stats_txt for k in ("냉기", "동결", "냉각", "cold", "freeze", "chill")):
+        return "얼음 화살의 냉기 피해·동결 축적을 직접 강화해 보스 제어력과 딜을 동시에 상승"
+    if any(k in stats_txt for k in ("원소", "상태 이상", "elemental", "ailment")):
+        return "얼음 화살의 원소 피해·상태 이상 효율을 올려 전체 화력을 안정적으로 강화"
+    if any(k in stats_txt for k in ("관통", "갈라짐", "연쇄", "pierce", "fork", "chain")):
+        return "얼음 화살 투사체 관통·전파를 강화해 몹 무리 정리 속도를 크게 향상"
+    if any(k in stats_txt for k in ("치명타", "critical", "crit")):
+        return "얼음 화살 치명타 확률·피해 보너스를 높여 중후반 폭딜과 동결 발동률 강화"
+    if any(k in stats_txt for k in ("공격 속도", "스킬 속도", "attack speed", "skill speed")):
+        return "얼음 화살 연사 속도와 회피 반응성을 함께 끌어올리는 고효율 속도 노드"
+    if any(k in stats_txt for k in ("투사체", "활", "projectile", "bow")):
+        return "활·투사체 기본 피해를 직접 증폭해 얼음 화살과 보조 스킬 화력을 함께 강화"
+    if any(k in stats_txt for k in ("이동 속도", "movement speed")):
+        return "이동 속도 상승으로 맵핑 템포와 보스 패턴 회피력을 동시에 개선"
+    if any(k in stats_txt for k in ("회피", "에너지 보호막", "생명력", "저항", "evasion", "energy shield", "life")):
+        return "회피·보호막·생존력을 보강해 액트 및 맵핑 구간 급사를 방지"
+    if any(k in stats_txt for k in ("마나", "mana")):
+        return "얼음 화살 연속 사용 시 마나 유지력을 안정화해 끊김 없는 사냥 지원"
+    if any(k in stats_txt for k in ("감전", "번개", "lightning", "shock")):
+        return "초반 Lv.1~13 번개 화살 육성 구간 화력 보강 노드 (Lv.14+ 얼음 화살 전환 후 반환 가능)"
+
+    if kind in ("notable", "keystone"):
+        return f"'{name_ko}' 주요 패시브 — 얼음 화살 레인저 빌드의 화력·기동력·생존 밸런스 보강"
+    if nid in target_ids:
+        return "얼음 화살 레인저 추천 경로의 핵심 주요 패시브로 이어지는 시너지 노드"
+    return "빌드 상황에 따라 공격·생존 스탯을 선택적으로 보강할 수 있는 보조 패시브 노드"
 
 
 # ── 1. 인앱 패시브 스킬트리 (POE2 1.0 전체 4,481+ 노드 + 실제 게임 스프라이트·아크) ──
@@ -280,7 +452,9 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         _TreeSpriteAtlas.ensure_loaded()
 
     def load_full_tree(self, tree_data: Dict[str, Any]) -> None:
-        self.nodes_dict = dict(tree_data.get("nodes") or {})
+        self.nodes_dict = {
+            str(k): dict(v) for k, v in (tree_data.get("nodes") or {}).items() if isinstance(v, dict)
+        }
         self.edges = list(tree_data.get("edges") or ())
         self._edge_pairs = [(e["u"], e["v"]) for e in self.edges if isinstance(e, dict)]
         self.group_circles = list(tree_data.get("group_circles") or ())
@@ -703,7 +877,17 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                 status_txt = "클릭 시 찍음 토글"
 
             stats = list(nd.get("stats") or ())[:5]
-            tip_w = 320
+            reason_txt = build_passive_node_reason(
+                self._hovered_id,
+                nd,
+                self.target_ids,
+                self.allocated_ids,
+                self.remove_ids,
+                self.nodes_dict,
+                self.edges,
+            )
+            reason_line = f"📌 이유: {reason_txt}"
+            tip_w = 340
             font_title = QtGui.QFont("Malgun Gothic", 9, QtGui.QFont.Weight.Bold)
             font_body = QtGui.QFont("Malgun Gothic", 8)
             fm_body = QtGui.QFontMetrics(font_body)
@@ -712,7 +896,9 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             for st in stats:
                 br = fm_body.boundingRect(0, 0, wrap_w, 200, int(QtCore.Qt.TextFlag.TextWordWrap), f"• {st}")
                 stat_heights.append(max(16, br.height() + 2))
-            tip_h = 54 + sum(stat_heights) + (8 if stats else 0)
+            reason_br = fm_body.boundingRect(0, 0, wrap_w, 220, int(QtCore.Qt.TextFlag.TextWordWrap), reason_line)
+            reason_h = max(18, reason_br.height() + 4)
+            tip_h = 54 + sum(stat_heights) + (6 if stats else 0) + reason_h + 6
             tx = min(rect.width() - tip_w - 10, max(10, int(self._hover_pos.x()) + 16))
             ty = min(rect.height() - tip_h - 10, max(10, int(self._hover_pos.y()) - tip_h - 8))
             tip_rect = QtCore.QRectF(tx, ty, tip_w, tip_h)
@@ -725,9 +911,9 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             painter.setFont(font_body)
             painter.setPen(QtGui.QColor("#7DD3FC"))
             painter.drawText(QtCore.QRectF(tx + 10, ty + 26, tip_w - 20, 16), QtCore.Qt.AlignmentFlag.AlignLeft, status_txt)
+            sy_t = ty + 46
             if stats:
                 painter.setPen(QtGui.QColor("#CBD5E1"))
-                sy_t = ty + 46
                 for st, sh in zip(stats, stat_heights):
                     painter.drawText(
                         QtCore.QRectF(tx + 10, sy_t, wrap_w, sh),
@@ -735,6 +921,13 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                         f"• {st}",
                     )
                     sy_t += sh
+                sy_t += 4
+            painter.setPen(QtGui.QColor("#34D399"))
+            painter.drawText(
+                QtCore.QRectF(tx + 10, sy_t, wrap_w, reason_h),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.TextFlag.TextWordWrap,
+                reason_line,
+            )
 
 
 class InAppPassiveTreeWidget(QtWidgets.QWidget):
@@ -884,10 +1077,19 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             if len(tset) <= 1:
                 tset = set(self.canvas.ranger_build_ids) | {self.canvas.origin_id}
 
-        # Lv.14+ 얼음 화살 구간: 초반 번개 전용 노드 7개 추천 제외 + 이미 찍은 노드는 리스펙 반환(✕) 자동 표시
-        if self._level >= 14:
-            tset -= _EARLY_LIGHTNING_ONLY_IDS
-            base_remove |= (self.canvas.allocated_ids & _EARLY_LIGHTNING_ONLY_IDS)
+        # Lv.14+ 얼음 화살 기본 빌드 구간: 초반 번개 전용 노드 + 막다른 번개 이동 길목 추천 제외 + 이미 찍은 노드는 리스펙 반환(✕) 자동 표시
+        if target_ids is None:
+            if self._level >= 14:
+                tset -= _EARLY_LIGHTNING_ONLY_IDS
+                base_remove |= (self.canvas.allocated_ids & _EARLY_LIGHTNING_ONLY_IDS)
+
+            tset = _prune_dead_end_travel_nodes(
+                tset,
+                self.canvas.nodes_dict,
+                self.canvas.edges,
+                self.canvas.origin_id,
+                prune_lightning=(self._level >= 14),
+            )
 
         self.canvas.target_ids = tset
         self.canvas.remove_ids = base_remove

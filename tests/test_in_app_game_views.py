@@ -706,6 +706,102 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_lv14_prunes_dead_end_lightning_travel_nodes_and_keeps_12611_connected(self) -> None:
+        """Lv.14+ 얼음 화살 전환 시 막다른 번개 이동 길목(6772/60505/28050/63888/35901/41096/26598)이 0개이고 12611 등 본선이 1-hop 연결 유지되어야 함."""
+        from collections import deque
+        from in_app_game_views import InAppPassiveTreeWidget, _prune_dead_end_travel_nodes
+
+        dead_ends = {"6772", "60505", "28050", "63888", "35901", "41096"}
+        w = InAppPassiveTreeWidget()
+        try:
+            w.set_build_state(level=15, allocated_ids=set())
+            remaining_dead = w.canvas.target_ids & dead_ends
+            self.assertEqual(remaining_dead, set(), f"막다른 번개 이동 길목이 남아있음: {remaining_dead}")
+            self.assertEqual(set(w.unallocated_order.keys()) & dead_ends, set())
+            self.assertIn("12611", w.canvas.target_ids, "핵심 얼음 화살 본선 노드 12611(원소 활용)이 유지되어야 함")
+
+            # target_ids 서브그래프의 모든 노드가 origin_id로부터 1-hop 연결되어 있어야 함
+            adj: dict[str, set[str]] = {nid: set() for nid in w.canvas.target_ids}
+            for e in w.canvas.edges:
+                u, v = str(e.get("u", "")), str(e.get("v", ""))
+                if u in adj and v in adj:
+                    adj[u].add(v)
+                    adj[v].add(u)
+            visited = {w.canvas.origin_id}
+            q = deque([w.canvas.origin_id])
+            while q:
+                cur = q.popleft()
+                for nxt in adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+            self.assertEqual(visited, w.canvas.target_ids, "가지치기 후 target_ids에 고립된 노드가 있음")
+
+            # _prune_dead_end_travel_nodes 단독 검증: 막다른 Attribute 체인 자동 제거
+            syn_nodes = {
+                "0": {"kind": "class_start", "name": "Start", "stats": []},
+                "1": {"kind": "normal", "name": "Attribute", "stats": ["아무 능력치나 +5"]},
+                "2": {"kind": "normal", "name": "Attribute", "stats": ["아무 능력치나 +5"]},
+                "3": {"kind": "notable", "name": "Core", "stats": ["원소 피해 20% 증가"]},
+            }
+            syn_edges = [{"u": "0", "v": "1"}, {"u": "1", "v": "2"}, {"u": "0", "v": "3"}]
+            pruned = _prune_dead_end_travel_nodes({"0", "1", "2", "3"}, syn_nodes, syn_edges, "0")
+            self.assertEqual(pruned, {"0", "3"})
+        finally:
+            w.close()
+            self._app.processEvents()
+
+    def test_build_passive_node_reason_covers_notable_travel_respec_and_normal_nodes(self) -> None:
+        """build_passive_node_reason()이 핵심 주요 패시브(12611), 이동 길목, 리스펙 노드, 일반 노드 모두 한국어 이유를 반환하고 툴팁 렌더링이 정상 동작해야 함."""
+        from in_app_game_views import InAppPassiveTreeWidget, build_passive_node_reason
+
+        w = InAppPassiveTreeWidget()
+        try:
+            w.resize(860, 560)
+            w.set_build_state(level=15, allocated_ids={"27875"})
+            c = w.canvas
+
+            # 1) 핵심 주요 패시브 12611 (원소 활용)
+            r_12611 = build_passive_node_reason(
+                "12611", c.nodes_dict["12611"], c.target_ids, c.allocated_ids, c.remove_ids, c.nodes_dict, c.edges
+            )
+            self.assertIn("얼음 화살", r_12611)
+            self.assertIn("상태 이상", r_12611)
+
+            # 2) 리스펙 제거 대상 노드 (27875)
+            r_rem = build_passive_node_reason(
+                "27875", c.nodes_dict["27875"], c.target_ids, c.allocated_ids, c.remove_ids, c.nodes_dict, c.edges
+            )
+            self.assertIn("반환 권장", r_rem)
+
+            # 3) 추천 경로 내 Attribute 이동 길목 노드 -> 가장 가까운 주요 패시브 안내 포함
+            attr_nids = [
+                nid for nid in c.target_ids
+                if nid != c.origin_id and str(c.nodes_dict[nid].get("name", "")).lower() == "attribute"
+            ]
+            self.assertTrue(attr_nids, "추천 경로에 Attribute 이동 노드가 존재해야 함")
+            r_attr = build_passive_node_reason(
+                attr_nids[0], c.nodes_dict[attr_nids[0]], c.target_ids, c.allocated_ids, c.remove_ids, c.nodes_dict, c.edges
+            )
+            self.assertIn("주요 패시브로 가는 최단 이동 길목", r_attr)
+
+            # 4) 추천 경로의 모든 노드가 비어 있지 않은 한국어 이유를 반환
+            for nid in list(c.target_ids)[:40]:
+                r_any = build_passive_node_reason(
+                    nid, c.nodes_dict[nid], c.target_ids, c.allocated_ids, c.remove_ids, c.nodes_dict, c.edges
+                )
+                self.assertTrue(len(r_any.strip()) >= 8, f"노드 {nid} 이유가 비어 있거나 너무 짧음: {r_any!r}")
+
+            # 5) 툴팁 렌더링 스모크 (예외 없이 그려짐)
+            from PySide6 import QtCore
+
+            c._hovered_id = "12611"
+            c._hover_pos = QtCore.QPointF(200.0, 200.0)
+            c.grab()
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
