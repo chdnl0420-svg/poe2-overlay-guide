@@ -1727,6 +1727,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             on_reward_toggled=self._on_reward_quest_toggled,
             completed_steps=self.user_state.get("completed_quest_steps", []),
             on_step_toggled=self._on_quest_step_toggled,
+            visited_zones=self.user_state.get("visited_zones", []),
         )
         lay.addWidget(self.in_app_quest_guide, 1)
         scroll.setWidget(page)
@@ -1754,6 +1755,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             route_advice=adv,
             completed_rewards=self.user_state.get("completed_reward_quests", []),
             completed_steps=self.user_state.get("completed_quest_steps", []),
+            visited_zones=self.user_state.get("visited_zones", []),
         )
 
     def _on_quest_guide_refresh_requested(self) -> None:
@@ -3292,13 +3294,22 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         last_zone = None
         last_level = None
         last_instance_key = ""
+        visited_changed = False
+        visited_list: List[str] = [str(z).strip() for z in (self.user_state.get("visited_zones") or []) if str(z).strip()]
         for ev in events:
             if ev.kind == "zone":
                 last_zone = ev.value
+                zv = str(ev.value or "").strip()
+                if zv and zv not in visited_list:
+                    visited_list.append(zv)
+                    visited_changed = True
             elif ev.kind == "level":
                 last_level = ev.value
             elif ev.kind == "instance" and isinstance(ev.value, dict):
                 last_instance_key = str(ev.value.get("instance_key") or "")
+        if visited_changed:
+            self.user_state["visited_zones"] = visited_list
+            save_user_state(self.user_state)
 
         active_inst_key = last_instance_key or getattr(self.watcher, "current_instance_key", "")
 
@@ -3338,6 +3349,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         instance_key: str = "",
     ) -> None:
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
+        clean_z = (raw_name or "").strip()
+        if clean_z:
+            visited_list = [str(z).strip() for z in (self.user_state.get("visited_zones") or []) if str(z).strip()]
+            if clean_z not in visited_list:
+                visited_list.append(clean_z)
+                self.user_state["visited_zones"] = visited_list
+                save_user_state(self.user_state)
         if zone_changed:
             self._last_ai_dir_result = None
             self._selected_quest_key = ""

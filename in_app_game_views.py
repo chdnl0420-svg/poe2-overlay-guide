@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import deque
+import difflib
 import json
 import math
 from pathlib import Path
@@ -2335,6 +2336,8 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         "badge": "메인 필수",
         "category": "main",
         "reward": "액트 1 완료 · 액트 2 아르듀라 카라반 해금",
+        "linked_quests": "🔗 선행 퀘스트: '수수께끼의 그늘'(그렐우드·붉은 골짜기 룬 3개) 완료 후 오검 마을·저택 진입",
+        "action_now": "1) 오검 마을에서 처형자 처치 → 2) 오검 저택 지하 3층 '지오노르' 처치 → 3) 두건 쓴 자 대화로 액트 2 진입!",
         "steps": [
             "오검 마을에서 처형자를 처치해 레오크를 해방한 뒤 오검 저택 성벽으로 진입합니다.",
             "오검 저택 지하(1~3층)로 내려가 최종 보스 '지오노르(미친 늑대)'를 처치합니다.",
@@ -2491,6 +2494,8 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         "badge": "메인 필수",
         "category": "main",
         "reward": "모래폭풍 해제 · 드레드노트 진입 경로 개방",
+        "linked_quests": "🔗 연결 퀘스트 3종: ① 모드룬 광산(유골의 등두) · ② 거인의 동굴(뿔피리) · ③ 매장된 신전(불의 정수) → 모두 모아야 드레드노트 진입!",
+        "action_now": "1) 아르듀라 카라반 사막 지도에서 '모드룬 채석장' 이동 → 2) '모드룬 광산' 깊숙이 들어가 '루드자' 처치 후 '유골의 등두' 줍기 → 3) 카라반 아살라 보고!",
         "steps": [
             "아르듀라 카라반 사막 지도에서 모드룬 채석장 → 모드룬 광산 깊숙이 진입해 루드자를 처치합니다.",
             "유골의 등두를 획득해 아르듀라 카라반 아살라에게 보고하고 뿔피리를 완성합니다.",
@@ -2504,11 +2509,13 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
     },
     {
         "quest_key": "a2_ancient_vows",
-        "keys": ("고대의 맹세", "유물의 용도", "카발라 유물", "카발라 부족 유물", "태양 유물", "태양 부족 유물", "거인의 계곡"),
+        "keys": ("고대의 맹세", "고대의 변이", "유물의 용도", "유물의 효능", "카발라 유물", "카발라 부족 유물", "태양 유물", "태양 부족 유물", "거인의 계곡", "유물"),
         "act": 2,
         "badge": "영구 보상 필수!",
         "category": "reward",
         "reward": "영구 보너스 선택 (캠페인 추천: 플라스크 마나 회복 +15% · 언제든 무료 변경 가능)",
+        "linked_quests": "🔗 연결 진행: [케스] 카발라 유물 + [뼈 구덩이] 태양 유물 2개를 먼저 주워야 제단에 끼울 수 있음",
+        "action_now": "1) 케스·뼈 구덩이에서 몹 잡아 초록 유물 2개 줍기 → 2) 거인의 계곡 거점 바로 옆 '고대 제단'에 2개 끼우기 → 3) '플라스크 마나 회복 +15%' 클릭하면 완료!",
         "steps": [
             "1) '케스' 구역 몬스터 사냥으로 [카발라 부족 유물] 1개를 획득합니다.",
             "2) '뼈 구덩이' 구역 몬스터 사냥으로 [태양 부족 유물] 1개를 획득합니다.",
@@ -2529,6 +2536,8 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         "badge": "영구 보상 필수!",
         "category": "reward",
         "reward": "1차 전직(데드아이 등 어센던시) 해금!",
+        "linked_quests": "🔗 선행 퀘스트: [배반자의 통로]에서 발발라를 먼저 처치해 '세케마의 바리아' 획득",
+        "action_now": "1) 배반자의 통로에서 봉인 문양 찾아 '발발라' 처치 → 2) 드랍된 '세케마의 바리아' 줍기 → 3) 카라반 지도로 '세케마의 시련' 이동해 1층 클리어(1차 전직)!",
         "steps": [
             "배반자의 통로 구역에서 보스 '발발라'를 처치하고 '세케마의 바리아'를 획득합니다.",
             "아르듀라 카라반 지도로 '세케마의 시련'에 이동해 시련 1층을 클리어하면 1차 전직이 해금됩니다.",
@@ -2547,6 +2556,8 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         "badge": "메인 필수",
         "category": "main",
         "reward": "액트 2 메인 스토리 진행 · 자만라 처치 시 액트 3 해금",
+        "linked_quests": "🔗 연결 퀘스트: '바스티리의 뿔피리' 3종 완료 후 드레드노트(자만라) 최종전 진행",
+        "action_now": "1) 아르듀라 카라반 아살라와 대화 → 2) 바스티리의 뿔피리 3종 완료 후 모래폭풍 해제 → 3) 드레드노트 선봉대 '자만라' 처치!",
         "steps": [
             "바스티리 외곽에서 라스브레이커를 처치한 뒤 아르듀라 카라반 아살라(세케마)와 대화합니다.",
             "할라니 관문 → 데샤르 → 드레드노트 순으로 자만라를 추격해 처치합니다.",
@@ -2565,6 +2576,8 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         "badge": "영구 보상 필수!",
         "category": "reward",
         "reward": "영구 패시브 스킬 포인트 +2 (카발라) · 불의 정수 획득",
+        "linked_quests": "🔗 연결 진행: [케스] 카발라 처치(패시브 +2)와 [고대의 맹세] 카발라 유물 파밍을 한 번에 병행 가능!",
+        "action_now": "1) 케스 외곽 아레나 '카발라' 처치(패시브 +2) → 2) 잃어버린 도시 → 매장된 신전 보스 처치 후 '불의 정수' 회수 → 3) 카라반 아살라 보고!",
         "steps": [
             "케스 외곽 아레나에서 '카발라(조임꾼 여왕)'를 처치해 패시브 포인트 +2를 얻습니다.",
             "잃어버린 도시 → 매장된 신전으로 진입해 보스를 처치하고 불의 정수를 회수해 아살라에게 보고합니다.",
@@ -2577,12 +2590,34 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
         ],
     },
     {
+        "quest_key": "a2_ivory_thief",
+        "keys": ("상아 도둑", "송아 도둑", "상아", "이코르", "에크발", "마스토돈"),
+        "act": 2,
+        "badge": "메인 필수",
+        "category": "main",
+        "reward": "마스토돈 엄니 획득 · 바스티리의 뿔피리 완성 핵심 재료",
+        "linked_quests": "🔗 연결 퀘스트: '바스티리의 뿔피리' 3대 재료 중 하나! (뼈 구덩이 진입 시 '고대의 맹세' 태양 유물도 함께 파밍 가능)",
+        "action_now": "1) 아르듀라 카라반 사막 지도에서 '마스토돈 황무지' → '뼈 구덩이' 진입 → 2) 보스 처치 후 '마스토돈 엄니' 획득 → 3) 카라반 아살라 보고!",
+        "steps": [
+            "마스토돈 황무지를 지나 '뼈 구덩이'로 진입합니다.",
+            "뼈 구덩이 보스를 처치해 마스토돈 엄니(뿔피리 재료)를 회수하고 아살라에게 보고합니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "마스토돈 황무지", "action": "뼈 구덩이 입구 탐색 · 이동", "tag": ""},
+            {"id": "s2", "zone": "뼈 구덩이", "action": "보스 처치 · 마스토돈 엄니 획득", "tag": "★ 핵심"},
+            {"id": "s3", "zone": "뼈 구덩이", "action": "몹 사냥 · 태양 유물 함께 파밍", "tag": "팁"},
+            {"id": "s4", "zone": "아르듀라 카라반", "action": "아살라 보고 · 뿔피리 진행", "tag": "완료"},
+        ],
+    },
+    {
         "quest_key": "a2_tradition_toll",
         "keys": ("전통적인 통행료", "데샤르", "갈라진 자매", "애도의 첨탑"),
         "act": 2,
         "badge": "영구 보상 필수!",
         "category": "reward",
         "reward": "영구 패시브 포인트 +2 (샴브린 보고) · 영구 번개 저항 +10% (갈라진 자매 제단)",
+        "linked_quests": "🔗 동시 완료 팁: [데샤르] 편지 회수 + [애도의 첨탑] 갈라진 자매 제단(번개 저항 +10%)을 한 루트로 완료!",
+        "action_now": "1) 데샤르 시신에서 '최후의 편지' 줍기 → 2) 애도의 첨탑 '갈라진 자매' 제단 클릭(번개 저항 +10%) → 3) 카라반 샴브린 보고(패시브 +2)!",
         "steps": [
             "데샤르에서 사망한 가문 시신으로부터 최후의 편지를 주워 카라반 샴브린에게 전달합니다.",
             "애도의 첨탑의 '갈라진 자매(가루칸)' 제단에서 영구 번개 저항 +10%도 함께 챙깁니다.",
@@ -2690,6 +2725,67 @@ _ACT_PERMANENT_REWARDS: Dict[int, List[Tuple[str, str, str]]] = {
 }
 
 
+_REWARD_AUTO_META: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "act1_cold_res": (("클리어펠",), ("베이라", "부패한 무리")),
+    "act1_passive_crowbell": (("사냥터",), ("까마귀 종", "크로우벨")),
+    "act1_spirit_king": (("프레이쏜", "프레이손"), ("안개 속의 왕", "불길한 제단")),
+    "act1_passive_lute": (("오검 농지",), ("우나의 류트",)),
+    "act1_life_candle": (("오검 저택",), ("양초의 대가", "캔들마스")),
+    "act2_ascendancy1": (("배반자의 통로", "세케마의 시련"), ("세케마의 시련", "발발라", "바리아")),
+    "act2_passive_kabala": (("케스",), ("카발라", "잃어버린 도시")),
+    "act2_ancient_vows": (("거인의 계곡",), ("고대의 맹세", "고대의 변이", "유물")),
+    "act2_passive_letter": (("데샤르",), ("전통적인 통행료", "최후의 편지")),
+    "act2_lightning_res": (("애도의 첨탑", "데샤르 첨탑"), ("가루칸", "갈라진 자매")),
+    "act3_venom_draught": (("독의 지하실",), ("독의 대가", "세르비")),
+    "act3_passive_silver": (("정글 유적",), ("실버피스트",)),
+    "act3_spirit_azk": (("아작 습지",), ("이그나그두크",)),
+    "act3_fire_res": (("녹아내린 금고",), ("블랙조",)),
+    "act3_passive_heart": (("아고라트",), ("희생의 심장",)),
+}
+
+
+def compute_act_permanent_reward_statuses(
+    act: int,
+    current_act: int = 1,
+    current_zone: str = "",
+    visited_zones: Optional[Iterable[str]] = None,
+    active_quests: Optional[Sequence[Dict[str, str]]] = None,
+    completed_rewards: Optional[Iterable[str]] = None,
+    disappeared_quest_texts: Optional[Iterable[str]] = None,
+) -> List[Tuple[str, str, str, str]]:
+    """현재 액트·방문 구역·활성 퀘스트 변화를 바탕으로 영구 보상 완료 여부를 자동 판정합니다."""
+    act_num = int(act) if int(act or 1) in _ACT_PERMANENT_REWARDS else 1
+    items = _ACT_PERMANENT_REWARDS[act_num]
+    done_manual = {str(x) for x in (completed_rewards or []) if str(x).strip()}
+    visited_l = {str(z).strip().lower() for z in (visited_zones or []) if str(z).strip()}
+    cur_z = (current_zone or "").strip().lower()
+    active_blob = " ".join(
+        f"{q.get('title', '')} {q.get('objective', '')}"
+        for q in (active_quests or [])
+        if isinstance(q, dict)
+    ).lower()
+    gone_blob = " ".join(str(x) for x in (disappeared_quest_texts or [])).lower()
+
+    results: List[Tuple[str, str, str, str]] = []
+    for rid, title, desc in items:
+        z_kws, q_kws = _REWARD_AUTO_META.get(rid, ((), ()))
+        in_cur_zone = bool(cur_z) and any(zk in cur_z or cur_z in zk for zk in z_kws)
+        in_active_q = bool(active_blob) and any(qk in active_blob for qk in q_kws)
+        was_visited = any(any(zk in vz or vz in zk for vz in visited_l) for zk in z_kws)
+        disappeared = bool(gone_blob) and any(qk in gone_blob for qk in q_kws) and not in_active_q
+
+        if rid in done_manual or int(current_act or 1) > act_num or disappeared:
+            status = "done"
+        elif in_cur_zone or in_active_q:
+            status = "in_progress"
+        elif was_visited:
+            status = "done"
+        else:
+            status = "pending"
+        results.append((rid, title, desc, status))
+    return results
+
+
 def build_quest_mini_flow_steps(
     title: str,
     objective: str = "",
@@ -2726,22 +2822,50 @@ def lookup_quest_guide(
     raw_zone = (zone_name or "").strip()
     haystack = f"{raw_title} {raw_obj}".lower()
 
+    matched_entry: Optional[Dict[str, Any]] = None
     for entry in _QUEST_GUIDE_DB:
         if any(k.lower() in haystack for k in entry["keys"]):
-            fsteps = [dict(fs) for fs in (entry.get("flow_steps") or [])]
-            if not fsteps:
-                fsteps = build_quest_mini_flow_steps(raw_title or entry["keys"][0], raw_obj, raw_zone, route_advice)
-            return {
-                "quest_key": str(entry.get("quest_key") or entry["keys"][0]),
-                "title": raw_title or entry["keys"][0],
-                "objective": raw_obj,
-                "badge": entry["badge"],
-                "category": entry["category"],
-                "reward": entry["reward"],
-                "steps": list(entry["steps"]),
-                "flow_steps": fsteps,
-                "act": entry["act"],
-            }
+            matched_entry = entry
+            break
+
+    # 별칭 매칭 실패 시 OCR 오타 보정: difflib 유사도 >= 0.65로 공식 DB 퀘스트 제목과 가장 비슷한 항목 탐색
+    if matched_entry is None and raw_title:
+        best_ratio = 0.0
+        best_e: Optional[Dict[str, Any]] = None
+        rt_low = raw_title.lower()
+        for entry in _QUEST_GUIDE_DB:
+            for k in entry["keys"]:
+                kl = k.lower()
+                if len(kl) < 2:
+                    continue
+                ratio = difflib.SequenceMatcher(None, rt_low, kl).ratio()
+                if ratio >= 0.65 and ratio > best_ratio:
+                    best_ratio = ratio
+                    best_e = entry
+        matched_entry = best_e
+
+    if matched_entry is not None:
+        canonical = str(matched_entry["keys"][0])
+        fsteps = [dict(fs) for fs in (matched_entry.get("flow_steps") or [])]
+        if not fsteps:
+            fsteps = build_quest_mini_flow_steps(canonical, raw_obj, raw_zone, route_advice)
+        action_now = str(matched_entry.get("action_now") or "").strip()
+        if not action_now and matched_entry.get("steps"):
+            action_now = " → ".join(matched_entry["steps"][:2])
+        return {
+            "quest_key": str(matched_entry.get("quest_key") or canonical),
+            "canonical_title": canonical,
+            "title": canonical,
+            "objective": raw_obj,
+            "badge": matched_entry["badge"],
+            "category": matched_entry["category"],
+            "reward": matched_entry["reward"],
+            "linked_quests": str(matched_entry.get("linked_quests") or ""),
+            "action_now": action_now,
+            "steps": list(matched_entry["steps"]),
+            "flow_steps": fsteps,
+            "act": matched_entry["act"],
+        }
 
     # 사전에 없는 퀘스트: objective · zone_name · route_advice 기반으로 단계별 가이드 자동 생성
     steps: List[str] = []
@@ -2767,13 +2891,17 @@ def lookup_quest_guide(
 
     perm = str(getattr(route_advice, "permanent_reward", "") or "").strip() if route_advice is not None else ""
     q_slug = re.sub(r"[^가-힣a-zA-Z0-9]+", "_", raw_title or raw_zone or "custom").strip("_") or "custom"
+    fallback_title = raw_title or (raw_zone or "현재 진행 퀘스트")
     return {
         "quest_key": q_slug,
-        "title": raw_title or (raw_zone or "현재 진행 퀘스트"),
+        "canonical_title": fallback_title,
+        "title": fallback_title,
         "objective": raw_obj,
         "badge": "영구 보상 필수!" if perm else "메인 필수",
         "category": "reward" if perm else "main",
         "reward": perm or "퀘스트 진행 보상",
+        "linked_quests": "",
+        "action_now": steps[0] if steps else f"{raw_zone or '현재 구역'} 탐색 진행",
         "steps": steps,
         "flow_steps": build_quest_mini_flow_steps(raw_title, raw_obj, raw_zone, route_advice),
         "act": 1,
@@ -2786,22 +2914,30 @@ def compute_single_quest_flow_state(
     objective: str = "",
     completed_ids: Optional[Iterable[str]] = None,
     quest_key: str = "",
+    visited_zones: Optional[Iterable[str]] = None,
 ) -> List[Dict[str, Any]]:
     """개별 퀘스트 단계별 상태(done / current / next / upcoming)를 계산합니다."""
     done_set = {str(x) for x in (completed_ids or []) if str(x).strip()}
+    visited_l = {str(z).strip().lower() for z in (visited_zones or []) if str(z).strip()}
     z_low = (current_zone or "").strip().lower()
     o_low = (objective or "").strip().lower()
     prefix = f"qstep:{quest_key}:" if quest_key else ""
 
-    def _is_done(sid: str) -> bool:
-        return (sid in done_set) or (bool(prefix) and (prefix + sid) in done_set)
+    def _is_done(sid: str, zone_str: str = "") -> bool:
+        if (sid in done_set) or (bool(prefix) and (prefix + sid) in done_set):
+            return True
+        zs = (zone_str or "").strip().lower()
+        if zs and visited_l and zs != z_low and not (z_low and z_low in zs):
+            if any(vz == zs or (len(vz) >= 2 and vz in zs) for vz in visited_l):
+                return True
+        return False
 
     # 현재 구역/목표와 가장 잘 일치하는 미완료 스텝 탐색
     best_idx: Optional[int] = None
     best_score = 0
     for idx, st in enumerate(steps):
         sid = str(st.get("id") or f"s{idx + 1}")
-        if _is_done(sid):
+        if _is_done(sid, str(st.get("zone") or "")):
             continue
         zone_s = str(st.get("zone") or "").lower()
         act_s = str(st.get("action") or "").lower()
@@ -2820,7 +2956,7 @@ def compute_single_quest_flow_state(
     if best_idx is None:
         for idx, st in enumerate(steps):
             sid = str(st.get("id") or f"s{idx + 1}")
-            if not _is_done(sid):
+            if not _is_done(sid, str(st.get("zone") or "")):
                 best_idx = idx
                 break
 
@@ -2829,14 +2965,14 @@ def compute_single_quest_flow_state(
     if best_idx is not None:
         for idx in range(best_idx + 1, len(steps)):
             sid = str(steps[idx].get("id") or f"s{idx + 1}")
-            if not _is_done(sid):
+            if not _is_done(sid, str(steps[idx].get("zone") or "")):
                 next_idx = idx
                 break
 
     out: List[Dict[str, Any]] = []
     for idx, st in enumerate(steps):
         sid = str(st.get("id") or f"s{idx + 1}")
-        if _is_done(sid):
+        if _is_done(sid, str(st.get("zone") or "")):
             status = "done"
         elif best_idx is not None and idx < best_idx:
             status = "done"
@@ -2877,8 +3013,8 @@ class _QuestMiniFlowWidget(QtWidgets.QWidget):
         self._completed_steps: Set[str] = {str(x) for x in (completed_steps or []) if str(x).strip()}
         self._node_rects: Dict[str, QtCore.QRectF] = {}
         self._hovered_id: Optional[str] = None
-        self.setMinimumHeight(98)
-        self.setMaximumHeight(112)
+        self.setMinimumHeight(124)
+        self.setMaximumHeight(136)
         self.setMouseTracking(True)
 
     def step_full_key(self, idx: int) -> str:
@@ -2901,11 +3037,11 @@ class _QuestMiniFlowWidget(QtWidgets.QWidget):
     def _compute_rects(self) -> Dict[str, QtCore.QRectF]:
         n = max(1, len(self.steps_state))
         w = max(380.0, float(self.width() or 560))
-        h = max(92.0, float(self.height() or 98))
+        h = max(118.0, float(self.height() or 124))
         pad_x, pad_y = 10.0, 10.0
         gap_x = 22.0
-        box_w = max(78.0, (w - pad_x * 2.0 - gap_x * (n - 1)) / float(n))
-        box_h = max(72.0, h - pad_y * 2.0)
+        box_w = max(84.0, (w - pad_x * 2.0 - gap_x * (n - 1)) / float(n))
+        box_h = max(96.0, h - pad_y * 2.0)
         rects: Dict[str, QtCore.QRectF] = {}
         for idx, st in enumerate(self.steps_state):
             rx = pad_x + idx * (box_w + gap_x)
@@ -3388,13 +3524,16 @@ def compute_quest_flow_state(
     current_zone: str = "",
     active_quests: Optional[Sequence[Dict[str, str]]] = None,
     completed_step_ids: Optional[Iterable[str]] = None,
+    visited_zones: Optional[Iterable[str]] = None,
+    current_act: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """현재 액트·구역·활성 퀘스트·완료 체크를 바탕으로 퀘스트 진행 플로우 그래프 상태를 계산합니다."""
+    """현재 액트·구역·방문 구역 기록·활성 퀘스트를 바탕으로 퀘스트 진행 플로우 그래프 상태를 자동 계산합니다."""
     act_num = int(act) if int(act or 1) in _ACT_QUEST_FLOW_GRAPHS else 1
     graph = _ACT_QUEST_FLOW_GRAPHS[act_num]
     raw_steps: List[Dict[str, Any]] = graph["steps"]
     edges: List[Tuple[str, str]] = list(graph["edges"])
     user_done: Set[str] = {str(x) for x in (completed_step_ids or []) if str(x).strip()}
+    visited_norm: Set[str] = {str(z).strip().lower() for z in (visited_zones or []) if str(z).strip()}
 
     zone_clean = (current_zone or "").strip().lower()
     quest_blob = " ".join(
@@ -3425,11 +3564,24 @@ def compute_quest_flow_state(
 
     current_step_id: Optional[str] = raw_steps[current_idx]["id"] if current_idx is not None else None
 
-    # 2) 완료 집합: 사용자 수동 체크 + 현재 단계 이전 선행 메인 단계 자동 추론
+    # 2) 완료 집합: 이전 액트 전체 + 선행 메인 단계 + 방문 기록(visited_zones, 현재 구역 제외) 자동 완료
     done_ids: Set[str] = set(user_done)
+    if current_act is not None and int(current_act) > act_num:
+        for st in raw_steps:
+            done_ids.add(st["id"])
     if current_idx is not None:
         for idx in range(current_idx):
             done_ids.add(raw_steps[idx]["id"])
+    if visited_norm:
+        for st in raw_steps:
+            if st["id"] == current_step_id:
+                continue
+            step_kws = [st["zone"], st["title"]] + list(st.get("keywords") or [])
+            for kw in step_kws:
+                kw_l = str(kw).strip().lower()
+                if len(kw_l) >= 2 and any(kw_l in vz or vz in kw_l for vz in visited_norm):
+                    done_ids.add(st["id"])
+                    break
 
     # 3) 다음 단계(next_step_id): 현재 단계에서 연결된 첫 미완료 단계 -> 없으면 액트 내 첫 미완료 단계
     adj: Dict[str, List[str]] = {}
@@ -3738,11 +3890,15 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
         on_reward_toggled: Optional[Callable[[str, bool], None]] = None,
         completed_steps: Optional[Iterable[str]] = None,
         on_step_toggled: Optional[Callable[[str, bool], None]] = None,
+        visited_zones: Optional[Iterable[str]] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._completed_rewards: Set[str] = {str(x) for x in (completed_rewards or []) if str(x).strip()}
         self._completed_steps: Set[str] = {str(x) for x in (completed_steps or []) if str(x).strip()}
+        self._visited_zones: Set[str] = {str(z).strip() for z in (visited_zones or []) if str(z).strip()}
+        self._seen_quest_texts: Set[str] = set()
+        self._disappeared_quest_texts: Set[str] = set()
         self._on_refresh_requested = on_refresh_requested
         self._on_reward_toggled = on_reward_toggled
         self._on_step_toggled = on_step_toggled
@@ -3755,6 +3911,7 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
         self.quest_cards: List[QtWidgets.QFrame] = []
         self.quest_mini_flows: List[_QuestMiniFlowWidget] = []
         self.reward_checkboxes: Dict[str, QtWidgets.QCheckBox] = {}
+        self.reward_status_rows: Dict[str, Tuple[str, QtWidgets.QLabel]] = {}
         self.act_flow_buttons: Dict[int, QtWidgets.QPushButton] = {}
 
         outer = QtWidgets.QVBoxLayout(self)
@@ -3805,7 +3962,7 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
 
         f_top = QtWidgets.QHBoxLayout()
         f_top.setSpacing(6)
-        self.lbl_flow_title = QtWidgets.QLabel("🗺️ 액트 1 진행 플로우 (노드 좌클릭 = 완료 체크)")
+        self.lbl_flow_title = QtWidgets.QLabel("🗺️ 액트 1 진행 플로우 (자동 진행 감지)")
         self.lbl_flow_title.setStyleSheet("color: #E2E8F0; font-size: 13px; font-weight: bold; border: none;")
         f_top.addWidget(self.lbl_flow_title, 1)
 
@@ -3886,9 +4043,11 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
             current_zone=zone_arg,
             active_quests=quests_arg,
             completed_step_ids=self._completed_steps,
+            visited_zones=self._visited_zones,
+            current_act=self._current_act,
         )
         self.flow_graph.set_flow_state(state, completed_steps=self._completed_steps)
-        self.lbl_flow_title.setText(f"🗺️ {state['title']} 진행 플로우 (노드 좌클릭 = 완료 체크)")
+        self.lbl_flow_title.setText(f"🗺️ {state['title']} 진행 플로우 (자동 진행 감지)")
 
         cur_st = state.get("current_step")
         nxt_st = state.get("next_step")
@@ -3930,10 +4089,26 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
         route_advice: Any = None,
         completed_rewards: Optional[Iterable[str]] = None,
         completed_steps: Optional[Iterable[str]] = None,
+        visited_zones: Optional[Iterable[str]] = None,
     ) -> None:
-        """활성 퀘스트 목록·현재 구역·액트·경로 조언을 반영해 플로우 그래프·퀘스트 카드·영구 보상 체크리스트를 갱신합니다."""
-        self._active_quests = [dict(q) for q in (active_quests or []) if isinstance(q, dict)]
+        """활성 퀘스트 목록·현재 구역·방문 기록·액트·경로 조언을 반영해 자동 완료 상태로 갱신합니다."""
+        new_quests = [dict(q) for q in (active_quests or []) if isinstance(q, dict)]
+        cur_q_texts = {
+            f"{q.get('title', '')} {q.get('objective', '')}".strip()
+            for q in new_quests
+            if f"{q.get('title', '')} {q.get('objective', '')}".strip()
+        }
+        if cur_q_texts:
+            for prev_t in self._seen_quest_texts:
+                if prev_t not in cur_q_texts:
+                    self._disappeared_quest_texts.add(prev_t)
+            self._seen_quest_texts.update(cur_q_texts)
+        self._active_quests = new_quests
         self._current_zone = (current_zone or "").strip()
+        if visited_zones is not None:
+            self._visited_zones = {str(z).strip() for z in visited_zones if str(z).strip()}
+        if self._current_zone:
+            self._visited_zones.add(self._current_zone)
         try:
             act_num = int(current_act or 1)
         except Exception:
@@ -4017,7 +4192,8 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
 
             top_row = QtWidgets.QHBoxLayout()
             top_row.setSpacing(8)
-            lbl_title = QtWidgets.QLabel(guide["title"])
+            disp_title = str(guide.get("canonical_title") or guide.get("title") or q_title)
+            lbl_title = QtWidgets.QLabel(disp_title)
             lbl_title.setStyleSheet("color: #F8FAFC; font-size: 14px; font-weight: bold; border: none;")
             top_row.addWidget(lbl_title)
 
@@ -4028,23 +4204,34 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
             top_row.addStretch(1)
             c_lay.addLayout(top_row)
 
+            linked_txt = str(guide.get("linked_quests") or "").strip()
+            if linked_txt:
+                lbl_link = QtWidgets.QLabel(linked_txt)
+                lbl_link.setWordWrap(True)
+                lbl_link.setStyleSheet(
+                    "background-color: #1A1733; color: #C4B5FD; border: 1px solid #6D28D9; "
+                    "border-radius: 6px; padding: 4px 8px; font-size: 11px; font-weight: bold;"
+                )
+                c_lay.addWidget(lbl_link)
+
             if q_obj:
                 lbl_obj = QtWidgets.QLabel(f"🎯 현재 목표: {q_obj}")
                 lbl_obj.setWordWrap(True)
                 lbl_obj.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: bold; border: none;")
                 c_lay.addWidget(lbl_obj)
 
-            # 개별 퀘스트 단계별 미니 플로우 그래프 (노드 좌클릭 = 완료 토글)
+            # 개별 퀘스트 단계별 미니 플로우 그래프 (자동 완료 반영)
             fsteps = guide.get("flow_steps") or build_quest_mini_flow_steps(
-                q_title, q_obj, self._current_zone, self._route_advice
+                disp_title, q_obj, self._current_zone, self._route_advice
             )
-            q_key = str(guide.get("quest_key") or q_title or "quest")
+            q_key = str(guide.get("quest_key") or disp_title or "quest")
             steps_state = compute_single_quest_flow_state(
                 fsteps,
                 current_zone=self._current_zone,
                 objective=q_obj,
                 completed_ids=self._completed_steps,
                 quest_key=q_key,
+                visited_zones=self._visited_zones,
             )
             mini_flow = _QuestMiniFlowWidget(
                 quest_key=q_key,
@@ -4054,6 +4241,16 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
             mini_flow.step_toggled.connect(self._handle_flow_step_toggled)
             c_lay.addWidget(mini_flow)
             self.quest_mini_flows.append(mini_flow)
+
+            action_now = str(guide.get("action_now") or "").strip()
+            if action_now:
+                lbl_act_now = QtWidgets.QLabel(f"👉 지금 바로 할 일: {action_now}")
+                lbl_act_now.setWordWrap(True)
+                lbl_act_now.setStyleSheet(
+                    "background-color: #0E2233; color: #FDE68A; border: 1px solid #1E4968; "
+                    "border-radius: 6px; padding: 5px 9px; font-size: 12px; font-weight: bold;"
+                )
+                c_lay.addWidget(lbl_act_now)
 
             if guide.get("reward"):
                 lbl_rew = QtWidgets.QLabel(f"🎁 보상 · 팁: {guide['reward']}")
@@ -4067,15 +4264,47 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
     def _rebuild_reward_checklist(self) -> None:
         self._clear_layout(self._reward_box)
         self.reward_checkboxes.clear()
-        self.lbl_reward_header.setText(f"⭐ 액트 {self._current_act} 영구 보상 체크리스트")
-        items = _ACT_PERMANENT_REWARDS.get(self._current_act, _ACT_PERMANENT_REWARDS[1])
-        for rid, title, reward_desc in items:
-            cb = QtWidgets.QCheckBox(f"{title}  —  {reward_desc}")
-            cb.setChecked(rid in self._completed_rewards)
-            cb.setStyleSheet("color: #E2E8F0; font-size: 12px; spacing: 8px;")
-            cb.toggled.connect(lambda checked, _rid=rid: self._on_cb_toggled(_rid, checked))
-            self._reward_box.addWidget(cb)
-            self.reward_checkboxes[rid] = cb
+        self.reward_status_rows.clear()
+        act_use = self._view_act if self._view_act in (1, 2, 3) else self._current_act
+        self.lbl_reward_header.setText(f"⭐ 액트 {act_use} 영구 보상 현황 (자동 감지)")
+        statuses = compute_act_permanent_reward_statuses(
+            act=act_use,
+            current_act=self._current_act,
+            current_zone=self._current_zone,
+            visited_zones=self._visited_zones,
+            active_quests=self._active_quests,
+            completed_rewards=self._completed_rewards,
+            disappeared_quest_texts=self._disappeared_quest_texts,
+        )
+        badge_cfg = {
+            "done": ("✅ 완료", "background-color: #0F291E; color: #4ADE80; border: 1px solid #16A34A;"),
+            "in_progress": ("📍 진행 중", "background-color: #2B210B; color: #FACC15; border: 1px solid #CA8A04;"),
+            "pending": ("⏳ 미진행", "background-color: #162030; color: #94A3B8; border: 1px solid #334155;"),
+        }
+        for rid, title, reward_desc, status in statuses:
+            row_w = QtWidgets.QFrame()
+            row_w.setStyleSheet("QFrame { background-color: #111B29; border: 1px solid #1E2E44; border-radius: 6px; }")
+            r_lay = QtWidgets.QHBoxLayout(row_w)
+            r_lay.setContentsMargins(10, 6, 10, 6)
+            r_lay.setSpacing(10)
+
+            b_txt, b_css = badge_cfg.get(status, badge_cfg["pending"])
+            lbl_st = QtWidgets.QLabel(b_txt)
+            lbl_st.setFixedWidth(74)
+            lbl_st.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            lbl_st.setStyleSheet(f"{b_css} border-radius: 5px; padding: 2px 6px; font-size: 11px; font-weight: bold;")
+            r_lay.addWidget(lbl_st)
+
+            lbl_info = QtWidgets.QLabel(f"{title}  —  {reward_desc}")
+            lbl_info.setWordWrap(True)
+            lbl_info.setStyleSheet(
+                "color: #86EFAC; font-size: 12px; border: none;"
+                if status == "done"
+                else "color: #E2E8F0; font-size: 12px; border: none;"
+            )
+            r_lay.addWidget(lbl_info, 1)
+            self._reward_box.addWidget(row_w)
+            self.reward_status_rows[rid] = (status, lbl_st)
 
     def _on_cb_toggled(self, reward_id: str, checked: bool) -> None:
         if checked:

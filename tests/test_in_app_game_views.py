@@ -861,13 +861,11 @@ class TestInAppGameViews(unittest.TestCase):
                 win.switch_page(4, manual=True)
                 self.assertEqual(win.stack.currentIndex(), 4)
 
-                # 영구 보상 체크박스 토글 -> user_state["completed_reward_quests"] 저장
-                self.assertGreaterEqual(len(win.in_app_quest_guide.reward_checkboxes), 1)
-                first_id, first_cb = next(iter(win.in_app_quest_guide.reward_checkboxes.items()))
-                first_cb.setChecked(True)
-                self._app.processEvents()
-                self.assertIn(first_id, win.user_state.get("completed_reward_quests", []))
-                self.assertTrue(saved_calls)
+                # v1.0.92: 수동 QCheckBox 없이 자동 영구 보상 상태 배지 행이 렌더링되어야 함
+                from PySide6 import QtWidgets
+
+                self.assertEqual(len(win.in_app_quest_guide.findChildren(QtWidgets.QCheckBox)), 0)
+                self.assertGreaterEqual(len(win.in_app_quest_guide.reward_status_rows), 1)
             finally:
                 win._quitting = True
                 win.close()
@@ -917,6 +915,7 @@ class TestInAppGameViews(unittest.TestCase):
                 self.assertTrue(hasattr(qg, "lbl_next_step_banner"))
                 self.assertEqual(set(qg.act_flow_buttons.keys()), {1, 2, 3})
 
+                win.user_state["visited_zones"] = []
                 win.current_zone_name = "케스"
                 win.current_zone_data = {"act": 2, "name": "케스"}
                 win._refresh_quest_guide_view()
@@ -1123,6 +1122,74 @@ class TestInAppGameViews(unittest.TestCase):
             url_fb,
             "https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sIFallback456",
         )
+
+    def test_quest_guide_auto_completion_no_checkboxes_ocr_typo_and_linked_quests(self) -> None:
+        """수동 체크박스 0개 + visited_zones 자동 완료 + OCR 오타('고대의 변이'/'유물의 효능') 매칭 + 연결 퀘스트 배지 & 지금 바로 할 일 검증."""
+        from PySide6 import QtWidgets
+        from in_app_game_views import InAppQuestGuideWidget, lookup_quest_guide
+        from overlay_ui import Poe2OverlayWindow
+
+        # 1) OCR 오타('고대의 변이', '유물의 효능 찾기' / '송아 도둑') -> 공식 DB 이름(canonical_title) + 4단계 + 연결 퀘스트 + 지금 바로 할 일
+        g_ocr = lookup_quest_guide("고대의 변이", "유물의 효능 찾기", "뼈 구덩이")
+        self.assertEqual(g_ocr["quest_key"], "a2_ancient_vows")
+        self.assertEqual(g_ocr["canonical_title"], "고대의 맹세")
+        fsteps = g_ocr["flow_steps"]
+        self.assertEqual(len(fsteps), 4)
+        self.assertEqual([s["zone"] for s in fsteps], ["케스", "뼈 구덩이", "거인의 계곡", "보상 선택"])
+        self.assertIn("🔗", g_ocr.get("linked_quests", ""))
+        self.assertIn("플라스크 마나 회복 +15%", g_ocr.get("action_now", ""))
+
+        g_ivory = lookup_quest_guide("송아 도둑", "", "뼈 구덩이")
+        self.assertEqual(g_ivory["canonical_title"], "상아 도둑")
+        self.assertGreaterEqual(len(g_ivory["flow_steps"]), 3)
+
+        # 2) 수동 QCheckBox 0개 + visited_zones 기반 액트 플로우 & 영구 보상 자동 완료 + 카드 내부 연결 안내 & 124px 미니 그래프 검증
+        qg = InAppQuestGuideWidget()
+        try:
+            qg.update_state(
+                active_quests=[{"title": "고대의 변이", "objective": "유물의 효능 찾기"}],
+                current_zone="거인의 계곡",
+                current_act=2,
+                visited_zones={"바스티리 외곽", "배반자의 통로", "케스"},
+            )
+            self.assertEqual(len(qg.findChildren(QtWidgets.QCheckBox)), 0)
+            self.assertIn("자동 진행 감지", qg.lbl_flow_title.text())
+            self.assertNotIn("좌클릭", qg.lbl_flow_title.text())
+
+            flow_by_id = {s["id"]: s["status"] for s in qg.flow_graph._flow_state["steps"]}
+            self.assertEqual(flow_by_id.get("a2_traitors"), "done")
+            self.assertEqual(flow_by_id.get("a2_keth"), "done")
+
+            self.assertEqual(qg.reward_status_rows["act2_ascendancy1"][0], "done")
+            self.assertIn("완료", qg.reward_status_rows["act2_ascendancy1"][1].text())
+            self.assertEqual(qg.reward_status_rows["act2_passive_kabala"][0], "done")
+            self.assertEqual(qg.reward_status_rows["act2_ancient_vows"][0], "in_progress")
+
+            # 카드 내부: 124px 미니 플로우 + 연결 진행(🔗) + 지금 바로 할 일(거인의 계곡 · 고대 제단 · 플라스크 마나 회복 +15%)
+            self.assertEqual(len(qg.quest_cards), 1)
+            self.assertGreaterEqual(qg.quest_mini_flows[0].minimumHeight(), 124)
+            card_texts = "\n".join(lbl.text() for lbl in qg.quest_cards[0].findChildren(QtWidgets.QLabel))
+            self.assertIn("🔗", card_texts)
+            self.assertIn("거인의 계곡", card_texts)
+            self.assertIn("고대 제단", card_texts)
+            self.assertIn("플라스크 마나 회복 +15%", card_texts)
+        finally:
+            qg.close()
+            self._app.processEvents()
+
+        # 3) overlay_ui._apply_zone_info 호출 시 user_state["visited_zones"]에 자동 누적 저장
+        with (
+            patch("overlay_ui.load_user_state", return_value={"visited_zones": []}),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                win._apply_zone_info("케스", None)
+                self.assertIn("케스", win.user_state.get("visited_zones", []))
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
 
 
 if __name__ == "__main__":
