@@ -186,16 +186,17 @@ class TestInAppGameViews(unittest.TestCase):
         with patch("overlay_ui.load_user_state", return_value=dict(legacy_state)):
             win = Poe2OverlayWindow()
         try:
-            # 1) 6개 사이드바 탭 검증
-            self.assertEqual(len(win.nav_buttons), 6)
-            self.assertEqual(win.stack.count(), 6)
+            # 1) 7개 사이드바 탭 검증
+            self.assertEqual(len(win.nav_buttons), 7)
+            self.assertEqual(win.stack.count(), 7)
             labels = [b.text() for b in win.nav_buttons]
             self.assertIn("대시보드", labels[0])
             self.assertIn("스킬 추천", labels[1])
             self.assertIn("패시브 추천", labels[2])
             self.assertIn("아이템 추천", labels[3])
             self.assertIn("퀘스트 가이드", labels[4])
-            self.assertIn("MCP", labels[5])
+            self.assertIn("성장 로드맵", labels[5])
+            self.assertIn("MCP", labels[6])
 
             # 2) 게임 위 자동 UI 오버레이 기본 OFF 검증
             self.assertFalse(win.show_ingame_ui_overlays)
@@ -849,8 +850,9 @@ class TestInAppGameViews(unittest.TestCase):
         ):
             win = Poe2OverlayWindow()
             try:
-                self.assertEqual(len(win.nav_buttons), 6)
+                self.assertEqual(len(win.nav_buttons), 7)
                 self.assertIn("퀘스트 가이드", win.nav_buttons[4].text())
+                self.assertIn("성장 로드맵", win.nav_buttons[5].text())
                 self.assertIsInstance(win.in_app_quest_guide, InAppQuestGuideWidget)
 
                 win.current_zone_name = "거인의 계곡"
@@ -1407,6 +1409,95 @@ class TestInAppGameViews(unittest.TestCase):
         )
         self.assertNotIn("바람 모으기", prog_txt)
         self.assertIn("몰려드는 바람", prog_txt)
+
+    def test_build_roadmap_recommendations_widget_and_7_tab_integration(self) -> None:
+        """v1.0.98: 보유 커런시·레벨 기반 5단계 성장 로드맵 엔진 + InAppBuildRoadmapWidget + 7탭 사이드바 연동 검증."""
+        from in_app_game_views import (
+            BUILD_ROADMAP_STAGES,
+            FINAL_BUILD_TARGETS,
+            InAppBuildRoadmapWidget,
+            _BuildRoadmapGraphWidget,
+            get_roadmap_recommendation,
+        )
+        from overlay_ui import Poe2OverlayWindow
+
+        # 1) SSOT 데이터 검증
+        self.assertEqual(len(FINAL_BUILD_TARGETS), 3)
+        self.assertEqual(len(BUILD_ROADMAP_STAGES), 5)
+
+        # 2) Lv.29, 5엑잘 0디바인 -> Stage 1, 목걸이/정신력 젬 구매 가능, 목표 저축 15 엑잘
+        r1 = get_roadmap_recommendation(level=29, exalted=5, divine=0)
+        self.assertEqual(r1["current_stage_idx"], 0)
+        self.assertEqual(r1["current_stage"]["id"], "stage1_act2_3")
+        self.assertTrue(r1["upgrades"][0]["can_afford"])  # 목걸이 (1~3 엑잘)
+        self.assertTrue(r1["upgrades"][1]["can_afford"])  # 8레벨 정신력 젬 (1~2 엑잘)
+        self.assertIn("15", r1["save_target_text"])
+        self.assertIn("구매 가능", r1["action_headline"])
+
+        # 3) Lv.70, 0엑잘 2디바인 -> Stage 3, 20디바인 저축 안내
+        r3 = get_roadmap_recommendation(level=70, exalted=0, divine=2)
+        self.assertEqual(r3["current_stage_idx"], 2)
+        self.assertEqual(r3["current_stage"]["id"], "stage3_early_map")
+        self.assertIn("20", r3["save_target_text"])
+        self.assertIn("20", r3["current_stage"]["caution_tip"])
+
+        # 4) Lv.85, 60디바인, HoWA 목표 빌드 -> Stage 5 HoWA 종결 안내
+        r5 = get_roadmap_recommendation(level=85, exalted=0, divine=60, target_build="howa_int_dex_stack")
+        self.assertEqual(r5["current_stage_idx"], 4)
+        self.assertEqual(r5["current_stage"]["id"], "stage5_endgame")
+        up_titles = " ".join(u["title"] for u in r5["upgrades"])
+        self.assertIn("HoWA", up_titles)
+
+        # 5) InAppBuildRoadmapWidget UI + 스핀박스/콤보박스 변경 콜백 + 5단계 그래프 페인트 스모크
+        cb_events = []
+        w = InAppBuildRoadmapWidget(
+            level=29,
+            exalted=5,
+            divine=0,
+            target_build="crit_eves_allrounder",
+            on_state_changed=lambda ex, dv, tb: cb_events.append((ex, dv, tb)),
+        )
+        try:
+            self.assertIsInstance(w.roadmap_graph, _BuildRoadmapGraphWidget)
+            self.assertEqual(len(w.upgrade_cards), 3)
+            w.spin_exalted.setValue(12)
+            w.spin_divine.setValue(3)
+            w.cmb_target_build.setCurrentIndex(1)  # howa_int_dex_stack
+            self._app.processEvents()
+            self.assertTrue(cb_events)
+            self.assertEqual(cb_events[-1], (12, 3, "howa_int_dex_stack"))
+            w.roadmap_graph.resize(680, 128)
+            w.roadmap_graph.grab()
+        finally:
+            w.close()
+            self._app.processEvents()
+
+        # 6) overlay_ui 7탭 연동 & user_state 영구 저장 + 레벨 변경 자동 동기화
+        saved = []
+        with (
+            patch(
+                "overlay_ui.load_user_state",
+                return_value={"roadmap_exalted": 7, "roadmap_divine": 1, "roadmap_target_build": "polcirkeln_dual_herald"},
+            ),
+            patch("overlay_ui.save_user_state", side_effect=lambda st: saved.append(dict(st))),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                self.assertEqual(len(win.nav_buttons), 7)
+                self.assertIn("성장 로드맵", win.nav_buttons[5].text())
+                self.assertIn("MCP", win.nav_buttons[6].text())
+                self.assertEqual(win.in_app_build_roadmap.spin_exalted.value(), 7)
+                self.assertEqual(win.in_app_build_roadmap.spin_divine.value(), 1)
+                win._set_level(70)
+                self.assertEqual(win.in_app_build_roadmap._level, 70)
+                win.in_app_build_roadmap.spin_divine.setValue(4)
+                self._app.processEvents()
+                self.assertEqual(win.user_state.get("roadmap_divine"), 4)
+                self.assertTrue(saved)
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
 
 
 if __name__ == "__main__":

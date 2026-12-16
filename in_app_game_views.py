@@ -4532,3 +4532,938 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
             self._completed_rewards.discard(reward_id)
         if callable(self._on_reward_toggled):
             self._on_reward_toggled(reward_id, checked)
+
+
+# ── 5. 보유 커런시·레벨 기반 단계별 성장 로드맵 (📈 성장 로드맵 탭) ───────
+FINAL_BUILD_TARGETS: List[Dict[str, Any]] = [
+    {
+        "id": "crit_eves_allrounder",
+        "label": "🥇 1위 · 쌍둥이 활 + 치명타 + EV/ES 혼의 춤 올라운더 (55D)",
+        "budget_div": 55,
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[종결 무기] 600+ DPS 치확 쌍둥이 활",
+                "price_label": "25~35 디바인",
+                "cost_ex": 25 * 80,
+                "desc": "물리+냉기 600+ DPS · 기본 치명타 확률 · 추가 화살 +1 · 공격 속도",
+                "slot": "bow",
+            },
+            {
+                "priority": "2순위",
+                "title": "[벨트] 기발함 (Ingenuity)",
+                "price_label": "15~20 디바인",
+                "cost_ex": 15 * 80,
+                "desc": "장착 반지 2개 효과 70~80% 증폭 · 플랫 피해·저항·생명력 폭증",
+                "slot": "belt",
+                "unique_name": "기발함",
+            },
+            {
+                "priority": "3순위",
+                "title": "[갑옷] 고EV/ES 종결 갑옷 (혼의 춤 극대화)",
+                "price_label": "10 디바인",
+                "cost_ex": 10 * 80,
+                "desc": "회피 1,600+ · 에너지 보호막 500+ · 정신력 · 원소 저항",
+                "slot": "body",
+            },
+        ],
+    },
+    {
+        "id": "howa_int_dex_stack",
+        "label": "🥈 2위 · 쌍둥이 활 + 지혜와 행동의 손아귀(HoWA) 스태킹 (65D)",
+        "budget_div": 65,
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[핵심 장갑] 지혜와 행동의 손아귀 (HoWA)",
+                "price_label": "15~25 디바인",
+                "cost_ex": 15 * 80,
+                "desc": "지능 비례 번개 플랫 피해 + 민첩 비례 공격 속도 폭발적 스케일링",
+                "slot": "gloves",
+                "unique_name": "지혜와 행동의 손아귀",
+            },
+            {
+                "priority": "2순위",
+                "title": "[종결 무기] 공속·치확 쌍둥이 활",
+                "price_label": "25 디바인",
+                "cost_ex": 25 * 80,
+                "desc": "높은 공격 속도 · 기본 치명타 확률 · 원소 공격 피해 증가",
+                "slot": "bow",
+            },
+            {
+                "priority": "3순위",
+                "title": "[벨트·반지] 기발함 + 올스탯(민첩/지능) 반지 2짝",
+                "price_label": "20 디바인",
+                "cost_ex": 20 * 80,
+                "desc": "기발함으로 양쪽 반지의 민첩/지능 스태킹 수치 1.75배 증폭",
+                "slot": "belt",
+                "unique_name": "기발함",
+            },
+        ],
+    },
+    {
+        "id": "polcirkeln_dual_herald",
+        "label": "🥉 3위 · 쌍둥이 활 + 폴시르켈른 + 이중 전령 화면삭제 (35D)",
+        "budget_div": 35,
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[무기] 550+ DPS 쌍둥이 활",
+                "price_label": "20 디바인",
+                "cost_ex": 20 * 80,
+                "desc": "물리+냉기 550+ DPS · 공격 속도 · 투사체 스킬 +2~4",
+                "slot": "bow",
+            },
+            {
+                "priority": "2순위",
+                "title": "[반지·벨트] 폴시르켈른 + 기발함 벨트",
+                "price_label": "15 디바인",
+                "cost_ex": 15 * 80,
+                "desc": "냉각만으로 얼음의 전령 폭발 + 천둥의 전령 연쇄 화면 삭제",
+                "slot": "belt",
+                "unique_name": "기발함",
+            },
+            {
+                "priority": "3순위",
+                "title": "[6링크] 얼음 화살 · 이중 전령 풀세팅",
+                "price_label": "3~5 디바인",
+                "cost_ex": 3 * 80,
+                "desc": "완벽한 쥬얼러의 오브로 메인 스킬·전령 5소켓(6링크) 완성",
+                "slot": "",
+            },
+        ],
+    },
+]
+
+_FINAL_BUILD_MAP: Dict[str, Dict[str, Any]] = {b["id"]: b for b in FINAL_BUILD_TARGETS}
+
+BUILD_ROADMAP_STAGES: List[Dict[str, Any]] = [
+    {
+        "id": "stage1_act2_3",
+        "short_title": "1단계 · 액트 2~3",
+        "title": "과부우박 + 전투 격분 완성 (액트 2~3)",
+        "level_range": "Lv.1~44",
+        "min_level": 1,
+        "max_level": 44,
+        "save_target_ex": 15,
+        "save_target_label": "15 엑잘",
+        "caution_tip": "15 엑잘까지는 다른 부위 푼돈 소비 금지! Stage 2 투사체 속도+2 화살통 자금으로 모으세요.",
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[목걸이] 정신력 +30 이상 + 생명력/저항",
+                "price_label": "1~3 엑잘",
+                "cost_ex": 2,
+                "desc": "얼음의 전령 + 바람의 무희 + 전투 격분 동시 활성화를 위한 필수 정신력 확보",
+                "slot": "amulet",
+            },
+            {
+                "priority": "2순위",
+                "title": "[정신력 젬] 미가공 정신력 젬 8레벨 → 전투 격분 제작",
+                "price_label": "1~2 엑잘",
+                "cost_ex": 1,
+                "desc": "동결 시 격분 충전 자동 수급 · 연발 사격과 환상 시너지",
+                "slot": "",
+                "query": "미가공 정신력 젬 (8레벨)",
+            },
+            {
+                "priority": "3순위",
+                "title": "[전직] 1차 전직(액트2 세케마의 시련) → 몰려드는 바람 획득",
+                "price_label": "무료",
+                "cost_ex": 0,
+                "desc": "배반자의 통로 발발라 처치 후 세케마의 시련 클리어 → 공속·이속·회피 폭발",
+                "slot": "",
+            },
+        ],
+    },
+    {
+        "id": "stage2_act4_6",
+        "short_title": "2단계 · 액트 4~6",
+        "title": "깃 화살(60764) + 투속 화살통 전환 (액트 4~6)",
+        "level_range": "Lv.45~64",
+        "min_level": 45,
+        "max_level": 64,
+        "save_target_ex": 240,
+        "save_target_label": "3 디바인",
+        "caution_tip": "여기서 2~3 디바인까지 모은 뒤 T1 맵핑 진입 직전에 고회피/ES 갑옷으로 한 번에 넘어가세요.",
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[화살통] 투사체 속도 25%+ · 플랫 냉기/물리 · 투사체 스킬 +2",
+                "price_label": "15~25 엑잘",
+                "cost_ex": 15,
+                "desc": "과부우박 230%+ 화살통 증폭과 결합해 캠페인 후반 딜량 2배 이상 급상승",
+                "slot": "quiver",
+            },
+            {
+                "priority": "2순위",
+                "title": "[패시브] 싸맨 화살통 + 화살 장인 + 깃 화살(60764) 완성",
+                "price_label": "무료",
+                "cost_ex": 0,
+                "desc": "투사체 속도 증가를 활 피해 증가로 전환하는 과부우박 핵심 시너지 완성",
+                "slot": "",
+            },
+            {
+                "priority": "3순위",
+                "title": "[전직·오라] 2차 전직 끝없는 탄약(투사체 +1) & Lv.58 혼의 춤 준비",
+                "price_label": "무료",
+                "cost_ex": 0,
+                "desc": "혼돈의 시련 4방 클리어로 투사체 +1 확보 · Lv.58 혼의 춤 오라 준비",
+                "slot": "",
+            },
+        ],
+    },
+    {
+        "id": "stage3_early_map",
+        "short_title": "3단계 · T1~T10",
+        "title": "과부우박 + EV/ES 혼의 춤 안정화 (T1~T10 맵핑)",
+        "level_range": "Lv.65~77",
+        "min_level": 65,
+        "max_level": 77,
+        "save_target_ex": 1600,
+        "save_target_label": "20 디바인",
+        "caution_tip": "절대 과부우박에 10디바인 이상 과투자 금지! 20~25 디바인이 모일 때까지 모아 쌍둥이 활로 한 번에 전환하세요.",
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[갑옷·투구] 고회피/ES 갑옷 + ES 투구 (혼의 춤 생존력 3배)",
+                "price_label": "2~4 디바인",
+                "cost_ex": 160,
+                "desc": "회피 비례 ES 즉시 회복으로 맵핑 즉사 방지 · 안정적인 T10 파밍",
+                "slot": "body",
+            },
+            {
+                "priority": "2순위",
+                "title": "[화살통 1티어] 투사체 속도 35~40% · 활 피해 35%+ · 투사체 +2 · 플랫 냉기",
+                "price_label": "4~7 디바인",
+                "cost_ex": 320,
+                "desc": "쌍둥이 활 전환 후에도 그대로 쓰는 졸업급 화살통 선투자",
+                "slot": "quiver",
+            },
+            {
+                "priority": "3순위",
+                "title": "[반지·장갑] 플랫 냉기/물리 피해 + 원소 저항 75% 캡",
+                "price_label": "2~4 디바인",
+                "cost_ex": 160,
+                "desc": "원소 저항 75% 캡 + 플랫 피해 보강으로 T10 고속 파밍 완성",
+                "slot": "ring1",
+            },
+        ],
+    },
+    {
+        "id": "stage4_mid_map",
+        "short_title": "4단계 · T11~T15",
+        "title": "쌍둥이 활 전환 + 폴시르켈른 이중 전령 (T11~T15)",
+        "level_range": "Lv.78~84",
+        "min_level": 78,
+        "max_level": 84,
+        "save_target_ex": 2800,
+        "save_target_label": "35~55 디바인",
+        "caution_tip": "어중간한 5디바인 레어 활은 과부우박보다 약합니다! 반드시 20디바인 이상 모았을 때 한 번에 갈아타세요.",
+        "upgrades": [
+            {
+                "priority": "1순위",
+                "title": "[무기 전환] 쌍둥이 활 (물리+냉기 450+ DPS + 기본 치확 + 추가 화살)",
+                "price_label": "15~22 디바인",
+                "cost_ex": 1200,
+                "desc": "과부우박을 완전히 뛰어넘는 본격 엔드게임 쌍둥이 활 전환",
+                "slot": "bow",
+            },
+            {
+                "priority": "2순위",
+                "title": "[반지] 폴시르켈른 (냉각만으로 얼음의 전령 폭발 + 이중 전령)",
+                "price_label": "3~6 디바인",
+                "cost_ex": 240,
+                "desc": "냉각 상태 적 처치 시 즉시 얼음의 전령 폭발 · 천둥의 전령 이중 연쇄",
+                "slot": "ring2",
+                "unique_name": "폴시르켈른",
+            },
+            {
+                "priority": "3순위",
+                "title": "[패시브 리스펙] 화살통 소노드 일부 회수 → 치명타 확률/피해 클러스터 전환",
+                "price_label": "무료 (골드)",
+                "cost_ex": 0,
+                "desc": "쌍둥이 활 기본 치확과 치명타 노드 시너지로 보스 DPS 2배 점프",
+                "slot": "",
+            },
+        ],
+    },
+    {
+        "id": "stage5_endgame",
+        "short_title": "5단계 · 최종 졸업",
+        "title": "엔드게임 최종 빌드 완성 (Lv.85+)",
+        "level_range": "Lv.85+",
+        "min_level": 85,
+        "max_level": 100,
+        "save_target_ex": 4400,
+        "save_target_label": "55 디바인",
+        "caution_tip": "목표 최종 빌드 핵심 코어(무기 → 벨트/HoWA → 갑옷) 순서대로 업그레이드해 낭비를 막으세요.",
+        "upgrades": [],  # target_build에 따라 동적 생성
+    },
+]
+
+
+def _format_shortfall_ko(diff_ex: int, div_to_ex: int = 80) -> str:
+    if diff_ex <= 0:
+        return "✅ 지금 바로 구매 가능!"
+    if diff_ex >= div_to_ex:
+        divs = max(1, int(math.ceil(diff_ex / float(div_to_ex))))
+        return f"⏳ {divs} 디바인 더 모으기"
+    return f"⏳ {diff_ex} 엑잘 더 모으기"
+
+
+def get_roadmap_recommendation(
+    level: int,
+    exalted: int,
+    divine: int,
+    target_build: str = "crit_eves_allrounder",
+    div_to_ex: int = 80,
+    currencies: Optional[Dict[str, Any]] = None,
+    extra_wealth_ex: float = 0.0,
+) -> Dict[str, Any]:
+    """현재 레벨과 보유 커런시(전체 화폐 총 환산 재산 기준)로 5단계 성장 로드맵과 즉시 실행 가이드를 계산합니다."""
+    from currency_stash_scanner import compute_currency_net_worth
+
+    lv = max(1, int(level or 1))
+    ex = max(0, int(exalted or 0))
+    dv = max(0, int(divine or 0))
+    rate = max(1, int(div_to_ex or 80))
+    liquid_ex = float(ex + dv * rate)
+
+    merged_curr: Dict[str, Any] = dict(currencies or {})
+    merged_curr["exalted"] = ex
+    merged_curr["divine"] = dv
+    net_worth = compute_currency_net_worth(merged_curr, rates={"divine": float(rate)})
+    other_ex = float(net_worth["other_exalted"]) + max(0.0, float(extra_wealth_ex or 0.0))
+    total_ex = round(liquid_ex + other_ex, 2)
+
+    tb = _FINAL_BUILD_MAP.get(target_build) or FINAL_BUILD_TARGETS[0]
+
+    # 현재 레벨에 해당하는 단계 인덱스(0~4)
+    stage_idx = 0
+    for idx, st in enumerate(BUILD_ROADMAP_STAGES):
+        if int(st["min_level"]) <= lv <= int(st["max_level"]):
+            stage_idx = idx
+            break
+    else:
+        stage_idx = len(BUILD_ROADMAP_STAGES) - 1
+
+    stages_built: List[Dict[str, Any]] = []
+    for idx, st in enumerate(BUILD_ROADMAP_STAGES):
+        st_copy = dict(st)
+        if st["id"] == "stage5_endgame":
+            st_copy["title"] = f"최종 졸업 · {tb['label']}"
+            st_copy["save_target_ex"] = int(tb["budget_div"]) * rate
+            st_copy["save_target_label"] = f"{tb['budget_div']} 디바인"
+            raw_ups = list(tb["upgrades"])
+        else:
+            raw_ups = list(st["upgrades"])
+
+        evaluated_ups: List[Dict[str, Any]] = []
+        for u in raw_ups:
+            u_copy = dict(u)
+            cost_ex = int(u.get("cost_ex", 0) or 0)
+            can_afford = total_ex >= float(cost_ex)
+            u_copy["can_afford"] = can_afford
+            shortfall = max(0, int(math.ceil(float(cost_ex) - total_ex)))
+            u_copy["shortfall_ex"] = shortfall
+            if cost_ex == 0:
+                u_copy["shortfall_text"] = "✅ 무료 진행 가능!"
+            elif liquid_ex >= float(cost_ex):
+                u_copy["shortfall_text"] = "✅ 지금 바로 구매 가능!"
+            elif total_ex >= float(cost_ex):
+                u_copy["shortfall_text"] = "💡 화폐 정리 시 바로 구매 가능!"
+            else:
+                u_copy["shortfall_text"] = _format_shortfall_ko(shortfall, rate)
+            evaluated_ups.append(u_copy)
+        st_copy["upgrades"] = evaluated_ups
+        if idx < stage_idx:
+            st_copy["status"] = "done"
+        elif idx == stage_idx:
+            st_copy["status"] = "current"
+        elif idx == stage_idx + 1:
+            st_copy["status"] = "next"
+        else:
+            st_copy["status"] = "final" if idx == len(BUILD_ROADMAP_STAGES) - 1 else "upcoming"
+        stages_built.append(st_copy)
+
+    cur_stage = stages_built[stage_idx]
+    next_stage = stages_built[stage_idx + 1] if stage_idx + 1 < len(stages_built) else None
+    cur_ups = cur_stage["upgrades"]
+
+    save_target_ex = max(1, int(cur_stage["save_target_ex"]))
+    progress_pct = min(100, int(round((total_ex / float(save_target_ex)) * 100.0)))
+    if other_ex > 0:
+        save_target_text = f"보유 총 재산 {total_ex:.1f} 엑잘 / 목표 {cur_stage['save_target_label']} ({progress_pct}%)"
+    else:
+        cur_cur_text = f"{dv} 디바인 {ex} 엑잘" if dv > 0 else f"{ex} 엑잘"
+        save_target_text = f"보유 {cur_cur_text} / 목표 {cur_stage['save_target_label']} ({progress_pct}%)"
+
+    # 유료 업그레이드 중 구매 가능한 최우선 항목 탐색
+    paid_ups = [u for u in cur_ups if int(u.get("cost_ex", 0)) > 0]
+    affordable_paid = [u for u in paid_ups if u["can_afford"]]
+    if affordable_paid:
+        top = affordable_paid[0]
+        if liquid_ex >= float(top["cost_ex"]):
+            action_headline = (
+                f"✅ 지금 바로 {top['title']} 구매 가능! (남은 목표: {cur_stage['save_target_label']} 저축)"
+            )
+        else:
+            action_headline = (
+                f"💡 기타 화폐 정리 시 {top['title']} 바로 구매 가능! (총 재산 {total_ex:.1f} 엑잘)"
+            )
+    elif paid_ups:
+        cheapest = min(paid_ups, key=lambda u: int(u.get("cost_ex", 0)))
+        diff_txt = _format_shortfall_ko(int(cheapest["shortfall_ex"]), rate).replace("⏳ ", "")
+        next_label = next_stage["short_title"] if next_stage else "최종 졸업"
+        action_headline = (
+            f"💰 저축 구간! 다음 업그레이드({cheapest['title']})까지 {diff_txt} · {next_label} 목표 {cur_stage['save_target_label']}"
+        )
+    else:
+        action_headline = f"🏆 {cur_stage['title']} 단계 진행 중! ({save_target_text})"
+
+    return {
+        "level": lv,
+        "exalted": ex,
+        "divine": dv,
+        "liquid_ex": liquid_ex,
+        "other_ex": other_ex,
+        "total_ex": total_ex,
+        "net_worth": net_worth,
+        "target_build": tb["id"],
+        "target_build_label": tb["label"],
+        "current_stage_idx": stage_idx,
+        "current_stage": cur_stage,
+        "next_stage": next_stage,
+        "stages": stages_built,
+        "upgrades": cur_ups,
+        "save_target_ex": save_target_ex,
+        "save_progress_pct": progress_pct,
+        "save_target_text": save_target_text,
+        "action_headline": action_headline,
+    }
+
+
+class _BuildRoadmapGraphWidget(QtWidgets.QWidget):
+    """5단계 성장 로드맵을 QPainter 가로 플로우 그래프로 시각화하는 위젯 (노드 클릭 시 단계 미리보기)."""
+
+    stage_selected = QtCore.Signal(int)
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self._stages: List[Dict[str, Any]] = []
+        self._selected_idx: int = 0
+        self._hovered_idx: Optional[int] = None
+        self._node_rects: List[QtCore.QRectF] = []
+        self.setMinimumHeight(118)
+        self.setMaximumHeight(132)
+        self.setMouseTracking(True)
+
+    def set_stages(self, stages: Sequence[Dict[str, Any]], selected_idx: int = 0) -> None:
+        self._stages = [dict(s) for s in stages]
+        self._selected_idx = max(0, min(len(self._stages) - 1, int(selected_idx))) if self._stages else 0
+        self.update()
+
+    def _compute_rects(self) -> List[QtCore.QRectF]:
+        n = max(1, len(self._stages))
+        w = max(500.0, float(self.width() or 680))
+        h = max(112.0, float(self.height() or 118))
+        pad_x, pad_y = 10.0, 10.0
+        gap_x = 20.0
+        box_w = max(84.0, (w - pad_x * 2.0 - gap_x * (n - 1)) / float(n))
+        box_h = max(88.0, h - pad_y * 2.0)
+        return [QtCore.QRectF(pad_x + i * (box_w + gap_x), pad_y, box_w, box_h) for i in range(n)]
+
+    def _hit_test(self, pos: QtCore.QPointF) -> Optional[int]:
+        for idx, r in enumerate(self._node_rects):
+            if r.contains(pos):
+                return idx
+        return None
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        hit = self._hit_test(event.position())
+        if hit != self._hovered_idx:
+            self._hovered_idx = hit
+            self.setCursor(
+                QtCore.Qt.CursorShape.PointingHandCursor
+                if hit is not None
+                else QtCore.Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            hit = self._hit_test(event.position())
+            if hit is not None:
+                self._selected_idx = hit
+                self.stage_selected.emit(hit)
+                self.update()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#24364C"), 1.0))
+        painter.setBrush(QtGui.QColor("#0B121D"))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 8, 8)
+
+        if not self._stages:
+            return
+        self._node_rects = self._compute_rects()
+
+        # 연결 화살표
+        for i in range(len(self._stages) - 1):
+            ru = self._node_rects[i]
+            rv = self._node_rects[i + 1]
+            su = self._stages[i].get("status", "upcoming")
+            sv = self._stages[i + 1].get("status", "upcoming")
+            if su == "current" and sv == "next":
+                col = QtGui.QColor("#38BDF8")
+                pw = 2.8
+            elif su == "done":
+                col = QtGui.QColor("#22C55E")
+                pw = 2.0
+            else:
+                col = QtGui.QColor("#475569")
+                pw = 1.5
+            painter.setPen(QtGui.QPen(col, pw))
+            p1 = QtCore.QPointF(ru.right() + 2.0, ru.center().y())
+            p2 = QtCore.QPointF(rv.left() - 2.0, rv.center().y())
+            painter.drawLine(p1, p2)
+            tri = QtGui.QPolygonF(
+                [p2, QtCore.QPointF(p2.x() - 7.0, p2.y() - 4.5), QtCore.QPointF(p2.x() - 7.0, p2.y() + 4.5)]
+            )
+            painter.setBrush(col)
+            painter.drawPolygon(tri)
+
+        # 단계 노드 카드
+        for i, st in enumerate(self._stages):
+            r = self._node_rects[i]
+            status = st.get("status", "upcoming")
+            if status == "current":
+                bg, border, bw, badge, tcol = QtGui.QColor("#26200D"), QtGui.QColor("#FACC15"), 2.4, "📍 현재", QtGui.QColor("#FEF08A")
+            elif status == "next":
+                bg, border, bw, badge, tcol = QtGui.QColor("#0E2538"), QtGui.QColor("#38BDF8"), 2.2, "▶ 다음", QtGui.QColor("#BAE6FD")
+            elif status == "done":
+                bg, border, bw, badge, tcol = QtGui.QColor("#0F291E"), QtGui.QColor("#22C55E"), 1.8, "✅ 완료", QtGui.QColor("#86EFAC")
+            elif status == "final":
+                bg, border, bw, badge, tcol = QtGui.QColor("#231636"), QtGui.QColor("#C084FC"), 1.8, "🏆 졸업", QtGui.QColor("#E9D5FF")
+            else:
+                bg, border, bw, badge, tcol = QtGui.QColor("#111927"), QtGui.QColor("#334155"), 1.2, "○ 예정", QtGui.QColor("#CBD5E1")
+
+            if i == self._selected_idx:
+                border = QtGui.QColor("#38BDF8") if status != "current" else QtGui.QColor("#FDE047")
+                bw = 2.8
+            elif i == self._hovered_idx:
+                border = border.lighter(120)
+
+            painter.setPen(QtGui.QPen(border, bw))
+            painter.setBrush(bg)
+            painter.drawRoundedRect(r, 7, 7)
+
+            f_top = QtGui.QFont(self.font())
+            f_top.setPointSize(8)
+            f_top.setBold(True)
+            painter.setFont(f_top)
+            painter.setPen(tcol)
+            painter.drawText(
+                QtCore.QRectF(r.left() + 6, r.top() + 5, r.width() - 12, 18),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                f"{badge} · {st['level_range']}",
+            )
+
+            f_mid = QtGui.QFont(self.font())
+            f_mid.setPointSize(9)
+            f_mid.setBold(True)
+            painter.setFont(f_mid)
+            painter.setPen(QtGui.QColor("#F8FAFC"))
+            fm = QtGui.QFontMetrics(f_mid)
+            elided = fm.elidedText(str(st["short_title"]), QtCore.Qt.TextElideMode.ElideRight, int(r.width() - 12))
+            painter.drawText(
+                QtCore.QRectF(r.left() + 6, r.top() + 26, r.width() - 12, 22),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                elided,
+            )
+
+            f_bot = QtGui.QFont(self.font())
+            f_bot.setPointSize(8)
+            f_bot.setBold(False)
+            painter.setFont(f_bot)
+            painter.setPen(QtGui.QColor("#FCD34D"))
+            painter.drawText(
+                QtCore.QRectF(r.left() + 6, r.top() + 52, r.width() - 12, 28),
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.TextFlag.TextWordWrap,
+                f"목표: {st['save_target_label']}",
+            )
+
+
+class InAppBuildRoadmapWidget(QtWidgets.QWidget):
+    """📈 성장 로드맵 탭: 보유 커런시·레벨 기반 5단계 최종 빌드 전환 가이드 + 보관함 자동 스캔 연동."""
+
+    def __init__(
+        self,
+        level: int = 1,
+        exalted: int = 0,
+        divine: int = 0,
+        target_build: str = "crit_eves_allrounder",
+        league: str = "",
+        currencies: Optional[Dict[str, Any]] = None,
+        on_state_changed: Optional[Callable[[int, int, str], None]] = None,
+        on_scan_stash_requested: Optional[Callable[[], None]] = None,
+        on_open_trade_url: Optional[Callable[[str], None]] = None,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._level = max(1, int(level or 1))
+        self._exalted = max(0, int(exalted or 0))
+        self._divine = max(0, int(divine or 0))
+        self._currencies: Dict[str, Any] = dict(currencies or {})
+        self._target_build = target_build if target_build in _FINAL_BUILD_MAP else FINAL_BUILD_TARGETS[0]["id"]
+        self._league = (league or "").strip()
+        self._on_state_changed = on_state_changed
+        self._on_scan_stash_requested = on_scan_stash_requested
+        self._on_open_trade_url = on_open_trade_url or (lambda u: webbrowser.open(u))
+        self._selected_stage_idx: Optional[int] = None
+        self._rec: Dict[str, Any] = {}
+        self.upgrade_cards: List[QtWidgets.QFrame] = []
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(12)
+
+        # ── 1. 상단 설정 바 (레벨 · 보유 엑잘 · 보유 디바인 · 목표 빌드 · 보관함 스캔) ──
+        top_card = QtWidgets.QFrame()
+        top_card.setStyleSheet(
+            "QFrame { background-color: #101926; border: 1px solid #2A3F5B; border-radius: 10px; }"
+        )
+        top_v = QtWidgets.QVBoxLayout(top_card)
+        top_v.setContentsMargins(14, 12, 14, 12)
+        top_v.setSpacing(8)
+
+        row1 = QtWidgets.QHBoxLayout()
+        row1.setSpacing(10)
+        self.lbl_level_badge = QtWidgets.QLabel(f"Lv.{self._level}")
+        self.lbl_level_badge.setStyleSheet(
+            "background-color: #1B3049; color: #FDE68A; border: 1px solid #38BDF8; "
+            "border-radius: 6px; padding: 4px 10px; font-weight: bold; font-size: 12px;"
+        )
+        row1.addWidget(self.lbl_level_badge)
+
+        lbl_ex = QtWidgets.QLabel("💰 보유 엑잘:")
+        lbl_ex.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: bold; border: none;")
+        row1.addWidget(lbl_ex)
+        self.spin_exalted = QtWidgets.QSpinBox()
+        self.spin_exalted.setRange(0, 99999)
+        self.spin_exalted.setValue(self._exalted)
+        self.spin_exalted.setFixedWidth(82)
+        self.spin_exalted.valueChanged.connect(self._on_controls_changed)
+        row1.addWidget(self.spin_exalted)
+
+        lbl_dv = QtWidgets.QLabel("💎 보유 디바인:")
+        lbl_dv.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: bold; border: none;")
+        row1.addWidget(lbl_dv)
+        self.spin_divine = QtWidgets.QSpinBox()
+        self.spin_divine.setRange(0, 9999)
+        self.spin_divine.setValue(self._divine)
+        self.spin_divine.setFixedWidth(76)
+        self.spin_divine.valueChanged.connect(self._on_controls_changed)
+        row1.addWidget(self.spin_divine)
+
+        self.btn_scan_stash = QtWidgets.QPushButton("📸 보관함 지금 스캔")
+        self.btn_scan_stash.setFixedHeight(32)
+        self.btn_scan_stash.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_stash.setStyleSheet(
+            "QPushButton { background-color: #1B3049; color: #E0F2FE; border: 1px solid #38BDF8; "
+            "border-radius: 6px; padding: 0 12px; font-weight: bold; font-size: 11px; } "
+            "QPushButton:hover { background-color: #244061; }"
+        )
+        self.btn_scan_stash.clicked.connect(self._handle_scan_clicked)
+        row1.addWidget(self.btn_scan_stash)
+        row1.addStretch(1)
+        top_v.addLayout(row1)
+
+        row2 = QtWidgets.QHBoxLayout()
+        row2.setSpacing(10)
+        lbl_tb = QtWidgets.QLabel("🏆 목표 최종 빌드:")
+        lbl_tb.setStyleSheet("color: #FDE68A; font-size: 12px; font-weight: bold; border: none;")
+        row2.addWidget(lbl_tb)
+        self.cmb_target_build = QtWidgets.QComboBox()
+        for tb in FINAL_BUILD_TARGETS:
+            self.cmb_target_build.addItem(tb["label"], tb["id"])
+        idx_tb = next((i for i, tb in enumerate(FINAL_BUILD_TARGETS) if tb["id"] == self._target_build), 0)
+        self.cmb_target_build.setCurrentIndex(idx_tb)
+        self.cmb_target_build.currentIndexChanged.connect(self._on_controls_changed)
+        row2.addWidget(self.cmb_target_build, 1)
+        top_v.addLayout(row2)
+
+        self.lbl_scan_status = QtWidgets.QLabel("📸 화폐 보관함을 열면 전체 보유 화폐를 스캔해 총 환산 재산을 자동 갱신합니다.")
+        self.lbl_scan_status.setStyleSheet("color: #93C5FD; font-size: 11px; border: none;")
+        top_v.addWidget(self.lbl_scan_status)
+
+        self.lbl_currency_breakdown = QtWidgets.QLabel("")
+        self.lbl_currency_breakdown.setWordWrap(True)
+        self.lbl_currency_breakdown.setStyleSheet(
+            "background-color: #0B1522; color: #A7F3D0; border: 1px solid #1E3A52; "
+            "border-radius: 6px; padding: 5px 8px; font-size: 11px;"
+        )
+        top_v.addWidget(self.lbl_currency_breakdown)
+        outer.addWidget(top_card)
+
+        # ── 2. 🎯 "지금 바로 할 일" 액션 히어로 카드 ──
+        hero_card = QtWidgets.QFrame()
+        hero_card.setStyleSheet(
+            "QFrame { background-color: #0E2233; border: 1.5px solid #38BDF8; border-radius: 10px; }"
+        )
+        h_v = QtWidgets.QVBoxLayout(hero_card)
+        h_v.setContentsMargins(14, 12, 14, 12)
+        h_v.setSpacing(6)
+
+        self.lbl_stage_title = QtWidgets.QLabel("🎯 현재 단계")
+        self.lbl_stage_title.setStyleSheet("color: #FDE68A; font-size: 14px; font-weight: bold; border: none;")
+        h_v.addWidget(self.lbl_stage_title)
+
+        self.lbl_action_headline = QtWidgets.QLabel("")
+        self.lbl_action_headline.setWordWrap(True)
+        self.lbl_action_headline.setStyleSheet("color: #E0F2FE; font-size: 13px; font-weight: bold; border: none;")
+        h_v.addWidget(self.lbl_action_headline)
+
+        prog_row = QtWidgets.QHBoxLayout()
+        prog_row.setSpacing(10)
+        self.pb_save_progress = QtWidgets.QProgressBar()
+        self.pb_save_progress.setRange(0, 100)
+        self.pb_save_progress.setFixedHeight(16)
+        self.pb_save_progress.setStyleSheet(
+            "QProgressBar { background-color: #0B121D; border: 1px solid #2A4360; border-radius: 6px; "
+            "color: #F8FAFC; font-size: 10px; text-align: center; } "
+            "QProgressBar::chunk { background-color: #22C55E; border-radius: 5px; }"
+        )
+        prog_row.addWidget(self.pb_save_progress, 1)
+        self.lbl_save_target = QtWidgets.QLabel("")
+        self.lbl_save_target.setStyleSheet("color: #86EFAC; font-size: 11px; font-weight: bold; border: none;")
+        prog_row.addWidget(self.lbl_save_target)
+        h_v.addLayout(prog_row)
+
+        self.lbl_caution_tip = QtWidgets.QLabel("")
+        self.lbl_caution_tip.setWordWrap(True)
+        self.lbl_caution_tip.setStyleSheet(
+            "background-color: #2A1B0A; color: #FDBA74; border: 1px solid #B45309; "
+            "border-radius: 6px; padding: 6px 9px; font-size: 11px; font-weight: bold;"
+        )
+        h_v.addWidget(self.lbl_caution_tip)
+        outer.addWidget(hero_card)
+
+        # ── 3. 🗺️ 5단계 비주얼 로드맵 플로우 그래프 ──
+        lbl_g = QtWidgets.QLabel("🗺️ 5단계 성장 로드맵 (단계 카드 클릭 = 미리보기)")
+        lbl_g.setStyleSheet("color: #E2E8F0; font-size: 13px; font-weight: bold;")
+        outer.addWidget(lbl_g)
+
+        self.roadmap_graph = _BuildRoadmapGraphWidget()
+        self.roadmap_graph.stage_selected.connect(self._on_stage_clicked)
+        outer.addWidget(self.roadmap_graph)
+
+        # ── 4. 📋 선택/현재 단계 업그레이드 체크리스트 카드 ──
+        self.lbl_list_header = QtWidgets.QLabel("📋 현재 단계 업그레이드 체크리스트")
+        self.lbl_list_header.setStyleSheet("color: #A7F3D0; font-size: 13px; font-weight: bold;")
+        outer.addWidget(self.lbl_list_header)
+
+        self._upgrades_box = QtWidgets.QVBoxLayout()
+        self._upgrades_box.setSpacing(8)
+        outer.addLayout(self._upgrades_box)
+        outer.addStretch(1)
+
+        self._refresh_ui()
+
+    def _handle_scan_clicked(self) -> None:
+        self.lbl_scan_status.setText("📸 POE2 화폐 보관함 스캔 중...")
+        if callable(self._on_scan_stash_requested):
+            self._on_scan_stash_requested()
+
+    def _on_controls_changed(self) -> None:
+        self._exalted = int(self.spin_exalted.value())
+        self._divine = int(self.spin_divine.value())
+        tb_id = str(self.cmb_target_build.currentData() or FINAL_BUILD_TARGETS[0]["id"])
+        self._target_build = tb_id
+        self._refresh_ui()
+        if callable(self._on_state_changed):
+            self._on_state_changed(self._exalted, self._divine, self._target_build)
+
+    def _on_stage_clicked(self, idx: int) -> None:
+        self._selected_stage_idx = idx
+        self._refresh_ui()
+
+    def update_state(
+        self,
+        level: Optional[int] = None,
+        exalted: Optional[int] = None,
+        divine: Optional[int] = None,
+        target_build: Optional[str] = None,
+        league: Optional[str] = None,
+        currencies: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if level is not None:
+            self._level = max(1, int(level or 1))
+            self._selected_stage_idx = None  # 레벨 변경 시 현재 단계로 자동 포커스
+        if currencies is not None:
+            self._currencies = dict(currencies)
+        if exalted is not None:
+            self._exalted = max(0, int(exalted or 0))
+            self.spin_exalted.blockSignals(True)
+            self.spin_exalted.setValue(self._exalted)
+            self.spin_exalted.blockSignals(False)
+        if divine is not None:
+            self._divine = max(0, int(divine or 0))
+            self.spin_divine.blockSignals(True)
+            self.spin_divine.setValue(self._divine)
+            self.spin_divine.blockSignals(False)
+        if target_build and target_build in _FINAL_BUILD_MAP:
+            self._target_build = target_build
+            idx_tb = next((i for i, tb in enumerate(FINAL_BUILD_TARGETS) if tb["id"] == target_build), 0)
+            self.cmb_target_build.blockSignals(True)
+            self.cmb_target_build.setCurrentIndex(idx_tb)
+            self.cmb_target_build.blockSignals(False)
+        if league is not None:
+            self._league = (league or "").strip()
+        self._refresh_ui()
+
+    def update_currency(
+        self,
+        exalted: int,
+        divine: int,
+        source: str = "보관함 자동 인식",
+        currencies: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """보관함 자동 스캔 또는 수동 스캔 결과를 반영해 스핀박스·총 재산·진행 바·상태 라벨을 즉시 갱신합니다."""
+        from datetime import datetime
+
+        self.update_state(exalted=exalted, divine=divine, currencies=currencies)
+        now_hms = datetime.now().strftime("%H:%M:%S")
+        tot_ex = float(self._rec.get("total_ex", 0.0))
+        self.lbl_scan_status.setText(
+            f"📸 보관함 자동 갱신 (엑잘 {self._exalted} · 디바인 {self._divine} · 총 ≈ {tot_ex:.1f} 엑잘 · {now_hms} · {source})"
+        )
+
+    @staticmethod
+    def _clear_layout(lay: QtWidgets.QLayout) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+            elif item.layout() is not None:
+                InAppBuildRoadmapWidget._clear_layout(item.layout())
+
+    def _open_upgrade_trade(self, upgrade: Dict[str, Any]) -> None:
+        slot = str(upgrade.get("slot") or "").strip()
+        unique_name = str(upgrade.get("unique_name") or "").strip()
+        if slot:
+            url = resolve_slot_trade_url(slot, level=self._level, item_name=unique_name, league=self._league)
+        else:
+            q_txt = str(upgrade.get("query") or upgrade.get("title") or "").strip()
+            lg = self._league or _TRADE_DEFAULT_LEAGUE
+            payload = {"query": {"status": {"option": "online"}, "term": q_txt}, "sort": {"price": "asc"}}
+            q_str = urllib.parse.quote(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            url = f"{_KAKAO_TRADE_BASE}/{urllib.parse.quote(lg)}?q={q_str}"
+        try:
+            self._on_open_trade_url(url)
+        except Exception:
+            pass
+
+    def _refresh_ui(self) -> None:
+        rec = get_roadmap_recommendation(
+            level=self._level,
+            exalted=self._exalted,
+            divine=self._divine,
+            target_build=self._target_build,
+            currencies=self._currencies,
+        )
+        self._rec = rec
+        nw = rec.get("net_worth") or {}
+        chip_txt = str(nw.get("chip_text") or "").strip()
+        if chip_txt:
+            self.lbl_currency_breakdown.setText(f"💼 보유 화폐 정리 내역: {chip_txt}")
+            self.lbl_currency_breakdown.setVisible(True)
+        else:
+            self.lbl_currency_breakdown.setText("💼 보유 화폐 정리 내역: 엑잘/디바인을 입력하거나 화폐 보관함을 열어 스캔하세요.")
+            self.lbl_currency_breakdown.setVisible(True)
+        cur_idx = int(rec["current_stage_idx"])
+        view_idx = cur_idx if self._selected_stage_idx is None else max(0, min(len(rec["stages"]) - 1, self._selected_stage_idx))
+        cur_stage = rec["current_stage"]
+        view_stage = rec["stages"][view_idx]
+
+        self.lbl_level_badge.setText(f"Lv.{self._level}")
+        self.lbl_stage_title.setText(f"🎯 현재 단계 ({cur_stage['level_range']}) · {cur_stage['title']}")
+        self.lbl_action_headline.setText(rec["action_headline"])
+        self.pb_save_progress.setValue(int(rec["save_progress_pct"]))
+        self.lbl_save_target.setText(rec["save_target_text"])
+        self.lbl_caution_tip.setText(f"⚠️ 돈 아끼는 법: {cur_stage['caution_tip']}")
+        self.roadmap_graph.set_stages(rec["stages"], selected_idx=view_idx)
+
+        tag_view = "현재 단계" if view_idx == cur_idx else f"미리보기 · {view_stage['short_title']}"
+        self.lbl_list_header.setText(f"📋 {tag_view} 업그레이드 체크리스트 ({view_stage['title']})")
+
+        self._clear_layout(self._upgrades_box)
+        self.upgrade_cards.clear()
+        for up in view_stage["upgrades"]:
+            card = QtWidgets.QFrame()
+            can_buy = bool(up.get("can_afford", False))
+            b_col = "#16A34A" if can_buy else "#334155"
+            card.setStyleSheet(
+                f"QFrame {{ background-color: #101826; border: 1px solid {b_col}; border-radius: 8px; }}"
+            )
+            c_lay = QtWidgets.QHBoxLayout(card)
+            c_lay.setContentsMargins(12, 10, 12, 10)
+            c_lay.setSpacing(10)
+
+            left_v = QtWidgets.QVBoxLayout()
+            left_v.setSpacing(4)
+            head_h = QtWidgets.QHBoxLayout()
+            head_h.setSpacing(6)
+            lbl_pri = QtWidgets.QLabel(f"[{up['priority']}]")
+            lbl_pri.setStyleSheet(
+                "background-color: #1B3049; color: #7DD3FC; border-radius: 4px; padding: 2px 6px; "
+                "font-size: 10px; font-weight: bold;"
+            )
+            head_h.addWidget(lbl_pri)
+
+            lbl_t = QtWidgets.QLabel(str(up["title"]))
+            lbl_t.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: bold; border: none;")
+            head_h.addWidget(lbl_t)
+
+            lbl_pr = QtWidgets.QLabel(f"예상 {up['price_label']}")
+            lbl_pr.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: bold; border: none;")
+            head_h.addWidget(lbl_pr)
+
+            lbl_aff = QtWidgets.QLabel(str(up["shortfall_text"]))
+            aff_css = (
+                "background-color: #0F291E; color: #4ADE80; border: 1px solid #16A34A;"
+                if can_buy
+                else "background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569;"
+            )
+            lbl_aff.setStyleSheet(f"{aff_css} border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: bold;")
+            head_h.addWidget(lbl_aff)
+            head_h.addStretch(1)
+            left_v.addLayout(head_h)
+
+            lbl_desc = QtWidgets.QLabel(str(up["desc"]))
+            lbl_desc.setWordWrap(True)
+            lbl_desc.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
+            left_v.addWidget(lbl_desc)
+            c_lay.addLayout(left_v, 1)
+
+            if up.get("slot") or up.get("query"):
+                btn_tr = QtWidgets.QPushButton("🔍 거래소 검색")
+                btn_tr.setFixedHeight(32)
+                btn_tr.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                btn_tr.setStyleSheet(
+                    "QPushButton { background-color: #162B42; color: #BAE6FD; border: 1px solid #38BDF8; "
+                    "border-radius: 6px; padding: 0 10px; font-weight: bold; font-size: 11px; } "
+                    "QPushButton:hover { background-color: #214164; }"
+                )
+                btn_tr.clicked.connect(lambda _=False, _u=up: self._open_upgrade_trade(_u))
+                c_lay.addWidget(btn_tr, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+            self._upgrades_box.addWidget(card)
+            self.upgrade_cards.append(card)

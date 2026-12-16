@@ -58,7 +58,13 @@ from npc_dialog_dubber import NpcDialogWatcher
 from passive_canvas import PassiveTreeOverlayCanvas, is_passive_tree_bgr, is_passive_tree_screen_open
 from quest_tracker_ocr import QuestTrackerWatcher, format_active_quest_summary
 from ui_header_detector import UiHeaderState, detect_ui_headers, has_ui_header_templates
+from currency_stash_scanner import (
+    CurrencyStashTriggerGuard,
+    detect_currency_stash_panel,
+    scan_currency_stash_image,
+)
 from in_app_game_views import (
+    InAppBuildRoadmapWidget,
     InAppEquipmentPaperdollWidget,
     InAppPassiveTreeWidget,
     InAppQuestGuideWidget,
@@ -711,6 +717,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     ai_direction_result_ready = QtCore.Signal(object)
     ai_direction_status_changed = QtCore.Signal(str)
     active_quests_changed = QtCore.Signal(list)
+    currency_scan_ready = QtCore.Signal(int, int, str, object)
 
     def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
         super().__init__()
@@ -826,6 +833,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             allow_tab_assist=True,
         )
         self.quest_tracker_watcher = QuestTrackerWatcher()
+        self._stash_scan_guard = CurrencyStashTriggerGuard(cooldown_sec=10.0)
+        self._stash_scan_busy: bool = False
         self._active_quests: List[Dict[str, str]] = []
         self._selected_quest_key: str = ""
         self._ranked_quests: List[Dict[str, Any]] = []
@@ -851,6 +860,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_direction_result_ready.connect(self._on_ai_direction_result)
         self.ai_direction_status_changed.connect(self._on_ai_direction_status_changed)
         self.active_quests_changed.connect(self._on_active_quests_changed)
+        self.currency_scan_ready.connect(self._on_currency_scan_ready)
 
         self._setup_window_flags()
         self._build_ui()
@@ -961,6 +971,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "🌳 패시브 추천",
             "🛡️ 아이템 추천",
             "📜 퀘스트 가이드",
+            "📈 성장 로드맵",
             "⚙️ MCP · 업데이트",
         ]
         for idx, text in enumerate(nav_items):
@@ -989,6 +1000,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.stack.addWidget(self._build_passive_page())
         self.stack.addWidget(self._build_item_page())
         self.stack.addWidget(self._build_quest_page())
+        self.stack.addWidget(self._build_roadmap_page())
         self.stack.addWidget(self._build_mcp_update_page())
         body_row.addWidget(self.stack, 1)
 
@@ -1409,7 +1421,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         pills_row.addStretch(1)
         btn_go_mcp = QtWidgets.QPushButton("MCP · 업데이트 관리 →")
-        btn_go_mcp.clicked.connect(lambda: self.switch_page(5))
+        btn_go_mcp.clicked.connect(lambda: self.switch_page(6))
         pills_row.addWidget(btn_go_mcp)
         c3.addLayout(pills_row)
         lay.addWidget(card3)
@@ -1782,7 +1794,107 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["completed_quest_steps"] = cur
         save_user_state(self.user_state)
 
-    # ── 페이지 5: 🔌 MCP · 업데이트 ────────────────────────────────
+    # ── 페이지 5: 📈 성장 로드맵 ───────────────────────────────────
+    def _build_roadmap_page(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
+
+        self.in_app_build_roadmap = InAppBuildRoadmapWidget(
+            level=self.current_level,
+            exalted=int(self.user_state.get("roadmap_exalted", 0) or 0),
+            divine=int(self.user_state.get("roadmap_divine", 0) or 0),
+            target_build=str(self.user_state.get("roadmap_target_build", "crit_eves_allrounder") or "crit_eves_allrounder"),
+            currencies=dict(self.user_state.get("roadmap_currencies") or {}),
+            on_state_changed=self._on_roadmap_state_changed,
+            on_scan_stash_requested=self._on_manual_stash_scan_requested,
+            on_open_trade_url=self._open_trade_url,
+        )
+        lay.addWidget(self.in_app_build_roadmap, 1)
+        scroll.setWidget(page)
+        return scroll
+
+    def _on_roadmap_state_changed(self, exalted: int, divine: int, target_build: str) -> None:
+        self.user_state["roadmap_exalted"] = max(0, int(exalted))
+        self.user_state["roadmap_divine"] = max(0, int(divine))
+        self.user_state["roadmap_target_build"] = str(target_build or "crit_eves_allrounder")
+        save_user_state(self.user_state)
+
+    def _on_currency_scan_ready(self, exalted: int, divine: int, source: str, currencies: Any) -> None:
+        self._stash_scan_busy = False
+        if exalted < 0 or divine < 0:
+            if hasattr(self, "in_app_build_roadmap"):
+                self.in_app_build_roadmap.lbl_scan_status.setText(f"⚠ {source}")
+            return
+        curr_dict = dict(currencies) if isinstance(currencies, dict) else {}
+        curr_dict["exalted"] = exalted
+        curr_dict["divine"] = divine
+        self.user_state["roadmap_exalted"] = exalted
+        self.user_state["roadmap_divine"] = divine
+        self.user_state["roadmap_currencies"] = curr_dict
+        save_user_state(self.user_state)
+        if hasattr(self, "in_app_build_roadmap"):
+            self.in_app_build_roadmap.update_currency(
+                exalted=exalted, divine=divine, source=source, currencies=curr_dict
+            )
+
+    def _launch_currency_stash_scan_async(self, bgr: Any, source: str) -> None:
+        if self._stash_scan_busy or bgr is None:
+            return
+        api_key = (self.dubbing_api_key or "").strip()
+        self._stash_scan_busy = True
+        frame_copy = bgr.copy()
+
+        def _worker() -> None:
+            try:
+                res = scan_currency_stash_image(frame_copy, api_key=api_key)
+                if res is not None and res.get("is_currency_stash"):
+                    self.currency_scan_ready.emit(
+                        int(res["exalted"]),
+                        int(res["divine"]),
+                        source,
+                        dict(res.get("currencies") or {}),
+                    )
+                else:
+                    if source == "수동 스캔":
+                        self.currency_scan_ready.emit(
+                            -1,
+                            -1,
+                            "화폐 보관함을 인식하지 못했습니다 (보관함 화폐 탭을 연 상태에서 다시 눌러주세요)",
+                            {},
+                        )
+                    else:
+                        self._stash_scan_busy = False
+            except Exception:
+                self._stash_scan_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _maybe_trigger_currency_stash_scan(self, bgr: Any) -> None:
+        is_open = detect_currency_stash_panel(bgr) is not None
+        if self._stash_scan_guard.should_trigger(is_open=is_open):
+            self._launch_currency_stash_scan_async(bgr, source="보관함 자동 인식")
+
+    def _on_manual_stash_scan_requested(self) -> None:
+        info = self._last_poe_rect or find_poe2_window(exclude_hwnd=int(self.winId()))
+        if info is None or info.is_minimized:
+            self._on_currency_scan_ready(-1, -1, "POE2 게임 창을 찾을 수 없습니다.", {})
+            return
+        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cw, ch = crect[2] - crect[0], crect[3] - crect[1]
+        if cw < 300 or ch < 250:
+            self._on_currency_scan_ready(-1, -1, "POE2 창 크기를 확인할 수 없습니다.", {})
+            return
+        bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
+        if bgr is None:
+            self._on_currency_scan_ready(-1, -1, "화면 캡처에 실패했습니다.", {})
+            return
+        self._launch_currency_stash_scan_async(bgr, source="수동 스캔")
+
+    # ── 페이지 6: 🔌 MCP · 업데이트 ────────────────────────────────
     def _build_mcp_update_page(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -2413,6 +2525,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=0)
         if bgr is None:
             return
+
+        # 0) 화폐 보관함 열림 전이 감지 -> 보유 커런시(전체 화폐) 자동 1회 스캔
+        self._maybe_trigger_currency_stash_scan(bgr)
 
         # 1) 13종 상단 금색 배너 템플릿 고속 감시
         has_tpl = has_ui_header_templates()
@@ -3421,6 +3536,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 level=self.current_level,
                 equipped_items=self.user_state.get("equipped_items", {}) or {},
             )
+        if hasattr(self, "in_app_build_roadmap"):
+            self.in_app_build_roadmap.update_state(level=self.current_level)
         if self.manual_stage_override is None:
             self._refresh_passive_panel()
 
