@@ -1163,6 +1163,13 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
         recs = get_recommended_bow_gems(self._level)
         self._recommended_bow_map = {str(r["name"]): r for r in recs}
 
+        # 현재 레벨 스킬 링크 가이드에서 각 활 스킬별 추천 보조 젬 맵 구성
+        supports_by_skill: Dict[str, List[str]] = {}
+        for r in get_skill_links_guide(self._level).get("rows", []):
+            sname = _clean_gem_lookup_name(str(r.get("skill", "")))
+            if sname:
+                supports_by_skill[sname] = [str(s) for s in (r.get("supports") or ())]
+
         for row_cfg in BOW_GEM_GRID:
             tier = str(row_cfg["tier"])
             gems = list(row_cfg["gems"])
@@ -1181,8 +1188,9 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
 
             for gname in gems:
                 rec = self._recommended_bow_map.get(gname)
+                sup_list = supports_by_skill.get(gname, [])
                 card = QtWidgets.QFrame()
-                card.setFixedSize(172, 58)
+                card.setFixedSize(184, 70 if (rec is not None and sup_list) else 58)
                 card.setProperty("gem_name", gname)
                 if rec is not None:
                     bcol = str(rec.get("border_color", "#38BDF8"))
@@ -1198,6 +1206,12 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     )
                     badge_txt = ""
 
+                if sup_list:
+                    clean_sups = [_clean_gem_lookup_name(s) for s in sup_list]
+                    card.setToolTip(f"[{gname}] 추천 보조 젬:\n• " + "\n• ".join(sup_list))
+                else:
+                    clean_sups = []
+
                 c_lay = QtWidgets.QHBoxLayout(card)
                 c_lay.setContentsMargins(6, 4, 6, 4)
                 c_lay.setSpacing(6)
@@ -1212,7 +1226,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
 
                 txt_v = QtWidgets.QVBoxLayout()
                 txt_v.setContentsMargins(0, 0, 0, 0)
-                txt_v.setSpacing(2)
+                txt_v.setSpacing(1)
                 lbl_n = QtWidgets.QLabel(gname)
                 lbl_n.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
                 lbl_n.setStyleSheet(f"color: {tcol}; font-weight: bold; font-size: 11px; border: none;")
@@ -1222,6 +1236,11 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     lbl_b.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
                     lbl_b.setStyleSheet("color: #FDE68A; font-size: 9px; font-weight: bold; border: none;")
                     txt_v.addWidget(lbl_b)
+                if rec is not None and clean_sups:
+                    lbl_sup_s = QtWidgets.QLabel("보조: " + " · ".join(clean_sups[:3]))
+                    lbl_sup_s.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                    lbl_sup_s.setStyleSheet("color: #93C5FD; font-size: 9px; border: none;")
+                    txt_v.addWidget(lbl_sup_s)
                 c_lay.addLayout(txt_v, 1)
 
                 row_h.addWidget(card)

@@ -385,6 +385,45 @@ class TestInAppGameViews(unittest.TestCase):
                 prof2 = json.loads(prof_path.read_text(encoding="utf-8"))
                 self.assertTrue(prof2.get("is_default", False))
 
+    def test_skill_links_guide_splits_all_skills_into_dedicated_rows_and_bow_cards_show_supports(self) -> None:
+        """Lv.15 기준 1·2·3순위·오라·유틸 스킬이 모두 개별 행과 전용 보조 젬으로 분리되고, 젬 가공 추천 카드에도 보조 젬 요약이 표시되어야 함."""
+        from gem_cutting_overlay import get_skill_links_guide
+        from in_app_game_views import InAppSkillGuideWidget
+
+        g15 = get_skill_links_guide(15)
+        rows = g15["rows"]
+        skill_names = [r["skill"] for r in rows]
+
+        for expected in ("얼음 화살", "얼어붙는 포화", "저격", "얼음의 전령", "바람의 무희", "탈출 사격"):
+            matched = [r for r in rows if expected in r["skill"]]
+            self.assertEqual(len(matched), 1, f"Lv.15에 '{expected}'가 정확히 1개의 독립 행으로 있어야 함: {skill_names}")
+            self.assertNotIn("·", matched[0]["skill"], f"합쳐진 스킬 행이 남아 있음: {matched[0]['skill']}")
+            self.assertGreaterEqual(len(matched[0]["supports"]), 1, f"'{expected}' 행에 전용 보조 젬이 있어야 함")
+
+        # 얼음의 전령 보조 소켓에 바람의 무희가 잘못 섞이면 안 됨
+        hoi_row = next(r for r in rows if "얼음의 전령" in r["skill"])
+        self.assertFalse(
+            any("바람의 무희" in s for s in hoi_row["supports"]),
+            f"얼음의 전령 보조 소켓에 바람의 무희가 섞여 있음: {hoi_row['supports']}",
+        )
+
+        # 모든 구간(Lv.10, Lv.35, Lv.75)에서 합쳐진 '·' 스킬 행 0건
+        for lv in (10, 35, 75):
+            for r in get_skill_links_guide(lv)["rows"]:
+                self.assertNotIn("·", r["skill"], f"Lv.{lv}에 합쳐진 스킬 행 존재: {r['skill']}")
+
+        # InAppSkillGuideWidget 추천 활 젬 카드에 보조 젬 요약 툴팁 및 텍스트 표시 검증
+        w = InAppSkillGuideWidget()
+        try:
+            w.set_level(15)
+            card_salvo = w.bow_gem_cards["얼어붙는 포화"]
+            self.assertIn("모래시계", card_salvo.toolTip())
+            card_snipe = w.bow_gem_cards["저격"]
+            self.assertIn("살을 에는 서리 I", card_snipe.toolTip())
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
