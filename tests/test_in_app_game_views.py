@@ -1499,6 +1499,71 @@ class TestInAppGameViews(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_build_roadmap_target_skill_guides_and_rotation_card_switching(self):
+        """v1.0.99: 목표 빌드별 최적 스킬 구성·맵핑/보스 실전 사용법 SSOT 및 콤보박스 전환 즉시 갱신 검증."""
+        from in_app_game_views import (
+            FINAL_BUILD_SKILL_GUIDES,
+            InAppBuildRoadmapWidget,
+            get_target_build_skill_guide,
+        )
+
+        # 1) SSOT 3종 빌드 모두 필수 키(title, active_skills, spirit_auras, mapping_howto, boss_howto) 존재 및 핵심 스킬 포함
+        expected_ids = ("crit_eves_allrounder", "howa_int_dex_stack", "polcirkeln_dual_herald")
+        for bid in expected_ids:
+            self.assertIn(bid, FINAL_BUILD_SKILL_GUIDES)
+            g = get_target_build_skill_guide(bid)
+            self.assertTrue(g.get("title"))
+            self.assertIsInstance(g.get("active_skills"), list)
+            self.assertGreaterEqual(len(g["active_skills"]), 4)
+            self.assertTrue(g.get("spirit_auras"))
+            self.assertTrue(g.get("mapping_howto"))
+            self.assertTrue(g.get("boss_howto"))
+
+        g1 = get_target_build_skill_guide("crit_eves_allrounder")
+        self.assertTrue(any("저격" in s for s in g1["active_skills"]))
+        self.assertIn("저격", g1["boss_howto"])
+
+        g2 = get_target_build_skill_guide("howa_int_dex_stack")
+        self.assertTrue(any("폭풍 소환사 화살" in s for s in g2["active_skills"]))
+        self.assertIn("폭풍 소환사 화살", g2["boss_howto"])
+
+        g3 = get_target_build_skill_guide("polcirkeln_dual_herald")
+        self.assertTrue(any("혜성" in s for s in g3["active_skills"]))
+        self.assertIn("폴시르켈른", g3["spirit_auras"])
+        self.assertIn("폴시르켈른", g3["mapping_howto"])
+
+        # 미등록 ID 폴백 시 1위 빌드 반환
+        g_fallback = get_target_build_skill_guide("unknown_build_id")
+        self.assertEqual(g_fallback["title"], g1["title"])
+
+        # 2) InAppBuildRoadmapWidget UI 카드 생성 및 목표 빌드 콤보박스 전환 시 즉시 갱신 검증
+        w = InAppBuildRoadmapWidget()
+        try:
+            self.assertIsNotNone(w.skill_rotation_card)
+            self.assertIn("치명타", w.lbl_rotation_title.text())
+            self.assertIn("저격", w.lbl_rotation_skills.text())
+            self.assertIn("저격", w.lbl_rotation_boss.text())
+            self.assertIn("얼음의 전령", w.lbl_rotation_auras.text())
+            self.assertIn("얼음 화살", w.lbl_rotation_mapping.text())
+
+            # 2위(HoWA)로 전환
+            w.cmb_target_build.setCurrentIndex(1)
+            self._app.processEvents()
+            self.assertIn("HoWA", w.lbl_rotation_title.text())
+            self.assertIn("폭풍 소환사 화살", w.lbl_rotation_skills.text())
+            self.assertIn("폭풍 소환사 화살", w.lbl_rotation_boss.text())
+
+            # 3위(폴시르켈른)로 전환
+            w.cmb_target_build.setCurrentIndex(2)
+            self._app.processEvents()
+            self.assertIn("폴시르켈른", w.lbl_rotation_title.text())
+            self.assertIn("혜성", w.lbl_rotation_skills.text())
+            self.assertIn("폴시르켈른", w.lbl_rotation_mapping.text())
+            self.assertIn("혜성", w.lbl_rotation_boss.text())
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

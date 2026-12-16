@@ -4637,6 +4637,59 @@ FINAL_BUILD_TARGETS: List[Dict[str, Any]] = [
 
 _FINAL_BUILD_MAP: Dict[str, Dict[str, Any]] = {b["id"]: b for b in FINAL_BUILD_TARGETS}
 
+FINAL_BUILD_SKILL_GUIDES: Dict[str, Dict[str, Any]] = {
+    "crit_eves_allrounder": {
+        "title": "🥇 치명타 + EV/ES 혼의 춤 — 보스 원콤 극대화 스킬 구성",
+        "active_skills": [
+            "얼음 화살 — 빠른 공격 I · 냉기 조율 · 원소 병기 II · 초치명타 · 결빙 (맵핑 1버튼)",
+            "저격(Snipe) — 살을 에는 서리 I · 모래시계 · 원소 병기 II · 초치명타 (동결 보스 확정 치명타 1방!)",
+            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (보스 폭딜 증폭 버프)",
+            "저격수의 징표 — 효율 I (보스 치명타·격분 충전 보너스)",
+        ],
+        "spirit_auras": "얼음의 전령 · 바람의 무희 · 전투 격분 · 혼의 춤 (버튼 X 자동 발동)",
+        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼만 꾹! 동결 → 얼음의 전령 연쇄 폭발로 화면 정리",
+        "boss_howto": "보스 콤보: ① [저격수의 징표] → ② [얼음 화살]로 보스 동결 → ③ [연발 사격] 누르고 [저격] 완벽 타이밍 차징 발사 (동결 소모 1방 극딜!)",
+    },
+    "howa_int_dex_stack": {
+        "title": "🥈 지혜와 행동의 손아귀(HoWA) — 냉기+번개 이중 원소 DPS 1위 스킬 구성",
+        "active_skills": [
+            "얼음 화살 — 빠른 공격 I · 원소 병기 II · 초치명타 · 원소 집중 · 다중 사격 I (냉기+번개 동시 타격)",
+            "폭풍 소환사 화살 — 과증폭 · 번개 조율 · 효율 I (보스 고배율 감전 유발!)",
+            "얼어붙는 포화 — 모래시계 · 원소 병기 II · 범위 집중 · 냉기 조율 (자동 충전 6발 폭딜)",
+            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (격분 충전 소모 연사)",
+        ],
+        "spirit_auras": "얼음의 전령 · 천둥의 전령 · 전투 격분 · 혼의 춤 (이중 전령 자동 연쇄)",
+        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼! HoWA 번개 플랫+냉기가 동시에 터져 얼음·천둥 이중 전령 연쇄 폭발",
+        "boss_howto": "보스 콤보: ① [폭풍 소환사 화살] 1발(보스 받는 피해 증가 감전) → ② [연발 사격] → ③ [얼어붙는 포화] + [얼음 화살] 연사!",
+    },
+    "polcirkeln_dual_herald": {
+        "title": "🥉 폴시르켈른 + 이중 전령 — 완전 1버튼 화면삭제 스킬 구성",
+        "active_skills": [
+            "얼음 화살 — 빠른 공격 I · 냉기 조율 · 원소 병기 II · 다중 사격 I · 관통 I (완전 1버튼 주력)",
+            "얼어붙는 포화 — 모래시계 · 냉기 조율 · 원소 병기 II · 범위 집중 (보스 동결 폭딜)",
+            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (보스 폭딜 버프)",
+            "동결 시 시전 + 혜성 (정신력 여유 시 — 적 동결마다 하늘에서 혜성 자동 낙하!)",
+        ],
+        "spirit_auras": "얼음의 전령(범위 확대 I) · 천둥의 전령 · 바람의 무희 (폴시르켈른으로 냉각만 걸려도 산산조각 발동!)",
+        "mapping_howto": "평소 맵핑: 진짜 1버튼! [얼음 화살] 1발 → 폴시르켈른 냉각 즉시 산산조각 → 얼음+천둥 이중 전령으로 화면 전체 삭제",
+        "boss_howto": "보스 콤보: ① [연발 사격] → ② [얼어붙는 포화] 6발 쏟아붓기 → 동결 시 [혜성] 자동 낙하 + [얼음 화살] 마무리",
+    },
+}
+
+
+def get_target_build_skill_guide(target_build: str = "crit_eves_allrounder") -> Dict[str, Any]:
+    """선택한 목표 최종 빌드의 최적 액티브 스킬 · 정신력 오라 · 맵핑/보스 실전 사용법을 반환합니다."""
+    guide = FINAL_BUILD_SKILL_GUIDES.get(str(target_build or "").strip())
+    if guide is None:
+        guide = FINAL_BUILD_SKILL_GUIDES["crit_eves_allrounder"]
+    return {
+        "title": str(guide["title"]),
+        "active_skills": list(guide["active_skills"]),
+        "spirit_auras": str(guide["spirit_auras"]),
+        "mapping_howto": str(guide["mapping_howto"]),
+        "boss_howto": str(guide["boss_howto"]),
+    }
+
 BUILD_ROADMAP_STAGES: List[Dict[str, Any]] = [
     {
         "id": "stage1_act2_3",
@@ -5272,6 +5325,60 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self._upgrades_box = QtWidgets.QVBoxLayout()
         self._upgrades_box.setSpacing(8)
         outer.addLayout(self._upgrades_box)
+
+        # ── 5. ⚔️ 선택 빌드 최적 스킬 구성 & 실전 사용법 카드 ──
+        lbl_rot_hdr = QtWidgets.QLabel("⚔️ 선택 빌드 최적 스킬 구성 & 실전 사용법")
+        lbl_rot_hdr.setStyleSheet("color: #FDE68A; font-size: 13px; font-weight: bold;")
+        outer.addWidget(lbl_rot_hdr)
+
+        self.skill_rotation_card = QtWidgets.QFrame()
+        self.skill_rotation_card.setStyleSheet(
+            "QFrame { background-color: #101A2B; border: 1px solid #3B82F6; border-radius: 10px; }"
+        )
+        rot_v = QtWidgets.QVBoxLayout(self.skill_rotation_card)
+        rot_v.setContentsMargins(14, 12, 14, 12)
+        rot_v.setSpacing(8)
+
+        self.lbl_rotation_title = QtWidgets.QLabel("")
+        self.lbl_rotation_title.setWordWrap(True)
+        self.lbl_rotation_title.setStyleSheet(
+            "color: #F8FAFC; font-size: 13px; font-weight: bold; border: none;"
+        )
+        rot_v.addWidget(self.lbl_rotation_title)
+
+        self.lbl_rotation_skills = QtWidgets.QLabel("")
+        self.lbl_rotation_skills.setWordWrap(True)
+        self.lbl_rotation_skills.setStyleSheet(
+            "background-color: #0B1320; color: #E2E8F0; border: 1px solid #1E293B; "
+            "border-radius: 6px; padding: 8px 10px; font-size: 11px; line-height: 1.45;"
+        )
+        rot_v.addWidget(self.lbl_rotation_skills)
+
+        self.lbl_rotation_auras = QtWidgets.QLabel("")
+        self.lbl_rotation_auras.setWordWrap(True)
+        self.lbl_rotation_auras.setStyleSheet(
+            "background-color: #0E1F2F; color: #7DD3FC; border: 1px solid #1E3A5F; "
+            "border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: bold;"
+        )
+        rot_v.addWidget(self.lbl_rotation_auras)
+
+        self.lbl_rotation_mapping = QtWidgets.QLabel("")
+        self.lbl_rotation_mapping.setWordWrap(True)
+        self.lbl_rotation_mapping.setStyleSheet(
+            "background-color: #0F291E; color: #86EFAC; border: 1px solid #15803D; "
+            "border-radius: 6px; padding: 7px 10px; font-size: 11px; font-weight: bold;"
+        )
+        rot_v.addWidget(self.lbl_rotation_mapping)
+
+        self.lbl_rotation_boss = QtWidgets.QLabel("")
+        self.lbl_rotation_boss.setWordWrap(True)
+        self.lbl_rotation_boss.setStyleSheet(
+            "background-color: #2A1618; color: #FCA5A5; border: 1px solid #B91C1C; "
+            "border-radius: 6px; padding: 7px 10px; font-size: 11px; font-weight: bold;"
+        )
+        rot_v.addWidget(self.lbl_rotation_boss)
+
+        outer.addWidget(self.skill_rotation_card)
         outer.addStretch(1)
 
         self._refresh_ui()
@@ -5467,3 +5574,11 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
 
             self._upgrades_box.addWidget(card)
             self.upgrade_cards.append(card)
+
+        rot = get_target_build_skill_guide(self._target_build)
+        self.lbl_rotation_title.setText(rot["title"])
+        skills_lines = "\n".join(f"• {s}" for s in rot["active_skills"])
+        self.lbl_rotation_skills.setText(f"🎯 핵심 액티브 스킬 & 보조 젬\n{skills_lines}")
+        self.lbl_rotation_auras.setText(f"💠 정신력 오라 (자동 발동): {rot['spirit_auras']}")
+        self.lbl_rotation_mapping.setText(f"🗺️ {rot['mapping_howto']}")
+        self.lbl_rotation_boss.setText(f"💀 {rot['boss_howto']}")
