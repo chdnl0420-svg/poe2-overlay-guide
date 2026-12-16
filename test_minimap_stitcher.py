@@ -1449,9 +1449,11 @@ class TestMinimapStitcher(unittest.TestCase):
         from win_utils import WindowRectInfo
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        win = Poe2OverlayWindow()
+        with patch("overlay_ui.load_user_state", return_value={}):
+            win = Poe2OverlayWindow()
         try:
             self.assertIsInstance(win.map_sync_banner, MapSyncAlertBanner)
+            self.assertFalse(win.show_map_sync_banner)
             win.guide_active = True
             win.current_zone_name = "오검 마을"
             win._ui_pause_minimap = False
@@ -1469,8 +1471,22 @@ class TestMinimapStitcher(unittest.TestCase):
                 is_minimized=False,
             )
 
-            # 1) 사냥터 + POE2 활성 + needs_tab_recalibration=True -> [Tab] 알림 표시!
+            # 0) 기본값(show_map_sync_banner=False): needs_tab_recalibration / 재동기화 완료 직후 모두 절대 표시되지 않음
             win.minimap_stitcher.needs_tab_recalibration = True
+            with patch.object(win, "_is_poe2_active_foreground", return_value=True):
+                win._sync_map_recalibration_banner()
+            self.assertFalse(win.map_sync_banner.isVisible())
+
+            win.minimap_stitcher.needs_tab_recalibration = False
+            win.minimap_stitcher.last_tab_recalibrated_ts = time.monotonic()
+            with patch.object(win, "_is_poe2_active_foreground", return_value=True):
+                win._sync_map_recalibration_banner()
+            self.assertFalse(win.map_sync_banner.isVisible())
+
+            # 1) 명시 활성화(show_map_sync_banner=True) + 사냥터 + POE2 활성 + needs_tab_recalibration=True -> [Tab] 알림 표시!
+            win.show_map_sync_banner = True
+            win.minimap_stitcher.needs_tab_recalibration = True
+            win.minimap_stitcher.last_tab_recalibrated_ts = 0.0
             with patch.object(win, "_is_poe2_active_foreground", return_value=True):
                 win._sync_map_recalibration_banner()
             self.assertTrue(win.map_sync_banner.isVisible())

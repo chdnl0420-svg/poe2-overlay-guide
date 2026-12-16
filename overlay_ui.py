@@ -735,6 +735,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.show_passive_overlay: bool = self.show_ingame_ui_overlays
         self.show_item_toast: bool = bool(self.user_state.get("show_item_toast", True))
         self.show_status_pill: bool = bool(self.user_state.get("show_status_pill_v2", False))
+        # v1.0.84: Tab 전체맵 상시 사용 환경에서 상단 [Tab] 재동기화 안내 배너 기본 OFF
+        self.show_map_sync_banner: bool = bool(self.user_state.get("show_map_sync_banner", False))
         self.dubbing_enabled: bool = bool(self.user_state.get("dubbing_enabled", False))
         self.dubbing_api_key: str = str(self.user_state.get("dubbing_api_key", "") or "")
         _, self._typesafe_env_src = resolve_typesafe_api_key("")
@@ -2519,6 +2521,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         info = self._last_poe_rect
         can_show = (
             self.guide_active
+            and self.show_map_sync_banner
             and info is not None
             and not info.is_minimized
             and self._is_poe2_active_foreground()
