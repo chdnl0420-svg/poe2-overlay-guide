@@ -1564,6 +1564,46 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_roadmap_visual_hierarchy_hero_font_and_collapsible_details(self) -> None:
+        """v1.1.0: 성장 로드맵 시각 계층(히어로 19px 초대형 + 큰 액션 버튼 + 1줄 슬림 업그레이드 카드 + 상세 정보 기본 접힘 토글) 검증."""
+        import re
+        from in_app_game_views import InAppBuildRoadmapWidget
+
+        w = InAppBuildRoadmapWidget(level=29, exalted=5, divine=0)
+        try:
+            w.show()
+            self._app.processEvents()
+
+            # 1) 히어로 헤드라인 초대형 폰트(>=17px) + 큰 액션 버튼(>=38px)
+            ss_hero = w.lbl_action_headline.styleSheet()
+            m_px = re.search(r"font-size:\s*(\d+)px", ss_hero)
+            self.assertIsNotNone(m_px, f"히어로 라벨에 font-size가 없음: {ss_hero}")
+            self.assertGreaterEqual(int(m_px.group(1)), 17)
+            self.assertTrue(hasattr(w, "btn_hero_action"))
+            self.assertGreaterEqual(w.btn_hero_action.minimumHeight(), 38)
+
+            # 2) 상세 정보 섹션 기본 접힘 -> 토글 클릭 시 펼침 -> 재클릭 시 접힘
+            self.assertTrue(hasattr(w, "btn_toggle_details"))
+            self.assertTrue(hasattr(w, "details_container"))
+            self.assertFalse(w.details_container.isVisible())
+            self.assertFalse(w.btn_toggle_details.isChecked())
+
+            w.btn_toggle_details.click()
+            self._app.processEvents()
+            self.assertTrue(w.details_container.isVisible())
+            self.assertTrue(w.btn_toggle_details.isChecked())
+
+            w.btn_toggle_details.click()
+            self._app.processEvents()
+            self.assertFalse(w.details_container.isVisible())
+
+            # 3) 슬림 업그레이드 카드: 상세 설명은 툴팁에 담기고 1줄 유지
+            self.assertEqual(len(w.upgrade_cards), 3)
+            self.assertTrue(all(bool(c.toolTip().strip()) for c in w.upgrade_cards))
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

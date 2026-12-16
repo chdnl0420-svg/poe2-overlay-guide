@@ -5181,113 +5181,53 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self._on_open_trade_url = on_open_trade_url or (lambda u: webbrowser.open(u))
         self._selected_stage_idx: Optional[int] = None
         self._rec: Dict[str, Any] = {}
+        self._hero_upgrade: Optional[Dict[str, Any]] = None
         self.upgrade_cards: List[QtWidgets.QFrame] = []
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(12)
+        outer.setSpacing(10)
 
-        # ── 1. 상단 설정 바 (레벨 · 보유 엑잘 · 보유 디바인 · 목표 빌드 · 보관함 스캔) ──
-        top_card = QtWidgets.QFrame()
-        top_card.setStyleSheet(
-            "QFrame { background-color: #101926; border: 1px solid #2A3F5B; border-radius: 10px; }"
-        )
-        top_v = QtWidgets.QVBoxLayout(top_card)
-        top_v.setContentsMargins(14, 12, 14, 12)
-        top_v.setSpacing(8)
-
-        row1 = QtWidgets.QHBoxLayout()
-        row1.setSpacing(10)
-        self.lbl_level_badge = QtWidgets.QLabel(f"Lv.{self._level}")
-        self.lbl_level_badge.setStyleSheet(
-            "background-color: #1B3049; color: #FDE68A; border: 1px solid #38BDF8; "
-            "border-radius: 6px; padding: 4px 10px; font-weight: bold; font-size: 12px;"
-        )
-        row1.addWidget(self.lbl_level_badge)
-
-        lbl_ex = QtWidgets.QLabel("💰 보유 엑잘:")
-        lbl_ex.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: bold; border: none;")
-        row1.addWidget(lbl_ex)
-        self.spin_exalted = QtWidgets.QSpinBox()
-        self.spin_exalted.setRange(0, 99999)
-        self.spin_exalted.setValue(self._exalted)
-        self.spin_exalted.setFixedWidth(82)
-        self.spin_exalted.valueChanged.connect(self._on_controls_changed)
-        row1.addWidget(self.spin_exalted)
-
-        lbl_dv = QtWidgets.QLabel("💎 보유 디바인:")
-        lbl_dv.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: bold; border: none;")
-        row1.addWidget(lbl_dv)
-        self.spin_divine = QtWidgets.QSpinBox()
-        self.spin_divine.setRange(0, 9999)
-        self.spin_divine.setValue(self._divine)
-        self.spin_divine.setFixedWidth(76)
-        self.spin_divine.valueChanged.connect(self._on_controls_changed)
-        row1.addWidget(self.spin_divine)
-
-        self.btn_scan_stash = QtWidgets.QPushButton("📸 보관함 지금 스캔")
-        self.btn_scan_stash.setFixedHeight(32)
-        self.btn_scan_stash.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_scan_stash.setStyleSheet(
-            "QPushButton { background-color: #1B3049; color: #E0F2FE; border: 1px solid #38BDF8; "
-            "border-radius: 6px; padding: 0 12px; font-weight: bold; font-size: 11px; } "
-            "QPushButton:hover { background-color: #244061; }"
-        )
-        self.btn_scan_stash.clicked.connect(self._handle_scan_clicked)
-        row1.addWidget(self.btn_scan_stash)
-        row1.addStretch(1)
-        top_v.addLayout(row1)
-
-        row2 = QtWidgets.QHBoxLayout()
-        row2.setSpacing(10)
-        lbl_tb = QtWidgets.QLabel("🏆 목표 최종 빌드:")
-        lbl_tb.setStyleSheet("color: #FDE68A; font-size: 12px; font-weight: bold; border: none;")
-        row2.addWidget(lbl_tb)
-        self.cmb_target_build = QtWidgets.QComboBox()
-        for tb in FINAL_BUILD_TARGETS:
-            self.cmb_target_build.addItem(tb["label"], tb["id"])
-        idx_tb = next((i for i, tb in enumerate(FINAL_BUILD_TARGETS) if tb["id"] == self._target_build), 0)
-        self.cmb_target_build.setCurrentIndex(idx_tb)
-        self.cmb_target_build.currentIndexChanged.connect(self._on_controls_changed)
-        row2.addWidget(self.cmb_target_build, 1)
-        top_v.addLayout(row2)
-
-        self.lbl_scan_status = QtWidgets.QLabel("📸 화폐 보관함을 열면 전체 보유 화폐를 스캔해 총 환산 재산을 자동 갱신합니다.")
-        self.lbl_scan_status.setStyleSheet("color: #93C5FD; font-size: 11px; border: none;")
-        top_v.addWidget(self.lbl_scan_status)
-
-        self.lbl_currency_breakdown = QtWidgets.QLabel("")
-        self.lbl_currency_breakdown.setWordWrap(True)
-        self.lbl_currency_breakdown.setStyleSheet(
-            "background-color: #0B1522; color: #A7F3D0; border: 1px solid #1E3A52; "
-            "border-radius: 6px; padding: 5px 8px; font-size: 11px;"
-        )
-        top_v.addWidget(self.lbl_currency_breakdown)
-        outer.addWidget(top_card)
-
-        # ── 2. 🎯 "지금 바로 할 일" 액션 히어로 카드 ──
+        # ── 1. 1순위(초대형 · 19px Bold): 🎯 지금 당장 할 일 히어로 카드 ──
         hero_card = QtWidgets.QFrame()
         hero_card.setStyleSheet(
-            "QFrame { background-color: #0E2233; border: 1.5px solid #38BDF8; border-radius: 10px; }"
+            "QFrame { background-color: #0E2233; border: 2px solid #38BDF8; border-radius: 11px; }"
         )
         h_v = QtWidgets.QVBoxLayout(hero_card)
-        h_v.setContentsMargins(14, 12, 14, 12)
-        h_v.setSpacing(6)
+        h_v.setContentsMargins(16, 14, 16, 14)
+        h_v.setSpacing(10)
 
-        self.lbl_stage_title = QtWidgets.QLabel("🎯 현재 단계")
-        self.lbl_stage_title.setStyleSheet("color: #FDE68A; font-size: 14px; font-weight: bold; border: none;")
+        self.lbl_stage_title = QtWidgets.QLabel("🎯 지금 당장 할 일")
+        self.lbl_stage_title.setStyleSheet("color: #FDE68A; font-size: 11px; font-weight: bold; border: none;")
         h_v.addWidget(self.lbl_stage_title)
 
+        hero_main = QtWidgets.QHBoxLayout()
+        hero_main.setSpacing(12)
         self.lbl_action_headline = QtWidgets.QLabel("")
         self.lbl_action_headline.setWordWrap(True)
-        self.lbl_action_headline.setStyleSheet("color: #E0F2FE; font-size: 13px; font-weight: bold; border: none;")
-        h_v.addWidget(self.lbl_action_headline)
+        self.lbl_action_headline.setStyleSheet(
+            "color: #FFFFFF; font-size: 19px; font-weight: bold; border: none;"
+        )
+        hero_main.addWidget(self.lbl_action_headline, 1)
+
+        self.btn_hero_action = QtWidgets.QPushButton("🔍 거래소 바로 열기")
+        self.btn_hero_action.setMinimumHeight(40)
+        self.btn_hero_action.setFixedHeight(40)
+        self.btn_hero_action.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_hero_action.setStyleSheet(
+            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: 1.5px solid #7DD3FC; "
+            "border-radius: 8px; padding: 0 16px; font-weight: bold; font-size: 13px; } "
+            "QPushButton:hover { background-color: #0369A1; }"
+        )
+        self.btn_hero_action.clicked.connect(self._handle_hero_action_clicked)
+        hero_main.addWidget(self.btn_hero_action, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        h_v.addLayout(hero_main)
 
         prog_row = QtWidgets.QHBoxLayout()
         prog_row.setSpacing(10)
         self.pb_save_progress = QtWidgets.QProgressBar()
         self.pb_save_progress.setRange(0, 100)
-        self.pb_save_progress.setFixedHeight(16)
+        self.pb_save_progress.setFixedHeight(14)
         self.pb_save_progress.setStyleSheet(
             "QProgressBar { background-color: #0B121D; border: 1px solid #2A4360; border-radius: 6px; "
             "color: #F8FAFC; font-size: 10px; text-align: center; } "
@@ -5298,51 +5238,132 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.lbl_save_target.setStyleSheet("color: #86EFAC; font-size: 11px; font-weight: bold; border: none;")
         prog_row.addWidget(self.lbl_save_target)
         h_v.addLayout(prog_row)
+        outer.addWidget(hero_card)
+
+        # ── 2. 1줄 슬림 설정 바 (레벨 · 엑잘 · 디바인 · 목표 빌드 · 스캔) ──
+        top_card = QtWidgets.QFrame()
+        top_card.setStyleSheet(
+            "QFrame { background-color: #101926; border: 1px solid #24364C; border-radius: 8px; }"
+        )
+        row1 = QtWidgets.QHBoxLayout(top_card)
+        row1.setContentsMargins(10, 7, 10, 7)
+        row1.setSpacing(8)
+
+        self.lbl_level_badge = QtWidgets.QLabel(f"Lv.{self._level}")
+        self.lbl_level_badge.setStyleSheet(
+            "background-color: #1B3049; color: #FDE68A; border: 1px solid #38BDF8; "
+            "border-radius: 5px; padding: 2px 8px; font-weight: bold; font-size: 11px;"
+        )
+        row1.addWidget(self.lbl_level_badge)
+
+        lbl_ex = QtWidgets.QLabel("💰 엑잘")
+        lbl_ex.setStyleSheet("color: #CBD5E1; font-size: 10px; font-weight: bold; border: none;")
+        row1.addWidget(lbl_ex)
+        self.spin_exalted = QtWidgets.QSpinBox()
+        self.spin_exalted.setRange(0, 99999)
+        self.spin_exalted.setValue(self._exalted)
+        self.spin_exalted.setFixedWidth(68)
+        self.spin_exalted.valueChanged.connect(self._on_controls_changed)
+        row1.addWidget(self.spin_exalted)
+
+        lbl_dv = QtWidgets.QLabel("💎 디바인")
+        lbl_dv.setStyleSheet("color: #CBD5E1; font-size: 10px; font-weight: bold; border: none;")
+        row1.addWidget(lbl_dv)
+        self.spin_divine = QtWidgets.QSpinBox()
+        self.spin_divine.setRange(0, 9999)
+        self.spin_divine.setValue(self._divine)
+        self.spin_divine.setFixedWidth(62)
+        self.spin_divine.valueChanged.connect(self._on_controls_changed)
+        row1.addWidget(self.spin_divine)
+
+        self.cmb_target_build = QtWidgets.QComboBox()
+        self.combo_target_build = self.cmb_target_build
+        for tb in FINAL_BUILD_TARGETS:
+            self.cmb_target_build.addItem(tb["label"], tb["id"])
+        idx_tb = next((i for i, tb in enumerate(FINAL_BUILD_TARGETS) if tb["id"] == self._target_build), 0)
+        self.cmb_target_build.setCurrentIndex(idx_tb)
+        self.cmb_target_build.currentIndexChanged.connect(self._on_controls_changed)
+        row1.addWidget(self.cmb_target_build, 1)
+
+        self.btn_scan_stash = QtWidgets.QPushButton("📸 스캔")
+        self.btn_scan_stash.setFixedHeight(28)
+        self.btn_scan_stash.setToolTip("POE2 화폐 보관함을 지금 스캔해 보유 커런시를 자동 갱신합니다.")
+        self.btn_scan_stash.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_stash.setStyleSheet(
+            "QPushButton { background-color: #1B3049; color: #E0F2FE; border: 1px solid #38BDF8; "
+            "border-radius: 5px; padding: 0 10px; font-weight: bold; font-size: 10px; } "
+            "QPushButton:hover { background-color: #244061; }"
+        )
+        self.btn_scan_stash.clicked.connect(self._handle_scan_clicked)
+        row1.addWidget(self.btn_scan_stash)
+        outer.addWidget(top_card)
+
+        # ── 3. 2순위(중간 · 11~12px): 5단계 진행 바 + 1줄 슬림 업그레이드 3개 ──
+        self.roadmap_graph = _BuildRoadmapGraphWidget()
+        self.roadmap_graph.setMinimumHeight(96)
+        self.roadmap_graph.setMaximumHeight(108)
+        self.roadmap_graph.stage_selected.connect(self._on_stage_clicked)
+        outer.addWidget(self.roadmap_graph)
+
+        self.lbl_list_header = QtWidgets.QLabel("📋 이번 단계 핵심 3개 (마우스 오버 = 상세 설명)")
+        self.lbl_list_header.setStyleSheet("color: #A7F3D0; font-size: 12px; font-weight: bold;")
+        outer.addWidget(self.lbl_list_header)
+
+        self._upgrades_box = QtWidgets.QVBoxLayout()
+        self._upgrades_box.setSpacing(6)
+        outer.addLayout(self._upgrades_box)
+
+        # ── 4. 3순위(소형 · 9~10px + 기본 접힘): 상세 정보 토글 ──
+        self.btn_toggle_details = QtWidgets.QPushButton("▶ 상세 정보 펼치기 (보유 화폐 내역 · 돈 아끼는 팁 · 선택 빌드 스킬/콤보)")
+        self.btn_toggle_details.setCheckable(True)
+        self.btn_toggle_details.setChecked(False)
+        self.btn_toggle_details.setFixedHeight(30)
+        self.btn_toggle_details.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_details.setStyleSheet(
+            "QPushButton { background-color: #101826; color: #94A3B8; border: 1px solid #26364D; "
+            "border-radius: 6px; padding: 0 10px; text-align: left; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { color: #E2E8F0; border-color: #38BDF8; }"
+        )
+        self.btn_toggle_details.toggled.connect(self._on_details_toggled)
+        outer.addWidget(self.btn_toggle_details)
+
+        self.details_container = QtWidgets.QWidget()
+        det_v = QtWidgets.QVBoxLayout(self.details_container)
+        det_v.setContentsMargins(0, 2, 0, 0)
+        det_v.setSpacing(8)
+
+        self.lbl_scan_status = QtWidgets.QLabel("📸 화폐 보관함을 열면 전체 보유 화폐를 자동 스캔합니다.")
+        self.lbl_scan_status.setStyleSheet("color: #93C5FD; font-size: 10px; border: none;")
+        det_v.addWidget(self.lbl_scan_status)
+
+        self.lbl_currency_breakdown = QtWidgets.QLabel("")
+        self.lbl_currency_breakdown.setWordWrap(True)
+        self.lbl_currency_breakdown.setStyleSheet(
+            "background-color: #0B1522; color: #A7F3D0; border: 1px solid #1E3A52; "
+            "border-radius: 6px; padding: 5px 8px; font-size: 10px;"
+        )
+        det_v.addWidget(self.lbl_currency_breakdown)
 
         self.lbl_caution_tip = QtWidgets.QLabel("")
         self.lbl_caution_tip.setWordWrap(True)
         self.lbl_caution_tip.setStyleSheet(
             "background-color: #2A1B0A; color: #FDBA74; border: 1px solid #B45309; "
-            "border-radius: 6px; padding: 6px 9px; font-size: 11px; font-weight: bold;"
+            "border-radius: 6px; padding: 5px 8px; font-size: 10px; font-weight: bold;"
         )
-        h_v.addWidget(self.lbl_caution_tip)
-        outer.addWidget(hero_card)
-
-        # ── 3. 🗺️ 5단계 비주얼 로드맵 플로우 그래프 ──
-        lbl_g = QtWidgets.QLabel("🗺️ 5단계 성장 로드맵 (단계 카드 클릭 = 미리보기)")
-        lbl_g.setStyleSheet("color: #E2E8F0; font-size: 13px; font-weight: bold;")
-        outer.addWidget(lbl_g)
-
-        self.roadmap_graph = _BuildRoadmapGraphWidget()
-        self.roadmap_graph.stage_selected.connect(self._on_stage_clicked)
-        outer.addWidget(self.roadmap_graph)
-
-        # ── 4. 📋 선택/현재 단계 업그레이드 체크리스트 카드 ──
-        self.lbl_list_header = QtWidgets.QLabel("📋 현재 단계 업그레이드 체크리스트")
-        self.lbl_list_header.setStyleSheet("color: #A7F3D0; font-size: 13px; font-weight: bold;")
-        outer.addWidget(self.lbl_list_header)
-
-        self._upgrades_box = QtWidgets.QVBoxLayout()
-        self._upgrades_box.setSpacing(8)
-        outer.addLayout(self._upgrades_box)
-
-        # ── 5. ⚔️ 선택 빌드 최적 스킬 구성 & 실전 사용법 카드 ──
-        lbl_rot_hdr = QtWidgets.QLabel("⚔️ 선택 빌드 최적 스킬 구성 & 실전 사용법")
-        lbl_rot_hdr.setStyleSheet("color: #FDE68A; font-size: 13px; font-weight: bold;")
-        outer.addWidget(lbl_rot_hdr)
+        det_v.addWidget(self.lbl_caution_tip)
 
         self.skill_rotation_card = QtWidgets.QFrame()
         self.skill_rotation_card.setStyleSheet(
-            "QFrame { background-color: #101A2B; border: 1px solid #3B82F6; border-radius: 10px; }"
+            "QFrame { background-color: #101A2B; border: 1px solid #2A3F5B; border-radius: 8px; }"
         )
         rot_v = QtWidgets.QVBoxLayout(self.skill_rotation_card)
-        rot_v.setContentsMargins(14, 12, 14, 12)
-        rot_v.setSpacing(8)
+        rot_v.setContentsMargins(10, 8, 10, 8)
+        rot_v.setSpacing(6)
 
         self.lbl_rotation_title = QtWidgets.QLabel("")
         self.lbl_rotation_title.setWordWrap(True)
         self.lbl_rotation_title.setStyleSheet(
-            "color: #F8FAFC; font-size: 13px; font-weight: bold; border: none;"
+            "color: #F8FAFC; font-size: 11px; font-weight: bold; border: none;"
         )
         rot_v.addWidget(self.lbl_rotation_title)
 
@@ -5350,7 +5371,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.lbl_rotation_skills.setWordWrap(True)
         self.lbl_rotation_skills.setStyleSheet(
             "background-color: #0B1320; color: #E2E8F0; border: 1px solid #1E293B; "
-            "border-radius: 6px; padding: 8px 10px; font-size: 11px; line-height: 1.45;"
+            "border-radius: 5px; padding: 6px 8px; font-size: 10px;"
         )
         rot_v.addWidget(self.lbl_rotation_skills)
 
@@ -5358,7 +5379,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.lbl_rotation_auras.setWordWrap(True)
         self.lbl_rotation_auras.setStyleSheet(
             "background-color: #0E1F2F; color: #7DD3FC; border: 1px solid #1E3A5F; "
-            "border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: bold;"
+            "border-radius: 5px; padding: 5px 8px; font-size: 10px; font-weight: bold;"
         )
         rot_v.addWidget(self.lbl_rotation_auras)
 
@@ -5366,7 +5387,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.lbl_rotation_mapping.setWordWrap(True)
         self.lbl_rotation_mapping.setStyleSheet(
             "background-color: #0F291E; color: #86EFAC; border: 1px solid #15803D; "
-            "border-radius: 6px; padding: 7px 10px; font-size: 11px; font-weight: bold;"
+            "border-radius: 5px; padding: 5px 8px; font-size: 10px; font-weight: bold;"
         )
         rot_v.addWidget(self.lbl_rotation_mapping)
 
@@ -5374,14 +5395,30 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.lbl_rotation_boss.setWordWrap(True)
         self.lbl_rotation_boss.setStyleSheet(
             "background-color: #2A1618; color: #FCA5A5; border: 1px solid #B91C1C; "
-            "border-radius: 6px; padding: 7px 10px; font-size: 11px; font-weight: bold;"
+            "border-radius: 5px; padding: 5px 8px; font-size: 10px; font-weight: bold;"
         )
         rot_v.addWidget(self.lbl_rotation_boss)
 
-        outer.addWidget(self.skill_rotation_card)
+        det_v.addWidget(self.skill_rotation_card)
+        self.details_container.setVisible(False)
+        outer.addWidget(self.details_container)
         outer.addStretch(1)
 
         self._refresh_ui()
+
+    def _on_details_toggled(self, checked: bool) -> None:
+        self.details_container.setVisible(bool(checked))
+        self.btn_toggle_details.setText(
+            "▼ 상세 정보 접기 (보유 화폐 내역 · 돈 아끼는 팁 · 선택 빌드 스킬/콤보)"
+            if checked
+            else "▶ 상세 정보 펼치기 (보유 화폐 내역 · 돈 아끼는 팁 · 선택 빌드 스킬/콤보)"
+        )
+
+    def _handle_hero_action_clicked(self) -> None:
+        if self._hero_upgrade is not None and (self._hero_upgrade.get("slot") or self._hero_upgrade.get("query")):
+            self._open_upgrade_trade(self._hero_upgrade)
+        else:
+            self._handle_scan_clicked()
 
     def _handle_scan_clicked(self) -> None:
         self.lbl_scan_status.setText("📸 POE2 화폐 보관함 스캔 중...")
@@ -5501,47 +5538,62 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         view_stage = rec["stages"][view_idx]
 
         self.lbl_level_badge.setText(f"Lv.{self._level}")
-        self.lbl_stage_title.setText(f"🎯 현재 단계 ({cur_stage['level_range']}) · {cur_stage['title']}")
-        self.lbl_action_headline.setText(rec["action_headline"])
+        self.lbl_stage_title.setText(f"🎯 지금 당장 할 일  ·  {cur_stage['short_title']} ({cur_stage['level_range']})")
+
+        # 히어로 1줄 초간결 액션 + 큰 CTA 버튼 동기화
+        paid_ups = [u for u in cur_stage["upgrades"] if int(u.get("cost_ex", 0)) > 0]
+        aff_ups = [u for u in paid_ups if u.get("can_afford")]
+        if aff_ups:
+            top_u = aff_ups[0]
+            self._hero_upgrade = top_u
+            self.lbl_action_headline.setText(f"지금 바로: {top_u['title']} 구매 ({top_u['price_label']})")
+            self.btn_hero_action.setText("🔍 거래소 바로 열기")
+        else:
+            self._hero_upgrade = None
+            remain_ex = max(0, int(math.ceil(float(rec["save_target_ex"]) - float(rec["total_ex"]))))
+            if remain_ex > 0:
+                rem_txt = f"{max(1, int(math.ceil(remain_ex / 80.0)))} 디바인" if remain_ex >= 80 else f"{remain_ex} 엑잘"
+                self.lbl_action_headline.setText(f"지금 할 일: {cur_stage['save_target_label']}까지 저축 ({rem_txt} 남음)")
+            else:
+                self.lbl_action_headline.setText(f"다음 단계 준비 완료! ({cur_stage['short_title']})")
+            self.btn_hero_action.setText("📸 보관함 스캔")
+
         self.pb_save_progress.setValue(int(rec["save_progress_pct"]))
         self.lbl_save_target.setText(rec["save_target_text"])
-        self.lbl_caution_tip.setText(f"⚠️ 돈 아끼는 법: {cur_stage['caution_tip']}")
+        self.lbl_caution_tip.setText(f"⚠️ 돈 아끼는 팁: {cur_stage['caution_tip']}")
         self.roadmap_graph.set_stages(rec["stages"], selected_idx=view_idx)
 
-        tag_view = "현재 단계" if view_idx == cur_idx else f"미리보기 · {view_stage['short_title']}"
-        self.lbl_list_header.setText(f"📋 {tag_view} 업그레이드 체크리스트 ({view_stage['title']})")
+        tag_view = "이번 단계 핵심 3개" if view_idx == cur_idx else f"미리보기 · {view_stage['short_title']}"
+        self.lbl_list_header.setText(f"📋 {tag_view} (마우스 오버 = 상세 설명)")
 
         self._clear_layout(self._upgrades_box)
         self.upgrade_cards.clear()
         for up in view_stage["upgrades"]:
             card = QtWidgets.QFrame()
             can_buy = bool(up.get("can_afford", False))
-            b_col = "#16A34A" if can_buy else "#334155"
+            b_col = "#16A34A" if can_buy else "#2B3B52"
             card.setStyleSheet(
-                f"QFrame {{ background-color: #101826; border: 1px solid {b_col}; border-radius: 8px; }}"
+                f"QFrame {{ background-color: #101826; border: 1px solid {b_col}; border-radius: 7px; }}"
             )
+            card.setToolTip(f"{up['title']} ({up['price_label']})\n• {up['desc']}\n• 상태: {up['shortfall_text']}")
             c_lay = QtWidgets.QHBoxLayout(card)
-            c_lay.setContentsMargins(12, 10, 12, 10)
-            c_lay.setSpacing(10)
+            c_lay.setContentsMargins(10, 7, 10, 7)
+            c_lay.setSpacing(8)
 
-            left_v = QtWidgets.QVBoxLayout()
-            left_v.setSpacing(4)
-            head_h = QtWidgets.QHBoxLayout()
-            head_h.setSpacing(6)
             lbl_pri = QtWidgets.QLabel(f"[{up['priority']}]")
             lbl_pri.setStyleSheet(
                 "background-color: #1B3049; color: #7DD3FC; border-radius: 4px; padding: 2px 6px; "
                 "font-size: 10px; font-weight: bold;"
             )
-            head_h.addWidget(lbl_pri)
+            c_lay.addWidget(lbl_pri)
 
             lbl_t = QtWidgets.QLabel(str(up["title"]))
-            lbl_t.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: bold; border: none;")
-            head_h.addWidget(lbl_t)
+            lbl_t.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: bold; border: none;")
+            c_lay.addWidget(lbl_t, 1)
 
-            lbl_pr = QtWidgets.QLabel(f"예상 {up['price_label']}")
+            lbl_pr = QtWidgets.QLabel(str(up["price_label"]))
             lbl_pr.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: bold; border: none;")
-            head_h.addWidget(lbl_pr)
+            c_lay.addWidget(lbl_pr)
 
             lbl_aff = QtWidgets.QLabel(str(up["shortfall_text"]))
             aff_css = (
@@ -5550,27 +5602,19 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
                 else "background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569;"
             )
             lbl_aff.setStyleSheet(f"{aff_css} border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: bold;")
-            head_h.addWidget(lbl_aff)
-            head_h.addStretch(1)
-            left_v.addLayout(head_h)
-
-            lbl_desc = QtWidgets.QLabel(str(up["desc"]))
-            lbl_desc.setWordWrap(True)
-            lbl_desc.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")
-            left_v.addWidget(lbl_desc)
-            c_lay.addLayout(left_v, 1)
+            c_lay.addWidget(lbl_aff)
 
             if up.get("slot") or up.get("query"):
-                btn_tr = QtWidgets.QPushButton("🔍 거래소 검색")
-                btn_tr.setFixedHeight(32)
+                btn_tr = QtWidgets.QPushButton("🔍 거래소")
+                btn_tr.setFixedHeight(26)
                 btn_tr.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
                 btn_tr.setStyleSheet(
                     "QPushButton { background-color: #162B42; color: #BAE6FD; border: 1px solid #38BDF8; "
-                    "border-radius: 6px; padding: 0 10px; font-weight: bold; font-size: 11px; } "
+                    "border-radius: 5px; padding: 0 9px; font-weight: bold; font-size: 10px; } "
                     "QPushButton:hover { background-color: #214164; }"
                 )
                 btn_tr.clicked.connect(lambda _=False, _u=up: self._open_upgrade_trade(_u))
-                c_lay.addWidget(btn_tr, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+                c_lay.addWidget(btn_tr)
 
             self._upgrades_box.addWidget(card)
             self.upgrade_cards.append(card)
