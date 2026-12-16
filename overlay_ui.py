@@ -3539,7 +3539,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 equipped_map[ev.slot_key] = item_eval_to_equipped_record(ev)
                 eq_rec = equipped_map[ev.slot_key]
                 save_user_state(self.user_state)
-                self._refresh_equipped_overview()
+                self._refresh_equipped_list()
                 auto_registered_equipped = True
             already_eq = True
 

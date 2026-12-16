@@ -466,6 +466,41 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_ctrl_c_auto_register_equipped_item_no_attribute_error_and_updates_paperdoll(self) -> None:
+        """장착 슬롯 위 Ctrl+C 자동 등록 시 AttributeError 없이 equipped_grid와 in_app_equipment_view가 즉시 갱신되어야 함."""
+        from overlay_ui import Poe2OverlayWindow
+
+        sample_bow = (
+            "아이템 종류: 활\n"
+            "아이템 희귀도: 고유\n"
+            "과부우박\n"
+            "조잡한 활\n"
+            "--------\n"
+            "장착된 화살통에서 얻는 보너스 230% 증가\n"
+        )
+        with patch("overlay_ui.load_user_state", return_value={"equipped_items": {}}):
+            win = Poe2OverlayWindow()
+        try:
+            win.guide_active = True
+            win.show_item_toast = False
+            with (
+                patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                patch("overlay_ui.is_cursor_in_equipped_slot_area", return_value=True),
+                patch("overlay_ui.get_cursor_pos_physical", return_value=(1500, 300)),
+                patch("overlay_ui.save_user_state"),
+                patch.object(win, "_start_async_price_lookup"),
+            ):
+                win._evaluate_and_display_item(sample_bow, switch_page=False)
+
+            self.assertIn("bow", win.user_state.get("equipped_items", {}))
+            self.assertIn("✅", win.in_app_equipment_view.slot_widgets["bow"].text())
+            self.assertIn("과부우박", win.in_app_equipment_view.slot_widgets["bow"].text())
+            self.assertGreater(win.equipped_grid.count(), 0)
+        finally:
+            win._quitting = True
+            win.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
