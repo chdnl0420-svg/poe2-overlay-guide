@@ -173,6 +173,53 @@ class TestTradePriceOffline(unittest.TestCase):
         self.assertEqual(q_empty.summary, "")
         self.assertNotIn("시세 데이터 미등록", q_empty.summary)
 
+    def test_kakao_trade_live_fallback_for_korean_unique_and_currency(self):
+        """poe2scout 미등록 한글 고유/화폐 아이템은 카카오 POE2 공식 거래소 API 실시간 최저가로 폴백 조회되어야 함."""
+        client, _ = self._make_mock_client()
+        kakao_calls = []
+
+        def fake_kakao_http(url: str, payload, timeout: float):
+            kakao_calls.append((url, payload))
+            if "poe2.kakaogames.com/api/trade/search/poe2/" in url:
+                q_obj = (payload or {}).get("query") or {}
+                if q_obj.get("name") == "과부우박":
+                    return {"id": "kakao_u1", "total": 42, "result": ["id1", "id2", "id3", "id4"]}
+                if q_obj.get("term") == "제왕의 오브":
+                    return {"id": "kakao_c1", "total": 120, "result": ["c1", "c2"]}
+                return {"id": "kakao_0", "total": 0, "result": []}
+            if "poe2.kakaogames.com/api/trade/fetch/" in url:
+                if "query=kakao_u1" in url:
+                    return {
+                        "result": [
+                            {"listing": {"price": {"amount": 5, "currency": "exalted"}}},
+                            {"listing": {"price": {"amount": 8, "currency": "exalted"}}},
+                        ]
+                    }
+                if "query=kakao_c1" in url:
+                    return {
+                        "result": [
+                            {"listing": {"price": {"amount": 3, "currency": "regal"}}},
+                        ]
+                    }
+            return {"result": []}
+
+        client._trade2_http = fake_kakao_http
+        # 1) 한글 고유 아이템 '과부우박' -> 카카오 거래소 실시간 최저가
+        q_u = client.lookup("과부우박", rarity="고유", item_class="활", slot_key="bow")
+        self.assertTrue(q_u.found)
+        self.assertEqual(q_u.source, "카카오 거래소 실시간")
+        self.assertEqual(q_u.summary, "최저 5 엑잘티드 (총 42건)")
+        self.assertAlmostEqual(q_u.exalt_value, 5.0)
+        self.assertIn("poe2.kakaogames.com/trade/search/poe2/", q_u.trade_url)
+        self.assertIn("kakao_u1", q_u.trade_url)
+
+        # 2) 한글 화폐 '제왕의 오브' -> term 검색 + regal 한글 매핑
+        q_c = client.lookup("제왕의 오브", rarity="화폐", item_class="화폐")
+        self.assertTrue(q_c.found)
+        self.assertEqual(q_c.source, "카카오 거래소 실시간")
+        self.assertEqual(q_c.summary, "최저 3 제왕의 오브 (총 120건)")
+        self.assertIn("kakao_c1", q_c.trade_url)
+
 
 class TestTradePriceLiveAPI(unittest.TestCase):
     def test_live_poe2scout_lookup(self):

@@ -163,34 +163,19 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
         np.uint8(0),
     )
 
-    # 2-b) 액트2 붉은/분홍 사막 위 반투명 연보라 전체맵 벽선(H 130~172, B<R) 지역 파랑 대비 융기 추출
-    b_f = crop_bgr[:, :, 0].astype(np.float32)
-    g_f = crop_bgr[:, :, 1].astype(np.float32)
-    r_f = crop_bgr[:, :, 2].astype(np.float32)
+    # 2-b) 액트2 붉은/분홍 사막 위 반투명 연보라 전체맵 벽선(H 130~172, B<R) 지역 파랑 대비 융기 추출 (uint8 3채널 단일 SIMD 패스)
     if max(gh, gw) > 400:
         sw_s, sh_s = max(16, gw // 2), max(16, gh // 2)
-        bg_b = cv2.resize(
-            cv2.GaussianBlur(cv2.resize(b_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
-            (gw, gh),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        bg_g = cv2.resize(
-            cv2.GaussianBlur(cv2.resize(g_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
-            (gw, gh),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        bg_r = cv2.resize(
-            cv2.GaussianBlur(cv2.resize(r_f, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
+        bg_bgr = cv2.resize(
+            cv2.GaussianBlur(cv2.resize(crop_bgr, (sw_s, sh_s), interpolation=cv2.INTER_AREA), (9, 9), 0),
             (gw, gh),
             interpolation=cv2.INTER_LINEAR,
         )
     else:
-        bg_b = cv2.GaussianBlur(b_f, (15, 15), 0)
-        bg_g = cv2.GaussianBlur(g_f, (15, 15), 0)
-        bg_r = cv2.GaussianBlur(r_f, (15, 15), 0)
-    db = b_f - bg_b
-    dg = g_f - bg_g
-    dr = r_f - bg_r
+        bg_bgr = cv2.GaussianBlur(crop_bgr, (15, 15), 0)
+    db = b - bg_bgr[:, :, 0].astype(np.int16)
+    dg = g - bg_bgr[:, :, 1].astype(np.int16)
+    dr = r - bg_bgr[:, :, 2].astype(np.int16)
     sand_wall = np.where(
         (h >= 130)
         & (h <= 172)
@@ -198,9 +183,9 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
         & (s <= 155)
         & (v >= 95)
         & ((b - g) >= 8)
-        & (db >= 11.0)
-        & ((db - dr) >= 10.0)
-        & ((db - dg) >= 5.0)
+        & (db >= 11)
+        & ((db - dr) >= 10)
+        & ((db - dg) >= 5)
         & (~blue_glow_halo)
         & (fog_raw == 0),
         np.uint8(255),

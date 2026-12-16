@@ -18,6 +18,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 API_BASE = "https://api.poe2scout.com"
 TRADE_BASE = "https://poe2.kakaogames.com/trade/search/poe2"
+KAKAO_TRADE_API_BASE = "https://poe2.kakaogames.com/api/trade"
+KAKAO_CURRENCY_KO: Dict[str, str] = {
+    "exalted": "엑잘티드",
+    "divine": "신성한 오브",
+    "chaos": "카오스",
+    "regal": "제왕의 오브",
+    "alch": "연금술의 오브",
+    "aug": "확장의 오브",
+    "transmute": "진화의 오브",
+    "vaal": "바알 오브",
+    "vaals": "바알 오브",
+    "chance": "기회의 오브",
+}
 DEFAULT_LEAGUE = "Conquerors of Wraeclast"
 DEFAULT_USER_AGENT = "poe2-overlay-guide/1.0 (local desktop overlay)"
 
@@ -419,6 +432,119 @@ class TradePriceClient:
 
         return None
 
+    def _lookup_kakao_trade_live(
+        self,
+        item_name: str,
+        base_type: str = "",
+        rarity: str = "",
+        league: str = "",
+        divine_rate: Optional[float] = None,
+    ) -> Optional[PriceQuote]:
+        """한글 이름 그대로 카카오 POE2 공식 거래소 API를 조회해 실시간 최저가 시세를 반환합니다."""
+        if self._trade2_http is None:
+            return None
+        clean_name = (item_name or "").splitlines()[0].strip() if item_name else ""
+        if not clean_name:
+            return None
+        clean_league = (league or self.default_league).strip() or self.default_league
+        rarity_low = (rarity or "").strip().lower()
+        is_unique = rarity_low in ("고유", "unique")
+
+        cache_key = f"kakao_live:{clean_league}:{int(is_unique)}:{clean_name.lower()}"
+        hit, cached = self._cache_get(cache_key)
+        if hit:
+            return cached
+
+        lq = urllib.parse.quote(clean_league, safe="")
+        search_url = f"{KAKAO_TRADE_API_BASE}/search/poe2/{lq}"
+        candidates: List[Dict[str, Any]] = []
+        if is_unique:
+            candidates.append(
+                {"query": {"name": clean_name, "status": {"option": "online"}}, "sort": {"price": "asc"}}
+            )
+        candidates.append(
+            {"query": {"term": clean_name, "status": {"option": "online"}}, "sort": {"price": "asc"}}
+        )
+
+        search_id = ""
+        total = 0
+        result_ids: List[str] = []
+        for payload in candidates:
+            try:
+                srch = self._trade2_http(search_url, payload, max(self.timeout, 6.0))
+                if isinstance(srch, dict):
+                    sid = str(srch.get("id") or "")
+                    tot = int(srch.get("total") or 0)
+                    rids = [str(x) for x in (srch.get("result") or [])[:3] if x]
+                    if tot > 0 and rids and sid:
+                        search_id, total, result_ids = sid, tot, rids
+                        break
+            except Exception:
+                continue
+
+        if not search_id or not result_ids or total <= 0:
+            self._cache_set(cache_key, None)
+            return None
+
+        try:
+            fetch_url = (
+                f"{KAKAO_TRADE_API_BASE}/fetch/{','.join(result_ids[:3])}"
+                f"?query={urllib.parse.quote(search_id, safe='')}"
+            )
+            fetched = self._trade2_http(fetch_url, None, max(self.timeout, 6.0))
+            best_price: Optional[Tuple[float, str]] = None
+            for entry in (fetched.get("result") or []) if isinstance(fetched, dict) else []:
+                if not isinstance(entry, dict):
+                    continue
+                price = (entry.get("listing") or {}).get("price")
+                if not isinstance(price, dict):
+                    continue
+                amt_raw = price.get("amount")
+                curr = str(price.get("currency") or "").strip().lower()
+                if amt_raw is None or not curr:
+                    continue
+                try:
+                    amt = float(amt_raw)
+                except (TypeError, ValueError):
+                    continue
+                if amt > 0:
+                    best_price = (amt, curr)
+                    break
+
+            if best_price is None:
+                self._cache_set(cache_key, None)
+                return None
+
+            min_amt, min_curr = best_price
+            from rare_trade_search import _format_amount, currency_to_ko
+
+            amount_str = _format_amount(min_amt)
+            cur_ko = KAKAO_CURRENCY_KO.get(min_curr, currency_to_ko(min_curr))
+            ex_val: Optional[float] = None
+            div_val: Optional[float] = None
+            if min_curr == "divine":
+                div_val = round(min_amt, 2)
+                if divine_rate and divine_rate > 0:
+                    ex_val = round(min_amt * divine_rate, 2)
+            elif min_curr == "exalted":
+                ex_val = round(min_amt, 2)
+                if divine_rate and divine_rate > 0:
+                    div_val = round(min_amt / divine_rate, 2)
+
+            quote = PriceQuote(
+                found=True,
+                summary=f"최저 {amount_str} {cur_ko} (총 {total:,}건)",
+                divine_value=div_val,
+                exalt_value=ex_val,
+                source="카카오 거래소 실시간",
+                trade_url=f"https://poe2.kakaogames.com/trade/search/poe2/{lq}/{search_id}",
+                league=clean_league,
+            )
+            self._cache_set(cache_key, quote)
+            return quote
+        except Exception:
+            return None
+
     def _search_official_trade2(
         self,
         league: str,
@@ -678,6 +804,16 @@ class TradePriceClient:
             except Exception:
                 pass
 
+            kakao_quote = self._lookup_kakao_trade_live(
+                item_name=item_name,
+                base_type=item_class,
+                rarity=rarity,
+                league=league,
+                divine_rate=divine_rate,
+            )
+            if kakao_quote is not None:
+                return kakao_quote
+
             sec_quote = self._search_official_trade2(
                 league=league, en_name=en_name, is_unique=False, divine_rate=divine_rate
             )
@@ -723,6 +859,16 @@ class TradePriceClient:
                 )
         except Exception:
             pass
+
+        kakao_quote = self._lookup_kakao_trade_live(
+            item_name=item_name,
+            base_type=item_class,
+            rarity=rarity,
+            league=league,
+            divine_rate=divine_rate,
+        )
+        if kakao_quote is not None:
+            return kakao_quote
 
         sec_quote = self._search_official_trade2(
             league=league, en_name=en_name, is_unique=is_unique, divine_rate=divine_rate

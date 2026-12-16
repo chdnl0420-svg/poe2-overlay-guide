@@ -2699,6 +2699,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             arrival_recall_sec=self.ai_nav_arrival_delay_sec,
         )
         self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
+        if self.minimap_stitcher._target_conf * 100.0 + 1e-9 < float(self.ai_nav_min_confidence_pct):
+            self.minimap_stitcher.set_predicted_direction("NONE", 0.0)
+            self._refresh_stitched_map_preview()
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
         if hasattr(self, "ai_nav_timer"):
             self.ai_nav_timer.setInterval(self.ai_nav_interval_sec * 1000)
         self._refresh_jev_cost_label()
@@ -2801,6 +2806,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _sync_live_target_arrow(self, allow_arrival_poll: bool = True) -> None:
         """추가 API 비용 없이 현재 캐릭터 이동에 맞춰 예상 목적지(◎ TARGET) 방향으로 화살표를 실시간 회전합니다."""
+        if self.minimap_stitcher._target_conf * 100.0 + 1e-9 < float(self.ai_nav_min_confidence_pct):
+            if self.ai_direction_overlay.isVisible():
+                self.ai_direction_overlay.hide()
+            return
         # 목적지(◎ TARGET) 근처 도달 시 기존 화살표 즉시 자동 숨김 + 최소 딜레이 경과 후 자동 재탐색
         if self.minimap_stitcher.is_near_target(70.0):
             if self.ai_direction_overlay.isVisible():

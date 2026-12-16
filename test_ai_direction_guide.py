@@ -1445,6 +1445,48 @@ class TestAiDirectionGuide(unittest.TestCase):
         for name in ("아르듀라 카라반", "아르듀라 대상", "아르두라 카라반", "아르두라 대상"):
             self.assertTrue(is_town_zone(name), f"{name}이 마을(is_town_zone=True)로 판정되지 않음")
 
+    def test_min_confidence_change_immediately_clears_low_conf_target_and_arrow(self) -> None:
+        """최소 확률(%)을 현재 TARGET 신뢰도보다 높이면 기존 TARGET·화살표가 즉시 제거되고 _sync_live_target_arrow도 숨겨야 함."""
+        import data_loader
+        from pathlib import Path
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        # 1) conftest.py APPDATA 격리 확인: 실제 사용자 AppData\Roaming\Poe2Guide를 건드리지 않아야 함
+        real_user_state = Path.home() / "AppData" / "Roaming" / "Poe2Guide" / "user_state.json"
+        self.assertNotEqual(
+            Path(data_loader.STATE_FILE).resolve(),
+            real_user_state.resolve(),
+            "pytest 실행 중 data_loader.STATE_FILE이 실제 사용자 user_state.json을 가리키면 안 됨",
+        )
+
+        win = Poe2OverlayWindow()
+        try:
+            win.spin_ai_nav_min_conf.setValue(20)
+            win.minimap_stitcher.set_predicted_direction("NE", 0.35)
+            win.ai_direction_overlay.show()
+            app.processEvents()
+            self.assertTrue(win.ai_direction_overlay.isVisible())
+
+            # 최소 확률을 50%로 올리면 35% TARGET 및 화살표 즉시 제거!
+            win.spin_ai_nav_min_conf.setValue(50)
+            app.processEvents()
+            self.assertEqual(win.minimap_stitcher._target_dir, "NONE")
+            self.assertEqual(win.minimap_stitcher._target_conf, 0.0)
+            self.assertFalse(win.ai_direction_overlay.isVisible())
+
+            # _sync_live_target_arrow() 가드 검증: 낮은 신뢰도 TARGET이 남아있어도 화살표 숨김
+            win.minimap_stitcher.set_predicted_direction("E", 0.30)
+            win.ai_direction_overlay.show()
+            app.processEvents()
+            win._sync_live_target_arrow(allow_arrival_poll=False)
+            self.assertFalse(win.ai_direction_overlay.isVisible())
+        finally:
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
