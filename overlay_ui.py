@@ -1748,7 +1748,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if not hasattr(self, "in_app_quest_guide"):
             return
         adv = advice if advice is not None else self._compute_zone_route_advice()
-        all_quests = list(self._ranked_quests) if self._ranked_quests else list(self._active_quests)
+        # v1.0.94: 게임 화면 우측 퀘스트 순서(_active_quests) 그대로 렌더링
+        all_quests = list(self._active_quests)
         self.in_app_quest_guide.update_state(
             active_quests=all_quests,
             current_zone=self.current_zone_name,

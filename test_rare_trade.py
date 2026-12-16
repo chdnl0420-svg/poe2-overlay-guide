@@ -176,6 +176,92 @@ class TestRareTradeSearch(unittest.TestCase):
             self.assertIn("거래소 유사 매물 없음", q_fb.summary)
             self.assertNotIn("시세 데이터 미등록", q_fb.summary)
 
+    def test_jewel_progressive_relaxation_4_to_2_and_kakao_h4si_url(self) -> None:
+        """주얼(에메랄드, 4개 옵션)에서 k=4(0건) -> k=3(0건) -> k=2(15건) 완화 매칭 시 유사 2/4옵션 (-2개 제외) + 최저가 + H4sI URL 반환 검증."""
+        from rare_trade_search import TRADE2_API_BASE, match_explicit_mod_filters
+
+        self.assertEqual(SLOT_TO_TRADE_CATEGORY.get("jewel"), "jewel")
+        self.assertTrue(TRADE2_API_BASE.startswith("https://poe2.kakaogames.com/api/trade"))
+
+        sample_jewel = """아이템 종류: 주얼
+아이템 희귀도: 희귀
+역병 파편
+에메랄드
+--------
+아이템 레벨: 52
+--------
+공격 피해 11% 증가
+반려수의 최대 생명력 13% 증가
+플라스크 충전량 8% 증가
+육척봉 사용 시 동결 축적 12% 증가
+"""
+        fake_stats_resp = {
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        {"id": "explicit.stat_1001", "text": "공격 피해 #% 증가"},
+                        {"id": "explicit.stat_1002", "text": "반려수의 최대 생명력 #% 증가"},
+                        {"id": "explicit.stat_1003", "text": "플라스크 충전량 #% 증가"},
+                        {"id": "explicit.stat_1004", "text": "육척봉 사용 시 동결 축적 #% 증가"},
+                    ],
+                }
+            ]
+        }
+
+        stat_map = {
+            "공격 피해 #% 증가": "explicit.stat_1001",
+            "반려수의 최대 생명력 #% 증가": "explicit.stat_1002",
+            "플라스크 충전량 #% 증가": "explicit.stat_1003",
+            "육척봉 사용 시 동결 축적 #% 증가": "explicit.stat_1004",
+        }
+        matched_mods = match_explicit_mod_filters(sample_jewel, stat_map)
+        self.assertEqual(len(matched_mods), 4)
+        self.assertEqual(matched_mods[0][0], "explicit.stat_1001")
+        self.assertEqual(matched_mods[0][1], 8)  # floor(11 * 0.8) = 8
+
+        search_payloads = []
+
+        def _fake_http(url: str, payload, timeout: float):
+            if url.endswith("/data/leagues"):
+                return {"result": [{"id": "Conquerors of Wraeclast", "realm": "poe2"}]}
+            if url.endswith("/data/stats"):
+                return fake_stats_resp
+            if "/search/poe2/" in url:
+                search_payloads.append(payload)
+                st_block = (payload.get("query") or {}).get("stats", [{}])[0]
+                if st_block.get("type") == "count":
+                    k = int((st_block.get("value") or {}).get("min", 0))
+                else:
+                    k = len(st_block.get("filters") or [])
+                if k >= 3:
+                    return {"id": f"H4sIZero{k}", "total": 0, "result": []}
+                if k == 2:
+                    return {"id": "H4sIJewelMatch2", "total": 15, "result": ["j1", "j2", "j3"]}
+                return {"id": "H4sIOther", "total": 1, "result": ["j1"]}
+            if "/fetch/" in url:
+                return {
+                    "result": [
+                        {"listing": {"price": {"amount": 2, "currency": "exalted"}}, "item": {"name": "에메랄드1"}},
+                        {"listing": {"price": {"amount": 4, "currency": "exalted"}}, "item": {"name": "에메랄드2"}},
+                        {"listing": {"price": {"amount": 5, "currency": "exalted"}}, "item": {"name": "에메랄드3"}},
+                    ]
+                }
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        searcher = RareTradeSearcher(http_request=_fake_http)
+        est = searcher.search_similar_rare(sample_jewel)
+        self.assertTrue(est.found)
+        self.assertEqual(est.total_count, 15)
+        self.assertEqual(est.min_amount, 2.0)
+        self.assertEqual(len(search_payloads), 3)  # k=4(0건) -> k=3(0건) -> k=2(15건)
+        self.assertIn("유사 2/4옵션 (-2개 제외)", est.summary)
+        self.assertIn("유사 2/4옵션 (-2개 제외)", est.format_summary())
+        self.assertEqual(
+            est.trade_url,
+            "https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sIJewelMatch2",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

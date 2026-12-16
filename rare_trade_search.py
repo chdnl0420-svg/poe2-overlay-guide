@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-TRADE2_API_BASE = "https://www.pathofexile.com/api/trade2"
+TRADE2_API_BASE = "https://poe2.kakaogames.com/api/trade"
 TRADE2_WEB_BASE = "https://poe2.kakaogames.com/trade/search/poe2"
 DEFAULT_LEAGUE = "Conquerors of Wraeclast"
 DEFAULT_USER_AGENT = (
@@ -45,6 +45,7 @@ SLOT_TO_TRADE_CATEGORY: Dict[str, str] = {
     "wand": "weapon.wand",
     "staff": "weapon.staff",
     "sceptre": "weapon.sceptre",
+    "jewel": "jewel",
 }
 
 # 아이템 종류(한글/영문) -> 부위 추론 키워드
@@ -72,6 +73,11 @@ ITEM_CLASS_TO_SLOT: Tuple[Tuple[str, str], ...] = (
     ("belts", "belt"),
     ("방패", "shield"),
     ("shields", "shield"),
+    ("주얼", "jewel"),
+    ("jewels", "jewel"),
+    ("에메랄드", "jewel"),
+    ("루비", "jewel"),
+    ("사파이어", "jewel"),
 )
 
 # 공식 거래소 화폐 코드 -> 한국어 표기 및 대략적 정렬 가중치(엑잘 기준 상대값)
@@ -192,6 +198,81 @@ class RareTradeEstimate:
     league: str
     applied_filters: List[str] = field(default_factory=list)
     error: str = ""
+    matched_mod_count: int = 0
+    total_mod_count: int = 0
+    match_stage_label: str = ""
+
+    def format_summary(self) -> str:
+        if self.match_stage_label and self.match_stage_label not in self.summary:
+            return f"{self.summary} · {self.match_stage_label}"
+        return self.summary
+
+
+RarePriceResult = RareTradeEstimate
+
+
+_NUM_TOKEN_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_MOD_TAG_SUFFIX_RE = re.compile(
+    r"\s*\((?:implicit|fractured|desecrated|crafted|enchant|고정|분열|제작|인챈트)\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def normalize_mod_template(line: str) -> Tuple[str, Optional[float]]:
+    """옵션 줄의 숫자를 '#'으로 치환한 정규화 템플릿과 첫 번째 수치를 추출합니다."""
+    cleaned = _MOD_TAG_SUFFIX_RE.sub("", (line or "").strip())
+    if not cleaned:
+        return "", None
+    m = _NUM_TOKEN_RE.search(cleaned)
+    first_val: Optional[float] = None
+    if m is not None:
+        try:
+            first_val = abs(float(m.group(0)))
+        except ValueError:
+            first_val = None
+    tmpl = _NUM_TOKEN_RE.sub(lambda mm: "+#" if mm.group(0).startswith("+") else "#", cleaned)
+    tmpl = re.sub(r"\s+", " ", tmpl).strip()
+    return tmpl, first_val
+
+
+def match_explicit_mod_filters(
+    raw_text: str,
+    stat_map: Dict[str, str],
+) -> List[Tuple[str, int, str]]:
+    """클립보드 옵션 줄을 공식 explicit.stat_* 맵과 대조해 80% 하한 필터 리스트를 반환합니다."""
+    if not raw_text or not stat_map:
+        return []
+    norm_map: Dict[str, str] = {}
+    for k, sid in stat_map.items():
+        nk = re.sub(r"\s+", " ", (k or "").strip())
+        if nk and sid:
+            norm_map[nk] = sid
+            norm_map.setdefault(nk.replace("+#", "#"), sid)
+
+    sections = [s.strip() for s in re.split(r"-{4,}", raw_text) if s.strip()]
+    cand_lines: List[str] = []
+    if len(sections) >= 2:
+        for sec in sections[1:]:
+            for ln in sec.splitlines():
+                s = ln.strip()
+                if s and not s.startswith(("아이템 레벨", "요구 레벨", "Item Level", "Requires Level", "타락", "Corrupted")):
+                    cand_lines.append(s)
+    else:
+        cand_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+
+    out: List[Tuple[str, int, str]] = []
+    seen_ids: set[str] = set()
+    for ln in cand_lines:
+        tmpl, val = normalize_mod_template(ln)
+        if not tmpl:
+            continue
+        sid = norm_map.get(tmpl) or norm_map.get(tmpl.replace("+#", "#"))
+        if not sid or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        min_val = _floor_80(val, minimum=1) if val is not None else 1
+        out.append((sid, min_val, ln))
+    return out
 
 
 def _extract_first_int(pattern: re.Pattern[str], text: str) -> Optional[int]:
@@ -363,7 +444,12 @@ def extract_rare_search_criteria(
     )
 
 
-def build_trade2_query_payload(criteria: RareSearchCriteria) -> Dict[str, Any]:
+def build_trade2_query_payload(
+    criteria: RareSearchCriteria,
+    *,
+    stat_type: str = "and",
+    min_match: Optional[int] = None,
+) -> Dict[str, Any]:
     """RareSearchCriteria를 POE2 공식 거래소 POST /search/poe2/{league} JSON으로 변환합니다."""
     type_filters: Dict[str, Any] = {
         "category": {"option": criteria.category},
@@ -384,15 +470,16 @@ def build_trade2_query_payload(criteria: RareSearchCriteria) -> Dict[str, Any]:
         "filters": filters_obj,
     }
     if criteria.stat_filters:
-        query["stats"] = [
-            {
-                "type": "and",
-                "filters": [
-                    {"id": stat_id, "value": {"min": min_val}}
-                    for stat_id, min_val, _ in criteria.stat_filters
-                ],
-            }
-        ]
+        stat_block: Dict[str, Any] = {
+            "type": stat_type,
+            "filters": [
+                {"id": stat_id, "value": {"min": min_val}}
+                for stat_id, min_val, _ in criteria.stat_filters
+            ],
+        }
+        if stat_type == "count" and min_match is not None:
+            stat_block["value"] = {"min": int(min_match)}
+        query["stats"] = [stat_block]
 
     return {
         "query": query,
@@ -438,6 +525,31 @@ class RareTradeSearcher:
         self._lock = threading.Lock()
         self._cache: Dict[str, Tuple[float, RareTradeEstimate]] = {}
         self._league_cache: Tuple[float, str] = (0.0, DEFAULT_LEAGUE)
+        self._stat_map_cache: Optional[Dict[str, str]] = None
+
+    def get_explicit_stat_map(self) -> Dict[str, str]:
+        """공식 거래소 /data/stats에서 explicit.stat_* 텍스트->ID 맵을 1회 조회·캐시합니다."""
+        with self._lock:
+            if self._stat_map_cache is not None:
+                return self._stat_map_cache
+        stat_map: Dict[str, str] = {}
+        try:
+            data = self._http(f"{TRADE2_API_BASE}/data/stats", None, self.timeout)
+            for grp in (data.get("result") or []):
+                if not isinstance(grp, dict):
+                    continue
+                for entry in (grp.get("entries") or []):
+                    if not isinstance(entry, dict):
+                        continue
+                    sid = str(entry.get("id") or "").strip()
+                    txt = str(entry.get("text") or "").strip()
+                    if sid.startswith("explicit.stat_") and txt:
+                        stat_map.setdefault(txt, sid)
+        except Exception:
+            stat_map = {}
+        with self._lock:
+            self._stat_map_cache = stat_map
+        return stat_map
 
     def get_active_league(self) -> str:
         """공식 거래소 /data/leagues에서 현재 POE2 메인 챌린지 리그명을 가져옵니다."""
@@ -477,8 +589,11 @@ class RareTradeSearcher:
         criteria: RareSearchCriteria,
         league: str,
         max_listings: int,
+        *,
+        stat_type: str = "and",
+        min_match: Optional[int] = None,
     ) -> Tuple[str, int, List[RareTradeListing]]:
-        payload = build_trade2_query_payload(criteria)
+        payload = build_trade2_query_payload(criteria, stat_type=stat_type, min_match=min_match)
         encoded_league = urllib.parse.quote(league, safe="")
         search_url = f"{TRADE2_API_BASE}/search/poe2/{encoded_league}"
         srch = self._http(search_url, payload, self.timeout)
@@ -553,6 +668,24 @@ class RareTradeSearcher:
                 error="unknown_category",
             )
 
+        # 주얼이거나 내장 스탯 패턴으로 추출된 옵션이 없는 경우 /data/stats 기반 한글 explicit 옵션 자동 매칭
+        if criteria.category == "jewel" or not criteria.stat_filters:
+            stat_map = self.get_explicit_stat_map()
+            explicit_filters = match_explicit_mod_filters(raw_text, stat_map)
+            if explicit_filters:
+                existing_ids = {sf[0] for sf in criteria.stat_filters}
+                merged = list(criteria.stat_filters)
+                for ef in explicit_filters:
+                    if ef[0] not in existing_ids:
+                        merged.append(ef)
+                        existing_ids.add(ef[0])
+                criteria = RareSearchCriteria(
+                    category=criteria.category,
+                    rarity=criteria.rarity,
+                    min_dps=criteria.min_dps,
+                    stat_filters=merged,
+                )
+
         # 캐시 키: 리그 + 조건 JSON 해시
         cache_key = hashlib.sha1(
             json.dumps(
@@ -568,22 +701,43 @@ class RareTradeSearcher:
                 return cached[1]
 
         applied_criteria = criteria
+        total_mods = len(criteria.stat_filters)
+        matched_mods = total_mods
         try:
             query_id, total, listings = self._run_search_and_fetch(
                 applied_criteria, active_league, max_listings=max_listings
             )
-            # 매물이 0건이고 스탯 필터가 2개 이상이면 가장 낮은 우선순위 스탯 1개를 완화해 재검색
-            if total == 0 and len(applied_criteria.stat_filters) >= 2:
-                relaxed = RareSearchCriteria(
-                    category=applied_criteria.category,
-                    rarity=applied_criteria.rarity,
-                    min_dps=applied_criteria.min_dps,
-                    stat_filters=applied_criteria.stat_filters[:-1],
-                )
-                query_id, total, listings = self._run_search_and_fetch(
-                    relaxed, active_league, max_listings=max_listings
-                )
-                applied_criteria = relaxed
+            # 단계적 옵션 완화 검색: N -> N-1 -> N-2 -> ... -> 1
+            if total == 0 and total_mods >= 2:
+                for k in range(total_mods - 1, 0, -1):
+                    try:
+                        q_id_k, tot_k, list_k = self._run_search_and_fetch(
+                            criteria,
+                            active_league,
+                            max_listings=max_listings,
+                            stat_type="count",
+                            min_match=k,
+                        )
+                    except urllib.error.HTTPError as he:
+                        if he.code != 400:
+                            raise
+                        # 비로그인 API가 count 쿼리에 400을 반환하면 상위 k개 and 쿼리로 폴백
+                        fallback_crit = RareSearchCriteria(
+                            category=criteria.category,
+                            rarity=criteria.rarity,
+                            min_dps=criteria.min_dps,
+                            stat_filters=criteria.stat_filters[:k],
+                        )
+                        q_id_k, tot_k, list_k = self._run_search_and_fetch(
+                            fallback_crit,
+                            active_league,
+                            max_listings=max_listings,
+                            stat_type="and",
+                        )
+                    query_id, total, listings = q_id_k, tot_k, list_k
+                    matched_mods = k
+                    if total > 0:
+                        break
         except urllib.error.HTTPError as e:
             err_msg = f"HTTP {e.code}"
             return RareTradeEstimate(
@@ -647,7 +801,17 @@ class RareTradeSearcher:
 
             min_str = f"{_format_amount(min_listing.amount)} {min_listing.currency_ko}"
             med_str = f"{_format_amount(med_amount)} {mid_listing.currency_ko}"
-            summary = f"실제 거래소 최저 {min_str} · 중앙 {med_str} ({total:,}건)"
+            stage_label = ""
+            if total_mods > 0:
+                if matched_mods >= total_mods:
+                    stage_label = f"완전 일치({total_mods}/{total_mods}옵션)"
+                else:
+                    excluded = total_mods - matched_mods
+                    stage_label = f"유사 {matched_mods}/{total_mods}옵션 (-{excluded}개 제외)"
+            if stage_label and matched_mods < total_mods:
+                summary = f"실제 거래소 최저 {min_str} · 중앙 {med_str} ({total:,}건 · {stage_label})"
+            else:
+                summary = f"실제 거래소 최저 {min_str} · 중앙 {med_str} ({total:,}건)"
 
             est = RareTradeEstimate(
                 found=True,
@@ -662,6 +826,9 @@ class RareTradeSearcher:
                 trade_url=trade_url,
                 league=active_league,
                 applied_filters=applied_labels,
+                matched_mod_count=matched_mods,
+                total_mod_count=total_mods,
+                match_stage_label=stage_label,
             )
 
         with self._lock:

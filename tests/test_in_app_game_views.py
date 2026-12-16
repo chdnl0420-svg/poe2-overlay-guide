@@ -1192,6 +1192,37 @@ class TestInAppGameViews(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_quest_guide_tab_preserves_screen_order_of_active_quests(self) -> None:
+        """퀘스트 가이드 탭은 _ranked_quests가 아니라 게임 화면 우측 순서(_active_quests) 그대로 카드를 정렬해야 함."""
+        from PySide6 import QtWidgets
+        from overlay_ui import Poe2OverlayWindow
+
+        with (
+            patch("overlay_ui.load_user_state", return_value={"visited_zones": []}),
+            patch("overlay_ui.save_user_state"),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                win.current_zone_name = "뼈 구덩이"
+                screen_order = [
+                    {"title": "타락의 흔적", "objective": "아르듀라의 세케마와 대화하기"},
+                    {"title": "고대의 맹세", "objective": "유물의 용도 알아내기"},
+                    {"title": "세케마의 시련", "objective": "발발라 처치"},
+                ]
+                win._active_quests = list(screen_order)
+                # _ranked_quests는 의도적으로 역순으로 설정해 _active_quests 순서가 우선되는지 검증
+                win._ranked_quests = list(reversed(screen_order))
+                win._refresh_quest_guide_view()
+
+                cards = win.in_app_quest_guide.quest_cards
+                self.assertEqual(len(cards), 3)
+                titles = [cards[i].findChildren(QtWidgets.QLabel)[0].text() for i in range(3)]
+                self.assertEqual(titles, ["타락의 흔적", "고대의 맹세", "세케마의 시련"])
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
