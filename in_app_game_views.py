@@ -2145,6 +2145,7 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
 _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
     # ── Act 1 ──
     {
+        "quest_key": "a1_mad_wolf",
         "keys": ("오검의 미친 늑대", "지오노르"),
         "act": 1,
         "badge": "메인 필수",
@@ -2155,8 +2156,15 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "오검 저택 지하(1~3층)로 내려가 최종 보스 '지오노르(미친 늑대)'를 처치합니다.",
             "처치 후 두건 쓴 자와 대화해 액트 2로 이동합니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "오검 마을", "action": "처형자 처치 · 레오크 해방", "tag": ""},
+            {"id": "s2", "zone": "오검 저택 성벽", "action": "저택 진입 · 지하 1~3층 돌파", "tag": ""},
+            {"id": "s3", "zone": "오검 저택 지하", "action": "지오노르(미친 늑대) 처치", "tag": "★ 보스"},
+            {"id": "s4", "zone": "클리어펠 야영지", "action": "두건 쓴 자 대화 · 액트 2 이동", "tag": "완료"},
+        ],
     },
     {
+        "quest_key": "a1_ominous_altars",
         "keys": ("수수께끼의 그늘", "으스스한 덩굴", "붉은 골짜기", "붉은 계곡"),
         "act": 1,
         "badge": "메인 필수",
@@ -2166,8 +2174,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "붉은 골짜기(붉은 계곡)에서 녹슨 제단 3곳을 활성화해 룬의 인장을 모읍니다.",
             "그렐우드 중앙 나무(봉인된 숲)에서 인장을 사용해 으스스한 덩굴·사냥터 방면으로 진행합니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "붉은 계곡", "action": "녹슨 제단 3곳 · 룬 인장 획득", "tag": ""},
+            {"id": "s2", "zone": "그렐우드", "action": "중앙 봉인 나무에 룬 사용", "tag": ""},
+            {"id": "s3", "zone": "으스스한 덩굴", "action": "덩굴 통과 · 사냥터 진입", "tag": "진행"},
+        ],
     },
     {
+        "quest_key": "a1_forged_in_blood",
         "keys": ("피로 벼려지다", "피로 버려지다", "집정관의 능묘", "라클란"),
         "act": 1,
         "badge": "메인 필수",
@@ -2177,8 +2191,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "영원의 묘지에서 드래븐의 영묘·아시니아의 영묘 보스를 각각 처치해 열쇠 조각 2개를 얻습니다.",
             "집정관의 능묘로 들어가 라클란을 처치하고 오검 농지 → 오검 마을로 넘어갑니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "영원의 묘지", "action": "드래븐·아시니아 처치 · 열쇠 2개", "tag": ""},
+            {"id": "s2", "zone": "집정관의 능묘", "action": "라클란 처치 · 관문 개방", "tag": "★ 보스"},
+            {"id": "s3", "zone": "오검 농지", "action": "오검 마을 입구로 이동", "tag": "진행"},
+        ],
     },
     {
+        "quest_key": "a1_muster",
         "keys": ("소집", "클리어펠 야영지", "부풀어 오른 방앗간"),
         "act": 1,
         "badge": "메인 필수",
@@ -2188,8 +2208,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "강둑에서 '부풀어 오른 방앗간 주인'을 처치하고 클리어펠 야영지로 진입합니다.",
             "마을 NPC(렌리·우나·핀)와 대화해 초반 퀘스트와 보상 젬을 챙깁니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "강둑", "action": "부풀어 오른 방앗간지기 처치", "tag": ""},
+            {"id": "s2", "zone": "클리어펠 야영지", "action": "렌리·우나·핀 대화 · 젬 수령", "tag": "보상"},
+            {"id": "s3", "zone": "클리어펠", "action": "북쪽 출구로 사냥 시작", "tag": "진행"},
+        ],
     },
     {
+        "quest_key": "a1_beira",
         "keys": ("불길한 제단", "베이라", "부패한 무리", "의식 제단"),
         "act": 1,
         "badge": "영구 보상 필수!",
@@ -2199,8 +2225,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "클리어펠 북쪽 캠프에서 보스 '부패한 무리 베이라'를 처치하면 영구 냉기 저항 +10%를 즉시 획득합니다.",
             "프레이쏜 구역에서는 맵 곳곳의 의식 제단 3~4개를 찾아 정화한 뒤 최종 제단에서 보스전을 진행합니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "클리어펠", "action": "북쪽 캠프 탐색 · 베이라 조우", "tag": ""},
+            {"id": "s2", "zone": "클리어펠", "action": "베이라 처치 · 냉기 저항 +10%", "tag": "★ 보상"},
+            {"id": "s3", "zone": "프레이쏜", "action": "의식 제단 3~4곳 정화", "tag": "진행"},
+        ],
     },
     {
+        "quest_key": "a1_mud_burrow",
         "keys": ("진흙 토굴", "포식자"),
         "act": 1,
         "badge": "선택 · 스킵 가능",
@@ -2210,8 +2242,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "클리어펠과 연결된 선택 구역입니다. 보스 '포식자'는 영구 능력치 보상이 없습니다.",
             "스킬 젬이 부족할 때만 들르고, 빠른 캠페인 진행 시 그렐우드로 바로 넘어가도 됩니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "클리어펠", "action": "선택 구역 · 스킵 가능", "tag": "선택"},
+            {"id": "s2", "zone": "진흙 토굴", "action": "포식자 처치 · 스킬 젬 획득", "tag": ""},
+            {"id": "s3", "zone": "그렐우드", "action": "메인 경로 복귀", "tag": "진행"},
+        ],
     },
     {
+        "quest_key": "a1_king_in_mists",
         "keys": ("안개 속의 왕", "프레이쏜", "프레이손"),
         "act": 1,
         "badge": "영구 보상 필수!",
@@ -2221,8 +2259,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "사냥터에서 연결된 프레이쏜(프레이손)으로 들어가 의식 제단을 정화합니다.",
             "보스 '안개 속의 왕' 처치 시 드랍되는 보석 해골을 사용하면 영구 정신력 +30을 얻습니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "사냥터", "action": "프레이쏜 입구 탐색 · 진입", "tag": ""},
+            {"id": "s2", "zone": "프레이쏜", "action": "의식 제단 정화 · 최종 제단 활성", "tag": ""},
+            {"id": "s3", "zone": "프레이쏜", "action": "안개 속의 왕 처치 · 정신력 +30", "tag": "★ 보상"},
+        ],
     },
     {
+        "quest_key": "a1_candlemass",
         "keys": ("양초의 대가", "캔들마스", "오검 저택"),
         "act": 1,
         "badge": "영구 보상 필수!",
@@ -2232,8 +2276,14 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "오검 저택 1층의 의식 방에서 보스 '양초의 대가(캔들마스)'를 처치합니다.",
             "드랍되는 '살아있는 정수'를 클릭해 사용하면 영구 최대 생명력 +20을 획득합니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "오검 저택 1층", "action": "의식 방 탐색 · 제단 클릭", "tag": ""},
+            {"id": "s2", "zone": "오검 저택 1층", "action": "양초의 대가 처치", "tag": ""},
+            {"id": "s3", "zone": "인벤토리", "action": "살아있는 정수 사용 · 생명력 +20", "tag": "★ 보상"},
+        ],
     },
     {
+        "quest_key": "a1_una_lute",
         "keys": ("우나의 류트", "대장간 찾기", "렌리의 도구"),
         "act": 1,
         "badge": "영구 보상 필수!",
@@ -2243,101 +2293,144 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "오검 농지 오두막(우나의 집)에서 '우나의 류트'를 주워 마을 우나에게 반납하면 패시브 포인트 +2를 받습니다.",
             "오검 마을 대장간에서 '렌리의 도구'를 회수해 반납하면 장비 분해 작업대가 열립니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "오검 농지", "action": "우나의 집 · 우나의 류트 획득", "tag": ""},
+            {"id": "s2", "zone": "오검 마을", "action": "대장간 · 렌리의 도구 획득", "tag": ""},
+            {"id": "s3", "zone": "클리어펠 야영지", "action": "우나·렌리 보고 · 패시브 +2", "tag": "★ 보상"},
+        ],
     },
     # ── Act 2 ──
     {
-        "keys": ("타락의 흔적", "아르듀라", "세케마"),
-        "act": 2,
-        "badge": "메인 필수",
-        "category": "main",
-        "reward": "액트 2 메인 스토리 진행",
-        "steps": [
-            "바스티리 외곽에서 라스브레이커를 처치한 뒤 아르듀라 카라반에 합류합니다.",
-            "카라반 사막 지도를 열어 마우둔 채석장 → 배반자의 통로 → 할라니 관문 순으로 공략합니다.",
-        ],
-    },
-    {
-        "keys": ("고대의 맹세", "유물의 용도", "카발라 유물", "태양 유물", "거인의 계곡"),
-        "act": 2,
-        "badge": "영구 보상 필수!",
-        "category": "reward",
-        "reward": "영구 보너스 선택 (캠페인 추천: 플라스크 마나 회복 +15% · 언제든 무료 변경 가능)",
-        "steps": [
-            "1) '케스' 구역 몬스터 사냥으로 [카발라 종족 유물] 1개를 획득합니다.",
-            "2) '뼈 구덩이' 구역 몬스터 사냥으로 [태양 종족 유물] 1개를 획득합니다.",
-            "3) '거인의 계곡' 거점 바로 옆 제단에 유물 2개를 끼우고 보상을 선택합니다.",
-            "4) 캠페인 추천: 플라스크 마나 회복 +15% (제단에서 언제든 무료로 변경 가능!).",
-        ],
-    },
-    {
-        "keys": ("세케마의 시련", "발발라", "배반자의 통로"),
-        "act": 2,
-        "badge": "영구 보상 필수!",
-        "category": "reward",
-        "reward": "1차 전직(데드아이 등 어센던시) 해금!",
-        "steps": [
-            "배반자의 통로 구역에서 보스 '발발라'를 처치하고 '발발라의 바리아'를 획득합니다.",
-            "아르듀라 카라반 지도로 '세케마의 시련'에 이동해 시련 1층을 클리어하면 1차 전직이 해금됩니다.",
-        ],
-    },
-    {
-        "keys": ("바스티리의 뿔피리", "뿔피리"),
+        "quest_key": "a2_horn_vastiri",
+        "keys": ("유골의 등두", "등두", "바스티리의 뿔피리", "뿔피리", "모드룬"),
         "act": 2,
         "badge": "메인 필수",
         "category": "main",
         "reward": "모래폭풍 해제 · 드레드노트 진입 경로 개방",
         "steps": [
-            "마스토돈 황무지 · 케스 · 거인의 계곡에서 메인 퀘스트 조각을 모아 뿔피리를 완성합니다.",
-            "아르듀라 카라반 선수(앞쪽)에서 바스티리의 뿔피리를 불어 모래폭풍을 걷어냅니다.",
+            "아르듀라 카라반 사막 지도에서 모드룬 채석장 → 모드룬 광산 깊숙이 진입해 루드자를 처치합니다.",
+            "유골의 등두를 획득해 아르듀라 카라반 아살라에게 보고하고 뿔피리를 완성합니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "아르듀라 카라반", "action": "사막 지도에서 모드룬 채석장 이동", "tag": ""},
+            {"id": "s2", "zone": "모드룬 채석장 → 광산", "action": "광산 깊숙이 진입 · 루드자 처치", "tag": "★ 보스"},
+            {"id": "s3", "zone": "모드룬 광산", "action": "유골의 등두 획득", "tag": "핵심"},
+            {"id": "s4", "zone": "아르듀라 카라반", "action": "아살라에게 보고 · 뿔피리 완성", "tag": "완료"},
         ],
     },
     {
-        "keys": ("잃어버린 도시", "카발라", "케스"),
+        "quest_key": "a2_ancient_vows",
+        "keys": ("고대의 맹세", "유물의 용도", "카발라 유물", "카발라 부족 유물", "태양 유물", "태양 부족 유물", "거인의 계곡"),
         "act": 2,
         "badge": "영구 보상 필수!",
         "category": "reward",
-        "reward": "영구 패시브 스킬 포인트 +2",
+        "reward": "영구 보너스 선택 (캠페인 추천: 플라스크 마나 회복 +15% · 언제든 무료 변경 가능)",
         "steps": [
-            "케스 구역에서 보스 '카발라(조임꾼 여왕)'를 찾아 처치합니다.",
-            "처치 즉시 드랍되는 스킬의 서를 사용하면 영구 패시브 포인트 +2를 얻습니다.",
+            "1) '케스' 구역 몬스터 사냥으로 [카발라 부족 유물] 1개를 획득합니다.",
+            "2) '뼈 구덩이' 구역 몬스터 사냥으로 [태양 부족 유물] 1개를 획득합니다.",
+            "3) '거인의 계곡' 거점 바로 옆 제단에 유물 2개를 끼우고 보상을 선택합니다.",
+            "4) 캠페인 추천: 플라스크 마나 회복 +15% (제단에서 언제든 무료로 변경 가능!).",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "케스", "action": "몹 사냥 · 카발라 부족 유물 획득", "tag": ""},
+            {"id": "s2", "zone": "뼈 구덩이", "action": "몹 사냥 · 태양 부족 유물 획득", "tag": ""},
+            {"id": "s3", "zone": "거인의 계곡", "action": "거점 옆 고대 제단에 유물 2개 장착", "tag": ""},
+            {"id": "s4", "zone": "보상 선택", "action": "마나 플라스크 +15% 선택 (변경 가능)", "tag": "★ 보상"},
         ],
     },
     {
-        "keys": ("전통적인 통행료", "데샤르"),
+        "quest_key": "a2_sekhema_trial",
+        "keys": ("세케마의 시련", "발발라", "배반자의 통로", "전직", "바리아"),
         "act": 2,
         "badge": "영구 보상 필수!",
         "category": "reward",
-        "reward": "영구 패시브 포인트 +2 (데샤르 최후의 편지) · 번개 저항 +10% (가루칸의 자매들)",
+        "reward": "1차 전직(데드아이 등 어센던시) 해금!",
         "steps": [
-            "데샤르에서 쓰러진 시체(최후의 편지)를 주워 카라반 샤미르에게 전달하면 패시브 포인트 +2를 얻습니다.",
-            "데샤르 첨탑의 '가루칸의 자매들' 석상을 클릭하면 영구 번개 저항 +10%도 함께 챙길 수 있습니다.",
+            "배반자의 통로 구역에서 보스 '발발라'를 처치하고 '세케마의 바리아'를 획득합니다.",
+            "아르듀라 카라반 지도로 '세케마의 시련'에 이동해 시련 1층을 클리어하면 1차 전직이 해금됩니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "배반자의 통로", "action": "봉인 문양 탐색 · 발발라 처치", "tag": ""},
+            {"id": "s2", "zone": "배반자의 통로", "action": "세케마의 바리아 획득", "tag": "핵심"},
+            {"id": "s3", "zone": "아르듀라 카라반", "action": "사막 지도에서 세케마의 시련 이동", "tag": ""},
+            {"id": "s4", "zone": "세케마의 시련", "action": "시련 클리어 · 1차 전직 해금", "tag": "★ 전직"},
         ],
     },
     {
-        "keys": ("자만라", "야만라", "드레드노트"),
+        "quest_key": "a2_trail_corruption",
+        "keys": ("타락의 흔적", "아르듀라의 세케마", "아르듀라", "세케마", "할라니 관문", "자만라", "야만라", "드레드노트"),
         "act": 2,
         "badge": "메인 필수",
         "category": "main",
-        "reward": "액트 2 완료 · 액트 3 지구라트 야영지 해금",
+        "reward": "액트 2 메인 스토리 진행 · 자만라 처치 시 액트 3 해금",
         "steps": [
-            "드레드노트 → 드레드노트 선봉대로 진입해 액트 2 최종 보스 '자만라'를 처치합니다.",
-            "번개 저항을 50% 이상 맞추고 2페이즈 모래폭풍 때 아살라 방벽 안으로 들어가면 안전합니다.",
+            "바스티리 외곽에서 라스브레이커를 처치한 뒤 아르듀라 카라반 아살라(세케마)와 대화합니다.",
+            "할라니 관문 → 데샤르 → 드레드노트 순으로 자만라를 추격해 처치합니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "바스티리 외곽", "action": "라스브레이커 처치", "tag": ""},
+            {"id": "s2", "zone": "아르듀라 카라반", "action": "아살라(세케마)와 대화", "tag": ""},
+            {"id": "s3", "zone": "할라니 관문 → 데샤르", "action": "자만라 추격 · 첨탑 진행", "tag": ""},
+            {"id": "s4", "zone": "드레드노트", "action": "자만라 처치 · 액트 2 클리어", "tag": "★ 보스"},
+        ],
+    },
+    {
+        "quest_key": "a2_lost_city",
+        "keys": ("잃어버린 도시", "카발라", "매장된 신전", "불의 정수", "케스"),
+        "act": 2,
+        "badge": "영구 보상 필수!",
+        "category": "reward",
+        "reward": "영구 패시브 스킬 포인트 +2 (카발라) · 불의 정수 획득",
+        "steps": [
+            "케스 외곽 아레나에서 '카발라(조임꾼 여왕)'를 처치해 패시브 포인트 +2를 얻습니다.",
+            "잃어버린 도시 → 매장된 신전으로 진입해 보스를 처치하고 불의 정수를 회수해 아살라에게 보고합니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "케스", "action": "외곽 아레나 · 카발라 처치 (패시브 +2)", "tag": "★ 보상"},
+            {"id": "s2", "zone": "잃어버린 도시", "action": "매장된 신전 입구 탐색", "tag": ""},
+            {"id": "s3", "zone": "매장된 신전", "action": "보스 처치 · 불의 정수 획득", "tag": "핵심"},
+            {"id": "s4", "zone": "아르듀라 카라반", "action": "아살라 보고", "tag": "완료"},
+        ],
+    },
+    {
+        "quest_key": "a2_tradition_toll",
+        "keys": ("전통적인 통행료", "데샤르", "갈라진 자매", "애도의 첨탑"),
+        "act": 2,
+        "badge": "영구 보상 필수!",
+        "category": "reward",
+        "reward": "영구 패시브 포인트 +2 (샴브린 보고) · 영구 번개 저항 +10% (갈라진 자매 제단)",
+        "steps": [
+            "데샤르에서 사망한 가문 시신으로부터 최후의 편지를 주워 카라반 샴브린에게 전달합니다.",
+            "애도의 첨탑의 '갈라진 자매(가루칸)' 제단에서 영구 번개 저항 +10%도 함께 챙깁니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "데샤르", "action": "사망한 가문 시신에서 편지 획득", "tag": ""},
+            {"id": "s2", "zone": "애도의 첨탑", "action": "갈라진 자매 제단 (번개 저항 +10%)", "tag": "★ 보상"},
+            {"id": "s3", "zone": "아르듀라 카라반", "action": "샴브린 보고 · 패시브 +2 획득", "tag": "★ 보상"},
         ],
     },
     # ── Act 3 ──
     {
-        "keys": ("바알의 유산", "지구라트", "물길"),
+        "quest_key": "a3_legacy_vaal",
+        "keys": ("바알의 유산", "지구라트", "물길", "도리아니", "검은 방", "바이퍼 나푸아치"),
         "act": 3,
         "badge": "메인 필수",
         "category": "main",
-        "reward": "액트 3 메인 스토리 진행 (과거 시간대 개방)",
+        "reward": "액트 3 메인 스토리 완료 · 상위 난이도/엔드게임 해금",
         "steps": [
-            "모래늪지 → 정글 유적 → 침수된 도시 순으로 진행하며 핵심 유물과 레버를 작동시킵니다.",
-            "지구라트 야영지 중앙 관문을 열어 과거 바알 도시(우트잘)로 넘어갑니다.",
+            "모래늪지 → 정글 유적 → 침수된 도시 순으로 진행하며 지구라트 관문을 엽니다.",
+            "과거 우트잘에서 바이퍼 나푸아치, 검은 방에서 도리아니를 처치합니다.",
+        ],
+        "flow_steps": [
+            {"id": "s1", "zone": "정글 유적 → 침수된 도시", "action": "핵심 유물·레버 작동", "tag": ""},
+            {"id": "s2", "zone": "지구라트 야영지", "action": "중앙 관문 개방 · 과거 이동", "tag": ""},
+            {"id": "s3", "zone": "우트잘", "action": "바이퍼 나푸아치 처치", "tag": "★ 보스"},
+            {"id": "s4", "zone": "검은 방", "action": "도리아니 처치 · 액트 3 완료", "tag": "★ 보스"},
         ],
     },
     {
-        "keys": ("혼돈의 시련", "키메라", "침수된 도시"),
+        "quest_key": "a3_chaos_trial",
+        "keys": ("혼돈의 시련", "키메라"),
         "act": 3,
         "badge": "영구 보상 필수!",
         "category": "reward",
@@ -2346,19 +2439,31 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "키메라 습지 보스 '키메라 자이쿠아'를 처치해 새겨진 최후통첩을 얻습니다.",
             "혼돈의 사원에서 4방 시련을 완주하면 2차 전직(어센던시 포인트 +2)을 획득합니다.",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "키메라 습지", "action": "키메라 처치 · 새겨진 최후통첩 획득", "tag": ""},
+            {"id": "s2", "zone": "혼돈의 사원", "action": "제단에 최후통첩 삽입 · 입장", "tag": ""},
+            {"id": "s3", "zone": "혼돈의 사원", "action": "4방 시련 완주 · 2차 전직 (+2)", "tag": "★ 전직"},
+        ],
     },
     {
+        "quest_key": "a3_venom_draught",
         "keys": ("독의 대가", "세르비", "독의 지하실"),
         "act": 3,
         "badge": "영구 보상 필수!",
         "category": "reward",
-        "reward": "영구 물약 선택 (추천: 기절 한계치 +25% 또는 원소 상태 이상 한계치 +30% / 마나 재생 +25%)",
+        "reward": "영구 물약 선택 (추천: 기절 한계치 +25% 또는 마나 재생 +25%)",
         "steps": [
             "정글 유적에 있는 '독의 지하실'에서 시체로부터 독 약병을 회수해 마을 세르비에게 전달합니다.",
             "3가지 영구 버프 중 하나를 선택합니다(아이스샷 데드아이 추천: 기절 한계치 또는 마나 재생 +25%).",
         ],
+        "flow_steps": [
+            {"id": "s1", "zone": "정글 유적", "action": "독의 지하실 입구 탐색 · 진입", "tag": ""},
+            {"id": "s2", "zone": "독의 지하실", "action": "시신 탐색 · 독 약병 회수", "tag": ""},
+            {"id": "s3", "zone": "지구라트 야영지", "action": "세르비 보고 · 영구 물약 선택", "tag": "★ 보상"},
+        ],
     },
     {
+        "quest_key": "a3_sacrificial_heart",
         "keys": ("희생의 심장", "아고라트", "우트잘"),
         "act": 3,
         "badge": "영구 보상 필수!",
@@ -2368,16 +2473,10 @@ _QUEST_GUIDE_DB: List[Dict[str, Any]] = [
             "우트잘 또는 아고라트 사냥 중 드랍되는 '희생의 심장'을 줍습니다.",
             "아고라트 맵 중앙의 피의 제단에 심장을 놓고 단검으로 찌르면 영구 패시브 포인트 +2를 얻습니다.",
         ],
-    },
-    {
-        "keys": ("도리아니", "검은 방", "바이퍼 나푸아치"),
-        "act": 3,
-        "badge": "메인 필수",
-        "category": "main",
-        "reward": "액트 3 완료 · 상위 난이도/엔드게임 진입",
-        "steps": [
-            "우트잘에서 '바이퍼 나푸아치'를 처치한 뒤 아고라트 → 검은 방으로 진입합니다.",
-            "검은 방 최종 보스 '도리아니'를 처치하면 액트 3가 완료됩니다.",
+        "flow_steps": [
+            {"id": "s1", "zone": "우트잘 / 아고라트", "action": "사냥 드랍 · 희생의 심장 획득", "tag": ""},
+            {"id": "s2", "zone": "아고라트 중앙", "action": "피의 제단에 심장 배치 · 단검 클릭", "tag": ""},
+            {"id": "s3", "zone": "보상 획득", "action": "스킬의 서 사용 · 패시브 +2", "tag": "★ 보상"},
         ],
     },
 ]
@@ -2407,6 +2506,30 @@ _ACT_PERMANENT_REWARDS: Dict[int, List[Tuple[str, str, str]]] = {
 }
 
 
+def build_quest_mini_flow_steps(
+    title: str,
+    objective: str = "",
+    current_zone: str = "",
+    route_advice: Any = None,
+) -> List[Dict[str, str]]:
+    """사전에 없는 퀘스트도 [현재 구역 이동 -> 목표 대상 처치/획득 -> 마을 보고 완료] 3단계 미니 플로우를 자동 생성합니다."""
+    z_now = (current_zone or "").strip() or "현재 구역"
+    obj = (objective or "").strip()
+    t_clean = (title or "").strip() or "퀘스트 목표"
+    next_exit = str(getattr(route_advice, "next_exit_zone", "") or "").strip() if route_advice is not None else ""
+    g_target = str(getattr(route_advice, "goal_target", "") or "").strip() if route_advice is not None else ""
+
+    step1_zone = next_exit or z_now
+    step1_act = f"{next_exit} 입구로 이동" if next_exit else f"{z_now} 미탐색 안개 탐색"
+    step2_zone = g_target or t_clean
+    step2_act = obj if obj else f"{t_clean} 처치 · 획득"
+    return [
+        {"id": "s1", "zone": step1_zone, "action": step1_act, "tag": ""},
+        {"id": "s2", "zone": step2_zone, "action": step2_act, "tag": "핵심"},
+        {"id": "s3", "zone": "마을", "action": "NPC 보고 · 퀘스트 완료", "tag": "완료"},
+    ]
+
+
 def lookup_quest_guide(
     title: str,
     objective: str = "",
@@ -2421,13 +2544,18 @@ def lookup_quest_guide(
 
     for entry in _QUEST_GUIDE_DB:
         if any(k.lower() in haystack for k in entry["keys"]):
+            fsteps = [dict(fs) for fs in (entry.get("flow_steps") or [])]
+            if not fsteps:
+                fsteps = build_quest_mini_flow_steps(raw_title or entry["keys"][0], raw_obj, raw_zone, route_advice)
             return {
+                "quest_key": str(entry.get("quest_key") or entry["keys"][0]),
                 "title": raw_title or entry["keys"][0],
                 "objective": raw_obj,
                 "badge": entry["badge"],
                 "category": entry["category"],
                 "reward": entry["reward"],
                 "steps": list(entry["steps"]),
+                "flow_steps": fsteps,
                 "act": entry["act"],
             }
 
@@ -2454,15 +2582,296 @@ def lookup_quest_guide(
         steps.append(f"현재 위치({raw_zone})의 미탐색 안개 방향을 따라 퀘스트 지점을 찾으세요.")
 
     perm = str(getattr(route_advice, "permanent_reward", "") or "").strip() if route_advice is not None else ""
+    q_slug = re.sub(r"[^가-힣a-zA-Z0-9]+", "_", raw_title or raw_zone or "custom").strip("_") or "custom"
     return {
+        "quest_key": q_slug,
         "title": raw_title or (raw_zone or "현재 진행 퀘스트"),
         "objective": raw_obj,
         "badge": "영구 보상 필수!" if perm else "메인 필수",
         "category": "reward" if perm else "main",
         "reward": perm or "퀘스트 진행 보상",
         "steps": steps,
+        "flow_steps": build_quest_mini_flow_steps(raw_title, raw_obj, raw_zone, route_advice),
         "act": 1,
     }
+
+
+def compute_single_quest_flow_state(
+    steps: Sequence[Dict[str, str]],
+    current_zone: str = "",
+    objective: str = "",
+    completed_ids: Optional[Iterable[str]] = None,
+    quest_key: str = "",
+) -> List[Dict[str, Any]]:
+    """개별 퀘스트 단계별 상태(done / current / next / upcoming)를 계산합니다."""
+    done_set = {str(x) for x in (completed_ids or []) if str(x).strip()}
+    z_low = (current_zone or "").strip().lower()
+    o_low = (objective or "").strip().lower()
+    prefix = f"qstep:{quest_key}:" if quest_key else ""
+
+    def _is_done(sid: str) -> bool:
+        return (sid in done_set) or (bool(prefix) and (prefix + sid) in done_set)
+
+    # 현재 구역/목표와 가장 잘 일치하는 미완료 스텝 탐색
+    best_idx: Optional[int] = None
+    best_score = 0
+    for idx, st in enumerate(steps):
+        sid = str(st.get("id") or f"s{idx + 1}")
+        if _is_done(sid):
+            continue
+        zone_s = str(st.get("zone") or "").lower()
+        act_s = str(st.get("action") or "").lower()
+        score = 0
+        if z_low and (z_low in zone_s or any(tok in z_low for tok in re.findall(r"[가-힣a-z0-9]{2,}", zone_s))):
+            score += 3
+        if o_low:
+            for tok in re.findall(r"[가-힣a-z0-9]{2,}", f"{zone_s} {act_s}"):
+                if tok in o_low:
+                    score += 1
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    # 일치하는 스텝이 없으면 첫 미완료 스텝을 current로 지정
+    if best_idx is None:
+        for idx, st in enumerate(steps):
+            sid = str(st.get("id") or f"s{idx + 1}")
+            if not _is_done(sid):
+                best_idx = idx
+                break
+
+    # 다음 첫 미완료 스텝 (best_idx 이후)
+    next_idx: Optional[int] = None
+    if best_idx is not None:
+        for idx in range(best_idx + 1, len(steps)):
+            sid = str(steps[idx].get("id") or f"s{idx + 1}")
+            if not _is_done(sid):
+                next_idx = idx
+                break
+
+    out: List[Dict[str, Any]] = []
+    for idx, st in enumerate(steps):
+        sid = str(st.get("id") or f"s{idx + 1}")
+        if _is_done(sid):
+            status = "done"
+        elif best_idx is not None and idx < best_idx:
+            status = "done"
+        elif idx == best_idx:
+            status = "current"
+        elif idx == next_idx:
+            status = "next"
+        else:
+            status = "upcoming"
+        out.append(
+            {
+                "id": sid,
+                "full_key": f"{prefix}{sid}" if prefix else sid,
+                "zone": str(st.get("zone") or ""),
+                "action": str(st.get("action") or ""),
+                "tag": str(st.get("tag") or ""),
+                "status": status,
+            }
+        )
+    return out
+
+
+class _QuestMiniFlowWidget(QtWidgets.QWidget):
+    """개별 퀘스트 카드 내부에 3~5단계 이동·처치·획득·보고 흐름을 그리는 QPainter 미니 플로우 위젯."""
+
+    step_toggled = QtCore.Signal(str, bool)
+
+    def __init__(
+        self,
+        quest_key: str,
+        steps_state: Sequence[Dict[str, Any]],
+        completed_steps: Optional[Iterable[str]] = None,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.quest_key = str(quest_key or "quest")
+        self.steps_state: List[Dict[str, Any]] = [dict(s) for s in steps_state]
+        self._completed_steps: Set[str] = {str(x) for x in (completed_steps or []) if str(x).strip()}
+        self._node_rects: Dict[str, QtCore.QRectF] = {}
+        self._hovered_id: Optional[str] = None
+        self.setMinimumHeight(98)
+        self.setMaximumHeight(112)
+        self.setMouseTracking(True)
+
+    def step_full_key(self, idx: int) -> str:
+        st = self.steps_state[idx]
+        return str(st.get("full_key") or f"qstep:{self.quest_key}:{st['id']}")
+
+    def toggle_step(self, step_id: str) -> None:
+        st = next((s for s in self.steps_state if s["id"] == step_id or s.get("full_key") == step_id), None)
+        if st is None:
+            return
+        full_key = str(st.get("full_key") or f"qstep:{self.quest_key}:{st['id']}")
+        now_done = full_key not in self._completed_steps
+        if now_done:
+            self._completed_steps.add(full_key)
+        else:
+            self._completed_steps.discard(full_key)
+        self.step_toggled.emit(full_key, now_done)
+        self.update()
+
+    def _compute_rects(self) -> Dict[str, QtCore.QRectF]:
+        n = max(1, len(self.steps_state))
+        w = max(380.0, float(self.width() or 560))
+        h = max(92.0, float(self.height() or 98))
+        pad_x, pad_y = 10.0, 10.0
+        gap_x = 22.0
+        box_w = max(78.0, (w - pad_x * 2.0 - gap_x * (n - 1)) / float(n))
+        box_h = max(72.0, h - pad_y * 2.0)
+        rects: Dict[str, QtCore.QRectF] = {}
+        for idx, st in enumerate(self.steps_state):
+            rx = pad_x + idx * (box_w + gap_x)
+            rects[st["id"]] = QtCore.QRectF(rx, pad_y, box_w, box_h)
+        return rects
+
+    def _hit_test(self, pos: QtCore.QPointF) -> Optional[str]:
+        for sid, r in self._node_rects.items():
+            if r.contains(pos):
+                return sid
+        return None
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        hit = self._hit_test(event.position())
+        if hit != self._hovered_id:
+            self._hovered_id = hit
+            self.setCursor(
+                QtCore.Qt.CursorShape.PointingHandCursor
+                if hit is not None
+                else QtCore.Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+        if hit is not None:
+            st = next((s for s in self.steps_state if s["id"] == hit), None)
+            if st is not None:
+                tag_part = f" [{st['tag']}]" if st.get("tag") else ""
+                tip = f"{st['zone']}{tag_part}\n▶ {st['action']}\n(좌클릭으로 완료/미완료 토글)"
+                QtWidgets.QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            hit = self._hit_test(event.position())
+            if hit is not None:
+                self.toggle_step(hit)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        rect = self.rect()
+        painter.setPen(QtGui.QPen(QtGui.QColor("#1F3147"), 1.0))
+        painter.setBrush(QtGui.QColor("#0B121D"))
+        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 7, 7)
+
+        if not self.steps_state:
+            return
+        self._node_rects = self._compute_rects()
+
+        # 1) 단계 간 화살표
+        for idx in range(len(self.steps_state) - 1):
+            su = self.steps_state[idx]
+            sv = self.steps_state[idx + 1]
+            ru = self._node_rects.get(su["id"])
+            rv = self._node_rects.get(sv["id"])
+            if ru is None or rv is None:
+                continue
+            if su["status"] == "current" and sv["status"] == "next":
+                pen = QtGui.QPen(QtGui.QColor("#38BDF8"), 2.8)
+                acol = QtGui.QColor("#38BDF8")
+            elif su["status"] == "done" and sv["status"] in ("done", "current", "next"):
+                pen = QtGui.QPen(QtGui.QColor("#22C55E"), 2.0)
+                acol = QtGui.QColor("#22C55E")
+            else:
+                pen = QtGui.QPen(QtGui.QColor("#334155"), 1.5)
+                acol = QtGui.QColor("#475569")
+            painter.setPen(pen)
+            p1 = QtCore.QPointF(ru.right() + 2.0, ru.center().y())
+            p2 = QtCore.QPointF(rv.left() - 2.0, rv.center().y())
+            painter.drawLine(p1, p2)
+            tri = QtGui.QPolygonF(
+                [
+                    p2,
+                    QtCore.QPointF(p2.x() - 7.0, p2.y() - 4.5),
+                    QtCore.QPointF(p2.x() - 7.0, p2.y() + 4.5),
+                ]
+            )
+            painter.setBrush(acol)
+            painter.drawPolygon(tri)
+
+        # 2) 단계 노드 박스 (상단: 구역명 / 하단: 행동)
+        for st in self.steps_state:
+            r = self._node_rects.get(st["id"])
+            if r is None:
+                continue
+            status = st["status"]
+            is_hov = st["id"] == self._hovered_id
+            if status == "current":
+                bg = QtGui.QColor("#26200D")
+                border = QtGui.QColor("#FACC15")
+                bw = 2.4
+                icon = "📍"
+                z_col = QtGui.QColor("#FEF08A")
+            elif status == "next":
+                bg = QtGui.QColor("#0E2538")
+                border = QtGui.QColor("#38BDF8")
+                bw = 2.4
+                icon = "▶"
+                z_col = QtGui.QColor("#BAE6FD")
+            elif status == "done":
+                bg = QtGui.QColor("#0F291E")
+                border = QtGui.QColor("#22C55E")
+                bw = 1.8
+                icon = "✅"
+                z_col = QtGui.QColor("#86EFAC")
+            else:
+                bg = QtGui.QColor("#111927")
+                border = QtGui.QColor("#334155")
+                bw = 1.2
+                icon = "○"
+                z_col = QtGui.QColor("#CBD5E1")
+
+            if is_hov:
+                border = border.lighter(120)
+                bw = max(bw, 2.2)
+
+            painter.setPen(QtGui.QPen(border, bw))
+            painter.setBrush(bg)
+            painter.drawRoundedRect(r, 7, 7)
+
+            # 상단: 상태 아이콘 + 구역명
+            top_r = QtCore.QRectF(r.left() + 6, r.top() + 5, r.width() - 12, 22)
+            f_zone = QtGui.QFont(self.font())
+            f_zone.setPointSize(9)
+            f_zone.setBold(True)
+            painter.setFont(f_zone)
+            painter.setPen(z_col)
+            zone_label = f"{icon} {st['zone']}"
+            fm_z = QtGui.QFontMetrics(f_zone)
+            elided_z = fm_z.elidedText(zone_label, QtCore.Qt.TextElideMode.ElideRight, int(top_r.width()))
+            painter.drawText(top_r, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter, elided_z)
+
+            # 하단: 구체적 행동 2줄
+            act_r = QtCore.QRectF(r.left() + 6, r.top() + 27, r.width() - 12, r.height() - 32)
+            f_act = QtGui.QFont(self.font())
+            f_act.setPointSize(8)
+            f_act.setBold(False)
+            painter.setFont(f_act)
+            tag_s = st.get("tag") or ""
+            act_col = QtGui.QColor("#FDE68A") if "★" in tag_s else QtGui.QColor("#E2E8F0")
+            painter.setPen(act_col)
+            body_txt = f"{tag_s} · {st['action']}" if ("★" in tag_s and "★" not in st["action"]) else st["action"]
+            painter.drawText(
+                act_r,
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.TextFlag.TextWordWrap,
+                body_txt,
+            )
 
 
 _ACT_QUEST_FLOW_GRAPHS: Dict[int, Dict[str, Any]] = {
@@ -3160,6 +3569,7 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
         self._manual_act_override: bool = False
         self._route_advice: Any = None
         self.quest_cards: List[QtWidgets.QFrame] = []
+        self.quest_mini_flows: List[_QuestMiniFlowWidget] = []
         self.reward_checkboxes: Dict[str, QtWidgets.QCheckBox] = {}
         self.act_flow_buttons: Dict[int, QtWidgets.QPushButton] = {}
 
@@ -3281,6 +3691,7 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
         if callable(self._on_step_toggled):
             self._on_step_toggled(step_id, checked)
         self._refresh_flow_graph()
+        self._rebuild_quest_cards()
 
     def _refresh_flow_graph(self) -> None:
         act_use = self._view_act if self._view_act in (1, 2, 3) else self._current_act
@@ -3374,6 +3785,7 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
     def _rebuild_quest_cards(self) -> None:
         self._clear_layout(self._cards_box)
         self.quest_cards.clear()
+        self.quest_mini_flows.clear()
 
         if not self._active_quests:
             empty_card = QtWidgets.QFrame()
@@ -3438,14 +3850,29 @@ class InAppQuestGuideWidget(QtWidgets.QWidget):
                 lbl_obj.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: bold; border: none;")
                 c_lay.addWidget(lbl_obj)
 
-            for step in guide["steps"]:
-                lbl_step = QtWidgets.QLabel(f"• {step}")
-                lbl_step.setWordWrap(True)
-                lbl_step.setStyleSheet("color: #E2E8F0; font-size: 12px; border: none;")
-                c_lay.addWidget(lbl_step)
+            # 개별 퀘스트 단계별 미니 플로우 그래프 (노드 좌클릭 = 완료 토글)
+            fsteps = guide.get("flow_steps") or build_quest_mini_flow_steps(
+                q_title, q_obj, self._current_zone, self._route_advice
+            )
+            q_key = str(guide.get("quest_key") or q_title or "quest")
+            steps_state = compute_single_quest_flow_state(
+                fsteps,
+                current_zone=self._current_zone,
+                objective=q_obj,
+                completed_ids=self._completed_steps,
+                quest_key=q_key,
+            )
+            mini_flow = _QuestMiniFlowWidget(
+                quest_key=q_key,
+                steps_state=steps_state,
+                completed_steps=self._completed_steps,
+            )
+            mini_flow.step_toggled.connect(self._handle_flow_step_toggled)
+            c_lay.addWidget(mini_flow)
+            self.quest_mini_flows.append(mini_flow)
 
             if guide.get("reward"):
-                lbl_rew = QtWidgets.QLabel(f"🎁 보상: {guide['reward']}")
+                lbl_rew = QtWidgets.QLabel(f"🎁 보상 · 팁: {guide['reward']}")
                 lbl_rew.setWordWrap(True)
                 lbl_rew.setStyleSheet("color: #6EE7B7; font-size: 11px; font-weight: bold; border: none;")
                 c_lay.addWidget(lbl_rew)

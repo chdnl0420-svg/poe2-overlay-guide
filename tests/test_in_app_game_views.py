@@ -966,6 +966,74 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_individual_quest_cards_render_mini_flow_graph_and_toggle_steps(self) -> None:
+        """개별 활성 퀘스트 카드마다 단계별 미니 플로우 그래프(_QuestMiniFlowWidget)가 그려지고, 노드 토글 시 다음 단계 갱신·영구 저장되어야 함."""
+        from in_app_game_views import (
+            _QuestMiniFlowWidget,
+            build_quest_mini_flow_steps,
+            compute_single_quest_flow_state,
+            lookup_quest_guide,
+        )
+        from overlay_ui import Poe2OverlayWindow
+
+        # 1) 유골의 등두 찾기 -> 4단계 flow_steps (모드룬 채석장 -> 광산 / 유골의 등두 획득)
+        g_horn = lookup_quest_guide("유골의 등두 찾기", "", "아르듀라 카라반")
+        fsteps = g_horn.get("flow_steps") or []
+        self.assertEqual(len(fsteps), 4)
+        joined_zones = " ".join(s["zone"] for s in fsteps)
+        joined_actions = " ".join(s["action"] for s in fsteps)
+        self.assertIn("모드룬 채석장", joined_zones)
+        self.assertIn("유골의 등두 획득", joined_actions)
+
+        # 2) 미등록 퀘스트 폴백 3단계 자동 생성
+        fb_steps = build_quest_mini_flow_steps("미지의 유적", "어두운 숲에서 고대 석판 회수", "어두운 숲")
+        self.assertEqual(len(fb_steps), 3)
+
+        # 3) compute_single_quest_flow_state 상태 계산 검증
+        st0 = compute_single_quest_flow_state(fsteps, "아르듀라 카라반", "", set())
+        self.assertEqual(st0[0]["status"], "current")
+        self.assertEqual(st0[1]["status"], "next")
+
+        # 4) 앱 연동: 유골의 등두 찾기 & 고대의 맹세 카드마다 _QuestMiniFlowWidget 생성 + 토글 시 user_state 저장
+        saved_calls = []
+        with (
+            patch("overlay_ui.load_user_state", return_value={"completed_quest_steps": []}),
+            patch("overlay_ui.save_user_state", side_effect=lambda st: saved_calls.append(dict(st))),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                win.current_zone_name = "아르듀라 카라반"
+                win._on_active_quests_changed(
+                    [
+                        {"title": "유골의 등두 찾기", "objective": "모드룬 광산 탐색"},
+                        {"title": "고대의 맹세", "objective": "유물의 용도 알아내기"},
+                    ]
+                )
+                qg = win.in_app_quest_guide
+                self.assertEqual(len(qg.quest_cards), 2)
+                self.assertEqual(len(qg.quest_mini_flows), 2)
+                self.assertTrue(all(isinstance(mf, _QuestMiniFlowWidget) for mf in qg.quest_mini_flows))
+
+                # 첫 번째 퀘스트(유골의 등두 찾기) 1단계 토글 -> 완료 저장 및 다음 단계 갱신
+                mf0 = qg.quest_mini_flows[0]
+                first_step_key = mf0.step_full_key(0)
+                mf0.toggle_step(mf0.steps_state[0]["id"])
+                self._app.processEvents()
+
+                self.assertIn(first_step_key, win.user_state.get("completed_quest_steps", []))
+                self.assertTrue(saved_calls)
+                # 재빌드된 첫 번째 미니 플로우에서 0번 완료(done) 검증
+                mf0_after = qg.quest_mini_flows[0]
+                self.assertEqual(mf0_after.steps_state[0]["status"], "done")
+                self.assertIn(mf0_after.steps_state[1]["status"], ("current", "next"))
+                # 페인트 스모크
+                mf0_after.resize(620, 104)
+                mf0_after.grab()
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
