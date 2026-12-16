@@ -547,6 +547,11 @@ class MinimapStitcher:
         self.trail: List[Tuple[float, float]] = []
         self.portals: List[Tuple[float, float]] = []
         self._portal_candidates: List[Tuple[float, float, int]] = []
+        self.landmarks: List[Tuple[float, float]] = []
+        self._subfloors: Dict[int, Dict[str, Any]] = {}
+        self.subfloor_index: int = 0
+        self._vel_x: float = 0.0
+        self._vel_y: float = 0.0
         self.zone_name: str = ""
         self.instance_key: str = ""
         self._prev_f32: Optional[np.ndarray] = None
@@ -556,16 +561,51 @@ class MinimapStitcher:
         self.last_tab_recalibrated_ts: float = 0.0
         self._hann_cache: dict[Tuple[int, int], np.ndarray] = {}
         self._mode_scale: Dict[bool, float] = {True: 1.0, False: 1.0}
+        self._tab_scale_learned: bool = False
         self._target_dir: str = "NONE"
         self._target_conf: float = 0.0
         self._target_world_pos: Optional[Tuple[float, float]] = None
 
+        self._load_persisted_tab_scale()
         # 시작 시 마지막 활성 인스턴스 지도 자동 복원 (cache_dir 우선, 없으면 persist_path)
         restored = False
         if self.cache_dir is not None:
             restored = self._restore_last_active_instance()
         if not restored and self.persist_path is not None and self.persist_path.is_file():
             self.load_state()
+
+    def _tab_scale_meta_path(self) -> Optional[Path]:
+        if self.cache_dir is not None:
+            return self.cache_dir / "_tab_scale.json"
+        if self.persist_path is not None:
+            return self.persist_path.parent / "_tab_scale.json"
+        return None
+
+    def _load_persisted_tab_scale(self) -> None:
+        fp = self._tab_scale_meta_path()
+        if fp is None or not fp.is_file():
+            return
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            sc = float(data.get("tab_scale", 1.0))
+            if 0.5 <= sc <= 2.0:
+                self._mode_scale[True] = sc
+                self._tab_scale_learned = bool(data.get("learned", True))
+        except Exception:
+            pass
+
+    def _save_persisted_tab_scale(self) -> None:
+        fp = self._tab_scale_meta_path()
+        if fp is None:
+            return
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(
+                json.dumps({"tab_scale": float(self._mode_scale.get(True, 1.0)), "learned": True}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     def _instance_file(self, instance_key: str) -> Optional[Path]:
         if self.cache_dir is None:
@@ -844,15 +884,158 @@ class MinimapStitcher:
         self.trail.clear()
         self.portals.clear()
         self._portal_candidates.clear()
+        self.landmarks.clear()
+        self._subfloors.clear()
+        self.subfloor_index = 0
+        self._vel_x = 0.0
+        self._vel_y = 0.0
         self.zone_name = (zone_name or "").strip()
         self._prev_f32 = None
         self._prev_is_tab = None
         self._lost_streak = 0
         self.needs_tab_recalibration = False
-        self._mode_scale = {True: 1.0, False: 1.0}
+        saved_tab_sc = float(self._mode_scale.get(True, 1.0)) if self._tab_scale_learned else 1.0
+        self._mode_scale = {True: saved_tab_sc, False: 1.0}
         self._target_dir = "NONE"
         self._target_conf = 0.0
         self._target_world_pos = None
+
+    def _snapshot_current_floor(self) -> Dict[str, Any]:
+        """현재 층의 도화지·모자이크·위치·발자취·포털·랜드마크 스냅샷을 복사해 반환합니다."""
+        return {
+            "wall_canvas": self.wall_canvas.copy(),
+            "fog_canvas": self.fog_canvas.copy(),
+            "canvas": self.canvas.copy(),
+            "_conf": self._conf.copy(),
+            "_fog_conf": self._fog_conf.copy(),
+            "mosaic_bgr": self.mosaic_bgr.copy(),
+            "mosaic_priority": self.mosaic_priority.copy(),
+            "visited_mask": self.visited_mask.copy(),
+            "pos_x": float(self.pos_x),
+            "pos_y": float(self.pos_y),
+            "start_x": float(self.start_x),
+            "start_y": float(self.start_y),
+            "_start_recorded": bool(self._start_recorded),
+            "player_offset_x": float(self.player_offset_x),
+            "player_offset_y": float(self.player_offset_y),
+            "trail": list(self.trail),
+            "portals": list(self.portals),
+            "landmarks": list(self.landmarks),
+            "_target_dir": str(self._target_dir),
+            "_target_conf": float(self._target_conf),
+            "_target_world_pos": self._target_world_pos,
+        }
+
+    def _restore_floor_snapshot(self, snap: Dict[str, Any]) -> None:
+        """백업된 층 스냅샷을 현재 활성 도화지로 복원합니다."""
+        self.wall_canvas = snap["wall_canvas"].copy()
+        self.fog_canvas = snap["fog_canvas"].copy()
+        self.canvas = snap["canvas"].copy()
+        self._conf = snap["_conf"].copy()
+        self._fog_conf = snap["_fog_conf"].copy()
+        self.mosaic_bgr = snap["mosaic_bgr"].copy()
+        self.mosaic_priority = snap["mosaic_priority"].copy()
+        self.visited_mask = snap["visited_mask"].copy()
+        self.pos_x = float(snap["pos_x"])
+        self.pos_y = float(snap["pos_y"])
+        self.start_x = float(snap["start_x"])
+        self.start_y = float(snap["start_y"])
+        self._start_recorded = bool(snap["_start_recorded"])
+        self.player_offset_x = float(snap["player_offset_x"])
+        self.player_offset_y = float(snap["player_offset_y"])
+        self.trail = list(snap["trail"])
+        self.portals = list(snap["portals"])
+        self.landmarks = list(snap.get("landmarks", []))
+        self._target_dir = str(snap.get("_target_dir", "NONE"))
+        self._target_conf = float(snap.get("_target_conf", 0.0))
+        self._target_world_pos = snap.get("_target_world_pos")
+        self._vel_x = 0.0
+        self._vel_y = 0.0
+
+    def _clear_current_floor_canvas(self) -> None:
+        """_subfloors 백업은 보존한 채 현재 층의 도화지만 새 층용으로 깨끗하게 초기화합니다."""
+        self.wall_canvas.fill(0)
+        self.fog_canvas.fill(0)
+        self.canvas.fill(0)
+        self._conf.fill(0.0)
+        self._fog_conf.fill(0.0)
+        self.mosaic_bgr.fill(0)
+        self.mosaic_priority.fill(0)
+        self.visited_mask.fill(0)
+        self.pos_x = self.canvas_size * 0.5
+        self.pos_y = self.canvas_size * 0.5
+        self.start_x = self.canvas_size * 0.5
+        self.start_y = self.canvas_size * 0.5
+        self._start_recorded = False
+        self.player_offset_x = 0.0
+        self.player_offset_y = 0.0
+        self.trail.clear()
+        self.portals.clear()
+        self._portal_candidates.clear()
+        self.landmarks.clear()
+        self._vel_x = 0.0
+        self._vel_y = 0.0
+        self._target_dir = "NONE"
+        self._target_conf = 0.0
+        self._target_world_pos = None
+
+    def _relocalize_on_subfloor(
+        self,
+        mask: np.ndarray,
+        min_score: float = 0.42,
+    ) -> Optional[Tuple[int, float, float]]:
+        """백업된 다른 층(_subfloors) 도화지들 중 현재 미니맵과 일치하는 기존 층을 탐색합니다."""
+        if not self._subfloors or int((mask > 0).sum()) < 40:
+            return None
+        mh, mw = mask.shape[:2]
+        ds = 4
+        mask_blur = cv2.GaussianBlur(mask, (5, 5), 0)
+        mask_ds = cv2.resize(
+            mask_blur,
+            (max(8, mw // ds), max(8, mh // ds)),
+            interpolation=cv2.INTER_AREA,
+        )
+        if float(mask_ds.std()) < 1e-3:
+            return None
+
+        best_val = float(min_score)
+        best_hit: Optional[Tuple[int, float, float]] = None
+        margin = 64.0
+        for fidx, snap in self._subfloors.items():
+            if fidx == self.subfloor_index:
+                continue
+            f_canvas = snap.get("canvas")
+            if f_canvas is None:
+                continue
+            ys, xs = np.where(f_canvas > 0)
+            if len(xs) < 150:
+                continue
+            pad = max(mh, mw) // 2 + 16
+            x0 = max(0, int(xs.min()) - pad)
+            x1 = min(self.canvas_size, int(xs.max()) + pad)
+            y0 = max(0, int(ys.min()) - pad)
+            y1 = min(self.canvas_size, int(ys.max()) + pad)
+            roi = f_canvas[y0:y1, x0:x1]
+            if roi.shape[0] < mh or roi.shape[1] < mw:
+                continue
+            roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
+            roi_ds = cv2.resize(
+                roi_blur,
+                (max(16, roi.shape[1] // ds), max(16, roi.shape[0] // ds)),
+                interpolation=cv2.INTER_AREA,
+            )
+            if roi_ds.shape[0] < mask_ds.shape[0] or roi_ds.shape[1] < mask_ds.shape[1]:
+                continue
+            if float(roi_ds.std()) < 1e-3:
+                continue
+            res = cv2.matchTemplate(roi_ds, mask_ds, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if float(max_val) >= best_val:
+                best_val = float(max_val)
+                ex = max(margin, min(self.canvas_size - margin, float(x0 + max_loc[0] * ds + mw * 0.5)))
+                ey = max(margin, min(self.canvas_size - margin, float(y0 + max_loc[1] * ds + mh * 0.5)))
+                best_hit = (int(fidx), ex, ey)
+        return best_hit
 
     def switch_instance(self, zone_name: str, instance_key: str) -> bool:
         """인스턴스(area + seed) 전환 시 이전 지도를 저장하고, 재입장이면 복원·새 시드면 초기화합니다.
@@ -1552,6 +1735,8 @@ class MinimapStitcher:
             "target_dir": self._target_dir,
             "target_conf": self._target_conf,
             "needs_tab_recalibration": bool(self.needs_tab_recalibration),
+            "subfloor_index": int(self.subfloor_index),
+            "subfloor_count": max(1, len(self._subfloors) + (0 if self.subfloor_index in self._subfloors else 1)),
         }
 
     def _record_portals_from_frame(
@@ -1829,6 +2014,53 @@ class MinimapStitcher:
         new_y = float(round(max(margin, min(self.canvas_size - margin, coarse_y + corr_dy))))
         return (new_x, new_y, float(score))
 
+    def _is_velocity_jump_rejected(self, cand_dx: float, cand_dy: float, score: float) -> bool:
+        """직전 이동 속도가 뚜렷한데(|v|>=4) 정반대 방향으로 18px 이상 크게 점프하는 저신뢰 매칭(score<0.55)을 튐으로 기각합니다."""
+        speed = math.hypot(self._vel_x, self._vel_y)
+        if speed < 4.0 or float(score) >= 0.55:
+            return False
+        step = math.hypot(cand_dx, cand_dy)
+        if step < 18.0:
+            return False
+        dot = float(cand_dx) * float(self._vel_x) + float(cand_dy) * float(self._vel_y)
+        return dot < 0.0
+
+    def _score_at_exact_pos(self, wall_mask: np.ndarray, cx: float, cy: float) -> float:
+        """현재 (cx, cy)에서 0px 이동 시 기존 도화지(self.canvas>0)와의 벽 겹침 비율 점수를 계산합니다."""
+        mh, mw = wall_mask.shape[:2]
+        tpl_bin = wall_mask > 0
+        tpl_px = int(tpl_bin.sum())
+        if tpl_px < 20:
+            return 0.0
+        icx, icy = int(round(cx)), int(round(cy))
+        x0, y0 = icx - mw // 2, icy - mh // 2
+        x1, y1 = x0 + mw, y0 + mh
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(self.canvas_size, x1), min(self.canvas_size, y1)
+        if sx1 <= sx0 or sy1 <= sy0:
+            return 0.0
+        ref_patch = np.zeros((mh, mw), dtype=bool)
+        ref_patch[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = self.canvas[sy0:sy1, sx0:sx1] > 0
+        ref_px = int(ref_patch.sum())
+        if ref_px < 20:
+            return 0.0
+        # 1px 미세 흔들림 허용(3x3 팽창된 기존 도화지 기준 겹침률)으로 맵 가장자리 카메라 0px 잠금 안정성 확보
+        ref_dil = cv2.dilate(ref_patch.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+        overlap = int((ref_dil & tpl_bin).sum())
+        return float(overlap) / float(max(1, min(ref_px, tpl_px)))
+
+    def _update_landmarks(self) -> None:
+        """현재 층의 포털·주황 문 좌표를 랜드마크 고정 핀(Anchor) 목록으로 동기화합니다."""
+        pts: List[Tuple[float, float]] = list(self.portals)
+        try:
+            for dcx, dcy, _b, _dist, _near in self.detect_orange_doors_on_mosaic():
+                if not any(math.hypot(dcx - lx, dcy - ly) <= 28.0 for lx, ly in pts):
+                    pts.append((float(dcx), float(dcy)))
+        except Exception:
+            pass
+        if pts:
+            self.landmarks = pts[:32]
+
     def _paste_mask_at(
         self,
         mask: np.ndarray,
@@ -2064,9 +2296,25 @@ class MinimapStitcher:
         if float(max_val) < float(min_score):
             return None
 
+        # 동점/유사 복도 후보가 있을 때 층별 랜드마크(주황 문·포털) 인접 후보에 +0.08 보너스 부여
+        best_loc = max_loc
+        anchor_pts = self.landmarks or self.portals
+        if anchor_pts:
+            ys_c, xs_c = np.where(res >= float(max_val) - 0.06)
+            best_bonus_score = float(max_val)
+            for ry_c, rx_c in zip(ys_c, xs_c):
+                cand_x = float(x0 + int(rx_c) * ds + mw * 0.5)
+                cand_y = float(y0 + int(ry_c) * ds + mh * 0.5)
+                s = float(res[int(ry_c), int(rx_c)])
+                if any(math.hypot(cand_x - lx, cand_y - ly) <= 180.0 for lx, ly in anchor_pts):
+                    s += 0.08
+                if s > best_bonus_score:
+                    best_bonus_score = s
+                    best_loc = (int(rx_c), int(ry_c))
+
         margin = 64.0
-        est_x = max(margin, min(self.canvas_size - margin, float(x0 + max_loc[0] * ds + mw * 0.5)))
-        est_y = max(margin, min(self.canvas_size - margin, float(y0 + max_loc[1] * ds + mh * 0.5)))
+        est_x = max(margin, min(self.canvas_size - margin, float(x0 + best_loc[0] * ds + mw * 0.5)))
+        est_y = max(margin, min(self.canvas_size - margin, float(y0 + best_loc[1] * ds + mh * 0.5)))
         corr_dx, corr_dy, _ = self._align_to_canvas(
             mask, est_x, est_y, cur_corr_f32=curr_f32, corr_scale=corr_scale
         )
@@ -2113,7 +2361,15 @@ class MinimapStitcher:
 
         best_score = -1.0
         best_shift = (0.0, 0.0)
-        for sc in (0.75, 0.90, 1.0, 1.15, 1.35):
+        best_sc = float(self._mode_scale.get(True, 1.0))
+        # 학습된 Tab 비율을 1순위(단독 우선)로 시도해 0.1초 만에 즉시 0px 재정렬
+        learned_sc = float(self._mode_scale.get(True, 1.0))
+        scale_candidates: List[float] = [learned_sc] if self._tab_scale_learned else []
+        for sc in (1.0, 0.90, 1.15, 0.75, 1.35):
+            if not any(abs(sc - prev) < 0.03 for prev in scale_candidates):
+                scale_candidates.append(sc)
+
+        for idx_sc, sc in enumerate(scale_candidates):
             cand = self._scale_mask_centered(tab_mask, sc) if abs(sc - 1.0) >= 0.02 else tab_mask
             cand_blur = cv2.GaussianBlur(cand, (5, 5), 0)
             cand_ds = cv2.resize(
@@ -2133,9 +2389,19 @@ class MinimapStitcher:
                 shift_x = float(max_loc[0] * ds - search_r)
                 shift_y = float(max_loc[1] * ds - search_r)
                 best_shift = (shift_x, shift_y)
+                best_sc = float(sc)
+            # 학습된 1순위 스케일이 충분히 일치하면 즉시 조기 종료
+            if self._tab_scale_learned and idx_sc == 0 and val >= 0.45:
+                break
 
         if best_score < 0.28:
             return (0.0, 0.0)
+
+        self._mode_scale[True] = float(best_sc)
+        self._tab_scale_learned = True
+        self._save_persisted_tab_scale()
+        self._vel_x = 0.0
+        self._vel_y = 0.0
 
         shift_x, shift_y = best_shift
         margin = 64.0
@@ -2234,18 +2500,54 @@ class MinimapStitcher:
             self._maybe_auto_save()
             return (0.0, 0.0)
 
-        # 1순위 (코너 미니맵): 일반 보행(±28px) 우선 정밀 잠금 -> 실패 시 빠른 이동기/탈출 사격(±64px) 확장!
+        # 1순위 (코너 미니맵): (a) 맵 가장자리 카메라 0px 잠금 -> (b) 관성 예측(±18px) -> ±36px -> ±64px 정밀 잠금!
         if not is_tab:
             loc_mask = wall_mask if int((wall_mask > 0).sum()) >= 25 else mask
-            loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=28)
+            loc: Optional[Tuple[float, float, float]] = None
+
+            # (a) 맵 가장자리(주황 ×가 중심에서 >4px 벗어남): 카메라가 고정된 상태이므로 0px 겹침이 충분하면 카메라 흔들림 0px 잠금!
+            if math.hypot(self.player_offset_x, self.player_offset_y) > 4.0:
+                edge_score = self._score_at_exact_pos(loc_mask, self.pos_x, self.pos_y)
+                if edge_score >= 0.45:
+                    loc = (float(self.pos_x), float(self.pos_y), float(edge_score))
+
+            # (b) 이동 속도·방향 관성 예측(±18px) -> ±36px -> ±64px 순차 탐색 + 정반대 저신뢰 튐 기각
+            # 좁은 반경에서 고신뢰(>=0.55)로 잠기면 즉시 채택하고, 저신뢰(<0.55)이면 넓은 반경(대시/탈출사격)과 점수 비교!
             if loc is None:
-                loc = self._localize_near_pos(loc_mask, self.pos_x, self.pos_y, search_r=64)
+                pred_x = self.pos_x + self._vel_x
+                pred_y = self.pos_y + self._vel_y
+                best_cand: Optional[Tuple[float, float, float]] = None
+                for est_xy, sr, early_accept in (
+                    ((pred_x, pred_y), 18, 0.55),
+                    ((self.pos_x, self.pos_y), 36, 0.62),
+                    ((self.pos_x, self.pos_y), 64, 0.0),
+                ):
+                    cand = self._localize_near_pos(loc_mask, est_xy[0], est_xy[1], search_r=sr)
+                    if cand is None:
+                        continue
+                    cdx = cand[0] - self.pos_x
+                    cdy = cand[1] - self.pos_y
+                    if self._is_velocity_jump_rejected(cdx, cdy, cand[2]):
+                        continue
+                    if best_cand is None or cand[2] >= best_cand[2] + 0.08:
+                        best_cand = cand
+                    if early_accept > 0.0 and best_cand[2] >= early_accept:
+                        break
+                loc = best_cand
+
             if loc is not None:
                 new_x, new_y, _score = loc
                 actual_dx = new_x - self.pos_x
                 actual_dy = new_y - self.pos_y
                 self.pos_x = new_x
                 self.pos_y = new_y
+                # 관성 속도 EMA 갱신
+                if math.hypot(actual_dx, actual_dy) >= 0.5:
+                    self._vel_x = 0.5 * self._vel_x + 0.5 * actual_dx
+                    self._vel_y = 0.5 * self._vel_y + 0.5 * actual_dy
+                else:
+                    self._vel_x *= 0.3
+                    self._vel_y *= 0.3
                 self._lost_streak = 0
                 self.needs_tab_recalibration = False
                 self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, clean_double_lines=False)
@@ -2253,6 +2555,7 @@ class MinimapStitcher:
                 if can_paste_corner_mosaic:
                     self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                 self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                self._update_landmarks()
                 px_w, py_w = self.get_player_world_pos()
                 if math.hypot(actual_dx, actual_dy) >= 0.5:
                     self.trail.append((px_w, py_w))
@@ -2282,29 +2585,54 @@ class MinimapStitcher:
                 self._lost_streak += 1
                 if self._lost_streak >= 3:
                     self.needs_tab_recalibration = True
-                if (not is_tab) and self._lost_streak >= 20 and int((wall_mask > 0).sum()) >= 400:
-                    reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
-                    if reloc is None:
-                        # 20프레임(약 6초) 이상 Tab 보정 없이 완전 위치 상실 -> 최후 안전망으로 새 방 자동 리셋·재앵커!
-                        keep_zone = self.zone_name
-                        keep_inst = self.instance_key
-                        self.reset(keep_zone)
-                        self.instance_key = keep_inst
-                        self._prev_f32 = curr_f32
-                        self._prev_is_tab = is_tab
+                # 다층(계단·별도 공간) 자동 감지: 4프레임 이상 위치 상실 + 벽 픽셀 >= 250
+                if (not is_tab) and self._lost_streak >= 4 and int((wall_mask > 0).sum()) >= 250:
+                    # 1) 먼저 백업된 다른 층(_subfloors) 중에서 일치하는 기존 층(예: 계단 타고 1층 복귀) 탐색
+                    sub_hit = self._relocalize_on_subfloor(mask, min_score=0.42)
+                    if sub_hit is not None:
+                        target_floor, sx_est, sy_est = sub_hit
+                        self._subfloors[self.subfloor_index] = self._snapshot_current_floor()
+                        self._restore_floor_snapshot(self._subfloors.pop(target_floor))
+                        self.subfloor_index = int(target_floor)
+                        corr_dx, corr_dy, _ = self._align_to_canvas(mask, sx_est, sy_est)
+                        margin = 64.0
+                        self.pos_x = max(margin, min(self.canvas_size - margin, sx_est + corr_dx))
+                        self.pos_y = max(margin, min(self.canvas_size - margin, sy_est + corr_dy))
                         self._lost_streak = 0
                         self.needs_tab_recalibration = False
-                        self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
+                        self._prev_f32 = curr_f32
+                        self._paste_mask_at(wall_mask, self.pos_x, self.pos_y, allow_decay=False)
                         self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
                         if can_paste_corner_mosaic:
                             self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
                         self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
-                        px_w, py_w = self.get_player_world_pos()
-                        self.trail.append((px_w, py_w))
-                        self._mark_visited(px_w, py_w)
+                        self._update_landmarks()
                         self._maybe_auto_save()
                         return (0.0, 0.0)
-                elif self._lost_streak >= 3:
+                    # 2) 어느 기존 층에도 맞지 않고 6프레임 이상 연속 상실 -> 현재 층 안전 백업 후 새 층(subfloor_index+1) 자동 전환!
+                    if self._lost_streak >= 6:
+                        reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
+                        if reloc is None:
+                            self._subfloors[self.subfloor_index] = self._snapshot_current_floor()
+                            next_floor = max([self.subfloor_index] + list(self._subfloors.keys())) + 1
+                            self.subfloor_index = int(next_floor)
+                            self._clear_current_floor_canvas()
+                            self._prev_f32 = curr_f32
+                            self._prev_is_tab = is_tab
+                            self._lost_streak = 0
+                            self.needs_tab_recalibration = False
+                            self._paste_mask_at(wall_mask, self.pos_x, self.pos_y)
+                            self._paste_fog_mask_at(fog_mask, self.pos_x, self.pos_y, allow_decay=False)
+                            if can_paste_corner_mosaic:
+                                self._paste_corner_mosaic_at(bgr, self.pos_x, self.pos_y, scale=mode_sc)
+                            self._record_portals_from_frame(bgr, is_tab, mode_sc, wall_mask=mask)
+                            self._update_landmarks()
+                            px_w, py_w = self.get_player_world_pos()
+                            self.trail.append((px_w, py_w))
+                            self._mark_visited(px_w, py_w)
+                            self._maybe_auto_save()
+                            return (0.0, 0.0)
+                if reloc is None and self._lost_streak >= 3:
                     reloc = self._relocalize_on_canvas(mask, curr_f32=curr_f32, corr_scale=corr_sc, min_score=0.34)
                     if reloc is None:
                         # 미탐색 영역 워프 3회 연속 시 Tab 재동기화 안내 플래그 유지 + 기준 프레임 선행 재동기화

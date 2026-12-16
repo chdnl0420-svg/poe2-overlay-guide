@@ -1500,6 +1500,96 @@ class TestMinimapStitcher(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_subfloor_auto_split_on_stairs_and_auto_return_preserves_floor1(self) -> None:
+        """1층 매핑 -> 완전히 다른 2층 6회 입력 -> 1층 백업 & subfloor_index==1 전환 -> 1층 4회 재입력 -> 0층 자동 복귀 및 벽 보존."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        self.assertEqual(st.subfloor_index, 0)
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+
+        # 1층: 좌상단 L자 + 십자 방
+        floor1 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(floor1, (50, 50), (190, 50), 255, 4)
+        cv2.line(floor1, (50, 50), (50, 210), 255, 4)
+        cv2.line(floor1, (100, 100), (180, 100), 255, 3)
+        cv2.line(floor1, (140, 70), (140, 150), 255, 3)
+
+        # 2층: 우하단 3중 동심원 방 (1층과 겹침 0%)
+        floor2 = np.zeros((384, 384), dtype=np.uint8)
+        cv2.circle(floor2, (265, 265), 60, 255, 4)
+        cv2.circle(floor2, (265, 265), 36, 255, 3)
+        cv2.circle(floor2, (265, 265), 14, 255, 3)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(floor1, empty_fog, False)):
+            st.update(dummy_bgr, "오검 저택")
+        f1_canvas_px = int((st.canvas > 0).sum())
+        self.assertGreater(f1_canvas_px, 250)
+
+        # 계단 타고 2층 이동 -> 6회 연속 입력 시 1층 백업 + 2층(subfloor_index==1) 자동 전환!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(floor2, empty_fog, False)):
+            for _ in range(6):
+                st.update(dummy_bgr, "오검 저택")
+
+        self.assertEqual(st.subfloor_index, 1, f"2층 자동 분리 실패: subfloor_index={st.subfloor_index}")
+        self.assertEqual(st.get_stats()["subfloor_index"], 1)
+        self.assertGreaterEqual(st.get_stats()["subfloor_count"], 2)
+        self.assertFalse(st.needs_tab_recalibration)
+
+        # 다시 계단 타고 1층 복귀 -> 4회 연속 입력 시 백업된 1층(subfloor_index==0)으로 자동 복귀!
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(floor1, empty_fog, False)):
+            for _ in range(4):
+                st.update(dummy_bgr, "오검 저택")
+
+        self.assertEqual(st.subfloor_index, 0, f"1층 자동 복귀 실패: subfloor_index={st.subfloor_index}")
+        self.assertGreaterEqual(int((st.canvas > 0).sum()), f1_canvas_px)
+
+    def test_inertia_edge_camera_lock_and_tab_scale_learning(self) -> None:
+        """관성 기반 정반대 저신뢰 튐 기각 + 맵 가장자리(|offset|>4) 카메라 0px 잠금 + Tab 비율 학습 1순위 재사용 검증."""
+        from unittest.mock import patch
+
+        st = MinimapStitcher()
+        cx, cy = int(round(st.pos_x)), int(round(st.pos_y))
+        dummy_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        empty_fog = np.zeros((384, 384), dtype=np.uint8)
+
+        # 도화지 패턴 구성
+        room = np.zeros((384, 384), dtype=np.uint8)
+        cv2.line(room, (70, 70), (260, 70), 255, 4)
+        cv2.line(room, (70, 70), (70, 260), 255, 4)
+        cv2.circle(room, (180, 180), 34, 255, 3)
+
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room, empty_fog, False)):
+            st.update(dummy_bgr, "오검 저택")
+
+        # 1) 맵 가장자리(주황 X 오프셋 |offset| > 4.0)에서 카메라 0px 자동 잠금
+        st.player_offset_x = 26.0
+        st.player_offset_y = -14.0
+        # 벽이 1px만 미세 흔들린 프레임 -> 가장자리 카메라 0px 잠금으로 pos_x, pos_y 불변!
+        room_jitter = np.roll(room, 1, axis=1)
+        with (
+            patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(room_jitter, empty_fog, False)),
+            patch.object(st, "_update_player_cross_offset"),
+        ):
+            dx, dy = st.update(dummy_bgr, "오검 저택")
+        self.assertEqual((dx, dy), (0.0, 0.0), f"맵 가장자리(|offset|>4)에서 카메라가 흔들림: dx={dx}, dy={dy}")
+        self.assertEqual((st.pos_x, st.pos_y), (float(cx), float(cy)))
+
+        # 2) 관성 정반대 18px+ 저신뢰 튐 기각 헬퍼 검증
+        st._vel_x, st._vel_y = 12.0, 0.0
+        self.assertTrue(st._is_velocity_jump_rejected(-22.0, 0.0, score=0.45))
+        self.assertFalse(st._is_velocity_jump_rejected(-22.0, 0.0, score=0.72))
+        self.assertFalse(st._is_velocity_jump_rejected(14.0, 0.0, score=0.45))
+
+        # 3) Tab 전체 지도 비율 학습 및 1순위 재사용 검증
+        st.player_offset_x, st.player_offset_y = 0.0, 0.0
+        tab_scaled = st._scale_mask_centered(room, 1.0 / 1.15)
+        with patch("minimap_stitcher.extract_map_wall_and_fog_masks", return_value=(tab_scaled, empty_fog, True)):
+            st.update(dummy_bgr, "오검 저택")
+        self.assertTrue(st._tab_scale_learned)
+        self.assertAlmostEqual(st._mode_scale[True], 1.15, delta=0.06)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

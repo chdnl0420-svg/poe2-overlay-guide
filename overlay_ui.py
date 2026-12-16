@@ -546,8 +546,9 @@ class StitchedMapViewerDialog(QtWidgets.QDialog):
         if stats["target_dir"] != "NONE" and stats["target_conf"] >= 0.45:
             ko = DIRECTION_KO_LABELS.get(stats["target_dir"], stats["target_dir"])
             tgt_txt = f" · 목표: {ko}({int(round(stats['target_conf'] * 100))}%)"
+        floor_txt = f" · {int(stats.get('subfloor_index', 0)) + 1}층" if int(stats.get("subfloor_count", 1)) > 1 else ""
         self.lbl_header.setText(
-            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
+            f"🗺️ {stats['zone_name']}{floor_txt} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}"
         )
         if callable(self._get_search_target):
             try:
@@ -2923,8 +2924,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             op = "·".join(path_info["open_directions"][:3]) or "-"
             bl = "·".join(path_info["blocked_directions"][:3]) or "-"
             open_txt = f" · 열린:{op} / 막힘:{bl}"
+        floor_txt = f" · {int(stats.get('subfloor_index', 0)) + 1}층" if int(stats.get("subfloor_count", 1)) > 1 else ""
         self.lbl_stitched_map_stats.setText(
-            f"🗺️ {stats['zone_name']} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}{open_txt}"
+            f"🗺️ {stats['zone_name']}{floor_txt} · {stats['mode_label']} · 벽 {stats['outline_pixels']:,}px{tgt_txt}{open_txt}"
         )
         bgr = self.minimap_stitcher.render_stitched_map_bgr(240, show_target=True)
         pm = _bgr_to_qpixmap(bgr)
