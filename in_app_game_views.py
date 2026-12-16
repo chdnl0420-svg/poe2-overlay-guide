@@ -24,6 +24,7 @@ from trade_price import DEFAULT_LEAGUE as _TRADE_DEFAULT_LEAGUE, TRADE_BASE as _
 
 from gem_cutting_overlay import (
     BOW_GEM_GRID,
+    get_gem_uncut_requirement,
     get_recommended_bow_gems,
     get_recommended_spirit_gems,
     get_skill_links_guide,
@@ -1430,6 +1431,9 @@ def build_gem_tooltip(gem_label: str, role: str = "", extra_desc: str = "") -> s
     if req_lv:
         header += f" ({req_lv})"
     lines = [header]
+    uncut_req = get_gem_uncut_requirement(clean_name)
+    if uncut_req and uncut_req.get("full_label"):
+        lines.append(f"💎 생성 요구: {uncut_req['full_label']}")
     if entry is not None:
         effect_desc, build_role = entry
         lines.append(f"• 효과: {effect_desc}")
@@ -1438,7 +1442,7 @@ def build_gem_tooltip(gem_label: str, role: str = "", extra_desc: str = "") -> s
         fallback_eff = (extra_desc or "").strip() or f"{clean_name} 젬 효과를 스킬에 적용해 화력·유틸을 보강합니다."
         lines.append(f"• 효과: {fallback_eff}")
         lines.append(f"• 역할: {role or '추천 빌드 구성 젬'}")
-    if extra_desc and entry is not None and extra_desc.strip() not in lines[1]:
+    if extra_desc and entry is not None and extra_desc.strip() not in "\n".join(lines):
         lines.append(f"• 참고: {extra_desc.strip()}")
     return "\n".join(lines)
 
@@ -1614,12 +1618,27 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             gem_dot.setToolTip(skill_tip)
             r_lay.addWidget(gem_dot)
 
+            sk_uncut = get_gem_uncut_requirement(skill_name)
+            sk_info_w = QtWidgets.QWidget()
+            sk_info_w.setMinimumWidth(185)
+            sk_info_w.setStyleSheet("background: transparent; border: none;")
+            sk_info_w.setToolTip(skill_tip)
+            sk_v = QtWidgets.QVBoxLayout(sk_info_w)
+            sk_v.setContentsMargins(0, 0, 0, 0)
+            sk_v.setSpacing(2)
+
             lbl_sk = QtWidgets.QLabel(skill_name)
-            lbl_sk.setMinimumWidth(165)
             lbl_sk.setWordWrap(True)
             lbl_sk.setStyleSheet(f"color: {accent}; font-weight: bold; font-size: 12px; border: none;")
             lbl_sk.setToolTip(skill_tip)
-            r_lay.addWidget(lbl_sk)
+            sk_v.addWidget(lbl_sk)
+
+            lbl_sk_meta = QtWidgets.QLabel(f"[{role}] · 💎 {sk_uncut['short_badge']}")
+            lbl_sk_meta.setWordWrap(True)
+            lbl_sk_meta.setStyleSheet("color: #93C5FD; font-size: 10px; font-weight: bold; border: none;")
+            lbl_sk_meta.setToolTip(skill_tip)
+            sk_v.addWidget(lbl_sk_meta)
+            r_lay.addWidget(sk_info_w)
 
             # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯 (실제 보조 젬 아이콘 30x30 + 마우스 오버 툴팁)
             supports = list(row_data.get("supports", []))
@@ -1669,6 +1688,14 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     else "color: #475569; font-size: 9px; border: none;"
                 )
                 slot_box.addWidget(lbl_sup)
+                if has_sup:
+                    sup_req = get_gem_uncut_requirement(sup_label)
+                    lbl_sup_tier = QtWidgets.QLabel(sup_req["short_badge"])
+                    lbl_sup_tier.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    lbl_sup_tier.setFixedWidth(96)
+                    lbl_sup_tier.setToolTip(sup_tip)
+                    lbl_sup_tier.setStyleSheet("color: #7DD3FC; font-size: 9px; border: none;")
+                    slot_box.addWidget(lbl_sup_tier)
                 r_lay.addWidget(slot_w)
 
             r_lay.addStretch(1)
@@ -1694,13 +1721,15 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             row_h = QtWidgets.QHBoxLayout()
             row_h.setSpacing(8)
 
-            lbl_tier = QtWidgets.QLabel(tier)
-            lbl_tier.setFixedSize(32, 32)
+            first_req = get_gem_uncut_requirement(gems[0]) if gems else {"uncut_level": 1}
+            lbl_tier = QtWidgets.QLabel(f"{tier}\n{first_req['uncut_level']}레벨")
+            lbl_tier.setFixedSize(44, 36)
             lbl_tier.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             lbl_tier.setStyleSheet(
                 "background-color: #21190D; color: #E0B05C; border: 1px solid #8C6D38; "
-                "border-radius: 16px; font-weight: bold; font-size: 11px;"
+                "border-radius: 10px; font-weight: bold; font-size: 10px;"
             )
+            lbl_tier.setToolTip(f"미가공 스킬 젬 최소 {first_req['uncut_level']}레벨 필요")
             row_h.addWidget(lbl_tier)
             row_h.addStretch(1)
 
@@ -1809,6 +1838,10 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             lbl_t = QtWidgets.QLabel(f"★ {sp.get('rank', 1)}순위 · {gname}")
             lbl_t.setStyleSheet(f"color: {col}; font-weight: bold; font-size: 12px; border: none;")
             sp_txt.addWidget(lbl_t)
+            sp_req = get_gem_uncut_requirement(gname)
+            lbl_sp_req = QtWidgets.QLabel(f"💎 {sp_req['short_badge']} (Lv.{sp_req['char_level']})")
+            lbl_sp_req.setStyleSheet("color: #7DD3FC; font-size: 10px; font-weight: bold; border: none;")
+            sp_txt.addWidget(lbl_sp_req)
             lbl_d = QtWidgets.QLabel(str(sp.get("desc", "")))
             lbl_d.setWordWrap(True)
             lbl_d.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none;")

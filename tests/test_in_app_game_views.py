@@ -395,11 +395,15 @@ class TestInAppGameViews(unittest.TestCase):
         rows = g15["rows"]
         skill_names = [r["skill"] for r in rows]
 
-        for expected in ("얼음 화살", "얼어붙는 포화", "저격", "얼음의 전령", "바람의 무희", "탈출 사격"):
+        for expected in ("얼음 화살", "얼어붙는 포화", "얼음의 전령", "바람의 무희", "탈출 사격"):
             matched = [r for r in rows if expected in r["skill"]]
             self.assertEqual(len(matched), 1, f"Lv.15에 '{expected}'가 정확히 1개의 독립 행으로 있어야 함: {skill_names}")
             self.assertNotIn("·", matched[0]["skill"], f"합쳐진 스킬 행이 남아 있음: {matched[0]['skill']}")
             self.assertGreaterEqual(len(matched[0]["supports"]), 1, f"'{expected}' 행에 전용 보조 젬이 있어야 함")
+        self.assertFalse(
+            any(r["skill"].split("(")[0].strip() == "저격" for r in rows),
+            f"v1.0.96: Lv.15에 저격이 제거되어야 함: {skill_names}",
+        )
 
         # 얼음의 전령 보조 소켓에 바람의 무희가 잘못 섞이면 안 됨
         hoi_row = next(r for r in rows if "얼음의 전령" in r["skill"])
@@ -419,8 +423,8 @@ class TestInAppGameViews(unittest.TestCase):
             w.set_level(15)
             card_salvo = w.bow_gem_cards["얼어붙는 포화"]
             self.assertIn("모래시계", card_salvo.toolTip())
-            card_snipe = w.bow_gem_cards["저격"]
-            self.assertIn("살을 에는 서리 I", card_snipe.toolTip())
+            card_ice = w.bow_gem_cards["얼음 화살"]
+            self.assertIn("빠른 공격", card_ice.toolTip())
         finally:
             w.close()
             self._app.processEvents()
@@ -1270,6 +1274,86 @@ class TestInAppGameViews(unittest.TestCase):
         act2_zones = [s["zone"] for s in _ACT_QUEST_FLOW_GRAPHS[2]["steps"]]
         self.assertIn("거신의 계곡", act2_zones)
         self.assertNotIn("거인의 계곡", act2_zones)
+
+    def test_no_snipe_and_uncut_gem_level_tier_badges_and_tooltips(self) -> None:
+        """v1.0.96: 저격 제거 + 버튼 역할 표기 명확화 + 모든 스킬·정신력·보조 젬 최소 미가공 젬 레벨/등급 표시 검증."""
+        from PySide6 import QtWidgets
+        from gem_cutting_overlay import (
+            get_gem_uncut_requirement,
+            get_recommended_bow_gems,
+            get_recommended_support_gems,
+            get_skill_links_guide,
+        )
+        from in_app_game_views import InAppSkillGuideWidget, build_gem_tooltip
+
+        # 1) Lv.20 / Lv.29 / Lv.70에서 저격(Snipe) 완전 제거 & 직관적 버튼 역할 표기 확인
+        for lv in (20, 29, 70):
+            rows = get_skill_links_guide(lv)["rows"]
+            base_names = [r["skill"].split("(")[0].strip() for r in rows]
+            self.assertNotIn("저격", base_names, f"Lv.{lv}에 '저격'이 남아 있음: {base_names}")
+
+        rec20_names = [r["name"] for r in get_recommended_bow_gems(20)]
+        self.assertNotIn("저격", rec20_names)
+        self.assertIn("얼음 화살", rec20_names)
+        self.assertIn("얼어붙는 포화", rec20_names)
+
+        sup20_skills = " ".join(s["skill"] for s in get_recommended_support_gems(20))
+        self.assertNotIn("저격(Lv.6)", sup20_skills)
+
+        roles29 = {r["skill"].split("(")[0].strip(): r["role"] for r in get_skill_links_guide(29)["rows"]}
+        self.assertEqual(roles29["얼음 화살"], "맵핑 1버튼")
+        self.assertEqual(roles29["얼어붙는 포화"], "보스 2버튼")
+        self.assertEqual(roles29["연발 사격"], "보스 3버튼")
+        self.assertEqual(roles29["얼음의 전령"], "자동 오라(버튼X)")
+        self.assertEqual(roles29["탈출 사격"], "유틸(선택)")
+
+        # 2) SSOT get_gem_uncut_requirement 검증
+        cases = [
+            ("얼음 화살", "skill", 5, "미가공 스킬 5레벨"),
+            ("얼어붙는 포화", "skill", 3, "미가공 스킬 3레벨"),
+            ("얼음의 전령", "spirit", 4, "미가공 정신력 4레벨"),
+            ("전투 격분", "spirit", 8, "미가공 정신력 8레벨"),
+            ("원소 병기 I", "support", 2, "미가공 보조 2등급"),
+            ("눈부신 효력", "support", 1, "미가공 보조 1등급"),
+            ("초치명타", "support", 3, "미가공 보조 3등급"),
+        ]
+        for gname, exp_kind, exp_lv, exp_badge in cases:
+            req = get_gem_uncut_requirement(gname)
+            self.assertEqual(req["kind"], exp_kind, gname)
+            self.assertEqual(req["uncut_level"], exp_lv, gname)
+            self.assertEqual(req["short_badge"], exp_badge, gname)
+            self.assertIn("미가공", req["full_label"], gname)
+
+        # 3) build_gem_tooltip에 미가공 생성 요구 포함 검증
+        self.assertIn("미가공 스킬 젬 5레벨", build_gem_tooltip("얼음 화살"))
+        self.assertIn("미가공 정신력 젬 8레벨", build_gem_tooltip("전투 격분"))
+        self.assertIn("미가공 보조 젬 2등급", build_gem_tooltip("원소 병기 I"))
+
+        # 4) InAppSkillGuideWidget UI 라벨에 미가공 레벨/등급 실제 렌더링 검증
+        w = InAppSkillGuideWidget()
+        try:
+            w.set_level(29)
+            all_row_texts = "\n".join(
+                lbl.text()
+                for rf in w.skill_rows
+                for lbl in rf.findChildren(QtWidgets.QLabel)
+            )
+            self.assertIn("미가공 스킬 5레벨", all_row_texts)
+            self.assertIn("미가공 보조 1등급", all_row_texts)
+            self.assertIn("미가공 보조 2등급", all_row_texts)
+            self.assertIn("맵핑 1버튼", all_row_texts)
+
+            all_spirit_texts = "\n".join(
+                lbl.text()
+                for sc in w.spirit_cards
+                for lbl in sc.findChildren(QtWidgets.QLabel)
+            )
+            self.assertIn("미가공 정신력 4레벨", all_spirit_texts)
+            self.assertIn("미가공 정신력 8레벨", all_spirit_texts)
+            self.assertIn("미가공 스킬 젬 5레벨", w.bow_gem_cards["얼음 화살"].toolTip())
+        finally:
+            w.close()
+            self._app.processEvents()
 
 
 if __name__ == "__main__":

@@ -276,7 +276,8 @@ class TestGemCuttingOverlay(unittest.TestCase):
         mid_sups = " ".join(" ".join(r["supports"]) for r in g_mid["rows"])
         self.assertIn("빠른 공격 I", mid_sups)
         self.assertIn("냉기 조율", mid_sups)
-        self.assertIn("살을 에는 서리 I", mid_sups)
+        self.assertIn("원소 병기 I", mid_sups)
+        self.assertIn("모래시계", mid_sups)
         self.assertIn("원소 병기 I", mid_sups)
 
         g_end = get_skill_links_guide(78)
@@ -584,7 +585,7 @@ class TestGemCuttingOverlay(unittest.TestCase):
         all_link_text = " ".join(
             r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"]
         )
-        for kw in ("얼음 화살", "얼어붙는 포화", "저격", "탈출 사격", "얼음의 전령", "바람의 무희"):
+        for kw in ("얼음 화살", "얼어붙는 포화", "탈출 사격", "얼음의 전령", "바람의 무희"):
             self.assertIn(kw, all_link_text, f"Lv.15 스킬 링크 가이드에 {kw} 누락: {all_link_text}")
         for locked_kw in ("전투 격분", "회오리 사격", "혼의 춤", "초치명타"):
             self.assertNotIn(locked_kw, all_link_text, f"Lv.15 미해금 스킬({locked_kw})이 섞여 있음: {all_link_text}")

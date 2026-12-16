@@ -16,7 +16,7 @@
       "label": "Lv.14~25 얼음 화살 초반 전환 구간",
       "min_level": 14,
       "max_level": 25,
-      "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "저격", "탈출 사격"],
+      "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "연발 사격", "탈출 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희"],
       "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"]
     },

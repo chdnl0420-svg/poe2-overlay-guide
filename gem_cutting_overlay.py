@@ -45,6 +45,111 @@ for _row_cfg in BOW_GEM_GRID:
     for _c, _gname in enumerate(_gems):
         BOW_GEM_POSITIONS[_gname] = (_r, _c, _cnt)
 
+_ROMAN_TO_UNCUT_SKILL: Dict[str, Tuple[int, int]] = {
+    "I": (1, 1),
+    "III": (3, 6),
+    "V": (5, 14),
+    "VII": (7, 22),
+    "IX": (9, 31),
+    "XI": (11, 41),
+    "XIII": (13, 52),
+}
+
+_SKILL_GEM_UNCUT_MAP: Dict[str, Tuple[int, int]] = {}
+for _row_cfg in BOW_GEM_GRID:
+    _ulv, _clv = _ROMAN_TO_UNCUT_SKILL.get(str(_row_cfg["tier"]), (1, 1))
+    for _gname in _row_cfg["gems"]:
+        _SKILL_GEM_UNCUT_MAP[_gname] = (_ulv, _clv)
+
+_SPIRIT_GEM_UNCUT_MAP: Dict[str, Tuple[int, int]] = {
+    "얼음의 전령": (4, 14),
+    "천둥의 전령": (4, 14),
+    "번개의 전령": (4, 14),
+    "바람의 무희": (4, 14),
+    "전투 격분": (8, 26),
+    "혼의 춤": (14, 58),
+    "유령 무희": (14, 58),
+}
+
+_SUPPORT_GEM_UNCUT_TIER_MAP: Dict[str, Tuple[int, int]] = {
+    # 1등급 (Lv.1)
+    "빠른 공격 I": (1, 1),
+    "냉기 조율": (1, 1),
+    "번개 조율": (1, 1),
+    "관통 I": (1, 1),
+    "다중 사격 I": (1, 1),
+    "결빙": (1, 1),
+    "모래시계": (1, 1),
+    "원소 집중": (1, 1),
+    "고정": (1, 1),
+    "힘줄 절단": (1, 1),
+    "눈부신 효력": (1, 1),
+    "범위 확대 I": (1, 1),
+    "식인 I": (1, 1),
+    "명상 I": (1, 1),
+    "무예 속도": (1, 1),
+    "냉기 주입": (1, 1),
+    "다중 투사체": (1, 1),
+    # 2등급 (Lv.14~16)
+    "원소 병기 I": (2, 14),
+    "원소 병기 II": (2, 14),
+    "범위 집중": (2, 14),
+    "효율 I": (2, 14),
+    "넘치는 충전 I": (2, 14),
+    "재사용 대기시간 회복 I": (2, 14),
+    "과증폭": (2, 14),
+    "원시 병기": (2, 14),
+    "갈래": (2, 14),
+    "사슬": (2, 14),
+    # 3등급 (Lv.31~33)
+    "살을 에는 서리 I": (3, 31),
+    "살을 에는 서리 II": (3, 31),
+    "초치명타": (3, 31),
+    "치명타 피해 증가": (3, 31),
+}
+
+
+def get_gem_uncut_requirement(gem_name: str) -> Dict[str, Any]:
+    """스킬·정신력·보조 젬 생성 시 필요한 최소 미가공 젬 레벨/등급 정보를 반환하는 SSOT 함수."""
+    import re as _re
+
+    clean = _re.sub(r"\s*\([^)]*\)", "", (gem_name or "").strip()).strip()
+    if clean in _SKILL_GEM_UNCUT_MAP:
+        ulv, clv = _SKILL_GEM_UNCUT_MAP[clean]
+        return {
+            "kind": "skill",
+            "uncut_level": ulv,
+            "char_level": clv,
+            "short_badge": f"미가공 스킬 {ulv}레벨",
+            "full_label": f"미가공 스킬 젬 {ulv}레벨 (Lv.{clv})",
+        }
+    if clean in _SPIRIT_GEM_UNCUT_MAP:
+        ulv, clv = _SPIRIT_GEM_UNCUT_MAP[clean]
+        return {
+            "kind": "spirit",
+            "uncut_level": ulv,
+            "char_level": clv,
+            "short_badge": f"미가공 정신력 {ulv}레벨",
+            "full_label": f"미가공 정신력 젬 {ulv}레벨 (Lv.{clv})",
+        }
+    if clean in _SUPPORT_GEM_UNCUT_TIER_MAP:
+        tier, clv = _SUPPORT_GEM_UNCUT_TIER_MAP[clean]
+        lv_txt = f"Lv.{clv}" if tier == 1 else f"Lv.{clv}+"
+        return {
+            "kind": "support",
+            "uncut_level": tier,
+            "char_level": clv,
+            "short_badge": f"미가공 보조 {tier}등급",
+            "full_label": f"미가공 보조 젬 {tier}등급 ({lv_txt})",
+        }
+    return {
+        "kind": "support",
+        "uncut_level": 1,
+        "char_level": 1,
+        "short_badge": "미가공 보조 1등급",
+        "full_label": "미가공 보조 젬 1등급 (Lv.1)",
+    }
+
 
 def get_gem_card_rel_rect(gem_name: str) -> Optional[Tuple[float, float, float, float]]:
     """젬 이름으로 그리드 패널 내부 정규화 좌표 (rx, ry, rw, rh)를 반환합니다."""
@@ -71,10 +176,10 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
         ]
     elif lv <= 25:
         specs = [
-            ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
-            ("얼어붙는 포화", "★ 2순위 · III (Lv.6)", "#34D399", "#75FFD6"),
-            ("저격", "★ 3순위 · III (Lv.6)", "#E0B05C", "#FFE28A"),
-            ("탈출 사격", "★ 유틸 · I (Lv.1)", "#A78BFA", "#DDD6FE"),
+            ("얼음 화살", "★ 1순위 · V (미가공 5레벨 · Lv.14)", "#38BDF8", "#A6ECFF"),
+            ("얼어붙는 포화", "★ 2순위 · III (미가공 3레벨 · Lv.6)", "#34D399", "#75FFD6"),
+            ("연발 사격", "★ 보스 · V (미가공 5레벨 · Lv.14)", "#E0B05C", "#FFE28A"),
+            ("탈출 사격", "★ 유틸 · I (미가공 1레벨 · Lv.1)", "#A78BFA", "#DDD6FE"),
         ]
     elif lv <= 51:
         specs = [
@@ -130,7 +235,7 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
             "color": "#5FD3FF",
         },
         {
-            "skill": "얼어붙는 포화(Lv.6) · 저격(Lv.6)",
+            "skill": "얼어붙는 포화(Lv.6)",
             "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)"],
             "color": "#FFE28A",
         },
@@ -616,19 +721,19 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 },
                 {
                     "skill": "탈출 사격(Lv.1)",
-                    "role": "유틸",
+                    "role": "유틸(선택)",
                     "supports": ["결빙(Lv.1)", "효율 I(Lv.14)"],
                     "color": "#C4B5FD",
                 },
                 {
                     "skill": "천둥의 전령(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["번개 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "바람의 무희(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
@@ -642,42 +747,42 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             "rows": [
                 {
                     "skill": "얼음 화살(Lv.14)",
-                    "role": "1순위",
+                    "role": "맵핑 1버튼",
                     "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "관통 I(Lv.1)", "결빙(Lv.1)"],
                     "color": "#5FD3FF",
                 },
                 {
                     "skill": "얼어붙는 포화(Lv.6)",
-                    "role": "2순위",
+                    "role": "보스 2버튼",
                     "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
                     "color": "#34D399",
                 },
                 {
-                    "skill": "저격(Lv.6)",
-                    "role": "3순위",
-                    "supports": ["살을 에는 서리 I(Lv.14)", "모래시계(Lv.1)", "원소 병기 I(Lv.14)", "원소 집중(Lv.1)"],
-                    "color": "#FFE28A",
+                    "skill": "연발 사격(Lv.14)",
+                    "role": "보스 3버튼",
+                    "supports": ["재사용 대기시간 회복 I(Lv.14)", "효율 I(Lv.14)"],
+                    "color": "#A78BFA",
                 },
                 {
                     "skill": "얼음의 전령(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "바람의 무희(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
                 {
                     "skill": "탈출 사격(Lv.1)",
-                    "role": "유틸",
+                    "role": "유틸(선택)",
                     "supports": ["결빙(Lv.1)", "효율 I(Lv.14)"],
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 지금 레벨(Lv.14~25) 즉시 장착 가능 스킬만 표시! Lv.26+ 전투 격분 해금",
+            "footer_tip": "💡 평소 맵핑은 [얼음 화살] 1버튼 · 보스만 [얼어붙는 포화/연발 사격] 2~3버튼! (Lv.26+ 전투 격분 해금)",
         }
     if lv <= 64:
         return {
@@ -686,60 +791,54 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
             "rows": [
                 {
                     "skill": "얼음 화살(Lv.14)",
-                    "role": "1순위",
+                    "role": "맵핑 1버튼",
                     "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 병기 I(Lv.14)"],
                     "color": "#5FD3FF",
                 },
                 {
                     "skill": "얼어붙는 포화(Lv.6)",
-                    "role": "2순위",
+                    "role": "보스 2버튼",
                     "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
                     "color": "#34D399",
                 },
                 {
-                    "skill": "저격(Lv.6)",
-                    "role": "3순위",
-                    "supports": ["살을 에는 서리 I(Lv.14)", "모래시계(Lv.1)", "원소 집중(Lv.1)", "초치명타(Lv.31)"],
-                    "color": "#FFE28A",
-                },
-                {
-                    "skill": "저격수의 징표(Lv.22)",
-                    "role": "징표",
-                    "supports": ["효율 I(Lv.14)"],
-                    "color": "#FDE68A",
-                },
-                {
                     "skill": "연발 사격(Lv.14)",
-                    "role": "보스",
+                    "role": "보스 3버튼",
                     "supports": ["재사용 대기시간 회복 I(Lv.14)", "효율 I(Lv.14)"],
                     "color": "#A78BFA",
                 },
                 {
+                    "skill": "저격수의 징표(Lv.22)",
+                    "role": "보스 징표(선택)",
+                    "supports": ["효율 I(Lv.14)"],
+                    "color": "#FDE68A",
+                },
+                {
                     "skill": "얼음의 전령(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
                     "color": "#75FFD6",
                 },
                 {
                     "skill": "바람의 무희(Lv.14)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
                 {
                     "skill": "전투 격분(Lv.26)",
-                    "role": "오라",
+                    "role": "자동 오라(버튼X)",
                     "supports": ["넘치는 충전 I(Lv.14)"],
                     "color": "#FCD34D",
                 },
                 {
                     "skill": "탈출 사격(Lv.1)",
-                    "role": "유틸",
+                    "role": "유틸(선택)",
                     "supports": ["결빙(Lv.1)", "효율 I(Lv.14)"],
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 Lv.65+ 진입 시 5~6링크 확장 (초치명타·혼의 춤 추가)",
+            "footer_tip": "💡 맵핑 1버튼(얼음 화살) · 보스 2~3버튼(얼어붙는 포화/연발 사격) · Lv.65+ 혼의 춤·초치명타 확장",
         }
     return {
         "level": lv,
@@ -747,43 +846,43 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
         "rows": [
             {
                 "skill": "얼음 화살(Lv.14)",
-                "role": "6링크",
+                "role": "맵핑 1버튼",
                 "supports": ["빠른 공격 I(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)"],
                 "color": "#5FD3FF",
             },
             {
-                "skill": "저격(Lv.6)",
-                "role": "보스",
-                "supports": ["살을 에는 서리 I(Lv.31)", "모래시계(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)"],
-                "color": "#FFE28A",
-            },
-            {
-                "skill": "저격수의 징표(Lv.22)",
-                "role": "징표",
-                "supports": ["효율 I(Lv.14)"],
-                "color": "#FDE68A",
+                "skill": "얼어붙는 포화(Lv.6)",
+                "role": "보스 2버튼",
+                "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)"],
+                "color": "#34D399",
             },
             {
                 "skill": "연발 사격(Lv.14)",
-                "role": "보스",
+                "role": "보스 3버튼",
                 "supports": ["재사용 대기시간 회복 I(Lv.14)", "효율 I(Lv.14)"],
                 "color": "#A78BFA",
             },
             {
+                "skill": "저격수의 징표(Lv.22)",
+                "role": "보스 징표(선택)",
+                "supports": ["효율 I(Lv.14)"],
+                "color": "#FDE68A",
+            },
+            {
                 "skill": "얼음의 전령(Lv.14)",
-                "role": "오라",
+                "role": "자동 오라(버튼X)",
                 "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)", "냉기 조율(Lv.1)"],
                 "color": "#75FFD6",
             },
             {
                 "skill": "혼의 춤(Lv.58)",
-                "role": "오라",
+                "role": "자동 오라(버튼X)",
                 "supports": ["효율 I(Lv.14)"],
                 "color": "#C4B5FD",
             },
             {
                 "skill": "바람의 무희(Lv.14)",
-                "role": "오라",
+                "role": "자동 오라(버튼X)",
                 "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                 "color": "#6EE7B7",
             },
