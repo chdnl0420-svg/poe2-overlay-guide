@@ -517,15 +517,79 @@ class RareTradeSearcher:
         cache_ttl_sec: float = 300.0,
         league_ttl_sec: float = 3600.0,
         http_request: Optional[Callable[[str, Optional[Dict[str, Any]], float], Any]] = None,
+        min_request_interval_sec: float = 0.65,
     ) -> None:
         self.timeout = float(timeout)
         self.cache_ttl_sec = float(cache_ttl_sec)
         self.league_ttl_sec = float(league_ttl_sec)
         self._http = http_request or _default_http_request
+        self.min_request_interval_sec = max(0.0, float(min_request_interval_sec))
         self._lock = threading.Lock()
         self._cache: Dict[str, Tuple[float, RareTradeEstimate]] = {}
         self._league_cache: Tuple[float, str] = (0.0, DEFAULT_LEAGUE)
         self._stat_map_cache: Optional[Dict[str, str]] = None
+        self._last_request_ts: float = 0.0
+        self._count_query_unsupported: bool = False
+        self._cooldown_until: float = 0.0
+
+    @staticmethod
+    def _parse_retry_after_sec(err: urllib.error.HTTPError, default_sec: float = 30.0) -> float:
+        headers = getattr(err, "headers", None)
+        if headers is not None:
+            raw = headers.get("Retry-After") or headers.get("retry-after")
+            if raw is not None:
+                try:
+                    val = float(str(raw).strip())
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        return float(default_sec)
+
+    def _throttled_http(
+        self,
+        url: str,
+        payload: Optional[Dict[str, Any]],
+        timeout: float,
+    ) -> Any:
+        """요청 간 최소 간격을 보장하고 HTTP 429 Retry-After 자동 대기/쿨다운을 처리합니다."""
+        def _pace() -> None:
+            if self.min_request_interval_sec <= 0.0:
+                return
+            with self._lock:
+                now = time.monotonic()
+                wait = self.min_request_interval_sec - (now - self._last_request_ts)
+                if self._last_request_ts > 0.0 and wait > 0.0:
+                    sleep_for = wait
+                else:
+                    sleep_for = 0.0
+            if sleep_for > 0.0:
+                time.sleep(sleep_for)
+            with self._lock:
+                self._last_request_ts = time.monotonic()
+
+        _pace()
+        try:
+            return self._http(url, payload, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise
+            retry_after = self._parse_retry_after_sec(e, default_sec=30.0)
+            if retry_after <= 5.0:
+                time.sleep(retry_after + 0.3)
+                with self._lock:
+                    self._last_request_ts = time.monotonic()
+                try:
+                    return self._http(url, payload, timeout)
+                except urllib.error.HTTPError as e2:
+                    if e2.code == 429:
+                        ra2 = self._parse_retry_after_sec(e2, default_sec=30.0)
+                        with self._lock:
+                            self._cooldown_until = max(self._cooldown_until, time.monotonic() + ra2)
+                    raise
+            with self._lock:
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
+            raise
 
     def get_explicit_stat_map(self) -> Dict[str, str]:
         """공식 거래소 /data/stats에서 explicit.stat_* 텍스트->ID 맵을 1회 조회·캐시합니다."""
@@ -596,7 +660,7 @@ class RareTradeSearcher:
         payload = build_trade2_query_payload(criteria, stat_type=stat_type, min_match=min_match)
         encoded_league = urllib.parse.quote(league, safe="")
         search_url = f"{TRADE2_API_BASE}/search/poe2/{encoded_league}"
-        srch = self._http(search_url, payload, self.timeout)
+        srch = self._throttled_http(search_url, payload, self.timeout)
 
         query_id = str(srch.get("id") or "")
         total = int(srch.get("total") or 0)
@@ -609,7 +673,7 @@ class RareTradeSearcher:
             f"{TRADE2_API_BASE}/fetch/{','.join(result_ids)}"
             f"?query={urllib.parse.quote(query_id, safe='')}"
         )
-        fetched = self._http(fetch_url, None, self.timeout)
+        fetched = self._throttled_http(fetch_url, None, self.timeout)
         listings: List[RareTradeListing] = []
         for entry in fetched.get("result") or []:
             if not isinstance(entry, dict):
@@ -699,6 +763,24 @@ class RareTradeSearcher:
             cached = self._cache.get(cache_key)
             if cached and (now - cached[0]) < self.cache_ttl_sec:
                 return cached[1]
+            cooldown_rem = self._cooldown_until - now
+
+        if cooldown_rem > 0.0:
+            rem_sec = max(1, int(math.ceil(cooldown_rem)))
+            return RareTradeEstimate(
+                found=False,
+                summary=f"공식 거래소 일시 제한 — 약 {rem_sec}초 후 자동 해제 (연타 시 제한 연장)",
+                min_amount=None,
+                median_amount=None,
+                currency="",
+                currency_ko="",
+                total_count=0,
+                sample_count=0,
+                listings=[],
+                trade_url=base_web_url,
+                league=active_league,
+                error="HTTP 429",
+            )
 
         applied_criteria = criteria
         total_mods = len(criteria.stat_filters)
@@ -707,21 +789,14 @@ class RareTradeSearcher:
             query_id, total, listings = self._run_search_and_fetch(
                 applied_criteria, active_league, max_listings=max_listings
             )
-            # 단계적 옵션 완화 검색: N -> N-1 -> N-2 -> ... -> 1
+            # 단계적 옵션 완화 검색: 최대 3단계(N-1 -> max(1, N-2) -> 필요 시 1)로 제한해 429 폭주 차단
             if total == 0 and total_mods >= 2:
-                for k in range(total_mods - 1, 0, -1):
-                    try:
-                        q_id_k, tot_k, list_k = self._run_search_and_fetch(
-                            criteria,
-                            active_league,
-                            max_listings=max_listings,
-                            stat_type="count",
-                            min_match=k,
-                        )
-                    except urllib.error.HTTPError as he:
-                        if he.code != 400:
-                            raise
-                        # 비로그인 API가 count 쿼리에 400을 반환하면 상위 k개 and 쿼리로 폴백
+                relax_ks: List[int] = []
+                for cand_k in (total_mods - 1, max(1, total_mods - 2), 1):
+                    if 1 <= cand_k < total_mods and cand_k not in relax_ks:
+                        relax_ks.append(cand_k)
+                for k in relax_ks[:3]:
+                    if self._count_query_unsupported:
                         fallback_crit = RareSearchCriteria(
                             category=criteria.category,
                             rarity=criteria.rarity,
@@ -734,15 +809,47 @@ class RareTradeSearcher:
                             max_listings=max_listings,
                             stat_type="and",
                         )
+                    else:
+                        try:
+                            q_id_k, tot_k, list_k = self._run_search_and_fetch(
+                                criteria,
+                                active_league,
+                                max_listings=max_listings,
+                                stat_type="count",
+                                min_match=k,
+                            )
+                        except urllib.error.HTTPError as he:
+                            if he.code != 400:
+                                raise
+                            # 비로그인 API가 count 쿼리에 400을 반환하면 영구 학습해 이후 count 생략
+                            self._count_query_unsupported = True
+                            fallback_crit = RareSearchCriteria(
+                                category=criteria.category,
+                                rarity=criteria.rarity,
+                                min_dps=criteria.min_dps,
+                                stat_filters=criteria.stat_filters[:k],
+                            )
+                            q_id_k, tot_k, list_k = self._run_search_and_fetch(
+                                fallback_crit,
+                                active_league,
+                                max_listings=max_listings,
+                                stat_type="and",
+                            )
                     query_id, total, listings = q_id_k, tot_k, list_k
                     matched_mods = k
                     if total > 0:
                         break
         except urllib.error.HTTPError as e:
             err_msg = f"HTTP {e.code}"
+            if e.code == 429:
+                with self._lock:
+                    rem = max(1.0, self._cooldown_until - time.monotonic())
+                summary_msg = f"공식 거래소 일시 제한 — 약 {int(math.ceil(rem))}초 후 자동 해제 (연타 시 제한 연장)"
+            else:
+                summary_msg = f"공식 거래소 조회 일시 제한 ({err_msg})"
             return RareTradeEstimate(
                 found=False,
-                summary=f"공식 거래소 조회 일시 제한 ({err_msg})",
+                summary=summary_msg,
                 min_amount=None,
                 median_amount=None,
                 currency="",

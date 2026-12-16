@@ -262,6 +262,87 @@ class TestRareTradeSearch(unittest.TestCase):
             "https://poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sIJewelMatch2",
         )
 
+    def test_count_400_learned_cache_skips_further_count_queries_and_caps_relaxation_steps(self) -> None:
+        """비로그인 API가 count 쿼리에 400을 1회 반환하면 학습 캐시해 이후 단계·다음 Ctrl+C에서 count 호출 0회."""
+        stat_types_called = []
+
+        def _fake_http(url: str, payload, timeout: float):
+            if url.endswith("/data/leagues"):
+                return {"result": [{"id": "Conquerors of Wraeclast", "realm": "poe2"}]}
+            if "/search/poe2/" in url:
+                st_block = (payload.get("query") or {}).get("stats", [{}])[0]
+                st_type = st_block.get("type", "")
+                stat_types_called.append(st_type)
+                if st_type == "count":
+                    raise urllib.error.HTTPError(url, 400, "Bad Request", {}, None)
+                n_f = len(st_block.get("filters") or [])
+                if n_f >= 3:
+                    return {"id": f"H4sIZero{n_f}", "total": 0, "result": []}
+                return {"id": "H4sIAnd2", "total": 8, "result": ["r1"]}
+            if "/fetch/" in url:
+                return {"result": [{"listing": {"price": {"amount": 2, "currency": "exalted"}}, "item": {"name": "장화"}}]}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        searcher = RareTradeSearcher(http_request=_fake_http, min_request_interval_sec=0.0)
+        est = searcher.search_similar_rare(SAMPLE_KO_BOOTS, slot_key="boots")
+        self.assertTrue(est.found)
+        self.assertTrue(searcher._count_query_unsupported)
+        self.assertEqual(stat_types_called.count("count"), 1, f"count는 최초 1회만 호출돼야 함: {stat_types_called}")
+
+        # 두 번째 다른 아이템 조회 시 count 호출은 0회여야 함
+        stat_types_called.clear()
+        boots2 = SAMPLE_KO_BOOTS.replace("+72", "+78")
+        est2 = searcher.search_similar_rare(boots2, slot_key="boots")
+        self.assertTrue(est2.found)
+        self.assertEqual(stat_types_called.count("count"), 0, f"학습 후 count가 재호출됨: {stat_types_called}")
+
+    def test_http_429_retry_after_cooldown_blocks_spam_and_returns_remaining_seconds(self) -> None:
+        """HTTP 429 + Retry-After: 30 수신 후 즉시 재호출 시 네트워크 호출 0회 & 남은 초 안내 반환, <=5초는 1회 자동 재시도."""
+        from unittest.mock import patch
+
+        search_calls = []
+
+        def _err_429(url: str, payload, timeout: float):
+            if url.endswith("/data/leagues"):
+                return {"result": [{"id": "Conquerors of Wraeclast", "realm": "poe2"}]}
+            search_calls.append(url)
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "30"}, None)
+
+        searcher = RareTradeSearcher(http_request=_err_429, min_request_interval_sec=0.0)
+        est1 = searcher.search_similar_rare(SAMPLE_KO_BOOTS, slot_key="boots")
+        self.assertFalse(est1.found)
+        self.assertIn("429", est1.error)
+        self.assertIn("자동 해제", est1.summary)
+        self.assertEqual(len(search_calls), 1)
+
+        # 쿨다운 중 즉시 재호출 -> 추가 HTTP 호출 0회!
+        est2 = searcher.search_similar_rare(SAMPLE_KO_BOOTS, slot_key="boots")
+        self.assertFalse(est2.found)
+        self.assertEqual(len(search_calls), 1, "429 쿨다운 중 불필요한 네트워크 호출이 발생함")
+        self.assertIn("자동 해제", est2.summary)
+
+        # Retry-After <= 5초면 대기 후 1회 자동 재시도해 성공
+        attempts = {"n": 0}
+
+        def _short_429_then_ok(url: str, payload, timeout: float):
+            if url.endswith("/data/leagues"):
+                return {"result": [{"id": "Conquerors of Wraeclast", "realm": "poe2"}]}
+            if "/search/poe2/" in url:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "2"}, None)
+                return {"id": "H4sIRetried", "total": 5, "result": ["x1"]}
+            if "/fetch/" in url:
+                return {"result": [{"listing": {"price": {"amount": 4, "currency": "exalted"}}, "item": {"name": "장화"}}]}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        s_retry = RareTradeSearcher(http_request=_short_429_then_ok, min_request_interval_sec=0.0)
+        with patch("rare_trade_search.time.sleep") as mock_sleep:
+            est_ok = s_retry.search_similar_rare(SAMPLE_KO_BOOTS, slot_key="boots")
+        self.assertTrue(est_ok.found)
+        self.assertEqual(attempts["n"], 2)
+        mock_sleep.assert_called()
+
 
 if __name__ == "__main__":
     unittest.main()
