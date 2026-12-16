@@ -31,7 +31,7 @@
       ],
       "respec_remove": [],
       "respec_add": [],
-      "ascendancy_tip": "1차 전직(세케마의 시련): '바람 모으기(Gathering Winds / 순풍)'로 이동·공격 속도 대폭 상승 또는 보스 딜 우선 시 '근접 사격(Point Blank)' 선택.",
+      "ascendancy_tip": "1차 전직(세케마의 시련): '몰려드는 바람(Gathering Winds / 순풍)'로 이동·공격 속도 대폭 상승 또는 보스 딜 우선 시 '근접 사격(Point Blank)' 선택.",
       "anoint_tip": "캠페인 초반은 성유 불필요. 능력치(힘/지능)와 저항이 붙은 레어 목걸이 착용."
     },
     {
@@ -126,7 +126,7 @@
           "reason": "엔드게임 진입 직전 기본 DPS와 생존력 바닥을 끌어올림"
         }
       ],
-      "ascendancy_tip": "3차 전직 확보 시 '근접 사격(Point Blank)' + '끝없는 탄약' + '바람 모으기' 3축 완성.",
+      "ascendancy_tip": "3차 전직 확보 시 '근접 사격(Point Blank)' + '끝없는 탄약' + '몰려드는 바람' 3축 완성.",
       "anoint_tip": "델리리움 증류 감정이 모이면 저렴한 공속·투사체 피해 노터블로 임시 성유 적용 가능."
     },
     {

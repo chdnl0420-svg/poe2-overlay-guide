@@ -1355,6 +1355,59 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_passive_tree_deadeye_ascendancy_guide_cards_and_level_highlight(self) -> None:
+        """v1.0.97: 패시브 추천 탭에 데드아이 1~4차 전직 패시브 가이드 패널(4카드+툴팁+레벨별 강조) 및 공식 명칭('몰려드는 바람') 검증."""
+        from pathlib import Path
+        from PySide6 import QtWidgets
+        from in_app_game_views import (
+            DEADEYE_ASCENDANCY_STEPS,
+            InAppPassiveTreeWidget,
+            get_ascendancy_guide,
+        )
+
+        # 1) SSOT 데이터 및 레벨별 활성 단계 검증
+        self.assertEqual(len(DEADEYE_ASCENDANCY_STEPS), 4)
+        g29 = get_ascendancy_guide(29)
+        self.assertEqual(g29["active_index"], 0)
+        self.assertEqual(get_ascendancy_guide(45)["active_index"], 1)
+        self.assertEqual(get_ascendancy_guide(70)["active_index"], 2)
+        self.assertEqual(get_ascendancy_guide(85)["active_index"], 3)
+
+        # 2) InAppPassiveTreeWidget UI 카드 4개 + 공식 명칭 + 툴팁 + 레벨별 강조 검증
+        w = InAppPassiveTreeWidget()
+        try:
+            self.assertTrue(hasattr(w, "ascendancy_bar"))
+            self.assertTrue(hasattr(w, "ascendancy_cards"))
+            self.assertEqual(len(w.ascendancy_cards), 4)
+
+            all_card_txt = "\n".join(
+                lbl.text()
+                for card in w.ascendancy_cards
+                for lbl in card.findChildren(QtWidgets.QLabel)
+            )
+            for official_name in ("몰려드는 바람", "끝없는 탄약", "짜릿한 추격"):
+                self.assertIn(official_name, all_card_txt)
+            for card in w.ascendancy_cards:
+                self.assertIn("이유", card.toolTip())
+
+            w.set_build_state(level=29, allocated_ids=set())
+            self.assertTrue(bool(w.ascendancy_cards[0].property("active_step")))
+            self.assertFalse(bool(w.ascendancy_cards[1].property("active_step")))
+
+            w.set_build_state(level=45, allocated_ids=set())
+            self.assertFalse(bool(w.ascendancy_cards[0].property("active_step")))
+            self.assertTrue(bool(w.ascendancy_cards[1].property("active_step")))
+        finally:
+            w.close()
+            self._app.processEvents()
+
+        # 3) data/passive_progression.json 비공식 명칭 '바람 모으기' -> 공식 명칭 '몰려드는 바람' 교정 확인
+        prog_txt = (Path(__file__).resolve().parent.parent / "data" / "passive_progression.json").read_text(
+            encoding="utf-8-sig"
+        )
+        self.assertNotIn("바람 모으기", prog_txt)
+        self.assertIn("몰려드는 바람", prog_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

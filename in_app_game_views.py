@@ -977,6 +977,85 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             )
 
 
+DEADEYE_ASCENDANCY_STEPS: List[Dict[str, Any]] = [
+    {
+        "step": 1,
+        "points": 2,
+        "badge": "1차 (2pt)",
+        "trial_short": "액트2 세케마",
+        "unlock": "액트 2 세케마의 시련 (권장 Lv.22+)",
+        "name_ko": "몰려드는 바람",
+        "name_en": "Gathering Winds",
+        "short_effect": "순풍(이속·공속·회피 대폭 상승)",
+        "effect": "스킬 사용 시 순풍(Tailwind) 획득 — 이동 속도·공격/스킬 속도·회피 대폭 상승",
+        "reason": "캠페인~맵핑 속도와 회피 생존력을 한 번에 끌어올리는 1순위 필수 전직 노드",
+        "min_level": 1,
+        "max_level": 37,
+    },
+    {
+        "step": 2,
+        "points": 4,
+        "badge": "2차 (4pt)",
+        "trial_short": "액트3 혼돈",
+        "unlock": "액트 3 혼돈의 시련 (권장 Lv.38+)",
+        "name_ko": "끝없는 탄약",
+        "name_en": "Endless Munitions",
+        "short_effect": "스킬 투사체 +1개 추가 발사",
+        "effect": "스킬이 투사체 +1개 추가 발사",
+        "reason": "얼음 화살 맵핑 범위와 보스 동결·화력이 체감 2배로 뛰는 데드아이 핵심 노드",
+        "min_level": 38,
+        "max_level": 64,
+    },
+    {
+        "step": 3,
+        "points": 6,
+        "badge": "3차 (6pt)",
+        "trial_short": "엔드게임 3차",
+        "unlock": "엔드게임 3차 시련 (권장 Lv.65+)",
+        "name_ko": "장거리 / 근접 사격",
+        "name_en": "Projectile Proximity Specialisation",
+        "short_effect": "투사체 명중 피해 최대 +20% 증폭",
+        "effect": "거리별 투사체 명중 피해 최대 20% 증폭 (원거리 카이팅=장거리 사격, 근접 보스딜=근접 사격)",
+        "reason": "얼음 화살·얼어붙는 포화 최종 피해를 곱연산 20% 증폭해 보스 화력 극대화",
+        "min_level": 65,
+        "max_level": 79,
+    },
+    {
+        "step": 4,
+        "points": 8,
+        "badge": "4차 (8pt)",
+        "trial_short": "엔드게임 4차",
+        "unlock": "엔드게임 4차 시련 (권장 Lv.80+)",
+        "name_ko": "짜릿한 추격",
+        "name_en": "Thrilling Chase",
+        "short_effect": "50% 확률 격분 소모 효과 2배 (생존 시 바람 수호)",
+        "effect": "50% 확률로 격분 충전 소모 효과 2배 (전투 격분 + 연발 사격 보스 폭딜 2배, 생존 필요 시 바람 수호 선택)",
+        "reason": "전투 격분으로 쌓은 격분 충전을 연발 사격에 쏟아부을 때 보스 극딜 완성",
+        "min_level": 80,
+        "max_level": 100,
+    },
+]
+
+
+def get_ascendancy_guide(level: int = 1, ascendancy: str = "데드아이") -> Dict[str, Any]:
+    """현재 레벨에 맞는 데드아이 1~4차 전직 패시브 가이드와 강조 단계 인덱스를 반환합니다."""
+    lv = max(1, int(level or 1))
+    if lv <= 37:
+        active_idx = 0
+    elif lv <= 64:
+        active_idx = 1
+    elif lv <= 79:
+        active_idx = 2
+    else:
+        active_idx = 3
+    return {
+        "ascendancy": (ascendancy or "데드아이").strip() or "데드아이",
+        "level": lv,
+        "active_index": active_idx,
+        "steps": [dict(s) for s in DEADEYE_ASCENDANCY_STEPS],
+    }
+
+
 class InAppPassiveTreeWidget(QtWidgets.QWidget):
     """🌳 패시브 추천 탭용 POE2 1.0 전체 패시브 스킬트리 인터랙티브 위젯."""
 
@@ -1024,6 +1103,63 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self.btn_reset_alloc.clicked.connect(self.reset_allocated)
         bar.addWidget(self.btn_reset_alloc)
         lay.addLayout(bar)
+
+        # 전직 패시브 가이드 패널 (데드아이 1~4차 8pt 컴팩트 4카드 바)
+        self.ascendancy_bar = QtWidgets.QFrame(self)
+        self.ascendancy_bar.setMaximumHeight(86)
+        self.ascendancy_bar.setStyleSheet(
+            "QFrame { background-color: #0D1522; border: 1px solid #334A66; border-radius: 8px; }"
+        )
+        asc_outer = QtWidgets.QVBoxLayout(self.ascendancy_bar)
+        asc_outer.setContentsMargins(8, 5, 8, 5)
+        asc_outer.setSpacing(4)
+
+        lbl_asc_hdr = QtWidgets.QLabel("👑 전직 패시브 (데드아이 · 1~4차 8pt)")
+        lbl_asc_hdr.setStyleSheet("color: #FDE68A; font-weight: bold; font-size: 11px; border: none;")
+        asc_outer.addWidget(lbl_asc_hdr)
+
+        asc_row = QtWidgets.QHBoxLayout()
+        asc_row.setContentsMargins(0, 0, 0, 0)
+        asc_row.setSpacing(4)
+        self.ascendancy_cards: List[QtWidgets.QFrame] = []
+        for idx, step_info in enumerate(DEADEYE_ASCENDANCY_STEPS):
+            if idx > 0:
+                arrow_lbl = QtWidgets.QLabel("→")
+                arrow_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                arrow_lbl.setFixedWidth(14)
+                arrow_lbl.setStyleSheet("color: #64748B; font-weight: bold; font-size: 12px; border: none;")
+                asc_row.addWidget(arrow_lbl)
+
+            card = QtWidgets.QFrame(self.ascendancy_bar)
+            card.setProperty("active_step", False)
+            c_lay = QtWidgets.QVBoxLayout(card)
+            c_lay.setContentsMargins(7, 4, 7, 4)
+            c_lay.setSpacing(1)
+
+            lbl_step = QtWidgets.QLabel(f"{step_info['badge']} · {step_info['trial_short']}")
+            lbl_step.setStyleSheet("color: #93C5FD; font-size: 9px; font-weight: bold; border: none;")
+            c_lay.addWidget(lbl_step)
+
+            lbl_name = QtWidgets.QLabel(step_info["name_ko"])
+            lbl_name.setStyleSheet("color: #F8FAFC; font-size: 11px; font-weight: bold; border: none;")
+            c_lay.addWidget(lbl_name)
+
+            lbl_eff = QtWidgets.QLabel(step_info["short_effect"])
+            lbl_eff.setStyleSheet("color: #94A3B8; font-size: 9px; border: none;")
+            c_lay.addWidget(lbl_eff)
+
+            tip_txt = (
+                f"👑 {step_info['badge']} — {step_info['name_ko']} ({step_info['name_en']})\n"
+                f"• 해금 조건: {step_info['unlock']}\n"
+                f"• 효과: {step_info['effect']}\n"
+                f"• 📌 찍는 이유: {step_info['reason']}"
+            )
+            card.setToolTip(tip_txt)
+            asc_row.addWidget(card, 1)
+            self.ascendancy_cards.append(card)
+
+        asc_outer.addLayout(asc_row)
+        lay.addWidget(self.ascendancy_bar)
 
         self.canvas = _PassiveTreeCanvas(self)
         self.canvas.node_clicked.connect(self.toggle_node_allocated)
@@ -1144,7 +1280,25 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
 
         self.canvas.target_ids = tset
         self.canvas.remove_ids = base_remove
+        self._refresh_ascendancy_highlight()
         self._recompute_order()
+
+    def _refresh_ascendancy_highlight(self) -> None:
+        """현재 레벨에 해당하는 다음 전직 단계 카드를 황금/시안 테두리로 강조합니다."""
+        if not hasattr(self, "ascendancy_cards") or not self.ascendancy_cards:
+            return
+        active_idx = int(get_ascendancy_guide(self._level)["active_index"])
+        for idx, card in enumerate(self.ascendancy_cards):
+            is_active = idx == active_idx
+            card.setProperty("active_step", is_active)
+            if is_active:
+                card.setStyleSheet(
+                    "QFrame { background-color: #1A2538; border: 1.8px solid #FBBF24; border-radius: 6px; }"
+                )
+            else:
+                card.setStyleSheet(
+                    "QFrame { background-color: #101826; border: 1px solid #26364D; border-radius: 6px; }"
+                )
 
     def toggle_node_allocated(self, node_id: str) -> None:
         nid = str(node_id)
