@@ -168,3 +168,28 @@ def test_embedded_worker_is_game_only():
     assert "IsGame($shots.Hwnd, $shots.Pid)" in source
     assert "INVALID_KEY" in source and "OUTSIDE_GAME" in source
     assert all(x not in source for x in ("/fill_secret", "TypeText(", "'drag' {", "'batch' {", "$p.savePath"))
+
+def test_navigation_stall_and_revisit():
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    try:
+        vision.record_block(10, 2)
+        vision.record_block(10.1, 2)
+        assert vision.stuck_count == 1
+        vision.record_block(11, 2)
+        assert vision.stuck_count == 2 and vision.blocked_until[2] > 11
+        vision.reset()
+        scene = np.zeros((180, 320, 3), np.uint8)
+        scene[:, :160, 2] = 200
+        vision.remember_route(scene, 2, 20)
+        vision.remember_route(scene, 2, 21)
+        assert not vision.blocked_until
+        vision.remember_route(scene[:, ::-1], 4, 24)
+        vision.remember_route(scene, 1, 28)
+        assert vision.blocked_until[2] > 28
+        vision.reset()
+        assert not vision.blocked_until and not vision.routes
+    finally:
+        vision.close()

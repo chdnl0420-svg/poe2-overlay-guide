@@ -1657,6 +1657,8 @@ def choose_bfs_frontier_direction_from_map_bgr(
     if tab_history is not None:
         walls = tab_history.update(walls, fog, visited_grid)
     center = _tab_origin(hsv, walls, (x0, y0))
+    walls = walls.copy()
+    cv2.circle(walls, (center[0]-x0, center[1]-y0), 2, 0, -1)
     sx, sy = grid(*center)
     tab = pool(walls)
     blocked = tab | pool(zones.transit_blocked[crop])
@@ -2987,8 +2989,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         else:
             h, w = frame.shape[:2]
             center = analysis.navigation["originImg"]
-            x0, y0 = max(0, min(center[0], x)-20), max(0, min(center[1], y)-20)
-            roi = frame[y0:max(center[1], y)+21, x0:max(center[0], x)+21]
+            x0, x1, y0, y1 = _map_bounds(w, h)
+            roi = frame[y0:y1, x0:x1]
             walls, _ = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
             fog = extract_tab_fog_bgr(hsv[y0:y0+roi.shape[0], x0:x0+roi.shape[1]], w)
             cv2.subtract(walls, fog, walls)
@@ -2996,6 +2998,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if math.dist(center, origin) > 2:
                 return {"ok": False, "error": "PATH_BLOCKED"}
             center = origin
+            cv2.circle(walls, (center[0]-x0, center[1]-y0), 2, 0, -1)
             if not _clear_segment(center, aim, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
                 return {"ok": False, "error": "PATH_BLOCKED"}
         tools = load_tools_state()
@@ -3074,6 +3077,29 @@ class ReflexVision:
         self.direction = 3
         self.stuck_count = 0
         self.last_shift = 0.0
+        self.next_block = 0.0
+        self.routes = deque(maxlen=64)
+
+    def record_block(self, now, direction):
+        if now < self.next_block:
+            return
+        self.next_block = now + 0.75
+        self.stuck_count += 1
+        if direction is not None:
+            self.blocked_until[direction] = max(now+6, self.blocked_until.get(direction, 0))
+
+    def remember_route(self, hsv, direction, now):
+        h, w = hsv.shape[:2]
+        scene = cv2.resize(hsv[h//6:5*h//6, w//6:5*w//6, 2], (32, 18), interpolation=cv2.INTER_AREA)
+        if self.routes and now-self.routes[-1][2] < 90 and cv2.norm(scene, self.routes[-1][0], cv2.NORM_L1) < 12*scene.size:
+            return
+        for previous, heading, stamp in reversed(self.routes):
+            if now-stamp > 90:
+                break
+            if now-stamp >= 4 and cv2.norm(scene, previous, cv2.NORM_L1) < 12*scene.size:
+                self.blocked_until[heading] = max(now+12, self.blocked_until.get(heading, 0))
+                break
+        self.routes.append((scene, direction, now))
 
     def close(self):
         self.pool.shutdown(wait=True)
@@ -3088,7 +3114,7 @@ class ReflexVision:
         cx, cy = nav["originImg"]
         h = analysis.hsv.shape[0]
         for radius in (.15, .095, .06):
-            for offset in (2, -2, 3, -3, 4):
+            for offset in (2, -2, 3, -3, 4, 1, -1, 0):
                 direction = (self.direction+offset) % 8
                 if self.blocked_until.get(direction, 0) > now:
                     continue
@@ -3412,7 +3438,7 @@ def main(*, manual_navigation=False) -> None:
                 vision.tracker.clear_motion_tracks()
             motion_ok = now >= max(motion_cooldown, cfg["force_move_until"])
             heartbeat = read_json_safe(OVERLAY_HEARTBEAT_FILE) or {}
-            if cfg["move_direction"] in DIR_NAMES:
+            if vision.previous_move is None and cfg["move_direction"] in DIR_NAMES:
                 vision.direction = DIR_NAMES.index(cfg["move_direction"])
             perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
             h, w = img.shape[:2]
@@ -3422,13 +3448,17 @@ def main(*, manual_navigation=False) -> None:
             boxes = perception.boxes
             nav = perception.navigation
             stats["detourReady"] = False
-            if not manual_navigation and not boxes and vision.stuck_count >= 2 and "live" in stream:
+            exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
+                         and not stream.get("live", {}).get("guard"))
+            if exploring and nav["goalKind"] == "corridor" and nav["moveImg"] and math.dist(nav["originImg"], nav["moveImg"]) < h*.025:
+                nav["moveImg"] = None
+            if exploring and not safe_move_point(perception, nav["moveImg"]):
+                vision.record_block(now, None)
+            if exploring and vision.stuck_count >= 2 and "live" in stream:
                 alternative = vision.detour(perception, now)
                 if alternative:
                     nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
                     stats["detourReady"] = True
-                    if cfg["auto_move"] and move_due and vision.stuck_count >= 4:
-                        vision.stuck_count = 0
             danger = perception.danger
             group = _surrounding_enemies(boxes, w, h)
             if group and danger is None and cfg["auto_move"] and can_trigger_dodge(now, last_dodge):
@@ -3530,6 +3560,10 @@ def main(*, manual_navigation=False) -> None:
                 continue
             if not reply.get("ok"):
                 stats["lastAction"] = reply.get("error", "input_held")
+                if action == "move" and stats["lastAction"] in ("PATH_BLOCKED", "FORBIDDEN_POINT"):
+                    cx, cy = nav["originImg"]
+                    vision.record_block(now, _nearest_explore_dir_idx(point[0]-cx, point[1]-cy))
+                    next_move = time.time() + tuning["move_interval_min"]
                 if stats["lastAction"] == "TARGET_LOST":
                     vision.tracker.reset()
                 if danger or stats["lastAction"] in ("TARGET_LOST", "PATTERN_CHANGED"):
@@ -3547,6 +3581,8 @@ def main(*, manual_navigation=False) -> None:
                     if action == "move":
                         vision.previous_move = img
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
+                    if action == "move" and nav["goalKind"] == "corridor":
+                        vision.remember_route(hsv, vision.direction, sent)
                     stats["moves"] += 1
                     if vision.stuck_count:
                         stats["unstucks"] += 1
