@@ -762,3 +762,80 @@ def test_low_contrast_orange_ground_without_a_caption_is_not_a_label():
     value=rng.integers(22,75,size=(13,41),dtype=np.uint8)
     value[3:10]=rng.integers(33,85,size=(7,41),dtype=np.uint8)
     assert not computer.label_bands(value)
+
+def test_expired_loot_visual_does_not_open_inventory(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    before=drop_test_frame("unique",(255,255,255),(37,96,188))
+    field=np.full_like(before,132)
+    app.capture=lambda:({},field)
+    app.safe_field=lambda frame:True
+    app.read_bag=Mock(return_value=None)
+    worker=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    result=app.send_click(before,(462,307,97,17))
+    assert result.get("reason")=="label_moved_or_ambiguous"
+    worker.assert_not_called()
+    app.read_bag.assert_not_called()
+
+
+def test_loot_is_rechecked_after_inventory_closes(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    before=drop_test_frame("rare",(0,255,255),(0,75,75))
+    stable=np.roll(before,-75,axis=1)
+    gone=np.full_like(before,132)
+    app.capture=Mock(side_effect=[({},stable),({},gone)])
+    app.safe_field=lambda frame:True
+    app.read_bag=Mock(return_value=np.zeros_like(before))
+    worker=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    result=app.send_click(before,(462,307,97,17))
+    assert result.get("reason")=="label_moved_or_ambiguous"
+    app.read_bag.assert_called_once()
+    worker.assert_not_called()
+
+def test_gold_pickup_popup_is_excluded_even_with_trailing_symbol():
+    from unittest.mock import Mock
+    reader=Mock()
+    tile=np.zeros((21,35,3),np.uint8)
+    for text in ("+98 •","+98 -","+98","＋25"):
+        reader.recognize_bgr.return_value=[{"text":text}]
+        assert computer.read_drop_text(reader,tile)=="gold"
+    for text,category in (("98", ""),("+1 확장의 오브","currency"),("미가공 스킬 젬 (9레벨)","gem")):
+        reader.recognize_bgr.return_value=[{"text":text}]
+        result=computer.read_drop_text(reader,tile)
+        assert (category in result) if category else result==""
+
+def test_skipped_magic_label_with_map_line_does_not_block_new_loot(tmp_path):
+    app=computer.GameComputer(tmp_path,threading.Event())
+    original=drop_test_frame("magic",(220,140,125),(7,7,7))
+    assert app.offer(original,10)
+    app.skip(11)
+    overlap=original.copy()
+    cv2.line(overlap,(466,307),(503,321),(215,220,215),2)
+    assert computer.find_labels(overlap)
+    assert not app.offer(overlap,14)
+    for offset,(name,fg,bg) in enumerate([("unique",(255,255,255),(37,96,188)),
+              ("rare",(0,255,255),(0,75,75)),("gem",(240,240,20),(40,40,10)),
+              ("currency",(0,0,0),(180,206,245))]):
+        assert app.offer(drop_test_frame(name,fg,bg),18+offset*4)
+        app.skip(19+offset*4)
+    assert app.offer(overlap,42)
+
+def test_move_picks_clear_ground_beside_a_label_without_crossing_an_obstacle():
+    from types import SimpleNamespace
+    b=computer.bot
+    f=drop_test_frame("NORMAL",(183,183,183),(10,10,10))
+    mask=np.zeros(f.shape[:2],np.uint8)
+    a=SimpleNamespace(navigation=dict(originImg=(480,271),mapScale=.125,
+                      renderInfo=dict(wallMaskRoi=mask,roiRect=(0,0,960,576))),
+                      zones=SimpleNamespace(forbidden=mask.copy(),transit_blocked=mask.copy()),
+                      hazards=[],patterns=[],boxes=[])
+    assert b.ground_label_at(f,(509,315))
+    target=b.clear_move_target(f,a,(509,315))
+    assert target and not b.ground_label_at(f,target)
+    assert b.safe_move_point(a,target) and target[1]>271
+    assert b.clear_move_target(f,a,target)==target
+    a.zones.transit_blocked.fill(255)
+    assert b.clear_move_target(f,a,(509,315)) is None

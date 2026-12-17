@@ -369,3 +369,103 @@ def test_boss_moving_out_of_hover_needs_two_strong_rows_and_a_shaded_tail():
     a[195:199,414:429]=(15,22,32)
     a[196:198,399:414]=(28,29,88)
     assert not bot.detect_monsters_bgr(a)
+
+def test_fading_poison_can_escape_only_when_fresh_low_health_and_route_clear(monkeypatch):
+    import cv2
+    from types import SimpleNamespace
+    from play_runtime.poe2_boss_patterns import AttackPattern
+    frame=np.full((576,960,3),60,np.uint8)
+    mask=np.zeros((576,960),np.uint8)
+    z=SimpleNamespace(forbidden=mask.copy(),waypoint_mask=mask,waypoints=[])
+    gas=AttackPattern("poison",np.int32([[435,224],[499,224],[499,324],[435,324]]),(467,274),64,eta=0.)
+    a=SimpleNamespace(hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV),patterns=[gas],danger=gas)
+    def escape(dt=.21):
+        return bot._verify_escape(a,frame,cv2.cvtColor(frame,cv2.COLOR_BGR2HSV),z,(630,357),dt)
+    assert not escape()
+    frame[475:550,28:96]=(0,0,145)
+    assert not escape()
+    frame[475:532,28:96]=60
+    assert .03<bot.estimate_hp_mp_ratio_bgr(frame)[0]<.59
+    assert escape()
+    assert not escape(.5)
+    z.forbidden[357,630]=255
+    assert not escape()
+    z.forbidden.fill(0)
+    side=AttackPattern("circle",np.int32([[550,267],[580,267],[580,330],[550,330]]),(565,299),32)
+    monkeypatch.setattr(bot,"detect_attack_cues",lambda *args:[side])
+    assert not escape()
+    monkeypatch.setattr(bot,"detect_attack_cues",lambda *args:[])
+    gas.kind="line"
+    assert not escape()
+
+def test_nearly_empty_bar_needs_two_rows_with_a_full_shaded_tail():
+    f=np.full((576,960,3),48,np.uint8)
+    f[144:146,406:410]=(36,40,95)
+    assert not bot.detect_monsters_bgr(f)
+    f[144:146,410:435]=(15,21,35)
+    hp,boxes=bot.detect_monsters_with_boxes_bgr(f)
+    assert len(hp)==1 and boxes[0]["aimX"]==421 and boxes[0]["barPixels"]==4
+    mask=np.zeros(f.shape[:2],np.uint8)
+    mask[144:146,406:410]=255
+    assert not bot.detect_monsters_with_boxes_bgr(f,mask)[0]
+    for bad in (np.roll(f,-111,axis=0),np.roll(f,280,axis=0)):
+        assert not bot.detect_monsters_bgr(bad)
+    f[144,410:435]=50
+    assert not bot.detect_monsters_bgr(f)
+    f[144:146,410:435]=(6,8,23)
+    assert not bot.detect_monsters_bgr(f)
+    f[144:146,410:435]=(15,21,35)
+    f[136:144,405:436,2]+=18
+    f[146:152,405:436,2]+=18
+    assert not bot.detect_monsters_bgr(f)
+
+def test_white_shield_and_red_bar_share_the_same_target_center():
+    a=np.full((576,960,3),35,np.uint8)
+    a[169:173,442:451]=(28,32,124)
+    assert not bot.detect_monsters_bgr(a)
+    a[169:172,421:442]=(98,107,144)
+    hp,boxes=bot.detect_monsters_with_boxes_bgr(a)
+    assert len(hp)==1 and boxes[0]["aimX"]==436
+    assert not bot.detect_monsters_bgr(np.roll(a,-139,axis=0))
+    a[166:178,421:442]=(98,107,144)
+    assert not bot.detect_monsters_bgr(a)
+    a[166:178,421:442]=35
+    a[169:172,421:442]=(210,110,150)
+    assert not bot.detect_monsters_bgr(a)
+    a[169:172,421:442]=(98,107,144)
+    a[169:173,442:451]=35
+    assert not bot.detect_monsters_bgr(a)
+
+def test_dim_marsh_checkpoint_protects_the_pad_while_camera_moves():
+    import cv2
+    f=np.full((576,960,3),25,np.uint8)
+    label=bot._label_features()["checkpoint"]
+    h,w=label.shape
+    noisy=np.clip(label+np.random.default_rng(34).normal(0,64,(h,w)),0,255).astype(np.uint8)
+    f[110:110+h,504:504+w]=cv2.cvtColor(noisy,cv2.COLOR_GRAY2BGR)
+    f[125:385,205:386]=(18,65,41)
+    zone="모래에 휩쓸린 습지"
+    assert not bot.build_interaction_zones_bgr(f,zone_name=zone).forbidden[181,496]
+    f[178:189,520:539]=(156,79,10)
+    f[188:203,553:567]=(142,88,40)
+    z=bot.build_interaction_zones_bgr(f,zone_name=zone)
+    assert z.forbidden[181,496] and z.forbidden[115,529]
+    assert not z.forbidden[181,402]
+
+
+def test_full_shield_needs_long_even_red_tinted_rows_above_dark_ground():
+    f=np.full((576,960,3),32,np.uint8)
+    f[383,535:562]=(143,146,160)
+    f[384,535:562]=(89,92,137)
+    f[385,535:562]=(116,119,164)
+    hits,boxes=bot.detect_monsters_with_boxes_bgr(f)
+    assert len(hits)==1 and abs(boxes[0]["aimX"]-548)<=1
+    assert not bot.detect_monsters_bgr(np.roll(f,-350,axis=0))
+    f[381:383,535:562]=144
+    f[386:390,535:562]=144
+    assert not bot.detect_monsters_bgr(f)
+    f[:]=32
+    f[383:386,535:562]=142
+    assert not bot.detect_monsters_bgr(f)
+    f[383:386,535:550]=(89,92,137)
+    assert not bot.detect_monsters_bgr(f)

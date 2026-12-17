@@ -411,18 +411,29 @@ def detect_monsters_with_boxes_bgr(
     cv2.bitwise_and(orange, cv2.inRange(cv2.subtract(green, blue), 35, 255), orange)
     has_boss_bar = detect_top_boss_bar_bgr(img_bgr)
     paired = []
-    for mask, min_width, is_orange in ((red, max(5, int(w * 0.008)), False), (orange, max(12, int(w * 0.021)), True)):
+    short = cv2.bitwise_and(red, cv2.inRange(rg, 31, 255))
+    pale = cv2.inRange(rg,28,64) & cv2.inRange(green,74,158) & cv2.inRange(cv2.absdiff(blue,green),0,18)
+    for mask, min_width, is_orange in ((red, max(5, int(w * 0.008)), False), (orange, max(12, int(w * 0.021)), True),
+                                       (short, max(3, round(w*.003)), False), (pale, max(15,round(w*.022)), False)):
+        tiny, shielded = mask is short, mask is pale
         if ignore_mask is not None and ignore_mask.shape == (h, w):
             cv2.subtract(mask, ignore_mask[:field_bottom], mask)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, min_width | 1), np.uint8))
+        if tiny:
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2,min_width),np.uint8))
+        else:
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, min_width | 1), np.uint8))
         for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, bw, bh = cv2.boundingRect(c)
+            if tiny:
+                y -= 1
+                if bw>w*.010 or bh>5 or y+bh+5>=field_bottom:
+                    continue
             if not min_width <= bw <= w * 0.06 or not 2 <= bh <= max(7, h * 0.014):
                 continue
-            if bw < bh * (4.5 if is_orange else 2.0) or _is_in_hud_mask((x + bw * 0.5) / w, (y + bh * 0.5) / h):
+            if (not tiny and bw < bh * (4.5 if is_orange else 2.0)) or _is_in_hud_mask((x + bw * 0.5) / w, (y + bh * 0.5) / h):
                 continue
-            if cv2.countNonZero(mask[y:y + bh, x:x + bw]) < bw * bh * 0.55:
+            if not tiny and cv2.countNonZero(mask[y:y + bh, x:x + bw]) < bw * bh * 0.55:
                 continue
             band = np.s_[y:y + bh, x:x + bw]
             above = np.s_[y - 4:y - 1, x:x + bw]
@@ -430,7 +441,26 @@ def detect_monsters_with_boxes_bgr(
             bar_r = cv2.mean(r[band])[0]
             top, bottom = cv2.mean(r[above])[0], cv2.mean(r[below])[0]
             full_width = bw
-            if is_orange:
+            if shielded:
+                if not .024*w<=bw<=.035*w or bh>4 or cv2.countNonZero(mask[band])<bw*bh*.87:
+                    continue
+                outside=max(cv2.mean(green[above])[0],cv2.mean(green[below])[0])
+                if green[band].std()>26 or cv2.mean(green[band])[0]-outside<40:
+                    continue
+            elif tiny:
+                full_width = round(w*.0315)
+                end = x+full_width-1
+                if end>w or rg[band].max()<44:
+                    continue
+                tail = green[y:y+bh,x+bw:end]
+                tint = rg[y:y+bh,x+bw:end]
+                shade = ((tint>=5)&(tint<=27)&(tail<43)).mean(axis=1)
+                if np.count_nonzero(shade>=.82)<2 or not 12<tail.mean()<29 or tail.std()>=11:
+                    continue
+                outside = max(rg[y-5:y-2,x:end].mean(),rg[y+bh+2:y+bh+5,x:end].mean())
+                if rg[y:y+bh,x:end].mean()-outside<11:
+                    continue
+            elif is_orange:
                 if bar_r - max(top, bottom) < 55:
                     continue
             else:
@@ -461,6 +491,15 @@ def detect_monsters_with_boxes_bgr(
                                      and cv2.countNonZero(cv2.inRange(tinted,6,26))>=.80*tail.size)
                         if dark_tail or (side - cv2.mean(tail)[0] >= 17 and cv2.countNonZero(cv2.inRange(tail, 0, 49)) >= tail.size*0.55):
                             full_width = nominal
+                left = x+bw-nominal
+                shield = False
+                if full_width==bw and bw<w*.022 and left>=0 and jump>=25:
+                    strip = np.s_[y:y+bh,left:x]
+                    bright = (green[strip]>=80)&(r[strip]>=100)&(cv2.absdiff(blue[strip],green[strip])<22)
+                    outside = max(green[y-4:y-1,left:x].mean(),green[y+bh+1:y+bh+4,left:x].mean())
+                    if np.count_nonzero(bright.mean(axis=1)>=.8)>=2 and green[strip].mean()>outside+35:
+                        shield = True
+                        full_width = nominal
                 if full_width < 0.022*w or (not solid and full_width == bw):
                     continue
                 if bw < nominal*0.5 and bh < h*0.0052 and bar_r < 70:
@@ -477,6 +516,8 @@ def detect_monsters_with_boxes_bgr(
                                         np.ones((bh+5, 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
                 if not core and cv2.countNonZero(tall) >= (bh+5)*2:
                     continue
+                if shield:
+                    x = left
             tag = hsv[y-9:y+1, max(0, x-14):x+2]
             if cv2.countNonZero(cv2.inRange(tag, (21, 130, 170), (36, 255, 255))) >= 6:
                 continue
@@ -1325,13 +1366,14 @@ def build_interaction_zones_bgr(
         label = cv2.resize(_label_features()["checkpoint"], None, fx=scale, fy=scale)
         field = cv2.cvtColor(img[int(h*.06):int(h*.8), int(w*.10):int(w*.90)], cv2.COLOR_BGR2GRAY)
         _, score, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(field, label, cv2.TM_CCOEFF_NORMED))
-        if score >= 0.68:
+        marsh = zone_name=="모래에 휩쓸린 습지"
+        if score >= 0.68 or (marsh and score>=.60):
             cx, top = lx+int(w*.10)+label.shape[1]//2, ly+int(h*.06)
             r = round(41*scale)
             pad = blue_pad[top+round(50*scale):top+round(106*scale), cx-r//2:cx+r//2]
-            if score>=.73:
+            if score>=.73 or (marsh and cv2.countNonZero(pad)>pad.size*.055):
                 cv2.rectangle(wp_mask,(cx-r,top-5),(cx+r,top+round(115*scale)),255,-1)
-                if zone_name=="모래에 휩쓸린 습지" and score>=.72:
+                if marsh:
                     area=hsv[int(h*.2):int(h*.7),int(w*.167):int(w*.835)]
                     glow=hsv[top+round(54*scale):top+round(117*scale),cx-r:cx+r]
                     if (glow.size and cv2.mean(area)[2]<58 and
@@ -3104,7 +3146,8 @@ def _verify_escape(analysis, frame, hsv, zones, point, dt):
         return bool(_pack_exit_score(group, center, point, h) > .08 and
                     _escape_clearance(observed, center, point, h*.038) > 0)
     if current is None:
-        if threat.forecast is None or not any(np.array_equal(c.outline, threat.outline) for c in observed):
+        low_hp_poison = threat.kind=="poison" and .03<estimate_hp_mp_ratio_bgr(frame)[0]<.59
+        if not low_hp_poison and (threat.forecast is None or not any(np.array_equal(c.outline, threat.outline) for c in observed)):
             return False
         observed.append(threat)
     return _escape_clearance(observed, center, point, h*0.038) > 0
@@ -3124,6 +3167,19 @@ def ground_label_at(frame,point):
                     np.count_nonzero(lit[:,1:]!=lit[:,:-1])>=31):
                 return True
     return False
+
+
+def clear_move_target(frame, analysis, point):
+    if not ground_label_at(frame,point):
+        return point
+    cx,cy=analysis.navigation["originImg"]
+    dx,dy=point[0]-cx,point[1]-cy
+    for turn in (-20,20,-35,35,-50,50):
+        a=math.radians(turn)
+        aim=round(cx+dx*math.cos(a)-dy*math.sin(a)),round(cy+dx*math.sin(a)+dy*math.cos(a))
+        if safe_move_point(analysis,aim) and not ground_label_at(frame,aim):
+            return aim
+    return None
 
 
 def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None):
@@ -4024,7 +4080,11 @@ def main(*, manual_navigation=False) -> None:
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
-                    action, point = "move", nav["moveImg"]
+                    point = clear_move_target(img, perception, nav["moveImg"])
+                    if point:
+                        action = "move"
+                    else:
+                        vision.record_block(now, None)
 
             screen_boxes = [img_box_to_screen_box(b, shot) for b in boxes]
             screen_aim = None

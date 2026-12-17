@@ -82,7 +82,10 @@ def add_warm_labels(frame,gray,boxes):
 def read_drop_text(reader,patch):
     from .poe2_quest_goal_matcher import normalize_ko_text
     for scale in (4,3,5):
-        names=[normalize_ko_text(r["text"]) for r in reader.recognize_bgr(patch,upscale=scale)]
+        lines=[r["text"].strip() for r in reader.recognize_bgr(patch,upscale=scale)]
+        if len(lines)==1 and re.fullmatch(r"[+＋]\s*\d+[\s•-]*",lines[0]):
+            return "gold"
+        names=[normalize_ko_text(line) for line in lines]
         if any(re.fullmatch(r"\d+[골곰결월글금졸]드",n) for n in names):
             return "gold"
         if any("미가공" in n or "스킬젬" in n for n in names):
@@ -215,7 +218,7 @@ class GameComputer:
         region=frame[y-3:y+h+3,x-8:x+w+8]
         for _,patch in self.skipped:
             if region.shape[0]>=patch.shape[0] and region.shape[1]>=patch.shape[1]:
-                if cv2.minMaxLoc(cv2.matchTemplate(region,patch,cv2.TM_CCOEFF_NORMED))[1]>.86:
+                if cv2.minMaxLoc(cv2.matchTemplate(region,patch,cv2.TM_CCOEFF_NORMED))[1]>.72:
                     return True
         return False
 
@@ -342,6 +345,9 @@ class GameComputer:
         self.until = time.monotonic()+8
         baseline = self.gear_reference
         if baseline is None or self.refresh_bag:
+            _, current = self.capture()
+            if not self.safe_field(current) or locate_label(before,current,box) is None:
+                return {"ok":False,"reason":"label_moved_or_ambiguous"}
             baseline = self.read_bag()
         if self.manual or self.inventory_opened:
             return {"ok":False,"reason":"bag_not_closed"}
