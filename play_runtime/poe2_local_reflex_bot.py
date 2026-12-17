@@ -1658,7 +1658,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         walls = tab_history.update(walls, fog, visited_grid)
     center = _tab_origin(hsv, walls, (x0, y0))
     walls = walls.copy()
-    cv2.circle(walls, (center[0]-x0, center[1]-y0), 2, 0, -1)
+    cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
     sx, sy = grid(*center)
     tab = pool(walls)
     blocked = tab | pool(zones.transit_blocked[crop])
@@ -2998,7 +2998,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if math.dist(center, origin) > 2:
                 return {"ok": False, "error": "PATH_BLOCKED"}
             center = origin
-            cv2.circle(walls, (center[0]-x0, center[1]-y0), 2, 0, -1)
+            cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
             if not _clear_segment(center, aim, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
                 return {"ok": False, "error": "PATH_BLOCKED"}
         tools = load_tools_state()

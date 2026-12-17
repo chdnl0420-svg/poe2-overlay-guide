@@ -193,3 +193,27 @@ def test_navigation_stall_and_revisit():
         assert not vision.blocked_until and not vision.routes
     finally:
         vision.close()
+
+
+def test_live_hunts_without_asking_but_keeps_passive_choices(tmp_path, monkeypatch):
+    import queue
+    import threading
+    from unittest.mock import Mock
+    from play_runtime import live
+
+    (tmp_path / "poe2_play_lessons.txt").write_text("", encoding="utf-8")
+    monkeypatch.setattr(live, "api_key", lambda: "test")
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    socket = Mock()
+    monkeypatch.setattr(live.websocket, "create_connection", lambda *a, **k: socket)
+    calls = [
+        {"id": "1", "name": "combat_mode", "args": {"mode": "hunt"}},
+        {"id": "2", "name": "ask_user", "args": {"topic": "hunt", "question": "사냥할까요?"}},
+        {"id": "3", "name": "ask_user", "args": {"topic": "passive", "question": "패시브 선택", "options": ["A", "B"]}},
+    ]
+    socket.recv.side_effect = [json.dumps(m) for m in (
+        {"setupComplete": {}}, {"toolCall": {"functionCalls": calls}}, {"goAway": {}})]
+    client.session()
+    assert client.decisions.pending[1:] == ("패시브 선택", ["A", "B"])
+    assert client.events.qsize() == 1
+    assert not any(t["name"] == "combat_mode" for t in live.TOOLS)

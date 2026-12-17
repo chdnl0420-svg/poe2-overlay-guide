@@ -116,7 +116,7 @@ class PlayChat(QtWidgets.QWidget):
         footer.setStyleSheet("color:#93abc4; font-size:11px")
         footer.setWordWrap(True)
         layout.addWidget(footer)
-        self.say("진행 도우미", "게임 창을 열고 실행을 누르세요. 이동과 전투를 시작하고, 사망하면 체크포인트에서 복귀합니다.\n선택이 필요한 순간에는 여기에 질문을 표시합니다.")
+        self.say("진행 도우미", "게임 창을 열고 실행을 누르세요. 승인 없이 자동 사냥을 시작하고, 사망하면 체크포인트에서 복귀합니다.\n선택이 필요한 순간에는 여기에 질문을 표시합니다.")
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(450)
