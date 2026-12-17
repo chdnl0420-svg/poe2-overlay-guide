@@ -98,7 +98,7 @@ def parse_zone_entry_line(line: str) -> Optional[str]:
     return None
 
 
-def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536) -> Optional[str]:
+def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536, *, since_byte: int = 0) -> Optional[str]:
     """로그 파일 끝부분(tail_bytes)을 역순 탐색해 가장 최근 진입한 구역 이름을 반환합니다."""
     if log_path is None:
         return None
@@ -106,15 +106,22 @@ def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536)
         p = Path(log_path)
         if not p.exists():
             return None
-        size = p.stat().st_size
         with p.open("rb") as fp:
-            if size > tail_bytes:
-                fp.seek(size - tail_bytes)
-            raw = fp.read().decode("utf-8", errors="replace")
-        for line in reversed(raw.splitlines()):
-            zone = parse_zone_entry_line(line)
-            if zone:
-                return zone
+            pos = fp.seek(0, os.SEEK_END)
+            carry = b""
+            while pos:
+                size = min(pos, max(1, tail_bytes))
+                pos -= size
+                fp.seek(pos)
+                lines = (fp.read(size) + carry).split(b"\n")
+                carry = lines.pop(0) if pos else b""
+                for line in reversed(lines):
+                    if b"]" in line:
+                        zone = parse_zone_entry_line(line.decode("utf-8", errors="replace"))
+                        if zone:
+                            return zone
+                if pos + len(carry) <= since_byte:
+                    break
     except Exception:
         return None
     return None
@@ -499,7 +506,8 @@ def parse_quest_and_zone_from_ocr_lines(lines: List[Dict[str, Any]], crop_h: int
             continue
         y = int(ln.get("y", 0))
         if y <= int(crop_h * 0.25) and not zone_txt and len(tn) >= 2:
-            zone_txt = t
+            if not re.search(r"(?:^|\s)\d{1,3}$", t):
+                zone_txt = t
         elif y >= int(crop_h * 0.42):
             quest_lines.append(t)
     return zone_txt, " ".join(quest_lines[:2]).strip()
@@ -631,14 +639,17 @@ class QuestGoalTracker:
         if self.log_path is not None:
             try:
                 stat = self.log_path.stat()
-                stamp = stat.st_size, stat.st_mtime_ns
+                stamp = stat.st_size, stat.st_mtime_ns, stat.st_ino
             except OSError:
                 stamp = None
             if stamp != self._log_stamp:
+                prev = self._log_stamp
+                appended = stamp and prev and stamp[2] == prev[2] and stamp[0] > prev[0]
+                log_zone = read_latest_zone_from_log(self.log_path, since_byte=prev[0] if appended else 0)
                 self._log_stamp = stamp
-                log_zone = read_latest_zone_from_log(self.log_path)
                 with self._lock:
-                    self._log_zone = log_zone
+                    if log_zone or not appended:
+                        self._log_zone = log_zone
                     if log_zone:
                         self._apply_zone_update(log_zone, None)
         with self._lock:

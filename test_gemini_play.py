@@ -491,3 +491,42 @@ def test_unconfirmed_frontier_does_not_send_an_opposing_click():
         assert vision.explore_point(frame, 10) == (330, 271)
     finally:
         vision.close()
+
+
+def test_zone_survives_long_log_and_misread_monster_level(tmp_path):
+    import numpy as np
+    from play_runtime.poe2_quest_goal_matcher import QuestGoalTracker, read_latest_zone_from_log
+
+    path = tmp_path / "KakaoClient.txt"
+    entry = "[SCENE] Set Source [모래에 휩쓸린 습지]\r\n"
+    path.write_bytes((entry + "일반 기록\r\n"*6500).encode())
+    assert read_latest_zone_from_log(path) == "모래에 휩쓸린 습지"
+    assert read_latest_zone_from_log(path, tail_bytes=17) == "모래에 휩쓸린 습지"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    def text(crop):
+        return [{"text": "스니 33", "y": 30}] if crop.shape[1] < 300 else []
+    tracker = QuestGoalTracker(path, ocr_fn=text, enable_async_ocr=False)
+    try:
+        first = tracker.step(frame, now=1, sync_ocr=True)
+        assert first["zoneChanged"] and first["currentZone"] == "모래에 휩쓸린 습지"
+        with path.open("ab") as log:
+            log.write(b"noise\n"*13000)
+        same = tracker.step(frame, now=4, sync_ocr=True)
+        assert not same["zoneChanged"] and same["currentZone"] == first["currentZone"]
+        with path.open("ab") as log:
+            log.write("[SCENE] Set Source [다음 지역]\n".encode() + b"noise\n"*13000)
+        after = tracker.step(None)
+        assert after["zoneChanged"] and after["currentZone"] == "다음 지역"
+        assert not tracker.step(None)["zoneChanged"]
+        path.write_text("[SCENE] Set Source [새로운 구역]\n", encoding="utf-8")
+        assert tracker.step(None)["currentZone"] == "새로운 구역"
+    finally:
+        tracker.close()
+
+
+def test_ocr_level_text_does_not_become_a_zone():
+    from play_runtime.poe2_quest_goal_matcher import parse_quest_and_zone_from_ocr_lines
+
+    for raw in ("스니 33", "2! 33", "•'일물 33", "몬스터 레벨 33"):
+        assert parse_quest_and_zone_from_ocr_lines([dict(text=raw, y=30)], 190)[0] == ""
+    assert parse_quest_and_zone_from_ocr_lines([dict(text="모래에 휩쓸린 습지", y=25)], 190)[0] == "모래에 휩쓸린 습지"
