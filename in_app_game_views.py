@@ -5388,6 +5388,11 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_exalted.setValue(self._exalted)
         self.spin_exalted.setReadOnly(True)
         self.spin_exalted.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_exalted.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.spin_exalted.setStyleSheet(
+            "QSpinBox { background-color: #0F172A; color: #FDE68A; border: 1px solid #334155; "
+            "border-radius: 5px; padding: 2px 6px; font-weight: bold; font-size: 12px; }"
+        )
         self.spin_exalted.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
         self.spin_exalted.setFixedWidth(68)
         self.spin_exalted.valueChanged.connect(self._on_controls_changed)
@@ -5401,6 +5406,11 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_divine.setValue(self._divine)
         self.spin_divine.setReadOnly(True)
         self.spin_divine.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_divine.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.spin_divine.setStyleSheet(
+            "QSpinBox { background-color: #0F172A; color: #7DD3FC; border: 1px solid #334155; "
+            "border-radius: 5px; padding: 2px 6px; font-weight: bold; font-size: 12px; }"
+        )
         self.spin_divine.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
         self.spin_divine.setFixedWidth(64)
         self.spin_divine.valueChanged.connect(self._on_controls_changed)
@@ -5645,14 +5655,35 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         url = ""
         if slot:
             try:
-                url = resolve_slot_trade_url(slot, level=self._level, item_name=unique_name, league=lg)
+                url = resolve_slot_trade_url(
+                    slot,
+                    level=self._level,
+                    recommended_unique=unique_name,
+                    league=lg,
+                )
             except Exception:
                 url = ""
         if not url:
             q_txt = str(upgrade.get("query") or unique_name or upgrade.get("title") or "").strip()
-            payload = {"query": {"status": {"option": "online"}, "term": q_txt}, "sort": {"price": "asc"}}
-            q_str = urllib.parse.quote(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-            url = f"{_KAKAO_TRADE_BASE}/{urllib.parse.quote(lg)}?q={q_str}"
+            lq = urllib.parse.quote(lg, safe="")
+            payload = {"query": {"status": {"option": "securable"}, "term": q_txt}, "sort": {"price": "asc"}}
+            try:
+                req = urllib.request.Request(
+                    f"{_KAKAO_TRADE_API_SEARCH_BASE}/{lq}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "Poe2GuideOverlay/1.0"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                sid = str((data or {}).get("id") or "").strip()
+                if sid:
+                    url = f"{_KAKAO_TRADE_BASE}/{lq}/{sid}"
+            except Exception:
+                url = ""
+            if not url:
+                q_str = urllib.parse.quote(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+                url = f"{_KAKAO_TRADE_BASE}/{lq}?q={q_str}"
         try:
             self._on_open_trade_url(url)
         except Exception:

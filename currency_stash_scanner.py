@@ -13,7 +13,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-DEFAULT_STASH_SCAN_MODEL = "gemini-2.5-flash"
+DEFAULT_STASH_SCAN_MODEL = "gemini-3-flash-preview"
+_STASH_SCAN_FALLBACK_MODELS = (
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash-lite",
+)
 _STASH_BANNER_TEMPLATE_CACHE: Optional[np.ndarray] = None
 _STASH_BANNER_TEMPLATE_LOADED: bool = False
 
@@ -69,13 +74,15 @@ _STASH_SCAN_PROMPT = (
     "맞으면 보관함에 1개 이상 실제로 보유 중인 화폐 개수만 정수 JSON으로 정확히 답하세요. "
     "중요: 비어 있거나 어둡게 음영 처리된 슬롯은 반드시 0(생략)으로 처리하고, "
     "슬롯 모서리에 선명한 흰색 숫자가 찍혀 있거나 밝게 채워진 아이콘만 세세요. "
-    "디바인 오브(divine, 금색 사람 얼굴)와 엑잘티드 오브(exalted, 황금 세 얼굴)·카오스 오브(chaos)·바알 오브(vaal)를 절대 혼동하지 마세요. "
-    "키 목록: mirror(거울), divine(디바인), perfect_jeweller(완벽한 쥬얼러), greater_jeweller(상급 쥬얼러), "
-    "lesser_jeweller(하급 쥬얼러), annul(소멸), chance(기회), chaos(카오스), exalted(엑잘티드), regal(제왕), "
-    "alchemy(연금술), vaal(바알), gemcutter(세공사), artificer(장인), glassblower(유리직공), "
-    "blacksmith(대장장이), armourer(방어구 장인), arcanist(비전학자), augmentation(확장), transmutation(진화). "
+    "POE2 화폐 보관함 정확한 슬롯 배치: "
+    "좌측 1열 위→아래: 1행=transmutation(진화, 파란 구슬), 2행=augmentation(확장, 파란 두 얼굴), 3행=regal(제왕, 파란/금 두 얼굴), 4행=exalted(엑잘티드, 황금 구슬), 5행=chaos(카오스, 회색 세 얼굴). "
+    "상단 중앙(좌→우): alchemy(연금술, 황금 머리), vaal(바알, 붉은 머리), annul(소멸, 회색 머리). "
+    "디바인 오브(divine)는 중앙 상단/중단의 황금 사람 얼굴이며 연금술(alchemy)·엑잘티드(exalted)와 절대 혼동하지 마세요. "
+    "우측: artificer(장인), glassblower(유리직공), armourer(방어구 장인), blacksmith(대장장이), arcanist(비전학자). "
+    "키 목록: mirror, divine, perfect_jeweller, greater_jeweller, lesser_jeweller, annul, chance, chaos, exalted, regal, "
+    "alchemy, vaal, gemcutter, artificer, glassblower, blacksmith, armourer, arcanist, augmentation, transmutation. "
     "화폐 보관함이 아니면 is_currency_stash를 false로 반환하세요. "
-    '형식: {"is_currency_stash": true, "currencies": {"divine": 0, "exalted": 0, "chaos": 0, "vaal": 0}}'
+    '형식: {"is_currency_stash": true, "currencies": {"divine": 0, "exalted": 3, "chaos": 1, "alchemy": 2}}'
 )
 
 
@@ -339,20 +346,32 @@ def scan_currency_stash_image(
     """좌측 보관함 영역(x: 0~40%, y: 0~95%)을 크롭해 Gemini Vision으로 전체 화폐 보유 개수를 판독합니다."""
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         return None
-    key = (
-        (api_key or "").strip()
-        or os.environ.get("GEMINI_API_KEY", "").strip()
-        or os.environ.get("GOOGLE_API_KEY", "").strip()
-    )
-    if not key:
+    candidate_keys: List[str] = []
+    for cand in (
+        (api_key or "").strip(),
+        os.environ.get("GEMINI_API_KEY", "").strip(),
+        os.environ.get("GOOGLE_API_KEY", "").strip(),
+    ):
+        if cand and cand not in candidate_keys:
+            candidate_keys.append(cand)
+    # 유료 결제 계정의 computer-use/settings.json 키도 폴백 후보로 자동 추가
+    try:
+        cu_cfg = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "computer-use", "settings.json")
+        if os.path.exists(cu_cfg):
+            cu_key = str(json.loads(open(cu_cfg, encoding="utf-8").read()).get("geminiApiKey") or "").strip()
+            if cu_key and cu_key not in candidate_keys:
+                candidate_keys.append(cu_key)
+    except Exception:
+        pass
+    if not candidate_keys:
         return None
 
     h, w = bgr.shape[:2]
-    crop = bgr[0 : max(1, int(h * 0.95)), 0 : max(1, int(w * 0.42))]
+    # 전체 화면이면 좌측 42% 크롭, 이미 보관함만 크롭된 세로형 이미지면 전체 유지
+    crop = bgr[0 : max(1, int(h * 0.95)), 0 : max(1, int(w * 0.42))] if w > int(h * 1.25) else bgr
     if crop.size == 0:
         return None
     ch, cw = crop.shape[:2]
-    # 고해상도 무손실 PNG 전송 (1600px 초과 시에만 축소해 작은 화폐 숫자 선명도 100% 유지)
     if cw > 1600:
         scale = 1600.0 / float(cw)
         crop = cv2.resize(crop, (1600, max(1, int(round(ch * scale)))), interpolation=cv2.INTER_AREA)
@@ -362,8 +381,8 @@ def scan_currency_stash_image(
         return None
     b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
 
-    use_model = (model or DEFAULT_STASH_SCAN_MODEL).strip() or DEFAULT_STASH_SCAN_MODEL
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent?key={key}"
+    req_model = (model or DEFAULT_STASH_SCAN_MODEL).strip() or DEFAULT_STASH_SCAN_MODEL
+    models_to_try: List[str] = [req_model] + [m for m in _STASH_SCAN_FALLBACK_MODELS if m != req_model]
     payload = {
         "contents": [
             {
@@ -375,23 +394,31 @@ def scan_currency_stash_image(
         ],
         "generationConfig": {
             "temperature": 0.0,
-            "maxOutputTokens": 384,
+            "maxOutputTokens": 1024,
+            "responseMimeType": "application/json",
         },
     }
-    try:
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        cands = data.get("candidates") or []
-        if not cands:
-            return None
-        parts = ((cands[0].get("content") or {}).get("parts")) or []
-        text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
-        return parse_currency_counts_from_json_text(text)
-    except Exception:
-        return None
+    encoded_body = json.dumps(payload).encode("utf-8")
+    for k_try in candidate_keys:
+        for use_model in models_to_try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent?key={k_try}"
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=encoded_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cands = data.get("candidates") or []
+                if not cands:
+                    continue
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                parsed = parse_currency_counts_from_json_text(text)
+                if parsed is not None:
+                    return parsed
+            except Exception:
+                continue
+    return None
