@@ -997,15 +997,93 @@ def is_cursor_in_item_hover_zone(
     return in_right_inv or in_left_stash
 
 
+def detect_item_tooltip_rect_bgr(
+    frame_bgr: Any,
+    cursor_rel_xy: Tuple[int, int],
+    is_right_panel: bool = True,
+) -> Optional[Tuple[int, int, int, int]]:
+    """POE2 창 캡처(BGR)에서 현재 커서 근처의 네이티브 아이템 상세창 경계 (x0, y0, x1, y1)를 픽셀 단위로 탐지합니다."""
+    if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) != 3:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+
+    h_img, w_img = frame_bgr.shape[:2]
+    if w_img < 300 or h_img < 200:
+        return None
+    cx, cy = int(cursor_rel_xy[0]), int(cursor_rel_xy[1])
+
+    # 커서 주변 검색 ROI만 크롭해 초고속(<5ms) 처리
+    if is_right_panel:
+        rx0 = max(0, cx - int(w_img * 0.48))
+        rx1 = min(w_img, cx + int(w_img * 0.14))
+    else:
+        rx0 = max(0, cx - int(w_img * 0.16))
+        rx1 = min(w_img, cx + int(w_img * 0.48))
+    ry0 = max(0, cy - int(h_img * 0.56))
+    ry1 = min(h_img, cy + int(h_img * 0.36))
+    if rx1 - rx0 < 120 or ry1 - ry0 < 80:
+        return None
+
+    roi_bgr = frame_bgr[ry0:ry1, rx0:rx1]
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+
+    # POE2 아이템 상세창 본문은 매우 어두운(<=20) 불투명/반투명 사각형; 가로 방향 텍스트 틈만 닫음
+    dark = (gray <= 20).astype(np.uint8) * 255
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(9, int(w_img * 0.018)), 3))
+    h_closed = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, hk)
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (5, max(7, int(h_img * 0.024))))
+    clean = cv2.morphologyEx(h_closed, cv2.MORPH_OPEN, vk)
+
+    cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best: Optional[Tuple[float, int, int, int, int]] = None
+    min_w = max(140, int(w_img * 0.12))
+    max_w = int(w_img * 0.52)
+    min_h = max(60, int(h_img * 0.07))
+
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if w < min_w or w > max_w or h < min_h:
+            continue
+        gx, gy = rx0 + x, ry0 + y
+        if is_right_panel and (gx + w * 0.5) > cx + int(w_img * 0.06):
+            continue
+        area_ratio = cv2.contourArea(c) / float(w * h)
+        if area_ratio < 0.58:
+            continue
+        dx = max(gx - cx, 0, cx - (gx + w))
+        dy = max(gy - cy, 0, cy - (gy + h))
+        dist = (dx * dx + dy * dy) ** 0.5
+        score = dist - w * 0.14
+        if best is None or score < best[0]:
+            best = (score, gx, gy, gx + w, gy + h)
+
+    if best is None:
+        return None
+    _, x0, y0, x1, y1 = best
+    # 상단 장식 헤더 바(고유 주황/희귀 노랑/마법 파랑) 높이만큼 위쪽 경계 확장
+    hdr_pad = max(16, int(round(h_img * 0.044)))
+    y0_top = max(0, y0 - hdr_pad)
+    return (int(x0), int(y0_top), int(x1), int(y1))
+
+
 def compute_hover_popup_position(
     cursor_xy: Tuple[int, int],
     poe_rect: Optional[WindowRectInfo],
     popup_size: Tuple[int, int] = (260, 128),
+    tooltip_rect: Optional[Tuple[int, int, int, int]] = None,
 ) -> Tuple[int, int]:
-    """POE2 아이템 상세창(툴팁) 바로 옆에 바짝 붙도록 소형 팝업 물리 좌표를 계산합니다."""
+    """POE2 아이템 상세창(툴팁) 바로 왼쪽에 겹치지 않게 바짝 붙도록 소형 팝업 물리 좌표를 계산합니다."""
     cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
     pw, ph = max(180, int(popup_size[0])), max(72, int(popup_size[1]))
+    gap = 6
     if poe_rect is None or poe_rect.width < 300 or poe_rect.height < 250:
+        if tooltip_rect is not None:
+            tx0, ty0, _, _ = tooltip_rect
+            return max(8, int(tx0) - pw - gap), max(8, int(ty0))
         return cx + 24, max(8, cy - ph // 2)
 
     left_lim = int(poe_rect.left) + 8
@@ -1013,18 +1091,28 @@ def compute_hover_popup_position(
     right_lim = int(poe_rect.left) + int(poe_rect.width) - pw - 8
     bottom_lim = int(poe_rect.top) + int(poe_rect.height) - ph - 8
 
+    # 1순위: OpenCV로 실제 탐지한 POE2 아이템 상세창 경계(tooltip_rect) 기준 왼쪽 바짝·상단 정렬 배치
+    if tooltip_rect is not None:
+        tx0, ty0, tx1, _ty1 = tooltip_rect
+        tx = int(tx0) - pw - gap
+        if tx < left_lim:
+            # 왼쪽 공간이 부족하면 상세창 오른쪽에 겹치지 않게 배치
+            tx = int(tx1) + gap
+        ty = int(ty0)
+        tx = max(left_lim, min(right_lim, tx))
+        ty = max(top_lim, min(bottom_lim, ty))
+        return int(tx), int(ty)
+
+    # 2순위(폴백): 화면 캡처가 없을 때는 넓은 고유 활 상세창도 겹치지 않도록 넉넉한 폭(25.5%) 적용
     rel_x = (cx - int(poe_rect.left)) / float(poe_rect.width)
-    # POE2 네이티브 아이템 상세창의 대략적 폭 (해상도 비례 약 16.5%)
-    native_tooltip_w = max(290, min(460, int(round(poe_rect.width * 0.168))))
+    native_tooltip_w = max(460, min(680, int(round(poe_rect.width * 0.255))))
 
     if rel_x >= 0.50:
-        # 우측 인벤토리·장착창: POE2 상세창이 커서 왼쪽에 뜨므로 그 왼쪽 옆에 바짝 붙임
-        tx = cx - native_tooltip_w - pw - 8
+        tx = cx - native_tooltip_w - pw - gap
         if tx < left_lim:
             tx = cx + 26
     else:
-        # 좌측 보관함·상인창: POE2 상세창이 커서 오른쪽에 뜨므로 그 오른쪽 옆에 바짝 붙임
-        tx = cx + native_tooltip_w + 8
+        tx = cx + native_tooltip_w + gap
         if tx > right_lim:
             tx = cx - pw - 26
 
@@ -1103,12 +1191,19 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
             f"font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: {accent_color}; border: none; background: transparent;"
         )
 
-    def _place_and_show(self, cursor_xy: Tuple[int, int], poe_rect: Optional[WindowRectInfo]) -> None:
+    def _place_and_show(
+        self,
+        cursor_xy: Tuple[int, int],
+        poe_rect: Optional[WindowRectInfo],
+        tooltip_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> None:
         self.box.adjustSize()
         self.adjustSize()
         pw = min(272, max(220, self.width() or 256))
         ph = max(78, self.height() or 110)
-        tx, ty = compute_hover_popup_position(cursor_xy, poe_rect, popup_size=(pw, ph))
+        tx, ty = compute_hover_popup_position(
+            cursor_xy, poe_rect, popup_size=(pw, ph), tooltip_rect=tooltip_rect
+        )
         if not self.isVisible():
             self.show()
         hwnd = int(self.winId())
@@ -1128,6 +1223,7 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
         poe_rect: Optional[WindowRectInfo],
         auto_registered: bool = False,
         is_already_equipped: bool = False,
+        tooltip_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         verdict = decide_item_action(ev, comp)
         if is_already_equipped:
@@ -1156,13 +1252,14 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
         else:
             self.lbl_auto_eq.setVisible(False)
 
-        self._place_and_show(cursor_xy, poe_rect)
+        self._place_and_show(cursor_xy, poe_rect, tooltip_rect=tooltip_rect)
 
     def show_hover_gem(
         self,
         gem_res: Dict[str, Any],
         cursor_xy: Tuple[int, int],
         poe_rect: Optional[WindowRectInfo],
+        tooltip_rect: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         self._apply_shell_style("rgba(10, 22, 34, 232)", "#38BDF8", "#7DD3FC")
         cat = str(gem_res.get("gem_category", "젬"))
@@ -1176,7 +1273,7 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
             core = f"{core} · 추천: {recs}" if core else f"추천: {recs}"
         self.lbl_core.setText(core or "Ctrl+C로 거래소 시세 확인")
         self.lbl_auto_eq.setVisible(False)
-        self._place_and_show(cursor_xy, poe_rect)
+        self._place_and_show(cursor_xy, poe_rect, tooltip_rect=tooltip_rect)
 
 
 class ItemPriceCheckWindow(QtWidgets.QWidget):

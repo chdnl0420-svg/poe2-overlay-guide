@@ -24,6 +24,7 @@ from equipped_compare import (
     TutorialGuideBanner,
     UpgradeToastBanner,
     compare_with_equipped,
+    detect_item_tooltip_rect_bgr,
     is_cursor_in_equipped_slot_area,
     is_cursor_in_item_hover_zone,
     is_same_as_equipped,
@@ -3905,11 +3906,32 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._send_silent_ctrl_c()
         QtCore.QTimer.singleShot(55, self._check_clipboard)
 
+    def _detect_live_tooltip_rect_physical(self, cursor_xy: Tuple[int, int]) -> Optional[Tuple[int, int, int, int]]:
+        """현재 POE2 창을 초고속 캡처해 마우스 옆 아이템 상세창의 실제 물리 좌표를 반환합니다."""
+        rect = self._last_poe_rect
+        if rect is None or rect.is_minimized or rect.width < 300 or rect.height < 250:
+            return None
+        try:
+            frame = capture_rect_physical_bgr(rect.left, rect.top, rect.width, rect.height)
+            if frame is None:
+                return None
+            rel_cx = int(cursor_xy[0]) - int(rect.left)
+            rel_cy = int(cursor_xy[1]) - int(rect.top)
+            is_right = (rel_cx / float(rect.width)) >= 0.50
+            det = detect_item_tooltip_rect_bgr(frame, (rel_cx, rel_cy), is_right_panel=is_right)
+            if det is None:
+                return None
+            x0, y0, x1, y1 = det
+            return (int(rect.left) + x0, int(rect.top) + y0, int(rect.left) + x1, int(rect.top) + y1)
+        except Exception:
+            return None
+
     def _handle_hover_item_text(self, text: str, cursor_xy: Optional[Tuple[int, int]] = None) -> None:
         """호버 자동 복사된 아이템/젬 텍스트를 소형 팝업으로 표시하고, 장착 칸이면 자동 등록합니다 (시세 조회 X)."""
         pos_xy = cursor_xy or get_cursor_pos_physical()
         if pos_xy is None:
             return
+        tooltip_rect = self._detect_live_tooltip_rect_physical(pos_xy)
 
         if gem_guide.is_gem_clipboard(text):
             gem_res = gem_guide.evaluate_gem_clipboard(
@@ -3919,7 +3941,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             )
             if gem_res and self.guide_active and self.show_item_toast:
                 self._hover_anchor_xy = pos_xy
-                self.hover_eval_popup.show_hover_gem(gem_res, pos_xy, self._last_poe_rect)
+                self.hover_eval_popup.show_hover_gem(
+                    gem_res, pos_xy, self._last_poe_rect, tooltip_rect=tooltip_rect
+                )
             return
 
         if not ItemClipboardEvaluator.is_poe_item_text(text):
@@ -3965,6 +3989,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 poe_rect=self._last_poe_rect,
                 auto_registered=auto_registered,
                 is_already_equipped=already_eq,
+                tooltip_rect=tooltip_rect,
             )
 
     def _handle_manual_ctrl_c_price_check(self, text: str) -> None:

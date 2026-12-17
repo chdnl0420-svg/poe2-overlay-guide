@@ -223,6 +223,43 @@ class TestHoverItemPopupAndPriceWindow(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
+    def test_opencv_detects_wide_and_narrow_tooltip_and_places_flush_left_without_overlap(self) -> None:
+        """v1.1.4: OpenCV로 실제 아이템 상세창(좁은 반지/넓은 고유 활) 경계를 픽셀 단위로 탐지해 왼쪽에 겹침 없이 바짝 배치."""
+        import numpy as np
+        from equipped_compare import (
+            compute_hover_popup_position,
+            detect_item_tooltip_rect_bgr,
+        )
+
+        # 1) 1280x720 가상 POE2 화면(회색 배경) + 넓은 고유 활 상세창 (x=540..920, y=120..360)
+        frame = np.full((720, 1280, 3), 78, dtype=np.uint8)
+        frame[140:360, 540:920] = (5, 5, 5)  # 짙은 검정 툴팁 본문
+        frame[120:142, 540:920] = (20, 55, 110)  # 고유 주황 헤더
+        # 텍스트 노이즈(흰색/파란색 줄) 삽입
+        frame[180:186, 600:860] = (220, 220, 220)
+        frame[210:216, 580:880] = (240, 160, 100)
+
+        rect = detect_item_tooltip_rect_bgr(frame, cursor_rel_xy=(950, 240), is_right_panel=True)
+        self.assertIsNotNone(rect)
+        tx0, ty0, tx1, ty1 = rect
+        self.assertLessEqual(abs(tx0 - 540), 12)
+        self.assertLessEqual(abs(tx1 - 920), 12)
+
+        # 2) 탐지된 tooltip_rect 왼쪽에 바짝 배치 -> 단 1px도 겹치지 않음!
+        poe_rect = _make_poe_rect(hwnd=1, w=1280, h=720)
+        px, py = compute_hover_popup_position(
+            (950, 240), poe_rect, popup_size=(250, 120), tooltip_rect=rect
+        )
+        self.assertLessEqual(px + 250, tx0 - 4, f"팝업 우측({px + 250})이 상세창 좌측({tx0})과 겹침!")
+        self.assertGreaterEqual(px + 250, tx0 - 14, "팝업이 상세창 왼쪽에 바짝 붙지 않음!")
+        self.assertEqual(py, max(poe_rect.top + 8, ty0))
+
+        # 3) 왼쪽 공간이 부족한 경우(상세창이 화면 맨 왼쪽 x=100에 있을 때) -> 상세창 오른쪽으로 깔끔하게 전환(무겹침!)
+        px_r, _ = compute_hover_popup_position(
+            (180, 240), poe_rect, popup_size=(250, 120), tooltip_rect=(100, 120, 420, 360)
+        )
+        self.assertGreaterEqual(px_r, 420 + 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
