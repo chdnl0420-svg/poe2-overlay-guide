@@ -217,3 +217,29 @@ def test_live_hunts_without_asking_but_keeps_passive_choices(tmp_path, monkeypat
     assert client.decisions.pending[1:] == ("패시브 선택", ["A", "B"])
     assert client.events.qsize() == 1
     assert not any(t["name"] == "combat_mode" for t in live.TOOLS)
+
+
+def test_long_stride_respects_walls_and_checkpoint():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    mask = np.zeros((576, 960), np.uint8)
+    info = dict(usedTabRidge=True, wallGrid=mask.copy(), wallMaskRoi=mask.copy(), roiRect=(0, 0, 960, 576))
+    nav = dict(originImg=(480, 271), moveImg=(502, 271), renderInfo=info)
+    zones = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy())
+    frame = SimpleNamespace(hsv=np.full((576, 960, 3), 130, np.uint8), navigation=nav,
+                            zones=zones, hazards=[], patterns=[], boxes=[])
+    try:
+        assert vision.detour(frame, 10, forward=True)[0] > 610
+        info["wallMaskRoi"][:, 525] = 255
+        assert vision.detour(frame, 10, forward=True) is None
+        info["wallMaskRoi"].fill(0)
+        zones.transit_blocked[:, 525] = 255
+        assert vision.detour(frame, 10, forward=True) is None
+        zones.transit_blocked.fill(0)
+        frame.hazards = [dict(x=525, y=0, w=10, h=576)]
+        assert vision.detour(frame, 10, forward=True) is None
+    finally:
+        vision.close()

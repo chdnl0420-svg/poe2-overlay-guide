@@ -1785,7 +1785,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         u, v = center[0]-x0, center[1]-y0
         cv2.circle(padded, (u, v), round(h*0.01), 0, -1)
         cv2.bitwise_or(walls, padded, padded)
-    for point in reversed(path_img[1:33]):
+    for point in reversed(path_img[1:49]):
         x, y = point
         if not 0.14*h < y < 0.76*h or zones.forbidden[y, x] or _is_in_hud_mask(x/w, y/h):
             continue
@@ -3104,7 +3104,7 @@ class ReflexVision:
     def close(self):
         self.pool.shutdown(wait=True)
 
-    def detour(self, analysis, now):
+    def detour(self, analysis, now, forward=False):
         nav = analysis.navigation
         ri = nav["renderInfo"]
         if not ri["usedTabRidge"]:
@@ -3113,16 +3113,31 @@ class ReflexVision:
         grid = ri["wallGrid"]
         cx, cy = nav["originImg"]
         h = analysis.hsv.shape[0]
-        for radius in (.15, .095, .06):
-            for offset in (2, -2, 3, -3, 4, 1, -1, 0):
-                direction = (self.direction+offset) % 8
+        if forward:
+            mx, my = nav["moveImg"]
+            base = math.atan2(my-cy, mx-cx)
+            angles = [base+math.radians(i) for step in range(0, 31, 5) for i in ((step, -step) if step else (0,))]
+            minimum = max(h*.09, math.dist((cx, cy), (mx, my))*1.25)
+        else:
+            base = math.radians(self.direction*45-90)
+            angles = [base+math.radians(turn+delta) for turn in (90, -90, 135, -135, 180, 45, -45, 0)
+                      for delta in (0, 15, -15)]
+            minimum = 0
+        for radius in (.28, .24, .21, .16, .12, .095, .06):
+            if h*radius < minimum:
+                break
+            for angle in angles:
+                point = x, y = round(cx+math.cos(angle)*h*radius), round(cy+math.sin(angle)*h*radius)
+                if not (x0 <= x < x1 and max(y0, h*.14) < y < min(y1, h*.76)):
+                    continue
+                direction = _nearest_explore_dir_idx(x-cx, y-cy)
                 if self.blocked_until.get(direction, 0) > now:
                     continue
-                dx, dy = EXPLORE_DIRS[direction]
-                point = x, y = round(cx+dx*h*radius), round(cy+dy*h*radius)
+                if grid[(y-y0)*grid.shape[0]//(y1-y0), (x-x0)*grid.shape[1]//(x1-x0)]:
+                    continue
                 if not safe_move_point(analysis, point):
                     continue
-                if grid[(y-y0)*grid.shape[0]//(y1-y0), (x-x0)*grid.shape[1]//(x1-x0)]:
+                if any(_point_hits_hazard(cx+(x-cx)*i/8, cy+(y-cy)*i/8, analysis.hazards) for i in range(1, 8)):
                     continue
                 if _escape_floor_score(analysis.hsv, analysis.zones, (cx, cy), point):
                     return point
@@ -3450,8 +3465,14 @@ def main(*, manual_navigation=False) -> None:
             stats["detourReady"] = False
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
                          and not stream.get("live", {}).get("guard"))
-            if exploring and nav["goalKind"] == "corridor" and nav["moveImg"] and math.dist(nav["originImg"], nav["moveImg"]) < h*.025:
-                nav["moveImg"] = None
+            if exploring and nav["goalKind"] == "corridor" and nav["moveImg"]:
+                distance = math.dist(nav["originImg"], nav["moveImg"])
+                if distance < h*.21 and not perception.patterns and not vision.stuck_count:
+                    extended = vision.detour(perception, now, forward=True)
+                    if extended:
+                        nav.update(moveImg=extended, pathImg=[nav["originImg"], extended])
+                if math.dist(nav["originImg"], nav["moveImg"]) < h*.025:
+                    nav["moveImg"] = None
             if exploring and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
             if exploring and vision.stuck_count >= 2 and "live" in stream:
