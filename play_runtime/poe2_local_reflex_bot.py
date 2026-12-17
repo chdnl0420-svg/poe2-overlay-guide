@@ -449,6 +449,13 @@ def detect_monsters_with_boxes_bgr(
                     continue
                 if bw < nominal*0.5 and bh < h*0.0052 and bar_r < 70:
                     continue
+                span = max(3, nominal//6) | 1
+                stripe = cv2.blur(rg[band], (span, 1), borderType=cv2.BORDER_ISOLATED | cv2.BORDER_REPLICATE)
+                peak = stripe[:, span//2:bw-span//2].max()
+                if peak < 50 or cv2.mean(rg[band])[0] < 30:
+                    continue
+                if full_width > bw and peak < 70 and green[y:y+bh, x:x+full_width].mean(axis=1).min() > 42:
+                    continue
                 sides = rg[max(0, y-10):y+bh+10, max(0, x-4):x+bw+4]
                 tall = cv2.morphologyEx(cv2.inRange(sides, 31, 255), cv2.MORPH_OPEN,
                                         np.ones((bh+5, 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -3133,13 +3140,26 @@ class ReflexVision:
         self.best_distance = math.inf
         self.frontier_seen = self.progress_time = self.skip_until = 0.
 
-    def track_frontier(self, targets, origin, h, now):
+    def track_frontier(self, targets, origin, h, now, fighting=False):
         if self.skipped_frontier and now < self.skip_until:
             targets = [p for p in targets if math.dist(p, self.skipped_frontier) > h*.08]
-        if self.frontier and now-self.frontier_seen <= 1.2:
+        if fighting and self.confirmed:
+            self.progress_time = self.frontier_seen = now
+        approaching = self.confirmed and self.best_distance < h*.16
+        grace = 5. if approaching else 2.5 if self.confirmed else 1.2
+        if self.frontier and now-self.frontier_seen <= grace:
             point = min(targets, key=lambda p: math.dist(self.frontier, p), default=None)
             if point is None or math.dist(point, self.frontier) > h*.06:
-                return self.frontier if self.confirmed else None
+                if not approaching or fighting:
+                    return self.frontier if self.confirmed else None
+                dx, dy = self.frontier[0]-origin[0], self.frontier[1]-origin[1]
+                forward = [p for p in targets if (p[0]-origin[0])*dx + (p[1]-origin[1])*dy
+                           > .5*math.hypot(dx, dy)*math.dist(p, origin)]
+                if not forward:
+                    return self.frontier
+                point = min(forward, key=lambda p: math.dist(self.frontier, p))
+                self.best_distance = math.dist(point, origin)
+                self.progress_time = now
             self.frontier = point
             self.frontier_seen = now
             self.confirmed = True
@@ -3276,7 +3296,6 @@ class ReflexVision:
             prepared_walls=walls, prepared_fog=fog_job.result(),
         )
         nav = result[4]
-        nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now)
         cv2.circle(self.visited_grid, (60, 37), 2, 1, -1)
         return nav
 
@@ -3336,7 +3355,10 @@ class ReflexVision:
         danger = predict_attacks(patterns, self.patterns, now-self.pattern_ts, w, h, (dx, dy))
         self.patterns = patterns
         self.pattern_ts = now
-        return FrameAnalysis(boxes, hazards, effects, zones, nav_job.result(), boss, patterns, danger, hsv)
+        nav = nav_job.result()
+        nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
+                                                  fighting=bool(boxes or danger))
+        return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv)
 
 
 def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]]) -> bool:

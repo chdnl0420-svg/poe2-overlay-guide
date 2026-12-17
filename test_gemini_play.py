@@ -412,3 +412,64 @@ def test_forbidden_start_does_not_allow_bfs_to_cross_a_portal_guard():
     assert nav["goalImg"] is not None
     assert nav["moveImg"] is None
     assert all(not zones.forbidden[y, x] for x, y in nav["pathImg"][1:])
+
+
+def test_near_frontier_keeps_its_course_across_the_player_and_into_the_next_opening():
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    origin = (480, 271)
+    try:
+        vision.track_frontier([(531, 291)], origin, 576, 0)
+        assert vision.track_frontier([(521, 296), (298, 259)], origin, 576, .3) == (521, 296)
+        assert vision.track_frontier([(277, 252)], origin, 576, 1.8) == (521, 296)
+        assert vision.track_frontier([(277, 252), (630, 287)], origin, 576, 2.1) == (630, 287)
+        assert vision.track_frontier([(285, 252), (615, 285)], origin, 576, 2.4) == (615, 285)
+    finally:
+        vision.close()
+
+
+def test_combat_does_not_consume_the_frontier_progress_timeout():
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    origin = (480, 271)
+    try:
+        vision.track_frontier([(616, 282)], origin, 576, 0)
+        vision.track_frontier([(610, 282)], origin, 576, .2)
+        for i in range(1, 17):
+            vision.track_frontier([(609, 280), (305, 249)], origin, 576, i, fighting=True)
+        assert vision.track_frontier([(609, 280), (305, 249)], origin, 576, 16.1) == (609, 280)
+    finally:
+        vision.close()
+
+
+def test_progress_survives_occlusion_before_reaching_the_fog():
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    origin = (480, 271)
+    try:
+        vision.track_frontier([(655, 290)], origin, 576, 0)
+        for i, x in enumerate([640, 620, 600, 579], 1):
+            assert vision.track_frontier([(x, 280)], origin, 576, i) == (x, 280)
+        assert vision.track_frontier([(333, 243)], origin, 576, 5.8) == (579, 280)
+        assert vision.track_frontier([(332, 244), (558, 281)], origin, 576, 6) == (558, 281)
+    finally:
+        vision.close()
+
+
+def test_blood_streak_and_broken_dark_tail_do_not_trigger_continuous_fire():
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    for width, color in ((11, (33, 30, 83)), (19, (30, 30, 63)), (22, (29, 30, 63))):
+        image = np.full((576, 960, 3), 125, np.uint8)
+        image[246:254, 380:380+width] = 36
+        image[250:252, 380:380+width] = color
+        image[250:252, 380+width:380+width+round((30-width)*.65)] = 32
+        assert not bot.detect_monsters_bgr(image)
+    image = np.full((576, 960, 3), 125, np.uint8)
+    image[250:254, 380:410] = 22
+    image[250:254, 380:391] = (24, 27, 117)
+    assert len(bot.detect_monsters_bgr(image)) == 1
