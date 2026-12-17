@@ -27,7 +27,7 @@ from .poe2_monster_detector import _get_hanning, _is_in_hud_mask, detect_monster
 from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, is_interaction_label, match_portal_label
 from .poe2_quest_goal_matcher import _label_features
 
-from .state import ROOT as BASE_DIR
+from .state import ROOT as BASE_DIR, log_event
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
 DEBUG_BOXES_FILE = BASE_DIR / "reflex_debug_boxes.json"
@@ -476,7 +476,7 @@ def detect_monsters_with_boxes_bgr(
                 continue
             dist = math.hypot(tx - w * 0.50, ty - h * 0.47)
             paired.append(((tx, ty, dist, has_boss_bar), {
-                "x": bx, "y": by, "w": box_w, "h": box_h, "kind": "hp_bar", "aimX": tx, "aimY": ty,
+                "x": bx, "y": by, "w": box_w, "h": box_h, "kind": "hp_bar", "aimX": tx, "aimY": ty, "barPixels": bw,
             }))
     paired.sort(key=lambda item: item[0][2])
     return [t for t, _ in paired], [box for _, box in paired]
@@ -2502,6 +2502,7 @@ class MonsterTracker:
                     "vx": new_vx,
                     "vy": new_vy,
                     "kind": kind,
+                    "barPixels": det.get("barPixels"),
                     "hits": hits,
                     "misses": 0,
                     "confirmed": confirmed,
@@ -2568,6 +2569,7 @@ class MonsterTracker:
                 "vx": 0.0,
                 "vy": 0.0,
                 "kind": det_kind,
+                "barPixels": det.get("barPixels"),
                 "hits": 1,
                 "misses": 0,
                 "confirmed": confirmed,
@@ -2597,6 +2599,7 @@ class MonsterTracker:
                 "aimX": int(t["aimX"]),
                 "aimY": int(t["aimY"]),
                 "trackId": int(t["id"]),
+                "barPixels": t.get("barPixels"),
                 "hits": int(t["hits"]),
                 "misses": int(t["misses"]),
                 "confirmed": True,
@@ -3051,7 +3054,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             center = origin
             if center == (round(w*.5), round(h*.47)):
                 cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
-            step = _map_step(analysis.navigation, center, aim) if action == "move" else aim
+            step = _map_step(analysis.navigation, center, aim)
             if not _clear_segment(center, step, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
                 return {"ok": False, "error": "PATH_BLOCKED"}
         tools = load_tools_state()
@@ -3419,6 +3422,26 @@ def _escape_floor_score(hsv, zones, center, point):
     return min(1.0, light/80) if light >= 45 else 0.0
 
 
+def surrounded_exit(analysis, group):
+    h, w = analysis.hsv.shape[:2]
+    nav = analysis.navigation
+    if nav.get("fogTargets") and nav["renderInfo"]["usedTabRidge"]:
+        nav["mapScale"] = .125
+    hull = cv2.convexHull(np.int32(group))
+    analysis.danger = AttackPattern("surrounded", hull, (w*.5, h*.47), h*.245, eta=0.)
+    point = choose_boss_escape(analysis, group)
+    if not point:
+        analysis.danger = None
+        nav.pop("mapScale", None)
+    return point
+
+
+def log_bar_sample(previous, boxes, now):
+    sent, target, before = previous
+    after = next((box.get("barPixels") for box in boxes if box["trackId"] == target), None)
+    log_event("agent", "bar_sample", target=target, before=before, after=after, elapsedMs=round((now-sent)*1000))
+
+
 def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[int, int]]:
     if analysis.danger is None:
         return None
@@ -3501,11 +3524,14 @@ def main(*, manual_navigation=False) -> None:
     orbit_angle = random.uniform(0, math.tau)
     render_job = None
     last_ready = 0.
+    last_sample = 0.
+    pending_bar = None
     write_json_safe(STATUS_FILE, stats)
 
     def pause(mode, reason):
         nonlocal combat_start, motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
-        nonlocal evaded_pattern
+        nonlocal evaded_pattern, pending_bar
+        pending_bar = None
         vision.reset(keep_route=mode == "MODULES_NOT_READY_PAUSE" and time.monotonic()-last_ready < 1.25)
         evaded_pattern = None
         quest.invalidate_frame()
@@ -3513,6 +3539,8 @@ def main(*, manual_navigation=False) -> None:
         combat_start = next_move = motion_cooldown = 0.0
         just_strafed = False
         misbehavior = "WAYPOINT_UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
+        if stats["mode"] != mode or stats["lastAction"] != reason:
+            log_event("agent", "pause", mode=mode, reason=reason)
         stats.update(mode=mode, detectedMonsters=0, targetSource="none", lastAction=reason, bossPattern=None,
                      misbehavior=misbehavior, stuckCount=0)
         write_debug_boxes([], None, mode, 0, misbehavior=misbehavior,
@@ -3568,6 +3596,7 @@ def main(*, manual_navigation=False) -> None:
                         red = cv2.inRange(cv2.cvtColor(banner, cv2.COLOR_BGR2HSV), (0, 110, 95), (13, 255, 255))
                         if cv2.countNonZero(red) > red.size * 0.05:
                             stats["deaths"] += 1
+                            log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
                             if "live" in stream:
                                 archive = BASE_DIR / "screenshots" / f"screen_{int(time.time()*1000)}.jpg"
                                 archive.write_bytes(Path(shot["path"]).read_bytes())
@@ -3591,6 +3620,7 @@ def main(*, manual_navigation=False) -> None:
             goal_text = goal.get("goalText", "")
             if goal.get("zoneChanged") or stats.get("currentZone") != zone:
                 vision.reset()
+                pending_bar = None
                 evaded_pattern = None
                 history.clear()
                 motion_shots = shots_since_orbit = 0
@@ -3611,6 +3641,9 @@ def main(*, manual_navigation=False) -> None:
             drop = stats["lastHpRatio"] - hp
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
             boxes = perception.boxes
+            if pending_bar and now-pending_bar[0] >= .2:
+                log_bar_sample(pending_bar, boxes, now)
+                pending_bar = None
             nav = perception.navigation
             stats["detourReady"] = False
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
@@ -3630,15 +3663,12 @@ def main(*, manual_navigation=False) -> None:
                         stats["detourReady"] = True
             danger = perception.danger
             group = _surrounding_enemies(boxes, w, h)
-            if group and danger is None and cfg["auto_move"] and can_trigger_dodge(now, last_dodge):
-                hull = cv2.convexHull(np.int32(group))
-                perception.danger = AttackPattern("surrounded", hull, (w*.5, h*.47), h*.245, eta=0.)
-                exit_point = choose_boss_escape(perception, group)
+            exit_point = None
+            if group and danger is None and cfg["auto_move"]:
+                exit_point = surrounded_exit(perception, group)
                 if exit_point:
                     danger = perception.danger
                     evaded_pattern = None
-                else:
-                    perception.danger = None
             box, aim = _aim_for_target(boxes, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
             mode = "COMBAT" if box else "MOVE"
             action = point = None
@@ -3717,9 +3747,24 @@ def main(*, manual_navigation=False) -> None:
                 last_nav = now
             write_json_safe(STATUS_FILE, stats)
             if not published or not action:
+                if now-last_sample >= 1 or not published:
+                    reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not can_trigger_dodge(now, last_dodge)
+                              else "no_escape" if danger else "tracking" if box else "moving" if not move_due else "no_path")
+                    log_event("agent", "hold", mode=mode, reason=reason, stuck=vision.stuck_count,
+                              enemies=len(boxes), surrounding=len(group), hp=round(hp, 3))
+                    last_sample = now
                 time.sleep(0.015)
                 continue
             reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception)
+            result = reply.get("pause") or reply.get("error") or ("accepted" if reply.get("ok") else "rejected")
+            log_event("agent", "input", action=action, result=result if str(result).isidentifier() else "error",
+                      mode=mode, zone=zone, point=point, hp=round(hp, 3), mp=round(mp, 3),
+                      targets=[[t["trackId"], t["kind"], t.get("barPixels")] for t in boxes],
+                      target=box.get("trackId") if box else None, surrounding=len(group),
+                      dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else None,
+                      escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
+                      goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
+                      shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:
                 shutdown_reason = error
@@ -3765,6 +3810,8 @@ def main(*, manual_navigation=False) -> None:
             else:
                 just_strafed = False
                 stats["attacks"] += 1
+                if box and box.get("barPixels") is not None:
+                    pending_bar = (sent, box["trackId"], box["barPixels"])
                 if action == "W":
                     last_w = sent
                     stats["w_escapes"] += 1

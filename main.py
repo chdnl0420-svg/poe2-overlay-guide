@@ -100,6 +100,8 @@ def main() -> int:
         window = Poe2OverlayWindow()
         window.show()
         window.apply_native_icon()
+        if window.play_chat.resume_on_launch():
+            window.switch_page(window.stack.indexOf(window.play_chat))
         return app.exec()
     finally:
         release_single_instance_mutex(mutex_handle)

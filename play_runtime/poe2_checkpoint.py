@@ -1,9 +1,11 @@
 from pathlib import Path
 from functools import lru_cache
+import os
 import time
 
 import cv2
 from . import poe2_local_reflex_bot as bot
+from .state import log_event
 
 
 @lru_cache(maxsize=1)
@@ -45,17 +47,31 @@ def return_to_checkpoint(worker, capture, ready):
 
 
 def recover(call, hwnd, processes):
+    overlay, worker, agent = processes
+    checks = ((bot.OVERLAY_HEARTBEAT_FILE, overlay.pid), (bot.STREAM_STATUS_FILE, os.getpid()),
+              (bot.STATUS_FILE, agent.pid))
+    reason = "screen_or_button"
+
     def ready():
+        nonlocal reason
         if any(p.poll() is not None for p in processes) or bot.foreground_game_hwnd() != hwnd:
+            reason = "process_or_focus"
             return False
         if any(f.exists() for f in (bot.STOP_FLAG, bot.STREAM_STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.PAUSE_FLAG)):
+            reason = "stopped"
             return False
         tools = bot.load_tools_state()
         if tools["auto_move"] or tools["auto_attack"]:
+            reason = "inputs_active"
             return False
-        for path, process in zip((bot.OVERLAY_HEARTBEAT_FILE, bot.STREAM_STATUS_FILE, bot.STATUS_FILE), processes):
+        for path, pid in checks:
             state = bot.read_json_safe(path) or {}
-            if not state.get("running") or state.get("pid") != process.pid or time.time()-path.stat().st_mtime > 1.25:
+            try:
+                age = time.time()-path.stat().st_mtime
+            except OSError:
+                age = float("inf")
+            if not state.get("running") or state.get("pid") != pid or not -.1 <= age <= 1.25:
+                reason = path.stem
                 return False
         return True
 
@@ -68,7 +84,10 @@ def recover(call, hwnd, processes):
         return image, bot.img_to_screen_xy(round(shot["imageWidth"]*.5), round(shot["imageHeight"]*430/576), shot)
 
     status = call("status")
-    if not status.get("ok") or status.get("emergencyStopped"):
+    if not status.get("ok") or status.get("emergencyStopped") or status.get("pid") != worker.pid:
+        log_event("session", "revive_blocked", reason="worker_status")
         return False
     bot._LAST_CURSOR_XY = status["mouseX"], status["mouseY"]
-    return return_to_checkpoint(lambda name, params: call(name, **params), capture, ready)
+    success = return_to_checkpoint(lambda name, params: call(name, **params), capture, ready)
+    log_event("session", "revive_click" if success else "revive_blocked", reason=None if success else reason)
+    return success

@@ -1,3 +1,7 @@
+from datetime import datetime
+from functools import lru_cache
+import logging
+from logging.handlers import RotatingFileHandler
 import json
 import os
 from pathlib import Path
@@ -30,3 +34,19 @@ def initialize(root):
     for name in ("reflex_tuning.json", "poe2_play_lessons.txt"):
         if not (root / name).exists():
             (root / name).write_bytes((ASSETS / name).read_bytes())
+
+
+@lru_cache(maxsize=4)
+def _event_logger(path):
+    logger = logging.Logger(str(path), logging.INFO)
+    logger.addHandler(RotatingFileHandler(path, maxBytes=2*1024*1024, backupCount=3, encoding="utf-8", delay=True))
+    return logger
+
+
+def log_event(source, event, **data):
+    entry = dict(time=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                 pid=os.getpid(), event=event, **data)
+    try:
+        _event_logger(ROOT / (source + ".jsonl")).info(json.dumps(entry, ensure_ascii=False))
+    except (OSError, TypeError, ValueError):
+        return

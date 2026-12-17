@@ -12,7 +12,7 @@ import psutil
 from . import poe2_local_reflex_bot as bot
 from .live import Live
 from .poe2_checkpoint import recover
-from .state import ROOT, ASSETS, read, initialize
+from .state import ROOT, ASSETS, read, initialize, log_event
 
 
 def game_target():
@@ -69,8 +69,11 @@ class FocusRecovery:
 
 
 class Session(threading.Thread):
-    def __init__(self, events):
+    def __init__(self, events, *, resuming=False):
         super().__init__(daemon=True)
+        self.resuming = resuming
+        self.resume_file = ROOT / "resume_play.flag"
+        self.keep_resume = False
         self.events = events
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
@@ -88,8 +91,13 @@ class Session(threading.Thread):
         self.notice(reason + (" 모듈을 다시 시작합니다." if restart else ""))
         return restart
 
-    def stop(self):
+    def stop(self, *, closing=False):
+        if not self.stop_event.is_set():
+            self.keep_resume = closing and not any(flag.exists() for flag in self.flags)
         self.stop_event.set()
+        if not closing:
+            self.keep_resume = False
+            self.resume_file.unlink(missing_ok=True)
         if ROOT.exists():
             bot.STOP_FLAG.touch()
 
@@ -127,8 +135,23 @@ class Session(threading.Thread):
         self.children.clear()
 
     def run(self):
+        try:
+            self._run_session()
+        finally:
+            if not self.keep_resume:
+                self.resume_file.unlink(missing_ok=True)
+            log_event("session", "end", resume=self.keep_resume, fault=bool(self.last_fault))
+
+    def _run_session(self):
         initialize(ROOT)
+        log_event("session", "start", automatic=self.resuming)
         target = game_target()
+        if not target and self.resuming:
+            self.notice("게임 창을 기다립니다. 정지 또는 Esc를 누르면 자동 재개를 취소합니다.")
+            while not target:
+                if self.stop_event.wait(.1) or ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    return
+                target = game_target()
         if not target:
             self.notice("Path of Exile 2 게임 창을 연 다음 실행해 주세요.")
             return
@@ -141,7 +164,10 @@ class Session(threading.Thread):
             if not self.start_worker(*target):
                 self.notice("게임 워커를 시작하지 못했습니다. Windows PowerShell 실행 상태를 확인하세요.")
                 return
+            if self.stop_event.is_set():
+                return
             self.live.start()
+            self.resume_file.touch()
             failures = 0
             while not self.stop_event.is_set():
                 started = time.monotonic()
@@ -181,6 +207,7 @@ class Session(threading.Thread):
         watch = Heartbeats(started)
         focus = FocusRecovery()
         handled = 0
+        awaiting_revive = False
         last = {"1": 0., "2": 0.}
         armed = False
         bad = 0
@@ -189,7 +216,12 @@ class Session(threading.Thread):
                 self.notice("게임 또는 워커가 종료됐습니다.")
                 return False
             status = bot.call_worker("status", timeout=.22)
-            if status.get("emergencyStopped") or any(f.exists() for f in self.flags):
+            if status.get("emergencyStopped"):
+                self.keep_resume = False
+                self.resume_file.unlink(missing_ok=True)
+                log_event("session", "emergency_stop")
+                return False
+            if any(f.exists() for f in self.flags):
                 return False
             if not status.get("ok"):
                 bad += 1
@@ -241,6 +273,7 @@ class Session(threading.Thread):
                 self.tools(False, False)
                 if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent]):
                     handled = data["deaths"]
+                    awaiting_revive = True
                     self.notice("사망을 확인했습니다. 체크포인트 복귀 후 새 화면을 확인합니다.")
                     self.stop_event.wait(1)
                     self.tools(True, False)
@@ -255,14 +288,19 @@ class Session(threading.Thread):
                 continue
             if data.get("mode") not in ("MOVE", "EVADE", "COMBAT"):
                 continue
+            if awaiting_revive and data.get("lastHpRatio", 0) > .02:
+                log_event("session", "revived", deaths=handled, hp=data["lastHpRatio"], zone=zone)
+                awaiting_revive = False
             if not armed:
                 self.notice("화면과 모듈 확인을 마쳤습니다. " + zone + "에서 시작합니다.")
                 armed = True
+                log_event("session", "armed", zone=zone, agent=agent.pid, overlay=overlay.pid, worker=self.worker.pid)
             self.tools(True, True)
             tuning = bot.load_tuning()
             for key, stat, threshold, cooldown in (("1", "lastHpRatio", "hp_flask_threshold", 1.6),
                                                    ("2", "lastMpRatio", "mp_flask_threshold", 2.5)):
                 if .01 < data.get(stat, 1) < tuning[threshold] and now-last[key] > cooldown and not self.stop_event.is_set():
-                    bot.call_worker("press_key", {"keys": key})
+                    result = bot.call_worker("press_key", {"keys": key})
+                    log_event("session", "flask", key=key, value=data[stat], accepted=bool(result.get("ok")))
                     last[key] = now
         return False

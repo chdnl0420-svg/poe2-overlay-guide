@@ -53,6 +53,7 @@ def test_transient_snapshot_blocks_input_without_restart(tmp_path, monkeypatch):
     import queue
     from unittest.mock import Mock
     from play_runtime import controller as c
+    monkeypatch.setattr(c, "log_event", Mock())
     session = c.Session(queue.Queue())
     session.flags = [tmp_path / 'stop']
     session.worker = Mock(poll=lambda: None)
@@ -530,3 +531,181 @@ def test_ocr_level_text_does_not_become_a_zone():
     for raw in ("스니 33", "2! 33", "•'일물 33", "몬스터 레벨 33"):
         assert parse_quest_and_zone_from_ocr_lines([dict(text=raw, y=30)], 190)[0] == ""
     assert parse_quest_and_zone_from_ocr_lines([dict(text="모래에 휩쓸린 습지", y=25)], 190)[0] == "모래에 휩쓸린 습지"
+
+
+def test_revival_uses_supervisor_heartbeat_and_validates_worker_pid(tmp_path, monkeypatch):
+    import os
+    from unittest.mock import Mock
+    from play_runtime import poe2_checkpoint as cp, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+
+    processes = [Mock(pid=pid, poll=lambda: None) for pid in (11, 22, 33)]
+    for attr, pid in zip(("OVERLAY_HEARTBEAT_FILE", "STREAM_STATUS_FILE", "STATUS_FILE"), (11, os.getpid(), 33)):
+        save(tmp_path, attr, pid=pid, running=True)
+        monkeypatch.setattr(cp.bot, attr, tmp_path / (attr + ".json"))
+    for flag in ("STOP_FLAG", "STREAM_STOP_FLAG", "OVERLAY_STOP_FLAG", "PAUSE_FLAG"):
+        monkeypatch.setattr(cp.bot, flag, tmp_path / flag)
+    monkeypatch.setattr(cp.bot, "foreground_game_hwnd", lambda: 99)
+    monkeypatch.setattr(cp.bot, "load_tools_state", lambda: dict(auto_attack=False, auto_move=False))
+    monkeypatch.setattr(cp, "return_to_checkpoint", lambda worker, capture, ready: ready())
+    status = dict(ok=True, pid=22, mouseX=3, mouseY=4)
+    assert cp.recover(lambda *a, **kw: status, 99, processes)
+    status["pid"] = 55
+    assert not cp.recover(lambda *a, **kw: status, 99, processes)
+    status["pid"] = 22
+    save(tmp_path, "STREAM_STATUS_FILE", pid=22, running=True)
+    assert not cp.recover(lambda *a, **kw: status, 99, processes)
+
+
+def test_resume_once_on_app_launch_and_cancel_on_stop(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import gemini_play
+    from play_runtime import controller
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    session = Mock()
+    session.is_alive.return_value = True
+    factory = Mock(return_value=session)
+    monkeypatch.setattr(controller, "Session", factory)
+    monkeypatch.setattr(gemini_play, "api_key", lambda: "test")
+    tab = PlayChat(tmp_path)
+    assert not tab.resume_on_launch()
+    (tmp_path / "resume_play.flag").touch()
+    assert tab.resume_on_launch()
+    assert not tab.resume_on_launch()
+    session.start.assert_called_once()
+    tab.send("정지")
+    assert not (tmp_path / "resume_play.flag").exists()
+    tab.close()
+
+
+def test_app_exit_keeps_resume_but_emergency_and_fault_clear_it(tmp_path, monkeypatch):
+    import queue
+    from play_runtime import controller as c
+    from play_runtime import state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(c.bot, "STOP_FLAG", tmp_path / "stop")
+    for reason in ("app_exit", "manual", "emergency", "fault"):
+        s = c.Session(queue.Queue())
+        s.flags = (tmp_path / "stop",)
+        s.flags[0].unlink(missing_ok=True)
+        flag = tmp_path / "resume_play.flag"
+        flag.touch()
+        def simulate():
+            if reason == "app_exit":
+                s.stop(closing=True)
+            elif reason == "manual":
+                s.stop()
+                s.stop(closing=True)
+            elif reason == "emergency":
+                s.flags[0].touch()
+                s.stop(closing=True)
+            else:
+                s.stop_event.set()
+        monkeypatch.setattr(s, "_run_session", simulate)
+        s.run()
+        assert flag.exists() == (reason == "app_exit")
+
+
+def test_observed_bar_width_and_log_output(tmp_path, monkeypatch):
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    image = np.full((576, 960, 3), 125, np.uint8)
+    image[250:254, 380:410] = 22
+    image[250:254, 380:391] = (24, 27, 117)
+    boxes = bot.detect_monsters_with_boxes_bgr(image)[1]
+    tracker = bot.MonsterTracker()
+    start = tracker.update(boxes)[0]
+    image[250:254, 391:398] = (24, 27, 117)
+    end = tracker.update(bot.detect_monsters_with_boxes_bgr(image)[1])[0]
+    assert start["trackId"] == end["trackId"]
+    assert 0 < start["barPixels"] < end["barPixels"]
+    state.log_event("agent", "input", target=end["trackId"], barPixels=end["barPixels"])
+    row = json.loads((tmp_path / "agent.jsonl").read_text(encoding="utf-8"))
+    assert row["event"] == "input" and row["barPixels"] == end["barPixels"]
+    assert row["time"] and row["pid"]
+
+
+def test_surrounded_uses_map_projection_for_a_verified_exit():
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    mask = np.zeros((576, 960), np.uint8)
+    walls = mask.copy()
+    cv2.circle(walls, (480, 271), 50, 255, 3)
+    nav = dict(originImg=(480, 271), fogTargets=[(200, 210)],
+               renderInfo=dict(usedTabRidge=True, roiRect=(0, 0, 960, 576),
+                               wallMaskRoi=walls, wallGrid=mask.copy()))
+    a = SimpleNamespace(hsv=np.full((576, 960, 3), 130, np.uint8), navigation=nav,
+                        zones=SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy()),
+                        hazards=[], patterns=[], boxes=[], danger=None)
+    group = [(480, 210), (540, 290), (420, 290)]
+    assert bot.surrounded_exit(a, group) is not None
+    assert a.danger.kind == "surrounded"
+    assert nav["mapScale"] == .125
+    a.zones.transit_blocked.fill(255)
+    assert bot.surrounded_exit(a, group) is None
+    assert a.danger is None and "mapScale" not in nav
+
+
+def test_bar_sample_does_not_claim_a_hit_from_a_missing_target(tmp_path, monkeypatch):
+    from play_runtime import state, poe2_local_reflex_bot as bot
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    bot.log_bar_sample((21, 7, 28), [{"trackId": 7, "barPixels": 18}], 21.4)
+    bot.log_bar_sample((22, 7, 18), [{"trackId": 8, "barPixels": 5}], 22.4)
+    rows = [json.loads(line) for line in (tmp_path / "agent.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["before"] == 28 and rows[0]["after"] == 18
+    assert rows[1]["after"] is None
+    assert all("hit" not in row for row in rows)
+
+
+def test_restart_waits_for_game_and_honors_escape(tmp_path, monkeypatch):
+    from queue import Queue
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from play_runtime import state, controller as c
+
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "game_target", lambda: None)
+    monkeypatch.setattr(c, "ctypes", SimpleNamespace(windll=SimpleNamespace(
+        user32=SimpleNamespace(GetAsyncKeyState=lambda key: 0x8000))))
+    session = c.Session(Queue(), resuming=True)
+    session.resume_file.touch()
+    session.start_worker = Mock()
+    session.run()
+    session.start_worker.assert_not_called()
+    assert not session.resume_file.exists()
+
+
+def test_session_shutdown_and_actual_emergency_use_different_restore_rules(tmp_path, monkeypatch):
+    import os
+    from queue import Queue
+    from unittest.mock import Mock
+    from play_runtime import controller as c, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "game_target", lambda: (7, os.getpid()))
+    monkeypatch.setattr(c, "read", lambda path: {})
+    for name in ("STOP_FLAG", "OVERLAY_STOP_FLAG", "STREAM_STOP_FLAG", "STREAM_STATUS_FILE", "TOOLS_STATE_FILE"):
+        monkeypatch.setattr(c.bot, name, tmp_path / name)
+    for emergency in (False, True):
+        session = c.Session(Queue())
+        session.worker = Mock(poll=lambda: None)
+        session.start_worker = Mock(return_value=True)
+        session.live.start = Mock()
+        session.spawn = Mock(return_value=Mock(poll=lambda: 0))
+        def status(*args, **kwargs):
+            assert session.resume_file.is_file()
+            if not emergency:
+                session.stop(closing=True)
+            return dict(ok=True, emergencyStopped=emergency)
+        monkeypatch.setattr(c.bot, "call_worker", status)
+        session.run()
+        assert session.resume_file.is_file() == (not emergency)
+    entries = [json.loads(s) for s in (tmp_path / "session.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["resume"] for row in entries if row["event"] == "end"] == [True, False]
+    assert any(row["event"] == "emergency_stop" for row in entries)

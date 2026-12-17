@@ -159,6 +159,26 @@ class PlayChat(QtWidgets.QWidget):
         self.decisionPending.emit(False)
         self.entry.setEnabled(True)
 
+    def resume_on_launch(self):
+        if self.session is not None or not (self.root / "resume_play.flag").is_file():
+            return False
+        self.start_session(resuming=True)
+        self.refresh()
+        return True
+
+    def start_session(self, *, resuming=False):
+        if self.session and self.session.is_alive():
+            return
+        if not api_key():
+            (self.root / "resume_play.flag").unlink(missing_ok=True)
+            self.say("진행 도우미", "대시보드의 Gemini API 키를 먼저 저장하세요.")
+            return
+        from play_runtime.controller import Session
+        self.session = Session(self.events, resuming=resuming)
+        self.session.start()
+        self.say("진행 도우미", "이전 실행을 이어서 시작합니다. 게임 창과 모듈을 다시 확인합니다." if resuming else
+                 "게임 창과 워커를 확인합니다. 게임 창을 자동으로 활성화합니다.")
+
     def send(self, message):
         message = message.strip()
         if not message:
@@ -166,16 +186,9 @@ class PlayChat(QtWidgets.QWidget):
         self.entry.clear()
         self.say("나", message)
         if message == "실행":
-            if self.session and self.session.is_alive():
-                return
-            if not api_key():
-                self.say("진행 도우미", "대시보드의 Gemini API 키를 먼저 저장하세요.")
-                return
-            from play_runtime.controller import Session
-            self.session = Session(self.events)
-            self.session.start()
-            self.say("진행 도우미", "게임 창과 워커를 확인합니다. 게임 창을 자동으로 활성화합니다.")
+            self.start_session()
         elif message == "정지":
+            (self.root / "resume_play.flag").unlink(missing_ok=True)
             if self.session:
                 self.session.stop()
             if self.root.exists():
@@ -229,5 +242,5 @@ class PlayChat(QtWidgets.QWidget):
 
     def shutdown(self):
         if self.session and self.session.is_alive():
-            self.session.stop()
+            self.session.stop(closing=True)
             self.session.join(timeout=5)
