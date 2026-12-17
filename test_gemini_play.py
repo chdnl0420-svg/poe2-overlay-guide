@@ -23,6 +23,61 @@ def test_heartbeat(tmp_path):
     assert not snapshot(tmp_path)['online']
 
 
+def test_one_failed_read_does_not_restart_healthy_modules():
+    from play_runtime.controller import Heartbeats
+    watch = Heartbeats(0)
+    assert watch.check(11, True, True) == []
+    assert watch.check(11.1, False, True) == []
+    assert watch.check(11.2, True, True) == []
+    assert watch.check(14, False, False) == []
+    assert watch.check(14.3, False, True) == ["오버레이"]
+    assert watch.check(14.5, True, True) == []
+    assert watch.check(18, True, False) == ["플레이"]
+
+
+def test_focus_retries_after_start_and_resets_on_success():
+    from play_runtime.controller import FocusRecovery
+    focus = FocusRecovery()
+    assert not focus.due(200, True)
+    assert focus.due(201, False)
+    assert not focus.due(201.1, False)
+    assert focus.due(203, False)
+    assert focus.due(205, False)
+    assert not focus.due(210, False)
+    assert not focus.due(211, True)
+    assert focus.due(212, False)
+
+
+def test_transient_snapshot_blocks_input_without_restart(tmp_path, monkeypatch):
+    import queue
+    from unittest.mock import Mock
+    from play_runtime import controller as c
+    session = c.Session(queue.Queue())
+    session.flags = [tmp_path / 'stop']
+    session.worker = Mock(poll=lambda: None)
+    session.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
+    session.live.connected = True
+    session.tools = Mock()
+    monkeypatch.setattr(c.bot, 'call_worker', lambda *a, **k: {'ok': True})
+    monkeypatch.setattr(c.bot, 'foreground_game_hwnd', lambda: 7)
+    monkeypatch.setattr(c.bot, 'write_json_safe', lambda *a: True)
+    monkeypatch.setattr(c.bot, 'load_tuning', lambda: c.bot.DEFAULT_TUNING)
+    monkeypatch.setattr(c.psutil, 'pid_exists', lambda pid: True)
+    monkeypatch.setattr(c.time, 'monotonic', Mock(side_effect=[0, 11, 11.1, 11.2]))
+    session.stop_event.wait = Mock(side_effect=[False, False, False, True])
+    def read_file(path):
+        if path == c.bot.STATUS_FILE:
+            return dict(pid=2, running=True, updatedAt=time.time(), currentZone="습지", mode="MOVE")
+        return next(samples)
+    valid = dict(pid=1, running=True, captureExcluded=True, ts=time.time())
+    samples = iter([valid, {}, valid])
+    monkeypatch.setattr(c, 'read', read_file)
+    assert session.cycle(7, 3) is False
+    assert [call.args for call in session.tools.call_args_list] == [
+        (True, False), (True, True), (True, False), (True, True)]
+    assert session.last_fault is None
+
+
 def test_chat_controls(tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     running(tmp_path)

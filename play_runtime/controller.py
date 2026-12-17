@@ -37,6 +37,37 @@ def command(role):
     return prefix + ["--play-" + role, "--managed"]
 
 
+class Heartbeats:
+    def __init__(self, now):
+        self.started = now
+        self.seen = {"오버레이": now, "플레이": now}
+
+    def check(self, now, overlay_ok, bot_ok):
+        lost = []
+        for name, ok in (("오버레이", overlay_ok), ("플레이", bot_ok)):
+            if ok:
+                self.seen[name] = now
+            elif now-self.started > 10 and now-self.seen[name] >= 3:
+                lost.append(name)
+        return lost
+
+
+class FocusRecovery:
+    def __init__(self):
+        self.next_try = 0
+        self.attempts = 0
+
+    def due(self, now, foreground):
+        if foreground:
+            self.attempts = 0
+            self.next_try = 0
+        if foreground or now < self.next_try or self.attempts >= 3:
+            return False
+        self.attempts += 1
+        self.next_try = now+2
+        return True
+
+
 class Session(threading.Thread):
     def __init__(self, events):
         super().__init__(daemon=True)
@@ -45,10 +76,17 @@ class Session(threading.Thread):
         self.live = Live(ROOT, self.stop_event, events)
         self.children = []
         self.worker = None
+        self.last_fault = None
         self.flags = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
 
     def notice(self, text):
         self.events.put(("notice", text))
+
+    def fault(self, reason, restart):
+        self.last_fault = {"time": time.time(), "reason": reason, "restart": restart}
+        bot.write_json_safe(ROOT / "last_fault.json", self.last_fault)
+        self.notice(reason + (" 모듈을 다시 시작합니다." if restart else ""))
+        return restart
 
     def stop(self):
         self.stop_event.set()
@@ -116,7 +154,6 @@ class Session(threading.Thread):
                 if failures > 3:
                     self.notice("모듈 오류가 반복되어 안전하게 정지했습니다.")
                     break
-                self.notice("응답이 멈춘 모듈을 다시 시작합니다.")
                 self.stop_event.wait(2 ** (failures-1))
         except Exception as exc:
             self.notice("게임 연결 오류로 정지했습니다. " + type(exc).__name__)
@@ -130,7 +167,7 @@ class Session(threading.Thread):
                     self.worker.wait(2)
                 except subprocess.TimeoutExpired:
                     self.worker.terminate()
-            bot.write_json_safe(bot.STREAM_STATUS_FILE, {"running": False})
+            bot.write_json_safe(bot.STREAM_STATUS_FILE, {"running": False, "lastFault": self.last_fault})
             self.notice("자동 진행을 종료했습니다.")
 
     def cycle(self, hwnd, pid):
@@ -141,6 +178,8 @@ class Session(threading.Thread):
             self.children.append(self.spawn(command(role)))
         overlay, agent = self.children
         started = time.monotonic()
+        watch = Heartbeats(started)
+        focus = FocusRecovery()
         handled = 0
         last = {"1": 0., "2": 0.}
         armed = False
@@ -156,27 +195,38 @@ class Session(threading.Thread):
                 bad += 1
                 self.tools(True, False)
                 if bad >= 3:
-                    return False
+                    return self.fault("캡처 워커가 상태 조회에 연속 3회 실패했습니다.", False)
                 continue
             bad = 0
-            if any(p.poll() is not None for p in self.children):
-                return True
+            for role, proc in (("오버레이", overlay), ("플레이", agent)):
+                if proc.poll() is not None:
+                    return self.fault(f"{role} 프로세스가 종료됐습니다. (코드 {proc.returncode})", True)
             now = time.monotonic()
             data = read(bot.STATUS_FILE)
             hb = read(bot.OVERLAY_HEARTBEAT_FILE)
-            if now-started > 10 and (time.time()-hb.get("ts", 0) > 3 or
-                                     not bot.STATUS_FILE.exists() or time.time()-bot.STATUS_FILE.stat().st_mtime > 3):
-                return True
+            wall = time.time()
+            overlay_ok = (hb.get("pid") == overlay.pid and hb.get("running") and
+                          -.1 <= wall-hb.get("ts", 0) < 1.25)
+            bot_ok = (data.get("pid") == agent.pid and data.get("running") and
+                      -.1 <= wall-data.get("updatedAt", 0) < 1.25)
+            missing = watch.check(now, overlay_ok, bot_ok)
+            if missing:
+                return self.fault("·".join(missing) + " 상태가 3초 이상 갱신되지 않았습니다.", True)
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="streaming" if self.live.connected else "reconnecting",
                           guard=self.live.guard or self.live.decisions.pending is not None,
                           sessions=self.live.sessions, frames=self.live.frames)))
-            if not (hb.get("pid") == overlay.pid and hb.get("captureExcluded") and hb.get("running") and
-                    time.time()-hb.get("ts", 0) < 1.25 and data.get("pid") == agent.pid and data.get("running")):
+            if not (overlay_ok and bot_ok and hb.get("captureExcluded")):
+                self.tools(True, False)
                 continue
-            if bot.foreground_game_hwnd() != hwnd:
-                if now-started < 2:
+            foreground = bot.foreground_game_hwnd() == hwnd
+            if focus.due(now, foreground):
+                self.tools(True, False)
+                if not self.stop_event.is_set() and not any(f.exists() for f in self.flags):
                     bot.call_worker("focus_window")
+                if focus.attempts == 3 and bot.foreground_game_hwnd() != hwnd:
+                    self.notice("게임 창 활성화가 차단됐습니다. 게임 창을 선택하면 자동으로 이어집니다.")
+            if not foreground:
                 continue
             if data.get("deaths", 0) > handled and data.get("deathFrame"):
                 self.tools(False, False)

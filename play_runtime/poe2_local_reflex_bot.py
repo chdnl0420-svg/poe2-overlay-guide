@@ -90,6 +90,8 @@ def read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def write_json_safe(path: Path, data: Dict[str, Any]) -> bool:
+    if path == STATUS_FILE:
+        data = dict(data, updatedAt=time.time())
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")

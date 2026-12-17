@@ -213,6 +213,8 @@ class PlayChat(QtWidgets.QWidget):
         self.start_button.setEnabled(not active)
         self.stop_button.setEnabled(active or state["online"])
         self.status.setText("●  연결됨" if state["online"] else "◌  연결 중" if active else "○  대기")
+        if active and state.get("lastAction") == "GAME_NOT_FOREGROUND":
+            self.status.setText("○  게임 창 대기")
         mode = {"MOVE": "탐색", "COMBAT": "전투", "EVADE": "회피", "DEATH_DIAGNOSED": "부활 대기",
                 "UI_OPEN_SAFE_PAUSE": "창 닫기 대기", "LOADING_SAFE_PAUSE": "게임 화면 대기"}.get(state.get("mode"), "준비 중")
         if not active and not state["online"]:
