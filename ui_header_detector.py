@@ -165,14 +165,11 @@ def _get_scaled_template(
     if cached is not None:
         return cached
 
-    th, tw = tpl_gray.shape[:2]
     if abs(s_key - 1.0) < 0.005:
         full = tpl_gray
     else:
-        nw = max(8, int(round(tw * s_key)))
-        nh = max(6, int(round(th * s_key)))
         interp = cv2.INTER_AREA if s_key < 1.0 else cv2.INTER_CUBIC
-        full = cv2.resize(tpl_gray, (nw, nh), interpolation=interp)
+        full = cv2.resize(tpl_gray, None, fx=s_key, fy=s_key, interpolation=interp)
 
     cw = max(6, int(round(full.shape[1] * coarse_ratio)))
     ch = max(4, int(round(full.shape[0] * coarse_ratio)))
@@ -332,7 +329,9 @@ def detect_ui_headers(
         if int((any_gold > 0).sum()) < 120:
             return UiHeaderState()
 
-    native_scale = float(fh) / 1494.0
+    title_rows = np.flatnonzero((strip_gray[:round(fh*.05)] > 185).mean(axis=1) > .85)
+    border = int(title_rows[0]+title_rows[-1]+1) if len(title_rows) >= 5 else 0
+    native_scale = (fh-border) / 1494.0
     scale_1080 = float(fh) / 1080.0
     raw_scales = [
         native_scale,
@@ -387,6 +386,16 @@ def detect_ui_headers(
         if best_score >= float(threshold) and best_box is not None and best_full is not None:
             bx, by, bw, bh = best_box
             # (2) 검은 한글 글자 잉크(Dark-Ink) 정밀 대조 (>= 0.50 필수)
+            if border:
+                x0,y0 = max(0,bx-3),max(0,by-3)
+                local = strip_gray[y0:by+bh+3,x0:bx+bw+3]
+                if local.shape[0]<bh or local.shape[1]<bw:
+                    continue
+                _, best_score, _, (dx,dy) = cv2.minMaxLoc(cv2.matchTemplate(local,best_full,cv2.TM_CCOEFF_NORMED))
+                if best_score < threshold:
+                    continue
+                bx,by = x0+dx,y0+dy
+                best_box = bx,by,bw,bh
             ink_score = _dark_ink_text_score(strip_gray, best_full, key, bx, by)
             if ink_score < 0.50:
                 continue
@@ -410,7 +419,7 @@ def detect_ui_headers(
     def _rank_tuple(item: Tuple[str, float, float, Tuple[int, int, int, int], float]) -> Tuple[float, float, int]:
         k, s_full, s_ink, _, _ = item
         is_submode = 1 if k in GEM_CUTTING_SUBMODES else 0
-        combined = 0.65 * s_ink + 0.35 * s_full
+        combined = (s_ink+s_full)*.5 if border else 0.65 * s_ink + 0.35 * s_full
         if k == "gem_cutting":
             combined -= 0.08
         return (round(combined, 4), round(s_ink, 4), is_submode)

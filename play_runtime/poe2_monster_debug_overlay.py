@@ -27,7 +27,7 @@ WORKER_FILE = BASE_DIR / "worker.json"
 POE2_WINDOW_TITLE = "Path of Exile 2"
 STALE_MAX_AGE_SEC = 1.5
 PATTERN_NAMES = {"surrounded": "근접 포위 탈출", "cone": "부채꼴 공격", "line": "직선 공격", "circle": "원형 장판", "expanding": "확장 장판",
-                 "ground": "바닥 장판", "projectile": "투사체", "charge": "돌진"}
+                 "poison": "독 구름", "ground": "바닥 장판", "projectile": "투사체", "charge": "돌진"}
 
 
 def write_overlay_heartbeat(running: bool = True, heartbeat_file: Path = OVERLAY_HEARTBEAT_FILE, capture_excluded: bool = False) -> None:

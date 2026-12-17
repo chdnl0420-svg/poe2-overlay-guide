@@ -457,6 +457,48 @@ public static class AgComputerUseNative
         SetCursorPos(x, y);
     }
 
+    private static bool CanMove(long hwnd, uint pid, string dir)
+    {
+        if (EmergencyStopped || !IsGame(hwnd, pid)) return false;
+        foreach (string name in new[] { "reflex_stop", "reflex_pause", "continuous_stream_stop", "debug_overlay_stop" })
+            if (File.Exists(Path.Combine(dir, name + ".flag"))) return false;
+        foreach (string name in new[] { "reflex_bot_status", "overlay_heartbeat", "continuous_stream_status" })
+            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(Path.Combine(dir, name + ".json"))).TotalSeconds >= 1.25) return false;
+        return true;
+    }
+
+    public static bool MoveCurve(int x, int y, int duration, long hwnd, uint pid, string dir)
+    {
+        POINT start;
+        if (!GetCursorPos(out start)) return false;
+        double dx = x - start.X, dy = y - start.Y;
+        double distance = Math.Sqrt(dx * dx + dy * dy);
+        double bend = Math.Min(0.14, 80 / Math.Max(1, distance)) * ((Environment.TickCount & 1) == 1 ? 1 : -1);
+        int steps = Math.Max(1, Math.Min(12, (int)Math.Ceiling(distance / 48) + 1));
+        duration = Math.Max(30, Math.Min(125, duration));
+        var timer = Stopwatch.StartNew();
+        for (int i = 1; i <= steps; i++)
+        {
+            if (!CanMove(hwnd, pid, dir)) return false;
+            double t = (double)i / steps;
+            double u = t * t * (3 - 2 * t);
+            double offset = 2 * (1 - u) * u * bend;
+            int px = start.X + (int)Math.Round(dx * u - dy * offset);
+            int py = start.Y + (int)Math.Round(dy * u + dx * offset);
+            if (!SetCursorPos(px, py)) return false;
+            int remaining = duration * i / steps - (int)timer.ElapsedMilliseconds;
+            if (i < steps && remaining > 0) Thread.Sleep(remaining);
+        }
+        return true;
+    }
+
+    public static bool ZoomOut(long hwnd, uint pid, string dir)
+    {
+        if (!CanMove(hwnd, pid, dir) || !File.Exists(Path.Combine(dir, "panel_hold.flag"))) return false;
+        SendMouseFlag(0x0800, unchecked((uint)-120));
+        return true;
+    }
+
     private static void SendMouseFlag(uint flag, uint data = 0)
     {
         INPUT[] inp = new INPUT[1];
@@ -577,6 +619,25 @@ public static class AgComputerUseNative
             return false;
         SendVk(0x11, !down);
         return true;
+    }
+
+    public static bool Deposit(int x, int y, long hwnd, uint pid, string dir)
+    {
+        POINT cursor;
+        if (!GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y ||
+            !CanMove(hwnd, pid, dir) || !SetSecondaryBar(true)) return false;
+        try
+        {
+            Thread.Sleep(18);
+            if (!CanMove(hwnd, pid, dir) || (GetAsyncKeyState(0x11) & 0x8000) == 0 ||
+                !GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y) return false;
+            MouseClick(x, y, false, "left", 1, 24);
+            return !EmergencyStopped;
+        }
+        finally
+        {
+            SetSecondaryBar(false);
+        }
     }
 
     public static bool PressKeys(string combo, int holdMs, long hwnd, uint pid, string dir)
@@ -762,7 +823,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel')
+$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit')
 function Test-SkillBinding([string]$Key) {
   if ($Key -cin @('1','2','Space')) { return $true }
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
@@ -868,7 +929,7 @@ function Handle-Action([string]$action, $p) {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
-    if ($action -eq 'click') {
+    if ($action -in 'click','mouse_curve','stash_deposit') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -914,6 +975,21 @@ function Handle-Action([string]$action, $p) {
       } finally {
         $null = [AgComputerUseNative]::SetSecondaryBar($false)
       }
+    }
+    'mouse_curve' {
+      return @{ ok = [AgComputerUseNative]::MoveCurve([int]$p.x, [int]$p.y, [int]$p.duration, $GameHwnd, $GamePid, $StateDir) }
+    }
+    'tree_zoom' {
+      return @{ ok = [AgComputerUseNative]::ZoomOut($GameHwnd, $GamePid, $StateDir) }
+    }
+    'stash_deposit' {
+      $col = [int]$p.col
+      $row = [int]$p.row
+      if ($null -eq $p.col -or $null -eq $p.row -or $col -lt 0 -or $col -ge 12 -or $row -lt 0 -or $row -ge 5 -or
+          [Math]::Round($height*960/$width) -ne 576 -or
+          [int]$p.x -ne $left+[Math]::Round((636+27*$col)*$width/960) -or
+          [int]$p.y -ne $top+[Math]::Round((334+27*$row)*$height/576)) { throw 'INVALID_BAG_CELL' }
+      return @{ ok = [AgComputerUseNative]::Deposit([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir) }
     }
     'mouse_move' {
       [AgComputerUseNative]::MouseMove([int]$p.x, [int]$p.y)

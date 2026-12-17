@@ -515,6 +515,13 @@ def detect_world_or_waypoint_ui_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarra
 def detect_any_ui_panel_open_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> bool:
     if hsv is None:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    h,w = img_bgr.shape[:2]
+    menu = hsv[int(h*.205):int(h*.56),int(w*.425):int(w*.575),2]
+    if min(menu.shape) >= 12:
+        edges = cv2.absdiff(menu[1:],menu[:-1]) > 12
+        lines = np.flatnonzero(edges.mean(axis=1) > .65)
+        if len(lines)>=10 and (np.diff(lines)>3).sum()>=5:
+            return True
     return (detect_world_or_waypoint_ui_bgr(img_bgr, hsv) or _has_panel_title(hsv, 0.18, 0.09)
             or _has_panel_title(hsv, 0.817, 0.09) or _has_panel_title(hsv, 0.32, 0.11))
 
@@ -711,8 +718,16 @@ def smooth_move_cursor(
     ty: int,
     start_xy: Optional[Tuple[int, int]] = None,
     settle_fn: Any = time.sleep,
+    native: bool = False,
 ) -> Tuple[int, int] | Dict[str, Any]:
     global _LAST_CURSOR_XY
+    if native:
+        result = worker_fn("mouse_curve", {"x":int(tx),"y":int(ty),"duration":random.randint(48,78)})
+        if not result.get("ok") or result.get("emergencyStopped"):
+            _LAST_CURSOR_XY = None
+            return result
+        _LAST_CURSOR_XY = int(tx),int(ty)
+        return _LAST_CURSOR_XY
     if start_xy is None:
         start_xy = _LAST_CURSOR_XY
     if start_xy is None:
@@ -760,9 +775,10 @@ def smooth_click(
     button: str = "left",
     hold_ms: int = 24,
     settle_fn: Any = time.sleep,
+    native: bool = False,
 ) -> Dict[str, Any]:
     """연속 곡선 마우스 이동 후 자연스럽게 클릭 실행."""
-    moved = smooth_move_cursor(worker_fn, tx, ty, settle_fn=settle_fn)
+    moved = smooth_move_cursor(worker_fn, tx, ty, settle_fn=settle_fn, native=native)
     if isinstance(moved, dict):
         return moved
     fx, fy = moved
@@ -777,12 +793,13 @@ def aim_and_fire_target(
     jitter_px: int = 4,
     settle_fn: Any = time.sleep,
     hold_ms: int = 0,
+    native: bool = False,
 ) -> Dict[str, Any]:
     if action != "rmb" and not valid_key(action):
         return {"ok": False, "error": "UNSUPPORTED_ATTACK"}
     ax = int(sx) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
     ay = int(sy) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
-    moved = smooth_move_cursor(worker_fn, ax, ay, settle_fn=settle_fn)
+    moved = smooth_move_cursor(worker_fn, ax, ay, settle_fn=settle_fn, native=native)
     if isinstance(moved, dict):
         return moved
     settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
@@ -3032,6 +3049,22 @@ def _verify_escape(analysis, frame, hsv, zones, point, dt):
     return _escape_clearance(observed, center, point, h*0.038) > 0
 
 
+def ground_label_at(frame,point):
+    x,y = point
+    value = cv2.cvtColor(frame[y-17:y+18,x-32:x+33],cv2.COLOR_BGR2GRAY)
+    if value.shape!=(35,65):
+        return True
+    for row in range(3,21):
+        band=value[row:row+13]
+        for col in (2,17,32):
+            patch=band[:,col:col+31]
+            lit=patch[2:11]>75
+            if ((patch[[0,1,-2,-1]]<61).mean()>.92 and .08<lit.mean()<.72 and
+                    np.count_nonzero(lit[:,1:]!=lit[:,:-1])>=31):
+                return True
+    return False
+
+
 def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
@@ -3041,7 +3074,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
     def guarded_worker(event, params):
         if STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
             return {"ok": False, "error": "INPUT_CANCELLED"}
-        if event in ("mouse_move", "status"):
+        if event in ("mouse_move", "mouse_curve", "status"):
             tools = load_tools_state()
             if not tools[tool] or not check_all_modules_ready(tools)[0]:
                 return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
@@ -3065,6 +3098,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         zones = _zones_for_frame(frame, hsv, latest)
         if zones.forbidden[y, x] or _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
             return {"ok": False, "error": "FORBIDDEN_POINT"}
+        if event=="click" and params.get("button")=="left" and ground_label_at(frame,aim):
+            return {"ok":False,"error":"FORBIDDEN_POINT"}
         if analysis.danger is not None:
             if attack or not _verify_escape(analysis, frame, hsv, zones, aim, time.time()-ts):
                 return {"ok": False, "error": "PATTERN_CHANGED"}
@@ -3125,15 +3160,16 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
     def settle(delay):
         time.sleep(min(delay, 0.003) if analysis.danger else delay)
 
+    native = (read_json_safe(STREAM_STATUS_FILE) or {}).get("supervisorMode") == "local"
     if attack or skill_key:
         hold = 550 if skill_key and skills.role(skill_key) == "channel" else 0
-        return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold)
+        return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold, native=native)
     if action == "Space":
-        result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle)
+        result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native)
         if isinstance(result, dict):
             return result
         return guarded_worker("press_key", {"keys": "Space"})
-    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=random.randint(24, 62), settle_fn=settle)
+    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=random.randint(24, 62), settle_fn=settle, native=native)
 
 
 @dataclass
@@ -3559,7 +3595,7 @@ def main(*, manual_navigation=False) -> None:
     history = deque(maxlen=12)
     motion_shots = 0
     motion_cooldown = 0.0
-    next_move = last_nav = last_dodge = last_escape = 0.0
+    next_move = last_nav = last_dodge = last_escape = loot_wait = 0.0
     shots_since_orbit = 0
     just_strafed = False
     evaded_pattern = None
@@ -3687,6 +3723,10 @@ def main(*, manual_navigation=False) -> None:
             drop = stats["lastHpRatio"] - hp
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
             boxes = perception.boxes
+            if boxes and cfg["auto_attack"] and "live" in stream:
+                loot_wait = now+1.15
+            elif not boxes and not perception.danger and now < loot_wait:
+                move_due = False
             skills.scan(img, now)
             if (cfg["auto_attack"] and not boxes and perception.danger is None and now-skills.last_secondary >= 12
                     and any(n >= 9 for n in skills.keys) and game_window_matches(shot)
@@ -3735,7 +3775,7 @@ def main(*, manual_navigation=False) -> None:
                 step_ready = move_due or vision.previous_move is not None
                 vision.previous_move = None
                 vision.stuck_count = 0
-                same = evaded_pattern is not None and evaded_pattern.kind == danger.kind and math.dist(
+                same = danger.kind != "poison" and evaded_pattern is not None and evaded_pattern.kind == danger.kind and math.dist(
                     evaded_pattern.center, danger.center) < h*0.16
                 if cfg["auto_move"] and not same:
                     candidate = exit_point if danger.kind == "surrounded" else choose_boss_escape(perception)

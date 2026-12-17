@@ -42,9 +42,11 @@ TOOLS = [
     declaration("game_status", "현재 지역, 모드, 감지, 전투 통계를 확인한다.", {}, []),
     declaration("route", "통과 가능한 지도 경로 중 우선 탐색할 방향을 제안한다.",
                 {"direction": {"type": "STRING", "enum": ["AUTO", "N", "NE", "E", "SE", "S", "SW", "W", "NW"]}}, ["direction"]),
-    declaration("computer_click", "화면에서 확인한 바닥 아이템의 target_id를 골라 게임 창에서 실제 왼쪽 클릭을 실행합니다.",
+    declaration("computer_click", "화면의 바닥 아이템 하나를 직접 클릭하고 안전한 경우 소지품 칸 변화를 비교합니다.",
                 {"target_id": {"type": "STRING"}, "category": {"type": "STRING", "enum": list(CATEGORIES)}},
                 ["target_id", "category"]),
+    declaration("computer_storage", "가방이 가득 차면 화면에서 확인한 귀환, 개인 보관함과 복귀 동작 하나를 실행합니다.",
+                {"target_id":{"type":"STRING"}},["target_id"]),
     declaration("skip_drop", "주울 아이템이 없으면 즉시 탐색을 계속합니다.", {}, []),
     declaration("ask_user", "패시브 등 직접 선택이 필요한 사항만 묻는다. 사냥과 이동은 질문하지 않는다.",
                 {"topic": {"type": "STRING", "enum": ["passive", "quest", "item", "trade", "hunt"]},
@@ -62,6 +64,7 @@ class Live(threading.Thread):
         self.messages = queue.Queue()
         self.decisions = Decisions()
         self.computer = GameComputer(root, stop)
+        self.computer.notice = lambda text:self.events.put(("notice",text))
         self.connected = False
         self.direction = "AUTO"
         self.frames = self.sessions = 0
@@ -192,6 +195,8 @@ class Live(threading.Thread):
                         self.direction = args["direction"]
                     elif name == "computer_click":
                         result = self.computer.pick(args.get("target_id"), args.get("category"), time.monotonic())
+                    elif name == "computer_storage":
+                        result = self.computer.storage_step(args.get("target_id"))
                     elif name == "skip_drop":
                         self.computer.reset()
                         log_event("session", "drop_skipped")

@@ -38,11 +38,27 @@ def detect_attack_cues(hsv, ignore=None):
     hot[int(sh*0.71):, int(sw*0.82):] = 0
     if ignore is not None:
         cv2.subtract(hot, cv2.resize(ignore, size, interpolation=cv2.INTER_NEAREST), hot)
+    gas = cv2.inRange(small,(27,92,78),(39,230,210))
+    gas[:int(sh*.18)] = gas[int(sh*.76):] = 0
+    gas[:,:int(sw*.19)] = gas[:,int(sw*.80):] = 0
+    if ignore is not None:
+        cv2.subtract(gas,cv2.resize(ignore,size,interpolation=cv2.INTER_NEAREST),gas)
+    cues = []
+    if cv2.countNonZero(gas) >= sw*sh*.004:
+        mask = cv2.morphologyEx(gas,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+        for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x,y,bw,bh = cv2.boundingRect(contour)
+            if min(bw,bh) < sh*.075 or cv2.contourArea(contour) < sw*sh*.004:
+                continue
+            if cv2.countNonZero(gas[y:y+bh,x:x+bw]) < max(.24*bw*bh,.55*cv2.contourArea(contour)):
+                continue
+            hull = cv2.convexHull(contour)*2
+            center,radius = cv2.minEnclosingCircle(hull)
+            cues.append(AttackPattern("poison",hull,center,radius))
     if cv2.countNonZero(hot) < 10:
-        return []
+        return cues
     span = 2*max(1, round(h/320)) + 1
     joined = cv2.morphologyEx(hot, cv2.MORPH_CLOSE, np.ones((span, span), np.uint8))
-    cues = []
     for c in cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         area = cv2.contourArea(c)
         if area < max(8, sh*sw*0.00012) or area > sh*sw*0.30:
