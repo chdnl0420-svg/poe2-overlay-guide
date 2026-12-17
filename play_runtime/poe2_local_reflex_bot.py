@@ -1686,8 +1686,10 @@ def choose_bfs_frontier_direction_from_map_bgr(
     if tab_history is not None:
         walls = tab_history.update(walls, fog, visited_grid)
     center = _tab_origin(hsv, walls, (x0, y0))
-    walls = walls.copy()
-    cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
+    recovered = cv2.subtract(walls, observed)
+    if center == (round(w*.5), round(h*.47)):
+        walls = walls.copy()
+        cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
     sx, sy = grid(*center)
     tab = pool(walls)
     blocked = tab | pool(zones.transit_blocked[crop])
@@ -1806,10 +1808,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
     path = _trace_grid_path(free, (sx, sy), target) if target is not None else []
     blocked |= click_blocked
     blocked[sy, sx] = 0
-    first_free = 0
-    if click_blocked[sy, sx]:
-        first_free = next((i for i, (x, y) in enumerate(path) if not click_blocked[y, x]), len(path))
-    first_forbidden = next((i for i, (x, y) in enumerate(path) if i >= first_free and blocked[y, x]), None)
+    first_forbidden = next((i for i, (x, y) in enumerate(path) if blocked[y, x]), None)
     if first_forbidden is not None:
         strict = 1 - blocked
         available = strict.copy()
@@ -1865,7 +1864,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
             "gridW": grid_w, "gridH": grid_h, "sx": sx, "sy": sy,
             "wallGrid": blocked, "movementGrid": movement_grid, "wallMaskRoi": walls, "forbiddenMaskRoi": forbidden,
             "fogMaskRoi": fog,
-            "recoveredMaskRoi": cv2.bitwise_xor(walls, observed),
+            "recoveredMaskRoi": recovered,
             "usedTabRidge": bool(cv2.countNonZero(tab)),
             "portalCells": [grid(*p) for p in zones.exits],
             "wpCells": [grid(b["cx"], b["cy"]) for b in zones.waypoints],
@@ -3043,7 +3042,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if math.dist(center, origin) > 2:
                 return {"ok": False, "error": "PATH_BLOCKED"}
             center = origin
-            cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
+            if center == (round(w*.5), round(h*.47)):
+                cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
             step = _map_step(analysis.navigation, center, aim) if action == "move" else aim
             if not _clear_segment(center, step, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
                 return {"ok": False, "error": "PATH_BLOCKED"}
@@ -3108,18 +3108,20 @@ class ReflexVision:
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reset()
 
-    def reset(self):
+    def reset(self, keep_route=False):
         self.tracker.reset()
-        self.blocked_until.clear()
-        self.visited_grid.fill(0)
         self.previous = None
         self.previous_move = None
-        self.tab_history.reset()
         self.projectiles = []
         self.patterns = []
         self.pattern_ts = 0.0
         self.previous_overlay = []
         self.previous_aim = None
+        if keep_route:
+            return
+        self.tab_history.reset()
+        self.blocked_until.clear()
+        self.visited_grid.fill(0)
         self.direction = 3
         self.travel_direction = None
         self.stuck_count = 0
@@ -3474,12 +3476,13 @@ def main(*, manual_navigation=False) -> None:
     evaded_pattern = None
     orbit_angle = random.uniform(0, math.tau)
     render_job = None
+    last_ready = 0.
     write_json_safe(STATUS_FILE, stats)
 
     def pause(mode, reason):
         nonlocal combat_start, motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
         nonlocal evaded_pattern
-        vision.reset()
+        vision.reset(keep_route=mode == "MODULES_NOT_READY_PAUSE" and time.monotonic()-last_ready < 1.25)
         evaded_pattern = None
         quest.invalidate_frame()
         motion_shots = shots_since_orbit = 0
@@ -3557,6 +3560,7 @@ def main(*, manual_navigation=False) -> None:
                 pause(reason, shot.get("error") or reason)
                 continue
             dead_streak = 0
+            last_ready = time.monotonic()
             now = time.time()
             goal = quest.step(img, now=now)
             zone = goal.get("currentZone", "")

@@ -110,11 +110,8 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
     - 동굴 폭포(H 90~94) 및 어두운 푸른 뿌리 반사광(B<130, V<125, G>R+8)은 정밀 차단합니다.
     """
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
-    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-
-    b = crop_bgr[:, :, 0].astype(np.int16)
-    g = crop_bgr[:, :, 1].astype(np.int16)
-    r = crop_bgr[:, :, 2].astype(np.int16)
+    h, s, v = cv2.split(hsv)
+    b, g, r = cv2.split(crop_bgr.astype(np.int16))
 
     # 3D 파란 광원 후광(거점 포털 원형 룬·체크포인트 기둥·동굴 파란 조명/폭포) 차단:
     # 3D 광원은 주변 35x35 평균 (B-R)이 25~130으로 높지만, 2~3px 얇은 2D 지도선은 < 20!
@@ -173,9 +170,7 @@ def _extract_wall_and_fog_raw(crop_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndar
         )
     else:
         bg_bgr = cv2.GaussianBlur(crop_bgr, (15, 15), 0)
-    db = b - bg_bgr[:, :, 0].astype(np.int16)
-    dg = g - bg_bgr[:, :, 1].astype(np.int16)
-    dr = r - bg_bgr[:, :, 2].astype(np.int16)
+    db, dg, dr = cv2.split(cv2.subtract(crop_bgr, bg_bgr, dtype=cv2.CV_16S))
     sand_wall = np.where(
         (h >= 130)
         & (h <= 172)
@@ -1995,22 +1990,26 @@ class MinimapStitcher:
         x0, y0 = cx - mw // 2 - sr, cy - mh // 2 - sr
         ref_h, ref_w = mh + 2 * sr, mw + 2 * sr
 
-        ref_search = np.zeros((ref_h, ref_w), dtype=np.float32)
+        ref_search = np.zeros((ref_h, ref_w), dtype=np.uint8)
         sx0, sy0 = max(0, x0), max(0, y0)
         sx1, sy1 = min(self.canvas_size, x0 + ref_w), min(self.canvas_size, y0 + ref_h)
         if sx1 > sx0 and sy1 > sy0:
             ref_search[sy0 - y0 : sy1 - y0, sx0 - x0 : sx1 - x0] = (
                 self.canvas[sy0:sy1, sx0:sx1] > 0
-            ).astype(np.float32)
+            )
 
-        ref_px = int((ref_search > 0.0).sum())
-        tpl_bin = mask > 0
-        tpl_px = int(tpl_bin.sum())
+        ref_px = cv2.countNonZero(ref_search)
+        tpl_px = cv2.countNonZero(mask)
         if ref_px < 25 or tpl_px < 15:
             return 0.0, 0.0, 0.0
 
-        tpl = tpl_bin.astype(np.float32)
-        res = cv2.matchTemplate(ref_search, tpl, cv2.TM_CCORR)
+        side = 2*sr+1
+        if tpl_px*side*side <= 2_000_000:
+            points = cv2.findNonZero(mask)[:, 0]
+            windows = np.lib.stride_tricks.sliding_window_view(ref_search, (side, side))
+            res = windows[points[:, 1], points[:, 0]].sum(axis=0, dtype=np.int32)
+        else:
+            res = cv2.matchTemplate(ref_search, (mask > 0).astype(np.uint8), cv2.TM_CCORR)
         max_overlap = float(res.max())
         if max_overlap < 25.0:
             return 0.0, 0.0, 0.0

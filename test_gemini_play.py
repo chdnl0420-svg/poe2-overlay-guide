@@ -377,3 +377,38 @@ def test_side_exit_does_not_force_a_turn_back_towards_the_fence():
     assert zones.forbidden[271, 480]
     assert bot._clear_segment((480, 271), (594, 385), zones.transit_blocked)
     assert not bot._clear_segment((480, 271), (402, 245), zones.transit_blocked)
+
+
+def test_brief_heartbeat_gap_drops_inputs_but_not_the_route():
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    try:
+        vision.visited_grid[33, 52] = 1
+        vision.previous_move = vision.previous = np.zeros((576, 960, 3), np.uint8)
+        vision.track_frontier([(653, 290)], (480, 271), 576, 10)
+        vision.track_frontier([(651, 291)], (480, 271), 576, 10.3)
+        vision.reset(keep_route=True)
+        assert vision.previous_move is None and vision.previous is None
+        assert vision.visited_grid[33, 52] == 1
+        assert vision.track_frontier([], (480, 271), 576, 10.6) == (651, 291)
+        vision.reset()
+        assert not vision.visited_grid.any() and vision.frontier is None
+    finally:
+        vision.close()
+
+
+def test_forbidden_start_does_not_allow_bfs_to_cross_a_portal_guard():
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    image = np.full((576, 960, 3), (100, 95, 98), np.uint8)
+    zones = bot.build_interaction_zones_bgr(image)
+    cv2.circle(zones.forbidden, (480, 271), 17, 255, -1)
+    zones.goals = [(600, 271, "목표")]
+    nav = bot.choose_bfs_frontier_direction_from_map_bgr(image, 2, {}, 100, return_debug=True, zones=zones)[4]
+    assert nav["goalImg"] is not None
+    assert nav["moveImg"] is None
+    assert all(not zones.forbidden[y, x] for x, y in nav["pathImg"][1:])
