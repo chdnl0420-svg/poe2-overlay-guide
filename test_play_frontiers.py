@@ -516,3 +516,21 @@ def test_explore_point_prefers_open_direct_heading_over_backward_route_loop():
         assert point is not None and point[1] > origin[1], f"should step SOUTH toward frontier, not reverse NORTH: {point}"
     finally:
         v.close()
+
+
+def test_marsh_gate_step_yields_when_all_fog_targets_are_opposite():
+    from types import SimpleNamespace
+    mask = np.zeros((576, 960), np.uint8)
+    info = dict(usedTabRidge=True, wallGrid=mask.copy(), movementGrid=mask.copy(), wallMaskRoi=mask.copy(), roiRect=(0, 0, 960, 576))
+    nav = dict(
+        originImg=(480, 271),
+        frontierImg=(443, 457),
+        fogTargets=[(443, 457), (370, 452), (679, 399)],
+        moveImg=(460, 340),
+        goalKind="corridor",
+        zone="모래에 휩쓸린 습지",
+        renderInfo=info,
+    )
+    z = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy(), waypoint_mask=mask.copy(), forest_checkpoint=(541, 142))
+    a = SimpleNamespace(hsv=np.full((576, 960, 3), 53, np.uint8), navigation=nav, zones=z, hazards=[], patterns=[], boxes=[])
+    assert bot.marsh_gate_step(a, {}, 10.0) is None

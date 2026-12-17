@@ -3340,6 +3340,9 @@ def marsh_gate_step(analysis,blocked,now):
         gx,gy=x-h*.20,y-h*.17
     else:
         gx,gy=cx,h*.17
+    fog_targets = nav.get("fogTargets") or []
+    if fog_targets and all((fx-cx)*(gx-cx) + (fy-cy)*(gy-cy) <= 0 for fx, fy in fog_targets):
+        return None
     heading=math.atan2(gy-cy,gx-cx)
     span=min(.32*h,max(h*.16,math.hypot(gx-cx,gy-cy)))
     nav["mapScale"]=.125
