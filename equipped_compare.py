@@ -1016,16 +1016,16 @@ def detect_item_tooltip_rect_bgr(
         return None
     cx, cy = int(cursor_rel_xy[0]), int(cursor_rel_xy[1])
 
-    # 커서 주변 검색 ROI만 크롭해 초고속(<5ms) 처리
+    # 커서 주변 검색 ROI만 크롭해 초고속(<5ms) 처리 (거대한 고정 인벤토리 전체가 잡히지 않도록 세로 범위 제한)
     if is_right_panel:
         rx0 = max(0, cx - int(w_img * 0.48))
         rx1 = min(w_img, cx + int(w_img * 0.14))
     else:
         rx0 = max(0, cx - int(w_img * 0.16))
         rx1 = min(w_img, cx + int(w_img * 0.48))
-    ry0 = max(0, cy - int(h_img * 0.56))
-    ry1 = min(h_img, cy + int(h_img * 0.36))
-    if rx1 - rx0 < 120 or ry1 - ry0 < 80:
+    ry0 = max(0, cy - int(h_img * 0.48))
+    ry1 = min(h_img, cy + int(h_img * 0.22))
+    if rx1 - rx0 < 120 or ry1 - ry0 < 70:
         return None
 
     roi_bgr = frame_bgr[ry0:ry1, rx0:rx1]
@@ -1041,12 +1041,13 @@ def detect_item_tooltip_rect_bgr(
     cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best: Optional[Tuple[float, int, int, int, int]] = None
     min_w = max(140, int(w_img * 0.12))
-    max_w = int(w_img * 0.52)
-    min_h = max(60, int(h_img * 0.07))
+    max_w = int(w_img * 0.46)
+    min_h = max(55, int(h_img * 0.06))
+    max_h = int(h_img * 0.54)
 
     for c in cnts:
         x, y, w, h = cv2.boundingRect(c)
-        if w < min_w or w > max_w or h < min_h:
+        if w < min_w or w > max_w or h < min_h or h > max_h:
             continue
         gx, gy = rx0 + x, ry0 + y
         if is_right_panel and (gx + w * 0.5) > cx + int(w_img * 0.06):
@@ -1213,7 +1214,13 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
         pw_phys = int(round(min(272, max(220, self.width() or 256)) * dpr))
         ph_phys = int(round(max(78, self.height() or 110) * dpr))
         real_rect = get_window_rect_physical(hwnd)
-        if real_rect is not None and real_rect.width > 0 and real_rect.height > 0:
+        if isinstance(real_rect, tuple) and len(real_rect) == 4:
+            rw = int(real_rect[2]) - int(real_rect[0])
+            rh = int(real_rect[3]) - int(real_rect[1])
+            if rw > 0 and rh > 0:
+                pw_phys = max(pw_phys, rw)
+                ph_phys = max(ph_phys, rh)
+        elif real_rect is not None and getattr(real_rect, "width", 0) > 0 and getattr(real_rect, "height", 0) > 0:
             pw_phys = max(pw_phys, int(real_rect.width))
             ph_phys = max(ph_phys, int(real_rect.height))
 

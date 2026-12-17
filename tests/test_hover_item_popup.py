@@ -274,33 +274,28 @@ class TestHoverItemPopupAndPriceWindow(unittest.TestCase):
                 moved_calls.append((x, y))
                 return True
 
-            # 125% DPI (실제 사용자 모니터): 논리 272px -> 물리 340px
-            phys_rect_125 = WindowRectInfo(
-                hwnd=99,
-                title="",
-                class_name="",
-                left=0,
-                top=0,
-                right=340,
-                bottom=160,
-                width=340,
-                height=160,
-                is_foreground=False,
-                is_minimized=False,
-            )
+            # 125% DPI (실제 사용자 모니터): get_window_rect_physical은 실제 Win32 4-튜플 (l, t, r, b)을 반환!
+            phys_tuple_125 = (100, 100, 440, 260)  # width=340, height=160
             with (
                 patch.object(popup, "devicePixelRatioF", return_value=1.25),
-                patch("equipped_compare.get_window_rect_physical", return_value=phys_rect_125),
+                patch("equipped_compare.get_window_rect_physical", return_value=phys_tuple_125),
                 patch("equipped_compare.move_window_physical", side_effect=fake_move),
             ):
                 popup._place_and_show((2100, 220), poe_rect, tooltip_rect=tooltip_rect)
                 self._app.processEvents()
+                # 두 번째 아이템(다른 위치) 호버 시 팝업도 새 위치로 따라 이동해야 함!
+                popup._place_and_show((1900, 820), poe_rect, tooltip_rect=(1280, 620, 1740, 960))
+                self._app.processEvents()
 
-            self.assertTrue(moved_calls)
-            tx, ty = moved_calls[-1]
+            self.assertEqual(len(moved_calls), 2)
+            tx1, ty1 = moved_calls[0]
+            tx2, ty2 = moved_calls[1]
             # 물리 우측 끝(tx + 340)이 상세창 좌측(1520)보다 최소 8px 왼쪽에 있어야 0px 겹침!
-            self.assertLessEqual(tx + 340, 1520 - 8, f"125% DPI 물리 우측({tx + 340})이 상세창 좌측(1520)과 겹침!")
-            self.assertEqual(ty, 60)
+            self.assertLessEqual(tx1 + 340, 1520 - 8, f"125% DPI 물리 우측({tx1 + 340})이 상세창 좌측(1520)과 겹침!")
+            self.assertEqual(ty1, 60)
+            self.assertLessEqual(tx2 + 340, 1280 - 8)
+            self.assertEqual(ty2, 620)
+            self.assertNotEqual((tx1, ty1), (tx2, ty2))
         finally:
             popup.close()
             self._app.processEvents()
