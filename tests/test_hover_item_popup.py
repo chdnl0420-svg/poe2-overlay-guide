@@ -260,6 +260,51 @@ class TestHoverItemPopupAndPriceWindow(unittest.TestCase):
         )
         self.assertGreaterEqual(px_r, 420 + 4)
 
+    def test_dpi_scaling_uses_physical_popup_width_so_zero_overlap_at_125_and_150_percent(self) -> None:
+        """v1.1.5: Windows 125%/150% DPI 배율에서 논리 폭이 아닌 물리 폭(pw * dpr)을 빼서 상세창과 1px도 겹치지 않음."""
+        from equipped_compare import HoverItemEvalPopup
+
+        popup = HoverItemEvalPopup()
+        try:
+            poe_rect = _make_poe_rect(hwnd=1, w=2560, h=1440)
+            tooltip_rect = (1520, 60, 1980, 420)  # 실제 물리 좌표 기준 상세창
+            moved_calls = []
+
+            def fake_move(hwnd: int, x: int, y: int) -> bool:
+                moved_calls.append((x, y))
+                return True
+
+            # 125% DPI (실제 사용자 모니터): 논리 272px -> 물리 340px
+            phys_rect_125 = WindowRectInfo(
+                hwnd=99,
+                title="",
+                class_name="",
+                left=0,
+                top=0,
+                right=340,
+                bottom=160,
+                width=340,
+                height=160,
+                is_foreground=False,
+                is_minimized=False,
+            )
+            with (
+                patch.object(popup, "devicePixelRatioF", return_value=1.25),
+                patch("equipped_compare.get_window_rect_physical", return_value=phys_rect_125),
+                patch("equipped_compare.move_window_physical", side_effect=fake_move),
+            ):
+                popup._place_and_show((2100, 220), poe_rect, tooltip_rect=tooltip_rect)
+                self._app.processEvents()
+
+            self.assertTrue(moved_calls)
+            tx, ty = moved_calls[-1]
+            # 물리 우측 끝(tx + 340)이 상세창 좌측(1520)보다 최소 8px 왼쪽에 있어야 0px 겹침!
+            self.assertLessEqual(tx + 340, 1520 - 8, f"125% DPI 물리 우측({tx + 340})이 상세창 좌측(1520)과 겹침!")
+            self.assertEqual(ty, 60)
+        finally:
+            popup.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1079,7 +1079,7 @@ def compute_hover_popup_position(
     """POE2 아이템 상세창(툴팁) 바로 왼쪽에 겹치지 않게 바짝 붙도록 소형 팝업 물리 좌표를 계산합니다."""
     cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
     pw, ph = max(180, int(popup_size[0])), max(72, int(popup_size[1]))
-    gap = 6
+    gap = 10
     if poe_rect is None or poe_rect.width < 300 or poe_rect.height < 250:
         if tooltip_rect is not None:
             tx0, ty0, _, _ = tooltip_rect
@@ -1103,9 +1103,9 @@ def compute_hover_popup_position(
         ty = max(top_lim, min(bottom_lim, ty))
         return int(tx), int(ty)
 
-    # 2순위(폴백): 화면 캡처가 없을 때는 넓은 고유 활 상세창도 겹치지 않도록 넉넉한 폭(25.5%) 적용
+    # 2순위(폴백): 화면 캡처가 없을 때는 넓은 고유 활 상세창도 겹치지 않도록 넉넉한 폭(27%) 적용
     rel_x = (cx - int(poe_rect.left)) / float(poe_rect.width)
-    native_tooltip_w = max(460, min(680, int(round(poe_rect.width * 0.255))))
+    native_tooltip_w = max(520, min(720, int(round(poe_rect.width * 0.27))))
 
     if rel_x >= 0.50:
         tx = cx - native_tooltip_w - pw - gap
@@ -1199,11 +1199,6 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
     ) -> None:
         self.box.adjustSize()
         self.adjustSize()
-        pw = min(272, max(220, self.width() or 256))
-        ph = max(78, self.height() or 110)
-        tx, ty = compute_hover_popup_position(
-            cursor_xy, poe_rect, popup_size=(pw, ph), tooltip_rect=tooltip_rect
-        )
         if not self.isVisible():
             self.show()
         hwnd = int(self.winId())
@@ -1212,8 +1207,21 @@ class HoverItemEvalPopup(QtWidgets.QWidget):
             set_window_no_activate(hwnd)
             set_exclude_from_capture(hwnd, True)
             self._styled_hwnd = hwnd
+
+        # Windows DPI 배율(125%/150% 등)을 반영한 실제 물리 픽셀 폭·높이 계산 (겹침 원천 차단)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        pw_phys = int(round(min(272, max(220, self.width() or 256)) * dpr))
+        ph_phys = int(round(max(78, self.height() or 110) * dpr))
+        real_rect = get_window_rect_physical(hwnd)
+        if real_rect is not None and real_rect.width > 0 and real_rect.height > 0:
+            pw_phys = max(pw_phys, int(real_rect.width))
+            ph_phys = max(ph_phys, int(real_rect.height))
+
+        tx, ty = compute_hover_popup_position(
+            cursor_xy, poe_rect, popup_size=(pw_phys, ph_phys), tooltip_rect=tooltip_rect
+        )
         if not move_window_physical(hwnd, tx, ty):
-            self.move(tx, ty)
+            self.move(int(round(tx / dpr)), int(round(ty / dpr)))
 
     def show_hover_eval(
         self,
