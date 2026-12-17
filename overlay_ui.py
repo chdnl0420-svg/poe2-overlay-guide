@@ -3690,11 +3690,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         if hasattr(self, "in_app_passive_tree"):
             saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
+            effective_level = self.current_level
+            if self.manual_stage_override and isinstance(stage, dict):
+                try:
+                    effective_level = max(1, int(stage.get("min_level") or self.current_level))
+                except Exception:
+                    effective_level = self.current_level
             self.in_app_passive_tree.set_build_state(
-                level=self.current_level,
+                level=effective_level,
                 allocated_ids=saved_alloc,
                 stage_summary=str(stage.get("title", "")),
             )
+            if self.manual_stage_override:
+                self.in_app_passive_tree.fit_to_tree()
 
         while self.passive_layout.count():
             item = self.passive_layout.takeAt(0)

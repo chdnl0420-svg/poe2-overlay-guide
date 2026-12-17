@@ -360,7 +360,9 @@ def build_passive_node_reason(
         return "얼음 화살의 냉기 피해·동결 축적을 직접 강화해 보스 제어력과 딜을 동시에 상승"
     if any(k in stats_txt for k in ("원소", "상태 이상", "elemental", "ailment")):
         return "얼음 화살의 원소 피해·상태 이상 효율을 올려 전체 화력을 안정적으로 강화"
-    if any(k in stats_txt for k in ("관통", "갈라짐", "연쇄", "pierce", "fork", "chain")):
+    if any(k in stats_txt for k in ("번개 저항", "번개 피해", "lightning")):
+        return "초반(Lv.1~13) 번개 화살 육성 구간 전용 보조 노드 (Lv.14+ 얼음 화살 전환 시 제외)"
+    if any(k in stats_txt for k in ("관통", "갈라짐", "연쇄", "pierce", "fork", "chain")) and "저항" not in stats_txt:
         return "얼음 화살 투사체 관통·전파를 강화해 몹 무리 정리 속도를 크게 향상"
     if any(k in stats_txt for k in ("치명타", "critical", "crit")):
         return "얼음 화살 치명타 확률·피해 보너스를 높여 중후반 폭딜과 동결 발동률 강화"
@@ -1353,9 +1355,14 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             new_targets.add(self.canvas.origin_id)
         if new_targets:
             self.canvas.ranger_build_ids = set(new_targets)
+        has_stage_tags = any(
+            bool(str(n.get("stage_id", "") or "").strip())
+            for n in layout_data.get("nodes", [])
+            if isinstance(n, dict)
+        )
         self.set_build_state(
             level=self._level if level is None else int(level),
-            target_ids=new_targets if new_targets else None,
+            target_ids=None if has_stage_tags else (new_targets if new_targets else None),
         )
         self.fit_to_tree()
 
