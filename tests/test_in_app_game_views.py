@@ -1635,6 +1635,89 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_first_ascendancy_auto_detection_from_quests_and_level(self) -> None:
+        """v1.1.2: 퀘스트 목록·방문 지역·레벨 상태로 1차 전직 완료/진행 중/도전 가능/미도달을 자동 판정해 성장 로드맵에 반영."""
+        from PySide6 import QtWidgets
+        from in_app_game_views import (
+            InAppBuildRoadmapWidget,
+            get_roadmap_recommendation,
+            infer_first_ascendancy_status,
+        )
+
+        # 1) Lv.18 액트2 도달 전 -> locked
+        s_low = infer_first_ascendancy_status(level=18, active_quests=[], visited_zones=["클리어펠 야영지"])
+        self.assertFalse(s_low["done"])
+        self.assertEqual(s_low["status"], "locked")
+
+        # 2) Lv.25 + '힘을 향한 상승' 퀘스트가 아직 활성 목록에 남아 있으면 세케마의 시련을 방문했어도 미완료(in_progress)
+        s_active = infer_first_ascendancy_status(
+            level=25,
+            active_quests=[{"title": "힘을 향한 상승", "objective": "세케마의 시련 완료"}],
+            visited_zones=["배반자의 통로", "세케마의 시련"],
+        )
+        self.assertFalse(s_active["done"])
+        self.assertEqual(s_active["status"], "in_progress")
+
+        # 3) Lv.31 + 세케마의 시련 방문 + 활성 퀘스트에 전직 퀘스트 없음 (현재 사용자 상태) -> done!
+        s_done = infer_first_ascendancy_status(
+            level=31,
+            active_quests=[
+                {"title": "관례의 대가", "objective": "데샤르에서 증거 찾기"},
+                {"title": "타락의 흔적", "objective": "데샤르 올라가기"},
+            ],
+            visited_zones=["배반자의 통로", "세케마의 시련", "데샤르"],
+        )
+        self.assertTrue(s_done["done"])
+        self.assertEqual(s_done["status"], "done")
+
+        # 4) Lv.38 + 액트3 진입 + 전직 퀘스트 미노출 -> done!
+        s_act3 = infer_first_ascendancy_status(
+            level=38,
+            active_quests=[{"title": "고대의 유산", "objective": "지구라트 야영지"}],
+            visited_zones=["3장", "지구라트 야영지"],
+        )
+        self.assertTrue(s_act3["done"])
+        self.assertEqual(s_act3["status"], "done")
+
+        # 5) get_roadmap_recommendation 및 InAppBuildRoadmapWidget UI 반영 검증
+        rec_done = get_roadmap_recommendation(
+            level=31,
+            exalted=2,
+            divine=0,
+            active_quests=[{"title": "타락의 흔적", "objective": "데샤르 올라가기"}],
+            visited_zones=["세케마의 시련", "데샤르"],
+        )
+        self.assertTrue(rec_done["ascendancy_1"]["done"])
+        asc_up = [u for u in rec_done["upgrades"] if "1차 전직" in u["title"]][0]
+        self.assertTrue(asc_up["completed"])
+        self.assertIn("완료", asc_up["shortfall_text"])
+
+        w = InAppBuildRoadmapWidget(
+            level=31,
+            exalted=2,
+            divine=0,
+            active_quests=[{"title": "힘을 향한 상승", "objective": "세케마의 시련 완료"}],
+            visited_zones=["세케마의 시련"],
+        )
+        try:
+            texts_before = " ".join(
+                lbl.text() for lbl in w.upgrade_cards[2].findChildren(QtWidgets.QLabel)
+            )
+            self.assertIn("진행 중", texts_before)
+
+            w.update_state(
+                active_quests=[{"title": "타락의 흔적", "objective": "데샤르 올라가기"}],
+                visited_zones=["세케마의 시련", "데샤르"],
+            )
+            self._app.processEvents()
+            texts_after = " ".join(
+                lbl.text() for lbl in w.upgrade_cards[2].findChildren(QtWidgets.QLabel)
+            )
+            self.assertIn("1차 전직 완료", texts_after)
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

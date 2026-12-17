@@ -4865,6 +4865,101 @@ def _format_shortfall_ko(diff_ex: int, div_to_ex: int = 80) -> str:
     return f"⏳ {diff_ex} 엑잘 더 모으기"
 
 
+_ASC1_QUEST_KEYWORDS = (
+    "힘을 향한 상승",
+    "세케마의 시련",
+    "발발라",
+    "세케마의 바리아",
+    "ascent to power",
+    "trial of the sekhemas",
+)
+_ASC1_DONE_STEP_KEYS = ("act2_ascendancy1", "a2_ascendancy1", "a2_sekhema")
+_ASC1_POST_TRIAL_ZONES = (
+    "데샤르",
+    "애도의 탑",
+    "데샤르의 첨탑",
+    "드레드노트",
+    "3장",
+    "지구라트 야영지",
+    "모래바람 습지대",
+    "밀림 유적",
+    "아자크 늪지대",
+)
+
+
+def infer_first_ascendancy_status(
+    level: int,
+    active_quests: Optional[Sequence[Dict[str, Any]]] = None,
+    visited_zones: Optional[Sequence[str]] = None,
+    completed_quest_steps: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """활성 퀘스트 목록·방문 지역·완료 기록·레벨을 종합해 1차 전직(액트2 세케마의 시련) 완료 여부를 자동 판정합니다."""
+    lv = max(1, int(level or 1))
+    quests = list(active_quests or [])
+    visited = {str(z or "").strip() for z in (visited_zones or []) if str(z or "").strip()}
+    visited_lower = {z.lower() for z in visited}
+    done_steps = {str(s or "").strip().lower() for s in (completed_quest_steps or []) if str(s or "").strip()}
+
+    # 1) 활성 퀘스트에 '힘을 향한 상승 / 세케마의 시련 / 발발라'가 남아 있으면 아직 미완료 (최우선 판정)
+    for q in quests:
+        if isinstance(q, dict):
+            blob = f"{q.get('title', '')} {q.get('objective', '')}".lower()
+        else:
+            blob = str(q or "").lower()
+        if any(kw in blob for kw in _ASC1_QUEST_KEYWORDS):
+            return {
+                "done": False,
+                "status": "in_progress",
+                "badge": "🔥 전직 퀘스트 진행 중!",
+                "reason": "활성 퀘스트 목록에 '힘을 향한 상승(세케마의 시련)'이 남아 있어 아직 1차 전직 미완료",
+            }
+
+    # 2) 명시적 전직 완료 기록 존재
+    if any(k in done_steps for k in _ASC1_DONE_STEP_KEYS):
+        return {
+            "done": True,
+            "status": "done",
+            "badge": "✅ 1차 전직 완료!",
+            "reason": "1차 전직 완료 단계 기록 감지",
+        }
+
+    # 3) '세케마의 시련' 방문 완료 + 전직 퀘스트가 목록에서 사라짐 (+ Lv.22+ 또는 후반 지역 진입)
+    visited_sekhema = any("세케마의 시련" in z or "trial of the sekhemas" in z for z in visited_lower)
+    visited_post = any(any(pz in z for pz in _ASC1_POST_TRIAL_ZONES) for z in visited)
+    if visited_sekhema and (lv >= 22 or visited_post or len(quests) > 0):
+        return {
+            "done": True,
+            "status": "done",
+            "badge": "✅ 1차 전직 완료!",
+            "reason": f"'세케마의 시련' 방문 완료 + 활성 퀘스트에서 전직 퀘스트 소멸 (Lv.{lv})",
+        }
+
+    # 4) 액트3 진입 또는 Lv.35+인데 활성 퀘스트에 전직 퀘스트가 없음
+    visited_act3 = any(k in z for z in visited for k in ("3장", "지구라트 야영지", "모래바람 습지대", "밀림 유적"))
+    if (lv >= 35 or visited_act3) and len(quests) > 0:
+        return {
+            "done": True,
+            "status": "done",
+            "badge": "✅ 1차 전직 완료!",
+            "reason": f"Lv.{lv} 액트3+ 진행 + 활성 퀘스트에 전직 퀘스트 미노출",
+        }
+
+    # 5) 미완료: 레벨에 따라 도전 가능(ready) vs 도달 전(locked)
+    if lv >= 22:
+        return {
+            "done": False,
+            "status": "ready",
+            "badge": "✅ 무료 진행 가능!",
+            "reason": f"Lv.{lv} · 액트2 세케마의 시련 1차 전직 도전 가능",
+        }
+    return {
+        "done": False,
+        "status": "locked",
+        "badge": "⏳ Lv.22 액트2 도달 후 진행",
+        "reason": f"Lv.{lv} · 액트2 세케마의 시련(Lv.22+) 도달 전",
+    }
+
+
 def get_roadmap_recommendation(
     level: int,
     exalted: int,
@@ -4873,6 +4968,9 @@ def get_roadmap_recommendation(
     div_to_ex: int = 80,
     currencies: Optional[Dict[str, Any]] = None,
     extra_wealth_ex: float = 0.0,
+    active_quests: Optional[Sequence[Dict[str, Any]]] = None,
+    visited_zones: Optional[Sequence[str]] = None,
+    completed_quest_steps: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """현재 레벨과 보유 커런시(전체 화폐 총 환산 재산 기준)로 5단계 성장 로드맵과 즉시 실행 가이드를 계산합니다."""
     from currency_stash_scanner import compute_currency_net_worth
@@ -4891,6 +4989,12 @@ def get_roadmap_recommendation(
     total_ex = round(liquid_ex + other_ex, 2)
 
     tb = _FINAL_BUILD_MAP.get(target_build) or FINAL_BUILD_TARGETS[0]
+    asc1 = infer_first_ascendancy_status(
+        lv,
+        active_quests=active_quests,
+        visited_zones=visited_zones,
+        completed_quest_steps=completed_quest_steps,
+    )
 
     # 현재 레벨에 해당하는 단계 인덱스(0~4)
     stage_idx = 0
@@ -4920,7 +5024,13 @@ def get_roadmap_recommendation(
             u_copy["can_afford"] = can_afford
             shortfall = max(0, int(math.ceil(float(cost_ex) - total_ex)))
             u_copy["shortfall_ex"] = shortfall
-            if cost_ex == 0:
+            if cost_ex == 0 and "1차 전직" in str(u_copy.get("title") or ""):
+                u_copy["completed"] = bool(asc1["done"])
+                u_copy["ascendancy_status"] = asc1["status"]
+                u_copy["shortfall_text"] = asc1["badge"]
+                u_copy["can_afford"] = not bool(asc1["done"]) and asc1["status"] in ("ready", "in_progress")
+                u_copy["desc"] = f"{u_copy.get('desc', '')} · 판정: {asc1['reason']}"
+            elif cost_ex == 0:
                 u_copy["shortfall_text"] = "✅ 무료 진행 가능!"
             elif liquid_ex >= float(cost_ex):
                 u_copy["shortfall_text"] = "✅ 지금 바로 구매 가능!"
@@ -4994,6 +5104,7 @@ def get_roadmap_recommendation(
         "save_progress_pct": progress_pct,
         "save_target_text": save_target_text,
         "action_headline": action_headline,
+        "ascendancy_1": asc1,
     }
 
 
@@ -5164,6 +5275,9 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         target_build: str = "crit_eves_allrounder",
         league: str = "",
         currencies: Optional[Dict[str, Any]] = None,
+        active_quests: Optional[Sequence[Dict[str, Any]]] = None,
+        visited_zones: Optional[Sequence[str]] = None,
+        completed_quest_steps: Optional[Sequence[str]] = None,
         on_state_changed: Optional[Callable[[int, int, str], None]] = None,
         on_scan_stash_requested: Optional[Callable[[], None]] = None,
         on_open_trade_url: Optional[Callable[[str], None]] = None,
@@ -5174,6 +5288,9 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self._exalted = max(0, int(exalted or 0))
         self._divine = max(0, int(divine or 0))
         self._currencies: Dict[str, Any] = dict(currencies or {})
+        self._active_quests: List[Dict[str, Any]] = list(active_quests or [])
+        self._visited_zones: List[str] = list(visited_zones or [])
+        self._completed_quest_steps: List[str] = list(completed_quest_steps or [])
         self._target_build = target_build if target_build in _FINAL_BUILD_MAP else FINAL_BUILD_TARGETS[0]["id"]
         self._league = (league or "").strip()
         self._on_state_changed = on_state_changed
@@ -5446,12 +5563,21 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         target_build: Optional[str] = None,
         league: Optional[str] = None,
         currencies: Optional[Dict[str, Any]] = None,
+        active_quests: Optional[Sequence[Dict[str, Any]]] = None,
+        visited_zones: Optional[Sequence[str]] = None,
+        completed_quest_steps: Optional[Sequence[str]] = None,
     ) -> None:
         if level is not None:
             self._level = max(1, int(level or 1))
             self._selected_stage_idx = None  # 레벨 변경 시 현재 단계로 자동 포커스
         if currencies is not None:
             self._currencies = dict(currencies)
+        if active_quests is not None:
+            self._active_quests = list(active_quests)
+        if visited_zones is not None:
+            self._visited_zones = list(visited_zones)
+        if completed_quest_steps is not None:
+            self._completed_quest_steps = list(completed_quest_steps)
         if exalted is not None:
             self._exalted = max(0, int(exalted or 0))
             self.spin_exalted.blockSignals(True)
@@ -5522,6 +5648,9 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             divine=self._divine,
             target_build=self._target_build,
             currencies=self._currencies,
+            active_quests=self._active_quests,
+            visited_zones=self._visited_zones,
+            completed_quest_steps=self._completed_quest_steps,
         )
         self._rec = rec
         nw = rec.get("net_worth") or {}
@@ -5570,25 +5699,38 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.upgrade_cards.clear()
         for up in view_stage["upgrades"]:
             card = QtWidgets.QFrame()
+            is_done = bool(up.get("completed", False))
             can_buy = bool(up.get("can_afford", False))
-            b_col = "#16A34A" if can_buy else "#2B3B52"
+            b_col = "#334155" if is_done else ("#16A34A" if can_buy else "#2B3B52")
+            bg_col = "#0C151F" if is_done else "#101826"
             card.setStyleSheet(
-                f"QFrame {{ background-color: #101826; border: 1px solid {b_col}; border-radius: 7px; }}"
+                f"QFrame {{ background-color: {bg_col}; border: 1px solid {b_col}; border-radius: 7px; }}"
             )
             card.setToolTip(f"{up['title']} ({up['price_label']})\n• {up['desc']}\n• 상태: {up['shortfall_text']}")
             c_lay = QtWidgets.QHBoxLayout(card)
             c_lay.setContentsMargins(10, 7, 10, 7)
             c_lay.setSpacing(8)
 
-            lbl_pri = QtWidgets.QLabel(f"[{up['priority']}]")
+            lbl_pri = QtWidgets.QLabel("✅ 완료" if is_done else f"[{up['priority']}]")
             lbl_pri.setStyleSheet(
-                "background-color: #1B3049; color: #7DD3FC; border-radius: 4px; padding: 2px 6px; "
-                "font-size: 10px; font-weight: bold;"
+                (
+                    "background-color: #0F291E; color: #86EFAC; border-radius: 4px; padding: 2px 6px; "
+                    "font-size: 10px; font-weight: bold;"
+                )
+                if is_done
+                else (
+                    "background-color: #1B3049; color: #7DD3FC; border-radius: 4px; padding: 2px 6px; "
+                    "font-size: 10px; font-weight: bold;"
+                )
             )
             c_lay.addWidget(lbl_pri)
 
             lbl_t = QtWidgets.QLabel(str(up["title"]))
-            lbl_t.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: bold; border: none;")
+            lbl_t.setStyleSheet(
+                "color: #94A3B8; font-size: 12px; font-weight: normal; text-decoration: line-through; border: none;"
+                if is_done
+                else "color: #F8FAFC; font-size: 12px; font-weight: bold; border: none;"
+            )
             c_lay.addWidget(lbl_t, 1)
 
             lbl_pr = QtWidgets.QLabel(str(up["price_label"]))
@@ -5597,9 +5739,13 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
 
             lbl_aff = QtWidgets.QLabel(str(up["shortfall_text"]))
             aff_css = (
-                "background-color: #0F291E; color: #4ADE80; border: 1px solid #16A34A;"
-                if can_buy
-                else "background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569;"
+                "background-color: #0F291E; color: #86EFAC; border: 1px solid #22C55E;"
+                if is_done
+                else (
+                    "background-color: #0F291E; color: #4ADE80; border: 1px solid #16A34A;"
+                    if can_buy
+                    else "background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569;"
+                )
             )
             lbl_aff.setStyleSheet(f"{aff_css} border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: bold;")
             c_lay.addWidget(lbl_aff)

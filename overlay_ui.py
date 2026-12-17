@@ -1809,6 +1809,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             divine=int(self.user_state.get("roadmap_divine", 0) or 0),
             target_build=str(self.user_state.get("roadmap_target_build", "crit_eves_allrounder") or "crit_eves_allrounder"),
             currencies=dict(self.user_state.get("roadmap_currencies") or {}),
+            active_quests=list(getattr(self, "_active_quests", []) or []),
+            visited_zones=list(self.user_state.get("visited_zones") or []),
+            completed_quest_steps=list(self.user_state.get("completed_quest_steps") or []),
             on_state_changed=self._on_roadmap_state_changed,
             on_scan_stash_requested=self._on_manual_stash_scan_requested,
             on_open_trade_url=self._open_trade_url,
@@ -3275,6 +3278,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         self._active_quests = list(quests)
         self._refresh_ai_quest_list()
+        if hasattr(self, "in_app_build_roadmap"):
+            self.in_app_build_roadmap.update_state(
+                active_quests=self._active_quests,
+                visited_zones=list(self.user_state.get("visited_zones") or []),
+                completed_quest_steps=list(self.user_state.get("completed_quest_steps") or []),
+            )
         lines: List[str] = []
         for q in self._active_quests:
             qt = str(q.get("title") or "").strip()
@@ -3475,6 +3484,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 visited_list.append(clean_z)
                 self.user_state["visited_zones"] = visited_list
                 save_user_state(self.user_state)
+                if hasattr(self, "in_app_build_roadmap"):
+                    self.in_app_build_roadmap.update_state(
+                        visited_zones=visited_list,
+                        completed_quest_steps=list(self.user_state.get("completed_quest_steps") or []),
+                    )
         if zone_changed:
             self._last_ai_dir_result = None
             self._selected_quest_key = ""
@@ -3537,7 +3551,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 equipped_items=self.user_state.get("equipped_items", {}) or {},
             )
         if hasattr(self, "in_app_build_roadmap"):
-            self.in_app_build_roadmap.update_state(level=self.current_level)
+            self.in_app_build_roadmap.update_state(
+                level=self.current_level,
+                active_quests=list(getattr(self, "_active_quests", []) or []),
+                visited_zones=list(self.user_state.get("visited_zones") or []),
+                completed_quest_steps=list(self.user_state.get("completed_quest_steps") or []),
+            )
         if self.manual_stage_override is None:
             self._refresh_passive_panel()
 
