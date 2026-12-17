@@ -243,3 +243,137 @@ def test_long_stride_respects_walls_and_checkpoint():
         assert vision.detour(frame, 10, forward=True) is None
     finally:
         vision.close()
+
+
+def test_walk_out_of_checkpoint_label_without_clicking_or_crossing_it():
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    image = np.zeros((576, 960, 3), np.uint8)
+    label = dict(label="체크포인트", x=419, y=323, w=50, h=12, cx=444, cy=329)
+    zones = bot.build_interaction_zones_bgr(image, avoid_boxes=[label])
+    assert zones.forbidden[271, 480] and zones.forbidden[329, 444]
+    assert not zones.forbidden[357, 566]
+    assert bot._clear_segment((480, 271), (566, 357), zones.transit_blocked)
+    assert not bot._clear_segment((480, 271), (420, 411), zones.transit_blocked)
+    other = dict(label="거점", x=578, y=389, w=50, h=12, cx=603, cy=395)
+    zones = bot.build_interaction_zones_bgr(image, avoid_boxes=[label, other])
+    assert not bot._clear_segment((480, 271), (650, 441), zones.transit_blocked)
+    assert zones.forbidden[357, 566]
+
+
+def test_repeated_exploration_prefers_progress_without_overriding_quest_targets():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    vision = bot.ReflexVision()
+    mask = np.zeros((576, 960), np.uint8)
+    info = dict(usedTabRidge=True, wallGrid=mask.copy(), wallMaskRoi=mask.copy(), roiRect=(0, 0, 960, 576))
+    nav = dict(originImg=(480, 271), moveImg=(370, 271), goalKind="corridor", renderInfo=info)
+    zones = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy())
+    a = SimpleNamespace(hsv=np.full((576, 960, 3), 130, np.uint8), navigation=nav,
+                        zones=zones, hazards=[], patterns=[], boxes=[])
+    try:
+        vision.travel_direction = 2
+        assert vision.explore_point(a, 20)[0] > 480
+        nav["goalKind"] = "label"
+        assert vision.explore_point(a, 21) == (370, 271)
+        nav["goalKind"] = "corridor"
+        info["wallMaskRoi"][:, 500] = 255
+        assert vision.explore_point(a, 22)[0] < 500
+        vision.reset()
+        assert vision.travel_direction is None
+    finally:
+        vision.close()
+
+
+def test_fog_frontier_requires_confirmation_and_releases_a_dead_end():
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    try:
+        origin = (480, 271)
+        assert vision.track_frontier([(650, 280)], origin, 576, 1) is None
+        assert vision.track_frontier([(643, 282), (269, 270)], origin, 576, 1.3) == (643, 282)
+        assert vision.track_frontier([(265, 266)], origin, 576, 1.5) == (643, 282)
+        for i in range(2, 11):
+            current = vision.track_frontier([(643, 282)], origin, 576, i)
+        assert current is None
+        assert vision.track_frontier([(643, 282), (268, 260)], origin, 576, 11) is None
+        assert vision.track_frontier([(643, 282), (270, 260)], origin, 576, 11.3) == (270, 260)
+        vision.reset()
+        assert vision.track_frontier([(643, 282)], origin, 576, 12) is None
+    finally:
+        vision.close()
+
+
+def test_ocr_and_blue_checkpoint_guard_allow_the_same_exit():
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    label = dict(label="체크포인트", x=421, y=264, w=50, h=12, cx=446, cy=270)
+    image = np.zeros((576, 960, 3), np.uint8)
+    zones = bot.build_interaction_zones_bgr(image, avoid_boxes=[label])
+    assert zones.forbidden[271, 480]
+    assert bot._clear_segment((480, 271), (454, 160), zones.transit_blocked)
+    assert not bot._clear_segment((480, 271), (430, 386), zones.transit_blocked)
+
+
+def test_fog_progress_wins_over_a_return_to_the_checkpoint():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    vision = bot.ReflexVision()
+    mask = np.zeros((576, 960), np.uint8)
+    info = dict(usedTabRidge=True, wallGrid=mask.copy(), movementGrid=mask.copy(),
+                wallMaskRoi=mask.copy(), roiRect=(0, 0, 960, 576))
+    info["wallGrid"][:, 490:] = 1
+    nav = dict(originImg=(480, 271), moveImg=(370, 271), goalKind="corridor",
+               frontierImg=(642, 286), renderInfo=info)
+    zones = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy())
+    a = SimpleNamespace(hsv=np.full((576, 960, 3), 130, np.uint8), navigation=nav,
+                        zones=zones, hazards=[], patterns=[], boxes=[])
+    try:
+        assert vision.explore_point(a, 10)[0] > 590
+        info["wallMaskRoi"][:, 490] = 255
+        assert vision.explore_point(a, 11) is None
+        nav["frontierImg"] = None
+        assert vision.explore_point(a, 13)[0] < 480
+    finally:
+        vision.close()
+
+
+def test_map_wall_and_screen_obstacle_use_different_distances():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    mask = np.zeros((576, 960), np.uint8)
+    walls = mask.copy()
+    nav = dict(originImg=(480, 271), mapScale=.125, renderInfo=dict(wallMaskRoi=walls, roiRect=(0, 0, 960, 576)))
+    zones = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy())
+    a = SimpleNamespace(navigation=nav, zones=zones, hazards=[], patterns=[], boxes=[])
+    walls[:, 540] = 255
+    assert bot.safe_move_point(a, (640, 271))
+    walls[:, 495] = 255
+    assert not bot.safe_move_point(a, (640, 271))
+    walls.fill(0)
+    zones.transit_blocked[:, 540] = 255
+    assert not bot.safe_move_point(a, (640, 271))
+    zones.transit_blocked.fill(0)
+    zones.forbidden[271, 640] = 255
+    assert not bot.safe_move_point(a, (640, 271))
+
+
+def test_side_exit_does_not_force_a_turn_back_towards_the_fence():
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    image = np.zeros((576, 960, 3), np.uint8)
+    label = dict(label="체크포인트", x=417, y=252, w=50, h=12, cx=442, cy=258)
+    zones = bot.build_interaction_zones_bgr(image, avoid_boxes=[label])
+    assert zones.forbidden[271, 480]
+    assert bot._clear_segment((480, 271), (594, 385), zones.transit_blocked)
+    assert not bot._clear_segment((480, 271), (402, 245), zones.transit_blocked)

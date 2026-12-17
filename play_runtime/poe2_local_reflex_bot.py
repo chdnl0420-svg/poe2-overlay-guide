@@ -1182,6 +1182,7 @@ def apply_waypoint_ignore_mask(
     w: int,
     min_dist_ratio: float = 0.075,
     pad_px: int = 25,
+    origin: Optional[Tuple[int, int]] = None,
 ) -> Optional[np.ndarray]:
     """거점 발광 영역을 몬스터/위험 탐지 제외 마스크에 덮어써 오탐을 원천 차단합니다."""
     if not wp_boxes or h <= 0 or w <= 0:
@@ -1193,8 +1194,22 @@ def apply_waypoint_ignore_mask(
         y0 = max(0, int(b["y"]) - pad_px)
         x1 = min(w - 1, int(b["x"]) + int(b["w"]) + pad_px)
         y1 = min(h - 1, int(b["y"]) + int(b["h"]) + pad_px)
+        center = int(b["cx"]), int(b["cy"])
+        radius = r_px
+        if origin is not None:
+            px, py = origin
+            radius = min(radius, max(1, int(math.dist(origin, center))-4))
+            if x0 <= px <= x1 and y0 <= py <= y1:
+                if px > b["x"] + b["w"]:
+                    x1 = px-1
+                elif px < b["x"]:
+                    x0 = px+1
+                if py <= center[1] + (round(h*.08) if "체크포인트" in b.get("label", "") else 0):
+                    y0 = py+1
+                else:
+                    y1 = py-1
         cv2.rectangle(out, (x0, y0), (x1, y1), 255, -1)
-        cv2.circle(out, (int(b["cx"]), int(b["cy"])), r_px, 255, -1)
+        cv2.circle(out, center, radius, 255, -1)
     return out
 
 
@@ -1253,7 +1268,9 @@ def build_interaction_zones_bgr(
 
     wp_mask = np.zeros((h, w), np.uint8)
     wp_mask = apply_waypoint_ignore_mask(wp_mask, waypoints, h, w)
-    transit = wp_mask.copy()
+    origin = px, py = round(w*.50), round(h*.47)
+    transit = (apply_waypoint_ignore_mask(None, waypoints, h, w, origin=origin)
+               if wp_mask[py, px] else wp_mask.copy())
     blue_pad = cv2.inRange(hsv, (105, 100, 90), (130, 255, 255))
     if cv2.countNonZero(blue_pad) > h*w*0.0008:
         scale = h/576
@@ -1268,8 +1285,11 @@ def build_interaction_zones_bgr(
                 left, right = cx-r, cx+r
                 upper, lower = top-5, top+round(115*scale)
                 cv2.rectangle(wp_mask, (left, upper), (right, lower), 255, -1)
-                px, py = round(w*.50), round(h*.47)
                 if left <= px <= right and upper <= py <= lower:
+                    if px > cx+r//2:
+                        right = px-1
+                    elif px < cx-r//2:
+                        left = px+1
                     if py < (upper+lower)//2:
                         upper = py+1
                     else:
@@ -1682,6 +1702,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         angles = (math.radians(i * 45 - 112.5), math.radians(i * 45 - 67.5))
         triangle = np.int32([(sx, sy)] + [(round(sx + 6*math.cos(a)), round(sy + 6*math.sin(a))) for a in angles])
         cv2.fillConvexPoly(blocked, triangle, 1)
+    movement_grid = blocked.copy()
     mass = cv2.morphologyEx(tab | pool(fog), cv2.MORPH_CLOSE, np.ones((19, 19), np.uint8))
     outside = cv2.copyMakeBorder(mass, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     cv2.floodFill(outside, None, (0, 0), 2)
@@ -1718,11 +1739,17 @@ def choose_bfs_frontier_direction_from_map_bgr(
     dist = cv2.magnitude(xx - sx, yy - sy)
     mouths[dist < 4] = 0
     markers = np.zeros_like(tab)
+    fog_targets = []
     for c in cv2.findContours(fog, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         fx, fy, fw, fh = cv2.boundingRect(c)
         px, py = x0+fx+fw//2, y0+fy+fh//2
-        if max(fw, fh) < w*0.013 or _is_in_hud_mask(px/w, py/h):
+        if max(fw, fh) < w*0.013 or zones.waypoint_mask[py, px] or _is_in_hud_mask(px/w, py/h):
             continue
+        if .02*w <= max(fw, fh) <= .07*w and math.dist(center, (px, py)) > .08*h:
+            patch = hsv[y0+fy:y0+fy+fh, x0+fx:x0+fx+fw]
+            mean, spread = cv2.meanStdDev(patch, mask=fog[fy:fy+fh, fx:fx+fw])
+            if mean[0, 0] < 106 and spread[0, 0] < 7 and mean[2, 0] >= 110:
+                fog_targets.append((px, py))
         pad = int(w*0.02)
         area = hsv[y0+fy-pad:y0+fy+fh+pad, x0+fx-pad:x0+fx+fw+pad]
         glare = cv2.inRange(area, (0, 0, 160), (180, 74, 255))
@@ -1779,7 +1806,10 @@ def choose_bfs_frontier_direction_from_map_bgr(
     path = _trace_grid_path(free, (sx, sy), target) if target is not None else []
     blocked |= click_blocked
     blocked[sy, sx] = 0
-    first_forbidden = next((i for i, (x, y) in enumerate(path) if blocked[y, x]), None)
+    first_free = 0
+    if click_blocked[sy, sx]:
+        first_free = next((i for i, (x, y) in enumerate(path) if not click_blocked[y, x]), len(path))
+    first_forbidden = next((i for i, (x, y) in enumerate(path) if i >= first_free and blocked[y, x]), None)
     if first_forbidden is not None:
         strict = 1 - blocked
         available = strict.copy()
@@ -1821,6 +1851,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         return (idx, DIR_NAMES[idx], vx, vy) if move else None
     return idx, DIR_NAMES[idx] if move else "HOLD", vx, vy, {
         "originImg": center,
+        "fogTargets": fog_targets,
         "pathImg": path_img,
         "goalImg": pixel(*target) if target else None,
         "moveImg": move,
@@ -1832,7 +1863,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         "renderInfo": {
             "roiRect": (x0, y0, x1, y1),
             "gridW": grid_w, "gridH": grid_h, "sx": sx, "sy": sy,
-            "wallGrid": blocked, "wallMaskRoi": walls, "forbiddenMaskRoi": forbidden,
+            "wallGrid": blocked, "movementGrid": movement_grid, "wallMaskRoi": walls, "forbiddenMaskRoi": forbidden,
             "fogMaskRoi": fog,
             "recoveredMaskRoi": cv2.bitwise_xor(walls, observed),
             "usedTabRidge": bool(cv2.countNonZero(tab)),
@@ -2873,6 +2904,11 @@ def _zones_for_frame(img, hsv, goal):
                                        goal.get("currentZone", ""), goal.get("goalText", ""), hsv)
 
 
+def _map_step(nav, center, point):
+    scale = nav.get("mapScale", 1.)
+    return (round(center[0]+(point[0]-center[0])*scale), round(center[1]+(point[1]-center[1])*scale))
+
+
 def _clear_segment(start, end, mask, offset=(0, 0)):
     x, y = start
     ex, ey = end
@@ -3008,7 +3044,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return {"ok": False, "error": "PATH_BLOCKED"}
             center = origin
             cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
-            if not _clear_segment(center, aim, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
+            step = _map_step(analysis.navigation, center, aim) if action == "move" else aim
+            if not _clear_segment(center, step, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
                 return {"ok": False, "error": "PATH_BLOCKED"}
         tools = load_tools_state()
         if not check_all_modules_ready(tools)[0]:
@@ -3084,10 +3121,41 @@ class ReflexVision:
         self.previous_overlay = []
         self.previous_aim = None
         self.direction = 3
+        self.travel_direction = None
         self.stuck_count = 0
         self.last_shift = 0.0
         self.next_block = 0.0
         self.routes = deque(maxlen=64)
+        self.frontier = self.skipped_frontier = None
+        self.confirmed = False
+        self.best_distance = math.inf
+        self.frontier_seen = self.progress_time = self.skip_until = 0.
+
+    def track_frontier(self, targets, origin, h, now):
+        if self.skipped_frontier and now < self.skip_until:
+            targets = [p for p in targets if math.dist(p, self.skipped_frontier) > h*.08]
+        if self.frontier and now-self.frontier_seen <= 1.2:
+            point = min(targets, key=lambda p: math.dist(self.frontier, p), default=None)
+            if point is None or math.dist(point, self.frontier) > h*.06:
+                return self.frontier if self.confirmed else None
+            self.frontier = point
+            self.frontier_seen = now
+            self.confirmed = True
+            distance = math.dist(point, origin)
+            if distance < self.best_distance-h*.015:
+                self.best_distance, self.progress_time = distance, now
+            if now-self.progress_time < 8:
+                return point
+            self.skipped_frontier, self.skip_until = point, now+10
+            self.frontier = None
+            self.confirmed = False
+            return None
+        self.frontier = max(targets, key=lambda p: math.dist(p, origin), default=None)
+        self.confirmed = False
+        if self.frontier:
+            self.best_distance = math.dist(self.frontier, origin)
+            self.progress_time = self.frontier_seen = now
+        return None
 
     def record_block(self, now, direction):
         if now < self.next_block:
@@ -3095,6 +3163,8 @@ class ReflexVision:
         self.next_block = now + 0.75
         self.stuck_count += 1
         if direction is not None:
+            if self.stuck_count >= 3:
+                block_stuck_direction(self.blocked_until, direction, now, 2, 3)
             self.blocked_until[direction] = max(now+6, self.blocked_until.get(direction, 0))
 
     def remember_route(self, hsv, direction, now):
@@ -3113,7 +3183,38 @@ class ReflexVision:
     def close(self):
         self.pool.shutdown(wait=True)
 
-    def detour(self, analysis, now, forward=False):
+    def explore_point(self, analysis, now):
+        nav = analysis.navigation
+        point = nav["moveImg"]
+        if nav["goalKind"] in ("label", "gold") or analysis.patterns:
+            return point
+        cx, cy = nav["originImg"]
+        h = analysis.hsv.shape[0]
+        target = nav.get("frontierImg")
+        if target:
+            nav["goalImg"] = target
+            heading = _nearest_explore_dir_idx(target[0]-cx, target[1]-cy)
+            ahead = self.detour(analysis, now, heading=heading)
+            if ahead:
+                return ahead
+            if point is None or (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) <= 0:
+                return None
+        if self.travel_direction is not None and not self.stuck_count:
+            dx, dy = EXPLORE_DIRS[self.travel_direction]
+            if point is None or (point[0]-cx)*dx + (point[1]-cy)*dy < 0:
+                ahead = self.detour(analysis, now, heading=self.travel_direction)
+                if ahead:
+                    return ahead
+        if point is None:
+            return None
+        distance = math.dist((cx, cy), point)
+        if distance < h*.21 and not self.stuck_count:
+            extended = self.detour(analysis, now, forward=True)
+            if extended:
+                return extended
+        return point if distance >= h*.025 else None
+
+    def detour(self, analysis, now, forward=False, heading=None):
         nav = analysis.navigation
         ri = nav["renderInfo"]
         if not ri["usedTabRidge"]:
@@ -3122,7 +3223,12 @@ class ReflexVision:
         grid = ri["wallGrid"]
         cx, cy = nav["originImg"]
         h = analysis.hsv.shape[0]
-        if forward:
+        if heading is not None:
+            grid = ri.get("movementGrid", grid)
+            base = math.radians(heading*45-90)
+            angles = [base+math.radians(turn) for step in range(0, 76, 5) for turn in ((step, -step) if step else (0,))]
+            minimum = h*.06
+        elif forward:
             mx, my = nav["moveImg"]
             base = math.atan2(my-cy, mx-cx)
             angles = [base+math.radians(i) for step in range(0, 31, 5) for i in ((step, -step) if step else (0,))]
@@ -3136,6 +3242,8 @@ class ReflexVision:
             if h*radius < minimum:
                 break
             for angle in angles:
+                if heading is not None and radius*math.cos(angle-base) < .035:
+                    continue
                 point = x, y = round(cx+math.cos(angle)*h*radius), round(cy+math.sin(angle)*h*radius)
                 if not (x0 <= x < x1 and max(y0, h*.14) < y < min(y1, h*.76)):
                     continue
@@ -3166,6 +3274,7 @@ class ReflexVision:
             prepared_walls=walls, prepared_fog=fog_job.result(),
         )
         nav = result[4]
+        nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now)
         cv2.circle(self.visited_grid, (60, 37), 2, 1, -1)
         return nav
 
@@ -3179,13 +3288,16 @@ class ReflexVision:
         bg_job = self.pool.submit(estimate_background_shift_vec, self.previous, img)
         overlay = None if capture_excluded else build_overlay_ignore_mask(h, w, self.previous_overlay, self.previous_aim)
         if move_due and self.previous_move is not None:
-            self.last_shift = (bg_job.result()[2] if self.previous_move is self.previous
-                               else estimate_background_shift_px(self.previous_move, img))
+            dx, dy, self.last_shift = (bg_job.result() if self.previous_move is self.previous
+                                       else estimate_background_shift_vec(self.previous_move, img))
+            self.travel_direction = None
             if self.last_shift < 2.2:
-                block_stuck_direction(self.blocked_until, self.direction, now)
-                self.stuck_count += 1
+                self.record_block(now, self.direction)
             else:
                 self.stuck_count = 0
+                ux, uy = EXPLORE_DIRS[self.direction]
+                if -dx*ux-dy*uy > .5*self.last_shift:
+                    self.travel_direction = _nearest_explore_dir_idx(-dx, -dy)
             self.previous_move = None
         nav_job = self.pool.submit(self._navigate, img, hsv, zone_job, fog_job, goal, now)
         zones = zone_job.result()
@@ -3240,7 +3352,8 @@ def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]]) -
         return False
     ri = analysis.navigation["renderInfo"]
     center = analysis.navigation["originImg"]
-    return (_clear_segment(center, point, ri["wallMaskRoi"], ri["roiRect"][:2])
+    step = _map_step(analysis.navigation, center, point)
+    return (_clear_segment(center, step, ri["wallMaskRoi"], ri["roiRect"][:2])
             and _clear_segment(center, point, analysis.zones.transit_blocked))
 
 
@@ -3474,17 +3587,16 @@ def main(*, manual_navigation=False) -> None:
             stats["detourReady"] = False
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
                          and not stream.get("live", {}).get("guard"))
-            if exploring and nav["goalKind"] == "corridor" and nav["moveImg"]:
-                distance = math.dist(nav["originImg"], nav["moveImg"])
-                if distance < h*.21 and not perception.patterns and not vision.stuck_count:
-                    extended = vision.detour(perception, now, forward=True)
-                    if extended:
-                        nav.update(moveImg=extended, pathImg=[nav["originImg"], extended])
-                if math.dist(nav["originImg"], nav["moveImg"]) < h*.025:
-                    nav["moveImg"] = None
+            if exploring:
+                if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
+                    nav["mapScale"] = .125
+                candidate = vision.explore_point(perception, now)
+                if candidate != nav["moveImg"]:
+                    nav.update(moveImg=candidate, pathImg=[nav["originImg"], candidate] if candidate else [])
             if exploring and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
-            if exploring and vision.stuck_count >= 2 and "live" in stream:
+            if (exploring and vision.stuck_count >= 2 and "live" in stream
+                    and not nav.get("frontierImg") and not safe_move_point(perception, nav["moveImg"])):
                 alternative = vision.detour(perception, now)
                 if alternative:
                     nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
@@ -3611,7 +3723,7 @@ def main(*, manual_navigation=False) -> None:
                     if action == "move":
                         vision.previous_move = img
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
-                    if action == "move" and nav["goalKind"] == "corridor":
+                    if action == "move" and nav["goalKind"] not in ("label", "gold"):
                         vision.remember_route(hsv, vision.direction, sent)
                     stats["moves"] += 1
                     if vision.stuck_count:
