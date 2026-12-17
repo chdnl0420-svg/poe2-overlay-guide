@@ -60,26 +60,27 @@
 
 > **핵심 원칙**: 모든 자동화 도구는 메모리 조작 없이 **100% `antigravity-computer-use` 로컬 워커 HTTP API**(`http://127.0.0.1:47842/action`, `X-AG-CU-Token`)를 통해서만 동작합니다.
 
-### 계층 1: 4개 독립 로컬 컴퓨터사용 도구
+### 계층 1: 4개 독립 로컬 컴퓨터사용 도구 (상태 머신 + 사망 자가진단 튜닝)
 - **파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\poe2_local_reflex_bot.py`
-- **제어 파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\reflex_tools_state.json`
-- **상태 파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\reflex_bot_status.json`
-- **4개 도구**:
-  1. `auto_detect_monsters`: 순수 크림슨 빨간 체력바 정밀 탐지(화로/횃불 오탐 차단) + 비전투 2~3보마다 전방 정찰 얼음 화살 1발(미피격 몬스터 체력바 노출)
-  2. `auto_attack`: 우클릭 얼음 화살(`50~500ms` 가우시안 불규칙 리듬) + 90° 무빙 회피 + 위험 장판/HP 급감 시 사람 반응속도(`180~320ms`) `Space` 구르기 + 자동 플라스크(`1`/`2`)
-  3. `auto_move`: 비전투 시 사람 속도(`700~1250ms`) 이동 + 벽 끼임 시 5보 우회(`detour`)
-  4. `auto_loot`: 바닥 드랍 라벨(유니크 > 커런시 > 젬 > 레어) 자동 클릭 루팅
+- **제어 / 튜닝 / 진단 파일**: `reflex_tools_state.json`, `reflex_tuning.json`, `death_analysis_log.json`, `reflex_bot_status.json`
+- **상태 루프 (`MOVE` → `COMBAT` → `LOOT` → `MOVE`)**:
+  1. `MOVE` (끊김 없는 지속 이동): `Tab` 전체 지도의 열린 통로를 실시간 판독해 `0.28~0.48초` 간격 긴 보폭으로 끊김 없이 직진 + 막힘 방향 15초 잠금(핑퐁 차단). 이동 중 목적지(퀘스트 목표·출입구·거점·NPC)를 발견하면 감시 AI가 멈추고 다음 행동을 결정.
+  2. `COMBAT` (몬스터 발견 즉시 진입):
+     - 근접 몬스터 접근 시 즉시 **`W` 스킬**로 거리 벌리기
+     - 몬스터와 거리를 벌리며 **360° 원형 회전 카이팅**으로 원거리 공격 회피
+     - 체력이 높은 몬스터(레어/유니크/보스 등) 등장 시 **`Q` 스킬** 강력한 공격 연계
+     - 주력 **`우클릭` 얼음 화살** 지속 사용(`50~500ms` 사람 리듬) + 위험 패턴 `Space` 회피 + 자동 플라스크(`1`/`2`)
+  3. `LOOT` (전투 종료 후 루팅 판단): 유니크 > 커런시 > 젬 > 레어 순으로 주울 아이템만 줍고 즉시 `MOVE` 복귀.
+  4. `DEATH_DIAGNOSE` (사망 시 자동 원인 분석 → 도구 수정): 직전 12틱 기록을 분석해 `reflex_tuning.json`(플라스크 임계값·`W` 거리/쿨·360° 회전 각도·구르기 민감도)과 `poe2_play_lessons.txt`를 자동 수정.
 
-### 계층 2: `/stream-computer-use` 전략 감시 AI
+### 계층 2: `/stream-computer-use` 전략 감시 AI (목적지 판단 + 마을 정비 왕복)
 - **파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\continuous_stream_daemon.js`
-- **목표 파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\poe2_supervisor_goal.txt`
-- **학습 노트(매 사이클 자동 리로드)**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\poe2_play_lessons.txt`
-- **상태 파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\continuous_stream_status.json`
+- **목표 / 학습 파일**: `poe2_supervisor_goal.txt`, `poe2_play_lessons.txt`, `continuous_stream_status.json`
 - **역할**:
-  - 저비용 모드(`0.7 fps`, `640px`, `q45`, `~₩6~10/분`)로 화면을 지속 감시.
-  - `set_poe2_auto_tools`로 상황에 따라 4개 도구를 개별 ON/OFF하거나, `all_off=true`로 모든 도구를 끄고 직접 컨트롤(구매·판매·보관함·거래·거점 이동·퀘스트 NPC·장비 장착) 후 `all_on=true`로 복귀.
-  - `KakaoClient.txt`를 1.5초마다 감시해 거래 귓속말이 오면 즉시 `/invite` 전송.
-  - 반복 막힘·오탐·죽음이 발생하면 원인을 분석해 `poe2_play_lessons.txt` 또는 `poe2_local_reflex_bot.py`에 학습 반영.
+  - 저비용 모드(`0.7 fps`, `640px`, `q45`, `~₩6~10/분`)로 화면을 지속 감시. 일반 사냥 중에는 `auto_detect_monsters=true`, `auto_move=true`, `move_direction="auto"` 유지.
+  - **목적지 발견 시 판단**: 퀘스트 목표·출입구·NPC·거점 발견 시 `all_off=true`로 멈추고 상호작용/진입 후 `all_on=true` 재개.
+  - **레벨업 · 아이템 교체 · 거래 시 마을 왕복**: `KakaoClient.txt`에서 레벨업 또는 거래 귓속말 감지 시 즉시 모든 도구를 정지(`all_off=true`) → `T` 포탈로 마을 이동 → 레벨업/장비 장착/유니크 보관/레어 판매/거래 6단계 완료 → 원래 전투지역 복귀 → `all_on=true` 재개.
+  - **금지**: 팝업 닫기에 절대 `Esc` 키를 쓰지 않고(긴급 중지 발동) 상단 `X` 버튼 클릭만 사용.
 
 ### 재개(실행) 절차
 1. 사용자가 재개를 요청하면 먼저 `computer_resume`으로 컴퓨터사용 세션을 활성화합니다(긴급 중지 `Esc` 상태였을 때만).
