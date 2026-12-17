@@ -218,6 +218,7 @@ class GameComputer:
             return False
         agent = read(self.root / "reflex_bot_status.json")
         return (agent.get("mode") == "MOVE" and not agent.get("detectedMonsters") and not agent.get("bossPattern")
+                and not bot.detect_top_boss_bar_bgr(frame)
                 and not bot.detect_monsters_with_boxes_bgr(frame)[1])
 
     def read_bag(self):

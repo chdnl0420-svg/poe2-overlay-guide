@@ -2402,13 +2402,40 @@ def can_trigger_dodge(now: float, last_dodge_ts: float, min_cooldown: float = 2.
     return (float(now) - float(last_dodge_ts)) >= float(min_cooldown)
 
 
+def retreat_landing(aim,w,h):
+    cx,cy=round(w*.5),round(h*.47)
+    length=math.dist((cx,cy),aim)
+    if length < 6:
+        return None
+    return round(cx+(cx-aim[0])*h*.21/length),round(cy+(cy-aim[1])*h*.21/length)
+
+
+def pack_retreat(analysis, group, skills, now):
+    key=next((k for k,skill in skills.slots.items() if k in skills.ready and
+              skills.role(k)=="retreat" and now>=skills.until.get(skill,0)),None)
+    if not key or not group:
+        return None
+    h,w=analysis.hsv.shape[:2]
+    best,score=None,.08
+    for target in analysis.boxes:
+        if target["kind"]!="hp_bar" or (target["aimX"],target["aimY"]) not in group:
+            continue
+        box,aim=_aim_for_target([target],analysis.zones)
+        if not box:
+            continue
+        landing=retreat_landing(aim,w,h)
+        gap=_pack_exit_score(group,(w*.5,h*.47),landing,h) if landing else 0
+        if gap>score and clear_retreat(analysis,aim):
+            best,score=(box,aim,key,landing),gap
+    return best
+
+
 def clear_retreat(analysis, aim, fresh_hsv=None, fresh_zones=None):
     h, w = analysis.hsv.shape[:2]
-    center = cx, cy = round(w*.5), round(h*.47)
-    length = math.dist(center, aim)
-    if length < 6:
+    center = round(w*.5),round(h*.47)
+    point = retreat_landing(aim,w,h)
+    if point is None:
         return False
-    point = round(cx+(cx-aim[0])*h*.21/length), round(cy+(cy-aim[1])*h*.21/length)
     if fresh_zones is not None:
         return (_clear_segment(center, point, fresh_zones.transit_blocked)
                 and _escape_floor_score(fresh_hsv, fresh_zones, center, point) > 0)
@@ -3116,6 +3143,11 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if skill_key and skills.role(skill_key) == "retreat":
                 if not clear_retreat(analysis, aim, hsv, zones):
                     return {"ok": False, "error": "UNSAFE_RETREAT"}
+                h,w=frame.shape[:2]
+                nearby=detect_monsters_with_boxes_bgr(frame,zones.waypoint_mask,hsv=hsv)[1]
+                pack=_surrounding_enemies(nearby,w,h)
+                if pack and _pack_exit_score(pack,(w*.5,h*.47),retreat_landing(aim,w,h),h)<=.08:
+                    return {"ok":False,"error":"UNSAFE_RETREAT"}
             if not _current_target_present(img, frame, hsv, zones, box, aim):
                 return {"ok": False, "error": "TARGET_LOST"}
         else:
@@ -3190,6 +3222,36 @@ class FrameAnalysis:
     hsv: np.ndarray
 
 
+def frontier_route(nav):
+    center, target = nav["originImg"], nav["frontierImg"]
+    info = nav["renderInfo"]
+    x0,y0,x1,y1 = info["roiRect"]
+    if not x0<=target[0]<x1 or not y0<=target[1]<y1:
+        return []
+    walls=info["wallMaskRoi"]
+    if _clear_segment(center,target,walls,(x0,y0)):
+        return [center,target]
+    mask=cv2.resize(walls,(walls.shape[1]//2,walls.shape[0]//2),interpolation=cv2.INTER_AREA)
+    free=(mask==0).astype(np.uint8)
+    start=((center[0]-x0)//2,(center[1]-y0)//2)
+    free[start[1],start[0]]=1
+    reached=free.copy()
+    cv2.floodFill(reached,None,start,2,flags=4)
+    gx,gy=(target[0]-x0)//2,(target[1]-y0)//2
+    left,top=max(0,gx-10),max(0,gy-10)
+    ys,xs=np.where(reached[top:gy+11,left:gx+11]==2)
+    if not len(xs):
+        return []
+    xs,ys=xs+left,ys+top
+    i=int(np.argmin((xs-gx)**2+(ys-gy)**2))
+    route=_trace_grid_path(free,start,(int(xs[i]),int(ys[i])))
+    points=[(x0+2*u+1,y0+2*v+1) for u,v in route]
+    for j in range(min(11,len(points))-1,-1,-1):
+        if _clear_segment(center,points[j],walls,(x0,y0)):
+            return [center]+points[j:]
+    return []
+
+
 class ReflexVision:
     def __init__(self):
         self.tracker = MonsterTracker()
@@ -3225,6 +3287,12 @@ class ReflexVision:
         self.best_distance = math.inf
         self.frontier_seen = self.progress_time = self.skip_until = 0.
 
+    def shift_frontiers(self,dx,dy):
+        if self.frontier:
+            self.frontier=self.frontier[0]+dx,self.frontier[1]+dy
+        if self.skipped_frontier:
+            self.skipped_frontier=self.skipped_frontier[0]+dx,self.skipped_frontier[1]+dy
+
     def track_frontier(self, targets, origin, h, now, fighting=False):
         if self.skipped_frontier and now < self.skip_until:
             targets = [p for p in targets if math.dist(p, self.skipped_frontier) > h*.08]
@@ -3257,7 +3325,7 @@ class ReflexVision:
             self.frontier = None
             self.confirmed = False
             return None
-        self.frontier = max(targets, key=lambda p: math.dist(p, origin), default=None)
+        self.frontier = min(targets, key=lambda p: math.dist(p, origin), default=None)
         self.confirmed = False
         if self.frontier:
             self.best_distance = math.dist(self.frontier, origin)
@@ -3302,7 +3370,17 @@ class ReflexVision:
         target = nav.get("frontierImg")
         if target:
             nav["goalImg"] = target
-            heading = _nearest_explore_dir_idx(target[0]-cx, target[1]-cy)
+            guide=target
+            if nav.get("mapScale"):
+                route=frontier_route(nav)
+                if route:
+                    guide=route[1]
+                    nav["pathImg"]=route
+                elif self.stuck_count>=2:
+                    self.skipped_frontier,self.skip_until=target,now+15
+                    self.frontier,self.confirmed=None,False
+                    return point
+            heading = _nearest_explore_dir_idx(guide[0]-cx,guide[1]-cy)
             ahead = self.detour(analysis, now, heading=heading)
             if ahead:
                 return ahead
@@ -3359,7 +3437,8 @@ class ReflexVision:
                 direction = _nearest_explore_dir_idx(x-cx, y-cy)
                 if self.blocked_until.get(direction, 0) > now:
                     continue
-                if grid[(y-y0)*grid.shape[0]//(y1-y0), (x-x0)*grid.shape[1]//(x1-x0)]:
+                gx,gy=_map_step(nav,(cx,cy),point)
+                if grid[(gy-y0)*grid.shape[0]//(y1-y0), (gx-x0)*grid.shape[1]//(x1-x0)]:
                     continue
                 if not safe_move_point(analysis, point):
                     continue
@@ -3443,6 +3522,8 @@ class ReflexVision:
         self.patterns = patterns
         self.pattern_ts = now
         nav = nav_job.result()
+        if self.tab_history.shift:
+            self.shift_frontiers(*self.tab_history.shift)
         nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
                                                   fighting=bool(boxes or danger))
         return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv)
@@ -3754,7 +3835,7 @@ def main(*, manual_navigation=False) -> None:
                     nav["mapScale"] = .125
                 candidate = vision.explore_point(perception, now)
                 if candidate != nav["moveImg"]:
-                    nav.update(moveImg=candidate, pathImg=[nav["originImg"], candidate] if candidate else [])
+                    nav.update(moveImg=candidate, pathImg=nav["pathImg"] if nav.get("frontierImg") and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
             if exploring and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
@@ -3764,13 +3845,19 @@ def main(*, manual_navigation=False) -> None:
                         stats["detourReady"] = True
             danger = perception.danger
             group = _surrounding_enemies(boxes, w, h)
-            exit_point = None
-            if group and danger is None and cfg["auto_move"]:
+            exit_point = escape = None
+            if (group and danger is None and cfg["auto_move"] and cfg["auto_attack"]
+                    and not can_trigger_dodge(now,last_dodge) and now-last_escape>=tuning["w_cooldown"]):
+                escape=pack_retreat(perception,group,skills,now)
+            if group and not escape and danger is None and cfg["auto_move"]:
                 exit_point = surrounded_exit(perception, group)
                 if exit_point:
                     danger = perception.danger
                     evaded_pattern = None
-            box, aim = _aim_for_target(boxes, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+            if escape:
+                box,aim,_,exit_point=escape
+            else:
+                box, aim = _aim_for_target(boxes, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
             mode = "COMBAT" if box else "MOVE"
             action = point = None
             if danger is None:
@@ -3790,6 +3877,8 @@ def main(*, manual_navigation=False) -> None:
                         elif step_ready:
                             action, point = "evade_step", candidate
             elif box:
+                if escape:
+                    action,point=escape[2],aim
                 vision.previous_move = None
                 vision.stuck_count = 0
                 if box["kind"] == "hp_bar":

@@ -142,7 +142,10 @@ def build_goal_profile(
     avoid_keywords: List[str] = list(ALWAYS_AVOID_KEYWORDS)
     goal_summary = ""
 
-    if "통곡의길" in zone_norm:
+    if zone_norm=="모래에휩쓸린습지":
+        goal_keywords=["지구라트 야영지","지구라트"]
+        goal_summary="지구라트 찾기"
+    elif "통곡의길" in zone_norm:
         goal_keywords = ["데샤르의 첨탑"]
         avoid_keywords.append("데샤르")
         goal_summary = "데샤르의 첨탑"
