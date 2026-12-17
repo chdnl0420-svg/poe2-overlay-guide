@@ -174,7 +174,7 @@ class PlayChat(QtWidgets.QWidget):
             from play_runtime.controller import Session
             self.session = Session(self.events)
             self.session.start()
-            self.say("진행 도우미", "게임 창과 워커를 확인합니다. 게임 창을 전면에 유지하세요.")
+            self.say("진행 도우미", "게임 창과 워커를 확인합니다. 게임 창을 자동으로 활성화합니다.")
         elif message == "정지":
             if self.session:
                 self.session.stop()

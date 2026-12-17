@@ -61,10 +61,10 @@ class FocusRecovery:
         if foreground:
             self.attempts = 0
             self.next_try = 0
-        if foreground or now < self.next_try or self.attempts >= 3:
+        if foreground or now < self.next_try:
             return False
         self.attempts += 1
-        self.next_try = now+2
+        self.next_try = now + (2 if self.attempts < 3 else 10)
         return True
 
 
@@ -216,17 +216,26 @@ class Session(threading.Thread):
                 live=dict(state="streaming" if self.live.connected else "reconnecting",
                           guard=self.live.guard or self.live.decisions.pending is not None,
                           sessions=self.live.sessions, frames=self.live.frames)))
+            foreground = bot.foreground_game_hwnd() == hwnd
+            if not foreground:
+                self.tools(True, False)
+            if self.live.decisions.pending is None and focus.due(now, foreground):
+                if self.stop_event.is_set() or any(f.exists() for f in self.flags):
+                    return False
+                if game_target() == (hwnd, pid):
+                    user = ctypes.windll.user32
+                    window = wt.HWND(hwnd)
+                    if user.IsIconic(window):
+                        user.ShowWindowAsync(window, 9)
+                    user.SetForegroundWindow(window)
+                    if bot.foreground_game_hwnd() != hwnd and not self.stop_event.is_set():
+                        bot.call_worker("focus_window")
+                if focus.attempts == 3 and bot.foreground_game_hwnd() != hwnd:
+                    self.notice("게임 창 활성화를 기다리고 있습니다. 입력을 멈추고 10초마다 다시 시도합니다.")
+            if not foreground:
+                continue
             if not (overlay_ok and bot_ok and hb.get("captureExcluded")):
                 self.tools(True, False)
-                continue
-            foreground = bot.foreground_game_hwnd() == hwnd
-            if focus.due(now, foreground):
-                self.tools(True, False)
-                if not self.stop_event.is_set() and not any(f.exists() for f in self.flags):
-                    bot.call_worker("focus_window")
-                if focus.attempts == 3 and bot.foreground_game_hwnd() != hwnd:
-                    self.notice("게임 창 활성화가 차단됐습니다. 게임 창을 선택하면 자동으로 이어집니다.")
-            if not foreground:
                 continue
             if data.get("deaths", 0) > handled and data.get("deathFrame"):
                 self.tools(False, False)

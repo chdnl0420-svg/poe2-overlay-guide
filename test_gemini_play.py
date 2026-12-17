@@ -44,8 +44,9 @@ def test_focus_retries_after_start_and_resets_on_success():
     assert focus.due(203, False)
     assert focus.due(205, False)
     assert not focus.due(210, False)
-    assert not focus.due(211, True)
-    assert focus.due(212, False)
+    assert focus.due(215, False)
+    assert not focus.due(216, True)
+    assert focus.due(217, False)
 
 
 def test_transient_snapshot_blocks_input_without_restart(tmp_path, monkeypatch):
