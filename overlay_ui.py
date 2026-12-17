@@ -1884,8 +1884,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                             {},
                         )
                     else:
+                        self._stash_scan_guard.reset_for_retry()
                         self._stash_scan_busy = False
             except Exception:
+                self._stash_scan_guard.reset_for_retry()
                 self._stash_scan_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()

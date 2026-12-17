@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -330,39 +331,50 @@ class CurrencyStashTriggerGuard:
             return False
         if self._was_open:
             return False
-        self._was_open = True
         if (ts - self._last_trigger_ts) < self.cooldown_sec:
             return False
+        self._was_open = True
         self._last_trigger_ts = ts
         return True
+
+    def reset_for_retry(self) -> None:
+        """스캔 실패 시 보관함이 계속 열려 있어도 쿨다운 후 자동 재시도할 수 있도록 열림 잠금을 해제합니다."""
+        self._was_open = False
+
+
+def _load_computer_use_gemini_key() -> str:
+    """유료 결제 계정의 computer-use/settings.json에서 Gemini API 키를 로드합니다."""
+    try:
+        cu_cfg = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "computer-use", "settings.json")
+        if os.path.exists(cu_cfg):
+            return str(json.loads(open(cu_cfg, encoding="utf-8").read()).get("geminiApiKey") or "").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def scan_currency_stash_image(
     bgr: Optional[np.ndarray],
     api_key: str = "",
     model: str = DEFAULT_STASH_SCAN_MODEL,
-    timeout: float = 12.0,
+    timeout: float = 25.0,
 ) -> Optional[Dict[str, Any]]:
     """좌측 보관함 영역(x: 0~40%, y: 0~95%)을 크롭해 Gemini Vision으로 전체 화폐 보유 개수를 판독합니다."""
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
         return None
-    candidate_keys: List[str] = []
+    raw_candidates: List[str] = []
+    # AIza 유료/표준 Gemini API 키를 최우선 배치하고, 비-AIza 키(AQ. 등)는 후순위로 폴백
     for cand in (
-        (api_key or "").strip(),
+        _load_computer_use_gemini_key(),
         os.environ.get("GEMINI_API_KEY", "").strip(),
         os.environ.get("GOOGLE_API_KEY", "").strip(),
+        (api_key or "").strip(),
     ):
-        if cand and cand not in candidate_keys:
-            candidate_keys.append(cand)
-    # 유료 결제 계정의 computer-use/settings.json 키도 폴백 후보로 자동 추가
-    try:
-        cu_cfg = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "computer-use", "settings.json")
-        if os.path.exists(cu_cfg):
-            cu_key = str(json.loads(open(cu_cfg, encoding="utf-8").read()).get("geminiApiKey") or "").strip()
-            if cu_key and cu_key not in candidate_keys:
-                candidate_keys.append(cu_key)
-    except Exception:
-        pass
+        if cand and cand not in raw_candidates:
+            raw_candidates.append(cand)
+    candidate_keys = [k for k in raw_candidates if k.startswith("AIza")] + [
+        k for k in raw_candidates if not k.startswith("AIza")
+    ]
     if not candidate_keys:
         return None
 
@@ -419,6 +431,11 @@ def scan_currency_stash_image(
                 parsed = parse_currency_counts_from_json_text(text)
                 if parsed is not None:
                     return parsed
+            except urllib.error.HTTPError as e:
+                # 400/401/403/429 키·할당량 오류면 같은 키로 다른 모델을 낭비하지 않고 즉시 다음 키로 이동
+                if int(getattr(e, "code", 0) or 0) in (400, 401, 403, 429):
+                    break
+                continue
             except Exception:
                 continue
     return None
