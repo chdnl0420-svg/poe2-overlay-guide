@@ -39,7 +39,7 @@ codex mcp add poe2-guide -- "$env:LOCALAPPDATA\POE2GuideOverlay\Poe2GuideMCP.exe
 - **공식 1.0 패시브 트리 투명 오버레이:** `PathOfBuilding-PoE2` 1.0.0 공식 5,422개 노드 실제 좌표 기반 다음 찍을 노드·리스펙(뺄/추가) 경로 시각화
 - **아이템 `Ctrl+C` 자동 평가 + 실시간 거래소 시세:** 레벨/패시브 맞춤 등급 판정 + `api.poe2scout.com` 실시간 디바인/엑잘 시세 및 공식 거래소 바로가기
 - **내장 MCP 서버 (`mcp_server.py`):** Codex / Antigravity / Claude Desktop과 JSON-RPC 2.0 stdio로 연동
-- **GitHub Releases 자동 업데이터 (`updater.py`) & 다크 판타지 설치 마법사 (`installer_gui.py`)**
+- **GitHub Releases 자동 업데이터 (`updater.py`, 시작 3초 뒤 첫 확인 후 5분마다 확인) & 다크 판타지 설치 마법사 (`installer_gui.py`)**
 
 ## 설치 및 실행
 ### 1) 일반 사용자 (설치 마법사)

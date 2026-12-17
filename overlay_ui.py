@@ -2164,11 +2164,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.mcp_cmd_timer.timeout.connect(self._poll_mcp_commands)
         self.mcp_cmd_timer.start(500)
 
-        # 시작 3초 뒤 비동기 1회 자동 업데이트 확인 + 30분 주기 백그라운드 확인
         QtCore.QTimer.singleShot(3000, lambda: self._start_update_check(silent=True))
         self.update_timer = QtCore.QTimer(self)
         self.update_timer.timeout.connect(lambda: self._start_update_check(silent=True))
-        self.update_timer.start(1_800_000)
+        self.update_timer.start(300_000)
 
     # ── 빌드 URL 자동 전환 & 프리셋 관리 ───────────────────────────
     def _refresh_preset_combo(self) -> None:

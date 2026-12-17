@@ -341,3 +341,19 @@ def test_gui_routes_mcp_controls_to_existing_handlers():
     state._update_downloading = True
     assert invoke("update_guide")["state"] == "downloading"
     assert "error" in invoke("anything")
+
+
+def test_automatic_update_checks_at_startup_and_every_five_minutes(monkeypatch):
+    from unittest.mock import Mock
+    from overlay_ui import Poe2OverlayWindow, QtCore, QtWidgets
+    window = Mock(ai_nav_interval_sec=30)
+    timer = Mock()
+    monkeypatch.setattr(QtCore, "QTimer", timer)
+    monkeypatch.setattr(QtWidgets, "QApplication", Mock())
+    Poe2OverlayWindow._init_timers(window)
+    assert timer.singleShot.call_args.args[0] == 3000
+    assert window.update_timer.start.call_args.args == (300_000,)
+    timer.singleShot.call_args.args[1]()
+    window.update_timer.timeout.connect.call_args.args[0]()
+    assert window._start_update_check.call_count == 2
+    window._start_update_check.assert_called_with(silent=True)
