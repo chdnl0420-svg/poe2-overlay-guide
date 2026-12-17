@@ -9,6 +9,7 @@ from . import poe2_local_reflex_bot as bot
 from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_zone_from_log
 from .state import log_event, read
 from .guide_control import PANEL_ACTIONS
+from .panels import bag_mask, close_point, marsh_camp, same_gear
 
 
 CATEGORIES = ("gem", "currency", "unique", "rare", "quest", "supplies")
@@ -59,6 +60,9 @@ class GameComputer:
         self.root, self.stop = root, stop
         self.manual = (root / "panel_hold.flag").is_file()
         self.until = self.next_scan = 0.
+        self.passive_open = self.selected = False
+        self.hover = None
+        self.gear_reference = None
         self.cards = {}
         self.image = None
 
@@ -182,6 +186,52 @@ class GameComputer:
         log_event("session","drop_candidates",count=len(cards))
         return parts
 
+    def panel_action(self, action, x, y, frame, shot, panels):
+        from ui_header_detector import detect_ui_headers
+        if type(x) != int or type(y) != int or not (8<x<frame.shape[1]-8 and 24<y<frame.shape[0]-12):
+            return {"error":"패널 좌표를 확인하세요."}
+        if action == "close_panel":
+            if not panels or "stash" in panels or not close_point(frame,x,y):
+                return {"error":"상단 닫기 버튼을 확인할 수 없습니다."}
+        elif action == "filter_click":
+            if panels != {"options"}:
+                return {"error":"설정 창을 확인할 수 없습니다."}
+        elif action in ("passive_hover","passive_select","passive_apply"):
+            if panels != {"passive"} or not self.passive_open:
+                return {"error":"안전한 곳에서 연 패시브 트리에서만 사용할 수 있습니다."}
+            if action == "passive_select":
+                if not self.hover or self.hover[:2] != (x,y) or time.monotonic()-self.hover[2] > 60:
+                    return {"error":"같은 노드에 마우스를 올려 설명을 먼저 확인하세요."}
+            if action == "passive_apply" and not self.selected:
+                return {"error":"선택한 노드가 없습니다."}
+        else:
+            return {"error":"게임 패널이 열려 있습니다."}
+        def guarded(name, params):
+            if not self.ready():
+                return {"ok":False}
+            if name == "click":
+                _, fresh = self.capture()
+                if (fresh is None or not bot.game_window_matches(shot)
+                        or detect_ui_headers(fresh).visible_panels != panels):
+                    return {"ok":False}
+                if action == "close_panel" and not close_point(fresh,x,y):
+                    return {"ok":False}
+            return bot.call_worker(name,params)
+        bot._LAST_CURSOR_XY = None
+        dest = bot.img_to_screen_xy(x,y,shot)
+        if action == "passive_hover":
+            ok = bot.smooth_move_cursor(guarded,*dest) == dest
+            self.hover = (x,y,time.monotonic()) if ok else None
+        else:
+            ok = bot.smooth_click(guarded,*dest).get("ok")
+            if ok:
+                self.hover = None
+                self.selected = action == "passive_select"
+                if action == "close_panel":
+                    self.passive_open = False
+        log_event("session","panel_control",action=action,accepted=bool(ok))
+        return {"state":"sent"} if ok else {"error":"패널 또는 창 상태가 바뀌었습니다."}
+
     def control(self, action, x=None, y=None):
         if action not in PANEL_ACTIONS or self.stop.is_set():
             return {"error": "지원하지 않거나 정지된 동작입니다."}
@@ -206,16 +256,30 @@ class GameComputer:
         zone = read_latest_zone_from_log(find_poe2_log_path())
         in_town = town(zone)
         from ui_header_detector import detect_ui_headers
-        if detect_ui_headers(frame).visible_panels:
-            return {"error":"게임 패널이 열려 있습니다."}
+        panels = detect_ui_headers(frame).visible_panels
+        if action == "bag_status":
+            cells = bag_mask(frame)
+            if cells is None or "inventory" not in panels:
+                return {"error":"소지품 패널을 확인할 수 없습니다."}
+            unchanged = None
+            if self.gear_reference is None:
+                self.gear_reference = frame.copy()
+            else:
+                unchanged = bool(same_gear(self.gear_reference,frame))
+            return {"free":int((~cells).sum()),"gearUnchanged":unchanged}
+        if panels or action in ("close_panel","filter_click","passive_hover","passive_select","passive_apply"):
+            return self.panel_action(action,x,y,frame,shot,panels)
+        self.passive_open = self.selected = False
+        self.hover = None
         if not self.safe_field(frame) and not (in_town and not bot.detect_any_ui_panel_open_bgr(frame)):
             return {"error":"적 또는 열린 패널이 있어 입력을 보류했습니다."}
-        if action in ("town_portal","inventory","passives"):
+        if action in ("town_portal","inventory","passives","options"):
             if action=="town_portal" and in_town:
                 return {"state":"in_town","zone":zone}
-            if action=="passives" and not in_town:
-                return {"error":"마을에서만 패시브를 열 수 있습니다."}
+            if action in ("passives","options") and not (in_town or marsh_camp(frame,zone)):
+                return {"error":"마을이나 귀환한 안전 지점에서만 열 수 있습니다."}
             reply = bot.call_worker("game_panel", {"panel":action})
+            self.passive_open = bool(reply.get("ok") and action == "passives")
         else:
             if (action=="open_stash" and not in_town) or type(x)!=int or type(y)!=int:
                 return {"error":"지역 또는 좌표를 확인하세요."}

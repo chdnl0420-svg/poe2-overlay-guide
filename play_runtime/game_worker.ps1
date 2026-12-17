@@ -900,7 +900,7 @@ function Handle-Action([string]$action, $p) {
       }
     }
     'game_panel' {
-      $keys = @{town_portal='B'; inventory='I'; passives='P'}[[string]$p.panel]
+      $keys = @{town_portal='B'; inventory='I'; passives='P'; options='O'}[[string]$p.panel]
       if (-not $keys) { throw 'INVALID_PANEL' }
       $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
       return @{ ok = $ok }

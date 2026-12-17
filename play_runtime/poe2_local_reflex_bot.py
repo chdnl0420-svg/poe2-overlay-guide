@@ -2924,6 +2924,10 @@ def capture_game_frame(live=False, secondary=False):
     if img is None or img.shape[:2] != (shot.get("imageHeight"), shot.get("imageWidth")):
         return shot, None, None, "LOADING_SAFE_PAUSE"
     if not is_active_ingame_hud_bgr(img):
+        if live:
+            from ui_header_detector import detect_ui_headers
+            if detect_ui_headers(img).visible_panels:
+                return shot, None, None, "UI_OPEN_SAFE_PAUSE"
         return shot, img, None, "LOADING_SAFE_PAUSE"
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     if detect_any_ui_panel_open_bgr(img, hsv):
@@ -3566,7 +3570,7 @@ def main(*, manual_navigation=False) -> None:
     pending_bar = None
     write_json_safe(STATUS_FILE, stats)
 
-    def pause(mode, reason):
+    def pause(mode, reason, game_frame=None):
         nonlocal motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
         nonlocal evaded_pattern, pending_bar
         pending_bar = None
@@ -3581,7 +3585,7 @@ def main(*, manual_navigation=False) -> None:
             log_event("agent", "pause", mode=mode, reason=reason)
         stats.update(mode=mode, detectedMonsters=0, targetSource="none", lastAction=reason, bossPattern=None,
                      misbehavior=misbehavior, stuckCount=0)
-        write_debug_boxes([], None, mode, 0, misbehavior=misbehavior,
+        write_debug_boxes([], None, mode, 0, misbehavior=misbehavior, game_frame=game_frame,
                           zone=stats.get("currentZone", ""), goal_text=stats.get("goalText", ""))
         write_json_safe(STATUS_FILE, stats)
         time.sleep(0.12)
@@ -3649,7 +3653,8 @@ def main(*, manual_navigation=False) -> None:
                             dead_streak = 0
                 else:
                     dead_streak = 0
-                pause(reason, shot.get("error") or reason)
+                ui_frame = {"path":shot["path"]} if reason == "UI_OPEN_SAFE_PAUSE" and "live" in stream else None
+                pause(reason, shot.get("error") or reason, ui_frame)
                 continue
             dead_streak = 0
             last_ready = time.monotonic()

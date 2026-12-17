@@ -5,7 +5,8 @@ import uuid
 from .state import read
 
 
-PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "enter_portal", "open_stash")
+PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "enter_portal", "open_stash",
+                 "close_panel", "passive_hover", "passive_select", "passive_apply", "options", "filter_click", "bag_status")
 ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide", "game_panel")
 
 
