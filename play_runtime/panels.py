@@ -23,6 +23,10 @@ def bag_mask(frame):
     return (squares[:,3:24,:,3:24].max(axis=4) > 26).mean(axis=(1,3)) > .11
 
 
+def bag_fits(cells, width, height):
+    return bool((~np.lib.stride_tricks.sliding_window_view(cells,(height,width)).any(axis=(-1,-2))).any())
+
+
 def same_gear(before, after):
     if before is None or after is None or before.shape != after.shape or before.shape[:2] != (576,960):
         return False
@@ -51,15 +55,102 @@ def service_label(frame, action, origin):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr, normalize_ko_text
     if action not in ("open_stash","enter_portal","return") or not origin:
         return None
-    if action=="return" and marsh_camp(frame,origin):
-        return 479,158
-    expected={"open_stash":{"보관함"},"enter_portal":{"마을포털","마을포탈"},
-              "return":{normalize_ko_text(origin)}}[action]
     engine=PersistentWinRtOcr("ko")
     try:
+        if action!="open_stash":
+            return read_portal(frame,action,origin,engine)
+        if origin=="모래에 휩쓸린 습지" and frame.shape[:2]==(576,960):
+            for x,y,gx,gy in ((164,126,164,100),(374,221,364,188)):
+                stash=engine.recognize_bgr(frame[y-9:y+9,x-22:x+22],upscale=4)
+                if not any(normalize_ko_text(r["text"])=="보관함" for r in stash):
+                    continue
+                guild=engine.recognize_bgr(frame[gy-9:gy+9,gx-34:gx+34],upscale=4)
+                if any(normalize_ko_text(r["text"]).startswith("길드보") for r in guild):
+                    return x,y
         lines=engine.recognize_bgr(frame[74:426,70:820],upscale=3.5)
     finally:
         engine.close()
     matches=[(int(70+r["x"]+r["w"]/2),int(74+r["y"]+r["h"]/2)) for r in lines
-             if normalize_ko_text(r["text"]) in expected and 6<=r["h"]<=20]
+             if normalize_ko_text(r["text"])=="보관함" and 6<=r["h"]<=20]
     return matches[0] if len(matches)==1 else None
+
+
+def storage_tab(frame):
+    from .poe2_quest_goal_matcher import PersistentWinRtOcr, normalize_ko_text
+    if frame is None or frame.shape[:2]!=(576,960):
+        return None
+    engine=PersistentWinRtOcr("ko")
+    try:
+        for y in range(203,61,-12):
+            row=frame[y-7:y+7,368:466]
+            grey=cv2.cvtColor(row,cv2.COLOR_BGR2GRAY)
+            if grey[:,28:].max()>=110 or grey[:,:26].max()<130:
+                continue
+            for threshold in (109,110,111):
+                patch=cv2.cvtColor((grey[:,:26]>threshold).astype(np.uint8)*255,cv2.COLOR_GRAY2BGR)
+                lines=engine.recognize_bgr(patch,upscale=5)
+                if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="창고":
+                    return 379,y
+    finally:
+        engine.close()
+    return None
+
+
+def personal_tab_selected(frame):
+    tab=storage_tab(frame)
+    if not tab:
+        return False
+    _,y=tab
+    return bool(frame[y-4:y+6,346:357,2].max()>=94 and
+                frame[y-3:y+4,450:466,1].mean()>87 and frame[85:406,14:335].std()>1.5)
+
+
+def same_bag_item(before,after):
+    if before.shape!=after.shape or not before.size:
+        return False
+    if cv2.absdiff(before,after).mean()<8:
+        return True
+    first=cv2.cvtColor(before,cv2.COLOR_BGR2GRAY)
+    current=cv2.cvtColor(after,cv2.COLOR_BGR2GRAY)
+    return bool(first.std()>6 and current.std()>6 and
+                cv2.matchTemplate(current,first,cv2.TM_CCOEFF_NORMED)[0,0]>.93)
+
+
+def portal_boxes(frame):
+    if frame.shape[:2]!=(576,960):
+        return
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    ring=cv2.inRange(hsv,(88,20,175),(133,255,255))
+    ring=cv2.morphologyEx(ring,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    for r in cv2.findContours(ring,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,w,h=cv2.boundingRect(r)
+        if not 68<=w<=150 or not 76<=h<=155 or y<80 or y>410:
+            continue
+        l=max(4,x-12)
+        crop=gray[y-26:y+3,l:x+w+34]
+        text=cv2.inRange(crop,78,255)
+        text=cv2.morphologyEx(text,cv2.MORPH_CLOSE,np.ones((2,6),np.uint8))
+        for b in cv2.findContours(text,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            u,v,bw,bh=cv2.boundingRect(b)
+            if 30<=bw<=93 and 5<=bh<=19:
+                yield l+u+bw//2-1,y-26+v+bh//2-1
+        yield x+w//2,y-6
+
+
+def read_portal(frame, action, origin, engine):
+    from .poe2_quest_goal_matcher import normalize_ko_text
+    for x,y in portal_boxes(frame):
+        radius = 43 if action=="return" else 29
+        if not 68<x<915 or not 78<y<410:
+            continue
+        crop = frame[y-8:y+9,x-radius:x+radius]
+        for scale in (4,5,3):
+            names = [normalize_ko_text(row["text"]) for row in engine.recognize_bgr(crop,upscale=scale)]
+            if action=="enter_portal" and any(n in ("마을포털","마을포탈") for n in names):
+                return x,y
+            if action=="return":
+                for name in names:
+                    if name==normalize_ko_text(origin) or (origin=="모래에 휩쓸린 습지" and name.startswith("모래") and name.endswith("습지")):
+                        return x,y
+    return None

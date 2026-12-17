@@ -82,11 +82,16 @@ DIR_NAMES = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
 def read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8-sig"))
-        return value if isinstance(value, dict) else None
-    except Exception:
-        return None
+    for attempt in range(2):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+            return value if isinstance(value, dict) else None
+        except PermissionError:
+            if not attempt:
+                time.sleep(.004)
+        except (OSError,ValueError):
+            return None
+    return None
 
 
 def write_json_safe(path: Path, data: Dict[str, Any]) -> bool:

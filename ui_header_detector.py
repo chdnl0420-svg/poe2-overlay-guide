@@ -397,6 +397,11 @@ def detect_ui_headers(
                 bx,by = x0+dx,y0+dy
                 best_box = bx,by,bw,bh
             ink_score = _dark_ink_text_score(strip_gray, best_full, key, bx, by)
+            if border and key in ("passive","passive_refund") and best_score>.87 and ink_score<.5:
+                for delta in (-1,1):
+                    scale=(bw+delta)/tpl_gray.shape[1]
+                    adjusted=cv2.resize(tpl_gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                    ink_score=max(ink_score,_dark_ink_text_score(strip_gray,adjusted,key,bx,by))
             if ink_score < 0.50:
                 continue
 

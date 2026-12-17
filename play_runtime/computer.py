@@ -9,7 +9,7 @@ from . import poe2_local_reflex_bot as bot
 from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_zone_from_log
 from .state import log_event, read
 from .guide_control import PANEL_ACTIONS
-from .panels import bag_mask, close_point, inventory_change, marsh_camp, same_gear
+from .panels import bag_fits, bag_mask, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear
 
 
 CATEGORIES = ("gem", "currency", "unique", "rare", "quest", "supplies")
@@ -81,6 +81,10 @@ def find_labels(frame):
     labels = add_bordered_labels(value, labels)
     def readable(box):
         x,y,bw,bh = box
+        inner = value[y+2:y+bh-2,x+2:x+bw-2]
+        ink = np.abs(inner.astype(np.float32)-np.median(inner))>36
+        if np.count_nonzero(ink[:,1:]!=ink[:,:-1]) < bw*1.72:
+            return False
         if x+bw/2 >= .2*w:
             return True
         if y < .22*h or y+bh > .7*h:
@@ -135,8 +139,11 @@ class GameComputer:
         self.notice = self.storage = None
         self.inventory_opened = self.stash_opened = self.in_camp = False
         self.service_cards = {}
+        self.refresh_bag = False
+        self.space_needed = (1,1)
         self.evidence_slot = 0
         self.cards = {}
+        self.skipped = []
         self.image = None
 
     def busy(self):
@@ -148,6 +155,25 @@ class GameComputer:
         self.image = None
         self.until = 0.
 
+    def skip(self,now):
+        if self.image is not None:
+            for x,y,w,h in self.cards.values():
+                patch = self.image[y+2:y+h-2,x+2:x+w-2]
+                if label_hint(patch).startswith(("흰색","파랑")):
+                    self.skipped.append((now+30,patch.copy()))
+        self.skipped=self.skipped[-12:]
+        self.reset()
+
+    def skipped_before(self,frame,x,y,w,h):
+        if not self.skipped or not label_hint(frame[y+2:y+h-2,x+2:x+w-2]).startswith(("흰색","파랑")):
+            return False
+        region=frame[y-3:y+h+3,x-8:x+w+8]
+        for _,patch in self.skipped:
+            if region.shape[0]>=patch.shape[0] and region.shape[1]>=patch.shape[1]:
+                if cv2.minMaxLoc(cv2.matchTemplate(region,patch,cv2.TM_CCOEFF_NORMED))[1]>.86:
+                    return True
+        return False
+
     def offer(self, frame, now):
         if self.manual or now < self.until or self.stop.is_set() or now < self.next_scan:
             return {}
@@ -156,8 +182,9 @@ class GameComputer:
         if not boxes:
             return {}
         zones = bot.build_interaction_zones_bgr(frame)
+        self.skipped = [s for s in self.skipped if now<s[0]]
         for x,y,w,h in boxes:
-            if not zones.forbidden[y+h//2,x+w//2]:
+            if not zones.forbidden[y+h//2,x+w//2] and not self.skipped_before(frame,x,y,w,h):
                 self.cards[uuid.uuid4().hex[:7]] = (x,y,w,h)
         if self.cards:
             self.image = frame.copy()
@@ -201,7 +228,8 @@ class GameComputer:
         if not bot.call_worker("game_panel",{"panel":"inventory"}).get("ok"):
             return None
         self.inventory_opened = True
-        for _ in range(6):
+        self.stop.wait(.18)
+        for _ in range(4):
             if self.stop.wait(.09):
                 break
             shot, frame = self.capture()
@@ -214,14 +242,20 @@ class GameComputer:
                 return None
             self.gear_reference = frame.copy()
             if self.panel_action("close_panel",938,51,frame,shot,{"inventory"}).get("state") == "sent":
-                self.inventory_opened = False
                 for _ in range(5):
                     if self.stop.wait(.09):
                         return None
                     _, current = self.capture()
+                    if current is None:
+                        continue
                     if self.safe_field(current):
+                        self.inventory_opened = self.refresh_bag = False
                         return frame
-                return frame
+                    if not detect_ui_headers(current).visible_panels and bot.is_active_ingame_hud_bgr(current):
+                        self.inventory_opened = False
+                if not self.inventory_opened:
+                    self.refresh_bag = False
+                    return frame
         return None
 
     def block_storage(self, reason):
@@ -236,7 +270,7 @@ class GameComputer:
     def send_click(self, before, box):
         self.until = time.monotonic()+8
         baseline = self.gear_reference
-        if baseline is None:
+        if baseline is None or self.refresh_bag:
             baseline = self.read_bag()
         if self.manual or self.inventory_opened:
             return {"ok":False,"reason":"bag_not_closed"}
@@ -260,19 +294,28 @@ class GameComputer:
         if not dest:
             return {"ok": False, "reason": "label_changed_or_unsafe"}
         def guarded(action, params):
-            if not self.ready() or (action=="click" and verify()!=dest):
+            if self.manual or not self.ready() or (action=="click" and verify()!=dest):
                 return {"ok": False}
             return bot.call_worker(action,params)
         bot._LAST_CURSOR_XY = None
         reply = bot.smooth_click(guarded,*dest)
         if not reply.get("ok") or reply.get("emergencyStopped"):
             return {"ok": False, "reason": "input_blocked"}
-        self.stop.wait(.85)
-        _, frame = self.capture()
-        gone = None if frame is None else locate_label(before,frame,box) is None
+        self.stop.wait(.65)
+        gone = None
+        frame = None
+        for _ in range(9):
+            if self.stop.wait(.16):
+                break
+            _, frame = self.capture()
+            if not self.safe_field(frame):
+                break
+            gone = locate_label(before,frame,box) is None
+            if gone:
+                break
         change = inventory_change(baseline,self.read_bag()) if self.safe_field(frame) else None
-        if change and change["gearUnchanged"] and change["free"] == 0:
-            self.begin_storage()
+        if change is None:
+            self.refresh_bag=True
         return {"ok":True,"clicked":True,"labelGone":gone,"inventory":change,
                 "newItemObserved":bool(gone and change and change["gearUnchanged"] and change["newCells"]>0)}
 
@@ -292,6 +335,10 @@ class GameComputer:
             return {"ok":False,"reason":"plain_or_magic_label"}
         try:
             result = self.send_click(frame, box)
+            change = result.get("inventory")
+            if change and change["gearUnchanged"]:
+                blocked = (category in ("rare","unique") and result["labelGone"] is False and change["newCells"]==0)
+                self.begin_storage(needs_equipment_space=blocked)
             log_event("session", "computer_click", target=target_id, category=category, rect=box, **result)
             return result
         finally:
@@ -300,17 +347,19 @@ class GameComputer:
     def deposit(self, before, col, row):
         from ui_header_detector import detect_ui_headers
         blocked = {"ok":False,"reason":"bag_or_stash_changed"}
-        if (self.storage != "deposit" or type(col)!=int or type(row)!=int or
+        if ((not self.manual and self.storage != "deposit") or type(col)!=int or type(row)!=int or
                 not 0<=col<12 or not 0<=row<5 or not same_gear(self.gear_reference,before)):
             return blocked
         x,y = 636+27*col,334+27*row
-        def check():
+        def check(hovered=False):
             shot, frame = self.capture()
             if (frame is None or detect_ui_headers(frame).visible_panels != {"inventory","stash"} or
-                    not same_gear(self.gear_reference,frame) or not bag_mask(frame)[row,col]):
+                    bag_mask(frame) is None or not bag_mask(frame)[row,col] or not personal_tab_selected(frame)):
+                return None
+            if not hovered and not same_gear(self.gear_reference,frame):
                 return None
             box = np.s_[y-10:y+10,x-10:x+10]
-            if cv2.absdiff(before[box],frame[box]).mean() > 12:
+            if not same_bag_item(before[box],frame[box]):
                 return None
             return shot
         shot = check()
@@ -319,7 +368,7 @@ class GameComputer:
         dest = bot.img_to_screen_xy(x,y,shot)
         if not self.ready() or bot.smooth_move_cursor(bot.call_worker,*dest,native=True) != dest:
             return blocked
-        again = check()
+        again = check(hovered=True)
         if not again or not bot.game_window_matches(shot) or not self.ready():
             return blocked
         reply = bot.call_worker("stash_deposit",dict(col=col,row=row,x=dest[0],y=dest[1]))
@@ -337,15 +386,20 @@ class GameComputer:
             self.gear_reference = current.copy()
         return {"ok":changed,"stored":changed,"free":int((~bag_mask(current)).sum())}
 
-    def begin_storage(self):
+    def begin_storage(self,needs_equipment_space=False):
         cells = bag_mask(self.gear_reference)
-        if cells is None or not cells.all():
+        self.space_needed=(2,4) if needs_equipment_space else (1,1)
+        if cells is None or bag_fits(cells,*self.space_needed):
             return
         self.origin = read_latest_zone_from_log(find_poe2_log_path())
+        if not self.origin:
+            return
+        self.in_camp=self.stash_opened=False
+        self.service_cards.clear()
         self.reset()
         self.storage = "open_stash" if town(self.origin) else "town_portal"
         self.next_service = self.failures = 0
-        log_event("session","bag_full",area=self.origin)
+        log_event("session","bag_full",area=self.origin,free=int((~cells).sum()),needed=self.space_needed)
 
     def storage_step(self, key):
         if (self.manual or not self.storage or self.stop.is_set() or not isinstance(key,str) or
@@ -354,7 +408,7 @@ class GameComputer:
         action,point = self.service_cards[key]
         self.service_cards.clear()
         result = self.storage_action(action,self.service_image,point)
-        self.next_service = time.monotonic()+.8
+        self.next_service = time.monotonic()+(2.5 if action in ("enter_portal","open_stash","camp_approach","camp_depart","return") else .8)
         if result.get("ok"):
             self.failures = 0
         log_event("session","storage",action=action,**result)
@@ -370,7 +424,7 @@ class GameComputer:
             return blocked
         panels = detect_ui_headers(frame).visible_panels
         zone = read_latest_zone_from_log(find_poe2_log_path())
-        if action in ("deposit","close_stash"):
+        if action in ("deposit","close_stash","stash_tab"):
             if self.storage!="deposit" or panels!={"inventory","stash"}:
                 return blocked
             if not same_gear(self.gear_reference,frame):
@@ -378,9 +432,11 @@ class GameComputer:
                 return blocked
             if not self.stash_opened or not town(zone) and not self.in_camp:
                 return blocked
+            if action=="stash_tab":
+                return {"ok":bool(self.choose_tab(shot,frame,panels).get("ok"))}
             if action=="deposit":
                 return self.deposit(before,*point)
-            if bag_mask(frame).all() or not close_point(frame,327,51):
+            if not bag_fits(bag_mask(frame),*self.space_needed) or not close_point(frame,327,51):
                 return blocked
             reply=self.panel_action("close_stash",327,51,frame,shot,panels)
             if reply.get("state")!="sent":
@@ -394,6 +450,11 @@ class GameComputer:
                 return blocked
             return {"ok":self.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
         if panels or action!=self.storage or not self.safe_field(frame):
+            return blocked
+        if action in ("camp_approach","camp_depart") and self.in_camp:
+            if self.camp_step(shot,frame,zone,action).get("ok"):
+                self.storage="open_stash" if action=="camp_approach" else "return"
+                return {"ok":True}
             return blocked
         if action=="town_portal" and not town(zone):
             if bot.call_worker("game_panel",{"panel":"town_portal"}).get("ok"):
@@ -429,7 +490,7 @@ class GameComputer:
         panels=detect_ui_headers(frame).visible_panels
         if self.storage=="enter_portal" and (town(zone) or marsh_camp(frame,zone)):
             self.in_camp=marsh_camp(frame,zone)
-            self.storage="open_stash"
+            self.storage="camp_approach" if self.in_camp else "open_stash"
         if self.storage=="open_stash" and self.stash_opened and panels=={"inventory","stash"}:
             self.storage="deposit"
         self.service_cards.clear()
@@ -444,19 +505,30 @@ class GameComputer:
                 self.block_storage("보관함의 장착품 대조가 일치하지 않습니다.")
                 return None
             cells=bag_mask(frame)
-            for row,col in zip(*np.where(cells)):
-                offer("deposit",(int(col),int(row)))
-            if not cells.all():
+            if not personal_tab_selected(frame):
+                offer("stash_tab",None)
+            elif bag_fits(cells,*self.space_needed):
                 offer("close_stash",None)
+            else:
+                for row,col in zip(*np.where(cells)):
+                    offer("deposit",(int(col),int(row)))
         elif self.storage=="return" and panels=={"inventory"}:
             offer("close_bag",None)
         elif not panels and self.safe_field(frame):
             if self.storage=="returning" and zone==self.origin and not marsh_camp(frame,zone):
-                self.storage=None
-                log_event("session","hunting_resumed",area=zone)
+                if not self.in_camp or not service_label(frame,"return",zone):
+                    self.storage=None
+                    self.review_until=now+2
+                    self.next_scan=0
+                    self.refresh_bag=True
+                    log_event("session","hunting_resumed",area=zone)
                 return None
-            if self.storage=="town_portal":
-                offer("town_portal",None)
+            if self.storage=="return" and self.in_camp:
+                anchor=service_label(frame,"open_stash",zone)
+                if anchor and 314<anchor[0]<435:
+                    self.storage="camp_depart"
+            if self.storage in ("town_portal","camp_approach","camp_depart"):
+                offer(self.storage,None)
             else:
                 label=service_label(frame,self.storage,self.origin)
                 if label:
@@ -464,8 +536,8 @@ class GameComputer:
         if not choices:
             self.next_service=now+2
             return None
-        return [{"text":"가방이 가득 찼습니다. 최신 화면과 다음 목록만 보고 computer_storage로 한 번에 한 동작을 선택하세요. "
-                        "마을 포털 → 개인 보관함 → 하단 가방에서 일반 개인 탭에만 보관 → 장착 확인 뒤 닫기 → 원래 사냥터 포털 순서입니다. "
+        return [{"text":"가방에 연속 공간이 부족합니다. 최신 화면과 목록에서 computer_storage로 한 번에 한 동작을 선택하세요. "
+                         "마을 포털, 캠프 이동(camp_approach), 개인 보관함, 창고 탭(stash_tab), 가방 장비 보관, 장착 확인 뒤 닫기, 포털 이동(camp_depart), 복귀 순서입니다. "
                         "번호는 0부터 세는 (열,행)입니다. 판매 탭, 길드, 퀘스트 물품과 주문서는 피하세요. "
                         "현재 가능한 동작 중 적절한 target_id 하나를 고르세요. "+" / ".join(choices)}]
 
@@ -537,8 +609,12 @@ class GameComputer:
         from ui_header_detector import detect_ui_headers
         if type(x) != int or type(y) != int or not (8<x<frame.shape[1]-8 and 24<y<frame.shape[0]-12):
             return {"error":"패널 좌표를 확인하세요."}
-        if action=="close_stash":
-            if (self.storage!="deposit" or panels!={"inventory","stash"} or
+        if action=="view_tab":
+            if (panels!={"inventory","stash"} or not self.manual or not same_gear(self.gear_reference,frame)
+                    or not 32<=x<=304 or not 69<=y<=76):
+                return {"error":"보관함 위쪽 탭만 볼 수 있습니다."}
+        elif action=="close_stash":
+            if ((not self.manual and self.storage!="deposit") or panels!={"inventory","stash"} or
                     not same_gear(self.gear_reference,frame) or not close_point(frame,x,y)):
                 return {"error":"장착 상태를 확인할 수 없습니다."}
         elif action == "close_panel":
@@ -562,10 +638,14 @@ class GameComputer:
                 return {"ok":False}
             if name == "click":
                 _, fresh = self.capture()
-                if (fresh is None or not bot.game_window_matches(shot)
-                        or detect_ui_headers(fresh).visible_panels != panels):
+                if fresh is None or not bot.game_window_matches(shot):
                     return {"ok":False}
-                if action == "close_stash" and not same_gear(self.gear_reference,fresh):
+                current = detect_ui_headers(fresh).visible_panels
+                if current != panels:
+                    if (action!="view_tab" or current!={"inventory"} or not close_point(fresh,327,51)
+                            or not same_label(frame,fresh,(35,67,265,12))):
+                        return {"ok":False}
+                if action in ("close_stash","view_tab") and not same_gear(self.gear_reference,fresh):
                     return {"ok":False}
                 if action in ("close_panel","close_stash") and not close_point(fresh,x,y):
                     return {"ok":False}
@@ -601,6 +681,7 @@ class GameComputer:
             flag.unlink(missing_ok=True)
             if self.manual:
                 self.review_until = time.monotonic()+1.35
+                self.refresh_bag = True
                 self.next_scan = 0.
             self.manual = self.inventory_opened = False
             self.storage = None
@@ -636,6 +717,22 @@ class GameComputer:
         in_town = town(zone)
         from ui_header_detector import detect_ui_headers
         panels = detect_ui_headers(frame).visible_panels
+        if action in ("store_cell","close_stash"):
+            if (panels!={"inventory","stash"} or not same_gear(self.gear_reference,frame)
+                    or not (in_town or zone=="모래에 휩쓸린 습지")):
+                return {"error":"보관함과 소지품, 장착품 대조가 필요합니다."}
+            if action=="store_cell":
+                if type(x)!=int or type(y)!=int or not 622<=x<946 or not 320<=y<455:
+                    return {"error":"소지품 하단 칸만 허용됩니다."}
+                result=self.deposit(frame,(x-622)//27,(y-320)//27)
+                log_event("session","manual_deposit",**result)
+                return result if result["ok"] else {"error":"개인 창고로 이동을 확인할 수 없습니다."}
+            return self.panel_action(action,327,51,frame,shot,panels)
+        if action == "stash_tab":
+            if self.gear_reference is None and panels=={"inventory","stash"}:
+                self.gear_reference=frame.copy()
+            reply=self.choose_tab(shot,frame,panels)
+            return {"state":"sent"} if reply.get("ok") else {"error":"개인 창고 탭을 확인할 수 없습니다."}
         if action == "bag_hover":
             cells = bag_mask(frame)
             if (panels!={"inventory"} or cells is None or type(x)!=int or type(y)!=int or
@@ -649,6 +746,12 @@ class GameComputer:
             dest = bot.img_to_screen_xy(x,y,shot)
             return {"state":"sent"} if bot.smooth_move_cursor(hover,*dest)==dest else {"error":"마우스 이동이 차단됐습니다."}
         if action == "bag_status":
+            if "inventory" in panels and self.ready() and close_point(frame,327,51):
+                bot.smooth_move_cursor(bot.call_worker,*bot.img_to_screen_xy(480,268,shot),native=True)
+                self.stop.wait(.18)
+                shot,frame=self.capture()
+                if frame is None or detect_ui_headers(frame).visible_panels!={"inventory","stash"}:
+                    return {"error":"보관함이 바뀌었습니다."}
             cells = bag_mask(frame)
             if cells is None or "inventory" not in panels:
                 return {"error":"소지품 패널을 확인할 수 없습니다."}
@@ -657,6 +760,8 @@ class GameComputer:
                 self.gear_reference = frame.copy()
             else:
                 unchanged = bool(same_gear(self.gear_reference,frame))
+                if unchanged:
+                    self.gear_reference=frame.copy()
             return {"free":int((~cells).sum()),"gearUnchanged":unchanged}
         if panels or action in ("close_panel","filter_click","passive_hover","passive_select","passive_apply","tree_zoom"):
             return self.panel_action(action,x,y,frame,shot,panels)
@@ -664,7 +769,9 @@ class GameComputer:
         self.hover = None
         if not self.safe_field(frame) and not (in_town and not bot.detect_any_ui_panel_open_bgr(frame)):
             return {"error":"적 또는 열린 패널이 있어 입력을 보류했습니다."}
-        if action in ("town_portal","inventory","passives","options"):
+        if action in ("camp_approach","camp_depart"):
+            reply = self.camp_step(shot,frame,zone,action)
+        elif action in ("town_portal","inventory","passives","options"):
             if action=="town_portal" and in_town:
                 return {"state":"in_town","zone":zone}
             if action in ("passives","options") and not (in_town or marsh_camp(frame,zone)):
@@ -672,16 +779,72 @@ class GameComputer:
             reply = bot.call_worker("game_panel", {"panel":action})
             self.passive_open = bool(reply.get("ok") and action == "passives")
         else:
-            if (action=="open_stash" and not in_town) or type(x)!=int or type(y)!=int:
+            if type(x)!=int or type(y)!=int:
                 return {"error":"지역 또는 좌표를 확인하세요."}
+            if action=="open_stash":
+                from .panels import service_label
+                label = service_label(frame,action,zone)
+                if (not in_town and zone!="모래에 휩쓸린 습지") or not label or abs(label[0]-x)>4 or abs(label[1]-y)>3:
+                    return {"error":"개인 보관함을 확인할 수 없습니다."}
             reply = self.click_label(shot,frame,x,y)
+            if action=="open_stash" and reply.get("ok"):
+                self.stash_opened = True
+                self.in_camp = not in_town
         log_event("session","panel_control",action=action,accepted=bool(reply.get("ok")))
         return {"state":"sent","zone":zone} if reply.get("ok") else {"error":"입력이 차단됐습니다."}
+
+    def choose_tab(self, shot, frame, panels):
+        from ui_header_detector import detect_ui_headers
+        from .panels import storage_tab
+        if panels!={"stash","inventory"} or not same_gear(self.gear_reference,frame):
+            return {"ok":False}
+        tab=storage_tab(frame)
+        if not tab:
+            return {"ok":False}
+        def guarded(name,params):
+            if not self.ready() or not bot.game_window_matches(shot):
+                return {"ok":False}
+            if name=="click":
+                _, fresh = self.capture()
+                if (fresh is None or detect_ui_headers(fresh).visible_panels!=panels or
+                        not same_gear(self.gear_reference,fresh) or storage_tab(fresh)!=tab):
+                    return {"ok":False}
+            return bot.call_worker(name,params)
+        return bot.smooth_click(guarded,*bot.img_to_screen_xy(*tab,shot),native=True)
+
+    def camp_step(self, shot, frame, zone, action):
+        from .panels import service_label
+        leaving=action=="camp_depart"
+        x,y = (748,310) if leaving else (208,204)
+        if zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
+            return {"ok":False}
+        anchor=service_label(frame,"open_stash",zone) if leaving else None
+        if leaving and (not anchor or not 314<anchor[0]<435 or not 166<anchor[1]<258):
+            return {"ok":False}
+        def clear(f):
+            if not self.safe_field(f):
+                return False
+            known = same_label(frame,f,(anchor[0]-14,anchor[1]-6,28,13)) if leaving else marsh_camp(f,zone)
+            return (known and not bot.ground_label_at(f,(x,y))
+                    and not bot.build_interaction_zones_bgr(f).forbidden[y,x])
+        if not clear(frame):
+            return {"ok":False}
+        def guarded(name,params):
+            if not self.ready() or not bot.game_window_matches(shot):
+                return {"ok":False}
+            if name=="click" and not clear(self.capture()[1]):
+                return {"ok":False}
+            return bot.call_worker(name,params)
+        return bot.smooth_click(guarded,*bot.img_to_screen_xy(x,y,shot),native=True)
 
     def click_label(self,shot,frame,x,y):
         h,w = frame.shape[:2]
         if not .15*w<x<.82*w or not .14*h<y<.72*h:
-            return {"ok":False,"error":"게임 조작 영역 바깥입니다."}
+            from .panels import service_label
+            zone=read_latest_zone_from_log(find_poe2_log_path())
+            verified=service_label(frame,"return",zone) if zone else None
+            if not verified or abs(verified[0]-x)>5 or abs(verified[1]-y)>4:
+                return {"ok":False,"error":"게임 조작 영역 바깥입니다."}
         roi = frame[y-9:y+10,x-27:x+28]
         if roi.mean()>108 or roi.std()<18:
             return {"ok":False,"error":"이름표 확인 실패"}

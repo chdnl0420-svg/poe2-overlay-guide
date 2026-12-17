@@ -275,6 +275,7 @@ def test_checked_transfer_and_close_revalidate_inventory(monkeypatch,tmp_path):
     monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui_header_detector.UiHeaderState({"inventory","stash"}))
     app=computer.GameComputer(tmp_path,threading.Event())
     app.storage="deposit"
+    monkeypatch.setattr(computer,"personal_tab_selected",lambda f:True)
     app.ready=lambda:True
     app.stop.wait=lambda t:False
     before=np.zeros((576,960,3),np.uint8)
@@ -382,3 +383,262 @@ def test_movement_avoids_clicking_loot_text_mid_step():
     frame=drop_test_frame("NORMAL",(183,183,183),(10,10,10))
     assert computer.bot.ground_label_at(frame,(509,315))
     assert not computer.bot.ground_label_at(frame,(509,195))
+
+def test_windowed_passives_jpeg_handles_fractional_dpi():
+    import ui_header_detector as ui
+    from pathlib import Path
+    tpl=cv2.imread(str(Path(ui.__file__).parent/"data/ui_templates/header_passive.png"))
+    for x,y in ((1091,58),(1094,61)):
+        frame=np.zeros((1550,2582,3),np.uint8)
+        frame[11:44,10:-10]=240
+        frame[y:y+tpl.shape[0],x:x+tpl.shape[1]]=tpl
+        small=cv2.resize(frame,(960,576),interpolation=cv2.INTER_LINEAR)
+        jpg=cv2.imdecode(cv2.imencode(".jpg",small,[cv2.IMWRITE_JPEG_QUALITY,90])[1],1)
+        assert ui.detect_ui_headers(jpg).visible_panels=={"passive"}
+
+
+def test_fragmented_inventory_needs_room_for_unstackable_drops():
+    from play_runtime.panels import bag_fits
+    cells=np.zeros((5,12),dtype=bool)
+    cells[:3,:]=True
+    cells[0,1]=False
+    cells[3,0:2]=True
+    cells[4,0]=True
+    assert (~cells).sum()==22
+    assert bag_fits(cells,1,1) and not bag_fits(cells,1,3)
+    cells[:3,-2:]=False
+    assert bag_fits(cells,1,3) and bag_fits(cells,2,4)
+    assert not bag_fits(np.ones_like(cells),1,1)
+
+def test_stash_approach_requires_the_camp_portal_and_waypoint(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import state
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    frame=np.full((576,960,3),118,np.uint8)
+    app.capture=lambda:({},frame)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    worker=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    assert "camp_approach" in computer.PANEL_ACTIONS
+    assert "error" in app.control("camp_approach")
+    worker.assert_not_called()
+
+def test_stash_opens_only_at_the_checked_personal_label(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    from play_runtime import state, panels
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    app.safe_field=lambda frame:True
+    app.capture=lambda:({},np.zeros((576,960,3),np.uint8))
+    app.click_label=Mock(return_value={"ok":True})
+    monkeypatch.setattr(panels,"service_label",lambda *a:(164,126))
+    assert "error" in app.control("open_stash",164,100)
+    assert app.control("open_stash",164,126)["state"]=="sent"
+    assert app.stash_opened
+    app.click_label.assert_called_once()
+
+def test_storage_tab_requires_both_panels_and_the_exact_name(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    import ui_header_detector
+    frame=np.full((576,960,3),125,np.uint8)
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.capture=lambda:({},frame)
+    app.ready=lambda:True
+    mock=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",mock)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    for panels in ({"inventory"},{"stash"},{"inventory","stash"}):
+        monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui_header_detector.UiHeaderState(panels))
+        assert "stash_tab" in computer.PANEL_ACTIONS
+        assert "error" in app.control("stash_tab",379,203)
+    mock.assert_not_called()
+
+def test_hovered_or_priced_tab_is_not_a_deposit_target(tmp_path,monkeypatch):
+    from play_runtime import panels
+    f=np.zeros((576,960,3),np.uint8)
+    f[201:206,450:466,1]=112
+    monkeypatch.setattr(panels,"storage_tab",lambda a:(379,203))
+    assert not panels.personal_tab_selected(f)
+    f[202:205,350:354,2]=123
+    f[203,360:470,1]=100
+    f[200:207,450:466,1]=100
+    f[86:405:27,12:338]=35
+    assert panels.personal_tab_selected(f)
+    monkeypatch.setattr(panels,"storage_tab",lambda a:None)
+    assert not panels.personal_tab_selected(f)
+
+
+def test_storage_panel_actions_cannot_touch_equipment_or_merchant(tmp_path,monkeypatch):
+    import ui_header_detector
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    frame=np.zeros((576,960,3),np.uint8)
+    app.capture=lambda:({},frame)
+    app.gear_reference=frame.copy()
+    app.deposit=Mock()
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    for panels in ({"inventory"},{"stash"},{"inventory","stash"}):
+        monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui_header_detector.UiHeaderState(panels))
+        assert "store_cell" in computer.PANEL_ACTIONS
+        for x,y in ((715,286),(669,162),(840,161),(932,120),(361,200),(907,318),(990,360)):
+            assert "error" in app.control("store_cell",x,y)
+    app.deposit.assert_not_called()
+
+def test_stash_hover_changes_highlight_but_must_keep_the_same_item():
+    from play_runtime.panels import same_bag_item
+    rng=np.random.default_rng(5)
+    first=np.zeros((20,20,3),np.uint8)
+    first[::2,::2]=rng.integers(60,190,(10,10,3),dtype=np.uint8)
+    second=first.copy()
+    first[:,:,2]+=40
+    second[:,:,1]+=30
+    assert same_bag_item(first,second)
+    assert not same_bag_item(first,np.roll(second,1,axis=1))
+    assert not same_bag_item(first,np.zeros_like(first))
+
+def test_check_tab_is_limited_to_the_header_strip(monkeypatch,tmp_path):
+    import ui_header_detector
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    frame=np.zeros((576,960,3),np.uint8)
+    app.gear_reference=frame
+    app.capture=lambda:({},frame)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"습지")
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui_header_detector.UiHeaderState({"stash","inventory"}))
+    mock=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",mock)
+    assert "view_tab" in computer.PANEL_ACTIONS
+    for x,y in ((220,102),(350,70),(640,72),(31,56)):
+        assert "error" in app.control("view_tab",x,y)
+    mock.assert_not_called()
+
+def test_departure_cannot_run_without_a_visible_stash(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    from play_runtime import state
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    frame=np.full((576,960,3),120,np.uint8)
+    app.capture=lambda:({},frame)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    worker=Mock()
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    assert "camp_depart" in computer.PANEL_ACTIONS
+    assert "error" in app.control("camp_depart")
+    worker.assert_not_called()
+
+def test_portal_requires_a_ring_and_matching_destination():
+    from play_runtime.panels import read_portal
+    from unittest.mock import Mock
+    ocr=Mock()
+    ocr.recognize_bgr.return_value=[{"text":"모래에 휩쓸린 습지"}]
+    frame=np.zeros((576,960,3),np.uint8)
+    assert read_portal(frame,"return","모래에 휩쓸린 습지",ocr) is None
+    cv2.ellipse(frame,(850,380),(50,53),0,0,360,(240,165,103),12)
+    assert read_portal(frame,"return","모래에 휩쓸린 습지",ocr)
+    assert not read_portal(frame,"return","다른 지역",ocr)
+    assert not read_portal(frame,"enter_portal","모래에 휩쓸린 습지",ocr)
+    ocr.recognize_bgr.return_value=[{"text":"거점"}]
+    assert not read_portal(frame,"enter_portal","모래에 휩쓸린 습지",ocr)
+
+def test_unfinished_pick_needs_a_contiguous_space_and_keeps_click_and_pick_separate(tmp_path,monkeypatch):
+    from play_runtime import state
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"습지")
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.gear_reference=np.zeros((576,960,3),np.uint8)
+    app.gear_reference[320:401,622:946]=120
+    app.begin_storage()
+    assert not app.storage
+    app.begin_storage(needs_equipment_space=True)
+    assert app.storage=="town_portal" and app.busy()
+    assert app.space_needed==(2,4)
+
+
+def test_storage_only_offers_non_sale_tab_and_releases_hunt_after_return(tmp_path,monkeypatch):
+    from play_runtime import state
+    import ui_header_detector as ui
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.gear_reference=np.zeros((576,960,3),np.uint8)
+    app.gear_reference[320:401,622:946]=120
+    frame=app.gear_reference
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda p:"습지")
+    app.begin_storage(needs_equipment_space=True)
+    app.safe_field=lambda _:True
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory","stash"}))
+    app.storage="open_stash"
+    app.stash_opened=True
+    monkeypatch.setattr(computer,"personal_tab_selected",lambda f:False)
+    assert app.service_prompt(frame,10,"습지")
+    assert list(app.service_cards.values())==[("stash_tab",None)]
+    monkeypatch.setattr(computer,"personal_tab_selected",lambda f:True)
+    app.service_prompt(frame,24,"습지")
+    assert "close_stash" not in [a for a,p in app.service_cards.values()]
+    frame[320:455,622:689]=0
+    app.service_prompt(frame,37,"습지")
+    assert ("close_stash",None) in app.service_cards.values()
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    app.storage="returning"
+    app.service_prompt(frame,60,"습지")
+    assert not app.storage
+
+
+def test_ring_outlines_are_not_drop_labels():
+    frame=np.full((576,960,3),30,np.uint8)
+    for x in (277,306,366):
+        cv2.ellipse(frame,(x,262),(12,6),10,0,360,(165,154,154),1)
+    assert not computer.find_labels(frame)
+
+
+def test_clicking_x_is_not_enough_if_the_inventory_is_still_open(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    field=np.full((576,960,3),20,np.uint8)
+    inv=np.zeros_like(field)
+    app.safe_field=lambda f:f is field
+    app.ready=lambda:True
+    app.stop.wait=lambda _:False
+    app.panel_action=Mock(return_value={"state":"sent"})
+    app.capture=Mock(side_effect=[({},field)]+[({},inv)]*30)
+    monkeypatch.setattr(computer.bot,"call_worker",lambda *a:{"ok":True})
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"} if f is inv else set()))
+    monkeypatch.setattr(computer,"close_point",lambda *a:True)
+    assert app.read_bag() is None
+    assert app.inventory_opened
+    assert app.panel_action.call_count>=2
+
+def test_rejected_white_labels_do_not_keep_interrupting_hunting(tmp_path):
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=drop_test_frame("NORMAL",(185,185,185),(16,16,16))
+    key=next(iter(app.offer(frame,10)))
+    app.skip(11)
+    assert not app.offer(np.roll(frame,21,axis=1),14)
+    rare=drop_test_frame("rare",(0,255,255),(0,42,42))
+    assert app.offer(rare,18)
+    app.skip(19)
+    assert app.offer(rare,23)
+    app.skip(24)
+    assert app.offer(frame,90)
+    assert not app.pick(key,"rare",91)["ok"]
+
+
+def test_temporary_read_collision_retries_but_stale_status_still_rejected(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    path=Mock()
+    path.read_text.side_effect=[PermissionError("being replaced"),'{"running":true,"ts":11}']
+    assert computer.bot.read_json_safe(path)=={"running":True,"ts":11}
+    assert path.read_text.call_count==2
+    hb=tmp_path/"hb.json"
+    hb.write_text('{"running":true,"ts":11}')
+    ok,why=computer.bot.check_all_modules_ready({"auto_detect_monsters":True},now=15,overlay_heartbeat_file=hb)
+    assert not ok and why=="overlay_heartbeat_stale"

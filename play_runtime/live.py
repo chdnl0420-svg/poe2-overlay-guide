@@ -198,7 +198,7 @@ class Live(threading.Thread):
                     elif name == "computer_storage":
                         result = self.computer.storage_step(args.get("target_id"))
                     elif name == "skip_drop":
-                        self.computer.reset()
+                        self.computer.skip(time.monotonic())
                         log_event("session", "drop_skipped")
                     elif name == "reply" and isinstance(args.get("text"), str):
                         replied = True
