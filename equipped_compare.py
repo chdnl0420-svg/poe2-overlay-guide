@@ -978,3 +978,361 @@ class LiveStatusPill(QtWidgets.QWidget):
             self._last_pos = (tx, ty)
             if not move_window_physical(hwnd, tx, ty):
                 self.move(tx, ty)
+
+
+def is_cursor_in_item_hover_zone(
+    cursor_xy: Optional[Tuple[int, int]],
+    poe_rect: Optional[WindowRectInfo],
+) -> bool:
+    """커서가 POE2 우측 인벤토리·장착창 또는 좌측 보관함·상인창 영역 안인지 판별합니다 (전투 중앙 영역 제외)."""
+    if cursor_xy is None or poe_rect is None or poe_rect.is_minimized:
+        return False
+    if poe_rect.width < 300 or poe_rect.height < 250:
+        return False
+    cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
+    rel_x = (cx - int(poe_rect.left)) / float(poe_rect.width)
+    rel_y = (cy - int(poe_rect.top)) / float(poe_rect.height)
+    in_right_inv = (0.62 <= rel_x <= 0.99) and (0.08 <= rel_y <= 0.89)
+    in_left_stash = (0.01 <= rel_x <= 0.39) and (0.10 <= rel_y <= 0.89)
+    return in_right_inv or in_left_stash
+
+
+def compute_hover_popup_position(
+    cursor_xy: Tuple[int, int],
+    poe_rect: Optional[WindowRectInfo],
+    popup_size: Tuple[int, int] = (260, 128),
+) -> Tuple[int, int]:
+    """POE2 아이템 상세창(툴팁) 바로 옆에 바짝 붙도록 소형 팝업 물리 좌표를 계산합니다."""
+    cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
+    pw, ph = max(180, int(popup_size[0])), max(72, int(popup_size[1]))
+    if poe_rect is None or poe_rect.width < 300 or poe_rect.height < 250:
+        return cx + 24, max(8, cy - ph // 2)
+
+    left_lim = int(poe_rect.left) + 8
+    top_lim = int(poe_rect.top) + 8
+    right_lim = int(poe_rect.left) + int(poe_rect.width) - pw - 8
+    bottom_lim = int(poe_rect.top) + int(poe_rect.height) - ph - 8
+
+    rel_x = (cx - int(poe_rect.left)) / float(poe_rect.width)
+    # POE2 네이티브 아이템 상세창의 대략적 폭 (해상도 비례 약 16.5%)
+    native_tooltip_w = max(290, min(460, int(round(poe_rect.width * 0.168))))
+
+    if rel_x >= 0.50:
+        # 우측 인벤토리·장착창: POE2 상세창이 커서 왼쪽에 뜨므로 그 왼쪽 옆에 바짝 붙임
+        tx = cx - native_tooltip_w - pw - 8
+        if tx < left_lim:
+            tx = cx + 26
+    else:
+        # 좌측 보관함·상인창: POE2 상세창이 커서 오른쪽에 뜨므로 그 오른쪽 옆에 바짝 붙임
+        tx = cx + native_tooltip_w + 8
+        if tx > right_lim:
+            tx = cx - pw - 26
+
+    ty = cy - int(ph * 0.45)
+    tx = max(left_lim, min(right_lim, tx))
+    ty = max(top_lim, min(bottom_lim, ty))
+    return int(tx), int(ty)
+
+
+class HoverItemEvalPopup(QtWidgets.QWidget):
+    """인벤토리/장착창 호버 즉시 아이템 상세창 옆에 바짝 붙어 뜨는 초소형 핵심 평가 팝업 (클릭 통과)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._styled_hwnd: int = 0
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setMinimumWidth(220)
+        self.setMaximumWidth(272)
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.box = QtWidgets.QFrame(self)
+        lay = QtWidgets.QVBoxLayout(self.box)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(4)
+
+        self.lbl_badge = QtWidgets.QLabel("")
+        self.lbl_badge.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: #6EE7B7; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_badge)
+
+        self.lbl_title = QtWidgets.QLabel("")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; color: #F8FAFC; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_title)
+
+        self.lbl_core = QtWidgets.QLabel("")
+        self.lbl_core.setWordWrap(True)
+        self.lbl_core.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 10px; color: #CBD5E1; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_core)
+
+        self.lbl_auto_eq = QtWidgets.QLabel("")
+        self.lbl_auto_eq.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 10px; font-weight: bold; color: #7DD3FC; border: none; background: transparent;"
+        )
+        self.lbl_auto_eq.setVisible(False)
+        lay.addWidget(self.lbl_auto_eq)
+
+        self.lbl_hint = QtWidgets.QLabel("Ctrl+C → 시세 조회 창 열기")
+        self.lbl_hint.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 9px; color: #64748B; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_hint)
+
+        outer.addWidget(self.box)
+
+    def _apply_shell_style(self, bg_color: str, border_color: str, accent_color: str) -> None:
+        self.box.setStyleSheet(
+            f"QFrame {{ background-color: {bg_color}; border: 1.5px solid {border_color}; border-radius: 8px; }}"
+        )
+        self.lbl_badge.setStyleSheet(
+            f"font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: {accent_color}; border: none; background: transparent;"
+        )
+
+    def _place_and_show(self, cursor_xy: Tuple[int, int], poe_rect: Optional[WindowRectInfo]) -> None:
+        self.box.adjustSize()
+        self.adjustSize()
+        pw = min(272, max(220, self.width() or 256))
+        ph = max(78, self.height() or 110)
+        tx, ty = compute_hover_popup_position(cursor_xy, poe_rect, popup_size=(pw, ph))
+        if not self.isVisible():
+            self.show()
+        hwnd = int(self.winId())
+        if hwnd != self._styled_hwnd:
+            set_window_click_through(hwnd, True)
+            set_window_no_activate(hwnd)
+            set_exclude_from_capture(hwnd, True)
+            self._styled_hwnd = hwnd
+        if not move_window_physical(hwnd, tx, ty):
+            self.move(tx, ty)
+
+    def show_hover_eval(
+        self,
+        ev: ItemEvaluation,
+        comp: ComparisonResult,
+        cursor_xy: Tuple[int, int],
+        poe_rect: Optional[WindowRectInfo],
+        auto_registered: bool = False,
+        is_already_equipped: bool = False,
+    ) -> None:
+        verdict = decide_item_action(ev, comp)
+        if is_already_equipped:
+            self._apply_shell_style("rgba(10, 26, 20, 232)", "#34D399", "#6EE7B7")
+            self.lbl_badge.setText("✅ 현재 장착 중인 장비")
+        else:
+            self._apply_shell_style(verdict.bg_color, verdict.border_color, verdict.accent_color)
+            self.lbl_badge.setText(verdict.badge_text)
+        self.lbl_title.setText(f"[{ev.slot_label_ko}] {ev.name} · {ev.grade}({ev.score}점)")
+
+        core_parts: List[str] = []
+        if comp.status == "upgrade":
+            core_parts.append(f"기존 대비 +{comp.delta}점")
+        elif comp.status == "keep" and comp.equipped_score is not None:
+            core_parts.append(f"기존 대비 {comp.delta:+d}점")
+        top_mods = ", ".join(m.label for m in ev.matched_mods[:3])
+        if top_mods:
+            core_parts.append(top_mods)
+        if ev.req_level_warning:
+            core_parts.append(f"⚠ {ev.req_level_warning}")
+        self.lbl_core.setText(" · ".join(core_parts) if core_parts else (verdict.reason or "핵심 유효 옵션 없음"))
+
+        if auto_registered:
+            self.lbl_auto_eq.setText("✅ 장착 칸 감지 → 내 장비 자동 등록됨")
+            self.lbl_auto_eq.setVisible(True)
+        else:
+            self.lbl_auto_eq.setVisible(False)
+
+        self._place_and_show(cursor_xy, poe_rect)
+
+    def show_hover_gem(
+        self,
+        gem_res: Dict[str, Any],
+        cursor_xy: Tuple[int, int],
+        poe_rect: Optional[WindowRectInfo],
+    ) -> None:
+        self._apply_shell_style("rgba(10, 22, 34, 232)", "#38BDF8", "#7DD3FC")
+        cat = str(gem_res.get("gem_category", "젬"))
+        gname = str(gem_res.get("gem_name", "젬"))
+        self.lbl_badge.setText(str(gem_res.get("verdict_badge", "💎 젬 가이드")))
+        self.lbl_title.setText(f"[{cat}] {gname}")
+        where = str(gem_res.get("where_to_socket") or "").strip()
+        recs = ", ".join(list(gem_res.get("recommended_supports") or [])[:3])
+        core = f"위치: {where}" if where else ""
+        if recs:
+            core = f"{core} · 추천: {recs}" if core else f"추천: {recs}"
+        self.lbl_core.setText(core or "Ctrl+C로 거래소 시세 확인")
+        self.lbl_auto_eq.setVisible(False)
+        self._place_and_show(cursor_xy, poe_rect)
+
+
+class ItemPriceCheckWindow(QtWidgets.QWidget):
+    """Ctrl+C 전용 별도 거래소 시세 조회 창 (호버 평가 팝업과 완전 분리)."""
+
+    open_trade_requested = QtCore.Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._current_trade_url: str = ""
+        self._styled_hwnd: int = 0
+        self.setWindowTitle("💰 POE2 시세 조회")
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setMinimumWidth(310)
+        self.setMaximumWidth(390)
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.box = QtWidgets.QFrame(self)
+        self.box.setStyleSheet(
+            "QFrame { background-color: rgba(11, 18, 30, 240); border: 1.8px solid #E0B05C; border-radius: 10px; }"
+        )
+        lay = QtWidgets.QVBoxLayout(self.box)
+        lay.setContentsMargins(13, 10, 13, 10)
+        lay.setSpacing(6)
+
+        hdr = QtWidgets.QHBoxLayout()
+        hdr.setSpacing(6)
+        self.lbl_header = QtWidgets.QLabel("💰 거래소 시세 조회 (Ctrl+C)")
+        self.lbl_header.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: #FCD34D; border: none; background: transparent;"
+        )
+        hdr.addWidget(self.lbl_header, 1)
+
+        self.btn_close = QtWidgets.QPushButton("×")
+        self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,14); color: #CBD5E1; border: 1px solid rgba(255,255,255,30); "
+            "border-radius: 5px; font-size: 13px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(248,113,113,130); color: #FFFFFF; }"
+        )
+        self.btn_close.clicked.connect(self.hide)
+        hdr.addWidget(self.btn_close)
+        lay.addLayout(hdr)
+
+        self.lbl_item = QtWidgets.QLabel("")
+        self.lbl_item.setWordWrap(True)
+        self.lbl_item.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 12px; font-weight: bold; color: #F8FAFC; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_item)
+
+        self.lbl_meta = QtWidgets.QLabel("")
+        self.lbl_meta.setWordWrap(True)
+        self.lbl_meta.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 10px; color: #94A3B8; border: none; background: transparent;"
+        )
+        lay.addWidget(self.lbl_meta)
+
+        self.lbl_price = QtWidgets.QLabel("")
+        self.lbl_price.setWordWrap(True)
+        self.lbl_price.setStyleSheet(
+            "font-family: 'Malgun Gothic'; font-size: 13px; font-weight: bold; color: #FDE68A; "
+            "background-color: rgba(24, 34, 52, 200); border: 1px solid #334155; border-radius: 6px; padding: 7px 9px;"
+        )
+        lay.addWidget(self.lbl_price)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.btn_open_trade = QtWidgets.QPushButton("🌐 카카오 거래소 열기")
+        self.btn_open_trade.setFixedHeight(28)
+        self.btn_open_trade.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_open_trade.setStyleSheet(
+            "QPushButton { background-color: #2B2412; color: #FDE68A; border: 1px solid #C99846; "
+            "border-radius: 6px; padding: 0 10px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #3F3319; color: #FFFFFF; }"
+        )
+        self.btn_open_trade.clicked.connect(self._on_open_trade)
+        self.btn_open_trade.setVisible(False)
+        btn_row.addWidget(self.btn_open_trade, 1)
+
+        btn_dismiss = QtWidgets.QPushButton("닫기")
+        btn_dismiss.setFixedHeight(28)
+        btn_dismiss.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        btn_dismiss.setStyleSheet(
+            "QPushButton { background-color: #1E293B; color: #CBD5E1; border: 1px solid #475569; "
+            "border-radius: 6px; padding: 0 12px; font-family: 'Malgun Gothic'; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { border-color: #94A3B8; color: #FFFFFF; }"
+        )
+        btn_dismiss.clicked.connect(self.hide)
+        btn_row.addWidget(btn_dismiss)
+        lay.addLayout(btn_row)
+
+        outer.addWidget(self.box)
+
+        self._auto_hide_timer = QtCore.QTimer(self)
+        self._auto_hide_timer.setSingleShot(True)
+        self._auto_hide_timer.timeout.connect(self.hide)
+
+    def _on_open_trade(self) -> None:
+        if self._current_trade_url:
+            self.open_trade_requested.emit(self._current_trade_url)
+
+    def show_loading(
+        self,
+        item_name: str,
+        meta_text: str,
+        poe_rect: Optional[WindowRectInfo],
+        cursor_xy: Optional[Tuple[int, int]] = None,
+        status_text: str = "⏳ 거래소 시세 조회 중...",
+    ) -> None:
+        self._current_trade_url = ""
+        self.lbl_item.setText(item_name or "아이템")
+        self.lbl_meta.setText(meta_text or "")
+        self.lbl_meta.setVisible(bool(meta_text))
+        self.lbl_price.setText(status_text)
+        self.btn_open_trade.setVisible(False)
+        self.box.adjustSize()
+        self.adjustSize()
+
+        pw = max(310, self.width() or 340)
+        ph = max(120, self.height() or 150)
+        if poe_rect is not None and poe_rect.width >= 300 and poe_rect.height >= 250:
+            tx = int(poe_rect.left) + int(poe_rect.width) - pw - 24
+            ty = int(poe_rect.top) + 64
+        elif cursor_xy is not None:
+            tx = max(16, int(cursor_xy[0]) - pw - 20)
+            ty = max(16, int(cursor_xy[1]) - ph // 2)
+        else:
+            tx, ty = 80, 80
+
+        if not self.isVisible():
+            self.show()
+        hwnd = int(self.winId())
+        if hwnd != self._styled_hwnd:
+            set_window_no_activate(hwnd)
+            set_exclude_from_capture(hwnd, True)
+            self._styled_hwnd = hwnd
+        if not move_window_physical(hwnd, tx, ty):
+            self.move(tx, ty)
+        self._auto_hide_timer.start(18000)
+
+    def update_quote(self, quote: Optional[Any], price_text: str) -> None:
+        trade_url = str(getattr(quote, "trade_url", "") or "").strip() if quote is not None else ""
+        self._current_trade_url = trade_url
+        self.lbl_price.setText(price_text or "거래소 매물 없음 — 공식 거래소 버튼으로 확인")
+        self.btn_open_trade.setVisible(bool(trade_url))
+        self.box.adjustSize()
+        self.adjustSize()
+        self._auto_hide_timer.start(18000)
+

@@ -18,11 +18,14 @@ import build_importer
 from clipboard_eval import ItemClipboardEvaluator, ItemEvaluation
 from data_loader import GuideDataStore, load_user_state, save_user_state
 from equipped_compare import (
+    HoverItemEvalPopup,
+    ItemPriceCheckWindow,
     LiveStatusPill,
     TutorialGuideBanner,
     UpgradeToastBanner,
     compare_with_equipped,
     is_cursor_in_equipped_slot_area,
+    is_cursor_in_item_hover_zone,
     is_same_as_equipped,
     item_eval_to_equipped_record,
 )
@@ -807,6 +810,16 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.toast_banner = UpgradeToastBanner()
         self.toast_banner.register_equipped_requested.connect(self._on_toast_register_equipped)
         self.toast_banner.open_trade_requested.connect(self._open_trade_url)
+        self.hover_eval_popup = HoverItemEvalPopup()
+        self.price_check_window = ItemPriceCheckWindow()
+        self.price_check_window.open_trade_requested.connect(self._open_trade_url)
+        self._hover_still_xy: Optional[Tuple[int, int]] = None
+        self._hover_still_since: float = 0.0
+        self._hover_last_inspected_xy: Optional[Tuple[int, int]] = None
+        self._hover_anchor_xy: Optional[Tuple[int, int]] = None
+        self._hover_copy_pending_until: float = 0.0
+        self._hover_copy_anchor_xy: Optional[Tuple[int, int]] = None
+        self._hover_restore_clipboard_text: Optional[str] = None
         self.tutorial_banner = TutorialGuideBanner()
         self.status_pill = LiveStatusPill()
         self.map_sync_banner = MapSyncAlertBanner()
@@ -2090,6 +2103,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.clip_timer.timeout.connect(self._check_clipboard)
         self.clip_timer.start(250)
 
+        # 인벤토리/장착창/보관함 마우스 호버 자동 평가 & 이탈 즉시 닫힘 타이머 (60ms)
+        self.hover_timer = QtCore.QTimer(self)
+        self.hover_timer.timeout.connect(self._poll_hover_item_eval)
+        self.hover_timer.start(60)
+
         self.poe_timer = QtCore.QTimer(self)
         self.poe_timer.timeout.connect(self._poll_poe2_window)
         self.poe_timer.start(150)
@@ -2460,6 +2478,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             allowed.append(int(self.passive_canvas.quick_bar.winId()))
         if self.toast_banner.isVisible():
             allowed.append(int(self.toast_banner.winId()))
+        if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+            allowed.append(int(self.price_check_window.winId()))
         if self.tutorial_banner.isVisible():
             allowed.append(int(self.tutorial_banner.winId()))
         if self.passive_canvas.calibration_mode and self.passive_canvas.isVisible():
@@ -2484,6 +2504,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.npc_dialog_watcher.reset()
         if self.toast_banner.isVisible():
             self.toast_banner.hide()
+        if hasattr(self, "hover_eval_popup") and self.hover_eval_popup.isVisible():
+            self.hover_eval_popup.hide()
+        if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+            self.price_check_window.hide()
         if not keep_manual_preview and self.tutorial_banner.isVisible():
             self.tutorial_banner.hide()
         if self.passive_canvas.isVisible() and not self.passive_canvas.calibration_mode:
@@ -3779,6 +3803,228 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         except Exception:
             return 0
 
+    @staticmethod
+    def _send_silent_ctrl_c() -> None:
+        """POE2가 활성 창일 때 호버 중인 아이템 정보를 읽기 위해 조용히 Ctrl+C를 1회 전송합니다."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            VK_CONTROL = 0x11
+            VK_C = 0x43
+            KEYEVENTF_KEYUP = 0x0002
+            user32.keybd_event(VK_CONTROL, 0, 0, 0)
+            user32.keybd_event(VK_C, 0, 0, 0)
+            user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_any_mouse_or_modifier_pressed() -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            for vk in (0x01, 0x02, 0x10, 0x11, 0x12):  # LMB, RMB, Shift, Ctrl, Alt
+                if int(user32.GetAsyncKeyState(vk)) & 0x8000:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _poll_hover_item_eval(self) -> None:
+        """인벤토리/장착/보관함 호버 시 즉시 소형 평가 팝업을 띄우고, 커서를 치우면 즉시 닫습니다."""
+        if not self.guide_active or not self.show_item_toast or not self._clipboard_enabled:
+            if self.hover_eval_popup.isVisible():
+                self.hover_eval_popup.hide()
+                self._hover_anchor_xy = None
+            return
+        if not self._is_poe2_active_foreground() or self._last_poe_rect is None:
+            if self.hover_eval_popup.isVisible():
+                self.hover_eval_popup.hide()
+                self._hover_anchor_xy = None
+            self._hover_still_xy = None
+            return
+
+        cursor_xy = get_cursor_pos_physical()
+        if cursor_xy is None:
+            return
+        cx, cy = int(cursor_xy[0]), int(cursor_xy[1])
+
+        # 1) 호버 이탈 즉시 팝업 닫힘
+        if self.hover_eval_popup.isVisible() and self._hover_anchor_xy is not None:
+            ax, ay = self._hover_anchor_xy
+            if math.hypot(cx - ax, cy - ay) >= 28.0:
+                self.hover_eval_popup.hide()
+                self._hover_anchor_xy = None
+
+        # 2) 인벤토리/장착/보관함 영역 밖이거나 클릭·수정키 입력 중이면 자동 복사 안 함
+        if not is_cursor_in_item_hover_zone(cursor_xy, self._last_poe_rect):
+            self._hover_still_xy = None
+            self._hover_last_inspected_xy = None
+            return
+        if self._is_any_mouse_or_modifier_pressed():
+            self._hover_still_xy = None
+            return
+
+        now = time.monotonic()
+        if self._hover_still_xy is None:
+            self._hover_still_xy = (cx, cy)
+            self._hover_still_since = now
+            return
+
+        sx, sy = self._hover_still_xy
+        if math.hypot(cx - sx, cy - sy) > 5.0:
+            self._hover_still_xy = (cx, cy)
+            self._hover_still_since = now
+            return
+
+        if now - self._hover_still_since < 0.20:
+            return
+        if self._hover_last_inspected_xy is not None:
+            lx, ly = self._hover_last_inspected_xy
+            if math.hypot(cx - lx, cy - ly) < 18.0:
+                return
+
+        self._hover_last_inspected_xy = (cx, cy)
+        self._hover_copy_anchor_xy = (cx, cy)
+        self._hover_copy_pending_until = now + 0.45
+        try:
+            cur_cb = QtWidgets.QApplication.clipboard().text()
+            if cur_cb and not ItemClipboardEvaluator.is_poe_item_text(cur_cb) and not gem_guide.is_gem_clipboard(cur_cb):
+                self._hover_restore_clipboard_text = cur_cb
+            else:
+                self._hover_restore_clipboard_text = None
+        except Exception:
+            self._hover_restore_clipboard_text = None
+        self._send_silent_ctrl_c()
+        QtCore.QTimer.singleShot(55, self._check_clipboard)
+
+    def _handle_hover_item_text(self, text: str, cursor_xy: Optional[Tuple[int, int]] = None) -> None:
+        """호버 자동 복사된 아이템/젬 텍스트를 소형 팝업으로 표시하고, 장착 칸이면 자동 등록합니다 (시세 조회 X)."""
+        pos_xy = cursor_xy or get_cursor_pos_physical()
+        if pos_xy is None:
+            return
+
+        if gem_guide.is_gem_clipboard(text):
+            gem_res = gem_guide.evaluate_gem_clipboard(
+                text,
+                level=self.current_level,
+                guide_path=self.store.data_dir / "skill_gem_guide.json",
+            )
+            if gem_res and self.guide_active and self.show_item_toast:
+                self._hover_anchor_xy = pos_xy
+                self.hover_eval_popup.show_hover_gem(gem_res, pos_xy, self._last_poe_rect)
+            return
+
+        if not ItemClipboardEvaluator.is_poe_item_text(text):
+            return
+
+        active_stage = self.store.match_passive_stage(self.current_level)
+        stage_id = self.manual_stage_override or str(active_stage.get("id", ""))
+        ev: ItemEvaluation = self.evaluator.evaluate(
+            text,
+            current_level=self.current_level,
+            stage_id=stage_id,
+            checked_nodes=self.user_state.get("checked_nodes"),
+        )
+        if not ev.is_poe_item:
+            return
+
+        self._last_item_eval = ev
+        equipped_map = self.user_state.setdefault("equipped_items", {})
+        eq_rec = equipped_map.get(ev.slot_key)
+        already_eq = is_same_as_equipped(ev, eq_rec)
+        auto_registered = False
+        if (
+            self._is_poe2_active_foreground()
+            and ev.slot_key != "unknown"
+            and is_cursor_in_equipped_slot_area(pos_xy, self._last_poe_rect)
+        ):
+            if not already_eq:
+                equipped_map[ev.slot_key] = item_eval_to_equipped_record(ev)
+                eq_rec = equipped_map[ev.slot_key]
+                save_user_state(self.user_state)
+                self._refresh_equipped_list()
+                auto_registered = True
+            already_eq = True
+
+        comp = compare_with_equipped(ev, eq_rec)
+        self._render_comparison_card(comp)
+        if self.guide_active and self.show_item_toast:
+            self._hover_anchor_xy = pos_xy
+            self.hover_eval_popup.show_hover_eval(
+                ev=ev,
+                comp=comp,
+                cursor_xy=pos_xy,
+                poe_rect=self._last_poe_rect,
+                auto_registered=auto_registered,
+                is_already_equipped=already_eq,
+            )
+
+    def _handle_manual_ctrl_c_price_check(self, text: str) -> None:
+        """사용자가 직접 Ctrl+C를 눌렀을 때 별도 시세 전용 창(ItemPriceCheckWindow)을 열고 거래소 시세를 조회합니다."""
+        cursor_xy = get_cursor_pos_physical()
+        if gem_guide.is_gem_clipboard(text):
+            gem_res = gem_guide.evaluate_gem_clipboard(
+                text,
+                level=self.current_level,
+                guide_path=self.store.data_dir / "skill_gem_guide.json",
+            )
+            if gem_res:
+                gname = str(gem_res.get("gem_name", "젬"))
+                cat = str(gem_res.get("gem_category", "스킬 젬"))
+                glv = gem_res.get("gem_level")
+                meta = f"{cat}" + (f" · Lv.{glv}" if glv is not None else "")
+                if self.guide_active and self.show_item_toast:
+                    self.price_check_window.show_loading(
+                        item_name=gname,
+                        meta_text=meta,
+                        poe_rect=self._last_poe_rect,
+                        cursor_xy=cursor_xy,
+                    )
+                self._start_async_gem_price_lookup(text, gem_res)
+            return
+
+        if not ItemClipboardEvaluator.is_poe_item_text(text):
+            return
+
+        active_stage = self.store.match_passive_stage(self.current_level)
+        stage_id = self.manual_stage_override or str(active_stage.get("id", ""))
+        ev: ItemEvaluation = self.evaluator.evaluate(
+            text,
+            current_level=self.current_level,
+            stage_id=stage_id,
+            checked_nodes=self.user_state.get("checked_nodes"),
+        )
+        if not ev.is_poe_item:
+            return
+
+        self._last_item_eval = ev
+        from trade_price import is_non_tradeable_item
+
+        non_tradeable = is_non_tradeable_item(ev.rarity, ev.item_class)
+        ilvl_txt = f" · iLv.{ev.item_level}" if ev.item_level else ""
+        meta = f"{ev.rarity or '-'} · {ev.slot_label_ko}{ilvl_txt}"
+        if self.guide_active and self.show_item_toast:
+            self.price_check_window.show_loading(
+                item_name=ev.name,
+                meta_text=meta,
+                poe_rect=self._last_poe_rect,
+                cursor_xy=cursor_xy,
+                status_text="상점 판매·분해 또는 직접 착용 대상 (거래 비대상)" if non_tradeable else "⏳ 거래소 시세 조회 중...",
+            )
+        if non_tradeable:
+            self._price_req_seq += 1
+            self.lbl_price_summary.setText("상점 판매·분해 또는 직접 착용 대상")
+        else:
+            self._start_async_price_lookup(ev, raw_text=text)
+
     def _check_clipboard(self) -> None:
         if not self._clipboard_enabled:
             return
@@ -3791,18 +4037,26 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return
         self._last_clipboard_seq = seq
         self._last_clipboard_text = text
-        # 1순위: 스킬젬 · 보조젬 · 정신력젬 · 미가공 젬 먼저 판별!
-        if gem_guide.is_gem_clipboard(text):
-            gem_res = gem_guide.evaluate_gem_clipboard(
-                text,
-                level=self.current_level,
-                guide_path=self.store.data_dir / "skill_gem_guide.json",
-            )
-            if gem_res:
-                self._evaluate_and_display_gem(text, gem_res)
+
+        # 내부 호버 자동 복사 응답이면 소형 호버 팝업만 갱신 (시세 조회 X)
+        if time.monotonic() <= self._hover_copy_pending_until:
+            self._hover_copy_pending_until = 0.0
+            anchor = self._hover_copy_anchor_xy
+            self._handle_hover_item_text(text, cursor_xy=anchor)
+            if self._hover_restore_clipboard_text:
+                restore_txt = self._hover_restore_clipboard_text
+                self._hover_restore_clipboard_text = None
+                try:
+                    QtWidgets.QApplication.clipboard().setText(restore_txt)
+                    self._last_clipboard_text = restore_txt
+                    self._last_clipboard_seq = self._get_clipboard_sequence_number()
+                except Exception:
+                    pass
             return
-        if ItemClipboardEvaluator.is_poe_item_text(text):
-            self._evaluate_and_display_item(text, switch_page=False)
+
+        # 사용자가 직접 Ctrl+C를 눌렀을 때는 별도 시세 전용 창으로 조회!
+        if gem_guide.is_gem_clipboard(text) or ItemClipboardEvaluator.is_poe_item_text(text):
+            self._handle_manual_ctrl_c_price_check(text)
 
     def _evaluate_and_display_item(self, text: str, switch_page: bool = False) -> None:
         active_stage = self.store.match_passive_stage(self.current_level)
@@ -4037,6 +4291,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self.toast_banner.isVisible():
                 self.toast_banner.lbl_price.setVisible(False)
                 self.toast_banner.adjustSize()
+            if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+                self.price_check_window.update_quote(None, "거래소 매물 없음 — 공식 거래소 버튼으로 확인")
             return
 
         found = bool(getattr(quote, "found", False))
@@ -4052,12 +4308,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 self.lbl_price_summary.setText("거래소 매물 없음 — 공식 거래소 버튼으로 확인")
             if self.toast_banner.isVisible():
                 self.toast_banner.update_price_quote(quote, "")
+            if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+                self.price_check_window.update_quote(
+                    quote,
+                    "상점 판매·분해 또는 직접 착용 대상" if source == "거래 비대상" else "거래소 매물 없음 — 공식 거래소 버튼으로 확인",
+                )
             return
 
         src_tag = f" ({source})" if source else ""
         self.lbl_price_summary.setText(f"💰 거래소 시세: {summary}{src_tag}")
         if self.toast_banner.isVisible():
             self.toast_banner.update_price_quote(quote, f"💰 거래소 시세: {summary}")
+        if hasattr(self, "price_check_window") and self.price_check_window.isVisible():
+            self.price_check_window.update_quote(quote, f"💰 {summary}{src_tag}")
 
     def _open_trade_url(self, url: Any = None) -> None:
         # QPushButton.clicked는 bool을 넘기므로 str일 때만 인자 URL을 우선 사용합니다.
@@ -4459,6 +4722,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.tray_icon.hide()
         self.passive_canvas.close()
         self.toast_banner.close()
+        if hasattr(self, "hover_eval_popup"):
+            self.hover_eval_popup.close()
+        if hasattr(self, "price_check_window"):
+            self.price_check_window.close()
         self.tutorial_banner.close()
         self.status_pill.close()
         self.map_sync_banner.close()
@@ -4481,6 +4748,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.tray_icon.hide()
         self.passive_canvas.close()
         self.toast_banner.close()
+        if hasattr(self, "hover_eval_popup"):
+            self.hover_eval_popup.close()
+        if hasattr(self, "price_check_window"):
+            self.price_check_window.close()
         self.tutorial_banner.close()
         self.status_pill.close()
         self.map_sync_banner.close()

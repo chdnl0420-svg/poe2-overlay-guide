@@ -1,0 +1,228 @@
+"""v1.1.3: 인벤토리 호버 자동 소형 평가 팝업 · 장착 자동 등록 · 호버 이탈 즉시 닫힘 · Ctrl+C 시세 전용 창 TDD 테스트."""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from PySide6 import QtCore, QtWidgets
+
+from clipboard_eval import ItemEvaluation, MatchedMod
+from equipped_compare import compare_with_equipped
+from win_utils import WindowRectInfo
+
+
+SAMPLE_RING_TEXT = """아이템 종류: 반지
+아이템 희귀도: 희귀
+구울의 유지
+진주 반지
+--------
+요구 사항:
+레벨: 32
+--------
+아이템 레벨: 35
+--------
+시전 속도 7% 증가 (implicit)
+--------
+생명력 최대치 +94
+모든 원소 저항 +8%
+화염 저항 +14%
+마나 재생 속도 19% 증가
+"""
+
+
+def _make_poe_rect(hwnd: int = 1, w: int = 2560, h: int = 1440) -> WindowRectInfo:
+    return WindowRectInfo(
+        hwnd=hwnd,
+        title="Path of Exile 2",
+        class_name="POEWindowClass",
+        left=0,
+        top=0,
+        right=w,
+        bottom=h,
+        width=w,
+        height=h,
+        is_foreground=True,
+        is_minimized=False,
+    )
+
+
+class TestHoverItemPopupAndPriceWindow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_hover_zone_and_beside_tooltip_position(self) -> None:
+        """인벤토리/장착/보관함 호버 영역 판별 및 아이템 상세창 옆 바짝 붙는 좌표 계산 검증."""
+        from equipped_compare import (
+            compute_hover_popup_position,
+            is_cursor_in_item_hover_zone,
+        )
+
+        poe_rect = _make_poe_rect(hwnd=1)
+
+        # 1) 우측 인벤토리 & 장착 칸 -> 호버 허용
+        self.assertTrue(is_cursor_in_item_hover_zone((2100, 900), poe_rect))
+        self.assertTrue(is_cursor_in_item_hover_zone((2250, 410), poe_rect))
+        # 좌측 보관함/상인 -> 호버 허용
+        self.assertTrue(is_cursor_in_item_hover_zone((500, 600), poe_rect))
+        # 중앙 사냥터 영역 -> 호버 비활성 (전투 중 오작동 방지)
+        self.assertFalse(is_cursor_in_item_hover_zone((1280, 720), poe_rect))
+
+        # 2) 우측 인벤토리 커서 -> POE2 툴팁(커서 왼쪽) 바로 옆 왼쪽에 바짝 배치, 화면 밖으로 안 나감
+        px, py = compute_hover_popup_position((2100, 900), poe_rect, popup_size=(260, 130))
+        self.assertGreaterEqual(px, poe_rect.left + 8)
+        self.assertLessEqual(px + 260, 2100)
+        self.assertGreaterEqual(py, poe_rect.top + 8)
+        self.assertLessEqual(py + 130, poe_rect.top + poe_rect.height - 8)
+
+        # 3) 좌측 보관함 커서 -> POE2 툴팁(커서 오른쪽) 바로 옆 오른쪽에 바짝 배치
+        lx, ly = compute_hover_popup_position((400, 600), poe_rect, popup_size=(260, 130))
+        self.assertGreaterEqual(lx, 400)
+        self.assertLessEqual(lx + 260, poe_rect.left + poe_rect.width - 8)
+
+    def test_hover_eval_popup_is_compact_and_shows_core_info_only(self) -> None:
+        """HoverItemEvalPopup은 작은 폭(<=280px)으로 핵심 정보만 표시하고 클릭 통과·포커스 미탈취 속성을 가짐."""
+        from equipped_compare import HoverItemEvalPopup
+
+        popup = HoverItemEvalPopup()
+        try:
+            self.assertLessEqual(popup.maximumWidth(), 280)
+            self.assertTrue(bool(popup.windowFlags() & QtCore.Qt.WindowType.WindowTransparentForInput))
+
+            ev = ItemEvaluation(
+                is_poe_item=True,
+                slot_key="ring",
+                slot_label_ko="반지",
+                item_class="반지",
+                rarity="희귀",
+                name="구울의 유지 진주 반지",
+                item_level=35,
+                req_level=32,
+                score=78,
+                grade="A",
+                verdict="장착 추천",
+                matched_mods=[
+                    MatchedMod(label="최대 생명력", line="생명력 최대치 +94", weight=28),
+                    MatchedMod(label="모든 원소 저항", line="모든 원소 저항 +8%", weight=26),
+                ],
+            )
+            comp = compare_with_equipped(ev, None)
+            poe_rect = _make_poe_rect(hwnd=1)
+            popup.show_hover_eval(
+                ev=ev,
+                comp=comp,
+                cursor_xy=(2100, 900),
+                poe_rect=poe_rect,
+                auto_registered=True,
+            )
+            self._app.processEvents()
+            self.assertTrue(popup.isVisible())
+            self.assertLessEqual(popup.width(), 280)
+            all_text = " ".join(lbl.text() for lbl in popup.findChildren(QtWidgets.QLabel))
+            self.assertIn("구울의 유지", all_text)
+            self.assertIn("78점", all_text)
+            self.assertIn("자동 등록", all_text)
+            self.assertIn("Ctrl+C", all_text)
+        finally:
+            popup.close()
+            self._app.processEvents()
+
+    def test_price_check_window_displays_loading_and_quote(self) -> None:
+        """Ctrl+C 전용 ItemPriceCheckWindow가 조회 중 상태 -> 실거래소 시세 결과를 별도 창에 표시."""
+        from equipped_compare import ItemPriceCheckWindow
+
+        win = ItemPriceCheckWindow()
+        try:
+            poe_rect = _make_poe_rect(hwnd=1)
+            win.show_loading(
+                item_name="구울의 유지 진주 반지",
+                meta_text="희귀 · 반지 · iLv.35",
+                poe_rect=poe_rect,
+                cursor_xy=(2100, 900),
+            )
+            self._app.processEvents()
+            self.assertTrue(win.isVisible())
+            self.assertIn("조회 중", win.lbl_price.text())
+
+            class _FakeQuote:
+                found = True
+                summary = "최저 1 엑잘 · 중앙값 2 엑잘 (14건)"
+                source = "카카오 거래소"
+                trade_url = "https://poe2.kakaogames.com/trade/search/poe2/test"
+
+            win.update_quote(_FakeQuote(), "💰 최저 1 엑잘 · 중앙값 2 엑잘 (14건)")
+            self._app.processEvents()
+            self.assertIn("1 엑잘", win.lbl_price.text())
+            self.assertTrue(win.btn_open_trade.isVisible())
+        finally:
+            win.close()
+            self._app.processEvents()
+
+    def test_overlay_hover_auto_registers_equipped_closes_on_leave_and_ctrl_c_opens_price_only(self) -> None:
+        """호버 시 소형 팝업+장착 자동등록(시세조회 X), 호버 이탈 시 즉시 닫힘, 수동 Ctrl+C 시 시세 전용창만 열림."""
+        from overlay_ui import Poe2OverlayWindow
+
+        poe_rect = _make_poe_rect(hwnd=100)
+        saved_states = []
+        with (
+            patch("overlay_ui.load_user_state", return_value={"equipped_items": {}, "guide_active": True}),
+            patch("overlay_ui.save_user_state", side_effect=lambda s: saved_states.append(dict(s))),
+        ):
+            win = Poe2OverlayWindow()
+            try:
+                for _tattr in ("log_timer", "watcher_timer", "poe_timer", "hover_timer"):
+                    if hasattr(win, _tattr):
+                        getattr(win, _tattr).stop()
+                win.guide_active = True
+                win._last_poe_rect = poe_rect
+
+                # 1) 장착 슬롯 위 호버 평가 -> 소형 팝업 표시 + 장착 장비 자동 등록 + 시세 조회 호출 안 함!
+                with (
+                    patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                    patch("overlay_ui.get_cursor_pos_physical", return_value=(2260, 415)),
+                    patch.object(win, "_start_async_price_lookup") as mock_price,
+                ):
+                    win._handle_hover_item_text(SAMPLE_RING_TEXT, cursor_xy=(2260, 415))
+                    self._app.processEvents()
+
+                    self.assertTrue(win.hover_eval_popup.isVisible())
+                    self.assertFalse(win.price_check_window.isVisible())
+                    self.assertIn("ring", win.user_state.get("equipped_items", {}))
+                    mock_price.assert_not_called()
+
+                # 2) 커서를 아이템에서 치우면(>=28px 이동) 소형 팝업 즉시 닫힘!
+                with (
+                    patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                    patch("overlay_ui.get_cursor_pos_physical", return_value=(2260 + 80, 415 + 80)),
+                ):
+                    win._poll_hover_item_eval()
+                    self._app.processEvents()
+                    self.assertFalse(win.hover_eval_popup.isVisible())
+
+                # 3) 사용자가 직접 Ctrl+C -> 별도 시세 전용 창(price_check_window)만 열리고 시세 조회 시작!
+                with (
+                    patch.object(win, "_is_poe2_active_foreground", return_value=True),
+                    patch("overlay_ui.get_cursor_pos_physical", return_value=(2100, 900)),
+                    patch.object(win, "_start_async_price_lookup") as mock_price2,
+                ):
+                    win._handle_manual_ctrl_c_price_check(SAMPLE_RING_TEXT)
+                    self._app.processEvents()
+
+                    self.assertTrue(win.price_check_window.isVisible())
+                    mock_price2.assert_called_once()
+            finally:
+                win._quitting = True
+                win.close()
+                self._app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
