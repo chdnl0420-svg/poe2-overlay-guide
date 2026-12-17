@@ -1419,12 +1419,23 @@ class ItemPriceCheckWindow(QtWidgets.QWidget):
 
         pw = max(310, self.width() or 340)
         ph = max(120, self.height() or 150)
+        try:
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        except Exception:
+            dpr = 1.0
+        pw_phys = max(pw, int(round(pw * dpr)))
+        ph_phys = max(ph, int(round(ph * dpr)))
+
         if poe_rect is not None and poe_rect.width >= 300 and poe_rect.height >= 250:
-            tx = int(poe_rect.left) + int(poe_rect.width) - pw - 24
-            ty = int(poe_rect.top) + 64
+            min_x = int(poe_rect.left) + 16
+            max_x = max(min_x, int(poe_rect.left) + int(poe_rect.width) - pw_phys - 28)
+            min_y = int(poe_rect.top) + 48
+            max_y = max(min_y, int(poe_rect.top) + int(poe_rect.height) - ph_phys - 48)
+            tx = max_x
+            ty = min(max_y, max(min_y, int(poe_rect.top) + 72))
         elif cursor_xy is not None:
-            tx = max(16, int(cursor_xy[0]) - pw - 20)
-            ty = max(16, int(cursor_xy[1]) - ph // 2)
+            tx = max(16, int(cursor_xy[0]) - pw_phys - 20)
+            ty = max(16, int(cursor_xy[1]) - ph_phys // 2)
         else:
             tx, ty = 80, 80
 
