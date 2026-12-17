@@ -60,20 +60,20 @@
 
 > **핵심 원칙**: 모든 자동화 도구는 메모리 조작 없이 **100% `antigravity-computer-use` 로컬 워커 HTTP API**(`http://127.0.0.1:47842/action`, `X-AG-CU-Token`)를 통해서만 동작합니다.
 
-### 계층 1: 4개 독립 로컬 컴퓨터사용 도구 (상태 머신 + 사망 자가진단 튜닝)
+### 계층 1: 3개 독립 로컬 컴퓨터사용 도구 (탐지 · 전투 · 이동 + 사망 자가진단 튜닝)
 - **파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\poe2_local_reflex_bot.py`
 - **제어 / 튜닝 / 진단 파일**: `reflex_tools_state.json`, `reflex_tuning.json`, `death_analysis_log.json`, `reflex_bot_status.json`
-- **상태 루프 (`MOVE` → `COMBAT` → `LOOT` → `MOVE`)**:
+- **역할 분리**: 로컬 도구는 **탐지·전투·이동 3개만** 담당하며, **아이템 루팅(먹기)·아이템 분석·보관·판매 도구는 제거**하고 `/stream-computer-use`가 직접 수행합니다.
+- **상태 루프 (`MOVE` → `COMBAT` → `MOVE`)**:
   1. `MOVE` (끊김 없는 지속 이동): `Tab` 전체 지도의 열린 통로를 실시간 판독해 `0.28~0.48초` 가우시안 랜덤 간격·긴 보폭으로 끊김 없이 직진 + 막힘 방향 `11~21초` 랜덤 잠금(핑퐁 차단). **고정 주기 행동 금지** — 전방 정찰 사격·회전 주기·클릭 유지시간·스킬 쿨타임 모두 불규칙 랜덤성 적용. 이동 중 목적지(퀘스트 목표·출입구·거점·NPC)를 발견하면 감시 AI가 멈추고 다음 행동을 결정.
   2. `COMBAT` (몬스터 발견 즉시 진입):
      - 근접 몬스터 접근 시 즉시 **`W` 스킬**로 거리 벌리기
      - 몬스터와 거리를 벌리며 **360° 원형 회전 카이팅**으로 원거리 공격 회피
      - 체력이 높은 몬스터(레어/유니크/보스 등) 등장 시 **`Q` 스킬** 강력한 공격 연계
      - 주력 **`우클릭` 얼음 화살** 지속 사용(`50~500ms` 사람 리듬) + 위험 패턴 `Space` 회피 + 자동 플라스크(`1`/`2`)
-  3. `LOOT` (전투 종료 후 루팅 판단): 유니크 > 커런시 > 젬 > 레어 순으로 주울 아이템만 줍고 즉시 `MOVE` 복귀.
-  4. `DEATH_DIAGNOSE` (사망 시 자동 원인 분석 → 도구 수정): 직전 12틱 기록을 분석해 `reflex_tuning.json`(플라스크 임계값·`W` 거리/쿨·360° 회전 각도·구르기 민감도)과 `poe2_play_lessons.txt`를 자동 수정.
+  3. `DEATH_DIAGNOSE` (사망 시 자동 원인 분석 → 도구 수정): 직전 12틱 기록을 분석해 `reflex_tuning.json`(플라스크 임계값·`W` 거리/쿨·360° 회전 각도·구르기 민감도)과 `poe2_play_lessons.txt`를 자동 수정.
 
-### 계층 2: `/stream-computer-use` 전략 감시 AI (목적지 판단 + 마을 정비 왕복)
+### 계층 2: `/stream-computer-use` 전략 감시 AI (아이템 루팅·분석·판매 직접 수행 + 목적지 판단 + 마을 정비 왕복)
 - **파일**: `C:\Users\NX3GAMES\.gemini\antigravity\computer-use\continuous_stream_daemon.js`
 - **목표 / 학습 파일**: `poe2_supervisor_goal.txt`, `poe2_play_lessons.txt`, `continuous_stream_status.json`
 - **역할**:

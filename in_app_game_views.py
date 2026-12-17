@@ -5379,7 +5379,10 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_exalted = QtWidgets.QSpinBox()
         self.spin_exalted.setRange(0, 99999)
         self.spin_exalted.setValue(self._exalted)
-        self.spin_exalted.setFixedWidth(88)
+        self.spin_exalted.setReadOnly(True)
+        self.spin_exalted.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_exalted.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
+        self.spin_exalted.setFixedWidth(68)
         self.spin_exalted.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_exalted)
 
@@ -5389,7 +5392,10 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_divine = QtWidgets.QSpinBox()
         self.spin_divine.setRange(0, 9999)
         self.spin_divine.setValue(self._divine)
-        self.spin_divine.setFixedWidth(82)
+        self.spin_divine.setReadOnly(True)
+        self.spin_divine.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_divine.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
+        self.spin_divine.setFixedWidth(64)
         self.spin_divine.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_divine)
 
@@ -5628,18 +5634,25 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
     def _open_upgrade_trade(self, upgrade: Dict[str, Any]) -> None:
         slot = str(upgrade.get("slot") or "").strip()
         unique_name = str(upgrade.get("unique_name") or "").strip()
+        lg = self._league or _TRADE_DEFAULT_LEAGUE
+        url = ""
         if slot:
-            url = resolve_slot_trade_url(slot, level=self._level, item_name=unique_name, league=self._league)
-        else:
-            q_txt = str(upgrade.get("query") or upgrade.get("title") or "").strip()
-            lg = self._league or _TRADE_DEFAULT_LEAGUE
+            try:
+                url = resolve_slot_trade_url(slot, level=self._level, item_name=unique_name, league=lg)
+            except Exception:
+                url = ""
+        if not url:
+            q_txt = str(upgrade.get("query") or unique_name or upgrade.get("title") or "").strip()
             payload = {"query": {"status": {"option": "online"}, "term": q_txt}, "sort": {"price": "asc"}}
             q_str = urllib.parse.quote(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             url = f"{_KAKAO_TRADE_BASE}/{urllib.parse.quote(lg)}?q={q_str}"
         try:
             self._on_open_trade_url(url)
         except Exception:
-            pass
+            try:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+            except Exception:
+                pass
 
     def _refresh_ui(self) -> None:
         rec = get_roadmap_recommendation(

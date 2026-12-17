@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,7 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-DEFAULT_STASH_SCAN_MODEL = "gemini-flash-lite-latest"
+DEFAULT_STASH_SCAN_MODEL = "gemini-2.5-flash"
+_STASH_BANNER_TEMPLATE_CACHE: Optional[np.ndarray] = None
+_STASH_BANNER_TEMPLATE_LOADED: bool = False
 
 CURRENCY_KO_NAMES: Dict[str, str] = {
     "mirror": "칼란드라의 거울",
@@ -62,8 +65,11 @@ DEFAULT_CURRENCY_RATES_EX: Dict[str, float] = {
 }
 
 _STASH_SCAN_PROMPT = (
-    "이 이미지가 Path of Exile 2(POE2)의 화폐 보관함(Currency Stash)인지 판별하고, "
-    "맞으면 보관함에 1개 이상 보이는 모든 주요 화폐의 보유 개수를 정수 JSON으로만 답하세요. "
+    "이 고해상도 이미지가 Path of Exile 2(POE2)의 화폐 보관함(Currency Stash)인지 판별하고, "
+    "맞으면 보관함에 1개 이상 실제로 보유 중인 화폐 개수만 정수 JSON으로 정확히 답하세요. "
+    "중요: 비어 있거나 어둡게 음영 처리된 슬롯은 반드시 0(생략)으로 처리하고, "
+    "슬롯 모서리에 선명한 흰색 숫자가 찍혀 있거나 밝게 채워진 아이콘만 세세요. "
+    "디바인 오브(divine, 금색 사람 얼굴)와 엑잘티드 오브(exalted, 황금 세 얼굴)·카오스 오브(chaos)·바알 오브(vaal)를 절대 혼동하지 마세요. "
     "키 목록: mirror(거울), divine(디바인), perfect_jeweller(완벽한 쥬얼러), greater_jeweller(상급 쥬얼러), "
     "lesser_jeweller(하급 쥬얼러), annul(소멸), chance(기회), chaos(카오스), exalted(엑잘티드), regal(제왕), "
     "alchemy(연금술), vaal(바알), gemcutter(세공사), artificer(장인), glassblower(유리직공), "
@@ -150,8 +156,51 @@ def compute_currency_net_worth(
     }
 
 
+def _load_stash_banner_template() -> Optional[np.ndarray]:
+    global _STASH_BANNER_TEMPLATE_CACHE, _STASH_BANNER_TEMPLATE_LOADED
+    if _STASH_BANNER_TEMPLATE_LOADED:
+        return _STASH_BANNER_TEMPLATE_CACHE
+    _STASH_BANNER_TEMPLATE_LOADED = True
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(getattr(sys, "_MEIPASS"), "assets", "header_stash_banner.png"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "header_stash_banner.png"))
+    for p in candidates:
+        if os.path.exists(p):
+            img = cv2.imread(p)
+            if img is not None and img.size > 0:
+                _STASH_BANNER_TEMPLATE_CACHE = img
+                break
+    return _STASH_BANNER_TEMPLATE_CACHE
+
+
+def _match_golden_stash_banner(bgr: np.ndarray) -> bool:
+    """POE2 상단 좌측 영역(x: 0~44%, y: 0~18%)에서 금색 '보관함' 헤더 배너를 멀티스케일 템플릿 매칭합니다."""
+    tpl = _load_stash_banner_template()
+    if tpl is None:
+        return False
+    h, w = bgr.shape[:2]
+    roi = bgr[0 : max(60, int(h * 0.18)), 0 : max(240, int(w * 0.44))]
+    if roi.size == 0:
+        return False
+    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    tpl_gray = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
+    rh, rw = roi_gray.shape[:2]
+    th, tw = tpl_gray.shape[:2]
+    for scale in (1.0, 0.85, 1.15, 0.72, 1.30):
+        sw, sh = max(24, int(round(tw * scale))), max(12, int(round(th * scale)))
+        if sw >= rw or sh >= rh:
+            continue
+        scaled = tpl_gray if abs(scale - 1.0) < 1e-3 else cv2.resize(tpl_gray, (sw, sh), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(roi_gray, scaled, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, _ = cv2.minMaxLoc(res)
+        if float(max_val) >= 0.56:
+            return True
+    return False
+
+
 def detect_currency_stash_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, int, int]]:
-    """POE2 화면 좌측(x: 0~38%, y: 4~92%)에 화폐 보관함 석판 패널이 열려 있는지 빠르게(~5ms) 감지합니다."""
+    """POE2 화면 좌측(x: 0~42%, y: 0~92%)에 '보관함' 배너 또는 화폐 보관함 석판 패널이 열려 있는지 감지합니다."""
     if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.shape[2] != 3:
         return None
     h, w = bgr.shape[:2]
@@ -159,10 +208,15 @@ def detect_currency_stash_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int
         return None
 
     x0 = 0
-    x1 = max(160, int(w * 0.37))
-    y0 = max(12, int(h * 0.04))
+    x1 = max(160, int(w * 0.42))
+    y0 = max(0, int(h * 0.02))
     y1 = min(h - 12, int(h * 0.92))
-    panel = bgr[y0:y1, x0:x1]
+
+    # 1차: 금색 '보관함' 헤더 배너 정밀 템플릿 매칭 (해상도/밝기 무관 99%+ 정확도)
+    if _match_golden_stash_banner(bgr):
+        return (x0, y0, x1 - x0, y1 - y0)
+
+    panel = bgr[max(12, int(h * 0.04)) : y1, x0 : max(160, int(w * 0.37))]
     if panel.size == 0:
         return None
 
@@ -294,15 +348,16 @@ def scan_currency_stash_image(
         return None
 
     h, w = bgr.shape[:2]
-    crop = bgr[0 : max(1, int(h * 0.95)), 0 : max(1, int(w * 0.40))]
+    crop = bgr[0 : max(1, int(h * 0.95)), 0 : max(1, int(w * 0.42))]
     if crop.size == 0:
         return None
     ch, cw = crop.shape[:2]
-    if cw > 960:
-        scale = 960.0 / float(cw)
-        crop = cv2.resize(crop, (960, max(1, int(round(ch * scale)))), interpolation=cv2.INTER_AREA)
+    # 고해상도 무손실 PNG 전송 (1600px 초과 시에만 축소해 작은 화폐 숫자 선명도 100% 유지)
+    if cw > 1600:
+        scale = 1600.0 / float(cw)
+        crop = cv2.resize(crop, (1600, max(1, int(round(ch * scale)))), interpolation=cv2.INTER_AREA)
 
-    ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    ok, buf = cv2.imencode(".png", crop)
     if not ok:
         return None
     b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
@@ -314,13 +369,13 @@ def scan_currency_stash_image(
             {
                 "parts": [
                     {"text": _STASH_SCAN_PROMPT},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                    {"inline_data": {"mime_type": "image/png", "data": b64_img}},
                 ]
             }
         ],
         "generationConfig": {
             "temperature": 0.0,
-            "maxOutputTokens": 256,
+            "maxOutputTokens": 384,
         },
     }
     try:

@@ -2523,6 +2523,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _poll_gem_cutting_panel(self) -> None:
         """300ms 주기로 POE2 13종 상단 배너(젬 가공·스킬·패시브·인벤·세계 등)를 물리 캡처 감지해 오버레이를 동기화합니다."""
         info = self._last_poe_rect
+        # 보관함 자동 스캔은 POE2 창이 최소화만 아니면(다른 모니터에서 가이드 앱을 보고 있어도) 즉시 동작
+        if (
+            self.guide_active
+            and info is not None
+            and not info.is_minimized
+            and not self._is_poe2_active_foreground()
+        ):
+            crect_bg = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+            cw_bg, ch_bg = crect_bg[2] - crect_bg[0], crect_bg[3] - crect_bg[1]
+            if cw_bg >= 300 and ch_bg >= 250:
+                bgr_bg = capture_rect_physical_bgr(crect_bg[0], crect_bg[1], cw_bg, ch_bg, max_width=0)
+                if bgr_bg is not None:
+                    self._maybe_trigger_currency_stash_scan(bgr_bg)
+
         if (
             not self.guide_active
             or info is None
@@ -4366,10 +4380,23 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 break
         if target.rstrip("/") == "https://poe2.kakaogames.com/trade":
             target = "https://poe2.kakaogames.com/trade/search/poe2"
+        # Windows UAC 관리자 권한(.exe)에서도 확실하게 기본 브라우저로 열리도록 3단계 폴백 적용
+        opened = False
         try:
-            webbrowser.open(target)
+            opened = bool(QtGui.QDesktopServices.openUrl(QtCore.QUrl(target)))
         except Exception:
-            pass
+            opened = False
+        if not opened and hasattr(os, "startfile"):
+            try:
+                os.startfile(target)
+                opened = True
+            except Exception:
+                opened = False
+        if not opened:
+            try:
+                webbrowser.open(target)
+            except Exception:
+                pass
 
     def _render_comparison_card(self, comp: Any) -> None:
         color = "#34D399" if comp.status == "upgrade" else ("#C8D3DF" if comp.status == "keep" else "#5FD3FF")

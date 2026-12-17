@@ -1,5 +1,4 @@
 {
-  "version": "1.1.6",
-  "github_repo": "chdnl0420-svg/poe2-overlay-guide",
-  "installer_asset_name": "Poe2GuideSetup.exe"
+  "version": "1.1.7",
+  "release_notes": "금색 '보관함' 배너 템플릿 자동 인식 + 고해상도 무손실 PNG/gemini-2.5-flash 화폐 스캔 정확도 개선 + 엑잘/디바인 읽기 전용 스캔 표시 + UAC 환경 거래소 버튼 열림 수정"
 }

@@ -82,6 +82,9 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
     if APP_ICON_ICO.exists():
         cmd.extend(["--icon", str(APP_ICON_ICO)])
         cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
+    stash_banner = ROOT / "assets" / "header_stash_banner.png"
+    if stash_banner.exists():
+        cmd.extend(["--add-data", f"{stash_banner}{sep}assets"])
     for mod in OVERLAY_HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
     cmd.extend(["--collect-binaries", "cv2"])
@@ -174,6 +177,9 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
     if APP_ICON_ICO.exists():
         cmd.extend(["--icon", str(APP_ICON_ICO)])
         cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
+    stash_banner = ROOT / "assets" / "header_stash_banner.png"
+    if stash_banner.exists():
+        cmd.extend(["--add-data", f"{stash_banner}{sep}assets"])
     cmd.extend([
         "--add-data",
         f"{payload_zip}{sep}.",
