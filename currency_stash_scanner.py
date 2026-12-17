@@ -72,18 +72,21 @@ DEFAULT_CURRENCY_RATES_EX: Dict[str, float] = {
 
 _STASH_SCAN_PROMPT = (
     "이 고해상도 이미지가 Path of Exile 2(POE2)의 화폐 보관함(Currency Stash)인지 판별하고, "
-    "맞으면 보관함에 1개 이상 실제로 보유 중인 화폐 개수만 정수 JSON으로 정확히 답하세요. "
-    "중요: 비어 있거나 어둡게 음영 처리된 슬롯은 반드시 0(생략)으로 처리하고, "
-    "슬롯 모서리에 선명한 흰색 숫자가 찍혀 있거나 밝게 채워진 아이콘만 세세요. "
-    "POE2 화폐 보관함 정확한 슬롯 배치: "
-    "좌측 1열 위→아래: 1행=transmutation(진화, 파란 구슬), 2행=augmentation(확장, 파란 두 얼굴), 3행=regal(제왕, 파란/금 두 얼굴), 4행=exalted(엑잘티드, 황금 구슬), 5행=chaos(카오스, 회색 세 얼굴). "
-    "상단 중앙(좌→우): alchemy(연금술, 황금 머리), vaal(바알, 붉은 머리), annul(소멸, 회색 머리). "
-    "디바인 오브(divine)는 중앙 상단/중단의 황금 사람 얼굴이며 연금술(alchemy)·엑잘티드(exalted)와 절대 혼동하지 마세요. "
-    "우측: artificer(장인), glassblower(유리직공), armourer(방어구 장인), blacksmith(대장장이), arcanist(비전학자). "
-    "키 목록: mirror, divine, perfect_jeweller, greater_jeweller, lesser_jeweller, annul, chance, chaos, exalted, regal, "
+    "맞으면 아래 지정된 슬롯 중 1개 이상 실제로 밝게 채워져 있고 좌상단에 선명한 흰색 숫자가 찍힌 화폐만 정수 JSON으로 정확히 답하세요. "
+    "절대 규칙: 비어 있거나 어둡게 음영 처리된 슬롯은 반드시 0(생략)으로 처리하세요. "
+    "하단의 파편(4칸) 및 룬/소켓류(맨 아래 2줄), 그리고 우측의 빨간 두루마리 '감정 주문서'는 화폐가 아니므로 절대 세지 말고 JSON에서 제외하세요. "
+    "특히 감정 주문서를 mirror로, 방어구 장인의 고철/대장장이의 숫돌을 jeweller로, 하단 룬을 divine/chance로 착각하는 실수를 절대 하지 마세요. "
+    "POE2 화폐 보관함 정확한 행·열 슬롯 위치: "
+    "[좌측 1열 위→아래 5칸] 1행=transmutation(진화, 파란 구슬), 2행=augmentation(확장, 파란 두 얼굴), 3행=regal(제왕, 파란/금 두 얼굴), 4행=exalted(엑잘티드, 황금 구슬), 5행=chaos(카오스, 회색 세 얼굴). (2열·3열은 상급/완벽한 슬롯이므로 비어 있으면 무시) "
+    "[중앙 1행 3칸(좌→우)] alchemy(연금술, 황금 머리), vaal(바알, 붉은 머리), annul(소멸, 회색 머리). "
+    "[중앙 2행 3칸(좌→우)] chance(기회), divine(디바인, 황금 사람 얼굴), mirror(칼란드라의 거울). 어둡게 비어 있으면 절대 0! "
+    "[우측 상단 1행 3칸(좌→우)] lesser_jeweller(하급 쥬얼러), greater_jeweller(상급 쥬얼러), perfect_jeweller(완벽한 쥬얼러). 어둡게 비어 있으면 절대 0! "
+    "[우측 중단 품질/소켓 영역] 2행 맨오른쪽=artificer(장인의 오브, 둥근 금속), 3행(좌→우 3칸)=arcanist(비전학자의 식각기, 뾰족한 도구), armourer(방어구 장인의 고철, 철판), blacksmith(대장장이의 숫돌, 흰 돌), 4행(좌→우 2칸)=glassblower(유리직공, 녹색 병), gemcutter(세공사, 프리즘). "
+    "[제외 영역] 5행 우측 빨간 두루마리=감정 주문서(제외), 중앙 세로 긴 칸 아래 4칸=파편(제외), 맨 아래 2줄=룬/영혼핵/기타(제외). "
+    "허용 키 목록: mirror, divine, perfect_jeweller, greater_jeweller, lesser_jeweller, annul, chance, chaos, exalted, regal, "
     "alchemy, vaal, gemcutter, artificer, glassblower, blacksmith, armourer, arcanist, augmentation, transmutation. "
     "화폐 보관함이 아니면 is_currency_stash를 false로 반환하세요. "
-    '형식: {"is_currency_stash": true, "currencies": {"divine": 0, "exalted": 3, "chaos": 1, "alchemy": 2}}'
+    '형식: {"is_currency_stash": true, "currencies": {"transmutation": 44, "augmentation": 51, "regal": 8, "exalted": 3, "chaos": 1, "alchemy": 2}}'
 )
 
 
