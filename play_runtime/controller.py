@@ -208,6 +208,7 @@ class Session(threading.Thread):
         focus = FocusRecovery()
         handled = 0
         awaiting_revive = False
+        retry_revive = 0.
         last = {"1": 0., "2": 0.}
         armed = False
         bad = 0
@@ -269,11 +270,12 @@ class Session(threading.Thread):
             if not (overlay_ok and bot_ok and hb.get("captureExcluded")):
                 self.tools(True, False)
                 continue
-            if data.get("deaths", 0) > handled and data.get("deathFrame"):
+            if data.get("deathFrame") and (data.get("deaths", 0) > handled or (awaiting_revive and now >= retry_revive)):
                 self.tools(False, False)
                 if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent]):
                     handled = data["deaths"]
                     awaiting_revive = True
+                    retry_revive = time.monotonic() + 3
                     self.notice("사망을 확인했습니다. 체크포인트 복귀 후 새 화면을 확인합니다.")
                     self.stop_event.wait(1)
                     self.tools(True, False)

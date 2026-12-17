@@ -3594,14 +3594,15 @@ def main(*, manual_navigation=False) -> None:
                         h, w = img.shape[:2]
                         banner = img[int(h*0.61):int(h*0.69), int(w*0.4375):int(w*0.5625)]
                         red = cv2.inRange(cv2.cvtColor(banner, cv2.COLOR_BGR2HSV), (0, 110, 95), (13, 255, 255))
-                        if cv2.countNonZero(red) > red.size * 0.05:
+                        if cv2.countNonZero(red) > red.size * 0.05 and not stats.get("deathFrame"):
                             stats["deaths"] += 1
                             log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
                             if "live" in stream:
                                 archive = BASE_DIR / "screenshots" / f"screen_{int(time.time()*1000)}.jpg"
                                 archive.write_bytes(Path(shot["path"]).read_bytes())
                                 shot["path"] = str(archive)
-                            diagnose_and_tune_on_death(list(history), tuning, shot["path"])
+                            if history:
+                                diagnose_and_tune_on_death(list(history), tuning, shot["path"])
                             history.clear()
                             stats["deathFrame"] = shot["path"]
                             cfg.update(auto_detect_monsters=False, auto_attack=False, auto_move=False, force_move_until=0.0)
@@ -3638,6 +3639,8 @@ def main(*, manual_navigation=False) -> None:
             perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
             h, w = img.shape[:2]
             hp, mp = estimate_hp_mp_ratio_bgr(img)
+            if hp > .02:
+                stats.pop("deathFrame", None)
             drop = stats["lastHpRatio"] - hp
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
             boxes = perception.boxes

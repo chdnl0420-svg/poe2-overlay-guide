@@ -709,3 +709,29 @@ def test_session_shutdown_and_actual_emergency_use_different_restore_rules(tmp_p
     entries = [json.loads(s) for s in (tmp_path / "session.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["resume"] for row in entries if row["event"] == "end"] == [True, False]
     assert any(row["event"] == "emergency_stop" for row in entries)
+
+
+def test_dead_frames_do_not_count_again_before_living_hud(tmp_path, monkeypatch):
+    import numpy as np
+    from unittest.mock import Mock
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    for name in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "STATUS_FILE", "TOOLS_STATE_FILE"):
+        monkeypatch.setattr(bot, name, tmp_path / name)
+    monkeypatch.setattr(bot, "call_worker", Mock(side_effect=[dict(ok=True)]*7 + [dict(ok=False, emergencyStopped=True)]))
+    monkeypatch.setattr(bot, "load_tools_state", lambda: dict(auto_detect_monsters=True, auto_move=False, auto_attack=False))
+    monkeypatch.setattr(bot, "check_all_modules_ready", lambda cfg: (True, ""))
+    monkeypatch.setattr(bot, "load_tuning", lambda: dict(bot.DEFAULT_TUNING))
+    monkeypatch.setattr(bot, "shutdown_all_linked_tools", Mock(return_value={}))
+    monkeypatch.setattr(bot, "write_debug_boxes", Mock())
+    monkeypatch.setattr(bot, "QuestGoalTracker", Mock())
+    monkeypatch.setattr(bot, "log_event", Mock())
+    monkeypatch.setattr(bot, "diagnose_and_tune_on_death", Mock())
+    monkeypatch.setattr(bot, "estimate_hp_mp_ratio_bgr", lambda frame: (0, .5))
+    monkeypatch.setattr(bot.time, "sleep", lambda seconds: None)
+    image = np.zeros((576, 960, 3), np.uint8)
+    image[353:395, 421:538, 2] = 200
+    monkeypatch.setattr(bot, "capture_game_frame", lambda live: (dict(ok=True, path="dead.jpg"), image, None, "LOADING_SAFE_PAUSE"))
+    bot.main()
+    assert bot.read_json_safe(bot.STATUS_FILE)["deaths"] == 1
+    bot.diagnose_and_tune_on_death.assert_not_called()
