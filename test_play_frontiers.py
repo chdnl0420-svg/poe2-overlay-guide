@@ -310,3 +310,62 @@ def test_marsh_gate_marker_needs_forest_glow_and_correct_zone():
     a[191:223,506:551]=(156,79,10)
     assert bot.build_interaction_zones_bgr(a,zone_name=zone).forest_checkpoint
     assert not bot.build_interaction_zones_bgr(a,zone_name="다른 지역").forest_checkpoint
+
+def test_dark_tail_with_red_tint_has_to_span_the_remaining_bar():
+    frame=np.full((576,960,3),32,np.uint8)
+    frame[31:40,400:548]=(11,12,126)
+    frame[121:125,406:426]=(21,29,123)
+    assert not bot.detect_monsters_bgr(frame)
+    frame[121:125,426:430]=(14,23,36)
+    assert not bot.detect_monsters_bgr(frame)
+    frame[121:125,430:436]=(14,23,36)
+    hits,boxes=bot.detect_monsters_with_boxes_bgr(frame)
+    assert len(hits)==1 and boxes[0]["aimX"]==421
+    frame[121:125,432:436]=112
+    assert not bot.detect_monsters_bgr(frame)
+
+
+def test_damage_escape_keeps_distance_and_skips_occupied_or_blocked_floor():
+    from types import SimpleNamespace
+    mask=np.zeros((576,960),np.uint8)
+    walls=mask.copy()
+    walls[:,540]=255
+    nav=dict(originImg=(480,271),mapScale=.125,renderInfo=dict(
+        wallMaskRoi=walls,wallGrid=mask.copy(),roiRect=(0,0,960,576)))
+    z=SimpleNamespace(forbidden=mask.copy(),transit_blocked=mask.copy())
+    enemy=dict(x=365,y=210,w=55,h=106,aimX=390,aimY=265,kind="hp_bar",misses=0)
+    a=SimpleNamespace(navigation=nav,zones=z,hsv=np.full((576,960,3),48,np.uint8),boxes=[enemy],hazards=[],patterns=[])
+    aim=bot.damage_escape(a)
+    assert aim[0]>570 and bot.safe_move_point(a,aim)
+    z.transit_blocked[:,518:]=255
+    assert (other:=bot.damage_escape(a)) is None or other[0]<518
+    z.transit_blocked[:]=255
+    assert bot.damage_escape(a) is None
+    z.transit_blocked.fill(0)
+    a.hsv.fill(0)
+    assert bot.damage_escape(a) is None
+
+def test_single_close_enemy_gets_mark_and_buff_only_when_it_is_safe():
+    from play_runtime.skill_bar import SkillBar
+    bar=SkillBar()
+    bar.slots={"RMB":"Ice_Shot","T":"Snipers_Mark","Q":"Barrage","E":"Escape_Shot"}
+    bar.ready=set(bar.slots)
+    assert bar.choose(1,.14,1,.89,.64,True,True)=="E"
+    assert bar.choose(1,.14,1,.89,.64,True,False)=="T"
+    bar.used("T",1)
+    assert bar.choose(2,.14,1,.89,.64,True,False)=="Q"
+    assert bar.choose(2,.14,1,.55,.64,True,False)=="RMB"
+    assert bar.choose(2,.14,4,.89,.64,True,False)=="RMB"
+    assert bar.choose(2,.14,1,.89,.15,True,False)=="RMB"
+    assert bar.choose(2,.14,1,.89,.64,False,False)=="RMB"
+
+def test_boss_moving_out_of_hover_needs_two_strong_rows_and_a_shaded_tail():
+    a=np.full((576,960,3),34,np.uint8)
+    a[196:198,399:414]=(28,29,137)
+    a[195:199,414:429]=(15,22,32)
+    assert bot.detect_monsters_bgr(a)
+    a[195:199,414:429]=(20,22,23)
+    assert not bot.detect_monsters_bgr(a)
+    a[195:199,414:429]=(15,22,32)
+    a[196:198,399:414]=(28,29,88)
+    assert not bot.detect_monsters_bgr(a)

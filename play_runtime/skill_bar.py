@@ -177,9 +177,10 @@ class SkillBar:
         primary = available.get("primary")
         area = available.get("area")
         direct = (area if enemies >= 3 else None) or primary or area
-        if not established or distance < .18 or hp < .55 or mp < .27 or self.follow_up > now:
+        duel = enemies==1 and distance>=.13 and hp>=.76 and mp>=.4
+        if not established or (distance < .18 and not duel) or hp < .55 or mp < .27 or self.follow_up > now:
             return direct
-        if distance >= .22:
+        if distance >= .22 or duel:
             for role in ("mark", "buff", "deploy"):
                 if role in available and (direct or role == "deploy"):
                     return available[role]

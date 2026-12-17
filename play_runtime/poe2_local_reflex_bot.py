@@ -453,7 +453,13 @@ def detect_monsters_with_boxes_bgr(
                     tail = green[y:y + bh, x + bw:end]
                     if tail.size:
                         side = min(cv2.mean(green[y-4:y-1, x+bw:end])[0], cv2.mean(green[y+bh+1:y+bh+4, x+bw:end])[0])
-                        if side - cv2.mean(tail)[0] >= 17 and cv2.countNonZero(cv2.inRange(tail, 0, 49)) >= tail.size*0.55:
+                        tinted = rg[y:y+bh,x+bw:end]
+                        strong=(rg[band]>66).sum(axis=1)
+                        twin_rows=np.count_nonzero(strong>=bw*.65)>=2
+                        dark_tail = (jump>=26 and bw>=w*.010 and end-x==nominal and cv2.mean(tail)[0]<38
+                                     and (has_boss_bar or (twin_rows and side-cv2.mean(tail)[0]>=5))
+                                     and cv2.countNonZero(cv2.inRange(tinted,6,26))>=.80*tail.size)
+                        if dark_tail or (side - cv2.mean(tail)[0] >= 17 and cv2.countNonZero(cv2.inRange(tail, 0, 49)) >= tail.size*0.55):
                             full_width = nominal
                 if full_width < 0.022*w or (not solid and full_width == bw):
                     continue
@@ -3673,6 +3679,33 @@ def log_bar_sample(previous, boxes, now):
     log_event("agent", "bar_sample", target=target, before=before, after=after, elapsedMs=round((now-sent)*1000))
 
 
+def damage_escape(analysis):
+    h,w=analysis.hsv.shape[:2]
+    cx,cy=analysis.navigation["originImg"]
+    enemies=[(b["aimX"],b["aimY"]) for b in analysis.boxes if not b.get("misses")]
+    best,score=None,0.
+    for radius in (.29,.24,.205):
+        for degrees in range(0,360,15):
+            angle=math.radians(degrees)
+            point=round(cx+math.cos(angle)*h*radius),round(cy+math.sin(angle)*h*radius)
+            if not safe_move_point(analysis,point):
+                continue
+            clearance=_escape_clearance(analysis.patterns,(cx,cy),point,h*.038)
+            if clearance<=0:
+                continue
+            gap=min((math.dist(point,p) for p in enemies),default=h*.30)
+            if gap<h*.15 or any(math.dist((cx+(point[0]-cx)*k,cy+(point[1]-cy)*k),p)<h*.055
+                                for p in enemies for k in (.35,.6,.85)):
+                continue
+            floor=_escape_floor_score(analysis.hsv,analysis.zones,(cx,cy),point,poison=True)
+            value=gap*floor
+            if value>score:
+                best,score=point,value
+        if best:
+            return best
+    return None
+
+
 def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[int, int]]:
     if analysis.danger is None:
         return None
@@ -3751,7 +3784,7 @@ def main(*, manual_navigation=False) -> None:
     history = deque(maxlen=12)
     motion_shots = 0
     motion_cooldown = 0.0
-    next_move = last_nav = last_dodge = last_escape = loot_wait = 0.0
+    next_move = last_nav = last_dodge = last_escape = loot_wait = danger_until = 0.0
     shots_since_orbit = 0
     just_strafed = False
     evaded_pattern = None
@@ -3764,7 +3797,8 @@ def main(*, manual_navigation=False) -> None:
 
     def pause(mode, reason, game_frame=None):
         nonlocal motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
-        nonlocal evaded_pattern, pending_bar
+        nonlocal evaded_pattern, pending_bar, danger_until
+        danger_until=0.
         pending_bar = None
         vision.reset(keep_route=mode == "MODULES_NOT_READY_PAUSE" and time.monotonic()-last_ready < 1.25)
         evaded_pattern = None
@@ -3877,6 +3911,8 @@ def main(*, manual_navigation=False) -> None:
             if hp > .02:
                 stats.pop("deathFrame", None)
             drop = stats["lastHpRatio"] - hp
+            if (hp>0.03 and drop>=tuning["dodge_hp_drop"]) or (0.03<hp<.59 and perception.boxes):
+                danger_until=now+.65
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
             boxes = perception.boxes
             if boxes and cfg["auto_attack"] and "live" in stream:
@@ -3914,7 +3950,7 @@ def main(*, manual_navigation=False) -> None:
                         nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
                         stats["detourReady"] = True
             danger = perception.danger
-            if (danger is not None or boxes) and nav["renderInfo"]["usedTabRidge"]:
+            if (danger is not None or boxes or now<danger_until) and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"] = .125
             group = _surrounding_enemies(boxes, w, h)
             exit_point = escape = None
@@ -3934,7 +3970,14 @@ def main(*, manual_navigation=False) -> None:
             action = point = None
             if danger is None:
                 evaded_pattern = None
-            if danger is not None:
+            dodge_point=None
+            if danger is None and cfg["auto_move"] and now<danger_until and can_trigger_dodge(now,last_dodge):
+                dodge_point=damage_escape(perception)
+            if dodge_point:
+                action,point,mode="Space",dodge_point,"EVADE"
+                exit_point=dodge_point
+                vision.previous_move=None
+            elif danger is not None:
                 mode = "EVADE"
                 step_ready = move_due or vision.previous_move is not None
                 vision.previous_move = None
@@ -4029,7 +4072,7 @@ def main(*, manual_navigation=False) -> None:
                       key=skill_key, skill=skill, role=role,
                       targets=[[t["trackId"], t["kind"], t.get("barPixels")] for t in boxes],
                       target=box.get("trackId") if box else None, surrounding=len(group),
-                      dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else None,
+                      dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else "hp_drop" if dodge_point else None,
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
