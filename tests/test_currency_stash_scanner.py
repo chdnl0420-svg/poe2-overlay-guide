@@ -165,6 +165,15 @@ class TestCurrencyStashScanner(unittest.TestCase):
         self.assertFalse(guard.should_trigger(is_open=True, now=102.0))
         self.assertTrue(guard.should_trigger(is_open=True, now=106.0))
 
+    def test_stash_scan_prompt_specifies_exact_poe2_slot_layout_and_excludes_scrolls_runes(self) -> None:
+        from currency_stash_scanner import _STASH_SCAN_PROMPT
+
+        # 감정 주문서/룬/파편이 mirror·divine·jeweller로 오인식되지 않도록 슬롯 배치와 제외 규칙이 명시돼야 함
+        self.assertIn("감정 주문서", _STASH_SCAN_PROMPT)
+        self.assertIn("룬", _STASH_SCAN_PROMPT)
+        self.assertIn("중앙 2행", _STASH_SCAN_PROMPT)
+        self.assertIn("우측 상단", _STASH_SCAN_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
