@@ -1604,6 +1604,37 @@ class TestInAppGameViews(unittest.TestCase):
             w.close()
             self._app.processEvents()
 
+    def test_roadmap_graph_no_bottom_clipping_and_spinbox_widths(self) -> None:
+        """v1.1.1: 5단계 그래프 카드 하단 테두리가 위젯 높이를 넘겨 잘리지 않고, 엑잘/디바인 SpinBox 숫자가 잘리지 않는 충분한 폭인지 검증."""
+        from in_app_game_views import InAppBuildRoadmapWidget
+
+        w = InAppBuildRoadmapWidget(level=31, exalted=2, divine=0)
+        try:
+            w.resize(1100, 620)
+            w.show()
+            self._app.processEvents()
+
+            g = w.roadmap_graph
+            # 1) 기본 표시 높이 및 최소 96px 높이에서도 모든 노드 카드 하단(+테두리 여유 2px)이 위젯 높이를 초과하지 않아야 함
+            for test_h in (g.height(), 96, 108):
+                g.resize(960, test_h)
+                rects = g._compute_rects()
+                self.assertEqual(len(rects), 5)
+                for idx, r in enumerate(rects):
+                    self.assertLessEqual(
+                        r.bottom() + 2.0,
+                        float(g.height()),
+                        f"stage {idx} bottom={r.bottom()} overflows widget height={g.height()}",
+                    )
+                    self.assertGreaterEqual(r.top(), 4.0)
+
+            # 2) 엑잘·디바인 SpinBox는 두 자리/세 자리 숫자 + 화살표가 잘리지 않도록 충분한 폭 확보
+            self.assertGreaterEqual(w.spin_exalted.minimumWidth(), 84)
+            self.assertGreaterEqual(w.spin_divine.minimumWidth(), 78)
+        finally:
+            w.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

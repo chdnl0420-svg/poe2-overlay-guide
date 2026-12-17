@@ -5020,11 +5020,11 @@ class _BuildRoadmapGraphWidget(QtWidgets.QWidget):
     def _compute_rects(self) -> List[QtCore.QRectF]:
         n = max(1, len(self._stages))
         w = max(500.0, float(self.width() or 680))
-        h = max(112.0, float(self.height() or 118))
-        pad_x, pad_y = 10.0, 10.0
+        h = float(self.height() or 108)
+        pad_x, pad_y = 10.0, 8.0
         gap_x = 20.0
         box_w = max(84.0, (w - pad_x * 2.0 - gap_x * (n - 1)) / float(n))
-        box_h = max(88.0, h - pad_y * 2.0)
+        box_h = max(40.0, h - pad_y * 2.0)
         return [QtCore.QRectF(pad_x + i * (box_w + gap_x), pad_y, box_w, box_h) for i in range(n)]
 
     def _hit_test(self, pos: QtCore.QPointF) -> Optional[int]:
@@ -5147,7 +5147,7 @@ class _BuildRoadmapGraphWidget(QtWidgets.QWidget):
             painter.setFont(f_bot)
             painter.setPen(QtGui.QColor("#FCD34D"))
             painter.drawText(
-                QtCore.QRectF(r.left() + 6, r.top() + 52, r.width() - 12, 28),
+                QtCore.QRectF(r.left() + 6, r.top() + 50, r.width() - 12, max(20.0, r.height() - 54.0)),
                 QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.TextFlag.TextWordWrap,
                 f"목표: {st['save_target_label']}",
             )
@@ -5262,7 +5262,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_exalted = QtWidgets.QSpinBox()
         self.spin_exalted.setRange(0, 99999)
         self.spin_exalted.setValue(self._exalted)
-        self.spin_exalted.setFixedWidth(68)
+        self.spin_exalted.setFixedWidth(88)
         self.spin_exalted.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_exalted)
 
@@ -5272,7 +5272,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self.spin_divine = QtWidgets.QSpinBox()
         self.spin_divine.setRange(0, 9999)
         self.spin_divine.setValue(self._divine)
-        self.spin_divine.setFixedWidth(62)
+        self.spin_divine.setFixedWidth(82)
         self.spin_divine.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_divine)
 
@@ -5300,8 +5300,8 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
 
         # ── 3. 2순위(중간 · 11~12px): 5단계 진행 바 + 1줄 슬림 업그레이드 3개 ──
         self.roadmap_graph = _BuildRoadmapGraphWidget()
-        self.roadmap_graph.setMinimumHeight(96)
-        self.roadmap_graph.setMaximumHeight(108)
+        self.roadmap_graph.setMinimumHeight(106)
+        self.roadmap_graph.setMaximumHeight(116)
         self.roadmap_graph.stage_selected.connect(self._on_stage_clicked)
         outer.addWidget(self.roadmap_graph)
 
