@@ -154,3 +154,16 @@ def read_portal(frame, action, origin, engine):
                     if name==normalize_ko_text(origin) or (origin=="모래에 휩쓸린 습지" and name.startswith("모래") and name.endswith("습지")):
                         return x,y
     return None
+
+
+def changed_stacks(before,after):
+    first,last=bag_mask(before),bag_mask(after)
+    if first is None or last is None:
+        return []
+    result=[]
+    for row,col in zip(*np.where(first & last)):
+        y,x=320+27*int(row),622+27*int(col)
+        delta=cv2.absdiff(before[y:y+27,x:x+27],after[y:y+27,x:x+27])
+        if (delta[:13,:16].max(axis=2)>38).sum()>=8 and delta[13:].mean()<4:
+            result.append([int(col),int(row)])
+    return result

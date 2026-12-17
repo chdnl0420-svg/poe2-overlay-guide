@@ -609,7 +609,7 @@ def test_clicking_x_is_not_enough_if_the_inventory_is_still_open(tmp_path,monkey
     app.ready=lambda:True
     app.stop.wait=lambda _:False
     app.panel_action=Mock(return_value={"state":"sent"})
-    app.capture=Mock(side_effect=[({},field)]+[({},inv)]*30)
+    app.capture=Mock(side_effect=[({},field)]*2+[({},inv)]*30)
     monkeypatch.setattr(computer.bot,"call_worker",lambda *a:{"ok":True})
     monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"} if f is inv else set()))
     monkeypatch.setattr(computer,"close_point",lambda *a:True)
@@ -642,3 +642,105 @@ def test_temporary_read_collision_retries_but_stale_status_still_rejected(tmp_pa
     hb.write_text('{"running":true,"ts":11}')
     ok,why=computer.bot.check_all_modules_ready({"auto_detect_monsters":True},now=15,overlay_heartbeat_file=hb)
     assert not ok and why=="overlay_heartbeat_stale"
+
+def test_muted_currency_bands_above_the_play_area_are_preserved():
+    frame=np.full((576,960,3),104,np.uint8)
+    for y in (89,105,121,137):
+        cv2.rectangle(frame,(199,y-8),(254,y+8),(14,14,14),-1)
+        cv2.putText(frame,"ORB ITEM",(201,y+3),cv2.FONT_HERSHEY_SIMPLEX,.34,(80,100,113),1,cv2.LINE_AA)
+    boxes=computer.find_labels(frame)
+    assert any(abs(y+h//2-89)<=2 and x<225<x+w for x,y,w,h in boxes)
+
+
+def test_loot_hint_marks_orbs_and_uncut_gems_from_local_text():
+    from unittest.mock import Mock
+    reader=Mock()
+    reader.recognize_bgr.return_value=[{"text":"역참터드 오브"}]
+    crop=np.zeros((20,56,3),np.uint8)
+    assert "currency" in computer.read_drop_text(reader,crop)
+    reader.recognize_bgr.return_value=[{"text":"미가공 스길 짐 (9레떨)"}]
+    assert "gem" in computer.read_drop_text(reader,crop)
+    reader.recognize_bgr.return_value=[{"text":"15골드"}]
+    assert computer.read_drop_text(reader,crop)=="gold"
+
+def test_neversink_unique_variants_are_detected_and_not_marked_as_normal():
+    for fg,bg in [((0,0,0),(37,96,188)),((37,96,188),(13,13,53)),((255,255,255),(37,96,188)),
+                  ((0,0,255),(255,255,255)),((255,255,0),(255,0,255))]:
+        frame=drop_test_frame("unique",fg,bg)
+        x,y,w,h=computer.find_labels(frame)[0]
+        hint=computer.label_hint(frame[y+2:y+h-2,x+2:x+w-2])
+        assert not hint.startswith(("흰색","파랑"))
+
+
+def test_stack_number_change_is_distinct_from_new_cell_or_replaced_icon():
+    from play_runtime.panels import changed_stacks
+    f=np.zeros((576,960,3),np.uint8)
+    f[322:345,624:646]=65
+    g=f.copy()
+    g[324:330,625:628]=187
+    assert changed_stacks(f,g)==[[0,0]]
+    assert changed_stacks(f,f)==[]
+    g[335:344,626:643]=160
+    assert not changed_stacks(f,g)
+    assert not changed_stacks(None,g)
+
+
+def test_pickup_evidence_keeps_only_item_and_bag_crops_without_overwriting_other_categories(tmp_path):
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=drop_test_frame("rare",(0,255,255),(0,42,42))
+    app.gear_reference=frame
+    receipt=app.save_pickup("rare",frame,(462,307,97,17),True)
+    assert cv2.imread(str(tmp_path/receipt["label"])).shape[:2]==(25,107)
+    assert cv2.imread(str(tmp_path/receipt["bag"])).shape[:2]==(135,324)
+    for i in range(18):
+        cash=app.save_pickup("currency",frame,(462,307,97,17),False)
+        assert "bag" not in cash
+    assert (tmp_path/receipt["label"]).exists()
+    assert len(list((tmp_path/"drop_evidence").glob("currency_*_label.jpg")))<=16
+
+def test_low_value_numeric_gold_label_not_mistaken_for_currency_or_gem(tmp_path):
+    from unittest.mock import Mock
+    for label in ("6 골드","11곰드","6 결드","123 골드"):
+        reader=Mock()
+        reader.recognize_bgr.return_value=[{"text":label}]
+        assert computer.read_drop_text(reader,np.zeros((20,40,3),np.uint8))=="gold"
+
+
+def test_gear_mismatch_rechecks_after_parking_without_ever_clicking_equipment(tmp_path,monkeypatch):
+    import ui_header_detector
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    base=np.zeros((576,960,3),np.uint8)
+    hidden=base.copy()
+    hidden[95:196,661:689]=170
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    app.gear_reference=base
+    app.ready=lambda:True
+    app.stop.wait=lambda _:False
+    app.capture=lambda:(shot,base)
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",lambda f:ui_header_detector.UiHeaderState({"inventory"}))
+    mock=Mock(return_value=(480,268))
+    monkeypatch.setattr(computer.bot,"smooth_move_cursor",mock)
+    monkeypatch.setattr(computer.bot,"smooth_click",Mock(side_effect=AssertionError))
+    assert app.recheck_gear(shot,hidden,{"inventory"})[1] is base
+    mock.assert_called_once()
+    app.capture=lambda:(shot,hidden)
+    assert app.recheck_gear(shot,hidden,{"inventory"})==(None,None)
+    app.capture=lambda:(shot,base)
+    assert app.recheck_gear(shot,hidden,{"inventory","stash"})==(None,None)
+
+def test_bag_check_moves_off_gear_before_opening_and_rechecks_field(monkeypatch,tmp_path):
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    field=np.zeros((576,960,3),np.uint8)
+    shot=dict(imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+    app.capture=lambda:(shot,field)
+    from unittest.mock import Mock
+    app.safe_field=Mock(side_effect=[True,False])
+    mouse=Mock(return_value=(480,268))
+    monkeypatch.setattr(computer.bot,"smooth_move_cursor",mouse)
+    worker=Mock(return_value={"ok":False})
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    assert app.read_bag() is None
+    mouse.assert_called_once_with(worker,480,268,native=True)
+    worker.assert_not_called()
