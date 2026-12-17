@@ -3210,6 +3210,8 @@ class ReflexVision:
         point = nav["moveImg"]
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
+        if self.frontier and not self.confirmed:
+            return None
         cx, cy = nav["originImg"]
         h = analysis.hsv.shape[0]
         target = nav.get("frontierImg")
@@ -3619,14 +3621,13 @@ def main(*, manual_navigation=False) -> None:
                 candidate = vision.explore_point(perception, now)
                 if candidate != nav["moveImg"]:
                     nav.update(moveImg=candidate, pathImg=[nav["originImg"], candidate] if candidate else [])
-            if exploring and not safe_move_point(perception, nav["moveImg"]):
+            if exploring and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
-            if (exploring and vision.stuck_count >= 2 and "live" in stream
-                    and not nav.get("frontierImg") and not safe_move_point(perception, nav["moveImg"])):
-                alternative = vision.detour(perception, now)
-                if alternative:
-                    nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
-                    stats["detourReady"] = True
+                if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
+                    alternative = vision.detour(perception, now)
+                    if alternative:
+                        nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
+                        stats["detourReady"] = True
             danger = perception.danger
             group = _surrounding_enemies(boxes, w, h)
             if group and danger is None and cfg["auto_move"] and can_trigger_dodge(now, last_dodge):

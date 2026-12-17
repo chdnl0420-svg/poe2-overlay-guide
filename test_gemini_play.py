@@ -473,3 +473,21 @@ def test_blood_streak_and_broken_dark_tail_do_not_trigger_continuous_fire():
     image[250:254, 380:410] = 22
     image[250:254, 380:391] = (24, 27, 117)
     assert len(bot.detect_monsters_bgr(image)) == 1
+
+
+def test_unconfirmed_frontier_does_not_send_an_opposing_click():
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import ReflexVision
+
+    vision = ReflexVision()
+    origin = (480, 271)
+    frame = SimpleNamespace(hsv=np.zeros((576, 960, 3), np.uint8), patterns=[],
+                            navigation=dict(originImg=origin, moveImg=(330, 271), goalKind="corridor"))
+    try:
+        assert vision.track_frontier([(653, 282)], origin, 576, 10) is None
+        assert vision.explore_point(frame, 10) is None
+        frame.navigation["goalKind"] = "label"
+        assert vision.explore_point(frame, 10) == (330, 271)
+    finally:
+        vision.close()
