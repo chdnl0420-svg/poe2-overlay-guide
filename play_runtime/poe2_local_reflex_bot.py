@@ -1253,6 +1253,7 @@ def build_interaction_zones_bgr(
 
     wp_mask = np.zeros((h, w), np.uint8)
     wp_mask = apply_waypoint_ignore_mask(wp_mask, waypoints, h, w)
+    transit = wp_mask.copy()
     blue_pad = cv2.inRange(hsv, (105, 100, 90), (130, 255, 255))
     if cv2.countNonZero(blue_pad) > h*w*0.0008:
         scale = h/576
@@ -1264,9 +1265,17 @@ def build_interaction_zones_bgr(
             r = round(41*scale)
             pad = blue_pad[top+round(50*scale):top+round(106*scale), cx-r//2:cx+r//2]
             if cv2.countNonZero(pad) > pad.size*0.20:
-                cv2.rectangle(wp_mask, (cx-r, top-5), (cx+r, top+round(115*scale)), 255, -1)
+                left, right = cx-r, cx+r
+                upper, lower = top-5, top+round(115*scale)
+                cv2.rectangle(wp_mask, (left, upper), (right, lower), 255, -1)
+                px, py = round(w*.50), round(h*.47)
+                if left <= px <= right and upper <= py <= lower:
+                    if py < (upper+lower)//2:
+                        upper = py+1
+                    else:
+                        lower = py-1
+                cv2.rectangle(transit, (left, upper), (right, lower), 255, -1)
     forbidden = wp_mask.copy()
-    transit = wp_mask.copy()
     cx, cy = w * 0.5, h * 0.47
     radius = math.ceil(w * 0.18)
     for x, y in exits:
