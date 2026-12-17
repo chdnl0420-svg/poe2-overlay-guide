@@ -1937,6 +1937,23 @@ def choose_bfs_frontier_direction_from_map_bgr(
                     continue
             move = point
             break
+    if move is None and len(path_img) >= 2:
+        cu, cv_y = center[0] - x0, center[1] - y0
+        near_center = walls[max(0, cv_y - 5):cv_y + 6, max(0, cu - 5):cu + 6]
+        if cv2.countNonZero(near_center) > 0:
+            ray_origin = next(
+                (pt for pt in path_img[1:12] if 0 <= pt[0] - x0 < walls.shape[1] and 0 <= pt[1] - y0 < walls.shape[0] and walls[pt[1] - y0, pt[0] - x0] == 0 and math.dist(center, pt) >= 12),
+                path_img[1],
+            )
+            for point in reversed(path_img[1:33]):
+                x, y = point
+                if not 0.14*h < y < 0.76*h or zones.forbidden[y, x] or _is_in_hud_mask(x/w, y/h):
+                    continue
+                if _nearest_explore_dir_idx(x-center[0], y-center[1]) in dirs:
+                    continue
+                if _clear_segment(center, point, zones.transit_blocked) and _clear_segment(ray_origin, point, walls, (x0, y0)):
+                    move = point
+                    break
     if move:
         heading = path_img[min(len(path_img) - 1, max(10, path_img.index(move)))]
         dx, dy = heading[0]-center[0], heading[1]-center[1]

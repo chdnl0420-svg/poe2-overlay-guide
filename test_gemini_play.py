@@ -940,3 +940,103 @@ def test_gemini_tools_do_not_allow_arbitrary_mouse_or_keyboard():
     assert "computer_click" in schemas
     assert set(schemas["computer_click"]["properties"]) == {"target_id","category"}
     assert "press_key" not in schemas and "drag" not in schemas
+
+
+def test_manual_session_start_clears_stale_panel_hold_flag(tmp_path, monkeypatch):
+    import queue
+    from play_runtime import controller as c, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "game_target", lambda: None)
+    flag = tmp_path / "panel_hold.flag"
+    flag.touch()
+    s = c.Session(queue.Queue(), resuming=False)
+    assert s.live.computer.manual is True
+    s._run_session()
+    assert not flag.exists()
+    assert s.live.computer.manual is False
+
+
+def test_resumed_session_clears_stale_panel_hold_in_active_field_mode(tmp_path, monkeypatch):
+    import queue
+    import time as _t
+    from unittest.mock import Mock
+    from play_runtime import controller as c, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    flag = tmp_path / "panel_hold.flag"
+    flag.touch()
+    s = c.Session(queue.Queue(), resuming=True)
+    assert s.live.computer.manual is True
+    s.worker = Mock()
+    s.worker.poll.return_value = None
+    s.worker.pid = 999
+    s.live.connected = True
+    monkeypatch.setattr(c.psutil, "pid_exists", lambda pid: True)
+    monkeypatch.setattr(c.bot, "call_worker", lambda name, *a, **kw: {"ok": True})
+    monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda: 12345)
+    monkeypatch.setattr(c.bot, "write_json_safe", lambda *a, **kw: None)
+    monkeypatch.setattr(c.bot, "load_tuning", lambda: {"hp_flask_threshold": 0.5, "mp_flask_threshold": 0.3})
+    fake_overlay = Mock(pid=101)
+    fake_overlay.poll.return_value = None
+    fake_bot = Mock(pid=102)
+    fake_bot.poll.return_value = None
+    procs = iter([fake_overlay, fake_bot])
+    monkeypatch.setattr(s, "spawn", lambda args: next(procs))
+    now_wall = _t.time()
+    monkeypatch.setattr(
+        c,
+        "read",
+        lambda p: (
+            {"pid": 101, "running": True, "ts": now_wall, "captureExcluded": True}
+            if p == c.bot.OVERLAY_HEARTBEAT_FILE
+            else {"pid": 102, "running": True, "updatedAt": now_wall, "mode": "MOVE", "currentZone": "모래에 휩쓸린 습지", "lastHpRatio": 0.9, "lastMpRatio": 0.9}
+        ),
+    )
+    armed_calls = []
+    orig_tools = s.tools
+    def record_tools(detect, enabled):
+        armed_calls.append((detect, enabled))
+        if enabled or len(armed_calls) >= 5:
+            s.stop_event.set()
+    monkeypatch.setattr(s, "tools", record_tools)
+    s.flags = (tmp_path / "stop",)
+    s.cycle(12345, 777)
+    assert not flag.exists()
+    assert s.live.computer.manual is False
+    assert (True, True) in armed_calls
+
+
+def test_bfs_move_point_recovers_when_center_has_wall_noise_pixels():
+    import time as _t
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    h, w = 576, 960
+    img = np.full((h, w, 3), (45, 50, 52), dtype=np.uint8)
+    cx, cy = round(w * 0.50), round(h * 0.47)
+    x0, x1, y0, y1 = bot._map_bounds(w, h)
+    walls = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    fog = np.zeros_like(walls)
+    cv2.circle(walls, (cx - x0, cy - y0), 4, 255, -1)
+    cv2.circle(fog, (cx - x0 + 130, cy - y0 + 60), 22, 255, -1)
+    zones = bot.InteractionZones(
+        waypoints=[],
+        exits=[],
+        goals=[],
+        waypoint_mask=np.zeros((h, w), dtype=np.uint8),
+        forbidden=np.zeros((h, w), dtype=np.uint8),
+        transit_blocked=np.zeros((h, w), dtype=np.uint8),
+    )
+    res = bot.choose_bfs_frontier_direction_from_map_bgr(
+        img,
+        current_dir_idx=1,
+        blocked_until={},
+        now=_t.time(),
+        return_debug=True,
+        zones=zones,
+        prepared_walls=walls,
+        prepared_fog=fog,
+    )
+    assert res is not None
+    assert res[4]["moveImg"] is not None

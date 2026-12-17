@@ -77,10 +77,17 @@ class Session(threading.Thread):
         self.events = events
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
+        self._stale_panel_hold = bool(self.live.computer.manual)
         self.children = []
         self.worker = None
         self.last_fault = None
         self.flags = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
+
+    def _clear_stale_panel_hold(self, reason):
+        self._stale_panel_hold = False
+        self.live.computer.manual = False
+        (ROOT / "panel_hold.flag").unlink(missing_ok=True)
+        log_event("session", "panel_hold_cleared", reason=reason)
 
     def notice(self, text):
         self.events.put(("notice", text))
@@ -144,6 +151,8 @@ class Session(threading.Thread):
 
     def _run_session(self):
         initialize(ROOT)
+        if not self.resuming and self._stale_panel_hold:
+            self._clear_stale_panel_hold("manual_start")
         log_event("session", "start", automatic=self.resuming)
         target = game_target()
         if not target and self.resuming:
@@ -283,6 +292,8 @@ class Session(threading.Thread):
                     self.tools(True, False)
                     self.stop_event.wait(.3)
                 continue
+            if self._stale_panel_hold and data.get("mode") in ("MOVE", "EVADE", "COMBAT"):
+                self._clear_stale_panel_hold("resumed_in_field")
             if self.live.computer.busy():
                 self.tools(True, False)
                 continue
