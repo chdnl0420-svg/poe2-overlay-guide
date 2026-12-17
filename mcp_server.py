@@ -126,6 +126,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 
 PLAY_TOOLS = {
+    "game_panel": "사용자가 지시한 게임 작업을 처리합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
     "get_play_status": "가이드 버전과 Gemini 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
     "get_play_log": "최근 이동·전투 또는 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "현재 실행 중인 자동 진행에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
@@ -136,6 +137,9 @@ PLAY_TOOLS = {
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
+    if name == "game_panel":
+        properties = {"action": {"type": "string", "enum": list(guide_control.PANEL_ACTIONS)},
+                      "x": {"type": "integer"}, "y": {"type": "integer"}}
     if name == "get_play_log":
         properties = {"source": {"type": "string", "enum": ["agent", "session"], "default": "agent"},
                       "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}
@@ -205,6 +209,10 @@ class Poe2GuideMCPServer:
         return result
 
     def _play_tool(self, name, args):
+        if name == "game_panel":
+            if not isinstance(args, dict) or set(args)-{"action","x","y"} or args.get("action") not in guide_control.PANEL_ACTIONS:
+                raise ValueError("지원하지 않는 패널 작업입니다.")
+            return guide_control.request(self.base_dir, name, args=args)
         if not isinstance(args, dict) or set(args) - ({"source", "limit"} if name == "get_play_log" else set()):
             raise ValueError("지원하지 않는 인자입니다.")
         if name == "get_play_status":

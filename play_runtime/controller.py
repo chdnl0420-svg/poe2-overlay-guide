@@ -247,7 +247,7 @@ class Session(threading.Thread):
                 return self.fault("·".join(missing) + " 상태가 3초 이상 갱신되지 않았습니다.", True)
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="streaming" if self.live.connected else "reconnecting",
-                          guard=False,
+                          guard=self.live.computer.busy(),
                           sessions=self.live.sessions, frames=self.live.frames)))
             foreground = bot.foreground_game_hwnd() == hwnd
             if not foreground:
@@ -280,7 +280,11 @@ class Session(threading.Thread):
                     self.stop_event.wait(1)
                     self.tools(True, False)
                 else:
+                    self.tools(True, False)
                     self.stop_event.wait(.3)
+                continue
+            if self.live.computer.busy():
+                self.tools(True, False)
                 continue
             if not self.live.connected and not armed:
                 continue

@@ -54,6 +54,7 @@ def test_transient_snapshot_blocks_input_without_restart(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from play_runtime import controller as c
     monkeypatch.setattr(c, "log_event", Mock())
+    monkeypatch.setattr(c, "ROOT", tmp_path)
     session = c.Session(queue.Queue())
     session.flags = [tmp_path / 'stop']
     session.worker = Mock(poll=lambda: None)
@@ -890,3 +891,52 @@ def test_gemini_header_shows_recognized_skills(tmp_path):
     tab.refresh()
     assert "R" in tab.skills.text() and "탈출 사격" in tab.skills.text()
     tab.close()
+
+
+def test_loot_is_a_gemini_click_and_rejects_equipment_and_stale_labels(tmp_path, monkeypatch):
+    import threading
+    import cv2
+    import numpy as np
+    from unittest.mock import Mock
+    from play_runtime import computer, state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    frame = np.full((576, 960, 3), 137, np.uint8)
+    for x in (510, 740):
+        cv2.rectangle(frame, (x, 298), (x+96, 314), (16, 16, 16), -1)
+        cv2.putText(frame, "SKILL GEM", (x+4, 310), cv2.FONT_HERSHEY_SIMPLEX, .36, (145, 177, 193), 1)
+    controls = computer.GameComputer(tmp_path, threading.Event())
+    click = Mock(return_value={"ok": True})
+    controls.send_click = click
+    cards = controls.offer(frame, 100)
+    assert len(cards) == 1
+    key = next(iter(cards))
+    assert not click.called
+    assert not controls.pick("not-offered", "gem", 101)["ok"]
+    assert not controls.pick(key, "equipment_slot", 101)["ok"]
+    assert controls.pick(key, "gem", 102)["ok"]
+    assert not controls.pick(key, "gem", 103)["ok"]
+    click.assert_called_once()
+    cards = controls.offer(frame, 200)
+    assert not controls.pick(next(iter(cards)), "gem", 215)["ok"]
+    assert click.call_count == 1
+
+
+def test_loot_guard_detects_changed_nameplate():
+    import numpy as np
+    from play_runtime.computer import same_label
+    original = np.full((576,960,3), 128, np.uint8)
+    original[241:254, 470:530] = 17
+    original[244:251, 475:525:3] = 175
+    box = (470,241,60,13)
+    assert same_label(original, original.copy(), box)
+    changed = original.copy()
+    changed[241:254, 470:530] = 80
+    assert not same_label(original, changed, box)
+
+
+def test_gemini_tools_do_not_allow_arbitrary_mouse_or_keyboard():
+    from play_runtime.live import TOOLS
+    schemas = {t["name"]: t["parameters"] for t in TOOLS}
+    assert "computer_click" in schemas
+    assert set(schemas["computer_click"]["properties"]) == {"target_id","category"}
+    assert "press_key" not in schemas and "drag" not in schemas

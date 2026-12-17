@@ -2268,11 +2268,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_mcp_status.setText(f"⚠ MCP 등록 오류: {exc}")
             self.lbl_mcp_status.setStyleSheet("color: #F87171; font-weight: bold;")
 
-    def _handle_play_command(self, action):
+    def _handle_play_command(self, action, args=None):
         if self._quitting:
             return {"error": "가이드를 종료하는 중입니다."}
         session = self.play_chat.session
         active = bool(session and session.is_alive())
+        if action == "game_panel":
+            if not active or not isinstance(args, dict):
+                return {"error": "실행 중인 Gemini 세션이 필요합니다."}
+            return session.live.computer.control(args.get("action"), args.get("x"), args.get("y"))
         if action == "start_gemini_play":
             if active:
                 return {"state": "active"}

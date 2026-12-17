@@ -5,7 +5,8 @@ import uuid
 from .state import read
 
 
-ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide")
+PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "enter_portal", "open_stash")
+ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide", "game_panel")
 
 
 def _write(path, data):
@@ -14,7 +15,7 @@ def _write(path, data):
     tmp.replace(path)
 
 
-def request(root, action, timeout=4.0):
+def request(root, action, timeout=4.0, args=None):
     if action not in ACTIONS:
         raise ValueError("지원하지 않는 명령입니다.")
     folder = root / "mcp_control"
@@ -22,7 +23,7 @@ def request(root, action, timeout=4.0):
     path = folder / (str(time.time_ns()) + "-" + uuid.uuid4().hex + ".request")
     reply = path.with_suffix(".reply")
     deadline = time.monotonic() + timeout
-    _write(path, dict(action=action, expires=time.time()+timeout))
+    _write(path, dict(action=action, expires=time.time()+timeout, args=args))
     try:
         while time.monotonic() < deadline:
             result = read(reply)
@@ -52,7 +53,7 @@ def dispatch(root, handle):
                 or not 0 < expires-time.time() <= 4):
             continue
         try:
-            result = handle(data["action"])
+            result = handle("game_panel", data.get("args")) if data["action"] == "game_panel" else handle(data["action"])
         except Exception as exc:
             result = {"error": type(exc).__name__}
         if time.time() < expires:

@@ -762,7 +762,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary')
+$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel')
 function Test-SkillBinding([string]$Key) {
   if ($Key -cin @('1','2','Space')) { return $true }
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
@@ -898,6 +898,12 @@ function Handle-Action([string]$action, $p) {
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }
+    }
+    'game_panel' {
+      $keys = @{town_portal='B'; inventory='I'; passives='P'}[[string]$p.panel]
+      if (-not $keys) { throw 'INVALID_PANEL' }
+      $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
+      return @{ ok = $ok }
     }
     'capture_secondary' {
       if (-not [AgComputerUseNative]::SetSecondaryBar($true)) { throw 'MODIFIER_BUSY' }

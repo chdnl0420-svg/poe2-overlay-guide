@@ -79,7 +79,7 @@ class TestMCPServer(unittest.TestCase):
                 "evaluate_item",
                 "lookup_trade_price",
                 "send_tutorial_command",
-                "get_play_status", "get_play_log", "get_play_screenshot",
+                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel",
                 "start_gemini_play", "stop_gemini_play", "check_update", "update_guide",
             },
         )
