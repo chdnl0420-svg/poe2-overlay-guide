@@ -217,3 +217,96 @@ def test_checkpoint_close_only_allowed_on_a_fresh_confirmation(tmp_path,monkeypa
     monkeypatch.setattr(computer,"checkpoint_map",lambda f:True)
     assert app.close_checkpoint()
     assert bot.call_worker.call_count==1
+
+def test_partial_enemy_bar_crossed_by_highlight_must_have_a_clear_red_core():
+    def make_scene(clear_bar,upper):
+        a=np.full((576,960,3),105,np.uint8)
+        if upper:a[31:40,400:550]=(12,14,124)
+        a[231:258,456:459]=(14,14,157)
+        if clear_bar:
+            a[246:250,438:468]=19
+            a[247:249,438:462]=(29,31,126)
+        return a
+    assert not bot.detect_monsters_bgr(make_scene(False,True))
+    assert not bot.detect_monsters_bgr(make_scene(True,False))
+    assert len(bot.detect_monsters_bgr(make_scene(True,True)))==1
+
+
+def test_dim_poison_near_player_requires_combat_and_sufficient_coverage():
+    import cv2
+    from play_runtime.poe2_boss_patterns import detect_attack_cues,predict_attacks
+    hsv=np.full((576,960,3),(30,55,35),np.uint8)
+    cv2.ellipse(hsv,(463,265),(67,42),0,0,360,(36,141,58),-1)
+    cv2.ellipse(hsv,(425,265),(11,14),0,0,360,(36,155,92),-1)
+    assert not detect_attack_cues(hsv)
+    hsv[30:39,401:568]=(1,191,122)
+    cues=detect_attack_cues(hsv)
+    assert any(q.kind=="poison" for q in cues)
+    assert predict_attacks(cues,[],.2,960,576).kind=="poison"
+    hsv[170:370,365:601]=(70,63,50)
+    assert not detect_attack_cues(hsv)
+
+
+def test_clear_retreat_keeps_original_map_projection():
+    from types import SimpleNamespace
+    mask=np.zeros((576,960),np.uint8)
+    nav=dict(originImg=(480,271),mapScale=.125,fogTargets=[(624,230)],
+             renderInfo=dict(wallMaskRoi=mask,roiRect=(0,0,960,576)))
+    zones=SimpleNamespace(forbidden=mask.copy(),transit_blocked=mask.copy())
+    a=SimpleNamespace(hsv=np.full((576,960,3),115,np.uint8),zones=zones,
+                      navigation=nav,hazards=[],patterns=[],boxes=[])
+    assert bot.clear_retreat(a,(580,271))
+    assert nav.get("mapScale")==.125
+
+def test_dark_arena_can_escape_poison_with_projected_route_but_not_through_walls():
+    from types import SimpleNamespace
+    from play_runtime.poe2_boss_patterns import AttackPattern
+    mask=np.zeros((576,960),np.uint8)
+    hsv=np.full((576,960,3),(20,40,32),np.uint8)
+    grid=np.ones_like(mask)
+    grid[241:301,453:508]=0
+    nav=dict(originImg=(480,271),mapScale=.125,renderInfo=dict(
+        wallMaskRoi=mask,wallGrid=grid,roiRect=(0,0,960,576)))
+    zones=SimpleNamespace(forbidden=mask.copy(),transit_blocked=mask.copy())
+    gas=AttackPattern("poison",np.int32([[435,224],[499,224],[499,324],[435,324]]),(467,274),64,eta=0.)
+    a=SimpleNamespace(hsv=hsv,zones=zones,navigation=nav,hazards=[],patterns=[gas],boxes=[],danger=gas)
+    p=bot.choose_boss_escape(a)
+    assert p and bot.safe_move_point(a,p)
+    zones.transit_blocked[:]=255
+    assert not bot.choose_boss_escape(a)
+    zones.transit_blocked.fill(0)
+    hsv[:,:,2]=10
+    assert not bot.choose_boss_escape(a)
+
+def test_marsh_gate_does_not_send_the_player_back_to_the_visible_checkpoint():
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    mask=np.zeros((576,960),np.uint8)
+    info=dict(usedTabRidge=True,wallGrid=mask.copy(),movementGrid=mask.copy(),wallMaskRoi=mask.copy(),roiRect=(0,0,960,576))
+    nav=dict(originImg=(480,271),frontierImg=(550,401),moveImg=(546,410),goalKind="corridor",zone="모래에 휩쓸린 습지",renderInfo=info)
+    z=SimpleNamespace(forbidden=mask.copy(),transit_blocked=mask.copy(),waypoint_mask=mask.copy(),forest_checkpoint=(529,125))
+    z.forbidden[98:248,457:607]=255
+    a=SimpleNamespace(hsv=np.full((576,960,3),53,np.uint8),navigation=nav,zones=z,hazards=[],patterns=[],boxes=[])
+    try:
+        p=v.explore_point(a,10)
+        assert p and p[0]<457 and p[1]<225 and bot.safe_move_point(a,p)
+        nav["goalKind"]="label"
+        assert v.explore_point(a,11)==(546,410)
+        z.transit_blocked[:]=255
+        assert not bot.marsh_gate_step(a,{},12)
+    finally:
+        v.close()
+
+
+def test_marsh_gate_marker_needs_forest_glow_and_correct_zone():
+    import cv2
+    a=np.full((576,960,3),25,np.uint8)
+    label=bot._label_features()["checkpoint"]
+    h,w=label.shape
+    a[119:119+h,504:504+w]=cv2.cvtColor(label,cv2.COLOR_GRAY2BGR)
+    zone="모래에 휩쓸린 습지"
+    assert bot.build_interaction_zones_bgr(a,zone_name=zone).forest_checkpoint is None
+    a[113:386,210:377]=(18,65,41)
+    a[191:223,506:551]=(156,79,10)
+    assert bot.build_interaction_zones_bgr(a,zone_name=zone).forest_checkpoint
+    assert not bot.build_interaction_zones_bgr(a,zone_name="다른 지역").forest_checkpoint

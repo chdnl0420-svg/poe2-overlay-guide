@@ -436,12 +436,17 @@ def detect_monsters_with_boxes_bgr(
             else:
                 jump = cv2.mean(rg[band])[0] - max(cv2.mean(rg[above])[0], cv2.mean(rg[below])[0])
                 saturation = cv2.mean(hsv[band])[1]
-                if jump < 8 or saturation < 121 or abs(cv2.mean(green[band])[0]-cv2.mean(blue[band])[0]) > 11:
+                core=False
+                if has_boss_bar and .016*w<=bw<=.035*w and jump>=24 and saturation>=135:
+                    bright=(rg[band]>=50)&(green[band]<62)&(cv2.absdiff(green[band],blue[band])<25)
+                    stripe=cv2.morphologyEx(bright.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((1,3),np.uint8))
+                    core=bool(np.any((stripe[1:] & stripe[:-1]).sum(axis=1)>=max(.015*w,bw*.57)))
+                if jump < 8 or saturation < 121 or (not core and abs(cv2.mean(green[band])[0]-cv2.mean(blue[band])[0]) > 11):
                     continue
                 dip = min(cv2.mean(green[above])[0], cv2.mean(green[below])[0]) - cv2.mean(green[band])[0]
                 if jump < 14 and dip < 24:
                     continue
-                solid = jump >= 14 and bw >= w * 0.017 and (dip >= 22 or bar_r - max(top, bottom) >= 22)
+                solid = core or (jump >= 14 and bw >= w * 0.017 and (dip >= 22 or bar_r - max(top, bottom) >= 22))
                 nominal = int(round(w * 0.0315))
                 if bw < nominal - 2:
                     end = min(w, x + nominal)
@@ -464,7 +469,7 @@ def detect_monsters_with_boxes_bgr(
                 sides = rg[max(0, y-10):y+bh+10, max(0, x-4):x+bw+4]
                 tall = cv2.morphologyEx(cv2.inRange(sides, 31, 255), cv2.MORPH_OPEN,
                                         np.ones((bh+5, 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
-                if cv2.countNonZero(tall) >= (bh+5)*2:
+                if not core and cv2.countNonZero(tall) >= (bh+5)*2:
                     continue
             tag = hsv[y-9:y+1, max(0, x-14):x+2]
             if cv2.countNonZero(cv2.inRange(tag, (21, 130, 170), (36, 255, 255))) >= 6:
@@ -1256,6 +1261,7 @@ class InteractionZones:
     waypoint_mask: np.ndarray
     forbidden: np.ndarray
     transit_blocked: np.ndarray
+    forest_checkpoint: Optional[Tuple[int,int]] = None
 
 
 def build_interaction_zones_bgr(
@@ -1306,18 +1312,28 @@ def build_interaction_zones_bgr(
     origin = px, py = round(w*.50), round(h*.47)
     transit = (apply_waypoint_ignore_mask(None, waypoints, h, w, origin=origin)
                if wp_mask[py, px] else wp_mask.copy())
+    forest_checkpoint = None
     blue_pad = cv2.inRange(hsv, (105, 100, 90), (130, 255, 255))
     if w>=320 and h>=240:
         scale = h/576
         label = cv2.resize(_label_features()["checkpoint"], None, fx=scale, fy=scale)
-        field = cv2.cvtColor(img[int(h*.1):int(h*.7), int(w*.15):int(w*.85)], cv2.COLOR_BGR2GRAY)
+        field = cv2.cvtColor(img[int(h*.06):int(h*.8), int(w*.10):int(w*.90)], cv2.COLOR_BGR2GRAY)
         _, score, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(field, label, cv2.TM_CCOEFF_NORMED))
         if score >= 0.68:
-            cx, top = lx+int(w*.15)+label.shape[1]//2, ly+int(h*.1)
+            cx, top = lx+int(w*.10)+label.shape[1]//2, ly+int(h*.06)
             r = round(41*scale)
             pad = blue_pad[top+round(50*scale):top+round(106*scale), cx-r//2:cx+r//2]
             if score>=.73:
                 cv2.rectangle(wp_mask,(cx-r,top-5),(cx+r,top+round(115*scale)),255,-1)
+                if zone_name=="모래에 휩쓸린 습지" and score>=.72:
+                    area=hsv[int(h*.2):int(h*.7),int(w*.167):int(w*.835)]
+                    glow=hsv[top+round(54*scale):top+round(117*scale),cx-r:cx+r]
+                    if (glow.size and cv2.mean(area)[2]<58 and
+                            cv2.countNonZero(cv2.inRange(area,(29,60,20),(83,250,170)))>area.shape[0]*area.shape[1]*.13 and
+                            cv2.countNonZero(cv2.inRange(glow,(105,82,68),(130,255,255)))>glow.shape[0]*glow.shape[1]*.05):
+                        forest_checkpoint=(cx,top+label.shape[0]//2)
+                        radius=round(w*.075)
+                        cv2.rectangle(wp_mask,(cx-radius,top-round(21*scale)),(cx+radius,top+round(130*scale)),255,-1)
             if cv2.countNonZero(pad) > pad.size*0.20:
                 left, right = cx-r, cx+r
                 upper, lower = top-5, top+round(115*scale)
@@ -1355,7 +1371,7 @@ def build_interaction_zones_bgr(
     if exits and all(math.hypot(x-cx, y-cy) > radius+2 for x, y in exits):
         root = np.s_[round(cy)-1:round(cy)+2, round(cx)-1:round(cx)+2]
         transit[root] = wp_mask[root]
-    return InteractionZones(waypoints, exits, goals, wp_mask, forbidden, transit)
+    return InteractionZones(waypoints, exits, goals, wp_mask, forbidden, transit, forest_checkpoint)
 
 
 def _join_aligned_walls(walls: np.ndarray, max_gap: int) -> Tuple[np.ndarray, int]:
@@ -2443,12 +2459,16 @@ def clear_retreat(analysis, aim, fresh_hsv=None, fresh_zones=None):
         return (_clear_segment(center, point, fresh_zones.transit_blocked)
                 and _escape_floor_score(fresh_hsv, fresh_zones, center, point) > 0)
     nav = analysis.navigation
+    previous_scale=nav.get("mapScale")
     if nav.get("fogTargets"):
         nav["mapScale"] = .125
     try:
         return safe_move_point(analysis, point) and _escape_floor_score(analysis.hsv, analysis.zones, center, point) > 0
     finally:
-        nav.pop("mapScale", None)
+        if previous_scale is None:
+            nav.pop("mapScale",None)
+        else:
+            nav["mapScale"]=previous_scale
 
 
 def can_trigger_escape(
@@ -3061,7 +3081,7 @@ def _pack_exit_score(group, center, point, h):
 def _verify_escape(analysis, frame, hsv, zones, point, dt):
     h, w = frame.shape[:2]
     center = round(w*0.50), round(h*0.47)
-    if dt > 0.45 or not _escape_floor_score(hsv, zones, center, point):
+    if dt > 0.45 or not _escape_floor_score(hsv,zones,center,point,poison=analysis.danger.kind=="poison"):
         return False
     observed = detect_attack_cues(hsv, zones.waypoint_mask if zones.waypoints else None)
     threat = analysis.danger
@@ -3225,6 +3245,39 @@ class FrameAnalysis:
     hsv: np.ndarray
 
 
+def marsh_gate_step(analysis,blocked,now):
+    nav=analysis.navigation
+    gate=getattr(analysis.zones,"forest_checkpoint",None)
+    if not gate or nav.get("zone")!="모래에 휩쓸린 습지" or not nav["renderInfo"]["usedTabRidge"]:
+        return None
+    x,y=gate
+    h,w=analysis.hsv.shape[:2]
+    cx,cy=nav["originImg"]
+    if x<cx-h*.10 or y<h*.15:
+        gx,gy=x-h*.18,y+h*.29
+    elif y<h*.255:
+        gx,gy=x-h*.21,y+h*.04
+    elif y<h*.6:
+        gx,gy=x-h*.20,y-h*.17
+    else:
+        gx,gy=cx,h*.17
+    heading=math.atan2(gy-cy,gx-cx)
+    span=min(.32*h,max(h*.16,math.hypot(gx-cx,gy-cy)))
+    nav["mapScale"]=.125
+    for turn in (0,-12,12,-25,25,-40,40):
+        angle=heading+math.radians(turn)
+        for r in (span,span*.7,span*.5):
+            aim=px,py=round(cx+math.cos(angle)*r),round(cy+math.sin(angle)*r)
+            if blocked.get(_nearest_explore_dir_idx(px-cx,py-cy),0)>now or not safe_move_point(analysis,aim):
+                continue
+            if cv2.mean(analysis.hsv[py-11:py+12,px-11:px+12])[2]<25:
+                continue
+            nav["pathImg"]=[(cx,cy),_map_step(nav,(cx,cy),aim)]
+            nav["goalImg"]=(round(gx),round(gy))
+            return aim
+    return None
+
+
 def frontier_route(nav):
     center, target = nav["originImg"], nav["frontierImg"]
     info = nav["renderInfo"]
@@ -3366,6 +3419,10 @@ class ReflexVision:
         point = nav["moveImg"]
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
+        if nav.get("zone")=="모래에 휩쓸린 습지":
+            side=marsh_gate_step(analysis,self.blocked_until,now)
+            if side:
+                return side
         if self.frontier and not self.confirmed:
             return None
         cx, cy = nav["originImg"]
@@ -3583,7 +3640,7 @@ def _escape_clearance(patterns, center, point, margin):
     return clearance
 
 
-def _escape_floor_score(hsv, zones, center, point):
+def _escape_floor_score(hsv, zones, center, point, *, poison=False):
     x, y = point
     pad = round(hsv.shape[0]*0.038)
     if cv2.countNonZero(zones.forbidden[y-pad:y+pad+1, x-pad:x+pad+1]):
@@ -3593,7 +3650,7 @@ def _escape_floor_score(hsv, zones, center, point):
     for k in (0.6, 0.8):
         samples.append((round(center[0]+(x-center[0])*k), round(center[1]+(y-center[1])*k)))
     light = min(cv2.mean(hsv[py-radius:py+radius+1, px-radius:px+radius+1])[2] for px, py in samples)
-    return min(1.0, light/80) if light >= 45 else 0.0
+    return min(1.0, light/80) if light >= (25 if poison else 45) else 0.0
 
 
 def surrounded_exit(analysis, group):
@@ -3627,14 +3684,16 @@ def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[in
     best = None
     score = 0.0
     threats = [p for p in analysis.patterns if not group or p.kind != "charge" or p.forecast is not None]
-    for radius in ((0.30, 0.25, 0.205) if group else (0.25, 0.205, 0.16, 0.11)):
+    poison = analysis.danger.kind=="poison"
+    for radius in ((0.30, 0.25, 0.205) if group else (0.30, 0.25, 0.205, 0.16, 0.11)):
         for degrees in range(0, 360, 10):
             angle = math.radians(degrees)
             point = round(center[0]+math.cos(angle)*radius*h), round(center[1]+math.sin(angle)*radius*h)
             if not safe_move_point(analysis, point):
                 continue
-            gx = (point[0]-x0)*blocked.shape[1]//(x1-x0)
-            gy = (point[1]-y0)*blocked.shape[0]//(y1-y0)
+            step=_map_step(analysis.navigation,center,point)
+            gx = (step[0]-x0)*blocked.shape[1]//(x1-x0)
+            gy = (step[1]-y0)*blocked.shape[0]//(y1-y0)
             if blocked[gy, gx] and not group:
                 continue
             margin = _escape_clearance(threats, center, point, h*0.038)
@@ -3645,7 +3704,7 @@ def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[in
                 margin = gap * (0.5 if blocked[gy, gx] else 1)
             if margin <= score:
                 continue
-            value = margin * _escape_floor_score(analysis.hsv, analysis.zones, center, point)
+            value = margin * _escape_floor_score(analysis.hsv,analysis.zones,center,point,poison=poison)
             if value > score:
                 best, score = point, value
         if best is not None:
@@ -3855,6 +3914,8 @@ def main(*, manual_navigation=False) -> None:
                         nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
                         stats["detourReady"] = True
             danger = perception.danger
+            if (danger is not None or boxes) and nav["renderInfo"]["usedTabRidge"]:
+                nav["mapScale"] = .125
             group = _surrounding_enemies(boxes, w, h)
             exit_point = escape = None
             if (group and danger is None and cfg["auto_move"] and cfg["auto_attack"]

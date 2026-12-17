@@ -39,18 +39,30 @@ def detect_attack_cues(hsv, ignore=None):
     if ignore is not None:
         cv2.subtract(hot, cv2.resize(ignore, size, interpolation=cv2.INTER_NEAREST), hot)
     gas = cv2.inRange(small,(27,92,78),(39,230,210))
+    near=np.s_[round(sh*.33):round(sh*.61),round(sw*.417):round(sw*.583)]
+    bar=small[round(sh*.04):round(sh*.09),round(sw*.35):round(sw*.65)]
+    dim=False
+    if cv2.countNonZero(gas[near])>=gas[near].size*.005:
+        bar_red=cv2.inRange(bar,(0,110,55),(10,255,255))|cv2.inRange(bar,(165,110,55),(180,255,255))
+        if cv2.countNonZero(bar_red)>bar_red.size*.09:
+            dark_gas=cv2.inRange(small,(26,85,34),(42,235,220))
+            if cv2.countNonZero(dark_gas[near])>dark_gas[near].size*.12:
+                gas=dark_gas
+                dim=True
     gas[:int(sh*.18)] = gas[int(sh*.76):] = 0
     gas[:,:int(sw*.19)] = gas[:,int(sw*.80):] = 0
     if ignore is not None:
         cv2.subtract(gas,cv2.resize(ignore,size,interpolation=cv2.INTER_NEAREST),gas)
     cues = []
     if cv2.countNonZero(gas) >= sw*sh*.004:
-        mask = cv2.morphologyEx(gas,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+        diameter=9 if dim else 5
+        mask = cv2.morphologyEx(gas,cv2.MORPH_CLOSE,np.ones((diameter,diameter),np.uint8))
         for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
             x,y,bw,bh = cv2.boundingRect(contour)
             if min(bw,bh) < sh*.075 or cv2.contourArea(contour) < sw*sh*.004:
                 continue
-            if cv2.countNonZero(gas[y:y+bh,x:x+bw]) < max(.24*bw*bh,.55*cv2.contourArea(contour)):
+            density = (.18,.38) if dim else (.24,.55)
+            if cv2.countNonZero(gas[y:y+bh,x:x+bw]) < max(density[0]*bw*bh,density[1]*cv2.contourArea(contour)):
                 continue
             hull = cv2.convexHull(contour)*2
             center,radius = cv2.minEnclosingCircle(hull)
@@ -178,7 +190,8 @@ def predict_attacks(cues, previous, dt, w, h, shift=(0.0, 0.0)):
             if old is not None:
                 _predict_trajectory(cue, old, player, body, dt, shift, horizon)
             continue
-        gap = -cv2.pointPolygonTest(cue.outline, player, True)-body
+        margin = h*.057 if cue.kind=="poison" else body
+        gap = -cv2.pointPolygonTest(cue.outline, player, True)-margin
         if gap <= 0:
             cue.eta = 0.0
         if old is None:
