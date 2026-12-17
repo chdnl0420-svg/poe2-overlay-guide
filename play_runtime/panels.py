@@ -167,3 +167,15 @@ def changed_stacks(before,after):
         if (delta[:13,:16].max(axis=2)>38).sum()>=8 and delta[13:].mean()<4:
             result.append([int(col),int(row)])
     return result
+
+
+def checkpoint_map(frame):
+    from .poe2_quest_goal_matcher import PersistentWinRtOcr,normalize_ko_text
+    if frame is None or frame.shape[:2]!=(576,960) or not close_point(frame,612,32):
+        return False
+    ocr=PersistentWinRtOcr("ko")
+    try:
+        lines=ocr.recognize_bgr(frame[25:42,415:546],upscale=4)
+        return len(lines)==1 and normalize_ko_text(lines[0]["text"])=="체크포인트"
+    finally:
+        ocr.close()

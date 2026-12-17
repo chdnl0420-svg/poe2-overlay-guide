@@ -96,3 +96,124 @@ def test_loot_waits_for_boss_even_if_no_local_bar_is_detected(tmp_path,monkeypat
     monkeypatch.setattr(bot,"detect_top_boss_bar_bgr",lambda f:True)
     monkeypatch.setattr(bot,"detect_monsters_with_boxes_bgr",lambda f:([],[]))
     assert not client.safe_field(np.zeros((576,960,3),np.uint8))
+
+def test_checkpoint_mask_keeps_a_route_open_when_label_padding_ends_exactly_on_player():
+    frame=np.zeros((576,960,3),np.uint8)
+    label=dict(x=451,y=234,w=50,h=12,cx=476,cy=240,label="체크포인트")
+    zones=bot.build_interaction_zones_bgr(frame,avoid_boxes=[label])
+    assert zones.forbidden[240,476] and zones.forbidden[271,480]
+    assert not zones.transit_blocked[271,480]
+    assert bot._clear_segment((480,271),(371,265),zones.transit_blocked)
+    assert not bot._clear_segment((480,271),(476,199),zones.transit_blocked)
+
+
+def test_stalled_route_preserves_click_exclusion_even_at_padding_boundary():
+    for dy in range(-4,5):
+        b=dict(x=451,y=234+dy,w=50,h=12,cx=476,cy=240+dy,label="체크포인트")
+        blocked=bot.apply_waypoint_ignore_mask(None,[b],576,960,origin=(480,271))
+        assert not blocked[271,480]
+        assert blocked[240+dy,476]
+        assert bot._clear_segment((480,271),(371,271),blocked)
+
+def test_checkpoint_side_step_keeps_marker_and_pad_outside_click_path():
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        v.confirmed=True
+        v.stuck_count=6
+        origin=(480,271)
+        mask=np.zeros((576,960),np.uint8)
+        nav=dict(originImg=origin,frontierImg=(618,151),mapScale=.125,moveImg=None,goalKind="corridor",
+                 renderInfo=dict(roiRect=(0,0,960,576),usedTabRidge=True,wallGrid=mask,
+                                 movementGrid=mask,wallMaskRoi=mask))
+        marker=mask.copy()
+        marker[204:357,402:556]=255
+        transit=marker.copy()
+        transit[266:272,:481]=0
+        transit[271,480]=0
+        zones=SimpleNamespace(forbidden=marker,waypoint_mask=marker,transit_blocked=transit)
+        analysis=SimpleNamespace(hsv=np.full((576,960,3),115,np.uint8),zones=zones,
+                                 navigation=nav,hazards=[],patterns=[],boxes=[])
+        point=v.explore_point(analysis,20)
+        assert point and point[0]<399 and not marker[point[1],point[0]]
+        assert bot.safe_move_point(analysis,point)
+        transit[:,412]=255
+        assert not v.explore_point(analysis,21)
+    finally:
+        v.close()
+
+def test_nearby_fog_in_front_of_trees_does_not_disappear_before_crossing_it():
+    import cv2
+    frame=np.full((576,960,3),90,np.uint8)
+    x0,x1,y0,y1=bot._map_bounds(960,576)
+    walls=np.zeros((y1-y0,x1-x0),np.uint8)
+    fog=walls.copy()
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    for x,y in ((473,242),(480,269),(599,296)):
+        cv2.ellipse(fog,(x-x0,y-y0),(19,4),0,0,360,255,1)
+    hsv[y0:y1,x0:x1][fog>0]=(102,125,165)
+    frame=cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR)
+    nav=bot.choose_bfs_frontier_direction_from_map_bgr(frame,0,{},1,return_debug=True,
+            prepared_walls=walls,prepared_fog=fog,hsv=hsv)[4]
+    assert (473,242) in nav["fogTargets"]
+    assert (480,269) not in nav["fogTargets"]
+    assert (599,296) in nav["fogTargets"]
+
+def test_revive_matches_the_checkpoint_text_with_and_without_spectate(monkeypatch):
+    import cv2
+    from play_runtime import poe2_checkpoint as cp
+    monkeypatch.setattr(cp.bot,"estimate_hp_mp_ratio_bgr",lambda a:(0.,.8))
+    for cx in (477,551):
+        im=np.zeros((576,960,3),np.uint8)
+        im[390:399,451:502,2]=225
+        template=cp._button()
+        im[419:441,cx-83:cx+83]=cv2.cvtColor(template,cv2.COLOR_GRAY2BGR)
+        assert cp.revive_point(im)==(cx,430)
+        im[419:441]=0
+        assert cp.revive_point(im) is None
+        im[419:441,cx-83:cx+83]=cv2.cvtColor(template,cv2.COLOR_GRAY2BGR)
+        im[390:399]=0
+        assert cp.revive_point(im) is None
+
+def test_checkpoint_label_protects_the_click_even_when_the_ground_glow_is_faint():
+    import cv2
+    a=np.full((576,960,3),64,np.uint8)
+    label=bot._label_features()["checkpoint"]
+    h,w=label.shape
+    a[119:119+h,504:504+w]=cv2.cvtColor(label,cv2.COLOR_GRAY2BGR)
+    assert bot.build_interaction_zones_bgr(a).forbidden[204,529]
+    assert bot.build_interaction_zones_bgr(a).forbidden[125,529]
+    assert not bot.build_interaction_zones_bgr(a).forbidden[271,370]
+
+
+def test_checkpoint_map_recovery_never_closes_passive_tree_or_an_unmarked_window(monkeypatch):
+    from play_runtime import panels,poe2_quest_goal_matcher as goals
+    from unittest.mock import Mock
+    reader=Mock()
+    monkeypatch.setattr(goals,"PersistentWinRtOcr",lambda lang:reader)
+    image=np.zeros((576,960,3),np.uint8)
+    reader.recognize_bgr.return_value=[{"text":"체크포인트"}]
+    assert not panels.checkpoint_map(image)
+    monkeypatch.setattr(panels,"close_point",lambda *args:True)
+    assert panels.checkpoint_map(image)
+    reader.recognize_bgr.return_value=[{"text":"패시브 스킬"}]
+    assert not panels.checkpoint_map(image)
+
+
+def test_checkpoint_close_only_allowed_on_a_fresh_confirmation(tmp_path,monkeypatch):
+    from play_runtime import computer
+    from threading import Event
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,Event())
+    a=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},a)
+    monkeypatch.setattr(bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(bot,"smooth_click",lambda fn,x,y,**args:fn("click",{"x":x,"y":y}))
+    monkeypatch.setattr(bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(computer,"checkpoint_map",Mock(side_effect=[True,False]))
+    assert not app.close_checkpoint()
+    bot.call_worker.assert_not_called()
+    monkeypatch.setattr(computer,"checkpoint_map",lambda f:True)
+    assert app.close_checkpoint()
+    assert bot.call_worker.call_count==1

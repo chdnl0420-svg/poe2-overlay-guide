@@ -13,17 +13,23 @@ def _button():
     return cv2.imread(str(Path(__file__).with_name("checkpoint_button.png")), 0)
 
 
+def revive_point(image):
+    if image is None or _button() is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
+        return None
+    frame = cv2.resize(image,(960,576))
+    red = cv2.inRange(frame[384:410,423:539],(0,0,100),(80,80,255))
+    if cv2.countNonZero(red)<=50:
+        return None
+    text = _button()[:,26:-26]
+    row = cv2.cvtColor(frame[415:445,342:650],cv2.COLOR_BGR2GRAY)
+    _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(row,text,cv2.TM_CCOEFF_NORMED))
+    if score<=.82:
+        return None
+    return round((342+x+text.shape[1]/2)*image.shape[1]/960),round((415+y+text.shape[0]/2)*image.shape[0]/576)
+
+
 def _confirmed(image):
-    if image is None or _button() is None:
-        return False
-    hp, _ = bot.estimate_hp_mp_ratio_bgr(image)
-    if hp > 0.02:
-        return False
-    frame = cv2.resize(image, (960, 576))
-    red = cv2.inRange(frame[384:410, 423:539], (0, 0, 100), (80, 80, 255))
-    button = cv2.cvtColor(frame[415:445, 393:567], cv2.COLOR_BGR2GRAY)
-    score = cv2.matchTemplate(button, _button(), cv2.TM_CCOEFF_NORMED)
-    return cv2.countNonZero(red) > 50 and cv2.minMaxLoc(score)[1] > 0.82
+    return revive_point(image) is not None
 
 
 def return_to_checkpoint(worker, capture, ready):
@@ -81,7 +87,8 @@ def recover(call, hwnd, processes):
         if not shot.get("ok") or shot.get("emergencyStopped") or not bot.game_window_matches(shot):
             return None, None
         image = cv2.imread(shot["path"])
-        return image, bot.img_to_screen_xy(round(shot["imageWidth"]*.5), round(shot["imageHeight"]*430/576), shot)
+        point=revive_point(image)
+        return image,bot.img_to_screen_xy(*point,shot) if point else None
 
     status = call("status")
     if not status.get("ok") or status.get("emergencyStopped") or status.get("pid") != worker.pid:

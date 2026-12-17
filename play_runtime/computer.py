@@ -10,7 +10,7 @@ from . import poe2_local_reflex_bot as bot
 from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_zone_from_log
 from .state import log_event, read
 from .guide_control import PANEL_ACTIONS
-from .panels import bag_fits, bag_mask, changed_stacks, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear
+from .panels import bag_fits, bag_mask, changed_stacks, checkpoint_map, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear
 
 
 CATEGORIES = ("gem", "currency", "unique", "rare", "quest", "supplies")
@@ -92,6 +92,14 @@ def read_drop_text(reader,patch):
     return ""
 
 
+def label_bands(patch):
+    gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY) if patch.ndim==3 else patch
+    borders=gray[[0,1,-2,-1],4:-4]
+    rows=borders.std(axis=1)
+    contrast=abs(gray[3:-3,4:-4].mean()-borders.mean())
+    return bool(min(rows[:2])<23 and min(rows[2:])<23 and (contrast>=18 or rows.min()<8))
+
+
 def find_labels(frame):
     h,w = frame.shape[:2]
     value = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -116,6 +124,8 @@ def find_labels(frame):
     add_warm_labels(frame,value,labels)
     def readable(box):
         x,y,bw,bh = box
+        if not label_bands(value[y:y+bh,x:x+bw]):
+            return False
         inner = value[y+2:y+bh-2,x+2:x+bw-2]
         ink = np.abs(inner.astype(np.float32)-np.median(inner))>36
         if np.count_nonzero(ink[:,1:]!=ink[:,:-1]) < bw*1.72:
@@ -649,6 +659,18 @@ class GameComputer:
             pass
         return None
 
+    def close_checkpoint(self):
+        shot,frame=self.capture()
+        if not checkpoint_map(frame):
+            return False
+        def guarded(name,params):
+            if self.manual or not self.ready() or not bot.game_window_matches(shot):
+                return {"ok":False}
+            if name=="click" and (not checkpoint_map(self.capture()[1]) or not self.ready() or not bot.game_window_matches(shot)):
+                return {"ok":False}
+            return bot.call_worker(name,params)
+        return bool(bot.smooth_click(guarded,*bot.img_to_screen_xy(612,32,shot),native=True).get("ok"))
+
     def inspect(self, image):
         if self.manual or self.stop.is_set():
             return None
@@ -678,6 +700,12 @@ class GameComputer:
             frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
             if frame is not None:
                 return self.service_prompt(frame,now,read_latest_zone_from_log(find_poe2_log_path()))
+            return None
+        if agent.get("mode")=="UI_OPEN_SAFE_PAUSE":
+            self.reset()
+            self.review_until=now+2.5
+            if self.ready() and self.close_checkpoint():
+                log_event("session","checkpoint_map_closed")
             return None
         if agent.get("mode") != "MOVE" or agent.get("detectedMonsters") or town(agent.get("currentZone")):
             self.reset()

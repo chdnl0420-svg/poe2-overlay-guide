@@ -1242,7 +1242,8 @@ def apply_waypoint_ignore_mask(
                     y0 = py+1
                 else:
                     y1 = py-1
-        cv2.rectangle(out, (x0, y0), (x1, y1), 255, -1)
+        if x0<=x1 and y0<=y1:
+            cv2.rectangle(out, (x0, y0), (x1, y1), 255, -1)
         cv2.circle(out, center, radius, 255, -1)
     return out
 
@@ -1306,7 +1307,7 @@ def build_interaction_zones_bgr(
     transit = (apply_waypoint_ignore_mask(None, waypoints, h, w, origin=origin)
                if wp_mask[py, px] else wp_mask.copy())
     blue_pad = cv2.inRange(hsv, (105, 100, 90), (130, 255, 255))
-    if cv2.countNonZero(blue_pad) > h*w*0.0008:
+    if w>=320 and h>=240:
         scale = h/576
         label = cv2.resize(_label_features()["checkpoint"], None, fx=scale, fy=scale)
         field = cv2.cvtColor(img[int(h*.1):int(h*.7), int(w*.15):int(w*.85)], cv2.COLOR_BGR2GRAY)
@@ -1315,6 +1316,8 @@ def build_interaction_zones_bgr(
             cx, top = lx+int(w*.15)+label.shape[1]//2, ly+int(h*.1)
             r = round(41*scale)
             pad = blue_pad[top+round(50*scale):top+round(106*scale), cx-r//2:cx+r//2]
+            if score>=.73:
+                cv2.rectangle(wp_mask,(cx-r,top-5),(cx+r,top+round(115*scale)),255,-1)
             if cv2.countNonZero(pad) > pad.size*0.20:
                 left, right = cx-r, cx+r
                 upper, lower = top-5, top+round(115*scale)
@@ -1781,7 +1784,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         px, py = x0+fx+fw//2, y0+fy+fh//2
         if max(fw, fh) < w*0.013 or zones.waypoint_mask[py, px] or _is_in_hud_mask(px/w, py/h):
             continue
-        if .02*w <= max(fw, fh) <= .07*w and math.dist(center, (px, py)) > .08*h:
+        if .02*w <= max(fw, fh) <= .075*w and math.dist(center, (px, py)) > .028*h:
             patch = hsv[y0+fy:y0+fy+fh, x0+fx:x0+fx+fw]
             mean, spread = cv2.meanStdDev(patch, mask=fog[fy:fy+fh, fx:fx+fw])
             if mean[0, 0] < 106 and spread[0, 0] < 7 and mean[2, 0] >= 110:
@@ -3366,6 +3369,14 @@ class ReflexVision:
         if self.frontier and not self.confirmed:
             return None
         cx, cy = nav["originImg"]
+        markers = getattr(analysis.zones,"waypoint_mask",None)
+        if self.stuck_count>=2 and markers is not None and markers[cy,cx]:
+            nav["mapScale"]=.125
+            for side in (6,2,0,4):
+                exit_point=self.detour(analysis,now,heading=side)
+                if exit_point:
+                    nav["pathImg"]=[(cx,cy),_map_step(nav,(cx,cy),exit_point)]
+                    return exit_point
         h = analysis.hsv.shape[0]
         target = nav.get("frontierImg")
         if target:

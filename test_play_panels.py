@@ -744,3 +744,21 @@ def test_bag_check_moves_off_gear_before_opening_and_rechecks_field(monkeypatch,
     assert app.read_bag() is None
     mouse.assert_called_once_with(worker,480,268,native=True)
     worker.assert_not_called()
+
+def test_texture_with_orange_pixels_is_not_a_unique_item():
+    from play_runtime.computer import label_bands
+    frame=drop_test_frame("unique",(37,96,188),(13,13,53))
+    assert label_bands(frame[307:324,462:559])
+    stripes=np.zeros((13,43,3),np.uint8)
+    stripes[:,:,2]=175
+    stripes[:,:,1]=78
+    stripes[:,1::3]=5
+    assert not label_bands(stripes)
+    stripes[:2]=5
+    assert not label_bands(stripes)
+
+def test_low_contrast_orange_ground_without_a_caption_is_not_a_label():
+    rng=np.random.default_rng(42)
+    value=rng.integers(22,75,size=(13,41),dtype=np.uint8)
+    value[3:10]=rng.integers(33,85,size=(7,41),dtype=np.uint8)
+    assert not computer.label_bands(value)
