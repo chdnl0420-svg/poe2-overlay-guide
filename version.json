@@ -1,4 +1,4 @@
 {
-  "version": "1.1.9",
-  "release_notes": "거래소 버튼 필터 자동 적용 수정 + gemini-3-flash-preview 화폐 보관함 정확도 100% 개선 + 엑잘/디바인 표시 가시성 수정 + Ctrl+C 시세 팝업 DPI 화면 잘림 수정"
+  "version": "1.1.10",
+  "release_notes": "화폐 보관함 자동 스캔 타임아웃(25초) 상향 + API 키 오류 즉시 전환 + 스캔 실패 시 자동 재시도 수정"
 }
