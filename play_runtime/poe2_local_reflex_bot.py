@@ -1,0 +1,3585 @@
+"""POE2 로컬 OpenCV 몬스터 탐지, 공격 및 Tab 경로 이동."""
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import ctypes.wintypes
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
+from itertools import cycle
+import json
+import math
+import os
+import random
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .poe2_boss_patterns import AttackPattern, charge_cues, detect_attack_cues, predict_attacks
+from .poe2_monster_detector import _get_hanning, _is_in_hud_mask, detect_monsters_residual_flow_bgr
+from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, is_interaction_label, match_portal_label
+from .poe2_quest_goal_matcher import _label_features
+
+from .state import ROOT as BASE_DIR
+WORKER_FILE = BASE_DIR / "worker.json"
+STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
+DEBUG_BOXES_FILE = BASE_DIR / "reflex_debug_boxes.json"
+AI_BOXES_FILE = BASE_DIR / "reflex_ai_boxes.json"
+AI_BOXES_MAX_AGE_SEC = 1.5
+TOOLS_STATE_FILE = BASE_DIR / "reflex_tools_state.json"
+TUNING_FILE = BASE_DIR / "reflex_tuning.json"
+DEATH_LOG_FILE = BASE_DIR / "death_analysis_log.json"
+LESSONS_FILE = BASE_DIR / "poe2_play_lessons.txt"
+STOP_FLAG = BASE_DIR / "reflex_stop.flag"
+PAUSE_FLAG = BASE_DIR / "reflex_pause.flag"
+STREAM_STOP_FLAG = BASE_DIR / "continuous_stream_stop.flag"
+OVERLAY_STOP_FLAG = BASE_DIR / "debug_overlay_stop.flag"
+OVERLAY_HEARTBEAT_FILE = BASE_DIR / "overlay_heartbeat.json"
+NAV_DEBUG_VIEW_FILE = BASE_DIR / "reflex_nav_debug_view.jpg"
+STREAM_STATUS_FILE = BASE_DIR / "continuous_stream_status.json"
+
+DEFAULT_TUNING: Dict[str, float] = {
+    "hp_flask_threshold": 0.60,
+    "mp_flask_threshold": 0.35,
+    "w_escape_dist_ratio": 0.17,
+    "w_cooldown": 2.2,
+    "q_burst_cooldown": 4.0,
+    "orbit_step_deg": 52.0,
+    "dodge_hp_drop": 0.15,
+    "move_interval_min": 0.28,
+    "move_interval_max": 0.48,
+}
+
+DIR_NAME_TO_VEC: Dict[str, Tuple[float, float]] = {
+    "N": (0.0, -0.90),
+    "NE": (0.72, -0.68),
+    "E": (0.92, 0.05),
+    "SE": (0.75, 0.66),
+    "S": (0.05, 0.90),
+    "SW": (-0.72, 0.68),
+    "W": (-0.90, 0.05),
+    "NW": (-0.72, -0.68),
+}
+
+EXPLORE_DIRS: List[Tuple[float, float]] = [
+    (0.0, -0.90),    # 0: N
+    (0.72, -0.68),   # 1: NE
+    (0.92, 0.05),    # 2: E
+    (0.75, 0.66),    # 3: SE
+    (0.05, 0.90),    # 4: S
+    (-0.72, 0.68),   # 5: SW
+    (-0.90, 0.05),   # 6: W
+    (-0.72, -0.68),  # 7: NW
+]
+DIR_NAMES = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+
+def read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+        return value if isinstance(value, dict) else None
+    except Exception:
+        return None
+
+
+def write_json_safe(path: Path, data: Dict[str, Any]) -> bool:
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+def load_tuning() -> Dict[str, float]:
+    out = dict(DEFAULT_TUNING)
+    raw = read_json_safe(TUNING_FILE)
+    if isinstance(raw, dict):
+        for k in out:
+            if k in raw:
+                try:
+                    out[k] = float(raw[k])
+                except Exception:
+                    pass
+    else:
+        write_json_safe(TUNING_FILE, out)
+    return out
+
+
+def load_tools_state() -> Dict[str, Any]:
+    raw = read_json_safe(TOOLS_STATE_FILE)
+    if not isinstance(raw, dict):
+        raw = {}
+    out = {
+        "auto_detect_monsters": raw.get("auto_detect_monsters") is True,
+        "auto_attack": raw.get("auto_attack") is True,
+        "auto_move": raw.get("auto_move") is True,
+        "move_direction": "AUTO",
+        "force_move_until": 0.0,
+    }
+    if isinstance(raw.get("move_direction"), str) and raw["move_direction"].strip():
+        out["move_direction"] = raw["move_direction"].strip().upper()
+    if "force_move_until" in raw:
+        try:
+            out["force_move_until"] = float(raw["force_move_until"])
+        except Exception:
+            out["force_move_until"] = 0.0
+    return out
+
+
+def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 0.35) -> Dict[str, Any]:
+    st = read_json_safe(WORKER_FILE)
+    if not st or not st.get("port") or not st.get("token"):
+        return {"ok": False, "error": "NO_WORKER"}
+    body = json.dumps({"action": action, "params": params or {}}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(st['port'])}/action",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-AG-CU-Token": str(st["token"]),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": "HTTP_ERROR", "message": str(exc)}
+
+
+def is_worker_shutdown_signal(
+    resp: Optional[Dict[str, Any]],
+    http_error_streak: int = 0,
+) -> Tuple[bool, int, Optional[str]]:
+    """워커 응답에서 컴퓨터사용 종료/Esc 긴급정지/연결 끊김 여부를 판별합니다."""
+    if not isinstance(resp, dict):
+        next_streak = http_error_streak + 1
+        if next_streak >= 2:
+            return True, next_streak, "HTTP_ERROR"
+        return False, next_streak, None
+
+    err = str(resp.get("error") or "")
+    if err == "EMERGENCY_STOPPED" or bool(resp.get("emergencyStopped")):
+        return True, 0, "EMERGENCY_STOPPED"
+    if err == "NO_WORKER":
+        return True, http_error_streak + 1, "NO_WORKER"
+    if err == "HTTP_ERROR":
+        next_streak = http_error_streak + 1
+        if next_streak >= 2:
+            return True, next_streak, "HTTP_ERROR"
+        return False, next_streak, None
+    if resp.get("ok"):
+        return False, 0, None
+    return False, http_error_streak, None
+
+
+def shutdown_all_linked_tools(
+    reason: str = "computer_use_stopped",
+    tools_state_file: Path = TOOLS_STATE_FILE,
+    stream_stop_flag: Path = STREAM_STOP_FLAG,
+    overlay_stop_flag: Path = OVERLAY_STOP_FLAG,
+) -> Dict[str, Any]:
+    """컴퓨터사용 종료/긴급정지 시 3개 도구 OFF + 감시 데몬·오버레이 종료 플래그를 일괄 생성합니다."""
+    raw = read_json_safe(tools_state_file)
+    move_dir = "AUTO"
+    if isinstance(raw, dict):
+        d = str(raw.get("move_direction") or "").strip().upper()
+        if d in DIR_NAME_TO_VEC or d == "AUTO":
+            move_dir = d
+    next_state: Dict[str, Any] = {
+        "auto_detect_monsters": False,
+        "auto_attack": False,
+        "auto_move": False,
+        "move_direction": move_dir,
+        "force_move_until": 0.0,
+    }
+    write_json_safe(tools_state_file, next_state)
+    msg = f"{reason or 'computer_use_stopped'}\n"
+    for flag_path in (stream_stop_flag, overlay_stop_flag):
+        try:
+            flag_path.write_text(msg, encoding="utf-8")
+        except Exception:
+            pass
+    return next_state
+
+
+def check_all_modules_ready(
+    tools_cfg: Dict[str, Any],
+    now: Optional[float] = None,
+    overlay_heartbeat_file: Path = OVERLAY_HEARTBEAT_FILE,
+    stream_status_file: Path = STREAM_STATUS_FILE,
+    max_heartbeat_age_sec: float = 1.25,
+    max_stream_age_sec: float = 1.25,
+) -> Tuple[bool, str]:
+    """모든 모듈(몬스터 감지 + 디버그 오버레이 + 감시 데몬) 기동 여부를 검사하는 하드 인터록."""
+    cur_t = time.time() if now is None else float(now)
+    if tools_cfg.get("auto_detect_monsters") is not True:
+        return False, "auto_detect_monsters_off"
+
+    hb = read_json_safe(overlay_heartbeat_file)
+    if not isinstance(hb, dict) or hb.get("running") is not True:
+        return False, "overlay_offline"
+    try:
+        hb_ts = float(hb.get("ts", 0.0) or 0.0)
+    except Exception:
+        hb_ts = 0.0
+    if hb_ts <= 0.0 or not -0.1 <= cur_t - hb_ts <= max_heartbeat_age_sec:
+        return False, "overlay_heartbeat_stale"
+
+    st = read_json_safe(stream_status_file)
+    if not isinstance(st, dict) or st.get("running") is not True:
+        return False, "stream_daemon_offline"
+    try:
+        st_mtime = float(stream_status_file.stat().st_mtime)
+    except Exception:
+        st_mtime = 0.0
+    if st_mtime <= 0.0 or not -0.1 <= cur_t - st_mtime <= max_stream_age_sec:
+        return False, "stream_daemon_stale"
+
+    return True, "ok"
+
+
+def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
+    if img_bgr is None or img_bgr.ndim != 3:
+        return False
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 160:
+        return False
+    bottom = img_bgr[int(h * 0.795):, :]
+    strip = cv2.cvtColor(bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
+    rows = cv2.reduce(strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+    if float(np.ptp(rows)) < 32 or float(rows.max()) < 64:
+        return False
+    span = cv2.reduce(strip, 0, cv2.REDUCE_MAX) - cv2.reduce(strip, 0, cv2.REDUCE_MIN)
+    if cv2.countNonZero(cv2.inRange(span, 40, 255)) < strip.shape[1] * 0.65:
+        return False
+    skills = cv2.cvtColor(bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)], cv2.COLOR_BGR2GRAY)
+    if cv2.countNonZero(cv2.compare(cv2.absdiff(skills[1:], skills[:-1]), 24, cv2.CMP_GT)) < skills.size * 0.06:
+        return False
+    for side, channel in ((bottom[:, :int(w * 0.13)], 2), (bottom[:, int(w * 0.87):], 0)):
+        core = side[int(h*0.06):int(h*0.158), int(w*0.035):int(w*0.095)]
+        channels = cv2.split(core)
+        dominant = cv2.subtract(channels[channel], channels[2 - channel])
+        gray = cv2.cvtColor(side, cv2.COLOR_BGR2GRAY)
+        frame = cv2.absdiff(gray[:, 1:], gray[:, :-1])
+        if cv2.countNonZero(cv2.compare(frame, 24, cv2.CMP_GT)) < frame.size * 0.045:
+            return False
+        if cv2.countNonZero(cv2.compare(dominant, 36, cv2.CMP_GE)) < dominant.size * 0.05:
+            return False
+    return True
+
+
+def is_town_or_ui_safe_pause(
+    stream_st: Optional[Dict[str, Any]],
+    now: Optional[float] = None,
+    max_age_sec: float = 15.0,
+) -> bool:
+    """Vision 감독이 최근 max_age_sec 이내 town/ui_open 판정 시 모든 클릭/이동/공격 하드 차단."""
+    if not isinstance(stream_st, dict):
+        return False
+    decision = stream_st.get("lastVisionDecision")
+    if not isinstance(decision, dict):
+        return False
+    scene = str(decision.get("scene") or "").strip().lower()
+    if scene not in ("town", "ui_open"):
+        return False
+
+    ts_raw = stream_st.get("lastCycleAt")
+    if not isinstance(ts_raw, str) or not ts_raw.strip():
+        return False
+    try:
+        iso = ts_raw.strip()
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        cycle_ts = datetime.fromisoformat(iso).timestamp()
+    except Exception:
+        return False
+
+    cur_now = time.time() if now is None else float(now)
+    age = cur_now - cycle_ts
+    return -5.0 <= age <= float(max_age_sec)
+
+
+def human_delay(min_s: float, max_s: float, mean_ratio: float = 0.45) -> float:
+    span = max(0.01, max_s - min_s)
+    val = random.gauss(min_s + span * mean_ratio, span * 0.24)
+    if random.random() < 0.10:
+        val += random.uniform(span * 0.12, span * 0.28)
+    return max(min_s, min(max_s, val))
+
+
+def detect_danger_telegraph_bgr(img_bgr: np.ndarray) -> bool:
+    h, w = img_bgr.shape[:2]
+    roi = img_bgr[int(h * 0.33):int(h * 0.63), int(w * 0.37):int(w * 0.63)]
+    if roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    m_red = cv2.inRange(hsv, np.array([0, 195, 195]), np.array([9, 255, 255]))
+    m_mag = cv2.inRange(hsv, np.array([145, 175, 185]), np.array([175, 255, 255]))
+    return float(np.mean(cv2.bitwise_or(m_red, m_mag) > 0)) >= 0.075
+
+
+def detect_top_boss_bar_bgr(img_bgr: np.ndarray) -> bool:
+    """화면 상단 중앙(보스/타겟 HUD 큰 체력바, 예: 파리둔 보병) 존재 여부 판별."""
+    h, w = img_bgr.shape[:2]
+    roi = img_bgr[int(h * 0.03):int(h * 0.14), int(w * 0.28):int(w * 0.72)]
+    if roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    m1 = cv2.inRange(hsv, np.array([0, 110, 45]), np.array([10, 255, 255]))
+    m2 = cv2.inRange(hsv, np.array([166, 110, 45]), np.array([180, 255, 255]))
+    mask = cv2.bitwise_or(m1, m2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 15), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        _, _, bw, bh = cv2.boundingRect(c)
+        if bw >= int(w * 0.08) and 3 <= bh <= int(h * 0.04):
+            return True
+    return False
+
+
+def build_overlay_ignore_mask(
+    h: int,
+    w: int,
+    prev_rects: Optional[List[Dict[str, Any]]] = None,
+    prev_aim_xy: Optional[Tuple[int, int]] = None,
+    border_pad: int = 6,
+) -> np.ndarray:
+    """직전 틱에 오버레이가 그린 사각형 테두리(4변 ±6px)·라벨·화살표·조준선 제외 마스크 생성.
+
+    실제 몬스터 몸통 내부는 건드리지 않고 오버레이 테두리 선만 100% 제외해 자가 재인식 루프를 원천 차단합니다.
+    """
+    mask = np.zeros((h, w), dtype=np.uint8)
+
+    thick = max(4, int(border_pad) * 2)
+    for r in prev_rects or []:
+        x = int(r.get("x", 0))
+        y = int(r.get("y", 0))
+        bw = int(r.get("w", 0))
+        bh = int(r.get("h", 0))
+        if bw <= 0 or bh <= 0:
+            continue
+        cv2.rectangle(mask, (x, y), (x + bw, y + bh), 255, thick)
+        cv2.rectangle(mask, (max(0, x - 4), max(0, y - 18)), (min(w - 1, x + 58), min(h - 1, y + 4)), 255, -1)
+        if "fromX" in r and "fromY" in r and "cx" in r and "cy" in r:
+            cv2.line(mask, (int(r["fromX"]), int(r["fromY"])), (int(r["cx"]), int(r["cy"])), 255, max(6, border_pad + 2))
+
+    if prev_aim_xy is not None:
+        ax, ay = int(prev_aim_xy[0]), int(prev_aim_xy[1])
+        cv2.circle(mask, (ax, ay), 14, 255, 8)
+        cv2.line(mask, (ax - 18, ay), (ax + 18, ay), 255, 6)
+        cv2.line(mask, (ax, ay - 18), (ax, ay + 18), 255, 6)
+        cv2.rectangle(mask, (max(0, ax + 6), max(0, ay - 18)), (min(w - 1, ax + 44), min(h - 1, ay + 4)), 255, -1)
+
+    return mask
+
+
+def detect_monsters_with_boxes_bgr(
+    img_bgr: np.ndarray,
+    ignore_mask: Optional[np.ndarray] = None,
+    *,
+    hsv: Optional[np.ndarray] = None,
+) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
+    h, w = img_bgr.shape[:2]
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    field_bottom = int(h*0.73)
+    field = hsv[:field_bottom]
+    red = cv2.bitwise_or(cv2.inRange(field, (0, 100, 32), (11, 255, 255)),
+                         cv2.inRange(field, (166, 100, 32), (180, 255, 255)))
+    orange = cv2.inRange(field, (11, 165, 130), (26, 255, 255))
+    blue, green, r = [cv2.extractChannel(img_bgr[:field_bottom], i) for i in range(3)]
+    rg = cv2.subtract(r, green)
+    cv2.bitwise_and(red, cv2.inRange(rg, 24, 255), red)
+    cv2.bitwise_and(orange, cv2.inRange(cv2.subtract(green, blue), 35, 255), orange)
+    has_boss_bar = detect_top_boss_bar_bgr(img_bgr)
+    paired = []
+    for mask, min_width, is_orange in ((red, max(5, int(w * 0.008)), False), (orange, max(12, int(w * 0.021)), True)):
+        if ignore_mask is not None and ignore_mask.shape == (h, w):
+            cv2.subtract(mask, ignore_mask[:field_bottom], mask)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, min_width | 1), np.uint8))
+        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, bw, bh = cv2.boundingRect(c)
+            if not min_width <= bw <= w * 0.06 or not 2 <= bh <= max(7, h * 0.014):
+                continue
+            if bw < bh * (4.5 if is_orange else 2.0) or _is_in_hud_mask((x + bw * 0.5) / w, (y + bh * 0.5) / h):
+                continue
+            if cv2.countNonZero(mask[y:y + bh, x:x + bw]) < bw * bh * 0.55:
+                continue
+            band = np.s_[y:y + bh, x:x + bw]
+            above = np.s_[y - 4:y - 1, x:x + bw]
+            below = np.s_[y + bh + 1:y + bh + 4, x:x + bw]
+            bar_r = cv2.mean(r[band])[0]
+            top, bottom = cv2.mean(r[above])[0], cv2.mean(r[below])[0]
+            full_width = bw
+            if is_orange:
+                if bar_r - max(top, bottom) < 55:
+                    continue
+            else:
+                jump = cv2.mean(rg[band])[0] - max(cv2.mean(rg[above])[0], cv2.mean(rg[below])[0])
+                saturation = cv2.mean(hsv[band])[1]
+                if jump < 8 or saturation < 121 or abs(cv2.mean(green[band])[0]-cv2.mean(blue[band])[0]) > 11:
+                    continue
+                dip = min(cv2.mean(green[above])[0], cv2.mean(green[below])[0]) - cv2.mean(green[band])[0]
+                if jump < 14 and dip < 24:
+                    continue
+                solid = jump >= 14 and bw >= w * 0.017 and (dip >= 22 or bar_r - max(top, bottom) >= 22)
+                nominal = int(round(w * 0.0315))
+                if bw < nominal - 2:
+                    end = min(w, x + nominal)
+                    tail = green[y:y + bh, x + bw:end]
+                    if tail.size:
+                        side = min(cv2.mean(green[y-4:y-1, x+bw:end])[0], cv2.mean(green[y+bh+1:y+bh+4, x+bw:end])[0])
+                        if side - cv2.mean(tail)[0] >= 17 and cv2.countNonZero(cv2.inRange(tail, 0, 49)) >= tail.size*0.55:
+                            full_width = nominal
+                if full_width < 0.022*w or (not solid and full_width == bw):
+                    continue
+                if bw < nominal*0.5 and bh < h*0.0052 and bar_r < 70:
+                    continue
+                sides = rg[max(0, y-10):y+bh+10, max(0, x-4):x+bw+4]
+                tall = cv2.morphologyEx(cv2.inRange(sides, 31, 255), cv2.MORPH_OPEN,
+                                        np.ones((bh+5, 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                if cv2.countNonZero(tall) >= (bh+5)*2:
+                    continue
+            tag = hsv[y-9:y+1, max(0, x-14):x+2]
+            if cv2.countNonZero(cv2.inRange(tag, (21, 130, 170), (36, 255, 255))) >= 6:
+                continue
+            tx = min(w - 1, x + full_width // 2)
+            box_w = max(int(w * 0.055), int(round(full_width * 1.5)))
+            box_h = max(36, int(h * 0.19))
+            bx = max(0, min(w - box_w, tx - box_w // 2))
+            by = y + bh + max(2, int(h * 0.008))
+            ty = by + int(box_h * 0.55)
+            if _is_in_hud_mask(tx / w, ty / h):
+                continue
+            if any(abs(tx - t[0]) <= 16 and abs(ty - t[1]) <= 16 for t, _ in paired):
+                continue
+            dist = math.hypot(tx - w * 0.50, ty - h * 0.47)
+            paired.append(((tx, ty, dist, has_boss_bar), {
+                "x": bx, "y": by, "w": box_w, "h": box_h, "kind": "hp_bar", "aimX": tx, "aimY": ty,
+            }))
+    paired.sort(key=lambda item: item[0][2])
+    return [t for t, _ in paired], [box for _, box in paired]
+
+
+def detect_monsters_bgr(img_bgr: np.ndarray) -> List[Tuple[int, int, float, bool]]:
+    """어두운 던전/JPEG 압축 환경에서도 몬스터 빨간·주황·노란 체력바를 정밀 탐지.
+
+    반환: (cx, cy, dist_to_center, is_high_hp) 리스트 (화면 중앙 가까운 순 정렬).
+    """
+    targets, _ = detect_monsters_with_boxes_bgr(img_bgr)
+    return targets
+
+
+def _has_panel_title(hsv: np.ndarray, x: float, y: float) -> bool:
+    h, w = hsv.shape[:2]
+    area = hsv[int(h*(y-0.013)):int(h*(y+0.013)), int(w*(x-0.055)):int(w*(x+0.055))]
+    gold = cv2.inRange(area, (10, 35, 172), (36, 255, 255))
+    return cv2.countNonZero(gold) > gold.size * 0.38
+
+
+def detect_world_or_waypoint_ui_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> bool:
+    if img_bgr is None or img_bgr.ndim != 3 or min(img_bgr.shape[:2]) < 120:
+        return False
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    if _has_panel_title(hsv, 0.50, 0.055):
+        return True
+    h, w = img_bgr.shape[:2]
+    center = hsv[int(h*0.12):int(h*0.68):3, int(w*0.22):int(w*0.78):3]
+    if cv2.mean(cv2.inRange(center, (86, 40, 28), (116, 175, 130)))[0] < 255*0.32:
+        return False
+    return cv2.mean(cv2.inRange(center, (14, 80, 115), (34, 255, 255)))[0] >= 255*0.025
+
+
+def detect_any_ui_panel_open_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> bool:
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    return (detect_world_or_waypoint_ui_bgr(img_bgr, hsv) or _has_panel_title(hsv, 0.18, 0.09)
+            or _has_panel_title(hsv, 0.817, 0.09) or _has_panel_title(hsv, 0.32, 0.11))
+
+
+def estimate_hp_mp_ratio_bgr(img_bgr: np.ndarray) -> Tuple[float, float]:
+    h, w = img_bgr.shape[:2]
+    hp_roi = img_bgr[int(h * 0.82):int(h * 0.97), int(w * 0.025):int(w * 0.105)]
+    mp_roi = img_bgr[int(h * 0.82):int(h * 0.97), int(w * 0.895):int(w * 0.975)]
+    if hp_roi.size == 0 or mp_roi.size == 0:
+        return 1.0, 1.0
+    hp_hsv = cv2.cvtColor(hp_roi, cv2.COLOR_BGR2HSV)
+    mp_hsv = cv2.cvtColor(mp_roi, cv2.COLOR_BGR2HSV)
+    hp_red = cv2.bitwise_or(
+        cv2.inRange(hp_hsv, np.array([0, 110, 70]), np.array([12, 255, 255])),
+        cv2.inRange(hp_hsv, np.array([168, 110, 70]), np.array([180, 255, 255])),
+    )
+    mp_blue = cv2.inRange(mp_hsv, np.array([95, 100, 65]), np.array([135, 255, 255]))
+    return min(1.0, float(np.mean(hp_red > 0)) / 0.58), min(1.0, float(np.mean(mp_blue > 0)) / 0.58)
+
+
+def estimate_background_shift_vec(
+    prev_img: np.ndarray,
+    cur_img: np.ndarray,
+) -> Tuple[float, float, float]:
+    """캐릭터 중앙과 HUD를 제외한 배경 4구역의 위상 상관 이동 벡터 (dx, dy, mag) 중앙값을 계산합니다.
+
+    캐릭터 날개/이펙트/횃불 깜박임이 있어도 실제 배경이 움직이지 않으면 (0, 0, 0)을 반환합니다.
+    """
+    if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
+        return 0.0, 0.0, 0.0
+    prev_g = cv2.cvtColor(prev_img, cv2.COLOR_BGR2GRAY) if prev_img.ndim == 3 else prev_img
+    cur_g = cv2.cvtColor(cur_img, cv2.COLOR_BGR2GRAY) if cur_img.ndim == 3 else cur_img
+    scale = 2 if prev_g.shape[1] >= 600 else 1
+    if scale > 1:
+        prev_g = cv2.resize(prev_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        cur_g = cv2.resize(cur_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    h, w = prev_g.shape[:2]
+    if h < 120 or w < 160:
+        return 0.0, 0.0, 0.0
+
+    rois = (
+        (int(h * 0.16), int(h * 0.42), int(w * 0.10), int(w * 0.34)),  # 좌상 배경
+        (int(h * 0.52), int(h * 0.76), int(w * 0.10), int(w * 0.34)),  # 좌하 배경
+        (int(h * 0.16), int(h * 0.42), int(w * 0.64), int(w * 0.84)),  # 우상 배경
+        (int(h * 0.52), int(h * 0.76), int(w * 0.64), int(w * 0.88)),  # 우하 배경
+    )
+    dxs: List[float] = []
+    dys: List[float] = []
+    for y0, y1, x0, x1 in rois:
+        p0 = prev_g[y0:y1, x0:x1]
+        p1 = cur_g[y0:y1, x0:x1]
+        if p0.size == 0 or p0.shape[0] < 24 or p0.shape[1] < 24:
+            continue
+        if cv2.meanStdDev(p0)[1][0, 0] < 3.0 and cv2.meanStdDev(p1)[1][0, 0] < 3.0:
+            continue
+        f0 = cv2.GaussianBlur(p0.astype(np.float32), (3, 3), 0)
+        f1 = cv2.GaussianBlur(p1.astype(np.float32), (3, 3), 0)
+        f0 -= float(np.mean(f0))
+        f1 -= float(np.mean(f1))
+        win = _get_hanning(f0.shape[1], f0.shape[0])
+        (dx, dy), response = cv2.phaseCorrelate(f0, f1, win)
+        if response >= 0.08 and math.isfinite(dx+dy):
+            dxs.append(float(dx)*scale)
+            dys.append(float(dy)*scale)
+
+    if len(dxs) < 3:
+        region = np.s_[int(h*0.14):int(h*0.765), int(w*0.20):int(w*0.80)]
+        a, b = prev_g[region].astype(np.float32), cur_g[region].astype(np.float32)
+        (dx, dy), response = cv2.phaseCorrelate(a, b, _get_hanning(a.shape[1], a.shape[0]))
+        if response >= 0.10 and math.isfinite(dx+dy):
+            return dx*scale, dy*scale, math.hypot(dx, dy)*scale
+    if not dxs:
+        return 0.0, 0.0, 0.0
+    med_dx = float(np.median(dxs))
+    med_dy = float(np.median(dys))
+    return med_dx, med_dy, math.hypot(med_dx, med_dy)
+
+
+def estimate_background_shift_px(
+    prev_img: np.ndarray,
+    cur_img: np.ndarray,
+) -> float:
+    """캐릭터 중앙과 HUD를 제외한 배경 4구역의 위상 상관 이동량(px) 중앙값을 계산합니다."""
+    _, _, mag = estimate_background_shift_vec(prev_img, cur_img)
+    return mag
+
+
+def _build_skill_effect_mask_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> np.ndarray:
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    blue = cv2.extractChannel(img_bgr, 0)
+    red = cv2.extractChannel(img_bgr, 2)
+    ice = cv2.bitwise_and(cv2.inRange(blue, 145, 255), cv2.inRange(cv2.subtract(blue, red), 22, 255))
+    flash = cv2.inRange(hsv, (0, 0, 212), (180, 95, 255))
+    return cv2.dilate(cv2.bitwise_or(ice, flash), np.ones((7, 7), np.uint8))
+
+
+def detect_moving_monsters_with_boxes_bgr(
+    prev_img: Optional[np.ndarray],
+    cur_img: np.ndarray,
+    ignore_mask: Optional[np.ndarray] = None,
+    bg_shift: Optional[float] = None,
+) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
+    """배경 카메라 이동을 상쇄한 잔여 광학 흐름(poe2_monster_detector)으로 살아 움직이는 풀피 몬스터를 탐지."""
+    if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
+        return [], []
+    h, w = cur_img.shape[:2]
+    if h < 120 or w < 160:
+        return [], []
+
+    mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
+    if mag >= 2.5:
+        return [], []
+
+    if mag < 1.0 and w >= 900:
+        flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
+                                                       base_mag_threshold=1.1)
+        flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.6 or (
+            p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
+    else:
+        flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask)
+    cx, cy = w * 0.50, h * 0.47
+    targets: List[Tuple[int, int, float, bool]] = []
+    out_boxes: List[Dict[str, Any]] = []
+    for b in flow_boxes:
+        mx = int(b.get("aimX", int(b["x"]) + int(b["w"]) // 2))
+        my = int(b.get("aimY", int(b["y"]) + int(b["h"]) // 2))
+        nx, ny = mx / float(w), my / float(h)
+        if _is_in_hud_mask(nx, ny):
+            continue
+        dist = math.hypot(mx - cx, my - cy)
+        targets.append((mx, my, dist, False))
+        out_boxes.append(dict(b))
+    return targets, out_boxes
+
+
+def detect_moving_monsters_bgr(
+    prev_img: Optional[np.ndarray],
+    cur_img: np.ndarray,
+) -> List[Tuple[int, int, float, bool]]:
+    """배경 카메라 스크롤을 상쇄한 뒤 독립적으로 움직이는 풀피 몬스터(체력바 없음)를 탐지.
+
+    플레이어 자신의 얼음 스킬/폭발 이펙트(밝은 파랑·하얀 섬광)는 제외합니다.
+    반환: (mx, my, dist_to_center, False) 리스트 (화면 중앙 가까운 순 정렬).
+    """
+    targets, _ = detect_moving_monsters_with_boxes_bgr(prev_img, cur_img)
+    return targets
+
+
+def select_combat_targets(
+    prev_img: Optional[np.ndarray],
+    cur_img: np.ndarray,
+    allow_motion: bool = True,
+) -> Tuple[List[Tuple[int, int, float, bool]], str]:
+    """전투 타깃 우선순위 선택: ① 체력바가 뜬 몬스터 -> ② (허용 시) 움직임으로 감지된 풀피 몬스터."""
+    hp_targets = detect_monsters_bgr(cur_img)
+    if hp_targets:
+        return hp_targets, "hp_bar"
+    if allow_motion:
+        motion_targets = detect_moving_monsters_bgr(prev_img, cur_img)
+        if motion_targets:
+            return motion_targets, "motion"
+    return [], "none"
+
+
+def update_motion_combat_guard(
+    target_source: str,
+    now: float,
+    motion_shots_no_hp: int,
+    motion_cooldown_until: float,
+    max_motion_shots: int = 2,
+    cooldown_range: Tuple[float, float] = (2.5, 4.0),
+) -> Tuple[int, float, bool]:
+    """체력바 없는 모션 사격이 연속 max_motion_shots회 초과 시 가짜 전투를 즉시 중단하고 MOVE로 전환.
+
+    반환: (새 motion_shots_no_hp, 새 motion_cooldown_until, should_abort_to_move)
+    """
+    if target_source == "hp_bar":
+        return 0, motion_cooldown_until, False
+    if target_source != "motion":
+        return 0, motion_cooldown_until, False
+    if motion_shots_no_hp >= max_motion_shots:
+        cd = random.uniform(cooldown_range[0], cooldown_range[1])
+        return 0, max(motion_cooldown_until, now + cd), True
+    return motion_shots_no_hp + 1, motion_cooldown_until, False
+
+
+_LAST_CURSOR_XY: Optional[Tuple[int, int]] = None
+
+
+def smooth_move_cursor(
+    worker_fn: Any,
+    tx: int,
+    ty: int,
+    start_xy: Optional[Tuple[int, int]] = None,
+    settle_fn: Any = time.sleep,
+) -> Tuple[int, int] | Dict[str, Any]:
+    global _LAST_CURSOR_XY
+    if start_xy is None:
+        start_xy = _LAST_CURSOR_XY
+    if start_xy is None:
+        status = worker_fn("status", {})
+        if not status.get("ok") or status.get("emergencyStopped"):
+            return status
+        if "mouseX" not in status or "mouseY" not in status:
+            return {"ok": False, "error": "NO_CURSOR_POSITION"}
+        start_xy = int(status["mouseX"]), int(status["mouseY"])
+    sx, sy = start_xy
+    tx, ty = int(tx), int(ty)
+    dist = math.hypot(tx - sx, ty - sy)
+    if dist <= 25:
+        steps = 1 if dist <= 8 else 2
+        total_sec = random.uniform(0.012, 0.026)
+        bend = 0.0
+    else:
+        steps = max(5, min(11, int(round(5.0 + dist / 140.0)) + random.randint(-1, 1)))
+        total_sec = random.uniform(0.055, 0.125)
+        bend = min(90.0, dist * random.uniform(0.07, 0.17)) * random.choice((-1, 1))
+    cx = 0.5 * (sx + tx) - (ty - sy) * bend / max(1.0, dist)
+    cy = 0.5 * (sy + ty) + (tx - sx) * bend / max(1.0, dist)
+    for i in range(1, steps + 1):
+        t = i / steps
+        u = t * t * (3 - 2 * t)
+        px = round((1 - u)**2 * sx + 2 * (1 - u) * u * cx + u**2 * tx)
+        py = round((1 - u)**2 * sy + 2 * (1 - u) * u * cy + u**2 * ty)
+        result = worker_fn("mouse_move", {"x": px, "y": py})
+        if not result.get("ok") or result.get("emergencyStopped"):
+            _LAST_CURSOR_XY = None
+            return result
+        _LAST_CURSOR_XY = px, py
+        if i < steps:
+            settle_fn(total_sec / steps * random.uniform(0.70, 1.30))
+    return tx, ty
+
+
+def smooth_click(
+    worker_fn: Any,
+    tx: int,
+    ty: int,
+    button: str = "left",
+    hold_ms: int = 24,
+    settle_fn: Any = time.sleep,
+) -> Dict[str, Any]:
+    """연속 곡선 마우스 이동 후 자연스럽게 클릭 실행."""
+    moved = smooth_move_cursor(worker_fn, tx, ty, settle_fn=settle_fn)
+    if isinstance(moved, dict):
+        return moved
+    fx, fy = moved
+    return worker_fn("click", {"x": fx, "y": fy, "button": button, "holdMs": int(hold_ms)})
+
+
+def aim_and_fire_target(
+    worker_fn: Any,
+    sx: int,
+    sy: int,
+    action: str = "rmb",
+    jitter_px: int = 4,
+    settle_fn: Any = time.sleep,
+) -> Dict[str, Any]:
+    """연속 곡선 이동 + 조준 안정화 후 정확한 좌표로 사격(우클릭 또는 Q/W 키 입력)."""
+    if action not in ("rmb", "Q", "W"):
+        return {"ok": False, "error": "UNSUPPORTED_ATTACK"}
+    ax = int(sx) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
+    ay = int(sy) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
+    moved = smooth_move_cursor(worker_fn, ax, ay, settle_fn=settle_fn)
+    if isinstance(moved, dict):
+        return moved
+    settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
+    if action == "rmb":
+        return worker_fn("click", {"x": ax, "y": ay, "button": "right", "holdMs": random.randint(16, 34)})
+    return worker_fn("press_key", {"keys": action})
+
+
+def block_stuck_direction(
+    blocked_until: Dict[int, float],
+    dir_idx: int,
+    now: float,
+    min_sec: float = 15.0,
+    max_sec: float = 25.0,
+) -> List[int]:
+    """막힌 방향과 인접 ±45° 방향(총 3방향)을 15~25초(랜덤) 동안 차단합니다."""
+    blocked_dirs = [(dir_idx - 1) % 8, dir_idx % 8, (dir_idx + 1) % 8]
+    for d in blocked_dirs:
+        dur = random.uniform(min_sec, max_sec)
+        blocked_until[d] = max(blocked_until.get(d, 0.0), now + dur)
+    return blocked_dirs
+
+
+def _nearest_explore_dir_idx(vx: float, vy: float, fallback_idx: int = 0) -> int:
+    norm = math.hypot(vx, vy)
+    if norm < 1e-6:
+        return fallback_idx
+    ux, uy = vx / norm, vy / norm
+    best_i = fallback_idx
+    best_dot = -1e9
+    for idx, (ex, ey) in enumerate(EXPLORE_DIRS):
+        en = math.hypot(ex, ey)
+        dot = (ux * ex + uy * ey) / max(1e-6, en)
+        if dot > best_dot:
+            best_dot = dot
+            best_i = idx
+    return best_i
+
+
+def _fallback_open_direction_from_map_bgr(
+    img_bgr: np.ndarray,
+    current_dir_idx: int,
+    blocked_until: Dict[int, float],
+    now: float,
+    prefer_escape: bool = False,
+) -> Tuple[int, str]:
+    """8방향 직선 광선 기반 폴백 통로 탐색 (BFS 도달 불가 시 사용)."""
+    h, w = img_bgr.shape[:2]
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    v_ch = hsv[:, :, 2]
+    b_ch = img_bgr[:, :, 0].astype(np.int16)
+    g_ch = img_bgr[:, :, 1].astype(np.int16)
+    r_ch = img_bgr[:, :, 2].astype(np.int16)
+
+    blue_wall = cv2.inRange(hsv, np.array([90, 60, 100]), np.array([132, 255, 255]))
+    lav_raw = cv2.inRange(hsv, np.array([108, 26, 80]), np.array([142, 110, 240]))
+    lav_tint = ((b_ch > g_ch + 6) & (b_ch >= r_ch - 12)).astype(np.uint8) * 255
+    wall_mask = cv2.bitwise_or(blue_wall, cv2.bitwise_and(lav_raw, lav_tint))
+
+    cx, cy = w * 0.50, h * 0.47
+    max_r = min(w, h) * 0.30
+    opp_idx = (current_dir_idx + 4) % len(EXPLORE_DIRS)
+
+    best_idx = current_dir_idx
+    best_score = -1e9
+    for idx, (vx, vy) in enumerate(EXPLORE_DIRS):
+        if blocked_until.get(idx, 0.0) > now:
+            continue
+        clearance = 1.0
+        void_steps = 0
+        outer_wall_hits = 0
+        outer_steps = 0
+        for step_i in range(2, 11):
+            frac = step_i / 10.0
+            px = int(max(4, min(w - 5, cx + vx * max_r * frac)))
+            py = int(max(4, min(h - 5, cy + vy * max_r * frac)))
+            w_patch = wall_mask[max(0, py - 3):min(h, py + 4), max(0, px - 3):min(w, px + 4)]
+            if w_patch.size > 0:
+                w_ratio = float(np.mean(w_patch > 0))
+                if frac >= 0.60:
+                    outer_steps += 1
+                    if w_ratio > 0.04:
+                        outer_wall_hits += 1
+                if w_ratio > 0.14:
+                    clearance = frac * 0.72
+                    break
+            v_patch = v_ch[max(0, py - 6):min(h, py + 7), max(0, px - 6):min(w, px + 7)]
+            if v_patch.size > 0 and float(np.mean(v_patch)) < 28.0 and float(np.std(v_patch)) < 13.0:
+                void_steps += 1
+                if void_steps >= 2:
+                    clearance = min(clearance, frac * 0.42)
+                    break
+            else:
+                void_steps = 0
+        score = clearance
+        if clearance >= 0.90 and outer_steps > 0 and outer_wall_hits == 0:
+            score += 0.25
+        if not prefer_escape:
+            if idx == current_dir_idx:
+                score += 0.30
+            elif idx in ((current_dir_idx - 1) % 8, (current_dir_idx + 1) % 8):
+                score += 0.12
+            if idx == opp_idx:
+                score -= 0.75
+            elif idx in ((opp_idx - 1) % 8, (opp_idx + 1) % 8):
+                score -= 0.22
+        elif idx == opp_idx:
+            score -= 0.18
+        score += random.uniform(-0.03, 0.03)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_score < -1e8:
+        best_idx = min(range(len(EXPLORE_DIRS)), key=lambda i: blocked_until.get(i, 0.0))
+    return best_idx, DIR_NAMES[best_idx]
+
+
+def detect_zone_portal_exits_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> List[Tuple[int, int]]:
+    """Tab 전체맵의 진한 주황색 구역 출입구(다른 맵 이동 문/화살표) 중심 좌표를 추출합니다."""
+    if img_bgr is None or img_bgr.ndim != 3:
+        return []
+    h, w = img_bgr.shape[:2]
+    if h < 100 or w < 150:
+        return []
+
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (6, 160, 150), (22, 255, 255))
+
+    mask[:int(h * 0.08), :] = 0
+    mask[int(h * 0.80):, :] = 0
+    mask[int(h * 0.12):int(h * 0.50), :int(w * 0.18)] = 0
+    mask[:int(h * 0.45), int(w * 0.78):] = 0
+
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_area = max(12.0, w * h * 0.00003)
+    max_area = max(240.0, w * h * 0.0008)
+    max_bw = max(20, int(w * 0.032))
+    max_bh = max(24, int(h * 0.048))
+
+    exits: List[Tuple[int, int]] = []
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_area or area > max_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bw > max_bw or bh > max_bh:
+            continue
+        aspect = bw / float(max(1, bh))
+        if aspect < 0.35 or aspect > 1.30:
+            continue
+        if (area / float(max(1, bw * bh))) < 0.32:
+            continue
+        exits.append((int(x + bw // 2), int(y + bh // 2)))
+    return exits
+
+
+def avoid_zone_portal_exits_xy(
+    mx: int,
+    my: int,
+    zone_exits: List[Tuple[int, int]],
+    w: int,
+    h: int,
+    min_dist_ratio: float = 0.18,
+    sector_deg: float = 38.0,
+    sector_trigger_ratio: float = 0.30,
+) -> Tuple[int, int]:
+    """비목적지 주황 출입구/3D 아치 문 반경(>=18% 화면폭) + 인접 ±38° 부채꼴 방향 진입을 차단합니다."""
+    if not zone_exits or w <= 0 or h <= 0:
+        return mx, my
+
+    cx, cy = w * 0.50, h * 0.47
+    min_d = max(32.0, float(w) * float(min_dist_ratio))
+    trig_d = max(min_d, float(w) * float(sector_trigger_ratio))
+    cos_thr = math.cos(math.radians(float(sector_deg)))
+
+    near_exits = [exy for exy in zone_exits if math.hypot(exy[0] - cx, exy[1] - cy) <= trig_d]
+
+    def _in_sector(px: float, py: float) -> bool:
+        if not near_exits:
+            return False
+        pvx, pvy = float(px - cx), float(py - cy)
+        pn = math.hypot(pvx, pvy)
+        if pn < 1e-3:
+            return False
+        for ex, ey in near_exits:
+            evx, evy = float(ex - cx), float(ey - cy)
+            en = math.hypot(evx, evy)
+            if en < 1e-3:
+                continue
+            if ((pvx / pn) * (evx / en) + (pvy / pn) * (evy / en)) >= cos_thr:
+                return True
+        return False
+
+    def _is_safe(px: float, py: float) -> bool:
+        if any(math.hypot(px - exy[0], py - exy[1]) < min_d for exy in zone_exits):
+            return False
+        return not _in_sector(px, py)
+
+    if _is_safe(mx, my):
+        return mx, my
+
+    x_lo, x_hi = int(w * 0.11), int(w * 0.89)
+    y_lo, y_hi = int(h * 0.14), int(h * 0.76)
+
+    def _clamp(px: float, py: float) -> Tuple[int, int]:
+        return int(max(x_lo, min(x_hi, round(px)))), int(max(y_lo, min(y_hi, round(py))))
+
+    def _min_exit_dist(px: int, py: int) -> float:
+        return min(math.hypot(px - exy[0], py - exy[1]) for exy in zone_exits)
+
+    nearest = min(zone_exits, key=lambda exy: math.hypot(mx - exy[0], my - exy[1]))
+    ux = float(mx - nearest[0])
+    uy = float(my - nearest[1])
+    un = math.hypot(ux, uy)
+    if un < 1e-3:
+        ux, uy = float(cx - nearest[0]), float(cy - nearest[1])
+        un = max(1e-3, math.hypot(ux, uy))
+    push_pt = _clamp(nearest[0] + (ux / un) * (min_d + 14.0), nearest[1] + (uy / un) * (min_d + 14.0))
+
+    rvx, rvy = float(mx - cx), float(my - cy)
+    rn = math.hypot(rvx, rvy)
+    if rn < max(20.0, w * 0.15):
+        scale = max(w * 0.28, min_d + 10.0) / max(1e-3, rn)
+        rvx, rvy = (rvx * scale if rn >= 1e-3 else w * 0.28), (rvy * scale if rn >= 1e-3 else 0.0)
+
+    candidates = [push_pt]
+    for deg in (45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0):
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        candidates.append(_clamp(cx + rvx * ca - rvy * sa, cy + rvx * sa + rvy * ca))
+
+    valid = [pt for pt in candidates if _is_safe(pt[0], pt[1])]
+    if valid:
+        return min(valid, key=lambda pt: math.hypot(pt[0] - mx, pt[1] - my))
+    sector_safe = [pt for pt in candidates if not _in_sector(pt[0], pt[1])]
+    pool = sector_safe or candidates
+    return max(pool, key=lambda pt: _min_exit_dist(pt[0], pt[1]))
+
+
+def detect_waypoints_and_checkpoints_bgr(
+    img_bgr: np.ndarray,
+    extra_avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    hsv: Optional[np.ndarray] = None,
+) -> List[Dict[str, Any]]:
+    """거점(웨이포인트) 푸른색 발광 문양과 OCR '거점'/'검문소'/'체크포인트'/타맵 라벨 박스를 통합 검출합니다."""
+    boxes: List[Dict[str, Any]] = []
+    if img_bgr is not None and img_bgr.ndim == 3:
+        h, w = img_bgr.shape[:2]
+        if h >= 120 and w >= 160:
+            if hsv is None:
+                hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, (88, 105, 165), (116, 255, 255))
+
+            mask[:int(h * 0.08), :] = 0
+            mask[int(h * 0.80):, :] = 0
+            mask[int(h * 0.12):int(h * 0.50), :int(w * 0.18)] = 0
+            mask[:int(h * 0.45), int(w * 0.78):] = 0
+
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_area = max(36.0, w * h * 0.00014)
+            max_area = int(w * h * 0.03)
+            for c in cnts:
+                area = float(cv2.contourArea(c))
+                if area < min_area or area > max_area:
+                    continue
+                x, y, bw, bh = cv2.boundingRect(c)
+                if min(bw, bh) <= 3 or area / (bw * bh) < 0.25:
+                    continue
+                y_bot = min(h - 10, y + bh + max(24, int(h * 0.09)))
+                cx = int(x + bw // 2)
+                cy = int(min(h - 10, y + bh + max(10, int(h * 0.04))))
+                boxes.append({
+                    "x": int(x),
+                    "y": int(y),
+                    "w": int(bw),
+                    "h": int(max(bh, y_bot - y)),
+                    "cx": cx,
+                    "cy": cy,
+                    "label": "waypoint_glow",
+                })
+
+    if extra_avoid_boxes:
+        for eb in extra_avoid_boxes:
+            if not isinstance(eb, dict):
+                continue
+            bx = int(eb.get("x", 0))
+            by = int(eb.get("y", 0))
+            bw = max(12, int(eb.get("w", 24)))
+            bh = max(10, int(eb.get("h", 14)))
+            boxes.append({
+                "x": bx,
+                "y": by,
+                "w": bw,
+                "h": bh,
+                "cx": int(eb.get("cx", bx + bw // 2)),
+                "cy": int(eb.get("cy", by + bh // 2)),
+                "label": str(eb.get("label") or "avoid"),
+            })
+    return boxes
+
+
+def is_point_near_waypoint(
+    px: int,
+    py: int,
+    wp_boxes: List[Dict[str, Any]],
+    w: int,
+    min_dist_ratio: float = 0.075,
+    pad_px: int = 25,
+) -> bool:
+    """좌표 (px, py)가 거점/회피 라벨 반경 또는 ±pad_px 사각형 안이면 True 반환."""
+    if not wp_boxes or w <= 0:
+        return False
+    min_d = max(30.0, float(w) * float(min_dist_ratio))
+    for b in wp_boxes:
+        if (b["x"] - pad_px) <= px <= (b["x"] + b["w"] + pad_px) and (b["y"] - pad_px) <= py <= (b["y"] + b["h"] + pad_px):
+            return True
+        if math.hypot(px - b["cx"], py - b["cy"]) < min_d:
+            return True
+    return False
+
+
+def avoid_waypoint_boxes_xy(
+    mx: int,
+    my: int,
+    wp_boxes: List[Dict[str, Any]],
+    w: int,
+    h: int,
+    min_dist_ratio: float = 0.075,
+    pad_px: int = 25,
+) -> Tuple[int, int]:
+    """클릭 좌표 (mx, my)가 거점 반경·라벨 박스 안에 들어가면 안전 방향으로 밀어냅니다."""
+    if not wp_boxes or w <= 0 or h <= 0:
+        return mx, my
+    if not is_point_near_waypoint(mx, my, wp_boxes, w, min_dist_ratio=min_dist_ratio, pad_px=pad_px):
+        return mx, my
+
+    min_d = max(30.0, float(w) * float(min_dist_ratio))
+    cx, cy = w * 0.50, h * 0.47
+    x_lo, x_hi = int(w * 0.11), int(w * 0.89)
+    y_lo, y_hi = int(h * 0.14), int(h * 0.76)
+
+    def _clamp(px: float, py: float) -> Tuple[int, int]:
+        return int(max(x_lo, min(x_hi, round(px)))), int(max(y_lo, min(y_hi, round(py))))
+
+    nearest = min(wp_boxes, key=lambda b: math.hypot(mx - b["cx"], my - b["cy"]))
+    ux = float(mx - nearest["cx"])
+    uy = float(my - nearest["cy"])
+    un = math.hypot(ux, uy)
+    if un < 1e-3:
+        ux, uy = float(cx - nearest["cx"]), float(cy - nearest["cy"])
+        un = max(1e-3, math.hypot(ux, uy))
+    push_r = max(min_d + 12.0, max(nearest["w"], nearest["h"]) * 0.5 + pad_px + 12.0)
+    candidates = [_clamp(nearest["cx"] + (ux / un) * push_r, nearest["cy"] + (uy / un) * push_r)]
+
+    rvx, rvy = float(mx - cx), float(my - cy)
+    for deg in (55.0, -55.0, 110.0, -110.0, 180.0):
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        candidates.append(_clamp(cx + rvx * ca - rvy * sa, cy + rvx * sa + rvy * ca))
+
+    safe = [pt for pt in candidates if not is_point_near_waypoint(pt[0], pt[1], wp_boxes, w, min_dist_ratio=min_dist_ratio, pad_px=pad_px)]
+    if safe:
+        return min(safe, key=lambda pt: math.hypot(pt[0] - mx, pt[1] - my))
+    return max(candidates, key=lambda pt: min(math.hypot(pt[0] - b["cx"], pt[1] - b["cy"]) for b in wp_boxes))
+
+
+def adjust_aim_avoiding_waypoints(
+    box: Dict[str, Any],
+    aim_xy: Tuple[int, int],
+    wp_boxes: List[Dict[str, Any]],
+    w: int,
+    h: int,
+    min_dist_ratio: float = 0.075,
+    pad_px: int = 25,
+) -> Optional[Tuple[int, int]]:
+    """공격 조준점이 거점 위면 몬스터 박스 내 안전 부위로 옮기고, 안전 지점이 없으면 None(클릭 보류) 반환."""
+    tx, ty = int(aim_xy[0]), int(aim_xy[1])
+    if not wp_boxes or not is_point_near_waypoint(tx, ty, wp_boxes, w, min_dist_ratio=min_dist_ratio, pad_px=pad_px):
+        return tx, ty
+
+    bx = int(box.get("x", 0))
+    by = int(box.get("y", 0))
+    bw = max(6, int(box.get("w", 24)))
+    bh = max(6, int(box.get("h", 24)))
+    safe_pts: List[Tuple[int, int]] = []
+    for fy in (0.23, 0.50, 0.77):
+        for fx in (0.23, 0.50, 0.77):
+            px = max(bx + 1, min(bx + bw - 1, int(round(bx + bw * fx))))
+            py = max(by + 1, min(by + bh - 1, int(round(by + bh * fy))))
+            if not is_point_near_waypoint(px, py, wp_boxes, w, min_dist_ratio=min_dist_ratio, pad_px=pad_px):
+                safe_pts.append((px, py))
+    if not safe_pts:
+        return None
+    return min(safe_pts, key=lambda pt: math.hypot(pt[0] - tx, pt[1] - ty))
+
+
+def apply_waypoint_ignore_mask(
+    ignore_mask: Optional[np.ndarray],
+    wp_boxes: List[Dict[str, Any]],
+    h: int,
+    w: int,
+    min_dist_ratio: float = 0.075,
+    pad_px: int = 25,
+) -> Optional[np.ndarray]:
+    """거점 발광 영역을 몬스터/위험 탐지 제외 마스크에 덮어써 오탐을 원천 차단합니다."""
+    if not wp_boxes or h <= 0 or w <= 0:
+        return ignore_mask
+    out = ignore_mask.copy() if ignore_mask is not None and ignore_mask.shape[:2] == (h, w) else np.zeros((h, w), dtype=np.uint8)
+    r_px = max(30, math.ceil(w * min_dist_ratio))
+    for b in wp_boxes:
+        x0 = max(0, int(b["x"]) - pad_px)
+        y0 = max(0, int(b["y"]) - pad_px)
+        x1 = min(w - 1, int(b["x"]) + int(b["w"]) + pad_px)
+        y1 = min(h - 1, int(b["y"]) + int(b["h"]) + pad_px)
+        cv2.rectangle(out, (x0, y0), (x1, y1), 255, -1)
+        cv2.circle(out, (int(b["cx"]), int(b["cy"])), r_px, 255, -1)
+    return out
+
+
+@dataclass
+class InteractionZones:
+    waypoints: List[Dict[str, Any]]
+    exits: List[Tuple[int, int]]
+    goals: List[Tuple[int, int, str]]
+    waypoint_mask: np.ndarray
+    forbidden: np.ndarray
+    transit_blocked: np.ndarray
+
+
+def build_interaction_zones_bgr(
+    img: np.ndarray,
+    goal_points: Optional[List[Tuple[int, int, str]]] = None,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    zone_name: str = "",
+    goal_text: str = "",
+    hsv: Optional[np.ndarray] = None,
+) -> InteractionZones:
+    h, w = img.shape[:2]
+    if hsv is None:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    profile = build_goal_profile(zone_name, goal_text)
+    goals = []
+    avoid = list(avoid_boxes or [])
+    for x, y, text in goal_points or []:
+        cls = classify_label_target(text, profile)
+        if cls == "avoid" or (zone_name and cls != "goal"):
+            avoid.append({"label": text, "cx": x, "cy": y, "x": x-12, "y": y-6, "w": 24, "h": 12})
+        else:
+            goals.append((x, y, text))
+    wp_labels = [b for b in avoid if is_interaction_label(b.get("label", ""))]
+    waypoints = detect_waypoints_and_checkpoints_bgr(img, wp_labels, hsv)
+    exits = []
+    labels = [(int(b["cx"]), int(b["cy"])) for b in avoid if b not in wp_labels and "cx" in b and "cy" in b]
+    portals = detect_zone_portal_exits_bgr(img, hsv)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if portals and zone_name else None
+    for ex, ey in portals:
+        label = match_portal_label(gray, ex, ey) if gray is not None else ""
+        near = [p for p in goals if math.hypot(ex-p[0], ey-p[1]) <= w*0.075]
+        wrong_label = label and classify_label_target(label, profile) != "goal"
+        if wrong_label or any(abs(ex-x) <= 0.018*w and abs(ey-y) <= 0.045*h for x, y in labels):
+            goals = [p for p in goals if p not in near]
+            exits.append((ex, ey))
+            continue
+        if label or near:
+            goals = [p for p in goals if p not in near]
+            goals.append((ex, ey, label or near[0][2]))
+        else:
+            exits.append((ex, ey))
+    for x, y in labels:
+        if not any(abs(ex-x) <= 0.018*w and abs(ey-y) <= 0.045*h for ex, ey in exits):
+            exits.append((x, y))
+
+    wp_mask = np.zeros((h, w), np.uint8)
+    wp_mask = apply_waypoint_ignore_mask(wp_mask, waypoints, h, w)
+    blue_pad = cv2.inRange(hsv, (105, 100, 90), (130, 255, 255))
+    if cv2.countNonZero(blue_pad) > h*w*0.0008:
+        scale = h/576
+        label = cv2.resize(_label_features()["checkpoint"], None, fx=scale, fy=scale)
+        field = cv2.cvtColor(img[int(h*.1):int(h*.7), int(w*.15):int(w*.85)], cv2.COLOR_BGR2GRAY)
+        _, score, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(field, label, cv2.TM_CCOEFF_NORMED))
+        if score >= 0.68:
+            cx, top = lx+int(w*.15)+label.shape[1]//2, ly+int(h*.1)
+            r = round(41*scale)
+            pad = blue_pad[top+round(50*scale):top+round(106*scale), cx-r//2:cx+r//2]
+            if cv2.countNonZero(pad) > pad.size*0.20:
+                cv2.rectangle(wp_mask, (cx-r, top-5), (cx+r, top+round(115*scale)), 255, -1)
+    forbidden = wp_mask.copy()
+    transit = wp_mask.copy()
+    cx, cy = w * 0.5, h * 0.47
+    radius = math.ceil(w * 0.18)
+    for x, y in exits:
+        dx, dy = x - cx, y - cy
+        dist = math.hypot(dx, dy)
+        cv2.circle(forbidden, (x, y), radius, 255, -1)
+        if dist > radius:
+            cv2.circle(transit, (x, y), radius, 255, -1)
+        elif dist > 0:
+            cv2.circle(transit, (x, y), max(1, int(dist) - 1), 255, -1)
+        if 0 < dist <= w * 0.30:
+            angle = math.atan2(dy, dx)
+            triangle = np.int32([(round(cx), round(cy))] + [
+                (round(cx + 2*w*math.cos(a)), round(cy + 2*w*math.sin(a)))
+                for a in (angle - math.radians(38), angle + math.radians(38))
+            ])
+            cv2.fillConvexPoly(forbidden, triangle, 255)
+            cv2.ellipse(transit, (round(cx), round(cy)), (round(w*0.065),)*2, math.degrees(angle), -38, 38, 255, -1)
+    forbidden = cv2.dilate(forbidden, np.ones((3, 3), np.uint8))
+    if exits and all(math.hypot(x-cx, y-cy) > radius+2 for x, y in exits):
+        root = np.s_[round(cy)-1:round(cy)+2, round(cx)-1:round(cx)+2]
+        transit[root] = wp_mask[root]
+    return InteractionZones(waypoints, exits, goals, wp_mask, forbidden, transit)
+
+
+def _join_aligned_walls(walls: np.ndarray, max_gap: int) -> Tuple[np.ndarray, int]:
+    outlines = cv2.morphologyEx(walls, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours = cv2.findContours(outlines, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    curves = [cv2.approxPolyDP(c, 3.2, True).reshape(-1, 2) for c in contours if cv2.arcLength(c, True) >= 12]
+    if len(curves) < 1:
+        return walls, len(contours)
+    points = np.vstack(curves).astype(np.float32)
+    end = np.cumsum([len(c) for c in curves])-1
+    start = np.r_[0, end[:-1]+1]
+    lhs = np.roll(points, 1, axis=0)
+    rhs = np.roll(points, -1, axis=0)
+    lhs[start], rhs[end] = points[end], points[start]
+    a, b = points - lhs, points - rhs
+    lengths = np.sqrt((a*a).sum(1) * (b*b).sum(1))
+    tips = ((a*b).sum(1) > lengths*0.65) & (lengths >= 24)
+    pts, direction = points[tips], (a+b)[tips]
+    if len(pts) < 2:
+        return walls, len(contours)
+    direction /= np.sqrt((direction*direction).sum(1))[:, None]
+    dx = pts[:, 0] - pts[:, 0, None]
+    dy = pts[:, 1] - pts[:, 1, None]
+    distance = dx*dx + dy*dy
+    along = dx*direction[:, 0, None] + dy*direction[:, 1, None]
+    across = abs(dy*direction[:, 0, None] - dx*direction[:, 1, None])
+    aligned = (along > 0) & (across <= 2.6) & (along*along >= 0.80*distance)
+    pairs = aligned & aligned.T & (distance <= (max_gap+1)**2)
+    i, j = np.nonzero(np.triu(pairs))
+    points_int = pts.astype(np.int32)
+    for first, second in zip(i, j):
+        cv2.line(walls, tuple(points_int[first]), tuple(points_int[second]), 255, 1)
+    return walls, len(contours)
+
+
+def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
+    mask = cv2.inRange(hsv, (90, 43, 92), (114, 194, 222))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    out = np.zeros_like(mask)
+    for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(c)
+        if max(w, h) < full_w*0.013 or cv2.contourArea(c) < max(10, full_w*0.017):
+            continue
+        short, long = sorted(cv2.minAreaRect(c)[1])
+        if long < max(full_w*0.015, short*(2.0 if long < full_w*0.025 else 1.65)):
+            continue
+        hue = cv2.mean(hsv[y:y+h, x:x+w], mask=mask[y:y+h, x:x+w])[0]
+        if hue <= 110:
+            cv2.drawContours(out, [c], -1, 255, -1)
+    fog = cv2.bitwise_and(out, mask)
+    if cv2.countNonZero(fog):
+        weak = cv2.inRange(hsv, (90, 29, 92), (117, 199, 222))
+        cv2.bitwise_and(weak, cv2.dilate(fog, np.ones((25, 25), np.uint8)), weak)
+        cv2.bitwise_or(fog, weak, fog)
+        fog = cv2.morphologyEx(fog, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    return fog
+
+
+def extract_tab_minimap_walls_bgr(
+    roi_bgr: np.ndarray,
+    roi_x0: int = 0,
+    roi_y0: int = 0,
+    full_w: int = 0,
+    full_h: int = 0,
+    buffers: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, int]:
+    if roi_bgr is None or roi_bgr.ndim != 3 or roi_bgr.size == 0:
+        return np.zeros((1, 1), dtype=np.uint8), 0
+    if buffers is None:
+        buffers = np.empty((12, *roi_bgr.shape[:2]), np.uint8)
+    b, g, r, tint, local, ridge, rg, thin, tmp, mask, blue, joined = buffers
+    for channel, dst in enumerate((b, g, r)):
+        cv2.extractChannel(roi_bgr, channel, dst)
+    cv2.addWeighted(b, 1, g, -1, 128, tint)
+    cv2.subtract(tint, cv2.blur(tint, (13, 13), tmp), local)
+    cv2.morphologyEx(b, cv2.MORPH_TOPHAT, np.ones((9, 9), np.uint8), ridge)
+    cv2.addWeighted(r, 1, g, -1, 128, rg)
+    cv2.inRange(b, 98, 212, thin)
+    cv2.bitwise_and(thin, cv2.inRange(tint, 117, 178, tmp), thin)
+    cv2.bitwise_and(thin, cv2.inRange(rg, 115, 170, tmp), thin)
+    cv2.bitwise_and(thin, cv2.inRange(ridge, 32, 255, tmp), thin)
+    cv2.inRange(local, 3, 255, mask)
+    cv2.bitwise_or(mask, cv2.inRange(tint, 146, 255, tmp), mask)
+    cv2.bitwise_and(thin, mask, thin)
+    cv2.inRange(roi_bgr, (111, 80, 0), (255, 231, 155), blue)
+    cv2.bitwise_and(blue, cv2.inRange(tint, 143, 255, tmp), blue)
+    cv2.subtract(b, r, mask)
+    cv2.bitwise_and(blue, cv2.inRange(mask, 35, 255, tmp), blue)
+    cv2.inRange(ridge, 20, 255, mask)
+    cv2.bitwise_or(mask, cv2.inRange(rg, 0, 68, tmp), mask)
+    cv2.bitwise_and(blue, mask, blue)
+    cv2.bitwise_or(thin, blue, thin)
+    cv2.inRange(b, 111, 255, mask)
+    cv2.bitwise_and(mask, cv2.inRange(tint, 139, 255, tmp), mask)
+    cv2.bitwise_or(mask, thin, mask)
+    k4 = np.ones((4, 4), np.uint8)
+    cv2.erode(mask, k4, tmp, anchor=(1, 1))
+    cv2.dilate(tmp, k4, mask, anchor=(2, 2))
+    edge = np.array([[1, 0, 0, 0, 1]], np.uint8)
+    cv2.dilate(b, edge, tmp)
+    cv2.dilate(b, edge.T, blue)
+    cv2.min(tmp, blue, tmp)
+    cv2.subtract(b, tmp, blue)
+    cv2.subtract(mask, cv2.inRange(blue, 32, 255, tmp), mask)
+    cv2.subtract(thin, mask, thin)
+    if full_w and full_h:
+        top = max(0, int(full_h * 0.16) - roi_y0)
+        thin[:top, max(0, int(full_w * 0.34) - roi_x0):max(0, int(full_w * 0.66) - roi_x0)] = 0
+    k3 = np.ones((3, 3), np.uint8)
+    cv2.dilate(thin, k3, joined)
+    mask.fill(0)
+    for kernel in (np.ones((1, 11), np.uint8), np.ones((11, 1), np.uint8), np.eye(11, dtype=np.uint8), np.fliplr(np.eye(11, dtype=np.uint8))):
+        cv2.bitwise_or(mask, cv2.morphologyEx(joined, cv2.MORPH_OPEN, kernel, tmp), mask)
+    cv2.bitwise_and(thin, cv2.dilate(mask, k3, tmp), thin)
+    walls = cv2.morphologyEx(thin, cv2.MORPH_CLOSE, k3)
+    cv2.inRange(ridge, 12, 255, mask)
+    for kernel in (np.eye(7, dtype=np.uint8), np.fliplr(np.eye(7, dtype=np.uint8))):
+        cv2.morphologyEx(walls, cv2.MORPH_CLOSE, kernel, tmp, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        cv2.bitwise_and(tmp, mask, tmp)
+        cv2.bitwise_or(walls, tmp, walls)
+    cv2.dilate(cv2.inRange(ridge, 100, 255, tmp), k3, mask)
+    for support_shape, reach, gap in (((7, 1), (25, 1), (13, 1)), ((1, 7), (1, 17), (1, 9))):
+        cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones(support_shape, np.uint8), tmp)
+        cv2.dilate(tmp, np.ones(reach, np.uint8), joined)
+        cv2.morphologyEx(walls, cv2.MORPH_CLOSE, np.ones(gap, np.uint8), tmp, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        cv2.bitwise_and(tmp, joined, tmp)
+        cv2.bitwise_and(tmp, mask, tmp)
+        cv2.bitwise_or(walls, tmp, walls)
+    return _join_aligned_walls(walls, max(16, round((full_w or roi_bgr.shape[1])*0.021)))
+
+
+@lru_cache(maxsize=1)
+def _corridor_kernels():
+    kernels = []
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        step = np.zeros((5, 5), np.uint8)
+        cv2.line(step, (2-2*dx, 2-2*dy), (2+2*dx, 2+2*dy), 1)
+        ends = np.zeros((7, 7), np.uint8)
+        ends[3+3*dy, 3+3*dx] = ends[3-3*dy, 3-3*dx] = 1
+        rays = []
+        for size in (2, 4, 10, 17):
+            ray = np.zeros((size*2 + 1, size*2 + 1), np.uint8)
+            cv2.line(ray, (size-dy, size+dx), (size-size*dy, size+size*dx), 1)
+            rays.append((ray, cv2.flip(ray, -1)))
+        kernels.append((step, ends, rays))
+    return kernels
+
+
+def _corridor_mouths(walls: np.ndarray, free: np.ndarray) -> np.ndarray:
+    mouths = np.zeros_like(walls)
+    wide = cv2.dilate(walls, np.ones((3, 3), np.uint8))
+    for step, cross, rays in _corridor_kernels():
+        parallel = cv2.bitwise_and(cv2.morphologyEx(wide, cv2.MORPH_OPEN, step), walls)
+        for ray, reverse in rays:
+            left = cv2.dilate(parallel, ray)
+            right = cv2.dilate(parallel, reverse)
+            tunnel = cv2.erode(cv2.bitwise_and(left, right, mask=free), step)
+            wider = cv2.subtract(free, cv2.bitwise_or(left, right))
+            ends = cv2.dilate(wider, cross)
+            cv2.bitwise_or(mouths, cv2.bitwise_and(tunnel, ends), mouths)
+    mouths[:4] = mouths[-4:] = 0
+    mouths[:, :4] = mouths[:, -4:] = 0
+    return mouths
+
+
+def _trace_grid_path(free: np.ndarray, start: Tuple[int, int], end: Tuple[int, int]) -> List[Tuple[int, int]]:
+    sx, sy = start
+    gx, gy = end
+    padded = cv2.copyMakeBorder(free, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    width = padded.shape[1]
+    passable = int.from_bytes(np.packbits(padded, bitorder="little"), "little")
+    reached = 1 << ((sy + 1)*width + sx + 1)
+    goal = 1 << ((gy + 1)*width + gx + 1)
+    layers = []
+    while not reached & goal:
+        neighbors = (reached << 1) | (reached >> 1) | (reached << width) | (reached >> width)
+        expanded = reached | (neighbors & passable)
+        if expanded == reached:
+            return []
+        layers.append(reached)
+        reached = expanded
+    x, y = end
+    path = []
+    for layer in reversed(layers):
+        path.append((x, y))
+        choices = [(u, v) for u, v in ((x+1, y), (x-1, y), (x, y+1), (x, y-1))
+                   if layer & (1 << ((v+1)*width + u+1))]
+        x, y = min(choices, key=lambda p: abs((p[0]-sx)*(gy-sy) - (p[1]-sy)*(gx-sx)))
+    return path[::-1]
+
+
+class TabMapHistory:
+    _DECAY = np.maximum(np.arange(256)-1, 0).astype(np.uint8)
+    _REFRESH = np.minimum(np.arange(256)+3, 5).astype(np.uint8)
+    _OFFSETS = np.mgrid[-3:4, -3:4].reshape(2, -1)
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.sample = None
+        self.points = None
+        self.life = None
+        self.shift = None
+        self.remainder = (0.0, 0.0)
+
+    def _translation(self, sample, walls):
+        if self.sample is None or self.sample.shape != sample.shape or len(self.points) < 50:
+            return None
+        (dx, dy), strength = cv2.phaseCorrelate(self.sample, sample)
+        if not strength >= 0.14 or not math.isfinite(dx+dy):
+            return None
+        h, w = walls.shape
+        ys, xs = self._OFFSETS
+        vx = xs + round(dx * w/sample.shape[1])
+        vy = ys + round(dy * h/sample.shape[0])
+        x, y = self.points.T
+        x = x[None, :] + vx[:, None]
+        y = y[None, :] + vy[:, None]
+        valid = (x >= 0) & (y >= 0) & (x < w) & (y < h)
+        hits = valid & (walls[y.clip(0, h-1), x.clip(0, w-1)] > 0)
+        counts = hits.sum(axis=1)
+        i = int(counts.argmax())
+        if counts[i] < max(30, 0.29 * valid[i].sum()):
+            return None
+        return int(vx[i]), int(vy[i])
+
+    def update(self, walls, fog, visited):
+        h, w = walls.shape
+        sample = cv2.resize(walls, (w//4, h//4), interpolation=cv2.INTER_AREA).astype(np.float32)
+        self.shift = self._translation(sample, walls)
+        self.sample = sample
+        pixels = cv2.findNonZero(walls)
+        self.points = pixels[::max(1, len(pixels)//256), 0] if pixels is not None else []
+        kernel = np.ones((5, 5), np.uint8)
+        if self.shift is None:
+            self.life = cv2.threshold(walls, 0, 3, cv2.THRESH_BINARY)[1]
+            cv2.subtract(self.life, cv2.dilate(fog, kernel), self.life)
+            self.remainder = (0.0, 0.0)
+            return walls
+        dx, dy = self.shift
+        if dx or dy:
+            self.life = cv2.warpAffine(self.life, np.float32([[1, 0, dx], [0, 1, dy]]), (w, h), flags=cv2.INTER_NEAREST)
+            if visited is not None:
+                vh, vw = visited.shape
+                vx = dx*vw/w + self.remainder[0]
+                vy = dy*vh/h + self.remainder[1]
+                self.remainder = (vx-round(vx), vy-round(vy))
+                visited[:] = cv2.warpAffine(visited, np.float32([[1, 0, round(vx)], [0, 1, round(vy)]]),
+                                            (vw, vh), flags=cv2.INTER_NEAREST)
+        cv2.LUT(self.life, self._DECAY, self.life)
+        cv2.copyTo(cv2.LUT(self.life, self._REFRESH), walls, self.life)
+        cv2.subtract(self.life, cv2.dilate(fog, kernel), self.life)
+        remembered = cv2.inRange(self.life, 1, 5)
+        missing = cv2.subtract(remembered, cv2.dilate(walls, kernel))
+        if not cv2.countNonZero(missing):
+            return walls
+        anchor = cv2.dilate(walls, np.ones((3, 3), np.uint8))
+        links = np.zeros_like(walls)
+        for contour in cv2.findContours(missing, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, cw, ch = cv2.boundingRect(contour)
+            if max(cw, ch) < 4:
+                continue
+            (cx, cy), (a, b), angle = cv2.minAreaRect(contour)
+            width, length = sorted((a, b))
+            if width > 4 or length < 2*width:
+                continue
+            angle = math.radians(angle + (90 if a < b else 0))
+            vx, vy = math.cos(angle)*(length/2+3), math.sin(angle)*(length/2+3)
+            x1, y1, x2, y2 = round(cx-vx), round(cy-vy), round(cx+vx), round(cy+vy)
+            if min(x1, y1, x2, y2) < 0 or max(x1, x2) >= w or max(y1, y2) >= h:
+                continue
+            if anchor[y1, x1] and anchor[y2, x2]:
+                cv2.line(links, (x1, y1), (x2, y2), 255, 1)
+        return cv2.bitwise_or(walls, cv2.subtract(links, fog))
+
+
+def _map_bounds(w: int, h: int) -> Tuple[int, int, int, int]:
+    return int(w*0.15), int(w*0.85), int(h*0.10)//4*4, int(h*0.82)//4*4
+
+
+def _tab_origin(hsv, walls, offset):
+    h, w = hsv.shape[:2]
+    center = cx, cy = round(w*0.50), round(h*0.47)
+    u, v = cx-offset[0], cy-offset[1]
+    if cv2.countNonZero(walls[v-2:v+3, u-2:u+3]) < 4:
+        return center
+    r = max(6, round(h*0.018))
+    patch = hsv[cy-r:cy+r+1, cx-r:cx+r+1]
+    blue = cv2.inRange(patch, (96, 120, 90), (112, 255, 222))
+    points = cv2.findNonZero(blue)
+    if points is None or not 3 <= len(points) <= 12:
+        return center
+    _, _, width, height = cv2.boundingRect(points)
+    if min(width, height) < 2 or max(width, height) > 4:
+        return center
+    x, y = map(round, points[:, 0].mean(axis=0))
+    if max(abs(x-r), abs(y-r)) > r-3 or patch[y, x, 1] < 150 or patch[y, x, 2] < 100:
+        return center
+    px, py = cx+x-r, cy+y-r
+    halo = hsv[py-3:py+4, px-3:px+4]
+    if cv2.countNonZero(cv2.inRange(halo, (96, 45, 88), (112, 255, 222))) < 18:
+        return center
+    local = walls[v-r:v+r+1, u-r:u+r+1].copy()
+    if local.shape != blue.shape or local[y, x]:
+        return center
+    cv2.floodFill(local, None, (x, y), 128, flags=4)
+    near = local[r-2:r+3, r-2:r+3]
+    if np.any(near == 0) or not np.any(near == 128):
+        return center
+    return px, py
+
+
+def choose_bfs_frontier_direction_from_map_bgr(
+    img_bgr: np.ndarray,
+    current_dir_idx: int,
+    blocked_until: Dict[int, float],
+    now: float,
+    prefer_escape: bool = False,
+    grid_w: int = 0,
+    grid_h: int = 0,
+    return_debug: bool = False,
+    goal_points: Optional[List[Tuple[int, int, str]]] = None,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    zone_name: str = "",
+    goal_text: str = "",
+    visited_grid: Optional[np.ndarray] = None,
+    zones: Optional[InteractionZones] = None,
+    hsv: Optional[np.ndarray] = None,
+    tab_history: Optional[TabMapHistory] = None,
+    prepared_walls: Optional[np.ndarray] = None,
+    prepared_fog: Optional[np.ndarray] = None,
+) -> Any:
+    if img_bgr is None or img_bgr.ndim != 3:
+        return None
+    h, w = img_bgr.shape[:2]
+    if h < 80 or w < 120:
+        return None
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    if zones is None:
+        zones = build_interaction_zones_bgr(img_bgr, goal_points, avoid_boxes, zone_name, goal_text, hsv)
+    x0, x1, y0, y1 = _map_bounds(w, h)
+    grid_w = grid_w or (x1-x0)//4
+    grid_h = grid_h or (y1-y0)//4
+    crop = np.s_[y0:y1, x0:x1]
+    roi = img_bgr[crop]
+    scale_x, scale_y = (x1-x0) / grid_w, (y1-y0) / grid_h
+
+    def grid(x, y):
+        return int((x-x0) / scale_x), int((y-y0) / scale_y)
+
+    def pixel(x, y):
+        return int(x0+(x+0.5)*scale_x), int(y0+(y+0.5)*scale_y)
+
+    def pool(mask):
+        return cv2.threshold(cv2.resize(mask, (grid_w, grid_h), interpolation=cv2.INTER_AREA), 0, 1, cv2.THRESH_BINARY)[1]
+
+    walls = prepared_walls
+    if walls is None:
+        walls, _ = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
+    fog = prepared_fog if prepared_fog is not None else extract_tab_fog_bgr(hsv[crop], w)
+    walls = cv2.subtract(walls, fog)
+    observed = walls
+    if tab_history is not None:
+        walls = tab_history.update(walls, fog, visited_grid)
+    center = _tab_origin(hsv, walls, (x0, y0))
+    sx, sy = grid(*center)
+    tab = pool(walls)
+    blocked = tab | pool(zones.transit_blocked[crop])
+    forbidden = zones.forbidden[crop]
+    click_blocked = pool(forbidden)
+    gray = cv2.resize(cv2.extractChannel(hsv[crop], 2), (grid_w, grid_h), interpolation=cv2.INTER_AREA)
+    void = cv2.inRange(gray, 0, 21)
+    if 0 < cv2.countNonZero(void) < 0.65 * void.size:
+        blocked |= cv2.morphologyEx(void, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) // 255
+    dirs = [d for d in range(8) if blocked_until.get(d, 0.0) > now]
+    for i in dirs:
+        angles = (math.radians(i * 45 - 112.5), math.radians(i * 45 - 67.5))
+        triangle = np.int32([(sx, sy)] + [(round(sx + 6*math.cos(a)), round(sy + 6*math.sin(a))) for a in angles])
+        cv2.fillConvexPoly(blocked, triangle, 1)
+    mass = cv2.morphologyEx(tab | pool(fog), cv2.MORPH_CLOSE, np.ones((19, 19), np.uint8))
+    outside = cv2.copyMakeBorder(mass, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    cv2.floodFill(outside, None, (0, 0), 2)
+    envelope = (outside[1:-1, 1:-1] != 2).astype(np.uint8)
+    if envelope[sy, sx]:
+        blocked |= 1 - envelope
+    blocked[sy, sx] = 0
+    free = 1 - blocked
+    flooded = free.copy()
+    cv2.floodFill(flooded, None, (sx, sy), 2, flags=4)
+    reachable = (flooded == 2).astype(np.uint8)
+    valid = reachable & (1 - click_blocked)
+    valid[:3] = valid[-3:] = 0
+    valid[:, :3] = valid[:, -3:] = 0
+    valid[:max(0, math.ceil((h*0.14-y0)/scale_y)), grid(w*0.28, 0)[0]:grid(w*0.72, 0)[0]+1] = 0
+    mouths = _corridor_mouths(tab, 1 - tab) & valid if cv2.countNonZero(valid) else np.zeros_like(tab)
+    if not envelope[sy, sx] and cv2.countNonZero(tab) > 10:
+        hull = cv2.convexHull(cv2.findNonZero(tab))
+        gaps = np.zeros_like(tab)
+        cv2.polylines(gaps, [hull], True, 1)
+        gaps &= 1 - cv2.dilate(tab, np.ones((3, 3), np.uint8))
+        mouths.fill(0)
+        for contour in cv2.findContours(gaps, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, width, height = cv2.boundingRect(contour)
+            if max(width, height) >= 6:
+                points = contour[:, 0]
+                axis = 0 if width >= height else 1
+                first, last = points[points[:, axis].argmin()], points[points[:, axis].argmax()]
+                for fraction in ((0.25, 0.5, 0.75) if max(width, height) >= 18 else (0.5,)):
+                    gx, gy = np.rint(first + (last - first)*fraction).astype(int)
+                    mouths[gy, gx] = valid[gy, gx]
+    clearance = cv2.distanceTransform(1 - tab, cv2.DIST_L2, 3)
+    yy, xx = np.indices(tab.shape, dtype=np.float32)
+    dist = cv2.magnitude(xx - sx, yy - sy)
+    mouths[dist < 4] = 0
+    markers = np.zeros_like(tab)
+    for c in cv2.findContours(fog, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        fx, fy, fw, fh = cv2.boundingRect(c)
+        px, py = x0+fx+fw//2, y0+fy+fh//2
+        if max(fw, fh) < w*0.013 or _is_in_hud_mask(px/w, py/h):
+            continue
+        pad = int(w*0.02)
+        area = hsv[y0+fy-pad:y0+fy+fh+pad, x0+fx-pad:x0+fx+fw+pad]
+        glare = cv2.inRange(area, (0, 0, 160), (180, 74, 255))
+        if cv2.countNonZero(glare) < 0.05*glare.size:
+            cv2.circle(markers, grid(px, py), 1, 1, -1)
+    nearness = cv2.distanceTransform(1 - markers, cv2.DIST_L2, 3)
+    front = (nearness <= 7) & (clearance > 1.05) & (dist > 5) & (valid > 0)
+    mouths[front] = 1
+    if visited_grid is not None:
+        seen = cv2.resize(visited_grid, (grid_w, grid_h), interpolation=cv2.INTER_NEAREST)
+        mouths[seen > 0] = 0
+    co_x, co_y = EXPLORE_DIRS[current_dir_idx]
+    gain = ((xx - sx)*co_x + (yy - sy)*co_y) / np.maximum(dist, 1)
+    horizon = grid_w * 0.25
+    score = np.minimum(dist, horizon)*0.65 - np.maximum(0, dist-horizon)*0.25 + np.minimum(clearance, 1.5)*0.55
+    if not prefer_escape:
+        score += gain
+    score[front] += 42 - nearness[front] * 1.9 + dist[front] * 0.35 + gain[front] * 8
+    peaks = np.where(mouths, score, -1e4)
+    ys, xs = np.nonzero(mouths & (peaks == cv2.dilate(peaks, np.ones((7, 7), np.uint8))))
+    candidates = sorted(zip(xs.tolist(), ys.tolist()), key=lambda p: -peaks[p[1], p[0]])
+    target = candidates[0] if candidates else None
+    matched = ""
+    objective = "corridor" if target else ""
+    gold = cv2.inRange(hsv[crop], (18, 145, 180), (34, 255, 255))
+    gold[:int(h * 0.07)] = 0
+    gold_pts = []
+    for contour in cv2.findContours(gold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if 0.007*w <= min(bw, bh) and max(bw, bh) <= w*0.027 and cv2.contourArea(contour) >= bw*bh*0.42:
+            gold_pts.append((x0+x+bw//2, y0+y+bh//2, ""))
+    best_distance = math.inf
+    for gx, gy, label in zones.goals or gold_pts:
+        if not (x0 <= gx < x1 and y0 <= gy < y1):
+            continue
+        if walls[gy-y0, gx-x0]:
+            continue
+        tx, ty = grid(gx, gy)
+        close = valid & (cv2.magnitude(xx-tx, yy-ty) <= grid_w * 0.045)
+        if not cv2.countNonZero(close):
+            continue
+        _, _, nearest, _ = cv2.minMaxLoc((xx-tx)**2 + (yy-ty)**2, mask=close)
+        dest_x, dest_y = pixel(*nearest)
+        ray = np.zeros_like(walls)
+        cv2.line(ray, (gx-x0, gy-y0), (dest_x-x0, dest_y-y0), 255)
+        if cv2.countNonZero(ray & walls):
+            continue
+        d = math.dist(nearest, (sx, sy))
+        if d < best_distance:
+            best_distance = d
+            target, matched = nearest, label
+            objective = "label" if label else "gold"
+
+    path = _trace_grid_path(free, (sx, sy), target) if target is not None else []
+    blocked |= click_blocked
+    blocked[sy, sx] = 0
+    first_forbidden = next((i for i, (x, y) in enumerate(path) if blocked[y, x]), None)
+    if first_forbidden is not None:
+        strict = 1 - blocked
+        available = strict.copy()
+        cv2.floodFill(available, None, (sx, sy), 2, flags=4)
+        route = _trace_grid_path(strict, (sx, sy), target) if available[target[1], target[0]] == 2 else []
+        path = route or path[:first_forbidden]
+    path_img = [center] + [pixel(x, y) for x, y in path] if path else []
+    move = None
+    padded = None
+    if path_img and center != (round(w*0.50), round(h*0.47)):
+        padded = cv2.dilate(walls, cv2.getStructuringElement(cv2.MORPH_CROSS, (5, 5)))
+        u, v = center[0]-x0, center[1]-y0
+        cv2.circle(padded, (u, v), round(h*0.01), 0, -1)
+        cv2.bitwise_or(walls, padded, padded)
+    for point in reversed(path_img[1:33]):
+        x, y = point
+        if not 0.14*h < y < 0.76*h or zones.forbidden[y, x] or _is_in_hud_mask(x/w, y/h):
+            continue
+        if _nearest_explore_dir_idx(x-center[0], y-center[1]) in dirs:
+            continue
+        if _clear_segment(center, point, walls, (x0, y0)) and _clear_segment(center, point, zones.transit_blocked):
+            if padded is not None:
+                move = move or point
+                if math.dist(center, point) < 14 or not _clear_segment(center, point, padded, (x0, y0)):
+                    continue
+            move = point
+            break
+    if move:
+        heading = path_img[min(len(path_img) - 1, max(10, path_img.index(move)))]
+        dx, dy = heading[0]-center[0], heading[1]-center[1]
+        norm = math.hypot(dx, dy)
+        vx, vy = dx * 0.90 / norm, dy * 0.90 / norm
+        idx = _nearest_explore_dir_idx(vx, vy, current_dir_idx)
+        if idx in dirs:
+            idx = _nearest_explore_dir_idx(move[0]-center[0], move[1]-center[1])
+    else:
+        vx, vy, idx = 0.0, 0.0, current_dir_idx
+    if not return_debug:
+        return (idx, DIR_NAMES[idx], vx, vy) if move else None
+    return idx, DIR_NAMES[idx] if move else "HOLD", vx, vy, {
+        "originImg": center,
+        "pathImg": path_img,
+        "goalImg": pixel(*target) if target else None,
+        "moveImg": move,
+        "goalKind": objective,
+        "blockedDirs": [DIR_NAMES[i] for i in dirs],
+        "zone": zone_name,
+        "goalText": matched or goal_text,
+        "matchedGoalText": matched,
+        "renderInfo": {
+            "roiRect": (x0, y0, x1, y1),
+            "gridW": grid_w, "gridH": grid_h, "sx": sx, "sy": sy,
+            "wallGrid": blocked, "wallMaskRoi": walls, "forbiddenMaskRoi": forbidden,
+            "fogMaskRoi": fog,
+            "recoveredMaskRoi": cv2.bitwise_xor(walls, observed),
+            "usedTabRidge": bool(cv2.countNonZero(tab)),
+            "portalCells": [grid(*p) for p in zones.exits],
+            "wpCells": [grid(b["cx"], b["cy"]) for b in zones.waypoints],
+            "frontierCells": candidates, "pathCells": path, "bestCell": target,
+        },
+    }
+
+
+def choose_open_direction_from_map_bgr(
+    img_bgr: np.ndarray,
+    current_dir_idx: int,
+    blocked_until: Dict[int, float],
+    now: float,
+    prefer_escape: bool = False,
+    return_vec: bool = False,
+    return_debug: bool = False,
+    goal_points: Optional[List[Tuple[int, int, str]]] = None,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    zone_name: str = "",
+    goal_text: str = "",
+    visited_grid: Optional[np.ndarray] = None,
+) -> Any:
+    """순수 로컬 BFS 미탐험 프론티어 경로 탐색을 우선 사용하고 실패 시 8방향 폴백을 반환합니다."""
+    bfs_res = choose_bfs_frontier_direction_from_map_bgr(
+        img_bgr,
+        current_dir_idx,
+        blocked_until,
+        now,
+        prefer_escape=prefer_escape,
+        return_debug=return_debug,
+        goal_points=goal_points,
+        avoid_boxes=avoid_boxes,
+        zone_name=zone_name,
+        goal_text=goal_text,
+        visited_grid=visited_grid,
+    )
+    if bfs_res is not None:
+        if return_debug:
+            return bfs_res
+        idx, name, vx, vy = bfs_res
+        return (idx, name, vx, vy) if return_vec else (idx, name)
+    idx, name = _fallback_open_direction_from_map_bgr(
+        img_bgr, current_dir_idx, blocked_until, now, prefer_escape=prefer_escape
+    )
+    if return_debug:
+        return idx, "HOLD", 0.0, 0.0, {"pathImg": [], "goalImg": None, "moveImg": None}
+    return (idx, name, 0.0, 0.0) if return_vec else (idx, name)
+
+
+pick_open_corridor_dir = choose_open_direction_from_map_bgr
+
+
+_NAV_PIL_FONT: Any = None
+
+
+def _get_nav_pil_font() -> Any:
+    global _NAV_PIL_FONT
+    if _NAV_PIL_FONT is False:
+        return None
+    if _NAV_PIL_FONT is not None:
+        return _NAV_PIL_FONT
+    try:
+        from PIL import ImageFont
+
+        font_path = r"C:\Windows\Fonts\malgunbd.ttf"
+        if not os.path.exists(font_path):
+            font_path = r"C:\Windows\Fonts\malgun.ttf"
+        _NAV_PIL_FONT = ImageFont.truetype(font_path, 12)
+        return _NAV_PIL_FONT
+    except Exception:
+        _NAV_PIL_FONT = False
+        return None
+
+
+@lru_cache(maxsize=1)
+def _thinning_tables():
+    tables = []
+    for step in (0, 1):
+        keep = np.ones(256, np.uint8)
+        for code in range(256):
+            ring = [(code >> bit) & 1 for bit in range(8)]
+            n, e, s, w = ring[::2]
+            starts = sum(not p and q for p, q in zip(ring, ring[1:]+ring[:1]))
+            junction = (n*e*s or e*s*w) if step == 0 else (n*e*w or n*s*w)
+            if 2 <= sum(ring) <= 6 and starts == 1 and not junction:
+                keep[code] = 0
+        tables.append(keep)
+    return tables
+
+
+def _thin_view_lines(lines: np.ndarray) -> np.ndarray:
+    kernel = np.float32([[128, 1, 2], [64, 0, 4], [32, 16, 8]])
+    for _ in range(3):
+        for table in _thinning_tables():
+            flags = cv2.filter2D(lines, -1, kernel, borderType=cv2.BORDER_CONSTANT)
+            cv2.bitwise_and(lines, cv2.LUT(flags, table), lines)
+    return lines
+
+
+def render_nav_debug_view_bgr(
+    img_bgr: np.ndarray,
+    nav_info: Optional[Dict[str, Any]],
+    *,
+    visited_grid: Optional[np.ndarray] = None,
+    move_xy_img: Optional[Tuple[int, int]] = None,
+    zone_name: str = "",
+    goal_text: str = "",
+    monster_count: int = 0,
+    out_w: int = 360,
+    out_h: int = 216,
+    threat: Optional[AttackPattern] = None,
+) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    nav = nav_info or {}
+    ri = nav.get("renderInfo") or {}
+    x0, y0, x1, y1 = ri.get("roiRect", (int(w*0.15), int(h*0.10), int(w*0.85), int(h*0.82)))
+    gw, gh = ri.get("gridW", 120), ri.get("gridH", 72)
+    size = (out_w, out_h)
+    roi = img_bgr[y0:y1, x0:x1]
+    canvas = cv2.convertScaleAbs(cv2.resize(roi, size, interpolation=cv2.INTER_AREA), alpha=0.58)
+
+    def grid(x, y):
+        return round((x+0.5)*out_w/gw), round((y+0.5)*out_h/gh)
+
+    def pixel(x, y):
+        return round((x-x0)*out_w/(x1-x0)), round((y-y0)*out_h/(y1-y0))
+
+    if visited_grid is not None:
+        visited = cv2.resize(visited_grid, size, interpolation=cv2.INTER_NEAREST)
+        canvas[visited > 0] = (156, 103, 64)
+    forbidden = ri.get("forbiddenMaskRoi")
+    if forbidden is not None:
+        danger = cv2.resize(forbidden, size, interpolation=cv2.INTER_AREA)
+        tint = cv2.addWeighted(canvas, 0.65, np.full_like(canvas, (32, 27, 213)), 0.35, 0)
+        cv2.copyTo(tint, danger, canvas)
+        edges = cv2.findContours(danger, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+        cv2.drawContours(canvas, edges, -1, (60, 56, 224), 1, cv2.LINE_AA)
+    walls = ri.get("wallMaskRoi", ri.get("wallGrid"))
+    if walls is not None:
+        lines = cv2.resize(walls, size, interpolation=cv2.INTER_AREA)
+        binary = cv2.threshold(lines, 28 if "wallMaskRoi" in ri else 0, 1, cv2.THRESH_BINARY)[1]
+        canvas[_thin_view_lines(binary) > 0] = (255, 216, 15)
+    if ri.get("fogMaskRoi") is not None:
+        fog = cv2.resize(ri["fogMaskRoi"], size, interpolation=cv2.INTER_AREA)
+        canvas[fog > 20] = (255, 132, 64)
+    for x, y in ri.get("frontierCells", []):
+        cv2.circle(canvas, grid(x, y), 2, (22, 213, 255), -1, cv2.LINE_AA)
+    path = [pixel(*p) for p in nav.get("pathImg", [])] if threat is None else []
+    if path:
+        pts = np.int32(path)
+        cv2.polylines(canvas, [pts], False, (21, 38, 29), 4, cv2.LINE_AA)
+        cv2.polylines(canvas, [pts], False, (146, 255, 62), 2, cv2.LINE_AA)
+    center = pixel(*nav.get("originImg", (round(w*0.50), round(h*0.47))))
+    labels = []
+    if threat is not None:
+        polygon = np.int32([pixel(*p) for p in threat.area.reshape(-1, 2)])
+        fill = canvas.copy()
+        cv2.fillPoly(fill, [polygon], (35, 110, 249))
+        cv2.addWeighted(canvas, 0.74, fill, 0.26, 0, canvas)
+        cv2.polylines(canvas, [polygon], True, (78, 191, 255), 1, cv2.LINE_AA)
+    elif nav.get("goalImg"):
+        dest = pixel(*nav["goalImg"])
+        cv2.circle(canvas, dest, 6, (160, 48, 255), 2, cv2.LINE_AA)
+        labels.append(("GOAL", dest, (196, 125, 255), -1, -1))
+    if move_xy_img:
+        move = pixel(*move_xy_img)
+        if threat is not None:
+            cv2.arrowedLine(canvas, center, move, (143, 255, 91), 2, cv2.LINE_AA, tipLength=0.18)
+            labels.append(("EVADE", move, (143, 255, 91), -1, -1))
+        else:
+            cv2.circle(canvas, move, 4, (253, 253, 253), 1, cv2.LINE_AA)
+            labels.append(("MOVE", move, (255, 255, 255), -1, 1))
+    cv2.drawMarker(canvas, center, (104, 255, 138), cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
+    labels.append(("CENTER", center, (133, 255, 159), 1, 1))
+    if path:
+        labels.append(("PATH", path[len(path)//2], (146, 255, 62), 1, -1))
+    for key, label in (("portalCells", "EXIT"), ("wpCells", "WP")):
+        shown = []
+        for x, y in ri.get(key, []):
+            point = grid(x, y)
+            if not 0 <= x < gw or not 0 <= y < gh or any(math.dist(point, p) < 12 for p in shown):
+                continue
+            shown.append(point)
+            cv2.drawMarker(canvas, point, (70, 76, 255), cv2.MARKER_TILTED_CROSS, 8, 2, cv2.LINE_AA)
+            labels.append((label, point, (125, 144, 255), -1, -1))
+
+    used = []
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for text, (x, y), color, dx, dy in labels:
+        width = cv2.getTextSize(text, font, 0.32, 1)[0][0]+6
+        for distance in (9, 23, 37):
+            for sign_x, sign_y in ((dx, dy), (-dx, dy), (dx, -dy), (-dx, -dy)):
+                left = min(out_w-width-1, max(1, x+sign_x*distance-(width if sign_x < 0 else 0)))
+                top = min(out_h-15, max(22, y+sign_y*distance-(13 if sign_y < 0 else 0)))
+                if all(left+width < l or left > r or top+13 < t or top > b for l, t, r, b in used):
+                    break
+            else:
+                continue
+            break
+        used.append((left, top, left+width, top+13))
+        cv2.line(canvas, (x, y), (left if sign_x > 0 else left+width, top+6), color, 1, cv2.LINE_AA)
+        cv2.rectangle(canvas, (left, top), (left+width, top+13), (19, 18, 20), -1)
+        cv2.putText(canvas, text, (left+3, top+10), font, 0.32, color, 1, cv2.LINE_AA)
+
+    canvas[:20] = (24, 18, 16)
+    zone_name = zone_name or nav.get("zone") or "-"
+    goal_text = goal_text or nav.get("goalText") or "미탐험 통로"
+    if threat is not None:
+        goal_text = "위험 회피" if move_xy_img else "회피 보류"
+    pil_font = _get_nav_pil_font()
+    if pil_font is not None:
+        from PIL import Image, ImageDraw
+
+        header = Image.new("RGB", (out_w, 20), (16, 18, 24))
+        draw = ImageDraw.Draw(header)
+        title = f"Zone {zone_name[:10]}  |  Goal {goal_text[:11]}  |  Mon {monster_count}"
+        draw.text((6, 1), title, font=pil_font, fill=(234, 245, 255))
+        canvas[:20] = cv2.cvtColor(np.asarray(header), cv2.COLOR_RGB2BGR)
+    else:
+        cv2.putText(canvas, f"Zone -  |  Goal -  |  Mon {monster_count}", (6, 14), font, 0.40, (235, 245, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def save_nav_debug_view_jpg(
+    view_bgr: np.ndarray,
+    output_path: Path = NAV_DEBUG_VIEW_FILE,
+    quality: int = 82,
+) -> bool:
+    """원자적 임시 파일 쓰기 + os.replace로 깜빡임 없이 라이브 맵 디버그 이미지를 저장합니다."""
+    if view_bgr is None or view_bgr.size == 0:
+        return False
+    tmp_path = output_path.with_suffix(".tmp.jpg")
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ok, enc = cv2.imencode(".jpg", view_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            return False
+        tmp_path.write_bytes(enc.tobytes())
+        os.replace(tmp_path, output_path)
+        return True
+    except Exception:
+        return False
+
+
+def diagnose_and_tune_on_death(
+    history: List[Dict[str, Any]],
+    tuning: Dict[str, float],
+    last_screenshot: str,
+) -> Dict[str, Any]:
+    """사망 직전 12틱 기록을 분석해 원인을 판정하고 reflex_tuning.json과 학습 노트를 자동 수정합니다."""
+    before = tuning.copy()
+    recent_melee = sum(1 for h in history if h.get("surrounded"))
+    recent_stuck = sum(1 for h in history if h.get("stuck"))
+    changes: List[str] = []
+
+    if not history or history[-1].get("t", 0) < time.time()-6:
+        cause = "최근 관측 부족"
+    elif recent_melee >= 2:
+        cause = "근접 몬스터 접근/포위"
+        tuning["w_escape_dist_ratio"] = min(0.26, round(tuning["w_escape_dist_ratio"] + 0.03, 3))
+        tuning["w_cooldown"] = max(1.4, round(tuning["w_cooldown"] - 0.25, 2))
+        changes.append(f"W 탈출 거리 {tuning['w_escape_dist_ratio']}로 확대, 쿨 {tuning['w_cooldown']}s로 단축")
+    elif recent_stuck >= 2 and history[0]["hp"] > history[-1]["hp"] + 0.1:
+        cause = "벽/지형 끼임 중 피격"
+        tuning["dodge_hp_drop"] = max(0.09, round(tuning["dodge_hp_drop"] - 0.02, 2))
+        changes.append(f"급감 구르기 민감도 {int(tuning['dodge_hp_drop']*100)}%로 강화")
+    else:
+        cause = "원인 미확정"
+
+    if before != tuning:
+        write_json_safe(TUNING_FILE, tuning)
+    else:
+        changes.clear()
+    report = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "cause": cause,
+        "tuningChanges": changes,
+        "newTuning": dict(tuning),
+        "lastScreenshot": last_screenshot,
+        "recentHistory": history[-6:],
+    }
+    write_json_safe(DEATH_LOG_FILE, report)
+    try:
+        note = f"\n- [사망 자동 학습 {report['timestamp']}] 원인: {cause} -> 조치: {', '.join(changes)}"
+        with LESSONS_FILE.open("a", encoding="utf-8") as fp:
+            fp.write(note)
+    except Exception:
+        pass
+    return report
+
+
+def img_to_screen_xy(ix: int, iy: int, shot: Dict[str, Any]) -> Tuple[int, int]:
+    img_w = max(1, int(shot.get("imageWidth") or 640))
+    img_h = max(1, int(shot.get("imageHeight") or 384))
+    crop_x = int(shot.get("cropX", shot.get("originX", 0)))
+    crop_y = int(shot.get("cropY", shot.get("originY", 0)))
+    crop_w = int(shot.get("cropWidth") or shot.get("screenWidth") or 2560)
+    crop_h = int(shot.get("cropHeight") or shot.get("screenHeight") or 1440)
+    return crop_x + round(ix*crop_w/img_w), crop_y + round(iy*crop_h/img_h)
+
+
+def img_box_to_screen_box(raw_box: Dict[str, Any], shot: Dict[str, Any]) -> Dict[str, Any]:
+    """이미지 좌표계 디버그 박스를 실제 가상 화면 좌표(px) 박스로 변환."""
+    sx0, sy0 = img_to_screen_xy(int(raw_box["x"]), int(raw_box["y"]), shot)
+    sx1, sy1 = img_to_screen_xy(int(raw_box["x"]) + int(raw_box["w"]), int(raw_box["y"]) + int(raw_box["h"]), shot)
+    ax, ay = img_to_screen_xy(int(raw_box["aimX"]), int(raw_box["aimY"]), shot)
+    return {
+        "x": sx0,
+        "y": sy0,
+        "w": max(4, sx1 - sx0),
+        "h": max(4, sy1 - sy0),
+        "kind": str(raw_box.get("kind") or "hp_bar"),
+        "aimX": ax,
+        "aimY": ay,
+    }
+
+
+def detect_danger_hazards_bgr(
+    img_bgr: np.ndarray,
+    prev_proj_centers: Optional[List[Tuple[int, int]]] = None,
+    monster_targets: Optional[List[Tuple[int, int, float, bool]]] = None,
+    ignore_mask: Optional[np.ndarray] = None,
+    hsv: Optional[np.ndarray] = None,
+) -> List[Dict[str, Any]]:
+    """바닥 장판(aoe), 날아오는 적 투사체(proj), 예상 공격/착탄 위치(predicted)를 이미지 좌표로 추출."""
+    if img_bgr is None or img_bgr.ndim != 3:
+        return []
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 160:
+        return []
+
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    min_aoe_area = max(650, int(w * h * 0.0026))
+    min_proj_area = max(80, int(w * h * 0.00032))
+    field = hsv[int(h*0.06):int(h*0.78), int(w*0.04):int(w*0.96)]
+    warm = cv2.inRange(field, (0, 175, 145), (20, 255, 255))
+    magenta = cv2.inRange(field, (142, 165, 140), (178, 255, 255))
+    merged = cv2.bitwise_or(warm, magenta)
+    shapes = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not any(cv2.contourArea(c) >= min_proj_area for c in shapes):
+        joined = cv2.dilate(merged, np.ones((7, 7), np.uint8))
+        regions = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        if not any(cv2.contourArea(c) >= min_aoe_area for c in regions):
+            return _add_melee_predictions([], monster_targets, w, h)
+    fx_mask = _build_skill_effect_mask_bgr(img_bgr, hsv)
+    valid = np.zeros((h, w), dtype=np.uint8)
+    valid[int(h * 0.06):int(h * 0.78), int(w * 0.04):int(w * 0.96)] = 255
+    valid[:int(h * 0.16), :int(w * 0.16)] = 0
+    valid[int(h * 0.12):int(h * 0.50), :int(w * 0.18)] = 0
+    valid[:int(h * 0.45), int(w * 0.78):] = 0
+    cv2.subtract(valid, fx_mask, valid)
+    if ignore_mask is not None and ignore_mask.shape[:2] == (h, w):
+        cv2.subtract(valid, ignore_mask, valid)
+
+    px, py = w * 0.50, h * 0.47
+    hazards: List[Dict[str, Any]] = []
+
+    m_red = cv2.inRange(hsv, np.array([0, 175, 145]), np.array([8, 255, 255]))
+    m_mag = cv2.inRange(hsv, np.array([142, 165, 140]), np.array([178, 255, 255]))
+    aoe_mask = cv2.bitwise_and(cv2.bitwise_or(m_red, m_mag), valid)
+    aoe_mask = cv2.morphologyEx(aoe_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    aoe_cnts, _ = cv2.findContours(aoe_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    max_aoe_area = int(w * h * 0.25)
+    for c in aoe_cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_aoe_area or area > max_aoe_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bh < max(12, int(h * 0.022)) and (bw / float(max(1, bh))) >= 3.0:
+            continue
+        cx, cy = x + bw // 2, y + bh // 2
+        hazards.append({"x": int(x), "y": int(y), "w": int(bw), "h": int(bh), "cx": int(cx), "cy": int(cy),
+                        "kind": "aoe", "outline": cv2.approxPolyDP(c, 2, True)})
+
+    m_proj1 = cv2.inRange(hsv, np.array([0, 195, 195]), np.array([20, 255, 255]))
+    m_proj2 = cv2.inRange(hsv, np.array([144, 185, 185]), np.array([178, 255, 255]))
+    proj_mask = cv2.bitwise_and(cv2.bitwise_or(m_proj1, m_proj2), valid)
+    proj_mask = cv2.morphologyEx(proj_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    proj_cnts, _ = cv2.findContours(proj_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    max_proj_area = max(650, int(w * h * 0.0026))
+    proj_items: List[Dict[str, Any]] = []
+    for c in proj_cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_proj_area or area > max_proj_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        aspect = bw / float(max(1, bh))
+        if aspect < 0.35 or aspect > 2.8:
+            continue
+        cx, cy = x + bw // 2, y + bh // 2
+        if math.hypot(cx - px, cy - py) < min(w, h) * 0.06:
+            continue
+        if any(a["x"] <= cx <= a["x"] + a["w"] and a["y"] <= cy <= a["y"] + a["h"] for a in hazards):
+            continue
+        item = {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh), "cx": int(cx), "cy": int(cy), "kind": "proj"}
+        proj_items.append(item)
+        hazards.append(item)
+
+    if prev_proj_centers and proj_items:
+        max_match_d = min(w, h) * 0.18
+        for p in proj_items:
+            best_prev = None
+            best_d = max_match_d
+            for ox, oy in prev_proj_centers:
+                d = math.hypot(p["cx"] - ox, p["cy"] - oy)
+                if 4.0 <= d < best_d:
+                    best_d = d
+                    best_prev = (ox, oy)
+            if best_prev is not None:
+                vx = p["cx"] - best_prev[0]
+                vy = p["cy"] - best_prev[1]
+                pred_cx = int(max(12, min(w - 12, p["cx"] + vx * 1.8)))
+                pred_cy = int(max(12, min(h - 12, p["cy"] + vy * 1.8)))
+                pw = max(24, p["w"] + 12)
+                ph = max(24, p["h"] + 12)
+                hazards.append({
+                    "x": int(max(0, pred_cx - pw // 2)),
+                    "y": int(max(0, pred_cy - ph // 2)),
+                    "w": int(pw),
+                    "h": int(ph),
+                    "cx": pred_cx,
+                    "cy": pred_cy,
+                    "fromX": int(p["cx"]),
+                    "fromY": int(p["cy"]),
+                    "kind": "predicted",
+                })
+    return _add_melee_predictions(hazards, monster_targets, w, h)
+
+
+def _add_melee_predictions(hazards, monster_targets, w, h):
+    pred_count = sum(hz["kind"] == "predicted" for hz in hazards)
+    px, py = w*0.5, h*0.47
+    if monster_targets:
+        near_r = min(w, h) * 0.34
+        for mx, my, mdist, _ in monster_targets[:2]:
+            if pred_count >= 4:
+                break
+            if mdist > near_r or mdist < 18.0:
+                continue
+            pred_cx = int(max(12, min(w - 12, mx + (px - mx) * 0.45)))
+            pred_cy = int(max(12, min(h - 12, my + (py - my) * 0.45)))
+            pw = max(28, int(w * 0.048))
+            ph = max(28, int(h * 0.068))
+            hazards.append({
+                "x": int(max(0, pred_cx - pw // 2)),
+                "y": int(max(0, pred_cy - ph // 2)),
+                "w": int(pw),
+                "h": int(ph),
+                "cx": pred_cx,
+                "cy": pred_cy,
+                "fromX": int(mx),
+                "fromY": int(my),
+                "kind": "predicted",
+            })
+            pred_count += 1
+
+    return hazards
+
+
+def compute_evade_target_xy(
+    hazards: List[Dict[str, Any]],
+    w: int,
+    h: int,
+    threat_radius_ratio: float = 0.26,
+) -> Optional[Tuple[int, int, str]]:
+    """캐릭터 주변 위험(AOE/PROJ/PRED) 감지 시 가장 가까운 위험의 반대편 안전 회피 좌표 반환."""
+    if not hazards or w <= 0 or h <= 0:
+        return None
+    px, py = w * 0.50, h * 0.47
+    threat_r = min(w, h) * threat_radius_ratio
+
+    closest: Optional[Tuple[float, Dict[str, Any]]] = None
+    for hz in hazards:
+        cx, cy = float(hz["cx"]), float(hz["cy"])
+        in_box = (hz["x"] - 10 <= px <= hz["x"] + hz["w"] + 10) and (hz["y"] - 10 <= py <= hz["y"] + hz["h"] + 10)
+        d = 0.0 if in_box else math.hypot(cx - px, cy - py)
+        if d <= threat_r:
+            if closest is None or d < closest[0]:
+                closest = (d, hz)
+
+    if closest is None:
+        return None
+    hz = closest[1]
+    dx = px - float(hz["cx"])
+    dy = py - float(hz["cy"])
+    norm = math.hypot(dx, dy)
+    if norm < 6.0:
+        ang = random.uniform(0.0, 2.0 * math.pi)
+        ux, uy = math.cos(ang), math.sin(ang)
+    else:
+        ux, uy = dx / norm, dy / norm
+    step = min(w, h) * 0.28
+    ex = int(max(w * 0.14, min(w * 0.86, px + ux * step)))
+    ey = int(max(h * 0.16, min(h * 0.74, py + uy * step)))
+    return ex, ey, str(hz.get("kind") or "aoe")
+
+
+def can_trigger_dodge(now: float, last_dodge_ts: float, min_cooldown: float = 2.2) -> bool:
+    """구르기(Space) 최소 쿨다운(>=2.2초) 경과 여부를 반환합니다."""
+    return (float(now) - float(last_dodge_ts)) >= float(min_cooldown)
+
+
+def can_trigger_w_escape(
+    target_kind: str,
+    dist_ratio: float,
+    w_escape_dist_ratio: float,
+    now: float,
+    last_w_ts: float,
+    w_cooldown: float,
+) -> bool:
+    """W 탈출은 체력바(hp_bar)가 확인된 몬스터 근접 시에만 발동합니다(모션 박스 금지)."""
+    if str(target_kind) != "hp_bar":
+        return False
+    return float(dist_ratio) < float(w_escape_dist_ratio) and (float(now) - float(last_w_ts)) >= float(w_cooldown)
+
+
+class MonsterTracker:
+    """다중 프레임 누적 확증(연속 3프레임 이상) 및 확정 적 매 프레임 예측·추적기."""
+
+    _KIND_PRIO = {"hp_bar": 0, "ai_mob": 1, "motion": 2}
+
+    def __init__(self, confirm_hits: int = 3, max_miss_frames: int = 3, ai_mob_ttl_sec: float = 1.2) -> None:
+        self.confirm_hits = max(1, int(confirm_hits))
+        self.max_miss_frames = max(0, int(max_miss_frames))
+        self.ai_mob_ttl_sec = max(0.2, float(ai_mob_ttl_sec))
+        self._next_id = 1
+        self._tracks: List[Dict[str, Any]] = []
+
+    def clear_motion_tracks(self) -> None:
+        self._tracks = [t for t in self._tracks if t.get("kind") in ("hp_bar", "ai_mob")]
+
+    def record_ai_shot(self, track_id: int, max_shots_without_hp: int = 2) -> bool:
+        """ai_mob 트랙에 사격 횟수를 누적하고 max_shots_without_hp회 이상 hp_bar 미승격 시 즉시 제거(True 반환)."""
+        for idx, t in enumerate(self._tracks):
+            if int(t.get("id", -1)) == int(track_id) and t.get("kind") == "ai_mob":
+                shots = int(t.get("ai_shots", 0)) + 1
+                t["ai_shots"] = shots
+                if shots >= max_shots_without_hp:
+                    self._tracks.pop(idx)
+                    return True
+                return False
+        return False
+
+    def reset(self) -> None:
+        self._tracks.clear()
+
+    def update(
+        self,
+        detections: List[Dict[str, Any]],
+        bg_dx: float = 0.0,
+        bg_dy: float = 0.0,
+        img_w: int = 640,
+        img_h: int = 384,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        cur_now = time.time() if now is None else float(now)
+        match_r = max(48.0, min(float(img_w), float(img_h)) * 0.12)
+
+        predicted: List[Tuple[float, float]] = []
+        for t in self._tracks:
+            px = float(t["cx"]) + float(bg_dx) + float(t["vx"])
+            py = float(t["cy"]) + float(bg_dy) + float(t["vy"])
+            predicted.append((px, py))
+
+        pairs: List[Tuple[float, int, int]] = []
+        for ti, (px, py) in enumerate(predicted):
+            for di, det in enumerate(detections):
+                dcx = float(det.get("aimX", det.get("x", 0) + det.get("w", 0) * 0.5))
+                dcy = float(det.get("aimY", det.get("y", 0) + det.get("h", 0) * 0.5))
+                d = math.hypot(dcx - px, dcy - py)
+                if det.get("kind") == "motion":
+                    track = self._tracks[ti]
+                    if track.get("kind") != "motion" or track["misses"]:
+                        continue
+                    vx, vy = dcx - track["cx"] - bg_dx, dcy - track["cy"] - bg_dy
+                    if math.hypot(vx, vy) > max(18.0, min(match_r, track["w"] * 1.2)):
+                        continue
+                    if "flowX" in det:
+                        fx, fy = float(det["flowX"]), float(det["flowY"])
+                        if vx * fx + vy * fy < 0.35 * math.hypot(vx, vy) * math.hypot(fx, fy):
+                            continue
+                        if vx * track["vx"] + vy * track["vy"] < 0 or math.hypot(vx, vy) < 1.0:
+                            continue
+                if d <= match_r:
+                    pairs.append((d, ti, di))
+        pairs.sort(key=lambda item: item[0])
+
+        matched_tracks: set[int] = set()
+        matched_dets: set[int] = set()
+        det_match_for_track: Dict[int, int] = {}
+        for _, ti, di in pairs:
+            if ti in matched_tracks or di in matched_dets:
+                continue
+            matched_tracks.add(ti)
+            matched_dets.add(di)
+            det_match_for_track[ti] = di
+
+        next_tracks: List[Dict[str, Any]] = []
+        for ti, t in enumerate(self._tracks):
+            if ti in det_match_for_track:
+                det = detections[det_match_for_track[ti]]
+                dcx = float(det.get("aimX", det.get("x", 0) + det.get("w", 0) * 0.5))
+                dcy = float(det.get("aimY", det.get("y", 0) + det.get("h", 0) * 0.5))
+                meas_vx = max(-55.0, min(55.0, dcx - (float(t["cx"]) + float(bg_dx))))
+                meas_vy = max(-55.0, min(55.0, dcy - (float(t["cy"]) + float(bg_dy))))
+                new_vx = 0.5 * float(t["vx"]) + 0.5 * meas_vx
+                new_vy = 0.5 * float(t["vy"]) + 0.5 * meas_vy
+
+                det_kind = str(det.get("kind") or "motion")
+                cur_kind = str(t.get("kind") or "motion")
+                kind = det_kind if self._KIND_PRIO.get(det_kind, 9) <= self._KIND_PRIO.get(cur_kind, 9) else cur_kind
+                hits = int(t["hits"]) + 1
+                confirmed = bool(t["confirmed"]) or (kind in ("hp_bar", "ai_mob")) or (hits >= self.confirm_hits)
+
+                bw = max(10, int(det.get("w", t["w"])))
+                bh = max(12, int(det.get("h", t["h"])))
+                bx = int(det.get("x", round(dcx - bw * 0.5)))
+                by = int(det.get("y", round(dcy - bh * 0.5)))
+                next_tracks.append({
+                    "id": t["id"],
+                    "cx": dcx,
+                    "cy": dcy,
+                    "x": bx,
+                    "y": by,
+                    "w": bw,
+                    "h": bh,
+                    "vx": new_vx,
+                    "vy": new_vy,
+                    "kind": kind,
+                    "hits": hits,
+                    "misses": 0,
+                    "confirmed": confirmed,
+                    "created_at": float(t.get("created_at", cur_now)),
+                    "ai_shots": 0 if kind == "hp_bar" else int(t.get("ai_shots", 0)),
+                    "aimX": int(round(dcx)),
+                    "aimY": int(round(dcy)),
+                })
+            else:
+                misses = int(t["misses"]) + 1
+                if not t["confirmed"]:
+                    continue
+                if misses > self.max_miss_frames:
+                    continue
+                if t.get("kind") == "ai_mob" and (cur_now - float(t.get("created_at", cur_now))) >= self.ai_mob_ttl_sec:
+                    continue
+                px, py = predicted[ti]
+                if not (4.0 <= px <= img_w - 4.0 and 4.0 <= py <= img_h - 4.0):
+                    continue
+                if _is_in_hud_mask(px / float(max(1, img_w)), py / float(max(1, img_h))):
+                    continue
+                bw, bh = int(t["w"]), int(t["h"])
+                bx = max(0, min(img_w - bw, int(round(px - bw * 0.5))))
+                by = max(0, min(img_h - bh, int(round(py - bh * 0.5))))
+                next_tracks.append({
+                    "id": t["id"],
+                    "cx": px,
+                    "cy": py,
+                    "x": bx,
+                    "y": by,
+                    "w": bw,
+                    "h": bh,
+                    "vx": float(t["vx"]) * 0.85,
+                    "vy": float(t["vy"]) * 0.85,
+                    "kind": t["kind"],
+                    "hits": int(t["hits"]),
+                    "misses": misses,
+                    "confirmed": True,
+                    "created_at": float(t.get("created_at", cur_now)),
+                    "ai_shots": int(t.get("ai_shots", 0)),
+                    "aimX": int(round(px)),
+                    "aimY": int(round(py)),
+                })
+
+        for di, det in enumerate(detections):
+            if di in matched_dets:
+                continue
+            det_kind = str(det.get("kind") or "motion")
+            dcx = float(det.get("aimX", det.get("x", 0) + det.get("w", 0) * 0.5))
+            dcy = float(det.get("aimY", det.get("y", 0) + det.get("h", 0) * 0.5))
+            bw = max(10, int(det.get("w", 24)))
+            bh = max(12, int(det.get("h", 30)))
+            bx = int(det.get("x", round(dcx - bw * 0.5)))
+            by = int(det.get("y", round(dcy - bh * 0.5)))
+            confirmed = det_kind in ("hp_bar", "ai_mob")
+            next_tracks.append({
+                "id": self._next_id,
+                "cx": dcx,
+                "cy": dcy,
+                "x": bx,
+                "y": by,
+                "w": bw,
+                "h": bh,
+                "vx": 0.0,
+                "vy": 0.0,
+                "kind": det_kind,
+                "hits": 1,
+                "misses": 0,
+                "confirmed": confirmed,
+                "created_at": cur_now,
+                "ai_shots": 0,
+                "aimX": int(round(dcx)),
+                "aimY": int(round(dcy)),
+            })
+            self._next_id += 1
+
+        self._tracks = [
+            t for t in next_tracks
+            if not (t.get("kind") == "ai_mob" and (cur_now - float(t.get("created_at", cur_now))) >= self.ai_mob_ttl_sec)
+        ]
+
+        center_x, center_y = img_w * 0.50, img_h * 0.47
+        confirmed_boxes: List[Dict[str, Any]] = []
+        for t in self._tracks:
+            if not t["confirmed"]:
+                continue
+            confirmed_boxes.append({
+                "x": int(t["x"]),
+                "y": int(t["y"]),
+                "w": int(t["w"]),
+                "h": int(t["h"]),
+                "kind": str(t["kind"]),
+                "aimX": int(t["aimX"]),
+                "aimY": int(t["aimY"]),
+                "trackId": int(t["id"]),
+                "hits": int(t["hits"]),
+                "misses": int(t["misses"]),
+                "confirmed": True,
+            })
+        confirmed_boxes.sort(
+            key=lambda b: (
+                self._KIND_PRIO.get(str(b["kind"]), 9),
+                math.hypot(float(b["aimX"]) - center_x, float(b["aimY"]) - center_y),
+            )
+        )
+        return confirmed_boxes
+
+
+def load_fresh_ai_boxes(
+    w: int,
+    h: int,
+    now: Optional[float] = None,
+    ai_boxes_file: Path = AI_BOXES_FILE,
+    max_age_sec: float = AI_BOXES_MAX_AGE_SEC,
+    last_consumed_ts: Optional[float] = None,
+    return_ts: bool = False,
+) -> Any:
+    """[비활성화] 순수 로컬 OpenCV 알고리즘 전용 모드 — 클라우드 Vision AI 박스 주입을 영구 차단합니다."""
+    return ([], [], 0.0) if return_ts else ([], [])
+
+
+def sample_aim_point_in_box(box: Dict[str, Any]) -> Tuple[int, int]:
+    """사각형 내부 안전 범위(중심 기준 가로 ±0.28*w, 세로 ±0.28*h 클램프, 가우스 분포)에서 매번 랜덤 에임 좌표 추출."""
+    bx = float(box.get("x", 0))
+    by = float(box.get("y", 0))
+    bw = max(6.0, float(box.get("w", 24)))
+    bh = max(6.0, float(box.get("h", 24)))
+    cx = bx + bw * 0.5
+    cy = by + bh * 0.5
+
+    rx = bw * 0.28
+    ry = bh * 0.28
+    min_x = max(bx + 1.0, cx - rx)
+    max_x = min(bx + bw - 1.0, cx + rx)
+    min_y = max(by + 1.0, cy - ry)
+    max_y = min(by + bh - 1.0, cy + ry)
+
+    if max_x < min_x:
+        min_x = max_x = cx
+    if max_y < min_y:
+        min_y = max_y = cy
+
+    px = max(math.ceil(min_x), min(math.floor(max_x), round(random.gauss(cx, rx * 0.55))))
+    py = max(math.ceil(min_y), min(math.floor(max_y), round(random.gauss(cy, ry * 0.55))))
+    return px, py
+
+
+def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for kind in ("hp_bar", "motion"):
+        for box in raw_boxes:
+            if box.get("kind") == kind and box.get("confirmed", True) and not box.get("misses"):
+                return box
+    return None
+
+
+def _point_hits_hazard(px: float, py: float, raw_hazards: List[Dict[str, Any]], margin: int = 14) -> bool:
+    for hz in raw_hazards:
+        if "outline" in hz:
+            if cv2.pointPolygonTest(hz["outline"], (float(px), float(py)), True) >= -margin:
+                return True
+            continue
+        if (hz["x"] - margin <= px <= hz["x"] + hz["w"] + margin) and (
+            hz["y"] - margin <= py <= hz["y"] + hz["h"] + margin
+        ):
+            return True
+    return False
+
+
+def adjust_move_point_avoiding_hazards(
+    ix: int,
+    iy: int,
+    raw_hazards: List[Dict[str, Any]],
+    w: int,
+    h: int,
+    margin: int = 14,
+) -> Tuple[int, int]:
+    """이동/회전 클릭 후보 좌표가 위험 사각형(AOE/PROJ/PRED)과 겹치면 안전 방향으로 자동 보정."""
+    if not raw_hazards or w <= 0 or h <= 0:
+        return int(ix), int(iy)
+    cx, cy = w * 0.50, h * 0.47
+    mid_x, mid_y = 0.5 * (cx + ix), 0.5 * (cy + iy)
+    if (not _point_hits_hazard(ix, iy, raw_hazards, margin)) and (
+        not _point_hits_hazard(mid_x, mid_y, raw_hazards, margin // 2)
+    ):
+        return int(ix), int(iy)
+
+    base_ang = math.atan2(iy - cy, ix - cx)
+    step = max(min(w, h) * 0.20, math.hypot(ix - cx, iy - cy))
+    best_pt: Tuple[int, int] = (int(ix), int(iy))
+    best_clear = -1.0
+
+    for deg in (45, -45, 90, -90, 135, -135, 180):
+        ang = base_ang + math.radians(deg)
+        cand_x = int(max(w * 0.11, min(w * 0.89, cx + math.cos(ang) * step)))
+        cand_y = int(max(h * 0.14, min(h * 0.76, cy + math.sin(ang) * step)))
+        c_mid_x, c_mid_y = 0.5 * (cx + cand_x), 0.5 * (cy + cand_y)
+        if (not _point_hits_hazard(cand_x, cand_y, raw_hazards, margin)) and (
+            not _point_hits_hazard(c_mid_x, c_mid_y, raw_hazards, margin // 2)
+        ):
+            return cand_x, cand_y
+        min_d = min(math.hypot(cand_x - hz["cx"], cand_y - hz["cy"]) for hz in raw_hazards)
+        if min_d > best_clear:
+            best_clear = min_d
+            best_pt = (cand_x, cand_y)
+    return best_pt
+
+
+def img_hazard_to_screen_box(raw_hz: Dict[str, Any], shot: Dict[str, Any]) -> Dict[str, Any]:
+    """이미지 좌표계 위험/예상 공격 박스를 실제 가상 화면 좌표(px)로 변환."""
+    sx0, sy0 = img_to_screen_xy(int(raw_hz["x"]), int(raw_hz["y"]), shot)
+    sx1, sy1 = img_to_screen_xy(int(raw_hz["x"]) + int(raw_hz["w"]), int(raw_hz["y"]) + int(raw_hz["h"]), shot)
+    scx, scy = img_to_screen_xy(int(raw_hz["cx"]), int(raw_hz["cy"]), shot)
+    out: Dict[str, Any] = {
+        "x": sx0,
+        "y": sy0,
+        "w": max(6, sx1 - sx0),
+        "h": max(6, sy1 - sy0),
+        "cx": scx,
+        "cy": scy,
+        "kind": str(raw_hz.get("kind") or "aoe"),
+    }
+    if "fromX" in raw_hz and "fromY" in raw_hz:
+        fx, fy = img_to_screen_xy(int(raw_hz["fromX"]), int(raw_hz["fromY"]), shot)
+        out["fromX"] = fx
+        out["fromY"] = fy
+    return out
+
+
+def detect_my_attack_effects_bgr(
+    img_bgr: np.ndarray,
+    ignore_mask: Optional[np.ndarray] = None,
+    hsv: Optional[np.ndarray] = None,
+) -> List[Dict[str, Any]]:
+    """플레이어 얼음 화살/얼음 전령 폭발·투사체 영역(MY_ATK)을 이미지 좌표 박스로 추출 (회피 제외, 표시 전용).
+
+    MORPH_OPEN(5x5)으로 두께 1~4px의 얇은 전체맵(Tab) 파란 벽선을 먼저 제거해 실제 넓은 얼음 폭발만 추출합니다.
+    """
+    if img_bgr is None or img_bgr.ndim != 3:
+        return []
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 160:
+        return []
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    blue = cv2.extractChannel(img_bgr, 0)
+    red = cv2.extractChannel(img_bgr, 2)
+    ice_blue = cv2.bitwise_and(cv2.inRange(blue, 155, 255), cv2.inRange(cv2.subtract(blue, red), 28, 255))
+    bright_flash = cv2.inRange(hsv, (0, 0, 220), (180, 85, 255))
+    raw_fx = cv2.bitwise_or(ice_blue, bright_flash)
+    fx_mask = cv2.morphologyEx(raw_fx, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    valid = np.zeros((h, w), dtype=np.uint8)
+    valid[int(h * 0.06):int(h * 0.78), int(w * 0.04):int(w * 0.96)] = 255
+    valid[:int(h * 0.16), :int(w * 0.16)] = 0
+    valid[int(h * 0.12):int(h * 0.50), :int(w * 0.18)] = 0
+    valid[:int(h * 0.45), int(w * 0.78):] = 0
+    if ignore_mask is not None and ignore_mask.shape[:2] == (h, w):
+        cv2.subtract(valid, ignore_mask, valid)
+    mask = cv2.bitwise_and(fx_mask, valid)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = max(90, int(w * h * 0.00035))
+    max_area = int(w * h * 0.18)
+    rects: List[Tuple[float, Dict[str, Any]]] = []
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_area or area > max_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        rects.append((area, {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh), "kind": "my_atk"}))
+    rects.sort(key=lambda item: item[0], reverse=True)
+    return [r for _, r in rects[:8]]
+
+
+def img_rect_to_screen_rect(raw_rect: Dict[str, Any], shot: Dict[str, Any]) -> Dict[str, Any]:
+    """이미지 좌표 사각형을 실제 가상 화면 좌표(px) 사각형으로 변환."""
+    sx0, sy0 = img_to_screen_xy(int(raw_rect["x"]), int(raw_rect["y"]), shot)
+    sx1, sy1 = img_to_screen_xy(int(raw_rect["x"]) + int(raw_rect["w"]), int(raw_rect["y"]) + int(raw_rect["h"]), shot)
+    return {
+        "x": sx0,
+        "y": sy0,
+        "w": max(6, sx1 - sx0),
+        "h": max(6, sy1 - sy0),
+    }
+
+
+def build_nav_debug_payload(
+    shot: Dict[str, Any],
+    nav_info: Optional[Dict[str, Any]],
+    move_xy_img: Optional[Tuple[int, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """BFS 이동 경로·목표 프론티어·클릭 이동점·차단 방향을 가상 화면 좌표 navDebug 페이로드로 변환합니다."""
+    if not isinstance(nav_info, dict):
+        return None
+    path_pts = []
+    for ix, iy in nav_info.get("pathImg") or []:
+        sx, sy = img_to_screen_xy(int(ix), int(iy), shot)
+        path_pts.append({"x": sx, "y": sy})
+    goal_obj = None
+    g_raw = nav_info.get("goalImg")
+    if isinstance(g_raw, (list, tuple)) and len(g_raw) == 2:
+        gx, gy = img_to_screen_xy(int(g_raw[0]), int(g_raw[1]), shot)
+        goal_obj = {"x": gx, "y": gy}
+    move_obj = None
+    if isinstance(move_xy_img, (list, tuple)) and len(move_xy_img) == 2:
+        mx, my = img_to_screen_xy(int(move_xy_img[0]), int(move_xy_img[1]), shot)
+        move_obj = {"x": mx, "y": my}
+    return {
+        "path": path_pts,
+        "goal": goal_obj,
+        "movePoint": move_obj,
+        "blockedDirs": [str(d) for d in (nav_info.get("blockedDirs") or [])],
+        "zone": str(nav_info.get("zone") or ""),
+        "goalText": str(nav_info.get("goalText") or ""),
+        "matchedGoalText": str(nav_info.get("matchedGoalText") or ""),
+    }
+
+
+def write_debug_boxes(
+    boxes: List[Dict[str, Any]],
+    active_aim: Optional[Dict[str, Any]],
+    mode: str,
+    detected_monsters: int,
+    hazards: Optional[List[Dict[str, Any]]] = None,
+    my_attacks: Optional[List[Dict[str, Any]]] = None,
+    nav_debug: Optional[Dict[str, Any]] = None,
+    misbehavior: Optional[str] = None,
+    zone: str = "",
+    goal_text: str = "",
+    ts: Optional[float] = None,
+    stuck_count: int = 0,
+    boss_pattern: Optional[Dict[str, Any]] = None,
+    game_frame: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """실시간 디버그 오버레이용 박스·위험·예상공격·내 공격·이동 경로(reflex_debug_boxes.json)를 고속 기록."""
+    payload: Dict[str, Any] = {
+        "ts": float(ts if ts is not None else time.time()),
+        "mode": str(mode),
+        "detectedMonsters": len(boxes),
+        "stuckCount": int(stuck_count),
+        "bossPattern": boss_pattern,
+        "gameFrame": game_frame,
+        "boxes": boxes,
+        "hazards": list(hazards) if hazards else [],
+        "myAttacks": list(my_attacks) if my_attacks else [],
+        "activeAim": active_aim if boxes else None,
+        "navDebug": nav_debug if str(mode) == "MOVE" else None,
+        "zone": str(zone or ""),
+        "goalText": str(goal_text or ""),
+    }
+    if misbehavior:
+        payload["misbehavior"] = str(misbehavior)
+    return write_json_safe(DEBUG_BOXES_FILE, payload)
+
+
+def foreground_game_hwnd() -> int:
+    if os.name != "nt":
+        return 0
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = ctypes.wintypes.HWND
+    user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+    hwnd = user32.FindWindowW(None, "Path of Exile 2")
+    if not hwnd or hwnd != user32.GetForegroundWindow() or user32.IsIconic(ctypes.wintypes.HWND(hwnd)):
+        return 0
+    return int(hwnd)
+
+
+def game_window_matches(shot: Dict[str, Any]) -> bool:
+    hwnd = foreground_game_hwnd()
+    if not hwnd or shot.get("cropFallback") or hwnd != shot.get("gameHwnd"):
+        return False
+    rect = ctypes.wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(ctypes.wintypes.HWND(hwnd), ctypes.byref(rect)):
+        return False
+    return (rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top) == tuple(
+        shot.get(k) for k in ("cropX", "cropY", "cropWidth", "cropHeight")
+    )
+
+
+_live_slots = cycle(range(12))
+
+
+def capture_game_frame(live=False):
+    hwnd = foreground_game_hwnd()
+    if not hwnd:
+        return {"ok": False, "error": "GAME_NOT_FOREGROUND"}, None, None, "LOADING_SAFE_PAUSE"
+    params = {"hwnd": hwnd, "maxWidth": 960, "quality": 90, "inline": False}
+    if live:
+        params["savePath"] = str(BASE_DIR / "reflex_live_frames" / f"frame_{next(_live_slots)}.jpg")
+    shot = call_worker("screenshot", params)
+    shot["gameHwnd"] = hwnd
+    if not shot.get("ok") or not shot.get("path") or not game_window_matches(shot):
+        return shot, None, None, "LOADING_SAFE_PAUSE"
+    img = cv2.imread(shot["path"])
+    if img is None or img.shape[:2] != (shot.get("imageHeight"), shot.get("imageWidth")):
+        return shot, None, None, "LOADING_SAFE_PAUSE"
+    if not is_active_ingame_hud_bgr(img):
+        return shot, img, None, "LOADING_SAFE_PAUSE"
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    if detect_any_ui_panel_open_bgr(img, hsv):
+        return shot, None, None, "UI_OPEN_SAFE_PAUSE"
+    return shot, img, hsv, ""
+
+
+def _zones_for_frame(img, hsv, goal):
+    return build_interaction_zones_bgr(img, goal.get("goalPoints"), goal.get("avoidBoxes"),
+                                       goal.get("currentZone", ""), goal.get("goalText", ""), hsv)
+
+
+def _clear_segment(start, end, mask, offset=(0, 0)):
+    x, y = start
+    ex, ey = end
+    x0, x1 = min(x, ex), max(x, ex) + 1
+    y0, y1 = min(y, ey), max(y, ey) + 1
+    if x0 < offset[0] or y0 < offset[1] or x1 > offset[0]+mask.shape[1] or y1 > offset[1]+mask.shape[0]:
+        return False
+    line = np.zeros((y1-y0, x1-x0), np.uint8)
+    cv2.line(line, (x-x0, y-y0), (ex-x0, ey-y0), 255, 1, cv2.LINE_4)
+    cv2.line(line, (x-x0, y-y0), (ex-x0, ey-y0), 255, 1, cv2.LINE_8)
+    line[y-y0, x-x0] = 0
+    return not cv2.countNonZero(line & mask[y0-offset[1]:y1-offset[1], x0-offset[0]:x1-offset[0]])
+
+
+def _aim_for_target(boxes, zones):
+    h, w = zones.forbidden.shape
+    for box in boxes:
+        if not select_attack_box([box]):
+            continue
+        for _ in range(8):
+            x, y = sample_aim_point_in_box(box)
+            if not _is_in_hud_mask(x/w, y/h) and not zones.forbidden[y, x]:
+                return box, (x, y)
+    return None, None
+
+
+def _current_target_present(before, current, hsv, zones, box, aim):
+    x, y = aim
+    if box["kind"] == "hp_bar":
+        _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
+        return any(b["x"] < x < b["x"]+b["w"] and b["y"] < y < b["y"]+b["h"] for b in hits)
+    x0, y0 = box["x"], box["y"]
+    template = before[y0:y0+box["h"], x0:x0+box["w"]]
+    area = current[max(0, y0-12):y0+box["h"]+12, max(0, x0-12):x0+box["w"]+12]
+    _, score, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
+    bx, by = max(0, x0-12)+dx, max(0, y0-12)+dy
+    return score >= 0.72 and bx < x < bx+box["w"] and by < y < by+box["h"]
+
+
+def _surrounding_enemies(boxes, w, h):
+    center = (w*.5, h*.47)
+    nearby = [(b["aimX"], b["aimY"]) for b in boxes if b["kind"] == "hp_bar" and
+              not b.get("misses") and math.dist(center, (b["aimX"], b["aimY"])) < h*.245]
+    if len(nearby) < 3:
+        return []
+    angles = sorted(math.atan2(y-center[1], x-center[0]) for x, y in nearby)
+    gaps = [b-a for a, b in zip(angles, angles[1:]+[angles[0]+math.tau])]
+    return nearby if max(gaps) < math.radians(205) else []
+
+
+def _pack_exit_score(group, center, point, h):
+    if not group or min(math.dist(point, p) for p in group) < h*.085:
+        return 0
+    dx, dy = point[0]-center[0], point[1]-center[1]
+    size = math.hypot(dx, dy)
+    return min(math.hypot(x-center[0]-dx*k, y-center[1]-dy*k)
+               for x,y in group for k in (0.3, 0.55, 0.8, 1.0)) / size
+
+
+def _verify_escape(analysis, frame, hsv, zones, point, dt):
+    h, w = frame.shape[:2]
+    center = round(w*0.50), round(h*0.47)
+    if dt > 0.45 or not _escape_floor_score(hsv, zones, center, point):
+        return False
+    observed = detect_attack_cues(hsv, zones.waypoint_mask if zones.waypoints else None)
+    threat = analysis.danger
+    hp, boxes = detect_monsters_with_boxes_bgr(frame, zones.waypoint_mask, hsv=hsv)
+    if any(b["x"] <= point[0] <= b["x"]+b["w"] and b["y"] <= point[1] <= b["y"]+b["h"] for b in boxes):
+        return False
+    if threat.kind == "charge" and any(t[3] for t in hp):
+        near = min(boxes, key=lambda b: math.dist((b["aimX"], b["aimY"]), threat.center))
+        observed.extend(charge_cues([dict(near, trackId=threat.track_id)]))
+    shift = estimate_background_shift_vec(cv2.extractChannel(analysis.hsv, 2), cv2.extractChannel(hsv, 2))
+    current = predict_attacks(observed, analysis.patterns, dt, w, h, shift[:2])
+    if threat.kind == "surrounded":
+        group = _surrounding_enemies(boxes, w, h)
+        return bool(_pack_exit_score(group, center, point, h) > .08 and
+                    _escape_clearance(observed, center, point, h*.038) > 0)
+    if current is None:
+        if threat.forecast is None or not any(np.array_equal(c.outline, threat.outline) for c in observed):
+            return False
+        observed.append(threat)
+    return _escape_clearance(observed, center, point, h*0.038) > 0
+
+
+def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis):
+    x, y = aim
+    sx, sy = img_to_screen_xy(x, y, shot)
+    attack = action in ("rmb", "Q", "W")
+    tool = "auto_attack" if attack else "auto_move"
+
+    def guarded_worker(event, params):
+        if STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
+            return {"ok": False, "error": "INPUT_CANCELLED"}
+        if event in ("mouse_move", "status"):
+            tools = load_tools_state()
+            if not tools[tool] or not check_all_modules_ready(tools)[0]:
+                return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+            return call_worker(event, params)
+        check, frame, hsv, pause = capture_game_frame(live="live" in (read_json_safe(STREAM_STATUS_FILE) or {}))
+        if not check.get("ok") or check.get("emergencyStopped"):
+            return check
+        if pause:
+            return {"ok": False, "pause": pause}
+        if frame.shape != img.shape or not game_window_matches(shot):
+            return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
+        latest = quest_tracker.step(frame)
+        if latest.get("zoneChanged") or latest.get("currentZone") != goal.get("currentZone"):
+            return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
+        zones = _zones_for_frame(frame, hsv, latest)
+        if zones.forbidden[y, x] or _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
+            return {"ok": False, "error": "FORBIDDEN_POINT"}
+        if analysis.danger is not None:
+            if attack or not _verify_escape(analysis, frame, hsv, zones, aim, time.time()-ts):
+                return {"ok": False, "error": "PATTERN_CHANGED"}
+        else:
+            fresh = detect_attack_cues(hsv, zones.waypoint_mask if zones.waypoints else None)
+            if predict_attacks(fresh, analysis.patterns, time.time()-ts, frame.shape[1], frame.shape[0]):
+                return {"ok": False, "error": "PATTERN_CHANGED"}
+        if attack:
+            if not _current_target_present(img, frame, hsv, zones, box, aim):
+                return {"ok": False, "error": "TARGET_LOST"}
+        else:
+            h, w = frame.shape[:2]
+            center = analysis.navigation["originImg"]
+            x0, y0 = max(0, min(center[0], x)-20), max(0, min(center[1], y)-20)
+            roi = frame[y0:max(center[1], y)+21, x0:max(center[0], x)+21]
+            walls, _ = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
+            fog = extract_tab_fog_bgr(hsv[y0:y0+roi.shape[0], x0:x0+roi.shape[1]], w)
+            cv2.subtract(walls, fog, walls)
+            origin = _tab_origin(hsv, walls, (x0, y0))
+            if math.dist(center, origin) > 2:
+                return {"ok": False, "error": "PATH_BLOCKED"}
+            center = origin
+            if not _clear_segment(center, aim, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
+                return {"ok": False, "error": "PATH_BLOCKED"}
+        tools = load_tools_state()
+        if not check_all_modules_ready(tools)[0]:
+            return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+        stream = read_json_safe(STREAM_STATUS_FILE) or {}
+        if not tools[tool] or STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
+            return {"ok": False, "error": "INPUT_CANCELLED"}
+        if is_town_or_ui_safe_pause(stream) or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
+            return {"ok": False, "pause": "PAUSED_FOR_SUPERVISOR"}
+        payload = read_json_safe(DEBUG_BOXES_FILE) or {}
+        if payload.get("ts") != ts or time.time()-ts > 1.0:
+            return {"ok": False, "error": "STALE_FRAME"}
+        if analysis.danger is not None:
+            plan = payload.get("bossPattern") or {}
+            expected = "ROLL" if action == "Space" else "STEP"
+            if (payload.get("mode") != "EVADE" or plan.get("state") != expected or
+                    plan.get("escapePoint") != {"x": sx, "y": sy}):
+                return {"ok": False, "error": "PATTERN_CHANGED"}
+        if attack:
+            aim_obj = payload.get("activeAim") or {}
+            screen_box = img_box_to_screen_box(box, shot)
+            if (payload.get("mode") != "COMBAT" or screen_box not in (payload.get("boxes") or [])
+                    or (aim_obj.get("x"), aim_obj.get("y")) != (sx, sy)):
+                return {"ok": False, "error": "TARGET_LOST"}
+        return call_worker(event, params)
+
+    def settle(delay):
+        time.sleep(min(delay, 0.003) if analysis.danger else delay)
+
+    if attack:
+        return aim_and_fire_target(guarded_worker, sx, sy, action=action, jitter_px=0, settle_fn=time.sleep)
+    if action == "Space":
+        result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle)
+        if isinstance(result, dict):
+            return result
+        return guarded_worker("press_key", {"keys": "Space"})
+    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=random.randint(24, 62), settle_fn=settle)
+
+
+@dataclass
+class FrameAnalysis:
+    boxes: List[Dict[str, Any]]
+    hazards: List[Dict[str, Any]]
+    effects: List[Dict[str, Any]]
+    zones: InteractionZones
+    navigation: Dict[str, Any]
+    boss: bool
+    patterns: List[AttackPattern]
+    danger: Optional[AttackPattern]
+    hsv: np.ndarray
+
+
+class ReflexVision:
+    def __init__(self):
+        self.tracker = MonsterTracker()
+        self.visited_grid = np.zeros((72, 120), np.uint8)
+        self.blocked_until = {}
+        self.tab_history = TabMapHistory()
+        self.wall_buffers = None
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.reset()
+
+    def reset(self):
+        self.tracker.reset()
+        self.blocked_until.clear()
+        self.visited_grid.fill(0)
+        self.previous = None
+        self.previous_move = None
+        self.tab_history.reset()
+        self.projectiles = []
+        self.patterns = []
+        self.pattern_ts = 0.0
+        self.previous_overlay = []
+        self.previous_aim = None
+        self.direction = 3
+        self.stuck_count = 0
+        self.last_shift = 0.0
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+
+    def detour(self, analysis, now):
+        nav = analysis.navigation
+        ri = nav["renderInfo"]
+        if not ri["usedTabRidge"]:
+            return None
+        x0, y0, x1, y1 = ri["roiRect"]
+        grid = ri["wallGrid"]
+        cx, cy = nav["originImg"]
+        h = analysis.hsv.shape[0]
+        for radius in (.15, .095, .06):
+            for offset in (2, -2, 3, -3, 4):
+                direction = (self.direction+offset) % 8
+                if self.blocked_until.get(direction, 0) > now:
+                    continue
+                dx, dy = EXPLORE_DIRS[direction]
+                point = x, y = round(cx+dx*h*radius), round(cy+dy*h*radius)
+                if not safe_move_point(analysis, point):
+                    continue
+                if grid[(y-y0)*grid.shape[0]//(y1-y0), (x-x0)*grid.shape[1]//(x1-x0)]:
+                    continue
+                if _escape_floor_score(analysis.hsv, analysis.zones, (cx, cy), point):
+                    return point
+        return None
+
+    def _navigate(self, img, hsv, zones_job, fog_job, goal, now):
+        h, w = img.shape[:2]
+        x0, x1, y0, y1 = _map_bounds(w, h)
+        shape = (12, y1-y0, x1-x0)
+        if self.wall_buffers is None or self.wall_buffers.shape != shape:
+            self.wall_buffers = np.empty(shape, np.uint8)
+        walls, _ = extract_tab_minimap_walls_bgr(img[y0:y1, x0:x1], x0, y0, w, h, self.wall_buffers)
+        result = choose_bfs_frontier_direction_from_map_bgr(
+            img, self.direction, self.blocked_until, now, prefer_escape=self.stuck_count > 0,
+            return_debug=True, zone_name=goal.get("currentZone", ""), goal_text=goal.get("goalText", ""),
+            zones=zones_job.result(), hsv=hsv, visited_grid=self.visited_grid, tab_history=self.tab_history,
+            prepared_walls=walls, prepared_fog=fog_job.result(),
+        )
+        nav = result[4]
+        cv2.circle(self.visited_grid, (60, 37), 2, 1, -1)
+        return nav
+
+    def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):
+        h, w = img.shape[:2]
+        if goal.get("zoneChanged") or (self.previous is not None and self.previous.shape != img.shape):
+            self.reset()
+        x0, x1, y0, y1 = _map_bounds(w, h)
+        fog_job = self.pool.submit(extract_tab_fog_bgr, hsv[y0:y1, x0:x1], w)
+        zone_job = self.pool.submit(_zones_for_frame, img, hsv, goal)
+        bg_job = self.pool.submit(estimate_background_shift_vec, self.previous, img)
+        overlay = None if capture_excluded else build_overlay_ignore_mask(h, w, self.previous_overlay, self.previous_aim)
+        if move_due and self.previous_move is not None:
+            self.last_shift = (bg_job.result()[2] if self.previous_move is self.previous
+                               else estimate_background_shift_px(self.previous_move, img))
+            if self.last_shift < 2.2:
+                block_stuck_direction(self.blocked_until, self.direction, now)
+                self.stuck_count += 1
+            else:
+                self.stuck_count = 0
+            self.previous_move = None
+        nav_job = self.pool.submit(self._navigate, img, hsv, zone_job, fog_job, goal, now)
+        zones = zone_job.result()
+        ignore = zones.waypoint_mask if zones.waypoints else None
+        if overlay is not None:
+            cv2.bitwise_and(overlay, cv2.inRange(hsv, (0, 80, 155), (180, 255, 255)), overlay)
+            ignore = cv2.bitwise_or(overlay, ignore) if ignore is not None else overlay
+        dx, dy, shift = bg_job.result()
+        motion_job = None
+        if allow_motion and self.previous is not None and shift < 2.5:
+            motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift)
+        cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
+        effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
+        hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
+        hp, detections = detect_monsters_with_boxes_bgr(img, ignore, hsv=hsv)
+        if motion_job is not None:
+            for m in motion_job.result()[1]:
+                if not any(abs(m["aimX"]-x) < w*0.045 and abs(m["aimY"]-y) < h*0.12 for x, y, _, _ in hp):
+                    detections.append(m)
+        else:
+            self.tracker.clear_motion_tracks()
+        detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
+        tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
+        boxes = [t for t in tracked if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion")]
+        effects = effects_job.result()
+        hazards = _add_melee_predictions(hazard_job.result(), hp, w, h)
+        self.projectiles = [(r["cx"], r["cy"]) for r in hazards if r["kind"] == "proj"]
+        self.previous = img
+        self.previous_overlay = boxes + hazards + effects
+        boss = any(t[3] for t in hp)
+        patterns = cues_job.result()
+        if boss:
+            patterns.extend(charge_cues(boxes))
+        danger = predict_attacks(patterns, self.patterns, now-self.pattern_ts, w, h, (dx, dy))
+        self.patterns = patterns
+        self.pattern_ts = now
+        return FrameAnalysis(boxes, hazards, effects, zones, nav_job.result(), boss, patterns, danger, hsv)
+
+
+def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]]) -> bool:
+    if point is None:
+        return False
+    x, y = point
+    h, w = analysis.zones.forbidden.shape
+    if not 0 <= x < w or not 0 <= y < h or _is_in_hud_mask(x/w, y/h):
+        return False
+    if analysis.zones.forbidden[y, x] or _point_hits_hazard(x, y, analysis.hazards):
+        return False
+    if any(cv2.pointPolygonTest(p.area, (x, y), True) >= -h*0.038 for p in analysis.patterns):
+        return False
+    if any(b["x"] <= x <= b["x"]+b["w"] and b["y"] <= y <= b["y"]+b["h"] for b in analysis.boxes):
+        return False
+    ri = analysis.navigation["renderInfo"]
+    center = analysis.navigation["originImg"]
+    return (_clear_segment(center, point, ri["wallMaskRoi"], ri["roiRect"][:2])
+            and _clear_segment(center, point, analysis.zones.transit_blocked))
+
+
+def _escape_clearance(patterns, center, point, margin):
+    cx, cy = center
+    x, y = point
+    clearance = math.inf
+    for pattern in patterns:
+        start = -cv2.pointPolygonTest(pattern.area, center, True)
+        end = -cv2.pointPolygonTest(pattern.area, point, True)
+        if end < margin:
+            return -1
+        limit = margin if start >= margin else min(0.0, start)
+        for i in range(1, 12):
+            probe = (cx + (x-cx)*i/12, cy + (y-cy)*i/12)
+            distance = -cv2.pointPolygonTest(pattern.area, probe, True)
+            if distance < limit - 1:
+                return -1
+            if distance >= margin:
+                limit = margin
+            elif distance < 0:
+                limit = max(limit, distance)
+        clearance = min(clearance, end)
+    return clearance
+
+
+def _escape_floor_score(hsv, zones, center, point):
+    x, y = point
+    pad = round(hsv.shape[0]*0.038)
+    if cv2.countNonZero(zones.forbidden[y-pad:y+pad+1, x-pad:x+pad+1]):
+        return 0.0
+    radius = pad//2
+    samples = [(x, y), (x-pad, y), (x+pad, y), (x, y-pad), (x, y+pad)]
+    for k in (0.6, 0.8):
+        samples.append((round(center[0]+(x-center[0])*k), round(center[1]+(y-center[1])*k)))
+    light = min(cv2.mean(hsv[py-radius:py+radius+1, px-radius:px+radius+1])[2] for px, py in samples)
+    return min(1.0, light/80) if light >= 45 else 0.0
+
+
+def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[int, int]]:
+    if analysis.danger is None:
+        return None
+    h, w = analysis.zones.forbidden.shape
+    center = round(w*0.50), round(h*0.47)
+    ri = analysis.navigation["renderInfo"]
+    x0, y0, x1, y1 = ri["roiRect"]
+    blocked = ri["wallGrid"]
+    best = None
+    score = 0.0
+    threats = [p for p in analysis.patterns if not group or p.kind != "charge" or p.forecast is not None]
+    for radius in ((0.30, 0.25, 0.205) if group else (0.25, 0.205, 0.16, 0.11)):
+        for degrees in range(0, 360, 10):
+            angle = math.radians(degrees)
+            point = round(center[0]+math.cos(angle)*radius*h), round(center[1]+math.sin(angle)*radius*h)
+            if not safe_move_point(analysis, point):
+                continue
+            gx = (point[0]-x0)*blocked.shape[1]//(x1-x0)
+            gy = (point[1]-y0)*blocked.shape[0]//(y1-y0)
+            if blocked[gy, gx] and not group:
+                continue
+            margin = _escape_clearance(threats, center, point, h*0.038)
+            if group and margin > 0:
+                gap = _pack_exit_score(group, center, point, h)
+                if gap <= .08:
+                    continue
+                margin = gap * (0.5 if blocked[gy, gx] else 1)
+            if margin <= score:
+                continue
+            value = margin * _escape_floor_score(analysis.hsv, analysis.zones, center, point)
+            if value > score:
+                best, score = point, value
+        if best is not None:
+            break
+    return best
+
+
+def _boss_pattern_payload(danger, shot, point, action):
+    if danger is None:
+        return None
+    def screen_point(xy):
+        x, y = img_to_screen_xy(int(xy[0]), int(xy[1]), shot)
+        return {"x": x, "y": y}
+    return {
+        "kind": danger.kind,
+        "impactMs": round(1000*danger.eta),
+        "state": {"Space": "ROLL", "evade_step": "STEP"}.get(action, "HOLD"),
+        "escapePoint": screen_point(point) if point else None,
+        "area": [screen_point(xy) for xy in danger.area.reshape(-1, 2)],
+        "source": [screen_point(xy) for xy in danger.outline.reshape(-1, 2)] if danger.forecast is not None else [],
+    }
+
+
+def main(*, manual_navigation=False) -> None:
+    global _LAST_CURSOR_XY
+    cv2.setNumThreads(4)
+    if os.name == "nt":
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    if "--managed" not in sys.argv:
+        STOP_FLAG.unlink(missing_ok=True)
+    tuning = load_tuning()
+    vision = ReflexVision()
+    quest = QuestGoalTracker(ocr_interval_sec=0.6, enable_async_ocr=True)
+    stats = {
+        "running": True, "pid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "mode": "MODULES_NOT_READY_PAUSE", "attacks": 0, "moves": 0, "flasks": 0,
+        "dodges": 0, "strafes": 0, "w_escapes": 0, "q_bursts": 0, "deaths": 0, "unstucks": 0,
+        "lastAction": "starting", "lastHpRatio": 1.0, "lastMpRatio": 1.0, "lastError": None,
+    }
+    shutdown_reason = "stopped_by_flag"
+    error_streak = 0
+    dead_streak = 0
+    history = deque(maxlen=12)
+    motion_shots = 0
+    motion_cooldown = 0.0
+    next_move = last_nav = last_dodge = last_w = last_q = combat_start = 0.0
+    shots_since_orbit = 0
+    just_strafed = False
+    evaded_pattern = None
+    orbit_angle = random.uniform(0, math.tau)
+    render_job = None
+    write_json_safe(STATUS_FILE, stats)
+
+    def pause(mode, reason):
+        nonlocal combat_start, motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
+        nonlocal evaded_pattern
+        vision.reset()
+        evaded_pattern = None
+        quest.invalidate_frame()
+        motion_shots = shots_since_orbit = 0
+        combat_start = next_move = motion_cooldown = 0.0
+        just_strafed = False
+        misbehavior = "WAYPOINT_UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
+        stats.update(mode=mode, detectedMonsters=0, targetSource="none", lastAction=reason, bossPattern=None,
+                     misbehavior=misbehavior, stuckCount=0)
+        write_debug_boxes([], None, mode, 0, misbehavior=misbehavior,
+                          zone=stats.get("currentZone", ""), goal_text=stats.get("goalText", ""))
+        write_json_safe(STATUS_FILE, stats)
+        time.sleep(0.12)
+
+    def render_view(img, nav, visited, move, zone, goal, count, danger):
+        view = render_nav_debug_view_bgr(img, nav, visited_grid=visited, move_xy_img=move,
+                                         zone_name=zone, goal_text=goal, monster_count=count, threat=danger)
+        return save_nav_debug_view_jpg(view)
+
+    try:
+        while not STOP_FLAG.exists():
+            status = call_worker("status", {}, timeout=0.68 if error_streak else 0.22)
+            shut, error_streak, reason = is_worker_shutdown_signal(status, error_streak)
+            if shut:
+                shutdown_reason = reason
+                break
+            if not status.get("ok"):
+                pause("MODULES_NOT_READY_PAUSE", "worker_offline")
+                continue
+            if "mouseX" in status and "mouseY" in status:
+                _LAST_CURSOR_XY = int(status["mouseX"]), int(status["mouseY"])
+            cfg = load_tools_state()
+            stats["tools"] = cfg
+            ready, why = check_all_modules_ready(cfg)
+            if not ready:
+                pause("MODULES_NOT_READY_PAUSE", why)
+                continue
+            stream = read_json_safe(STREAM_STATUS_FILE) or {}
+            if PAUSE_FLAG.exists() or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
+                pause("PAUSED_FOR_SUPERVISOR", "yielded_to_supervisor")
+                continue
+            if is_town_or_ui_safe_pause(stream) and (stream.get("supervisorMode") != "local" or stream["lastVisionDecision"]["scene"] == "town"):
+                scene = stream["lastVisionDecision"]["scene"]
+                pause("UI_OPEN_SAFE_PAUSE" if scene == "ui_open" else "TOWN_SAFE_PAUSE", "town_or_ui_click_blocked")
+                continue
+            shot, img, hsv, reason = capture_game_frame(live="live" in stream)
+            if shot.get("ok") and shot.get("gameHwnd") and not shot.get("cropFallback"):
+                stats["gameHwnd"] = shot["gameHwnd"]
+            shut, error_streak, error = is_worker_shutdown_signal(shot, error_streak)
+            if shut:
+                shutdown_reason = error
+                break
+            if reason:
+                if reason == "LOADING_SAFE_PAUSE" and img is not None:
+                    hp, mp = estimate_hp_mp_ratio_bgr(img)
+                    dead_streak = dead_streak + 1 if hp <= 0.02 and mp > 0.10 else 0
+                    if dead_streak >= 3:
+                        h, w = img.shape[:2]
+                        banner = img[int(h*0.61):int(h*0.69), int(w*0.4375):int(w*0.5625)]
+                        red = cv2.inRange(cv2.cvtColor(banner, cv2.COLOR_BGR2HSV), (0, 110, 95), (13, 255, 255))
+                        if cv2.countNonZero(red) > red.size * 0.05:
+                            stats["deaths"] += 1
+                            if "live" in stream:
+                                archive = BASE_DIR / "screenshots" / f"screen_{int(time.time()*1000)}.jpg"
+                                archive.write_bytes(Path(shot["path"]).read_bytes())
+                                shot["path"] = str(archive)
+                            diagnose_and_tune_on_death(list(history), tuning, shot["path"])
+                            history.clear()
+                            stats["deathFrame"] = shot["path"]
+                            cfg.update(auto_detect_monsters=False, auto_attack=False, auto_move=False, force_move_until=0.0)
+                            write_json_safe(TOOLS_STATE_FILE, cfg)
+                            reason = "DEATH_DIAGNOSED"
+                            dead_streak = 0
+                else:
+                    dead_streak = 0
+                pause(reason, shot.get("error") or reason)
+                continue
+            dead_streak = 0
+            now = time.time()
+            goal = quest.step(img, now=now)
+            zone = goal.get("currentZone", "")
+            goal_text = goal.get("goalText", "")
+            if goal.get("zoneChanged") or stats.get("currentZone") != zone:
+                vision.reset()
+                evaded_pattern = None
+                history.clear()
+                motion_shots = shots_since_orbit = 0
+                just_strafed = False
+                combat_start = next_move = motion_cooldown = last_nav = 0.0
+            stats.update(currentZone=zone, goalText=goal_text, misbehavior=None, lastError=None)
+            move_due = cfg["auto_move"] and now >= next_move
+            if motion_shots >= 2:
+                motion_shots, motion_cooldown, _ = update_motion_combat_guard("motion", now, motion_shots, motion_cooldown)
+                vision.tracker.clear_motion_tracks()
+            motion_ok = now >= max(motion_cooldown, cfg["force_move_until"])
+            heartbeat = read_json_safe(OVERLAY_HEARTBEAT_FILE) or {}
+            if cfg["move_direction"] in DIR_NAMES:
+                vision.direction = DIR_NAMES.index(cfg["move_direction"])
+            perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
+            h, w = img.shape[:2]
+            hp, mp = estimate_hp_mp_ratio_bgr(img)
+            drop = stats["lastHpRatio"] - hp
+            stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
+            boxes = perception.boxes
+            nav = perception.navigation
+            stats["detourReady"] = False
+            if not manual_navigation and not boxes and vision.stuck_count >= 2 and "live" in stream:
+                alternative = vision.detour(perception, now)
+                if alternative:
+                    nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
+                    stats["detourReady"] = True
+                    if cfg["auto_move"] and move_due and vision.stuck_count >= 4:
+                        vision.stuck_count = 0
+            danger = perception.danger
+            group = _surrounding_enemies(boxes, w, h)
+            if group and danger is None and cfg["auto_move"] and can_trigger_dodge(now, last_dodge):
+                hull = cv2.convexHull(np.int32(group))
+                perception.danger = AttackPattern("surrounded", hull, (w*.5, h*.47), h*.245, eta=0.)
+                exit_point = choose_boss_escape(perception, group)
+                if exit_point:
+                    danger = perception.danger
+                    evaded_pattern = None
+                else:
+                    perception.danger = None
+            box, aim = _aim_for_target(boxes, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+            mode = "COMBAT" if box else "MOVE"
+            action = point = None
+            if danger is None:
+                evaded_pattern = None
+            if danger is not None:
+                mode = "EVADE"
+                step_ready = move_due or vision.previous_move is not None
+                vision.previous_move = None
+                vision.stuck_count = 0
+                same = evaded_pattern is not None and evaded_pattern.kind == danger.kind and math.dist(
+                    evaded_pattern.center, danger.center) < h*0.16
+                if cfg["auto_move"] and not same:
+                    candidate = exit_point if danger.kind == "surrounded" else choose_boss_escape(perception)
+                    if candidate:
+                        if can_trigger_dodge(now, last_dodge) and math.dist(candidate, (w*0.50, h*0.47)) >= h*0.20:
+                            action, point = "Space", candidate
+                        elif step_ready:
+                            action, point = "evade_step", candidate
+            elif box:
+                if not combat_start:
+                    combat_start = now
+                vision.previous_move = None
+                vision.stuck_count = 0
+                if box["kind"] == "hp_bar":
+                    motion_shots = 0
+                dist = math.dist(aim, (w*0.5, h*0.47)) / w
+                if cfg["auto_move"] and can_trigger_dodge(now, last_dodge):
+                    evade = compute_evade_target_xy(perception.hazards, w, h)
+                    target = evade[:2] if evade else nav["moveImg"]
+                    urgent = drop >= tuning["dodge_hp_drop"] or (not perception.patterns and detect_danger_telegraph_bgr(img))
+                    if urgent and safe_move_point(perception, target):
+                        action, point = "Space", target
+                if not action and can_trigger_w_escape(box["kind"], dist, tuning["w_escape_dist_ratio"], now, last_w, tuning["w_cooldown"]):
+                    action, point = "W", aim
+                if not action and move_due and not just_strafed and (dist < 0.22 or shots_since_orbit >= 2):
+                    orbit_angle += math.radians(tuning["orbit_step_deg"])
+                    side = round(w*(0.5 + math.cos(orbit_angle)*0.18)), round(h*0.47 + w*math.sin(orbit_angle)*0.18)
+                    side = adjust_move_point_avoiding_hazards(*side, perception.hazards, w, h)
+                    if safe_move_point(perception, side):
+                        action, point = "strafe", side
+                if not action:
+                    burst = box["kind"] == "hp_bar" and (perception.boss or now-combat_start >= 2.2)
+                    action = "Q" if burst and now-last_q >= tuning["q_burst_cooldown"] else "rmb"
+                    point = aim
+            else:
+                combat_start = 0.0
+                shots_since_orbit = motion_shots = 0
+                just_strafed = False
+                if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
+                    action, point = "move", nav["moveImg"]
+
+            screen_boxes = [img_box_to_screen_box(b, shot) for b in boxes]
+            screen_aim = None
+            vision.previous_aim = aim
+            if aim:
+                ax, ay = img_to_screen_xy(*aim, shot)
+                screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
+            move_point = point if action == "move" else None
+            nav_debug = build_nav_debug_payload(shot, nav, move_point) if mode == "MOVE" else None
+            pattern_debug = _boss_pattern_payload(danger, shot, point, action)
+            stats.update(mode=mode, detectedMonsters=len(boxes), targetSource=box["kind"] if box else "none",
+                         bossPattern=pattern_debug, stuckCount=vision.stuck_count,
+                         lastAction="evade_hold" if danger else "tracking" if box else "move_hold")
+            published = write_debug_boxes(
+                screen_boxes, screen_aim, mode, len(boxes),
+                hazards=[img_hazard_to_screen_box(hz, shot) for hz in perception.hazards],
+                my_attacks=[img_rect_to_screen_rect(r, shot) for r in perception.effects],
+                nav_debug=nav_debug, zone=zone, goal_text=goal_text, ts=now, stuck_count=vision.stuck_count,
+                boss_pattern=pattern_debug,
+                game_frame={key: shot[key] for key in ("path", "imageWidth", "imageHeight", "cropX", "cropY", "cropWidth", "cropHeight")},
+            )
+            if (danger or now-last_nav >= 0.18) and (render_job is None or render_job.done()):
+                render_job = vision.pool.submit(render_view, img, nav, vision.visited_grid.copy(),
+                                                point if danger else move_point, zone, nav.get("goalText") or goal_text, len(boxes), danger)
+                last_nav = now
+            write_json_safe(STATUS_FILE, stats)
+            if not published or not action:
+                time.sleep(0.015)
+                continue
+            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception)
+            shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
+            if shut:
+                shutdown_reason = error
+                break
+            if reply.get("pause"):
+                pause(reply["pause"], "blocked_before_input")
+                continue
+            if not reply.get("ok"):
+                stats["lastAction"] = reply.get("error", "input_held")
+                if stats["lastAction"] == "TARGET_LOST":
+                    vision.tracker.reset()
+                if danger or stats["lastAction"] in ("TARGET_LOST", "PATTERN_CHANGED"):
+                    last_nav = 0.0
+                    stats.update(mode="MOVE", detectedMonsters=0, targetSource="none", bossPattern=None)
+                    write_debug_boxes([], None, "MOVE", 0, zone=zone, goal_text=goal_text)
+                write_json_safe(STATUS_FILE, stats)
+                continue
+            sent = time.time()
+            if action in ("move", "strafe", "Space", "evade_step"):
+                if danger:
+                    evaded_pattern = danger
+                next_move = sent + human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                if action in ("move", "evade_step"):
+                    if action == "move":
+                        vision.previous_move = img
+                    vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
+                    stats["moves"] += 1
+                    if vision.stuck_count:
+                        stats["unstucks"] += 1
+                elif action == "Space":
+                    last_dodge = sent
+                    stats["dodges"] += 1
+                else:
+                    stats["strafes"] += 1
+                    shots_since_orbit = 0
+                    just_strafed = True
+            else:
+                just_strafed = False
+                stats["attacks"] += 1
+                if action == "W":
+                    last_w = sent
+                    stats["w_escapes"] += 1
+                elif action == "Q":
+                    last_q = sent
+                    stats["q_bursts"] += 1
+                else:
+                    shots_since_orbit += 1
+                    if box["kind"] == "motion":
+                        motion_shots += 1
+            stats["lastAction"] = f"{action} {point}"
+            history.append({"t": now, "hp": hp, "action": action, "stuck": bool(vision.stuck_count), "surrounded": bool(group),
+                            "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})
+            write_json_safe(STATUS_FILE, stats)
+    finally:
+        stats["tools"] = shutdown_all_linked_tools(shutdown_reason)
+        stats.update(running=False, mode="STOPPED", lastAction=shutdown_reason, detectedMonsters=0, targetSource="none", bossPattern=None)
+        write_debug_boxes([], None, "STOPPED", 0)
+        write_json_safe(STATUS_FILE, stats)
+        quest.close()
+        vision.close()
+
+
+if __name__ == "__main__":
+    main(manual_navigation="--manual-navigation" in sys.argv[1:])

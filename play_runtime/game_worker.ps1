@@ -1,0 +1,965 @@
+﻿param([Parameter(Mandatory)][string]$StateDir, [Parameter(Mandatory)][long]$GameHwnd, [Parameter(Mandatory)][int]$GamePid, [Parameter(Mandatory)][int]$OwnerPid)
+$PreferredPort = 47842
+$ErrorActionPreference = 'Stop'
+$owner = Get-Process -Id $OwnerPid
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+$StateFile = Join-Path $StateDir 'worker.json'
+$ShotDir = Join-Path $StateDir 'reflex_live_frames'
+New-Item -ItemType Directory -Force -Path $ShotDir | Out-Null
+$csCode = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+public static class AgComputerUseNative
+{
+    public static volatile bool EmergencyStopped = false;
+    public static volatile bool OverlayActive = false;
+    public static volatile bool CursorApplied = false;
+    public static long IgnoreEscUntilTicks = 0;
+    public static long LastActivityTicks = 0;
+    private static volatile bool watching;
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int X, int Y);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern short VkKeyScanW(char ch);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetSystemCursor(IntPtr hcur, uint id);
+
+    [DllImport("user32.dll")]
+    private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CreateIconIndirect(ref ICONINFO piconinfo);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+
+    private const int VK_ESCAPE = 0x1B;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const uint MONITORINFOF_PRIMARY = 0x00000001;
+    private const int WM_DISPLAYCHANGE = 0x007E;
+    private const int WM_DPICHANGED = 0x02E0;
+    private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+    private const uint OCR_NORMAL = 32512;
+    private const uint SPI_SETCURSORS = 0x0057;
+    private const uint INPUT_MOUSE = 0;
+    private const uint INPUT_KEYBOARD = 1;
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    private const uint MOUSEEVENTF_WHEEL = 0x0800;
+    private const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint MAPVK_VK_TO_VSC = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public InputUnion U;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    public class WindowInfo
+    {
+        public long hwnd;
+        public string title;
+        public string processName;
+        public int x;
+        public int y;
+        public int width;
+        public int height;
+    }
+
+    public class MonitorInfo
+    {
+        public int index;
+        public bool primary;
+        public int x;
+        public int y;
+        public int width;
+        public int height;
+    }
+
+    public static void Init()
+    {
+        SetProcessDpiAwarenessContext(new IntPtr(-4));
+        watching = true;
+        var thread = new Thread(() =>
+        {
+            while (watching)
+            {
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
+                    EmergencyStopped = true;
+                Thread.Sleep(15);
+            }
+        });
+        thread.IsBackground = true;
+        thread.Start();
+    }
+
+    public static void StopMonitor()
+    {
+        watching = false;
+    }
+
+    public static bool IsTarget(long hwnd, uint pid)
+    {
+        var window = new IntPtr(hwnd);
+        uint owner;
+        GetWindowThreadProcessId(window, out owner);
+        var name = new StringBuilder(128);
+        GetWindowText(window, name, name.Capacity);
+        return owner == pid && name.ToString() == "Path of Exile 2";
+    }
+
+    public static bool IsGame(long hwnd, uint pid)
+    {
+        var window = new IntPtr(hwnd);
+        return IsTarget(hwnd, pid) && GetForegroundWindow() == window && !IsIconic(window);
+    }
+
+    public static bool ActivateGame(long hwnd, uint pid)
+    {
+        if (EmergencyStopped || !IsTarget(hwnd, pid)) return false;
+        var window = new IntPtr(hwnd);
+        if (IsIconic(window)) ShowWindow(window, 9);
+        return SetForegroundWindow(window);
+    }
+
+    private static Rectangle GetLiveVirtualScreenRect()
+    {
+        int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (w > 0 && h > 0) return new Rectangle(x, y, w, h);
+        return SystemInformation.VirtualScreen;
+    }
+
+    public static MonitorInfo[] GetLiveMonitorInfos()
+    {
+        List<MonitorInfo> list = new List<MonitorInfo>();
+        try
+        {
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdcMon, ref RECT lprcMon, IntPtr data) =>
+            {
+                MONITORINFO mi = new MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (GetMonitorInfoW(hMon, ref mi))
+                {
+                    int w = mi.rcMonitor.Right - mi.rcMonitor.Left;
+                    int h = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+                    if (w > 0 && h > 0)
+                    {
+                        list.Add(new MonitorInfo
+                        {
+                            index = list.Count,
+                            primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                            x = mi.rcMonitor.Left,
+                            y = mi.rcMonitor.Top,
+                            width = w,
+                            height = h
+                        });
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+
+        if (list.Count > 0) return list.ToArray();
+
+        Screen[] screens = Screen.AllScreens;
+        MonitorInfo[] fallback = new MonitorInfo[screens.Length];
+        for (int i = 0; i < screens.Length; i++)
+        {
+            Rectangle b = screens[i].Bounds;
+            fallback[i] = new MonitorInfo
+            {
+                index = i,
+                primary = screens[i].Primary,
+                x = b.X,
+                y = b.Y,
+                width = b.Width,
+                height = b.Height
+            };
+        }
+        return fallback;
+    }
+
+    public static int[] GetVirtualScreenAndMouse()
+    {
+        Rectangle vs = GetLiveVirtualScreenRect();
+        POINT pt;
+        GetCursorPos(out pt);
+        return new int[] { vs.X, vs.Y, vs.Width, vs.Height, pt.X, pt.Y };
+    }
+
+    public static MonitorInfo[] GetMonitors()
+    {
+        return GetLiveMonitorInfos();
+    }
+
+    private static ImageCodecInfo GetJpegEncoder()
+    {
+        foreach (ImageCodecInfo codec in ImageCodecInfo.GetImageEncoders())
+        {
+            if (codec.MimeType == "image/jpeg") return codec;
+        }
+        return null;
+    }
+
+    public static int[] CaptureScreen(string outPath, int x, int y, int width, int height, int monitorIndex)
+    {
+        int[] r = CaptureScreenEx(outPath, x, y, width, height, monitorIndex, "png", 0, 80);
+        return new int[] { r[0], r[1], r[2], r[3] };
+    }
+
+    public static int[] CaptureScreenEx(string outPath, int x, int y, int width, int height, int monitorIndex, string format, int maxWidth, int quality)
+    {
+        Rectangle target;
+        MonitorInfo[] monitors = GetLiveMonitorInfos();
+        if (monitorIndex >= 0 && monitorIndex < monitors.Length)
+        {
+            MonitorInfo m = monitors[monitorIndex];
+            target = new Rectangle(m.x, m.y, m.width, m.height);
+        }
+        else if (width > 0 && height > 0)
+        {
+            target = new Rectangle(x, y, width, height);
+        }
+        else
+        {
+            target = GetLiveVirtualScreenRect();
+        }
+
+        int cw = Math.Max(1, target.Width);
+        int ch = Math.Max(1, target.Height);
+        int outW = cw;
+        int outH = ch;
+        if (maxWidth > 0 && cw > maxWidth)
+        {
+            outW = maxWidth;
+            outH = Math.Max(1, (int)Math.Round(ch * (double)maxWidth / cw));
+        }
+
+        string dir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+        bool useJpeg = string.Equals(format, "jpeg", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(format, "jpg", StringComparison.OrdinalIgnoreCase);
+
+        using (Bitmap bmp = new Bitmap(cw, ch, PixelFormat.Format32bppArgb))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(target.X, target.Y, 0, 0, new Size(cw, ch), CopyPixelOperation.SourceCopy);
+            }
+
+            Bitmap saveBmp = bmp;
+            Bitmap resized = null;
+            try
+            {
+                if (outW != cw || outH != ch)
+                {
+                    resized = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                    using (Graphics rg = Graphics.FromImage(resized))
+                    {
+                        rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        rg.SmoothingMode = SmoothingMode.HighQuality;
+                        rg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        rg.DrawImage(bmp, 0, 0, outW, outH);
+                    }
+                    saveBmp = resized;
+                }
+
+                if (useJpeg)
+                {
+                    ImageCodecInfo jpegCodec = GetJpegEncoder();
+                    if (jpegCodec != null)
+                    {
+                        int q = Math.Max(10, Math.Min(100, quality <= 0 ? 80 : quality));
+                        using (EncoderParameters ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                            saveBmp.Save(outPath, jpegCodec, ep);
+                        }
+                    }
+                    else
+                    {
+                        saveBmp.Save(outPath, ImageFormat.Jpeg);
+                    }
+                }
+                else
+                {
+                    saveBmp.Save(outPath, ImageFormat.Png);
+                }
+            }
+            finally
+            {
+                if (resized != null) resized.Dispose();
+            }
+        }
+        return new int[] { target.X, target.Y, cw, ch, outW, outH };
+    }
+
+    public static void MouseMove(int x, int y)
+    {
+
+        SetCursorPos(x, y);
+    }
+
+    private static void SendMouseFlag(uint flag, uint data = 0)
+    {
+        INPUT[] inp = new INPUT[1];
+        inp[0].type = INPUT_MOUSE;
+        inp[0].U.mi.dwFlags = flag | MOUSEEVENTF_VIRTUALDESK;
+        inp[0].U.mi.mouseData = data;
+        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void MouseClick(int x, int y, bool hasPos, string button, int clicks)
+    {
+        MouseClick(x, y, hasPos, button, clicks, 10);
+    }
+
+    public static void MouseClick(int x, int y, bool hasPos, string button, int clicks, int holdMs)
+    {
+
+        if (hasPos) { SetCursorPos(x, y); Thread.Sleep(2); }
+        uint downFlag = MOUSEEVENTF_LEFTDOWN;
+        uint upFlag = MOUSEEVENTF_LEFTUP;
+        string b = (button ?? "left").ToLowerInvariant();
+        if (b == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
+        else if (b == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
+        int cnt = clicks <= 1 ? 1 : Math.Min(3, clicks);
+        int hold = Math.Max(5, Math.Min(200, holdMs <= 0 ? 10 : holdMs));
+        for (int i = 0; i < cnt; i++)
+        {
+            if (EmergencyStopped) return;
+            SendMouseFlag(downFlag);
+            Thread.Sleep(hold);
+            SendMouseFlag(upFlag);
+            if (i + 1 < cnt) Thread.Sleep(45);
+        }
+    }
+
+    private static bool IsExtendedVirtualKey(ushort vk)
+    {
+        return vk == 0x21 || vk == 0x22 || vk == 0x23 || vk == 0x24
+            || vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28
+            || vk == 0x2C || vk == 0x2D || vk == 0x2E
+            || vk == 0x5B || vk == 0x5C
+            || vk == 0x6F
+            || vk == 0xA3 || vk == 0xA5;
+    }
+
+    public static KEYBDINPUT BuildKeyInput(ushort vk, bool keyUp)
+    {
+        KEYBDINPUT ki = new KEYBDINPUT();
+        ki.wVk = vk;
+        uint scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xFF;
+        if (scan == 0 && vk == 0xA3) scan = MapVirtualKeyW(0x11, MAPVK_VK_TO_VSC) & 0xFF;
+        else if (scan == 0 && vk == 0xA5) scan = MapVirtualKeyW(0x12, MAPVK_VK_TO_VSC) & 0xFF;
+        ki.wScan = (ushort)scan;
+        uint flags = keyUp ? KEYEVENTF_KEYUP : 0;
+        if (IsExtendedVirtualKey(vk))
+        {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        ki.dwFlags = flags;
+        return ki;
+    }
+
+    private static void SendVk(ushort vk, bool keyUp)
+    {
+        INPUT[] inp = new INPUT[1];
+        inp[0].type = INPUT_KEYBOARD;
+        inp[0].U.ki = BuildKeyInput(vk, keyUp);
+        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    private static ushort ResolveKey(string token)
+    {
+        string k = (token ?? "").Trim().ToLowerInvariant();
+        switch (k)
+        {
+            case "ctrl": case "control": return 0x11;
+            case "rctrl": case "rcontrol": return 0xA3;
+            case "alt": case "menu": return 0x12;
+            case "ralt": case "rmenu": return 0xA5;
+            case "shift": return 0x10;
+            case "win": case "meta": case "cmd": case "lwin": return 0x5B;
+            case "rwin": return 0x5C;
+            case "enter": case "return": return 0x0D;
+            case "tab": return 0x09;
+            case "esc": case "escape": return 0x1B;
+            case "space": return 0x20;
+            case "backspace": case "bs": return 0x08;
+            case "delete": case "del": return 0x2E;
+            case "insert": case "ins": return 0x2D;
+            case "home": return 0x24;
+            case "end": return 0x23;
+            case "pageup": case "pgup": return 0x21;
+            case "pagedown": case "pgdn": return 0x22;
+            case "up": case "arrowup": return 0x26;
+            case "down": case "arrowdown": return 0x28;
+            case "left": case "arrowleft": return 0x25;
+            case "right": case "arrowright": return 0x27;
+            case "printscreen": case "prtsc": return 0x2C;
+            case "f1": return 0x70; case "f2": return 0x71; case "f3": return 0x72; case "f4": return 0x73;
+            case "f5": return 0x74; case "f6": return 0x75; case "f7": return 0x76; case "f8": return 0x77;
+            case "f9": return 0x78; case "f10": return 0x79; case "f11": return 0x7A; case "f12": return 0x7B;
+        }
+        if (k.Length == 1)
+        {
+            char c = char.ToUpperInvariant(k[0]);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return (ushort)c;
+            short scan = VkKeyScanW(k[0]);
+            if (scan != -1) return (ushort)(scan & 0xFF);
+        }
+        return 0;
+    }
+
+    public static bool PressKeys(string combo)
+    {
+        if (string.IsNullOrWhiteSpace(combo) || EmergencyStopped) return false;
+
+        string[] parts = combo.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+        List<ushort> vks = new List<ushort>();
+        foreach (string p in parts)
+        {
+            ushort vk = ResolveKey(p);
+            if (vk == 0) return false;
+            vks.Add(vk);
+        }
+        if (vks.Count == 0) return false;
+        if (vks.Contains(VK_ESCAPE))
+        {
+            Interlocked.Exchange(ref IgnoreEscUntilTicks, DateTime.UtcNow.AddMilliseconds(250).Ticks);
+        }
+        for (int i = 0; i < vks.Count; i++) { SendVk(vks[i], false); Thread.Sleep(10); }
+        for (int i = vks.Count - 1; i >= 0; i--) { SendVk(vks[i], true); Thread.Sleep(10); }
+        return true;
+    }
+
+    public static bool GetWindowBounds(long hwndVal, string titleContains, out int x, out int y, out int w, out int h)
+    {
+        x = 0; y = 0; w = 0; h = 0;
+        IntPtr target = IntPtr.Zero;
+        if (hwndVal > 0)
+        {
+            target = new IntPtr(hwndVal);
+        }
+        if (target == IntPtr.Zero) return false;
+        RECT r;
+        if (!GetWindowRect(target, out r)) return false;
+        int rw = r.Right - r.Left;
+        int rh = r.Bottom - r.Top;
+        if (rw <= 0 || rh <= 0) return false;
+        x = r.Left; y = r.Top; w = rw; h = rh;
+        return true;
+    }
+
+
+}
+'@
+
+Add-Type -TypeDefinition $csCode -ReferencedAssemblies System.Drawing, System.Windows.Forms
+[AgComputerUseNative]::Init()
+
+$rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+$tokBytes = New-Object byte[] 24
+$rng.GetBytes($tokBytes)
+$Token = ([System.BitConverter]::ToString($tokBytes) -replace '-', '').ToLowerInvariant()
+
+$Listener = $null
+$BoundPort = 0
+for ($p = $PreferredPort; $p -lt ($PreferredPort + 30); $p++) {
+  try {
+    $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
+    $l.Start()
+    $Listener = $l
+    $BoundPort = $p
+    break
+  } catch {
+    continue
+  }
+}
+if (-not $Listener) {
+  Write-Error 'Failed to bind local loopback port.'
+  exit 1
+}
+
+$IsElevated = $false
+try {
+  $wp = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+  $IsElevated = [bool]$wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch {}
+
+$StartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$stateObj = @{
+  port      = $BoundPort
+  token     = $Token
+  pid       = $PID
+  elevated  = $IsElevated
+  startedAt = $StartedAt
+}
+function Get-MonitorsArray {
+  $mons = [AgComputerUseNative]::GetMonitors()
+  $out = @()
+  foreach ($m in $mons) {
+    $out += @{
+      index   = $m.index
+      primary = [bool]$m.primary
+      x       = $m.x
+      y       = $m.y
+      width   = $m.width
+      height  = $m.height
+    }
+  }
+  return $out
+}
+
+function Write-HttpJson {
+  param($stream, [int]$statusCode, $payloadObj)
+  $json = $payloadObj | ConvertTo-Json -Depth 6 -Compress
+  $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+  $statusText = if ($statusCode -eq 200) { 'OK' } elseif ($statusCode -eq 401) { 'Unauthorized' } elseif ($statusCode -eq 404) { 'Not Found' } else { 'Bad Request' }
+  $hdr = "HTTP/1.1 $statusCode $statusText`r`nContent-Type: application/json; charset=utf-8`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`n`r`n"
+  $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($hdr)
+  $stream.Write($hdrBytes, 0, $hdrBytes.Length)
+  $stream.Write($bodyBytes, 0, $bodyBytes.Length)
+  $stream.Flush()
+}
+
+function Read-HttpRequest($stream) {
+  $ms = New-Object System.IO.MemoryStream
+  $buf = New-Object byte[] 4096
+  $headerEnd = -1
+  $contentLength = 0
+  while ($true) {
+    $read = $stream.Read($buf, 0, $buf.Length)
+    if ($read -le 0) { break }
+    $ms.Write($buf, 0, $read)
+    $arr = $ms.ToArray()
+    if ($headerEnd -lt 0) {
+      $text = [System.Text.Encoding]::UTF8.GetString($arr)
+      $idx = $text.IndexOf("`r`n`r`n")
+      if ($idx -ge 0) {
+        $headerEnd = $idx + 4
+        $hdrPart = $text.Substring(0, $idx)
+        if ($hdrPart -match '(?i)Content-Length:\s*(\d+)') {
+          $contentLength = [int]$Matches[1]
+        }
+      }
+    }
+    if ($headerEnd -ge 0 -and $arr.Length -ge ($headerEnd + $contentLength)) {
+      break
+    }
+    if ($arr.Length -gt 2097152) { break }
+  }
+  $all = $ms.ToArray()
+  if ($headerEnd -lt 0) { return $null }
+  $hdrStr = [System.Text.Encoding]::UTF8.GetString($all, 0, $headerEnd - 4)
+  $lines = $hdrStr -split "`r`n"
+  $reqLine = ($lines[0] -split ' ')
+  $method = $reqLine[0]
+  $pathOnly = ($reqLine[1] -split '\?')[0]
+  $headers = @{}
+  for ($i = 1; $i -lt $lines.Length; $i++) {
+    $c = $lines[$i].IndexOf(':')
+    if ($c -gt 0) {
+      $k = $lines[$i].Substring(0, $c).Trim().ToLowerInvariant()
+      $v = $lines[$i].Substring($c + 1).Trim()
+      $headers[$k] = $v
+    }
+  }
+  $bodyStr = ''
+  if ($contentLength -gt 0 -and $all.Length -ge ($headerEnd + $contentLength)) {
+    $bodyStr = [System.Text.Encoding]::UTF8.GetString($all, $headerEnd, $contentLength)
+  }
+  return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
+}
+
+$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key')
+function Save-WorkerScreenshot {
+  param($p, $shots)
+  if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
+  [int]$x=0; [int]$y=0; [int]$w=0; [int]$h=0
+  if (-not [AgComputerUseNative]::GetWindowBounds($shots.Hwnd, '', [ref]$x, [ref]$y, [ref]$w, [ref]$h)) { throw 'NO_WINDOW' }
+  $cropFallback = $false
+  $fmtNorm = 'jpeg'
+  $outPath = Join-Path $shots.Dir ('frame_' + ($shots.Slot % 12) + '.jpg')
+  $shots.Slot++
+  $dims = [AgComputerUseNative]::CaptureScreenEx($outPath,$x,$y,$w,$h,-1,$fmtNorm,960,90)
+  if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
+  $size = (Get-Item -LiteralPath $outPath).Length
+  return @{
+    ok           = $true
+    path         = $outPath
+    format       = $fmtNorm
+    mimeType     = if ($fmtNorm -eq 'jpeg') { 'image/jpeg' } else { 'image/png' }
+    originX      = $dims[0]
+    originY      = $dims[1]
+    cropX        = $dims[0]
+    cropY        = $dims[1]
+    cropWidth    = $dims[2]
+    cropHeight   = $dims[3]
+    cropFallback = $cropFallback
+    width        = $dims[2]
+    height       = $dims[3]
+    screenWidth  = $dims[2]
+    screenHeight = $dims[3]
+    imageWidth   = $dims[4]
+    imageHeight  = $dims[5]
+    bytes        = $size
+    monitors     = (Get-MonitorsArray)
+  }
+}
+
+$shots = @{ Dir = $ShotDir; Hwnd = $GameHwnd; Pid = $GamePid; Slot = 0 }
+$captureSession = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+foreach ($name in 'Save-WorkerScreenshot', 'Get-MonitorsArray', 'Write-HttpJson') {
+  $source = (Get-Item -LiteralPath "Function:$name").Definition
+  $captureSession.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name, $source))
+}
+$capturePool = [runspacefactory]::CreateRunspacePool(1, 1, $captureSession, $Host)
+$capturePool.Open()
+$captures = [System.Collections.Generic.Queue[object]]::new()
+
+function Complete-WorkerCaptures {
+  param([switch]$Wait)
+  while ($captures.Count -and ($Wait -or $captures.Peek().Pending.IsCompleted)) {
+    $entry = $captures.Dequeue()
+    try { $null = $entry.Pipeline.EndInvoke($entry.Pending) }
+    finally { $entry.Pipeline.Dispose() }
+  }
+}
+
+function Start-WorkerCapture($client, $params) {
+  $pipeline = [powershell]::Create()
+  $pipeline.RunspacePool = $capturePool
+  $null = $pipeline.AddScript({
+    param($connection, $request, $shots)
+    $ErrorActionPreference = 'Stop'
+    try {
+      $stream = $connection.GetStream()
+      $response = Save-WorkerScreenshot $request $shots
+      Write-HttpJson $stream 200 $response
+    } catch {
+      try { Write-HttpJson $stream 400 @{ ok = $false; error = $_.Exception.Message } } catch {}
+    } finally {
+      $connection.Close()
+    }
+  }).AddArgument($client).AddArgument($params).AddArgument($shots)
+  $captures.Enqueue(@{ Pipeline = $pipeline; Pending = $pipeline.BeginInvoke() })
+}
+
+function Handle-Action([string]$action, $p) {
+  if ($MUTATING_ACTIONS -contains $action -and [AgComputerUseNative]::EmergencyStopped) {
+    return @{
+      ok      = $false
+      error   = 'EMERGENCY_STOPPED'
+      message = 'Esc 키로 긴급 중지되었습니다. 재개하려면 computer_resume을 호출하세요.'
+    }
+  }
+
+  if ($action -in $MUTATING_ACTIONS) {
+    if (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { throw 'GAME_NOT_FOREGROUND' }
+    foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
+      if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
+    }
+    if ($action -eq 'press_key' -and [string]$p.keys -notin @('1','2','Q','W','Space')) { throw 'INVALID_KEY' }
+    if ($action -eq 'click') {
+      [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
+      if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
+      if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
+
+    }
+  }
+  switch ($action) {
+    'focus_window' {
+      return @{ ok = [AgComputerUseNative]::ActivateGame($GameHwnd, $GamePid) }
+    }
+    'status' {
+      $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
+      $monitors = Get-MonitorsArray
+      return @{
+        ok               = $true
+        pid              = $PID
+        port             = $BoundPort
+        elevated         = $IsElevated
+        width            = $sm[2]
+        height           = $sm[3]
+        virtualScreen    = @{ x = $sm[0]; y = $sm[1]; width = $sm[2]; height = $sm[3] }
+        monitors         = $monitors
+        mouseX           = $sm[4]
+        mouseY           = $sm[5]
+        overlayActive    = [bool][AgComputerUseNative]::OverlayActive
+        cursorActive     = [bool][AgComputerUseNative]::CursorApplied
+        emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
+        uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
+      }
+    }
+    'mouse_move' {
+      [AgComputerUseNative]::MouseMove([int]$p.x, [int]$p.y)
+      return @{ ok = $true; x = [int]$p.x; y = [int]$p.y }
+    }
+    'click' {
+      $hasPos = ($null -ne $p.x -and $null -ne $p.y)
+      $x = if ($hasPos) { [int]$p.x } else { 0 }
+      $y = if ($hasPos) { [int]$p.y } else { 0 }
+      $btn = if ($p.button) { [string]$p.button } else { 'left' }
+      $clicks = 1
+      $holdMs = if ($null -ne $p.holdMs) { [int]$p.holdMs } else { 10 }
+      if ($holdMs -lt 5) { $holdMs = 5 } elseif ($holdMs -gt 200) { $holdMs = 200 }
+      [AgComputerUseNative]::MouseClick($x, $y, $hasPos, $btn, $clicks, $holdMs)
+      return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs }
+    }
+    'press_key' {
+      $keys = [string]$p.keys
+      $ok = [AgComputerUseNative]::PressKeys($keys)
+      if (-not $ok) { return @{ ok = $false; error = "지원하지 않는 키 조합입니다: $keys" } }
+      return @{ ok = $true; keys = $keys }
+    }
+    default {
+      return @{ ok = $false; error = "Unknown action: $action" }
+    }
+  }
+}
+
+try {
+  $tmpState = "$StateFile.$PID.tmp"
+  [System.IO.File]::WriteAllText($tmpState, ($stateObj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $tmpState -Destination $StateFile -Force
+  while ($true) {
+    $client = $null
+    try {
+      $accept = $Listener.AcceptTcpClientAsync()
+      while (-not $accept.Wait(300)) {
+        if ($owner.HasExited) { return }
+      }
+      $client = $accept.Result
+    } catch {
+      Start-Sleep -Milliseconds 100
+      continue
+    }
+    try {
+      $client.ReceiveTimeout = 10000
+      $client.SendTimeout = 10000
+      $stream = $client.GetStream()
+      $req = Read-HttpRequest $stream
+      if ($owner.HasExited) { return }
+      if (-not $req) { continue }
+      Complete-WorkerCaptures
+
+      if ($req.path -eq '/health' -and $req.method -eq 'GET') {
+        $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
+        Write-HttpJson $stream 200 @{
+          ok               = $true
+          service          = 'antigravity-computer-use-worker'
+          pid              = $PID
+          port             = $BoundPort
+          elevated         = $IsElevated
+          width            = $sm[2]
+          height           = $sm[3]
+          emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
+        }
+        continue
+      }
+
+      if ($req.path -eq '/action' -and $req.method -eq 'POST') {
+        $hdrTok = $req.headers['x-ag-cu-token']
+        if ($hdrTok -ne $Token) {
+          Write-HttpJson $stream 401 @{ ok = $false; error = 'Unauthorized' }
+          continue
+        }
+        $payload = $req.body | ConvertFrom-Json
+        $act = [string]$payload.action
+        $params = if ($payload.params) { $payload.params } else { @{} }
+        if ($act -eq 'screenshot') {
+          Start-WorkerCapture $client $params
+          $client = $null
+          continue
+        }
+        if ($act -notin @('status', 'emergency_stop')) { Complete-WorkerCaptures -Wait }
+        if ($act -eq 'shutdown') {
+
+          Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }
+          break
+        }
+        $res = Handle-Action $act $params
+        Write-HttpJson $stream 200 $res
+        continue
+      }
+
+      Write-HttpJson $stream 404 @{ ok = $false; error = 'Not found' }
+    } catch {
+      try { Write-HttpJson $stream 400 @{ ok = $false; error = $_.Exception.Message } } catch {}
+    } finally {
+      if ($client) { $client.Close() }
+    }
+  }
+} finally {
+  Complete-WorkerCaptures -Wait
+  $capturePool.Dispose()
+
+  [AgComputerUseNative]::StopMonitor()
+
+  try { $Listener.Stop() } catch {}
+  try {
+    if (Test-Path $StateFile) {
+      $cur = Get-Content $StateFile -Raw | ConvertFrom-Json
+      if ($cur.pid -eq $PID) { Remove-Item -Force $StateFile -ErrorAction SilentlyContinue }
+    }
+  } catch {}
+}

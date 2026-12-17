@@ -186,9 +186,8 @@ class TestInAppGameViews(unittest.TestCase):
         with patch("overlay_ui.load_user_state", return_value=dict(legacy_state)):
             win = Poe2OverlayWindow()
         try:
-            # 1) 7개 사이드바 탭 검증
-            self.assertEqual(len(win.nav_buttons), 7)
-            self.assertEqual(win.stack.count(), 7)
+            self.assertEqual(len(win.nav_buttons), 8)
+            self.assertEqual(win.stack.count(), 8)
             labels = [b.text() for b in win.nav_buttons]
             self.assertIn("대시보드", labels[0])
             self.assertIn("스킬 추천", labels[1])
@@ -197,6 +196,10 @@ class TestInAppGameViews(unittest.TestCase):
             self.assertIn("퀘스트 가이드", labels[4])
             self.assertIn("성장 로드맵", labels[5])
             self.assertIn("MCP", labels[6])
+            self.assertIn("Gemini 자동 진행", labels[7])
+            win.switch_page(7)
+            self.assertIs(win.stack.currentWidget(), win.play_chat)
+            win.switch_page(0)
 
             # 2) 게임 위 자동 UI 오버레이 기본 OFF 검증
             self.assertFalse(win.show_ingame_ui_overlays)
@@ -850,7 +853,7 @@ class TestInAppGameViews(unittest.TestCase):
         ):
             win = Poe2OverlayWindow()
             try:
-                self.assertEqual(len(win.nav_buttons), 7)
+                self.assertEqual(len(win.nav_buttons), 8)
                 self.assertIn("퀘스트 가이드", win.nav_buttons[4].text())
                 self.assertIn("성장 로드맵", win.nav_buttons[5].text())
                 self.assertIsInstance(win.in_app_quest_guide, InAppQuestGuideWidget)
@@ -1483,7 +1486,7 @@ class TestInAppGameViews(unittest.TestCase):
         ):
             win = Poe2OverlayWindow()
             try:
-                self.assertEqual(len(win.nav_buttons), 7)
+                self.assertEqual(len(win.nav_buttons), 8)
                 self.assertIn("성장 로드맵", win.nav_buttons[5].text())
                 self.assertIn("MCP", win.nav_buttons[6].text())
                 self.assertEqual(win.in_app_build_roadmap.spin_exalted.value(), 7)

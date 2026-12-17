@@ -1,0 +1,114 @@
+import json
+import time
+from PySide6 import QtWidgets
+
+from gemini_play import PlayChat, snapshot
+
+
+def save(root, name, **data):
+    (root / (name+'.json')).write_text(json.dumps(data), encoding='utf-8')
+
+
+def running(root):
+    save(root, 'reflex_bot_status', running=True, mode='MOVE', currentZone='습지', moves=17, attacks=4)
+    save(root, 'continuous_stream_status', running=True, live=dict(state='streaming', lastFrameAt=time.time()*1000))
+    save(root, 'overlay_heartbeat', running=True, ts=time.time())
+
+
+def test_heartbeat(tmp_path):
+    assert not snapshot(tmp_path)['running']
+    running(tmp_path)
+    assert snapshot(tmp_path)['online']
+    save(tmp_path, 'overlay_heartbeat', running=False)
+    assert not snapshot(tmp_path)['online']
+
+
+def test_chat_controls(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    running(tmp_path)
+    tab = PlayChat(tmp_path)
+    tab.send("상태")
+    assert "습지" in tab.log.toPlainText() and "17" in tab.log.toPlainText()
+    tab.send("정지")
+    assert (tmp_path/'continuous_stream_stop.flag').exists()
+    tab.close()
+
+
+def test_missing_runtime(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tab = PlayChat(tmp_path)
+    assert not snapshot(tmp_path)['online']
+    assert tab.start_button.text() == '실행'
+    assert tab.stop_button.text() == '정지'
+    tab.close()
+
+
+def test_choice_requires_confirmation_and_rejects_old_session():
+    from play_runtime.live import Decisions
+    choices = Decisions()
+    choices.ask("a", "진행 방향", ["동쪽", "북쪽"])
+    assert choices.answer("a", "서쪽") is None
+    assert choices.answer("a", "동쪽") == {"approved": True, "choice": "동쪽"}
+    assert choices.answer("a", "동쪽") is None
+    choices.ask("b", "변경할까요?", [])
+    assert choices.answer("a", "승인") is None
+    assert choices.answer("b", None) == {"approved": False}
+
+
+def test_seed_preserves_personal_tuning(tmp_path):
+    from play_runtime.state import initialize
+    initialize(tmp_path)
+    tuning = tmp_path / 'reflex_tuning.json'
+    assert json.loads(tuning.read_text())['hp_flask_threshold'] == .72
+    tuning.write_text('{"custom": true}')
+    initialize(tmp_path)
+    assert json.loads(tuning.read_text()) == {"custom": True}
+
+
+def test_ui_does_not_choose_for_the_user(tmp_path):
+    from queue import Queue
+    from types import SimpleNamespace
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    view = PlayChat(tmp_path)
+    messages = Queue()
+    view.session = SimpleNamespace(live=SimpleNamespace(connected=True, messages=messages), is_alive=lambda: False)
+    view.ask(("one", "어디로 갈까요?", ["동쪽", "북쪽"]))
+    assert view.options.currentIndex() == -1
+    assert not view.accept.isEnabled() and messages.empty()
+    view.options.setCurrentIndex(1)
+    view.accept.click()
+    view.answer(True)
+    assert messages.get_nowait() == ("one", "북쪽") and messages.empty()
+    view.ask(("two", "방어를 시작할까요?", ["승인"]))
+    view.reject.click()
+    assert messages.get_nowait() == ("two", None)
+    view.ask(("three", "방어를 시작할까요?", ["승인"]))
+    view.events.put(("cancel", None))
+    view.refresh()
+    view.answer(True)
+    assert messages.empty()
+    view.close()
+
+
+def test_read_existing_key_without_copying_it(tmp_path, monkeypatch):
+    from play_runtime import state
+    monkeypatch.setattr(state, "STATE_FILE", tmp_path / "user_state.json")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(state.Path, "home", lambda: tmp_path)
+    fallback = tmp_path / ".gemini/antigravity/computer-use"
+    fallback.mkdir(parents=True)
+    save(fallback, "settings", geminiApiKey="local-test")
+    assert state.api_key() == "local-test"
+    save(tmp_path, "user_state", dubbing_api_key="guide-test")
+    assert state.api_key() == "guide-test"
+    state.initialize(tmp_path / "play")
+    assert all("guide-test" not in f.read_text(encoding="utf-8") for f in (tmp_path / "play").glob("*.*"))
+
+
+def test_embedded_worker_is_game_only():
+    from play_runtime.state import ASSETS
+    source = (ASSETS / "game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "IsGame($GameHwnd, $GamePid)" in source
+    assert "IsGame($shots.Hwnd, $shots.Pid)" in source
+    assert "INVALID_KEY" in source and "OUTSIDE_GAME" in source
+    assert all(x not in source for x in ("/fill_secret", "TypeText(", "'drag' {", "'batch' {", "$p.savePath"))

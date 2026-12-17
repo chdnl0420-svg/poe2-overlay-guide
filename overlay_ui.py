@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from gemini_play import PlayChat
 
 import build_importer
 from clipboard_eval import ItemClipboardEvaluator, ItemEvaluation
@@ -987,6 +988,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "📜 퀘스트 가이드",
             "📈 성장 로드맵",
             "⚙️ MCP · 업데이트",
+            "✦ Gemini 자동 진행",
         ]
         for idx, text in enumerate(nav_items):
             btn = QtWidgets.QPushButton(text)
@@ -1016,6 +1018,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.stack.addWidget(self._build_quest_page())
         self.stack.addWidget(self._build_roadmap_page())
         self.stack.addWidget(self._build_mcp_update_page())
+        self.play_chat = PlayChat()
+        self.play_chat.decisionPending.connect(
+            lambda pending: self.nav_buttons[7].setText("● Gemini 선택 요청" if pending else "✦ Gemini 자동 진행"))
+        self.stack.addWidget(self.play_chat)
+        self.play_effect = QtWidgets.QGraphicsOpacityEffect(self.play_chat)
+        self.play_effect.setOpacity(1)
+        self.play_chat.setGraphicsEffect(self.play_effect)
+        self.play_fade = QtCore.QPropertyAnimation(self.play_effect, b"opacity", self)
+        self.play_fade.setDuration(170)
+        self.play_fade.setStartValue(.3)
+        self.play_fade.setEndValue(1.)
         body_row.addWidget(self.stack, 1)
 
         root_layout.addLayout(body_row, 1)
@@ -1026,6 +1039,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 # 사용자가 직접 사이드바 등으로 탭을 고르면 자동 복귀 플래그를 해제해 수동 선택을 존중합니다.
                 self._auto_switched_from_key = None
             self.stack.setCurrentIndex(index)
+            if self.stack.currentWidget() is self.play_chat:
+                self.play_fade.start()
             for i, btn in enumerate(self.nav_buttons):
                 btn.setProperty("selected", "true" if i == index else "false")
                 btn.style().unpolish(btn)

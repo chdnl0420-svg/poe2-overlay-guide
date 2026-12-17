@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class AttackPattern:
+    kind: str
+    outline: np.ndarray
+    center: tuple[float, float]
+    radius: float
+    eta: float | None = None
+    forecast: np.ndarray | None = None
+    track_id: int | None = None
+    velocity: tuple[float, float] | None = None
+
+    @property
+    def area(self):
+        return self.forecast if self.forecast is not None else self.outline
+
+
+def detect_attack_cues(hsv, ignore=None):
+    h, w = hsv.shape[:2]
+    size = (w//2, h//2)
+    small = cv2.resize(hsv, size, interpolation=cv2.INTER_NEAREST)
+    red = cv2.inRange(small, (0, 150, 115), (10, 255, 255))
+    cv2.bitwise_or(red, cv2.inRange(small, (141, 142, 122), (179, 255, 255)), red)
+    hot = cv2.bitwise_or(red, cv2.inRange(small, (11, 185, 180), (23, 255, 255)))
+    sh, sw = hot.shape
+    hot[:int(sh*0.145)] = hot[int(sh*0.79):] = 0
+    hot[:int(sh*0.50), :int(sw*0.18)] = 0
+    hot[:int(sh*0.45), int(sw*0.78):] = 0
+    hot[int(sh*0.71):, :int(sw*0.22)] = 0
+    hot[int(sh*0.71):, int(sw*0.82):] = 0
+    if ignore is not None:
+        cv2.subtract(hot, cv2.resize(ignore, size, interpolation=cv2.INTER_NEAREST), hot)
+    if cv2.countNonZero(hot) < 10:
+        return []
+    span = 2*max(1, round(h/320)) + 1
+    joined = cv2.morphologyEx(hot, cv2.MORPH_CLOSE, np.ones((span, span), np.uint8))
+    cues = []
+    for c in cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        area = cv2.contourArea(c)
+        if area < max(8, sh*sw*0.00012) or area > sh*sw*0.30:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        rect = cv2.minAreaRect(c)
+        narrow, length = sorted(rect[1])
+        if narrow < 2 or area < narrow*length*0.23:
+            continue
+        hull = cv2.convexHull(c)
+        outline = cv2.approxPolyDP(hull, max(0.75, 0.009*cv2.arcLength(hull, True)), True)
+        if len(outline) < 3:
+            continue
+        outline *= 2
+        (cx, cy), radius = cv2.minEnclosingCircle(outline)
+        density = cv2.countNonZero(hot[y:y+bh, x:x+bw]) / (length*narrow)
+        if length < sh*0.105:
+            if length > narrow*2.3 or density < 0.37:
+                continue
+            if cv2.mean(small[y:y+bh, x:x+bw], mask=hot[y:y+bh, x:x+bw])[2] < 175:
+                continue
+            kind = "projectile"
+        else:
+            if narrow < sh*0.028 and length < sh*0.22:
+                continue
+            rectangularity = cv2.contourArea(hull) / (length*narrow)
+            if density < 0.33 and (len(outline) < 5 or rectangularity > 0.92):
+                continue
+            if cv2.countNonZero(red[y:y+bh, x:x+bw]) < area*0.15 and (density < 0.66 or rectangularity < 0.70):
+                continue
+            moments = cv2.moments(hull)
+            offset = math.hypot(moments["m10"]/moments["m00"] - rect[0][0],
+                                moments["m01"]/moments["m00"] - rect[0][1])
+            if offset > 0.063*length and rectangularity < 0.8:
+                kind = "cone"
+            elif length >= 2.1*narrow:
+                kind = "line"
+            else:
+                kind = "circle" if len(outline) >= 6 and rectangularity < 0.9 else "ground"
+        cues.append(AttackPattern(kind, outline, (cx, cy), radius))
+    return cues
+
+
+def charge_cues(boxes):
+    cues = []
+    for box in boxes:
+        if box["kind"] != "hp_bar" or box.get("misses"):
+            continue
+        center = box["aimX"], box["aimY"]
+        radius = max(4, box["w"]//2)
+        shape = cv2.ellipse2Poly(center, (radius, radius), 0, 0, 360, 30)
+        cues.append(AttackPattern("charge", shape, center, radius, track_id=box["trackId"]))
+    return cues
+
+
+def _matched_cue(cue, previous, shift, height):
+    cx, cy = cue.center
+    dx, dy = shift
+    best, best_dist = None, math.inf
+    for old in previous:
+        if cue.kind in ("projectile", "charge") or old.kind in ("projectile", "charge"):
+            if cue.kind != old.kind or cue.track_id != old.track_id:
+                continue
+            if not 0.52 <= cue.radius/old.radius <= 1.85:
+                continue
+        elif not 0.45 <= cue.radius/old.radius <= 3.5:
+            continue
+        displacement = math.hypot(cx-old.center[0]-dx, cy-old.center[1]-dy)
+        if displacement < best_dist and displacement <= height*0.34:
+            best, best_dist = old, displacement
+    return best
+
+
+def _predict_trajectory(cue, old, player, body, dt, shift, horizon):
+    x, y = cue.center
+    dx, dy = x-old.center[0], y-old.center[1]
+    vx, vy = dx/dt, dy/dt
+    speed = math.hypot(vx, vy)
+    residual = math.hypot(dx-shift[0], dy-shift[1])
+    if residual < body*0.40 or speed < body*4:
+        return
+    if (dx-shift[0])*dx + (dy-shift[1])*dy <= 0:
+        return
+    cue.velocity = vx, vy
+    if cue.kind == "charge":
+        if not old.velocity or speed < body*11:
+            return
+        alignment = vx*old.velocity[0] + vy*old.velocity[1]
+        if alignment < speed*math.hypot(*old.velocity)*0.90:
+            return
+    endpoint = cue.outline + np.int32([round(vx*horizon), round(vy*horizon)])
+    cue.forecast = cv2.convexHull(np.vstack((cue.outline, endpoint)))
+    px, py = player[0]-x, player[1]-y
+    along = (vx*px + vy*py)/speed
+    cross = abs(vx*py - vy*px)/speed
+    reach = body + cue.radius
+    if along <= 0 or cross > reach:
+        return
+    eta = max(0.0, (along - math.sqrt(reach*reach - cross*cross))/speed)
+    if eta > horizon:
+        return
+    cue.eta = eta
+
+
+def predict_attacks(cues, previous, dt, w, h, shift=(0.0, 0.0)):
+    player = (w*0.50, h*0.47)
+    body = h*0.038
+    horizon = min(0.55, max(0.40, dt*1.25))
+    if not 0.015 <= dt <= 0.8:
+        previous = []
+    matches = list(previous)
+    for cue in cues:
+        old = _matched_cue(cue, matches, shift, h)
+        if old is not None:
+            matches = [p for p in matches if p is not old]
+        if cue.kind in ("projectile", "charge"):
+            if old is not None:
+                _predict_trajectory(cue, old, player, body, dt, shift, horizon)
+            continue
+        gap = -cv2.pointPolygonTest(cue.outline, player, True)-body
+        if gap <= 0:
+            cue.eta = 0.0
+        if old is None:
+            continue
+        growth = cue.radius - old.radius
+        if growth < max(h*0.014, old.radius*0.09):
+            continue
+        prior_gap = -cv2.pointPolygonTest(old.outline, (player[0]-shift[0], player[1]-shift[1]), True)-body
+        advance = prior_gap-gap
+        if advance < h*0.015 or gap*dt > advance*horizon:
+            continue
+        speed = growth/dt
+        scale = 1 + min(1.5, speed*horizon/cue.radius)
+        origin = np.float32(cue.center)
+        expanded = np.rint((cue.outline-origin)*scale+origin).astype(np.int32)
+        if cv2.pointPolygonTest(expanded, player, True) < -body:
+            continue
+        cue.forecast = expanded
+        cue.eta = max(0.0, gap*dt/advance)
+        if cue.kind == "circle":
+            cue.kind = "expanding"
+    return min((cue for cue in cues if cue.eta is not None), key=lambda c: c.eta, default=None)

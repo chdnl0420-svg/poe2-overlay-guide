@@ -106,4 +106,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if "--play-bot" in sys.argv:
+        from play_runtime.poe2_local_reflex_bot import main as run_bot
+        run_bot()
+        raise SystemExit(0)
+    if "--play-overlay" in sys.argv:
+        from play_runtime.poe2_monster_debug_overlay import main as run_overlay
+        run_overlay()
+        raise SystemExit(0)
     raise SystemExit(main())
