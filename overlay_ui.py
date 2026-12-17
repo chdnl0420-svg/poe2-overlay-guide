@@ -54,6 +54,7 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
+from play_runtime import guide_control
 from minimap_stitcher import (
     MinimapStitcher,
     default_stitched_map_dir,
@@ -779,6 +780,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.auto_update_enabled: bool = bool(self.user_state.get("auto_update_enabled", True))
         self._update_downloading: bool = False
         self._update_auto_silent: bool = False
+        self._mcp_update_requested = False
 
         self._last_clipboard_text: str = ""
         self._last_clipboard_seq: int = 0
@@ -1944,16 +1946,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         mc.setContentsMargins(16, 14, 16, 14)
         mc.setSpacing(10)
 
-        lbl_mc_title = QtWidgets.QLabel("🔌 Antigravity MCP 연동 (poe2-guide)")
+        lbl_mc_title = QtWidgets.QLabel("🔌 Codex · Antigravity MCP 연동 (poe2-guide)")
         lbl_mc_title.setProperty("class", "SectionTitle")
         mc.addWidget(lbl_mc_title)
 
         self.lbl_mcp_status = QtWidgets.QLabel("등록 상태 확인 중...")
         self.lbl_mcp_status.setWordWrap(True)
         mc.addWidget(self.lbl_mcp_status)
+        self.lbl_codex_status = QtWidgets.QLabel()
+        self.lbl_codex_status.setWordWrap(True)
+        mc.addWidget(self.lbl_codex_status)
 
         lbl_mc_desc = QtWidgets.QLabel(
-            "등록하면 Antigravity 에이전트가 현재 POE2 지역·레벨·패시브·아이템 시세를 직접 조회하고 게임 상단에 튜토리얼 배너를 띄울 수 있습니다."
+            "연결된 에이전트에서 가이드 업데이트, Gemini 실행·정지, 현재 게임 화면과 최근 전투 기록 조회를 요청할 수 있습니다."
         )
         lbl_mc_desc.setWordWrap(True)
         lbl_mc_desc.setProperty("class", "Muted")
@@ -2249,6 +2254,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_mcp_status.setStyleSheet("color: #E0B05C; font-weight: bold;")
             self.lbl_dash_mcp_pill.setText("● Antigravity MCP 미등록")
             self.lbl_dash_mcp_pill.setObjectName("GoldPill")
+        self.lbl_codex_status.setText("Codex MCP 등록됨" if mcp_server.codex_registered() else "Codex MCP 미등록")
         self.lbl_dash_mcp_pill.style().unpolish(self.lbl_dash_mcp_pill)
         self.lbl_dash_mcp_pill.style().polish(self.lbl_dash_mcp_pill)
 
@@ -2263,7 +2269,32 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_mcp_status.setText(f"⚠ MCP 등록 오류: {exc}")
             self.lbl_mcp_status.setStyleSheet("color: #F87171; font-weight: bold;")
 
+    def _handle_play_command(self, action):
+        if self._quitting:
+            return {"error": "가이드를 종료하는 중입니다."}
+        session = self.play_chat.session
+        active = bool(session and session.is_alive())
+        if action == "start_gemini_play":
+            if active:
+                return {"state": "active"}
+            self.play_chat.start_session()
+            if not self.play_chat.session or not self.play_chat.session.is_alive():
+                return {"error": "Gemini를 시작하지 못했습니다. 게임 창과 API 키를 확인하세요."}
+            return {"state": "starting"}
+        if action == "stop_gemini_play":
+            self.play_chat.send("정지")
+            return {"state": "stopping" if active else "stopped"}
+        if action == "update_guide":
+            if self._update_downloading:
+                return {"state": "downloading"}
+            self._mcp_update_requested = True
+            if self.btn_check_update.isEnabled():
+                self._start_update_check(silent=False)
+            return {"state": "checking"}
+        return {"error": "지원하지 않는 명령입니다."}
+
     def _poll_mcp_commands(self) -> None:
+        guide_control.dispatch(self._mcp_cmd_path.parent, self._handle_play_command)
         if not self._mcp_cmd_path.is_file():
             return
         try:
@@ -2313,6 +2344,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _on_update_check_ready(self, info: Any, silent: bool) -> None:
         self.btn_check_update.setEnabled(True)
         self._latest_update_info = info
+        requested = self._mcp_update_requested and not silent
+        if not silent:
+            self._mcp_update_requested = False
         if getattr(info, "has_update", False):
             self.lbl_upd_status.setText(
                 f"🎉 새 버전 v{info.latest_version} 출시! (현재 v{info.current_version})\n{info.release_notes[:160]}"
@@ -2324,7 +2358,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_dash_update_pill.style().unpolish(self.lbl_dash_update_pill)
             self.lbl_dash_update_pill.style().polish(self.lbl_dash_update_pill)
 
-            if self.auto_update_enabled and info.download_url and not self._update_downloading:
+            if (self.auto_update_enabled or requested) and info.download_url and not self._update_downloading:
                 notice = f"새 버전 v{info.latest_version} 자동 다운로드 및 업데이트를 시작합니다..."
                 self.lbl_upd_status.setText(f"⏳ {notice}")
                 self.lbl_dash_update_pill.setText(f"● v{info.latest_version} 자동 업데이트 중...")

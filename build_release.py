@@ -79,7 +79,7 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "--name",
         "Poe2GuideOverlay",
     ]
-    for name in ("game_worker.ps1", "poe2_label_features.npz", "checkpoint_button.png",
+    for name in ("game_worker.ps1", "poe2_label_features.npz", "skill_features.npz", "checkpoint_button.png",
                  "poe2_play_lessons.txt", "reflex_tuning.json"):
         cmd.extend(["--add-data", f"{ROOT / 'play_runtime' / name}{sep}play_runtime"])
     if APP_ICON_ICO.exists():

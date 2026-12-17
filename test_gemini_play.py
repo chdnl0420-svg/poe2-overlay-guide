@@ -735,3 +735,158 @@ def test_dead_frames_do_not_count_again_before_living_hud(tmp_path, monkeypatch)
     bot.main()
     assert bot.read_json_safe(bot.STATUS_FILE)["deaths"] == 1
     bot.diagnose_and_tune_on_death.assert_not_called()
+
+
+def test_target_status_effect_icon_is_not_a_portal():
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    image = np.zeros((576, 960, 3), np.uint8)
+    cv2.rectangle(image, (459, 64), (467, 74), (0, 108, 220), -1)
+    cv2.rectangle(image, (550, 280), (558, 290), (0, 108, 220), -1)
+    assert bot.detect_zone_portal_exits_bgr(image) == [(554, 285)]
+    zones = bot.build_interaction_zones_bgr(image)
+    assert zones.forbidden[285, 554]
+    assert not zones.forbidden[190, 385]
+
+
+def test_smooth_aim_does_not_wait_twice_for_slow_mouse_worker(monkeypatch):
+    from play_runtime import poe2_local_reflex_bot as bot
+    elapsed = 0.
+    moves = []
+    waits = []
+    def worker(event, args):
+        nonlocal elapsed
+        elapsed += .04
+        moves.append(args)
+        return {"ok": True}
+    monkeypatch.setattr(bot.time, "perf_counter", lambda: elapsed)
+    monkeypatch.setattr(bot, "_LAST_CURSOR_XY", None)
+    result = bot.smooth_move_cursor(worker, 300, 140, start_xy=(10, 30), settle_fn=waits.append)
+    assert result == (300, 140)
+    assert len(moves) >= 5 and moves[-1] == {"x": 300, "y": 140}
+    assert not waits
+
+
+def test_dense_pack_can_force_distance_before_surrounding():
+    from play_runtime.poe2_local_reflex_bot import _surrounding_enemies
+    def enemies(points):
+        return [dict(kind="hp_bar", aimX=x, aimY=y) for x, y in points]
+    crowd = enemies([(526, 271), (555, 285), (582, 265), (600, 295), (613, 253)])
+    assert len(_surrounding_enemies(crowd, 960, 576)) == 5
+    assert not _surrounding_enemies(crowd[:3], 960, 576)
+    assert not _surrounding_enemies(enemies([(670, 240), (671, 260), (673, 270), (675, 285), (677, 296)]), 960, 576)
+
+
+def test_skill_keys_follow_game_mapping_without_using_system_shortcuts():
+    from play_runtime.skill_bar import bindings
+    config = """[ACTION_KEYS]
+use_bound_skill1=1
+use_bound_skill2=4
+use_bound_skill3=2
+use_bound_skill4=81
+use_bound_skill5=87
+use_bound_skill6=69
+use_bound_skill7=82
+use_bound_skill8=84
+use_bound_skill9=81 2
+use_bound_skill10=87 2
+use_bound_skill11=69 2
+use_bound_skill12=82 2
+use_bound_skill13=84 2
+use_dodge_roll=32
+[WASD_ACTION_KEYS]
+use_bound_skill5=69
+"""
+    keys = bindings(config)
+    assert [keys[i] for i in range(1, 14)] == ["LMB", "MMB", "RMB", "Q", "W", "E", "R", "T",
+                                             "Ctrl+Q", "Ctrl+W", "Ctrl+E", "Ctrl+R", "Ctrl+T"]
+    assert bindings(config.replace("skill7=82", "skill7=70"))[7] == "F"
+    assert 7 not in bindings(config.replace("skill7=82", "skill7=27"))
+    assert 7 not in bindings(config.replace("skill7=82", "skill7=91"))
+
+
+def test_skill_policy_follows_icon_not_key_and_obeys_availability():
+    from play_runtime.skill_bar import SkillBar
+    bar = SkillBar()
+    bar.slots = {"RMB": "Ice_Shot", "R": "Escape_Shot", "Q": "Snipers_Mark", "W": "Barrage", "E": "Snipe"}
+    bar.ready = set(bar.slots)
+    assert bar.choose(10, .10, 2, .8, .8, True, True) == "R"
+    bar.slots["T"] = bar.slots.pop("R")
+    bar.ready = set(bar.slots)
+    assert bar.choose(10, .10, 2, .8, .8, True, True) == "T"
+    bar.ready.remove("T")
+    assert bar.choose(10, .10, 2, .8, .8, True, True) == "RMB"
+    bar.ready = {"Q", "E", "RMB", "W"}
+    assert bar.choose(11, .34, 1, .9, .9, True, False) == "Q"
+    bar.used("Q", 11)
+    assert bar.choose(12, .34, 1, .9, .9, True, False) == "W"
+    bar.used("W", 12)
+    assert bar.choose(13, .34, 1, .9, .9, True, False) == "RMB"
+    bar.slots = {"T":"Lightning_Arrow", "Ctrl+Q":"Rain_of_Arrows"}
+    bar.ready = set(bar.slots)
+    assert bar.choose(25, .28, 4, .8, .8, True, False) == "Ctrl+Q"
+    bar.ready.clear()
+    assert bar.choose(26, .28, 2, .9, .9, True, False) is None
+
+
+def test_safely_lowered_hotbar_and_unsupported_keys():
+    from play_runtime import poe2_local_reflex_bot as bot
+    from unittest.mock import Mock
+    worker = Mock(return_value={"ok": True, "mouseX": 1, "mouseY": 2})
+    for key in ("R", "T", "E", "Ctrl+Q", "Ctrl+T", "F"):
+        result = bot.aim_and_fire_target(worker, 260, 220, action=key, jitter_px=0, settle_fn=lambda _: None)
+        assert result["ok"]
+        assert worker.call_args.args[1]["keys"] == key
+    for key in ("Esc", "Alt+F4", "Win+R", "Tab", "Enter"):
+        assert not bot.aim_and_fire_target(worker, 260, 220, action=key)["ok"]
+
+
+def test_worker_supports_configured_skills_and_always_releases_alt_bar():
+    from play_runtime.state import ASSETS
+    source = (ASSETS / "game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "use_bound_skill" in source and "capture_secondary" in source
+    assert "finally" in source.split("'capture_secondary' {", 1)[1].split("'mouse_move' {", 1)[0]
+    assert "INVALID_KEY" in source and "IsGame($GameHwnd, $GamePid)" in source
+
+
+def test_icon_replacement_empty_bar_and_cooldown(tmp_path, monkeypatch):
+    import numpy as np
+    from play_runtime import skill_bar as sb
+
+    rng = np.random.default_rng(14)
+    icons = [rng.integers(0, 255, size=(22, 22, 3), dtype=np.uint8) for _ in range(3)]
+    names = ["Ice_Shot", "Escape_Shot", "Arc"]
+    meta = dict(zip(names, [("얼음 화살", "primary"), ("탈출 사격", "retreat"), ("연쇄 번개", "primary")]))
+    refs = sb.fingerprints(icons)
+    monkeypatch.setattr(sb, "catalog", lambda: (names, meta, refs, np.array([i.mean() for i in icons])))
+    ini = tmp_path / "game.ini"
+    ini.write_text("[ACTION_KEYS]\nuse_bound_skill7=82\nuse_bound_skill8=84\nuse_bound_skill13=84 2\n")
+    im = np.zeros((576, 960, 3), np.uint8)
+    im[541:563, 785:807] = icons[1]
+    bar = sb.SkillBar(ini)
+    bar.scan(im, 1)
+    assert bar.slots == {"R": "Escape_Shot"}
+    im[541:563, 785:807] = icons[0]
+    im[541:563, 812:834] = icons[1]
+    assert not bar.confirm(im, "R")
+    bar.scan(im, 2)
+    assert bar.slots == {"R": "Ice_Shot", "T": "Escape_Shot"}
+    im[541:563, 812:834] = icons[2]
+    assert not bar.confirm(im, "T")
+    bar.scan(im, 3, secondary=True)
+    assert bar.slots["Ctrl+T"] == "Arc"
+    im[541:563, 785:807] = icons[0] // 2
+    im[541:563, 812:834] = 0
+    bar.scan(im, 4)
+    assert "R" not in bar.ready and "T" not in bar.ready
+
+
+def test_gemini_header_shows_recognized_skills(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tab = PlayChat(tmp_path)
+    save(tmp_path, "reflex_bot_status", running=True,
+         skills={"R": {"name":"탈출 사격", "role":"retreat", "ready":True}})
+    tab.refresh()
+    assert "R" in tab.skills.text() and "탈출 사격" in tab.skills.text()
+    tab.close()

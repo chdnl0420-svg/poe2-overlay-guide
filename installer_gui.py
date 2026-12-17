@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -198,6 +199,29 @@ def _copy_zip_member_with_retry(
     kill_cb: Optional[Callable[[], None]] = None,
 ) -> None:
     """Windows exe 핸들 잠금(PermissionError [Errno 13]) 해제를 기다리며 최대 max_retries회 재시도해 안전하게 복사합니다."""
+    if member_dest.name == MCP_EXE_NAME and member_dest.is_file():
+        with tempfile.NamedTemporaryFile(dir=member_dest.parent, delete=False) as staged:
+            replacement = Path(staged.name)
+        previous = replacement.with_suffix(".previous")
+        try:
+            with zf.open(member) as src, replacement.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            try:
+                replacement.replace(member_dest)
+            except PermissionError:
+                member_dest.rename(previous)
+                try:
+                    replacement.rename(member_dest)
+                except OSError:
+                    previous.rename(member_dest)
+                    raise
+                try:
+                    previous.unlink()
+                except PermissionError:
+                    pass
+            return
+        finally:
+            replacement.unlink(missing_ok=True)
     total_attempts = max(1, int(max_retries))
     last_err: Optional[PermissionError] = None
     for attempt in range(1, total_attempts + 1):

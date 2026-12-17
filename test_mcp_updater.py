@@ -79,6 +79,8 @@ class TestMCPServer(unittest.TestCase):
                 "evaluate_item",
                 "lookup_trade_price",
                 "send_tutorial_command",
+                "get_play_status", "get_play_log", "get_play_screenshot",
+                "start_gemini_play", "stop_gemini_play", "check_update", "update_guide",
             },
         )
 
@@ -258,3 +260,84 @@ class TestUpdater(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatch):
+    import time
+    from play_runtime import state
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    server = Poe2GuideMCPServer(base_dir=tmp_path)
+    def call(name, **args):
+        return server.handle_request(dict(id=7, method="tools/call", params=dict(name=name, arguments=args)))["result"]
+    (tmp_path/"reflex_bot_status.json").write_text(json.dumps(dict(running=True, updatedAt=time.time(),
+        currentZone="습지", moves=42, token="secret", apiKey="secret")))
+    (tmp_path/"continuous_stream_status.json").write_text(json.dumps(dict(running=True, live=dict(state="streaming", frames=65))))
+    (tmp_path/"agent.jsonl").write_text('{"event":"hold"}\n{"event":"input"}\n', encoding="utf-8")
+    status = call("get_play_status")
+    assert not status["isError"] and "secret" not in str(status)
+    assert json.loads(status["content"][0]["text"])["moves"] == 42
+    rows = json.loads(call("get_play_log", source="agent", limit=1)["content"][0]["text"])
+    assert rows == [{"event":"input"}]
+    assert call("get_play_log", source="../user_state")["isError"]
+    assert call("get_play_log", limit=50000)["isError"]
+    assert call("get_play_screenshot")["isError"]
+    assert call("start_gemini_play", command="anything")["isError"]
+
+
+def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from play_runtime import guide_control
+    called = []
+    def handle(action):
+        called.append(action)
+        return {"state": "starting"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(guide_control.request, tmp_path, "start_gemini_play")
+        for _ in range(100):
+            guide_control.dispatch(tmp_path, handle)
+            if job.done():
+                break
+            time.sleep(.02)
+        assert job.result()["state"] == "starting"
+    guide_control.dispatch(tmp_path, handle)
+    assert called == ["start_gemini_play"]
+    assert not list(tmp_path.rglob("*.request"))
+    assert not list(tmp_path.rglob("*.reply"))
+
+
+def test_control_does_not_replay_expired_requests_or_accept_an_arbitrary_command(tmp_path):
+    from play_runtime import guide_control
+    import time
+    folder = tmp_path / "mcp_control"
+    folder.mkdir()
+    for name, data in [("old", {"action": "start_gemini_play", "expires": time.time()-10}),
+                       ("bad", {"action": "arbitrary", "expires": time.time()+3})]:
+        (folder / (name + ".request")).write_text(json.dumps(data))
+    called = []
+    guide_control.dispatch(tmp_path, called.append)
+    assert not called and not list(folder.iterdir())
+    with unittest.TestCase().assertRaises(TimeoutError):
+        guide_control.request(tmp_path, "start_gemini_play", timeout=.01)
+    guide_control.dispatch(tmp_path, called.append)
+    assert not called
+
+
+def test_gui_routes_mcp_controls_to_existing_handlers():
+    from overlay_ui import Poe2OverlayWindow
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    state = SimpleNamespace(play_chat=Mock(session=None), _update_downloading=False, _quitting=False,
+                            btn_check_update=Mock(), _start_update_check=Mock())
+    state.play_chat.start_session.side_effect = lambda: setattr(state.play_chat, "session", Mock(is_alive=lambda: True))
+    invoke = lambda name: Poe2OverlayWindow._handle_play_command(state, name)
+    assert invoke("start_gemini_play")["state"] == "starting"
+    assert invoke("start_gemini_play")["state"] == "active"
+    state.play_chat.start_session.assert_called_once()
+    assert invoke("stop_gemini_play")["state"] == "stopping"
+    state.play_chat.send.assert_called_once_with("정지")
+    assert invoke("update_guide")["state"] == "checking"
+    state._start_update_check.assert_called_once_with(silent=False)
+    assert state._mcp_update_requested
+    state._update_downloading = True
+    assert invoke("update_guide")["state"] == "downloading"
+    assert "error" in invoke("anything")

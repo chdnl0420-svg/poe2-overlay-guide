@@ -1,7 +1,7 @@
 """POE2 오버레이 가이드 내장 표준 JSON-RPC 2.0 stdio MCP 서버.
 
 - 외부 패키지 없이 순수 Python 표준 라이브러리만 사용 (PyInstaller 번들 100% 호환)
-- 제공 도구 5종:
+- 기존 가이드 도구와 Gemini 제어·로그·업데이트 도구:
   1. get_build_status
   2. get_passive_plan
   3. evaluate_item
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import json
 import os
@@ -26,7 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from clipboard_eval import ItemClipboardEvaluator
 from log_watcher import PoeLogParser, find_poe2_log_file, match_zone
 from trade_price import TradePriceClient
-from updater import get_app_base_dir, load_version_config
+from updater import get_app_base_dir, load_version_config, check_for_update
+from play_runtime import state, guide_control
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "poe2-guide"
@@ -123,6 +125,24 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 
+PLAY_TOOLS = {
+    "get_play_status": "가이드 버전과 Gemini 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
+    "get_play_log": "최근 이동·전투 또는 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
+    "get_play_screenshot": "현재 실행 중인 자동 진행에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
+    "start_gemini_play": "열린 PoE2Guide에서 Gemini 자동 진행을 시작합니다. 게임 화면 전송과 입력이 시작되며 API 비용이 발생할 수 있습니다.",
+    "stop_gemini_play": "열린 PoE2Guide에서 Gemini 진행과 재실행 시 자동 재개를 중지합니다.",
+    "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
+    "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작되며 진행 중인 Gemini는 자동으로 재개됩니다.",
+}
+for name, description in PLAY_TOOLS.items():
+    properties = {}
+    if name == "get_play_log":
+        properties = {"source": {"type": "string", "enum": ["agent", "session"], "default": "agent"},
+                      "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}
+    TOOL_DEFINITIONS.append(dict(name=name, description=description,
+                                 inputSchema=dict(type="object", properties=properties, additionalProperties=False)))
+
+
 class Poe2GuideMCPServer:
     """POE2 오버레이 가이드용 JSON-RPC 2.0 MCP 서버 구현체."""
 
@@ -162,6 +182,67 @@ class Poe2GuideMCPServer:
             return chunk.decode("utf-8", errors="ignore").splitlines()
         except Exception:
             return []
+
+    def _play_status(self):
+        root = state.ROOT
+        bot = state.read(root / "reflex_bot_status.json")
+        stream_file = root / "continuous_stream_status.json"
+        stream = state.read(stream_file)
+        live = stream.get("live") or {}
+        overlay = state.read(root / "overlay_heartbeat.json")
+        now = time.time()
+        def fresh(ts):
+            return isinstance(ts, (int, float)) and -.1 <= now-ts < 1.25
+        running = bool(stream.get("running") and stream_file.exists() and fresh(stream_file.stat().st_mtime))
+        ready = bool(running and bot.get("running") and fresh(bot.get("updatedAt"))
+                     and overlay.get("running") and fresh(overlay.get("ts")))
+        keys = ("mode", "currentZone", "moves", "attacks", "dodges", "deaths", "lastHpRatio",
+                "lastMpRatio", "detectedMonsters", "stuckCount", "lastAction", "skills", "skillUses", "escapeSkills")
+        result = {k: bot.get(k) for k in keys}
+        result.update(version=load_version_config(self.base_dir)["version"], running=running,
+                      modulesReady=ready, connected=running and live.get("state") == "streaming",
+                      frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file())
+        return result
+
+    def _play_tool(self, name, args):
+        if not isinstance(args, dict) or set(args) - ({"source", "limit"} if name == "get_play_log" else set()):
+            raise ValueError("지원하지 않는 인자입니다.")
+        if name == "get_play_status":
+            return self._play_status()
+        if name == "get_play_log":
+            source, limit = args.get("source", "agent"), args.get("limit", 20)
+            if source not in ("session", "agent") or type(limit) is not int or not 1 <= limit <= 100:
+                raise ValueError("source는 session 또는 agent, limit은 1~100 사이 정수입니다.")
+            events = []
+            for line in self._read_tail_lines(state.ROOT / (source + ".jsonl"), 256*1024):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and "event" in event:
+                    events.append(event)
+            return events[-limit:]
+        if name == "get_play_screenshot":
+            if not self._play_status()["modulesReady"]:
+                raise RuntimeError("게임 화면이 갱신되고 있지 않습니다.")
+            folder = state.ROOT / "reflex_live_frames"
+            frames = [folder / f"frame_{i}.jpg" for i in range(12)]
+            for path in sorted((p for p in frames if p.is_file() and not p.is_symlink()),
+                               key=lambda p: p.stat().st_mtime, reverse=True):
+                info = path.stat()
+                if not 0 <= time.time()-info.st_mtime < 2 or info.st_size > 2_000_000:
+                    continue
+                data = path.read_bytes()
+                if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                    return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(data).decode("ascii")}
+            raise RuntimeError("최근 게임 캡처가 없습니다.")
+        if name == "check_update":
+            cfg = load_version_config(self.base_dir)
+            info = check_for_update(cfg["version"], cfg["github_repo"], installer_asset_name=cfg["installer_asset_name"])
+            if not info.download_url:
+                raise RuntimeError("공식 릴리스 조회에 실패했습니다.")
+            return dict(current=info.current_version, latest=info.latest_version, available=info.has_update)
+        return guide_control.request(self.base_dir, name)
 
     def _find_stage_for_level(self, level: int) -> Dict[str, Any]:
         stages = self._passive_data.get("stages") or []
@@ -360,7 +441,11 @@ class Poe2GuideMCPServer:
             tool_name = params.get("name")
             args = params.get("arguments") or {}
             try:
-                if tool_name == "get_build_status":
+                if tool_name in PLAY_TOOLS:
+                    payload = self._play_tool(tool_name, args)
+                    if tool_name == "get_play_screenshot":
+                        return dict(jsonrpc="2.0", id=req_id, result=dict(content=[payload], isError=False))
+                elif tool_name == "get_build_status":
                     payload = self.tool_get_build_status()
                 elif tool_name == "get_passive_plan":
                     payload = self.tool_get_passive_plan(level=int(args["level"]))
@@ -473,11 +558,22 @@ class Poe2GuideMCPServer:
 
 # ---------- MCP Client Auto-Registration ----------
 
+def codex_registered() -> bool:
+    import tomllib
+    config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        servers = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("mcp_servers", {})
+        entry = servers.get(SERVER_NAME, {})
+        return bool(entry.get("enabled", True) and entry.get("command"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _get_mcp_entry() -> Dict[str, Any]:
     if getattr(sys, "frozen", False):
         return {
-            "command": str(Path(sys.executable).resolve()),
-            "args": ["--mcp-server"],
+            "command": str(Path(sys.executable).resolve().with_name("Poe2GuideMCP.exe")),
+            "args": [],
         }
     return {
         "command": str(Path(sys.executable).resolve()),

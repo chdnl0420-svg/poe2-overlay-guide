@@ -480,14 +480,16 @@ public static class AgComputerUseNative
         string b = (button ?? "left").ToLowerInvariant();
         if (b == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
         else if (b == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
+        else if (b == "x1" || b == "x2") { downFlag = 0x0080; upFlag = 0x0100; }
+        var buttonData = b == "x1" ? 1u : b == "x2" ? 2u : 0u;
         int cnt = clicks <= 1 ? 1 : Math.Min(3, clicks);
         int hold = Math.Max(5, Math.Min(200, holdMs <= 0 ? 10 : holdMs));
         for (int i = 0; i < cnt; i++)
         {
             if (EmergencyStopped) return;
-            SendMouseFlag(downFlag);
+            SendMouseFlag(downFlag, buttonData);
             Thread.Sleep(hold);
-            SendMouseFlag(upFlag);
+            SendMouseFlag(upFlag, buttonData);
             if (i + 1 < cnt) Thread.Sleep(45);
         }
     }
@@ -569,26 +571,56 @@ public static class AgComputerUseNative
         return 0;
     }
 
-    public static bool PressKeys(string combo)
+    public static bool SetSecondaryBar(bool down)
     {
-        if (string.IsNullOrWhiteSpace(combo) || EmergencyStopped) return false;
-
-        string[] parts = combo.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
-        List<ushort> vks = new List<ushort>();
-        foreach (string p in parts)
-        {
-            ushort vk = ResolveKey(p);
-            if (vk == 0) return false;
-            vks.Add(vk);
-        }
-        if (vks.Count == 0) return false;
-        if (vks.Contains(VK_ESCAPE))
-        {
-            Interlocked.Exchange(ref IgnoreEscUntilTicks, DateTime.UtcNow.AddMilliseconds(250).Ticks);
-        }
-        for (int i = 0; i < vks.Count; i++) { SendVk(vks[i], false); Thread.Sleep(10); }
-        for (int i = vks.Count - 1; i >= 0; i--) { SendVk(vks[i], true); Thread.Sleep(10); }
+        if (down && (EmergencyStopped || (GetAsyncKeyState(0x11) & 0x8000) != 0))
+            return false;
+        SendVk(0x11, !down);
         return true;
+    }
+
+    public static bool PressKeys(string combo, int holdMs, long hwnd, uint pid, string dir)
+    {
+        if (string.IsNullOrWhiteSpace(combo) || EmergencyStopped || !IsGame(hwnd, pid))
+            return false;
+        var parts = combo.Split('+');
+        var keys = new List<ushort>();
+        foreach (var part in parts)
+        {
+            var vk = ResolveKey(part);
+            if (vk == 0 || vk == VK_ESCAPE)
+                return false;
+            keys.Add(vk);
+        }
+        var pressed = 0;
+        try
+        {
+            foreach (var vk in keys)
+            {
+                if (EmergencyStopped || !IsGame(hwnd, pid))
+                    return false;
+                SendVk(vk, false);
+                pressed++;
+                Thread.Sleep(10);
+            }
+            var timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < holdMs)
+            {
+                if (EmergencyStopped || !IsGame(hwnd, pid) ||
+                    File.Exists(Path.Combine(dir, "reflex_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "continuous_stream_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "debug_overlay_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "reflex_pause.flag")))
+                    return false;
+                Thread.Sleep(15);
+            }
+            return true;
+        }
+        finally
+        {
+            for (var i = pressed - 1; i >= 0; i--)
+                SendVk(keys[i], true);
+        }
     }
 
     public static bool GetWindowBounds(long hwndVal, string titleContains, out int x, out int y, out int w, out int h)
@@ -730,7 +762,24 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key')
+$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary')
+function Test-SkillBinding([string]$Key) {
+  if ($Key -cin @('1','2','Space')) { return $true }
+  if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
+  $keyName = $Matches[2]
+  $modifier = if ($Matches[1] -eq 'Ctrl') { ' 2' } elseif ($Matches[1] -eq 'Shift') { ' 1' } else { '' }
+  $code = if ($keyName.Length -eq 1) { [int][char]$keyName } else { 111 + [int]$keyName.Substring(1) }
+  $file = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini'
+  if (-not [IO.File]::Exists($file)) { return $false }
+  $lines = [IO.File]::ReadAllLines($file)
+  $section = if ($lines -contains 'last_selected_KBM_input_mode=wasd') { '[WASD_ACTION_KEYS]' } else { '[ACTION_KEYS]' }
+  $active = $false
+  foreach ($line in $lines) {
+    if ($line.StartsWith('[')) { $active = $line -eq $section }
+    if ($active -and $line -match '^use_bound_skill(?:[1-9]|1[0-3])=(.+)$' -and $Matches[1] -eq "$code$modifier") { return $true }
+  }
+  return $false
+}
 function Save-WorkerScreenshot {
   param($p, $shots)
   if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
@@ -818,7 +867,7 @@ function Handle-Action([string]$action, $p) {
     foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
-    if ($action -eq 'press_key' -and [string]$p.keys -notin @('1','2','Q','W','Space')) { throw 'INVALID_KEY' }
+    if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
     if ($action -eq 'click') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
@@ -850,6 +899,16 @@ function Handle-Action([string]$action, $p) {
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }
     }
+    'capture_secondary' {
+      if (-not [AgComputerUseNative]::SetSecondaryBar($true)) { throw 'MODIFIER_BUSY' }
+      try {
+        [Threading.Thread]::Sleep(90)
+        if ([AgComputerUseNative]::EmergencyStopped) { throw 'EMERGENCY_STOPPED' }
+        return Save-WorkerScreenshot $p $shots
+      } finally {
+        $null = [AgComputerUseNative]::SetSecondaryBar($false)
+      }
+    }
     'mouse_move' {
       [AgComputerUseNative]::MouseMove([int]$p.x, [int]$p.y)
       return @{ ok = $true; x = [int]$p.x; y = [int]$p.y }
@@ -867,7 +926,8 @@ function Handle-Action([string]$action, $p) {
     }
     'press_key' {
       $keys = [string]$p.keys
-      $ok = [AgComputerUseNative]::PressKeys($keys)
+      $hold = [Math]::Max(0, [Math]::Min(650, [int]$p.holdMs))
+      $ok = [AgComputerUseNative]::PressKeys($keys, $hold, $GameHwnd, $GamePid, $StateDir)
       if (-not $ok) { return @{ ok = $false; error = "지원하지 않는 키 조합입니다: $keys" } }
       return @{ ok = $true; keys = $keys }
     }

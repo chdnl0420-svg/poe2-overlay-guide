@@ -1,0 +1,62 @@
+import json
+import time
+import uuid
+
+from .state import read
+
+
+ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide")
+
+
+def _write(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def request(root, action, timeout=4.0):
+    if action not in ACTIONS:
+        raise ValueError("지원하지 않는 명령입니다.")
+    folder = root / "mcp_control"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (str(time.time_ns()) + "-" + uuid.uuid4().hex + ".request")
+    reply = path.with_suffix(".reply")
+    deadline = time.monotonic() + timeout
+    _write(path, dict(action=action, expires=time.time()+timeout))
+    try:
+        while time.monotonic() < deadline:
+            result = read(reply)
+            if result:
+                if "error" in result:
+                    raise RuntimeError(result["error"])
+                return result
+            time.sleep(.05)
+        raise TimeoutError("가이드의 응답을 확인하지 못했습니다. 실행 상태를 확인하세요.")
+    finally:
+        path.unlink(missing_ok=True)
+        reply.unlink(missing_ok=True)
+
+
+def dispatch(root, handle):
+    folder = root / "mcp_control"
+    if not folder.is_dir():
+        return
+    for path in sorted(folder.glob("*.request")):
+        data = read(path)
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        expires = data.get("expires")
+        if (data.get("action") not in ACTIONS or not isinstance(expires, (int, float))
+                or not 0 < expires-time.time() <= 4):
+            continue
+        try:
+            result = handle(data["action"])
+        except Exception as exc:
+            result = {"error": type(exc).__name__}
+        if time.time() < expires:
+            try:
+                _write(path.with_suffix(".reply"), result)
+            except OSError:
+                continue

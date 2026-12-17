@@ -1,0 +1,188 @@
+from functools import lru_cache
+from pathlib import Path
+import math
+import re
+
+import cv2
+import numpy as np
+
+
+CONFIG = Path.home() / "Documents/My Games/Path of Exile 2/poe2_production_Config.ini"
+MOUSE = {"LMB": "left", "MMB": "middle", "RMB": "right", "X1": "x1", "X2": "x2"}
+CENTERS = ((770, 518), (796, 518), (823, 518), (717, 552), (743, 552), (769, 552), (796, 552), (823, 552))
+INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 1.6, "deploy": 3., "primary": .12, "channel": 2., "travel": 3.}
+
+
+def valid_key(key):
+    return key in MOUSE or bool(re.fullmatch(r"(?:Ctrl\+|Shift\+)?(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))", key))
+
+
+def bindings(text):
+    section = "WASD_ACTION_KEYS" if "last_selected_KBM_input_mode=wasd" in text else "ACTION_KEYS"
+    keys = {}
+    active = False
+    for line in text.splitlines():
+        if line.startswith("["):
+            active = line.strip() == "[" + section + "]"
+        if not active:
+            continue
+        m = re.fullmatch(r"use_bound_skill([1-9]|1[0-3])=(\d+)(?: (\d+))?", line.strip())
+        if not m:
+            continue
+        slot, code, mod = int(m[1]), int(m[2]), int(m[3] or 0)
+        key = {1: "LMB", 2: "RMB", 4: "MMB", 5: "X1", 6: "X2"}.get(code)
+        if not key:
+            if 65 <= code <= 90 or 48 <= code <= 57:
+                key = chr(code)
+            elif 112 <= code <= 123:
+                key = "F" + str(code-111)
+            else:
+                continue
+        if mod not in (0, 1, 2) or (slot >= 9 and mod != 2):
+            continue
+        key = {0: "", 1: "Shift+", 2: "Ctrl+"}[mod] + key
+        if valid_key(key):
+            keys[slot] = key
+    return keys
+
+
+@lru_cache(maxsize=1)
+def projection():
+    return np.random.default_rng(42).standard_normal((12*12*3, 768), dtype=np.float32)
+
+
+def fingerprints(patches):
+    m = np.float32([cv2.resize(p, (12, 12), interpolation=cv2.INTER_AREA) for p in patches])
+    m -= m.mean(axis=(1, 2), keepdims=True)
+    m = m.reshape(len(patches), -1)
+    return np.packbits(cv2.gemm(m, projection(), 1, None, 0) > 0, axis=1)
+
+
+@lru_cache(maxsize=1)
+def catalog():
+    with np.load(Path(__file__).with_name("skill_features.npz"), allow_pickle=False) as data:
+        names = data["name"].tolist()
+        meta = dict(zip(names, zip(data["label"].tolist(), data["role"].tolist())))
+        return names, meta, data["bits"], data["mean"]
+
+
+def identify(frame, slot):
+    h, w = frame.shape[:2]
+    bx, by = CENTERS[slot-1 if slot < 9 else slot-6]
+    scale = h/576
+    x, y = round(w-(960-bx)*scale), round(by*scale)
+    size = round(22*scale)
+    if size < 12 or min(x, y, w-x, h-y) < size//2+3:
+        return None
+    core = frame[y-size//3:y+size//3, x-size//3:x+size//3]
+    if core.std() < 13 or core.max() < 85:
+        return None
+    crops = []
+    for n in (size-1, size, size+1):
+        left, top = round(x-n/2), round(y-n/2)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
+    names, _, templates, means = catalog()
+    dist, idx = cv2.batchDistance(fingerprints(crops), templates, cv2.CV_32S,
+                                  normType=cv2.NORM_HAMMING, K=2)
+    i = int(dist[:, 0].argmin())
+    best = int(idx[i, 0])
+    if dist[i, 0] > 148 or dist[idx != best].min()-dist[i, 0] < 18:
+        return None
+    if crops[i].mean() < means[best]*.73:
+        return None
+    return names[best]
+
+
+class SkillBar:
+    def __init__(self, config=CONFIG):
+        self.config = config
+        self.keys = {}
+        self.slots = {}
+        self.ready = set()
+        self.until = {}
+        self.stamp = None
+        self.last_scan = self.last_secondary = -math.inf
+        self.follow_up = 0.
+        self.meta = catalog()[1]
+
+    def reload_keys(self):
+        try:
+            stamp = self.config.stat().st_mtime_ns
+            if stamp == self.stamp:
+                return
+            keys = bindings(self.config.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            stamp, keys = None, {}
+        self.stamp, self.keys = stamp, keys
+        self.ready.clear()
+        self.slots.clear()
+        self.last_scan = self.last_secondary = -math.inf
+
+    def scan(self, image, now, secondary=False):
+        if not secondary:
+            self.reload_keys()
+            if now-self.last_scan < .25:
+                return
+            self.last_scan = now
+        else:
+            self.last_secondary = now
+        for slot, key in self.keys.items():
+            if (slot >= 9) != secondary:
+                continue
+            name = identify(image, slot)
+            if name:
+                self.slots[key] = name
+                self.ready.add(key)
+            else:
+                self.ready.discard(key)
+                self.slots.pop(key, None)
+
+    def confirm(self, image, key):
+        self.reload_keys()
+        slot = next((n for n,k in self.keys.items() if k == key), None)
+        if slot is None or key not in self.ready or identify(image, slot) != self.slots.get(key):
+            self.ready.discard(key)
+            return False
+        return True
+
+    def status(self):
+        return {k: {"name": self.meta[n][0], "role": self.meta[n][1], "ready": k in self.ready}
+                for k, n in self.slots.items()}
+
+    def role(self, key):
+        return self.meta[self.slots[key]][1] if key in self.slots else None
+
+    def travel(self, now):
+        return next((k for k,v in self.slots.items() if k in self.ready and self.role(k) == "travel"
+                     and now >= self.until.get(v, 0)), None)
+
+    def used(self, key, now):
+        name = self.slots[key]
+        role = self.meta[name][1]
+        self.until[name] = now+INTERVAL[role]
+        if role == "buff":
+            self.follow_up = now+2
+        elif role in ("primary", "area", "channel"):
+            self.follow_up = 0.
+
+    def choose(self, now, distance, enemies, hp, mp, established, can_retreat):
+        available = {}
+        for key, name in self.slots.items():
+            if key in self.ready and now >= self.until.get(name, 0):
+                available.setdefault(self.meta[name][1], key)
+        if can_retreat and "retreat" in available:
+            return available["retreat"]
+        primary = available.get("primary")
+        area = available.get("area")
+        direct = (area if enemies >= 3 else None) or primary or area
+        if not established or distance < .18 or hp < .55 or mp < .27 or self.follow_up > now:
+            return direct
+        if distance >= .22:
+            for role in ("mark", "buff", "deploy"):
+                if role in available and (direct or role == "deploy"):
+                    return available[role]
+        if enemies <= 2 and distance > .28 and hp >= .75 and "channel" in available:
+            return available["channel"]
+        return direct

@@ -28,6 +28,7 @@ from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, class
 from .poe2_quest_goal_matcher import _label_features
 
 from .state import ROOT as BASE_DIR, log_event
+from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
 DEBUG_BOXES_FILE = BASE_DIR / "reflex_debug_boxes.json"
@@ -50,7 +51,6 @@ DEFAULT_TUNING: Dict[str, float] = {
     "mp_flask_threshold": 0.35,
     "w_escape_dist_ratio": 0.17,
     "w_cooldown": 2.2,
-    "q_burst_cooldown": 4.0,
     "orbit_step_deg": 52.0,
     "dodge_hp_drop": 0.15,
     "move_interval_min": 0.28,
@@ -740,13 +740,16 @@ def smooth_move_cursor(
         u = t * t * (3 - 2 * t)
         px = round((1 - u)**2 * sx + 2 * (1 - u) * u * cx + u**2 * tx)
         py = round((1 - u)**2 * sy + 2 * (1 - u) * u * cy + u**2 * ty)
+        sent = time.perf_counter()
         result = worker_fn("mouse_move", {"x": px, "y": py})
         if not result.get("ok") or result.get("emergencyStopped"):
             _LAST_CURSOR_XY = None
             return result
         _LAST_CURSOR_XY = px, py
         if i < steps:
-            settle_fn(total_sec / steps * random.uniform(0.70, 1.30))
+            remaining = total_sec / steps * random.uniform(0.70, 1.30) - (time.perf_counter()-sent)
+            if remaining > 0:
+                settle_fn(remaining)
     return tx, ty
 
 
@@ -773,9 +776,9 @@ def aim_and_fire_target(
     action: str = "rmb",
     jitter_px: int = 4,
     settle_fn: Any = time.sleep,
+    hold_ms: int = 0,
 ) -> Dict[str, Any]:
-    """연속 곡선 이동 + 조준 안정화 후 정확한 좌표로 사격(우클릭 또는 Q/W 키 입력)."""
-    if action not in ("rmb", "Q", "W"):
+    if action != "rmb" and not valid_key(action):
         return {"ok": False, "error": "UNSUPPORTED_ATTACK"}
     ax = int(sx) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
     ay = int(sy) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
@@ -783,9 +786,10 @@ def aim_and_fire_target(
     if isinstance(moved, dict):
         return moved
     settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
-    if action == "rmb":
-        return worker_fn("click", {"x": ax, "y": ay, "button": "right", "holdMs": random.randint(16, 34)})
-    return worker_fn("press_key", {"keys": action})
+    if action == "rmb" or action in MOUSE:
+        button = "right" if action == "rmb" else MOUSE[action]
+        return worker_fn("click", {"x": ax, "y": ay, "button": button, "holdMs": hold_ms or random.randint(16, 34)})
+    return worker_fn("press_key", {"keys": action, "holdMs": hold_ms})
 
 
 def block_stuck_direction(
@@ -936,7 +940,8 @@ def detect_zone_portal_exits_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
             continue
         if (area / float(max(1, bw * bh))) < 0.32:
             continue
-        exits.append((int(x + bw // 2), int(y + bh // 2)))
+        if not _is_in_hud_mask((x+bw//2)/w, (y+bh//2)/h):
+            exits.append((int(x + bw // 2), int(y + bh // 2)))
     return exits
 
 
@@ -2133,7 +2138,7 @@ def diagnose_and_tune_on_death(
         cause = "근접 몬스터 접근/포위"
         tuning["w_escape_dist_ratio"] = min(0.26, round(tuning["w_escape_dist_ratio"] + 0.03, 3))
         tuning["w_cooldown"] = max(1.4, round(tuning["w_cooldown"] - 0.25, 2))
-        changes.append(f"W 탈출 거리 {tuning['w_escape_dist_ratio']}로 확대, 쿨 {tuning['w_cooldown']}s로 단축")
+        changes.append(f"탈출 스킬 거리 {tuning['w_escape_dist_ratio']}로 확대, 쿨 {tuning['w_cooldown']}s로 단축")
     elif recent_stuck >= 2 and history[0]["hp"] > history[-1]["hp"] + 0.1:
         cause = "벽/지형 끼임 중 피격"
         tuning["dodge_hp_drop"] = max(0.09, round(tuning["dodge_hp_drop"] - 0.02, 2))
@@ -2375,7 +2380,26 @@ def can_trigger_dodge(now: float, last_dodge_ts: float, min_cooldown: float = 2.
     return (float(now) - float(last_dodge_ts)) >= float(min_cooldown)
 
 
-def can_trigger_w_escape(
+def clear_retreat(analysis, aim, fresh_hsv=None, fresh_zones=None):
+    h, w = analysis.hsv.shape[:2]
+    center = cx, cy = round(w*.5), round(h*.47)
+    length = math.dist(center, aim)
+    if length < 6:
+        return False
+    point = round(cx+(cx-aim[0])*h*.21/length), round(cy+(cy-aim[1])*h*.21/length)
+    if fresh_zones is not None:
+        return (_clear_segment(center, point, fresh_zones.transit_blocked)
+                and _escape_floor_score(fresh_hsv, fresh_zones, center, point) > 0)
+    nav = analysis.navigation
+    if nav.get("fogTargets"):
+        nav["mapScale"] = .125
+    try:
+        return safe_move_point(analysis, point) and _escape_floor_score(analysis.hsv, analysis.zones, center, point) > 0
+    finally:
+        nav.pop("mapScale", None)
+
+
+def can_trigger_escape(
     target_kind: str,
     dist_ratio: float,
     w_escape_dist_ratio: float,
@@ -2383,7 +2407,6 @@ def can_trigger_w_escape(
     last_w_ts: float,
     w_cooldown: float,
 ) -> bool:
-    """W 탈출은 체력바(hp_bar)가 확인된 몬스터 근접 시에만 발동합니다(모션 박스 금지)."""
     if str(target_kind) != "hp_bar":
         return False
     return float(dist_ratio) < float(w_escape_dist_ratio) and (float(now) - float(last_w_ts)) >= float(w_cooldown)
@@ -2886,14 +2909,14 @@ def game_window_matches(shot: Dict[str, Any]) -> bool:
 _live_slots = cycle(range(12))
 
 
-def capture_game_frame(live=False):
+def capture_game_frame(live=False, secondary=False):
     hwnd = foreground_game_hwnd()
     if not hwnd:
         return {"ok": False, "error": "GAME_NOT_FOREGROUND"}, None, None, "LOADING_SAFE_PAUSE"
     params = {"hwnd": hwnd, "maxWidth": 960, "quality": 90, "inline": False}
     if live:
         params["savePath"] = str(BASE_DIR / "reflex_live_frames" / f"frame_{next(_live_slots)}.jpg")
-    shot = call_worker("screenshot", params)
+    shot = call_worker("capture_secondary", params, timeout=.6) if secondary else call_worker("screenshot", params)
     shot["gameHwnd"] = hwnd
     if not shot.get("ok") or not shot.get("path") or not game_window_matches(shot):
         return shot, None, None, "LOADING_SAFE_PAUSE"
@@ -2963,6 +2986,8 @@ def _surrounding_enemies(boxes, w, h):
               not b.get("misses") and math.dist(center, (b["aimX"], b["aimY"])) < h*.245]
     if len(nearby) < 3:
         return []
+    if len(nearby) >= 5 and sum(math.dist(center, p) < h*.18 for p in nearby) >= 2:
+        return nearby
     angles = sorted(math.atan2(y-center[1], x-center[0]) for x, y in nearby)
     gaps = [b-a for a, b in zip(angles, angles[1:]+[angles[0]+math.tau])]
     return nearby if max(gaps) < math.radians(205) else []
@@ -3003,10 +3028,10 @@ def _verify_escape(analysis, frame, hsv, zones, point, dt):
     return _escape_clearance(observed, center, point, h*0.038) > 0
 
 
-def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis):
+def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
-    attack = action in ("rmb", "Q", "W")
+    attack = action == "rmb" or valid_key(action)
     tool = "auto_attack" if attack else "auto_move"
 
     def guarded_worker(event, params):
@@ -3017,13 +3042,19 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if not tools[tool] or not check_all_modules_ready(tools)[0]:
                 return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
             return call_worker(event, params)
-        check, frame, hsv, pause = capture_game_frame(live="live" in (read_json_safe(STREAM_STATUS_FILE) or {}))
+        secondary = bool(skill_key and skill_key.startswith("Ctrl+"))
+        tools = load_tools_state()
+        if not tools[tool] or not check_all_modules_ready(tools)[0]:
+            return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+        check, frame, hsv, pause = capture_game_frame(live="live" in (read_json_safe(STREAM_STATUS_FILE) or {}), secondary=secondary)
         if not check.get("ok") or check.get("emergencyStopped"):
             return check
         if pause:
             return {"ok": False, "pause": pause}
         if frame.shape != img.shape or not game_window_matches(shot):
             return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
+        if skill_key and not skills.confirm(frame, skill_key):
+            return {"ok": False, "error": "SKILL_CHANGED"}
         latest = quest_tracker.step(frame)
         if latest.get("zoneChanged") or latest.get("currentZone") != goal.get("currentZone"):
             return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
@@ -3038,6 +3069,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if predict_attacks(fresh, analysis.patterns, time.time()-ts, frame.shape[1], frame.shape[0]):
                 return {"ok": False, "error": "PATTERN_CHANGED"}
         if attack:
+            if skill_key and skills.role(skill_key) == "retreat":
+                if not clear_retreat(analysis, aim, hsv, zones):
+                    return {"ok": False, "error": "UNSAFE_RETREAT"}
             if not _current_target_present(img, frame, hsv, zones, box, aim):
                 return {"ok": False, "error": "TARGET_LOST"}
         else:
@@ -3080,13 +3114,16 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if (payload.get("mode") != "COMBAT" or screen_box not in (payload.get("boxes") or [])
                     or (aim_obj.get("x"), aim_obj.get("y")) != (sx, sy)):
                 return {"ok": False, "error": "TARGET_LOST"}
+        if params.get("holdMs", 0) > 150:
+            return call_worker(event, params, timeout=.95)
         return call_worker(event, params)
 
     def settle(delay):
         time.sleep(min(delay, 0.003) if analysis.danger else delay)
 
-    if attack:
-        return aim_and_fire_target(guarded_worker, sx, sy, action=action, jitter_px=0, settle_fn=time.sleep)
+    if attack or skill_key:
+        hold = 550 if skill_key and skills.role(skill_key) == "channel" else 0
+        return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold)
     if action == "Space":
         result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle)
         if isinstance(result, dict):
@@ -3503,12 +3540,13 @@ def main(*, manual_navigation=False) -> None:
     if "--managed" not in sys.argv:
         STOP_FLAG.unlink(missing_ok=True)
     tuning = load_tuning()
+    skills = SkillBar()
     vision = ReflexVision()
     quest = QuestGoalTracker(ocr_interval_sec=0.6, enable_async_ocr=True)
     stats = {
         "running": True, "pid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "mode": "MODULES_NOT_READY_PAUSE", "attacks": 0, "moves": 0, "flasks": 0,
-        "dodges": 0, "strafes": 0, "w_escapes": 0, "q_bursts": 0, "deaths": 0, "unstucks": 0,
+        "dodges": 0, "strafes": 0, "skillUses": {}, "escapeSkills": 0, "deaths": 0, "unstucks": 0,
         "lastAction": "starting", "lastHpRatio": 1.0, "lastMpRatio": 1.0, "lastError": None,
     }
     shutdown_reason = "stopped_by_flag"
@@ -3517,7 +3555,7 @@ def main(*, manual_navigation=False) -> None:
     history = deque(maxlen=12)
     motion_shots = 0
     motion_cooldown = 0.0
-    next_move = last_nav = last_dodge = last_w = last_q = combat_start = 0.0
+    next_move = last_nav = last_dodge = last_escape = 0.0
     shots_since_orbit = 0
     just_strafed = False
     evaded_pattern = None
@@ -3529,14 +3567,14 @@ def main(*, manual_navigation=False) -> None:
     write_json_safe(STATUS_FILE, stats)
 
     def pause(mode, reason):
-        nonlocal combat_start, motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
+        nonlocal motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
         nonlocal evaded_pattern, pending_bar
         pending_bar = None
         vision.reset(keep_route=mode == "MODULES_NOT_READY_PAUSE" and time.monotonic()-last_ready < 1.25)
         evaded_pattern = None
         quest.invalidate_frame()
         motion_shots = shots_since_orbit = 0
-        combat_start = next_move = motion_cooldown = 0.0
+        next_move = motion_cooldown = 0.0
         just_strafed = False
         misbehavior = "WAYPOINT_UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
         if stats["mode"] != mode or stats["lastAction"] != reason:
@@ -3626,7 +3664,7 @@ def main(*, manual_navigation=False) -> None:
                 history.clear()
                 motion_shots = shots_since_orbit = 0
                 just_strafed = False
-                combat_start = next_move = motion_cooldown = last_nav = 0.0
+                next_move = motion_cooldown = last_nav = 0.0
             stats.update(currentZone=zone, goalText=goal_text, misbehavior=None, lastError=None)
             move_due = cfg["auto_move"] and now >= next_move
             if motion_shots >= 2:
@@ -3644,6 +3682,16 @@ def main(*, manual_navigation=False) -> None:
             drop = stats["lastHpRatio"] - hp
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
             boxes = perception.boxes
+            skills.scan(img, now)
+            if (cfg["auto_attack"] and not boxes and perception.danger is None and now-skills.last_secondary >= 12
+                    and any(n >= 9 for n in skills.keys) and game_window_matches(shot)
+                    and check_all_modules_ready(cfg)[0]):
+                skills.last_secondary = now
+                check, alternate, _, paused = capture_game_frame(live=True, secondary=True)
+                if check.get("ok") and not paused and alternate is not None:
+                    skills.scan(alternate, now, secondary=True)
+                continue
+            stats["skills"] = skills.status()
             if pending_bar and now-pending_bar[0] >= .2:
                 log_bar_sample(pending_bar, boxes, now)
                 pending_bar = None
@@ -3692,8 +3740,6 @@ def main(*, manual_navigation=False) -> None:
                         elif step_ready:
                             action, point = "evade_step", candidate
             elif box:
-                if not combat_start:
-                    combat_start = now
                 vision.previous_move = None
                 vision.stuck_count = 0
                 if box["kind"] == "hp_bar":
@@ -3705,20 +3751,22 @@ def main(*, manual_navigation=False) -> None:
                     urgent = drop >= tuning["dodge_hp_drop"] or (not perception.patterns and detect_danger_telegraph_bgr(img))
                     if urgent and safe_move_point(perception, target):
                         action, point = "Space", target
-                if not action and can_trigger_w_escape(box["kind"], dist, tuning["w_escape_dist_ratio"], now, last_w, tuning["w_cooldown"]):
-                    action, point = "W", aim
+                retreat = (cfg["auto_move"] and not action and can_trigger_escape(
+                    box["kind"], dist, tuning["w_escape_dist_ratio"], now, last_escape, tuning["w_cooldown"])
+                    and clear_retreat(perception, aim))
+                choice = skills.choose(now, dist, len(boxes), hp, mp,
+                                       box["kind"] == "hp_bar" and box.get("hits", 0) >= 2, retreat)
+                if not action and skills.role(choice) == "retreat":
+                    action, point = choice, aim
                 if not action and move_due and not just_strafed and (dist < 0.22 or shots_since_orbit >= 2):
                     orbit_angle += math.radians(tuning["orbit_step_deg"])
                     side = round(w*(0.5 + math.cos(orbit_angle)*0.18)), round(h*0.47 + w*math.sin(orbit_angle)*0.18)
                     side = adjust_move_point_avoiding_hazards(*side, perception.hazards, w, h)
                     if safe_move_point(perception, side):
                         action, point = "strafe", side
-                if not action:
-                    burst = box["kind"] == "hp_bar" and (perception.boss or now-combat_start >= 2.2)
-                    action = "Q" if burst and now-last_q >= tuning["q_burst_cooldown"] else "rmb"
-                    point = aim
+                if not action and choice:
+                    action, point = choice, aim
             else:
-                combat_start = 0.0
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
@@ -3758,10 +3806,16 @@ def main(*, manual_navigation=False) -> None:
                     last_sample = now
                 time.sleep(0.015)
                 continue
-            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception)
+            skill_key = action if action in skills.ready else None
+            if action == "evade_step":
+                skill_key = skills.travel(now)
+            skill = skills.slots.get(skill_key)
+            role = skills.role(skill_key)
+            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key)
             result = reply.get("pause") or reply.get("error") or ("accepted" if reply.get("ok") else "rejected")
             log_event("agent", "input", action=action, result=result if str(result).isidentifier() else "error",
                       mode=mode, zone=zone, point=point, hp=round(hp, 3), mp=round(mp, 3),
+                      key=skill_key, skill=skill, role=role,
                       targets=[[t["trackId"], t["kind"], t.get("barPixels")] for t in boxes],
                       target=box.get("trackId") if box else None, surrounding=len(group),
                       dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else None,
@@ -3790,6 +3844,10 @@ def main(*, manual_navigation=False) -> None:
                 write_json_safe(STATUS_FILE, stats)
                 continue
             sent = time.time()
+            if skill:
+                skills.used(skill_key, sent)
+                counts = stats["skillUses"]
+                counts[skill] = counts.get(skill, 0)+1
             if action in ("move", "strafe", "Space", "evade_step"):
                 if danger:
                     evaded_pattern = danger
@@ -3812,16 +3870,13 @@ def main(*, manual_navigation=False) -> None:
                     just_strafed = True
             else:
                 just_strafed = False
-                stats["attacks"] += 1
-                if box and box.get("barPixels") is not None:
-                    pending_bar = (sent, box["trackId"], box["barPixels"])
-                if action == "W":
-                    last_w = sent
-                    stats["w_escapes"] += 1
-                elif action == "Q":
-                    last_q = sent
-                    stats["q_bursts"] += 1
-                else:
+                if role == "retreat":
+                    last_escape = sent
+                    stats["escapeSkills"] += 1
+                elif role not in ("buff", "mark"):
+                    stats["attacks"] += 1
+                    if box and box.get("barPixels") is not None:
+                        pending_bar = (sent, box["trackId"], box["barPixels"])
                     shots_since_orbit += 1
                     if box["kind"] == "motion":
                         motion_shots += 1

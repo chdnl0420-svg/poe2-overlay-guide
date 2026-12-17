@@ -151,3 +151,20 @@ class TestInstallerGUISmoke(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+def test_installer_replaces_busy_mcp_without_killing_the_client(tmp_path, monkeypatch):
+    from installer_gui import _copy_zip_member_with_retry
+    dest = tmp_path / MCP_EXE_NAME
+    dest.write_bytes(b"live server")
+    archive = tmp_path / "test.zip"
+    _create_dummy_payload(archive)
+    original = Path.open
+    def locked(path, mode="r", *args, **kwargs):
+        if path == dest and "w" in mode and path.exists():
+            raise PermissionError("in use")
+        return original(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", locked)
+    with zipfile.ZipFile(archive, "r") as zf:
+        _copy_zip_member_with_retry(zf, zf.getinfo(MCP_EXE_NAME), dest, max_retries=1)
+    assert dest.read_bytes() == b"dummy-mcp-exe"

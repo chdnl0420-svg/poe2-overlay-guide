@@ -62,7 +62,7 @@ class Live(threading.Thread):
 
     def state(self):
         data = read(self.root / "reflex_bot_status.json")
-        return {k: data.get(k) for k in ("mode", "currentZone", "moves", "attacks", "dodges", "deaths", "detectedMonsters", "stuckCount")}
+        return {k: data.get(k) for k in ("mode", "currentZone", "moves", "attacks", "dodges", "deaths", "detectedMonsters", "stuckCount", "skills", "skillUses")}
 
     def frame(self):
         from .poe2_local_reflex_bot import foreground_game_hwnd

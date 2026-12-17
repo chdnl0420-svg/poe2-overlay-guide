@@ -71,6 +71,11 @@ class PlayChat(QtWidgets.QWidget):
         self.metrics.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.metrics.setStyleSheet("color:#a9c4de; padding-bottom:13px; border-bottom:1px solid #233345;")
         layout.addWidget(self.metrics)
+        self.skills = QtWidgets.QLabel()
+        self.skills.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.skills.setWordWrap(True)
+        self.skills.setStyleSheet("color:#a9c4de")
+        layout.addWidget(self.skills)
         self.log = QtWidgets.QTextBrowser()
         self.log.setAccessibleName("게임 진행 대화")
         self.log.setOpenLinks(False)
@@ -235,6 +240,9 @@ class PlayChat(QtWidgets.QWidget):
         zone = state.get("currentZone") or "게임 창 대기"
         self.metrics.setText(f"{zone}    ·    {mode}       이동 {state.get('moves', 0)}     공격 {state.get('attacks', 0)}"
                              f"     회피 {state.get('dodges', 0)}     사망 {state.get('deaths', 0)}")
+        slots = state.get("skills") or {}
+        self.skills.setText("   ·   ".join(f"{k}  {slot['name']}" for k, slot in slots.items() if slot.get("name")))
+        self.skills.setVisible(bool(self.skills.text() and state["running"]))
         if active and state["online"]:
             if self.last and self.last != zone:
                 self.say("진행 도우미", zone + "에 진입했습니다.")

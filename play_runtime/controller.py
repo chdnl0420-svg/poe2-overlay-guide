@@ -216,7 +216,7 @@ class Session(threading.Thread):
             if self.worker.poll() is not None or not psutil.pid_exists(pid):
                 self.notice("게임 또는 워커가 종료됐습니다.")
                 return False
-            status = bot.call_worker("status", timeout=.22)
+            status = bot.call_worker("status", timeout=.85)
             if status.get("emergencyStopped"):
                 self.keep_resume = False
                 self.resume_file.unlink(missing_ok=True)
