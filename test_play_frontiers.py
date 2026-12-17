@@ -469,3 +469,50 @@ def test_full_shield_needs_long_even_red_tinted_rows_above_dark_ground():
     assert not bot.detect_monsters_bgr(f)
     f[383:386,535:550]=(89,92,137)
     assert not bot.detect_monsters_bgr(f)
+
+
+def test_explore_point_prefers_open_direct_heading_over_backward_route_loop():
+    from types import SimpleNamespace
+    import cv2
+    v = bot.ReflexVision()
+    try:
+        v.confirmed = True
+        origin = (480, 271)
+        walls = np.zeros((576, 960), np.uint8)
+        # Small U-cup right below player that makes 2px-grid frontier_route loop NORTH first,
+        # while the open corridor SOUTH-WEST toward frontier (405, 393) is completely clear on movementGrid.
+        cv2.line(walls, (472, 278), (488, 278), 255, 2)
+        cv2.line(walls, (472, 266), (472, 278), 255, 2)
+        cv2.line(walls, (488, 266), (488, 278), 255, 2)
+        grid = np.zeros((144, 240), np.uint8)
+        nav = dict(
+            originImg=origin,
+            frontierImg=(405, 393),
+            mapScale=0.125,
+            moveImg=(460, 320),
+            goalKind="corridor",
+            zone="모래에 휩쓸린 습지",
+            renderInfo=dict(
+                roiRect=(0, 0, 960, 576),
+                usedTabRidge=True,
+                wallGrid=grid,
+                movementGrid=grid,
+                wallMaskRoi=walls,
+            ),
+        )
+        route = bot.frontier_route(nav)
+        assert route and route[1][1] < origin[1], f"expected backward north detour in route, got {route[:3]}"
+        zero = np.zeros((576, 960), np.uint8)
+        zones = SimpleNamespace(forbidden=zero.copy(), waypoint_mask=zero.copy(), transit_blocked=zero.copy(), forest_checkpoint=None)
+        analysis = SimpleNamespace(
+            hsv=np.full((576, 960, 3), 120, np.uint8),
+            zones=zones,
+            navigation=nav,
+            hazards=[],
+            patterns=[],
+            boxes=[],
+        )
+        point = v.explore_point(analysis, 10.0)
+        assert point is not None and point[1] > origin[1], f"should step SOUTH toward frontier, not reverse NORTH: {point}"
+    finally:
+        v.close()

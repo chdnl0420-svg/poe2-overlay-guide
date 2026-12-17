@@ -3527,9 +3527,17 @@ class ReflexVision:
                     self.skipped_frontier,self.skip_until=target,now+15
                     self.frontier,self.confirmed=None,False
                     return point
+            target_heading = _nearest_explore_dir_idx(target[0]-cx,target[1]-cy)
             heading = _nearest_explore_dir_idx(guide[0]-cx,guide[1]-cy)
+            guide_backward = (guide[0]-cx)*(target[0]-cx) + (guide[1]-cy)*(target[1]-cy) <= 0
+            if guide_backward and not self.stuck_count:
+                direct = self.detour(analysis, now, heading=target_heading)
+                if direct:
+                    return direct
             ahead = self.detour(analysis, now, heading=heading)
             if ahead:
+                if guide_backward and not self.stuck_count and point is not None and (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) > 0:
+                    return point
                 return ahead
             if point is None or (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) <= 0:
                 return None
