@@ -839,3 +839,35 @@ def test_move_picks_clear_ground_beside_a_label_without_crossing_an_obstacle():
     assert b.clear_move_target(f,a,target)==target
     a.zones.transit_blocked.fill(255)
     assert b.clear_move_target(f,a,(509,315)) is None
+
+
+def test_chat_hud_region_excluded_from_drop_labels():
+    assert computer.is_in_chat_hud_box((241, 399, 113, 13), 960, 576) is True
+    assert computer.is_in_chat_hud_box((199, 411, 112, 13), 960, 576) is True
+    assert computer.is_in_chat_hud_box((462, 307, 97, 17), 960, 576) is False
+    assert computer.is_in_chat_hud_box((520, 410, 90, 14), 960, 576) is False
+
+
+def test_send_click_retries_once_when_label_settles_after_move_blur(tmp_path, monkeypatch):
+    from play_runtime import state
+    import ui_header_detector
+    from unittest.mock import Mock
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setattr(ui_header_detector, "detect_ui_headers", lambda f: ui_header_detector.UiHeaderState())
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.stop.wait = lambda t: False
+    app.ready = lambda: True
+    app.safe_field = lambda f: f is not None
+    app.gear_reference = np.zeros((576, 960, 3), np.uint8)
+    app.read_bag = Mock(return_value=app.gear_reference.copy())
+    before = drop_test_frame("currency", (210, 190, 140), (30, 30, 20))
+    blurred = np.full_like(before, 40)
+    settled = np.roll(before, -40, axis=1)
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    app.capture = Mock(side_effect=[(shot, blurred), (shot, settled), (shot, settled), (shot, settled), (shot, np.full_like(before, 132))])
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda fn, x, y: fn("click", dict(x=x, y=y)))
+    result = app.send_click(before, (462, 307, 97, 17))
+    assert result["ok"] is True and result["clicked"] is True
+    assert worker.call_count == 1

@@ -1,7 +1,9 @@
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import threading
@@ -13,6 +15,224 @@ from . import poe2_local_reflex_bot as bot
 from .live import Live
 from .poe2_checkpoint import recover
 from .state import ROOT, ASSETS, read, initialize, log_event
+
+
+SAFE_TOWN_KEYWORDS = ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout")
+
+CAMPAIGN_COMBAT_ORDER = (
+    "강둑",
+    "클리어펠",
+    "진흙 토굴",
+    "그렐우드",
+    "붉은 골짜기",
+    "으스스한 덩굴",
+    "영원한 자의 공동묘지",
+    "영묘",
+    "집정관의 무덤",
+    "사냥터",
+    "프레이쏜",
+    "오검 농지",
+    "오검 마을",
+    "저택 성벽",
+    "오검 저택",
+    "바스티리 외곽",
+    "모우둔 채석장",
+    "모우둔 광산",
+    "배신자의 통로",
+    "할라니 관문",
+    "케스",
+    "잊힌 도시",
+    "매장된 신전",
+    "마스토돈 황무지",
+    "뼈 구덩이",
+    "거신의 계곡",
+    "거신의 동굴",
+    "데샤르",
+    "통곡의 길",
+    "데샤르의 첨탑",
+    "드레드노트 선봉대",
+    "드레드노트",
+    "독액 지하실",
+    "정글 유적",
+    "모래에 휩쓸린 습지",
+    "침수된 도시",
+    "혼돈의 사원",
+    "아자크 습지대",
+    "마틀란 수로",
+    "검은 내실",
+)
+
+
+def _is_town_zone(zone: str) -> bool:
+    low = (zone or "").strip().lower()
+    return not low or any(k in low for k in SAFE_TOWN_KEYWORDS)
+
+
+def _load_acts_zones():
+    for base in (ASSETS.parent, Path(__file__).resolve().parent.parent):
+        p = base / "data" / "acts_zones.json"
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8-sig"))
+                return raw.get("zones", []) if isinstance(raw, dict) else []
+            except Exception:
+                pass
+    return []
+
+
+def previous_combat_zone(zone_name: str, zones_data=None) -> str:
+    target = (zone_name or "").strip()
+    if not target:
+        return ""
+    zones = zones_data if zones_data is not None else _load_acts_zones()
+    combat_from_json = [
+        str(z.get("name_ko") or "").strip()
+        for z in zones
+        if isinstance(z, dict) and not z.get("is_town") and str(z.get("name_ko") or "").strip()
+    ]
+    if target in combat_from_json:
+        idx = combat_from_json.index(target)
+        if idx > 0:
+            return combat_from_json[idx - 1]
+    if target in CAMPAIGN_COMBAT_ORDER:
+        idx = CAMPAIGN_COMBAT_ORDER.index(target)
+        if idx > 0:
+            return CAMPAIGN_COMBAT_ORDER[idx - 1]
+    return ""
+
+
+class RestScheduler:
+    def __init__(self, play_range=(50 * 60.0, 60 * 60.0), rest_range=(5 * 60.0, 10 * 60.0), safe_quiet_sec=2.0, rng=None):
+        self.play_range = play_range
+        self.rest_range = rest_range
+        self.safe_quiet_sec = float(safe_quiet_sec)
+        self._rng = rng or random.Random()
+        self.play_elapsed = 0.0
+        self.play_target = self._rng.uniform(*self.play_range)
+        self.resting = False
+        self.rest_end_at = 0.0
+        self.rest_duration = 0.0
+        self.last_tick = None
+        self.last_threat_at = 0.0
+
+    def update(self, now: float, *, mode: str, detected_monsters: int, in_field: bool, threat: bool = False):
+        dt = 0.0 if self.last_tick is None else max(0.0, min(2.0, now - self.last_tick))
+        self.last_tick = now
+        is_combat = (mode in ("COMBAT", "EVADE")) or int(detected_monsters or 0) > 0 or bool(threat)
+        if is_combat:
+            self.last_threat_at = now
+        if self.resting:
+            if now >= self.rest_end_at:
+                self.resting = False
+                self.play_elapsed = 0.0
+                self.play_target = self._rng.uniform(*self.play_range)
+                self.rest_end_at = 0.0
+                return False, ("rest_end", {"nextPlayMinutes": round(self.play_target / 60.0, 1)})
+            if is_combat:
+                return False, None
+            return True, None
+        if in_field:
+            self.play_elapsed += dt
+        if (self.play_elapsed >= self.play_target and not is_combat
+                and mode == "MOVE" and (now - self.last_threat_at) >= self.safe_quiet_sec):
+            self.resting = True
+            self.rest_duration = self._rng.uniform(*self.rest_range)
+            self.rest_end_at = now + self.rest_duration
+            return True, ("rest_start", {
+                "playMinutes": round(self.play_elapsed / 60.0, 1),
+                "restMinutes": round(self.rest_duration / 60.0, 1),
+            })
+        return False, None
+
+    def status(self, now: float):
+        return {
+            "resting": bool(self.resting),
+            "restRemainingSec": max(0, int(round(self.rest_end_at - now))) if self.resting else 0,
+            "nextRestInSec": 0 if self.resting else max(0, int(round(self.play_target - self.play_elapsed))),
+        }
+
+
+class FallbackFarmTracker:
+    def __init__(self, death_threshold=3, death_window_sec=15 * 60.0, map_clear_stall_sec=25.0):
+        self.death_threshold = int(death_threshold)
+        self.death_window_sec = float(death_window_sec)
+        self.map_clear_stall_sec = float(map_clear_stall_sec)
+        self._deaths = {}
+        self.active = False
+        self.origin_zone = ""
+        self.fallback_zone = ""
+        self.instance_resets = 0
+        self.instance_reset_needed = False
+        self.start_level = None
+        self._empty_since = None
+
+    def record_death(self, zone: str, now: float, zones_data=None):
+        if _is_town_zone(zone):
+            return None
+        hist = [ts for ts in self._deaths.get(zone, []) if now - ts <= self.death_window_sec]
+        hist.append(now)
+        self._deaths[zone] = hist
+        if len(hist) >= self.death_threshold and not (self.active and self.origin_zone == zone):
+            prev = previous_combat_zone(zone, zones_data)
+            if prev:
+                self.active = True
+                self.origin_zone = zone
+                self.fallback_zone = prev
+                self.instance_resets = 0
+                self.instance_reset_needed = False
+                self._empty_since = None
+                return ("fallback_farming_start", {
+                    "originZone": zone,
+                    "fallbackZone": prev,
+                    "zoneDeaths": len(hist),
+                })
+        return None
+
+    def update_progress(self, zone: str, now: float, *, mode: str, detected_monsters: int, has_frontier: bool, level=None):
+        if not self.active:
+            return None
+        if level is not None:
+            if self.start_level is None:
+                self.start_level = int(level)
+            elif int(level) > self.start_level:
+                info = {
+                    "reason": "level_up",
+                    "originZone": self.origin_zone,
+                    "fallbackZone": self.fallback_zone,
+                    "instanceResets": self.instance_resets,
+                }
+                self.active = False
+                self.instance_reset_needed = False
+                self._empty_since = None
+                return ("fallback_farming_complete", info)
+        if zone == self.fallback_zone and mode == "MOVE" and int(detected_monsters or 0) == 0 and not has_frontier:
+            if self._empty_since is None:
+                self._empty_since = now
+            elif now - self._empty_since >= self.map_clear_stall_sec:
+                self.instance_reset_needed = True
+        else:
+            self._empty_since = None
+        return None
+
+    def mark_instance_reset(self, zone: str, now: float):
+        self.instance_resets += 1
+        self.instance_reset_needed = False
+        self._empty_since = None
+        return ("map_instance_reset", {
+            "zone": zone,
+            "instanceResets": self.instance_resets,
+            "originZone": self.origin_zone,
+        })
+
+    def status(self, current_zone: str = ""):
+        return {
+            "farmingFallback": bool(self.active),
+            "fallbackZone": self.fallback_zone if self.active else "",
+            "originZone": self.origin_zone if self.active else "",
+            "zoneDeaths": len(self._deaths.get(current_zone, [])),
+            "instanceResets": self.instance_resets,
+            "instanceResetNeeded": bool(self.instance_reset_needed),
+        }
 
 
 def game_target():
@@ -78,6 +298,8 @@ class Session(threading.Thread):
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
         self._stale_panel_hold = bool(self.live.computer.manual)
+        self.rest = RestScheduler()
+        self.farm = FallbackFarmTracker()
         self.children = []
         self.worker = None
         self.last_fault = None
@@ -254,10 +476,41 @@ class Session(threading.Thread):
             missing = watch.check(now, overlay_ok, bot_ok)
             if missing:
                 return self.fault("·".join(missing) + " 상태가 3초 이상 갱신되지 않았습니다.", True)
-            bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(running=True, pid=os.getpid(), supervisorMode="local",
+            zone = str(data.get("currentZone") or "")
+            in_field = bool(not _is_town_zone(zone) and data.get("mode") in ("MOVE", "EVADE", "COMBAT"))
+            rest_hold, rest_evt = self.rest.update(
+                now,
+                mode=str(data.get("mode") or ""),
+                detected_monsters=int(data.get("detectedMonsters") or 0),
+                in_field=in_field,
+                threat=bool(data.get("bossPattern")),
+            )
+            if rest_evt:
+                ev_name, ev_data = rest_evt
+                log_event("session", ev_name, **ev_data)
+                if ev_name == "rest_start":
+                    self.notice(f"{ev_data['playMinutes']}분 플레이 완료 — {ev_data['restMinutes']}분 휴식합니다.")
+                elif ev_name == "rest_end":
+                    self.notice(f"휴식을 마쳤습니다. 사냥을 재개합니다. (다음 휴식 약 {ev_data['nextPlayMinutes']}분 후)")
+            farm_evt = self.farm.update_progress(
+                zone,
+                now,
+                mode=str(data.get("mode") or ""),
+                detected_monsters=int(data.get("detectedMonsters") or 0),
+                has_frontier=bool(data.get("lastAction") != "no_path"),
+            )
+            if farm_evt:
+                log_event("session", farm_evt[0], **farm_evt[1])
+            rest_info = self.rest.status(now)
+            farm_info = self.farm.status(zone)
+            bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
+                running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="streaming" if self.live.connected else "reconnecting",
-                          guard=self.live.computer.busy(),
-                          sessions=self.live.sessions, frames=self.live.frames)))
+                          guard=self.live.computer.busy() or rest_hold,
+                          sessions=self.live.sessions, frames=self.live.frames),
+                **rest_info,
+                **farm_info,
+            ))
             foreground = bot.foreground_game_hwnd() == hwnd
             if not foreground:
                 self.tools(True, False)
@@ -280,6 +533,11 @@ class Session(threading.Thread):
                 self.tools(True, False)
                 continue
             if data.get("deathFrame") and (data.get("deaths", 0) > handled or (awaiting_revive and now >= retry_revive)):
+                if data.get("deaths", 0) > handled:
+                    fb_evt = self.farm.record_death(zone, wall)
+                    if fb_evt:
+                        log_event("session", fb_evt[0], **fb_evt[1])
+                        self.notice(f"{fb_evt[1]['originZone']} 반복 사망({fb_evt[1]['zoneDeaths']}회) 감지 — 직전 사냥터 '{fb_evt[1]['fallbackZone']}' 반복 파밍으로 전환합니다.")
                 self.tools(False, False)
                 if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent]):
                     handled = data["deaths"]
@@ -291,6 +549,9 @@ class Session(threading.Thread):
                 else:
                     self.tools(True, False)
                     self.stop_event.wait(.3)
+                continue
+            if rest_hold:
+                self.tools(True, False)
                 continue
             if self._stale_panel_hold and data.get("mode") in ("MOVE", "EVADE", "COMBAT"):
                 self._clear_stale_panel_hold("resumed_in_field")

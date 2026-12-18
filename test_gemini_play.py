@@ -1040,3 +1040,109 @@ def test_bfs_move_point_recovers_when_center_has_wall_noise_pixels():
     )
     assert res is not None
     assert res[4]["moveImg"] is not None
+
+
+def test_rest_scheduler_random_window_combat_defer_and_resume():
+    import random
+    from play_runtime.controller import RestScheduler
+
+    sched = RestScheduler(rng=random.Random(42))
+    assert 50 * 60 <= sched.play_target <= 60 * 60
+
+    t = 1000.0
+    hold, evt = sched.update(t, mode="MOVE", detected_monsters=0, in_field=True)
+    assert not hold and evt is None
+
+    # Simulate active play up to play_target in 2s ticks
+    steps = int(sched.play_target // 2.0) + 2
+    for _ in range(steps):
+        t += 2.0
+        hold, evt = sched.update(t, mode="COMBAT", detected_monsters=2, in_field=True)
+        # Must NOT start resting while in combat!
+        assert not hold and evt is None
+    assert not sched.resting
+
+    # Combat ends -> wait quiet window (2.0s) -> enters rest for 5..10 min
+    t += 1.0
+    hold, evt = sched.update(t, mode="MOVE", detected_monsters=0, in_field=True)
+    assert not hold and evt is None
+    t += 1.5
+    hold, evt = sched.update(t, mode="MOVE", detected_monsters=0, in_field=True)
+    assert hold is True and evt is not None and evt[0] == "rest_start"
+    assert 5.0 <= evt[1]["restMinutes"] <= 10.0
+    st = sched.status(t)
+    assert st["resting"] is True and 295 <= st["restRemainingSec"] <= 605 and st["nextRestInSec"] == 0
+
+    # If a monster approaches during rest, yield hold temporarily for defense without resetting rest
+    t += 10.0
+    hold_combat, evt_combat = sched.update(t, mode="COMBAT", detected_monsters=1, in_field=True)
+    assert hold_combat is False and evt_combat is None and sched.resting is True
+
+    # After rest duration elapses -> resumes automatically and picks a new 50..60m target
+    t = sched.rest_end_at + 0.5
+    hold, evt = sched.update(t, mode="MOVE", detected_monsters=0, in_field=True)
+    assert hold is False and evt is not None and evt[0] == "rest_end"
+    assert sched.resting is False
+    assert 50 * 60 <= sched.play_target <= 60 * 60
+    st2 = sched.status(t)
+    assert st2["resting"] is False and st2["restRemainingSec"] == 0 and st2["nextRestInSec"] >= 2990
+
+
+def test_mcp_play_status_exposes_rest_fields(tmp_path, monkeypatch):
+    import json
+    from play_runtime import state
+    from mcp_server import Poe2GuideMCPServer
+
+    monkeypatch.setattr(state, "ROOT", tmp_path)
+    (tmp_path / "continuous_stream_status.json").write_text(
+        json.dumps({"running": True, "live": {"state": "streaming", "frames": 10}, "resting": True, "restRemainingSec": 420, "nextRestInSec": 0}),
+        encoding="utf-8",
+    )
+    (tmp_path / "reflex_bot_status.json").write_text(json.dumps({"running": True, "mode": "MOVE"}), encoding="utf-8")
+    (tmp_path / "overlay_heartbeat.json").write_text(json.dumps({"running": True}), encoding="utf-8")
+    srv = Poe2GuideMCPServer()
+    st = srv._play_status()
+    assert st["resting"] is True
+    assert st["restRemainingSec"] == 420
+    assert st["nextRestInSec"] == 0
+
+
+def test_fallback_farm_tracker_triggers_on_repeated_deaths_and_instance_reset():
+    from play_runtime.controller import FallbackFarmTracker, previous_combat_zone
+
+    assert previous_combat_zone("모래에 휩쓸린 습지") == "정글 유적"
+    assert previous_combat_zone("오검 마을") == "오검 농지"
+
+    tracker = FallbackFarmTracker(death_threshold=3, death_window_sec=900.0, map_clear_stall_sec=20.0)
+    assert tracker.record_death("모래에 휩쓸린 습지", 100.0) is None
+    assert tracker.record_death("모래에 휩쓸린 습지", 200.0) is None
+    evt = tracker.record_death("모래에 휩쓸린 습지", 300.0)
+    assert evt is not None and evt[0] == "fallback_farming_start"
+    assert evt[1]["originZone"] == "모래에 휩쓸린 습지"
+    assert evt[1]["fallbackZone"] == "정글 유적"
+    assert tracker.status("모래에 휩쓸린 습지")["farmingFallback"] is True
+
+    # Farming in previous zone until fog/monsters exhausted -> requests instance reset
+    tracker.update_progress("정글 유적", 400.0, mode="MOVE", detected_monsters=0, has_frontier=False)
+    assert tracker.instance_reset_needed is False
+    tracker.update_progress("정글 유적", 425.0, mode="MOVE", detected_monsters=0, has_frontier=False)
+    assert tracker.instance_reset_needed is True
+
+    reset_evt = tracker.mark_instance_reset("정글 유적", 430.0)
+    assert reset_evt[0] == "map_instance_reset"
+    assert tracker.instance_resets == 1
+    assert tracker.instance_reset_needed is False
+
+    # Level-up completes fallback farming and returns to origin zone
+    tracker.start_level = 33
+    done_evt = tracker.update_progress("정글 유적", 500.0, mode="MOVE", detected_monsters=0, has_frontier=True, level=34)
+    assert done_evt is not None and done_evt[0] == "fallback_farming_complete"
+    assert tracker.active is False
+
+
+def test_guide_control_and_worker_support_ctrl_click():
+    from pathlib import Path
+    from play_runtime import guide_control
+    assert "ctrl_click" in guide_control.PANEL_ACTIONS
+    ps1 = Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8")
+    assert "'ctrl_click'" in ps1

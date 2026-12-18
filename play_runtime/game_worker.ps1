@@ -823,7 +823,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit')
+$MUTATING_ACTIONS = @('click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit')
 function Test-SkillBinding([string]$Key) {
   if ($Key -cin @('1','2','Space')) { return $true }
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
@@ -929,7 +929,7 @@ function Handle-Action([string]$action, $p) {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
-    if ($action -in 'click','mouse_curve','stash_deposit') {
+    if ($action -in 'click','ctrl_click','mouse_curve','stash_deposit') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -994,6 +994,12 @@ function Handle-Action([string]$action, $p) {
     'mouse_move' {
       [AgComputerUseNative]::MouseMove([int]$p.x, [int]$p.y)
       return @{ ok = $true; x = [int]$p.x; y = [int]$p.y }
+    }
+    'ctrl_click' {
+      $x = [int]$p.x
+      $y = [int]$p.y
+      [AgComputerUseNative]::MouseMove($x, $y)
+      return @{ ok = [AgComputerUseNative]::Deposit($x, $y, $GameHwnd, $GamePid, $StateDir); x = $x; y = $y }
     }
     'click' {
       $hasPos = ($null -ne $p.x -and $null -ne $p.y)

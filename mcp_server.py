@@ -205,7 +205,16 @@ class Poe2GuideMCPServer:
         result = {k: bot.get(k) for k in keys}
         result.update(version=load_version_config(self.base_dir)["version"], running=running,
                       modulesReady=ready, connected=running and live.get("state") == "streaming",
-                      frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file())
+                      frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file(),
+                      resting=bool(stream.get("resting", False)),
+                      restRemainingSec=int(stream.get("restRemainingSec", 0) or 0),
+                      nextRestInSec=int(stream.get("nextRestInSec", 0) or 0),
+                      farmingFallback=bool(stream.get("farmingFallback", False)),
+                      fallbackZone=str(stream.get("fallbackZone") or ""),
+                      originZone=str(stream.get("originZone") or ""),
+                      zoneDeaths=int(stream.get("zoneDeaths", 0) or 0),
+                      instanceResets=int(stream.get("instanceResets", 0) or 0),
+                      instanceResetNeeded=bool(stream.get("instanceResetNeeded", False)))
         return result
 
     def _play_tool(self, name, args):

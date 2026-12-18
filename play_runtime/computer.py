@@ -103,6 +103,12 @@ def label_bands(patch):
     return bool(min(rows[:2])<23 and min(rows[2:])<23 and (contrast>=18 or rows.min()<8))
 
 
+def is_in_chat_hud_box(box, w, h):
+    x, y, bw, bh = box
+    cx, cy = x + bw * 0.5, y + bh * 0.5
+    return cx < w * 0.39 and cy > h * 0.65
+
+
 def find_labels(frame):
     h,w = frame.shape[:2]
     value = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -139,7 +145,7 @@ def find_labels(frame):
             return False
         text = cv2.cvtColor(frame[y+3:y+bh-3,x+4:x+bw-4],cv2.COLOR_BGR2HSV)
         return cv2.countNonZero(cv2.inRange(text,(0,62,100),(179,255,255))) > bw*.4
-    return [box for box in labels if readable(box)]
+    return [box for box in labels if readable(box) and not is_in_chat_hud_box(box, w, h)]
 
 
 def locate_label(before, after, box):
@@ -344,7 +350,8 @@ class GameComputer:
     def send_click(self, before, box):
         self.until = time.monotonic()+8
         baseline = self.gear_reference
-        if baseline is None or self.refresh_bag:
+        bag_checked = baseline is None or self.refresh_bag
+        if bag_checked:
             _, current = self.capture()
             if not self.safe_field(current) or locate_label(before,current,box) is None:
                 return {"ok":False,"reason":"label_moved_or_ambiguous"}
@@ -352,7 +359,12 @@ class GameComputer:
         if self.manual or self.inventory_opened:
             return {"ok":False,"reason":"bag_not_closed"}
         _, stable = self.capture()
-        box = locate_label(before,stable,box)
+        located = locate_label(before,stable,box)
+        if not located and not bag_checked and not self.stop.wait(0.25):
+            _, stable = self.capture()
+            if self.safe_field(stable):
+                located = locate_label(before,stable,box)
+        box = located
         if not box:
             return {"ok":False,"reason":"label_moved_or_ambiguous"}
         before = stable
@@ -765,6 +777,9 @@ class GameComputer:
         elif action == "close_panel":
             if not panels or "stash" in panels or not close_point(frame,x,y):
                 return {"error":"상단 닫기 버튼을 확인할 수 없습니다."}
+        elif action == "ctrl_click":
+            if not (0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]):
+                return {"error":"좌표 범위를 벗어났습니다."}
         elif action == "filter_click":
             if panels != {"options"}:
                 return {"error":"설정 창을 확인할 수 없습니다."}
@@ -808,6 +823,10 @@ class GameComputer:
         elif action == "passive_hover":
             ok = bot.smooth_move_cursor(guarded,*dest) == dest
             self.hover = (x,y,time.monotonic()) if ok else None
+        elif action == "ctrl_click":
+            ok = bot.smooth_move_cursor(guarded,*dest) == dest and guarded("ctrl_click",{"x":dest[0],"y":dest[1]}).get("ok")
+            if ok:
+                self.hover = None
         else:
             ok = bot.smooth_click(guarded,*dest).get("ok")
             if ok:
