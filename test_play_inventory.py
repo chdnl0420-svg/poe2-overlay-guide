@@ -603,3 +603,28 @@ def test_hood_dialog_requires_camp_and_exact_exit(monkeypatch):
     assert not inv.hood_exit(f,"다른 구역")
     monkeypatch.setattr(inv,"passive_text",lambda _:[dict(text="패시브 반환")])
     assert not inv.hood_exit(f,"모래에 휩쓸린 습지")
+
+def test_camp_dialog_never_reaches_loot_or_movement(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    f=np.full((576,960,3),30,np.uint8)
+    app=c.GameComputer(tmp_path,threading.Event())
+    monkeypatch.setattr(inventory,"in_marsh_camp",lambda _:True)
+    monkeypatch.setattr(c,"find_labels",lambda f:[(443,344,64,13)])
+    assert not app.offer(f,1)
+
+
+def test_refund_safety_closes_only_verified_x(monkeypatch,tmp_path):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},f)
+    monkeypatch.setattr(c,"close_point",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",{}))
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"passive"}))
+    assert not app.close_camp_ui({},f,"모래에 휩쓸린 습지")
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"passive","passive_refund"}))
+    assert app.close_camp_ui({},f,"모래에 휩쓸린 습지")
+    c.bot.call_worker.assert_called_once()

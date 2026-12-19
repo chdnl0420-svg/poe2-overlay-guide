@@ -888,10 +888,12 @@ def test_stash_pair_is_not_a_path_or_drop_target(monkeypatch,tmp_path):
     assert not z.forbidden[325,626]
     monkeypatch.setattr(computer,"find_labels",lambda f:[(378,240,48,12),(398,277,30,12),(275,124,43,12)])
     app=computer.GameComputer(tmp_path,threading.Event())
-    assert list(app.offer(frame,10).values())==[(275,124,43,12)]
+    assert not app.offer(frame,10)
     assert {p["text"] for p in goal._match_local_labels(frame)[1]}>={"길드 보관함","보관함"}
     frame[240:252,378:426]=115
     assert not computer.bot.build_interaction_zones_bgr(frame,zone_name=zone).forbidden[252,429]
+    monkeypatch.setattr(computer,"find_labels",lambda f:[(275,124,43,12)])
+    assert list(app.offer(frame,20).values())==[(275,124,43,12)]
 
 
 def test_stash_title_needs_two_close_buttons_inventory_and_exact_text(monkeypatch):

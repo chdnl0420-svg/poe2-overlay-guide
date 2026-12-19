@@ -293,7 +293,7 @@ def _match_local_labels(img: np.ndarray) -> Tuple[str, List[Dict[str, Any]]]:
         for (cx,cy), name, width in zip(pair, ("길드 보관함","보관함"), (48,30)):
             labels.append(dict(x=cx-width//2, y=cy-6, w=width, h=12, text=name, score=1.0))
     for key, feature in _label_features().items():
-        if key in ("guild","stash","allocate","hood","zarka","primarytab","sparetab","towngate","marshreturn"):
+        if key in ("guild","stash","allocate","hood","zarka","primarytab","sparetab","towngate","marshreturn","dialogexit"):
             continue
         name, _, kind = key.partition("_")
         zone_header = kind == "zone"

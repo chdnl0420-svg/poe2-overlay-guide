@@ -250,6 +250,8 @@ class GameComputer:
         if self.manual or now < self.until or self.stop.is_set() or now < self.next_scan:
             return {}
         self.reset()
+        if inventory.in_marsh_camp(frame) or bot.detect_any_ui_panel_open_bgr(frame):
+            return {}
         boxes = find_labels(frame)
         if not boxes:
             return {}
@@ -1104,6 +1106,30 @@ class GameComputer:
             log_event("session","unexpected_stash_close",panel=title,action="close_button")
         return bool(sent)
 
+    def close_camp_ui(self,shot,frame,zone):
+        from ui_header_detector import detect_ui_headers
+        if self.manual or self.passive_open or self.stop.is_set() or not self.ready():
+            return False
+        def target(f):
+            if f is None:
+                return None
+            if close_point(f,612,32) and detect_ui_headers(f).visible_panels=={"passive","passive_refund"}:
+                return 612,32
+            return inventory.hood_exit(f,zone)
+        point=target(frame)
+        if not point:
+            return False
+        def guarded(name,params):
+            if name=="click" and target(self.capture()[1])!=point:
+                return {"ok":False}
+            if self.manual or not self.ready() or not bot.game_window_matches(shot):
+                return {"ok":False}
+            return bot.call_worker(name,params)
+        ok=bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok")
+        if ok:
+            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "identifier")
+        return bool(ok)
+
     def close_checkpoint(self,shot=None,frame=None):
         if shot is None:
             shot,frame=self.capture()
@@ -1192,6 +1218,8 @@ class GameComputer:
             self.review_until=now+2.5
             if self.ready():
                 shot,frame=self.capture()
+                if frame is not None and self.close_camp_ui(shot,frame,agent.get("currentZone") or read_latest_zone_from_log(find_poe2_log_path())):
+                    return None
                 if frame is not None and not self.close_unplanned_stash(shot,frame) and self.close_checkpoint(shot,frame):
                     log_event("session","checkpoint_map_closed")
             return None
