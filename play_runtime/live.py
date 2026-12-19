@@ -159,7 +159,6 @@ class Live(threading.Thread):
             self.connected = True
             self.sessions += 1
             sock.settimeout(.15)
-            prompt("사냥과 퀘스트는 로컬 도구가 진행합니다. 아이템과 승인된 패시브를 관리하세요. 현재 상태 " + json.dumps(self.state(), ensure_ascii=False))
             next_message = time.monotonic() + 1
             next_frame = 0
             waiting = None

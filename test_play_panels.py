@@ -1271,3 +1271,20 @@ def test_loot_receipt_preserves_before_and_after_stacks_as_bag_only(tmp_path):
     a=cv2.imread(str(tmp_path/receipt["before"]))
     b=cv2.imread(str(tmp_path/receipt["bag"]))
     assert a.shape==b.shape==(135,324,3) and b[5,4,0]>a[5,4,0]+80
+
+def test_gemini_does_not_start_an_audio_reply_before_first_drop(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
+    monkeypatch.setattr(live,"api_key",lambda:"fake")
+    socket=Mock()
+    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
+    app=live.Live(tmp_path,threading.Event(),queue.Queue())
+    app.frame=lambda:"sample"
+    offer=[{"text":"test drop"}]
+    app.computer.inspect=Mock(return_value=offer)
+    socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"goAway":{}})]
+    app.session()
+    sent=[json.loads(c.args[0]) for c in socket.send.call_args_list]
+    prompts=[v["clientContent"]["turns"][0]["parts"] for v in sent if "clientContent" in v]
+    assert prompts==[offer]
+    assert "systemInstruction" in sent[0]["setup"]
