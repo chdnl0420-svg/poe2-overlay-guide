@@ -79,7 +79,7 @@ def boot_offers(level,budget,speed,resistance):
 TOOLS = [
     declaration("computer_store_batch","같은 개인 보관함 탭에 옮길 소지품 deposit ID 1~6개만 묶어서 보내세요.",
                 {"ids":{"type":"ARRAY","items":{"type":"STRING"}}},["ids"]),
-    declaration("resume_stash","사용자가 보관을 요청하면 안전한 필드 또는 열린 개인 보관함에서 보관을 시작합니다. 이후 computer_storage로 항목과 탭을 직접 선택합니다.",{},[]),
+    declaration("resume_stash","사용자가 보관을 요청하면 안전한 필드 또는 열린 개인 보관함에서 보관을 시작합니다. 남은 장비를 모두 개인 창고에 보관하고 사냥 복귀하는 요청이면 store_equipment를 true로 정해 개인 창고 일괄 보관을 실행합니다. 그 외에는 computer_storage로 직접 선택합니다.",{"store_equipment":{"type":"BOOLEAN"}},[]),
     declaration("computer_balance","화폐 탭 및 가방의 실제 화면으로 잔액을 읽고 보고합니다. 불확실한 수량은 미확인입니다.",
                 {"target_id":{"type":"STRING"},"summary":{"type":"STRING"}},["target_id","summary"]),
     declaration("find_boots","카카오 즉시 구입 장화 실매물 검색. 캐릭터 레벨, 엑잘 상한, 최소 이동 속도, 원소 저항 합 하한.",
@@ -272,7 +272,7 @@ class Live(threading.Thread):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
                     if name=="resume_stash":
-                        result=self.computer.start_stash()
+                        result=self.computer.start_stash(args.get("store_equipment",False))
                     elif name=="computer_store_batch":
                         result=self.computer.batch_store(args.get("ids"))
                     elif name=="computer_balance":

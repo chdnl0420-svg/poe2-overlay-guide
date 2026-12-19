@@ -214,6 +214,7 @@ class GameComputer:
         self.collect_all=self.balance_due=False
         self.stash_request_until=0.
         self.requested_stash=False
+        self.organize_equipment=False
         self.depart_attempts=0
         self.candidate=None
         self.reviewed=set()
@@ -699,10 +700,11 @@ class GameComputer:
         if "보관" in message or "정리" in message:
             self.stash_request_until=time.monotonic()+180
 
-    def start_stash(self):
+    def start_stash(self,organize_equipment=False):
         if (time.monotonic()>=self.stash_request_until or self.stop.is_set() or self.storage not in (None,"check_bag")
                 or self.passive_open or self.passive_choice or self.inventory_opened):
             return {"ok":False,"reason":"no_active_stash_request"}
+        self.organize_equipment=organize_equipment is True
         if not self.manual and read(self.root/"reflex_bot_status.json").get("mode")!="UI_OPEN_SAFE_PAUSE":
             self.stash_request_until=0
             self.requested_stash=True
@@ -741,7 +743,6 @@ class GameComputer:
 
     def currency_counts(self):
         from .poe2_quest_goal_matcher import PersistentWinRtOcr
-        from ui_header_detector import detect_ui_headers
         shot,f=self.capture()
         if not shot or f is None or not bot.game_window_matches(shot):
             return {}
@@ -766,8 +767,8 @@ class GameComputer:
                 if raw is None:
                     continue
                 view=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
-                if detect_ui_headers(view).visible_panels!={"inventory","stash"} or not same_gear(self.gear_reference,view):
-                    break
+                if not inventory.balance_view(self.gear_reference,view):
+                    continue
                 h,w=raw.shape[:2]
                 patch=raw[round(h*.035):round(h*.55),:round(w*.52)]
                 pair=inventory.currency_stack(reader.recognize_bgr(patch,upscale=1.4))
@@ -813,6 +814,8 @@ class GameComputer:
             return
         self.in_camp=self.stash_opened=False
         self.depart_attempts=0
+        if not self.requested_stash:
+            self.organize_equipment=False
         self.collect_all=True
         self.balance_due=False
         self.full_tabs.clear()
@@ -836,6 +839,14 @@ class GameComputer:
         if self.requested_stash and action=="check_bag" and len(self.service_cards)==1:
             self.storage_step(key)
             return True
+        if self.collect_all and self.organize_equipment:
+            for token,(op,tab) in self.service_cards.items():
+                if op=="stash_tab" and tab and tab[0]=="창고" and not any(a=="deposit" for a,_ in self.service_cards.values()):
+                    self.storage_step(token)
+                    return True
+            if action=="deposit" and inventory.selected_tab(self.service_image) and inventory.selected_tab(self.service_image)[0]=="창고":
+                self.storage_step(key)
+                return True
         if self.collect_all and len(self.service_cards)==1 and self.balance_due:
             if action=="balance":
                 return bool(self.report_balance(key,"화폐 탭 검증").get("ok"))
@@ -899,6 +910,8 @@ class GameComputer:
         self.storage=None
         self.cleanup_checked=True
         self.begin_storage(needs_equipment_space=True)
+        if not self.requested_stash:
+            self.organize_equipment=False
         if self.requested_stash and self.storage:
             self.requested_stash=False
             self.balance_due=True
@@ -1028,6 +1041,7 @@ class GameComputer:
             if reply.get("state")!="sent":
                 return blocked
             self.stash_opened=False
+            self.organize_equipment=False
             self.storage=None if self.at_camp or town(self.origin) else "return"
             self.inventory_opened=not self.storage
             self.at_camp=False

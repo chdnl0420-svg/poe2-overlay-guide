@@ -1150,3 +1150,29 @@ def test_gemini_cleanup_finishes_report_and_returns_to_hunting(tmp_path):
     app.service_cards={"one":("deposit",(1,0)),"two":("deposit",(2,2))}
     assert not app.continue_cleanup()
     app.report_balance.assert_not_called()
+
+def test_balance_hover_does_not_depend_on_unrelated_header_classification(monkeypatch):
+    f=np.zeros((576,960,3),np.uint8)
+    f[80:100,650:686]=140
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("화폐",70))
+    assert c.inventory.balance_view(f,f)
+    changed=f.copy()
+    changed[80:100,650:686]=0
+    assert not c.inventory.balance_view(f,changed)
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("창고",203))
+    assert not c.inventory.balance_view(f,f)
+
+
+def test_gemini_delegates_equipment_storage_only_in_a_named_private_tab(tmp_path):
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    app.storage="deposit"
+    app.collect_all=app.cleanup_authorized=True
+    app.service_cards={"x":("stash_tab",("창고",203))}
+    app.storage_step=Mock()
+    assert not app.continue_cleanup()
+    app.organize_equipment=True
+    assert app.continue_cleanup()
+    app.storage_step.assert_called_once_with("x")
+    app.service_cards={"y":("stash_tab",("~price 5",215))}
+    assert not app.continue_cleanup()

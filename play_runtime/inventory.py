@@ -214,3 +214,10 @@ def currency_stack(lines):
             if match and int(match[1])>0:
                 found.append((name,int(match[1])))
     return found[0] if len(found)==1 else None
+
+def balance_view(reference,frame):
+    from .panels import same_gear
+    if not same_gear(reference,frame):
+        return False
+    tab=selected_tab(frame)
+    return bool(tab and tab[0]=="화폐")
