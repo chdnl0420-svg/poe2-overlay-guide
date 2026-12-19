@@ -393,6 +393,27 @@ def build_overlay_ignore_mask(
     return mask
 
 
+def body_extent(image,cx,top,width,limit):
+    """Estimate the first continuous foreground below a health bar."""
+    radius=width//2
+    fallback=min(limit,max(8,width//2))
+    if cx<radius or cx+radius>image.shape[1]:
+        return fallback
+    patch=image[top:top+limit,cx-radius:cx+radius]
+    if len(patch)<fallback:
+        return max(1,len(patch))
+    band=max(2,width//6)
+    left=patch[:,:band].mean(axis=1)
+    right=patch[:,-band:].mean(axis=1)
+    body=patch[:,radius-band:radius+band].mean(axis=1)
+    contrast=np.minimum(np.abs(body-left).max(axis=1),np.abs(body-right).max(axis=1))
+    mask=(contrast>=18).astype(np.uint8)[:,None]
+    mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((band,1),np.uint8))
+    spans=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]
+    ends=[y+h for _,y,_,h in map(cv2.boundingRect,spans) if y<=band and h>=band]
+    return min(limit,max(band*2,max(ends,default=fallback)))
+
+
 def detect_monsters_with_boxes_bgr(
     img_bgr: np.ndarray,
     ignore_mask: Optional[np.ndarray] = None,
@@ -528,6 +549,7 @@ def detect_monsters_with_boxes_bgr(
             box_h = max(36, int(h * 0.19))
             bx = max(0, min(w - box_w, tx - box_w // 2))
             by = y + bh + max(2, int(h * 0.008))
+            box_h=body_extent(img_bgr,tx,by,box_w,box_h)
             ty = by + int(box_h * 0.55)
             if _is_in_hud_mask(tx / w, ty / h):
                 continue
@@ -2851,6 +2873,10 @@ def sample_aim_point_in_box(box: Dict[str, Any]) -> Tuple[int, int]:
 
     rx = bw * 0.28
     ry = bh * 0.28
+    if box.get("kind")=="hp_bar":
+        rx=min(rx,bh*.22)
+        cy=by+min(bh*.5,bw*.55)
+        ry=min(ry,(cy-by)*.42)
     min_x = max(bx + 1.0, cx - rx)
     max_x = min(bx + bw - 1.0, cx + rx)
     min_y = max(by + 1.0, cy - ry)

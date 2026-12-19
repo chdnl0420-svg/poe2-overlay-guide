@@ -777,3 +777,13 @@ def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatc
     assert atlas.assisted and atlas.path[-1]==req["points"][1]
     atlas.plan(4,bot._trace_grid_path,"local")
     assert not atlas.assisted
+
+def test_hp_box_height_follows_body_and_ignores_lower_background():
+    img=np.full((180,160,3),130,np.uint8)
+    img[30:51,70:91]=30
+    img[79:110,:]=45
+    assert 18<=bot.body_extent(img,80,30,52,109)<=30
+    img[30:110,70:91]=30
+    img[79:110,:70]=130
+    img[79:110,91:]=130
+    assert bot.body_extent(img,80,30,52,109)>=75
