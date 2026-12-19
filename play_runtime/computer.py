@@ -709,7 +709,7 @@ class GameComputer:
             if not self.keep_cells or point not in self.keep_cells:
                 return False
         elif len(self.service_cards)!=1 or action not in ("town_portal","enter_portal","camp_approach",
-                "identify","leave_identifier","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
+                "identify","leave_identifier","leave_vendor","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
                 "close_bag","camp_depart","return"):
             return False
         self.storage_step(key)
@@ -765,13 +765,17 @@ class GameComputer:
             return blocked
         panels = detect_ui_headers(frame).visible_panels
         zone = read_latest_zone_from_log(find_poe2_log_path())
-        if action=="leave_identifier" and self.storage in ("check_bag","open_vendor","open_stash"):
-            if panels or not point or inventory.hood_exit(frame,zone)!=point:
+        if action in ("leave_identifier","leave_vendor") and self.storage in ("check_bag","open_vendor","open_stash"):
+            locate=inventory.vendor_exit if action=="leave_vendor" else inventory.hood_exit
+            def matches(f):
+                found=locate(f,zone)
+                return found and math.dist(found,point)<=2
+            if panels or not point or not matches(frame):
                 return blocked
             def guarded(name,params):
                 if not self.ready() or self.manual or not bot.game_window_matches(shot):
                     return {"ok":False}
-                if name=="click" and inventory.hood_exit(self.capture()[1],zone)!=point:
+                if name=="click" and not matches(self.capture()[1]):
                     return {"ok":False}
                 return bot.call_worker(name,params)
             return {"ok":bool(bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok"))}
@@ -897,6 +901,16 @@ class GameComputer:
         if now < self.next_service or self.manual:
             return None
         self.next_service = now+12
+        panels=detect_ui_headers(frame).visible_panels
+        if not panels and self.storage in ("check_bag","open_vendor","open_stash"):
+            for action,locate in (("leave_vendor",inventory.vendor_exit),("leave_identifier",inventory.hood_exit)):
+                point=locate(frame,zone)
+                if point:
+                    key=uuid.uuid4().hex[:8]
+                    self.service_cards={key:(action,point)}
+                    self.service_image=frame.copy()
+                    self.next_service=now+3
+                    return [{"text":f"NPC 대화에서 떠나기만 선택하세요. computer_storage {key} {action}"}]
         check_timeout=self.storage=="check_bag" and self.failures>=3
         portal_timeout=self.storage in ("town_portal","enter_portal","return","returning","camp_depart","camp_approach","open_stash") and self.failures>=5
         if ((check_timeout or portal_timeout) and not self.inventory_opened and not self.passive_trip
@@ -929,7 +943,6 @@ class GameComputer:
             reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
             self.block_storage(reason)
             return None
-        panels=detect_ui_headers(frame).visible_panels
         if self.storage=="enter_portal" and (town(zone) or marsh_camp(frame,zone)):
             self.in_camp=marsh_camp(frame,zone)
             self.storage="passive" if self.passive_trip else "camp_approach" if self.in_camp else "identify"
@@ -964,10 +977,6 @@ class GameComputer:
             key=uuid.uuid4().hex[:8]
             self.service_cards[key]=(action,point)
             choices.append(f"{key} {action} {point or ''}")
-        exit_point=inventory.hood_exit(frame,zone) if not panels and self.storage in ("check_bag","open_vendor","open_stash") else None
-        if exit_point:
-            offer("leave_identifier",exit_point)
-            return [{"text":"두건 쓴 자의 식별 대화를 떠나기로 닫으세요. computer_storage "+choices[0]}]
         if self.storage=="review" and inventory.vendor_open(frame,panels):
             if not same_gear(self.gear_reference,frame):
                 shot,current=self.capture()

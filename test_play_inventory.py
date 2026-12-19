@@ -925,3 +925,43 @@ def test_gem_upgrade_flow_checks_current_level_against_tooltip_and_verifies_resu
     gem[0]=10
     assert gu.run(app,(0,0),image())["reason"]=="upgraded"
     assert used==[10] and screen[0]=="field"
+
+def test_stash_service_closes_only_verified_vendor_dialog_even_after_retries(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="open_stash"
+    app.cleanup_authorized=True
+    app.next_service=0
+    app.failures=5
+    f=np.zeros((576,960,3),np.uint8)
+    z="모래에 휩쓸린 습지"
+    app.safe_field=lambda f:False
+    app.ready=lambda:True
+    app.capture=lambda:({},f)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:z)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState(set()))
+    monkeypatch.setattr(c.inventory,"hood_exit",lambda *a:None)
+    monkeypatch.setattr(c.inventory,"vendor_exit",lambda *a:(635,492))
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",{}))
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+    import time
+    app.service_prompt(f,time.monotonic(),z)
+    assert not app.manual and list(app.service_cards.values())==[("leave_vendor",(635,492))]
+    assert app.continue_cleanup()
+    assert app.storage=="open_stash" and app.failures==0
+    c.bot.call_worker.assert_called_once()
+    monkeypatch.setattr(c.inventory,"vendor_exit",Mock(side_effect=[(635,492),None]))
+    assert not app.storage_action("leave_vendor",f,(635,492))["ok"]
+    c.bot.call_worker.assert_called_once()
+
+
+def test_camp_movement_does_not_click_npc_bodies_or_labels(monkeypatch):
+    monkeypatch.setattr(c.bot,"stash_pair",lambda g:((406,123),(418,151)))
+    monkeypatch.setattr(c.inventory,"npc_point",lambda f,action,*a:(415,184) if action=="identify" else (507,289))
+    f=np.full((576,960,3),98,np.uint8)
+    zones=c.bot.build_interaction_zones_bgr(f,zone_name="모래에 휩쓸린 습지")
+    assert zones.forbidden[310,506] and zones.forbidden[220,410]
+    assert not zones.forbidden[310,748]

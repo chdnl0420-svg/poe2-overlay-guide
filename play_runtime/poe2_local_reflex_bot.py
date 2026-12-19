@@ -1340,9 +1340,15 @@ def build_interaction_zones_bgr(
             avoid.append({"label": text, "cx": x, "cy": y, "x": x-12, "y": y-6, "w": 24, "h": 12})
         else:
             goals.append((x, y, text))
+    camp_npcs=[]
     if zone_name in ("","모래에 휩쓸린 습지"):
         pair = stash_pair(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY))
         if pair:
+            from .inventory import npc_point
+            for task in ("identify","open_vendor"):
+                anchor=npc_point(img,task,"모래에 휩쓸린 습지",True)
+                if anchor:
+                    camp_npcs.append(anchor)
             for (x,y), name in zip(pair, ("길드 보관함","보관함")):
                 if not any(abs(x-a.get("cx",-100))<12 and abs(y-a.get("cy",-100))<10 for a in avoid):
                     avoid.append(dict(x=x-25,y=y-7,w=50,h=14,cx=x,cy=y,label=name))
@@ -1412,6 +1418,8 @@ def build_interaction_zones_bgr(
                         lower = py-1
                 cv2.rectangle(transit, (left, upper), (right, lower), 255, -1)
     forbidden = wp_mask.copy()
+    for nx,ny in camp_npcs:
+        cv2.rectangle(forbidden,(nx-43,ny-12),(nx+43,ny+105),255,-1)
     cx, cy = w * 0.5, h * 0.47
     radius = math.ceil(w * 0.18)
     for x, y in exits:
