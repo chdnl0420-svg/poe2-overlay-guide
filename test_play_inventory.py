@@ -483,3 +483,47 @@ def test_bad_cell_read_never_becomes_a_sale_or_an_equipment_click(tmp_path,monke
     app.service_prompt(frame,10,"습지")
     assert not app.service_cards and not app.candidate
     assert any(e.args[1]=="bag_item_unreadable" for e in c.log_event.call_args_list)
+
+def test_pre_portal_enemy_yields_then_resumes_instead_of_losing_cleanup(tmp_path,monkeypatch):
+    import base64
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.cleanup_checked=True
+    app.storage="town_portal"
+    app.origin="습지"
+    app.service_cards={"old":("town_portal",None)}
+    agent=dict(running=True,mode="MOVE",currentZone="습지",detectedMonsters=1,lastHpRatio=.9)
+    monkeypatch.setattr(c,"read",lambda _:agent)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    clock=[10]
+    monkeypatch.setattr(c.time,"monotonic",lambda:clock[0])
+    app.safe_field=lambda f:True
+    f=np.full((576,960,3),50,np.uint8)
+    encoded=base64.b64encode(cv2.imencode(".jpg",f)[1]).decode()
+    assert not app.inspect(encoded)
+    assert not app.busy() and not app.service_cards
+    agent["detectedMonsters"]=0
+    clock[0]=11
+    assert not app.inspect(encoded)
+    clock[0]=17
+    assert app.inspect(encoded)
+    assert app.storage=="town_portal" and app.busy()
+    assert list(app.service_cards.values())==[("town_portal",None)]
+    assert not app.storage_step("old")["ok"]
+
+
+def test_delay_after_inventory_x_does_not_open_the_bag_twice(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.inventory_opened=True
+    app.storage="check_bag"
+    app.capture=lambda:({},np.zeros((576,960,3),np.uint8))
+    app.gear_reference=np.full((576,960,3),67,np.uint8)
+    monkeypatch.setattr(c,"read",lambda _:dict(mode="MOVE",running=True))
+    monkeypatch.setattr(c.bot,"is_active_ingame_hud_bgr",lambda f:True)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState())
+    app.inspect("")
+    assert not app.inventory_opened and app.cleanup_checked
+    assert app.storage=="town_portal"

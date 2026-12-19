@@ -210,6 +210,7 @@ class GameComputer:
         self.reviewed=set()
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
+        self.deferred_service=None
         self.at_camp=False
         self.evidence_slot = 0
         self.cards = {}
@@ -685,6 +686,17 @@ class GameComputer:
         log_event("session","storage",action=action,cell=point if action in ("keep","sell","deposit") else None,**result)
         return result
 
+    def complete_bag_check(self,bag,frame,zone):
+        self.gear_reference=bag.copy()
+        self.storage=None
+        self.cleanup_checked=True
+        self.begin_storage(needs_equipment_space=True)
+        self.at_camp=bool(self.storage and zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame))
+        if self.at_camp:
+            self.in_camp=True
+            self.storage="identify" if inventory.npc_point(frame,"identify",zone,True) else "camp_approach"
+        return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":bool(self.storage)}
+
     def storage_action(self, action, before, point):
         from ui_header_detector import detect_ui_headers
         blocked = {"ok":False,"reason":"blocked"}
@@ -699,15 +711,7 @@ class GameComputer:
             bag=self.read_bag()
             if bag is None:
                 return blocked
-            self.gear_reference=bag.copy()
-            self.storage=None
-            self.cleanup_checked=True
-            self.begin_storage(needs_equipment_space=True)
-            self.at_camp=bool(self.storage and zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame))
-            if self.at_camp:
-                self.in_camp=True
-                self.storage="identify" if inventory.npc_point(frame,"identify",zone,True) else "camp_approach"
-            return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":bool(self.storage)}
+            return self.complete_bag_check(bag,frame,zone)
         if action in ("sell","keep","close_vendor"):
             if (self.storage!="review" or not (self.in_camp or town(zone))
                     or not inventory.vendor_open(frame,panels) or not same_gear(self.gear_reference,frame)):
@@ -973,7 +977,9 @@ class GameComputer:
                     offer(self.storage,label)
         if not choices:
             self.next_service=now+2
+            log_event("session","service_wait",phase=self.storage,panels=sorted(panels),attempt=self.failures)
             return None
+        log_event("session","service_offered",phase=self.storage,count=len(choices))
         if self.passive_trip:
             return [{"text":"승인된 패시브를 위한 귀환과 복귀입니다. computer_storage로 다음 한 단계를 실행하세요. "+" / ".join(choices)}]
         return [{"text":"소지품 점검과 정리입니다. 최신 화면과 목록에서 computer_storage로 한 번에 한 동작을 선택하세요. "
@@ -1083,6 +1089,9 @@ class GameComputer:
                         return None
                 if not panels and frame is not None and bot.is_active_ingame_hud_bgr(frame):
                     self.inventory_opened=False
+                    if self.storage=="check_bag" and self.gear_reference is not None:
+                        result=self.complete_bag_check(self.gear_reference,frame,agent.get("currentZone"))
+                        log_event("session","bag_checked_after_close",**result)
                     if self.closing_stash:
                         log_event("session","unexpected_stash_closed",panel=self.closing_stash,attempts=self.close_attempts)
                         self.closing_stash=None
@@ -1090,13 +1099,18 @@ class GameComputer:
                 elif not self.manual:
                     self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
             return None
-        if not self.cleanup_checked and agent.get("running") and not self.storage:
+        if (self.deferred_service or not self.cleanup_checked) and agent.get("running") and not self.storage:
             if (agent.get("mode")!="MOVE" or agent.get("detectedMonsters") or agent.get("bossPattern")
                     or agent.get("lastHpRatio",0)<.82):
                 self.check_bag_after=now+4
             elif now>=self.check_bag_after and not self.busy() and not self.passive_choice:
                 self.reset()
-                self.storage="check_bag"
+                if self.deferred_service and self.origin==agent.get("currentZone"):
+                    self.storage=self.deferred_service
+                    log_event("session","cleanup_resumed",phase=self.storage)
+                else:
+                    self.storage="check_bag"
+                self.deferred_service=None
                 self.next_service=self.failures=0
         if (self.passive_choice and not self.storage and agent.get("mode")=="MOVE" and not self.busy()
                 and not agent.get("detectedMonsters") and not agent.get("bossPattern") and agent.get("lastHpRatio",0)>.8):
@@ -1112,6 +1126,10 @@ class GameComputer:
         if self.storage:
             if agent.get("detectedMonsters") or agent.get("bossPattern"):
                 if self.storage in ("check_bag","town_portal","enter_portal"):
+                    if self.storage!="check_bag" and not self.passive_trip:
+                        self.deferred_service=self.storage
+                    self.check_bag_after=now+4
+                    log_event("session","cleanup_deferred",phase=self.storage)
                     self.storage=None
                     self.service_cards.clear()
                 return None
@@ -1242,7 +1260,7 @@ class GameComputer:
             if ok:
                 self.hover = None
         else:
-            ok = bot.smooth_click(guarded,*dest).get("ok")
+            ok = bot.smooth_click(guarded,*dest,native=action in ("close_panel","close_stash")).get("ok")
             if ok:
                 self.hover = None
                 self.selected = action == "passive_select"
