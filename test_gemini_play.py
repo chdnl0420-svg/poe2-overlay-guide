@@ -1662,3 +1662,45 @@ def test_unique_death_never_changes_shared_tuning(tmp_path,monkeypatch):
     report=bot.diagnose_and_tune_on_death(history,tuning,"",unique=True)
     assert tuning==bot.DEFAULT_TUNING and not bot.TUNING_FILE.exists()
     assert not report["tuningChanges"] and bot.DEATH_LOG_FILE.exists()
+
+def test_gear_advice_requires_gemini_selection_and_persists(tmp_path,monkeypatch):
+    from play_runtime import gear_advice as g
+    from unittest.mock import Mock
+    import json,queue
+    gear={"gloves":{"name":"기존 장갑","item_level":22,"mod_labels":["저항"]}}
+    (tmp_path/"user_state.json").write_text(json.dumps(dict(equipped_items=gear)))
+    root=tmp_path/"play"
+    advice=g.Advice(root,queue.Queue())
+    prompt=Mock()
+    advice.check(37,0,prompt)
+    advice.check(37,0,prompt)
+    prompt.assert_called_once()
+    assert not advice.choose("fake","지금")["ok"]
+    assert not advice.search("boots")["ok"]
+    offer=dict(name="예시 장갑",exalted=2,mods=["화염 저항 +25%"],requirements=[],properties=[])
+    monkeypatch.setattr(g,"offers",lambda *args:[offer])
+    assert advice.search("gloves")["ok"]
+    advice.thread.join()
+    advice.check(37,0,prompt)
+    assert not list((root/"gear").glob("*.json"))
+    key=next(iter(advice.options))
+    assert advice.choose(key,"37레벨부터 저항 비교")["ok"]
+    assert not advice.choose(key,"중복")["ok"]
+    assert len(g.pending(root))==1
+    assert g.pending(root)[0]["offer"]==offer
+    assert g.ack(root,key) and not g.pending(root)
+    assert not g.ack(root,"../user_state")
+
+def test_gemini_gear_card_from_verified_offer_only(monkeypatch):
+    from play_runtime.gear_advice import offers
+    from unittest.mock import Mock
+    import rare_trade_search
+    item=dict(verified=True,name="예시",typeLine="장갑",explicitMods=["테스트 +1",{"description":"[Test|테스트] +2"}],
+              requirements=[dict(name="레벨",values=[["37",0]])])
+    row=dict(item=item,listing=dict(account="private",price=dict(amount=3,currency="exalted")))
+    request=Mock(side_effect=[dict(result=["mock"],id="abc"),dict(result=[row,dict(row,item=dict(item,verified=False))])])
+    monkeypatch.setattr(rare_trade_search,"_default_http_request",request)
+    rows=offers("gloves",37,5,0)
+    assert len(rows)==1 and rows[0]["mods"]==["테스트 +1","테스트 +2"] and rows[0]["requirements"]==["레벨 37"]
+    assert "private" not in str(rows)
+    assert request.call_args_list[0].args[1]["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]==37

@@ -77,6 +77,10 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("search_gear","등록 부위 카카오 장비 비교 전용. slot은 등록 키, budget은 엑잘 검색 상한, resistance는 원소 저항 합 하한. 구매 불가.",
+                {"slot":{"type":"STRING"},"budget":{"type":"INTEGER"},"resistance":{"type":"INTEGER"}},["slot","budget","resistance"]),
+    declaration("recommend_gear","조회 결과의 매물 ID를 그대로 선택해 옵션 이미지와 교체 적기·이유를 채팅에 저장한다. 비교 근거와 주의점을 한국어로 작성한다.",
+                {"id":{"type":"STRING"},"reason":{"type":"STRING"}},["id","reason"]),
     declaration("finish_bag_review","필드 소지품 검사 중단 복구 전용. 장착 장비와 플라스크가 모두 있는 것을 확인한 경우에만 창을 닫고 복귀한다.",
                 {"confirmed":{"type":"BOOLEAN"}},["confirmed"]),
     declaration("review_boss","사망 직전 관측된 패턴의 회피 예측을 early 0.10초, earlier 0.16초 앞당기거나 근거 부족 시 skip한다.",
@@ -125,6 +129,8 @@ class Live(threading.Thread):
         self.policy_update=threading.Event()
         self.review_id=None
         self.applied_id=None
+        from .gear_advice import Advice
+        self.advice=Advice(root,events)
         self.boot_search_until=0.
         self.instance_key=""
 
@@ -242,6 +248,7 @@ class Live(threading.Thread):
             self.sessions += 1
             sock.settimeout(.15)
             next_message = time.monotonic() + 1
+            next_advice=0
             next_bag_review = 0
             next_frame = 0
             waiting = None
@@ -276,6 +283,16 @@ class Live(threading.Thread):
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
                         app=self.computer
+                        if (not waiting and not self.decisions.pending and not app.busy()
+                                and time.monotonic()>=next_advice):
+                            next_advice=time.monotonic()+5
+                            status=self.state()
+                            if status.get("mode")=="MOVE" and not status.get("detectedMonsters"):
+                                if app.level<=1:
+                                    from .controller import latest_player_level
+                                    from .poe2_quest_goal_matcher import find_poe2_log_path
+                                    app.level=latest_player_level(find_poe2_log_path()) or 1
+                                self.advice.check(app.level,status.get("deaths") or 0,prompt)
                         if not waiting and app.manual and time.monotonic()>=next_bag_review:
                             next_bag_review=time.monotonic()+20
                             if app.field_bag_hold():
@@ -314,7 +331,11 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="finish_bag_review":
+                    if name=="search_gear":
+                        result=self.advice.search(args.get("slot"),args.get("budget"),args.get("resistance"))
+                    elif name=="recommend_gear":
+                        result=self.advice.choose(args.get("id"),args.get("reason"))
+                    elif name=="finish_bag_review":
                         result=self.computer.finish_bag_review(args.get("confirmed"))
                     elif name=="review_boss":
                         from .poe2_local_reflex_bot import write_json_safe

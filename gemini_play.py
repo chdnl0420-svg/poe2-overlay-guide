@@ -6,6 +6,7 @@ import json
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from play_runtime.state import ROOT, read, api_key
+from play_runtime import gear_advice
 
 
 def snapshot(root):
@@ -136,6 +137,7 @@ class PlayChat(QtWidgets.QWidget):
         self.log = QtWidgets.QTextBrowser()
         self.log.setAccessibleName("게임 진행 대화")
         self.log.setOpenLinks(False)
+        self.log.anchorClicked.connect(self.confirm_gear)
         layout.addWidget(self.log, 1)
         self.card = QtWidgets.QFrame()
         self.card.setObjectName("Question")
@@ -179,6 +181,8 @@ class PlayChat(QtWidgets.QWidget):
         footer.setWordWrap(True)
         layout.addWidget(footer)
         self.say("진행 도우미", "로컬 도구가 사냥과 퀘스트를 진행하고, Gemini가 아이템을 줍고 정리합니다.\n패시브는 여기서 선택하면 Gemini가 안전한 곳에서 적용합니다.")
+        for row in gear_advice.pending(self.root):
+            self.show_gear(row)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(450)
@@ -263,6 +267,36 @@ class PlayChat(QtWidgets.QWidget):
                         f'<tr><td style="color:#ecf5ff">{body}</td></tr></table><p></p>')
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
+    def show_gear(self,row):
+        key=row["id"]
+        item=row["offer"]
+        current=row["current"]
+        stamp=time.strftime("%m/%d %H:%M",time.localtime(row["searched"]))
+        lines=["카카오 거래소   ·   "+stamp+" 조회",item["name"],f'{item["exalted"]} 엑잘']
+        lines+=item["properties"]+item["requirements"]+["──────────────"]+item["mods"]
+        card=QtWidgets.QLabel()
+        card.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        card.setText("\n".join(lines))
+        card.setWordWrap(True)
+        card.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        card.setStyleSheet("background:#101627;color:#dae5ff;border:1px solid #b6985b;padding:16px;font:16px 'Malgun Gothic';")
+        card.ensurePolished()
+        card.resize(400,max(card.heightForWidth(400)+12,card.fontMetrics().lineSpacing()*len(lines)+50))
+        pix=card.grab()
+        path=self.root/"gear"/(key+".png")
+        if not pix.save(str(path)):
+            self.say("진행 도우미","옵션 이미지 저장 실패\n"+"\n".join(lines))
+        self.say("Gemini",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n등록 장비 {current.get("name")} (실착 미확인)\n{row["reason"]}')
+        url=QtCore.QUrl.fromLocalFile(str(path))
+        self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource,url,pix)
+        self.log.append(f'<img width="320" src="{escape(url.toString())}"><br>거래소 옵션 카드 · 조회 당시 매물<br>'
+                        f'<a href="gear:{escape(key)}" style="color:#7ddcff">확인 · 이 추천 반복 종료</a>')
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def confirm_gear(self,url):
+        if url.scheme()=="gear" and gear_advice.ack(self.root,url.path()):
+            self.say("진행 도우미","이 추천을 확인했습니다. 다음 보고에서 제외합니다. 구매는 진행하지 않습니다.")
+
     def ask(self, data):
         self.request, prompt, items = data
         self.question.setText("Gemini  ·  승인 요청" if items == ["승인"] else "Gemini  ·  선택 요청")
@@ -343,7 +377,9 @@ class PlayChat(QtWidgets.QWidget):
                 kind, data = self.events.get_nowait()
             except Empty:
                 break
-            if kind == "ask":
+            if kind=="gear":
+                self.show_gear(data)
+            elif kind == "ask":
                 self.ask(data)
             elif kind == "cancel":
                 self.request = None
