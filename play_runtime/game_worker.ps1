@@ -621,6 +621,80 @@ public static class AgComputerUseNative
         return true;
     }
 
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardOwner();
+
+    private static bool BagCursor(int x, int y, long hwnd, uint pid, string dir)
+    {
+        POINT cursor;
+        return CanMove(hwnd, pid, dir) && GetCursorPos(out cursor) && cursor.X == x && cursor.Y == y &&
+            (GetAsyncKeyState(0x11) & 0x8000) == 0 && (GetAsyncKeyState(0x12) & 0x8000) == 0 &&
+            (GetAsyncKeyState(0x10) & 0x8000) == 0;
+    }
+
+    public static string CopyBagItem(int x, int y, long hwnd, uint pid, string dir)
+    {
+        if (!BagCursor(x, y, hwnd, pid, dir)) return null;
+        var previous = Clipboard.GetDataObject();
+        var sequence = GetClipboardSequenceNumber();
+        if (!PressKeys("Ctrl+C", 25, hwnd, pid, dir)) return null;
+        for (var i = 0; i < 10 && sequence == GetClipboardSequenceNumber(); i++)
+            Thread.Sleep(12);
+        var changed = GetClipboardSequenceNumber();
+        uint owner;
+        GetWindowThreadProcessId(GetClipboardOwner(), out owner);
+        if (changed == sequence || owner != pid) return null;
+        var text = Clipboard.GetText();
+        if (GetClipboardSequenceNumber() != changed) return null;
+        if (previous != null)
+            Clipboard.SetDataObject(previous, true, 2, 15);
+        if (!BagCursor(x, y, hwnd, pid, dir) || text.Length > 8192 || !text.Contains("--------"))
+            return null;
+        if (!text.StartsWith("아이템 종류:") && !text.StartsWith("Item Class:")) return null;
+        return text;
+    }
+
+    public static string InventoryGold(long hwnd, uint pid, string dir)
+    {
+        int left, top, width, height;
+        if (!CanMove(hwnd, pid, dir) || !GetWindowBounds(hwnd, "", out left, out top, out width, out height) ||
+            Math.Round(height * 960.0 / width) != 576)
+            return null;
+        var x = left + (int)Math.Round(635 * width / 960.0);
+        var y = top + (int)Math.Round(458 * height / 576.0);
+        using (var image = new Bitmap((int)Math.Round(58 * width / 960.0), (int)Math.Round(22 * height / 576.0)))
+        using (var pixels = Graphics.FromImage(image))
+        using (var output = new MemoryStream())
+        {
+            pixels.CopyFromScreen(x, y, 0, 0, image.Size);
+            if (!CanMove(hwnd, pid, dir)) return null;
+            image.Save(output, ImageFormat.Png);
+            return Convert.ToBase64String(output.ToArray());
+        }
+    }
+
+    public static bool OpenVendor(int x, int y, long hwnd, uint pid, string dir)
+    {
+        if (!BagCursor(x, y, hwnd, pid, dir)) return false;
+        SendVk(0x12, false);
+        try
+        {
+            Thread.Sleep(18);
+            POINT cursor;
+            if (!CanMove(hwnd, pid, dir) || (GetAsyncKeyState(0x12) & 0x8000) == 0 ||
+                !GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y) return false;
+            MouseClick(x, y, false, "left", 1, 24);
+            return !EmergencyStopped;
+        }
+        finally
+        {
+            SendVk(0x12, true);
+        }
+    }
+
     public static bool Deposit(int x, int y, long hwnd, uint pid, string dir)
     {
         POINT cursor;
@@ -823,7 +897,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit')
+$MUTATING_ACTIONS = @('click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
 function Test-SkillBinding([string]$Key) {
   if ($Key -cin @('1','2','Space')) { return $true }
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
@@ -929,7 +1003,7 @@ function Handle-Action([string]$action, $p) {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
-    if ($action -in 'click','ctrl_click','mouse_curve','stash_deposit') {
+    if ($action -in 'click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -982,13 +1056,24 @@ function Handle-Action([string]$action, $p) {
     'tree_zoom' {
       return @{ ok = [AgComputerUseNative]::ZoomOut($GameHwnd, $GamePid, $StateDir) }
     }
-    'stash_deposit' {
+    'inventory_gold' {
+      $numbers = [AgComputerUseNative]::InventoryGold($GameHwnd,$GamePid,$StateDir)
+      return @{ ok = [bool]$numbers; image = $numbers }
+    }
+    'open_vendor' {
+      return @{ ok = [AgComputerUseNative]::OpenVendor([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir) }
+    }
+    { $_ -in 'stash_deposit','inspect_bag' } {
       $col = [int]$p.col
       $row = [int]$p.row
       if ($null -eq $p.col -or $null -eq $p.row -or $col -lt 0 -or $col -ge 12 -or $row -lt 0 -or $row -ge 5 -or
           [Math]::Round($height*960/$width) -ne 576 -or
           [int]$p.x -ne $left+[Math]::Round((636+27*$col)*$width/960) -or
           [int]$p.y -ne $top+[Math]::Round((334+27*$row)*$height/576)) { throw 'INVALID_BAG_CELL' }
+      if ($action -eq 'inspect_bag') {
+        $item = [AgComputerUseNative]::CopyBagItem([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir)
+        return @{ ok = [bool]$item; item = $item }
+      }
       return @{ ok = [AgComputerUseNative]::Deposit([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir) }
     }
     'mouse_move' {

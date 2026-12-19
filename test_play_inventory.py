@@ -1,0 +1,485 @@
+import threading
+from pathlib import Path
+from unittest.mock import Mock
+
+import cv2
+import numpy as np
+import pytest
+
+from play_runtime import computer as c,panels
+
+
+@pytest.fixture(autouse=True)
+def isolated_worker(monkeypatch):
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(c.bot,"call_worker",Mock(side_effect=AssertionError("test input")))
+
+
+def item(kind="희귀",slot="장화",name="평범한 장화",mods="기절 한계치 +5"):
+    return f"아이템 종류: {slot}\n희귀도: {kind}\n{name}\n--------\n아이템 레벨: 34\n--------\n{mods}"
+
+
+def test_sale_is_optional_only_for_identified_low_value_equipment():
+    from play_runtime.inventory import classify
+    assert classify(item()).action=="review"
+    assert classify(item(slot="창",mods="힘 +10")).action=="review"
+    for raw in (item(kind="고유"),item(slot="화폐"),item(slot="스킬 젬"),
+                item(name="여우 그림자"),item(name="유황 창"),item(name="과부우박"),
+                item(slot="화살통"),item(slot="활"),item(slot="목걸이"),item(slot="반지"),
+                item(slot="플라스크"),item(slot="부적"),item(mods="미확인"),item(mods="미식별"),
+                item(mods="이동 속도 25% 증가"), item(mods="정신력 +30"),item(mods="소켓: S"),
+                item(mods="최대 생명력 +70\n냉기 저항 +27%\n채집 희귀도 +14%"),
+                item(mods="품질: +15%"),item(mods="타락"),item(mods="모든 투사체 스킬 레벨 +2"),
+                item(slot="지도"),item(slot="미지원"),item(kind="Unknown")):
+        assert classify(raw).action=="stash",raw
+    for raw in ("", "상점 열기", item(slot="퀘스트 아이템"), item(name="감정 주문서")):
+        assert classify(raw).action=="leave"
+
+
+def test_no_sale_from_a_stash_or_without_merchant_and_inventory(monkeypatch):
+    from play_runtime import inventory
+    img=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(inventory,"close_point",lambda *a:True)
+    monkeypatch.setattr(inventory,"merchant_title",lambda f:"구매및판매")
+    assert inventory.vendor_open(img,{"inventory"})
+    assert not inventory.vendor_open(img,{"inventory","stash"})
+    assert not inventory.vendor_open(img,set())
+    for title in ("거래하기","길드보관함","분해","마법아이템분해","화폐거래소","보관함","소셜",""):
+        monkeypatch.setattr(inventory,"merchant_title",lambda f:title)
+        assert not inventory.vendor_open(img,{"inventory"})
+
+
+def test_workflow_worker_checks_new_clipboard_owner_and_cell_bounds():
+    src=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "GetClipboardSequenceNumber" in src and "GetClipboardOwner" in src
+    assert "CopyBagItem" in src and "INVALID_BAG_CELL" in src
+    assert "'inspect_bag'" in src and "'open_vendor'" in src
+    assert "TypeText(" not in src and "INVALID_KEY" in src
+    assert "case \"esc\"" in src and "vk == VK_ESCAPE" in src
+
+
+def test_stash_space_and_overflow_tabs_exclude_prices_and_guild(monkeypatch):
+    from play_runtime import inventory
+    mask=np.ones((12,12),bool)
+    mask[1:5,1]=False
+    mask[3:7,5]=False
+    assert not panels.bag_fits(mask,2,4)
+    mask[3:7,6]=False
+    assert panels.bag_fits(mask,2,4)
+    for name in ("~price 1 exalted","~b/o 3 chaos","길드 보관함","판매","가격 25","250ex","상점","거래","~price 5","잡지도","합성재료"):
+        assert not inventory.safe_tab_name(name)
+    for name in ("창고","창고 2","장비","개인 보관함","임시","25","보관함 3"):
+        assert inventory.safe_tab_name(name)
+    assert inventory.next_tab([("창고",203),("~price 2",215),("창고 2",227)],{"창고"})==("창고 2",227)
+    assert inventory.next_tab([("창고",203),("~price 2",215)],{"창고"}) is None
+
+def test_stash_grid_tracks_real_item_space_and_rejects_unselected_tabs(monkeypatch):
+    from play_runtime import inventory
+    f=np.full((576,960,3),12,np.uint8)
+    f[82:406,13:337]=86
+    assert not inventory.stash_space(f,2,4)
+    f[82:190,13:40]=5
+    f[109:217,40:67]=5
+    assert not inventory.stash_space(f,2,4)
+    f[82:109,40:67]=5
+    assert inventory.stash_space(f,2,4)
+    assert not inventory.stash_space(f[:300],1,1)
+    monkeypatch.setattr(inventory,"tab_rows",lambda frame:[("창고",203),("제작전",155)])
+    f[152:159,450:466,1]=120
+    assert inventory.selected_tab(f) is None
+    f[153:158,350:354,2]=138
+    assert inventory.selected_tab(f)==("제작전",155)
+
+
+def test_npc_must_match_a_service_label_in_the_safe_zone(monkeypatch):
+    from play_runtime import inventory
+    f=np.full((576,960,3),62,np.uint8)
+    rng=np.random.default_rng(421)
+    marker=rng.integers(2,213,(12,44),np.uint8)
+    monkeypatch.setattr(inventory,"_label_features",lambda:{"hood":marker,"zarka":marker})
+    f[259:271,342:386]=marker[:,:,None]
+    assert inventory.npc_point(f,"identify","모래에 휩쓸린 습지",True)==(364,265)
+    assert not inventory.npc_point(f,"identify","모래에 휩쓸린 습지",False)
+    assert not inventory.npc_point(f,"identify","야외",False)
+    assert not inventory.npc_point(f,"identify","야외",True)
+    assert not inventory.npc_point(f,"anything","야영지",True)
+    f[259:271,342:386]=12
+    assert not inventory.npc_point(f,"identify","모래에 휩쓸린 습지",True)
+
+
+def test_capacity_switches_only_to_a_verified_personal_tab_and_exhaustion_closes(monkeypatch,tmp_path):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    f=np.full((576,960,3),91,np.uint8)
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="deposit"
+    app.stash_opened=app.in_camp=True
+    app.gear_reference=f.copy()
+    app.next_service=app.failures=0
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda frame:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(inventory,"tab_rows",lambda frame:[("창고",203),("~price 1",215),("임시",184)])
+    monkeypatch.setattr(inventory,"selected_tab",lambda frame:("창고",203))
+    monkeypatch.setattr(inventory,"stash_space",lambda *args:False)
+    monkeypatch.setattr(c,"personal_tab_selected",lambda f:True)
+    assert app.service_prompt(f,10,"습지")
+    assert list(app.service_cards.values())==[("stash_tab",("임시",184))]
+    assert "창고" in app.full_tabs
+    monkeypatch.setattr(inventory,"selected_tab",lambda frame:("임시",184))
+    assert app.service_prompt(f,24,"습지")
+    assert list(app.service_cards.values())==[("close_stash",None)]
+    assert app.no_stash_space
+    assert app.storage=="deposit" and not app.manual
+
+def test_service_tries_identify_then_verified_shop_not_a_blind_sale(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    monkeypatch.setattr(c,"log_event",Mock())
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),51,np.uint8)
+    app.storage="identify"
+    app.next_service=app.failures=0
+    app.in_camp=True
+    app.origin="모래에 휩쓸린 습지"
+    app.ready=lambda:True
+    app.capture=lambda:({"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576},frame)
+    app.safe_field=lambda f:True
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:app.origin)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    monkeypatch.setattr(inventory,"npc_point",lambda f,action,*a:(355,214) if action=="identify" else (431,389))
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+    assert app.service_prompt(frame,10,app.origin)
+    assert list(app.service_cards.values())==[("identify",(355,214))]
+    assert app.storage_action("identify",frame,(355,214))["ok"]
+    assert c.bot.call_worker.call_args.args[0]=="ctrl_click"
+    assert app.storage=="open_vendor"
+    assert app.storage_action("open_vendor",frame,(431,389))["ok"]
+    assert c.bot.call_worker.call_args.args[0]=="open_vendor"
+    assert app.storage=="review"
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    assert not app.storage_action("sell",frame,(0,0))["ok"]
+    assert c.bot.call_worker.call_count==2
+
+
+def test_Gemini_sale_guard_checks_cell_merchant_gear_and_text(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=108
+    app.storage="review"
+    app.gear_reference=frame.copy()
+    app.ready=lambda:True
+    app.capture=lambda:({"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576},frame.copy())
+    app.stop.wait=lambda _:False
+    app.candidate=((0,0),item())
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda f,p:False)
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    assert not app.sell_cell(frame,(0,0))["ok"]
+    monkeypatch.setattr(inventory,"vendor_open",lambda f,p:True)
+    for point in ((-1,0),(12,1),(0,5),(0,-1),(False,0),(9,1)):
+        assert not app.sell_cell(frame,point)["ok"]
+    frame[124:184,661:708]=170
+    assert not app.sell_cell(frame,(0,0))["ok"]
+    c.bot.call_worker.assert_not_called()
+    frame[124:184,661:708]=0
+    monkeypatch.setattr(inventory,"gold_amount",lambda _:125)
+    c.bot.call_worker.return_value={"ok":True,"item":item(name="다른 아이템")}
+    assert not app.sell_cell(frame,(0,0))["ok"]
+    assert all(call.args[0]=="inspect_bag" for call in c.bot.call_worker.call_args_list)
+    app.candidate=((0,0),item(kind="고유"))
+    c.bot.call_worker.return_value={"ok":True,"item":item(kind="고유")}
+    assert not app.sell_cell(frame,(0,0))["ok"]
+    assert all(call.args[0]=="inspect_bag" for call in c.bot.call_worker.call_args_list)
+
+
+def test_merchant_transfer_must_remove_only_the_checked_item_and_add_gold(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="review"
+    app.ready=lambda:True
+    app.stop.wait=lambda _:False
+    original=np.zeros((576,960,3),np.uint8)
+    original[321:345,624:646]=120
+    after=original.copy()
+    after[321:345,624:646]=0
+    app.gear_reference=original.copy()
+    app.candidate=((0,0),item())
+    pos={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    sent=[]
+    app.capture=lambda:(pos,after.copy() if sent else original.copy())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(inventory,"gold_amount",lambda f:125 if not f[325,630,0] else 100)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    def worker(name,params,**kwargs):
+        if name=="inspect_bag":
+            return {"ok":True,"item":item()}
+        sent.append((name,params))
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    monkeypatch.setattr(c,"log_event",Mock())
+    result=app.sell_cell(original,(0,0))
+    assert result.get("sold") and result["goldGain"]==25
+    assert sent==[("stash_deposit",{"col":0,"row":0,"x":636,"y":334})]
+    assert not app.sell_cell(original,(0,0))["ok"]
+    assert len(sent)==1
+
+def test_verified_vendor_offers_only_loaded_bag_item_and_only_once(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=105
+    frame[321:345,652:672]=104
+    app.gear_reference=frame.copy()
+    app.storage="review"
+    app.in_camp=True
+    app.next_service=app.failures=0
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.read_cell=Mock(side_effect=[item(kind="고유"),item()])
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    assert not app.service_prompt(frame,10,"모래에 휩쓸린 습지")
+    assert app.keep_cells[(0,0)]
+    assert app.service_prompt(frame,22,"모래에 휩쓸린 습지")
+    assert set(app.service_cards.values())=={("sell",(1,0)),("keep",(1,0))}
+    assert not app.storage_action("sell",frame,(0,0))["ok"]
+    assert app.storage_action("keep",frame,(1,0))["ok"]
+    assert app.candidate is None
+    assert not app.storage_action("sell",frame,(1,0))["ok"]
+    app.service_prompt(frame,40,"모래에 휩쓸린 습지")
+    assert list(app.service_cards.values())==[("close_vendor",None)]
+
+
+def test_review_never_touches_gear_even_when_a_cell_is_misreported(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),66,np.uint8)
+    app.gear_reference=frame.copy()
+    app.ready=lambda:True
+    app.storage="review"
+    monkeypatch.setattr(c.bot,"call_worker",Mock())
+    for pt in (None,(0,5),(-1,1),(0,-1),(12,0),(True,0),(2.0,3)):
+        assert app.read_cell(frame,pt) is None
+    app.manual=True
+    assert app.read_cell(frame,(0,0)) is None
+    c.bot.call_worker.assert_not_called()
+
+def test_service_after_portal_goes_to_identifier_before_any_item_action(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="camp_approach"
+    app.in_camp=True
+    app.ready=lambda:True
+    f=np.full((576,960,3),22,np.uint8)
+    app.capture=lambda:({},f)
+    app.camp_step=Mock(return_value={"ok":True})
+    app.safe_field=lambda frame:True
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    assert app.storage_action("camp_approach",f,None)["ok"]
+    assert app.storage=="identify"
+
+
+def test_check_bag_does_not_require_a_failed_pick_when_no_large_slot_remains(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="check_bag"
+    app.ready=lambda:True
+    frame=np.full((576,960,3),22,np.uint8)
+    bag=frame.copy()
+    bag[320:401,622:946]=120
+    app.capture=lambda:({},frame)
+    app.safe_field=lambda f:True
+    app.read_bag=Mock(return_value=bag)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app.storage_action("check_bag",frame,None)["ok"]
+    assert app.storage=="town_portal" and app.space_needed==(2,4)
+    assert app.gear_reference is not None
+    app.storage="check_bag"
+    bag[320:455,622:946]=0
+    assert app.storage_action("check_bag",frame,None)["ok"]
+    assert not app.storage and not app.manual
+
+
+def test_security_of_non_sale_and_sell_review_when_unavailable(monkeypatch,tmp_path):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="review"
+    app.in_camp=True
+    app.origin="모래에 휩쓸린 습지"
+    app.next_service=app.failures=0
+    f=np.full((576,960,3),98,np.uint8)
+    app.gear_reference=f.copy()
+    app.capture=Mock()
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    app.service_prompt(f,10,app.origin)
+    assert not app.service_cards
+    assert not app.candidate
+    app.capture.assert_not_called()
+
+def test_missing_gold_never_consumes_or_retries_a_sale(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),64,np.uint8)
+    app.gear_reference=frame.copy()
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.read_cell=Mock()
+    app.keep_cells={}
+    app.in_camp=True
+    app.storage="review"
+    app.candidate=((2,0),item())
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":False}))
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(inventory,"gold_amount",lambda _:None)
+    result=app.storage_action("sell",frame,(2,0))
+    assert not result.get("sold") and result.get("kept")
+    app.read_cell.assert_not_called()
+    assert app.keep_cells[(2,0)]==item()
+    assert not app.candidate and not app.manual
+
+
+def test_close_merchant_must_recheck_its_title_not_just_the_inventory(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),52,np.uint8)
+    app.gear_reference=frame.copy()
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.storage="review"
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(c,"close_point",lambda *a:True)
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:False)
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app.panel_action("close_panel",327,51,frame,{},{"inventory"}).get("state")!="sent"
+    c.bot.call_worker.assert_not_called()
+
+
+def test_merchant_cannot_sell_or_mark_other_cell_if_ui_changes(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    assert inventory.gold_amount(None) is None
+    frame=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(inventory,"passive_text",lambda x:[{"text":"15,603"}])
+    assert inventory.gold_amount(frame)==15603
+    monkeypatch.setattr(inventory,"passive_text",lambda x:[{"text":"15,603"},{"text":"12"}])
+    assert inventory.gold_amount(frame) is None
+    src=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "InventoryGold" in src
+
+def test_town_portal_label_with_occluded_ring_still_requires_both_signals(monkeypatch):
+    from play_runtime import poe2_quest_goal_matcher as goal,inventory
+    rng=np.random.default_rng(101)
+    tpl=rng.integers(0,200,(12,42),np.uint8)
+    monkeypatch.setattr(goal,"_label_features",lambda:{"towngate":tpl,"marshreturn":255-tpl})
+    frame=np.full((576,960,3),41,np.uint8)
+    frame[125:137,459:501]=tpl[:,:,None]
+    assert not panels.portal_marker(frame,"enter_portal","습지")
+    cv2.ellipse(frame,(480,196),(35,46),0,35,318,(255,185,76),8)
+    assert panels.portal_marker(frame,"enter_portal","습지")== (480,131)
+    assert not panels.portal_marker(frame,"return","습지")
+    assert not panels.portal_marker(frame,"return","모래에 휩쓸린 습지")
+
+
+def test_multi_cell_kept_item_never_returns_as_sell_candidate(monkeypatch,tmp_path):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),12,np.uint8)
+    f[321:371,624:646]=159
+    app.storage="review"
+    app.next_service=app.failures=0
+    app.in_camp=True
+    app.gear_reference=f.copy()
+    app.keep_cells={(0,0):item()}
+    app.reviewed={(0,0)}
+    app.read_cell=lambda *args:item()
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    app.service_prompt(f,9,"모래에 휩쓸린 습지")
+    assert not app.candidate and not app.service_cards
+    assert (0,1) in app.keep_cells
+
+def test_inventory_flow_preserves_multi_cell_positions_and_never_asks_player_to_choose_a_sale(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),12,np.uint8)
+    frame[321:400,624:672]=107
+    app.storage="deposit"
+    app.origin="습지"
+    app.keep_cells={(0,0):item(slot="갑옷")}
+    app.gear_reference=frame.copy()
+    app.next_service=app.failures=0
+    app.stash_opened=app.in_camp=True
+    app.capture=lambda:({},frame)
+    app.ready=lambda:True
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"stash","inventory"}))
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"selected_tab",lambda _:("창고",203))
+    monkeypatch.setattr(inventory,"tab_rows",lambda _:[("창고",203),("장비",155)])
+    frame[82:406,13:337]=106
+    frame[82:406,13:40]=0
+    assert app.service_prompt(frame,10,"습지")
+    assert list(app.service_cards.values())==[("stash_tab",("장비",155))]
+    assert "창고" in app.full_tabs
+    monkeypatch.setattr(inventory,"selected_tab",lambda _:("장비",155))
+    frame[82:406,13:337]=5
+    app.service_prompt(frame,24,"습지")
+    assert list(app.service_cards.values())==[("deposit",(0,0))]
+    app.deposit=Mock(return_value={"ok":True,"stored":True,"free":60})
+    assert not app.storage_action("deposit",frame,(3,0))["ok"]
+    assert app.storage_action("deposit",frame,(0,0))["stored"]
+    app.service_prompt(frame,37,"습지")
+    assert list(app.service_cards.values())==[("close_stash",None)]
+
+
+def test_bad_cell_read_never_becomes_a_sale_or_an_equipment_click(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=100
+    app.storage="review"
+    app.keep_cells={}
+    app.gear_reference=frame.copy()
+    app.read_cell=Mock(return_value=None)
+    app.next_service=app.failures=0
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(c,"log_event",Mock())
+    app.service_prompt(frame,10,"습지")
+    assert not app.service_cards and not app.candidate
+    assert any(e.args[1]=="bag_item_unreadable" for e in c.log_event.call_args_list)

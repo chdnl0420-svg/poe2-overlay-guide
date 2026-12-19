@@ -180,6 +180,7 @@ class PlayChat(QtWidgets.QWidget):
             return
         from play_runtime.controller import Session
         self.session = Session(self.events, resuming=resuming)
+        self.session.live.computer.level=getattr(self,"character_level",1)
         self.session.start()
         self.say("진행 도우미", "이전 실행을 이어서 시작합니다. 게임 창과 모듈을 다시 확인합니다." if resuming else
                  "게임 창과 워커를 확인합니다. 게임 창을 자동으로 활성화합니다.")

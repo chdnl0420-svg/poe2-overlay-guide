@@ -3633,6 +3633,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _set_level(self, level: int) -> None:
         self.current_level = max(1, min(100, level))
+        self.play_chat.character_level=self.current_level
+        if self.play_chat.session:
+            self.play_chat.session.live.computer.level=self.current_level
         self.spn_sim_lv.blockSignals(True)
         self.spn_sim_lv.setValue(self.current_level)
         self.spn_sim_lv.blockSignals(False)

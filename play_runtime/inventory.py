@@ -1,0 +1,149 @@
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+
+import cv2
+import numpy as np
+
+from clipboard_eval import ItemClipboardEvaluator
+from data_loader import DEFAULT_ITEM_EVAL_RULES, DATA_DIR
+from .panels import close_point, passive_text
+from .poe2_quest_goal_matcher import normalize_ko_text, _label_features
+from .state import read
+
+
+@dataclass(frozen=True)
+class BagItem:
+    action: str
+    name: str
+    kind: str
+    grade: str
+
+
+@lru_cache(maxsize=1)
+def evaluator():
+    return ItemClipboardEvaluator(read(DATA_DIR/"item_eval_rules.json") or DEFAULT_ITEM_EVAL_RULES)
+
+
+def classify(text,level=1):
+    if not isinstance(text,str) or not ItemClipboardEvaluator.is_poe_item_text(text):
+        return BagItem("leave","","","")
+    ev=evaluator().evaluate(text,current_level=level)
+    item=ev.name
+    if re.search(r"퀘스트|임무 아이템|감정 주문서|quest|scroll of wisdom",text,re.I):
+        return BagItem("leave",item,ev.item_class,ev.grade)
+    protect=r"과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|미확인|미식별|식별되지|미감정|unidentified|품질|소켓|타락|복제|고정된 속성|quality|sockets?|corrupted|mirrored|fractured"
+    mods=r"정신력|이동 속도|스킬 레벨|희귀도|추가.*투사체|모든 원소 저항|카오스 저항|spirit|movement speed|level of|rarity of items|additional projectile|chaos resistance"
+    ordinary=re.fullmatch(r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손검|한손검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)",ev.item_class,re.I)
+    name_ok=item and item!=ev.item_class
+    rare=ev.rarity.lower() in ("희귀","rare")
+    low=ev.grade=="C" or ev.slot_key=="unknown"
+    if (ordinary and name_ok and ev.item_level and ev.item_level<60 and low
+            and ev.rarity.lower() in ("일반","마법","희귀","normal","magic","rare")
+            and not re.search(protect,text,re.I) and not re.search(mods,text.split("--------",1)[1],re.I)
+            and (not rare or len(text.split("--------"))>=3 and re.search(r"\d",text.rsplit("--------",1)[-1]))
+            and not (re.search(r"생명력|life",text,re.I) and re.search(r"저항|resistance",text,re.I))):
+        return BagItem("review",item,ev.item_class,ev.grade)
+    return BagItem("stash",item,ev.item_class,ev.grade)
+
+
+def merchant_title(frame):
+    lines=passive_text(frame[39:67,85:260])
+    return normalize_ko_text(lines[0]["text"]) if len(lines)==1 else ""
+
+
+def vendor_open(frame,panels):
+    if frame is None or frame.shape[:2]!=(576,960) or panels!={"inventory"}:
+        return False
+    return (close_point(frame,327,51) and close_point(frame,938,51)
+            and merchant_title(frame) in ("구매및판매","아이템구매및판매","구매판매","상점","아이템거래","아이템구매","구매또는판매","buyorsellitems","vendor"))
+
+
+def safe_tab_name(name):
+    return bool(re.fullmatch(r"(?:(?:개인\s*)?(?:보관함|창고|장비|임시|예비|일반|여유|잡템|보관|제작전|stash|storage)\s*\d{0,3}|\d{1,3})",name.strip(),re.I))
+
+
+def next_tab(tabs,full):
+    return next(((name,y) for name,y in tabs if safe_tab_name(name) and name not in full),None)
+
+def footprint(text):
+    slot=classify(text).kind.lower()
+    if slot in ("갑옷","갑옷 방어구","body armour","body armours"):
+        return 2,3
+    if slot in ("장화","장갑","투구","boots","gloves","helmets"):
+        return 2,2
+    if slot in ("창","지팡이","양손검","양손 철퇴","육척봉","활","spears","bows","staves","quarterstaves"):
+        return 1,4
+    return 1,1
+
+
+def stash_space(frame,width=1,height=1):
+    from .panels import bag_fits
+    if frame is None or frame.shape[:2]!=(576,960):
+        return False
+    slots=frame[82:406,13:337].reshape(12,27,12,27,3)
+    occupied=(slots[:,3:24,:,3:24].max(axis=4)>26).mean(axis=(1,3))>.11
+    return bag_fits(occupied,width,height)
+
+
+def npc_point(frame,action,zone,in_camp):
+    if frame is None or frame.shape[:2]!=(576,960) or action not in ("identify","open_vendor"):
+        return None
+    marsh=zone=="모래에 휩쓸린 습지" and in_camp
+    if not marsh and not any(t in zone for t in ("야영지","아르듀라","아르두라","은신처","지구라트 도시")):
+        return None
+    tpl=_label_features()["hood" if action=="identify" else "zarka"]
+    crop=cv2.cvtColor(frame[77:461,52:830],cv2.COLOR_BGR2GRAY)
+    _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(crop,tpl,cv2.TM_CCOEFF_NORMED))
+    if score>=(.73 if action=="identify" else .79):
+        return 52+x+tpl.shape[1]//2,77+y+tpl.shape[0]//2
+    return None
+
+
+def tab_rows(frame):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return []
+    panel=cv2.cvtColor(frame[62:395,369:468],cv2.COLOR_BGR2GRAY)
+    found=[]
+    for key,name in (("primarytab","창고"),("sparetab","제작전")):
+        template=_label_features()[key]
+        scores=cv2.matchTemplate(panel[:,:34],template,cv2.TM_CCOEFF_NORMED)
+        for y,x in np.argwhere(scores>=.82):
+            if x>3 or panel[y:y+11,x+template.shape[1]+2:].max()>112:
+                continue
+            if not any(abs(row-int(y)-67)<6 for _,row in found):
+                found.append((name,int(y)+67))
+    if len(found)<2:
+        for line in passive_text(frame[62:395,367:469]):
+            name=line["text"].strip()
+            y=int(62+line["y"]+line["h"]/2)
+            if line["x"]>8 or not safe_tab_name(name) or not 68<=y<=388:
+                continue
+            end=int(line["x"]+line["w"])+4
+            if end>=96 or panel[y-66:y-57,end:].max()>114 or any(abs(y-yy)<6 for _,yy in found):
+                continue
+            found.append((name,y))
+    return found
+
+
+def selected_tab(frame):
+    for name,y in tab_rows(frame):
+        if (frame[y-4:y+6,346:357,2].max()>=94 and frame[y-3:y+4,450:466,1].mean()>87):
+            return name,y
+    return None
+
+def gold_amount(frame):
+    if frame is None:
+        return None
+    patch=frame[459:479,635:686] if frame.shape[:2]==(576,960) else frame
+    numbers=[]
+    for row in passive_text(patch):
+        text=row["text"].strip()
+        if re.fullmatch(r"\d{1,3}([,. ]\d{3})+|\d{1,9}",text):
+            numbers.append(int(re.sub(r"\D","",text)))
+    return numbers[0] if len(numbers)==1 else None
+
+def in_marsh_camp(frame):
+    from .poe2_quest_goal_matcher import stash_pair
+    from .panels import marsh_camp
+    return marsh_camp(frame,"모래에 휩쓸린 습지") or bool(stash_pair(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)))

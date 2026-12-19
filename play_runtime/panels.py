@@ -51,6 +51,25 @@ def inventory_change(before,after):
             "gearUnchanged":bool(same_gear(before,after))}
 
 
+def portal_marker(frame,action,origin):
+    from .poe2_quest_goal_matcher import _label_features
+    if frame.shape[:2]!=(576,960) or action not in ("enter_portal","return"):
+        return None
+    if action=="return" and origin!="모래에 휩쓸린 습지":
+        return None
+    tpl=_label_features()["towngate" if action=="enter_portal" else "marshreturn"]
+    area=cv2.cvtColor(frame[68:421,24:954],cv2.COLOR_BGR2GRAY)
+    _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(area,tpl,cv2.TM_CCOEFF_NORMED))
+    x,y=x+24+tpl.shape[1]//2,y+68+tpl.shape[0]//2
+    if score<.72 or not 68<x<915 or not 78<y<410:
+        return None
+    halo=cv2.cvtColor(frame[y+9:y+140,x-64:x+64],cv2.COLOR_BGR2HSV)
+    ring=cv2.inRange(halo,(88,20,175),(133,255,255))
+    if cv2.countNonZero(ring)>900 and cv2.countNonZero(ring[:,:64])>200 and cv2.countNonZero(ring[:,64:])>200:
+        return x,y
+    return None
+
+
 def service_label(frame, action, origin):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr, normalize_ko_text
     if action not in ("open_stash","enter_portal","return") or not origin:
@@ -58,7 +77,7 @@ def service_label(frame, action, origin):
     engine=PersistentWinRtOcr("ko")
     try:
         if action!="open_stash":
-            return read_portal(frame,action,origin,engine)
+            return portal_marker(frame,action,origin) or read_portal(frame,action,origin,engine)
         if origin=="모래에 휩쓸린 습지" and frame.shape[:2]==(576,960):
             from .poe2_quest_goal_matcher import stash_pair
             pair=stash_pair(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY))
