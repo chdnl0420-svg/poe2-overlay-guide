@@ -240,12 +240,12 @@ class Live(threading.Thread):
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
                         app=self.computer
-                        if (not waiting and not self.decisions.pending and app.storage=="check_bag"
+                        if (not waiting and not self.decisions.pending and app.storage in ("check_bag","deposit")
                                 and not app.manual and not app.inventory_opened and app.service_cards
                                 and app.failures==1 and time.monotonic()>=app.next_service):
                             app.service_cards.clear()
                             app.failures=2
-                            log_event("session","bag_check_reconnect")
+                            log_event("session","bag_check_reconnect" if app.storage=="check_bag" else "stash_reconnect")
                             return
                         parts = self.computer.inspect(image)
                         if parts:

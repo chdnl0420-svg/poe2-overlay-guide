@@ -729,7 +729,7 @@ class GameComputer:
         self.keep_cells=None
         self.cleanup_checked=True
         self.no_stash_space=False
-        self.balance_due=False
+        self.balance_due=True
         self.full_tabs.clear()
         self.unverified_cells.clear()
         self.service_cards.clear()
@@ -836,6 +836,12 @@ class GameComputer:
         if self.requested_stash and action=="check_bag" and len(self.service_cards)==1:
             self.storage_step(key)
             return True
+        if self.collect_all and len(self.service_cards)==1 and self.balance_due:
+            if action=="balance":
+                return bool(self.report_balance(key,"화폐 탭 검증").get("ok"))
+            if action=="stash_tab" and point and point[0]=="화폐":
+                self.storage_step(key)
+                return True
         if self.collect_all and action in ("deposit","stash_tab","balance"):
             return False
         if action=="deposit":
@@ -863,6 +869,8 @@ class GameComputer:
             result=self.storage_action("deposit",self.service_image,point)
             log_event("session","storage",action="deposit",cell=point,**result)
             if not result.get("stored"):
+                if result.get("reason")=="bag_or_stash_changed":
+                    self.unverified_cells.add(point)
                 break
             stored+=1
             self.failures=0
@@ -1086,11 +1094,20 @@ class GameComputer:
         else:
             points=[(int(x),int(y)) for y,x in zip(*np.where(cells)) if (x,y) not in self.unverified_cells
                     and (self.keep_cells is None or (x,y) in self.keep_cells)]
-            if current and current not in self.full_tabs:
+            large=any(cells[y:y+3,x:x+2].all() for y in range(3) for x in range(11))
+            if large:
+                def contrast(pt):
+                    col,row=pt
+                    x,y=636+27*col,334+27*row
+                    return cv2.cvtColor(frame[y-10:y+10,x-10:x+10],cv2.COLOR_BGR2GRAY).std()
+                points=sorted((pt for pt in points if contrast(pt)>6),key=contrast,reverse=True) or points
+            normal=inventory.safe_tab_name(current)
+            if current and current not in self.full_tabs and (normal or not large):
                 for pt in points:
                     offer("deposit",pt)
             for tab in tabs:
-                if tab[0]!=current and tab[0] not in self.full_tabs and (tab[0] in ("화폐","스킬") or inventory.safe_tab_name(tab[0])):
+                if (tab[0]!=current and tab[0] not in self.full_tabs and
+                        ((not large and tab[0] in ("화폐","스킬")) or inventory.safe_tab_name(tab[0]))):
                     offer("stash_tab",tab)
             if points and not choices and not current and not self.full_tabs:
                 offer("stash_tab",None)
@@ -1139,7 +1156,8 @@ class GameComputer:
             self.next_service=now+.4
             log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
             return None
-        if self.collect_all and self.storage=="deposit" and self.failures>=4 and self.service_cards:
+        if (self.collect_all and self.storage=="deposit" and self.failures>=4 and
+                panels=={"inventory","stash"} and (not self.no_stash_space or self.balance_due)):
             if self.balance_due and (self.no_stash_space or self.stash_done(bag_mask(frame))):
                 self.balance_due=False
                 if self.notice:

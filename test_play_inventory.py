@@ -1111,3 +1111,42 @@ def test_currency_report_does_not_publish_unverified_amount(tmp_path,monkeypatch
     assert app.report_balance("user","엑잘티드 오브 999개")["ok"]
     report=app.notice.call_args.args[0]
     assert "999" not in report and "엑잘티드 오브 1개" in report and "미확인" in report
+
+def test_large_items_are_not_offered_to_currency_or_skills_tabs(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.gear_reference=f=np.zeros((576,960,3),np.uint8)
+    f[320:428,622:730,2]=45
+    f[352:370,660:665]=165
+    app.storage="deposit"
+    app.collect_all=app.stash_opened=app.cleanup_authorized=True
+    app.next_service=app.failures=0
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("화폐",70))
+    monkeypatch.setattr(c.inventory,"tab_rows",lambda _:[("화폐",70),("스킬",179),("창고",203),("~price",99)])
+    app.service_prompt(f,10,"습지")
+    assert list(app.service_cards.values())==[("stash_tab",("창고",203))]
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("창고",203))
+    app.service_prompt(f,23,"습지")
+    points=[p for a,p in app.service_cards.values() if a=="deposit"]
+    assert (1,1) in points and (0,0) not in points
+    app.failures=5
+    app.service_cards.clear()
+    app.service_prompt(f,39,"습지")
+    assert not app.manual and list(app.service_cards.values())==[("close_stash",None)]
+
+def test_gemini_cleanup_finishes_report_and_returns_to_hunting(tmp_path):
+    import time
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="deposit"
+    app.collect_all=app.balance_due=app.cleanup_authorized=True
+    app.next_service=time.monotonic()+12
+    app.ready=lambda:True
+    app.service_cards={"only":("balance",None)}
+    app.report_balance=Mock(return_value={"ok":True})
+    assert app.continue_cleanup()
+    app.report_balance.assert_called_once()
+    app.report_balance.reset_mock()
+    app.service_cards={"one":("deposit",(1,0)),"two":("deposit",(2,2))}
+    assert not app.continue_cleanup()
+    app.report_balance.assert_not_called()
