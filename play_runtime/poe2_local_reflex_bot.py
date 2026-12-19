@@ -573,9 +573,10 @@ def detect_any_ui_panel_open_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
     if hsv is None:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     h,w = img_bgr.shape[:2]
-    if (h,w)==(576,960) and hsv[315:394,242:402,2].mean()<60:
-        area=cv2.cvtColor(img_bgr[374:400,462:520],cv2.COLOR_BGR2GRAY)
-        if cv2.minMaxLoc(cv2.matchTemplate(area,_label_features()["dialogexit"],cv2.TM_CCOEFF_NORMED))[1]>.80:
+    if (h,w)==(576,960):
+        area=cv2.cvtColor(img_bgr[270:550,260:850],cv2.COLOR_BGR2GRAY)
+        _,score,_,(dx,dy)=cv2.minMaxLoc(cv2.matchTemplate(area,_label_features()["dialogexit"],cv2.TM_CCOEFF_NORMED))
+        if score>.80 and hsv[dy+205:dy+284,dx+25:dx+185,2].mean()<60:
             return True
     menu = hsv[int(h*.205):int(h*.56),int(w*.425):int(w*.575),2]
     if min(menu.shape) >= 12:

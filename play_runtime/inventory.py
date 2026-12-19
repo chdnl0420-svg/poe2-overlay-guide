@@ -159,12 +159,14 @@ def in_marsh_camp(frame):
 def hood_exit(frame,zone):
     if frame is None or zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
         return None
-    if not in_marsh_camp(frame) or not npc_point(frame,"identify",zone,True):
+    anchor=npc_point(frame,"identify",zone,True)
+    if not anchor or not in_marsh_camp(frame):
         return None
-    if frame[315:394,242:402].mean()>45:
+    x,y=anchor
+    if x<116 or x+158>960 or y+221>576 or frame[y+139:y+218,x-116:x+44].mean()>45:
         return None
-    lines=passive_text(frame[376:397,460:516])
+    lines=passive_text(frame[y+200:y+221,x+102:x+158])
     if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
         line=lines[0]
-        return 460+int(line["x"]+line["w"]/2),376+int(line["y"]+line["h"]/2)
+        return x+102+int(line["x"]+line["w"]/2),y+200+int(line["y"]+line["h"]/2)
     return None

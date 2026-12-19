@@ -601,6 +601,8 @@ def test_hood_dialog_requires_camp_and_exact_exit(monkeypatch):
     monkeypatch.setattr(inv,"passive_text",lambda _:[dict(text="떠나기",x=20,y=5,w=24,h=10)])
     assert inv.hood_exit(f,"모래에 휩쓸린 습지")== (492,386)
     assert not inv.hood_exit(f,"다른 구역")
+    monkeypatch.setattr(inv,"npc_point",lambda *a:(415,184))
+    assert inv.hood_exit(f,"모래에 휩쓸린 습지")== (549,394)
     monkeypatch.setattr(inv,"passive_text",lambda _:[dict(text="패시브 반환")])
     assert not inv.hood_exit(f,"모래에 휩쓸린 습지")
 
