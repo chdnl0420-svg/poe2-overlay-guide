@@ -10,7 +10,8 @@ from . import poe2_local_reflex_bot as bot
 from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_zone_from_log
 from .state import log_event, read
 from .guide_control import PANEL_ACTIONS
-from .panels import bag_fits, bag_mask, changed_stacks, checkpoint_map, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear
+from .panels import passive_apply_point, passive_points, passive_tooltip
+from .panels import bag_fits, bag_mask, changed_stacks, checkpoint_map, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear, stash_title
 
 
 CATEGORIES = ("gem", "currency", "unique", "rare", "quest", "supplies")
@@ -188,10 +189,15 @@ class GameComputer:
         self.manual = (root / "panel_hold.flag").is_file()
         self.until = self.next_scan = self.review_until = 0.
         self.passive_open = self.selected = False
+        self.passive_choice = self.points_before = None
+        self.passive_trip = self.applied = False
         self.hover = None
-        self.gear_reference = None
+        self.gear_reference = self.pick_baseline = None
+        self.bag_checked_at = time.monotonic()
         self.notice = self.storage = None
         self.inventory_opened = self.stash_opened = self.in_camp = False
+        self.closing_stash = None
+        self.close_attempts = 0
         self.service_cards = {}
         self.refresh_bag = False
         self.space_needed = (1,1)
@@ -321,6 +327,7 @@ class GameComputer:
                 self.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
                 return None
             self.gear_reference = frame.copy()
+            self.bag_checked_at = time.monotonic()
             if self.panel_action("close_panel",938,51,frame,shot,{"inventory"}).get("state") == "sent":
                 for _ in range(5):
                     if self.stop.wait(.09):
@@ -350,7 +357,7 @@ class GameComputer:
     def send_click(self, before, box):
         self.until = time.monotonic()+8
         baseline = self.gear_reference
-        bag_checked = baseline is None or self.refresh_bag
+        bag_checked = baseline is None or self.refresh_bag or time.monotonic()-self.bag_checked_at>15
         if bag_checked:
             _, current = self.capture()
             if not self.safe_field(current) or locate_label(before,current,box) is None:
@@ -402,6 +409,7 @@ class GameComputer:
             gone = locate_label(before,frame,box) is None
             if gone:
                 break
+        self.pick_baseline=baseline
         current_bag=self.read_bag() if self.safe_field(frame) else None
         change = inventory_change(baseline,current_bag)
         if change is None:
@@ -419,6 +427,14 @@ class GameComputer:
         self.until = now+2.5
         x,y,w,h = box
         hint = label_hint(frame[y+2:y+h-2,x+2:x+w-2])
+        if category=="unique":
+            patch=frame[y:y+h,x:x+w]
+            colors=cv2.cvtColor(patch[2:-2,2:-2],cv2.COLOR_BGR2HSV)
+            orange=cv2.inRange(colors,(3,58,84),(23,255,255))
+            if not label_bands(patch) or (orange.any(axis=0).mean()<.45 and np.median(colors[:,:,2])<160):
+                self.reset()
+                log_event("session","drop_blocked",target=target_id,category=category,reason="unique_color_mismatch")
+                return {"ok":False,"reason":"unique_color_mismatch"}
         if (hint.startswith(("흰색","파랑")) and h<=15 and
                 (category in ("rare","unique") or w<42 and category in ("gem","currency"))):
             self.reset()
@@ -432,7 +448,7 @@ class GameComputer:
                 self.begin_storage(needs_equipment_space=blocked)
             evidence={}
             if result.get("clicked") and result.get("labelGone"):
-                evidence=self.save_pickup(category,frame,box,change is not None)
+                evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
             log_event("session", "computer_click", target=target_id, category=category, rect=box, evidence=evidence, **result)
             return result
         finally:
@@ -479,6 +495,67 @@ class GameComputer:
         if changed:
             self.gear_reference = current.copy()
         return {"ok":changed,"stored":changed,"free":int((~bag_mask(current)).sum())}
+
+    def passive_step(self,action,x=None,y=None):
+        from ui_header_detector import detect_ui_headers
+        blocked={"ok":False,"reason":"passive_not_ready"}
+        if (self.manual or self.stop.is_set() or not self.passive_choice or self.storage!="passive"
+                or not self.ready()):
+            return blocked
+        shot,frame=self.capture()
+        if frame is None or frame.shape[:2]!=(576,960):
+            return blocked
+        zone=read_latest_zone_from_log(find_poe2_log_path())
+        panels=detect_ui_headers(frame).visible_panels
+        if action=="open":
+            if (panels or self.passive_open or not (town(zone) or marsh_camp(frame,zone))
+                    or not self.safe_field(frame) or not self.ready() or not bot.game_window_matches(shot)):
+                return blocked
+            self.passive_open=bool(bot.call_worker("game_panel",{"panel":"passives"}).get("ok"))
+            self.selected=self.applied=False
+            self.hover=None
+            ok=self.passive_open
+        else:
+            if (panels!={"passive"} or not self.passive_open or
+                    not (town(zone) or (self.in_camp and zone==self.origin))):
+                return blocked
+            if action=="close":
+                if self.selected or (self.applied and self.points_before is not None):
+                    return blocked
+                op,x,y="close_panel",612,32
+            elif action=="apply":
+                if not self.selected or self.applied:
+                    return blocked
+                target=passive_apply_point(frame)
+                if not target:
+                    return blocked
+                op="passive_apply"
+                x,y=target
+            elif action in ("hover","select","zoom_out") and not self.selected and not self.applied:
+                if type(x)!=int or type(y)!=int or not (120<x<810 and 100<y<450):
+                    return blocked
+                op={"hover":"passive_hover","zoom_out":"tree_zoom","select":"passive_select"}[action]
+                if action=="select":
+                    if not self.hover or self.hover[:2]!=(x,y) or passive_apply_point(frame):
+                        return blocked
+                    self.points_before=passive_points(frame)
+                    if not self.points_before or not passive_tooltip(frame,x,y,self.passive_choice):
+                        return {"ok":False,"reason":"check_node_name_and_available_points"}
+            else:
+                return blocked
+            ok=self.panel_action(op,x,y,frame,shot,panels).get("state")=="sent"
+            if ok and action=="apply":
+                self.applied=True
+            if ok and action=="close":
+                self.passive_choice=self.points_before=None
+                self.passive_trip=self.applied=False
+                self.storage=None if town(self.origin) else "return"
+                self.review_until=time.monotonic()+1.5
+        if ok:
+            self.failures=0
+            self.next_service=time.monotonic()+1
+        log_event("session","passive_step",action=action,accepted=ok)
+        return {"ok":ok,"sent":action if ok else None}
 
     def begin_storage(self,needs_equipment_space=False):
         cells = bag_mask(self.gear_reference)
@@ -580,12 +657,35 @@ class GameComputer:
         self.next_service = now+12
         self.failures += 1
         if self.failures>5:
-            self.block_storage("보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.")
+            reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+            self.block_storage(reason)
             return None
         panels=detect_ui_headers(frame).visible_panels
         if self.storage=="enter_portal" and (town(zone) or marsh_camp(frame,zone)):
             self.in_camp=marsh_camp(frame,zone)
-            self.storage="camp_approach" if self.in_camp else "open_stash"
+            self.storage="passive" if self.passive_trip else "camp_approach" if self.in_camp else "open_stash"
+        if self.storage=="passive":
+            self.service_cards.clear()
+            if self.applied and self.points_before is not None:
+                if panels!={"passive"}:
+                    return None
+                points=passive_points(frame)
+                if points is None or points!=self.points_before-1 or passive_apply_point(frame):
+                    self.next_service=now+2
+                    return None
+                log_event("session","passive_verified",node=self.passive_choice,remaining=points)
+                self.points_before=None
+            step="close" if self.applied else "apply" if self.selected else "hover" if self.passive_open else "open"
+            return [{"text":f"승인된 패시브 1개는 {self.passive_choice}입니다. computer_passive의 다음 동작은 {step}입니다. "
+                            "필요하면 zoom_out을 쓰고, 화면에서 노드를 찾아 hover 후 이름이 일치할 때만 같은 좌표로 select하세요. "
+                            "적용은 한 번만 하고 close로 닫으세요. 확실하지 않으면 적용하지 마세요."}]
+        if self.storage=="open_stash" and "inventory" in panels and stash_title(frame)=="guild_stash":
+            self.service_cards.clear()
+            shot,current=self.capture()
+            if self.close_unplanned_stash(shot,current):
+                self.stash_opened=False
+            self.next_service=now+2
+            return None
         if self.storage=="open_stash" and self.stash_opened and panels=={"inventory","stash"}:
             self.storage="deposit"
         self.service_cards.clear()
@@ -637,12 +737,14 @@ class GameComputer:
         if not choices:
             self.next_service=now+2
             return None
+        if self.passive_trip:
+            return [{"text":"승인된 패시브를 위한 귀환과 복귀입니다. computer_storage로 다음 한 단계를 실행하세요. "+" / ".join(choices)}]
         return [{"text":"가방에 연속 공간이 부족합니다. 최신 화면과 목록에서 computer_storage로 한 번에 한 동작을 선택하세요. "
                          "마을 포털, 캠프 이동(camp_approach), 개인 보관함, 창고 탭(stash_tab), 가방 장비 보관, 장착 확인 뒤 닫기, 포털 이동(camp_depart), 복귀 순서입니다. "
                         "번호는 0부터 세는 (열,행)입니다. 판매 탭, 길드, 퀘스트 물품과 주문서는 피하세요. "
                         "현재 가능한 동작 중 적절한 target_id 하나를 고르세요. "+" / ".join(choices)}]
 
-    def save_pickup(self,category,frame,box,has_bag):
+    def save_pickup(self,category,frame,box,has_bag,before=None):
         if category not in CATEGORIES:
             return {}
         x,y,w,h=box
@@ -657,6 +759,8 @@ class GameComputer:
             clips={"label":frame[y-4:y+h+4,x-5:x+w+5]}
             if has_bag and bag_mask(self.gear_reference) is not None:
                 clips["bag"]=self.gear_reference[320:455,622:946]
+                if bag_mask(before) is not None:
+                    clips["before"]=before[320:455,622:946]
             for name,clip in clips.items():
                 path=folder/f"{category}_{slot}_{name}.jpg"
                 if cv2.imwrite(str(path),clip,[cv2.IMWRITE_JPEG_QUALITY,95]):
@@ -677,8 +781,41 @@ class GameComputer:
             pass
         return None
 
-    def close_checkpoint(self):
-        shot,frame=self.capture()
+    def close_unplanned_stash(self,shot,frame):
+        if self.manual or self.stop.is_set() or self.storage not in (None,"open_stash") or not self.ready():
+            return False
+        task=self.storage
+        title=stash_title(frame)
+        if not title or (task and title!="guild_stash") or (self.closing_stash and self.closing_stash!=title):
+            return False
+        if self.close_attempts>=3:
+            self.block_storage("보관함 닫기를 세 번 시도했지만 창이 그대로입니다.")
+            return False
+        if self.gear_reference is not None and not same_gear(self.gear_reference,frame):
+            self.block_storage("장착품이 이전 화면과 달라 보관함을 열어 둡니다.")
+            return False
+        def guarded(name,params):
+            if self.manual or self.storage!=task or self.stop.is_set() or not self.ready() or not bot.game_window_matches(shot):
+                return {"ok":False}
+            if name=="click":
+                _,fresh=self.capture()
+                if (not same_gear(frame,fresh) or stash_title(fresh)!=title or self.manual or self.storage!=task
+                        or not self.ready() or not bot.game_window_matches(shot)):
+                    return {"ok":False}
+            return bot.call_worker(name,params)
+        sent=bot.smooth_click(guarded,*bot.img_to_screen_xy(327,51,shot),native=True).get("ok")
+        if sent:
+            self.gear_reference=frame.copy()
+            self.closing_stash=title
+            self.close_attempts+=1
+            self.inventory_opened=True
+            self.refresh_bag=True
+            log_event("session","unexpected_stash_close",panel=title,action="close_button")
+        return bool(sent)
+
+    def close_checkpoint(self,shot=None,frame=None):
+        if shot is None:
+            shot,frame=self.capture()
         if not checkpoint_map(frame):
             return False
         def guarded(name,params):
@@ -699,6 +836,8 @@ class GameComputer:
             if frame is not None:
                 from ui_header_detector import detect_ui_headers
                 panels = detect_ui_headers(frame).visible_panels
+                if self.closing_stash and self.close_unplanned_stash(shot,frame):
+                    return None
                 if panels=={"inventory"} and close_point(frame,938,51):
                     shot,frame=self.recheck_gear(shot,frame,panels)
                     if frame is not None:
@@ -706,9 +845,24 @@ class GameComputer:
                         return None
                 if not panels and frame is not None and bot.is_active_ingame_hud_bgr(frame):
                     self.inventory_opened=False
-                else:
+                    if self.closing_stash:
+                        log_event("session","unexpected_stash_closed",panel=self.closing_stash,attempts=self.close_attempts)
+                        self.closing_stash=None
+                        self.close_attempts=0
+                elif not self.manual:
                     self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
             return None
+        if (self.passive_choice and not self.storage and agent.get("mode")=="MOVE" and not self.busy()
+                and not agent.get("detectedMonsters") and not agent.get("bossPattern") and agent.get("lastHpRatio",0)>.8):
+            frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
+            zone=read_latest_zone_from_log(find_poe2_log_path())
+            if zone and self.safe_field(frame):
+                self.reset()
+                self.origin=zone
+                self.passive_trip=True
+                self.in_camp=marsh_camp(frame,zone)
+                self.storage="passive" if self.in_camp or town(zone) else "town_portal"
+                self.next_service=self.failures=0
         if self.storage:
             if agent.get("detectedMonsters") or agent.get("bossPattern"):
                 if self.storage in ("town_portal","enter_portal"):
@@ -722,8 +876,10 @@ class GameComputer:
         if agent.get("mode")=="UI_OPEN_SAFE_PAUSE":
             self.reset()
             self.review_until=now+2.5
-            if self.ready() and self.close_checkpoint():
-                log_event("session","checkpoint_map_closed")
+            if self.ready():
+                shot,frame=self.capture()
+                if frame is not None and not self.close_unplanned_stash(shot,frame) and self.close_checkpoint(shot,frame):
+                    log_event("session","checkpoint_map_closed")
             return None
         if agent.get("mode") != "MOVE" or agent.get("detectedMonsters") or town(agent.get("currentZone")):
             self.reset()
@@ -805,6 +961,15 @@ class GameComputer:
                     if (action!="view_tab" or current!={"inventory"} or not close_point(fresh,327,51)
                             or not same_label(frame,fresh,(35,67,265,12))):
                         return {"ok":False}
+                if self.storage=="passive" and action in ("passive_select","passive_apply"):
+                    if self.manual or self.stop.is_set() or not self.passive_choice:
+                        return {"ok":False}
+                    if action=="passive_select" and not passive_tooltip(fresh,x,y,self.passive_choice):
+                        return {"ok":False}
+                    if action=="passive_apply" and passive_apply_point(fresh)!=(x,y):
+                        return {"ok":False}
+                    if not self.ready() or not bot.game_window_matches(shot):
+                        return {"ok":False}
                 if action in ("close_stash","view_tab") and not same_gear(self.gear_reference,fresh):
                     return {"ok":False}
                 if action in ("close_panel","close_stash") and not close_point(fresh,x,y):
@@ -848,6 +1013,10 @@ class GameComputer:
                 self.refresh_bag = True
                 self.next_scan = 0.
             self.manual = self.inventory_opened = False
+            self.passive_choice=self.points_before=None
+            self.passive_trip=self.applied=self.passive_open=self.selected=False
+            self.closing_stash=None
+            self.close_attempts=0
             self.storage = None
             self.reset()
             return {"state":"resuming"}

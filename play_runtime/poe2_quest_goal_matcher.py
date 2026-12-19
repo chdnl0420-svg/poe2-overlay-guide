@@ -265,6 +265,21 @@ def _label_features() -> Dict[str, np.ndarray]:
         return dict(features)
 
 
+def stash_pair(gray):
+    if gray.shape != (576,960):
+        return None
+    features = _label_features()
+    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray[30:416,75:878], features["guild"], cv2.TM_CCOEFF_NORMED))
+    if score < .70:
+        return None
+    gx, gy = x+75+24, y+30+6
+    below = gray[gy+14:gy+55,gx-53:gx+54]
+    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(below, features["stash"], cv2.TM_CCOEFF_NORMED))
+    if score < .69 or abs(x+15-53)>25:
+        return None
+    return (gx,gy),(gx-53+x+15,gy+14+y+6)
+
+
 def _match_local_labels(img: np.ndarray) -> Tuple[str, List[Dict[str, Any]]]:
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -273,7 +288,13 @@ def _match_local_labels(img: np.ndarray) -> Tuple[str, List[Dict[str, Any]]]:
     zone = ""
     labels = []
     names = {"tower": "데샤르의 첨탑", "road": "통곡의 길", "checkpoint": "체크포인트", "waypoint": "거점"}
+    pair = stash_pair(gray)
+    if pair:
+        for (cx,cy), name, width in zip(pair, ("길드 보관함","보관함"), (48,30)):
+            labels.append(dict(x=cx-width//2, y=cy-6, w=width, h=12, text=name, score=1.0))
     for key, feature in _label_features().items():
+        if key in ("guild","stash","allocate"):
+            continue
         name, _, kind = key.partition("_")
         zone_header = kind == "zone"
         roi = title if zone_header else field

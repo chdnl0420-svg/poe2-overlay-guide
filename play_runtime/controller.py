@@ -332,7 +332,7 @@ class Session(threading.Thread):
 
     def tools(self, detect, enabled):
         bot.write_json_safe(bot.TOOLS_STATE_FILE, dict(auto_detect_monsters=detect,
-                            auto_move=enabled, auto_attack=enabled, move_direction=self.live.direction))
+                            auto_move=enabled, auto_attack=enabled, move_direction="AUTO"))
 
     def spawn(self, args):
         return subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -555,7 +555,7 @@ class Session(threading.Thread):
                 continue
             if self._stale_panel_hold and data.get("mode") in ("MOVE", "EVADE", "COMBAT"):
                 self._clear_stale_panel_hold("resumed_in_field")
-            if self.live.computer.busy():
+            if self.live.computer.busy() or data.get("mode")=="UI_OPEN_SAFE_PAUSE":
                 self.tools(True, False)
                 continue
             if not self.live.connected and not armed:

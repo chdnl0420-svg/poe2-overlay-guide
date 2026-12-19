@@ -3510,6 +3510,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         events = self.watcher.poll()
         if events:
             self._process_log_events(events, emit_tutorial=True)
+            session=self.play_chat.session
+            if session and session.is_alive() and not session.stop_event.is_set():
+                session.live.passive_events(events)
 
     def _process_log_events(self, events: List[Any], emit_tutorial: bool = True) -> None:
         last_zone = None

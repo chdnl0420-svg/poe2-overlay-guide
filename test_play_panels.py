@@ -871,3 +871,403 @@ def test_send_click_retries_once_when_label_settles_after_move_blur(tmp_path, mo
     result = app.send_click(before, (462, 307, 97, 17))
     assert result["ok"] is True and result["clicked"] is True
     assert worker.call_count == 1
+
+def test_stash_pair_is_not_a_path_or_drop_target(monkeypatch,tmp_path):
+    from play_runtime import poe2_quest_goal_matcher as goal
+    features=dict(goal._label_features())
+    rng=np.random.default_rng(34)
+    for key,width in (("guild",48),("stash",30)):
+        features[key]=rng.integers(0,210,(12,width),np.uint8)
+    monkeypatch.setattr(goal,"_label_features",lambda:features)
+    frame=np.full((576,960,3),115,np.uint8)
+    frame[240:252,378:426]=features["guild"][:,:,None]
+    frame[277:289,398:428]=features["stash"][:,:,None]
+    zone="모래에 휩쓸린 습지"
+    z=computer.bot.build_interaction_zones_bgr(frame,zone_name=zone)
+    assert z.forbidden[252,429] and z.forbidden[283,413]
+    assert not z.forbidden[325,626]
+    monkeypatch.setattr(computer,"find_labels",lambda f:[(378,240,48,12),(398,277,30,12),(275,124,43,12)])
+    app=computer.GameComputer(tmp_path,threading.Event())
+    assert list(app.offer(frame,10).values())==[(275,124,43,12)]
+    assert {p["text"] for p in goal._match_local_labels(frame)[1]}>={"길드 보관함","보관함"}
+    frame[240:252,378:426]=115
+    assert not computer.bot.build_interaction_zones_bgr(frame,zone_name=zone).forbidden[252,429]
+
+
+def test_stash_title_needs_two_close_buttons_inventory_and_exact_text(monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import panels,poe2_quest_goal_matcher as goals
+    reader=Mock()
+    monkeypatch.setattr(goals,"PersistentWinRtOcr",lambda lang:reader)
+    frame=np.zeros((576,960,3),np.uint8)
+    visible={"inventory","social"}
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState(visible))
+    reader.recognize_bgr.return_value=[{"text":"길드 보관함"}]
+    assert not panels.stash_title(frame)
+    monkeypatch.setattr(panels,"close_point",lambda f,x,y:(x,y) in ((327,51),(938,51)))
+    assert panels.stash_title(frame)=="guild_stash"
+    for text in ("소셜","거래하기","길드","보관함","길드 보관함 기타"):
+        reader.recognize_bgr.return_value=[{"text":text}]
+        assert not panels.stash_title(frame)
+    visible.clear()
+    visible.update(("inventory","stash"))
+    reader.recognize_bgr.return_value=[{"text":"보관함"}]
+    assert panels.stash_title(frame)=="stash"
+    visible.add("passive")
+    assert not panels.stash_title(frame)
+
+
+def test_auto_pause_only_closes_verified_unplanned_stash(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    from play_runtime import state
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    latest=frame.copy()
+    shot=dict(imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+    monkeypatch.setattr(computer,"read",lambda _:dict(mode="UI_OPEN_SAFE_PAUSE"))
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    worker=Mock(return_value={"ok":True})
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    monkeypatch.setattr(computer,"checkpoint_map",lambda f:False)
+    monkeypatch.setattr(computer,"stash_title",lambda f:"guild_stash" if f is not None else "")
+    app.ready=lambda:True
+    app.capture=Mock(side_effect=[(shot,frame),(shot,latest)])
+    app.inspect("")
+    worker.assert_called_once_with("click",{"x":327,"y":51})
+    worker.reset_mock()
+    app.capture=lambda:(shot,latest)
+    app.manual=True
+    app.inspect("")
+    app.manual=False
+    app.gear_reference=frame.copy()
+    latest[100:140,680:706]=123
+    app.inspect("")
+    worker.assert_not_called()
+
+
+def test_unexpected_stash_rechecks_live_title_and_respects_manual_state(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    worker=Mock(return_value={"ok":True})
+    monkeypatch.setattr(computer.bot,"call_worker",worker)
+    monkeypatch.setattr(computer,"stash_title",Mock(side_effect=["guild_stash","stash"]))
+    assert not app.close_unplanned_stash({},frame)
+    monkeypatch.setattr(computer,"stash_title",lambda f:"stash")
+    app.storage="deposit"
+    assert not app.close_unplanned_stash({},frame)
+    app.storage=None
+    app.stop.set()
+    assert not app.close_unplanned_stash({},frame)
+    worker.assert_not_called()
+
+def test_stash_does_not_claim_closed_before_field_frame(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),53,np.uint8)
+    open_field=np.full_like(frame,124)
+    app.ready=lambda:True
+    app.capture=Mock(side_effect=[({},frame),({},frame),({},frame),({},frame),({},open_field)])
+    monkeypatch.setattr(computer,"read",lambda _:{"mode":"UI_OPEN_SAFE_PAUSE"})
+    monkeypatch.setattr(computer,"stash_title",lambda f:"guild_stash" if f is frame else None)
+    monkeypatch.setattr(computer,"log_event",Mock())
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    monkeypatch.setattr(computer.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(computer.bot,"is_active_ingame_hud_bgr",lambda f:f is open_field)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"social","inventory"} if f is frame else set()))
+    app.inspect("")
+    assert not any(e.args[1]=="unexpected_stash_closed" for e in computer.log_event.call_args_list)
+    app.inspect("")
+    assert not app.manual and not (tmp_path/"panel_hold.flag").exists()
+    app.inspect("")
+    assert not app.inventory_opened and not app.manual
+    assert computer.bot.call_worker.call_count==2
+    assert sum(e.args[1]=="unexpected_stash_closed" for e in computer.log_event.call_args_list)==1
+
+
+def test_unplanned_stash_rejects_gear_change_during_mouse_move(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    base=np.full((576,960,3),54,np.uint8)
+    changed=base.copy()
+    changed[110:158,660:691]=210
+    app.ready=lambda:True
+    app.capture=lambda:({},changed)
+    monkeypatch.setattr(computer,"stash_title",lambda f:"guild_stash")
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    monkeypatch.setattr(computer.bot,"call_worker",Mock())
+    assert not app.close_unplanned_stash({},base)
+    computer.bot.call_worker.assert_not_called()
+
+def test_gemini_can_manage_items_and_passives_but_cannot_steer_the_hunt(tmp_path,monkeypatch):
+    from play_runtime import controller
+    from unittest.mock import Mock
+    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
+    monkeypatch.setattr(live,"api_key",lambda:"fake")
+    app=live.Live(tmp_path,threading.Event(),queue.Queue())
+    socket=Mock()
+    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
+    calls=[{"name":"route","id":"r","args":{"direction":"SW"}},
+           {"name":"ask_user","id":"q","args":{"topic":"quest","question":"이동할까요?"}},
+           {"name":"computer_passive","id":"p","args":{"action":"apply","x":427,"y":500}}]
+    socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"toolCall":{"functionCalls":calls}},{"goAway":{}})]
+    app.session()
+    schemas={d["name"]:d for d in live.TOOLS}
+    assert "route" not in schemas and {"computer_passive","computer_click","computer_storage"}<=schemas.keys()
+    assert "quest" not in schemas["ask_user"]["parameters"]["properties"]["topic"]["enum"]
+    assert not app.decisions.pending and not app.computer.busy()
+    responses=[json.loads(s.args[0])["toolResponse"]["functionResponses"][0] for s in socket.send.call_args_list if "toolResponse" in s.args[0]]
+    assert len(responses)==3 and all(r["response"]["output"]["ok"] is False for r in responses)
+    write=Mock()
+    monkeypatch.setattr(controller.bot,"write_json_safe",write)
+    session=controller.Session(queue.Queue())
+    session.live.direction="W"
+    session.tools(True,True)
+    assert write.call_args.args[1]["move_direction"]=="AUTO"
+
+
+def test_only_approved_passive_is_queued_and_waiting_does_not_block_screen_checks(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
+    monkeypatch.setattr(live,"api_key",lambda:"fake")
+    socket=Mock()
+    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
+    monkeypatch.setattr(live,"log_event",Mock())
+    choice="원소 피해 및 감전 확률"
+    calls=[{"name":"ask_user","id":"q","args":{"topic":"passive","question":"패시브를 선택하세요","options":[choice,"보류"]}}]
+    for answer in (choice,None,"보류"):
+        app=live.Live(tmp_path,threading.Event(),queue.Queue())
+        app.frame=lambda:"sample"
+        inspect=app.computer.inspect=Mock(return_value=None)
+        ticks=iter(range(1,100))
+        monkeypatch.setattr(live.time,"monotonic",lambda:next(ticks))
+        def receive():
+            yield json.dumps({"setupComplete":{}})
+            yield json.dumps({"toolCall":{"functionCalls":calls}})
+            assert not app.computer.busy() and inspect.call_count>=2
+            app.messages.put((app.decisions.pending[0],answer))
+            yield "{}"
+            yield json.dumps({"goAway":{}})
+        socket.recv.side_effect=receive()
+        app.session()
+        assert not app.decisions.pending
+        assert app.computer.passive_choice==(choice if answer==choice else None)
+        assert not app.computer.manual
+
+
+def test_live_passive_requires_safe_town_verified_hover_and_one_user_choice(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    app.capture=lambda:({},frame)
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(computer,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(computer,"log_event",Mock())
+    monkeypatch.setattr(computer.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    assert not app.passive_step("open")["ok"]
+    app.passive_choice="원소 피해 및 감전 확률"
+    app.storage="passive"
+    assert not app.passive_step("open")["ok"]
+    computer.bot.call_worker.assert_not_called()
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda _:"아르듀라 카라반")
+    assert app.passive_step("open")["ok"]
+    computer.bot.call_worker.assert_called_once_with("game_panel",{"panel":"passives"})
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"passive"}))
+    monkeypatch.setattr(computer.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    monkeypatch.setattr(computer,"passive_points",lambda f:1)
+    monkeypatch.setattr(computer,"passive_tooltip",lambda *a:False)
+    monkeypatch.setattr(computer,"passive_apply_point",lambda f:None)
+    assert not app.passive_step("select",520,240)["ok"]
+    assert not app.passive_step("hover",937,35)["ok"]
+    assert app.passive_step("hover",520,240)["ok"]
+    assert not app.passive_step("select",520,240)["ok"]
+    assert not app.passive_step("apply")["ok"]
+    assert not app.passive_step("ctrl_click",520,240)["ok"]
+    monkeypatch.setattr(computer,"passive_tooltip",lambda f,x,y,n:n==app.passive_choice)
+    assert not app.passive_step("select",580,289)["ok"]
+    assert app.passive_step("select",520,240)["ok"]
+    assert not app.passive_step("select",520,240)["ok"]
+    assert not app.passive_step("apply")["ok"]
+    monkeypatch.setattr(computer,"passive_apply_point",lambda f:(425,500))
+    assert app.passive_step("apply")["ok"]
+    assert not app.passive_step("apply")["ok"]
+    assert not app.passive_step("select",520,240)["ok"]
+    assert not app.manual and not (tmp_path/"panel_hold.flag").exists()
+
+def test_passive_trip_waits_for_safety_and_never_enters_stash(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),55,np.uint8)
+    source=base64.b64encode(cv2.imencode(".jpg",frame)[1]).decode()
+    agent=dict(mode="COMBAT",detectedMonsters=2,lastHpRatio=.9,currentZone="습지")
+    monkeypatch.setattr(computer,"read",lambda path:agent)
+    monkeypatch.setattr(computer,"log_event",Mock())
+    monkeypatch.setattr(computer,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(computer,"marsh_camp",lambda *a:False)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
+    app.safe_field=lambda f:True
+    app.passive_choice="원소 피해 및 감전 확률"
+    app.inspect(source)
+    assert not app.busy()
+    agent.update(mode="MOVE",detectedMonsters=0,lastHpRatio=.4)
+    app.inspect(source)
+    assert not app.busy()
+    agent.update(lastHpRatio=.9)
+    trip=app.inspect(source)
+    assert trip and "town_portal" in trip[0]["text"]
+    assert app.storage=="town_portal" and not app.manual
+    app.storage="enter_portal"
+    app.next_service=0
+    monkeypatch.setattr(computer,"marsh_camp",lambda *a:True)
+    trip=app.inspect(source)
+    assert app.storage=="passive" and not app.service_cards
+    assert "computer_passive" in trip[0]["text"] and "원소 피해 및 감전 확률" in trip[0]["text"]
+
+
+def test_passive_points_and_node_matching_cannot_use_a_similar_name(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels,poe2_quest_goal_matcher as goal
+    f=np.zeros((576,960,3),np.uint8)
+    reader=Mock()
+    monkeypatch.setattr(goal,"PersistentWinRtOcr",lambda lang:reader)
+    reader.recognize_bgr.return_value=[dict(text="스킬 포인트",x=12),dict(text="2",x=100)]
+    assert panels.passive_points(f)==2
+    reader.recognize_bgr.return_value=[dict(text="12",x=4)]
+    assert panels.passive_points(f) is None
+    reader.recognize_bgr.return_value=[dict(text="원소 피해 및 감전 확률",x=107,y=45)]
+    assert not panels.passive_tooltip(f,558,292,"원소 피해")
+    assert not panels.passive_tooltip(f,558,292,"원소 피해 및 감전 확률")
+    reader.recognize_bgr.return_value=[dict(text="취소",x=36,y=15,w=20,h=10)]
+    assert panels.passive_apply_point(f) is None
+    reader.recognize_bgr.return_value=[dict(text="적용",x=36,y=15,w=20,h=10)]
+    assert panels.passive_apply_point(f)==(426,500)
+
+def test_passive_gained_only_from_new_system_events(tmp_path):
+    from log_watcher import LogEvent
+    app=live.Live(tmp_path,threading.Event(),queue.Queue())
+    app.passive_events([LogEvent("level",36,"[INFO Client 99] @From Someone: character is now level 36."),
+                        LogEvent("quest","거점 활성화","[INFO Client 99] : 거점 활성화")])
+    assert app.messages.empty()
+    app.passive_events([LogEvent("level",36,"[INFO Client 99] : 토끼 님이 36레벨이 되었습니다.")])
+    msg=app.messages.get_nowait()
+    assert msg[0] is None and "36" in msg[1] and "ask_user" in msg[1] and "토끼" not in msg[1]
+    app.passive_events([LogEvent("quest","패시브 스킬 포인트 2포인트를 획득했습니다.","[INFO Client 99] : 패시브 스킬 포인트 2포인트를 획득했습니다.")])
+    assert "ask_user" in app.messages.get_nowait()[1]
+    assert app.computer.passive_choice is None and not app.computer.busy()
+
+
+def test_passive_trip_confirms_once_before_close(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.passive_choice="정확한 이름"
+    app.storage="passive"
+    app.next_service=app.failures=0
+    app.passive_open=app.applied=True
+    app.points_before=2
+    app.origin="아르듀라 카라반"
+    frame=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.panel_action=Mock(return_value={"state":"sent"})
+    monkeypatch.setattr(computer,"log_event",Mock())
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda _:app.origin)
+    monkeypatch.setattr(computer,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"passive"}))
+    monkeypatch.setattr(computer,"passive_points",lambda _:2)
+    monkeypatch.setattr(computer,"passive_apply_point",lambda _:None)
+    assert not app.passive_step("close")["ok"]
+    app.panel_action.assert_not_called()
+    assert app.service_prompt(frame,10,app.origin) is None
+    monkeypatch.setattr(computer,"passive_points",lambda _:1)
+    assert "close" in app.service_prompt(frame,14,app.origin)[0]["text"]
+    assert "close" in app.service_prompt(frame,27,app.origin)[0]["text"]
+    assert app.passive_step("close")["ok"]
+    assert not app.passive_choice and not app.storage
+    assert sum(e.args[1]=="passive_verified" for e in computer.log_event.call_args_list)==1
+
+def test_wrong_guild_panel_during_storage_never_becomes_deposit(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    app=computer.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),37,np.uint8)
+    app.storage="open_stash"
+    app.stash_opened=True
+    app.next_service=app.failures=0
+    app.gear_reference=frame.copy()
+    shot=dict(imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+    app.capture=lambda:(shot,frame)
+    app.ready=lambda:True
+    monkeypatch.setattr(computer,"log_event",Mock())
+    monkeypatch.setattr(computer.bot,"call_worker",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(computer.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y)))
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory","social"}))
+    monkeypatch.setattr(computer,"stash_title",lambda f:"guild_stash")
+    assert not app.service_prompt(frame,10,"습지")
+    computer.bot.call_worker.assert_called_once_with("click",{"x":327,"y":51})
+    assert app.storage=="open_stash" and not app.stash_opened and not app.service_cards
+
+
+def test_stash_pair_offers_only_ocr_verified_personal_label(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels,poe2_quest_goal_matcher as goals
+    f=np.full((576,960,3),82,np.uint8)
+    reader=Mock()
+    monkeypatch.setattr(goals,"PersistentWinRtOcr",lambda lang:reader)
+    monkeypatch.setattr(goals,"stash_pair",lambda _:((402,246),(413,283)))
+    reader.recognize_bgr.side_effect=lambda img,upscale:([{"text":"보관함"}] if img.shape[:2]==(18,64) else [])
+    assert panels.service_label(f,"open_stash","모래에 휩쓸린 습지")== (413,283)
+    reader.recognize_bgr.side_effect=lambda *a,**k:[{"text":"길드 보관함"}]
+    assert not panels.service_label(f,"open_stash","모래에 휩쓸린 습지")
+
+def test_gemini_unique_claim_needs_filtered_item_colors_across_the_label(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    monkeypatch.setattr(computer,"log_event",Mock())
+    app.send_click=Mock(return_value={"ok":True})
+    frame=np.full((576,960,3),24,np.uint8)
+    frame[192:201,414:424]=(40,91,156)
+    app.cards={"u":(400,190,42,13)}
+    app.image=frame
+    app.until=10
+    assert not app.pick("u","unique",1)["ok"]
+    app.send_click.assert_not_called()
+    for fg,bg in [((0,0,0),(37,96,188)),((37,96,188),(13,13,53)),((255,255,255),(37,96,188)),
+                  ((0,0,255),(255,255,255)),((255,255,0),(255,0,255))]:
+        f=drop_test_frame("unique",fg,bg)
+        app.cards={"u":computer.find_labels(f)[0]}
+        app.image=f
+        app.until=10
+        assert app.pick("u","unique",1)["ok"]
+
+
+def test_loot_receipt_preserves_before_and_after_stacks_as_bag_only(tmp_path):
+    app=computer.GameComputer(tmp_path,threading.Event())
+    before=np.zeros((576,960,3),np.uint8)
+    before[321:345,623:646]=58
+    after=before.copy()
+    after[324:330,625:628]=195
+    app.gear_reference=after
+    receipt=app.save_pickup("currency",drop_test_frame("orb",(0,0,0),(180,206,245)),(462,307,97,17),True,before)
+    a=cv2.imread(str(tmp_path/receipt["before"]))
+    b=cv2.imread(str(tmp_path/receipt["bag"]))
+    assert a.shape==b.shape==(135,324,3) and b[5,4,0]>a[5,4,0]+80

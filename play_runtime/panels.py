@@ -60,6 +60,15 @@ def service_label(frame, action, origin):
         if action!="open_stash":
             return read_portal(frame,action,origin,engine)
         if origin=="모래에 휩쓸린 습지" and frame.shape[:2]==(576,960):
+            from .poe2_quest_goal_matcher import stash_pair
+            pair=stash_pair(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY))
+            if pair:
+                x,y=pair[1]
+                for dy,scale in ((0,4),(-1,3),(1,3)):
+                    lines=engine.recognize_bgr(frame[y-9+dy:y+9+dy,x-32:x+32],upscale=scale)
+                    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="보관함":
+                        return x,y
+                return None
             for x,y,gx,gy in ((164,126,164,100),(374,221,364,188)):
                 stash=engine.recognize_bgr(frame[y-9:y+9,x-22:x+22],upscale=4)
                 if not any(normalize_ko_text(r["text"])=="보관함" for r in stash):
@@ -179,3 +188,55 @@ def checkpoint_map(frame):
         return len(lines)==1 and normalize_ko_text(lines[0]["text"])=="체크포인트"
     finally:
         ocr.close()
+
+def stash_title(frame):
+    from ui_header_detector import detect_ui_headers
+    from .poe2_quest_goal_matcher import PersistentWinRtOcr,normalize_ko_text
+    if (frame is None or frame.shape[:2]!=(576,960) or
+            not close_point(frame,327,51) or not close_point(frame,938,51)):
+        return None
+    panels=detect_ui_headers(frame).visible_panels
+    if panels not in ({"inventory","social"},{"inventory","stash"},{"inventory"}):
+        return None
+    ocr=PersistentWinRtOcr("ko")
+    try:
+        lines=ocr.recognize_bgr(frame[41:65,106:245],upscale=4)
+        title=normalize_ko_text(lines[0]["text"]) if len(lines)==1 else ""
+        if title=="길드보관함":
+            return "guild_stash"
+        if title=="보관함" and "stash" in panels:
+            return "stash"
+    finally:
+        ocr.close()
+    return None
+
+def passive_text(patch):
+    from .poe2_quest_goal_matcher import PersistentWinRtOcr
+    ocr=PersistentWinRtOcr("ko")
+    try:
+        return ocr.recognize_bgr(patch,upscale=4)
+    finally:
+        ocr.close()
+
+
+def passive_points(frame):
+    numbers=[int(r["text"]) for r in passive_text(frame[23:44,830:948])
+             if r["x"]>=80 and r["text"].isdigit() and len(r["text"])<=2]
+    return numbers[0] if len(numbers)==1 else None
+
+
+def passive_tooltip(frame,x,y,node):
+    from .poe2_quest_goal_matcher import _label_features,normalize_ko_text
+    roi=frame[max(50,y-205):min(470,y+205),max(6,x-180):min(950,x+180)]
+    label=_label_features()["allocate"]
+    gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
+    if cv2.minMaxLoc(cv2.matchTemplate(gray,label,cv2.TM_CCOEFF_NORMED))[1]<.78:
+        return False
+    return any(normalize_ko_text(line["text"])==normalize_ko_text(node) for line in passive_text(roi))
+
+
+def passive_apply_point(frame):
+    from .poe2_quest_goal_matcher import normalize_ko_text
+    hits=[(380+int(r["x"]+r["w"]/2),480+int(r["y"]+r["h"]/2))
+          for r in passive_text(frame[480:525,380:480]) if normalize_ko_text(r["text"])=="적용"]
+    return hits[0] if len(hits)==1 else None

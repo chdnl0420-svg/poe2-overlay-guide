@@ -25,7 +25,7 @@ import numpy as np
 from .poe2_boss_patterns import AttackPattern, charge_cues, detect_attack_cues, predict_attacks
 from .poe2_monster_detector import _get_hanning, _is_in_hud_mask, detect_monsters_residual_flow_bgr
 from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, is_interaction_label, match_portal_label
-from .poe2_quest_goal_matcher import _label_features
+from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
 from .skill_bar import SkillBar, MOUSE, valid_key
@@ -1331,6 +1331,12 @@ def build_interaction_zones_bgr(
             avoid.append({"label": text, "cx": x, "cy": y, "x": x-12, "y": y-6, "w": 24, "h": 12})
         else:
             goals.append((x, y, text))
+    if zone_name in ("","모래에 휩쓸린 습지"):
+        pair = stash_pair(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY))
+        if pair:
+            for (x,y), name in zip(pair, ("길드 보관함","보관함")):
+                if not any(abs(x-a.get("cx",-100))<12 and abs(y-a.get("cy",-100))<10 for a in avoid):
+                    avoid.append(dict(x=x-25,y=y-7,w=50,h=14,cx=x,cy=y,label=name))
     wp_labels = [b for b in avoid if is_interaction_label(b.get("label", ""))]
     waypoints = detect_waypoints_and_checkpoints_bgr(img, wp_labels, hsv)
     exits = []
@@ -3890,7 +3896,7 @@ def main(*, manual_navigation=False) -> None:
         motion_shots = shots_since_orbit = 0
         next_move = motion_cooldown = 0.0
         just_strafed = False
-        misbehavior = "WAYPOINT_UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
+        misbehavior = "UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
         if stats["mode"] != mode or stats["lastAction"] != reason:
             log_event("agent", "pause", mode=mode, reason=reason)
         stats.update(mode=mode, detectedMonsters=0, targetSource="none", lastAction=reason, bossPattern=None,
