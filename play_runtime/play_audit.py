@@ -73,12 +73,12 @@ class PlayAudit:
         old=self.pending.pop(target,None)
         repeats=1
         if old:
-            if old["stable"] and now-old["sent"]<2 and old["source"]=="motion" and old["after"] is None:
+            if old["stable"] and now-old["sent"]<2 and old["targetKind"]=="motion" and old["after"] is None:
                 repeats=old["repeats"]+1
             self.finish(old,frame,"superseded")
         self.serial+=1
         bar=box.get("barPixels")
-        self.pending[target]=dict(id=self.serial,target=target,skill=skill,source=box["kind"],
+        self.pending[target]=dict(id=self.serial,target=target,skill=skill,targetKind=box["kind"],
             before=bar,after=bar,point=point,sent=now,stable=True,missing=0,samples=0,
             hit=False,repeats=repeats,tile=self.crop(frame,point))
 
@@ -105,7 +105,7 @@ class PlayAudit:
             if box:
                 point=int(box["aimX"]),int(box["aimY"])
                 delta=math.dist(point,(x,y))
-                if delta>65 or (s["source"]=="motion" and delta>9):
+                if delta>65 or (s["targetKind"]=="motion" and delta>9):
                     s["stable"]=False
                 s["point"]=point
                 s["missing"]=0

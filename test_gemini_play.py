@@ -1245,3 +1245,21 @@ def test_audit_flags_prolonged_target_without_attack(tmp_path,monkeypatch):
     assert a.summary()["targetWait"]==0
     a.observe(f,[],9,(0,0))
     assert not a.summary()["targetWait"]
+
+def test_audit_real_log_signature_and_saved_image(tmp_path,monkeypatch):
+    from play_runtime import play_audit as pa,state
+    from gemini_play import audit_rows
+    import os,time,numpy as np
+    monkeypatch.setattr(state,"ROOT",tmp_path)
+    a=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    b=dict(trackId=1,kind="hp_bar",barPixels=27,aimX=420,aimY=287)
+    now=time.time()
+    a.shot(f,b,"Ice_Shot",now)
+    a.shot(f,b,"Ice_Shot",now+.45)
+    a.interrupt()
+    rows=audit_rows(tmp_path,os.getpid())
+    assert len(rows)==2 and rows[1]["targetKind"]=="hp_bar"
+    assert (a.folder/rows[1]["image"]).exists()
+    for handler in state._event_logger(tmp_path/"audit.jsonl").handlers:
+        handler.close()

@@ -216,7 +216,7 @@ class PlayChat(QtWidgets.QWidget):
                 picture.setPixmap(QtGui.QPixmap(str(path)))
             else:
                 picture.setText("저장된 비교 화면 없음")
-            source="체력바" if row["source"]=="hp_bar" else "움직임"
+            source="체력바" if row["targetKind"]=="hp_bar" else "움직임"
             note="낮은 체력에서 연속 소실로 처치 추정" if row["killLikely"] else names[row["outcome"]]
             caption.setText(f"표적 {row['target']}  ·  {source}  ·  {row['skill']}\n"
                             f"체력바 폭  {row['before'] or '미검출'} → {row['after'] or '미검출'} px\n{note}")
