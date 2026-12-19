@@ -754,9 +754,9 @@ class GameComputer:
                     or not inventory.vendor_open(frame,panels) or not same_gear(self.gear_reference,frame)):
                 return blocked
             if action=="close_vendor":
-                if self.candidate or not close_point(frame,327,51):
+                if self.candidate or not close_point(frame,*inventory.vendor_close(frame)):
                     return blocked
-                reply=self.panel_action("close_panel",327,51,frame,shot,panels)
+                reply=self.panel_action("close_panel",*inventory.vendor_close(frame),frame,shot,panels)
                 if reply.get("state")!="sent":
                     return blocked
                 self.storage="open_stash"
@@ -1124,19 +1124,23 @@ class GameComputer:
                 return None
             if close_point(f,612,32) and detect_ui_headers(f).visible_panels=={"passive","passive_refund"}:
                 return 612,32
+            if inventory.vendor_open(f,detect_ui_headers(f).visible_panels):
+                return inventory.vendor_close(f)
             return inventory.hood_exit(f,zone)
         point=target(frame)
         if not point:
             return False
         def guarded(name,params):
-            if name=="click" and target(self.capture()[1])!=point:
-                return {"ok":False}
+            if name=="click":
+                fresh=self.capture()[1]
+                if target(fresh)!=point or (point in ((327,51),(475,120)) and not same_gear(frame,fresh)):
+                    return {"ok":False}
             if self.manual or not self.ready() or not bot.game_window_matches(shot):
                 return {"ok":False}
             return bot.call_worker(name,params)
         ok=bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok")
         if ok:
-            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "identifier")
+            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "identifier")
         return bool(ok)
 
     def close_checkpoint(self,shot=None,frame=None):
@@ -1313,7 +1317,7 @@ class GameComputer:
                             or not same_label(frame,fresh,(35,67,265,12))):
                         return {"ok":False}
                 if self.storage=="review" and action=="close_panel" and (not inventory.vendor_open(fresh,current)
-                        or not same_gear(self.gear_reference,fresh) or (x,y)!=(327,51)):
+                        or not same_gear(self.gear_reference,fresh) or (x,y)!=inventory.vendor_close(fresh)):
                     return {"ok":False}
                 if self.storage=="passive" and action in ("passive_select","passive_apply"):
                     if self.manual or self.stop.is_set() or not self.passive_choice:

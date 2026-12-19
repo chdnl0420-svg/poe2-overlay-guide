@@ -47,15 +47,20 @@ def classify(text,level=1):
     return BagItem("stash",item,ev.item_class,ev.grade)
 
 
+def vendor_close(frame):
+    return (475,120) if close_point(frame,475,120) else (327,51)
+
+
 def merchant_title(frame):
-    lines=passive_text(frame[39:67,85:260])
+    area=frame[114:132,275:345] if vendor_close(frame)==(475,120) else frame[39:67,85:260]
+    lines=passive_text(area)
     return normalize_ko_text(lines[0]["text"]) if len(lines)==1 else ""
 
 
 def vendor_open(frame,panels):
     if frame is None or frame.shape[:2]!=(576,960) or panels!={"inventory"}:
         return False
-    return (close_point(frame,327,51) and close_point(frame,938,51)
+    return (close_point(frame,*vendor_close(frame)) and close_point(frame,938,51)
             and merchant_title(frame) in ("구매및판매","아이템구매및판매","구매판매","상점","아이템거래","아이템구매","구매또는판매","buyorsellitems","vendor"))
 
 

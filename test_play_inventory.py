@@ -657,3 +657,15 @@ def test_changed_cell_not_immediately_reoffered(tmp_path,monkeypatch):
     app.failures=0
     app.service_prompt(f,app.next_service+1,"야영지")
     assert app.service_cards and ("deposit",(5,0)) not in app.service_cards.values()
+
+def test_offset_vendor_requires_exact_title_and_both_buttons(monkeypatch):
+    inv=c.inventory
+    f=np.zeros((576,960,3),np.uint8)
+    for x,y in [(475,120),(938,51)]:
+        f[y-6:y+7,x-6:x+7,2]=220
+    monkeypatch.setattr(inv,"passive_text",lambda a:[{"text":"구매 또는 판매"}] if a.shape[:2]==(18,70) else [])
+    assert inv.vendor_open(f,{"inventory"})
+    assert inv.vendor_close(f)==(475,120)
+    assert not c.close_point(f,474,120)
+    f[45:58,932:945]=0
+    assert not inv.vendor_open(f,{"inventory"})

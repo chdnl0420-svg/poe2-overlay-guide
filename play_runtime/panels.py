@@ -4,7 +4,7 @@ import numpy as np
 
 def close_point(frame, x, y):
     h,w = frame.shape[:2]
-    if not (8 < x < w-8 and 24 < y < h*.20):
+    if not (8 < x < w-8 and (24 < y < h*.20 or ((h,w)==(576,960) and (x,y)==(475,120)))):
         return False
     b,g,r = cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))
     if (r-b > 32).sum() < 40 or (r-g > 15).sum() < 40:
