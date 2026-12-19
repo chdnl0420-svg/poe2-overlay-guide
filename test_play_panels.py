@@ -1288,3 +1288,13 @@ def test_gemini_does_not_start_an_audio_reply_before_first_drop(tmp_path,monkeyp
     prompts=[v["clientContent"]["turns"][0]["parts"] for v in sent if "clientContent" in v]
     assert prompts==[offer]
     assert "systemInstruction" in sent[0]["setup"]
+
+def test_scattered_ice_and_sand_edges_are_not_a_menu():
+    f=np.full((576,960,3),90,np.uint8)
+    for i in range(7):
+        f[141+23*i:157+23*i,398:566:2]=160
+        f[141+23*i:157+23*i,399:566:2]=30
+    assert not computer.bot.detect_any_ui_panel_open_bgr(f)
+    for i in range(7):
+        f[141+23*i:157+23*i,398:566]=30
+    assert computer.bot.detect_any_ui_panel_open_bgr(f)

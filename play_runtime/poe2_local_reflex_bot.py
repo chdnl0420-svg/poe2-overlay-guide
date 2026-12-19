@@ -575,8 +575,10 @@ def detect_any_ui_panel_open_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
     h,w = img_bgr.shape[:2]
     menu = hsv[int(h*.205):int(h*.56),int(w*.425):int(w*.575),2]
     if min(menu.shape) >= 12:
-        edges = cv2.absdiff(menu[1:],menu[:-1]) > 12
-        lines = np.flatnonzero(edges.mean(axis=1) > .65)
+        edges = np.diff(menu.astype(np.int16), axis=0)
+        span = np.maximum((edges>12).mean(axis=1),(edges< -12).mean(axis=1))
+        lines = np.flatnonzero((np.abs(edges)>12).mean(axis=1)>.65)
+        lines = lines[span[lines]>.55]
         if len(lines)>=10 and (np.diff(lines)>3).sum()>=5:
             return True
     return (detect_world_or_waypoint_ui_bgr(img_bgr, hsv) or _has_panel_title(hsv, 0.18, 0.09)
