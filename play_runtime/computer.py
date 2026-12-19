@@ -213,6 +213,8 @@ class GameComputer:
         self.pending_gem=None
         self.collect_all=self.balance_due=False
         self.stash_request_until=0.
+        self.requested_stash=False
+        self.depart_attempts=0
         self.candidate=None
         self.reviewed=set()
         self.read_errors=0
@@ -698,9 +700,18 @@ class GameComputer:
             self.stash_request_until=time.monotonic()+180
 
     def start_stash(self):
-        if (time.monotonic()>=self.stash_request_until or self.stop.is_set() or self.storage
+        if (time.monotonic()>=self.stash_request_until or self.stop.is_set() or self.storage not in (None,"check_bag")
                 or self.passive_open or self.passive_choice or self.inventory_opened):
             return {"ok":False,"reason":"no_active_stash_request"}
+        if not self.manual and read(self.root/"reflex_bot_status.json").get("mode")!="UI_OPEN_SAFE_PAUSE":
+            self.stash_request_until=0
+            self.requested_stash=True
+            self.cleanup_checked=False
+            self.cleanup_authorized=True
+            self.check_bag_after=0.
+            self.failures=self.next_service=0
+            log_event("session","gemini_stash_requested")
+            return {"ok":True,"next":"안전 확인 뒤 가방 검사와 보관을 진행합니다."}
         self.review_until=time.monotonic()+3
         _,frame=self.capture()
         zone=read_latest_zone_from_log(find_poe2_log_path())
@@ -752,12 +763,13 @@ class GameComputer:
     def begin_storage(self,needs_equipment_space=False):
         cells = bag_mask(self.gear_reference)
         self.space_needed=(2,4) if needs_equipment_space else (1,1)
-        if cells is None or bag_fits(cells,*self.space_needed):
+        if cells is None or (not cells.any() if self.requested_stash else bag_fits(cells,*self.space_needed)):
             return
         self.origin = read_latest_zone_from_log(find_poe2_log_path())
         if not self.origin:
             return
         self.in_camp=self.stash_opened=False
+        self.depart_attempts=0
         self.collect_all=True
         self.balance_due=False
         self.full_tabs.clear()
@@ -778,6 +790,9 @@ class GameComputer:
                 or self.stop.is_set() or not self.ready() or not self.service_cards):
             return False
         key,(action,point)=next(iter(self.service_cards.items()))
+        if self.requested_stash and action=="check_bag" and len(self.service_cards)==1:
+            self.storage_step(key)
+            return True
         if self.collect_all and action in ("deposit","stash_tab","balance"):
             return False
         if action=="deposit":
@@ -789,6 +804,27 @@ class GameComputer:
             return False
         self.storage_step(key)
         return True
+
+    def batch_store(self,keys):
+        if (not isinstance(keys,list) or not 1<=len(keys)<=6 or self.storage!="deposit" or self.manual
+                or self.stop.is_set() or time.monotonic()>=self.next_service
+                or not all(isinstance(k,str) and self.service_cards.get(k,("",))[0]=="deposit" for k in keys)
+                or len(set(keys))!=len(keys)):
+            return {"ok":False,"reason":"invalid_batch"}
+        points=[self.service_cards[k][1] for k in keys]
+        self.service_cards.clear()
+        stored=0
+        for point in points:
+            if self.stop.is_set() or self.manual or self.storage!="deposit":
+                break
+            result=self.storage_action("deposit",self.service_image,point)
+            log_event("session","storage",action="deposit",cell=point,**result)
+            if not result.get("stored"):
+                break
+            stored+=1
+            self.failures=0
+        self.next_service=time.monotonic()+.5
+        return {"ok":stored==len(points),"stored":stored}
 
     def storage_step(self, key):
         if (self.manual or not self.storage or self.stop.is_set() or not isinstance(key,str) or
@@ -812,6 +848,17 @@ class GameComputer:
         self.storage=None
         self.cleanup_checked=True
         self.begin_storage(needs_equipment_space=True)
+        if self.requested_stash and self.storage:
+            self.requested_stash=False
+            self.balance_due=True
+            self.at_camp=False
+            self.in_camp=zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame)
+            if town(zone) or self.in_camp:
+                from .panels import service_label
+                self.storage="open_stash" if service_label(frame,"open_stash",zone) or town(zone) else "camp_approach"
+            log_event("session","gemini_stash_route",phase=self.storage)
+            return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":True}
+        self.requested_stash=False
         if not self.storage and self.cleanup_authorized and zone=="모래에 휩쓸린 습지":
             from .panels import portal_marker,service_label
             portal=portal_marker(frame,"return",zone)
@@ -981,7 +1028,7 @@ class GameComputer:
             if current=="화폐":
                 offer("balance",None)
                 ok,jpg=cv2.imencode(".jpg",cv2.resize(frame[62:408,10:340],None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC))
-                parts=[{"text":"화폐 보관 후 잔액 보고입니다. 확대 화면의 화폐 탭과 현재 소지품을 확인하고 computer_balance에 이 ID와 한국어 요약을 보내세요. 엑잘티드·카오스·신성한 오브 및 확인한 다른 화폐 수량, 남은 가방 화폐를 구분하세요. 보이지 않는 수량은 미확인으로 쓰고 추측하지 마세요. "+choices[0]}]
+                parts=[{"text":"화폐 보관 후 잔액 보고입니다. 이 계정에서 확인한 화폐 탭의 맨 왼쪽 첫 줄은 확장의 오브, 둘째 줄은 진화의 오브, 넷째 줄은 엑잘티드 오브입니다. 수량은 왼쪽 위 숫자를 확인하세요. 혼동하는 화폐는 수량을 지어내지 마세요. 확대 화면의 화폐 탭과 현재 소지품을 확인하고 computer_balance에 이 ID와 한국어 요약을 보내세요. 엑잘티드·카오스·신성한 오브 및 확인한 다른 화폐 수량, 남은 가방 화폐를 구분하세요. 보이지 않는 수량은 미확인으로 쓰고 추측하지 마세요. "+choices[0]}]
                 if ok:
                     parts.append({"inlineData":{"mimeType":"image/jpeg","data":base64.b64encode(jpg).decode("ascii")}})
                 return parts
@@ -1009,7 +1056,8 @@ class GameComputer:
                 self.service_cards.clear()
                 choices.clear()
                 return self.stash_request(frame,cells,selected,offer,choices)
-        return [{"text":f"현재 개인 탭 {current or '미확인'}. 가방 아래 격자의 (열,행)은 왼쪽 위 0,0부터입니다. 스킬 탭에는 젬, 화폐 탭에는 화폐와 주문서, 창고에는 나머지를 보관하세요. 화면을 확인하고 computer_storage에 딱 하나의 target_id를 보내세요. 현재 탭에 맞는 물건을 먼저 모두 보관한 뒤 다음 탭을 선택하세요. 잘못된 탭, 퀘스트 물품은 피하세요. "+" / ".join(choices)}]
+        log_event("session","stash_plan",tab=current,count=len(choices),remaining=int(cells.sum()),attempt=self.failures)
+        return [{"text":f"현재 개인 탭 {current or '미확인'}. 가방 아래 격자의 (열,행)은 왼쪽 위 0,0부터입니다. 스킬 탭에는 젬, 화폐 탭에는 화폐와 주문서, 창고에는 나머지를 보관하세요. 화면을 확인하고 computer_storage에 딱 하나의 target_id를 보내세요. 같은 탭에 보관할 물건이 여러 개이면 예외적으로 computer_store_batch에 해당 deposit ID들을 함께 보내세요. 물건을 모두 보관한 뒤 다음 탭을 선택하세요. 잘못된 탭, 퀘스트 물품은 피하세요. "+" / ".join(choices)}]
 
     def service_prompt(self,frame,now,zone):
         from ui_header_detector import detect_ui_headers
@@ -1048,7 +1096,7 @@ class GameComputer:
             self.next_service=now+.4
             log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
             return None
-        if self.collect_all and self.storage=="deposit" and self.failures>=3 and self.service_cards:
+        if self.collect_all and self.storage=="deposit" and self.failures>=4 and self.service_cards:
             if self.balance_due and (self.no_stash_space or self.stash_done(bag_mask(frame))):
                 self.balance_due=False
                 if self.notice:
@@ -1056,7 +1104,7 @@ class GameComputer:
             self.no_stash_space=True
             self.failures=0
             self.service_cards.clear()
-        if (self.storage=="deposit" and self.stash_opened and self.cleanup_authorized and self.failures>=4
+        if (not self.collect_all and self.storage=="deposit" and self.stash_opened and self.cleanup_authorized and self.failures>=4
                 and self.service_cards and all(action=="deposit" for action,_ in self.service_cards.values())):
             self.no_stash_space=True
             self.service_cards.clear()
@@ -1208,7 +1256,15 @@ class GameComputer:
                 return None
             if self.storage=="return" and self.in_camp:
                 anchor=service_label(frame,"open_stash",zone)
-                if anchor and 314<anchor[0]<435:
+                if anchor and 314<anchor[0]<435 and not service_label(frame,"return",self.origin):
+                    if self.depart_attempts>=3:
+                        self.storage=None
+                        self.cleanup_authorized=False
+                        self.service_cards.clear()
+                        self.refresh_bag=True
+                        self.review_until=now+.5
+                        log_event("session","return_handoff",reason="camp_landmark_unchanged")
+                        return None
                     self.storage="camp_depart"
             if self.storage in ("identify","open_vendor"):
                 point=inventory.npc_point(frame,self.storage,zone,self.in_camp)
@@ -1221,6 +1277,8 @@ class GameComputer:
             elif self.storage=="check_bag":
                 offer("check_bag",None)
             elif self.storage in ("town_portal","camp_approach","camp_depart"):
+                if self.storage=="camp_depart":
+                    self.depart_attempts+=1
                 offer(self.storage,None)
             else:
                 label=service_label(frame,self.storage,self.origin)
@@ -1745,7 +1803,7 @@ class GameComputer:
     def camp_step(self, shot, frame, zone, action):
         from .panels import service_label
         leaving=action=="camp_depart"
-        x,y = (748,310) if leaving else (208,204)
+        x,y = ((748,310),(649,395),(687,239))[min(2,max(0,self.depart_attempts-1))] if leaving else (208,204)
         if zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
             return {"ok":False}
         anchor=service_label(frame,"open_stash",zone) if leaving else None

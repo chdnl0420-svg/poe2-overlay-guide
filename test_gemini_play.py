@@ -1343,7 +1343,7 @@ def test_live_search_returns_only_kakao_public_boot_stats(monkeypatch):
               requirements=[],extended=dict(ev=190))
     request=Mock(side_effect=[dict(id="active",result=["abc"]),dict(result=[dict(item=item,listing={"account":"private","price":{"amount":2,"currency":"exalted"}})])])
     monkeypatch.setattr(rare_trade_search,"_default_http_request",request)
-    data=live.boot_offers(37,16,20,45)
+    data=live.boot_offers(37.0,16,20,45)
     assert "화염" in str(data) and "private" not in str(data)
     assert request.call_args_list[0].args[0].startswith("https://poe2.kakaogames.com/api/trade/search/poe2/")
     assert request.call_args_list[0].args[1]["query"]["status"]["option"]=="securable"

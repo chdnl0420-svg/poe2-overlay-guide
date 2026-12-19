@@ -1029,3 +1029,56 @@ def test_cash_report_requires_selected_tab_and_fresh_token(tmp_path,monkeypatch)
     assert not app.report_balance(token,"16")["ok"]
     app.service_prompt(f,time.monotonic(),"캠프")
     assert list(app.service_cards.values())==[("close_stash",None)]
+
+def test_return_never_loops_on_successful_click_without_actual_progress(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    app.in_camp=app.cleanup_authorized=True
+    app.storage="return"
+    app.origin="모래에 휩쓸린 습지"
+    app.next_service=app.failures=0
+    app.safe_field=lambda _:True
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState(set()))
+    monkeypatch.setattr(panels,"service_label",lambda f,act,z:(393,162) if act=="open_stash" else None)
+    for i in range(4):
+        app.service_prompt(f,20*i+1,app.origin)
+        if not app.storage:
+            break
+        app.failures=0
+        app.storage="return"
+    assert app.storage is None and not app.manual and not app.cleanup_authorized
+    assert not app.service_cards
+
+
+def test_gemini_can_request_storage_even_with_free_bag_space(tmp_path,monkeypatch):
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.authorize_task("남은 젬과 화폐를 모두 보관")
+    assert app.start_stash()["ok"]
+    assert app.requested_stash
+    f=np.zeros((576,960,3),np.uint8)
+    bag=f.copy()
+    bag[320:347,622:649]=140
+    z="모래에 휩쓸린 습지"
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda p:z)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c.inventory,"in_marsh_camp",lambda f:True)
+    monkeypatch.setattr(panels,"service_label",lambda f,action,zone:(393,162) if action=="open_stash" else None)
+    app.complete_bag_check(bag,f,z)
+    assert app.storage=="open_stash" and app.collect_all and not app.at_camp
+    assert not app.requested_stash
+
+def test_gemini_batch_rejects_non_deposit_and_stops_on_failed_cell(tmp_path):
+    import time
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="deposit"
+    app.service_cards={"a":("deposit",(0,0)),"b":("deposit",(1,0)),"c":("sell",(2,0))}
+    app.service_image=np.zeros((576,960,3),np.uint8)
+    app.next_service=time.monotonic()+12
+    app.storage_action=Mock(side_effect=[{"ok":True,"stored":True},{"ok":False}])
+    assert not app.batch_store(["a","c"])["ok"]
+    assert not app.batch_store(["a","a"])["ok"]
+    app.storage_action.assert_not_called()
+    assert app.batch_store(["a","b"])["stored"]==1
+    assert not app.service_cards
+    assert not app.batch_store(["a"])["ok"]

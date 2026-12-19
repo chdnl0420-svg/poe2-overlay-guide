@@ -42,8 +42,10 @@ def declaration(name, description, fields, required):
 def boot_offers(level,budget,speed,resistance):
     from trade_price import KAKAO_TRADE_API_BASE
     from rare_trade_search import _default_http_request
-    if not all(type(v) is int and 1<=v<=cap for v,cap in zip((level,budget,speed,resistance),(100,1000,40,150))):
+    values=(level,budget,speed,resistance)
+    if not all(type(v) in (int,float) and 1<=v<=cap and int(v)==v for v,cap in zip(values,(100,1000,40,150))):
         return {"error":"검색 조건 확인 필요"}
+    level,budget,speed,resistance=map(int,values)
     stats=[dict(id="explicit.stat_2250533757",value=dict(min=speed)),
            dict(id="pseudo.pseudo_total_elemental_resistance",value=dict(min=resistance))]
     filters=dict(type_filters=dict(filters=dict(category=dict(option="armour.boots"),rarity=dict(option="rare"))),
@@ -75,7 +77,9 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
-    declaration("resume_stash","사용자가 이미 열린 개인 보관함의 정리를 요청했을 때만 이관을 시작합니다. 이후 computer_storage로 항목과 탭을 직접 선택합니다.",{},[]),
+    declaration("computer_store_batch","같은 개인 보관함 탭에 옮길 소지품 deposit ID 1~6개만 묶어서 보내세요.",
+                {"ids":{"type":"ARRAY","items":{"type":"STRING"}}},["ids"]),
+    declaration("resume_stash","사용자가 보관을 요청하면 안전한 필드 또는 열린 개인 보관함에서 보관을 시작합니다. 이후 computer_storage로 항목과 탭을 직접 선택합니다.",{},[]),
     declaration("computer_balance","화폐 탭 및 가방의 실제 화면으로 잔액을 읽고 보고합니다. 불확실한 수량은 미확인입니다.",
                 {"target_id":{"type":"STRING"},"summary":{"type":"STRING"}},["target_id","summary"]),
     declaration("find_boots","카카오 즉시 구입 장화 실매물 검색. 캐릭터 레벨, 엑잘 상한, 최소 이동 속도, 원소 저항 합 하한.",
@@ -257,6 +261,8 @@ class Live(threading.Thread):
                 if content.get("turnComplete"):
                     if spoken.strip() and not replied and not waiting:
                         self.events.put(("reply", spoken.strip()[:1500]))
+                        if time.monotonic()<self.boot_search_until:
+                            log_event("session","gemini_gear_reply",text=spoken.strip()[:1200])
                     spoken = ""
                     replied = False
                 if waiting and waiting["id"] in msg.get("toolCallCancellation", {}).get("ids", []):
@@ -267,11 +273,13 @@ class Live(threading.Thread):
                     result = {"ok": True}
                     if name=="resume_stash":
                         result=self.computer.start_stash()
+                    elif name=="computer_store_batch":
+                        result=self.computer.batch_store(args.get("ids"))
                     elif name=="computer_balance":
                         result=self.computer.report_balance(args.get("target_id"),args.get("summary"))
                     elif name=="find_boots" and time.monotonic()<self.boot_search_until:
                         result=boot_offers(*(args.get(k) for k in ("level","budget","speed","resistance")))
-                        log_event("session","gemini_boot_search",count=len(result.get("offers",[])))
+                        log_event("session","gemini_boot_search",count=len(result.get("offers",[])),error=result.get("error"),offers=result.get("offers",[]))
                     elif name == "game_status":
                         result = self.state()
                     elif name == "computer_passive":
