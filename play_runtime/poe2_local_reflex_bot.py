@@ -3559,6 +3559,21 @@ class ReflexVision:
                 return ahead
             if point is None or (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) <= 0:
                 return None
+        if not target and nav.get("zone")=="모래에 휩쓸린 습지" and nav.get("mapScale")==.125:
+            heading=self.direction if self.travel_direction is None else self.travel_direction
+            seen=[]
+            for dx,dy in EXPLORE_DIRS:
+                x,y=60+round(dx*6),37+round(dy*6)
+                seen.append(cv2.countNonZero(self.visited_grid[y-3:y+4,x-3:x+4]))
+            if max(seen)>=12:
+                options=[(heading+i)%8 for i in (0,1,-1,2,-2,3,-3,4)]
+                options=[i for i in options if self.blocked_until.get(i,0)<=now]
+                if options:
+                    best=min(options,key=lambda i:seen[i]+2*min((i-heading)%8,(heading-i)%8))
+                    nav["visitHeading"]=best
+                    ahead=self.detour(analysis,now,heading=best)
+                    if ahead:
+                        return ahead
         if self.travel_direction is not None and not self.stuck_count:
             dx, dy = EXPLORE_DIRS[self.travel_direction]
             if point is None or (point[0]-cx)*dx + (point[1]-cy)*dy < 0 or (
@@ -4180,6 +4195,7 @@ def main(*, manual_navigation=False) -> None:
                       dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else "hp_drop" if dodge_point else None,
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
+                      visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:

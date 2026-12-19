@@ -556,3 +556,20 @@ def test_marsh_without_frontier_keeps_heading_and_projects_click_to_map():
         assert not point or bot._map_step(nav,(480,271),point)[0]<490
     finally:
         v.close()
+
+def test_marsh_repeated_area_prefers_unvisited_exit(monkeypatch):
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        v.travel_direction=2
+        v.visited_grid[26:49,49:72]=1
+        v.visited_grid[26:36,54:67]=0
+        nav=dict(originImg=(480,271),moveImg=(632,271),goalKind="corridor",zone="모래에 휩쓸린 습지",
+                 renderInfo=dict(usedTabRidge=True))
+        a=SimpleNamespace(navigation=nav,hsv=np.zeros((576,960,3),np.uint8),zones=None,patterns=[])
+        monkeypatch.setattr(v,"detour",lambda a,t,heading: (480,110) if heading==0 else (641,271))
+        assert v.explore_point(a,10)==(480,110)
+        nav["goalKind"]="label"
+        assert v.explore_point(a,11)==(632,271)
+    finally:
+        v.close()
