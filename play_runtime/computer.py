@@ -684,7 +684,7 @@ class GameComputer:
             if not self.keep_cells or point not in self.keep_cells:
                 return False
         elif len(self.service_cards)!=1 or action not in ("town_portal","enter_portal","camp_approach",
-                "identify","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
+                "identify","leave_identifier","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
                 "close_bag","camp_depart","return"):
             return False
         self.storage_step(key)
@@ -728,6 +728,16 @@ class GameComputer:
             return blocked
         panels = detect_ui_headers(frame).visible_panels
         zone = read_latest_zone_from_log(find_poe2_log_path())
+        if action=="leave_identifier" and self.storage in ("check_bag","open_vendor","open_stash"):
+            if panels or not point or inventory.hood_exit(frame,zone)!=point:
+                return blocked
+            def guarded(name,params):
+                if not self.ready() or self.manual or not bot.game_window_matches(shot):
+                    return {"ok":False}
+                if name=="click" and inventory.hood_exit(self.capture()[1],zone)!=point:
+                    return {"ok":False}
+                return bot.call_worker(name,params)
+            return {"ok":bool(bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok"))}
         if action=="check_bag" and self.storage=="check_bag" and not panels and self.safe_field(frame):
             bag=self.read_bag()
             if bag is None:
@@ -899,6 +909,10 @@ class GameComputer:
             key=uuid.uuid4().hex[:8]
             self.service_cards[key]=(action,point)
             choices.append(f"{key} {action} {point or ''}")
+        exit_point=inventory.hood_exit(frame,zone) if not panels and self.storage in ("check_bag","open_vendor","open_stash") else None
+        if exit_point:
+            offer("leave_identifier",exit_point)
+            return [{"text":"두건 쓴 자의 식별 대화를 떠나기로 닫으세요. computer_storage "+choices[0]}]
         if self.storage=="review" and inventory.vendor_open(frame,panels):
             if not same_gear(self.gear_reference,frame):
                 self.block_storage("상점에서 장착품을 확인할 수 없어 정리를 멈췄습니다.")

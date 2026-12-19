@@ -85,7 +85,7 @@ def service_label(frame, action, origin):
                 x,y=pair[1]
                 for dy,scale in ((0,4),(-1,3),(1,3)):
                     lines=engine.recognize_bgr(frame[y-9+dy:y+9+dy,x-32:x+32],upscale=scale)
-                    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="보관함":
+                    if len(lines)==1 and normalize_ko_text(lines[0]["text"]) in ("보관함","보간함","보한함"):
                         return x,y
                 return None
             for x,y,gx,gy in ((164,126,164,100),(374,221,364,188)):

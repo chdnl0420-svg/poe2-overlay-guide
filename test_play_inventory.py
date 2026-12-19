@@ -592,3 +592,14 @@ def test_camp_check_recovers_verified_return_portal_and_never_confuses_personal_
     monkeypatch.setattr(panels,"service_label",lambda frame,op,z:(480,157) if op=="return" else None)
     app.complete_bag_check(f,f,zone)
     assert app.in_camp and app.storage=="camp_approach" and not app.at_camp
+
+def test_hood_dialog_requires_camp_and_exact_exit(monkeypatch):
+    from play_runtime import inventory as inv
+    f=np.full((576,960,3),20,np.uint8)
+    monkeypatch.setattr(inv,"in_marsh_camp",lambda _:True)
+    monkeypatch.setattr(inv,"npc_point",lambda *a:(358,176))
+    monkeypatch.setattr(inv,"passive_text",lambda _:[dict(text="떠나기",x=20,y=5,w=24,h=10)])
+    assert inv.hood_exit(f,"모래에 휩쓸린 습지")== (492,386)
+    assert not inv.hood_exit(f,"다른 구역")
+    monkeypatch.setattr(inv,"passive_text",lambda _:[dict(text="패시브 반환")])
+    assert not inv.hood_exit(f,"모래에 휩쓸린 습지")

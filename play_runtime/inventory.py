@@ -147,3 +147,16 @@ def in_marsh_camp(frame):
     from .poe2_quest_goal_matcher import stash_pair
     from .panels import marsh_camp
     return marsh_camp(frame,"모래에 휩쓸린 습지") or bool(stash_pair(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)))
+
+def hood_exit(frame,zone):
+    if frame is None or zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
+        return None
+    if not in_marsh_camp(frame) or not npc_point(frame,"identify",zone,True):
+        return None
+    if frame[315:394,242:402].mean()>45:
+        return None
+    lines=passive_text(frame[376:397,460:516])
+    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
+        line=lines[0]
+        return 460+int(line["x"]+line["w"]/2),376+int(line["y"]+line["h"]/2)
+    return None
