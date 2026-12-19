@@ -870,6 +870,14 @@ class GameComputer:
         if now < self.next_service or self.manual:
             return None
         self.next_service = now+12
+        if (self.storage=="check_bag" and self.failures>=3 and not self.inventory_opened
+                and not detect_ui_headers(frame).visible_panels and self.safe_field(frame)):
+            self.service_cards.clear()
+            self.storage=None
+            self.check_bag_after=now+90
+            self.failures=0
+            log_event("session","bag_check_deferred",reason="no_confirmed_inspection")
+            return None
         if self.storage=="review" and self.candidate and self.failures>=2 and self.service_cards:
             point,text=self.candidate
             self.keep_cells[point]=text

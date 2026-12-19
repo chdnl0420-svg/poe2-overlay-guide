@@ -1146,3 +1146,25 @@ def test_guide_control_and_worker_support_ctrl_click():
     assert "ctrl_click" in guide_control.PANEL_ACTIONS
     ps1 = Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8")
     assert "'ctrl_click'" in ps1
+
+def test_live_reconnects_once_when_startup_check_expires(tmp_path,monkeypatch):
+    import queue,threading
+    from unittest.mock import Mock
+    from play_runtime import live
+    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
+    monkeypatch.setattr(live,"api_key",lambda:"test")
+    sock=Mock()
+    sock.recv.side_effect=['{"setupComplete":{}}','{"goAway":{}}']
+    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:sock)
+    monkeypatch.setattr(live,"log_event",Mock())
+    client=live.Live(tmp_path,threading.Event(),queue.Queue())
+    client.frame=lambda:"frame"
+    app=client.computer
+    app.storage="check_bag"
+    app.service_cards={"old":("check_bag",None)}
+    app.next_service=0
+    app.failures=1
+    app.inspect=Mock(return_value=None)
+    client.session()
+    assert not app.service_cards and app.failures==2 and not app.manual
+    app.inspect.assert_not_called()

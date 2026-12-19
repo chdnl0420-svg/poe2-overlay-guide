@@ -708,3 +708,17 @@ def test_expired_gemini_deposit_choices_only_allow_verified_close(tmp_path,monke
     assert list(app.service_cards.values())==[("close_stash",None)]
     assert not app.storage_step("old")["ok"]
     assert app.no_stash_space
+
+def test_unanswered_startup_inspection_releases_movement_without_input(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="check_bag"
+    app.next_service=0
+    app.failures=3
+    app.service_cards={"old":("check_bag",None)}
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState(set()))
+    monkeypatch.setattr(c,"log_event",Mock())
+    app.safe_field=lambda _:True
+    app.service_prompt(np.zeros((576,960,3),np.uint8),80,"습지")
+    assert not app.storage and not app.manual and not app.service_cards
+    assert app.check_bag_after>=140

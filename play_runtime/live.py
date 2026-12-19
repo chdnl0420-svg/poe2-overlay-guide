@@ -188,6 +188,14 @@ class Live(threading.Thread):
                     if image:
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
+                        app=self.computer
+                        if (not waiting and not self.decisions.pending and app.storage=="check_bag"
+                                and not app.manual and not app.inventory_opened and app.service_cards
+                                and app.failures==1 and time.monotonic()>=app.next_service):
+                            app.service_cards.clear()
+                            app.failures=2
+                            log_event("session","bag_check_reconnect")
+                            return
                         parts = self.computer.inspect(image)
                         if parts:
                             send({"clientContent": {"turns": [{"role": "user", "parts": parts}], "turnComplete": True}})
