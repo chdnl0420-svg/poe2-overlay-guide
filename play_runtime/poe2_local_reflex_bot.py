@@ -2784,6 +2784,7 @@ class MonsterTracker:
                 "aimX": int(t["aimX"]),
                 "aimY": int(t["aimY"]),
                 "trackId": int(t["id"]),
+                "vx":float(t["vx"]), "vy":float(t["vy"]),
                 "barPixels": t.get("barPixels"),
                 "hits": int(t["hits"]),
                 "misses": int(t["misses"]),
@@ -3906,6 +3907,45 @@ def damage_escape(analysis):
     return None
 
 
+def burst_limit(boxes,w,h,hp,mp,damaging):
+    center=w*.5,h*.47
+    gaps=[math.dist(center,(b["aimX"]+2*b.get("vx",0),b["aimY"]+2*b.get("vy",0)))/w for b in boxes]
+    nearest=min(gaps,default=1.)
+    if nearest<.13 or hp<.62 or sum(g<.21 for g in gaps)>=3:
+        return 1
+    if nearest<.19 or hp<.8 or mp<.28:
+        return 2
+    return 4 if damaging else 3
+
+
+def combat_step(analysis,aim,previous):
+    h,w=analysis.zones.forbidden.shape
+    cx,cy=analysis.navigation["originImg"]
+    angle=math.atan2(aim[1]-cy,aim[0]-cx)
+    enemies=[(b["aimX"]+2*b.get("vx",0),b["aimY"]+2*b.get("vy",0)) for b in analysis.boxes]
+    nearest=min((math.dist((cx,cy),p) for p in enemies),default=w)
+    best,score=None,-math.inf
+    for turn in (85,-85,115,-115,145,-145,180):
+        heading=angle+math.radians(turn)
+        for radius in (.29,.22,.16):
+            dx,dy=math.cos(heading)*radius*h,math.sin(heading)*radius*h
+            point=round(cx+dx),round(cy+dy)
+            if not safe_move_point(analysis,point):
+                continue
+            if any(_point_hits_hazard(cx+dx*i/5,cy+dy*i/5,analysis.hazards) for i in range(1,5)):
+                continue
+            floor=_escape_floor_score(analysis.hsv,analysis.zones,(cx,cy),point)
+            gap=min((math.dist(point,p) for p in enemies),default=w)
+            if not floor or gap<min(nearest,w*.17):
+                continue
+            value=min(gap,w*.24)+floor*30-abs(math.dist(point,aim)-w*.24)*.45
+            if previous and math.dist(previous,point)<h*.12:
+                value-=h*.07
+            if value>score:
+                best,score=point,value
+    return best
+
+
 def choose_boss_escape(analysis: FrameAnalysis, group=None) -> Optional[Tuple[int, int]]:
     if analysis.danger is None:
         return None
@@ -3988,7 +4028,7 @@ def main(*, manual_navigation=False) -> None:
     shots_since_orbit = 0
     just_strafed = False
     evaded_pattern = None
-    orbit_angle = random.uniform(0, math.tau)
+    previous_side=None
     render_job = None
     last_ready = 0.
     last_sample = 0.
@@ -4228,12 +4268,13 @@ def main(*, manual_navigation=False) -> None:
                                        box["kind"] == "hp_bar" and box.get("hits", 0) >= 2, retreat)
                 if not action and skills.role(choice) == "retreat":
                     action, point = choice, aim
-                if not action and move_due and not just_strafed and (dist < 0.22 or shots_since_orbit >= 2):
-                    orbit_angle += math.radians(tuning["orbit_step_deg"])
-                    side = round(w*(0.5 + math.cos(orbit_angle)*0.18)), round(h*0.47 + w*math.sin(orbit_angle)*0.18)
-                    side = adjust_move_point_avoiding_hazards(*side, perception.hazards, w, h)
-                    if safe_move_point(perception, side):
-                        action, point = "strafe", side
+                recent=audit.last or {}
+                damaging=recent.get("hit") and recent.get("target")==box["trackId"] and now-recent["sent"]<2
+                limit=burst_limit(boxes,w,h,hp,mp,damaging)
+                if not action and move_due and not just_strafed and (dist<.13 or shots_since_orbit>=limit):
+                    side=combat_step(perception,aim,previous_side)
+                    if side:
+                        action,point="strafe",side
                 if not action and choice:
                     action, point = choice, aim
             else:
@@ -4358,8 +4399,10 @@ def main(*, manual_navigation=False) -> None:
                     stats["strafes"] += 1
                     shots_since_orbit = 0
                     just_strafed = True
+                    previous_side=point
             else:
-                just_strafed = False
+                if role not in ("buff","mark"):
+                    just_strafed = False
                 if role == "retreat":
                     last_escape = sent
                     stats["escapeSkills"] += 1

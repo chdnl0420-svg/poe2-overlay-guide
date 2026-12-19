@@ -1216,12 +1216,19 @@ class GameComputer:
     def close_checkpoint(self,shot=None,frame=None):
         if shot is None:
             shot,frame=self.capture()
-        if not checkpoint_map(frame):
+        if self.manual or self.stop.is_set() or not checkpoint_map(frame):
+            return False
+        delay=bot.human_delay(.25,1.05)
+        self.review_until=max(self.review_until,time.monotonic()+delay+3)
+        if self.stop.wait(delay) or self.manual or not self.ready() or not bot.game_window_matches(shot):
+            return False
+        shot,current=self.capture()
+        if not checkpoint_map(current):
             return False
         def guarded(name,params):
-            if self.manual or not self.ready() or not bot.game_window_matches(shot):
+            if self.manual or self.stop.is_set() or not self.ready() or not bot.game_window_matches(shot):
                 return {"ok":False}
-            if name=="click" and (not checkpoint_map(self.capture()[1]) or not self.ready() or not bot.game_window_matches(shot)):
+            if name=="click" and (not checkpoint_map(self.capture()[1]) or self.manual or self.stop.is_set() or not self.ready() or not bot.game_window_matches(shot)):
                 return {"ok":False}
             return bot.call_worker(name,params)
         return bool(bot.smooth_click(guarded,*bot.img_to_screen_xy(612,32,shot),native=True).get("ok"))

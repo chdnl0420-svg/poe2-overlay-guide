@@ -189,6 +189,8 @@ class PlayChat(QtWidgets.QWidget):
         layout.addWidget(title)
         details=QtWidgets.QLabel("최근 공격 100건  ·  왼쪽은 공격 전, 오른쪽은 체력 감소가 가장 컸던 순간 또는 관찰 종료 시점입니다.\n체력 감소는 다른 피해도 포함할 수 있습니다. 적이 사라진 것만으로 처치로 판정하지 않습니다.")
         details.setWordWrap(True)
+        counts=state.get("combatAudit") or {}
+        details.setText(details.text()+f"\n상단 체력과 표적 체력이 함께 감소한 공격 / 표시 중 공격     희귀 추정 {counts.get('rareDamage',0)}/{counts.get('rareShots',0)}     고유·보스 추정 {counts.get('bossDamage',0)}/{counts.get('bossShots',0)}")
         layout.addWidget(details)
         split=QtWidgets.QHBoxLayout()
         layout.addLayout(split,1)
@@ -198,7 +200,7 @@ class PlayChat(QtWidgets.QWidget):
         split.addLayout(side)
         picture=QtWidgets.QLabel()
         picture.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        picture.setFixedSize(320,160)
+        picture.setFixedSize(320,210)
         caption=QtWidgets.QLabel()
         caption.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         caption.setWordWrap(True)
@@ -218,11 +220,16 @@ class PlayChat(QtWidgets.QWidget):
                 picture.setText("저장된 비교 화면 없음")
             source="체력바" if row["targetKind"]=="hp_bar" else "움직임"
             note="낮은 체력에서 연속 소실로 처치 추정" if row["killLikely"] else names[row["outcome"]]
+            special={"rare":"희귀 추정","boss":"고유·보스 추정"}.get(row.get("special"))
+            if special:
+                note+=f"\n{special} · 상단 체력 {row['specialBefore']}% → {row['specialAfter'] if row.get('specialAfter') is not None else '미확인'}"
+                note+=" · 동반 감소" if row.get("specialDamage") else " · 직접 명중 미확인"
             caption.setText(f"표적 {row['target']}  ·  {source}  ·  {row['skill']}\n"
                             f"체력바 폭  {row['before'] or '미검출'} → {row['after'] or '미검출'} px\n{note}")
         items.currentRowChanged.connect(select)
         for row in rows:
             name="처치 추정" if row["killLikely"] else names[row["outcome"]]
+            name={"rare":"희귀? ","boss":"보스? "}.get(row.get("special"),"")+name
             items.addItem(f"{row['time'][11:19]}   #{row['id']}   {name}   {row['skill']}")
         if rows:
             items.setCurrentRow(0)

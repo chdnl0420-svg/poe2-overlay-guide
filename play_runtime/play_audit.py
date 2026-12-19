@@ -7,11 +7,33 @@ import numpy as np
 from .state import log_event
 
 
+def special_bar(frame):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return None
+    hud=frame[20:55,260:700]
+    hsv=cv2.cvtColor(hud,cv2.COLOR_BGR2HSV)
+    title=cv2.inRange(hsv[9:20,158:282],(6,70,100),(37,255,255))
+    if cv2.countNonZero(title)<26:
+        return None
+    red=cv2.inRange(hsv[9:21],(0,95,43),(5,255,255))|cv2.inRange(hsv[9:21],(168,95,43),(180,255,255))
+    line=(np.count_nonzero(red,axis=0)>=4).astype(np.uint8)[None,:]
+    line=cv2.morphologyEx(line,cv2.MORPH_CLOSE,np.ones((1,14),np.uint8))[0]
+    for kind,start,width in (("boss",33,374),("rare",126,188)):
+        if np.count_nonzero(line[start:start+13])<10 or line[start-10:start-3].sum()>3:
+            continue
+        lead=int(np.argmax(line[start:start+5]))
+        length=lead+int(np.argmax(np.r_[line[start+lead:start+width],0]==0))
+        if length>=16:
+            return kind,round(length/width*100),title,hud.copy()
+    return None
+
+
 class PlayAudit:
     def __init__(self,root):
         self.folder=root/"combat_evidence"
         self.pending={}
-        self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0)
+        self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0,
+                         rareShots=0,rareDamage=0,bossShots=0,bossDamage=0)
         self.seen=set()
         self.quest=None
         self.anchor=None
@@ -78,7 +100,11 @@ class PlayAudit:
             self.finish(old,frame,"superseded")
         self.serial+=1
         bar=box.get("barPixels")
-        self.pending[target]=dict(id=self.serial,target=target,skill=skill,targetKind=box["kind"],
+        hud=special_bar(frame)
+        if hud:
+            self.counts[hud[0]+"Shots"]+=1
+        self.pending[target]=dict(special=hud[0] if hud else None,specialBefore=hud[1] if hud else None,
+            specialAfter=None,specialDamage=False,hud=hud,id=self.serial,target=target,skill=skill,targetKind=box["kind"],
             before=bar,after=bar,point=point,sent=now,stable=True,missing=0,samples=0,
             hit=False,repeats=repeats,tile=self.crop(frame,point))
 
@@ -94,10 +120,17 @@ class PlayAudit:
         if self.target_wait<5<=seconds:
             log_event("audit","target_wait",targets=list(current),seconds=seconds)
         self.target_wait=seconds
+        hud=special_bar(frame) if any(s["hud"] for s in self.pending.values()) else None
         for target,s in list(self.pending.items()):
             age=now-s["sent"]
             if age<.12:
                 continue
+            if hud and s["special"]==hud[0] and age<=1.5:
+                first=s["hud"][2]
+                overlap=2*cv2.countNonZero(first & hud[2])/(cv2.countNonZero(first)+cv2.countNonZero(hud[2]))
+                if overlap>=.65 and (s["specialAfter"] is None or hud[1]<s["specialAfter"]):
+                    s["specialAfter"]=hud[1]
+                    s["hudAfter"]=hud[3]
             box=current.get(target)
             x,y=s["point"]
             if shift is None or math.hypot(*shift)>4 or not (80<x<frame.shape[1]-80 and 100<y<frame.shape[0]-80):
@@ -143,6 +176,11 @@ class PlayAudit:
             outcome="unchanged"
         else:
             outcome="unknown"
+        hud=s.pop("hud")
+        hud_after=s.pop("hudAfter",None)
+        if s["hit"] and hud_after is not None and s["specialBefore"]-s["specialAfter"]>=3:
+            s["specialDamage"]=True
+            self.counts[s["special"]+"Damage"]+=1
         self.counts[outcome]+=1
         self.counts["kill"]+=int(kill)
         tile=s.pop("tile")
@@ -155,6 +193,9 @@ class PlayAudit:
                 self.folder.mkdir(exist_ok=True)
                 path=self.folder/f"shot_{s['id']%100:02d}.jpg"
                 pair=np.hstack((tile,damage if damage is not None else self.crop(frame,s["point"])))
+                if hud:
+                    both=np.vstack((hud[3],hud_after if hud_after is not None else np.zeros_like(hud[3])))
+                    pair=np.vstack((pair,cv2.resize(both,(320,50),interpolation=cv2.INTER_AREA)))
                 cv2.putText(pair,f"#{s['id']} {outcome}"+(" kill?" if kill else ""),(4,154),0,.45,(255,255,255),1)
                 ok,data=cv2.imencode(".jpg",pair)
                 if ok:

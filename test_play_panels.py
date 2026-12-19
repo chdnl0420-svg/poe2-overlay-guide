@@ -1321,3 +1321,36 @@ def test_wide_blue_item_cannot_be_clicked_as_currency_or_gem(tmp_path,monkeypatc
         app.until=20
         assert not app.pick("blue",category,10)["ok"]
     app.send_click.assert_not_called()
+
+def test_checkpoint_map_recovers_truncated_title_only_after_full_match(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels,poe2_quest_goal_matcher as goal
+    reader=Mock()
+    monkeypatch.setattr(goal,"PersistentWinRtOcr",lambda lang:reader)
+    monkeypatch.setattr(panels,"close_point",lambda *a:True)
+    f=np.zeros((576,960,3),np.uint8)
+    reader.recognize_bgr.side_effect=lambda img,upscale:[dict(text="체크포인트" if upscale==5 else "크포인트")]
+    assert panels.checkpoint_map(f)
+    reader.recognize_bgr.side_effect=lambda img,upscale:[dict(text="크포인트")]
+    assert not panels.checkpoint_map(f)
+
+def test_checkpoint_resamples_delay_and_rechecks_screen_before_moving(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.stop=Mock()
+    app.stop.is_set.return_value=False
+    app.stop.wait.side_effect=[False,False,True]
+    app.ready=lambda:True
+    frame=np.zeros((576,960,3),np.uint8)
+    app.capture=Mock(side_effect=[({},frame),({},frame),({},None)])
+    monkeypatch.setattr(computer,"checkpoint_map",lambda f:f is frame)
+    monkeypatch.setattr(computer.bot,"human_delay",Mock(side_effect=[.36,.88,.53]))
+    monkeypatch.setattr(computer.bot,"smooth_click",Mock(side_effect=lambda fn,*a,**kw:fn("click",{})))
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(computer.bot,"call_worker",Mock(return_value={"ok":True}))
+    assert app.close_checkpoint({},frame)
+    assert not app.close_checkpoint({},frame)
+    assert not app.close_checkpoint({},frame)
+    assert [a.args[0] for a in app.stop.wait.call_args_list]==[.36,.88,.53]
+    computer.bot.smooth_click.assert_called_once()
+    computer.bot.call_worker.assert_called_once()

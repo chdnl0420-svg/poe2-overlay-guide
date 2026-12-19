@@ -1277,3 +1277,60 @@ def test_combat_evidence_keeps_damage_frame_when_target_vanishes(tmp_path,monkey
     proof=cv2.imread(str(audit.folder/audit.last["image"]))
     assert proof[40,230,1]>180 and audit.last["after"]==13
     assert "damageTile" not in audit.last
+
+def test_elite_hud_requires_coloured_name_and_matching_bar_damage(tmp_path,monkeypatch):
+    import numpy as np,cv2
+    from play_runtime import play_audit as pa
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    def frame(x,width,colour,word="BOSS"):
+        f=np.zeros((576,960,3),np.uint8)
+        f[29:41,x:x+width]=(22,20,110)
+        cv2.putText(f,word,(464,38),0,.35,colour,1)
+        return f
+    white=frame(386,165,(255,255,255))
+    rare=frame(386,165,(10,190,230))
+    boss=frame(293,320,(32,124,230))
+    assert pa.special_bar(white) is None
+    assert pa.special_bar(rare)[0]=="rare"
+    assert pa.special_bar(boss)[0]=="boss"
+    b=dict(trackId=2,kind="hp_bar",barPixels=26,aimX=420,aimY=320)
+    a=pa.PlayAudit(tmp_path)
+    a.shot(boss,b,"Ice_Shot",10)
+    a.observe(frame(293,240,(32,124,230)),[dict(b,barPixels=19)],10.5,(0,0))
+    a.observe(white,[],12,(0,0))
+    assert a.last["special"]=="boss" and a.last["specialDamage"]
+    assert a.counts["bossDamage"]==1
+    a.shot(rare,b,"Ice_Shot",15)
+    a.observe(frame(386,90,(10,190,230),"OTHER"),[dict(b,barPixels=12)],15.5,(0,0))
+    a.observe(white,[],17,(0,0))
+    assert not a.last["specialDamage"]
+    a.shot(boss,b,"Ice_Shot",20)
+    a.observe(boss,[dict(b,barPixels=3)],20.4,(0,0))
+    a.observe(white,[],22,(0,0))
+    assert not a.last["specialDamage"] and a.counts["bossDamage"]==1
+    assert a.counts["bossShots"]==2
+
+def test_combat_rhythm_depends_on_approach_pressure_and_damage():
+    from play_runtime import poe2_local_reflex_bot as b
+    enemy=dict(aimX=700,aimY=270,vx=0,vy=0)
+    calm=b.burst_limit([enemy],960,576,.95,.83,True)
+    incoming=b.burst_limit([dict(enemy,vx=-35)],960,576,.95,.83,False)
+    crowd=b.burst_limit([enemy,dict(enemy,aimX=384),dict(enemy,aimY=320)],960,576,.6,.2,False)
+    assert calm>incoming>=crowd==1
+    assert b.burst_limit([enemy],960,576,.95,.83,False)<calm
+    assert b.burst_limit([enemy],960,576,.95,.1,True)<calm
+
+
+def test_strafe_uses_open_side_and_never_crosses_a_wall():
+    from types import SimpleNamespace
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as b
+    z=np.zeros((576,960),np.uint8)
+    zones=SimpleNamespace(forbidden=z.copy(),transit_blocked=z.copy())
+    nav=dict(originImg=(480,271),renderInfo=dict(wallMaskRoi=z.copy(),roiRect=(0,0,960,576)))
+    a=SimpleNamespace(hsv=np.full((576,960,3),120,np.uint8),zones=zones,navigation=nav,hazards=[],patterns=[],boxes=[dict(aimX=590,aimY=271,x=576,y=220,w=44,h=70)])
+    zones.forbidden[:272]=255
+    point=b.combat_step(a,(590,271),None)
+    assert point and point[1]>271 and point[0]<480
+    zones.transit_blocked[272,:]=255
+    assert not b.combat_step(a,(590,271),None)

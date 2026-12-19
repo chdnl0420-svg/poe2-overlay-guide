@@ -204,8 +204,11 @@ def checkpoint_map(frame):
         return False
     ocr=PersistentWinRtOcr("ko")
     try:
-        lines=ocr.recognize_bgr(frame[25:42,415:546],upscale=4)
-        return len(lines)==1 and normalize_ko_text(lines[0]["text"])=="체크포인트"
+        for scale in (4,5,3):
+            lines=ocr.recognize_bgr(frame[25:42,415:546],upscale=scale)
+            if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="체크포인트":
+                return True
+        return False
     finally:
         ocr.close()
 
