@@ -183,6 +183,8 @@ class RestScheduler:
 
 
 class FallbackFarmTracker:
+    INSTANCE_LIMIT=15*60
+
     def __init__(self, death_threshold=3, death_window_sec=15 * 60.0, map_clear_stall_sec=25.0):
         self.death_threshold = int(death_threshold)
         self.death_window_sec = float(death_window_sec)
@@ -197,6 +199,12 @@ class FallbackFarmTracker:
         self.arrived=False
         self.instance_key=""
         self.returning=False
+        self._reset_timer()
+
+    def _reset_timer(self):
+        self.elapsed=0.
+        self.last_tick=None
+        self.reset_reason=""
         self._empty_since = None
 
     def record_death(self, zone: str, now: float, zones_data=None,visited=None):
@@ -216,7 +224,7 @@ class FallbackFarmTracker:
                 self.fallback_zone = prev
                 self.instance_resets = 0
                 self.instance_reset_needed = False
-                self._empty_since = None
+                self._reset_timer()
                 return ("fallback_farming_start", {
                     "originZone": zone,
                     "fallbackZone": prev,
@@ -231,12 +239,13 @@ class FallbackFarmTracker:
             return self.fallback_zone
         return ""
 
-    def update_progress(self, zone: str, now: float, *, mode: str, detected_monsters: int, has_frontier: bool, level=None):
+    def update_progress(self, zone: str, now: float, *, mode: str, detected_monsters: int, has_frontier: bool, level=None, paused=False):
         if self.returning and zone==self.origin_zone and mode in ("MOVE","COMBAT","EVADE"):
             self.returning=False
             self._deaths.pop(zone,None)
             return "fallback_return_verified",{"zone":zone}
-        if not self.active or zone!=self.fallback_zone or mode not in ("MOVE","COMBAT","EVADE"):
+        if not self.active or zone!=self.fallback_zone or mode not in ("MOVE","COMBAT","EVADE") or paused:
+            self.last_tick=None
             self._empty_since=None
             return None
         self.arrived=True
@@ -253,21 +262,44 @@ class FallbackFarmTracker:
                 self.active = False
                 self.returning=True
                 self.instance_reset_needed = False
-                self._empty_since = None
+                self._reset_timer()
                 return ("fallback_farming_complete", info)
-        if zone == self.fallback_zone and mode == "MOVE" and int(detected_monsters or 0) == 0 and not has_frontier:
+        if self.instance_reset_needed:
+            return None
+        if self.last_tick is not None:
+            self.elapsed+=max(0.,now-self.last_tick)
+        self.last_tick=now
+        if self.elapsed>=self.INSTANCE_LIMIT:
+            self.instance_reset_needed=True
+            self.reset_reason="time_limit"
+        elif mode=="MOVE" and int(detected_monsters or 0)==0 and not has_frontier:
             if self._empty_since is None:
                 self._empty_since = now
             elif now - self._empty_since >= self.map_clear_stall_sec:
                 self.instance_reset_needed = True
+                self.reset_reason="area_clear"
         else:
             self._empty_since = None
+        if self.instance_reset_needed:
+            return "farm_reset_requested",{"zone":zone,"reason":self.reset_reason,"elapsed":round(self.elapsed)}
+        return None
+
+    def confirm_instance(self,zone,key,now):
+        if not self.active or zone!=self.fallback_zone or not key or "__" not in key:
+            return None
+        if self.instance_key and self.instance_key.split("__")[0]!=key.split("__")[0]:
+            return None
+        changed=bool(self.instance_key and key!=self.instance_key)
+        self.instance_key=key
+        if changed:
+            return self.mark_instance_reset(zone,now)
         return None
 
     def mark_instance_reset(self, zone: str, now: float):
         self.instance_resets += 1
         self.instance_reset_needed = False
-        self._empty_since = None
+        self._reset_timer()
+        self.last_tick=now
         return ("map_instance_reset", {
             "zone": zone,
             "instanceResets": self.instance_resets,
@@ -280,6 +312,8 @@ class FallbackFarmTracker:
             "farmDestination":self.destination(),
             "farmReturning":self.returning,
             "farmStartLevel":self.start_level,
+            "farmRemainingSec":max(0,self.INSTANCE_LIMIT-int(self.elapsed)) if self.active and self.arrived else None,
+            "resetReason":self.reset_reason,
             "fallbackZone": self.fallback_zone if self.active else "",
             "originZone": self.origin_zone if self.active else "",
             "zoneDeaths": len(self._deaths.get(current_zone, [])),
@@ -547,21 +581,26 @@ class Session(threading.Thread):
                 elif ev_name == "rest_end":
                     self.notice(f"휴식을 마쳤습니다. 사냥을 재개합니다. (다음 휴식 약 {ev_data['nextPlayMinutes']}분 후)")
             if self.farm.active and zone==self.farm.fallback_zone and in_field and self.live.instance_key:
-                if self.farm.instance_reset_needed and self.farm.instance_key and self.live.instance_key!=self.farm.instance_key:
-                    key,info=self.farm.mark_instance_reset(zone,now)
-                    log_event("session",key,**info)
-                self.farm.instance_key=self.live.instance_key
+                reset=self.farm.confirm_instance(zone,self.live.instance_key,now)
+                if reset:
+                    log_event("session",reset[0],**reset[1])
+                    self.notice("새 인스턴스를 확인했습니다. 반복 사냥을 다시 시작합니다.")
             farm_evt = self.farm.update_progress(
                 zone,
                 now,
                 mode=str(data.get("mode") or ""),
                 detected_monsters=int(data.get("detectedMonsters") or 0),
-                has_frontier=bool(data.get("hasFrontier",True) or self.live.computer.busy()),
+                has_frontier=bool(data.get("hasFrontier",True) or data.get("bossPattern")),
+                paused=rest_hold or self.live.computer.busy() or not (bot_ok and overlay_ok) or bot.foreground_game_hwnd()!=hwnd,
                 level=self.live.computer.level,
             )
             if farm_evt:
                 log_event("session", farm_evt[0], **farm_evt[1])
-                self.notice("원래 퀘스트 지역에 복귀했습니다." if farm_evt[0]=="fallback_return_verified" else "레벨업을 확인해 원래 퀘스트 지역으로 복귀합니다.")
+                if farm_evt[0]=="farm_reset_requested":
+                    reason="반복 사냥 15분 경과" if self.farm.reset_reason=="time_limit" else "남은 통로와 적이 25초간 감지되지 않음"
+                    self.notice(reason+" · 안전한 시점에 새 인스턴스를 요청합니다.")
+                else:
+                    self.notice("원래 퀘스트 지역에 복귀했습니다." if farm_evt[0]=="fallback_return_verified" else "레벨업을 확인해 원래 퀘스트 지역으로 복귀합니다.")
             rest_info = self.rest.status(now)
             farm_info = self.farm.status(zone)
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(

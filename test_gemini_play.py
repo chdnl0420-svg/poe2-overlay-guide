@@ -1458,3 +1458,62 @@ def test_actual_level_for_farming_excludes_chat_and_monster_level(tmp_path):
     f=tmp_path/"KakaoClient.txt"
     f.write_text("[INFO Client 4] : 레인저 님이 37레벨이 되었습니다.\n[INFO Client 4] @상인: 99레벨이 되었습니다.\n[DEBUG Client 1] Generating level 33 area X\n",encoding="utf8")
     assert latest_player_level(f)==37
+
+def test_fifteen_minutes_force_reset_only_for_active_farming():
+    from play_runtime.controller import FallbackFarmTracker
+    t=FallbackFarmTracker()
+    origin="모래에 휩쓸린 습지"
+    zone="드레드노트"
+    def tick(at,where=zone,mode="MOVE",paused=False,level=37):
+        return t.update_progress(where,at,mode=mode,detected_monsters=int(mode=="COMBAT"),
+                                 has_frontier=True,level=level,paused=paused)
+    tick(0,origin)
+    tick(1800,origin)
+    assert not t.instance_reset_needed and not t.destination()
+    for ts in (1810,1820,1830):
+        t.record_death(origin,ts)
+    tick(1840,origin)
+    tick(2000)
+    tick(2450)
+    tick(2450,paused=True)
+    tick(3000,paused=True)
+    tick(3000)
+    tick(3200)
+    tick(3200,"아르듀라 카라반")
+    tick(4000)
+    tick(4249)
+    assert not t.instance_reset_needed
+    assert t.status(zone)["farmRemainingSec"]==1
+    tick(4250,mode="COMBAT")
+    assert t.instance_reset_needed and t.status(zone)["resetReason"]=="time_limit"
+    assert t.instance_resets==0
+    assert not t.confirm_instance(zone,"G2_12__42",4252)
+    assert not t.confirm_instance(zone,"G2_12__42",4253)
+    assert not t.confirm_instance(zone,"G3_1__43",4254)
+    assert t.confirm_instance(zone,"G2_12__43",4255)[0]=="map_instance_reset"
+    assert t.instance_resets==1 and not t.instance_reset_needed
+    assert t.status(zone)["farmRemainingSec"]==900
+    tick(5155,level=38)
+    assert not t.instance_reset_needed and t.destination()==origin
+    tick(5160,origin,level=38)
+    tick(8060,origin,level=38)
+    assert not t.instance_reset_needed and not t.destination()
+
+
+def test_farm_clear_timer_does_not_reset_on_short_lull_or_in_quest():
+    from play_runtime.controller import FallbackFarmTracker
+    t=FallbackFarmTracker()
+    def idle(at):
+        t.update_progress("드레드노트",at,mode="MOVE",detected_monsters=0,has_frontier=False)
+    idle(0)
+    idle(500)
+    assert not t.instance_reset_needed
+    for n in (501,502,503):
+        t.record_death("모래에 휩쓸린 습지",n)
+    idle(505)
+    idle(529)
+    assert not t.instance_reset_needed
+    t.update_progress("드레드노트",530,mode="COMBAT",detected_monsters=1,has_frontier=False)
+    idle(600)
+    idle(625)
+    assert t.instance_reset_needed and t.status()["resetReason"]=="area_clear"

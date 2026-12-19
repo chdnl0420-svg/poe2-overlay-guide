@@ -33,7 +33,7 @@ def waypoint_name(frame):
 
 def prompt(app,info,now):
     target=info.get("farmDestination")
-    if not target or app.manual or app.storage or app.inventory_opened or app.passive_open or app.stop.is_set():
+    if not target or info.get("resting") or app.manual or app.storage or app.inventory_opened or app.passive_open or app.stop.is_set():
         return
     state=read(app.root/"reflex_bot_status.json")
     if state.get("mode") not in ("MOVE","UI_OPEN_SAFE_PAUSE") or state.get("detectedMonsters") or state.get("bossPattern"):
@@ -51,7 +51,9 @@ def step(app,action,x=None,y=None):
     denied={"ok":False,"reason":"travel_unverified"}
     info=read(bot.STREAM_STATUS_FILE)
     target=info.get("farmDestination")
-    if not target or app.manual or app.storage or app.stop.is_set() or app.passive_open:
+    if not target or info.get("resting") or app.manual or app.storage or app.stop.is_set() or app.passive_open:
+        return denied
+    if info.get("instanceResetNeeded") and (not info.get("farmingFallback") or info.get("farmReturning") or target!=info.get("fallbackZone")):
         return denied
     app.review_until=time.monotonic()+4
     if not app.ready():
@@ -69,6 +71,8 @@ def step(app,action,x=None,y=None):
     def valid():
         return (not app.manual and not app.stop.is_set() and app.ready() and bot.game_window_matches(shot)
                 and read(bot.STREAM_STATUS_FILE).get("farmDestination")==target)
+    if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters") or agent.get("bossPattern"):
+        return denied
     if action=="portal":
         if (town(zone) or not zone or not field(f) or not valid() or marsh_camp(f,zone)
                 or agent.get("lastHpRatio",0)<.8 or service_label(f,"enter_portal",zone)):

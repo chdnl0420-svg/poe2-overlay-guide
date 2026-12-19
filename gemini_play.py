@@ -17,6 +17,16 @@ def snapshot(root):
                            and time.time()-overlay.get("ts", 0) < 1.25 and live.get("state") == "streaming")
     state["running"] = bool(state.get("running"))
     state["sessions"] = live.get("sessions", 0)
+    if state["running"] and stream.get("farmingFallback"):
+        remaining=stream.get("farmRemainingSec")
+        if stream.get("instanceResetNeeded"):
+            state["farmLabel"]="반복 사냥 · 새 인스턴스 대기"
+        elif isinstance(remaining,int):
+            state["farmLabel"]=f"반복 사냥 · 리셋까지 {remaining//60:02d}분 {remaining%60:02d}초"
+        else:
+            state["farmLabel"]="이전 지역 이동 중"
+    elif state["running"] and stream.get("farmReturning"):
+        state["farmLabel"]="퀘스트 지역 복귀 중"
     return state
 
 
@@ -354,6 +364,8 @@ class PlayChat(QtWidgets.QWidget):
         if not active and not state["online"]:
             mode = "대기"
         zone = state.get("currentZone") or "게임 창 대기"
+        if state.get("farmLabel"):
+            mode+=" · "+state["farmLabel"]
         self.metrics.setText(f"{zone}    ·    {mode}       이동 {state.get('moves', 0)}     공격 {state.get('attacks', 0)}"
                              f"     회피 {state.get('dodges', 0)}     사망 {state.get('deaths', 0)}"
                              + ("\n"+audit_text(state) if state.get("combatAudit") else ""))
