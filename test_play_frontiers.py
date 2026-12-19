@@ -573,3 +573,73 @@ def test_marsh_repeated_area_prefers_unvisited_exit(monkeypatch):
         assert v.explore_point(a,11)==(632,271)
     finally:
         v.close()
+
+def test_tab_atlas_remembers_offscreen_walls_and_rejects_unrelated_views():
+    from play_runtime.tab_atlas import TabAtlas
+    rng=np.random.default_rng(412)
+    world=(rng.random((100,360))<.07).astype(np.uint8)*255
+    atlas=TabAtlas()
+    for step in range(0,201,20):
+        view=world[:,step:step+144].copy()
+        view[42:59,62:83]=0
+        assert atlas.observe(view,(72,50),(-20,0),step+1)
+        if step==0:
+            start=atlas.position
+        assert atlas.position==(start[0]+step,start[1])
+    assert atlas.trail[start[1],start[0]]
+    assert atlas.walls[start[1]-50:start[1]+50,start[0]-72:start[0]-5].any()
+    old=atlas.position
+    assert not atlas.observe(np.zeros_like(view),(72,50),None,202)
+    assert not atlas.observe((rng.random(view.shape)<.07).astype(np.uint8)*255,(72,50),(5,0),203)
+    assert atlas.position==old
+    assert atlas.observe(world[:,:144],(72,50),None,206)
+    assert atlas.position==start
+
+
+def test_tab_atlas_routes_back_to_an_unvisited_branch():
+    import cv2
+    from play_runtime.tab_atlas import TabAtlas
+    from play_runtime.poe2_local_reflex_bot import _trace_grid_path
+    a=TabAtlas()
+    image=np.zeros((240,320),np.uint8)
+    cv2.rectangle(image,(15,15),(305,220),255,2)
+    cv2.line(image,(160,15),(160,170),255,3)
+    assert a.observe(image,(70,70),None,1)
+    x,y=a.position
+    a.trail[y-54:y+150,x-54:x+89]=255
+    a.plan(2,_trace_grid_path)
+    assert a.path and a.path[-1][0]>x+90
+    assert max(y1 for x1,y1 in a.path if abs(x1-x-90)<6)>y+97
+    assert a.preview().ndim==3
+
+def test_atlas_guidance_stays_on_route_without_clicking_checkpoint(monkeypatch):
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        mask=np.zeros((576,960),np.uint8)
+        info=dict(usedTabRidge=True,roiRect=(0,0,960,576),wallMaskRoi=mask,wallGrid=mask)
+        nav=dict(originImg=(480,288),moveImg=(450,309),goalKind="corridor",zone="모래에 휩쓸린 습지",
+                 atlasPath=[(480,288),(480,284),(480,280),(480,276),(480,272)],renderInfo=info)
+        zones=SimpleNamespace(forbidden=mask.copy(),waypoint_mask=mask.copy(),transit_blocked=mask.copy(),forest_checkpoint=(470,200))
+        zones.forbidden[110:245,450:515]=255
+        a=SimpleNamespace(navigation=nav,hsv=np.full((576,960,3),120,np.uint8),zones=zones,patterns=[],boxes=[],hazards=[])
+        point=v.explore_point(a,1)
+        assert nav["atlasGuidance"] and point[1]<220 and not zones.forbidden[point[1],point[0]]
+        assert bot.safe_move_point(a,point)
+        assert bot._map_step(nav,(480,288),(480,188))==(480,280)
+        nav["goalKind"]="label"
+        assert v.explore_point(a,2)==(450,309)
+    finally:
+        v.close()
+
+def test_atlas_repeat_detection_uses_net_motion_not_click_count():
+    from play_runtime.tab_atlas import TabAtlas
+    rng=np.random.default_rng(73)
+    src=(rng.random((120,240))<.08).astype(np.uint8)*255
+    a=TabAtlas()
+    for i in range(18):
+        x=8*(i%2)
+        assert a.observe(src[:,x:x+150],(75,60),None,i)
+    assert a.revisiting
+    assert a.observe(src[:,56:206],(75,60),(-48,0),18)
+    assert not a.revisiting

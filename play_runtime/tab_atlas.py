@@ -1,0 +1,145 @@
+import math
+
+import cv2
+import numpy as np
+
+
+class TabAtlas:
+    def __init__(self):
+        self.walls=np.zeros((2048,2048),np.uint8)
+        self.trail=np.zeros_like(self.walls)
+        self.fog=np.zeros_like(self.walls)
+        self.position=None
+        self.bounds=None
+        self.path=[]
+        self.goal=None
+        self.best=math.inf
+        self.progress=0.
+        self.avoid=[]
+        self.retry=0.
+        self.aligned=False
+        self.frames=0
+        self.anchor=None
+        self.revisiting=False
+
+    def observe(self,mask,origin,shift,now,fog=None):
+        self.aligned=False
+        h,w=mask.shape
+        ox,oy=origin
+        if cv2.countNonZero(mask)<120:
+            return False
+        if self.position is None:
+            x,y=1024-ox,1024-oy
+        else:
+            dx,dy=shift or (0,0)
+            x,y=self.position[0]-ox-dx,self.position[1]-oy-dy
+            def locate(left,top,right,bottom):
+                left,top=max(0,left),max(0,top)
+                view=self.walls[top:bottom,left:right]
+                if view.shape[0]<h or view.shape[1]<w:
+                    return 0,0,0
+                scores=cv2.matchTemplate(view,mask,cv2.TM_CCORR_NORMED)
+                _,score,_,(u,v)=cv2.minMaxLoc(scores)
+                return score,left+u,top+v
+            score,x,y=locate(x-12,y-12,x+w+12,y+h+12)
+            if score<.36:
+                if now<self.retry:
+                    return False
+                self.retry=now+1
+                l,t,r,b=self.bounds
+                score,x,y=locate(l-w//2,t-h//2,r+w//2,b+h//2)
+                if score<.44:
+                    return False
+        if x<16 or y<16 or x+w+16>self.walls.shape[1] or y+h+16>self.walls.shape[0]:
+            for key in ("walls","trail","fog"):
+                setattr(self,key,cv2.copyMakeBorder(getattr(self,key),512,512,512,512,cv2.BORDER_CONSTANT))
+            x,y=x+512,y+512
+            self.position=tuple(v+512 for v in self.position)
+            self.anchor=None
+            self.bounds=tuple(v+512 for v in self.bounds)
+            self.path=[]
+            self.avoid=[]
+            self.goal=None
+        rect=np.s_[y:y+h,x:x+w]
+        tile=self.walls[rect]
+        cv2.addWeighted(tile,.82,mask,.18,0,tile)
+        cv2.max(tile,cv2.min(mask,58),tile)
+        if fog is not None:
+            self.fog[rect]=fog
+        l,t,r,b=self.bounds or (x,y,x+w,y+h)
+        self.bounds=min(l,x),min(t,y),max(r,x+w),max(b,y+h)
+        new=x+ox,y+oy
+        if self.position and math.dist(new,self.position)<32:
+            cv2.line(self.trail,self.position,new,255,9)
+        cv2.circle(self.trail,new,5,255,-1)
+        if self.anchor is None or math.dist(self.anchor,new)>36:
+            self.anchor=new
+            self.arrival=now
+        self.revisiting=now-self.arrival>=12
+        self.position=new
+        self.frames+=1
+        self.aligned=True
+        return True
+
+    def plan(self,now,trace):
+        if not self.aligned:
+            return
+        l,t,r,b=self.bounds
+        x,y=self.position
+        l,t=l//4*4,t//4*4
+        r,b=(r+3)//4*4,(b+3)//4*4
+        size=(r-l)//4,(b-t)//4
+        def grid(img):
+            return cv2.resize(img[t:b,l:r],size,interpolation=cv2.INTER_AREA)
+        wall=grid(self.walls)
+        trail=grid(self.trail)
+        sx,sy=(x-l)//4,(y-t)//4
+        barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
+        known=cv2.morphologyEx(barrier,cv2.MORPH_CLOSE,np.ones((19,19),np.uint8))
+        outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
+        cv2.floodFill(outside,None,(0,0),2)
+        free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
+        free[trail>120]=1
+        reached=free.copy()
+        cv2.floodFill(reached,None,(sx,sy),2)
+        start=(sx,sy)
+        self.path=[]
+        if self.goal:
+            distance=math.dist(self.goal,self.position)
+            if distance<self.best-5:
+                self.best,self.progress=distance,now
+            gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
+            if distance<16 or now-self.progress>9 or reached[gy,gx]!=2:
+                self.avoid.append((self.goal,now+45))
+                self.goal=None
+        if not self.goal:
+            yy,xx=np.indices(free.shape,dtype=np.float32)
+            d=cv2.magnitude(xx-sx,yy-sy)
+            clear=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
+            unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
+            valid=(reached==2)&(unseen>=5)&(clear>1.8)&(d>6)
+            self.avoid=[entry for entry in self.avoid if entry[1]>now]
+            for (ax,ay),_ in self.avoid:
+                valid&=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2>12**2
+            if not valid.any():
+                return
+            edge=cv2.dilate(grid(self.fog),np.ones((9,9),np.uint8))>10
+            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-d*.18
+            gx,gy=cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
+            self.goal=l+gx*4+2,t+gy*4+2
+            self.best,self.progress=math.dist(self.position,self.goal),now
+        self.path=[(l+u*4+2,t+v*4+2) for u,v in trace(free,start,(gx,gy))]
+
+    def preview(self):
+        l,t,r,b=self.bounds
+        roi=np.s_[t:b,l:r]
+        img=np.full((b-t,r-l,3),(24,19,15),np.uint8)
+        img[self.walls[roi]>50]=(215,165,90)
+        img[self.fog[roi]>0]=(30,178,235)
+        img[self.trail[roi]>0]=(100,177,49)
+        if self.path:
+            points=np.int32(self.path)-(l,t)
+            cv2.polylines(img,[points.astype(np.int32)],False,(244,98,230),2)
+            cv2.circle(img,tuple(points[-1]),6,(244,98,230),2)
+        cv2.circle(img,(self.position[0]-l,self.position[1]-t),5,(255,255,255),-1)
+        return img

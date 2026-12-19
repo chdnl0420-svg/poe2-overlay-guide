@@ -28,6 +28,7 @@ from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, class
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
+from .tab_atlas import TabAtlas
 from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
@@ -1799,9 +1800,10 @@ def choose_bfs_frontier_direction_from_map_bgr(
     observed = walls
     if tab_history is not None:
         walls = tab_history.update(walls, fog, visited_grid)
-    center = _tab_origin(hsv, walls, (x0, y0))
+    centered=zone_name=="모래에 휩쓸린 습지" and (w,h)==(960,576) and tab_history is not None
+    center = (480,288) if centered else _tab_origin(hsv, walls, (x0, y0))
     recovered = cv2.subtract(walls, observed)
-    if center == (round(w*.5), round(h*.47)):
+    if centered or center == (round(w*.5), round(h*.47)):
         walls = walls.copy()
         cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
     sx, sy = grid(*center)
@@ -1932,7 +1934,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
     path_img = [center] + [pixel(x, y) for x, y in path] if path else []
     move = None
     padded = None
-    if path_img and center != (round(w*0.50), round(h*0.47)):
+    if path_img and not centered and center != (round(w*0.50), round(h*0.47)):
         padded = cv2.dilate(walls, cv2.getStructuringElement(cv2.MORPH_CROSS, (5, 5)))
         u, v = center[0]-x0, center[1]-y0
         cv2.circle(padded, (u, v), round(h*0.01), 0, -1)
@@ -1981,6 +1983,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
         return (idx, DIR_NAMES[idx], vx, vy) if move else None
     return idx, DIR_NAMES[idx] if move else "HOLD", vx, vy, {
         "originImg": center,
+        "centeredTab": centered,
         "fogTargets": fog_targets,
         "pathImg": path_img,
         "goalImg": pixel(*target) if target else None,
@@ -3091,7 +3094,7 @@ def _zones_for_frame(img, hsv, goal):
 
 
 def _map_step(nav, center, point):
-    scale = nav.get("mapScale", 1.)
+    scale = .08 if nav.get("atlasGuidance") else nav.get("mapScale", 1.)
     return (round(center[0]+(point[0]-center[0])*scale), round(center[1]+(point[1]-center[1])*scale))
 
 
@@ -3273,11 +3276,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             walls, _ = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
             fog = extract_tab_fog_bgr(hsv[y0:y0+roi.shape[0], x0:x0+roi.shape[1]], w)
             cv2.subtract(walls, fog, walls)
-            origin = _tab_origin(hsv, walls, (x0, y0))
+            centered=analysis.navigation.get("centeredTab") and (w,h)==(960,576)
+            origin = (480,288) if centered else _tab_origin(hsv, walls, (x0, y0))
             if math.dist(center, origin) > 2:
                 return {"ok": False, "error": "PATH_BLOCKED"}
             center = origin
-            if center == (round(w*.5), round(h*.47)):
+            if centered or center == (round(w*.5), round(h*.47)):
                 cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
             step = _map_step(analysis.navigation, center, aim)
             if not _clear_segment(center, step, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
@@ -3409,6 +3413,10 @@ class ReflexVision:
         self.visited_grid = np.zeros((72, 120), np.uint8)
         self.blocked_until = {}
         self.tab_history = TabMapHistory()
+        self.atlas=TabAtlas()
+        self.atlas_zone=None
+        self.atlas_next=0.
+        self.atlas_view=None
         self.wall_buffers = None
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reset()
@@ -3515,6 +3523,16 @@ class ReflexVision:
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
         if nav.get("zone")=="모래에 휩쓸린 습지":
+            route=nav.get("atlasPath")
+            if route and (not nav.get("frontierImg") or nav.get("revisiting")):
+                cx,cy=nav["originImg"]
+                x,y=route[min(4,len(route)-1)]
+                nav["atlasGuidance"]=True
+                step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
+                if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
+                    nav.update(pathImg=route,goalImg=route[-1])
+                    return step
+                nav.pop("atlasGuidance",None)
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
             side=marsh_gate_step(analysis,self.blocked_until,now)
@@ -3652,7 +3670,30 @@ class ReflexVision:
             prepared_walls=walls, prepared_fog=fog_job.result(),
         )
         nav = result[4]
-        cv2.circle(self.visited_grid, (60, 37), 2, 1, -1)
+        if self.atlas_zone!=nav["zone"] or goal.get("zoneChanged"):
+            self.atlas_zone=nav["zone"]
+            self.atlas=TabAtlas()
+            self.atlas_next=0.
+            self.atlas_view=None
+        info=nav["renderInfo"]
+        ox,oy=nav["originImg"][0]-x0,nav["originImg"][1]-y0
+        vx,vy=round(ox*120/(x1-x0)),round(oy*72/(y1-y0))
+        cv2.circle(self.visited_grid,(vx,vy),2,1,-1)
+        atlas=self.atlas
+        if info["usedTabRidge"] and atlas.observe(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
+                                                    self.tab_history.shift,now,info["fogMaskRoi"]):
+            if now>=self.atlas_next:
+                self.atlas_next=now+.8
+                atlas.plan(now,_trace_grid_path)
+                self.atlas_view=atlas.preview()
+                nav["saveAtlas"]=True
+            x,y=atlas.position
+            nav["atlasPosition"]=(x,y)
+            if atlas.path and atlas.frames>=3:
+                route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
+                nav["atlasPath"]=[nav["originImg"]]+route
+                nav["revisiting"]=atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
+        nav["atlasView"]=self.atlas_view
         return nav
 
     def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):
@@ -3935,6 +3976,15 @@ def main(*, manual_navigation=False) -> None:
     def render_view(img, nav, visited, move, zone, goal, count, danger):
         view = render_nav_debug_view_bgr(img, nav, visited_grid=visited, move_xy_img=move,
                                          zone_name=zone, goal_text=goal, monster_count=count, threat=danger)
+        atlas=nav.get("atlasView")
+        if atlas is not None:
+            if nav.get("saveAtlas"):
+                save_nav_debug_view_jpg(atlas,BASE_DIR/"reflex_atlas.jpg",94)
+            scale=min(113/atlas.shape[1],72/atlas.shape[0])
+            thumb=cv2.resize(atlas,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+            h,w=thumb.shape[:2]
+            view[-h-3:-3,-w-3:-3]=thumb
+            cv2.rectangle(view,(view.shape[1]-w-4,view.shape[0]-h-4),(view.shape[1]-3,view.shape[0]-3),(162,120,65),1)
         return save_nav_debug_view_jpg(view)
 
     try:
@@ -4057,7 +4107,7 @@ def main(*, manual_navigation=False) -> None:
                     nav["mapScale"] = .125
                 candidate = vision.explore_point(perception, now)
                 if candidate != nav["moveImg"]:
-                    nav.update(moveImg=candidate, pathImg=nav["pathImg"] if nav.get("frontierImg") and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
+                    nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
             if exploring and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
@@ -4196,6 +4246,8 @@ def main(*, manual_navigation=False) -> None:
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
+                      atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
+                      revisiting=vision.atlas.revisiting,
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:
