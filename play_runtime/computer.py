@@ -210,6 +210,7 @@ class GameComputer:
         self.no_stash_space=False
         self.keep_cells=None
         self.level=1
+        self.pending_gem=None
         self.candidate=None
         self.reviewed=set()
         self.read_errors=0
@@ -465,11 +466,20 @@ class GameComputer:
             log_event("session","drop_blocked",target=target_id,category=category,reason="plain_or_magic_label")
             return {"ok":False,"reason":"plain_or_magic_label"}
         try:
+            if category=="gem":
+                self.refresh_bag=True
             result = self.send_click(frame, box)
             change = result.get("inventory")
             if change and change["gearUnchanged"]:
                 blocked = (category in ("rare","unique") and result["labelGone"] is False and change["newCells"]==0)
-                self.begin_storage(needs_equipment_space=blocked)
+                if category=="gem" and result.get("newItemObserved"):
+                    from .gem_upgrade import new_cell
+                    point=new_cell(self.pick_baseline,self.gear_reference)
+                    if point is not None:
+                        self.pending_gem=(point,self.gear_reference.copy(),time.monotonic()+90)
+                        log_event("session","gem_queued",cell=point)
+                if not self.pending_gem:
+                    self.begin_storage(needs_equipment_space=blocked)
             evidence={}
             if result.get("clicked") and result.get("labelGone"):
                 evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
@@ -1236,6 +1246,33 @@ class GameComputer:
                 elif not self.manual:
                     self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
             return None
+        if self.pending_gem and not self.storage and not self.passive_choice:
+            point,reference,deadline=self.pending_gem
+            if now>deadline:
+                self.pending_gem=None
+                self.cleanup_checked=False
+                log_event("session","gem_deferred",reason="no_safe_interval")
+            elif agent.get("mode")=="MOVE" and agent.get("lastHpRatio",0)>.85:
+                frame=cv2.imdecode(np.frombuffer(base64.b64decode(image),np.uint8),1)
+                if self.safe_field(frame):
+                    self.review_until=now+2
+                    if self.ready():
+                        from .gem_upgrade import run
+                        self.pending_gem=None
+                        self.review_until=now+25
+                        try:
+                            result=run(self,point,reference)
+                            log_event("session","gem_result",cell=point,**result)
+                            if self.notice and result.get("reason")=="upgraded":
+                                self.notice(f"{result['skill']} 레벨 {result['before']} → {result['after']}")
+                        finally:
+                            self.review_until=time.monotonic()+.6
+                            self.refresh_bag=True
+                            self.cleanup_checked=False
+                            self.check_bag_after=time.monotonic()+5
+                    return None
+            else:
+                return None
         if (self.deferred_service or not self.cleanup_checked) and agent.get("running") and not self.storage:
             if (agent.get("mode")!="MOVE" or agent.get("detectedMonsters") or agent.get("bossPattern")
                     or agent.get("lastHpRatio",0)<.82):

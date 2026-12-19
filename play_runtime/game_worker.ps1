@@ -924,7 +924,12 @@ function Save-WorkerScreenshot {
   $fmtNorm = 'jpeg'
   $outPath = Join-Path $shots.Dir ('frame_' + ($shots.Slot % 12) + '.jpg')
   $shots.Slot++
-  $dims = [AgComputerUseNative]::CaptureScreenEx($outPath,$x,$y,$w,$h,-1,$fmtNorm,960,90)
+  if ($p.PSObject.Properties.Name -contains 'gemDetail' -and $p.gemDetail -eq $true) {
+    $outPath = Join-Path $shots.Dir 'gem_detail.jpg'
+    $dims = [AgComputerUseNative]::CaptureScreenEx($outPath,$x,$y,$w,$h,-1,$fmtNorm,2560,97)
+  } else {
+    $dims = [AgComputerUseNative]::CaptureScreenEx($outPath,$x,$y,$w,$h,-1,$fmtNorm,960,90)
+  }
   if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
   $size = (Get-Item -LiteralPath $outPath).Length
   return @{
@@ -1035,7 +1040,7 @@ function Handle-Action([string]$action, $p) {
       }
     }
     'game_panel' {
-      $keys = @{town_portal='B'; inventory='I'; passives='P'; options='O'}[[string]$p.panel]
+      $keys = @{town_portal='B'; inventory='I'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
       if (-not $keys) { throw 'INVALID_PANEL' }
       $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
       return @{ ok = $ok }

@@ -822,3 +822,106 @@ def test_boss_bar_interrupts_waiting_bag_check_without_monster_boxes(tmp_path,mo
     assert not app.inspect(frame)
     assert not app.busy() and not app.manual and not app.service_cards
     assert not app.storage_step("old")["ok"]
+
+def test_gem_strictly_higher_than_current_and_equipped():
+    from play_runtime import gem_upgrade as gu
+    levels={"얼음 화살":12,"탈출 사격":9,"저격":10}
+    active={"RMB":{"name":"얼음 화살","role":"primary"},"R":{"name":"탈출 사격","role":"retreat"}}
+    assert gu.choose(levels,active,8)==[]
+    assert gu.choose(levels,active,9)==[]
+    assert gu.choose(levels,active,10)==["탈출 사격"]
+    assert gu.choose(levels,active,12)==["탈출 사격"]
+    assert gu.choose(levels,active,13)==["얼음 화살","탈출 사격"]
+    assert not gu.choose({},active,13)
+    assert not gu.choose(levels,{},13)
+
+
+def test_gem_reading_excludes_other_types_and_ambiguous_levels():
+    from play_runtime import gem_upgrade as gu
+    assert gu.uncut(["미가공 스킬 젬 (10레벨)"])==10
+    for s in ("미가공 정신력 젬 (10레벨)","미가공 보조 젬 (10레벨)","스킬 젬","미가공 스킬 젬 (21레벨)"):
+        assert gu.uncut([s]) is None
+    assert gu.uncut(["미가공 스킬 젬 (10레벨)","미가공 스킬 젬 (11레벨)"]) is None
+    assert gu.upgrade_line("9레벨 → 10레벨",10)
+    for s in ("10레벨","10레벨 → 10레벨","11레벨 → 10레벨","9레벨 → 12레벨","새로 생성"):
+        assert not gu.upgrade_line(s,10)
+
+
+def test_gem_new_cell_never_accepts_swaps_or_multiple_drops():
+    from play_runtime import gem_upgrade as gu
+    f=np.zeros((576,960,3),np.uint8)
+    g=f.copy()
+    g[325:345,635:645]=180
+    assert gu.new_cell(f,g)==(0,0)
+    assert gu.new_cell(g,f) is None
+    g[325:345,664:674]=180
+    assert gu.new_cell(f,g) is None
+    assert gu.new_cell(None,g) is None
+    g[80:120,770:810]=180
+    assert gu.new_cell(f,g) is None
+
+def test_gem_upgrade_flow_checks_current_level_against_tooltip_and_verifies_result(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import gem_upgrade as gu
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    app.stop=Mock()
+    app.stop.is_set.return_value=app.stop.wait.return_value=False
+    app.manual=False
+    screen=["field"]
+    level=[9]
+    gem=[9]
+    used=[]
+    labels=["field","skills","inventory","gem_cutting","confirm"]
+    def state(f):
+        return labels[int(f[0,0,0])]
+    def image():
+        f=np.full((576,960,3),50,np.uint8)
+        f[0,0]=labels.index(screen[0])
+        return f
+    def text(s,x=5,y=40):
+        return dict(text=s,x=x,y=y,h=10,w=40)
+    def ocr(patch,upscale):
+        if screen[0]=="skills":
+            return [text("탈출 사격"),text("레벨: "+str(level[0]),150)]
+        if screen[0]=="inventory":
+            return [text(f"미가공 스킬 젬 ({gem[0]}레벨)")]
+        if screen[0]=="gem_cutting":
+            return [text("탈출 사격"),text(f"{level[0]}레벨 → {gem[0]}레벨")]
+        return [text("탈출 사격"),text("레벨 업",200,360)]
+    def worker(name,args,**kw):
+        if name=="screenshot":
+            return dict(ok=True,path="fixture",imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+        if name=="game_panel":
+            screen[0]=args["panel"]
+        elif name=="click":
+            if args["button"]=="right":
+                assert screen[0]=="inventory" and gem[0]>level[0]
+                screen[0]="gem_cutting"
+            elif screen[0]=="gem_cutting":
+                screen[0]="confirm"
+            elif screen[0]=="confirm":
+                level[0]=gem[0]
+                used.append(level[0])
+                screen[0]="field"
+            else:
+                screen[0]="field"
+        return {"ok":True}
+    monkeypatch.setattr(gu,"PersistentWinRtOcr",lambda lang:SimpleNamespace(recognize_bgr=ocr,close=lambda:None))
+    monkeypatch.setattr(gu,"read",lambda _:dict(skills={"R":{"name":"탈출 사격","role":"retreat"}}))
+    monkeypatch.setattr(gu,"detect_ui_headers",lambda f:SimpleNamespace(visible_panels={state(f)},gem_cutting_mode="skill" if state(f) in ("gem_cutting","confirm") else ""))
+    monkeypatch.setattr(gu,"detect_skills_panel",lambda f:None)
+    monkeypatch.setattr(gu,"detect_gem_cutting_panel",lambda f:(270,50,400,460))
+    monkeypatch.setattr(gu,"close_point",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda _:True)
+    monkeypatch.setattr(c.bot,"foreground_game_hwnd",lambda:2)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y,button=kw["button"])))
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    monkeypatch.setattr(cv2,"imread",lambda _:image())
+    assert gu.run(app,(0,0),image())["reason"]=="not_higher"
+    assert screen[0]=="field" and not used
+    gem[0]=10
+    assert gu.run(app,(0,0),image())["reason"]=="upgraded"
+    assert used==[10] and screen[0]=="field"
