@@ -3621,17 +3621,17 @@ class ReflexVision:
         point = nav["moveImg"]
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
+        route=nav.get("atlasPath")
+        if route and (not nav.get("frontierImg") or nav.get("revisiting")):
+            cx,cy=nav["originImg"]
+            x,y=route[min(4,len(route)-1)]
+            nav["atlasGuidance"]=True
+            step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
+            if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
+                nav.update(pathImg=route,goalImg=route[-1])
+                return step
+            nav.pop("atlasGuidance",None)
         if nav.get("zone")=="모래에 휩쓸린 습지":
-            route=nav.get("atlasPath")
-            if route and (not nav.get("frontierImg") or nav.get("revisiting")):
-                cx,cy=nav["originImg"]
-                x,y=route[min(4,len(route)-1)]
-                nav["atlasGuidance"]=True
-                step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
-                if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
-                    nav.update(pathImg=route,goalImg=route[-1])
-                    return step
-                nav.pop("atlasGuidance",None)
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
             side=None if nav.get("revisiting") else marsh_gate_step(analysis,self.blocked_until,now)
@@ -3820,6 +3820,7 @@ class ReflexVision:
                 nav["saveAtlas"]=True
             x,y=atlas.position
             nav["atlasPosition"]=(x,y)
+            nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
             if atlas.path and atlas.frames>=3:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
@@ -4424,7 +4425,7 @@ def main(*, manual_navigation=False) -> None:
             move_point = point if action == "move" else None
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),mode,
                                                exploring and not action and not boxes and not danger)
-            if stats["questAudit"]["reason"] in ("no_path","loop") and now-audit.blocked>=30:
+            if audit.replan_due(now):
                 vision.tab_history.reset()
                 vision.blocked_until.clear()
                 vision.frontier=None
@@ -4432,7 +4433,10 @@ def main(*, manual_navigation=False) -> None:
                 if vision.atlas.goal:
                     vision.atlas.avoid.append((vision.atlas.goal,now+45))
                     vision.atlas.goal=None
-                audit.blocked=now
+                vision.atlas.path=[]
+                vision.atlas_next=0.
+                if action=="move":
+                    action=point=move_point=None
                 log_event("audit","replan",zone=zone,goal=goal_text,stuck=vision.stuck_count,
                           goalKind=nav["goalKind"], frontier=nav.get("frontierImg"),
                           atlasPath=bool(nav.get("atlasPath")))

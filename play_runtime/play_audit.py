@@ -118,9 +118,18 @@ class PlayAudit:
         self.target_wait=0
         self.last_damage={}
 
+    def replan_due(self,now):
+        if self.reason not in ("loop","no_path") or now < self.next_replan:
+            return False
+        if self.reason=="no_path" and (self.blocked is None or now-self.blocked<30):
+            return False
+        self.next_replan=now+30
+        return True
+
     def progress(self,zone,goal,now,position,mode,no_path):
         if self.quest!=(zone,goal):
             self.quest=zone,goal
+            self.next_replan=now
             self.started=self.moved=now
             self.anchor=None
             self.blocked=None

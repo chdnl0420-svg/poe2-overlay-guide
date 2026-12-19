@@ -624,6 +624,9 @@ def test_atlas_guidance_stays_on_route_without_clicking_checkpoint(monkeypatch):
         zones.forbidden[110:245,450:515]=255
         a=SimpleNamespace(navigation=nav,hsv=np.full((576,960,3),120,np.uint8),zones=zones,patterns=[],boxes=[],hazards=[])
         point=v.explore_point(a,1)
+        nav["zone"]="다른 지역"
+        nav.pop("atlasGuidance")
+        point=v.explore_point(a,1.5)
         assert nav["atlasGuidance"] and point[1]<220 and not zones.forbidden[point[1],point[0]]
         assert bot.safe_move_point(a,point)
         assert bot._map_step(nav,(480,288),(480,188))==(480,280)
@@ -727,3 +730,16 @@ def test_marsh_repeat_does_not_fall_back_to_checkpoint(monkeypatch):
         assert vision.explore_point(analysis,11)==(300,250)
     finally:
         vision.close()
+
+def test_loop_replans_without_missing_path_timer(tmp_path,monkeypatch):
+    from play_runtime import play_audit
+    monkeypatch.setattr(play_audit,"log_event",lambda *a,**k:None)
+    audit=play_audit.PlayAudit(tmp_path)
+    audit.progress("A","goal",1,(100,100),"MOVE",False)
+    assert audit.progress("A","goal",61,(103,102),"MOVE",False)["reason"]=="loop"
+    assert audit.blocked is None
+    assert audit.replan_due(61)
+    assert not audit.replan_due(62)
+    audit.progress("B","goal",63,(100,100),"MOVE",True)
+    audit.progress("B","goal",94,(100,100),"MOVE",True)
+    assert audit.replan_due(94)
