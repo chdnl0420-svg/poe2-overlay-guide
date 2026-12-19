@@ -692,3 +692,21 @@ def test_centered_marsh_checkpoint_allows_departure_without_crossing_marker():
     assert not zones.transit_blocked[288,480]
     assert bot._clear_segment(origin,(641,288),zones.transit_blocked)
     assert not bot._clear_segment(origin,(355,366),zones.transit_blocked)
+
+def test_rare_partial_bar_requires_dark_remainder_body_and_clear_hud(monkeypatch):
+    f=np.full((576,960,3),100,np.uint8)
+    f[175:178,191:200]=(51,45,121)
+    f[175:178,200:221]=(24,20,37)
+    f[179:181,200:221]=(16,15,42)
+    f[170:174,190:224]=(13,12,11)
+    f[179:182,190:224]=(15,14,12)
+    f[176:178,208:214]=(22,20,53)
+    monkeypatch.setattr(bot,"special_bar",lambda f:("rare",30,None,None),raising=False)
+    f[199:230,189:191]=(10,28,150)
+    boxes=bot.detect_monsters_with_boxes_bgr(f)[1]
+    assert len(boxes)==1 and abs(boxes[0]["aimX"]-206)<=2
+    ignore=np.zeros((576,960),np.uint8)
+    ignore[160:190,180:230]=255
+    assert not bot.detect_monsters_with_boxes_bgr(f,ignore)[1]
+    f[175:178,200:221]=(130,135,135)
+    assert not bot.detect_monsters_with_boxes_bgr(f)[1]

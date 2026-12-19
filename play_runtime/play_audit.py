@@ -5,7 +5,8 @@ from datetime import datetime
 import cv2
 import numpy as np
 
-from .state import log_event
+import json
+from .state import log_event, read
 
 
 def special_bar(frame):
@@ -29,6 +30,72 @@ def special_bar(frame):
     return None
 
 
+class BossPolicy:
+    """A death suggests a timing change, never an executable patch."""
+    def __init__(self,root):
+        self.path=root/"boss_policy.json"
+        rules=read(self.path).get("rules")
+        self.rules=[r for r in rules if isinstance(r,dict) and isinstance(r.get("title"),str)
+                    and len(r["title"])==342 and all(c in "0123456789abcdef" for c in r["title"])
+                    and isinstance(r.get("kind"),str) and "zone" in r and r.get("lead") in (.1,.16)] if isinstance(rules,list) else []
+        self.pending=None
+        self.samples=[]
+
+    @staticmethod
+    def same(rule,zone,title):
+        if rule["zone"]!=zone:
+            return False
+        old=np.unpackbits(np.frombuffer(bytes.fromhex(rule["title"]),np.uint8))[:title.size]
+        mask=title.ravel()>0
+        return old.size==mask.size and 2*(old & mask).sum()>=.83*(old.sum()+mask.sum())>0
+
+    def match(self,zone,bar):
+        if zone and bar and bar[0]=="boss":
+            return {r["kind"]:r["lead"] for r in self.rules
+                    if self.same(r,zone,bar[2])}
+        return {}
+
+    def observe(self,zone,bar,kind,hp,now):
+        if not zone or not bar or bar[0]!="boss":
+            return
+        self.samples=self.samples[-11:]+[dict(zone=zone,title=np.packbits(bar[2]>0).tobytes().hex(),
+                                             kind=kind,hp=hp,t=now)]
+
+    def learn(self,now):
+        if len(self.samples)<2:
+            return False
+        end=self.samples[-1]
+        for a,b in reversed(list(zip(self.samples,self.samples[1:]))):
+            if (not 0<=now-a["t"]<=3 or b["t"]-a["t"]>.85 or a["hp"]-b["hp"]<.07
+                    or a["kind"] not in ("charge","projectile","circle","expanding","line","cone","ground")
+                    or a["zone"]!=b["zone"] or a["zone"]!=end["zone"]):
+                continue
+            title=np.unpackbits(np.frombuffer(bytes.fromhex(a["title"]),np.uint8))[:1364]*255
+            if self.same(b,a["zone"],title) and self.same(end,a["zone"],title):
+                self.pending=dict(a,id=str(int(now*1000)),drop=round(a["hp"]-b["hp"],3))
+                return True
+        return False
+
+    def apply(self,token,choice):
+        p=self.pending
+        if not p or p["id"]!=token or choice not in ("early","earlier","skip"):
+            return False
+        if choice!="skip":
+            rule=dict(zone=p["zone"],title=p["title"],kind="circle" if p["kind"]=="expanding" else p["kind"],lead=.1 if choice=="early" else .16)
+            rules=(self.rules+[rule])[-64:]
+            try:
+                temp=self.path.with_suffix(".tmp")
+                temp.write_text(json.dumps(dict(rules=rules)),encoding="utf8")
+                if read(temp).get("rules")!=rules:
+                    return False
+                temp.replace(self.path)
+            except OSError:
+                return False
+            self.rules=rules
+        self.pending=None
+        return True
+
+
 class PlayAudit:
     def __init__(self,root):
         self.folder=root/"combat_evidence"
@@ -37,6 +104,9 @@ class PlayAudit:
         self.pending={}
         self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0,
                          rareShots=0,rareDamage=0,bossShots=0,bossDamage=0)
+        self.escapes=[]
+        self.last_escape=None
+        self.counts.update(escapeChecked=0,escapeDamage=0,escapeClear=0,escapeInside=0)
         self.seen=set()
         self.quest=None
         self.anchor=None
@@ -222,7 +292,56 @@ class PlayAudit:
         self.last=dict(**s,outcome=outcome,killLikely=kill,reason=reason,image=image)
         log_event("audit","shot_result",**self.last)
 
+    def escape(self,frame,action,threat,hp,now):
+        self.escapes.append(dict(action=action,threat=threat,hp=hp,minimum=hp,sent=now,
+                                 before=frame.copy(),position="unknown",clearFrames=0))
+
+    def check_escape(self,frame,patterns,group,boxes,hp,now):
+        if not self.escapes:
+            return
+        h,w=frame.shape[:2]
+        center=(w*.5,h*.47)
+        for e in self.escapes[:]:
+            age=now-e["sent"]
+            e["minimum"]=min(hp,e["minimum"])
+            if age<.35:
+                continue
+            if age<=1.8:
+                relevant=[p for p in patterns if p.kind==e["threat"]]
+                if relevant:
+                    inside=any(cv2.pointPolygonTest(p.area,center,True)>=-h*.038 for p in relevant)
+                elif e["threat"]=="surrounded" and boxes:
+                    inside=bool(group)
+                else:
+                    inside=None
+                if inside is not None:
+                    e["clearFrames"]=0 if inside else e["clearFrames"]+1
+                    e["position"]="inside" if inside else "clear" if e["clearFrames"]>=2 else "unknown"
+                    e["after"]=frame.copy()
+            if age<1.15:
+                continue
+            self.escapes.remove(e)
+            before,after=e.pop("before"),e.pop("after",frame)
+            e["hpDrop"]=round(e["hp"]-e["minimum"],3)
+            self.counts["escapeDamage"]+=int(e["hpDrop"]>=.07)
+            self.counts["escapeClear"]+=int(e["position"]=="clear")
+            self.counts["escapeInside"]+=int(e["position"]=="inside")
+            self.counts["escapeChecked"]+=1
+            folder=self.folder.parent/"escape_evidence"
+            try:
+                folder.mkdir(exist_ok=True)
+                path=folder/f"escape_{int(e['sent']*1000)}.jpg"
+                if cv2.imwrite(str(path),np.hstack((before,after)),[cv2.IMWRITE_JPEG_QUALITY,89]):
+                    e["image"]=path.name
+                    for old in sorted(folder.glob("escape_*.jpg"))[:-60]:
+                        old.unlink(missing_ok=True)
+            except (OSError,cv2.error):
+                pass
+            self.last_escape=e
+            log_event("audit","escape_result",**e)
+
     def interrupt(self):
+        self.escapes.clear()
         for s in self.pending.values():
             self.finish(s,None,"interrupted")
         self.pending.clear()
@@ -232,4 +351,4 @@ class PlayAudit:
         self.last_damage.clear()
 
     def summary(self):
-        return dict(**self.counts,targetWait=self.target_wait,pending=len(self.pending),last=self.last)
+        return dict(**self.counts,lastEscape=self.last_escape,targetWait=self.target_wait,pending=len(self.pending),last=self.last)

@@ -2306,6 +2306,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _poll_mcp_commands(self) -> None:
         guide_control.dispatch(self._mcp_cmd_path.parent, self._handle_play_command)
+        session=self.play_chat.session
+        if (self.auto_update_enabled and session and session.is_alive() and not session.stop_event.is_set()
+                and session.live.policy_update.is_set() and not self._quitting and not self._update_downloading
+                and self.btn_check_update.isEnabled()):
+            session.live.policy_update.clear()
+            self.btn_check_update.click()
         if not self._mcp_cmd_path.is_file():
             return
         try:

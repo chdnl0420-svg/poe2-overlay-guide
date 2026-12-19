@@ -77,6 +77,8 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("review_boss","사망 직전 관측된 패턴의 회피 예측을 early 0.10초, earlier 0.16초 앞당기거나 근거 부족 시 skip한다.",
+                {"id":{"type":"STRING"},"choice":{"type":"STRING","enum":["early","earlier","skip"]}},["id","choice"]),
     declaration("computer_farm","반복 사망 대응 전용입니다. 앱이 지정한 이전 사냥터 또는 복귀 지역으로만 이동하세요. 거점 이름 확인 전에는 이동하지 마세요.",
                 {"action":{"type":"STRING","enum":["portal","enter","waypoint","act1","act2","act3","hover","travel","new","close"]},
                  "x":{"type":"INTEGER"},"y":{"type":"INTEGER"}},["action"]),
@@ -118,6 +120,9 @@ class Live(threading.Thread):
         self.computer.notice = lambda text:self.events.put(("notice",text))
         self.connected = False
         self.frames = self.sessions = 0
+        self.policy_update=threading.Event()
+        self.review_id=None
+        self.applied_id=None
         self.boot_search_until=0.
         self.instance_key=""
 
@@ -138,6 +143,20 @@ class Live(threading.Thread):
                 continue
             self.messages.put((None,reason+"을 확인했습니다. ask_user로 패시브 노드 하나를 먼저 물어보세요. 보류를 포함하고 기존 응답은 다시 사용하지 마세요."))
             break
+
+    def review_policy(self,prompt):
+        data=read(self.root/"reflex_bot_status.json")
+        if not 0<=time.time()-data.get("updatedAt",0)<2:
+            return
+        review=data.get("bossReview")
+        if review and review["id"]!=self.review_id:
+            prompt("사망 직전 보스 패턴과 체력 감소 비율입니다. 원인 확정은 아닙니다. review_boss로 검토하세요. "+json.dumps(review))
+            self.review_id=review["id"]
+        token=data.get("policyUpdate")
+        if (token and token==self.review_id and token!=self.applied_id and data.get("mode")=="MOVE"
+                and not data.get("detectedMonsters") and data.get("lastHpRatio",0)>.84):
+            self.applied_id=token
+            self.policy_update.set()
 
     def state(self):
         data = read(self.root / "reflex_bot_status.json")
@@ -223,6 +242,7 @@ class Live(threading.Thread):
             next_message = time.monotonic() + 1
             next_frame = 0
             waiting = None
+            self.review_id=None
             spoken = ""
             replied = False
             while not self.stop.is_set():
@@ -246,6 +266,8 @@ class Live(threading.Thread):
                             waiting = None
                 if time.monotonic() >= next_frame:
                     next_frame = time.monotonic()+.67
+                    if not waiting and not self.decisions.pending:
+                        self.review_policy(prompt)
                     image = self.frame()
                     if image:
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
@@ -285,7 +307,12 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="computer_farm":
+                    if name=="review_boss":
+                        from .poe2_local_reflex_bot import write_json_safe
+                        result={"ok":bool(self.review_id and args.get("id")==self.review_id
+                                  and args.get("choice") in ("early","earlier","skip")
+                                  and write_json_safe(self.root/"boss_answer.json",dict(id=self.review_id,choice=args["choice"])))}
+                    elif name=="computer_farm":
                         from .farm_travel import step
                         result=step(self.computer,args.get("action"),args.get("x"),args.get("y"))
                     elif name=="resume_stash":

@@ -1517,3 +1517,131 @@ def test_farm_clear_timer_does_not_reset_on_short_lull_or_in_quest():
     idle(600)
     idle(625)
     assert t.instance_reset_needed and t.status()["resetReason"]=="area_clear"
+
+def test_escape_followup_needs_visible_hazard_and_records_damage(tmp_path,monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import play_audit as pa
+    monkeypatch.setattr(pa,"log_event",lambda *a,**kw:None)
+    a=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    area=np.int32([[447,210],[530,210],[530,330],[447,330]])
+    poison=SimpleNamespace(kind="poison",area=area)
+    for n,patterns,result in [(1,[poison],"inside"),(4,[],"unknown"),(7,[SimpleNamespace(kind="poison",area=area+180)],"clear")]:
+        a.escape(f,"Space","poison",.9,n)
+        a.check_escape(f,patterns,[],[],.79,n+.55)
+        a.check_escape(f,patterns,[],[],.7,n+1.2)
+        assert a.summary()["lastEscape"]["position"]==result
+    assert a.summary()["escapeDamage"]==3
+    assert a.summary()["escapeClear"]==1
+    assert a.summary()["escapeInside"]==1
+    assert len(list((tmp_path/"escape_evidence").glob("*.jpg")))==3
+
+def test_ice_volley_needs_same_title_and_living_target_before_strafe():
+    import cv2,numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    f=np.zeros((576,960,3),np.uint8)
+    f[29:41,386:550]=(12,14,110)
+    cv2.putText(f,"Monster",(453,38),0,.35,(244,244,244),1)
+    b=dict(trackId=8,kind="hp_bar",barPixels=24,x=400,y=150,w=60,h=90)
+    v=bot.IceVolley()
+    v.start(b,(432,206),10)
+    assert v.update(f,b,10.1) and not v.locked
+    assert v.update(f,b,10.24) and v.locked
+    changed=f.copy()
+    changed[29:41,386:550]=(12,14,110)
+    cv2.putText(changed,"Other",(453,38),0,.35,(244,244,244),1)
+    assert not v.matches(changed)
+    assert not v.update(changed,b,10.3)
+    assert not v.update(f,dict(b,trackId=9),10.4)
+    assert not v.update(f,dict(b,barPixels=0),10.4)
+    assert not v.update(f,None,10.4)
+
+
+def test_ice_volley_releases_once_and_does_not_fabricate_shots(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import poe2_local_reflex_bot as bot
+    worker=Mock(return_value={"ok":True})
+    monkeypatch.setattr(bot,"call_worker",worker)
+    monkeypatch.setattr(bot,"log_event",Mock())
+    v=bot.IceVolley()
+    v.start({"trackId":7},(404,239),10)
+    v.release("evade")
+    v.release("stopped")
+    worker.assert_called_once_with("ice_release",{})
+    assert not v.active and not v.locked
+
+
+def test_ice_worker_has_independent_release_and_scoped_input():
+    from pathlib import Path
+    text=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "WatchIce" in text and "MOUSEEVENTF_RIGHTUP" in text
+    assert "ice_start" in text and "ice_keep" in text and "ice_release" in text
+    assert text.index("[AgComputerUseNative]::ReleaseIce()",text.index("function Handle-Action"))<text.index("throw 'GAME_NOT_FOREGROUND'",text.index("function Handle-Action"))
+
+def test_boss_patch_needs_recent_matching_evidence_and_survives_restart(tmp_path):
+    import numpy as np
+    from play_runtime import play_audit as a
+    title=np.zeros((11,124),np.uint8)
+    title[:,40:60]=255
+    bar=("boss",80,title,None)
+    p=a.BossPolicy(tmp_path)
+    for t,hp in [(10,.8),(10.3,.55)]:
+        p.observe("A",bar,"charge",hp,t)
+    assert not p.learn(17)
+    assert p.learn(11)
+    assert not p.apply("bogus","early")
+    assert not p.apply(p.pending["id"],"code")
+    assert p.apply(p.pending["id"],"early")
+    q=a.BossPolicy(tmp_path)
+    assert q.match("A",bar)=={"charge":.1}
+    assert not q.match("B",bar)
+    assert not q.match("A",("rare",*bar[1:]))
+    assert not q.match("A",("boss",80,np.roll(title,30,1),None))
+    assert not q.pending
+    q.observe("A",bar,"charge",.8,20)
+    q.observe("A",bar,"charge",.79,20.2)
+    assert not q.learn(21)
+
+def test_boss_review_update_button_only_once_after_safe_resume(tmp_path):
+    import json,threading,time
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    from play_runtime.live import Live
+    from overlay_ui import Poe2OverlayWindow
+    live=Live.__new__(Live)
+    live.root=tmp_path
+    live.review_id=live.applied_id=None
+    live.policy_update=threading.Event()
+    prompt=Mock()
+    def frame(**kwargs):
+        (tmp_path/"reflex_bot_status.json").write_text(json.dumps(dict(updatedAt=time.time(),lastHpRatio=.91,**kwargs)))
+        live.review_policy(prompt)
+    frame(mode="COMBAT",bossReview=dict(id="1",kind="charge",drop=.2))
+    prompt.assert_called_once()
+    frame(mode="COMBAT",policyUpdate="1")
+    assert not live.policy_update.is_set()
+    frame(mode="MOVE",policyUpdate="1",detectedMonsters=0)
+    session=SimpleNamespace(live=live,is_alive=lambda:True,stop_event=threading.Event())
+    w=SimpleNamespace(_mcp_cmd_path=tmp_path/"empty.json",_handle_play_command=Mock(),
+        play_chat=SimpleNamespace(session=session),auto_update_enabled=True,_quitting=False,
+        _update_downloading=False,btn_check_update=Mock())
+    session.stop_event.set()
+    Poe2OverlayWindow._poll_mcp_commands(w)
+    w.btn_check_update.click.assert_not_called()
+    session.stop_event.clear()
+    Poe2OverlayWindow._poll_mcp_commands(w)
+    frame(mode="MOVE",policyUpdate="1",detectedMonsters=0)
+    Poe2OverlayWindow._poll_mcp_commands(w)
+    w.btn_check_update.click.assert_called_once()
+
+
+def test_learned_projectile_lead_changes_only_matching_telegraph():
+    import numpy as np
+    from play_runtime.poe2_boss_patterns import AttackPattern,predict_attacks
+    def cue(x):
+        return AttackPattern("projectile",np.int32([[x-5,266],[x+5,266],[x,276]]),(x,271),5)
+    def risk(kind):
+        return predict_attacks([cue(363)],[cue(343)],.1,960,576,learned={kind:.1})
+    assert risk("charge") is None
+    assert .4<risk("projectile").eta<.5

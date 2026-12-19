@@ -175,14 +175,15 @@ def _predict_trajectory(cue, old, player, body, dt, shift, horizon):
     cue.eta = eta
 
 
-def predict_attacks(cues, previous, dt, w, h, shift=(0.0, 0.0)):
+def predict_attacks(cues, previous, dt, w, h, shift=(0.0, 0.0), learned=None):
     player = (w*0.50, h*0.47)
     body = h*0.038
-    horizon = min(0.55, max(0.40, dt*1.25))
+    base_horizon = min(0.55, max(0.40, dt*1.25))
     if not 0.015 <= dt <= 0.8:
         previous = []
     matches = list(previous)
     for cue in cues:
+        horizon = base_horizon + (learned or {}).get(cue.kind,0)
         old = _matched_cue(cue, matches, shift, h)
         if old is not None:
             matches = [p for p in matches if p is not old]

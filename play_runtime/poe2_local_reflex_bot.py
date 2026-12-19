@@ -29,7 +29,7 @@ from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
 from .tab_atlas import TabAtlas
-from .play_audit import PlayAudit
+from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
@@ -537,6 +537,28 @@ def detect_monsters_with_boxes_bgr(
             paired.append(((tx, ty, dist, has_boss_bar), {
                 "x": bx, "y": by, "w": box_w, "h": box_h, "kind": "hp_bar", "aimX": tx, "aimY": ty, "barPixels": bw,
             }))
+    special=special_bar(img_bgr)
+    if special and special[0]=="rare" and 15<=special[1]<=45:
+        def stripe_fraction(mask,width):
+            return cv2.boxFilter(mask.astype(np.float32),-1,(width,2),anchor=(0,0))
+        head=stripe_fraction((rg>43)&(green<70),5)
+        tail=stripe_fraction((rg>3)&(rg<36)&(green<45),16)
+        possible=((head[:,:-11]>.79)&(tail[:,11:]>.76)).astype(np.uint8)
+        for contour in cv2.findContours(possible,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x,y,span,rows=cv2.boundingRect(contour)
+            tx,ty=x+15,y+67
+            if not (3<=span<=11 and 2<=rows<=4 and 87<y<field_bottom-30 and 35<x<w-55):
+                continue
+            if _is_in_hud_mask(tx/w,y/h) or _is_in_hud_mask(tx/w,ty/h):
+                continue
+            if ignore_mask is not None and cv2.countNonZero(ignore_mask[y:y+4,x:x+30]):
+                continue
+            if abs(span+3-special[1]*.30)>4 or np.count_nonzero(rg[y+6:y+90,x-25:x+55]>49)<24:
+                continue
+            if any(abs(tx-t[0])<=16 and abs(ty-t[1])<=16 for t,_ in paired):
+                continue
+            paired.append(((tx,ty,math.hypot(tx-w*.50,ty-h*.47),has_boss_bar),
+                           dict(x=tx-26,y=y+7,w=52,h=109,kind="hp_bar",aimX=tx,aimY=ty,barPixels=span+3)))
     paired.sort(key=lambda item: item[0][2])
     return [t for t, _ in paired], [box for _, box in paired]
 
@@ -3225,7 +3247,62 @@ def clear_move_target(frame, analysis, point):
     return None
 
 
-def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None):
+class IceVolley:
+    def __init__(self):
+        self.active=False
+        self.locked=False
+        self.title=None
+        self.target=None
+
+    @staticmethod
+    def signature(frame):
+        if frame is None or frame.shape[:2]!=(576,960):
+            return None
+        panel=frame[27:43,284:676]
+        blue,green,red=cv2.split(panel)
+        fill=(cv2.subtract(red,green)>36)&(green<70)
+        if not any(np.count_nonzero(fill[:,x:x+12])>=38 for x in (10,103)):
+            return None
+        letters=cv2.inRange(panel[2:13,119:273],(0,68,107),(255,255,255))
+        return letters if cv2.countNonZero(letters)>=18 else None
+
+    def start(self,box,point,now):
+        self.active=True
+        self.target=box["trackId"]
+        self.aim=point
+        self.started=self.last_step=now
+        self.title=None
+        self.locked=False
+
+    def matches(self,frame):
+        current=self.signature(frame)
+        if self.title is None or current is None:
+            return False
+        return 2*cv2.countNonZero(self.title & current)>=.68*(cv2.countNonZero(self.title)+cv2.countNonZero(current))
+
+    def update(self,frame,box,now):
+        if (not self.active or not box or box["trackId"]!=self.target or box["kind"]!="hp_bar"
+                or box.get("misses") or not box.get("barPixels")):
+            return False
+        if self.title is not None:
+            self.locked=self.matches(frame)
+            return self.locked
+        x,y=self.aim
+        if not (box["x"]<x<box["x"]+box["w"] and box["y"]<y<box["y"]+box["h"]):
+            return False
+        self.title=self.signature(frame)
+        return self.title is not None or now-self.started<.55
+
+    def release(self,reason):
+        if self.active:
+            call_worker("ice_release",{})
+            log_event("agent","ice_release",reason=reason,target=self.target,
+                      durationMs=round((time.time()-self.started)*1000),locked=self.locked)
+            self.active=self.locked=False
+            self.target=self.title=None
+
+
+def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
     attack = action == "rmb" or valid_key(action)
@@ -3319,6 +3396,13 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             if (payload.get("mode") != "COMBAT" or screen_box not in (payload.get("boxes") or [])
                     or (aim_obj.get("x"), aim_obj.get("y")) != (sx, sy)):
                 return {"ok": False, "error": "TARGET_LOST"}
+        if event=="click" and volley is not None:
+            if action=="RMB" and skills.slots.get("RMB")=="Ice_Shot" and box["kind"]=="hp_bar":
+                return call_worker("ice_start",dict(x=sx,y=sy))
+            if action=="strafe" and volley.active:
+                if not tools["auto_attack"] or not volley.locked or not volley.matches(frame) or not skills.confirm(frame,"RMB"):
+                    return {"ok":False,"error":"LOCK_LOST"}
+                return call_worker("ice_step",dict(x=sx,y=sy))
         if params.get("holdMs", 0) > 150:
             return call_worker(event, params, timeout=.95)
         return call_worker(event, params)
@@ -3793,7 +3877,7 @@ class ReflexVision:
         patterns = cues_job.result()
         if boss:
             patterns.extend(charge_cues(boxes))
-        danger = predict_attacks(patterns, self.patterns, now-self.pattern_ts, w, h, (dx, dy))
+        danger = predict_attacks(patterns, self.patterns, now-self.pattern_ts, w, h, (dx, dy),getattr(self,'learned',None))
         self.patterns = patterns
         self.pattern_ts = now
         nav = nav_job.result()
@@ -4022,6 +4106,7 @@ def main(*, manual_navigation=False) -> None:
     error_streak = 0
     dead_streak = 0
     history = deque(maxlen=12)
+    policy=BossPolicy(BASE_DIR)
     motion_shots = 0
     motion_cooldown = 0.0
     next_move = last_nav = last_dodge = last_escape = loot_wait = danger_until = 0.0
@@ -4034,6 +4119,7 @@ def main(*, manual_navigation=False) -> None:
     last_sample = 0.
     pending_bar = None
     audit=PlayAudit(BASE_DIR)
+    volley=IceVolley()
     write_json_safe(STATUS_FILE, stats)
 
     def pause(mode, reason, game_frame=None):
@@ -4041,6 +4127,8 @@ def main(*, manual_navigation=False) -> None:
         nonlocal evaded_pattern, pending_bar, danger_until
         danger_until=0.
         pending_bar = None
+        volley.release(mode)
+        stats.update(iceHeld=False,iceLocked=False)
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
         stats.pop("questAudit",None)
@@ -4087,6 +4175,8 @@ def main(*, manual_navigation=False) -> None:
             if "mouseX" in status and "mouseY" in status:
                 _LAST_CURSOR_XY = int(status["mouseX"]), int(status["mouseY"])
             cfg = load_tools_state()
+            if volley.active and (not status.get("iceHeld") or not cfg["auto_attack"]):
+                volley.release("expired_or_disabled")
             stats["tools"] = cfg
             ready, why = check_all_modules_ready(cfg)
             if not ready:
@@ -4124,6 +4214,10 @@ def main(*, manual_navigation=False) -> None:
                                 shot["path"] = str(archive)
                             if history:
                                 diagnose_and_tune_on_death(list(history), tuning, shot["path"])
+                            if policy.learn(time.time()):
+                                stats["bossReview"]={k:policy.pending[k] for k in ("id","kind","drop")}
+                                log_event("agent","boss_review",**stats["bossReview"])
+                            policy.samples.clear()
                             history.clear()
                             stats["deathFrame"] = shot["path"]
                             cfg.update(auto_detect_monsters=False, auto_attack=False, auto_move=False, force_move_until=0.0)
@@ -4142,6 +4236,8 @@ def main(*, manual_navigation=False) -> None:
             zone = goal.get("currentZone", "")
             goal_text = goal.get("goalText", "")
             if goal.get("zoneChanged") or stats.get("currentZone") != zone:
+                volley.release("zone_changed")
+                policy.samples.clear()
                 vision.reset()
                 audit.interrupt()
                 pending_bar = None
@@ -4159,6 +4255,15 @@ def main(*, manual_navigation=False) -> None:
             heartbeat = read_json_safe(OVERLAY_HEARTBEAT_FILE) or {}
             if vision.previous_move is None and cfg["move_direction"] in DIR_NAMES:
                 vision.direction = DIR_NAMES.index(cfg["move_direction"])
+            if policy.pending:
+                answer=read_json_safe(BASE_DIR/"boss_answer.json") or {}
+                if policy.apply(answer.get("id"),answer.get("choice")):
+                    stats.pop("bossReview",None)
+                    log_event("agent","boss_review_result",**answer)
+                    if answer["choice"]!="skip":
+                        stats["policyUpdate"]=answer["id"]
+            boss_bar=special_bar(img)
+            vision.learned=policy.match(zone,boss_bar)
             perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
             h, w = img.shape[:2]
             hp, mp = estimate_hp_mp_ratio_bgr(img)
@@ -4174,6 +4279,8 @@ def main(*, manual_navigation=False) -> None:
             elif not boxes and not perception.danger and now < loot_wait:
                 move_due = False
             skills.scan(img, now)
+            if volley.active and not boxes:
+                volley.release("target_lost")
             if (cfg["auto_attack"] and not boxes and perception.danger is None and now-skills.last_secondary >= 12
                     and any(n >= 9 for n in skills.keys) and game_window_matches(shot)
                     and check_all_modules_ready(cfg)[0]):
@@ -4207,9 +4314,11 @@ def main(*, manual_navigation=False) -> None:
                         nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
                         stats["detourReady"] = True
             danger = perception.danger
+            policy.observe(zone,boss_bar,danger.kind if danger else None,hp,now)
             if (danger is not None or boxes or now<danger_until) and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"] = .125
             group = _surrounding_enemies(boxes, w, h)
+            audit.check_escape(img,perception.patterns,group,boxes,hp,now)
             exit_point = escape = None
             if (group and danger is None and cfg["auto_move"] and cfg["auto_attack"]
                     and not can_trigger_dodge(now,last_dodge) and now-last_escape>=tuning["w_cooldown"]):
@@ -4222,7 +4331,12 @@ def main(*, manual_navigation=False) -> None:
             if escape:
                 box,aim,_,exit_point=escape
             else:
-                box, aim = _aim_for_target(boxes, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+                ordered=sorted(boxes,key=lambda b:b["trackId"]!=volley.target) if volley.active else boxes
+                box, aim = _aim_for_target(ordered, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+            if volley.active and (danger or escape or stream.get("live",{}).get("guard") or
+                    skills.slots.get("RMB")!="Ice_Shot" or "RMB" not in skills.ready or
+                    not volley.update(img,box,now)):
+                volley.release("target_or_safety")
             mode = "COMBAT" if box else "MOVE"
             action = point = None
             if danger is None:
@@ -4239,7 +4353,7 @@ def main(*, manual_navigation=False) -> None:
                 step_ready = move_due or vision.previous_move is not None
                 vision.previous_move = None
                 vision.stuck_count = 0
-                same = danger.kind != "poison" and evaded_pattern is not None and evaded_pattern.kind == danger.kind and math.dist(
+                same = now-last_dodge<.55 and danger.kind != "poison" and evaded_pattern is not None and evaded_pattern.kind == danger.kind and math.dist(
                     evaded_pattern.center, danger.center) < h*0.16
                 if cfg["auto_move"] and not same:
                     candidate = exit_point if danger.kind == "surrounded" else choose_boss_escape(perception)
@@ -4272,7 +4386,11 @@ def main(*, manual_navigation=False) -> None:
                 recent=audit.last or {}
                 damaging=recent.get("hit") and recent.get("target")==box["trackId"] and now-recent["sent"]<2
                 limit=burst_limit(boxes,w,h,hp,mp,damaging)
-                if not action and move_due and not just_strafed and (dist<.13 or shots_since_orbit>=limit):
+                if volley.active and volley.locked and not action:
+                    choice="RMB"
+                side_due=(volley.locked and now-volley.last_step>=max(.48,limit*.34)) if volley.active else (
+                    not just_strafed and (dist<.13 or shots_since_orbit>=limit))
+                if not action and move_due and side_due:
                     side=combat_step(perception,aim,previous_side)
                     if side:
                         action,point="strafe",side
@@ -4288,6 +4406,9 @@ def main(*, manual_navigation=False) -> None:
                     else:
                         vision.record_block(now, None)
 
+            if volley.active and (mode!="COMBAT" or action not in (None,"RMB","strafe")):
+                volley.release("skill_or_evade")
+            stats.update(iceHeld=volley.active,iceLocked=volley.locked)
             screen_boxes = [img_box_to_screen_box(b, shot) for b in boxes]
             screen_aim = None
             vision.previous_aim = aim
@@ -4323,6 +4444,14 @@ def main(*, manual_navigation=False) -> None:
                                                 point if danger else move_point, zone, nav.get("goalText") or goal_text, len(boxes), danger)
                 last_nav = now
             write_json_safe(STATUS_FILE, stats)
+            if not published:
+                volley.release("overlay")
+            if published and volley.active and action in ("RMB",None):
+                if not game_window_matches(shot) or not call_worker("ice_keep",dict(x=0,y=0)).get("ok"):
+                    volley.release("keep_failed")
+                else:
+                    stats["lastAction"]="ice_locked" if volley.locked else "ice_aiming"
+                continue
             if not published or not action:
                 if now-last_sample >= 1 or not published:
                     reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not can_trigger_dodge(now, last_dodge)
@@ -4337,7 +4466,17 @@ def main(*, manual_navigation=False) -> None:
                 skill_key = skills.travel(now)
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
-            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key)
+            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key,volley)
+            if not reply.get("ok"):
+                volley.release("input_cancelled")
+                if action=="RMB":
+                    call_worker("ice_release",{})
+            elif action=="RMB" and reply.get("iceHeld"):
+                volley.start(box,point,time.time())
+                log_event("agent","ice_start",target=volley.target)
+            elif action=="strafe" and volley.active:
+                volley.last_step=time.time()
+                log_event("agent","ice_locked_step",target=volley.target,point=point)
             result = reply.get("pause") or reply.get("error") or ("accepted" if reply.get("ok") else "rejected")
             log_event("agent", "input", action=action, result=result if str(result).isidentifier() else "error",
                       mode=mode, zone=zone, point=point, hp=round(hp, 3), mp=round(mp, 3),
@@ -4373,6 +4512,9 @@ def main(*, manual_navigation=False) -> None:
                 write_json_safe(STATUS_FILE, stats)
                 continue
             sent = time.time()
+            if action in ("Space","evade_step") or role=="retreat":
+                reason=danger.kind if danger else "surrounded" if group else "hp_drop" if dodge_point else "retreat"
+                audit.escape(img,action,reason,hp,sent)
             if skill:
                 skills.used(skill_key, sent)
                 counts = stats["skillUses"]
@@ -4421,6 +4563,7 @@ def main(*, manual_navigation=False) -> None:
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})
             write_json_safe(STATUS_FILE, stats)
     finally:
+        volley.release("shutdown")
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
         stats["tools"] = shutdown_all_linked_tools(shutdown_reason)

@@ -238,6 +238,7 @@ public static class AgComputerUseNative
             {
                 if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
                     EmergencyStopped = true;
+                try { WatchIce(); } catch { ReleaseIce(); }
                 Thread.Sleep(15);
             }
         });
@@ -497,6 +498,71 @@ public static class AgComputerUseNative
         if (!CanMove(hwnd, pid, dir) || !File.Exists(Path.Combine(dir, "panel_hold.flag"))) return false;
         SendMouseFlag(0x0800, unchecked((uint)-120));
         return true;
+    }
+
+    private static readonly object iceLock = new object();
+    private static long iceWindow;
+    private static uint icePid;
+    private static string iceDir;
+    private static long iceDeadline;
+
+    public static bool IceHeld
+    {
+        get { lock (iceLock) return iceWindow != 0; }
+    }
+
+    public static void ReleaseIce()
+    {
+        lock (iceLock)
+        {
+            if (iceWindow == 0) return;
+            SendMouseFlag(MOUSEEVENTF_RIGHTUP);
+            iceWindow = 0;
+        }
+    }
+
+    private static void WatchIce()
+    {
+        lock (iceLock)
+        {
+            if (iceWindow == 0) return;
+            if (Stopwatch.GetTimestamp() >= iceDeadline || !CanMove(iceWindow, icePid, iceDir)
+                || File.Exists(Path.Combine(iceDir, "panel_hold.flag")))
+                ReleaseIce();
+        }
+    }
+
+    public static bool IceAttack(int x, int y, long hwnd, uint pid, string dir, bool start)
+    {
+        lock (iceLock)
+        {
+            WatchIce();
+            if (!CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+                return false;
+            if (start)
+            {
+                POINT cursor;
+                if (iceWindow != 0 || !GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y
+                    || (GetAsyncKeyState(0x02) & 0x8000) != 0) return false;
+                iceWindow = hwnd;
+                icePid = pid;
+                iceDir = dir;
+                SendMouseFlag(MOUSEEVENTF_RIGHTDOWN);
+            }
+            else if (iceWindow != hwnd || icePid != pid || (GetAsyncKeyState(0x02) & 0x8000) == 0)
+            {
+                ReleaseIce();
+                return false;
+            }
+            POINT stepCursor;
+            if (!start && (x != 0 || y != 0) && (!GetCursorPos(out stepCursor) || stepCursor.X != x || stepCursor.Y != y))
+            {
+                ReleaseIce();
+                return false;
+            }
+            iceDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+            return true;
+        }
     }
 
     private static void SendMouseFlag(uint flag, uint data = 0)
@@ -897,7 +963,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+$MUTATING_ACTIONS = @('ice_start','ice_keep','ice_step','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
 function Test-SkillBinding([string]$Key) {
   if ($Key -cin @('1','2','Space')) { return $true }
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
@@ -994,6 +1060,13 @@ function Start-WorkerCapture($client, $params) {
 }
 
 function Handle-Action([string]$action, $p) {
+  if ($action -eq 'ice_release') {
+    [AgComputerUseNative]::ReleaseIce()
+    return @{ok=$true}
+  }
+  if ($action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
+    [AgComputerUseNative]::ReleaseIce()
+  }
   if ($MUTATING_ACTIONS -contains $action -and [AgComputerUseNative]::EmergencyStopped) {
     return @{
       ok      = $false
@@ -1008,7 +1081,7 @@ function Handle-Action([string]$action, $p) {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
-    if ($action -in 'click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
+    if ($action -in 'ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -1033,6 +1106,7 @@ function Handle-Action([string]$action, $p) {
         monitors         = $monitors
         mouseX           = $sm[4]
         mouseY           = $sm[5]
+        iceHeld          = [bool][AgComputerUseNative]::IceHeld
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
@@ -1090,6 +1164,13 @@ function Handle-Action([string]$action, $p) {
       $y = [int]$p.y
       [AgComputerUseNative]::MouseMove($x, $y)
       return @{ ok = [AgComputerUseNative]::Deposit($x, $y, $GameHwnd, $GamePid, $StateDir); x = $x; y = $y }
+    }
+    { $_ -in 'ice_start','ice_keep','ice_step' } {
+      $ok=[AgComputerUseNative]::IceAttack([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir,($action -eq 'ice_start'))
+      if ($ok -and $action -eq 'ice_step') {
+        [AgComputerUseNative]::MouseClick([int]$p.x,[int]$p.y,$false,'left',1,25)
+      }
+      return @{ok=$ok; iceHeld=[AgComputerUseNative]::IceHeld}
     }
     'click' {
       $hasPos = ($null -ne $p.x -and $null -ne $p.y)
@@ -1188,6 +1269,7 @@ try {
     }
   }
 } finally {
+  [AgComputerUseNative]::ReleaseIce()
   Complete-WorkerCaptures -Wait
   $capturePool.Dispose()
 

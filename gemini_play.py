@@ -201,6 +201,7 @@ class PlayChat(QtWidgets.QWidget):
         details.setWordWrap(True)
         counts=state.get("combatAudit") or {}
         details.setText(details.text()+f"\n상단 체력과 표적 체력이 함께 감소한 공격 / 표시 중 공격     희귀 추정 {counts.get('rareDamage',0)}/{counts.get('rareShots',0)}     고유·보스 추정 {counts.get('bossDamage',0)}/{counts.get('bossShots',0)}")
+        details.setText(details.text()+f"\n회피 관찰 {counts.get('escapeChecked',0)}회 · 범위 이탈 {counts.get('escapeClear',0)} · 잔류 {counts.get('escapeInside',0)} · 직후 생명력 7%p 이상 감소 {counts.get('escapeDamage',0)}")
         layout.addWidget(details)
         split=QtWidgets.QHBoxLayout()
         layout.addLayout(split,1)
