@@ -787,3 +787,17 @@ def test_hp_box_height_follows_body_and_ignores_lower_background():
     img[79:110,:70]=130
     img[79:110,91:]=130
     assert bot.body_extent(img,80,30,52,109)>=75
+
+def test_open_lane_extends_but_stops_before_barrier(monkeypatch):
+    from types import SimpleNamespace
+    nav=dict(originImg=(480,270),goalKind="corridor")
+    a=SimpleNamespace(navigation=nav,hazards=[],patterns=[],boxes=[])
+    img=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(bot,"ground_label_at",lambda f,p:False)
+    monkeypatch.setattr(bot,"safe_move_point",lambda a,p:p[0]<700)
+    assert 650<bot.extend_move(img,a,(560,270))[0]<700
+    nav["goalKind"]="label"
+    assert bot.extend_move(img,a,(560,270))==(560,270)
+    nav["goalKind"]="corridor"
+    a.hazards=[{}]
+    assert bot.extend_move(img,a,(560,270))==(560,270)

@@ -3266,6 +3266,33 @@ def ground_label_at(frame,point):
     return False
 
 
+def extend_move(frame,analysis,point):
+    nav=analysis.navigation
+    if not point or nav["goalKind"] in ("label","gold") or analysis.boxes or analysis.hazards or analysis.patterns:
+        return point
+    cx,cy=nav["originImg"]
+    dx,dy=point[0]-cx,point[1]-cy
+    length=math.hypot(dx,dy)
+    h,w=frame.shape[:2]
+    if length<h*.06:
+        return point
+    limit=h*.43
+    route=nav.get("atlasPath") if nav.get("atlasGuidance") else nav.get("pathImg")
+    if route and len(route)>2:
+        scale=.08 if nav.get("atlasGuidance") else nav.get("mapScale",1.)
+        for x,y in route[1:]:
+            if abs((x-cx)*dy-(y-cy)*dx)>length*max(3,h*.04*scale):
+                limit=min(limit,math.dist((cx,cy),(x,y))/scale)
+                break
+    best=point
+    for distance in range(round(length)+12,round(limit)+1,12):
+        aim=(round(cx+dx*distance/length),round(cy+dy*distance/length))
+        if not safe_move_point(analysis,aim) or ground_label_at(frame,aim):
+            break
+        best=aim
+    return best
+
+
 def clear_move_target(frame, analysis, point):
     if not ground_label_at(frame,point):
         return point
@@ -4447,6 +4474,7 @@ def main(*, manual_navigation=False) -> None:
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
                     point = clear_move_target(img, perception, nav["moveImg"])
                     if point:
+                        point=extend_move(img,perception,point)
                         action = "move"
                     else:
                         vision.record_block(now, None)
@@ -4574,7 +4602,11 @@ def main(*, manual_navigation=False) -> None:
             if action in ("move", "strafe", "Space", "evade_step"):
                 if danger:
                     evaded_pattern = danger
-                next_move = sent + human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                interval=human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                if action=="move" and nav["goalKind"] not in ("label","gold") and not danger and not boxes:
+                    next_move=max(sent+.04,now+interval)
+                else:
+                    next_move=sent+interval
                 if action in ("move", "evade_step"):
                     if action == "move":
                         vision.previous_move = img
