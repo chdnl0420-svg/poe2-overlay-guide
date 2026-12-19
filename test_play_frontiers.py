@@ -534,3 +534,25 @@ def test_marsh_gate_step_yields_when_all_fog_targets_are_opposite():
     z = SimpleNamespace(forbidden=mask.copy(), transit_blocked=mask.copy(), waypoint_mask=mask.copy(), forest_checkpoint=(541, 142))
     a = SimpleNamespace(hsv=np.full((576, 960, 3), 53, np.uint8), navigation=nav, zones=z, hazards=[], patterns=[], boxes=[])
     assert bot.marsh_gate_step(a, {}, 10.0) is None
+
+def test_marsh_without_frontier_keeps_heading_and_projects_click_to_map():
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        v.travel_direction=2
+        walls=np.zeros((576,960),np.uint8)
+        walls[:,540]=255
+        nav=dict(originImg=(480,271),moveImg=(465,271),goalKind="corridor",zone="모래에 휩쓸린 습지",
+                 renderInfo=dict(usedTabRidge=True,roiRect=(0,0,960,576),wallGrid=walls,wallMaskRoi=walls))
+        zero=np.zeros_like(walls)
+        a=SimpleNamespace(navigation=nav,hsv=np.full((576,960,3),120,np.uint8),
+            zones=SimpleNamespace(forbidden=zero,waypoint_mask=zero,transit_blocked=zero),
+            hazards=[],patterns=[],boxes=[])
+        point=v.explore_point(a,10)
+        assert point and point[0]>600
+        assert bot._map_step(nav,(480,271),point)[0]<540
+        walls[:,490]=255
+        point=v.explore_point(a,11)
+        assert not point or bot._map_step(nav,(480,271),point)[0]<490
+    finally:
+        v.close()

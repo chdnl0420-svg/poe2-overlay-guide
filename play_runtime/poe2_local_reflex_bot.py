@@ -3515,6 +3515,8 @@ class ReflexVision:
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
         if nav.get("zone")=="모래에 휩쓸린 습지":
+            if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
+                nav["mapScale"]=.125
             side=marsh_gate_step(analysis,self.blocked_until,now)
             if side:
                 return side
@@ -3559,7 +3561,9 @@ class ReflexVision:
                 return None
         if self.travel_direction is not None and not self.stuck_count:
             dx, dy = EXPLORE_DIRS[self.travel_direction]
-            if point is None or (point[0]-cx)*dx + (point[1]-cy)*dy < 0:
+            if point is None or (point[0]-cx)*dx + (point[1]-cy)*dy < 0 or (
+                    not target and nav.get("zone")=="모래에 휩쓸린 습지" and nav.get("mapScale")==.125
+                    and math.dist((cx,cy),point)<h*.21):
                 ahead = self.detour(analysis, now, heading=self.travel_direction)
                 if ahead:
                     return ahead
