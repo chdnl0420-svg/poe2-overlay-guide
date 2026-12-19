@@ -722,3 +722,43 @@ def test_unanswered_startup_inspection_releases_movement_without_input(tmp_path,
     app.service_prompt(np.zeros((576,960,3),np.uint8),80,"습지")
     assert not app.storage and not app.manual and not app.service_cards
     assert app.check_bag_after>=140
+
+def test_shifted_marsh_return_gate_requires_name_and_portal_ring(monkeypatch):
+    from play_runtime import poe2_quest_goal_matcher as goal
+    tpl=np.random.default_rng(6).integers(0,210,(12,78),np.uint8)
+    monkeypatch.setattr(goal,"_label_features",lambda:{"marshreturn":tpl})
+    f=np.zeros((576,960,3),np.uint8)
+    f[52:64,533:611]=tpl[:,:,None]
+    zone="모래에 휩쓸린 습지"
+    assert not panels.marsh_camp(f,zone)
+    cv2.ellipse(f,(572,120),(39,44),0,0,360,(255,180,70),8)
+    assert panels.marsh_camp(f,zone)
+    assert panels.portal_marker(f,"return",zone)==(572,58)
+    assert not panels.marsh_camp(f,"다른 구역")
+
+
+def test_unavailable_portal_defers_optional_cleanup_in_safe_field(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="enter_portal"
+    app.failures=5
+    app.next_service=0
+    app.cleanup_authorized=True
+    app.safe_field=lambda f:True
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState(set()))
+    app.service_prompt(np.zeros((576,960,3),np.uint8),15,"습지")
+    assert not app.manual and not app.storage and not app.cleanup_authorized
+    assert not app.cleanup_checked and app.check_bag_after>15
+
+def test_verified_camp_portal_after_bag_check_resumes_hunt(tmp_path,monkeypatch):
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    zone="모래에 휩쓸린 습지"
+    app.cleanup_authorized=True
+    monkeypatch.setattr(c,"bag_mask",lambda _:np.zeros((5,12),bool))
+    monkeypatch.setattr(panels,"portal_marker",lambda *a:(572,58))
+    app.complete_bag_check(f,f,zone)
+    assert app.storage=="return" and app.origin==zone and app.in_camp
+    app.complete_bag_check(f,f,"다른 구역")
+    assert app.storage is None

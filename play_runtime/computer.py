@@ -720,6 +720,14 @@ class GameComputer:
         self.storage=None
         self.cleanup_checked=True
         self.begin_storage(needs_equipment_space=True)
+        if not self.storage and self.cleanup_authorized and zone=="모래에 휩쓸린 습지":
+            from .panels import portal_marker
+            if portal_marker(frame,"return",zone):
+                self.origin=zone
+                self.in_camp=True
+                self.at_camp=False
+                self.storage="return"
+                return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":False}
         self.at_camp=bool(self.storage and zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame))
         if self.at_camp:
             from .panels import service_label
@@ -870,13 +878,17 @@ class GameComputer:
         if now < self.next_service or self.manual:
             return None
         self.next_service = now+12
-        if (self.storage=="check_bag" and self.failures>=3 and not self.inventory_opened
+        check_timeout=self.storage=="check_bag" and self.failures>=3
+        portal_timeout=self.storage in ("town_portal","enter_portal","return","returning","camp_depart","camp_approach","open_stash") and self.failures>=5
+        if ((check_timeout or portal_timeout) and not self.inventory_opened and not self.passive_trip
                 and not detect_ui_headers(frame).visible_panels and self.safe_field(frame)):
             self.service_cards.clear()
             self.storage=None
+            self.cleanup_authorized=False
+            self.cleanup_checked=False
             self.check_bag_after=now+90
             self.failures=0
-            log_event("session","bag_check_deferred",reason="no_confirmed_inspection")
+            log_event("session","bag_check_deferred",reason="portal_unavailable" if portal_timeout else "no_confirmed_inspection")
             return None
         if self.storage=="review" and self.candidate and self.failures>=2 and self.service_cards:
             point,text=self.candidate

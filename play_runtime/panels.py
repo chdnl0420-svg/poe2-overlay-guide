@@ -40,7 +40,7 @@ def marsh_camp(frame, zone):
     b,g,r = cv2.split(frame.astype(np.int16))
     portal = (b[168:268,426:534] > 206) & (r[168:268,426:534] > 149)
     waypoint = (b[272:348,207:319]-r[272:348,207:319]) > 65
-    return portal.sum() > 360 and waypoint.sum() > 740
+    return bool((portal.sum() > 360 and waypoint.sum() > 740) or portal_marker(frame,"return",zone))
 
 
 def inventory_change(before,after):
@@ -58,10 +58,11 @@ def portal_marker(frame,action,origin):
     if action=="return" and origin!="모래에 휩쓸린 습지":
         return None
     tpl=_label_features()["towngate" if action=="enter_portal" else "marshreturn"]
-    area=cv2.cvtColor(frame[68:421,24:954],cv2.COLOR_BGR2GRAY)
+    top=38 if action=="return" else 68
+    area=cv2.cvtColor(frame[top:421,24:954],cv2.COLOR_BGR2GRAY)
     _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(area,tpl,cv2.TM_CCOEFF_NORMED))
-    x,y=x+24+tpl.shape[1]//2,y+68+tpl.shape[0]//2
-    if score<.72 or not 68<x<915 or not 78<y<410:
+    x,y=x+24+tpl.shape[1]//2,y+top+tpl.shape[0]//2
+    if score<.72 or not 68<x<915 or not top+10<y<410:
         return None
     halo=cv2.cvtColor(frame[y+9:y+140,x-64:x+64],cv2.COLOR_BGR2HSV)
     ring=cv2.inRange(halo,(88,20,175),(133,255,255))
