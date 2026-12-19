@@ -360,11 +360,38 @@ class Heartbeats:
 
 
 class FocusRecovery:
+    @staticmethod
+    def restore(user,current,window):
+        foreground=user.GetForegroundWindow()
+        if not foreground:
+            return False
+        thread=user.GetWindowThreadProcessId(wt.HWND(foreground),None)
+        if not thread or thread==current or not user.AttachThreadInput(current,thread,True):
+            return False
+        try:
+            return bool(user.SetForegroundWindow(window))
+        finally:
+            user.AttachThreadInput(current,thread,False)
+
     def __init__(self):
         self.next_try = 0
         self.attempts = 0
 
-    def due(self, now, foreground):
+    @staticmethod
+    def idle_seconds():
+        class LastInput(ctypes.Structure):
+            _fields_=[("cbSize",wt.UINT),("dwTime",wt.DWORD)]
+        value=LastInput()
+        value.cbSize=ctypes.sizeof(value)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(value)):
+            return None
+        return ((ctypes.windll.kernel32.GetTickCount()-value.dwTime)&0xffffffff)/1000
+
+    def due(self, now, foreground, idle=180):
+        if not foreground and (idle is None or idle<180):
+            self.attempts=0
+            self.next_try=0
+            return False
         if foreground:
             self.attempts = 0
             self.next_try = 0
@@ -614,10 +641,10 @@ class Session(threading.Thread):
             foreground = bot.foreground_game_hwnd() == hwnd
             if not foreground:
                 self.tools(True, False)
-            if self.live.decisions.pending is None and focus.due(now, foreground):
+            if self.live.decisions.pending is None and focus.due(now, foreground, 0 if foreground else focus.idle_seconds()):
                 if self.stop_event.is_set() or any(f.exists() for f in self.flags):
                     return False
-                if game_target() == (hwnd, pid):
+                if game_target() == (hwnd, pid) and (focus.idle_seconds() or 0)>=180:
                     user = ctypes.windll.user32
                     window = wt.HWND(hwnd)
                     if user.IsIconic(window):
@@ -625,6 +652,11 @@ class Session(threading.Thread):
                     user.SetForegroundWindow(window)
                     if bot.foreground_game_hwnd() != hwnd and not self.stop_event.is_set():
                         bot.call_worker("focus_window")
+                    if (focus.attempts>=3 and bot.foreground_game_hwnd()!=hwnd
+                            and not self.stop_event.is_set() and not any(f.exists() for f in self.flags)
+                            and game_target()==(hwnd,pid) and (focus.idle_seconds() or 0)>=180):
+                        focus.restore(user,ctypes.windll.kernel32.GetCurrentThreadId(),window)
+                        log_event("session","focus_retry",restored=bot.foreground_game_hwnd()==hwnd)
                 if focus.attempts == 3 and bot.foreground_game_hwnd() != hwnd:
                     self.notice("게임 창 활성화를 기다리고 있습니다. 입력을 멈추고 10초마다 다시 시도합니다.")
             if not foreground:

@@ -2611,6 +2611,9 @@ class MonsterTracker:
         self._next_id = 1
         self._tracks: List[Dict[str, Any]] = []
 
+    def discard(self,track_id):
+        self._tracks=[track for track in self._tracks if track["id"]!=track_id]
+
     def clear_motion_tracks(self) -> None:
         self._tracks = [t for t in self._tracks if t.get("kind") in ("hp_bar", "ai_mob")]
 
@@ -3815,7 +3818,13 @@ class ReflexVision:
             atlas.measure(now)
             if now>=self.atlas_next:
                 self.atlas_next=now+.8
-                self.map_mode=trial_mode(read_json_safe(BASE_DIR/"map_trial.json") or {},now)
+                trial_file=BASE_DIR/"map_trial.json"
+                trial=read_json_safe(trial_file) or {}
+                if trial.get("armed") and atlas.aligned:
+                    trial={"start":now}
+                    if write_json_safe(trial_file,trial):
+                        log_event("audit","trial_start",start=now)
+                self.map_mode=trial_mode(trial,now)
                 atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
                 self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
@@ -4520,8 +4529,8 @@ def main(*, manual_navigation=False) -> None:
                     cx, cy = nav["originImg"]
                     vision.record_block(now, _nearest_explore_dir_idx(point[0]-cx, point[1]-cy))
                     next_move = time.time() + tuning["move_interval_min"]
-                if stats["lastAction"] == "TARGET_LOST":
-                    vision.tracker.reset()
+                if stats["lastAction"]=="TARGET_LOST" and box:
+                    vision.tracker.discard(box["trackId"])
                 if danger or stats["lastAction"] in ("TARGET_LOST", "PATTERN_CHANGED"):
                     last_nav = 0.0
                     stats.update(mode="MOVE", detectedMonsters=0, targetSource="none", bossPattern=None)

@@ -235,6 +235,10 @@ class PlayChat(QtWidgets.QWidget):
                 picture.setText("저장된 비교 화면 없음")
             source="체력바" if row["targetKind"]=="hp_bar" else "움직임"
             note="낮은 체력에서 연속 소실로 처치 추정" if row["killLikely"] else names[row["outcome"]]
+            causes={"target_lost":"표적 추적 끊김","no_baseline":"공격 전 체력바 없음","short_track":"후속 표본 부족",
+                    "superseded":"다음 공격 시작","interrupted":"관측 중단","inconclusive_bar":"체력바 변화 기준 미달"}
+            if row.get("evidence") in causes:
+                note=causes[row["evidence"]]+f" · {row['observedMs']}ms · 체력 표본 {row['samples']}회"
             special={"rare":"희귀 추정","boss":"고유·보스 추정"}.get(row.get("special"))
             if special:
                 note+=f"\n{special} · 상단 체력 {row['specialBefore']}% → {row['specialAfter'] if row.get('specialAfter') is not None else '미확인'}"

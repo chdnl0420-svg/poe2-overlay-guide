@@ -217,6 +217,7 @@ class PlayAudit:
                 pass
         for target,s in list(self.pending.items()):
             age=now-s["sent"]
+            s["observedMs"]=round(age*1000)
             if age<.12:
                 continue
             if hud and s["special"]==hud[0] and age<=1.5:
@@ -270,6 +271,20 @@ class PlayAudit:
             outcome="unchanged"
         else:
             outcome="unknown"
+        s.setdefault("observedMs",0)
+        evidence=outcome
+        if outcome=="unknown":
+            if reason!="timeout":
+                evidence=reason
+            elif s["missing"]:
+                evidence="target_lost"
+            elif s["before"] is None:
+                evidence="no_baseline"
+            elif s["samples"]<2:
+                evidence="short_track"
+            else:
+                evidence="inconclusive_bar"
+        s["evidence"]=evidence
         hud=s.pop("hud")
         hud_after=s.pop("hudAfter",None)
         if s["hit"] and hud_after is not None and s["specialBefore"]-s["specialAfter"]>=3:
@@ -304,7 +319,7 @@ class PlayAudit:
 
     def escape(self,frame,action,threat,hp,now):
         self.escapes.append(dict(action=action,threat=threat,hp=hp,minimum=hp,sent=now,
-                                 before=frame.copy(),position="unknown",clearFrames=0))
+                                 before=frame.copy(),position="unknown",clearFrames=0,observedMs=0,frames=0,matchedFrames=0))
 
     def check_escape(self,frame,patterns,group,boxes,hp,now):
         if not self.escapes:
@@ -313,6 +328,9 @@ class PlayAudit:
         center=(w*.5,h*.47)
         for e in self.escapes[:]:
             age=now-e["sent"]
+            e["frames"]+=1
+            e["observedMs"]=round(age*1000)
+            e["lastHp"]=hp
             e["minimum"]=min(hp,e["minimum"])
             if age<.35:
                 continue
@@ -325,12 +343,18 @@ class PlayAudit:
                 else:
                     inside=None
                 if inside is not None:
+                    e["matchedFrames"]+=1
                     e["clearFrames"]=0 if inside else e["clearFrames"]+1
                     e["position"]="inside" if inside else "clear" if e["clearFrames"]>=2 else "unknown"
                     e["after"]=frame.copy()
             if age<1.15:
                 continue
             self.escapes.remove(e)
+            e["evidence"]=e["position"]
+            if e["position"]=="unknown":
+                e["evidence"]=("single_clear_frame" if e["matchedFrames"] else
+                               "frame_gap" if age>1.8 else
+                               "hp_only" if e["threat"] in ("retreat","hp_drop") else "threat_lost")
             before,after=e.pop("before"),e.pop("after",frame)
             e["hpDrop"]=round(e["hp"]-e["minimum"],3)
             self.counts["escapeDamage"]+=int(e["hpDrop"]>=.07)
@@ -351,6 +375,10 @@ class PlayAudit:
             log_event("audit","escape_result",**e)
 
     def interrupt(self):
+        for e in self.escapes:
+            e.pop("before")
+            e.pop("after",None)
+            log_event("audit","escape_interrupted",**e,evidence="interrupted",hpDrop=round(e["hp"]-e["minimum"],3))
         self.escapes.clear()
         for s in self.pending.values():
             self.finish(s,None,"interrupted")

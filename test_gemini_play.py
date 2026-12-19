@@ -1667,6 +1667,7 @@ def test_gear_advice_requires_gemini_selection_and_persists(tmp_path,monkeypatch
     from play_runtime import gear_advice as g
     from unittest.mock import Mock
     import json,queue
+    monkeypatch.setattr(g,"log_event",Mock())
     gear={"gloves":{"name":"기존 장갑","item_level":22,"mod_labels":["저항"]}}
     (tmp_path/"user_state.json").write_text(json.dumps(dict(equipped_items=gear)))
     root=tmp_path/"play"
@@ -1704,3 +1705,48 @@ def test_gemini_gear_card_from_verified_offer_only(monkeypatch):
     assert len(rows)==1 and rows[0]["mods"]==["테스트 +1","테스트 +2"] and rows[0]["requirements"]==["레벨 37"]
     assert "private" not in str(rows)
     assert request.call_args_list[0].args[1]["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]==37
+
+def test_focus_retry_releases_thread_link_on_failure():
+    from play_runtime.controller import FocusRecovery
+    from unittest.mock import Mock
+    user=Mock()
+    user.GetForegroundWindow.return_value=12
+    user.GetWindowThreadProcessId.return_value=4
+    user.SetForegroundWindow.return_value=False
+    assert not FocusRecovery.restore(user,7,99)
+    assert [c.args for c in user.AttachThreadInput.call_args_list]==[(7,4,True),(7,4,False)]
+
+def test_other_window_waits_for_three_idle_minutes():
+    from play_runtime.controller import FocusRecovery
+    f=FocusRecovery()
+    assert not f.due(100,False,1)
+    assert not f.due(278,False,179)
+    assert not f.due(279,False,0)
+    assert f.due(459,False,180)
+    assert not f.due(460,True,0)
+    assert f.attempts==0
+    assert not f.due(461,False,None)
+
+def test_lost_target_preserves_other_monsters():
+    from play_runtime.poe2_local_reflex_bot import MonsterTracker
+    tracker=MonsterTracker()
+    tracker._tracks=[dict(id=1),dict(id=2,hits=4)]
+    tracker.discard(1)
+    assert tracker._tracks==[dict(id=2,hits=4)]
+
+def test_evidence_when_target_lost_or_escape_interrupted(tmp_path,monkeypatch):
+    from play_runtime import play_audit as a
+    import numpy as np
+    events=[]
+    monkeypatch.setattr(a,"log_event",lambda src,event,**data:events.append((event,data)))
+    audit=a.PlayAudit(tmp_path)
+    frame=np.zeros((576,960,3),np.uint8)
+    audit.shot(frame,dict(trackId=3,aimX=300,aimY=305,kind="hp_bar",barPixels=30),"Ice_Shot",1)
+    audit.observe(frame,[],1.3,(0,0))
+    audit.observe(frame,[],2.9,(0,0))
+    assert audit.last["evidence"]=="target_lost" and audit.last["observedMs"]==1900
+    audit.escape(frame,"Space","charge",.8,3)
+    audit.check_escape(frame,[],[],[],.68,3.45)
+    audit.interrupt()
+    assert events[-1][1]["evidence"]=="interrupted"
+    assert events[-1][1]["hpDrop"]==.12
