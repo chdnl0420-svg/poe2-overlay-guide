@@ -1261,7 +1261,10 @@ class GameComputer:
                 self.storage="passive" if self.in_camp or town(zone) else "town_portal"
                 self.next_service=self.failures=0
         if self.storage:
-            if agent.get("detectedMonsters") or agent.get("bossPattern"):
+            frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
+            unsafe_check=(self.storage=="check_bag" and (frame is None or agent.get("lastHpRatio",1)<.82
+                          or agent.get("mode") in ("COMBAT","EVADE") or bot.detect_top_boss_bar_bgr(frame)))
+            if unsafe_check or agent.get("detectedMonsters") or agent.get("bossPattern"):
                 if self.storage in ("check_bag","town_portal","enter_portal"):
                     if self.storage!="check_bag" and not self.passive_trip:
                         self.deferred_service=self.storage
@@ -1270,7 +1273,6 @@ class GameComputer:
                     self.storage=None
                     self.service_cards.clear()
                 return None
-            frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
             if frame is not None:
                 parts=self.service_prompt(frame,now,read_latest_zone_from_log(find_poe2_log_path()))
                 if parts and self.continue_cleanup():

@@ -805,3 +805,20 @@ def test_stash_pair_uses_paired_labels_if_lower_label_scores_higher(monkeypatch)
     g[117:119,358:406]=100
     g[145:157,358:406]=guild
     assert goal.stash_pair(g)==((382,123),(390,151))
+
+def test_boss_bar_interrupts_waiting_bag_check_without_monster_boxes(tmp_path,monkeypatch):
+    import base64
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="check_bag"
+    app.next_service=1e20
+    app.service_cards={"old":("check_bag",None)}
+    agent=dict(running=True,mode="MOVE",currentZone="습지",detectedMonsters=0,lastHpRatio=.9)
+    monkeypatch.setattr(c,"read",lambda _:agent)
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(c.bot,"detect_top_boss_bar_bgr",lambda f:True)
+    frame=base64.b64encode(cv2.imencode(".jpg",np.full((576,960,3),50,np.uint8))[1]).decode()
+    assert not app.inspect(frame)
+    assert not app.busy() and not app.manual and not app.service_cards
+    assert not app.storage_step("old")["ok"]

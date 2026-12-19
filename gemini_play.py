@@ -187,7 +187,7 @@ class PlayChat(QtWidgets.QWidget):
         title.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         title.setWordWrap(True)
         layout.addWidget(title)
-        details=QtWidgets.QLabel("최근 공격 100건  ·  왼쪽은 공격 전, 오른쪽은 관찰 종료 시점입니다.\n체력 감소는 다른 피해도 포함할 수 있습니다. 적이 사라진 것만으로 처치로 판정하지 않습니다.")
+        details=QtWidgets.QLabel("최근 공격 100건  ·  왼쪽은 공격 전, 오른쪽은 체력 감소가 가장 컸던 순간 또는 관찰 종료 시점입니다.\n체력 감소는 다른 피해도 포함할 수 있습니다. 적이 사라진 것만으로 처치로 판정하지 않습니다.")
         details.setWordWrap(True)
         layout.addWidget(details)
         split=QtWidgets.QHBoxLayout()

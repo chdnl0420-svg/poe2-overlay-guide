@@ -114,6 +114,9 @@ class PlayAudit:
                     s["after"]=bar
                     s["samples"]+=1
                     if (s["before"] and 0<bar<=s["before"]-3 and delta<48 and age<=1.5):
+                        if not s["hit"] or bar<s["damageWidth"]:
+                            s["damageTile"]=self.crop(frame,point)
+                            s["damageWidth"]=bar
                         s["hit"]=True
                         self.last_damage[target]=now
             else:
@@ -143,12 +146,15 @@ class PlayAudit:
         self.counts[outcome]+=1
         self.counts["kill"]+=int(kill)
         tile=s.pop("tile")
+        damage=s.pop("damageTile",None)
+        if damage is not None:
+            s["after"]=s.pop("damageWidth")
         image=None
-        if frame is not None:
+        if frame is not None or damage is not None:
             try:
                 self.folder.mkdir(exist_ok=True)
                 path=self.folder/f"shot_{s['id']%100:02d}.jpg"
-                pair=np.hstack((tile,self.crop(frame,s["point"])))
+                pair=np.hstack((tile,damage if damage is not None else self.crop(frame,s["point"])))
                 cv2.putText(pair,f"#{s['id']} {outcome}"+(" kill?" if kill else ""),(4,154),0,.45,(255,255,255),1)
                 ok,data=cv2.imencode(".jpg",pair)
                 if ok:

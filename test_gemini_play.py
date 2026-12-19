@@ -1263,3 +1263,17 @@ def test_audit_real_log_signature_and_saved_image(tmp_path,monkeypatch):
     assert (a.folder/rows[1]["image"]).exists()
     for handler in state._event_logger(tmp_path/"audit.jsonl").handlers:
         handler.close()
+
+def test_combat_evidence_keeps_damage_frame_when_target_vanishes(tmp_path,monkeypatch):
+    import numpy as np,cv2
+    from play_runtime import play_audit as pa
+    monkeypatch.setattr(pa,"log_event",lambda *a,**kw:None)
+    audit=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    b=dict(trackId=2,kind="hp_bar",barPixels=25,aimX=350,aimY=280)
+    audit.shot(f,b,"Ice_Shot",1)
+    audit.observe(f+200,[dict(b,barPixels=13)],1.4,(0,0))
+    audit.observe(f,[],3,(0,0))
+    proof=cv2.imread(str(audit.folder/audit.last["image"]))
+    assert proof[40,230,1]>180 and audit.last["after"]==13
+    assert "damageTile" not in audit.last
