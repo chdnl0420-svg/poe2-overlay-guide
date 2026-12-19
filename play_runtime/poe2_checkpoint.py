@@ -13,12 +13,12 @@ def _button():
     return cv2.imread(str(Path(__file__).with_name("checkpoint_button.png")), 0)
 
 
-def revive_point(image):
+def revive_point(image, *, recap=False):
     if image is None or _button() is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
         return None
     frame = cv2.resize(image,(960,576))
     red = cv2.inRange(frame[384:410,423:539],(0,0,100),(80,80,255))
-    if cv2.countNonZero(red)<=50:
+    if not recap and cv2.countNonZero(red)<=50:
         return None
     text = _button()[:,26:-26]
     row = cv2.cvtColor(frame[415:445,342:650],cv2.COLOR_BGR2GRAY)
@@ -92,6 +92,18 @@ def recap_close(frame):
     return points[0] if len(points)==1 else None
 
 
+def recap_toggle(frame,before):
+    point=chart_point(before)
+    if not point or frame.shape!=before.shape or revive_point(frame,recap=True)!=revive_point(before):
+        return None
+    x,y=point
+    template=cv2.cvtColor(before[y-10:y+11,x-10:x+11],cv2.COLOR_BGR2GRAY)
+    patch=cv2.cvtColor(frame[y-10:y+11,x-10:x+11],cv2.COLOR_BGR2GRAY)
+    if cv2.matchTemplate(patch,template,cv2.TM_CCOEFF_NORMED)[0,0]>.80:
+        return point
+    return None
+
+
 class DeathRecap:
     def __init__(self,root):
         self.root=root
@@ -145,6 +157,11 @@ class DeathRecap:
             self.finished=True
             return True
         point=recap_close(frame)
+        if point is None and self.before is not None:
+            point=recap_toggle(frame,self.before)
+            if point and click(point,lambda f:recap_toggle(f,self.before)==point):
+                log_event("session","death_stats_closed")
+            return False
         if point and click(point,lambda f:recap_close(f)==point):
             log_event("session","death_stats_closed")
         return False
