@@ -3634,7 +3634,7 @@ class ReflexVision:
                 nav.pop("atlasGuidance",None)
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
-            side=marsh_gate_step(analysis,self.blocked_until,now)
+            side=None if nav.get("revisiting") else marsh_gate_step(analysis,self.blocked_until,now)
             if side:
                 return side
         if self.frontier and not self.confirmed:
@@ -4422,14 +4422,18 @@ def main(*, manual_navigation=False) -> None:
             move_point = point if action == "move" else None
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),mode,
                                                exploring and not action and not boxes and not danger)
-            if stats["questAudit"]["reason"]=="no_path" and now-audit.blocked>=30:
+            if stats["questAudit"]["reason"] in ("no_path","loop") and now-audit.blocked>=30:
                 vision.tab_history.reset()
                 vision.blocked_until.clear()
                 vision.frontier=None
                 vision.confirmed=False
-                vision.atlas.goal=None
+                if vision.atlas.goal:
+                    vision.atlas.avoid.append((vision.atlas.goal,now+45))
+                    vision.atlas.goal=None
                 audit.blocked=now
-                log_event("audit","replan",zone=zone,goal=goal_text,stuck=vision.stuck_count)
+                log_event("audit","replan",zone=zone,goal=goal_text,stuck=vision.stuck_count,
+                          goalKind=nav["goalKind"], frontier=nav.get("frontierImg"),
+                          atlasPath=bool(nav.get("atlasPath")))
             nav_debug = build_nav_debug_payload(shot, nav, move_point) if mode == "MOVE" else None
             pattern_debug = _boss_pattern_payload(danger, shot, point, action)
             stats.update(mode=mode, detectedMonsters=len(boxes), targetSource=box["kind"] if box else "none",

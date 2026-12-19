@@ -710,3 +710,20 @@ def test_rare_partial_bar_requires_dark_remainder_body_and_clear_hud(monkeypatch
     assert not bot.detect_monsters_with_boxes_bgr(f,ignore)[1]
     f[175:178,200:221]=(130,135,135)
     assert not bot.detect_monsters_with_boxes_bgr(f)[1]
+
+def test_marsh_repeat_does_not_fall_back_to_checkpoint(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    vision=bot.ReflexVision()
+    gate=Mock(return_value=(300,250))
+    monkeypatch.setattr(bot,"marsh_gate_step",gate)
+    try:
+        vision.frontier=(480,220)
+        analysis=SimpleNamespace(navigation=dict(moveImg=None,goalKind="corridor",revisiting=True,
+            zone="모래에 휩쓸린 습지",renderInfo=dict(usedTabRidge=True)),patterns=[])
+        assert vision.explore_point(analysis,10) is None
+        gate.assert_not_called()
+        analysis.navigation["revisiting"]=False
+        assert vision.explore_point(analysis,11)==(300,250)
+    finally:
+        vision.close()
