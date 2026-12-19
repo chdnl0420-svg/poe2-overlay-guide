@@ -95,6 +95,9 @@ def npc_point(frame,action,zone,in_camp):
     tpl=_label_features()["hood" if action=="identify" else "zarka"]
     crop=cv2.cvtColor(frame[77:461,52:830],cv2.COLOR_BGR2GRAY)
     _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(crop,tpl,cv2.TM_CCOEFF_NORMED))
+    if marsh and action=="open_vendor" and score<.79:
+        tpl=_label_features()["zarkamap"]
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(crop,tpl,cv2.TM_CCOEFF_NORMED))
     if score>=(.73 if action=="identify" else .79):
         return 52+x+tpl.shape[1]//2,77+y+tpl.shape[0]//2
     return None

@@ -203,6 +203,7 @@ class GameComputer:
         self.refresh_bag = False
         self.space_needed = (1,1)
         self.full_tabs=set()
+        self.unverified_cells=set()
         self.no_stash_space=False
         self.keep_cells=None
         self.level=1
@@ -667,6 +668,7 @@ class GameComputer:
             return
         self.in_camp=self.stash_opened=False
         self.full_tabs.clear()
+        self.unverified_cells.clear()
         self.candidate=None
         self.reviewed.clear()
         self.no_stash_space=False
@@ -704,6 +706,8 @@ class GameComputer:
         self.next_service = time.monotonic()+(2.5 if action in ("enter_portal","open_stash","camp_approach","camp_depart","return","identify","open_vendor") else .8)
         if result.get("ok"):
             self.failures = 0
+        if action=="deposit" and result.get("reason")=="bag_or_stash_changed":
+            self.unverified_cells.add(point)
         log_event("session","storage",action=action,cell=point if action in ("keep","sell","deposit") else None,**result)
         return result
 
@@ -989,7 +993,12 @@ class GameComputer:
                         offer("close_stash",None)
                 else:
                     for point in points:
-                        offer("deposit",point)
+                        if point not in self.unverified_cells:
+                            offer("deposit",point)
+                    if points and not self.service_cards:
+                        self.no_stash_space=True
+                        log_event("session","deposit_unverified",remaining=len(points))
+                        offer("close_stash",None)
         elif self.storage=="return" and panels=={"inventory"}:
             offer("close_bag",None)
         elif not panels and self.safe_field(frame):

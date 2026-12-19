@@ -628,3 +628,32 @@ def test_refund_safety_closes_only_verified_x(monkeypatch,tmp_path):
     monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"passive","passive_refund"}))
     assert app.close_camp_ui({},f,"모래에 휩쓸린 습지")
     c.bot.call_worker.assert_called_once()
+
+def test_marsh_vendor_with_map_overlay(monkeypatch):
+    inv=c.inventory
+    rng=np.random.default_rng(61)
+    marker=rng.integers(0,200,(12,34),np.uint8)
+    f=np.full((576,960,3),100,np.uint8)
+    f[273:285,428:462]=marker[:,:,None]
+    monkeypatch.setattr(inv,"_label_features",lambda:{"zarka":rng.integers(0,200,(12,34),np.uint8),"zarkamap":marker})
+    assert inv.npc_point(f,"open_vendor","모래에 휩쓸린 습지",True)==(445,279)
+    assert not inv.npc_point(f,"open_vendor","야영지",False)
+
+def test_changed_cell_not_immediately_reoffered(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="deposit"
+    app.ready=lambda:True
+    app.next_service=float("inf")
+    app.service_cards={"one":("deposit",(5,0))}
+    app.service_image=f=np.zeros((576,960,3),np.uint8)
+    app.storage_action=lambda *a:{"ok":False,"reason":"bag_or_stash_changed"}
+    app.storage_step("one")
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c,"same_gear",lambda *a:True)
+    monkeypatch.setattr(c,"bag_mask",lambda f:np.ones((5,12),bool))
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda f:("창고",0))
+    monkeypatch.setattr(c.inventory,"stash_space",lambda *a:True)
+    app.failures=0
+    app.service_prompt(f,app.next_service+1,"야영지")
+    assert app.service_cards and ("deposit",(5,0)) not in app.service_cards.values()
