@@ -527,3 +527,68 @@ def test_delay_after_inventory_x_does_not_open_the_bag_twice(tmp_path,monkeypatc
     app.inspect("")
     assert not app.inventory_opened and app.cleanup_checked
     assert app.storage=="town_portal"
+
+def test_gemini_cleanup_continues_safe_steps_without_selling_on_its_own(tmp_path,monkeypatch):
+    import time
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),71,np.uint8)
+    app.ready=lambda:True
+    app.storage="check_bag"
+    app.service_cards={"confirm":("check_bag",None)}
+    app.service_image=f
+    app.next_service=time.monotonic()+10
+    app.storage_action=Mock(return_value={"ok":True,"cleanup":True})
+    assert not app.storage_step("bad")["ok"]
+    assert not app.cleanup_authorized
+    assert app.storage_step("confirm")["ok"]
+    app.storage="camp_approach"
+    app.next_service=time.monotonic()+10
+    app.service_cards={"travel":("camp_approach",None)}
+    assert app.continue_cleanup()
+    assert app.storage_action.call_args.args[0]=="camp_approach"
+    app.storage="review"
+    app.next_service=time.monotonic()+10
+    app.service_cards={"one":("sell",(2,2)),"two":("keep",(2,2))}
+    assert not app.continue_cleanup()
+    app.service_cards={"one":("sell",(2,2))}
+    assert not app.continue_cleanup()
+    app.service_cards={"b":("deposit",(2,2))}
+    assert not app.continue_cleanup()
+    app.manual=True
+    app.service_cards={"travel":("camp_approach",None)}
+    assert not app.continue_cleanup()
+    assert app.storage_action.call_count==2
+
+
+def test_unanswered_sale_choice_defaults_to_storage_without_an_input(monkeypatch,tmp_path):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),50,np.uint8)
+    app.storage="review"
+    app.in_camp=True
+    app.candidate=((0,0),item())
+    app.keep_cells={}
+    app.gear_reference=f.copy()
+    app.failures=2
+    app.next_service=11
+    app.service_cards={"one":("sell",(0,0)),"two":("keep",(0,0))}
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    assert not app.service_prompt(f,20,"습지")
+    assert not app.manual and not app.candidate and app.keep_cells[(0,0)]==item()
+    assert not app.service_cards
+
+
+def test_camp_check_recovers_verified_return_portal_and_never_confuses_personal_stash(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),100,np.uint8)
+    zone="모래에 휩쓸린 습지"
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:zone)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"in_marsh_camp",lambda frame:True)
+    monkeypatch.setattr(inventory,"npc_point",lambda *a:None)
+    monkeypatch.setattr(panels,"service_label",lambda frame,op,z:(480,157) if op=="return" else None)
+    app.complete_bag_check(f,f,zone)
+    assert app.in_camp and app.storage=="camp_approach" and not app.at_camp

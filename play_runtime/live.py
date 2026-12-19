@@ -47,7 +47,7 @@ TOOLS = [
     declaration("computer_click", "화면의 바닥 아이템 하나를 직접 클릭하고 안전한 경우 소지품 칸 변화를 비교합니다.",
                 {"target_id": {"type": "STRING"}, "category": {"type": "STRING", "enum": list(CATEGORIES)}},
                 ["target_id", "category"]),
-    declaration("computer_storage", "소지품 점검, NPC 식별, 상점 판매 또는 보관 선택, 개인 보관함 정리, 패시브 귀환 및 복귀를 하나씩 실행합니다.",
+    declaration("computer_storage", "check_bag으로 점검과 캠프 정리 및 복귀를 시작합니다. 판매는 자동 실행되지 않으며 식별된 각 장비별로 sell 또는 keep을 직접 고르세요.",
                 {"target_id":{"type":"STRING"}},["target_id"]),
     declaration("skip_drop", "주울 아이템이 없으면 즉시 탐색을 계속합니다.", {}, []),
     declaration("ask_user", "패시브 등 직접 선택이 필요한 사항만 묻는다. 사냥과 이동은 질문하지 않는다.",

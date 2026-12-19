@@ -210,6 +210,7 @@ class GameComputer:
         self.reviewed=set()
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
+        self.cleanup_authorized=False
         self.deferred_service=None
         self.at_camp=False
         self.evidence_slot = 0
@@ -358,6 +359,7 @@ class GameComputer:
 
     def block_storage(self, reason):
         self.manual = True
+        self.cleanup_authorized=False
         (self.root/"panel_hold.flag").touch()
         self.storage = None
         self.inventory_opened = False
@@ -673,11 +675,28 @@ class GameComputer:
         self.next_service = self.failures = 0
         log_event("session","bag_full",area=self.origin,free=int((~cells).sum()),needed=self.space_needed)
 
+    def continue_cleanup(self):
+        if (not self.cleanup_authorized or not self.storage or self.manual or self.passive_trip
+                or self.stop.is_set() or not self.ready() or not self.service_cards):
+            return False
+        key,(action,point)=next(iter(self.service_cards.items()))
+        if action=="deposit":
+            if not self.keep_cells or point not in self.keep_cells:
+                return False
+        elif len(self.service_cards)!=1 or action not in ("town_portal","enter_portal","camp_approach",
+                "identify","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
+                "close_bag","camp_depart","return"):
+            return False
+        self.storage_step(key)
+        return True
+
     def storage_step(self, key):
         if (self.manual or not self.storage or self.stop.is_set() or not isinstance(key,str) or
                 key not in self.service_cards or time.monotonic()>=self.next_service):
             return {"ok":False,"reason":"expired_offer"}
         action,point = self.service_cards[key]
+        if action in ("check_bag","town_portal","identify") and not self.passive_trip:
+            self.cleanup_authorized=True
         self.service_cards.clear()
         result = self.storage_action(action,self.service_image,point)
         self.next_service = time.monotonic()+(2.5 if action in ("enter_portal","open_stash","camp_approach","camp_depart","return","identify","open_vendor") else .8)
@@ -693,6 +712,8 @@ class GameComputer:
         self.begin_storage(needs_equipment_space=True)
         self.at_camp=bool(self.storage and zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame))
         if self.at_camp:
+            from .panels import service_label
+            self.at_camp=not service_label(frame,"return",zone)
             self.in_camp=True
             self.storage="identify" if inventory.npc_point(frame,"identify",zone,True) else "camp_approach"
         return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":bool(self.storage)}
@@ -829,6 +850,15 @@ class GameComputer:
         if now < self.next_service or self.manual:
             return None
         self.next_service = now+12
+        if self.storage=="review" and self.candidate and self.failures>=2 and self.service_cards:
+            point,text=self.candidate
+            self.keep_cells[point]=text
+            self.candidate=None
+            self.service_cards.clear()
+            self.failures=0
+            self.next_service=now+.4
+            log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
+            return None
         self.failures += 1
         if self.failures>5:
             reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
@@ -950,6 +980,7 @@ class GameComputer:
             if self.storage=="returning" and zone==self.origin and not marsh_camp(frame,zone):
                 if not self.in_camp or not service_label(frame,"return",zone):
                     self.storage=None
+                    self.cleanup_authorized=False
                     self.review_until=now+2
                     self.next_scan=0
                     self.refresh_bag=True
@@ -980,6 +1011,8 @@ class GameComputer:
             log_event("session","service_wait",phase=self.storage,panels=sorted(panels),attempt=self.failures)
             return None
         log_event("session","service_offered",phase=self.storage,count=len(choices))
+        if self.storage=="check_bag":
+            return [{"text":"computer_storage로 가방 점검과 필요한 정리·복귀를 시작하세요. 판매는 각 장비를 보고 별도로 결정합니다. "+" / ".join(choices)}]
         if self.passive_trip:
             return [{"text":"승인된 패시브를 위한 귀환과 복귀입니다. computer_storage로 다음 한 단계를 실행하세요. "+" / ".join(choices)}]
         return [{"text":"소지품 점검과 정리입니다. 최신 화면과 목록에서 computer_storage로 한 번에 한 동작을 선택하세요. "
@@ -1135,7 +1168,10 @@ class GameComputer:
                 return None
             frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
             if frame is not None:
-                return self.service_prompt(frame,now,read_latest_zone_from_log(find_poe2_log_path()))
+                parts=self.service_prompt(frame,now,read_latest_zone_from_log(find_poe2_log_path()))
+                if parts and self.continue_cleanup():
+                    return None
+                return parts
             return None
         if agent.get("mode")=="UI_OPEN_SAFE_PAUSE":
             self.reset()
@@ -1280,6 +1316,7 @@ class GameComputer:
                 self.refresh_bag = True
                 self.next_scan = 0.
             self.manual = self.inventory_opened = False
+            self.cleanup_authorized=False
             self.passive_choice=self.points_before=None
             self.passive_trip=self.applied=self.passive_open=self.selected=False
             self.closing_stash=None
