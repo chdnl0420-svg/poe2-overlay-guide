@@ -4208,7 +4208,9 @@ def main(*, manual_navigation=False) -> None:
                         h, w = img.shape[:2]
                         banner = img[int(h*0.61):int(h*0.69), int(w*0.4375):int(w*0.5625)]
                         red = cv2.inRange(cv2.cvtColor(banner, cv2.COLOR_BGR2HSV), (0, 110, 95), (13, 255, 255))
-                        if cv2.countNonZero(red) > red.size * 0.05 and not stats.get("deathFrame"):
+                        from .poe2_checkpoint import revive_point
+                        if not stats.get("deathFrame") and (cv2.countNonZero(red) > red.size * 0.05
+                                                            or revive_point(img,recap=True)):
                             stats["deaths"] += 1
                             log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
                             if "live" in stream:

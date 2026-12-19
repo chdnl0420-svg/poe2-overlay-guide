@@ -119,6 +119,16 @@ class DeathRecap:
         if self.started is None:
             self.started=now
         if self.clicked is None:
+            if revive_point(frame,recap=True) and not revive_point(frame):
+                for path in sorted((self.root.parent/"screenshots").glob("screen_*.jpg"),reverse=True)[:12]:
+                    before=cv2.imread(str(path))
+                    if before is None:
+                        continue
+                    point=recap_toggle(frame,before)
+                    if point:
+                        self.before=before
+                        self.clicked=now-.65
+                        return False
             point=chart_point(frame)
             if point and click(point,lambda f:chart_point(f)==point):
                 self.before=frame.copy()

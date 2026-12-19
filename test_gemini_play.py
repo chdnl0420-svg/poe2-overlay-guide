@@ -1385,7 +1385,7 @@ def test_record_stats_before_revive_only_once_per_death(tmp_path,monkeypatch):
     stats=before.copy()
     stats[95:354,150:820]=125
     monkeypatch.setattr(cp,"chart_point",lambda f:(409,430))
-    monkeypatch.setattr(cp,"revive_point",lambda f:(480,430))
+    monkeypatch.setattr(cp,"revive_point",lambda f, **kwargs:(480,430))
     actions=[]
     def click(xy,check):
         assert check(before)
@@ -1406,7 +1406,7 @@ def test_missing_death_chart_falls_back_without_an_unverified_click(tmp_path,mon
     monkeypatch.setattr(cp,"log_event",lambda *a,**kw:None)
     report=cp.DeathRecap(tmp_path)
     monkeypatch.setattr(cp,"chart_point",lambda f:None)
-    monkeypatch.setattr(cp,"revive_point",lambda f:(480,430))
+    monkeypatch.setattr(cp,"revive_point",lambda f, **kwargs:(480,430))
     f=np.zeros((576,960,3),np.uint8)
     assert report.advance(f,None,1) is False
     assert report.advance(f,None,3.5) is True
