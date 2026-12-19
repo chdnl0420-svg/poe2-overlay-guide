@@ -373,6 +373,51 @@ class GameComputer:
                     return frame
         return None
 
+    def field_bag_hold(self):
+        import json
+        from datetime import datetime
+        if not self.manual or self.stop.is_set():
+            return False
+        try:
+            stamp=(self.root/"panel_hold.flag").stat().st_mtime
+            with (self.root/"session.jsonl").open("rb") as log:
+                log.seek(max(0,log.seek(0,2)-65536))
+                for line in reversed(log.read().splitlines()):
+                    if b'"bag_blocked"' not in line:
+                        continue
+                    event=json.loads(line)
+                    return (event.get("event")=="bag_blocked" and
+                            event.get("reason")=="장착 상태를 확인할 수 없어 소지품을 열어 둡니다." and
+                            abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.1)
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        return False
+
+    def finish_bag_review(self,confirmed):
+        from ui_header_detector import detect_ui_headers
+        if confirmed is not True or not self.field_bag_hold() or not self.ready():
+            return {"ok":False}
+        shot,frame=self.capture()
+        if (frame is None or detect_ui_headers(frame).visible_panels!={"inventory"}
+                or not close_point(frame,938,51) or bag_mask(frame) is None):
+            return {"ok":False}
+        if self.gear_reference is not None and not same_gear(self.gear_reference,frame):
+            return {"ok":False}
+        if self.panel_action("close_panel",938,51,frame,shot,{"inventory"}).get("state")!="sent":
+            return {"ok":False}
+        for _ in range(8):
+            if self.stop.wait(.12):
+                break
+            _,field=self.capture()
+            if (field is not None and bot.is_active_ingame_hud_bgr(field)
+                    and not detect_ui_headers(field).visible_panels and not bot.detect_any_ui_panel_open_bgr(field)
+                    and self.field_bag_hold()):
+                self.gear_reference=frame.copy()
+                self.control("resume")
+                log_event("session","gemini_bag_recovered")
+                return {"ok":True}
+        return {"ok":False}
+
     def block_storage(self, reason):
         self.manual = True
         self.cleanup_authorized=False

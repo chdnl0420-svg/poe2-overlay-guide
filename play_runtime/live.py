@@ -77,6 +77,8 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("finish_bag_review","필드 소지품 검사 중단 복구 전용. 장착 장비와 플라스크가 모두 있는 것을 확인한 경우에만 창을 닫고 복귀한다.",
+                {"confirmed":{"type":"BOOLEAN"}},["confirmed"]),
     declaration("review_boss","사망 직전 관측된 패턴의 회피 예측을 early 0.10초, earlier 0.16초 앞당기거나 근거 부족 시 skip한다.",
                 {"id":{"type":"STRING"},"choice":{"type":"STRING","enum":["early","earlier","skip"]}},["id","choice"]),
     declaration("computer_farm","반복 사망 대응 전용입니다. 앱이 지정한 이전 사냥터 또는 복귀 지역으로만 이동하세요. 거점 이름 확인 전에는 이동하지 마세요.",
@@ -240,6 +242,7 @@ class Live(threading.Thread):
             self.sessions += 1
             sock.settimeout(.15)
             next_message = time.monotonic() + 1
+            next_bag_review = 0
             next_frame = 0
             waiting = None
             self.review_id=None
@@ -273,6 +276,10 @@ class Live(threading.Thread):
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
                         app=self.computer
+                        if not waiting and app.manual and time.monotonic()>=next_bag_review:
+                            next_bag_review=time.monotonic()+20
+                            if app.field_bag_hold():
+                                prompt("필드 소지품 검사 중단. 현재 영상에서 활, 화살통, 착용 장비와 양쪽 플라스크를 확인하고 모두 온전하면 finish_bag_review(confirmed=true)로 창을 닫고 복귀하세요. 장비 조작 금지.")
                         if (not waiting and not self.decisions.pending and app.storage in ("check_bag","deposit")
                                 and not app.manual and not app.inventory_opened and app.service_cards
                                 and app.failures==1 and time.monotonic()>=app.next_service):
@@ -307,7 +314,9 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="review_boss":
+                    if name=="finish_bag_review":
+                        result=self.computer.finish_bag_review(args.get("confirmed"))
+                    elif name=="review_boss":
                         from .poe2_local_reflex_bot import write_json_safe
                         result={"ok":bool(self.review_id and args.get("id")==self.review_id
                                   and args.get("choice") in ("early","earlier","skip")

@@ -1383,3 +1383,31 @@ def test_loot_receipt_distinguishes_missing_gear_and_schedules_early_cleanup(tmp
         assert result["roomForLargeItem"] is False
         app.begin_storage.assert_called_with(needs_equipment_space=True)
     assert app.save_pickup.call_count==4
+
+def test_gemini_field_bag_review_requires_matching_hold_and_verified_close(tmp_path,monkeypatch):
+    import json,datetime,ui_header_detector as ui
+    from unittest.mock import Mock
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    app=computer.GameComputer(tmp_path,threading.Event())
+    assert not app.field_bag_hold()
+    stamp=datetime.datetime.fromtimestamp(flag.stat().st_mtime).astimezone().isoformat()
+    (tmp_path/"session.jsonl").write_text(json.dumps(dict(event="bag_blocked",time=stamp,
+        reason="장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")),encoding="utf8")
+    assert app.field_bag_hold()
+    frame=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.stop.wait=lambda _:False
+    app.panel_action=Mock(return_value={"state":"sent"})
+    field=np.ones_like(frame)
+    monkeypatch.setattr(computer.bot,"is_active_ingame_hud_bgr",lambda f:f is field)
+    monkeypatch.setattr(computer.bot,"detect_any_ui_panel_open_bgr",lambda f:f is frame)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"} if f is frame else set()))
+    monkeypatch.setattr(computer,"close_point",lambda *a:True)
+    monkeypatch.setattr(computer,"log_event",Mock())
+    assert not app.finish_bag_review(False)["ok"]
+    app.panel_action.assert_not_called()
+    assert not app.finish_bag_review(True)["ok"] and flag.exists()
+    app.capture=Mock(side_effect=[({},frame),({},field)])
+    assert app.finish_bag_review(True)["ok"] and not flag.exists() and not app.manual

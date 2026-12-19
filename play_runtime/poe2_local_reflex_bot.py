@@ -2278,6 +2278,7 @@ def diagnose_and_tune_on_death(
     history: List[Dict[str, Any]],
     tuning: Dict[str, float],
     last_screenshot: str,
+    *, unique: bool = False,
 ) -> Dict[str, Any]:
     """사망 직전 12틱 기록을 분석해 원인을 판정하고 reflex_tuning.json과 학습 노트를 자동 수정합니다."""
     before = tuning.copy()
@@ -2287,6 +2288,8 @@ def diagnose_and_tune_on_death(
 
     if not history or history[-1].get("t", 0) < time.time()-6:
         cause = "최근 관측 부족"
+    elif unique:
+        cause = "고유 몬스터 교전 중 사망 추정 · 공통 설정 유지"
     elif recent_melee >= 2:
         cause = "근접 몬스터 접근/포위"
         tuning["w_escape_dist_ratio"] = min(0.26, round(tuning["w_escape_dist_ratio"] + 0.03, 3))
@@ -4213,7 +4216,8 @@ def main(*, manual_navigation=False) -> None:
                                 archive.write_bytes(Path(shot["path"]).read_bytes())
                                 shot["path"] = str(archive)
                             if history:
-                                diagnose_and_tune_on_death(list(history), tuning, shot["path"])
+                                unique=bool(policy.samples and time.time()-policy.samples[-1]["t"]<=6)
+                                diagnose_and_tune_on_death(list(history), tuning, shot["path"],unique=unique)
                             if policy.learn(time.time()):
                                 stats["bossReview"]={k:policy.pending[k] for k in ("id","kind","drop")}
                                 log_event("agent","boss_review",**stats["bossReview"])

@@ -26,6 +26,8 @@ def special_bar(frame):
         lead=int(np.argmax(line[start:start+5]))
         length=lead+int(np.argmax(np.r_[line[start+lead:start+width],0]==0))
         if length>=16:
+            if kind=="boss":
+                title=cv2.inRange(hsv[9:20,44:396],(6,70,100),(37,255,255))
             return kind,round(length/width*100),title,hud.copy()
     return None
 
@@ -36,7 +38,7 @@ class BossPolicy:
         self.path=root/"boss_policy.json"
         rules=read(self.path).get("rules")
         self.rules=[r for r in rules if isinstance(r,dict) and isinstance(r.get("title"),str)
-                    and len(r["title"])==342 and all(c in "0123456789abcdef" for c in r["title"])
+                    and len(r["title"])==968 and all(c in "0123456789abcdef" for c in r["title"])
                     and isinstance(r.get("kind"),str) and "zone" in r and r.get("lead") in (.1,.16)] if isinstance(rules,list) else []
         self.pending=None
         self.samples=[]
@@ -45,9 +47,7 @@ class BossPolicy:
     def same(rule,zone,title):
         if rule["zone"]!=zone:
             return False
-        old=np.unpackbits(np.frombuffer(bytes.fromhex(rule["title"]),np.uint8))[:title.size]
-        mask=title.ravel()>0
-        return old.size==mask.size and 2*(old & mask).sum()>=.83*(old.sum()+mask.sum())>0
+        return title.shape==(11,352) and cv2.countNonZero(title)>=26 and rule["title"]==np.packbits(title>0).tobytes().hex()
 
     def match(self,zone,bar):
         if zone and bar and bar[0]=="boss":
@@ -58,6 +58,8 @@ class BossPolicy:
     def observe(self,zone,bar,kind,hp,now):
         if not zone or not bar or bar[0]!="boss":
             return
+        if self.samples and not self.same(self.samples[-1],zone,bar[2]):
+            self.samples.clear()
         self.samples=self.samples[-11:]+[dict(zone=zone,title=np.packbits(bar[2]>0).tobytes().hex(),
                                              kind=kind,hp=hp,t=now)]
 
@@ -70,8 +72,7 @@ class BossPolicy:
                     or a["kind"] not in ("charge","projectile","circle","expanding","line","cone","ground")
                     or a["zone"]!=b["zone"] or a["zone"]!=end["zone"]):
                 continue
-            title=np.unpackbits(np.frombuffer(bytes.fromhex(a["title"]),np.uint8))[:1364]*255
-            if self.same(b,a["zone"],title) and self.same(end,a["zone"],title):
+            if a["title"]==b["title"]==end["title"]:
                 self.pending=dict(a,id=str(int(now*1000)),drop=round(a["hp"]-b["hp"],3))
                 return True
         return False

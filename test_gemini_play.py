@@ -1582,7 +1582,7 @@ def test_ice_worker_has_independent_release_and_scoped_input():
 def test_boss_patch_needs_recent_matching_evidence_and_survives_restart(tmp_path):
     import numpy as np
     from play_runtime import play_audit as a
-    title=np.zeros((11,124),np.uint8)
+    title=np.zeros((11,352),np.uint8)
     title[:,40:60]=255
     bar=("boss",80,title,None)
     p=a.BossPolicy(tmp_path)
@@ -1596,6 +1596,12 @@ def test_boss_patch_needs_recent_matching_evidence_and_survives_restart(tmp_path
     q=a.BossPolicy(tmp_path)
     assert q.match("A",bar)=={"charge":.1}
     assert not q.match("B",bar)
+    similar=title.copy()
+    similar[:,54:56]=0
+    assert not q.match("A",("boss",80,similar,None))
+    q.observe("A",bar,"charge",.8,15)
+    q.observe("A",("boss",80,similar,None),"charge",.5,15.2)
+    assert not q.learn(16)
     assert not q.match("A",("rare",*bar[1:]))
     assert not q.match("A",("boss",80,np.roll(title,30,1),None))
     assert not q.pending
@@ -1645,3 +1651,14 @@ def test_learned_projectile_lead_changes_only_matching_telegraph():
         return predict_attacks([cue(363)],[cue(343)],.1,960,576,learned={kind:.1})
     assert risk("charge") is None
     assert .4<risk("projectile").eta<.5
+
+def test_unique_death_never_changes_shared_tuning(tmp_path,monkeypatch):
+    from play_runtime import poe2_local_reflex_bot as bot
+    import time
+    for key in ("LESSONS_FILE","TUNING_FILE","DEATH_LOG_FILE"):
+        monkeypatch.setattr(bot,key,tmp_path/key)
+    tuning=dict(bot.DEFAULT_TUNING)
+    history=[dict(t=time.time(),surrounded=True,hp=.4)]*2
+    report=bot.diagnose_and_tune_on_death(history,tuning,"",unique=True)
+    assert tuning==bot.DEFAULT_TUNING and not bot.TUNING_FILE.exists()
+    assert not report["tuningChanges"] and bot.DEATH_LOG_FILE.exists()
