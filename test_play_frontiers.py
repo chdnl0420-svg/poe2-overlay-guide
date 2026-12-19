@@ -643,3 +643,18 @@ def test_atlas_repeat_detection_uses_net_motion_not_click_count():
     assert a.revisiting
     assert a.observe(src[:,56:206],(75,60),(-48,0),18)
     assert not a.revisiting
+
+def test_atlas_portal_creates_separate_map_and_relocates_on_return():
+    rng=np.random.default_rng(66)
+    a,b=[(rng.random((144,220))<.05).astype(np.uint8)*255 for _ in range(2)]
+    v=bot.ReflexVision()
+    try:
+        assert v.map_frame(a,(110,72),None,1,None)
+        first=v.atlas
+        assert not v.map_frame(b,(110,72),None,3,None)
+        assert v.map_frame(b,(110,72),None,7,None)
+        assert first is not v.atlas
+        assert v.map_frame(a,(110,72),None,10,None)
+        assert v.atlas is first and first.frames==2
+    finally:
+        v.close()

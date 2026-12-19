@@ -209,6 +209,7 @@ class GameComputer:
         self.level=1
         self.candidate=None
         self.reviewed=set()
+        self.read_errors=0
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
         self.cleanup_authorized=False
@@ -543,6 +544,8 @@ class GameComputer:
             args=dict(col=col,row=row,x=dest[0],y=dest[1])
             copied=bot.call_worker("inspect_bag",args,timeout=.8)
             text=copied.get("item") if copied.get("ok") else None
+            if not text:
+                log_event("session","bag_copy_failed",cell=point,reason=copied.get("error") or "no_verified_text")
             if not text or not sell:
                 return text
             if self.candidate!=(point,text) or inventory.classify(text,self.level).action!="review":
@@ -671,6 +674,7 @@ class GameComputer:
         self.unverified_cells.clear()
         self.candidate=None
         self.reviewed.clear()
+        self.read_errors=0
         self.no_stash_space=False
         self.keep_cells=None
         self.service_cards.clear()
@@ -921,7 +925,13 @@ class GameComputer:
             return [{"text":"두건 쓴 자의 식별 대화를 떠나기로 닫으세요. computer_storage "+choices[0]}]
         if self.storage=="review" and inventory.vendor_open(frame,panels):
             if not same_gear(self.gear_reference,frame):
-                self.block_storage("상점에서 장착품을 확인할 수 없어 정리를 멈췄습니다.")
+                shot,current=self.capture()
+                _,current=self.recheck_gear(shot,current,panels)
+                if current is None or not inventory.vendor_open(current,panels):
+                    self.block_storage("상점에서 장착품을 확인할 수 없어 정리를 멈췄습니다.")
+                    return None
+                self.next_service=now+.3
+                self.failures=0
                 return None
             if self.keep_cells is None:
                 self.keep_cells={}
@@ -929,13 +939,18 @@ class GameComputer:
             if not self.candidate:
                 point=next(((int(col),int(row)) for row,col in zip(*np.where(cells))
                             if (int(col),int(row)) not in self.reviewed),None)
-                if not point:
+                if self.read_errors>=3 and self.read_errors==len(self.reviewed):
+                    self.keep_cells=None
+                    log_event("session","merchant_skipped",reason="unverified_inventory")
+                    offer("close_vendor",None)
+                elif not point:
                     offer("close_vendor",None)
                 else:
                     text=self.read_cell(frame,point)
                     self.reviewed.add(point)
                     item=inventory.classify(text,self.level)
                     if not item.kind:
+                        self.read_errors+=1
                         log_event("session","bag_item_unreadable",cell=point)
                     else:
                         log_event("session","bag_item_checked",cell=point,kind=item.kind,grade=item.grade,action=item.action)

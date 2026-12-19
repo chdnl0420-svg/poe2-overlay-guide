@@ -3415,6 +3415,8 @@ class ReflexVision:
         self.tab_history = TabMapHistory()
         self.atlas=TabAtlas()
         self.atlas_zone=None
+        self.atlas_pages=[]
+        self.unmatched_since=None
         self.atlas_next=0.
         self.atlas_view=None
         self.wall_buffers = None
@@ -3656,6 +3658,35 @@ class ReflexVision:
                     return point
         return None
 
+    def map_frame(self,walls,origin,shift,now,fog):
+        if self.atlas.observe(walls,origin,shift,now,fog):
+            self.unmatched_since=None
+            return True
+        if cv2.countNonZero(walls)<120:
+            self.unmatched_since=None
+            return False
+        page=next((p for p in self.atlas_pages if p.observe(walls,origin,None,now,fog)),None)
+        if page is None:
+            if self.unmatched_since is None:
+                self.unmatched_since=now
+            if now-self.unmatched_since<3:
+                return False
+            page=TabAtlas()
+            if not page.observe(walls,origin,None,now,fog):
+                return False
+        else:
+            self.atlas_pages.remove(page)
+        self.atlas_pages=[self.atlas]+self.atlas_pages[:2]
+        self.atlas=page
+        self.atlas_next=0.
+        self.unmatched_since=None
+        self.tab_history.reset()
+        self.visited_grid.fill(0)
+        self.frontier=self.skipped_frontier=None
+        self.confirmed=False
+        self.blocked_until.clear()
+        return True
+
     def _navigate(self, img, hsv, zones_job, fog_job, goal, now):
         h, w = img.shape[:2]
         x0, x1, y0, y1 = _map_bounds(w, h)
@@ -3672,6 +3703,8 @@ class ReflexVision:
         nav = result[4]
         if self.atlas_zone!=nav["zone"] or goal.get("zoneChanged"):
             self.atlas_zone=nav["zone"]
+            self.atlas_pages.clear()
+            self.unmatched_since=None
             self.atlas=TabAtlas()
             self.atlas_next=0.
             self.atlas_view=None
@@ -3679,9 +3712,9 @@ class ReflexVision:
         ox,oy=nav["originImg"][0]-x0,nav["originImg"][1]-y0
         vx,vy=round(ox*120/(x1-x0)),round(oy*72/(y1-y0))
         cv2.circle(self.visited_grid,(vx,vy),2,1,-1)
-        atlas=self.atlas
-        if info["usedTabRidge"] and atlas.observe(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
+        if info["usedTabRidge"] and self.map_frame(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
                                                     self.tab_history.shift,now,info["fogMaskRoi"]):
+            atlas=self.atlas
             if now>=self.atlas_next:
                 self.atlas_next=now+.8
                 atlas.plan(now,_trace_grid_path)
@@ -3693,7 +3726,7 @@ class ReflexVision:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
                 nav["revisiting"]=atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
-        nav["atlasView"]=self.atlas_view
+        nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
 
     def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):

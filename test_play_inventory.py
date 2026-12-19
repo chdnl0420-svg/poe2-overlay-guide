@@ -671,3 +671,21 @@ def test_offset_vendor_requires_exact_title_and_both_buttons(monkeypatch):
     assert not c.close_point(f,474,120)
     f[45:58,932:945]=0
     assert not inv.vendor_open(f,{"inventory"})
+
+def test_unreadable_items_skip_sales_and_use_safe_storage(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),120,np.uint8)
+    app.storage="review"
+    app.gear_reference=f.copy()
+    app.next_service=app.failures=0
+    app.read_cell=Mock(return_value=None)
+    monkeypatch.setattr(c.inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(c,"bag_mask",lambda f:np.ones((5,12),bool))
+    for i in range(5):
+        app.service_prompt(f,10+i*14,"야영지")
+        if app.service_cards:
+            break
+    assert list(app.service_cards.values())==[("close_vendor",None)]
+    assert app.keep_cells is None and app.candidate is None
