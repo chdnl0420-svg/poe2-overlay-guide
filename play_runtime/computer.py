@@ -739,6 +739,45 @@ class GameComputer:
         log_event("session","gemini_stash_started",zone=zone)
         return {"ok":True,"next":"화면을 확인하고 다음 computer_storage 후보 중 하나를 선택하세요."}
 
+    def currency_counts(self):
+        from .poe2_quest_goal_matcher import PersistentWinRtOcr
+        from ui_header_detector import detect_ui_headers
+        shot,f=self.capture()
+        if not shot or f is None or not bot.game_window_matches(shot):
+            return {}
+        def guarded(name,args):
+            if (name not in ("status","mouse_curve","mouse_move") or self.manual or self.stop.is_set()
+                    or not self.ready() or not bot.game_window_matches(shot)):
+                return {"ok":False}
+            return bot.call_worker(name,args)
+        counts={}
+        reader=PersistentWinRtOcr("ko")
+        try:
+            for x,y in ((36,214),(140,144),(36,248),(36,109),(36,144),(36,178),(140,109),(312,268)):
+                if self.storage!="deposit" or not self.ready():
+                    break
+                dest=bot.img_to_screen_xy(x,y,shot)
+                if bot.smooth_move_cursor(guarded,*dest,native=True)!=dest or self.stop.wait(.24):
+                    break
+                detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True),timeout=1.2)
+                if not detail.get("ok") or not bot.game_window_matches(shot):
+                    break
+                raw=cv2.imread(detail["path"])
+                if raw is None:
+                    continue
+                view=cv2.resize(raw,(960,576),interpolation=cv2.INTER_AREA)
+                if detect_ui_headers(view).visible_panels!={"inventory","stash"} or not same_gear(self.gear_reference,view):
+                    break
+                h,w=raw.shape[:2]
+                patch=raw[round(h*.035):round(h*.55),:round(w*.52)]
+                pair=inventory.currency_stack(reader.recognize_bgr(patch,upscale=1.4))
+                if pair:
+                    counts[pair[0]]=pair[1]
+        finally:
+            reader.close()
+            bot.smooth_move_cursor(guarded,*bot.img_to_screen_xy(480,268,shot),native=True)
+        return counts
+
     def report_balance(self,token,summary):
         if (not self.balance_due or not isinstance(token,str) or not isinstance(summary,str) or not 1<=len(summary.strip())<=400
                 or self.service_cards.get(token)!=("balance",None) or not self.ready() or self.manual
@@ -755,15 +794,19 @@ class GameComputer:
         self.next_service=self.failures=0
         receipt=self.root/"currency_balance.jpg"
         saved=cv2.imwrite(str(receipt),frame,[cv2.IMWRITE_JPEG_QUALITY,95])
-        log_event("session","currency_report",summary=summary,image=receipt.name if saved else None)
+        counts=self.currency_counts()
+        labels=list(dict.fromkeys(["엑잘티드 오브","카오스 오브","신성한 오브",*counts]))
+        summary="화폐 탭 · "+", ".join(name+" "+(str(counts[name])+"개" if name in counts else "미확인") for name in labels)
+        summary+=" · 가방 "+("비어 있음" if not bag_mask(frame).any() else "잔여 물품 있음")
+        log_event("session","currency_report",summary=summary,confirmed=counts,image=receipt.name if saved else None)
         if self.notice:
             self.notice("Gemini 화폐 점검 · "+summary)
-        return {"ok":True}
+        return {"ok":True,"verifiedSummary":summary}
 
     def begin_storage(self,needs_equipment_space=False):
         cells = bag_mask(self.gear_reference)
         self.space_needed=(2,4) if needs_equipment_space else (1,1)
-        if cells is None or (not cells.any() if self.requested_stash else bag_fits(cells,*self.space_needed)):
+        if cells is None or (not self.requested_stash and bag_fits(cells,*self.space_needed)):
             return
         self.origin = read_latest_zone_from_log(find_poe2_log_path())
         if not self.origin:
@@ -990,7 +1033,7 @@ class GameComputer:
             return blocked
         if action in ("camp_approach","camp_depart") and self.in_camp:
             if self.camp_step(shot,frame,zone,action).get("ok"):
-                self.storage="identify" if action=="camp_approach" else "return"
+                self.storage=("open_stash" if self.balance_due else "identify") if action=="camp_approach" else "return"
                 return {"ok":True}
             return blocked
         if action=="town_portal" and not town(zone):

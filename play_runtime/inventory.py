@@ -198,3 +198,19 @@ def vendor_exit(frame,zone):
         line=lines[0]
         return x+95+int(line["x"]+line["w"]/2),y+193+int(line["y"]+line["h"]/2)
     return None
+
+def currency_stack(lines):
+    known=("엑잘티드 오브","카오스 오브","신성한 오브","확장의 오브","진화의 오브","제왕의 오브","연금술의 오브","감정 주문서")
+    names={normalize_ko_text(s):s for s in known}
+    found=[]
+    for row in lines:
+        name=names.get(normalize_ko_text(row["text"]))
+        if not name:
+            continue
+        for other in lines:
+            if not 0<other["y"]-row["y"]<120:
+                continue
+            match=re.fullmatch(r"중첩개수[:：]?(\d{1,4})/\d{1,4}",re.sub(r"\s","",other["text"]))
+            if match and int(match[1])>0:
+                found.append((name,int(match[1])))
+    return found[0] if len(found)==1 else None

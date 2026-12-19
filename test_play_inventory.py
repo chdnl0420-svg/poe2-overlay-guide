@@ -1082,3 +1082,32 @@ def test_gemini_batch_rejects_non_deposit_and_stops_on_failed_cell(tmp_path):
     assert app.batch_store(["a","b"])["stored"]==1
     assert not app.service_cards
     assert not app.batch_store(["a"])["ok"]
+
+def test_currency_tooltip_requires_matching_name_and_real_stack_count():
+    inv=c.inventory
+    def parts(*values):
+        return [{"text":v,"y":i*23} for i,v in enumerate(values)]
+    assert inv.currency_stack(parts("엑잘티드 오브","중첩 개수: 16/20"))==("엑잘티드 오브",16)
+    assert inv.currency_stack(parts("확장의 오브","중첩 개수: 50/40"))==("확장의 오브",50)
+    for lines in [parts("엑잘티드 오브"),parts("중첩 개수: 1/20"),parts("장화","레벨 33"),parts("신성한 오브","중첩 개수: ?/10"),parts("화폐","신성한 오브로 변경","중첩 개수: 2/10")]:
+        assert inv.currency_stack(lines) is None
+
+
+def test_currency_report_does_not_publish_unverified_amount(tmp_path,monkeypatch):
+    import time
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    app.storage="deposit"
+    app.balance_due=True
+    app.next_service=time.monotonic()+10
+    app.service_cards={"user":("balance",None)}
+    app.ready=lambda:True
+    app.capture=lambda:({},f)
+    app.gear_reference=f
+    app.notice=Mock()
+    monkeypatch.setattr(c,"stash_title",lambda f:"stash")
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda f:("화폐",70))
+    app.currency_counts=lambda:{"엑잘티드 오브":1}
+    assert app.report_balance("user","엑잘티드 오브 999개")["ok"]
+    report=app.notice.call_args.args[0]
+    assert "999" not in report and "엑잘티드 오브 1개" in report and "미확인" in report
