@@ -211,6 +211,8 @@ class GameComputer:
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
+        self.collect_all=self.balance_due=False
+        self.stash_request_until=0.
         self.candidate=None
         self.reviewed=set()
         self.read_errors=0
@@ -471,7 +473,10 @@ class GameComputer:
             result = self.send_click(frame, box)
             change = result.get("inventory")
             if change and change["gearUnchanged"]:
-                blocked = (category in ("rare","unique") and result["labelGone"] is False and change["newCells"]==0)
+                cells=bag_mask(self.gear_reference)
+                room=bag_fits(cells,2,4) if cells is not None else None
+                result["roomForLargeItem"]=room
+                blocked=room is False or (category in ("rare","unique") and result["labelGone"] is False and change["newCells"]==0)
                 if category=="gem" and result.get("newItemObserved"):
                     from .gem_upgrade import new_cell
                     point=new_cell(self.pick_baseline,self.gear_reference)
@@ -481,7 +486,14 @@ class GameComputer:
                 if not self.pending_gem:
                     self.begin_storage(needs_equipment_space=blocked)
             evidence={}
-            if result.get("clicked") and result.get("labelGone"):
+            if result.get("clicked"):
+                status="label_remains" if result.get("labelGone") is False else "unverified"
+                if result.get("labelGone") and change and change["gearUnchanged"]:
+                    if change["newCells"]>0:
+                        status="new_cells"
+                    elif category=="currency" and result.get("stackChanges"):
+                        status="stack_changed"
+                result["pickupStatus"]=status
                 evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
             log_event("session", "computer_click", target=target_id, category=category, rect=box, evidence=evidence, **result)
             return result
@@ -495,6 +507,7 @@ class GameComputer:
                 not 0<=col<12 or not 0<=row<5 or not same_gear(self.gear_reference,before)):
             return blocked
         x,y = 636+27*col,334+27*row
+        before_tab=inventory.selected_tab(before) if self.collect_all else None
         def check(hovered=False):
             shot, frame = self.capture()
             if (frame is None or detect_ui_headers(frame).visible_panels != {"inventory","stash"} or
@@ -504,6 +517,8 @@ class GameComputer:
             if selected is None and not personal_tab_selected(frame):
                 return None
             if selected and selected[0] in self.full_tabs:
+                return None
+            if self.collect_all and selected!=before_tab:
                 return None
             if not hovered and not same_gear(self.gear_reference,frame):
                 return None
@@ -678,6 +693,62 @@ class GameComputer:
         log_event("session","passive_step",action=action,accepted=ok)
         return {"ok":ok,"sent":action if ok else None}
 
+    def authorize_task(self,message):
+        if "보관" in message or "정리" in message:
+            self.stash_request_until=time.monotonic()+180
+
+    def start_stash(self):
+        if (time.monotonic()>=self.stash_request_until or self.stop.is_set() or self.storage
+                or self.passive_open or self.passive_choice or self.inventory_opened):
+            return {"ok":False,"reason":"no_active_stash_request"}
+        self.review_until=time.monotonic()+3
+        _,frame=self.capture()
+        zone=read_latest_zone_from_log(find_poe2_log_path())
+        if (not self.ready() or frame is None or stash_title(frame)!="stash" or
+                not (zone=="모래에 휩쓸린 습지" or town(zone)) or bag_mask(frame) is None
+                or (self.gear_reference is not None and not same_gear(self.gear_reference,frame))):
+            return {"ok":False,"reason":"personal_stash_required"}
+        self.stash_request_until=0
+        self.gear_reference=frame.copy()
+        self.storage="deposit"
+        self.stash_opened=self.collect_all=self.cleanup_authorized=True
+        self.origin=zone
+        self.in_camp=zone=="모래에 휩쓸린 습지"
+        self.at_camp=False
+        self.keep_cells=None
+        self.cleanup_checked=True
+        self.no_stash_space=False
+        self.balance_due=False
+        self.full_tabs.clear()
+        self.unverified_cells.clear()
+        self.service_cards.clear()
+        self.next_service=self.failures=0
+        (self.root/"panel_hold.flag").unlink(missing_ok=True)
+        self.manual=False
+        log_event("session","gemini_stash_started",zone=zone)
+        return {"ok":True,"next":"화면을 확인하고 다음 computer_storage 후보 중 하나를 선택하세요."}
+
+    def report_balance(self,token,summary):
+        if (not self.balance_due or not isinstance(token,str) or not isinstance(summary,str) or not 1<=len(summary.strip())<=400
+                or self.service_cards.get(token)!=("balance",None) or not self.ready() or self.manual
+                or self.storage!="deposit" or self.stop.is_set() or time.monotonic()>=self.next_service):
+            return {"ok":False}
+        _,frame=self.capture()
+        if frame is None or not same_gear(self.gear_reference,frame) or stash_title(frame)!="stash":
+            return {"ok":False}
+        tab=inventory.selected_tab(frame)
+        if not tab or tab[0]!="화폐":
+            return {"ok":False}
+        self.balance_due=False
+        self.service_cards.clear()
+        self.next_service=self.failures=0
+        receipt=self.root/"currency_balance.jpg"
+        saved=cv2.imwrite(str(receipt),frame,[cv2.IMWRITE_JPEG_QUALITY,95])
+        log_event("session","currency_report",summary=summary,image=receipt.name if saved else None)
+        if self.notice:
+            self.notice("Gemini 화폐 점검 · "+summary)
+        return {"ok":True}
+
     def begin_storage(self,needs_equipment_space=False):
         cells = bag_mask(self.gear_reference)
         self.space_needed=(2,4) if needs_equipment_space else (1,1)
@@ -687,6 +758,8 @@ class GameComputer:
         if not self.origin:
             return
         self.in_camp=self.stash_opened=False
+        self.collect_all=True
+        self.balance_due=False
         self.full_tabs.clear()
         self.unverified_cells.clear()
         self.candidate=None
@@ -705,6 +778,8 @@ class GameComputer:
                 or self.stop.is_set() or not self.ready() or not self.service_cards):
             return False
         key,(action,point)=next(iter(self.service_cards.items()))
+        if self.collect_all and action in ("deposit","stash_tab","balance"):
+            return False
         if action=="deposit":
             if not self.keep_cells or point not in self.keep_cells:
                 return False
@@ -840,6 +915,8 @@ class GameComputer:
                 if self.keep_cells is not None and point not in self.keep_cells:
                     return blocked
                 result=self.deposit(before,*point)
+                if result.get("stored") and self.collect_all:
+                    self.balance_due=True
                 if result.get("stored") and self.keep_cells is not None:
                     self.keep_cells.pop(point,None)
                 elif result.get("stored") is False:
@@ -893,7 +970,46 @@ class GameComputer:
     def stash_done(self,cells):
         if self.keep_cells is not None:
             return not any(cells[row,col] for col,row in self.keep_cells)
-        return bag_fits(cells,*self.space_needed)
+        return not cells.any() if self.collect_all else bag_fits(cells,*self.space_needed)
+
+    def stash_request(self,frame,cells,selected,offer,choices):
+        tabs=inventory.tab_rows(frame)
+        current=selected[0] if selected else ("창고" if personal_tab_selected(frame) else "")
+        done=self.no_stash_space or self.stash_done(cells)
+        if done and self.balance_due:
+            currency=next((t for t in tabs if t[0]=="화폐"),None)
+            if current=="화폐":
+                offer("balance",None)
+                ok,jpg=cv2.imencode(".jpg",cv2.resize(frame[62:408,10:340],None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC))
+                parts=[{"text":"화폐 보관 후 잔액 보고입니다. 확대 화면의 화폐 탭과 현재 소지품을 확인하고 computer_balance에 이 ID와 한국어 요약을 보내세요. 엑잘티드·카오스·신성한 오브 및 확인한 다른 화폐 수량, 남은 가방 화폐를 구분하세요. 보이지 않는 수량은 미확인으로 쓰고 추측하지 마세요. "+choices[0]}]
+                if ok:
+                    parts.append({"inlineData":{"mimeType":"image/jpeg","data":base64.b64encode(jpg).decode("ascii")}})
+                return parts
+            if currency:
+                offer("stash_tab",currency)
+                return [{"text":"정리 후 잔액 보고를 위해 화폐 탭을 열어 주세요. computer_storage "+choices[0]}]
+            self.balance_due=False
+            if self.notice:
+                self.notice("화폐 탭을 찾지 못해 현재 수량은 미확인입니다.")
+        if done:
+            offer("close_stash",None)
+        else:
+            points=[(int(x),int(y)) for y,x in zip(*np.where(cells)) if (x,y) not in self.unverified_cells
+                    and (self.keep_cells is None or (x,y) in self.keep_cells)]
+            if current and current not in self.full_tabs:
+                for pt in points:
+                    offer("deposit",pt)
+            for tab in tabs:
+                if tab[0]!=current and tab[0] not in self.full_tabs and (tab[0] in ("화폐","스킬") or inventory.safe_tab_name(tab[0])):
+                    offer("stash_tab",tab)
+            if points and not choices and not current and not self.full_tabs:
+                offer("stash_tab",None)
+            if not points or not choices:
+                self.no_stash_space=True
+                self.service_cards.clear()
+                choices.clear()
+                return self.stash_request(frame,cells,selected,offer,choices)
+        return [{"text":f"현재 개인 탭 {current or '미확인'}. 가방 아래 격자의 (열,행)은 왼쪽 위 0,0부터입니다. 스킬 탭에는 젬, 화폐 탭에는 화폐와 주문서, 창고에는 나머지를 보관하세요. 화면을 확인하고 computer_storage에 딱 하나의 target_id를 보내세요. 현재 탭에 맞는 물건을 먼저 모두 보관한 뒤 다음 탭을 선택하세요. 잘못된 탭, 퀘스트 물품은 피하세요. "+" / ".join(choices)}]
 
     def service_prompt(self,frame,now,zone):
         from ui_header_detector import detect_ui_headers
@@ -932,6 +1048,14 @@ class GameComputer:
             self.next_service=now+.4
             log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
             return None
+        if self.collect_all and self.storage=="deposit" and self.failures>=3 and self.service_cards:
+            if self.balance_due and (self.no_stash_space or self.stash_done(bag_mask(frame))):
+                self.balance_due=False
+                if self.notice:
+                    self.notice("화폐 잔액을 검증하지 못해 미확인으로 남겼습니다.")
+            self.no_stash_space=True
+            self.failures=0
+            self.service_cards.clear()
         if (self.storage=="deposit" and self.stash_opened and self.cleanup_authorized and self.failures>=4
                 and self.service_cards and all(action=="deposit" for action,_ in self.service_cards.values())):
             self.no_stash_space=True
@@ -1010,7 +1134,7 @@ class GameComputer:
                         log_event("session","bag_item_checked",cell=point,kind=item.kind,grade=item.grade,action=item.action)
                     if item.action=="review" and text not in self.keep_cells.values():
                         self.candidate=(point,text)
-                    elif item.action in ("stash","review"):
+                    elif item.action in ("stash","review") or (self.collect_all and not item.kind):
                         self.keep_cells[point]=text
                     if not self.candidate:
                         self.next_service=now+.25
@@ -1035,6 +1159,8 @@ class GameComputer:
                 return None
             cells=bag_mask(frame)
             selected=inventory.selected_tab(frame)
+            if self.collect_all:
+                return self.stash_request(frame,cells,selected,offer,choices)
             if self.no_stash_space or self.stash_done(cells):
                 offer("close_stash",None)
             elif not selected and not self.full_tabs and not personal_tab_selected(frame):
@@ -1599,7 +1725,7 @@ class GameComputer:
         def locate(f):
             if candidate is None:
                 return storage_tab(f)
-            if candidate[0] in self.full_tabs or candidate not in inventory.tab_rows(f):
+            if (candidate[0] in self.full_tabs and not (candidate[0]=="화폐" and self.balance_due)) or candidate not in inventory.tab_rows(f):
                 return None
             return 379,candidate[1]
         tab=locate(frame)

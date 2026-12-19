@@ -1,5 +1,6 @@
 import math
 import os
+from datetime import datetime
 
 import cv2
 import numpy as np
@@ -31,6 +32,8 @@ def special_bar(frame):
 class PlayAudit:
     def __init__(self,root):
         self.folder=root/"combat_evidence"
+        self.encounters=root/"encounters"
+        self.last_encounter={}
         self.pending={}
         self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0,
                          rareShots=0,rareDamage=0,bossShots=0,bossDamage=0)
@@ -120,7 +123,18 @@ class PlayAudit:
         if self.target_wait<5<=seconds:
             log_event("audit","target_wait",targets=list(current),seconds=seconds)
         self.target_wait=seconds
-        hud=special_bar(frame) if any(s["hud"] for s in self.pending.values()) else None
+        hud=special_bar(frame)
+        if hud and now-self.last_encounter.get(hud[0],-10)>=5:
+            self.last_encounter[hud[0]]=now
+            try:
+                self.encounters.mkdir(exist_ok=True)
+                path=self.encounters/(datetime.fromtimestamp(now).strftime("%Y%m%d_%H%M%S_")+hud[0]+".jpg")
+                if cv2.imwrite(str(path),frame,[cv2.IMWRITE_JPEG_QUALITY,92]):
+                    log_event("audit","encounter_frame",kind=hud[0],health=hud[1],image=path.name)
+                    for old in sorted(self.encounters.glob("????????_??????_*.jpg"))[:-180]:
+                        old.unlink(missing_ok=True)
+            except (OSError,cv2.error):
+                pass
         for target,s in list(self.pending.items()):
             age=now-s["sent"]
             if age<.12:

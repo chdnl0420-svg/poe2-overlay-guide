@@ -126,7 +126,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 
 PLAY_TOOLS = {
-    "game_panel": "사용자가 지시한 게임 작업을 처리합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
+    "send_gemini_task": "사용자의 게임 목표를 실행 중인 앱 Gemini에 자연어로 전달합니다. 좌표나 키 입력은 받지 않습니다.",
+    "game_panel": "Codex 직접 사용 금지. 사용자 게임 요청은 send_gemini_task를 이용합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
     "get_play_status": "가이드 버전과 Gemini 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
     "get_play_log": "최근 이동·전투 또는 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "현재 실행 중인 자동 진행에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
@@ -137,6 +138,8 @@ PLAY_TOOLS = {
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
+    if name=="send_gemini_task":
+        properties={"message":{"type":"string","minLength":1,"maxLength":600}}
     if name == "game_panel":
         properties = {"action": {"type": "string", "enum": list(guide_control.PANEL_ACTIONS)},
                       "x": {"type": "integer"}, "y": {"type": "integer"}}
@@ -219,6 +222,10 @@ class Poe2GuideMCPServer:
         return result
 
     def _play_tool(self, name, args):
+        if name=="send_gemini_task":
+            if not isinstance(args,dict) or set(args)!={"message"} or not isinstance(args["message"],str) or not 0<len(args["message"].strip())<=600:
+                raise ValueError("게임 목표를 한 문장으로 전달하세요.")
+            return guide_control.request(self.base_dir,name,args=args)
         if name == "game_panel":
             if not isinstance(args, dict) or set(args)-{"action","x","y"} or args.get("action") not in guide_control.PANEL_ACTIONS:
                 raise ValueError("지원하지 않는 패널 작업입니다.")

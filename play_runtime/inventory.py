@@ -30,13 +30,19 @@ def classify(text,level=1):
         return BagItem("leave","","","")
     ev=evaluator().evaluate(text,current_level=level)
     item=ev.name
-    if re.search(r"퀘스트|임무 아이템|감정 주문서|quest|scroll of wisdom",text,re.I):
+    if re.search(r"퀘스트|임무 아이템|quest",text,re.I):
         return BagItem("leave",item,ev.item_class,ev.grade)
-    protect=r"과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|미확인|미식별|식별되지|미감정|unidentified|품질|소켓|타락|복제|고정된 속성|quality|sockets?|corrupted|mirrored|fractured"
+    protect=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|미확인|미식별|식별되지|미감정|unidentified|품질|소켓|타락|복제|고정된 속성|quality|sockets?|corrupted|mirrored|fractured"
     mods=r"정신력|이동 속도|스킬 레벨|희귀도|추가.*투사체|모든 원소 저항|카오스 저항|spirit|movement speed|level of|rarity of items|additional projectile|chaos resistance"
-    ordinary=re.fullmatch(r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손검|한손검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)",ev.item_class,re.I)
+    ordinary=re.fullmatch(r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)",ev.item_class,re.I)
     name_ok=item and item!=ev.item_class
-    rare=ev.rarity.lower() in ("희귀","rare")
+    rarity=ev.rarity.lower()
+    flask=re.fullmatch(r"(?:생명력 |마나 )?플라스크|(?:life |mana )?flasks?",ev.item_class,re.I)
+    if name_ok and ev.item_level and (ordinary or flask) and rarity in ("일반","마법","normal","magic") and not re.search(protect,text,re.I):
+        return BagItem("review",item,ev.item_class,ev.grade)
+    rare=rarity in ("희귀","rare")
+    if rare and re.search(r"공격 시 .+ 피해 .+ 추가|시전 속도|공격 속도|치명타|cast speed|attack speed|to attacks|critical",text,re.I):
+        return BagItem("stash",item,ev.item_class,ev.grade)
     low=ev.grade=="C" or ev.slot_key=="unknown"
     if (ordinary and name_ok and ev.item_level and ev.item_level<60 and low
             and ev.rarity.lower() in ("일반","마법","희귀","normal","magic","rare")
@@ -121,7 +127,14 @@ def tab_rows(frame):
                 continue
             if not any(abs(row-int(y)-67)<6 for _,row in found):
                 found.append((name,int(y)+67))
-    if len(found)<2:
+    for key,name in (("currencytab","화폐"),("skilltab","스킬")):
+        tpl=_label_features().get(key)
+        if tpl is None:
+            continue
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(panel[:,:32],tpl,cv2.TM_CCOEFF_NORMED))
+        if score>.83 and x<=2 and panel[y:y+11,29:].max()<125:
+            found.append((name,y+67))
+    if not any(safe_tab_name(name) for name,_ in found):
         for line in passive_text(frame[62:395,367:469]):
             name=line["text"].strip()
             y=int(62+line["y"]+line["h"]/2)

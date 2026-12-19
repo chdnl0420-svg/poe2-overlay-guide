@@ -583,7 +583,7 @@ def test_storage_only_offers_non_sale_tab_and_releases_hunt_after_return(tmp_pat
     monkeypatch.setattr(computer,"personal_tab_selected",lambda f:True)
     app.service_prompt(frame,24,"습지")
     assert "close_stash" not in [a for a,p in app.service_cards.values()]
-    frame[320:455,622:689]=0
+    frame[320:455,622:946]=0
     app.service_prompt(frame,37,"습지")
     assert ("close_stash",None) in app.service_cards.values()
     monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState())
@@ -1354,3 +1354,29 @@ def test_checkpoint_resamples_delay_and_rechecks_screen_before_moving(tmp_path,m
     assert [a.args[0] for a in app.stop.wait.call_args_list]==[.36,.88,.53]
     computer.bot.smooth_click.assert_called_once()
     computer.bot.call_worker.assert_called_once()
+
+def test_loot_receipt_distinguishes_missing_gear_and_schedules_early_cleanup(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    monkeypatch.setattr(computer,"log_event",Mock())
+    app.gear_reference=np.zeros((576,960,3),np.uint8)
+    app.gear_reference[320:401,622:946]=110
+    app.pick_baseline=app.gear_reference.copy()
+    app.begin_storage=Mock()
+    app.save_pickup=Mock(return_value={"label":"proof.jpg"})
+    for category,gone,delta,stack,expected in [
+        ("rare",False,0,[],"label_remains"),
+        ("rare",True,0,[],"unverified"),
+        ("currency",True,0,[[0,4]],"stack_changed"),
+        ("rare",True,3,[],"new_cells")]:
+        f=drop_test_frame("rare",(0,255,255),(0,42,42))
+        app.cards={"a":computer.find_labels(f)[0]}
+        app.image=f
+        app.until=10
+        app.send_click=Mock(return_value=dict(ok=True,clicked=True,labelGone=gone,stackChanges=stack,
+            inventory=dict(newCells=delta,free=16,gearUnchanged=True)))
+        result=app.pick("a",category,1)
+        assert result["pickupStatus"]==expected
+        assert result["roomForLargeItem"] is False
+        app.begin_storage.assert_called_with(needs_equipment_space=True)
+    assert app.save_pickup.call_count==4

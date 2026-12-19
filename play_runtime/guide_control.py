@@ -7,7 +7,7 @@ from .state import read
 
 PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "enter_portal", "open_stash",
                  "close_panel", "passive_hover", "passive_select", "passive_apply", "options", "filter_click", "bag_status", "tree_zoom", "bag_hover", "camp_approach", "camp_depart", "stash_tab", "store_cell", "close_stash", "view_tab", "ctrl_click")
-ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide", "game_panel")
+ACTIONS = ("start_gemini_play", "stop_gemini_play", "update_guide", "game_panel", "send_gemini_task")
 
 
 def _write(path, data):
@@ -54,7 +54,7 @@ def dispatch(root, handle):
                 or not 0 < expires-time.time() <= 4):
             continue
         try:
-            result = handle("game_panel", data.get("args")) if data["action"] == "game_panel" else handle(data["action"])
+            result = handle(data["action"], data.get("args")) if data["action"] in ("game_panel","send_gemini_task") else handle(data["action"])
         except Exception as exc:
             result = {"error": type(exc).__name__}
         if time.time() < expires:

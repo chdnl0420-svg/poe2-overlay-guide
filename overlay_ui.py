@@ -2273,6 +2273,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             return {"error": "가이드를 종료하는 중입니다."}
         session = self.play_chat.session
         active = bool(session and session.is_alive())
+        if action=="send_gemini_task":
+            msg=args.get("message") if isinstance(args,dict) and set(args)=={"message"} else None
+            if not isinstance(msg,str) or not 0<len(msg.strip())<=600 or msg.strip() in ("실행","정지","상태","진행 상황"):
+                return {"error":"유효한 Gemini 요청이 필요합니다."}
+            if not active or not session.live.connected:
+                return {"error":"Gemini 연결 후 다시 시도하세요."}
+            self.play_chat.send(msg.strip())
+            return {"state":"queued"}
         if action == "game_panel":
             if not active or not isinstance(args, dict):
                 return {"error": "실행 중인 Gemini 세션이 필요합니다."}

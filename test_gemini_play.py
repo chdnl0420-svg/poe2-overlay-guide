@@ -1334,3 +1334,30 @@ def test_strafe_uses_open_side_and_never_crosses_a_wall():
     assert point and point[1]>271 and point[0]<480
     zones.transit_blocked[272,:]=255
     assert not b.combat_step(a,(590,271),None)
+
+def test_live_search_returns_only_kakao_public_boot_stats(monkeypatch):
+    from play_runtime import live
+    from unittest.mock import Mock
+    import rare_trade_search
+    item=dict(verified=True,name="테스트 장화",typeLine="실측",explicitMods=[dict(description="[Resistances|화염] 저항 +21%")],
+              requirements=[],extended=dict(ev=190))
+    request=Mock(side_effect=[dict(id="active",result=["abc"]),dict(result=[dict(item=item,listing={"account":"private","price":{"amount":2,"currency":"exalted"}})])])
+    monkeypatch.setattr(rare_trade_search,"_default_http_request",request)
+    data=live.boot_offers(37,16,20,45)
+    assert "화염" in str(data) and "private" not in str(data)
+    assert request.call_args_list[0].args[0].startswith("https://poe2.kakaogames.com/api/trade/search/poe2/")
+    assert request.call_args_list[0].args[1]["query"]["status"]["option"]=="securable"
+
+
+def test_boss_full_frame_saved_with_time_and_without_an_attack(tmp_path,monkeypatch):
+    import numpy as np,cv2,time
+    from play_runtime import play_audit as pa
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    f=np.zeros((576,960,3),np.uint8)
+    f[29:41,293:622]=(22,20,110)
+    cv2.putText(f,"Boss",(464,38),0,.35,(32,124,230),1)
+    a=pa.PlayAudit(tmp_path)
+    a.observe(f,[],time.time(),(0,0))
+    files=list((tmp_path/"encounters").glob("*.jpg"))
+    assert len(files)==1 and cv2.imread(str(files[0])).shape==f.shape
+    assert a.counts["bossShots"]==0

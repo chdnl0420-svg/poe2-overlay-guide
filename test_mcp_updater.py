@@ -79,7 +79,7 @@ class TestMCPServer(unittest.TestCase):
                 "evaluate_item",
                 "lookup_trade_price",
                 "send_tutorial_command",
-                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel",
+                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_gemini_task",
                 "start_gemini_play", "stop_gemini_play", "check_update", "update_guide",
             },
         )
@@ -357,3 +357,23 @@ def test_automatic_update_checks_at_startup_and_every_five_minutes(monkeypatch):
     window.update_timer.timeout.connect.call_args.args[0]()
     assert window._start_update_check.call_count == 2
     window._start_update_check.assert_called_with(silent=True)
+
+
+def test_gemini_task_goes_only_to_live_chat(monkeypatch,tmp_path):
+    from overlay_ui import Poe2OverlayWindow
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from play_runtime import guide_control
+    import time
+    chat=Mock()
+    chat.session.is_alive.return_value=True
+    chat.session.live.connected=True
+    owner=SimpleNamespace(_quitting=False,play_chat=chat)
+    msg={"message":"남은 화폐와 젬을 개인 보관함에 보관하고 잔액 보고"}
+    folder=tmp_path/"mcp_control"
+    folder.mkdir()
+    (folder/"1.request").write_text(json.dumps(dict(action="send_gemini_task",args=msg,expires=time.time()+3)))
+    guide_control.dispatch(tmp_path,lambda a,p:Poe2OverlayWindow._handle_play_command(owner,a,p))
+    chat.send.assert_called_once_with(msg["message"])
+    chat.session.live.computer.control.assert_not_called()
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_gemini_task",{"message":"정지"})

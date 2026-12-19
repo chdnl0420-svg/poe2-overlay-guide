@@ -32,7 +32,7 @@ def test_sale_is_optional_only_for_identified_low_value_equipment():
                 item(mods="품질: +15%"),item(mods="타락"),item(mods="모든 투사체 스킬 레벨 +2"),
                 item(slot="지도"),item(slot="미지원"),item(kind="Unknown")):
         assert classify(raw).action=="stash",raw
-    for raw in ("", "상점 열기", item(slot="퀘스트 아이템"), item(name="감정 주문서")):
+    for raw in ("", "상점 열기", item(slot="퀘스트 아이템")):
         assert classify(raw).action=="leave"
 
 
@@ -965,3 +965,67 @@ def test_camp_movement_does_not_click_npc_bodies_or_labels(monkeypatch):
     zones=c.bot.build_interaction_zones_bgr(f,zone_name="모래에 휩쓸린 습지")
     assert zones.forbidden[310,506] and zones.forbidden[220,410]
     assert not zones.forbidden[310,748]
+
+
+def test_gemini_stash_requires_user_request_and_personal_window(tmp_path,monkeypatch):
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.manual=True
+    frame=np.zeros((576,960,3),np.uint8)
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"stash_title",lambda f:"guild_stash")
+    assert not app.start_stash()["ok"]
+    app.authorize_task("가방 화폐와 나머지 아이템을 보관하고 잔액 보고")
+    assert not app.start_stash()["ok"] and app.manual
+    monkeypatch.setattr(c,"stash_title",lambda f:"stash")
+    assert app.start_stash()["ok"] and app.storage=="deposit" and not app.manual
+    assert app.stash_opened and app.collect_all
+    assert not app.start_stash()["ok"]
+
+
+def test_stash_all_does_not_stop_after_first_free_space(tmp_path):
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.collect_all=True
+    app.space_needed=(2,4)
+    cells=np.zeros((5,12),bool)
+    cells[3,0]=True
+    assert not app.stash_done(cells)
+    assert app.stash_done(~np.ones_like(cells))
+
+
+def test_vendor_reviews_only_bag_flasks_and_unprotected_equipment():
+    from play_runtime.inventory import classify
+    for name in ("마나 플라스크","생명력 플라스크"):
+        assert classify(item(kind="마법",slot="플라스크",name=name,mods="회복량 51% 증가")).action=="review"
+    assert classify(item(kind="고유",slot="플라스크",name="고유 플라스크")).action=="stash"
+    assert classify(item(kind="일반",slot="양손 검",name="원호 칼날",mods="")).action=="review"
+    assert classify(item(slot="마법봉",name="진노의 노래",mods="주문 피해 36% 증가\n시전 속도 16% 증가")).action=="stash"
+    assert classify(item(slot="장갑",mods="공격 시 냉기 피해 10~17 추가\n힘 +17")).action=="stash"
+    assert classify(item(slot="장갑",name="승리자의 얼굴")).action=="stash"
+    assert classify(item(slot="화폐",name="감정 주문서")).action=="stash"
+
+def test_cash_report_requires_selected_tab_and_fresh_token(tmp_path,monkeypatch):
+    import time
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    app.storage="deposit"
+    app.gear_reference=f.copy()
+    app.collect_all=app.balance_due=True
+    app.next_service=app.failures=0
+    app.ready=lambda:True
+    app.capture=lambda:({},f)
+    monkeypatch.setattr(c,"stash_title",lambda _:"stash")
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"stash","inventory"}))
+    monkeypatch.setattr(c.inventory,"tab_rows",lambda _:[("화폐",70),("~price 1",201)])
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("화폐",70))
+    app.service_prompt(f,time.monotonic(),"캠프")
+    assert list(app.service_cards.values())==[("balance",None)]
+    token=next(iter(app.service_cards))
+    assert not app.report_balance("old","10")["ok"]
+    assert app.report_balance(token,"엑잘티드 오브 16개")["ok"]
+    assert not app.report_balance(token,"16")["ok"]
+    app.service_prompt(f,time.monotonic(),"캠프")
+    assert list(app.service_cards.values())==[("close_stash",None)]
