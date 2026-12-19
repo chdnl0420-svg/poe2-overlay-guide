@@ -743,3 +743,37 @@ def test_loop_replans_without_missing_path_timer(tmp_path,monkeypatch):
     audit.progress("B","goal",63,(100,100),"MOVE",True)
     audit.progress("B","goal",94,(100,100),"MOVE",True)
     assert audit.replan_due(94)
+
+def test_map_trial_switches_and_rejects_stale_or_blocked(monkeypatch):
+    from play_runtime.tab_atlas import trial_mode, TabAtlas
+    config=dict(start=100)
+    assert [trial_mode(config,100+t) for t in (0,1800,3600,21600)]==["local","gemini","local","local"]
+    atlas=TabAtlas()
+    atlas.position=(100,100)
+    atlas.review=dict(id="r",expires=70,points=[(130,120)],origin=atlas.position)
+    valid=np.ones((50,50),np.uint8)
+    assert not atlas.select_review(dict(id="other",choice=1),valid,0,0,60)
+    assert not atlas.select_review(dict(id="r",choice=1),valid,0,0,71)
+    valid[:]=0
+    assert not atlas.select_review(dict(id="r",choice=1),valid,0,0,60)
+    valid[:]=1
+    assert atlas.select_review(dict(id="r",choice=1),valid,0,0,60)==(130,120)
+
+def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatch):
+    import json,cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"ROOT",tmp_path)
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    image=np.zeros((240,320),np.uint8)
+    cv2.rectangle(image,(15,15),(305,220),255,2)
+    assert atlas.observe(image,(150,100),None,1)
+    atlas.revisiting=True
+    atlas.plan(2,bot._trace_grid_path,"gemini","test","objective")
+    req=atlas.review
+    assert req and (tmp_path/"map_choices.png").exists()
+    (tmp_path/"map_answer.json").write_text(json.dumps(dict(id=req["id"],choice=2)))
+    atlas.plan(3,bot._trace_grid_path,"gemini","test","objective")
+    assert atlas.assisted and atlas.path[-1]==req["points"][1]
+    atlas.plan(4,bot._trace_grid_path,"local")
+    assert not atlas.assisted

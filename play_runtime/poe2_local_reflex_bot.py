@@ -28,7 +28,7 @@ from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, class
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
-from .tab_atlas import TabAtlas
+from .tab_atlas import TabAtlas, trial_mode
 from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
@@ -3815,7 +3815,8 @@ class ReflexVision:
             atlas.measure(now)
             if now>=self.atlas_next:
                 self.atlas_next=now+.8
-                atlas.plan(now,_trace_grid_path)
+                self.map_mode=trial_mode(read_json_safe(BASE_DIR/"map_trial.json") or {},now)
+                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
                 self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
             x,y=atlas.position
@@ -3824,7 +3825,7 @@ class ReflexVision:
             if atlas.path and atlas.frames>=3:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
-                nav["revisiting"]=atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
+                nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
 
@@ -4302,6 +4303,8 @@ def main(*, manual_navigation=False) -> None:
                 pending_bar = None
             nav = perception.navigation
             audit.observe(img,boxes,now,vision.tab_history.shift)
+            stats["mapReview"]=vision.atlas.review if nav.get("atlasPosition") else None
+            stats["mapMode"]=getattr(vision,"map_mode","local")
             stats["combatAudit"]=audit.summary()
             stats["detourReady"] = False
             stats["hasFrontier"]=bool(nav.get("frontierImg") or nav.get("fogTargets") or nav.get("atlasPath"))
@@ -4502,7 +4505,7 @@ def main(*, manual_navigation=False) -> None:
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
-                      revisiting=vision.atlas.revisiting,
+                      revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:

@@ -1,4 +1,14 @@
 import math
+import uuid
+
+from .state import ROOT, read, log_event
+
+
+def trial_mode(config, now):
+    elapsed=now-config.get("start",now)
+    if config.get("selected") in ("local","gemini"):
+        return config["selected"]
+    return "gemini" if 0<=elapsed<21600 and int(elapsed//1800)%2 else "local"
 
 import cv2
 import numpy as np
@@ -23,6 +33,9 @@ class TabAtlas:
         self.revisiting=False
         self.pending=None
         self.blocks=[]
+        self.review=None
+        self.next_review=0
+        self.assisted=False
 
     def observe(self,mask,origin,shift,now,fog=None):
         self.aligned=False
@@ -103,7 +116,19 @@ class TabAtlas:
         confirmed=any(now<expiry and math.dist(pt,hit)<8 for pt,expiry,_ in self.blocks)
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
 
-    def plan(self,now,trace):
+    def select_review(self,answer,valid,l,t,now):
+        req=self.review
+        index=answer.get("choice")
+        if (not req or answer.get("id")!=req["id"] or now>req["expires"]
+                or math.dist(self.position,req["origin"])>36
+                or type(index)!=int or not 1<=index<=len(req["points"])):
+            return None
+        x,y=req["points"][index-1]
+        u,v=(x-l)//4,(y-t)//4
+        if 0<=v<valid.shape[0] and 0<=u<valid.shape[1] and valid[v,u]:
+            return x,y
+
+    def plan(self,now,trace,mode="local",zone="",objective=""):
         if not self.aligned:
             return
         l,t,r,b=self.bounds
@@ -130,6 +155,14 @@ class TabAtlas:
         cv2.floodFill(reached,None,(sx,sy),2)
         start=(sx,sy)
         self.path=[]
+        if mode!="gemini":
+            self.review=None
+            if self.assisted:
+                self.goal=None
+                self.assisted=False
+        if self.review and (now>self.review["expires"] or self.review["objective"]!=objective):
+            self.review=None
+        answer=read(ROOT/"map_answer.json") if self.review else {}
         if self.goal:
             distance=math.dist(self.goal,self.position)
             if distance<self.best-5:
@@ -138,7 +171,7 @@ class TabAtlas:
             if distance<16 or now-self.progress>9 or reached[gy,gx]!=2:
                 self.avoid.append((self.goal,now+45))
                 self.goal=None
-        if not self.goal:
+        if not self.goal or self.review and answer.get("id")==self.review["id"]:
             yy,xx=np.indices(free.shape,dtype=np.float32)
             d=cv2.magnitude(xx-sx,yy-sy)
             clear=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
@@ -147,11 +180,43 @@ class TabAtlas:
             self.avoid=[entry for entry in self.avoid if entry[1]>now]
             for (ax,ay),_ in self.avoid:
                 valid&=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2>12**2
+            selected=self.select_review(answer,valid,l,t,now)
+            if selected:
+                self.goal=selected
+                self.assisted=True
+                self.best,self.progress=math.dist(self.position,self.goal),now
+                log_event("audit","map_selected",zone=zone,goal=self.goal,choice=answer["choice"],id=self.review["id"])
+                self.review=None
+            if self.goal:
+                gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
+                self.path=[(l+u*4+2,t+v*4+2) for u,v in trace(free,start,(gx,gy))]
+                return
+            self.assisted=False
             if not valid.any():
                 return
             edge=cv2.dilate(grid(self.fog),np.ones((9,9),np.uint8))>10
             score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-d*.18
             gx,gy=cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
+            if mode=="gemini" and self.revisiting and now>=self.next_review and zone:
+                points=[]
+                candidates=valid.astype(np.uint8)
+                for _ in range(3):
+                    if not candidates.any():
+                        break
+                    u,v=cv2.minMaxLoc(score,mask=candidates)[3]
+                    points.append((l+u*4+2,t+v*4+2))
+                    cv2.circle(candidates,(u,v),14,0,-1)
+                if len(points)>1:
+                    image=self.preview()
+                    for n,(px,py) in enumerate(points,1):
+                        center=(px-self.bounds[0],py-self.bounds[1])
+                        cv2.circle(image,center,13,(0,0,0),-1)
+                        cv2.putText(image,str(n),(center[0]-6,center[1]+7),0,.65,(255,255,255),2)
+                    if cv2.imwrite(str(ROOT/"map_choices.png"),image):
+                        self.review=dict(id=uuid.uuid4().hex,points=points,origin=self.position,
+                                         zone=zone,objective=objective,expires=now+15)
+                        log_event("audit","map_review",**self.review)
+                self.next_review=now+45
             self.goal=l+gx*4+2,t+gy*4+2
             self.best,self.progress=math.dist(self.position,self.goal),now
         self.path=[(l+u*4+2,t+v*4+2) for u,v in trace(free,start,(gx,gy))]

@@ -77,6 +77,8 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("select_map_route","누적 지도의 번호 후보 중 퀘스트 진척에 유리한 통로 하나를 선택합니다.",
+                {"id":{"type":"STRING"},"choice":{"type":"INTEGER"}},["id","choice"]),
     declaration("search_gear","등록 부위 카카오 장비 비교 전용. slot은 등록 키, budget은 엑잘 검색 상한, resistance는 원소 저항 합 하한. 구매 불가.",
                 {"slot":{"type":"STRING"},"budget":{"type":"INTEGER"},"resistance":{"type":"INTEGER"}},["slot","budget","resistance"]),
     declaration("recommend_gear","조회 결과의 매물 ID를 그대로 선택해 옵션 이미지와 교체 적기·이유를 채팅에 저장한다. 비교 근거와 주의점을 한국어로 작성한다.",
@@ -248,6 +250,7 @@ class Live(threading.Thread):
             self.sessions += 1
             sock.settimeout(.15)
             next_message = time.monotonic() + 1
+            map_request=None
             next_advice=0
             next_bag_review = 0
             next_frame = 0
@@ -283,6 +286,21 @@ class Live(threading.Thread):
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
                         app=self.computer
+                        if not waiting and not self.decisions.pending and not app.busy():
+                            state=read(self.root/"reflex_bot_status.json")
+                            review=state.get("mapReview")
+                            if (review and review!=map_request and state.get("mode")=="MOVE"
+                                    and time.time()<review["expires"] and state.get("currentZone")==review["zone"]
+                                    and state.get("goalText")==review["objective"]):
+                                map_request=review
+                                path=self.root/"map_choices.png"
+                                if path.is_file():
+                                    data=base64.b64encode(path.read_bytes()).decode("ascii")
+                                    text=(f"지도 검토 id={review['id']}, 목표 {review['objective']}. "
+                                          "흰 점은 현재 위치, 녹색은 방문 경로, 주황색은 안개, 파랑은 벽. "
+                                          "반복을 피하고 출구로 이어질 가능성이 높은 번호를 select_map_route로 고르세요.")
+                                    send({"clientContent":{"turns":[{"role":"user","parts":[{"text":text},
+                                          {"inlineData":{"mimeType":"image/png","data":data}}]}],"turnComplete":True}})
                         if (not waiting and not self.decisions.pending and not app.busy()
                                 and time.monotonic()>=next_advice):
                             next_advice=time.monotonic()+5
@@ -331,7 +349,14 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="search_gear":
+                    if name=="select_map_route":
+                        from .poe2_local_reflex_bot import write_json_safe
+                        index=args.get("choice")
+                        result={"ok":bool(map_request and args.get("id")==map_request["id"]
+                                and time.time()<map_request["expires"] and type(index) in (int,float)
+                                and 1<=index<=len(map_request["points"]) and int(index)==index
+                                and write_json_safe(self.root/"map_answer.json",dict(id=args["id"],choice=int(index))))}
+                    elif name=="search_gear":
                         result=self.advice.search(args.get("slot"),args.get("budget"),args.get("resistance"))
                     elif name=="recommend_gear":
                         result=self.advice.choose(args.get("id"),args.get("reason"))
