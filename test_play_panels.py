@@ -1300,3 +1300,24 @@ def test_scattered_ice_and_sand_edges_are_not_a_menu():
     for i in range(7):
         f[141+23*i:157+23*i,398:566]=30
     assert computer.bot.detect_any_ui_panel_open_bgr(f)
+
+def test_flask_excluded_even_if_rare_or_unique():
+    from unittest.mock import Mock
+    reader=Mock()
+    for name in ("고급 생명력 플라스크","마나 플라스크","생명력 플라스 크","Ultimate Life Flask"):
+        reader.recognize_bgr.return_value=[{"text":name}]
+        assert computer.read_drop_text(reader,np.zeros((20,80,3),np.uint8))=="flask"
+
+
+def test_wide_blue_item_cannot_be_clicked_as_currency_or_gem(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    monkeypatch.setattr(computer,"log_event",Mock())
+    app.send_click=Mock(return_value={"ok":True})
+    for category in ("currency","gem","rare"):
+        app.image=np.zeros((576,960,3),np.uint8)
+        app.image[200:224,240:360]=(220,140,125)
+        app.cards={"blue":(240,200,120,24)}
+        app.until=20
+        assert not app.pick("blue",category,10)["ok"]
+    app.send_click.assert_not_called()

@@ -29,6 +29,7 @@ from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
 from .tab_atlas import TabAtlas
+from .play_audit import PlayAudit
 from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
@@ -1370,7 +1371,7 @@ def build_interaction_zones_bgr(
 
     wp_mask = np.zeros((h, w), np.uint8)
     wp_mask = apply_waypoint_ignore_mask(wp_mask, waypoints, h, w)
-    origin = px, py = round(w*.50), round(h*.47)
+    origin = px, py = (480,288) if zone_name=="모래에 휩쓸린 습지" and (w,h)==(960,576) else (round(w*.50),round(h*.47))
     transit = (apply_waypoint_ignore_mask(None, waypoints, h, w, origin=origin)
                if wp_mask[py, px] else wp_mask.copy())
     forest_checkpoint = None
@@ -3984,6 +3985,7 @@ def main(*, manual_navigation=False) -> None:
     last_ready = 0.
     last_sample = 0.
     pending_bar = None
+    audit=PlayAudit(BASE_DIR)
     write_json_safe(STATUS_FILE, stats)
 
     def pause(mode, reason, game_frame=None):
@@ -3991,6 +3993,9 @@ def main(*, manual_navigation=False) -> None:
         nonlocal evaded_pattern, pending_bar, danger_until
         danger_until=0.
         pending_bar = None
+        audit.interrupt()
+        stats["combatAudit"]=audit.summary()
+        stats.pop("questAudit",None)
         vision.reset(keep_route=mode == "MODULES_NOT_READY_PAUSE" and time.monotonic()-last_ready < 1.25)
         evaded_pattern = None
         quest.invalidate_frame()
@@ -4090,6 +4095,7 @@ def main(*, manual_navigation=False) -> None:
             goal_text = goal.get("goalText", "")
             if goal.get("zoneChanged") or stats.get("currentZone") != zone:
                 vision.reset()
+                audit.interrupt()
                 pending_bar = None
                 evaded_pattern = None
                 history.clear()
@@ -4133,6 +4139,8 @@ def main(*, manual_navigation=False) -> None:
                 log_bar_sample(pending_bar, boxes, now)
                 pending_bar = None
             nav = perception.navigation
+            audit.observe(img,boxes,now,vision.tab_history.shift)
+            stats["combatAudit"]=audit.summary()
             stats["detourReady"] = False
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
                          and not stream.get("live", {}).get("guard"))
@@ -4237,6 +4245,16 @@ def main(*, manual_navigation=False) -> None:
                 ax, ay = img_to_screen_xy(*aim, shot)
                 screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
             move_point = point if action == "move" else None
+            stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),mode,
+                                               exploring and not action and not boxes and not danger)
+            if stats["questAudit"]["reason"]=="no_path" and now-audit.blocked>=30:
+                vision.tab_history.reset()
+                vision.blocked_until.clear()
+                vision.frontier=None
+                vision.confirmed=False
+                vision.atlas.goal=None
+                audit.blocked=now
+                log_event("audit","replan",zone=zone,goal=goal_text,stuck=vision.stuck_count)
             nav_debug = build_nav_debug_payload(shot, nav, move_point) if mode == "MOVE" else None
             pattern_debug = _boss_pattern_payload(danger, shot, point, action)
             stats.update(mode=mode, detectedMonsters=len(boxes), targetSource=box["kind"] if box else "none",
@@ -4339,6 +4357,8 @@ def main(*, manual_navigation=False) -> None:
                     stats["escapeSkills"] += 1
                 elif role not in ("buff", "mark"):
                     stats["attacks"] += 1
+                    audit.shot(img,box,skill or action,sent)
+                    stats["combatAudit"]=audit.summary()
                     if box and box.get("barPixels") is not None:
                         pending_bar = (sent, box["trackId"], box["barPixels"])
                     shots_since_orbit += 1
@@ -4349,6 +4369,8 @@ def main(*, manual_navigation=False) -> None:
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})
             write_json_safe(STATUS_FILE, stats)
     finally:
+        audit.interrupt()
+        stats["combatAudit"]=audit.summary()
         stats["tools"] = shutdown_all_linked_tools(shutdown_reason)
         stats.update(running=False, mode="STOPPED", lastAction=shutdown_reason, detectedMonsters=0, targetSource="none", bossPattern=None)
         write_debug_boxes([], None, "STOPPED", 0)

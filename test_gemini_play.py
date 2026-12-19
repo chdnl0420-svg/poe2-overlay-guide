@@ -1168,3 +1168,80 @@ def test_live_reconnects_once_when_startup_check_expires(tmp_path,monkeypatch):
     client.session()
     assert not app.service_cards and app.failures==2 and not app.manual
     app.inspect.assert_not_called()
+
+def test_damage_tracking_does_not_credit_disappearance_or_another_target(tmp_path,monkeypatch):
+    from play_runtime import play_audit as pa
+    import numpy as np
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    a=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    b=dict(trackId=1,kind="hp_bar",barPixels=28,aimX=210,aimY=280)
+    a.shot(f,b,"Ice_Shot",10)
+    a.observe(f,[dict(b,trackId=2,barPixels=5)],10.5,(0,0))
+    a.observe(f,[],13,(0,0))
+    assert a.counts["unknown"]==1 and not a.counts["hit"] and not a.counts["kill"]
+    a.shot(f,b,"Ice_Shot",15)
+    a.observe(f,[dict(b,barPixels=6)],15.4,(0,0))
+    for t in (15.6,15.9,16.1,16.6):
+        a.observe(f,[],t,(0,0))
+    assert a.counts["hit"]==1 and a.counts["kill"]==1
+    assert len(list((tmp_path/"combat_evidence").glob("*.jpg")))==2
+    a.shot(f,b,"Ice_Shot",20)
+    a.observe(f,[dict(b,barPixels=8)],20.4,(0,0))
+    a.observe(f,[],20.7,(30,30))
+    a.observe(f,[],23,(0,0))
+    assert a.counts["kill"]==1
+
+
+def test_motion_repeated_without_hp_is_suspect_not_a_kill(tmp_path,monkeypatch):
+    from play_runtime import play_audit as pa
+    import numpy as np
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    a=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    b=dict(trackId=3,kind="motion",aimX=300,aimY=200,barPixels=None)
+    a.shot(f,b,"Ice_Shot",1)
+    a.observe(f,[b],1.5,(0,0))
+    a.shot(f,b,"Ice_Shot",1.6)
+    for t in (2,2.5,3,3.7):
+        a.observe(f,[b],t,(0,0))
+    assert a.counts["suspect"]==1 and not a.counts["kill"] and not a.counts["hit"]
+    a.shot(f,b,"Ice_Shot",5)
+    a.observe(f,[dict(b,kind="hp_bar",barPixels=30)],5.3,(0,0))
+    a.observe(f,[],7.3,(0,0))
+    assert a.counts["suspect"]==1
+
+
+def test_quest_stall_distinguishes_no_path_from_combat(tmp_path,monkeypatch):
+    from play_runtime import play_audit as pa
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    a=pa.PlayAudit(tmp_path)
+    for t in range(130):
+        status=a.progress("습지","지구라트 찾기",t,(100,100),"MOVE",True)
+    assert status["reason"]=="no_path" and status["goalSeconds"]>=120
+    assert a.progress("습지","지구라트 찾기",131,(100,100),"COMBAT",False)["reason"]=="combat"
+    assert a.progress("습지","지구라트 찾기",132,(200,100),"MOVE",False)["reason"]=="exploring"
+    assert a.progress("다음 지역","새 목표",133,None,"MOVE",False)["goalSeconds"]==0
+
+def test_audit_ui_describes_uncertain_outcomes_and_no_path():
+    from gemini_play import audit_text
+    text=audit_text(dict(questAudit=dict(reason="no_path",goal="지구라트 찾기",goalSeconds=270),
+                         combatAudit=dict(hit=4,kill=1,suspect=2,unknown=3,unchanged=5,detected=8),
+                         detectedMonsters=2))
+    for label in ("지구라트 찾기","경로 없음","체력 감소 4","처치 추정 1","오탐 의심 2","판정 보류 3"):
+        assert label in text
+
+def test_audit_flags_prolonged_target_without_attack(tmp_path,monkeypatch):
+    from play_runtime import play_audit as pa
+    import numpy as np
+    monkeypatch.setattr(pa,"log_event",lambda *a,**k:None)
+    a=pa.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    b=dict(trackId=1,kind="hp_bar",barPixels=28,aimX=210,aimY=280)
+    for t in range(8):
+        a.observe(f,[b],t,(0,0))
+    assert a.summary()["targetWait"]==7
+    a.shot(f,b,"Ice_Shot",8)
+    assert a.summary()["targetWait"]==0
+    a.observe(f,[],9,(0,0))
+    assert not a.summary()["targetWait"]

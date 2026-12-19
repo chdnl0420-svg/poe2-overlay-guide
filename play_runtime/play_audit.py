@@ -1,0 +1,174 @@
+import math
+import os
+
+import cv2
+import numpy as np
+
+from .state import log_event
+
+
+class PlayAudit:
+    def __init__(self,root):
+        self.folder=root/"combat_evidence"
+        self.pending={}
+        self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0)
+        self.seen=set()
+        self.quest=None
+        self.anchor=None
+        self.reason=""
+        self.last=None
+        self.serial=0
+        self.wait_since=None
+        self.target_wait=0
+        self.last_damage={}
+
+    def progress(self,zone,goal,now,position,mode,no_path):
+        if self.quest!=(zone,goal):
+            self.quest=zone,goal
+            self.started=self.moved=now
+            self.anchor=None
+            self.blocked=None
+            log_event("audit","objective",zone=zone,goal=goal)
+        if position and (not self.anchor or math.dist(self.anchor,position)>38):
+            self.anchor=position
+            self.moved=now
+            self.blocked=None
+        if mode!="MOVE":
+            self.moved=now
+            self.blocked=None
+            reason="combat" if mode in ("COMBAT","EVADE") else "paused"
+        else:
+            if no_path and self.blocked is None:
+                self.blocked=now
+            if not no_path:
+                self.blocked=None
+            if self.blocked is not None and now-self.blocked>=10:
+                reason="no_path"
+            elif now-self.moved>=60:
+                reason="loop" if position else "unmapped"
+            else:
+                reason="exploring"
+        report=dict(reason=reason,goalSeconds=int(now-self.started),sameAreaSeconds=int(now-self.moved),
+                    position=position,goal=goal,zone=zone)
+        if reason!=self.reason:
+            log_event("audit","progress",**report)
+            self.reason=reason
+        return report
+
+    @staticmethod
+    def crop(frame,point):
+        x,y=map(int,point)
+        h,w=frame.shape[:2]
+        x=max(0,min(w-160,x-80))
+        y=max(0,min(h-160,y-100))
+        tile=frame[y:y+160,x:x+160].copy()
+        cv2.drawMarker(tile,(point[0]-x,point[1]-y),(40,215,255),cv2.MARKER_CROSS,12,1)
+        return tile
+
+    def shot(self,frame,box,skill,now):
+        self.wait_since=None
+        self.target_wait=0
+        target=box["trackId"]
+        point=int(box["aimX"]),int(box["aimY"])
+        old=self.pending.pop(target,None)
+        repeats=1
+        if old:
+            if old["stable"] and now-old["sent"]<2 and old["source"]=="motion" and old["after"] is None:
+                repeats=old["repeats"]+1
+            self.finish(old,frame,"superseded")
+        self.serial+=1
+        bar=box.get("barPixels")
+        self.pending[target]=dict(id=self.serial,target=target,skill=skill,source=box["kind"],
+            before=bar,after=bar,point=point,sent=now,stable=True,missing=0,samples=0,
+            hit=False,repeats=repeats,tile=self.crop(frame,point))
+
+    def observe(self,frame,boxes,now,shift):
+        current={b["trackId"]:b for b in boxes if not b.get("misses")}
+        self.counts["detected"]+=len(current.keys()-self.seen)
+        self.seen.update(current)
+        if not current:
+            self.wait_since=None
+        elif self.wait_since is None:
+            self.wait_since=now
+        seconds=int(now-self.wait_since) if self.wait_since is not None else 0
+        if self.target_wait<5<=seconds:
+            log_event("audit","target_wait",targets=list(current),seconds=seconds)
+        self.target_wait=seconds
+        for target,s in list(self.pending.items()):
+            age=now-s["sent"]
+            if age<.12:
+                continue
+            box=current.get(target)
+            x,y=s["point"]
+            if shift is None or math.hypot(*shift)>4 or not (80<x<frame.shape[1]-80 and 100<y<frame.shape[0]-80):
+                s["stable"]=False
+            if box:
+                point=int(box["aimX"]),int(box["aimY"])
+                delta=math.dist(point,(x,y))
+                if delta>65 or (s["source"]=="motion" and delta>9):
+                    s["stable"]=False
+                s["point"]=point
+                s["missing"]=0
+                bar=box.get("barPixels")
+                if bar is not None:
+                    s["after"]=bar
+                    s["samples"]+=1
+                    if (s["before"] and 0<bar<=s["before"]-3 and delta<48 and age<=1.5):
+                        s["hit"]=True
+                        self.last_damage[target]=now
+            else:
+                s["missing"]+=1
+                if any(math.dist((x,y),(b["aimX"],b["aimY"]))<60 for b in current.values()):
+                    s["stable"]=False
+            low=s["after"] is not None and 0<s["after"]<=9
+            if (s["stable"] and low and s["missing"]>=3 and .8<=age<=2
+                    and now-self.last_damage.get(target,-10)<2):
+                self.finish(s,frame,"low_bar_lost",kill=True)
+            elif age>=1.8:
+                self.finish(s,frame,"timeout")
+            else:
+                continue
+            del self.pending[target]
+        self.last_damage={k:t for k,t in self.last_damage.items() if now-t<2}
+
+    def finish(self,s,frame,reason,kill=False):
+        if s["hit"]:
+            outcome="hit"
+        elif reason=="timeout" and s["stable"] and s["repeats"]>=2 and s["after"] is None and not s["missing"]:
+            outcome="suspect"
+        elif reason=="timeout" and s["samples"]>=2 and s["before"] and not s["missing"] and s["after"]==s["before"]:
+            outcome="unchanged"
+        else:
+            outcome="unknown"
+        self.counts[outcome]+=1
+        self.counts["kill"]+=int(kill)
+        tile=s.pop("tile")
+        image=None
+        if frame is not None:
+            try:
+                self.folder.mkdir(exist_ok=True)
+                path=self.folder/f"shot_{s['id']%100:02d}.jpg"
+                pair=np.hstack((tile,self.crop(frame,s["point"])))
+                cv2.putText(pair,f"#{s['id']} {outcome}"+(" kill?" if kill else ""),(4,154),0,.45,(255,255,255),1)
+                ok,data=cv2.imencode(".jpg",pair)
+                if ok:
+                    temp=path.with_suffix(".tmp")
+                    temp.write_bytes(data.tobytes())
+                    os.replace(temp,path)
+                    image=path.name
+            except (OSError,cv2.error):
+                pass
+        self.last=dict(**s,outcome=outcome,killLikely=kill,reason=reason,image=image)
+        log_event("audit","shot_result",**self.last)
+
+    def interrupt(self):
+        for s in self.pending.values():
+            self.finish(s,None,"interrupted")
+        self.pending.clear()
+        self.wait_since=None
+        self.target_wait=0
+        self.seen.clear()
+        self.last_damage.clear()
+
+    def summary(self):
+        return dict(**self.counts,targetWait=self.target_wait,pending=len(self.pending),last=self.last)

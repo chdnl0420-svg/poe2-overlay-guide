@@ -201,7 +201,8 @@ class Poe2GuideMCPServer:
         ready = bool(running and bot.get("running") and fresh(bot.get("updatedAt"))
                      and overlay.get("running") and fresh(overlay.get("ts")))
         keys = ("mode", "currentZone", "moves", "attacks", "dodges", "deaths", "lastHpRatio",
-                "lastMpRatio", "detectedMonsters", "stuckCount", "lastAction", "skills", "skillUses", "escapeSkills")
+                "lastMpRatio", "detectedMonsters", "stuckCount", "lastAction", "skills", "skillUses", "escapeSkills",
+                "goalText", "questAudit", "combatAudit")
         result = {k: bot.get(k) for k in keys}
         result.update(version=load_version_config(self.base_dir)["version"], running=running,
                       modulesReady=ready, connected=running and live.get("state") == "streaming",

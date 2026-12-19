@@ -1,8 +1,9 @@
 from html import escape
 from queue import Queue, Empty
 import time
+import json
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from play_runtime.state import ROOT, read, api_key
 
@@ -17,6 +18,48 @@ def snapshot(root):
     state["running"] = bool(state.get("running"))
     state["sessions"] = live.get("sessions", 0)
     return state
+
+
+def audit_text(state):
+    a=state.get("combatAudit") or {}
+    q=state.get("questAudit") or {}
+    reason={"combat":"교전 중","exploring":"탐색 중","loop":"같은 구간 반복","no_path":"경로 없음",
+            "unmapped":"지도 위치 미확인","paused":"대기"}.get(q.get("reason"),"대기")
+    goal=q.get("goal") or state.get("goalText") or "목표 확인 중"
+    sec=q.get("goalSeconds",0)
+    if sec>=600:
+        reason+=" · 10분 이상 목표 변경 없음"
+    if a.get("targetWait",0)>=5:
+        reason+=f" · 표적 감지 후 {a['targetWait']}초간 공격 없음"
+    return (f"{goal}  ·  {sec//60}분 {sec%60}초  ·  {reason}    |    현재 표적 {state.get('detectedMonsters',0)}"
+            f"    누적 추적 {a.get('detected',0)}\n체력 감소 {a.get('hit',0)}    처치 추정 {a.get('kill',0)}"
+            f"    변화 없음 {a.get('unchanged',0)}    오탐 의심 {a.get('suspect',0)}"
+            f"    판정 보류 {a.get('unknown',0)}    추적 중 {a.get('pending',0)}")
+
+
+def audit_rows(root,pid):
+    path=root/"audit.jsonl"
+    try:
+        lines=path.read_text(encoding="utf8").splitlines()
+    except OSError:
+        return []
+    rows=[]
+    used=set()
+    for line in reversed(lines):
+        try:
+            event=json.loads(line)
+        except ValueError:
+            continue
+        if event.get("pid")!=pid or event.get("event")!="shot_result":
+            continue
+        slot=event["id"]%100
+        if slot in used:
+            continue
+        used.add(slot)
+        rows.append(event)
+        if len(rows)>=100:
+            break
+    return rows
 
 
 class PlayChat(QtWidgets.QWidget):
@@ -64,12 +107,16 @@ class PlayChat(QtWidgets.QWidget):
         self.stop_button.setObjectName("Stop")
         self.start_button.clicked.connect(lambda: self.send("실행"))
         self.stop_button.clicked.connect(lambda: self.send("정지"))
+        audit_button=QtWidgets.QPushButton("전투 기록")
+        audit_button.clicked.connect(self.show_audit)
+        header.addWidget(audit_button)
         header.addWidget(self.start_button)
         header.addWidget(self.stop_button)
         layout.addLayout(header)
         self.metrics = QtWidgets.QLabel()
         self.metrics.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.metrics.setStyleSheet("color:#a9c4de; padding-bottom:13px; border-bottom:1px solid #233345;")
+        self.metrics.setWordWrap(True)
         layout.addWidget(self.metrics)
         self.skills = QtWidgets.QLabel()
         self.skills.setTextFormat(QtCore.Qt.TextFormat.PlainText)
@@ -127,6 +174,67 @@ class PlayChat(QtWidgets.QWidget):
         self.timer.start(450)
         self.refresh()
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    def show_audit(self):
+        state=snapshot(self.root)
+        rows=audit_rows(self.root,state.get("pid"))
+        dlg=QtWidgets.QDialog(self)
+        dlg.setWindowTitle("전투 판정 기록")
+        dlg.resize(740,540)
+        dlg.setStyleSheet("QDialog,QListWidget{background:#101926;color:#dbeafa} QLabel{color:#dbeafa} QListWidget::item{padding:6px} QListWidget::item:selected{background:#205271}")
+        layout=QtWidgets.QVBoxLayout(dlg)
+        title=QtWidgets.QLabel(audit_text(state))
+        title.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        details=QtWidgets.QLabel("최근 공격 100건  ·  왼쪽은 공격 전, 오른쪽은 관찰 종료 시점입니다.\n체력 감소는 다른 피해도 포함할 수 있습니다. 적이 사라진 것만으로 처치로 판정하지 않습니다.")
+        details.setWordWrap(True)
+        layout.addWidget(details)
+        split=QtWidgets.QHBoxLayout()
+        layout.addLayout(split,1)
+        items=QtWidgets.QListWidget()
+        split.addWidget(items,1)
+        side=QtWidgets.QVBoxLayout()
+        split.addLayout(side)
+        picture=QtWidgets.QLabel()
+        picture.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        picture.setFixedSize(320,160)
+        caption=QtWidgets.QLabel()
+        caption.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        caption.setWordWrap(True)
+        caption.setFixedWidth(320)
+        side.addWidget(picture)
+        side.addWidget(caption)
+        side.addStretch()
+        names={"hit":"체력 감소","unchanged":"변화 없음","suspect":"오탐 의심","unknown":"판정 보류"}
+        def select(i):
+            if i<0:
+                return
+            row=rows[i]
+            path=self.root/"combat_evidence"/f"shot_{row['id']%100:02d}.jpg"
+            if row.get("image")==path.name and path.exists() and abs(path.stat().st_mtime-row["sent"])<8:
+                picture.setPixmap(QtGui.QPixmap(str(path)))
+            else:
+                picture.setText("저장된 비교 화면 없음")
+            source="체력바" if row["source"]=="hp_bar" else "움직임"
+            note="낮은 체력에서 연속 소실로 처치 추정" if row["killLikely"] else names[row["outcome"]]
+            caption.setText(f"표적 {row['target']}  ·  {source}  ·  {row['skill']}\n"
+                            f"체력바 폭  {row['before'] or '미검출'} → {row['after'] or '미검출'} px\n{note}")
+        items.currentRowChanged.connect(select)
+        for row in rows:
+            name="처치 추정" if row["killLikely"] else names[row["outcome"]]
+            items.addItem(f"{row['time'][11:19]}   #{row['id']}   {name}   {row['skill']}")
+        if rows:
+            items.setCurrentRow(0)
+        else:
+            caption.setText("이번 실행에서 판정이 끝난 공격이 없습니다.")
+        dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        fade=QtCore.QPropertyAnimation(dlg,b"windowOpacity",dlg)
+        fade.setDuration(140)
+        fade.setStartValue(0.)
+        fade.setEndValue(1.)
+        dlg.show()
+        fade.start()
 
     def say(self, who, text):
         mine = who == "나"
@@ -240,7 +348,8 @@ class PlayChat(QtWidgets.QWidget):
             mode = "대기"
         zone = state.get("currentZone") or "게임 창 대기"
         self.metrics.setText(f"{zone}    ·    {mode}       이동 {state.get('moves', 0)}     공격 {state.get('attacks', 0)}"
-                             f"     회피 {state.get('dodges', 0)}     사망 {state.get('deaths', 0)}")
+                             f"     회피 {state.get('dodges', 0)}     사망 {state.get('deaths', 0)}"
+                             + ("\n"+audit_text(state) if state.get("combatAudit") else ""))
         slots = state.get("skills") or {}
         self.skills.setText("   ·   ".join(f"{k}  {slot['name']}" for k, slot in slots.items() if slot.get("name")))
         self.skills.setVisible(bool(self.skills.text() and state["running"]))

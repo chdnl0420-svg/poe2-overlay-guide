@@ -682,3 +682,13 @@ def test_atlas_learns_then_expires_repeated_physical_blocks():
     a.position=(x+9,y)
     a.measure(102)
     assert not a.blocks
+
+def test_centered_marsh_checkpoint_allows_departure_without_crossing_marker():
+    f=np.full((576,960,3),100,np.uint8)
+    wp=dict(label="체크포인트",x=390,y=317,w=56,h=14,cx=422,cy=324)
+    zones=bot.build_interaction_zones_bgr(f,avoid_boxes=[wp],zone_name="모래에 휩쓸린 습지")
+    origin=(480,288)
+    assert zones.forbidden[324,422] and zones.forbidden[288,480]
+    assert not zones.transit_blocked[288,480]
+    assert bot._clear_segment(origin,(641,288),zones.transit_blocked)
+    assert not bot._clear_segment(origin,(355,366),zones.transit_blocked)
