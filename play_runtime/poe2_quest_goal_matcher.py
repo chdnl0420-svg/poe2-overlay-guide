@@ -269,15 +269,18 @@ def stash_pair(gray):
     if gray.shape != (576,960):
         return None
     features = _label_features()
-    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray[30:416,75:878], features["guild"], cv2.TM_CCOEFF_NORMED))
-    if score < .70:
-        return None
-    gx, gy = x+75+24, y+30+6
-    below = gray[gy+14:gy+55,gx-53:gx+54]
-    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(below, features["stash"], cv2.TM_CCOEFF_NORMED))
-    if score < .69 or abs(x+15-53)>25:
-        return None
-    return (gx,gy),(gx-53+x+15,gy+14+y+6)
+    scores=cv2.matchTemplate(gray[30:416,75:878],features["guild"],cv2.TM_CCOEFF_NORMED)
+    for _ in range(2):
+        _,score,_,(x,y)=cv2.minMaxLoc(scores)
+        if score<.70:
+            return None
+        gx,gy=x+75+24,y+30+6
+        below=gray[gy+14:gy+55,gx-53:gx+54]
+        _,score,_,(u,v)=cv2.minMaxLoc(cv2.matchTemplate(below,features["stash"],cv2.TM_CCOEFF_NORMED))
+        if score>=.69 and abs(u+15-53)<=25:
+            return (gx,gy),(gx-53+u+15,gy+14+v+6)
+        scores[max(0,y-8):y+9,max(0,x-24):x+25]=0
+    return None
 
 
 def _match_local_labels(img: np.ndarray) -> Tuple[str, List[Dict[str, Any]]]:

@@ -1,4 +1,5 @@
 import base64
+import math
 import re
 import time
 import uuid
@@ -721,12 +722,14 @@ class GameComputer:
         self.cleanup_checked=True
         self.begin_storage(needs_equipment_space=True)
         if not self.storage and self.cleanup_authorized and zone=="모래에 휩쓸린 습지":
-            from .panels import portal_marker
-            if portal_marker(frame,"return",zone):
+            from .panels import portal_marker,service_label
+            portal=portal_marker(frame,"return",zone)
+            stash=service_label(frame,"open_stash",zone) if not portal and inventory.in_marsh_camp(frame) else None
+            if portal or (stash and 314<stash[0]<435 and 130<stash[1]<258):
                 self.origin=zone
                 self.in_camp=True
                 self.at_camp=False
-                self.storage="return"
+                self.storage="return" if portal else "camp_depart"
                 return {"ok":True,"free":int((~bag_mask(bag)).sum()),"cleanup":False}
         self.at_camp=bool(self.storage and zone=="모래에 휩쓸린 습지" and inventory.in_marsh_camp(frame))
         if self.at_camp:
@@ -1167,21 +1170,22 @@ class GameComputer:
                 return 612,32
             if inventory.vendor_open(f,detect_ui_headers(f).visible_panels):
                 return inventory.vendor_close(f)
-            return inventory.hood_exit(f,zone)
+            return inventory.hood_exit(f,zone) or inventory.vendor_exit(f,zone)
         point=target(frame)
         if not point:
             return False
         def guarded(name,params):
             if name=="click":
                 fresh=self.capture()[1]
-                if target(fresh)!=point or (point in ((327,51),(475,120)) and not same_gear(frame,fresh)):
+                verified=target(fresh)
+                if not verified or math.dist(verified,point)>2 or (point in ((327,51),(475,120)) and not same_gear(frame,fresh)):
                     return {"ok":False}
             if self.manual or not self.ready() or not bot.game_window_matches(shot):
                 return {"ok":False}
             return bot.call_worker(name,params)
         ok=bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok")
         if ok:
-            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "identifier")
+            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "npc_dialog")
         return bool(ok)
 
     def close_checkpoint(self,shot=None,frame=None):
@@ -1558,7 +1562,7 @@ class GameComputer:
         if zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
             return {"ok":False}
         anchor=service_label(frame,"open_stash",zone) if leaving else None
-        if leaving and (not anchor or not 314<anchor[0]<435 or not 166<anchor[1]<258):
+        if leaving and (not anchor or not 314<anchor[0]<435 or not 130<anchor[1]<258):
             return {"ok":False}
         def clear(f):
             if not self.safe_field(f):

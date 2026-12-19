@@ -760,5 +760,48 @@ def test_verified_camp_portal_after_bag_check_resumes_hunt(tmp_path,monkeypatch)
     monkeypatch.setattr(panels,"portal_marker",lambda *a:(572,58))
     app.complete_bag_check(f,f,zone)
     assert app.storage=="return" and app.origin==zone and app.in_camp
+    monkeypatch.setattr(panels,"portal_marker",lambda *a:None)
+    monkeypatch.setattr(c.inventory,"in_marsh_camp",lambda f:True)
+    monkeypatch.setattr(panels,"service_label",lambda *a:(393,162))
+    app.complete_bag_check(f,f,zone)
+    assert app.storage=="camp_depart"
     app.complete_bag_check(f,f,"다른 구역")
     assert app.storage is None
+
+def test_camp_depart_accepts_shifted_stash_only_on_clear_ground(tmp_path,monkeypatch):
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.full((576,960,3),60,np.uint8)
+    zone="모래에 휩쓸린 습지"
+    f[157:170,379:407]=np.random.default_rng(16).integers(0,200,(13,28,1),np.uint8)
+    monkeypatch.setattr(panels,"service_label",lambda *a:(393,162))
+    monkeypatch.setattr(c.bot,"ground_label_at",lambda *a:False)
+    monkeypatch.setattr(c.bot,"smooth_click",Mock(return_value={"ok":True}))
+    monkeypatch.setattr(c.bot,"img_to_screen_xy",lambda x,y,shot:(x,y))
+    app.safe_field=lambda f:True
+    assert app.camp_step({},f,zone,"camp_depart")["ok"]
+    monkeypatch.setattr(c.bot,"ground_label_at",lambda *a:True)
+    assert not app.camp_step({},f,zone,"camp_depart")["ok"]
+    c.bot.smooth_click.assert_called_once()
+
+def test_vendor_exit_requires_exact_leave_text_and_camp(monkeypatch):
+    inv=c.inventory
+    f=np.full((576,960,3),15,np.uint8)
+    monkeypatch.setattr(inv,"in_marsh_camp",lambda f:True)
+    monkeypatch.setattr(inv,"npc_point",lambda f,action,*a:(475,289) if action=="open_vendor" else None)
+    monkeypatch.setattr(inv,"passive_text",lambda f:[dict(text="떠나기",x=21,y=6,w=24,h=8)])
+    assert inv.vendor_exit(f,"모래에 휩쓸린 습지")== (603,492)
+    monkeypatch.setattr(inv,"passive_text",lambda f:[dict(text="아이템 구매 또는 판매")])
+    assert not inv.vendor_exit(f,"모래에 휩쓸린 습지")
+
+
+def test_stash_pair_uses_paired_labels_if_lower_label_scores_higher(monkeypatch):
+    from play_runtime import poe2_quest_goal_matcher as goal
+    rng=np.random.default_rng(14)
+    guild=rng.integers(0,215,(12,48),np.uint8)
+    stash=guild[:,17:47].copy()
+    monkeypatch.setattr(goal,"_label_features",lambda:dict(guild=guild,stash=stash))
+    g=np.zeros((576,960),np.uint8)
+    g[117:129,358:406]=guild
+    g[117:119,358:406]=100
+    g[145:157,358:406]=guild
+    assert goal.stash_pair(g)==((382,123),(390,151))

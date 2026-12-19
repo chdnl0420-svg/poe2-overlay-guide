@@ -170,3 +170,18 @@ def hood_exit(frame,zone):
         line=lines[0]
         return x+102+int(line["x"]+line["w"]/2),y+200+int(line["y"]+line["h"]/2)
     return None
+
+def vendor_exit(frame,zone):
+    if frame is None or zone!="모래에 휩쓸린 습지" or not in_marsh_camp(frame):
+        return None
+    anchor=npc_point(frame,"open_vendor",zone,True)
+    if not anchor:
+        return None
+    x,y=anchor
+    if x<140 or x+151>960 or y+214>576 or frame[y+135:y+200,x-140:x].mean()>45:
+        return None
+    lines=passive_text(frame[y+193:y+214,x+95:x+151])
+    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
+        line=lines[0]
+        return x+95+int(line["x"]+line["w"]/2),y+193+int(line["y"]+line["h"]/2)
+    return None
