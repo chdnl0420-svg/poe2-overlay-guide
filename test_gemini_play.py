@@ -1110,7 +1110,7 @@ def test_mcp_play_status_exposes_rest_fields(tmp_path, monkeypatch):
 def test_fallback_farm_tracker_triggers_on_repeated_deaths_and_instance_reset():
     from play_runtime.controller import FallbackFarmTracker, previous_combat_zone
 
-    assert previous_combat_zone("모래에 휩쓸린 습지") == "정글 유적"
+    assert previous_combat_zone("모래에 휩쓸린 습지") == "드레드노트"
     assert previous_combat_zone("오검 마을") == "오검 농지"
 
     tracker = FallbackFarmTracker(death_threshold=3, death_window_sec=900.0, map_clear_stall_sec=20.0)
@@ -1119,23 +1119,23 @@ def test_fallback_farm_tracker_triggers_on_repeated_deaths_and_instance_reset():
     evt = tracker.record_death("모래에 휩쓸린 습지", 300.0)
     assert evt is not None and evt[0] == "fallback_farming_start"
     assert evt[1]["originZone"] == "모래에 휩쓸린 습지"
-    assert evt[1]["fallbackZone"] == "정글 유적"
+    assert evt[1]["fallbackZone"] == "드레드노트"
     assert tracker.status("모래에 휩쓸린 습지")["farmingFallback"] is True
 
     # Farming in previous zone until fog/monsters exhausted -> requests instance reset
-    tracker.update_progress("정글 유적", 400.0, mode="MOVE", detected_monsters=0, has_frontier=False)
+    tracker.update_progress("드레드노트", 400.0, mode="MOVE", detected_monsters=0, has_frontier=False)
     assert tracker.instance_reset_needed is False
-    tracker.update_progress("정글 유적", 425.0, mode="MOVE", detected_monsters=0, has_frontier=False)
+    tracker.update_progress("드레드노트", 425.0, mode="MOVE", detected_monsters=0, has_frontier=False)
     assert tracker.instance_reset_needed is True
 
-    reset_evt = tracker.mark_instance_reset("정글 유적", 430.0)
+    reset_evt = tracker.mark_instance_reset("드레드노트", 430.0)
     assert reset_evt[0] == "map_instance_reset"
     assert tracker.instance_resets == 1
     assert tracker.instance_reset_needed is False
 
     # Level-up completes fallback farming and returns to origin zone
     tracker.start_level = 33
-    done_evt = tracker.update_progress("정글 유적", 500.0, mode="MOVE", detected_monsters=0, has_frontier=True, level=34)
+    done_evt = tracker.update_progress("드레드노트", 500.0, mode="MOVE", detected_monsters=0, has_frontier=True, level=34)
     assert done_evt is not None and done_evt[0] == "fallback_farming_complete"
     assert tracker.active is False
 
@@ -1361,3 +1361,100 @@ def test_boss_full_frame_saved_with_time_and_without_an_attack(tmp_path,monkeypa
     files=list((tmp_path/"encounters").glob("*.jpg"))
     assert len(files)==1 and cv2.imread(str(files[0])).shape==f.shape
     assert a.counts["bossShots"]==0
+
+def test_death_chart_not_spectate_and_no_blind_click(monkeypatch):
+    import numpy as np
+    from play_runtime import poe2_checkpoint as cp
+    for x,revive in [(409,480),(337,551)]:
+        f=np.zeros((576,960,3),np.uint8)
+        monkeypatch.setattr(cp,"revive_point",lambda img:(revive,430))
+        assert cp.chart_point(f) is None
+        for dx,h in [(-5,6),(-2,11),(1,3),(5,8)]:
+            f[435-h:435,x+dx:x+dx+2]=190
+        assert cp.chart_point(f)==(x,430)
+        monkeypatch.setattr(cp,"revive_point",lambda _:None)
+        assert not cp.chart_point(f)
+
+
+def test_record_stats_before_revive_only_once_per_death(tmp_path,monkeypatch):
+    import numpy as np,cv2
+    from play_runtime import poe2_checkpoint as cp
+    monkeypatch.setattr(cp,"log_event",lambda *a,**kw:None)
+    report=cp.DeathRecap(tmp_path)
+    before=np.zeros((576,960,3),np.uint8)
+    stats=before.copy()
+    stats[95:354,150:820]=125
+    monkeypatch.setattr(cp,"chart_point",lambda f:(409,430))
+    monkeypatch.setattr(cp,"revive_point",lambda f:(480,430))
+    actions=[]
+    def click(xy,check):
+        assert check(before)
+        actions.append(xy)
+        return True
+    assert not report.advance(before,click,1)
+    assert not report.advance(before,click,1.15)
+    assert report.advance(stats,click,2)
+    assert len(actions)==1
+    assert report.saved and np.array_equal(cv2.imread(str(report.saved)),stats)
+    assert report.advance(stats,click,4)
+    assert len(actions)==1
+
+
+def test_missing_death_chart_falls_back_without_an_unverified_click(tmp_path,monkeypatch):
+    import numpy as np
+    from play_runtime import poe2_checkpoint as cp
+    monkeypatch.setattr(cp,"log_event",lambda *a,**kw:None)
+    report=cp.DeathRecap(tmp_path)
+    monkeypatch.setattr(cp,"chart_point",lambda f:None)
+    monkeypatch.setattr(cp,"revive_point",lambda f:(480,430))
+    f=np.zeros((576,960,3),np.uint8)
+    assert report.advance(f,None,1) is False
+    assert report.advance(f,None,3.5) is True
+    assert report.saved is None
+
+def test_farm_trip_requires_arrival_and_one_level_then_verified_return():
+    from play_runtime.controller import FallbackFarmTracker
+    t=FallbackFarmTracker()
+    zone="모래에 휩쓸린 습지"
+    for n in (10,150,310):
+        t.record_death(zone,n)
+    def step(place,level):
+        return t.update_progress(place,400,mode="MOVE",detected_monsters=0,has_frontier=True,level=level)
+    step(zone,37)
+    assert t.start_level is None and t.destination()=="드레드노트"
+    step("드레드노트",37)
+    assert t.start_level==37 and not t.destination()
+    step("아르듀라 카라반",38)
+    assert t.active
+    step("드레드노트",38)
+    assert t.destination()==zone
+    assert step(zone,38)[0]=="fallback_return_verified"
+    assert not t.destination() and not t.active
+    assert not t.record_death(zone,500)
+
+def test_farm_travel_blocks_wrong_or_unverified_destination(monkeypatch):
+    import numpy as np
+    from play_runtime import farm_travel as travel
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(travel,"passive_text",lambda p:[dict(text="드레드노트 선봉대",x=120,y=80,w=50,h=10)])
+    assert not travel.destination_visible(f,"드레드노트",(400,260))
+    monkeypatch.setattr(travel,"passive_text",lambda p:[dict(text="드레드노트",x=120,y=80,w=50,h=10)])
+    assert travel.destination_visible(f,"드레드노트",(400,260))
+    assert not travel.destination_visible(f,"모래에 휩쓸린 습지",(400,260))
+
+
+def test_tabs_route_kept_items_only_to_correct_tab():
+    from play_runtime.inventory import tab_kind
+    assert tab_kind("미가공 스킬 젬")=="스킬"
+    assert tab_kind("화폐")=="화폐"
+    assert tab_kind("에센스")=="에센스"
+    assert tab_kind("지도")=="지도"
+    assert tab_kind("활")=="창고"
+    assert tab_kind("퀘스트 아이템") is None
+    assert not tab_kind("알 수 없음")
+
+def test_actual_level_for_farming_excludes_chat_and_monster_level(tmp_path):
+    from play_runtime.controller import latest_player_level
+    f=tmp_path/"KakaoClient.txt"
+    f.write_text("[INFO Client 4] : 레인저 님이 37레벨이 되었습니다.\n[INFO Client 4] @상인: 99레벨이 되었습니다.\n[DEBUG Client 1] Generating level 33 area X\n",encoding="utf8")
+    assert latest_player_level(f)==37

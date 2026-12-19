@@ -70,6 +70,28 @@ def vendor_open(frame,panels):
             and merchant_title(frame) in ("구매및판매","아이템구매및판매","구매판매","상점","아이템거래","아이템구매","구매또는판매","buyorsellitems","vendor"))
 
 
+SPECIAL_TABS={"currencytab":"화폐","skilltab":"스킬","maptab":"지도","deliriumtab":"환영",
+              "essencetab":"에센스","materialtab":"합성재료","tablettab":"서판","flasktab":"플라스크"}
+
+
+def tab_kind(kind):
+    for label,pattern in (("스킬","젬|gem"),("에센스","에센스|essence"),("환영","환영|delirium"),
+                          ("서판","서판|tablet"),("지도","지도|경유석|waystone|maps?"),
+                          ("합성재료","합성 ?재료|recombina"),("플라스크","플라스크|flask"),
+                          ("화폐","화폐|currency|오브|주문서|scroll|orb")):
+        if re.search(pattern,kind,re.I):
+            return label
+    if re.search("장화|장갑|갑옷|투구|철퇴|창|단검|지팡이|마법봉|방패|검|도끼|석궁|육척봉|활|화살통|갑주|반지|목걸이|허리띠|장비|주얼|부적|equipment|armour|bow|helmet|ring|glove|wand|belt|boots|sword|spear|shield|amulet|jewel",kind,re.I):
+        return "창고"
+    return None
+
+
+def accepts(tab,kind):
+    if kind=="창고":
+        return safe_tab_name(tab)
+    return kind in SPECIAL_TABS.values() and tab==kind
+
+
 def safe_tab_name(name):
     return bool(re.fullmatch(r"(?:(?:개인\s*)?(?:보관함|창고|장비|임시|예비|일반|여유|잡템|보관|제작전|stash|storage)\s*\d{0,3}|\d{1,3})",name.strip(),re.I))
 
@@ -127,12 +149,12 @@ def tab_rows(frame):
                 continue
             if not any(abs(row-int(y)-67)<6 for _,row in found):
                 found.append((name,int(y)+67))
-    for key,name in (("currencytab","화폐"),("skilltab","스킬")):
+    for key,name in SPECIAL_TABS.items():
         tpl=_label_features().get(key)
         if tpl is None:
             continue
-        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(panel[:,:32],tpl,cv2.TM_CCOEFF_NORMED))
-        if score>.83 and x<=2 and panel[y:y+11,29:].max()<125:
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(panel[:,:tpl.shape[1]+4],tpl,cv2.TM_CCOEFF_NORMED))
+        if score>.83 and x<=2 and panel[y:y+11,tpl.shape[1]+4:].max()<125:
             found.append((name,y+67))
     if not any(safe_tab_name(name) for name,_ in found):
         for line in passive_text(frame[62:395,367:469]):

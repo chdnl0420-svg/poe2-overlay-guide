@@ -4190,6 +4190,7 @@ def main(*, manual_navigation=False) -> None:
             audit.observe(img,boxes,now,vision.tab_history.shift)
             stats["combatAudit"]=audit.summary()
             stats["detourReady"] = False
+            stats["hasFrontier"]=bool(nav.get("frontierImg") or nav.get("fogTargets") or nav.get("atlasPath"))
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
                          and not stream.get("live", {}).get("guard"))
             if exploring:

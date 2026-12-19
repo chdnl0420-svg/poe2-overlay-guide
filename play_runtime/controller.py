@@ -13,7 +13,8 @@ import psutil
 
 from . import poe2_local_reflex_bot as bot
 from .live import Live
-from .poe2_checkpoint import recover
+from .poe2_checkpoint import DeathRecap, recover
+from .poe2_quest_goal_matcher import read_latest_zone_from_log, find_poe2_log_path
 from .state import ROOT, ASSETS, read, initialize, log_event
 
 
@@ -50,11 +51,10 @@ CAMPAIGN_COMBAT_ORDER = (
     "데샤르",
     "통곡의 길",
     "데샤르의 첨탑",
-    "드레드노트 선봉대",
     "드레드노트",
-    "독액 지하실",
-    "정글 유적",
     "모래에 휩쓸린 습지",
+    "정글 유적",
+    "독액 지하실",
     "침수된 도시",
     "혼돈의 사원",
     "아자크 습지대",
@@ -80,7 +80,32 @@ def _load_acts_zones():
     return []
 
 
-def previous_combat_zone(zone_name: str, zones_data=None) -> str:
+def latest_player_level(path):
+    from log_watcher import PoeLogParser
+    if not path:
+        return None
+    parser=PoeLogParser()
+    try:
+        with Path(path).open("rb") as f:
+            pos=f.seek(0,os.SEEK_END)
+            carry=b""
+            while pos:
+                size=min(pos,262144)
+                pos-=size
+                f.seek(pos)
+                lines=(f.read(size)+carry).split(b"\n")
+                carry=lines.pop(0) if pos else b""
+                for raw in reversed(lines):
+                    if b"] : " not in raw or b"[INFO" not in raw:
+                        continue
+                    event=parser.parse_line(raw.decode("utf8",errors="ignore"))
+                    if event and event.kind=="level":
+                        return int(event.value)
+    except OSError:
+        return None
+
+
+def previous_combat_zone(zone_name: str, zones_data=None, visited=None) -> str:
     target = (zone_name or "").strip()
     if not target:
         return ""
@@ -90,6 +115,11 @@ def previous_combat_zone(zone_name: str, zones_data=None) -> str:
         for z in zones
         if isinstance(z, dict) and not z.get("is_town") and str(z.get("name_ko") or "").strip()
     ]
+    if visited and target in visited:
+        known=set(CAMPAIGN_COMBAT_ORDER)|set(combat_from_json)
+        previous=next((v for v in reversed(visited[:visited.index(target)]) if v in known and not _is_town_zone(v)),None)
+        if previous:
+            return previous
     if target in combat_from_json:
         idx = combat_from_json.index(target)
         if idx > 0:
@@ -164,18 +194,24 @@ class FallbackFarmTracker:
         self.instance_resets = 0
         self.instance_reset_needed = False
         self.start_level = None
+        self.arrived=False
+        self.instance_key=""
+        self.returning=False
         self._empty_since = None
 
-    def record_death(self, zone: str, now: float, zones_data=None):
-        if _is_town_zone(zone):
+    def record_death(self, zone: str, now: float, zones_data=None,visited=None):
+        if _is_town_zone(zone) or self.active or self.returning:
             return None
         hist = [ts for ts in self._deaths.get(zone, []) if now - ts <= self.death_window_sec]
         hist.append(now)
         self._deaths[zone] = hist
         if len(hist) >= self.death_threshold and not (self.active and self.origin_zone == zone):
-            prev = previous_combat_zone(zone, zones_data)
+            prev = previous_combat_zone(zone, zones_data,visited)
             if prev:
                 self.active = True
+                self.arrived=False
+                self.start_level=None
+                self.instance_key=""
                 self.origin_zone = zone
                 self.fallback_zone = prev
                 self.instance_resets = 0
@@ -188,10 +224,23 @@ class FallbackFarmTracker:
                 })
         return None
 
+    def destination(self):
+        if self.returning:
+            return self.origin_zone
+        if self.active and (not self.arrived or self.instance_reset_needed):
+            return self.fallback_zone
+        return ""
+
     def update_progress(self, zone: str, now: float, *, mode: str, detected_monsters: int, has_frontier: bool, level=None):
-        if not self.active:
+        if self.returning and zone==self.origin_zone and mode in ("MOVE","COMBAT","EVADE"):
+            self.returning=False
+            self._deaths.pop(zone,None)
+            return "fallback_return_verified",{"zone":zone}
+        if not self.active or zone!=self.fallback_zone or mode not in ("MOVE","COMBAT","EVADE"):
+            self._empty_since=None
             return None
-        if level is not None:
+        self.arrived=True
+        if level is not None and int(level)>1:
             if self.start_level is None:
                 self.start_level = int(level)
             elif int(level) > self.start_level:
@@ -202,6 +251,7 @@ class FallbackFarmTracker:
                     "instanceResets": self.instance_resets,
                 }
                 self.active = False
+                self.returning=True
                 self.instance_reset_needed = False
                 self._empty_since = None
                 return ("fallback_farming_complete", info)
@@ -227,6 +277,9 @@ class FallbackFarmTracker:
     def status(self, current_zone: str = ""):
         return {
             "farmingFallback": bool(self.active),
+            "farmDestination":self.destination(),
+            "farmReturning":self.returning,
+            "farmStartLevel":self.start_level,
             "fallbackZone": self.fallback_zone if self.active else "",
             "originZone": self.origin_zone if self.active else "",
             "zoneDeaths": len(self._deaths.get(current_zone, [])),
@@ -437,7 +490,8 @@ class Session(threading.Thread):
         started = time.monotonic()
         watch = Heartbeats(started)
         focus = FocusRecovery()
-        handled = 0
+        handled = recorded = 0
+        recap=None
         awaiting_revive = False
         retry_revive = 0.
         last = {"1": 0., "2": 0.}
@@ -492,15 +546,22 @@ class Session(threading.Thread):
                     self.notice(f"{ev_data['playMinutes']}분 플레이 완료 — {ev_data['restMinutes']}분 휴식합니다.")
                 elif ev_name == "rest_end":
                     self.notice(f"휴식을 마쳤습니다. 사냥을 재개합니다. (다음 휴식 약 {ev_data['nextPlayMinutes']}분 후)")
+            if self.farm.active and zone==self.farm.fallback_zone and in_field and self.live.instance_key:
+                if self.farm.instance_reset_needed and self.farm.instance_key and self.live.instance_key!=self.farm.instance_key:
+                    key,info=self.farm.mark_instance_reset(zone,now)
+                    log_event("session",key,**info)
+                self.farm.instance_key=self.live.instance_key
             farm_evt = self.farm.update_progress(
                 zone,
                 now,
                 mode=str(data.get("mode") or ""),
                 detected_monsters=int(data.get("detectedMonsters") or 0),
-                has_frontier=bool(data.get("lastAction") != "no_path"),
+                has_frontier=bool(data.get("hasFrontier",True) or self.live.computer.busy()),
+                level=self.live.computer.level,
             )
             if farm_evt:
                 log_event("session", farm_evt[0], **farm_evt[1])
+                self.notice("원래 퀘스트 지역에 복귀했습니다." if farm_evt[0]=="fallback_return_verified" else "레벨업을 확인해 원래 퀘스트 지역으로 복귀합니다.")
             rest_info = self.rest.status(now)
             farm_info = self.farm.status(zone)
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
@@ -533,13 +594,18 @@ class Session(threading.Thread):
                 self.tools(True, False)
                 continue
             if data.get("deathFrame") and (data.get("deaths", 0) > handled or (awaiting_revive and now >= retry_revive)):
-                if data.get("deaths", 0) > handled:
-                    fb_evt = self.farm.record_death(zone, wall)
+                if data.get("deaths", 0) > recorded:
+                    recorded=data["deaths"]
+                    recap=DeathRecap(ROOT/"death_stats")
+                    visits=read(ROOT.parent/"user_state.json").get("visited_zones",[])
+                    fb_evt = self.farm.record_death(zone or read_latest_zone_from_log(find_poe2_log_path()),wall,visited=visits)
                     if fb_evt:
+                        if self.live.computer.level<=1:
+                            self.live.computer.level=latest_player_level(find_poe2_log_path()) or 1
                         log_event("session", fb_evt[0], **fb_evt[1])
                         self.notice(f"{fb_evt[1]['originZone']} 반복 사망({fb_evt[1]['zoneDeaths']}회) 감지 — 직전 사냥터 '{fb_evt[1]['fallbackZone']}' 반복 파밍으로 전환합니다.")
                 self.tools(False, False)
-                if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent]):
+                if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent],recap):
                     handled = data["deaths"]
                     awaiting_revive = True
                     retry_revive = time.monotonic() + 3

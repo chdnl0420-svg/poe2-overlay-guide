@@ -1,0 +1,133 @@
+import math
+import time
+
+import cv2
+
+from ui_header_detector import detect_ui_headers
+from . import poe2_local_reflex_bot as bot
+from .panels import close_point, marsh_camp, passive_text, service_label
+from .poe2_quest_goal_matcher import normalize_ko_text, _match_local_labels
+from .state import read,log_event
+
+
+def destination_visible(frame,name,point):
+    x,y=point
+    lines=passive_text(frame[max(20,y-210):y+66,max(0,x-200):x+200])
+    return any(normalize_ko_text(r["text"])==normalize_ko_text(name) for r in lines)
+
+
+def waypoint_name(frame):
+    labels=_match_local_labels(frame)[1]
+    for row in labels:
+        if row["text"]!="거점" or row["score"]<.72:
+            continue
+        x=row["x"]+row["w"]//2
+        y=row["y"]+row["h"]//2
+        if not 65<x<895 or not 95<y<444:
+            continue
+        blue=cv2.inRange(cv2.cvtColor(frame[y-50:y+50,x-60:x+60],cv2.COLOR_BGR2HSV),(94,70,115),(130,255,255))
+        if cv2.countNonZero(blue)>420:
+            return x,y
+    return None
+
+
+def prompt(app,info,now):
+    target=info.get("farmDestination")
+    if not target or app.manual or app.storage or app.inventory_opened or app.passive_open or app.stop.is_set():
+        return
+    state=read(app.root/"reflex_bot_status.json")
+    if state.get("mode") not in ("MOVE","UI_OPEN_SAFE_PAUSE") or state.get("detectedMonsters") or state.get("bossPattern"):
+        return
+    if now<app.farm_next:
+        return
+    app.farm_next=now+6
+    app.review_until=now+5
+    reset=bool(info.get("instanceResetNeeded"))
+    msg="이전 사냥터 반복" if not info.get("farmReturning") else "원래 퀘스트 지역 복귀"
+    return [{"text":f"{msg}. 목적지는 {target}만 허용됩니다. 새 인스턴스 필요={reset}. computer_farm으로 화면을 확인하고 한 단계씩 실행하세요. 필드에서는 귀환 포털 생성(portal), 마을 포털 입장(enter), 거점 열기(waypoint) 순서입니다. 순간이동 창에서 필요한 장을 선택(act1~act3)한 뒤 파란 거점에 hover로 이름을 확인하고 정확히 일치할 때 travel하세요. 새 인스턴스일 때만 new를 선택하세요. 확인 불가 시 close하세요. 좌표는 960×576입니다."}]
+
+
+def step(app,action,x=None,y=None):
+    denied={"ok":False,"reason":"travel_unverified"}
+    info=read(bot.STREAM_STATUS_FILE)
+    target=info.get("farmDestination")
+    if not target or app.manual or app.storage or app.stop.is_set() or app.passive_open:
+        return denied
+    app.review_until=time.monotonic()+4
+    if not app.ready():
+        return denied
+    shot,f=app.capture()
+    if f is None:
+        return denied
+    agent=read(app.root/"reflex_bot_status.json")
+    zone=agent.get("currentZone") or ""
+    from .computer import town
+    def map_open(v):
+        return v is not None and detect_ui_headers(v).visible_panels=={"waypoint"} and close_point(v,612,32)
+    def field(v):
+        return app.safe_field(v) and not detect_ui_headers(v).visible_panels
+    def valid():
+        return (not app.manual and not app.stop.is_set() and app.ready() and bot.game_window_matches(shot)
+                and read(bot.STREAM_STATUS_FILE).get("farmDestination")==target)
+    if action=="portal":
+        if (town(zone) or not zone or not field(f) or not valid() or marsh_camp(f,zone)
+                or agent.get("lastHpRatio",0)<.8 or service_label(f,"enter_portal",zone)):
+            return denied
+        return {"ok":bool(bot.call_worker("game_panel",{"panel":"town_portal"}).get("ok"))}
+    ctrl=False
+    if action in ("waypoint","enter"):
+        locate=waypoint_name if action=="waypoint" else lambda v:service_label(v,"enter_portal",zone)
+        if not field(f) or not (point:=locate(f)):
+            return denied
+        verify=lambda v:field(v) and locate(v)==point
+    elif action=="new":
+        if not info.get("instanceResetNeeded") or type(x)!=int or type(y)!=int or not (130<x<830 and 90<y<470):
+            return denied
+        point=x,y
+        def verify(v):
+            lines=passive_text(v[30:512,95:865])
+            return (any(normalize_ko_text(r["text"])==normalize_ko_text(target) for r in lines)
+                    and any("인스턴스" in r["text"] for r in lines)
+                    and any(normalize_ko_text(r["text"]) in ("신규","새로만들기","새로생성","새인스턴스","새로만들기신규")
+                            and math.dist((r["x"]+95+r["w"]/2,r["y"]+30+r["h"]/2),point)<15 for r in lines))
+    elif not map_open(f):
+        return denied
+    elif action in ("act1","act2","act3","close"):
+        point={"act1":(438,53),"act2":(480,53),"act3":(522,53),"close":(612,32)}[action]
+        verify=map_open
+    elif action=="hover":
+        if type(x)!=int or type(y)!=int or not (45<x<908 and 76<y<469) or not valid():
+            return denied
+        patch=cv2.cvtColor(f[y-10:y+11,x-10:x+11],cv2.COLOR_BGR2HSV)
+        if cv2.countNonZero(cv2.inRange(patch,(85,65,142),(132,255,255)))<10:
+            return denied
+        dest=bot.img_to_screen_xy(x,y,shot)
+        if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.33):
+            return denied
+        _,v=app.capture()
+        ok=map_open(v) and destination_visible(v,target,(x,y))
+        app.farm_hover=(target,(x,y),time.monotonic()) if ok else None
+        return {"ok":bool(ok),"destination":target if ok else None}
+    elif action=="travel" and app.farm_hover and app.farm_hover[0]==target and time.monotonic()-app.farm_hover[2]<20:
+        point=app.farm_hover[1]
+        ctrl=bool(info.get("instanceResetNeeded"))
+        verify=lambda v:map_open(v) and destination_visible(v,target,point)
+    else:
+        return denied
+    if not verify(f) or not valid():
+        return denied
+    def guard(name,args):
+        if not valid():
+            return {"ok":False}
+        if name=="click":
+            _,latest=app.capture()
+            if latest is None or not verify(latest) or not valid():
+                return {"ok":False}
+            if ctrl:
+                return bot.call_worker("ctrl_click",dict(x=args["x"],y=args["y"]))
+        return bot.call_worker(name,args)
+    success=bool(bot.smooth_click(guard,*bot.img_to_screen_xy(*point,shot),native=True).get("ok"))
+    app.farm_hover=None
+    app.farm_next=time.monotonic()+2
+    log_event("session","farm_travel",destination=target,action=action,ok=success)
+    return {"ok":success,"destination":target}

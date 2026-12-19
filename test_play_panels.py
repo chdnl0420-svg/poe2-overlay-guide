@@ -579,9 +579,12 @@ def test_storage_only_offers_non_sale_tab_and_releases_hunt_after_return(tmp_pat
     app.stash_opened=True
     monkeypatch.setattr(computer,"personal_tab_selected",lambda f:False)
     assert app.service_prompt(frame,10,"습지")
-    assert list(app.service_cards.values())==[("stash_tab",None)]
-    monkeypatch.setattr(computer,"personal_tab_selected",lambda f:True)
+    assert all(action=="classify" for action,_ in app.service_cards.values())
+    app.item_tabs={(x,y):"창고" for x in range(12) for y in range(3)}
+    monkeypatch.setattr(computer.inventory,"tab_rows",lambda f:[("창고",203),("~price 1",215)])
+    monkeypatch.setattr(computer.inventory,"selected_tab",lambda f:("창고",203))
     app.service_prompt(frame,24,"습지")
+    assert all(action=="deposit" for action,_ in app.service_cards.values())
     assert "close_stash" not in [a for a,p in app.service_cards.values()]
     frame[320:455,622:946]=0
     app.service_prompt(frame,37,"습지")

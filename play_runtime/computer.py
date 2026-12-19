@@ -207,10 +207,13 @@ class GameComputer:
         self.space_needed = (1,1)
         self.full_tabs=set()
         self.unverified_cells=set()
+        self.item_tabs={}
         self.no_stash_space=False
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
+        self.farm_next=0.
+        self.farm_hover=None
         self.collect_all=self.balance_due=False
         self.stash_request_until=0.
         self.requested_stash=False
@@ -521,7 +524,7 @@ class GameComputer:
                 return None
             if selected and selected[0] in self.full_tabs:
                 return None
-            if self.collect_all and selected!=before_tab:
+            if self.collect_all and (not selected or selected!=before_tab or not inventory.accepts(selected[0],self.target_tab((col,row)))):
                 return None
             if not hovered and not same_gear(self.gear_reference,frame):
                 return None
@@ -734,6 +737,7 @@ class GameComputer:
         self.balance_due=True
         self.full_tabs.clear()
         self.unverified_cells.clear()
+        self.item_tabs.clear()
         self.service_cards.clear()
         self.next_service=self.failures=0
         (self.root/"panel_hold.flag").unlink(missing_ok=True)
@@ -820,6 +824,7 @@ class GameComputer:
         self.balance_due=False
         self.full_tabs.clear()
         self.unverified_cells.clear()
+        self.item_tabs.clear()
         self.candidate=None
         self.reviewed.clear()
         self.read_errors=0
@@ -850,10 +855,10 @@ class GameComputer:
         if self.collect_all and len(self.service_cards)==1 and self.balance_due:
             if action=="balance":
                 return bool(self.report_balance(key,"화폐 탭 검증").get("ok"))
-            if action=="stash_tab" and point and point[0]=="화폐":
+            if action=="stash_tab" and point and (point[0]=="화폐" or any(inventory.accepts(point[0],kind) for kind in self.item_tabs.values())):
                 self.storage_step(key)
                 return True
-        if self.collect_all and action in ("deposit","stash_tab","balance"):
+        if self.collect_all and action in ("deposit","stash_tab","balance","classify"):
             return False
         if action=="deposit":
             if not self.keep_cells or point not in self.keep_cells:
@@ -1025,6 +1030,10 @@ class GameComputer:
             if action=="deposit":
                 if self.keep_cells is not None and point not in self.keep_cells:
                     return blocked
+                if self.collect_all:
+                    tab=inventory.selected_tab(frame)
+                    if not tab or not inventory.accepts(tab[0],self.target_tab(point)):
+                        return {"ok":False,"reason":"wrong_tab"}
                 result=self.deposit(before,*point)
                 if result.get("stored") and self.collect_all:
                     self.balance_due=True
@@ -1079,6 +1088,42 @@ class GameComputer:
             return {"ok":True}
         return blocked
 
+    def target_tab(self,point):
+        raw=(self.keep_cells or {}).get(point)
+        if raw:
+            item=inventory.classify(raw,self.level)
+            if item.action=="leave":
+                return None
+            known=inventory.tab_kind(item.kind)
+            if known:
+                return known
+        return self.item_tabs.get(point)
+
+    def route_items(self,keys,tab):
+        if (not self.collect_all or self.storage!="deposit" or self.manual or self.stop.is_set()
+                or time.monotonic()>=self.next_service or not isinstance(keys,list) or not 1<=len(keys)<=16
+                or tab not in ("창고","보류",*inventory.SPECIAL_TABS.values())
+                or not all(isinstance(k,str) and self.service_cards.get(k,("",))[0]=="classify" for k in keys)):
+            return {"ok":False}
+        _,frame=self.capture()
+        if frame is None or stash_title(frame)!="stash" or not same_gear(self.gear_reference,frame):
+            return {"ok":False}
+        for k in keys:
+            col,row=self.service_cards[k][1]
+            y,x=334+27*row,636+27*col
+            if not same_bag_item(self.service_image[y-10:y+10,x-10:x+10],frame[y-10:y+10,x-10:x+10]):
+                return {"ok":False}
+        for k in keys:
+            point=self.service_cards[k][1]
+            if tab=="보류":
+                self.unverified_cells.add(point)
+            else:
+                self.item_tabs[point]=tab
+        self.service_cards.clear()
+        self.failures=self.next_service=0
+        log_event("session","gemini_item_routing",tab=tab,count=len(keys))
+        return {"ok":True}
+
     def stash_done(self,cells):
         if self.keep_cells is not None:
             return not any(cells[row,col] for col,row in self.keep_cells)
@@ -1115,16 +1160,30 @@ class GameComputer:
                     x,y=636+27*col,334+27*row
                     return cv2.cvtColor(frame[y-10:y+10,x-10:x+10],cv2.COLOR_BGR2GRAY).std()
                 points=sorted((pt for pt in points if contrast(pt)>6),key=contrast,reverse=True) or points
-            normal=inventory.safe_tab_name(current)
-            if current and current not in self.full_tabs and (normal or not large):
-                for pt in points:
+            if large and self.organize_equipment:
+                for col,row in points:
+                    if any(cells[j:j+3,i:i+2].all() for j in range(max(0,row-2),min(3,row+1))
+                           for i in range(max(0,col-1),min(11,col+1))):
+                        self.item_tabs.setdefault((col,row),"창고")
+            matching=[p for p in points if inventory.accepts(current,self.target_tab(p))]
+            if matching and current not in self.full_tabs:
+                for pt in matching:
                     offer("deposit",pt)
-            for tab in tabs:
-                if (tab[0]!=current and tab[0] not in self.full_tabs and
-                        ((not large and tab[0] in ("화폐","스킬")) or inventory.safe_tab_name(tab[0]))):
-                    offer("stash_tab",tab)
-            if points and not choices and not current and not self.full_tabs:
-                offer("stash_tab",None)
+            else:
+                for pt in points:
+                    kind=self.target_tab(pt)
+                    tab=next((t for t in tabs if t[0] not in self.full_tabs and inventory.accepts(t[0],kind)),None)
+                    if tab:
+                        offer("stash_tab",tab)
+                        break
+                if not choices:
+                    for pt in points:
+                        if self.target_tab(pt) is None:
+                            offer("classify",pt)
+                    if choices:
+                        return [{"text":"종류를 분류할 단계입니다. 아직 보관하지 마세요. 이미지에서 가방 아래 격자의 (열,행)을 보고 동일 종류의 classify ID들만 computer_route_items에 함께 지정하세요. 화폐, 스킬, 지도, 서판, 에센스, 환영, 합성재료, 플라스크는 전용 탭, 장비는 창고입니다. 불확실하면 보류하세요. "+" / ".join(choices)}]
+            if points and not choices and self.notice:
+                self.notice("종류에 맞는 보관함 탭이나 공간을 확인하지 못해 일부 물품은 가방에 남깁니다.")
             if not points or not choices:
                 self.no_stash_space=True
                 self.service_cards.clear()

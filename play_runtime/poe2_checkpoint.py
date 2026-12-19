@@ -52,7 +52,105 @@ def return_to_checkpoint(worker, capture, ready):
     return bool(reply.get("ok") and not reply.get("emergencyStopped"))
 
 
-def recover(call, hwnd, processes):
+def chart_point(frame):
+    point=revive_point(frame)
+    if not point or frame.shape[:2]!=(576,960):
+        return None
+    x,y=point
+    expected=409 if abs(x-480)<8 else 337 if abs(x-551)<8 else None
+    if expected is None:
+        return None
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    for cx in (expected,expected-1,expected+1):
+        bars=(gray[y-7:y+6,cx-8:cx+8]>115).sum(axis=0)
+        if (bars[2:4].max()>=4 and bars[5:7].max()>=9 and bars[9:11].max()>=2 and
+                bars[12:14].max()>=6 and bars[[0,4,8,11,15]].max()<4):
+            return expected,y
+    return None
+
+
+def recap_close(frame):
+    from .panels import close_point,passive_text
+    from .poe2_quest_goal_matcher import normalize_ko_text
+    if frame is None or bot.estimate_hp_mp_ratio_bgr(frame)[0]>.02:
+        return None
+    lines=passive_text(frame[20:134,40:921])
+    titles=[r for r in lines if normalize_ko_text(r["text"]) in
+            ("사망통계","사망정보","사망원인","사망요약","죽음통계","죽음요약","사망분석","deathrecap")]
+    if len(titles)!=1:
+        return None
+    title=titles[0]
+    y=20+round(title["y"]+title["h"]/2)
+    x=40+title["x"]+title["w"]
+    mask=cv2.inRange(frame,(0,0,75),(100,110,255))
+    points=[]
+    for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        u,v,w,h=cv2.boundingRect(contour)
+        pt=u+w//2,v+h//2
+        if 7<=w<=20 and 7<=h<=20 and pt[0]>x and abs(pt[1]-y)<8 and close_point(frame,*pt):
+            points.append(pt)
+    return points[0] if len(points)==1 else None
+
+
+class DeathRecap:
+    def __init__(self,root):
+        self.root=root
+        self.started=self.clicked=None
+        self.before=self.saved=None
+        self.finished=False
+
+    def advance(self,frame,click,now,detail=None):
+        if self.finished:
+            return True
+        if frame is None:
+            return False
+        if self.started is None:
+            self.started=now
+        if self.clicked is None:
+            point=chart_point(frame)
+            if point and click(point,lambda f:chart_point(f)==point):
+                self.before=frame.copy()
+                self.clicked=now
+                log_event("session","death_stats_open",point=point)
+            elif now-self.started>=2 and revive_point(frame):
+                log_event("session","death_stats_unavailable",reason="chart_not_confirmed")
+                self.finished=True
+            return self.finished
+        elapsed=now-self.clicked
+        if elapsed<.65:
+            return False
+        if self.saved is None:
+            delta=cv2.absdiff(frame[35:380],self.before[35:380])
+            changed=(cv2.cvtColor(delta,cv2.COLOR_BGR2GRAY)>35).sum()>14000
+            changed=bool(changed)
+            if not changed and elapsed<2:
+                return False
+            photo=detail() if detail else None
+            if photo is None:
+                photo=frame
+            try:
+                self.root.mkdir(parents=True,exist_ok=True)
+                path=self.root/f"death_stats_{int(self.clicked*1000)}.png"
+                if not cv2.imwrite(str(path),photo) or not path.stat().st_size:
+                    raise OSError("save")
+                self.saved=path
+                log_event("session","death_stats_saved",image=str(path),panelChanged=changed)
+            except (OSError,cv2.error):
+                if elapsed<4:
+                    return False
+                log_event("session","death_stats_unavailable",reason="save_failed")
+                self.finished=True
+                return True
+        if revive_point(frame):
+            self.finished=True
+            return True
+        point=recap_close(frame)
+        if point and click(point,lambda f:recap_close(f)==point):
+            log_event("session","death_stats_closed")
+        return False
+
+
+def recover(call, hwnd, processes,recap=None):
     overlay, worker, agent = processes
     checks = ((bot.OVERLAY_HEARTBEAT_FILE, overlay.pid), (bot.STREAM_STATUS_FILE, os.getpid()),
               (bot.STATUS_FILE, agent.pid))
@@ -95,6 +193,28 @@ def recover(call, hwnd, processes):
         log_event("session", "revive_blocked", reason="worker_status")
         return False
     bot._LAST_CURSOR_XY = status["mouseX"], status["mouseY"]
+    if recap and not recap.finished:
+        def snap(detail=False):
+            shot=call("screenshot",hwnd=hwnd,gemDetail=detail,inlineImage=False)
+            shot["gameHwnd"]=hwnd
+            if not shot.get("ok") or shot.get("emergencyStopped") or not bot.game_window_matches(shot):
+                return None,None
+            return shot,cv2.imread(shot["path"])
+        if not ready():
+            return False
+        shot,frame=snap()
+        def click(point,verify):
+            def guard(name,args):
+                if not ready() or not bot.game_window_matches(shot):
+                    return {"ok":False}
+                if name=="click":
+                    _,current=snap()
+                    if current is None or not verify(current) or not ready():
+                        return {"ok":False}
+                return call(name,**args)
+            return bot.smooth_click(guard,*bot.img_to_screen_xy(*point,shot),native=True).get("ok")
+        if not recap.advance(frame,click,time.time(),lambda:snap(True)[1]):
+            return False
     success = return_to_checkpoint(lambda name, params: call(name, **params), capture, ready)
     log_event("session", "revive_click" if success else "revive_blocked", reason=None if success else reason)
     return success

@@ -1118,6 +1118,7 @@ def test_large_items_are_not_offered_to_currency_or_skills_tabs(tmp_path,monkeyp
     app.gear_reference=f=np.zeros((576,960,3),np.uint8)
     f[320:428,622:730,2]=45
     f[352:370,660:665]=165
+    app.organize_equipment=True
     app.storage="deposit"
     app.collect_all=app.stash_opened=app.cleanup_authorized=True
     app.next_service=app.failures=0
@@ -1176,3 +1177,33 @@ def test_gemini_delegates_equipment_storage_only_in_a_named_private_tab(tmp_path
     app.storage_step.assert_called_once_with("x")
     app.service_cards={"y":("stash_tab",("~price 5",215))}
     assert not app.continue_cleanup()
+
+def test_mixed_tabs_require_matching_selected_tab_before_deposit(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    f=np.zeros((576,960,3),np.uint8)
+    f[320:347,622:676]=130
+    app.gear_reference=f
+    app.collect_all=app.cleanup_authorized=app.stash_opened=True
+    app.storage="deposit"
+    app.keep_cells={(0,0):item(slot="화폐",name="엑잘티드 오브"),(1,0):item(slot="스킬 젬",name="미가공 스킬 젬")}
+    app.next_service=app.failures=0
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("화폐",70))
+    monkeypatch.setattr(c.inventory,"tab_rows",lambda _:[("창고",203),("화폐",70),("스킬",179)])
+    app.service_prompt(f,1,"습지")
+    assert list(app.service_cards.values())==[("deposit",(0,0))]
+    app.capture=lambda:({},f)
+    app.ready=lambda:True
+    app.in_camp=True
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    app.deposit=Mock(return_value={"ok":True,"stored":True})
+    assert not app.storage_action("deposit",f,(1,0))["ok"]
+    app.deposit.assert_not_called()
+    del app.keep_cells[(0,0)]
+    app.service_prompt(f,14,"습지")
+    assert list(app.service_cards.values())==[("stash_tab",("스킬",179))]
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("스킬",179))
+    app.service_prompt(f,27,"습지")
+    assert list(app.service_cards.values())==[("deposit",(1,0))]

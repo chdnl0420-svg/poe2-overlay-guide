@@ -77,6 +77,11 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("computer_farm","반복 사망 대응 전용입니다. 앱이 지정한 이전 사냥터 또는 복귀 지역으로만 이동하세요. 거점 이름 확인 전에는 이동하지 마세요.",
+                {"action":{"type":"STRING","enum":["portal","enter","waypoint","act1","act2","act3","hover","travel","new","close"]},
+                 "x":{"type":"INTEGER"},"y":{"type":"INTEGER"}},["action"]),
+    declaration("computer_route_items","가방에 있는 같은 종류의 classify 대상 ID와 정확한 목적 탭만 지정합니다. 이동은 탭 활성화 확인 후 가능합니다.",
+                {"ids":{"type":"ARRAY","items":{"type":"STRING"}},"tab":{"type":"STRING","enum":["화폐","스킬","지도","서판","환영","에센스","합성재료","플라스크","창고","보류"]}},["ids","tab"]),
     declaration("computer_store_batch","같은 개인 보관함 탭에 옮길 소지품 deposit ID 1~6개만 묶어서 보내세요.",
                 {"ids":{"type":"ARRAY","items":{"type":"STRING"}}},["ids"]),
     declaration("resume_stash","사용자가 보관을 요청하면 안전한 필드 또는 열린 개인 보관함에서 보관을 시작합니다. 남은 장비를 모두 개인 창고에 보관하고 사냥 복귀하는 요청이면 store_equipment를 true로 정해 개인 창고 일괄 보관을 실행합니다. 그 외에는 computer_storage로 직접 선택합니다.",{"store_equipment":{"type":"BOOLEAN"}},[]),
@@ -114,8 +119,14 @@ class Live(threading.Thread):
         self.connected = False
         self.frames = self.sessions = 0
         self.boot_search_until=0.
+        self.instance_key=""
 
     def passive_events(self, events):
+        for event in events:
+            if event.kind=="instance" and isinstance(event.value,dict):
+                self.instance_key=event.value.get("instance_key","")
+            if event.kind=="level" and re.search(r"\[INFO(?: Client \d+)?\]\s*:\s*",event.raw_line):
+                self.computer.level=int(event.value)
         for event in events:
             if not re.search(r"\[INFO(?: Client \d+)?\]\s*:\s*",event.raw_line):
                 continue
@@ -247,7 +258,10 @@ class Live(threading.Thread):
                             app.failures=2
                             log_event("session","bag_check_reconnect" if app.storage=="check_bag" else "stash_reconnect")
                             return
-                        parts = self.computer.inspect(image)
+                        from .farm_travel import prompt as farm_prompt
+                        parts=farm_prompt(app,read(self.root/"continuous_stream_status.json"),time.monotonic())
+                        if not parts:
+                            parts = self.computer.inspect(image)
                         if parts:
                             send({"clientContent": {"turns": [{"role": "user", "parts": parts}], "turnComplete": True}})
                 try:
@@ -271,8 +285,13 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="resume_stash":
+                    if name=="computer_farm":
+                        from .farm_travel import step
+                        result=step(self.computer,args.get("action"),args.get("x"),args.get("y"))
+                    elif name=="resume_stash":
                         result=self.computer.start_stash(args.get("store_equipment",False))
+                    elif name=="computer_route_items":
+                        result=self.computer.route_items(args.get("ids"),args.get("tab"))
                     elif name=="computer_store_batch":
                         result=self.computer.batch_store(args.get("ids"))
                     elif name=="computer_balance":
