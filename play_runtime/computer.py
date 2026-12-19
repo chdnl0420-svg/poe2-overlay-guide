@@ -879,6 +879,12 @@ class GameComputer:
             self.next_service=now+.4
             log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
             return None
+        if (self.storage=="deposit" and self.stash_opened and self.cleanup_authorized and self.failures>=4
+                and self.service_cards and all(action=="deposit" for action,_ in self.service_cards.values())):
+            self.no_stash_space=True
+            self.service_cards.clear()
+            self.failures=0
+            log_event("session","deposit_deferred",reason="no_gemini_decision")
         self.failures += 1
         if self.failures>5:
             reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
@@ -981,7 +987,7 @@ class GameComputer:
                 return None
             cells=bag_mask(frame)
             selected=inventory.selected_tab(frame)
-            if self.stash_done(cells):
+            if self.no_stash_space or self.stash_done(cells):
                 offer("close_stash",None)
             elif not selected and not self.full_tabs and not personal_tab_selected(frame):
                 offer("stash_tab",inventory.next_tab(inventory.tab_rows(frame),self.full_tabs))

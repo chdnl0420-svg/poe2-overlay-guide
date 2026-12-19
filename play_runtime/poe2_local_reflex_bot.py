@@ -3715,6 +3715,7 @@ class ReflexVision:
         if info["usedTabRidge"] and self.map_frame(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
                                                     self.tab_history.shift,now,info["fogMaskRoi"]):
             atlas=self.atlas
+            atlas.measure(now)
             if now>=self.atlas_next:
                 self.atlas_next=now+.8
                 atlas.plan(now,_trace_grid_path)
@@ -4315,6 +4316,9 @@ def main(*, manual_navigation=False) -> None:
                 if action in ("move", "evade_step"):
                     if action == "move":
                         vision.previous_move = img
+                        if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold"):
+                            cx,cy=nav["originImg"]
+                            vision.atlas.command((point[0]-cx,point[1]-cy),sent)
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
                     if action == "move" and nav["goalKind"] not in ("label", "gold"):
                         vision.remember_route(hsv, vision.direction, sent)

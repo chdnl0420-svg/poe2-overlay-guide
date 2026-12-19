@@ -21,6 +21,8 @@ class TabAtlas:
         self.frames=0
         self.anchor=None
         self.revisiting=False
+        self.pending=None
+        self.blocks=[]
 
     def observe(self,mask,origin,shift,now,fog=None):
         self.aligned=False
@@ -56,6 +58,8 @@ class TabAtlas:
             x,y=x+512,y+512
             self.position=tuple(v+512 for v in self.position)
             self.anchor=None
+            self.pending=None
+            self.blocks.clear()
             self.bounds=tuple(v+512 for v in self.bounds)
             self.path=[]
             self.avoid=[]
@@ -81,6 +85,24 @@ class TabAtlas:
         self.aligned=True
         return True
 
+    def command(self,delta,now):
+        if self.aligned and math.hypot(*delta)>=75:
+            self.pending=self.position,delta,now
+
+    def measure(self,now):
+        if not self.pending:
+            return
+        (x,y),(dx,dy),stamp=self.pending
+        if now-stamp<.4:
+            return
+        self.pending=None
+        if now-stamp>2 or not self.aligned or math.dist((x,y),self.position)>3:
+            return
+        length=math.hypot(dx,dy)
+        hit=(round(x+12*dx/length),round(y+12*dy/length))
+        confirmed=any(now<expiry and math.dist(pt,hit)<8 for pt,expiry,_ in self.blocks)
+        self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
+
     def plan(self,now,trace):
         if not self.aligned:
             return
@@ -100,6 +122,10 @@ class TabAtlas:
         cv2.floodFill(outside,None,(0,0),2)
         free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
         free[trail>120]=1
+        self.blocks=[e for e in self.blocks if e[1]>now]
+        for (bx,by),_,confirmed in self.blocks:
+            if confirmed and math.dist(self.position,(bx,by))>9:
+                cv2.circle(free,((bx-l)//4,(by-t)//4),2,0,-1)
         reached=free.copy()
         cv2.floodFill(reached,None,(sx,sy),2)
         start=(sx,sy)
@@ -137,6 +163,9 @@ class TabAtlas:
         img[self.walls[roi]>50]=(215,165,90)
         img[self.fog[roi]>0]=(30,178,235)
         img[self.trail[roi]>0]=(100,177,49)
+        for (x,y),_,confirmed in self.blocks:
+            if confirmed:
+                cv2.circle(img,(x-l,y-t),6,(55,55,235),2)
         if self.path:
             points=np.int32(self.path)-(l,t)
             cv2.polylines(img,[points.astype(np.int32)],False,(244,98,230),2)

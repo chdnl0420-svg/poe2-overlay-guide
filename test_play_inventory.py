@@ -689,3 +689,22 @@ def test_unreadable_items_skip_sales_and_use_safe_storage(tmp_path,monkeypatch):
             break
     assert list(app.service_cards.values())==[("close_vendor",None)]
     assert app.keep_cells is None and app.candidate is None
+
+def test_expired_gemini_deposit_choices_only_allow_verified_close(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),100,np.uint8)
+    app.storage="deposit"
+    app.gear_reference=frame.copy()
+    app.cleanup_authorized=app.stash_opened=app.in_camp=True
+    app.next_service=0
+    app.failures=4
+    app.service_cards={"old":("deposit",(3,1))}
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda f:("창고",203))
+    monkeypatch.setattr(c,"bag_mask",lambda f:np.ones((5,12),bool))
+    monkeypatch.setattr(c.inventory,"stash_space",lambda *args:True)
+    app.service_prompt(frame,33,"습지")
+    assert list(app.service_cards.values())==[("close_stash",None)]
+    assert not app.storage_step("old")["ok"]
+    assert app.no_stash_space

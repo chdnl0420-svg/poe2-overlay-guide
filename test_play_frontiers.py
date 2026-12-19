@@ -658,3 +658,27 @@ def test_atlas_portal_creates_separate_map_and_relocates_on_return():
         assert v.atlas is first and first.frames==2
     finally:
         v.close()
+
+def test_atlas_learns_then_expires_repeated_physical_blocks():
+    from play_runtime.tab_atlas import TabAtlas
+    from play_runtime.poe2_local_reflex_bot import _trace_grid_path
+    import cv2,math
+    a=TabAtlas()
+    frame=np.zeros((140,180),np.uint8)
+    cv2.rectangle(frame,(10,10),(170,130),255,2)
+    assert a.observe(frame,(70,70),None,1)
+    x,y=a.position
+    a.goal=(x+62,y+2)
+    a.best=62
+    a.progress=1
+    for t in (2,4):
+        a.command((150,0),t)
+        a.measure(t+.5)
+    a.plan(5,_trace_grid_path)
+    assert a.path and all(math.dist(p,(x+12,y))>5 for p in a.path)
+    a.plan(100,_trace_grid_path)
+    assert not a.blocks
+    a.command((150,0),101)
+    a.position=(x+9,y)
+    a.measure(102)
+    assert not a.blocks
