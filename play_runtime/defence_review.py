@@ -26,6 +26,33 @@ def panel_x(frame,panel):
     return points[0] if len(points)==1 else None
 
 
+class PendingReview:
+    def __init__(self):
+        self.pending=False
+        self.next_try=0
+        self.attempts=0
+
+    def request(self):
+        if not self.pending:
+            self.pending=True
+            self.attempts=0
+            log_event("session","defence_requested")
+
+    def poll(self,app,now):
+        if not self.pending or now<self.next_try or app.stop.is_set() or app.busy():
+            return None
+        state=read(app.root/"reflex_bot_status.json")
+        if (state.get("mode")!="MOVE" or state.get("detectedMonsters") or state.get("bossPattern")
+                or state.get("lastHpRatio",0)<.85):
+            return None
+        self.next_try=now+30
+        self.attempts+=1
+        result=inspect(app)
+        self.pending=not result and self.attempts<4
+        log_event("session","defence_attempt",attempt=self.attempts,success=bool(result),pending=self.pending)
+        return result
+
+
 def inspect(app):
     state=read(app.root/"reflex_bot_status.json")
     if (app.busy() or app.stop.is_set() or state.get("mode")!="MOVE" or state.get("detectedMonsters")
@@ -74,10 +101,12 @@ def inspect(app):
             if app.ready():
                 break
         for panel in ("character","inventory"):
+            log_event("session","defence_stage",panel=panel,stage="check_field")
             shot,frame=capture()
             if (frame is None or not app.safe_field(frame) or not bot.game_window_matches(shot)
                     or detect_ui_headers(frame).visible_panels):
                 return None
+            log_event("session","defence_stage",panel=panel,stage="opening")
             if not bot.call_worker("game_panel",{"panel":panel}).get("ok"):
                 return None
             try:
@@ -85,6 +114,8 @@ def inspect(app):
                     return None
                 shot,frame=capture()
                 if not panel_x(frame,panel):
+                    if frame is not None:
+                        cv2.imwrite(str(app.root/("defence_unreadable_"+panel+".jpg")),frame)
                     log_event("session","defence_panel_unreadable",panel=panel)
                     return None
                 if panel=="inventory":
@@ -96,7 +127,8 @@ def inspect(app):
                         return None
                 if not app.ready() or not bot.game_window_matches(shot):
                     return None
-                detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False))
+                log_event("session","defence_stage",panel=panel,stage="detail")
+                detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.3)
                 if not detail.get("ok") or not panel_x(capture()[1],panel):
                     return None
                 image=cv2.imread(detail["path"])

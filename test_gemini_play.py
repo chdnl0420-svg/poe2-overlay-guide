@@ -1916,3 +1916,21 @@ def test_defence_rejects_unrelated_panels_and_combat(tmp_path,monkeypatch):
     monkeypatch.setattr(dr,"read",lambda p:dict(mode="COMBAT"))
     assert dr.inspect(app) is None
     app.capture.assert_not_called()
+
+def test_defence_request_waits_for_free_field(tmp_path,monkeypatch):
+    from play_runtime import defence_review as d
+    from unittest.mock import Mock
+    app=Mock(root=tmp_path)
+    app.stop.is_set.return_value=False
+    app.busy.return_value=True
+    monkeypatch.setattr(d,"inspect",Mock(side_effect=[None,("token",[])]))
+    monkeypatch.setattr(d,"log_event",Mock())
+    q=d.PendingReview()
+    q.request()
+    assert q.poll(app,1) is None
+    d.inspect.assert_not_called()
+    app.busy.return_value=False
+    monkeypatch.setattr(d,"read",lambda _:dict(mode="MOVE",lastHpRatio=.9))
+    assert q.poll(app,2) is None and q.poll(app,3) is None
+    assert q.poll(app,35)==("token",[])
+    assert q.poll(app,70) is None and d.inspect.call_count==2

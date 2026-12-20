@@ -159,6 +159,8 @@ class Live(threading.Thread):
         self.applied_id=None
         from .gear_advice import Advice
         self.advice=Advice(root,events)
+        from .defence_review import PendingReview
+        self.defence_review=PendingReview()
         self.boot_search_until=0.
         self.instance_key=""
 
@@ -315,6 +317,15 @@ class Live(threading.Thread):
                         send({"realtimeInput": {"mediaChunks": [{"mimeType": "image/jpeg", "data": image}]}})
                         self.frames += 1
                         app=self.computer
+                        if not waiting and not self.decisions.pending:
+                            capture=self.defence_review.poll(app,time.monotonic())
+                            if capture:
+                                defence_token,photos=capture
+                                self.advice.defence={}
+                                next_inspect=time.monotonic()+30
+                                instruction=f"장화 실측 id={defence_token}. 첫 화면의 화염·냉기·번개 저항과 상한, 둘째 툴팁의 장화 저항을 record_defence로 기록하세요. 확인 불가 시 추측하지 말고 이유를 reply로 설명하세요. search_gear로 장화를 비교하고 recommend_gear로 추천하세요."
+                                send({"clientContent":{"turns":[{"role":"user","parts":[{"text":instruction}]+photos}],"turnComplete":True}})
+                                continue
                         if not waiting and not self.decisions.pending and not app.busy():
                             state=read(self.root/"reflex_bot_status.json")
                             request=state.get("bossRequest")
@@ -386,19 +397,8 @@ class Live(threading.Thread):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
                     if name=="inspect_defence":
-                        from .defence_review import inspect
-                        capture=None
-                        if time.monotonic()>=next_inspect:
-                            next_inspect=time.monotonic()+30
-                            capture=inspect(self.computer)
-                        if capture:
-                            defence_token,photos=capture
-                            self.advice.defence={}
-                            respond(call,{"ok":True,"id":defence_token})
-                            instruction=f"장화 실측 id={defence_token}. 첫 화면에서 현재 저항과 상한, 둘째 툴팁에서 기존 장화의 저항을 확인해 record_defence를 호출하세요. 확인 불가 시 추측하지 말고 reply로 이유를 설명하세요. 이후 search_gear로 장화를 비교하세요."
-                            send({"clientContent":{"turns":[{"role":"user","parts":[{"text":instruction}]+photos}],"turnComplete":True}})
-                            continue
-                        result={"ok":False,"reason":"안전 상태·패널 확인 필요"}
+                        self.defence_review.request()
+                        result={"ok":True,"state":"안전한 시점에 실측 사진을 전송할 예정입니다. 사진을 기다리세요."}
                     elif name=="record_defence":
                         result={"ok":False}
                         if defence_token and args.get("id")==defence_token and time.monotonic()<next_inspect+60:
