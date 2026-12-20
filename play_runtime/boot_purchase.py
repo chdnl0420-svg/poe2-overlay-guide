@@ -239,7 +239,8 @@ class Purchase:
         if self.stage=="town":
             if self.owns_portal and app.storage is None:
                 self.release_portal(app)
-            if not app.busy() and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE":
+            if (not app.storage and not app.inventory_opened and not app.passive_choice
+                    and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE"):
                 app.storage="purchase"
                 _,current=app.capture()
                 if self.resume_seller(current):
@@ -248,6 +249,9 @@ class Purchase:
                     self.prepare_market(app,current)
                     return []
                 app.storage=None
+                if current is not None and merchant_close(current) and in_hideout():
+                    self.attempts+=1
+                    return []
             if self.owns_portal and app.storage in ("town_portal","enter_portal"):
                 _,frame=app.capture()
                 if frame is None:
@@ -276,6 +280,8 @@ class Purchase:
                 self.mark("seller")
         if self.stage=="make_space":
             if app.storage!="purchase":
+                if app.storage is None and app.inventory_opened:
+                    return None
                 if app.busy():
                     return None
                 app.storage="purchase"
@@ -425,9 +431,15 @@ class Purchase:
         def press(panel):
             return app.ready() and bot.game_window_matches(shot) and bot.call_worker("game_panel",dict(panel=panel)).get("ok")
         if self.stage=="make_space" and in_hideout():
+            if panels=={"inventory"} and merchant_visible(frame):
+                if action!="close":
+                    return {"ok":False,"instruction":"상인 창이 열려 있습니다. close만 요청하세요."}
+                target=merchant_close(frame)
+                clicked=guarded_click(app,shot,frame,target,lambda f:merchant_close(f)==target and merchant_visible(f),stable=False)
+                return {"ok":clicked,"instruction":"화면이 바뀐 뒤 소지품이 남으면 close, 두 창이 닫혔으면 stash를 요청하세요."}
             if action=="close" and panels=={"inventory"}:
-                if merchant_visible(frame):
-                    return {"ok":guarded_click(app,shot,frame,merchant_close(frame),merchant_visible,stable=False)}
+                if merchant_close(frame):
+                    return {"ok":False,"reason":"seller_header_unverified"}
                 return {"ok":app.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
             if action=="stash" and not panels:
                 from .poe2_quest_goal_matcher import find_poe2_log_path,read_latest_zone_from_log
@@ -680,8 +692,8 @@ def merchant_visible(frame):
     point=merchant_close(frame)
     if not point:
         return False
-    title=frame[78:114,220:395] if point[0]==475 else frame[28:80,12:312]
-    return compact(words(title)).strip("-")=="상인"
+    titles=(frame[80:112,265:355],frame[80:112,278:342]) if point[0]==475 else (frame[28:80,12:312],)
+    return any(compact(words(title)).strip("-")=="상인" for title in titles)
 
 
 def travel_target(matches):

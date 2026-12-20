@@ -325,3 +325,12 @@ def test_seller_open_with_full_bag_enters_cleanup_not_buy(tmp_path,monkeypatch):
     f[320:374,622:676]=0
     p.resume_seller(f)
     assert p.stage=="seller"
+
+
+def test_trade_title_reads_center_without_decoration(monkeypatch):
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(order,"merchant_close",lambda frame:(475,94))
+    monkeypatch.setattr(order,"words",lambda patch:"상인" if patch.shape[1]==90 else "7 - 상인")
+    assert order.merchant_visible(f)
+    monkeypatch.setattr(order,"words",lambda patch:"상인 보관함")
+    assert not order.merchant_visible(f)
