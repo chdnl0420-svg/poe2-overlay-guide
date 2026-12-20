@@ -707,7 +707,7 @@ def test_expired_gemini_deposit_choices_only_allow_verified_close(tmp_path,monke
     app.service_prompt(frame,33,"습지")
     assert list(app.service_cards.values())==[("close_stash",None)]
     assert not app.storage_step("old")["ok"]
-    assert app.no_stash_space
+    assert app.deposit_deferred and not app.no_stash_space
 
 def test_unanswered_startup_inspection_releases_movement_without_input(tmp_path,monkeypatch):
     import ui_header_detector as ui
@@ -1207,3 +1207,43 @@ def test_mixed_tabs_require_matching_selected_tab_before_deposit(tmp_path,monkey
     monkeypatch.setattr(c.inventory,"selected_tab",lambda _:("스킬",179))
     app.service_prompt(f,27,"습지")
     assert list(app.service_cards.values())==[("deposit",(1,0))]
+
+
+def test_collect_all_timeout_reissues_fresh_choices_once(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    from unittest.mock import Mock
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.full((576,960,3),100,np.uint8)
+    app.storage="deposit"
+    app.gear_reference=frame.copy()
+    app.collect_all=app.stash_opened=app.cleanup_authorized=True
+    app.next_service=0
+    app.service_cards={"old":("deposit",(3,1))}
+    app.failures=4
+    monkeypatch.setattr(c,"log_event",Mock())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c.inventory,"selected_tab",lambda f:("창고",203))
+    monkeypatch.setattr(c.inventory,"tab_rows",lambda f:[])
+    monkeypatch.setattr(app,"target_tab",lambda p:"창고")
+    monkeypatch.setattr(c,"bag_mask",lambda f:np.ones((5,12),bool))
+    app.service_prompt(frame,33,"field")
+    assert not app.no_stash_space and "old" not in app.service_cards
+    assert any(a=="deposit" for a,_ in app.service_cards.values())
+    app.failures=4
+    app.service_prompt(frame,90,"field")
+    assert app.deposit_deferred and not app.no_stash_space
+    assert list(app.service_cards.values())==[("close_stash",None)]
+
+def test_resume_only_recovers_interrupted_gem_owner(tmp_path):
+    import json
+    from play_runtime.controller import pending_gem_review
+    log=tmp_path/"session.jsonl"
+    def save(pid,resume):
+        log.write_text(json.dumps(dict(pid=12,event="gem_result",reason="bag_changed"))+chr(10)+
+                       json.dumps(dict(pid=pid,event="end",resume=resume,fault=False))+chr(10))
+    save(12,False)
+    assert not pending_gem_review(log)
+    save(13,True)
+    assert not pending_gem_review(log)
+    save(12,True)
+    assert pending_gem_review(log)

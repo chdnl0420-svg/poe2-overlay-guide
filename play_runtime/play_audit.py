@@ -340,6 +340,16 @@ class PlayAudit:
                     inside=any(cv2.pointPolygonTest(p.area,center,True)>=-h*.038 for p in relevant)
                 elif e["threat"]=="surrounded" and boxes:
                     inside=bool(group)
+                    if group:
+                        hull=cv2.convexHull(np.float32(group))
+                        distance=cv2.pointPolygonTest(hull,center,True)
+                        e["packDistance"]=round(distance,1)
+                        e["packCount"]=len(group)
+                        if distance < -h*.038:
+                            e["position"]="one_sided_pack"
+                            e["clearFrames"]=0
+                            e["after"]=frame.copy()
+                            inside=None
                 else:
                     inside=None
                 if inside is not None:

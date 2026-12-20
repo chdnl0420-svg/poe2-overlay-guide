@@ -209,6 +209,8 @@ class GameComputer:
         self.unverified_cells=set()
         self.item_tabs={}
         self.no_stash_space=False
+        self.deposit_deferred=False
+        self.deposit_retried=False
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
@@ -780,6 +782,8 @@ class GameComputer:
         self.keep_cells=None
         self.cleanup_checked=True
         self.no_stash_space=False
+        self.deposit_deferred=False
+        self.deposit_retried=False
         self.balance_due=True
         self.full_tabs.clear()
         self.unverified_cells.clear()
@@ -877,6 +881,8 @@ class GameComputer:
         self.reviewed.clear()
         self.read_errors=0
         self.no_stash_space=False
+        self.deposit_deferred=False
+        self.deposit_retried=False
         self.keep_cells=None
         self.service_cards.clear()
         self.reset()
@@ -1092,7 +1098,7 @@ class GameComputer:
                     if selected:
                         self.full_tabs.add(selected[0])
                 return result
-            if (not self.no_stash_space and not self.stash_done(bag_mask(frame))) or not close_point(frame,327,51):
+            if (not self.deposit_deferred and not self.no_stash_space and not self.stash_done(bag_mask(frame))) or not close_point(frame,327,51):
                 return blocked
             reply=self.panel_action("close_stash",327,51,frame,shot,panels)
             if reply.get("state")!="sent":
@@ -1180,7 +1186,7 @@ class GameComputer:
     def stash_request(self,frame,cells,selected,offer,choices):
         tabs=inventory.tab_rows(frame)
         current=selected[0] if selected else ("창고" if personal_tab_selected(frame) else "")
-        done=self.no_stash_space or self.stash_done(cells)
+        done=self.deposit_deferred or self.no_stash_space or self.stash_done(cells)
         if done and self.balance_due:
             currency=next((t for t in tabs if t[0]=="화폐"),None)
             if current=="화폐":
@@ -1280,17 +1286,23 @@ class GameComputer:
             log_event("session","sale_skipped",reason="no_gemini_decision",cell=point)
             return None
         if (self.collect_all and self.storage=="deposit" and self.failures>=4 and
-                panels=={"inventory","stash"} and (not self.no_stash_space or self.balance_due)):
+                panels=={"inventory","stash"} and not self.deposit_deferred and (not self.no_stash_space or self.balance_due)):
             if self.balance_due and (self.no_stash_space or self.stash_done(bag_mask(frame))):
                 self.balance_due=False
                 if self.notice:
                     self.notice("화폐 잔액을 검증하지 못해 미확인으로 남겼습니다.")
-            self.no_stash_space=True
+            if (self.service_cards and not self.deposit_retried and not self.no_stash_space
+                    and not self.stash_done(bag_mask(frame))):
+                self.deposit_retried=True
+                log_event("session","deposit_retry",reason="decision_timeout")
+            else:
+                self.deposit_deferred=True
+                log_event("session","deposit_deferred",reason="decision_timeout")
             self.failures=0
             self.service_cards.clear()
         if (not self.collect_all and self.storage=="deposit" and self.stash_opened and self.cleanup_authorized and self.failures>=4
                 and self.service_cards and all(action=="deposit" for action,_ in self.service_cards.values())):
-            self.no_stash_space=True
+            self.deposit_deferred=True
             self.service_cards.clear()
             self.failures=0
             log_event("session","deposit_deferred",reason="no_gemini_decision")
@@ -1393,7 +1405,7 @@ class GameComputer:
             selected=inventory.selected_tab(frame)
             if self.collect_all:
                 return self.stash_request(frame,cells,selected,offer,choices)
-            if self.no_stash_space or self.stash_done(cells):
+            if self.deposit_deferred or self.no_stash_space or self.stash_done(cells):
                 offer("close_stash",None)
             elif not selected and not self.full_tabs and not personal_tab_selected(frame):
                 offer("stash_tab",inventory.next_tab(inventory.tab_rows(frame),self.full_tabs))
@@ -1628,7 +1640,10 @@ class GameComputer:
                         self.closing_stash=None
                         self.close_attempts=0
                 elif not self.manual:
-                    self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
+                    if panels=={"inventory"}:
+                        self.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
+                    else:
+                        self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
             return None
         if self.pending_gem and not self.storage and not self.passive_choice:
             point,reference,deadline=self.pending_gem
@@ -1647,6 +1662,10 @@ class GameComputer:
                         try:
                             result=run(self,point,reference)
                             log_event("session","gem_result",cell=point,**result)
+                            if result.get("reason")=="bag_changed" and not self.manual:
+                                self.inventory_opened=True
+                                self.gear_reference=reference
+                                log_event("session","gem_panel_recheck",cell=point)
                             if self.notice and result.get("reason")=="upgraded":
                                 self.notice(f"{result['skill']} 레벨 {result['before']} → {result['after']}")
                         finally:

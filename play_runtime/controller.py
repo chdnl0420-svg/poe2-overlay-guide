@@ -402,6 +402,21 @@ class FocusRecovery:
         return True
 
 
+def pending_gem_review(log):
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0,stream.seek(0,2)-32768))
+            last=stream.read().splitlines()[-2:]
+        if len(last)!=2:
+            return False
+        gem,end=map(json.loads,last)
+        return (end.get("event")=="end" and end.get("resume") is True and not end.get("fault")
+                and gem.get("event")=="gem_result" and gem.get("reason")=="bag_changed"
+                and gem.get("pid") and gem.get("pid")==end.get("pid"))
+    except (OSError,ValueError):
+        return False
+
+
 class Session(threading.Thread):
     def __init__(self, events, *, resuming=False):
         super().__init__(daemon=True)
@@ -489,6 +504,9 @@ class Session(threading.Thread):
         initialize(ROOT)
         if not self.resuming and self._stale_panel_hold:
             self._clear_stale_panel_hold("manual_start")
+        if self.resuming and not self.live.computer.manual and pending_gem_review(ROOT/"session.jsonl"):
+            self.live.computer.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
+            self._stale_panel_hold=True
         log_event("session", "start", automatic=self.resuming)
         target = game_target()
         if not target and self.resuming:

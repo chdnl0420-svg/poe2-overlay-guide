@@ -1750,3 +1750,16 @@ def test_evidence_when_target_lost_or_escape_interrupted(tmp_path,monkeypatch):
     audit.interrupt()
     assert events[-1][1]["evidence"]=="interrupted"
     assert events[-1][1]["hpDrop"]==.12
+
+def test_escape_audit_separates_dense_side_pack_from_encirclement(tmp_path,monkeypatch):
+    import numpy as np
+    from play_runtime import play_audit
+    monkeypatch.setattr(play_audit,"log_event",lambda *a,**k:None)
+    audit=play_audit.PlayAudit(tmp_path)
+    f=np.zeros((576,960,3),np.uint8)
+    for group,result in [([(526,271),(555,285),(582,265),(600,295),(613,253)],"one_sided_pack"),
+                         ([(440,245),(520,245),(480,330)],"inside")]:
+        audit.escape(f,"Space","surrounded",.9,10)
+        audit.check_escape(f,[],group,[{}],.85,11.2)
+        assert audit.last_escape["evidence"]==result
+    assert audit.counts["escapeInside"]==1 and audit.counts["escapeClear"]==0
