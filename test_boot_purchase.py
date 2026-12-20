@@ -107,3 +107,17 @@ def test_missing_listing_ends_without_spending(tmp_path,monkeypatch):
     assert not p.check(38)["ok"] and p.stage is None
     assert order.read(p.order_file)["stage"]=="unavailable"
     send.assert_not_called()
+
+
+def test_market_requires_verified_title_and_separate_search_controls(monkeypatch):
+    from play_runtime import panels
+    from unittest.mock import Mock
+    monkeypatch.setattr(panels,"close_point",lambda *args:True)
+    frame=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(order,"words",lambda _: "시장")
+    assert order.market_visible(frame)
+    monkeypatch.setattr(order,"words",lambda _: "설정")
+    assert not order.market_visible(frame)
+    assert order.market_control("type",None)==(178,93)
+    assert order.market_control("filter",(826,220)) is None
+    assert order.market_control("travel",None) is None

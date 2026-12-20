@@ -79,7 +79,7 @@ def boot_offers(level,budget,speed,resistance):
 
 TOOLS = [
     declaration("computer_boot_order","승인된 장화 거래 한 건 전용. 매 단계 화면과 가격을 확인하고 주문 토큰을 사용합니다. 다른 물건으로 대체 금지.",
-                {"token":{"type":"STRING"},"action":{"type":"STRING","enum":["lookup","town","market","type","filter","travel","merchant","buy","close","inventory","equip","stash","cancel"]},
+                {"token":{"type":"STRING"},"action":{"type":"STRING","enum":["lookup","town","market","type","filter","submit","travel","merchant","buy","close","inventory","equip","stash","cancel"]},
                  "x":{"type":"INTEGER"},"y":{"type":"INTEGER"}},["token","action"]),
     declaration("inspect_defence","안전할 때 캐릭터 방어 수치와 장착 장화 툴팁을 읽어 장화 교체를 평가합니다.",{},[]),
     declaration("record_defence","방금 촬영한 캐릭터 화면의 상한 전 저항 total, 실제 상한 caps, 장화에 붙은 저항 합계 equipped를 화염 냉기 번개 순으로 각각 3개씩 입력하세요. 모르는 값 추정 금지.",
@@ -419,7 +419,7 @@ class Live(threading.Thread):
                     if name=="computer_boot_order":
                         stage=self.order.stage
                         result=self.order.step(self.computer,args.get("token"),args.get("action"),args.get("x"),args.get("y"))
-                        log_event("session","boot_order_step",stage=stage,action=args.get("action"),result=result)
+                        log_event("session","boot_order_step",stage=stage,action=args.get("action"),result=result,x=args.get("x"),y=args.get("y"))
                         if stage=="equipped" and result.get("stage")=="storage_pending":
                             self.defence_review.request()
                     elif self.order.stage and name not in ("game_status","reply","computer_storage","computer_store_batch"):

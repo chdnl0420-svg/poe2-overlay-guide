@@ -791,6 +791,8 @@ public static class AgComputerUseNative
 
     public static bool MarketText(string text, long hwnd, uint pid, string dir)
     {
+        if (!CanMove(hwnd, pid, dir) || !PressKeys("Ctrl+A", 15, hwnd, pid, dir)) return false;
+        if (!PressKeys("Backspace", 15, hwnd, pid, dir)) return false;
         foreach (char value in text)
         {
             if (!CanMove(hwnd, pid, dir)) return false;

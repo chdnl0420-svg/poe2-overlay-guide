@@ -124,6 +124,7 @@ class Purchase:
         self.token=None
         self.next_prompt=0
         self.attempts=0
+        self.typed=False
         self.order_file=root/"boot_order.json"
 
     def authorize(self,message):
@@ -144,6 +145,7 @@ class Purchase:
         self.token=uuid.uuid4().hex[:12]
         self.expires=time.time()+600
         self.next_prompt=self.attempts=0
+        self.typed=False
         self.mark("lookup")
         return True
 
@@ -180,6 +182,13 @@ class Purchase:
         if self.stage=="lookup" and app.busy():
             return None
         if self.stage=="town":
+            if not app.busy() and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE":
+                app.storage="purchase"
+                _,current=app.capture()
+                if market_visible(current):
+                    self.mark("search")
+                    return []
+                app.storage=None
             if app.storage in ("town_portal","enter_portal"):
                 _,frame=app.capture()
                 if frame is None or not safe_zone(frame):
@@ -211,7 +220,8 @@ class Purchase:
         info={"lookup":"lookup으로 재고를 먼저 확인하세요.",
               "town":"town으로 안전한 마을 이동을 시작하세요.",
               "market":"market으로 게임 거래소를 여세요.",
-              "search":"검색 입력란에 type, 검색·즉시구입 필터는 filter, 정확히 일치하는 매물의 은신처 이동 버튼은 travel. 버튼 중심을 960×576 좌표로 입력하세요.",
+              "search":("type 한 번만 호출하세요. 좌표 불필요. 결과를 기다리세요." if not self.typed else
+                        "자동완성 항목은 filter(x,y), 검색하기는 submit, 일치하는 매물의 이동 버튼만 travel(x,y). 좌표는 960×576 기준. 실패 시 진행하지 말고 화면을 다시 확인하세요."),
               "seller":"판매자 은신처에서 판매 상인 이름이 보이면 merchant, 상인과 소지품이 열리면 지정된 장화 중심으로 buy.",
               "bought":"상점 상단 X를 close로 닫고 소지품만 열려 있으면 equip. 빈 화면이면 inventory로 열기.",
               "equipped":"보관함 접근을 위해 close로 소지품을 닫고 stash로 기존 신발을 개인 보관함에 보관하세요."}
@@ -227,6 +237,10 @@ class Purchase:
             app.block_storage("장화 거래 확인 필요 · "+reason)
         else:
             if app.storage=="purchase":
+                if self.stage=="search" and app.ready():
+                    shot,frame=app.capture()
+                    if market_visible(frame):
+                        guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)
                 app.storage=None
             self.mark("cancelled")
         self.stage=None
@@ -245,6 +259,16 @@ class Purchase:
                 from .poe2_quest_goal_matcher import find_poe2_log_path
                 app.level=latest_player_level(find_poe2_log_path()) or 1
             result=self.check(app.level)
+            if result.get("ok") and not app.busy():
+                state=read(app.root/"reflex_bot_status.json")
+                if state.get("mode")=="UI_OPEN_SAFE_PAUSE":
+                    app.storage="purchase"
+                    _,frame=app.capture()
+                    if frame is not None and market_visible(frame):
+                        self.mark("search")
+                        result["stage"]="search"
+                    else:
+                        app.storage=None
             if app.notice:
                 app.notice("동일 장화 매물 확인 · 거래 준비" if result["ok"] else "장화 주문 · "+result["reason"])
             return result
@@ -276,26 +300,30 @@ class Purchase:
             return {"ok":bool(ok),"stage":self.stage}
         def press(panel):
             return app.ready() and bot.game_window_matches(shot) and bot.call_worker("game_panel",dict(panel=panel)).get("ok")
+        if self.stage=="search":
+            point=market_control(action,point)
         if self.stage=="search" and action=="close" and point and market_visible(frame):
             from .panels import close_point
-            if close_point(frame,*point) and guarded_click(app,shot,frame,point,market_visible):
+            if close_point(frame,*point) and guarded_click(app,shot,frame,point,market_visible,stable=False):
+                app.storage=None
                 self.halt(app,"거래소 종료 · 구매 없이 복귀")
                 return {"ok":True}
         if self.stage=="market" and action=="market" and not panels and safe_zone(frame):
             config=CONFIG.read_text(encoding="utf-8-sig",errors="replace")
             if set(re.findall(r"^open_market_panel=(\d+)\s*$",config,re.M))=={"191"}:
                 return sent(press("market"),"search")
-        if self.stage=="search" and action in ("type","filter","travel") and point:
-            if panels or not market_visible(frame):
+        if self.stage=="search" and action in ("type","filter","travel","submit") and point:
+            if not market_visible(frame):
                 return {"ok":False,"reason":"market_not_visible"}
-            if action=="travel" and not listing_visible(frame,self.item,point):
+            if action=="travel" and (not self.typed or not listing_visible(frame,self.item,point)):
                 return {"ok":False,"reason":"listing_changed"}
-            if not guarded_click(app,shot,frame,point,market_visible):
+            if not guarded_click(app,shot,frame,point,market_visible,stable=False):
                 return {"ok":False,"reason":"market_changed"}
             if action=="type":
                 if not app.ready() or not bot.game_window_matches(shot):
                     return {"ok":False}
-                return sent(bot.call_worker("market_text",dict(text=self.match["base"])).get("ok"),"search")
+                self.typed=bool(bot.call_worker("market_text",dict(text=self.item["name"])).get("ok"))
+                return sent(self.typed,"search")
             return sent(True,"seller" if action=="travel" else "search")
         if self.stage=="seller" and action=="merchant" and point and not panels and in_hideout():
             return sent(guarded_click(app,shot,frame,point,lambda f:merchant_label(f,point)),"seller")
@@ -424,8 +452,26 @@ def words(patch):
 
 
 def market_visible(frame):
-    title=compact(words(frame[25:130,12:950]))
-    return any(name in title for name in ("거래소","거래시장","상품검색","아이템검색"))
+    from .panels import close_point
+    if frame is None or frame.shape[:2]!=(576,960) or not close_point(frame,327,51):
+        return False
+    return compact(words(frame[38:63,90:253])) in ("시장","거래소","거래시장","상품검색","아이템검색")
+
+
+def market_control(action,point):
+    if action=="type":
+        return (178,93)
+    if action=="submit":
+        return (175,443)
+    if action=="close":
+        return (327,51)
+    if point:
+        x,y=point
+        if action=="filter" and 12<=x<=334 and 70<=y<=458:
+            return point
+        if action=="travel" and 790<x<940 and 65<y<500:
+            return point
+    return None
 
 
 def merchant_label(frame,point):
@@ -439,10 +485,10 @@ def merchant_visible(frame):
 
 def listing_visible(frame,item,point):
     y=point[1]
-    return compact(item["name"]) in compact(words(frame[max(35,y-100):y+100,10:940]))
+    return compact(item["name"]) in compact(words(frame[max(35,y-150):y,490:800]))
 
 
-def guarded_click(app,shot,frame,point,verify):
+def guarded_click(app,shot,frame,point,verify,stable=True):
     from .computer import same_label
     x,y=point
     if not verify(frame):
@@ -452,7 +498,7 @@ def guarded_click(app,shot,frame,point,verify):
             return {"ok":False}
         if action=="click":
             fresh=app.capture()[1]
-            if fresh is None or not verify(fresh) or not same_label(frame,fresh,(x-6,y-5,12,10)):
+            if fresh is None or not verify(fresh) or (stable and not same_label(frame,fresh,(x-6,y-5,12,10))):
                 return {"ok":False}
         return bot.call_worker(action,args)
     return bool(bot.smooth_click(guard,*bot.img_to_screen_xy(x,y,shot),native=True).get("ok"))
