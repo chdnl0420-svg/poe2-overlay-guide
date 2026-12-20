@@ -131,14 +131,6 @@ class TabAtlas:
         if self.blocks[-1][2]:
             log_event("audit","blocked_heading",origin=(x,y),delta=(mx,my),
                       forward=round(forward,2),goal=self.goal)
-            self.replan()
-            if self.goal and math.isfinite(self.best):
-                self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
-                                       if stamp>self.progress and now-stamp<=120]
-                self.failed_crossings.append(((x,y),now))
-                nearby=[stamp for pt,stamp in self.failed_crossings if math.dist(pt,(x,y))<=24]
-                if len(nearby)>=4 and now-nearby[0]>=20:
-                    self.set_destination(None,now,"blocked_crossing")
 
     def record_obstruction(self,origin,delta,now):
         x,y=origin
@@ -149,6 +141,16 @@ class TabAtlas:
         hit=(round(x+12*dx/length),round(y+12*dy/length))
         confirmed=any(now<expiry and math.dist(pt,hit)<8 for pt,expiry,_ in self.blocks)
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
+
+        if confirmed:
+            self.replan()
+            if self.goal and math.isfinite(self.best):
+                self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
+                                       if stamp>self.progress and now-stamp<=120]
+                self.failed_crossings.append(((x,y),now))
+                nearby=[stamp for pt,stamp in self.failed_crossings if math.dist(pt,(x,y))<=24]
+                if len(nearby)>=4 and now-nearby[0]>=20:
+                    self.set_destination(None,now,"blocked_crossing")
 
     def select_review(self,answer,valid,l,t,now):
         req=self.review

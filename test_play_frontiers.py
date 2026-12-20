@@ -1064,3 +1064,18 @@ def test_repeated_failed_crossings_retire_only_stalled_local_branch(monkeypatch)
         atlas.command((150,0),n)
         atlas.measure(n+.5)
     assert not atlas.goal and atlas.failed_branches
+
+def test_route_obstruction_and_failed_moves_share_progress_history(monkeypatch):
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    atlas.position=(100,100)
+    atlas.aligned=True
+    atlas.set_destination((300,100),0,"frontier")
+    atlas.best=200
+    for t in (1,3,10,17):
+        atlas.record_obstruction(atlas.position,(10,0),t)
+    assert atlas.goal and len(atlas.failed_crossings)==3
+    atlas.command((100,0),25)
+    atlas.measure(25.5)
+    assert atlas.goal is None and atlas.failed_branches
