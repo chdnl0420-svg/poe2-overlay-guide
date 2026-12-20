@@ -1092,3 +1092,17 @@ def test_frontier_cost_measures_walkable_distance_around_wall():
     assert not free[2,10]
     free[-1,10]=0
     assert np.isinf(walking_distance(free,(7,2),targets)[2,12])
+
+def test_repeated_failed_route_survives_expiry_of_temporary_obstacle(monkeypatch):
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**kw:None)
+    atlas=tab_atlas.TabAtlas()
+    atlas.position=(100,100)
+    atlas.set_destination((114,100),0,"frontier")
+    atlas.best=16
+    for stamp in (1,63,125,187):
+        atlas.record_obstruction(atlas.position,(14,0),stamp)
+        atlas.record_obstruction(atlas.position,(14,0),stamp+1)
+        if stamp<187:
+            assert atlas.goal
+    assert atlas.goal is None and atlas.failed_branches

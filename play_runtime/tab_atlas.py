@@ -167,7 +167,7 @@ class TabAtlas:
             self.replan()
             if self.goal and math.isfinite(self.best):
                 self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
-                                       if stamp>self.progress and now-stamp<=120]
+                                       if stamp>self.progress]
                 self.failed_crossings.append(((x,y),now))
                 nearby=[stamp for pt,stamp in self.failed_crossings if math.dist(pt,(x,y))<=24]
                 if len(nearby)>=4 and now-nearby[0]>=20:

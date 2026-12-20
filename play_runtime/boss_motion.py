@@ -40,6 +40,20 @@ class MotionMemory:
         self.path=root/"boss_motion.json"
         self.rows=read(self.path).get("samples",[])
 
+    def identity(self,zone,name,title):
+        packed=np.packbits(title>0).tobytes().hex()
+        candidates={row["key"][2] for row in self.rows
+                    if len(row["key"])==3 and row["key"][:2]==[zone,name]}
+        matches=[]
+        for candidate in candidates:
+            if len(candidate)!=len(packed):
+                continue
+            old=np.unpackbits(np.frombuffer(bytes.fromhex(candidate),np.uint8))[:title.size]
+            mask=title.ravel()>0
+            if 2*(old & mask).sum()>=.90*(old.sum()+mask.sum())>0:
+                matches.append(candidate)
+        return zone,name,matches[0] if len(matches)==1 else packed
+
     def matches(self,key,vector,distance):
         for row in self.rows:
             if (row["key"]==list(key) and abs(row["distance"]-distance)<max(30,distance*.3)
@@ -150,7 +164,7 @@ class BossMotion:
             analysis.boxes.insert(0,boss)
         elif now>=self.next_request:
             self.template=None
-        key=(zone,self.name)
+        key=self.memory.identity(zone,self.name,self.title)
         distance=math.dist(point,(480,271))
         own_effect=any(r["x"]<=x<=r["x"]+r["w"] and r["y"]<=y<=r["y"]+r["h"]
                        for r in getattr(analysis,"effects",[]))

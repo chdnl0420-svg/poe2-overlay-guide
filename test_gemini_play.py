@@ -1836,3 +1836,39 @@ def test_death_transition_is_not_saved_as_recap(tmp_path,monkeypatch):
     monkeypatch.setattr(cp,"revive_point",lambda f,**kwargs:(480,430))
     assert not r.advance(frame,None,2)
     assert r.saved is None and r.clicked is None
+
+def test_boss_memory_does_not_share_gemini_name_collisions(tmp_path):
+    import numpy as np
+    from play_runtime.boss_motion import MotionMemory
+    m=MotionMemory(tmp_path)
+    a=np.zeros((11,352),np.uint8)
+    a[:,140:155]=255
+    v=np.eye(1,64,4)[0]
+    key=m.identity("zone","same",a)
+    for t in (1,5):
+        m.record(key,v,110,t)
+    noisy=a.copy()
+    noisy[0,150]=0
+    m=MotionMemory(tmp_path)
+    assert m.predict(m.identity("zone","same",noisy),v,110)
+    assert not m.predict(m.identity("zone","same",np.roll(a,60,axis=1)),v,110)
+    assert not m.predict(m.identity("zone","different",a),v,110)
+
+def test_advice_timeout_allows_one_fresh_gemini_review(tmp_path,monkeypatch):
+    import queue,json
+    from unittest.mock import Mock
+    from play_runtime import gear_advice as g
+    (tmp_path/"user_state.json").write_text(json.dumps(dict(equipped_items={"gloves":{"name":"item"}})))
+    a=g.Advice(tmp_path/"play",queue.Queue())
+    prompt=Mock()
+    monkeypatch.setattr(g,"log_event",Mock())
+    monkeypatch.setattr(g,"offers",Mock(side_effect=TimeoutError))
+    a.check(38,2,prompt)
+    for n in (1,2):
+        assert a.search("gloves")["ok"]
+        a.thread.join()
+        a.check(38,2,prompt)
+        assert prompt.call_count==n
+        a.next_search=0
+        a.check(38,2,prompt)
+        assert prompt.call_count==2
