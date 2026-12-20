@@ -25,8 +25,19 @@ def town_marker(frame):
     return points[0] if len(points)==1 else None
 
 
-def destination_visible(frame,name,point):
+def destination_visible(frame,name,point,trade=False):
     x,y=point
+    if trade:
+        for offset in (20,19,21):
+            area=frame[y+offset:y+offset+32,max(0,x-129):x+129]
+            if area.size==0:
+                continue
+            for channel,threshold in ((1,95),(2,110)):
+                binary=cv2.threshold(area[:,:,channel],threshold,255,cv2.THRESH_BINARY_INV)[1]
+                rows=passive_text(cv2.cvtColor(binary,cv2.COLOR_GRAY2BGR))
+                if any(normalize_ko_text(row["text"])==normalize_ko_text(name) for row in rows):
+                    return True
+        return False
     lines=passive_text(frame[max(20,y-210):y+66,max(0,x-200):x+200])
     return any(normalize_ko_text(r["text"])==normalize_ko_text(name) for r in lines)
 
@@ -149,7 +160,7 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.33):
             return denied
         _,v=app.capture()
-        ok=map_open(v) and destination_visible(v,target,(x,y))
+        ok=map_open(v) and destination_visible(v,target,(x,y),trade=bool(trade_target))
         app.farm_hover=(target,(x,y),time.monotonic()) if ok else None
         if trade_target:
             if v is not None:
@@ -160,7 +171,7 @@ def step(app,action,x=None,y=None,*,trade_target=None):
     elif action=="travel" and app.farm_hover and app.farm_hover[0]==target and time.monotonic()-app.farm_hover[2]<20:
         point=app.farm_hover[1]
         ctrl=bool(info.get("instanceResetNeeded"))
-        verify=lambda v:map_open(v) and destination_visible(v,target,point)
+        verify=lambda v:map_open(v) and destination_visible(v,target,point,trade=bool(trade_target))
     else:
         return denied
     if not verify(f) or not valid():

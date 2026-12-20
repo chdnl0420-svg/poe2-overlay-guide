@@ -290,3 +290,12 @@ def test_trade_marker_detects_square_only_and_rejects_ambiguity():
     assert np.linalg.norm(np.array(t.town_marker(f))-(382,155))<3
     cv2.rectangle(f,(470,243),(494,267),(255,255,255),2)
     assert t.town_marker(f) is None
+
+
+def test_trade_tooltip_normalized_title_never_accepts_different_town(monkeypatch):
+    from play_runtime import farm_travel as t
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(t,"passive_text",lambda p:[{"text":"테스트 마을"}] if p.mean()>200 else [])
+    assert t.destination_visible(f,"테스트 마을",(410,230),trade=True)
+    assert not t.destination_visible(f,"다른 마을",(410,230),trade=True)
+    assert not t.destination_visible(f,"테스트 마을",(410,230))
