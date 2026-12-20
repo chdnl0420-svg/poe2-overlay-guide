@@ -3503,7 +3503,10 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native)
         if isinstance(result, dict):
             return result
-        return guarded_worker("press_key", {"keys": "Space"})
+        skills.reload_keys()
+        if not skills.dodge_key:
+            return {"ok":False,"error":"DODGE_UNBOUND"}
+        return guarded_worker("press_key", {"keys":skills.dodge_key,"dodge":True})
     return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=random.randint(24, 62), settle_fn=settle, native=native)
 
 
@@ -4451,6 +4454,10 @@ def main(*, manual_navigation=False) -> None:
             elif not boxes and not perception.danger and now < loot_wait:
                 move_due = False
             skills.scan(img, now)
+            skills.load_dodge(BASE_DIR/"dodge_profile.json",now)
+            dodge_ready=skills.dodge_ready(now,last_dodge)
+            stats.update(dodgeKey=skills.dodge_key,dodgeMode=skills.dodge_mode,
+                         dodgeInterval=skills.dodge_interval,dodgeReady=dodge_ready)
             if volley.active and not boxes:
                 volley.release("target_lost")
             if (cfg["auto_attack"] and not boxes and perception.danger is None and now-skills.last_secondary >= 12
@@ -4495,7 +4502,7 @@ def main(*, manual_navigation=False) -> None:
             audit.check_escape(img,perception.patterns,group,boxes,hp,now)
             exit_point = escape = None
             if (group and danger is None and cfg["auto_move"] and cfg["auto_attack"]
-                    and not can_trigger_dodge(now,last_dodge) and now-last_escape>=tuning["w_cooldown"]):
+                    and not dodge_ready and now-last_escape>=tuning["w_cooldown"]):
                 escape=pack_retreat(perception,group,skills,now)
             if group and not escape and danger is None and cfg["auto_move"]:
                 exit_point = surrounded_exit(perception, group)
@@ -4518,7 +4525,7 @@ def main(*, manual_navigation=False) -> None:
             if danger is None:
                 evaded_pattern = None
             dodge_point=None
-            if danger is None and cfg["auto_move"] and now<danger_until and can_trigger_dodge(now,last_dodge):
+            if danger is None and cfg["auto_move"] and now<danger_until and dodge_ready:
                 dodge_point=damage_escape(perception)
             if dodge_point:
                 action,point,mode="Space",dodge_point,"EVADE"
@@ -4534,7 +4541,7 @@ def main(*, manual_navigation=False) -> None:
                 if cfg["auto_move"] and not same:
                     candidate = exit_point if danger.kind == "surrounded" else choose_boss_escape(perception)
                     if candidate:
-                        if can_trigger_dodge(now, last_dodge) and math.dist(candidate, (w*0.50, h*0.47)) >= h*0.20:
+                        if dodge_ready and math.dist(candidate, (w*0.50, h*0.47)) >= h*0.20:
                             action, point = "Space", candidate
                         elif step_ready:
                             action, point = "evade_step", candidate
@@ -4546,7 +4553,7 @@ def main(*, manual_navigation=False) -> None:
                 if box["kind"] == "hp_bar":
                     motion_shots = 0
                 dist = math.dist(aim, (w*0.5, h*0.47)) / w
-                if cfg["auto_move"] and can_trigger_dodge(now, last_dodge):
+                if cfg["auto_move"] and dodge_ready:
                     evade = compute_evade_target_xy(perception.hazards, w, h)
                     target = evade[:2] if evade else nav["moveImg"]
                     urgent = drop >= tuning["dodge_hp_drop"] or (not perception.patterns and detect_danger_telegraph_bgr(img))
@@ -4636,7 +4643,7 @@ def main(*, manual_navigation=False) -> None:
                 continue
             if not published or not action:
                 if now-last_sample >= 1 or not published:
-                    reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not can_trigger_dodge(now, last_dodge)
+                    reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not dodge_ready
                               else "no_escape" if danger else "tracking" if box else "moving" if not move_due else "no_path")
                     log_event("agent", "hold", mode=mode, reason=reason, stuck=vision.stuck_count,
                               enemies=len(boxes), surrounding=len(group), hp=round(hp, 3))
@@ -4665,7 +4672,7 @@ def main(*, manual_navigation=False) -> None:
                       key=skill_key, skill=skill, role=role,
                       targets=[[t["trackId"], t["kind"], t.get("barPixels")] for t in boxes],
                       target=box.get("trackId") if box else None, surrounding=len(group),
-                      dodgeReady=can_trigger_dodge(now, last_dodge), threat=danger.kind if danger else "hp_drop" if dodge_point else None,
+                      dodgeReady=dodge_ready,dodgeKey=skills.dodge_key,dodgeMode=skills.dodge_mode, threat=danger.kind if danger else "hp_drop" if dodge_point else None,
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,

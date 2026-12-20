@@ -1963,3 +1963,41 @@ def test_inspection_recovers_only_same_session_bag_hold(tmp_path):
     events[0]["pid"]=2
     path.write_text(chr(10).join(map(json.dumps,events)))
     assert not app.field_bag_hold()
+
+def test_defence_ocr_separates_chaos_from_lightning():
+    from play_runtime.defence_review import resistance_rows
+    rows=[dict(text=f"{n}% (최대 75%)",y=y) for y,n in enumerate([26,32,75,0])]
+    assert resistance_rows(rows[::-1])==([26,32,75],[75]*3)
+    assert resistance_rows(rows[:3]) is None
+
+def test_dodge_changes_on_equipment_observation_not_recommendation(tmp_path):
+    from play_runtime.skill_bar import SkillBar
+    from play_runtime.defence_review import dodge_profile
+    import json
+    config=tmp_path/"keys"
+    config.write_text("[ACTION_KEYS]"+chr(10)+"use_dodge_roll=32")
+    bar=SkillBar(config)
+    bar.reload_keys()
+    assert bar.dodge_key=="Space"
+    assert not bar.dodge_ready(11,10)
+    shadow=dodge_profile(["밤의 방랑자","흐트러진 신발","장화","스킬 부여: 4레벨 그림자걸음","이동 속도 10% 증가"])
+    assert shadow["mode"]=="shadowstep" and shadow["interval"]==5.6
+    path=tmp_path/"dodge_profile.json"
+    path.write_text(json.dumps(shadow))
+    bar.load_dodge(path,12)
+    assert not bar.dodge_ready(15,10)
+    assert bar.dodge_ready(16,10)
+    normal=dodge_profile(["다른 장화","장화","이동 속도 15% 증가","화염 저항 +15%","냉기 저항 +20%"])
+    assert normal["mode"]=="roll"
+    path.write_text(json.dumps(normal))
+    bar.load_dodge(path,20)
+    assert bar.dodge_ready(21,20) and not bar.dodge_ready(20.2,20)
+    assert dodge_profile(["밤의 방랑자","장화"])["mode"]=="unknown"
+    assert dodge_profile(["장화","스킬 부여: 12레벨 점멸"])["mode"]=="unknown"
+
+def test_dodge_key_follows_current_input_scheme():
+    from play_runtime.skill_bar import dodge_binding
+    raw="last_selected_KBM_input_mode=wasd"+chr(10)+"[ACTION_KEYS]"+chr(10)+"use_dodge_roll=32"+chr(10)+"[WASD_ACTION_KEYS]"+chr(10)+"use_dodge_roll=70"
+    assert dodge_binding(raw)=="F"
+    assert dodge_binding(raw.replace("=70","=27")) is None
+    assert dodge_binding(raw.replace("=70","=0")) is None

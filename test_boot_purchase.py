@@ -1,0 +1,109 @@
+import json
+import numpy as np
+from play_runtime import boot_purchase as order
+
+
+def sample():
+    return {"name":"테스트 장화", "exalted":1, "mods":["냉기 저항 +20%","이동 속도 15% 증가"],"requirements":["레벨 33","힘 26"],"evasion":78}
+
+
+def test_offer_must_match_every_condition():
+    old=sample()
+    assert order.matches(old,dict(old,mods=old["mods"][::-1]))
+    for field,value in [("name","다른 장화"),("exalted",2),("evasion",45),("mods",["냉기 저항 +10%"]),("requirements",["레벨 55"])]:
+        assert not order.matches(old,dict(old,**{field:value}))
+
+
+def test_verified_price_and_stats_required_for_purchase():
+    body="테스트 장화 이동 속도 15% 증가 냉기 저항 +20% 회피 78"
+    assert order.tooltip_matches(sample(),body+" 가격 1 엑잘티드 오브",True)
+    assert not order.tooltip_matches(sample(),body+" 가격 11 엑잘티드 오브",True)
+    assert not order.tooltip_matches(sample(),body+" 가격 1 카오스 오브",True)
+    assert not order.tooltip_matches(sample(),body.replace("+20%","+120%"),False)
+
+
+def test_space_must_be_a_contiguous_rectangle():
+    mask=np.ones((5,12),bool)
+    mask[::2,::2]=False
+    assert order.free_slot(mask) is None
+    mask[2:4,5:7]=False
+    assert order.free_slot(mask)==(5,2)
+
+
+def test_only_acknowledged_offer_authorizes_order(tmp_path):
+    p=order.Purchase(tmp_path)
+    assert not p.authorize("다른 장화로 구매해")
+    assert not p.authorize("장화 구매 장착 | 테스트 장화 | 1 | 기존 장화")
+    folder=tmp_path/"gear"
+    folder.mkdir()
+    (folder/"abc.json").write_text(json.dumps(dict(id="abc",slot="boots",offer=sample(),current=dict(name="기존 장화"))))
+    assert p.authorize("장화 구매 장착 | 테스트 장화 | 1 | 기존 장화")
+    assert p.stage=="lookup"
+    assert not p.authorize("장화 구매 장착 | 테스트 장화 | 1 | 기존 장화")
+    p.mark("buy_sent")
+    assert not order.Purchase(tmp_path).authorize("장화 구매 장착 | 테스트 장화 | 1 | 기존 장화")
+
+
+def test_gemini_purchase_swap_and_verified_storage(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    import time,ui_header_detector as ui
+    p=order.Purchase(tmp_path)
+    p.item=sample()
+    p.previous="기존 장화"
+    p.expires=time.time()+60
+    p.token="order"
+    p.stage="seller"
+    before=np.zeros((576,960,3),np.uint8)
+    bought=before.copy()
+    bought[320:374,622:676]=155
+    equipped=bought.copy()
+    equipped[197:240,830:870]=190
+    app=Mock(manual=False,storage="purchase")
+    app.stop.is_set.return_value=app.stop.wait.return_value=False
+    app.ready.return_value=True
+    app.capture.return_value=({},before)
+    monkeypatch.setattr(order,"in_hideout",lambda:True)
+    monkeypatch.setattr(order,"detect_ui_headers",lambda f:SimpleNamespace(visible_panels={"inventory"}))
+    monkeypatch.setattr(order,"merchant_visible",lambda f:f is before)
+    monkeypatch.setattr(order,"stash_title",lambda f:None)
+    monkeypatch.setattr(order,"log_event",Mock())
+    monkeypatch.setattr(order,"hover_match",Mock(return_value=True))
+    monkeypatch.setattr(order,"settle",Mock(side_effect=[bought,equipped]))
+    send=Mock(return_value=True)
+    monkeypatch.setattr(order,"transfer",send)
+    assert not p.step(app,"wrong","buy",200,200)["ok"]
+    assert not p.step(app,p.token,"buy",854,220)["ok"]
+    send.assert_not_called()
+    assert p.step(app,p.token,"buy",200,200)["stage"]=="bought"
+    assert not p.step(app,p.token,"buy",200,200)["ok"]
+    app.capture.return_value=({},bought)
+    assert p.step(app,p.token,"equip")["stage"]=="equipped"
+    assert send.call_count==2
+    assert order.only_boot_changed(before,equipped)
+    equipped[80:125,650:681]=140
+    assert not order.only_boot_changed(before,equipped)
+    p.mark("storage_pending")
+    app.keep_cells={}
+    app.stash_opened=False
+    app.storage="return"
+    assert p.prompt(app,time.monotonic()) is None
+    assert order.read(p.order_file)["stage"]=="stored"
+
+
+def test_missing_listing_ends_without_spending(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    import time
+    p=order.Purchase(tmp_path)
+    p.item=sample()
+    p.previous="기존 장화"
+    p.token="abc"
+    p.stage="lookup"
+    p.expires=time.time()+60
+    monkeypatch.setattr(order,"lookup",lambda *args:None)
+    monkeypatch.setattr(order,"log_event",Mock())
+    send=Mock()
+    monkeypatch.setattr(order.bot,"call_worker",send)
+    assert not p.check(38)["ok"] and p.stage is None
+    assert order.read(p.order_file)["stage"]=="unavailable"
+    send.assert_not_called()

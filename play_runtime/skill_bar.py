@@ -17,6 +17,22 @@ def valid_key(key):
     return key in MOUSE or bool(re.fullmatch(r"(?:Ctrl\+|Shift\+)?(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))", key))
 
 
+def dodge_binding(text):
+    section="WASD_ACTION_KEYS" if "last_selected_KBM_input_mode=wasd" in text else "ACTION_KEYS"
+    active=False
+    for line in text.splitlines():
+        if line.startswith("["):
+            active=line.strip()=="["+section+"]"
+        if active and line.startswith("use_dodge_roll="):
+            code=line.partition("=")[2].strip()
+            if code=="32":
+                return "Space"
+            if code.isdigit() and 65<=int(code)<=90:
+                return chr(int(code))
+            return None
+    return None
+
+
 def bindings(text):
     section = "WASD_ACTION_KEYS" if "last_selected_KBM_input_mode=wasd" in text else "ACTION_KEYS"
     keys = {}
@@ -103,6 +119,10 @@ class SkillBar:
         self.ready = set()
         self.until = {}
         self.stamp = None
+        self.dodge_key=None
+        self.dodge_mode="unknown"
+        self.dodge_interval=2.2
+        self.next_dodge_check=0
         self.last_scan = self.last_secondary = -math.inf
         self.follow_up = 0.
         self.meta = catalog()[1]
@@ -112,13 +132,34 @@ class SkillBar:
             stamp = self.config.stat().st_mtime_ns
             if stamp == self.stamp:
                 return
-            keys = bindings(self.config.read_text(encoding="utf-8-sig", errors="replace"))
+            text=self.config.read_text(encoding="utf-8-sig", errors="replace")
+            keys=bindings(text)
+            self.dodge_key=dodge_binding(text)
         except OSError:
             stamp, keys = None, {}
+            self.dodge_key=None
         self.stamp, self.keys = stamp, keys
         self.ready.clear()
         self.slots.clear()
         self.last_scan = self.last_secondary = -math.inf
+
+    def load_dodge(self,path,now):
+        from .state import read
+        if now<self.next_dodge_check:
+            return
+        self.next_dodge_check=now+1
+        profile=read(path)
+        self.dodge_mode=profile.get("mode","unknown")
+        self.dodge_interval=2.2
+        if self.dodge_mode=="roll":
+            # Input debounce during the roll animation, not a skill cooldown.
+            self.dodge_interval=.7
+        elif self.dodge_mode=="shadowstep":
+            interval=profile.get("interval")
+            self.dodge_interval=interval if isinstance(interval,(float,int)) and 4<=interval<=6 else 6.
+
+    def dodge_ready(self,now,last):
+        return bool(self.dodge_key) and now-last>=self.dodge_interval
 
     def scan(self, image, now, secondary=False):
         if not secondary:

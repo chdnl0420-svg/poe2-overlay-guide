@@ -86,7 +86,7 @@ def compare_resists(mods,stats):
 def resistance_lines(result):
     if not result:
         return []
-    return [f"{name} {result['before'][i]} → {result['after'][i]}%  ·  부족 {result['remaining'][i]}%p"
+    return [f"{name} {min(result['before'][i],result['caps'][i])} → {min(result['after'][i],result['caps'][i])}%  ·  부족 {result['remaining'][i]}%p"
             for i,name in enumerate(ELEMENTS)]+[f"부족분 순개선 {result['net']:+d}%p"]
 
 
@@ -121,7 +121,8 @@ def offers(slot,level,budget,resistance):
               for v in lines(i.get(k))]
         if mods:
             rows.append(dict(name=(i.get("name","")+" "+i["typeLine"]).strip(),exalted=price["amount"],
-                             mods=mods,requirements=lines(i.get("requirements")),properties=lines(i.get("properties"))))
+                             mods=mods,requirements=lines(i.get("requirements")),properties=lines(i.get("properties")),
+                             listing=row.get("id"),evasion=(i.get("extended") or {}).get("ev")))
     return rows
 
 

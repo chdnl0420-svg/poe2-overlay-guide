@@ -297,9 +297,26 @@ class PlayChat(QtWidgets.QWidget):
         self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource,url,pix)
         self.log.append(f'<img width="320" src="{escape(url.toString())}"><br>거래소 옵션 카드 · 조회 당시 매물<br>'
                         f'<a href="gear:{escape(key)}" style="color:#7ddcff">확인 · 이 추천 반복 종료</a>')
+        if row["slot"]=="boots" and current.get("name"):
+            self.log.append(f'<a href="boot:{escape(key)}" style="color:#ffda83">장화 구매 및 장착 · {escape(str(item["exalted"]))}엑잘</a>')
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def confirm_gear(self,url):
+        if url.scheme()=="boot":
+            row=next((r for r in gear_advice.pending(self.root) if r["id"]==url.path() and r["slot"]=="boots"),None)
+            if not row or not self.session or not self.session.live.connected:
+                self.say("진행 도우미","Gemini 연결과 추천 상태를 확인하세요.")
+                return
+            item=row["offer"]
+            previous=row["current"]["name"].split(" / ")[0]
+            price=item["exalted"]
+            body=f"{item['name']} · {price}엑잘\n{previous} 교체 및 개인 보관함 보관\n게임 거래 수수료가 적용될 수 있습니다."
+            answer=QtWidgets.QMessageBox.question(self,"장화 구매 및 교체",body,
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No)
+            if answer==QtWidgets.QMessageBox.StandardButton.Yes:
+                self.send(f"장화 구매 장착 | {item['name']} | {price} | {previous}")
+            return
         if url.scheme()=="gear" and gear_advice.ack(self.root,url.path()):
             self.say("진행 도우미","이 추천을 확인했습니다. 다음 보고에서 제외합니다. 구매는 진행하지 않습니다.")
 
@@ -413,7 +430,11 @@ class PlayChat(QtWidgets.QWidget):
                              f"     회피 {state.get('dodges', 0)}     사망 {state.get('deaths', 0)}"
                              + ("\n"+audit_text(state) if state.get("combatAudit") else ""))
         slots = state.get("skills") or {}
-        self.skills.setText("   ·   ".join(f"{k}  {slot['name']}" for k, slot in slots.items() if slot.get("name")))
+        labels=[f"{k}  {slot['name']}" for k,slot in slots.items() if slot.get("name")]
+        if state.get("dodgeMode"):
+            dodge={"shadowstep":"그림자걸음 장화","roll":"일반 구르기 기준"}.get(state["dodgeMode"],"회피 확인 대기")
+            labels.insert(0,f"{state.get('dodgeKey') or '키 미확인'}  {dodge} · 입력 간격 {state.get('dodgeInterval',0):g}초")
+        self.skills.setText("   ·   ".join(labels))
         self.skills.setVisible(bool(self.skills.text() and state["running"]))
         if active and state["online"]:
             if self.last and self.last != zone:

@@ -772,6 +772,40 @@ public static class AgComputerUseNative
         }
     }
 
+    public static bool TransferBoots(int x, int y, int targetX, int targetY, long hwnd, uint pid, string dir)
+    {
+        if (!BagCursor(x, y, hwnd, pid, dir) || (GetAsyncKeyState(1) & 0x8000) != 0)
+            return false;
+        SendMouseFlag(MOUSEEVENTF_LEFTDOWN);
+        try
+        {
+            Thread.Sleep(40);
+            return MoveCurve(targetX, targetY, 125, hwnd, pid, dir)
+                && BagCursor(targetX, targetY, hwnd, pid, dir);
+        }
+        finally
+        {
+            SendMouseFlag(MOUSEEVENTF_LEFTUP);
+        }
+    }
+
+    public static bool MarketText(string text, long hwnd, uint pid, string dir)
+    {
+        foreach (char value in text)
+        {
+            if (!CanMove(hwnd, pid, dir)) return false;
+            INPUT[] pair = new INPUT[2];
+            for (int i = 0; i < 2; i++)
+            {
+                pair[i].type = INPUT_KEYBOARD;
+                pair[i].U.ki.wScan = value;
+                pair[i].U.ki.dwFlags = KEYEVENTF_UNICODE | (i == 1 ? KEYEVENTF_KEYUP : 0u);
+            }
+            if (SendInput(2, pair, Marshal.SizeOf(typeof(INPUT))) != 2) return false;
+        }
+        return true;
+    }
+
     public static bool Deposit(int x, int y, long hwnd, uint pid, string dir)
     {
         POINT cursor;
@@ -974,13 +1008,16 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('ice_start','ice_keep','ice_step','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
-function Test-SkillBinding([string]$Key) {
-  if ($Key -cin @('1','2','Space')) { return $true }
+$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
+  if (-not $Dodge -and $Key -cin @('1','2','Space')) { return $true }
+  if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
+  if ($Key -ceq 'Space') { $code = 32 } else {
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
   $keyName = $Matches[2]
   $modifier = if ($Matches[1] -eq 'Ctrl') { ' 2' } elseif ($Matches[1] -eq 'Shift') { ' 1' } else { '' }
   $code = if ($keyName.Length -eq 1) { [int][char]$keyName } else { 111 + [int]$keyName.Substring(1) }
+  }
   $file = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini'
   if (-not [IO.File]::Exists($file)) { return $false }
   $lines = [IO.File]::ReadAllLines($file)
@@ -988,6 +1025,10 @@ function Test-SkillBinding([string]$Key) {
   $active = $false
   foreach ($line in $lines) {
     if ($line.StartsWith('[')) { $active = $line -eq $section }
+    if ($Dodge) {
+      if ($active -and $line -eq "use_dodge_roll=$code") { return $true }
+      continue
+    }
     if ($active -and $line -match '^use_bound_skill(?:[1-9]|1[0-3])=(.+)$' -and $Matches[1] -eq "$code$modifier") { return $true }
   }
   return $false
@@ -1091,8 +1132,8 @@ function Handle-Action([string]$action, $p) {
     foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
-    if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys))) { throw 'INVALID_KEY' }
-    if ($action -in 'ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
+    if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) { throw 'INVALID_KEY' }
+    if ($action -in 'transfer_boots','ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -1124,8 +1165,28 @@ function Handle-Action([string]$action, $p) {
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }
     }
+    'market_text' {
+      if ($p.text -cnotmatch '^[가-힣A-Za-z0-9 ]{2,64}$') { throw 'INVALID_BASE_TYPE' }
+      return @{ok=[AgComputerUseNative]::MarketText([string]$p.text,$GameHwnd,$GamePid,$StateDir)}
+    }
+    'transfer_boots' {
+      $col=[int]$p.col
+      $row=[int]$p.row
+      if ($col -lt 0 -or $col -gt 10 -or $row -lt 0 -or $row -gt 3 -or [Math]::Round($height*960/$width) -ne 576) { throw 'INVALID_BAG_CELL' }
+      $bagX=$left+[Math]::Round((636+27*$col)*$width/960)
+      $bagY=$top+[Math]::Round((334+27*$row)*$height/576)
+      if ($p.mode -eq 'equip') {
+        if ($p.x -ne $bagX -or $p.y -ne $bagY) { throw 'INVALID_BOOT_SOURCE' }
+        $tx=$left+[Math]::Round(854*$width/960)
+        $ty=$top+[Math]::Round(220*$height/576)
+      } elseif ($p.mode -eq 'buy' -and $p.x -lt $left+$width*.60 -and $p.y -gt $top+$height*.13 -and $p.y -lt $top+$height*.8) {
+        $tx=$bagX
+        $ty=$bagY
+      } else { throw 'INVALID_BOOT_TRANSFER' }
+      return @{ok=[AgComputerUseNative]::TransferBoots([int]$p.x,[int]$p.y,$tx,$ty,$GameHwnd,$GamePid,$StateDir)}
+    }
     'game_panel' {
-      $keys = @{town_portal='B'; inventory='I'; character='C'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
+      $keys = @{town_portal='B'; market='/'; inventory='I'; character='C'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
       if (-not $keys) { throw 'INVALID_PANEL' }
       $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
       return @{ ok = $ok }

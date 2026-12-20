@@ -14,6 +14,68 @@ from .state import read, log_event
 from ui_header_detector import detect_ui_headers
 
 
+def resistance_rows(rows):
+    pairs=[]
+    for row in sorted(rows,key=lambda r:r["y"]):
+        match=re.fullmatch(r"([+-]?\d+)%\(최대(\d+)%\)",row["text"].replace(" ",""))
+        if match:
+            pairs.append(tuple(map(int,match.groups())))
+    if len(pairs)==4:
+        return [n for n,_ in pairs[:3]],[cap for _,cap in pairs[:3]]
+
+
+def dodge_profile(text):
+    # Base cooldown by level, https://poe2db.tw/us/Shadowstep
+    joined="".join(text).replace(" ","")
+    unknown=dict(mode="unknown",interval=2.2)
+    if "장화" not in text[:5]:
+        return unknown
+    match=re.search(r"(\d+)레벨그림자걸음",joined)
+    if match:
+        level=int(match[1])
+        intervals=(6,5.8,5.8,5.6,5.6,5.4,5.4,5.2,5.2,5,5,4.8,4.8,4.6,4.6,4.4,4.4,4.2,4.2,4)
+        if 1<=level<=len(intervals):
+            return dict(mode="shadowstep",level=level,interval=intervals[level-1])
+    if len(text)<5 or any(k in joined for k in ("그림자걸음","밤의방랑자","스킬부여","점멸","구르기")):
+        return unknown
+    return dict(mode="roll",interval=.7)
+
+
+def refresh_dodge(root):
+    path=root/"defence_inventory.jpg"
+    if not path.is_file():
+        return
+    image=cv2.imread(str(path))
+    if image is None:
+        return
+    h,w=image.shape[:2]
+    rows=passive_text(image[round(h*.031):round(h*.434),round(w*.619):round(w*.858)])
+    profile=dodge_profile([row["text"] for row in sorted(rows,key=lambda r:r["y"])])
+    profile["observed"]=path.stat().st_mtime
+    if bot.write_json_safe(root/"dodge_profile.json",profile):
+        log_event("session","dodge_profile",**profile)
+
+
+def verify_defence(root,args):
+    stats=cv2.imread(str(root/"defence_character.jpg"))
+    inventory=cv2.imread(str(root/"defence_inventory.jpg"))
+    if stats is None or inventory is None:
+        return None
+    h,w=stats.shape[:2]
+    values=resistance_rows(passive_text(stats[h//5:4*h//5,w//4:round(w*.35)]))
+    if not values:
+        return None
+    h,w=inventory.shape[:2]
+    tooltip=passive_text(inventory[round(h*.031):round(h*.434),round(w*.619):round(w*.858)])
+    text=[row["text"] for row in sorted(tooltip,key=lambda r:r["y"])]
+    if len(text)<3 or "장화" not in text[:5]:
+        return None
+    if "저항" in " ".join(text) and not any(args.get("equipped") or []):
+        return None
+    total,caps=values
+    return dict(args,total=total,caps=caps,boots=text[0])
+
+
 def panel_x(frame,panel):
     if frame is None or frame.shape[:2]!=(576,960):
         return None
@@ -186,6 +248,7 @@ def inspect(app,recover=False):
                     break
                 if app.stop.wait(.12):
                     return None
+        refresh_dodge(app.root)
         log_event("session","defence_captured",id=token)
         return token,parts
     finally:
