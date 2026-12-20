@@ -28,7 +28,7 @@ from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, class
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
-from .tab_atlas import TabAtlas, trial_mode
+from .tab_atlas import TabAtlas, trial_mode, instance_key
 from .boss_motion import BossMotion, same_title
 from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
@@ -3779,20 +3779,12 @@ class ReflexVision:
                     self.skipped_frontier,self.skip_until=target,now+15
                     self.frontier,self.confirmed=None,False
                     return point
-            target_heading = _nearest_explore_dir_idx(target[0]-cx,target[1]-cy)
             heading = _nearest_explore_dir_idx(guide[0]-cx,guide[1]-cy)
-            guide_backward = (guide[0]-cx)*(target[0]-cx) + (guide[1]-cy)*(target[1]-cy) <= 0
-            if guide_backward and not self.stuck_count:
-                direct = self.detour(analysis, now, heading=target_heading)
-                if direct:
-                    return direct
             ahead = self.detour(analysis, now, heading=heading)
-            if ahead:
-                if guide_backward and not self.stuck_count and point is not None and (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) > 0:
-                    return point
-                return ahead
-            if point is None or (point[0]-cx)*(target[0]-cx) + (point[1]-cy)*(target[1]-cy) <= 0:
-                return None
+            for step in (ahead,point):
+                if step and (step[0]-cx)*(guide[0]-cx)+(step[1]-cy)*(guide[1]-cy)>0:
+                    return step
+            return None
         if not target and nav.get("zone")=="모래에 휩쓸린 습지" and nav.get("mapScale")==.125:
             heading=self.direction if self.travel_direction is None else self.travel_direction
             seen=[]
@@ -3876,6 +3868,8 @@ class ReflexVision:
         if self.atlas.observe(walls,origin,shift,now,fog):
             self.unmatched_since=None
             return True
+        if self.atlas.relocating and self.atlas.proposal is not None:
+            return False
         if cv2.countNonZero(walls)<120:
             self.unmatched_since=None
             return False
@@ -3933,7 +3927,7 @@ class ReflexVision:
         if paused:
             nav.update(atlasView=None,frontierImg=None,moveImg=None)
             return nav
-        if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning):
+        if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning and not self.atlas.relocating):
             self.atlas_zone=nav["zone"]
             self.atlas_pages.clear()
             self.unmatched_since=None
@@ -4370,6 +4364,7 @@ def main(*, manual_navigation=False) -> None:
                         from .poe2_checkpoint import revive_point
                         if not stats.get("deathFrame") and (cv2.countNonZero(red) > red.size * 0.05
                                                             or revive_point(img,recap=True)):
+                            vision.atlas.arm_retry(stats.get("currentZone"),instance_key(getattr(quest,"log_path",None)),time.time())
                             stats["deaths"] += 1
                             log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
                             if "live" in stream:
@@ -4400,6 +4395,10 @@ def main(*, manual_navigation=False) -> None:
             goal = quest.step(img, now=now)
             zone = goal.get("currentZone", "")
             goal_text = goal.get("goalText", "")
+            if vision.atlas.relocating and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
+                log_event("audit","boss_return_discarded",reason="instance_changed")
+                vision.atlas=TabAtlas()
+                vision.atlas_pages.clear()
             if goal.get("zoneChanged") or stats.get("currentZone") != zone:
                 volley.release("zone_changed")
                 policy.samples.clear()
@@ -4473,6 +4472,10 @@ def main(*, manual_navigation=False) -> None:
                 log_bar_sample(pending_bar, boxes, now)
                 pending_bar = None
             nav = perception.navigation
+            if boss_bar and boss_bar[0]=="boss" and nav.get("atlasPosition") and not vision.navigation_paused:
+                encounter=vision.atlas.encounter
+                key=encounter[1] if encounter else instance_key(getattr(quest,"log_path",None))
+                vision.atlas.note_boss(zone,key,now)
             audit.observe(img,boxes,now,vision.tab_history.shift)
             stats["mapReview"]=vision.atlas.review if nav.get("atlasPosition") else None
             stats["mapMode"]=getattr(vision,"map_mode","local")
@@ -4603,6 +4606,8 @@ def main(*, manual_navigation=False) -> None:
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),
                                                "PAUSED" if vision.navigation_paused else mode,
                                                exploring and not action and not boxes and not danger)
+            stats["bossReturn"]=dict(active=vision.atlas.retrying,relocating=vision.atlas.relocating,
+                                     goal=vision.atlas.goal if vision.atlas.retrying else None)
             if audit.replan_due(now):
                 vision.tab_history.reset()
                 vision.blocked_until.clear()
@@ -4676,6 +4681,7 @@ def main(*, manual_navigation=False) -> None:
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
+                      goalKind=nav["goalKind"],exitLabel=nav.get("matchedGoalText"),bossReturn=vision.atlas.retrying,
                       expectedOrigin=nav["originImg"],observedOrigin=reply.get("observedOrigin"),
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
                       revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,

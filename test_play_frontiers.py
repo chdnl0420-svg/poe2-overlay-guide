@@ -471,7 +471,7 @@ def test_full_shield_needs_long_even_red_tinted_rows_above_dark_ground():
     assert not bot.detect_monsters_bgr(f)
 
 
-def test_explore_point_prefers_open_direct_heading_over_backward_route_loop():
+def test_explore_point_obeys_verified_backward_first_leg():
     from types import SimpleNamespace
     import cv2
     v = bot.ReflexVision()
@@ -480,7 +480,7 @@ def test_explore_point_prefers_open_direct_heading_over_backward_route_loop():
         origin = (480, 271)
         walls = np.zeros((576, 960), np.uint8)
         # Small U-cup right below player that makes 2px-grid frontier_route loop NORTH first,
-        # while the open corridor SOUTH-WEST toward frontier (405, 393) is completely clear on movementGrid.
+        # The coarse movement grid alone would incorrectly prefer a forward click.
         cv2.line(walls, (472, 278), (488, 278), 255, 2)
         cv2.line(walls, (472, 266), (472, 278), 255, 2)
         cv2.line(walls, (488, 266), (488, 278), 255, 2)
@@ -513,7 +513,7 @@ def test_explore_point_prefers_open_direct_heading_over_backward_route_loop():
             boxes=[],
         )
         point = v.explore_point(analysis, 10.0)
-        assert point is not None and point[1] > origin[1], f"should step SOUTH toward frontier, not reverse NORTH: {point}"
+        assert point is not None and point[1] < origin[1], f"must exit the U before turning: {point}"
     finally:
         v.close()
 
@@ -1106,3 +1106,32 @@ def test_repeated_failed_route_survives_expiry_of_temporary_obstacle(monkeypatch
         if stamp<187:
             assert atlas.goal
     assert atlas.goal is None and atlas.failed_branches
+
+
+def test_boss_retry_relocalizes_before_using_old_map(monkeypatch):
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    a=tab_atlas.TabAtlas()
+    wall=np.random.default_rng(1).integers(0,2,(120,180),dtype=np.uint8)*255
+    assert a.observe(wall,(90,60),None,1)
+    a.frames=5
+    a.note_boss("A","instance",2)
+    assert a.arm_retry("A","instance",4)
+    assert not a.observe(wall,(90,60),None,6)
+    assert a.observe(wall,(90,60),None,7)
+    assert a.goal==(1024,1024) and a.retrying
+    a.note_boss("A","instance",9)
+    assert not a.arm_retry("A","other",10)
+
+
+def test_short_unvisited_branch_is_not_excluded_by_nearby_visited_path():
+    from play_runtime.tab_atlas import frontier_candidates
+    reached=np.zeros((30,30),np.uint8)
+    reached[15,2:28]=2
+    reached[12:16,10]=2
+    trail=np.zeros_like(reached)
+    trail[15,2:28]=255
+    fog=np.zeros_like(trail)
+    fog[11,10]=255
+    valid=frontier_candidates(reached,trail,np.full_like(trail,3),np.full_like(trail,12),fog)
+    assert valid[12,10] and not valid[15,10]

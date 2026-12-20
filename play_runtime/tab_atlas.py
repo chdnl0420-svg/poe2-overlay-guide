@@ -35,8 +35,36 @@ def walking_distance(free,start,targets):
     return distance
 
 
+def frontier_candidates(reached,trail,clear,d,fog):
+    # Visited cells are transit space. Only the endpoint needs to be unexplored.
+    unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
+    open_cell=(reached==2)&(trail==0)&(d>6)
+    broad=(unseen>=5)&(clear>1.8)
+    boundary=(cv2.dilate(fog,np.ones((5,5),np.uint8))>10)&(clear>.9)
+    return open_cell & (broad|boundary)
+
+
+def instance_key(path):
+    from log_watcher import PoeLogParser
+    if not path:
+        return None
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0,f.seek(0,2)-1048576))
+            for line in reversed(f.read().splitlines()):
+                if b"Generating level" in line and b"[DEBUG" in line:
+                    match=PoeLogParser.INSTANCE_SEED_PATTERN.search(line.decode("utf8","ignore"))
+                    if match:
+                        return "__".join(match.groups())
+    except OSError:
+        pass
+    return None
+
+
 class TabAtlas:
     def __init__(self):
+        self.encounter=None
+        self.retrying=self.relocating=False
         self.walls=np.zeros((2048,2048),np.uint8)
         self.trail=np.zeros_like(self.walls)
         self.fog=np.zeros_like(self.walls)
@@ -64,13 +92,65 @@ class TabAtlas:
         self.next_review=0
         self.assisted=False
 
+    def note_boss(self,zone,instance,now):
+        if self.aligned and self.frames>=3 and self.position and zone and instance:
+            self.encounter=(zone,instance,now,self.position)
+
+    def arm_retry(self,zone,instance,now):
+        self.relocating=False
+        self.retrying=False
+        if not self.encounter:
+            return False
+        area,key,seen,point=self.encounter
+        self.encounter=None
+        if not instance or (zone,instance)!=(area,key) or not 0<=now-seen<=6:
+            return False
+        self.retry_key=instance
+        self.retry_point=point
+        self.relocating=True
+        self.proposal=None
+        self.aligned=False
+        self.review=self.pending=None
+        self.replan()
+        log_event("audit","boss_return_saved",zone=zone,instance=key,point=point)
+        return True
+
+    def relocalize(self,mask,origin):
+        h,w=mask.shape
+        l,t,r,b=self.bounds
+        l,t=max(0,l-w//2),max(0,t-h//2)
+        field=self.walls[t:b+h//2,l:r+w//2]
+        if field.shape[0]<h or field.shape[1]<w:
+            return None
+        scores=cv2.matchTemplate(field,mask,cv2.TM_CCORR_NORMED)
+        _,peak,_,(u,v)=cv2.minMaxLoc(scores)
+        cv2.circle(scores,(u,v),12,0,-1)
+        if peak<.44 or peak-cv2.minMaxLoc(scores)[1]<.045:
+            self.proposal=None
+            return None
+        pos=l+u+origin[0],t+v+origin[1]
+        previous=self.proposal
+        self.proposal=pos
+        if previous is None or math.dist(pos,previous)>8:
+            return None
+        return pos
+
     def observe(self,mask,origin,shift,now,fog=None):
         self.aligned=False
         h,w=mask.shape
         ox,oy=origin
         if cv2.countNonZero(mask)<120:
             return False
-        if self.position is None:
+        if self.relocating:
+            pos=self.relocalize(mask,origin)
+            if pos is None:
+                return False
+            self.position=pos
+            x,y=pos[0]-ox,pos[1]-oy
+            self.anchor=None
+            self.relocating=False
+            self.set_destination(self.retry_point,now,"boss_return")
+        elif self.position is None:
             x,y=1024-ox,1024-oy
         else:
             dx,dy=shift or (0,0)
@@ -97,6 +177,9 @@ class TabAtlas:
                 setattr(self,key,cv2.copyMakeBorder(getattr(self,key),512,512,512,512,cv2.BORDER_CONSTANT))
             x,y=x+512,y+512
             self.position=tuple(v+512 for v in self.position)
+            if self.encounter:
+                area,key,seen,(ex,ey)=self.encounter
+                self.encounter=(area,key,seen,(ex+512,ey+512))
             self.anchor=None
             self.pending=None
             self.blocks.clear()
@@ -195,6 +278,9 @@ class TabAtlas:
 
     def set_destination(self,goal,now,reason,assisted=False):
         previous=self.goal
+        if self.retrying:
+            log_event("audit","boss_return_result",point=previous,reason=reason)
+        self.retrying=reason=="boss_return"
         if reason=="objective_changed":
             self.failed_branches.clear()
             self.avoid.clear()
@@ -297,7 +383,7 @@ class TabAtlas:
             d=cv2.magnitude(xx-sx,yy-sy)
             clear=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
             unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
-            valid=(reached==2)&(unseen>=5)&(clear>1.8)&(d>6)
+            valid=frontier_candidates(reached,trail,clear,d,grid(self.fog))
             self.avoid=[entry for entry in self.avoid if entry[1]>now]
             for (ax,ay),_ in self.avoid:
                 valid&=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2>12**2

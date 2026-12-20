@@ -146,3 +146,25 @@ def test_danger_does_not_consume_portal_attempts(tmp_path,monkeypatch):
     assert p.prompt(app,10) is None and p.attempts==0
     assert not p.step(app,"order","town")["ok"]
     assert app.storage is None
+
+
+def test_town_handoff_has_one_owner(tmp_path,monkeypatch):
+    import time
+    from unittest.mock import Mock
+    p=order.Purchase(tmp_path)
+    monkeypatch.setattr(order,"log_event",Mock())
+    p.item=sample()
+    p.previous="기존 장화"
+    p.token="test"
+    p.stage="town"
+    p.expires=time.time()+600
+    app=Mock(root=tmp_path,manual=False,storage=None,passive_choice=None)
+    app.stop.is_set.return_value=app.busy.return_value=False
+    monkeypatch.setattr(p,"can_depart",lambda a:True)
+    monkeypatch.setattr(order,"read",lambda _path:{"currentZone":"field"})
+    assert p.step(app,p.token,"town")["ok"]
+    assert app.cleanup_authorized and app.storage=="town_portal"
+    assert p.step(app,p.token,"market")["state"]=="waiting_for_town"
+    assert app.storage=="town_portal"
+    p.halt(app,"cancel")
+    assert app.storage is None and not app.cleanup_authorized
