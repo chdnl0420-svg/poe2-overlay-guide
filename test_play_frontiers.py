@@ -882,3 +882,51 @@ def test_unreachable_requires_independent_observations(monkeypatch):
         a.frames+=1
         a.plan(now,lambda *args:[])
     assert a.goal!=target
+
+def test_service_screen_cannot_mutate_exploration_or_invalidate_destination(monkeypatch):
+    from unittest.mock import Mock
+    from concurrent.futures import Future
+    v=bot.ReflexVision()
+    try:
+        v.atlas_zone="field"
+        old=v.atlas
+        old.goal=(310,305)
+        old.assisted=True
+        old.path=[(300,304),(310,305)]
+        old.pending=((300,304),(90,0),1)
+        image=np.zeros((576,960,3),np.uint8)
+        nav=dict(zone="town",originImg=(480,288),renderInfo=dict(usedTabRidge=False))
+        planner=Mock(return_value=(None,None,None,None,nav))
+        monkeypatch.setattr(bot,"choose_bfs_frontier_direction_from_map_bgr",planner)
+        job=Future()
+        job.set_result(None)
+        v._navigate(image,image,job,job,dict(currentZone="town",zoneChanged=True,navigationPaused=True),10)
+        assert v.atlas is old and old.goal==(310,305) and old.assisted
+        assert not old.pending and not old.path
+        assert planner.call_args.kwargs["tab_history"] is None
+        nav["zone"]="field"
+        v._navigate(image,image,job,job,dict(currentZone="field",zoneChanged=True),30)
+        assert v.atlas is old and old.goal==(310,305)
+        nav["zone"]="next"
+        v._navigate(image,image,job,job,dict(currentZone="next",zoneChanged=True),31)
+        assert v.atlas is not old and v.atlas.goal is None
+    finally:
+        v.close()
+
+def test_committed_route_never_falls_back_to_opposing_direction(monkeypatch):
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        v.atlas.position=(800,800)
+        v.atlas.goal=(880,800)
+        nav=dict(originImg=(480,270),moveImg=(230,270),goalKind="corridor",
+                 atlasPath=[(480,270),(484,270),(488,270),(492,270)],destinationActive=True)
+        a=SimpleNamespace(navigation=nav,hsv=np.zeros((576,960,3),np.uint8),hazards=[],patterns=[],boxes=[])
+        monkeypatch.setattr(bot,"safe_move_point",lambda a,p:False)
+        monkeypatch.setattr(v,"detour",lambda *args,**kwargs:None)
+        assert v.explore_point(a,5) is None
+        assert v.explore_point(a,6) is None
+        assert v.atlas.goal==(880,800) and v.atlas.blocks[-1][2]
+        assert nav["routeBlocked"]
+    finally:
+        v.close()

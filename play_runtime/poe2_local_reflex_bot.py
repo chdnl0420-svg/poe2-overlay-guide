@@ -3578,6 +3578,7 @@ class ReflexVision:
         self.atlas=TabAtlas()
         self.atlas_zone=None
         self.atlas_pages=[]
+        self.navigation_paused=False
         self.unmatched_since=None
         self.atlas_next=0.
         self.atlas_view=None
@@ -3687,7 +3688,10 @@ class ReflexVision:
         if nav["goalKind"] in ("label", "gold") or analysis.patterns:
             return point
         route=nav.get("atlasPath")
-        if route and (not nav.get("frontierImg") or nav.get("revisiting")):
+        if nav.get("destinationActive") and not route:
+            nav["routeBlocked"]=True
+            return None
+        if route and (nav.get("destinationActive") or not nav.get("frontierImg") or nav.get("revisiting")):
             cx,cy=nav["originImg"]
             x,y=route[min(4,len(route)-1)]
             nav["atlasGuidance"]=True
@@ -3714,6 +3718,13 @@ class ReflexVision:
                 nav.update(pathImg=route,goalImg=route[-1])
                 return step
             nav.pop("atlasGuidance",None)
+            if nav.get("destinationActive"):
+                nav["routeBlocked"]=True
+                if now>=self.next_block and not analysis.hazards and not analysis.boxes:
+                    self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now)
+                    self.atlas_next=0.
+                    self.record_block(now,None)
+                return None
         if nav.get("zone")=="모래에 휩쓸린 습지":
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
@@ -3874,14 +3885,32 @@ class ReflexVision:
         if self.wall_buffers is None or self.wall_buffers.shape != shape:
             self.wall_buffers = np.empty(shape, np.uint8)
         walls, _ = extract_tab_minimap_walls_bgr(img[y0:y1, x0:x1], x0, y0, w, h, self.wall_buffers)
+        paused=goal.get("navigationPaused",False)
+        if paused!=self.navigation_paused:
+            self.tab_history.reset()
+            self.atlas_next=0.
+            self.unmatched_since=None
+            for page in [self.atlas]+self.atlas_pages:
+                page.pending=None
+                page.review=None
+                page.failed_frames.clear()
+                page.replan()
+            log_event("audit","navigation_paused" if paused else "navigation_resumed",
+                      zone=self.atlas_zone,goal=self.atlas.goal)
+        returning=self.navigation_paused and not paused
+        self.navigation_paused=paused
         result = choose_bfs_frontier_direction_from_map_bgr(
             img, self.direction, self.blocked_until, now, prefer_escape=self.stuck_count > 0,
             return_debug=True, zone_name=goal.get("currentZone", ""), goal_text=goal.get("goalText", ""),
-            zones=zones_job.result(), hsv=hsv, visited_grid=self.visited_grid, tab_history=self.tab_history,
+            zones=zones_job.result(), hsv=hsv, visited_grid=None if paused else self.visited_grid,
+            tab_history=None if paused else self.tab_history,
             prepared_walls=walls, prepared_fog=fog_job.result(),
         )
         nav = result[4]
-        if self.atlas_zone!=nav["zone"] or goal.get("zoneChanged"):
+        if paused:
+            nav.update(atlasView=None,frontierImg=None,moveImg=None)
+            return nav
+        if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning):
             self.atlas_zone=nav["zone"]
             self.atlas_pages.clear()
             self.unmatched_since=None
@@ -3913,6 +3942,7 @@ class ReflexVision:
                 nav["saveAtlas"]=True
             x,y=atlas.position
             nav["atlasPosition"]=(x,y)
+            nav["destinationActive"]=bool(atlas.goal and atlas.frames>=3)
             nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
             if atlas.path and atlas.frames>=3:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
@@ -3978,6 +4008,8 @@ class ReflexVision:
         self.patterns = patterns
         self.pattern_ts = now
         nav = nav_job.result()
+        if self.navigation_paused:
+            return FrameAnalysis(boxes,hazards,effects,zones,nav,boss,patterns,danger,hsv)
         if self.tab_history.shift:
             self.shift_frontiers(*self.tab_history.shift)
         nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
@@ -4364,6 +4396,7 @@ def main(*, manual_navigation=False) -> None:
                         stats["policyUpdate"]=answer["id"]
             boss_bar=special_bar(img)
             vision.learned=policy.match(zone,boss_bar)
+            goal["navigationPaused"]=bool(stream.get("live",{}).get("guard"))
             perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
             h, w = img.shape[:2]
             hp, mp = estimate_hp_mp_ratio_bgr(img)
@@ -4408,7 +4441,7 @@ def main(*, manual_navigation=False) -> None:
                 candidate = vision.explore_point(perception, now)
                 if candidate != nav["moveImg"]:
                     nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
-            if exploring and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
+            if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
                     alternative = vision.detour(perception, now)
@@ -4519,7 +4552,8 @@ def main(*, manual_navigation=False) -> None:
                 ax, ay = img_to_screen_xy(*aim, shot)
                 screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
             move_point = point if action == "move" else None
-            stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),mode,
+            stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),
+                                               "PAUSED" if vision.navigation_paused else mode,
                                                exploring and not action and not boxes and not danger)
             if audit.replan_due(now):
                 vision.tab_history.reset()

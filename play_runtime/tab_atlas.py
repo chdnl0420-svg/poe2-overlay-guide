@@ -116,7 +116,14 @@ class TabAtlas:
         self.pending=None
         if now-stamp>2 or not self.aligned or math.dist((x,y),self.position)>3:
             return
+        self.record_obstruction((x,y),(dx,dy),now)
+
+    def record_obstruction(self,origin,delta,now):
+        x,y=origin
+        dx,dy=delta
         length=math.hypot(dx,dy)
+        if length<1:
+            return
         hit=(round(x+12*dx/length),round(y+12*dy/length))
         confirmed=any(now<expiry and math.dist(pt,hit)<8 for pt,expiry,_ in self.blocks)
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
