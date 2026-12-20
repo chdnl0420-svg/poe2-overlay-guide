@@ -29,6 +29,7 @@ from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
 from .tab_atlas import TabAtlas, trial_mode
+from .boss_motion import BossMotion, same_title
 from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
 WORKER_FILE = BASE_DIR / "worker.json"
@@ -3202,6 +3203,8 @@ def _current_target_present(before, current, hsv, zones, box, aim):
     if box["kind"] == "hp_bar":
         _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
         return any(b["x"] < x < b["x"]+b["w"] and b["y"] < y < b["y"]+b["h"] for b in hits)
+    if "bossTitle" in box and not same_title(special_bar(current),box["bossTitle"]):
+        return False
     x0, y0 = box["x"], box["y"]
     template = before[y0:y0+box["h"], x0:x0+box["w"]]
     area = current[max(0, y0-12):y0+box["h"]+12, max(0, x0-12):x0+box["w"]+12]
@@ -3247,6 +3250,10 @@ def _verify_escape(analysis, frame, hsv, zones, point, dt):
         observed.extend(charge_cues([dict(near, trackId=threat.track_id)]))
     shift = estimate_background_shift_vec(cv2.extractChannel(analysis.hsv, 2), cv2.extractChannel(hsv, 2))
     current = predict_attacks(observed, analysis.patterns, dt, w, h, shift[:2])
+    if threat.kind=="windup":
+        if not same_title(special_bar(frame),getattr(threat,"title",None)):
+            return False
+        return _escape_clearance(observed+[threat],center,point,h*.038)>0
     if threat.kind == "surrounded":
         group = _surrounding_enemies(boxes, w, h)
         return bool(_pack_exit_score(group, center, point, h) > .08 and
@@ -4256,6 +4263,7 @@ def main(*, manual_navigation=False) -> None:
     dead_streak = 0
     history = deque(maxlen=12)
     policy=BossPolicy(BASE_DIR)
+    motion=BossMotion(BASE_DIR)
     motion_shots = 0
     motion_cooldown = 0.0
     next_move = last_nav = last_dodge = last_escape = loot_wait = danger_until = 0.0
@@ -4276,6 +4284,8 @@ def main(*, manual_navigation=False) -> None:
         nonlocal evaded_pattern, pending_bar, danger_until
         danger_until=0.
         pending_bar = None
+        motion.reset()
+        stats.pop("bossRequest",None)
         volley.release(mode)
         stats.update(iceHeld=False,iceLocked=False)
         audit.interrupt()
@@ -4426,6 +4436,15 @@ def main(*, manual_navigation=False) -> None:
             if (hp>0.03 and drop>=tuning["dodge_hp_drop"]) or (0.03<hp<.59 and perception.boxes):
                 danger_until=now+.65
             stats.update(lastHpRatio=round(hp, 3), lastMpRatio=round(mp, 3), lastBgShiftPx=round(vision.last_shift, 2))
+            if vision.navigation_paused:
+                motion.reset()
+            else:
+                windup=motion.observe(img,boss_bar,zone,now,hp,perception)
+                if windup:
+                    windup.title=motion.title
+                    perception.patterns.append(windup)
+                    perception.danger=windup
+            stats["bossRequest"]=motion.request
             boxes = perception.boxes
             if boxes and cfg["auto_attack"] and "live" in stream:
                 loot_wait = now+1.15
@@ -4486,6 +4505,8 @@ def main(*, manual_navigation=False) -> None:
             if escape:
                 box,aim,_,exit_point=escape
             else:
+                if boxes and "bossTitle" in boxes[0] and volley.active:
+                    volley.release("boss_priority")
                 ordered=sorted(boxes,key=lambda b:b["trackId"]!=volley.target) if volley.active else boxes
                 box, aim = _aim_for_target(ordered, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
             if volley.active and (danger or escape or stream.get("live",{}).get("guard") or
@@ -4724,6 +4745,9 @@ def main(*, manual_navigation=False) -> None:
                     stats["escapeSkills"] += 1
                 elif role not in ("buff", "mark"):
                     stats["attacks"] += 1
+                    if "bossTitle" in box:
+                        motion.shots+=1
+                        log_event("audit","boss_focus",name=motion.name,skill=skill or action,zone=zone)
                     audit.shot(img,box,skill or action,sent)
                     stats["combatAudit"]=audit.summary()
                     if box and box.get("barPixels") is not None:

@@ -14,6 +14,27 @@ import cv2
 import numpy as np
 
 
+def walking_distance(free,start,targets):
+    """Four-neighbour BFS using the same passable cells as route tracing."""
+    distance=np.full(free.shape,np.inf,np.float32)
+    remaining=free.copy()
+    frontier=np.zeros_like(free)
+    frontier[start[1],start[0]]=1
+    kernel=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
+    count=cv2.countNonZero(targets)
+    depth=0
+    while count and cv2.countNonZero(frontier):
+        cells=cv2.findNonZero(frontier)[:,0]
+        x,y=cells.T
+        remaining[y,x]=0
+        distance[y,x]=depth
+        count-=np.count_nonzero(targets[y,x])
+        cv2.dilate(frontier,kernel,dst=frontier)
+        cv2.bitwise_and(frontier,remaining,dst=frontier)
+        depth+=1
+    return distance
+
+
 class TabAtlas:
     def __init__(self):
         self.walls=np.zeros((2048,2048),np.uint8)
@@ -296,7 +317,8 @@ class TabAtlas:
             if not valid.any():
                 return
             edge=cv2.dilate(grid(self.fog),np.ones((9,9),np.uint8))>10
-            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-d*.18
+            cost=walking_distance(free,start,valid.astype(np.uint8))
+            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-cost*.18
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
             for (bx,by),stamp in self.failed_branches:

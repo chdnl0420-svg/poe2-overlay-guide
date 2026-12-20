@@ -13,12 +13,16 @@ def _button():
     return cv2.imread(str(Path(__file__).with_name("checkpoint_button.png")), 0)
 
 
+def death_banner(frame):
+    red=cv2.inRange(frame[384:410,423:539],(0,0,100),(80,80,255))
+    return cv2.countNonZero(red)>50
+
+
 def revive_point(image, *, recap=False):
     if image is None or _button() is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
         return None
     frame = cv2.resize(image,(960,576))
-    red = cv2.inRange(frame[384:410,423:539],(0,0,100),(80,80,255))
-    if not recap and cv2.countNonZero(red)<=50:
+    if not recap and not death_banner(frame):
         return None
     text = _button()[:,26:-26]
     row = cv2.cvtColor(frame[415:445,342:650],cv2.COLOR_BGR2GRAY)
@@ -119,7 +123,7 @@ class DeathRecap:
         if self.started is None:
             self.started=now
         if self.clicked is None:
-            if revive_point(frame,recap=True) and not revive_point(frame):
+            if now-self.started>=.65 and revive_point(frame,recap=True) and not revive_point(frame):
                 for path in sorted((self.root.parent/"screenshots").glob("screen_*.jpg"),reverse=True)[:12]:
                     before=cv2.imread(str(path))
                     if before is None:
@@ -150,6 +154,15 @@ class DeathRecap:
             photo=detail() if detail else None
             if photo is None:
                 photo=frame
+            view=cv2.resize(photo,(960,576))
+            if death_banner(view) or not changed:
+                if now-self.started<4:
+                    self.before=self.clicked=None
+                    log_event("session","death_stats_retry",reason="panel_not_open")
+                    return False
+                log_event("session","death_stats_unavailable",reason="panel_not_open")
+                self.finished=True
+                return True
             try:
                 self.root.mkdir(parents=True,exist_ok=True)
                 path=self.root/f"death_stats_{int(self.clicked*1000)}.png"

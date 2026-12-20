@@ -1079,3 +1079,16 @@ def test_route_obstruction_and_failed_moves_share_progress_history(monkeypatch):
     atlas.command((100,0),25)
     atlas.measure(25.5)
     assert atlas.goal is None and atlas.failed_branches
+
+def test_frontier_cost_measures_walkable_distance_around_wall():
+    from play_runtime.tab_atlas import walking_distance
+    free=np.ones((30,30),np.uint8)
+    free[:-1,10]=0
+    targets=np.zeros_like(free)
+    targets[2,12]=targets[12,7]=1
+    distance=walking_distance(free,(7,2),targets)
+    assert distance[2,12]==59
+    assert distance[12,7]==10
+    assert not free[2,10]
+    free[-1,10]=0
+    assert np.isinf(walking_distance(free,(7,2),targets)[2,12])

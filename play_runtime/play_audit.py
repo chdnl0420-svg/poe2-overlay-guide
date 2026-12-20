@@ -189,7 +189,7 @@ class PlayAudit:
         self.pending[target]=dict(special=hud[0] if hud else None,specialBefore=hud[1] if hud else None,
             specialAfter=None,specialDamage=False,hud=hud,id=self.serial,target=target,skill=skill,targetKind=box["kind"],
             before=bar,after=bar,point=point,sent=now,stable=True,missing=0,samples=0,
-            hit=False,repeats=repeats,tile=self.crop(frame,point))
+            bossFocus="bossTitle" in box, hit=False,repeats=repeats,tile=self.crop(frame,point))
 
     def observe(self,frame,boxes,now,shift):
         current={b["trackId"]:b for b in boxes if not b.get("misses")}
@@ -226,6 +226,10 @@ class PlayAudit:
                 if overlap>=.65 and (s["specialAfter"] is None or hud[1]<s["specialAfter"]):
                     s["specialAfter"]=hud[1]
                     s["hudAfter"]=hud[3]
+                    if s["bossFocus"] and overlap>=.80 and hud[1]<s["specialBefore"]:
+                        s["hit"]=True
+                        s["damageTile"]=self.crop(frame,s["point"])
+                        s["damageWidth"]=None
             box=current.get(target)
             x,y=s["point"]
             if shift is None or math.hypot(*shift)>4 or not (80<x<frame.shape[1]-80 and 100<y<frame.shape[0]-80):
@@ -287,7 +291,7 @@ class PlayAudit:
         s["evidence"]=evidence
         hud=s.pop("hud")
         hud_after=s.pop("hudAfter",None)
-        if s["hit"] and hud_after is not None and s["specialBefore"]-s["specialAfter"]>=3:
+        if s["hit"] and hud_after is not None and s["specialBefore"]-s["specialAfter"]>=(1 if s["bossFocus"] else 3):
             s["specialDamage"]=True
             self.counts[s["special"]+"Damage"]+=1
         self.counts[outcome]+=1

@@ -77,6 +77,8 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("locate_boss","이름과 실제 고유 몬스터 몸통 중심이 모두 선명한 경우에만 960×576 기준 좌표를 반환한다.",
+                {k:{"type":"STRING" if k in ("id","name") else "INTEGER"} for k in ("id","name","x","y")},["id","name","x","y"]),
     declaration("select_map_route","누적 지도의 번호 후보 중 퀘스트 진척에 유리한 통로 하나를 선택합니다.",
                 {"id":{"type":"STRING"},"choice":{"type":"INTEGER"}},["id","choice"]),
     declaration("search_gear","등록 부위 카카오 장비 비교 전용. slot은 등록 키, budget은 엑잘 검색 상한, resistance는 원소 저항 합 하한. 구매 불가.",
@@ -268,6 +270,7 @@ class Live(threading.Thread):
             self.sessions += 1
             sock.settimeout(.15)
             next_message = time.monotonic() + 1
+            boss_request=None
             map_request=None
             next_advice=0
             next_bag_review = 0
@@ -306,6 +309,17 @@ class Live(threading.Thread):
                         app=self.computer
                         if not waiting and not self.decisions.pending and not app.busy():
                             state=read(self.root/"reflex_bot_status.json")
+                            request=state.get("bossRequest")
+                            if (request and request!=boss_request and time.time()<request["expires"]
+                                    and state.get("mode") in ("MOVE","COMBAT","EVADE")):
+                                try:
+                                    frame=(self.root/"boss_reference.jpg").read_bytes()
+                                except OSError:
+                                    continue
+                                boss_request=request
+                                parts=[{"text":f"locate_boss id={request['id']}. 상단 고유 이름과 화면에 살아 있는 보스 몸통 중심을 판독하세요. 플레이어·소환수·시체·체력바 제외. 불분명하면 생략."},
+                                       {"inlineData":{"mimeType":"image/jpeg","data":base64.b64encode(frame).decode("ascii")}}]
+                                send({"clientContent":{"turns":[{"role":"user","parts":parts}],"turnComplete":True}})
                             review=state.get("mapReview")
                             if (review and review!=map_request and state.get("mode")=="MOVE"
                                     and time.time()<review["expires"] and state.get("currentZone")==review["zone"]
@@ -363,7 +377,14 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="select_map_route":
+                    if name=="locate_boss":
+                        from .poe2_local_reflex_bot import write_json_safe
+                        result={"ok":bool(boss_request and args.get("id")==boss_request["id"]
+                                and time.time()<boss_request["expires"]
+                                and all(type(args.get(k)) in (float,int) and 0<args[k]<960 for k in ("x","y"))
+                                and write_json_safe(self.root/"boss_location.json",dict(id=args["id"],
+                                    name=args.get("name"),x=round(args["x"]),y=round(args["y"]))))}
+                    elif name=="select_map_route":
                         from .poe2_local_reflex_bot import write_json_safe
                         index=args.get("choice")
                         result={"ok":bool(map_request and args.get("id")==map_request["id"]

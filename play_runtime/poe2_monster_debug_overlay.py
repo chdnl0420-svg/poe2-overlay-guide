@@ -26,7 +26,7 @@ STOP_OVERLAY_FLAG = BASE_DIR / "debug_overlay_stop.flag"
 WORKER_FILE = BASE_DIR / "worker.json"
 POE2_WINDOW_TITLE = "Path of Exile 2"
 STALE_MAX_AGE_SEC = 1.5
-PATTERN_NAMES = {"surrounded": "근접 포위 탈출", "cone": "부채꼴 공격", "line": "직선 공격", "circle": "원형 장판", "expanding": "확장 장판",
+PATTERN_NAMES = {"windup":"학습된 공격 동작", "surrounded": "근접 포위 탈출", "cone": "부채꼴 공격", "line": "직선 공격", "circle": "원형 장판", "expanding": "확장 장판",
                  "poison": "독 구름", "ground": "바닥 장판", "projectile": "투사체", "charge": "돌진"}
 
 

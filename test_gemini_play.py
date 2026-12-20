@@ -1763,3 +1763,76 @@ def test_escape_audit_separates_dense_side_pack_from_encirclement(tmp_path,monke
         audit.check_escape(f,[],group,[{}],.85,11.2)
         assert audit.last_escape["evidence"]==result
     assert audit.counts["escapeInside"]==1 and audit.counts["escapeClear"]==0
+
+def test_boss_motion_needs_repeated_damage_and_same_boss(tmp_path,monkeypatch):
+    import numpy as np
+    from play_runtime import boss_motion as bm
+    monkeypatch.setattr(bm,"log_event",lambda *a,**k:None)
+    v=np.eye(1,64,4,dtype=np.float32)[0]
+    store=bm.MotionMemory(tmp_path)
+    key=("zone","boss")
+    store.record(key,v,100,1)
+    store.record(key,v,100,1.2)
+    assert not store.predict(key,v,100)
+    store.record(key,v,100,4)
+    assert bm.MotionMemory(tmp_path).predict(key,v,100)
+    assert not store.predict(("zone","other"),v,100)
+    assert not store.predict(("other","boss"),v,100)
+    assert not store.predict(key,v,300)
+    assert not store.predict(key,np.roll(v,1),100)
+
+def test_boss_motion_ignores_static_images_and_checks_reacquisition():
+    import numpy as np
+    from play_runtime.boss_motion import descriptor, locate
+    tile=np.random.default_rng(99).integers(0,255,(64,64),dtype=np.uint8)
+    assert descriptor(tile,tile,tile) is None
+    f=np.zeros((576,960),np.uint8)
+    f[90:154,530:594]=tile
+    assert locate(f,tile)==(562,122)
+    f[200:264,700:764]=tile
+    assert locate(f,tile) is None
+
+def test_motion_replay_learns_without_telegraph_then_warns(tmp_path,monkeypatch):
+    from play_runtime import boss_motion as bm
+    import numpy as np,cv2,json
+    from types import SimpleNamespace
+    monkeypatch.setattr(bm,"log_event",lambda *a,**k:None)
+    engine=bm.BossMotion(tmp_path)
+    title=np.zeros((11,352),np.uint8)
+    title[:,155:175]=255
+    bar=("boss",80,title,None)
+    scene=np.zeros((576,960,3),np.uint8)
+    texture=np.random.default_rng(42).integers(0,255,(64,64,3),dtype=np.uint8)
+    def step(now,offset,hp=.9):
+        a=SimpleNamespace(boxes=[],danger=None,patterns=[],zones=SimpleNamespace(forbidden=np.zeros((576,960),np.uint8)))
+        scene[208:272,578:642]=texture
+        scene[208:238,578:642]=np.roll(texture[:30],offset,axis=1)
+        cue=engine.observe(scene,bar,"zone",now,hp,a)
+        return cue,a
+    step(1,0)
+    (tmp_path/"boss_location.json").write_text(json.dumps(dict(id=engine.request["id"],name="Example",x=610,y=240)))
+    for t in (2,5,8):
+        step(t,0)
+        step(t+.15,0)
+        step(t+.30,2)
+        cue,a=step(t+.45,4)
+        assert a.boxes and a.boxes[0]["trackId"]==-1
+        if t<8:
+            assert cue is None
+            step(t+.60,4,.75)
+    assert cue and cue.kind=="windup"
+    assert cv2.pointPolygonTest(cue.area,(480,271),False)>=0
+    assert len(list(tmp_path.glob("motion_*.jpg")))==2
+
+def test_death_transition_is_not_saved_as_recap(tmp_path,monkeypatch):
+    import numpy as np
+    from play_runtime import poe2_checkpoint as cp
+    monkeypatch.setattr(cp,"log_event",lambda *a,**k:None)
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[390:400,450:510,2]=200
+    r=cp.DeathRecap(tmp_path)
+    r.before=np.full_like(frame,160)
+    r.started=r.clicked=1
+    monkeypatch.setattr(cp,"revive_point",lambda f,**kwargs:(480,430))
+    assert not r.advance(frame,None,2)
+    assert r.saved is None and r.clicked is None
