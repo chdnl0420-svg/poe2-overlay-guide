@@ -165,6 +165,7 @@ class Live(threading.Thread):
         self.computer = GameComputer(root, stop)
         self.computer.notice = lambda text:self.events.put(("notice",text))
         self.connected = False
+        self.connection_issue=None
         self.frames = self.sessions = 0
         self.policy_update=threading.Event()
         self.review_id=None
@@ -254,6 +255,9 @@ class Live(threading.Thread):
                     self.decisions.pending = None
                     self.events.put(("cancel", None))
             failures = 0 if time.monotonic()-start > 15 else min(5, failures+1)
+            if self.connection_issue=="credits_depleted":
+                self.stop.wait(60)
+                continue
             if failures == 3:
                 self.events.put(("notice", "Gemini 연결이 지연돼 재시도하고 있습니다. 저장된 키와 네트워크를 확인하세요."))
             self.stop.wait(min(8, .5 * 2**failures))
@@ -294,8 +298,22 @@ class Live(threading.Thread):
                   "generationConfig": {"responseModalities": ["AUDIO"]}, "outputAudioTranscription": {},
                   "systemInstruction": {"parts": [{"text": instructions}]},
                   "tools": [{"functionDeclarations": TOOLS}]}})
-            if "setupComplete" not in json.loads(sock.recv()):
+            opcode,data=sock.recv_data()
+            if opcode==websocket.ABNF.OPCODE_CLOSE:
+                code=int.from_bytes(data[:2],"big")
+                issue="credits_depleted" if b"prepayment credits are depleted" in data[2:].lower() else "setup_closed"
+                if issue!=self.connection_issue:
+                    log_event("session","gemini_setup_closed",code=code,issue=issue)
+                    if issue=="credits_depleted":
+                        self.events.put(("notice","Gemini API 선불 크레딧 소진. 충전 후 자동 재연결합니다. 구매한 장비는 다시 주문하지 않습니다."))
+                self.connection_issue=issue
                 return
+            if "setupComplete" not in json.loads(data):
+                self.connection_issue="setup_rejected"
+                return
+            if self.connection_issue:
+                log_event("session","gemini_reconnected",previous=self.connection_issue)
+            self.connection_issue=None
             self.connected = True
             self.sessions += 1
             sock.settimeout(.15)

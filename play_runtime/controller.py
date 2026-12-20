@@ -653,6 +653,7 @@ class Session(threading.Thread):
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="streaming" if self.live.connected else "reconnecting",
+                          connectionIssue=self.live.connection_issue,
                           guard=self.live.computer.busy() or rest_hold,
                           sessions=self.live.sessions, frames=self.live.frames),
                 **rest_info,

@@ -1025,6 +1025,7 @@ def test_gemini_can_manage_items_and_passives_but_cannot_steer_the_hunt(tmp_path
     calls=[{"name":"route","id":"r","args":{"direction":"SW"}},
            {"name":"ask_user","id":"q","args":{"topic":"quest","question":"이동할까요?"}},
            {"name":"computer_passive","id":"p","args":{"action":"apply","x":427,"y":500}}]
+    socket.recv_data.side_effect=lambda:(1,socket.recv())
     socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"toolCall":{"functionCalls":calls}},{"goAway":{}})]
     app.session()
     schemas={d["name"]:d for d in live.TOOLS}
@@ -1063,6 +1064,7 @@ def test_only_approved_passive_is_queued_and_waiting_does_not_block_screen_check
             app.messages.put((app.decisions.pending[0],answer))
             yield "{}"
             yield json.dumps({"goAway":{}})
+        socket.recv_data.side_effect=lambda:(1,socket.recv())
         socket.recv.side_effect=receive()
         app.session()
         assert not app.decisions.pending
@@ -1287,6 +1289,7 @@ def test_gemini_does_not_start_an_audio_reply_before_first_drop(tmp_path,monkeyp
     app.frame=lambda:"sample"
     offer=[{"text":"test drop"}]
     app.computer.inspect=Mock(return_value=offer)
+    socket.recv_data.side_effect=lambda:(1,socket.recv())
     socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"goAway":{}})]
     app.session()
     sent=[json.loads(c.args[0]) for c in socket.send.call_args_list]

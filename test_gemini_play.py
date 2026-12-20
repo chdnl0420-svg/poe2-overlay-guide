@@ -213,6 +213,7 @@ def test_live_hunts_without_asking_but_keeps_passive_choices(tmp_path, monkeypat
         {"id": "2", "name": "ask_user", "args": {"topic": "hunt", "question": "사냥할까요?"}},
         {"id": "3", "name": "ask_user", "args": {"topic": "passive", "question": "패시브 선택", "options": ["A", "B"]}},
     ]
+    socket.recv_data.side_effect=lambda:(1,socket.recv())
     socket.recv.side_effect = [json.dumps(m) for m in (
         {"setupComplete": {}}, {"toolCall": {"functionCalls": calls}}, {"goAway": {}})]
     client.session()
@@ -1154,6 +1155,7 @@ def test_live_reconnects_once_when_startup_check_expires(tmp_path,monkeypatch):
     (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
     monkeypatch.setattr(live,"api_key",lambda:"test")
     sock=Mock()
+    sock.recv_data.side_effect=lambda:(1,sock.recv())
     sock.recv.side_effect=['{"setupComplete":{}}','{"goAway":{}}']
     monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:sock)
     monkeypatch.setattr(live,"log_event",Mock())
@@ -2001,3 +2003,24 @@ def test_dodge_key_follows_current_input_scheme():
     assert dodge_binding(raw)=="F"
     assert dodge_binding(raw.replace("=70","=27")) is None
     assert dodge_binding(raw.replace("=70","=0")) is None
+
+
+def test_gemini_credit_close_is_explicit_and_clears_on_reconnect(tmp_path,monkeypatch):
+    import queue,threading
+    from unittest.mock import Mock
+    from play_runtime import live
+    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf8")
+    sock=Mock()
+    sock.recv_data.side_effect=[(8,(1011).to_bytes(2,"big")+b"Your prepayment credits are depleted. Private project info"),
+                                (1,b'{"setupComplete":{}}')]
+    sock.recv.return_value='{"goAway":{}}'
+    monkeypatch.setattr(live,"api_key",lambda:"test")
+    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:sock)
+    monkeypatch.setattr(live,"log_event",Mock())
+    client=live.Live(tmp_path,threading.Event(),queue.Queue())
+    client.frame=lambda:None
+    client.session()
+    assert not client.connected and client.connection_issue=="credits_depleted"
+    assert "Private" not in str(live.log_event.call_args)
+    client.session()
+    assert not client.connection_issue and client.sessions==1
