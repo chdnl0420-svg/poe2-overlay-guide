@@ -47,11 +47,15 @@ def prompt(app,info,now):
     return [{"text":f"{msg}. 목적지는 {target}만 허용됩니다. 새 인스턴스 필요={reset}. computer_farm으로 화면을 확인하고 한 단계씩 실행하세요. 필드에서는 귀환 포털 생성(portal), 마을 포털 입장(enter), 거점 열기(waypoint) 순서입니다. 순간이동 창에서 필요한 장을 선택(act1~act3)한 뒤 파란 거점에 hover로 이름을 확인하고 정확히 일치할 때 travel하세요. 새 인스턴스일 때만 new를 선택하세요. 확인 불가 시 close하세요. 좌표는 960×576입니다."}]
 
 
-def step(app,action,x=None,y=None):
+def step(app,action,x=None,y=None,*,trade_target=None):
     denied={"ok":False,"reason":"travel_unverified"}
     info=read(bot.STREAM_STATUS_FILE)
-    target=info.get("farmDestination")
-    if not target or info.get("resting") or app.manual or app.storage or app.stop.is_set() or app.passive_open:
+    target=trade_target or info.get("farmDestination")
+    if trade_target:
+        if app.storage!="purchase" or action not in ("waypoint","act1","act2","act3","hover","travel","close"):
+            return denied
+        info=dict(info,instanceResetNeeded=False)
+    if not target or info.get("resting") or app.manual or (app.storage and not trade_target) or app.stop.is_set() or app.passive_open:
         return denied
     if info.get("instanceResetNeeded") and (not info.get("farmingFallback") or info.get("farmReturning") or target!=info.get("fallbackZone")):
         return denied
@@ -70,7 +74,7 @@ def step(app,action,x=None,y=None):
         return app.safe_field(v) and not detect_ui_headers(v).visible_panels
     def valid():
         return (not app.manual and not app.stop.is_set() and app.ready() and bot.game_window_matches(shot)
-                and read(bot.STREAM_STATUS_FILE).get("farmDestination")==target)
+                and (app.storage=="purchase" if trade_target else read(bot.STREAM_STATUS_FILE).get("farmDestination")==target))
     if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters") or agent.get("bossPattern"):
         return denied
     if action=="portal":
@@ -133,5 +137,5 @@ def step(app,action,x=None,y=None):
     success=bool(bot.smooth_click(guard,*bot.img_to_screen_xy(*point,shot),native=True).get("ok"))
     app.farm_hover=None
     app.farm_next=time.monotonic()+2
-    log_event("session","farm_travel",destination=target,action=action,ok=success)
+    log_event("session","trade_travel" if trade_target else "farm_travel",destination=target,action=action,ok=success)
     return {"ok":success,"destination":target}

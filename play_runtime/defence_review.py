@@ -151,7 +151,7 @@ def inspect(app,recover=False,full_set=False):
     if not all(set(re.findall(r"^open_"+name+r"_panel=(\d+)\s*$",config,re.M))=={key}
                for name,key in (("character","67"),("inventory","73"))):
         return None
-    app.review_until=time.monotonic()+12
+    app.review_until=time.monotonic()+(30 if full_set else 12)
     token=uuid.uuid4().hex[:10]
     parts=[]
     def capture():
@@ -263,6 +263,9 @@ def inspect(app,recover=False,full_set=False):
                     if panel=="inventory":
                         app.inventory_opened=True
             if not closed:
+                if full_set and panel=="inventory" and len(parts)==13:
+                    log_event("session","loadout_captured",id=token,closePending=True)
+                    return token,parts
                 return None
             for _ in range(10):
                 if read(app.root/"reflex_bot_status.json").get("mode")=="MOVE":

@@ -190,6 +190,18 @@ class Purchase:
         frame=cv2.imread(path)
         return frame is not None and app.safe_field(frame)
 
+    def prepare_market(self,app,frame):
+        if trade_zone():
+            self.mark("search" if market_visible(frame) else "market")
+            return
+        from .poe2_quest_goal_matcher import find_poe2_log_path
+        self.trade_target=trade_destination(find_poe2_log_path())
+        if not self.trade_target:
+            self.halt(app,"방문 기록에 확인된 거래 마을 없음")
+            return
+        app.farm_hover=None
+        self.mark("waypoint")
+
     def search_action(self):
         if not self.typed:
             return "type"
@@ -216,7 +228,7 @@ class Purchase:
                 app.storage="purchase"
                 _,current=app.capture()
                 if market_visible(current):
-                    self.mark("search")
+                    self.prepare_market(app,current)
                     return []
                 app.storage=None
             if self.owns_portal and app.storage in ("town_portal","enter_portal"):
@@ -232,9 +244,12 @@ class Purchase:
                 self.release_portal(app)
                 app.storage="purchase"
                 app.service_cards.clear()
-                self.mark("market")
+                self.prepare_market(app,frame)
+                return []
             elif app.busy() or app.passive_choice or not self.can_depart(app):
                 return None
+        if self.stage=="waypoint" and trade_zone():
+            self.mark("market")
         if self.stage=="storage_pending":
             if app.keep_cells=={} and app.storage not in ("deposit","open_stash") and not app.stash_opened:
                 self.mark("stored")
@@ -256,6 +271,7 @@ class Purchase:
         self.attempts+=1
         info={"lookup":"lookup으로 재고를 먼저 확인하세요.",
               "town":"town으로 안전한 마을 이동을 시작하세요.",
+              "waypoint":f"거래 가능한 마을 {getattr(self,'trade_target','')}로 이동해야 합니다. 시장이 열려 있으면 close. 거점 이름이 보이면 waypoint. 순간이동 창에서 필요한 장을 act1,act2,act3 중 선택하고 목적지 거점에 hover(x,y)로 이름 일치 확인 후 travel. 화면 기준 960×576. 도착 전 market 금지.",
               "market":"market으로 게임 거래소를 여세요.",
               "search":self.search_instruction(),
               "seller":"판매자 은신처에서 판매 상인 이름이 보이면 merchant, 상인과 소지품이 열리면 지정된 장화 중심으로 buy.",
@@ -302,6 +318,19 @@ class Purchase:
             return {"ok":True}
         if self.stage=="town" and self.owns_portal and app.storage in ("town_portal","enter_portal"):
             return {"ok":True,"state":"waiting_for_town","instruction":"포털 이동 중입니다. 다음 화면 안내를 기다리세요."}
+        if self.stage=="waypoint":
+            if trade_zone():
+                self.mark("market")
+                return {"ok":True,"stage":"market"}
+            if action=="close":
+                shot,frame=app.capture()
+                if market_visible(frame):
+                    return {"ok":guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)}
+            from .farm_travel import step
+            result=step(app,action,x,y,trade_target=self.trade_target)
+            if result.get("ok"):
+                self.next_prompt=0
+            return result
         if self.stage=="search" and action not in (self.search_action(),"close"):
             return {"ok":False,"reason":"out_of_sequence","nextAction":self.search_action(),
                     "instruction":self.search_instruction()}
@@ -317,14 +346,18 @@ class Purchase:
                     app.storage="purchase"
                     _,frame=app.capture()
                     if frame is not None and market_visible(frame):
-                        self.mark("search")
-                        result["stage"]="search"
+                        self.prepare_market(app,frame)
+                        result["stage"]=self.stage
                     else:
                         app.storage=None
             if app.notice:
                 app.notice("동일 장화 매물 확인 · 거래 준비" if result["ok"] else "장화 주문 · "+result["reason"])
             return result
         if action=="town" and self.stage=="town" and not app.busy():
+            if trade_zone():
+                app.storage="purchase"
+                self.mark("market")
+                return {"ok":True,"stage":"market"}
             state=read(app.root/"reflex_bot_status.json")
             if not self.can_depart(app):
                 return {"ok":False,"reason":"combat"}
@@ -353,6 +386,9 @@ class Purchase:
             return {"ok":bool(ok),"stage":self.stage}
         def press(panel):
             return app.ready() and bot.game_window_matches(shot) and bot.call_worker("game_panel",dict(panel=panel)).get("ok")
+        if self.stage in ("market","search") and not trade_zone():
+            self.prepare_market(app,frame)
+            return {"ok":False,"reason":"town_required","stage":self.stage}
         if self.stage=="search":
             point=market_control(action,point)
             if action=="travel":
@@ -367,7 +403,7 @@ class Purchase:
                 app.storage=None
                 self.halt(app,"거래소 종료 · 구매 없이 복귀")
                 return {"ok":True}
-        if self.stage=="market" and action=="market" and not panels and safe_zone(frame):
+        if self.stage=="market" and action=="market" and not panels and trade_zone():
             config=CONFIG.read_text(encoding="utf-8-sig",errors="replace")
             if set(re.findall(r"^open_market_panel=(\d+)\s*$",config,re.M))=={"191"}:
                 return sent(press("market"),"search")
@@ -495,6 +531,27 @@ def only_boot_changed(before,after):
     clean=after.copy()
     clean[191:248,824:882]=before[191:248,824:882]
     return same_gear(before,clean)
+
+
+def trade_destination(path):
+    from .computer import town
+    from .poe2_quest_goal_matcher import parse_zone_entry_line
+    if not path or not path.is_file():
+        return None
+    with path.open("rb") as f:
+        f.seek(max(0,f.seek(0,2)-8*1024*1024))
+        for row in reversed(f.read().splitlines()):
+            if b"[SCENE]" not in row and b"[LOADING SCREEN]" not in row:
+                continue
+            zone=parse_zone_entry_line(row.decode("utf8","ignore"))
+            if zone and town(zone) and "은신처" not in zone and "hideout" not in zone.lower():
+                return zone
+
+
+def trade_zone():
+    from .poe2_quest_goal_matcher import find_poe2_log_path,read_latest_zone_from_log
+    from .computer import town
+    return town(read_latest_zone_from_log(find_poe2_log_path()))
 
 
 def in_hideout():

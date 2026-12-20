@@ -223,3 +223,11 @@ def test_combined_replacements_account_for_removed_stats_and_two_distinct_rings(
     assert not evaluate_set(stats,old,dict(rows,quiver=rows["ring_left"]))
     rows["ring_right"]["mods"]=["모든 원소 저항 +20%"]
     assert not evaluate_set(stats,old,rows)
+
+
+def test_trade_town_requires_visit_and_excludes_field_camp_and_sellers(tmp_path):
+    log=tmp_path/"client.txt"
+    log.write_text("[SCENE] Set Source [테스트 야영지]\n[SCENE] Set Source [판매자 은신처]\n[SCENE] Set Source [테스트 필드]\n",encoding="utf8")
+    assert order.trade_destination(log)=="테스트 야영지"
+    log.write_text("[SCENE] Set Source [테스트 필드]\n",encoding="utf8")
+    assert order.trade_destination(log) is None
