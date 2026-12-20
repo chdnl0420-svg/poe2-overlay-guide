@@ -98,6 +98,22 @@ def stash_marker(frame):
     label=_label_features()["stash"]
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     scores=cv2.matchTemplate(gray[74:426,70:820],label,cv2.TM_CCOEFF_NORMED)
+    guild=_label_features().get("guild")
+    if guild is not None:
+        guild_scores=cv2.matchTemplate(gray[74:426,70:820],guild,cv2.TM_CCOEFF_NORMED)
+        confidence=guild_scores.max()
+        if confidence>=.75:
+            guild_pixels=guild_scores>=max(.65,confidence-.12)
+            ys,xs=np.where(guild_pixels)
+            for u,v in zip(xs,ys):
+                scores[max(0,v-14):v+15,max(0,u-30):u+guild.shape[1]+1]=0
+            _,best,_,(bx,by)=cv2.minMaxLoc(scores)
+            if best>=.76:
+                others=scores.copy()
+                others[max(0,by-12):by+13,max(0,bx-24):bx+25]=0
+                if others.max()>=.72:
+                    return None
+                return bx+70+label.shape[1]//2,by+74+label.shape[0]//2
     found=[]
     for _ in range(3):
         _,score,_,(x,y)=cv2.minMaxLoc(scores)

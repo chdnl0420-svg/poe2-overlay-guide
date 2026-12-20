@@ -390,3 +390,20 @@ def test_stash_template_verification_when_full_frame_ocr_fails(monkeypatch):
     assert panels.stash_marker(f)==(318,186)
     monkeypatch.setattr(panels,"passive_text",lambda patch:[dict(text="길드 보관함")])
     assert panels.stash_marker(f) is None
+
+
+def test_guild_suffix_cannot_become_private_when_background_is_bright(monkeypatch):
+    from play_runtime import panels,poe2_quest_goal_matcher as m
+    import cv2
+    f=np.full((576,960,3),90,np.uint8)
+    rng=np.random.default_rng(7)
+    guild=rng.integers(20,230,(12,48),dtype=np.uint8)
+    label=guild[:,-30:].copy()
+    monkeypatch.setattr(m,"_label_features",lambda:{"stash":label,"guild":guild})
+    monkeypatch.setattr(panels,"private_label",lambda *a:None)
+    f[132:144,260:308]=cv2.cvtColor(guild,cv2.COLOR_GRAY2BGR)
+    assert panels.stash_marker(f) is None
+    f[243:255,349:379]=cv2.cvtColor(label,cv2.COLOR_GRAY2BGR)
+    assert panels.stash_marker(f)==(364,249)
+    f[298:310,482:512]=cv2.cvtColor(label,cv2.COLOR_GRAY2BGR)
+    assert panels.stash_marker(f) is None

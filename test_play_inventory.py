@@ -1254,3 +1254,18 @@ def test_copy_failure_has_specific_stage_and_no_clipboard_payload():
     for stage in ("BAG_CURSOR_CHANGED","BAG_COPY_TIMEOUT","BAG_OWNER_MISMATCH","BAG_INVALID_HEADER"):
         assert stage in src
     assert "error = $copyError" in src
+
+
+def test_deposit_waits_for_delayed_cell_change(tmp_path,monkeypatch):
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    before=np.full((576,960,3),80,np.uint8)
+    after=before.copy()
+    after[320:347,622:649]=0
+    app.gear_reference=before
+    app.capture=Mock(side_effect=[({},before),({},after)])
+    app.stop=Mock()
+    app.stop.wait.return_value=False
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"stash","inventory"}))
+    assert app.verify_deposit(0,0)["stored"]
+    assert app.capture.call_count==2

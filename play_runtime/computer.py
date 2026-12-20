@@ -604,16 +604,25 @@ class GameComputer:
         if not reply.get("ok") or not self.ready():
             return blocked
         bot.smooth_move_cursor(bot.call_worker,*bot.img_to_screen_xy(480,268,shot),native=True)
-        self.stop.wait(.24)
-        _, current = self.capture()
-        if (current is None or detect_ui_headers(current).visible_panels != {"inventory","stash"}
-                or not same_gear(self.gear_reference,current)):
-            self.block_storage("장착품 대조에 실패해 보관함을 열어 둡니다.")
-            return blocked
-        changed = bool(not bag_mask(current)[row,col])
-        if changed:
-            self.gear_reference = current.copy()
-        return {"ok":changed,"stored":changed,"free":int((~bag_mask(current)).sum())}
+        return self.verify_deposit(col,row)
+
+    def verify_deposit(self,col,row):
+        from ui_header_detector import detect_ui_headers
+        for attempt in range(6):
+            if self.stop.wait(.24):
+                return {"ok":False,"reason":"interrupted"}
+            _,current=self.capture()
+            if (current is None or detect_ui_headers(current).visible_panels!={"inventory","stash"}
+                    or not same_gear(self.gear_reference,current)):
+                self.block_storage("장착품 대조에 실패해 보관함을 열어 둡니다.")
+                return {"ok":False,"reason":"bag_or_stash_changed"}
+            cells=bag_mask(current)
+            if not cells[row,col]:
+                self.gear_reference=current.copy()
+                if attempt:
+                    log_event("session","deposit_delayed",samples=attempt+1)
+                return {"ok":True,"stored":True,"free":int((~cells).sum())}
+        return {"ok":False,"stored":False,"free":int((~cells).sum()),"reason":"cell_unchanged"}
 
     def read_cell(self,before,point,*,sell=False):
         from ui_header_detector import detect_ui_headers
@@ -1151,8 +1160,10 @@ class GameComputer:
                     self.keep_cells.pop(point,None)
                 elif result.get("stored") is False:
                     selected=inventory.selected_tab(frame)
-                    if selected:
+                    if selected and inventory.safe_tab_name(selected[0]) and not inventory.stash_space(frame):
                         self.full_tabs.add(selected[0])
+                    else:
+                        self.unverified_cells.add(point)
                 return result
             if (not self.deposit_deferred and not self.no_stash_space and not self.stash_done(bag_mask(frame))) or not close_point(frame,327,51):
                 return blocked
