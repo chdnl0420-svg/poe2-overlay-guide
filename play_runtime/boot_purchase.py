@@ -132,7 +132,7 @@ class Purchase:
     def allows(self,name,storage):
         if not self.stage or name in ("game_status","reply"):
             return True
-        if self.stage not in ("town","lookup","storage_pending") or not storage or storage=="purchase":
+        if self.stage not in ("town","lookup","storage_pending","make_space") or not storage or storage=="purchase":
             return False
         return name=="computer_storage" or (storage=="deposit" and name in
                 ("computer_store_batch","computer_route_items","computer_balance"))
@@ -198,6 +198,13 @@ class Purchase:
         frame=cv2.imread(path)
         return frame is not None and app.safe_field(frame)
 
+    def resume_seller(self,frame):
+        if frame is None or not in_hideout() or not merchant_visible(frame):
+            return False
+        empty_slot=free_slot(bag_mask(frame))
+        self.mark("seller" if empty_slot else "make_space")
+        return True
+
     def prepare_market(self,app,frame):
         if trade_zone():
             self.mark("search" if market_visible(frame) else "market")
@@ -235,6 +242,8 @@ class Purchase:
             if not app.busy() and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE":
                 app.storage="purchase"
                 _,current=app.capture()
+                if self.resume_seller(current):
+                    return []
                 if market_visible(current) or (current is not None and detect_ui_headers(current).visible_panels=={"waypoint"}):
                     self.prepare_market(app,current)
                     return []
@@ -263,7 +272,15 @@ class Purchase:
                 if time.time()-self.departure>25:
                     self.halt(app,"판매자 지역 진입이 확인되지 않았습니다.")
                 return []
-            self.mark("seller")
+            if not self.resume_seller(app.capture()[1]):
+                self.mark("seller")
+        if self.stage=="make_space":
+            if app.storage!="purchase":
+                if app.busy():
+                    return None
+                app.storage="purchase"
+                self.mark("market")
+                return []
         if self.stage=="storage_pending":
             if app.keep_cells=={} and app.storage not in ("deposit","open_stash") and not app.stash_opened:
                 self.mark("stored")
@@ -288,7 +305,8 @@ class Purchase:
               "waypoint":f"거래 가능한 마을 {getattr(self,'trade_target','')}로 이동해야 합니다. 시장이 열려 있으면 close. 거점 이름이 보이면 waypoint. 순간이동 창에서 필요한 장을 act1,act2,act3 중 선택하고 목적지 거점에 hover(x,y)로 이름 일치 확인 후 travel. 화면 기준 960×576. 도착 전 market 금지.",
               "market":"market으로 게임 거래소를 여세요.",
               "search":self.search_instruction(),
-              "seller":"판매자 은신처에서 판매 상인 이름이 보이면 merchant, 상인과 소지품이 열리면 지정된 장화 중심으로 buy.",
+              "make_space":"가방에 2×2 공간이 필요합니다. 상인/소지품 창이 열려 있으면 close, 둘 다 닫혔으면 stash를 요청하세요. 구매하지 마세요.",
+              "seller":"상인과 소지품이 이미 열렸으면 merchant 금지. 화면의 승인 장화 중심으로 buy(x,y)를 호출하세요. 상인 창이 닫혔을 때만 merchant.",
               "bought":"상점 상단 X를 close로 닫고 소지품만 열려 있으면 equip. 빈 화면이면 inventory로 열기.",
               "equipped":"보관함 접근을 위해 close로 소지품을 닫고 stash로 기존 신발을 개인 보관함에 보관하세요."}
         if self.stage not in info:
@@ -363,7 +381,9 @@ class Purchase:
                 if state.get("mode")=="UI_OPEN_SAFE_PAUSE":
                     app.storage="purchase"
                     _,frame=app.capture()
-                    if frame is not None and (market_visible(frame) or detect_ui_headers(frame).visible_panels=={"waypoint"}):
+                    if self.resume_seller(frame):
+                        result["stage"]=self.stage
+                    elif frame is not None and (market_visible(frame) or detect_ui_headers(frame).visible_panels=={"waypoint"}):
                         self.prepare_market(app,frame)
                         result["stage"]=self.stage
                     else:
@@ -404,6 +424,31 @@ class Purchase:
             return {"ok":bool(ok),"stage":self.stage}
         def press(panel):
             return app.ready() and bot.game_window_matches(shot) and bot.call_worker("game_panel",dict(panel=panel)).get("ok")
+        if self.stage=="make_space" and in_hideout():
+            if action=="close" and panels=={"inventory"}:
+                if merchant_visible(frame):
+                    return {"ok":guarded_click(app,shot,frame,merchant_close(frame),merchant_visible,stable=False)}
+                return {"ok":app.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
+            if action=="stash" and not panels:
+                from .poe2_quest_goal_matcher import find_poe2_log_path,read_latest_zone_from_log
+                app.origin=read_latest_zone_from_log(find_poe2_log_path())
+                app.storage="open_stash"
+                app.organize_equipment=app.collect_all=app.cleanup_authorized=True
+                app.keep_cells=None
+                app.stash_opened=app.at_camp=app.in_camp=False
+                app.balance_due=app.no_stash_space=app.deposit_deferred=app.deposit_retried=False
+                app.full_tabs.clear()
+                app.item_tabs.clear()
+                app.unverified_cells.clear()
+                app.next_service=app.failures=0
+                return {"ok":True,"instruction":"computer_storage 보관 절차를 진행하세요."}
+            return {"ok":False,"reason":"need_2x2","instruction":"상인과 소지품 창은 close로 닫고 stash를 요청하세요."}
+        if self.stage=="seller" and panels=={"inventory"} and in_hideout() and merchant_visible(frame):
+            if free_slot(bag_mask(frame)) is None:
+                self.mark("make_space")
+                return {"ok":False,"reason":"need_2x2","instruction":"close 후 stash를 요청하세요."}
+            if action=="merchant":
+                return {"ok":True,"instruction":"상인 창이 이미 열렸습니다. 지정된 장화 중심을 확인하고 buy를 요청하세요."}
         if self.stage in ("market","search") and not trade_zone():
             self.prepare_market(app,frame)
             return {"ok":False,"reason":"town_required","stage":self.stage}
@@ -476,6 +521,8 @@ class Purchase:
                 return {"ok":False}
             log_event("session","boot_bought",name=self.item["name"],price=self.item["exalted"])
             return sent(True,"bought")
+        if self.stage=="bought" and action=="close" and merchant_visible(frame):
+            return sent(guarded_click(app,shot,frame,merchant_close(frame),merchant_visible,stable=False),"bought")
         if self.stage in ("bought","equipped") and action=="close" and point:
             if self.stage=="bought" and (point[0]>570 or not merchant_visible(frame)):
                 return {"ok":False}
@@ -620,8 +667,21 @@ def merchant_label(frame,point):
     return "상인" in compact(words(frame[y-15:y+16,max(0,x-85):x+86]))
 
 
+def merchant_close(frame):
+    from .panels import close_point
+    for point in ((475,94),(327,51)):
+        if close_point(frame,*point):
+            return point
+
+
 def merchant_visible(frame):
-    return "상인" in compact(words(frame[28:80,12:568]))
+    if frame is None or frame.shape[:2]!=(576,960):
+        return False
+    point=merchant_close(frame)
+    if not point:
+        return False
+    title=frame[78:114,220:395] if point[0]==475 else frame[28:80,12:312]
+    return compact(words(title)).strip("-")=="상인"
 
 
 def travel_target(matches):

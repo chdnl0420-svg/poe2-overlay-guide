@@ -154,6 +154,7 @@ def test_danger_does_not_consume_portal_attempts(tmp_path,monkeypatch):
     p.item=sample()
     p.token="order"
     p.expires=time.time()+60
+    monkeypatch.setattr(order,"trade_zone",lambda:False)
     app=Mock(root=tmp_path,manual=False,storage=None,passive_choice=None)
     app.busy.return_value=app.stop.is_set.return_value=False
     app.safe_field.return_value=False
@@ -173,6 +174,7 @@ def test_town_handoff_has_one_owner(tmp_path,monkeypatch):
     p.token="test"
     p.stage="town"
     p.expires=time.time()+600
+    monkeypatch.setattr(order,"trade_zone",lambda:False)
     app=Mock(root=tmp_path,manual=False,storage=None,passive_choice=None)
     app.stop.is_set.return_value=app.busy.return_value=False
     monkeypatch.setattr(p,"can_depart",lambda a:True)
@@ -299,3 +301,27 @@ def test_trade_tooltip_normalized_title_never_accepts_different_town(monkeypatch
     assert t.destination_visible(f,"테스트 마을",(410,230),trade=True)
     assert not t.destination_visible(f,"다른 마을",(410,230),trade=True)
     assert not t.destination_visible(f,"테스트 마을",(410,230))
+
+
+def test_seller_open_with_full_bag_enters_cleanup_not_buy(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    import time
+    f=np.zeros((576,960,3),np.uint8)
+    f[320:455,622:946]=130
+    p=order.Purchase(tmp_path)
+    p.token="order"
+    p.previous="기존 장화"
+    p.item=sample()
+    p.expires=time.time()+30
+    app=Mock(manual=False,storage="purchase")
+    app.capture.return_value=({},f)
+    app.stop.is_set.return_value=False
+    monkeypatch.setattr(order,"in_hideout",lambda:True)
+    monkeypatch.setattr(order,"merchant_visible",lambda f:True)
+    p.resume_seller(f)
+    assert p.stage=="make_space"
+    assert not p.step(app,p.token,"buy",200,200)["ok"]
+    assert p.allows("computer_route_items","deposit")
+    f[320:374,622:676]=0
+    p.resume_seller(f)
+    assert p.stage=="seller"
