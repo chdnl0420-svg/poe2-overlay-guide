@@ -4526,10 +4526,7 @@ def main(*, manual_navigation=False) -> None:
                 vision.blocked_until.clear()
                 vision.frontier=None
                 vision.confirmed=False
-                if vision.atlas.goal:
-                    vision.atlas.avoid.append((vision.atlas.goal,now+45))
-                    vision.atlas.goal=None
-                vision.atlas.path=[]
+                vision.atlas.replan()
                 vision.atlas_next=0.
                 if action=="move":
                     action=point=move_point=None
@@ -4599,6 +4596,7 @@ def main(*, manual_navigation=False) -> None:
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
                       revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,
+                      destination=vision.atlas.goal,routeRemaining=len(vision.atlas.path)*4 if vision.atlas.path else None,
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:

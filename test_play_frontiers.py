@@ -782,8 +782,8 @@ def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatc
     (tmp_path/"map_answer.json").write_text(json.dumps(dict(id=req["id"],choice=2)))
     atlas.plan(3,bot._trace_grid_path,"gemini","test","objective")
     assert atlas.assisted and atlas.path[-1]==req["points"][1]
-    atlas.plan(4,bot._trace_grid_path,"local")
-    assert not atlas.assisted
+    atlas.plan(4,bot._trace_grid_path,"local","test","objective")
+    assert atlas.goal==req["points"][1] and atlas.assisted
 
 def test_hp_box_height_follows_body_and_ignores_lower_background():
     img=np.full((180,160,3),130,np.uint8)
@@ -826,3 +826,59 @@ def test_atlas_aim_follows_diagonal_instead_of_rounding_to_compass(monkeypatch):
         assert x>660 and .35<(y-270)/(x-480)<.6
     finally:
         v.close()
+
+
+def test_destination_survives_long_detour_and_replan(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    a=tab_atlas.TabAtlas()
+    img=np.zeros((240,320),np.uint8)
+    cv2.rectangle(img,(15,15),(305,220),255,2)
+    cv2.line(img,(160,15),(160,170),255,4)
+    assert a.observe(img,(120,60),None,1)
+    x,y=a.position
+    target=(x+80,y)
+    a.goal=target
+    a.assisted=True
+    a.plan(2,bot._trace_grid_path,"gemini","zone","quest")
+    first=len(a.path)
+    assert first>20
+    a.position=x,y+60
+    a.plan(50,bot._trace_grid_path,"gemini","zone","quest")
+    assert a.goal==target and len(a.path)<first and a.progress==50
+    a.replan()
+    assert a.goal==target and not a.path
+    a.plan(100,bot._trace_grid_path,"gemini","zone","quest")
+    assert a.path and a.goal==target
+    a.plan(100.5,bot._trace_grid_path,"gemini","zone","bad OCR")
+    assert a.goal==target
+    a.position=target
+    a.plan(101,bot._trace_grid_path,"gemini","zone","quest")
+    assert a.goal!=target
+
+
+def test_unreachable_requires_independent_observations(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    a=tab_atlas.TabAtlas()
+    img=np.zeros((240,320),np.uint8)
+    cv2.rectangle(img,(15,15),(305,220),255,2)
+    assert a.observe(img,(120,60),None,1)
+    x,y=a.position
+    target=(x+80,y)
+    a.goal=target
+    for now in (1,5,10):
+        a.plan(now,lambda *args:[])
+        assert a.goal==target
+    a.frames+=1
+    a.plan(15,lambda *args:[])
+    assert a.goal==target
+    a.frames+=1
+    a.plan(20,bot._trace_grid_path)
+    assert a.goal==target and a.path and not a.failed_frames
+    for now in (30,40,50):
+        a.frames+=1
+        a.plan(now,lambda *args:[])
+    assert a.goal!=target

@@ -23,6 +23,9 @@ class TabAtlas:
         self.bounds=None
         self.path=[]
         self.goal=None
+        self.objective=None
+        self.pending_objective=None
+        self.failed_frames=set()
         self.best=math.inf
         self.progress=0.
         self.avoid=[]
@@ -75,8 +78,10 @@ class TabAtlas:
             self.blocks.clear()
             self.bounds=tuple(v+512 for v in self.bounds)
             self.path=[]
-            self.avoid=[]
-            self.goal=None
+            self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
+            if self.goal:
+                self.goal=tuple(v+512 for v in self.goal)
+            self.review=None
         rect=np.s_[y:y+h,x:x+w]
         tile=self.walls[rect]
         cv2.addWeighted(tile,.82,mask,.18,0,tile)
@@ -127,6 +132,38 @@ class TabAtlas:
         if 0<=v<valid.shape[0] and 0<=u<valid.shape[1] and valid[v,u]:
             return x,y
 
+    def replan(self):
+        self.path=[]
+
+    def set_destination(self,goal,now,reason,assisted=False):
+        previous=self.goal
+        if previous and reason in ("arrived","unreachable"):
+            self.avoid.append((previous,now+45))
+        self.goal=goal
+        self.assisted=assisted
+        self.failed_frames.clear()
+        self.best=math.inf
+        self.progress=now
+        self.replan()
+        log_event("audit","destination",previous=previous,goal=goal,reason=reason,assisted=assisted)
+
+    def follow(self,free,start,l,t,trace,now):
+        gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
+        path=trace(free,start,(gx,gy)) if free[gy,gx] else []
+        if not path and (gx,gy)!=start:
+            self.failed_frames.add(self.frames)
+            if len(self.failed_frames)>=3:
+                self.set_destination(None,now,"unreachable")
+            return
+        self.failed_frames.clear()
+        remaining=len(path)*4
+        if remaining<16:
+            self.set_destination(None,now,"arrived")
+            return
+        if remaining<self.best:
+            self.best,self.progress=remaining,now
+        self.path=[(l+u*4+2,t+v*4+2) for u,v in path]
+
     def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None):
         if not self.aligned:
             return
@@ -154,25 +191,29 @@ class TabAtlas:
         cv2.floodFill(reached,None,(sx,sy),2)
         start=(sx,sy)
         self.path=[]
+        if objective and self.objective and self.objective!=objective:
+            if self.pending_objective==objective:
+                self.set_destination(None,now,"objective_changed")
+                self.objective=objective
+                self.pending_objective=None
+            else:
+                self.pending_objective=objective
+        else:
+            self.pending_objective=None
+            if objective:
+                self.objective=objective
         if mode!="gemini":
             self.review=None
-            if self.assisted:
-                self.goal=None
-                self.assisted=False
         if self.review and (now>self.review["expires"] or self.review["objective"]!=objective or self.review["zone"]!=zone):
             log_event("audit","map_discarded",id=self.review["id"],
                       reason="expired" if now>self.review["expires"] else "objective_changed")
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
         if self.goal:
-            distance=math.dist(self.goal,self.position)
-            if distance<self.best-5:
-                self.best,self.progress=distance,now
-            gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
-            if distance<16 or now-self.progress>9 or reached[gy,gx]!=2:
-                self.avoid.append((self.goal,now+45))
-                self.goal=None
-        if not self.goal or self.review and answer.get("id")==self.review["id"]:
+            self.follow(free,start,l,t,trace,now)
+            if self.goal and not (self.review and answer.get("id")==self.review["id"]):
+                return
+        if not self.goal or self.review:
             yy,xx=np.indices(free.shape,dtype=np.float32)
             d=cv2.magnitude(xx-sx,yy-sy)
             clear=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
@@ -186,14 +227,12 @@ class TabAtlas:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
                 self.review=None
             if selected:
-                self.goal=selected
-                self.assisted=True
-                self.best,self.progress=math.dist(self.position,self.goal),now
+                self.set_destination(selected,now,"gemini",assisted=True)
                 log_event("audit","map_selected",zone=zone,goal=self.goal,choice=answer["choice"],id=self.review["id"])
                 self.review=None
             if self.goal:
-                gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
-                self.path=[(l+u*4+2,t+v*4+2) for u,v in trace(free,start,(gx,gy))]
+                if selected:
+                    self.follow(free,start,l,t,trace,now)
                 return
             self.assisted=False
             if not valid.any():
@@ -228,9 +267,8 @@ class TabAtlas:
                                          zone=zone,objective=objective,expires=now+15)
                         log_event("audit","map_review",**self.review)
                 self.next_review=now+45
-            self.goal=l+gx*4+2,t+gy*4+2
-            self.best,self.progress=math.dist(self.position,self.goal),now
-        self.path=[(l+u*4+2,t+v*4+2) for u,v in trace(free,start,(gx,gy))]
+            self.set_destination((l+gx*4+2,t+gy*4+2),now,"frontier")
+            self.follow(free,start,l,t,trace,now)
 
     def preview(self):
         l,t,r,b=self.bounds
