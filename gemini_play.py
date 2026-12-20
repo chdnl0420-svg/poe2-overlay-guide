@@ -278,6 +278,7 @@ class PlayChat(QtWidgets.QWidget):
         stamp=time.strftime("%m/%d %H:%M",time.localtime(row["searched"]))
         lines=["카카오 거래소   ·   "+stamp+" 조회",item["name"],f'{item["exalted"]} 엑잘']
         lines+=item["properties"]+item["requirements"]+["──────────────"]+item["mods"]
+        lines+=gear_advice.resistance_lines(item.get("resistance"))
         card=QtWidgets.QLabel()
         card.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         card.setText("\n".join(lines))
@@ -290,7 +291,8 @@ class PlayChat(QtWidgets.QWidget):
         path=self.root/"gear"/(key+".png")
         if not pix.save(str(path)):
             self.say("진행 도우미","옵션 이미지 저장 실패\n"+"\n".join(lines))
-        self.say("Gemini",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n등록 장비 {current.get("name")} (실착 미확인)\n{row["reason"]}')
+        source="실착 확인" if current.get("checked") else "등록 장비 · 실착 미확인"
+        self.say("Gemini",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n{source} {current.get("name")}\n{row["reason"]}')
         url=QtCore.QUrl.fromLocalFile(str(path))
         self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource,url,pix)
         self.log.append(f'<img width="320" src="{escape(url.toString())}"><br>거래소 옵션 카드 · 조회 당시 매물<br>'

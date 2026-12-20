@@ -1872,3 +1872,47 @@ def test_advice_timeout_allows_one_fresh_gemini_review(tmp_path,monkeypatch):
         a.next_search=0
         a.check(38,2,prompt)
         assert prompt.call_count==2
+
+def test_boot_resistance_caps_and_lost_equipped_stats():
+    from play_runtime.gear_advice import compare_resists,eligible
+    assert not eligible({"requirements":[{"name":"레벨","values":[["80",0]]}]},38)
+    assert eligible({"requirements":[{"name":"레벨","values":[["38",0]]}]},38)
+    stats=dict(total=[80,35,67],equipped=[20,5,0],caps=[75,75,75])
+    got=compare_resists(["냉기 저항 +24%","번개 저항 +20%"],stats)
+    assert got["filled"]==[0,19,8] and got["lost"]==[15,0,0]
+    assert got["remaining"]==[15,21,0] and got["net"]==12
+    assert compare_resists(["화염 저항 +10%"],{}) is None
+    assert compare_resists(["모든 원소 저항 +10%"],stats)["after"]==[70,40,77]
+
+def test_boot_priority_and_observed_resistance(tmp_path,monkeypatch):
+    from play_runtime import gear_advice as g
+    from unittest.mock import Mock
+    import json,queue
+    (tmp_path/"user_state.json").write_text(json.dumps({"equipped_items":{"boots":{"name":"밤의 방랑자"},"gloves":{"name":"test"}}}))
+    a=g.Advice(tmp_path/"play",queue.Queue())
+    monkeypatch.setattr(g,"log_event",Mock())
+    prompt=Mock()
+    a.check(38,0,prompt)
+    assert "boots" in a.gear and not a.search("gloves")["ok"]
+    assert not a.record_defence(dict(boots="test",caps=[75]*3))["ok"]
+    assert a.record_defence(dict(id="test",boots="밤의 방랑자",total=[53,90,48],caps=[75]*3,equipped=[0,0,0]))["missing"]==[22,0,27]
+    monkeypatch.setattr(g,"offers",lambda *args:[dict(mods=["냉기 저항 +40%"]),dict(mods=["번개 저항 +26%"])])
+    assert a.search("boots")["ok"]
+    a.thread.join()
+    a.check(38,0,prompt)
+    assert [r["resistance"]["net"] for r in a.options.values()]==[26,0]
+
+def test_defence_rejects_unrelated_panels_and_combat(tmp_path,monkeypatch):
+    from play_runtime import defence_review as dr
+    import numpy as np
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    monkeypatch.setattr(dr,"detect_ui_headers",lambda f:SimpleNamespace(visible_panels={"stash","inventory"}))
+    monkeypatch.setattr(dr,"close_point",lambda *p:True)
+    assert dr.panel_x(np.zeros((576,960,3),np.uint8),"character") is None
+    app=Mock(root=tmp_path)
+    app.busy.return_value=False
+    app.stop.is_set.return_value=False
+    monkeypatch.setattr(dr,"read",lambda p:dict(mode="COMBAT"))
+    assert dr.inspect(app) is None
+    app.capture.assert_not_called()

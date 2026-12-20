@@ -701,25 +701,36 @@ public static class AgComputerUseNative
             (GetAsyncKeyState(0x10) & 0x8000) == 0;
     }
 
-    public static string CopyBagItem(int x, int y, long hwnd, uint pid, string dir)
+    public static string CopyBagItem(int x, int y, long hwnd, uint pid, string dir, out string error)
     {
+        error = "BAG_CURSOR_CHANGED";
         if (!BagCursor(x, y, hwnd, pid, dir)) return null;
         var previous = Clipboard.GetDataObject();
         var sequence = GetClipboardSequenceNumber();
+        error = "BAG_COPY_CANCELLED";
         if (!PressKeys("Ctrl+C", 25, hwnd, pid, dir)) return null;
-        for (var i = 0; i < 10 && sequence == GetClipboardSequenceNumber(); i++)
+        for (var i = 0; i < 25 && sequence == GetClipboardSequenceNumber(); i++)
             Thread.Sleep(12);
         var changed = GetClipboardSequenceNumber();
         uint owner;
         GetWindowThreadProcessId(GetClipboardOwner(), out owner);
-        if (changed == sequence || owner != pid) return null;
+        error = "BAG_COPY_TIMEOUT";
+        if (changed == sequence) return null;
+        error = "BAG_OWNER_MISMATCH";
+        if (owner != pid) return null;
+        error = "BAG_CLIPBOARD_CHANGED";
         var text = Clipboard.GetText();
         if (GetClipboardSequenceNumber() != changed) return null;
         if (previous != null)
             Clipboard.SetDataObject(previous, true, 2, 15);
-        if (!BagCursor(x, y, hwnd, pid, dir) || text.Length > 8192 || !text.Contains("--------"))
+        error = "BAG_CURSOR_CHANGED";
+        if (!BagCursor(x, y, hwnd, pid, dir)) return null;
+        error = "BAG_INVALID_FORMAT";
+        if (text.Length > 8192 || !text.Contains("--------"))
             return null;
+        error = "BAG_INVALID_HEADER";
         if (!text.StartsWith("아이템 종류:") && !text.StartsWith("Item Class:")) return null;
+        error = null;
         return text;
     }
 
@@ -1114,7 +1125,7 @@ function Handle-Action([string]$action, $p) {
       }
     }
     'game_panel' {
-      $keys = @{town_portal='B'; inventory='I'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
+      $keys = @{town_portal='B'; inventory='I'; character='C'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
       if (-not $keys) { throw 'INVALID_PANEL' }
       $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
       return @{ ok = $ok }
@@ -1150,8 +1161,9 @@ function Handle-Action([string]$action, $p) {
           [int]$p.x -ne $left+[Math]::Round((636+27*$col)*$width/960) -or
           [int]$p.y -ne $top+[Math]::Round((334+27*$row)*$height/576)) { throw 'INVALID_BAG_CELL' }
       if ($action -eq 'inspect_bag') {
-        $item = [AgComputerUseNative]::CopyBagItem([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir)
-        return @{ ok = [bool]$item; item = $item }
+        [string]$copyError = ""
+        $item = [AgComputerUseNative]::CopyBagItem([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir,[ref]$copyError)
+        return @{ ok = [bool]$item; item = $item; error = $copyError }
       }
       return @{ ok = [AgComputerUseNative]::Deposit([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir) }
     }

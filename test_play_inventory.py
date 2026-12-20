@@ -1247,3 +1247,10 @@ def test_resume_only_recovers_interrupted_gem_owner(tmp_path):
     assert not pending_gem_review(log)
     save(12,True)
     assert pending_gem_review(log)
+
+def test_copy_failure_has_specific_stage_and_no_clipboard_payload():
+    from pathlib import Path
+    src=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
+    for stage in ("BAG_CURSOR_CHANGED","BAG_COPY_TIMEOUT","BAG_OWNER_MISMATCH","BAG_INVALID_HEADER"):
+        assert stage in src
+    assert "error = $copyError" in src
