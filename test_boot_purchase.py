@@ -521,3 +521,19 @@ def test_recover_only_paid_item_never_rebuys(tmp_path,monkeypatch):
     assert not p.step(app,p.token,"buy",200,140)["ok"]
     assert not p.resume_paid(app,"receipt")
     assert not flag.exists()
+
+
+def test_paid_hold_tracks_original_failure_and_auto_bag_check_only(tmp_path):
+    from datetime import datetime
+    p=order.Purchase(tmp_path)
+    def line(t,event,**args):
+        return json.dumps(dict(time=datetime.fromtimestamp(1700000000+t).isoformat(),pid=100,event=event,**args))
+    original=line(103,"bag_blocked",reason="장화 거래 확인 필요 · 구매한 물품 확인 실패")
+    waiting=line(200,"service_wait",phase="check_bag",panels=["inventory"])
+    auto=line(202,"bag_blocked",reason="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.")
+    log=tmp_path/"session.jsonl"
+    log.write_text("\n".join([original,waiting,auto]))
+    assert p.paid_hold(1700000100,1700000202)
+    assert not p.paid_hold(1700000100,1700000212)
+    log.write_text("\n".join([waiting,auto]))
+    assert not p.paid_hold(1700000100,1700000202)

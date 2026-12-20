@@ -426,7 +426,7 @@ class Session(threading.Thread):
         self.events = events
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
-        self._stale_panel_hold = bool(self.live.computer.manual)
+        self._stale_panel_hold = (bool(self.live.computer.manual) and read(ROOT/"boot_order.json").get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending"))
         self.rest = RestScheduler()
         self.farm = FallbackFarmTracker()
         self.children = []

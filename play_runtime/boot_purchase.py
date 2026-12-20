@@ -175,8 +175,31 @@ class Purchase:
         return name=="computer_storage" or (storage=="deposit" and name in
                 ("computer_store_batch","computer_route_items","computer_balance"))
 
-    def resume_paid(self,app,receipt_id):
+    def paid_hold(self,sent,stamp):
         from datetime import datetime
+        def at(row):
+            return datetime.fromisoformat(row["time"]).timestamp()
+        with (self.root/"session.jsonl").open("rb") as f:
+            start=max(0,f.seek(0,2)-131072)
+            f.seek(start)
+            if start:
+                f.readline()
+            events=[json.loads(line) for line in f if b'"bag_blocked"' in line or b'"service_wait"' in line]
+        holds=[r for r in events if r["event"]=="bag_blocked" and at(r)>=sent]
+        if not holds or abs(at(holds[-1])-stamp)>.1:
+            return False
+        original=holds[0]
+        if at(original)-sent>30 or original.get("reason")!="장화 거래 확인 필요 · 구매한 물품 확인 실패":
+            return False
+        for hold in holds[1:]:
+            if hold.get("reason")!="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.":
+                return False
+            if not any(e.get("pid")==hold.get("pid") and e.get("phase")=="check_bag"
+                       and e.get("panels")==["inventory"] and 0<at(hold)-at(e)<5 for e in events):
+                return False
+        return True
+
+    def resume_paid(self,app,receipt_id):
         record=read(self.order_file)
         if (self.stage or not receipt_id or record.get("id")!=receipt_id or record.get("stage")!="buy_sent"
                 or not app.manual or app.storage or app.stop.is_set() or not app.ready() or not in_hideout()):
@@ -184,14 +207,7 @@ class Purchase:
         flag=self.root/"panel_hold.flag"
         try:
             stamp=flag.stat().st_mtime
-            if not 0<=stamp-record["time"]<=30:
-                return False
-            with (self.root/"session.jsonl").open("rb") as f:
-                f.seek(max(0,f.seek(0,2)-131072))
-                line=next(l for l in reversed(f.read().splitlines()) if b'"bag_blocked"' in l)
-                event=json.loads(line)
-            if (event["reason"]!="장화 거래 확인 필요 · 구매한 물품 확인 실패"
-                    or abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)>.1):
+            if not self.paid_hold(record["time"],stamp):
                 return False
         except (OSError,KeyError,ValueError,StopIteration):
             return False
@@ -668,6 +684,8 @@ class Purchase:
                 return {"ok":False}
             log_event("session","boot_bought",name=self.item["name"],price=self.item["exalted"])
             return sent(True,"bought")
+        if self.stage=="bought" and merchant_visible(frame) and action!="close":
+            return {"ok":False,"instruction":"이미 결제되어 가방에 들어왔습니다. 상인 창부터 close로 닫으세요."}
         if self.stage=="bought" and action=="close" and merchant_visible(frame):
             return sent(guarded_click(app,shot,frame,merchant_close(frame),merchant_visible,stable=False),"bought")
         if self.stage=="equipped" and action=="close" and panels=={"inventory"}:
@@ -697,6 +715,8 @@ class Purchase:
                 return {"ok":False,"reason":"old_boot_changed"}
             if not hover_match(app,shot,bag_point(self.cell),self.item,False):
                 return {"ok":False,"reason":"new_boot_changed"}
+            if app.manual or app.stop.is_set() or time.time()>self.expires:
+                return {"ok":False,"reason":"expired"}
             self.mark("swap_sent")
             if not transfer(app,shot,bag_point(self.cell),self.cell,"equip"):
                 self.halt(app,"장착 결과 확인 필요")
