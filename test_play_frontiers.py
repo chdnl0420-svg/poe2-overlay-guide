@@ -930,3 +930,16 @@ def test_committed_route_never_falls_back_to_opposing_direction(monkeypatch):
         assert nav["routeBlocked"]
     finally:
         v.close()
+
+def test_atlas_does_not_steer_back_to_passed_cells():
+    from play_runtime.tab_atlas import TabAtlas
+    atlas=TabAtlas()
+    atlas.position=(100,100)
+    atlas.goal=(140,100)
+    atlas.path=[(104,100),(108,100),(112,100),(116,100)]
+    assert not atlas.route_outdated()
+    atlas.position=(115,100)
+    assert atlas.route_outdated()
+    atlas.position=(104,116)
+    assert atlas.route_outdated()
+    assert atlas.goal==(140,100)

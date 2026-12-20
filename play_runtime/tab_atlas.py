@@ -139,6 +139,12 @@ class TabAtlas:
         if 0<=v<valid.shape[0] and 0<=u<valid.shape[1] and valid[v,u]:
             return x,y
 
+    def route_outdated(self):
+        if not self.path or not self.position:
+            return False
+        # The first BFS cell is adjacent to the origin on a four-pixel grid.
+        return math.dist(self.position,self.path[0])>8
+
     def replan(self):
         self.path=[]
 

@@ -3925,8 +3925,8 @@ class ReflexVision:
                                                     self.tab_history.shift,now,info["fogMaskRoi"]):
             atlas=self.atlas
             atlas.measure(now)
-            if now>=self.atlas_next:
-                self.atlas_next=now+.8
+            refresh_preview=now>=self.atlas_next
+            if refresh_preview or atlas.route_outdated():
                 trial_file=BASE_DIR/"map_trial.json"
                 trial=read_json_safe(trial_file) or {}
                 if trial.get("armed") and atlas.aligned:
@@ -3938,6 +3938,8 @@ class ReflexVision:
                 visible=cv2.countNonZero(core)>core.size*.001 and (core.any(axis=1)).sum()>core.shape[0]*.16
                 atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""),
                            tab_frame=img if visible else None)
+            if refresh_preview:
+                self.atlas_next=now+.8
                 self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
             x,y=atlas.position
