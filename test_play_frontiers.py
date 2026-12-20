@@ -943,3 +943,15 @@ def test_atlas_does_not_steer_back_to_passed_cells():
     atlas.position=(104,116)
     assert atlas.route_outdated()
     assert atlas.goal==(140,100)
+
+def test_transient_label_does_not_change_route_objective(tmp_path,monkeypatch):
+    from play_runtime.poe2_quest_goal_matcher import QuestGoalTracker,classify_label_target
+    t=QuestGoalTracker(tmp_path/"empty",ocr_fn=lambda _:[],enable_async_ocr=False)
+    t._apply_zone_update("모래에 휩쓸린 습지","- 모라계")
+    monkeypatch.setattr(t,"_same_label",lambda *args:True)
+    t.goal_points=[(300,200,"지구라트 야영지")]
+    state=t.step(None)
+    assert state["matchedGoalText"]=="지구라트 야영지"
+    assert state["goalText"]=="지구라트 찾기"
+    assert classify_label_target("- 모라계",state["goalProfile"])=="neutral"
+    t.close()

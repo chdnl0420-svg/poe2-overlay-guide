@@ -173,7 +173,7 @@ def build_goal_profile(
             if len(normalize_ko_text(tok)) >= 2
             and normalize_ko_text(tok) not in ("이동하기", "쓰러뜨리기", "처치하기", "찾기", "열기", "대화하기", "가기")
         ]
-        for tok in tokens[:4]:
+        for tok in tokens[:4] if not goal_keywords else ():
             if normalize_ko_text(tok) not in zone_norm and tok not in goal_keywords:
                 goal_keywords.append(tok)
         if not goal_summary and tokens:
@@ -700,5 +700,5 @@ class QuestGoalTracker:
                 "avoidBoxes": avoid,
                 "goalPoints": goals,
                 "matchedGoalText": matched,
-                "goalText": matched or str(self.goal_profile.get("goalSummary") or ""),
+                "goalText": str(self.goal_profile.get("goalSummary") or ""),
             }
