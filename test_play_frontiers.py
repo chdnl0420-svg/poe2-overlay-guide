@@ -894,6 +894,7 @@ def test_service_screen_cannot_mutate_exploration_or_invalidate_destination(monk
         old.assisted=True
         old.path=[(300,304),(310,305)]
         old.pending=((300,304),(90,0),1)
+        old.failed_crossings=[((300,304),1)]
         image=np.zeros((576,960,3),np.uint8)
         nav=dict(zone="town",originImg=(480,288),renderInfo=dict(usedTabRidge=False))
         planner=Mock(return_value=(None,None,None,None,nav))
@@ -907,9 +908,10 @@ def test_service_screen_cannot_mutate_exploration_or_invalidate_destination(monk
         nav["zone"]="field"
         v._navigate(image,image,job,job,dict(currentZone="field",zoneChanged=True),30)
         assert v.atlas is old and old.goal==(310,305)
+        assert old.failed_crossings==[((300,304),1)]
         nav["zone"]="next"
         v._navigate(image,image,job,job,dict(currentZone="next",zoneChanged=True),31)
-        assert v.atlas is not old and v.atlas.goal is None
+        assert v.atlas is not old and v.atlas.goal is None and not v.atlas.failed_crossings
     finally:
         v.close()
 
@@ -971,3 +973,94 @@ def test_lateral_sliding_cannot_count_as_forward_progress():
     a.position=(110,120)
     a.measure(4.6)
     assert not a.blocks
+
+def test_temporary_obstruction_does_not_retire_reachable_destination(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    frame=np.zeros((140,180),np.uint8)
+    cv2.rectangle(frame,(10,10),(170,130),255,2)
+    assert atlas.observe(frame,(70,70),None,1)
+    x,y=atlas.position
+    target=(x+62,y+2)
+    atlas.goal=target
+    atlas.assisted=True
+    atlas.blocks=[(target,20,True)]
+    for t in (2,3,4):
+        atlas.frames+=1
+        atlas.plan(t,bot._trace_grid_path,"gemini")
+    assert atlas.goal==target and atlas.assisted and not atlas.failed_frames
+    assert atlas.temporary_barrier and atlas.path and atlas.path[-1]!=target
+    atlas.plan(21,bot._trace_grid_path,"gemini")
+    assert not atlas.temporary_barrier and atlas.path[-1]==target
+
+def test_short_route_before_temporary_block_never_extends_past_it(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    vision=bot.ReflexVision()
+    try:
+        nav=dict(originImg=(480,270),moveImg=(650,270),goalKind="corridor",
+                 atlasPath=[(480,270),(484,270)],destinationActive=True,temporaryBarrier=True)
+        a=SimpleNamespace(navigation=nav,hsv=np.zeros((576,960,3),np.uint8),hazards=[],patterns=[],boxes=[])
+        detour=Mock(return_value=(650,270))
+        monkeypatch.setattr(vision,"detour",detour)
+        assert vision.explore_point(a,10) is None
+        detour.assert_not_called()
+        assert nav["routeBlocked"]
+    finally:
+        vision.close()
+
+def test_moved_origin_does_not_blacklist_a_valid_direction():
+    mask=np.zeros((60,60),np.uint8)
+    assert bot.path_rejection((15,15),(20,15),(30,15),(40,15),mask,(0,0),mask)=="ORIGIN_CHANGED"
+    assert bot.path_rejection((15,15),(15,15),(30,15),(40,15),mask,(0,0),mask) is None
+    obstruction=mask.copy()
+    obstruction[15,24]=255
+    assert bot.path_rejection((15,15),(15,15),(30,15),(40,15),obstruction,(0,0),mask)=="PATH_BLOCKED"
+    assert bot.path_rejection((15,15),(15,15),(30,15),(40,15),mask,(0,0),obstruction)=="TRANSIT_BLOCKED"
+
+def test_rejected_retreat_requests_fresh_escape_without_faking_cooldown():
+    for reason in ("TARGET_LOST","FORBIDDEN_POINT","UNSAFE_RETREAT"):
+        assert bot.needs_escape_recheck("retreat",reason)
+    assert not bot.needs_escape_recheck("primary","TARGET_LOST")
+    assert not bot.needs_escape_recheck("retreat","INPUT_CANCELLED")
+    assert not bot.needs_escape_recheck("retreat","MODULES_NOT_READY_PAUSE")
+
+def test_unreachable_branch_loses_priority_after_short_ban_expires(monkeypatch):
+    import cv2,math
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    image=np.zeros((240,320),np.uint8)
+    cv2.rectangle(image,(15,15),(305,220),255,2)
+    assert atlas.observe(image,(150,100),None,1)
+    atlas.plan(2,bot._trace_grid_path)
+    failed=atlas.goal
+    assert failed
+    atlas.set_destination(None,3,"unreachable")
+    atlas.plan(60,bot._trace_grid_path)
+    assert math.dist(failed,atlas.goal)>32
+    atlas.set_destination(None,61,"objective_changed")
+    atlas.plan(62,bot._trace_grid_path)
+    assert atlas.goal==failed
+
+def test_repeated_failed_crossings_retire_only_stalled_local_branch(monkeypatch):
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    atlas.position=(100,100)
+    atlas.aligned=True
+    atlas.set_destination((300,100),0,"frontier")
+    atlas.best=200
+    for n in range(16):
+        atlas.command((150,0),n)
+        atlas.measure(n+.5)
+        if n==7:
+            atlas.progress=n+.5
+            atlas.best=180
+    assert atlas.goal==(300,100)
+    for n in range(16,50):
+        atlas.command((150,0),n)
+        atlas.measure(n+.5)
+    assert not atlas.goal and atlas.failed_branches

@@ -22,6 +22,7 @@ class TabAtlas:
         self.position=None
         self.bounds=None
         self.path=[]
+        self.temporary_barrier=False
         self.goal=None
         self.objective=None
         self.pending_objective=None
@@ -29,6 +30,8 @@ class TabAtlas:
         self.best=math.inf
         self.progress=0.
         self.avoid=[]
+        self.failed_branches=[]
+        self.failed_crossings=[]
         self.retry=0.
         self.aligned=False
         self.frames=0
@@ -76,8 +79,10 @@ class TabAtlas:
             self.anchor=None
             self.pending=None
             self.blocks.clear()
+            self.failed_crossings.clear()
             self.bounds=tuple(v+512 for v in self.bounds)
             self.path=[]
+            self.failed_branches=[((u+512,v+512),stamp) for (u,v),stamp in self.failed_branches]
             self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
             if self.goal:
                 self.goal=tuple(v+512 for v in self.goal)
@@ -127,6 +132,13 @@ class TabAtlas:
             log_event("audit","blocked_heading",origin=(x,y),delta=(mx,my),
                       forward=round(forward,2),goal=self.goal)
             self.replan()
+            if self.goal and math.isfinite(self.best):
+                self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
+                                       if stamp>self.progress and now-stamp<=120]
+                self.failed_crossings.append(((x,y),now))
+                nearby=[stamp for pt,stamp in self.failed_crossings if math.dist(pt,(x,y))<=24]
+                if len(nearby)>=4 and now-nearby[0]>=20:
+                    self.set_destination(None,now,"blocked_crossing")
 
     def record_obstruction(self,origin,delta,now):
         x,y=origin
@@ -160,8 +172,16 @@ class TabAtlas:
 
     def set_destination(self,goal,now,reason,assisted=False):
         previous=self.goal
-        if previous and reason in ("arrived","unreachable"):
+        if reason=="objective_changed":
+            self.failed_branches.clear()
+            self.avoid.clear()
+        elif previous and reason in ("unreachable","blocked_crossing"):
+            self.failed_branches.append((previous,now))
+        elif previous and reason=="arrived":
+            self.failed_branches=[entry for entry in self.failed_branches if math.dist(previous,entry[0])>48]
+        if previous and reason in ("arrived","unreachable","blocked_crossing"):
             self.avoid.append((previous,now+45))
+        self.failed_crossings.clear()
         self.goal=goal
         self.assisted=assisted
         self.failed_frames.clear()
@@ -170,10 +190,22 @@ class TabAtlas:
         self.replan()
         log_event("audit","destination",previous=previous,goal=goal,reason=reason,assisted=assisted)
 
-    def follow(self,free,start,l,t,trace,now):
+    def follow(self,free,start,l,t,trace,now,terrain=None):
+        self.temporary_barrier=False
         gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
         path=trace(free,start,(gx,gy)) if free[gy,gx] else []
         if not path and (gx,gy)!=start:
+            if terrain is not None and terrain[gy,gx]:
+                route=trace(terrain,start,(gx,gy))
+                if route:
+                    # A temporary block can split a corridor. Follow only its safe prefix.
+                    self.failed_frames.clear()
+                    self.temporary_barrier=True
+                    for u,v in route:
+                        if not free[v,u]:
+                            break
+                        self.path.append((l+u*4+2,t+v*4+2))
+                    return
             self.failed_frames.add(self.frames)
             if len(self.failed_frames)>=3:
                 self.set_destination(None,now,"unreachable")
@@ -207,6 +239,7 @@ class TabAtlas:
         free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
         free[trail>120]=1
         self.blocks=[e for e in self.blocks if e[1]>now]
+        terrain=free.copy() if any(confirmed for _,_,confirmed in self.blocks) else None
         for (bx,by),_,confirmed in self.blocks:
             if confirmed and math.dist(self.position,(bx,by))>9:
                 cv2.circle(free,((bx-l)//4,(by-t)//4),2,0,-1)
@@ -233,7 +266,7 @@ class TabAtlas:
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
         if self.goal:
-            self.follow(free,start,l,t,trace,now)
+            self.follow(free,start,l,t,trace,now,terrain)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -255,13 +288,18 @@ class TabAtlas:
                 self.review=None
             if self.goal:
                 if selected:
-                    self.follow(free,start,l,t,trace,now)
+                    self.follow(free,start,l,t,trace,now,terrain)
                 return
             self.assisted=False
             if not valid.any():
                 return
             edge=cv2.dilate(grid(self.fog),np.ones((9,9),np.uint8))>10
             score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-d*.18
+            # Keep failed branches available when no better alternative exists.
+            self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
+            for (bx,by),stamp in self.failed_branches:
+                distance=cv2.magnitude(xx-(bx-l)/4,yy-(by-t)/4)
+                score-=18*(1-(now-stamp)/600)*np.maximum(0,1-distance/12)
             gx,gy=cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
             if mode=="gemini" and tab_frame is not None and now>=self.next_review and zone:
                 points=[]
@@ -291,7 +329,7 @@ class TabAtlas:
                         log_event("audit","map_review",**self.review)
                 self.next_review=now+45
             self.set_destination((l+gx*4+2,t+gy*4+2),now,"frontier")
-            self.follow(free,start,l,t,trace,now)
+            self.follow(free,start,l,t,trace,now,terrain)
 
     def preview(self):
         l,t,r,b=self.bounds

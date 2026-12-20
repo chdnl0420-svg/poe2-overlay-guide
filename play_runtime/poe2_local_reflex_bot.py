@@ -3305,6 +3305,8 @@ def extend_move(frame,analysis,point):
 def clear_move_target(frame, analysis, point):
     if not ground_label_at(frame,point):
         return point
+    if analysis.navigation.get("temporaryBarrier"):
+        return None
     cx,cy=analysis.navigation["originImg"]
     dx,dy=point[0]-cx,point[1]-cy
     for turn in (-20,20,-35,35,-50,50):
@@ -3370,6 +3372,16 @@ class IceVolley:
             self.target=self.title=None
 
 
+def path_rejection(expected,origin,step,aim,walls,offset,transit):
+    if math.dist(expected,origin)>2:
+        return "ORIGIN_CHANGED"
+    if not _clear_segment(origin,step,walls,offset):
+        return "PATH_BLOCKED"
+    if not _clear_segment(origin,aim,transit):
+        return "TRANSIT_BLOCKED"
+    return None
+
+
 def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
@@ -3433,14 +3445,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             cv2.subtract(walls, fog, walls)
             centered=analysis.navigation.get("centeredTab") and (w,h)==(960,576)
             origin = (480,288) if centered else _tab_origin(hsv, walls, (x0, y0))
-            if math.dist(center, origin) > 2:
-                return {"ok": False, "error": "PATH_BLOCKED"}
-            center = origin
-            if centered or center == (round(w*.5), round(h*.47)):
-                cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
-            step = _map_step(analysis.navigation, center, aim)
-            if not _clear_segment(center, step, walls, (x0, y0)) or not _clear_segment(center, aim, zones.transit_blocked):
-                return {"ok": False, "error": "PATH_BLOCKED"}
+            if centered or origin == (round(w*.5), round(h*.47)):
+                cv2.circle(walls, (origin[0]-x0, origin[1]-y0), 4, 0, -1)
+            step = _map_step(analysis.navigation, origin, aim)
+            rejection=path_rejection(center,origin,step,aim,walls,(x0,y0),zones.transit_blocked)
+            if rejection:
+                return {"ok":False,"error":rejection,"observedOrigin":origin}
         tools = load_tools_state()
         if not check_all_modules_ready(tools)[0]:
             return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
@@ -3713,6 +3723,9 @@ class ReflexVision:
                 if ahead:
                     nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
                     return ahead[-1]
+            if nav.get("temporaryBarrier"):
+                nav["routeBlocked"]=True
+                return None
             step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
             if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
                 nav.update(pathImg=route,goalImg=route[-1])
@@ -3945,6 +3958,7 @@ class ReflexVision:
             x,y=atlas.position
             nav["atlasPosition"]=(x,y)
             nav["destinationActive"]=bool(atlas.goal and atlas.frames>=3)
+            nav["temporaryBarrier"]=atlas.temporary_barrier
             nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
             if atlas.path and atlas.frames>=3:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
@@ -4093,6 +4107,10 @@ def log_bar_sample(previous, boxes, now):
     sent, target, before = previous
     after = next((box.get("barPixels") for box in boxes if box["trackId"] == target), None)
     log_event("agent", "bar_sample", target=target, before=before, after=after, elapsedMs=round((now-sent)*1000))
+
+
+def needs_escape_recheck(role,reason):
+    return role=="retreat" and reason in ("TARGET_LOST","FORBIDDEN_POINT","UNSAFE_RETREAT")
 
 
 def damage_escape(analysis):
@@ -4630,6 +4648,7 @@ def main(*, manual_navigation=False) -> None:
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
                       goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
+                      expectedOrigin=nav["originImg"],observedOrigin=reply.get("observedOrigin"),
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
                       revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,
                       destination=vision.atlas.goal,routeRemaining=len(vision.atlas.path)*4 if vision.atlas.path else None,
@@ -4643,7 +4662,13 @@ def main(*, manual_navigation=False) -> None:
                 continue
             if not reply.get("ok"):
                 stats["lastAction"] = reply.get("error", "input_held")
-                if action == "move" and stats["lastAction"] in ("PATH_BLOCKED", "FORBIDDEN_POINT"):
+                if needs_escape_recheck(role,stats["lastAction"]):
+                    danger_until=max(danger_until,time.time()+.65)
+                    log_event("audit","retreat_recheck",reason=stats["lastAction"],hp=hp)
+                if action=="move" and stats["lastAction"]=="ORIGIN_CHANGED":
+                    vision.atlas.replan()
+                    vision.atlas_next=0.
+                if action == "move" and stats["lastAction"] in ("PATH_BLOCKED","TRANSIT_BLOCKED","FORBIDDEN_POINT"):
                     cx, cy = nav["originImg"]
                     vision.record_block(now, _nearest_explore_dir_idx(point[0]-cx, point[1]-cy))
                     next_move = time.time() + tuning["move_interval_min"]
