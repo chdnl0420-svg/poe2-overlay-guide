@@ -1934,3 +1934,15 @@ def test_defence_request_waits_for_free_field(tmp_path,monkeypatch):
     assert q.poll(app,2) is None and q.poll(app,3) is None
     assert q.poll(app,35)==("token",[])
     assert q.poll(app,70) is None and d.inspect.call_count==2
+
+def test_defence_character_overrides_ambiguous_left_header_only_with_stats(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import defence_review as dr
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(dr,"detect_ui_headers",lambda _:SimpleNamespace(visible_panels={"stash"}))
+    monkeypatch.setattr(dr,"close_point",lambda _,x,y:x==327)
+    monkeypatch.setattr(dr,"passive_text",lambda _:[dict(text=v) for v in ["저항","회피","격노","플라스크"]])
+    assert dr.panel_x(f,"character")== (327,51)
+    monkeypatch.setattr(dr,"passive_text",lambda _:[dict(text="보관함")])
+    assert dr.panel_x(f,"character") is None

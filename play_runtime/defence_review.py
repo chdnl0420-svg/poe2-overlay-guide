@@ -1,5 +1,6 @@
 """Read-only gear observations for the app's Gemini session."""
 import base64
+import json
 import re
 import time
 import uuid
@@ -7,7 +8,7 @@ import uuid
 import cv2
 
 from . import poe2_local_reflex_bot as bot
-from .panels import close_point, same_gear
+from .panels import close_point, same_gear, passive_text
 from .skill_bar import CONFIG
 from .state import read, log_event
 from ui_header_detector import detect_ui_headers
@@ -19,6 +20,10 @@ def panel_x(frame,panel):
     panels=detect_ui_headers(frame).visible_panels
     if panel=="inventory":
         return (938,51) if panels=={"inventory"} and close_point(frame,938,51) else None
+    if panels=={"stash"} and close_point(frame,327,51):
+        labels={r["text"].replace(" ","") for r in passive_text(frame[65:445,:330])}
+        if "저항" in labels and len(labels & {"격노","회피","플라스크","상태이상보호","방어도"})>=2:
+            return 327,51
     if panels-{"character"}:
         return None
     # Character sheet can be on either side depending on panel layout.
@@ -31,6 +36,21 @@ class PendingReview:
         self.pending=False
         self.next_try=0
         self.attempts=0
+        self.recover=False
+
+    def restore(self,root):
+        try:
+            with (root/"session.jsonl").open("rb") as stream:
+                stream.seek(max(0,stream.seek(0,2)-16384))
+                events=[json.loads(line) for line in stream.read().splitlines()[-4:]]
+            failed,attempt,end=events[-3:]
+            self.recover=bool(end.get("resume") and end["event"]=="end"
+                       and failed["event"]=="defence_close_unverified" and failed.get("panel")=="character"
+                       and attempt["event"]=="defence_attempt" and attempt.get("pending")
+                       and failed["pid"]==attempt["pid"]==end["pid"])
+            self.pending=self.recover
+        except (KeyError,ValueError,OSError):
+            return
 
     def request(self):
         if not self.pending:
@@ -42,21 +62,24 @@ class PendingReview:
         if not self.pending or now<self.next_try or app.stop.is_set() or app.busy():
             return None
         state=read(app.root/"reflex_bot_status.json")
-        if (state.get("mode")!="MOVE" or state.get("detectedMonsters") or state.get("bossPattern")
+        recovery=self.recover and state.get("mode")=="UI_OPEN_SAFE_PAUSE"
+        if not recovery and (state.get("mode")!="MOVE" or state.get("detectedMonsters") or state.get("bossPattern")
                 or state.get("lastHpRatio",0)<.85):
             return None
         self.next_try=now+30
         self.attempts+=1
-        result=inspect(app)
+        result=inspect(app,recover=True) if recovery else inspect(app)
+        if result:
+            self.recover=False
         self.pending=not result and self.attempts<4
         log_event("session","defence_attempt",attempt=self.attempts,success=bool(result),pending=self.pending)
         return result
 
 
-def inspect(app):
+def inspect(app,recover=False):
     state=read(app.root/"reflex_bot_status.json")
-    if (app.busy() or app.stop.is_set() or state.get("mode")!="MOVE" or state.get("detectedMonsters")
-            or state.get("bossPattern") or state.get("lastHpRatio",0)<.85):
+    if app.busy() or app.stop.is_set() or (not recover and (state.get("mode")!="MOVE" or state.get("detectedMonsters")
+            or state.get("bossPattern") or state.get("lastHpRatio",0)<.85)):
         return None
     try:
         config=CONFIG.read_text(encoding="utf8",errors="ignore")
@@ -103,12 +126,16 @@ def inspect(app):
         for panel in ("character","inventory"):
             log_event("session","defence_stage",panel=panel,stage="check_field")
             shot,frame=capture()
-            if (frame is None or not app.safe_field(frame) or not bot.game_window_matches(shot)
-                    or detect_ui_headers(frame).visible_panels):
-                return None
-            log_event("session","defence_stage",panel=panel,stage="opening")
-            if not bot.call_worker("game_panel",{"panel":panel}).get("ok"):
-                return None
+            if recover and panel=="character":
+                if not panel_x(frame,panel):
+                    return None
+            else:
+                if (frame is None or not app.safe_field(frame) or not bot.game_window_matches(shot)
+                        or detect_ui_headers(frame).visible_panels):
+                    return None
+                log_event("session","defence_stage",panel=panel,stage="opening")
+                if not bot.call_worker("game_panel",{"panel":panel}).get("ok"):
+                    return None
             try:
                 if app.stop.wait(.45):
                     return None

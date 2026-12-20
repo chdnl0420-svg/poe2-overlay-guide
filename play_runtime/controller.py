@@ -504,6 +504,8 @@ class Session(threading.Thread):
         initialize(ROOT)
         if not self.resuming and self._stale_panel_hold:
             self._clear_stale_panel_hold("manual_start")
+        if self.resuming and not self.live.computer.manual:
+            self.live.defence_review.restore(ROOT)
         if self.resuming and not self.live.computer.manual and pending_gem_review(ROOT/"session.jsonl"):
             self.live.computer.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
             self._stale_panel_hold=True
