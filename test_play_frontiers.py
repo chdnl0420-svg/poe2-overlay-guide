@@ -955,3 +955,19 @@ def test_transient_label_does_not_change_route_objective(tmp_path,monkeypatch):
     assert state["goalText"]=="지구라트 찾기"
     assert classify_label_target("- 모라계",state["goalProfile"])=="neutral"
     t.close()
+
+def test_lateral_sliding_cannot_count_as_forward_progress():
+    from play_runtime.tab_atlas import TabAtlas
+    a=TabAtlas()
+    a.aligned=True
+    for t in (1,2):
+        a.position=(100,100)
+        a.command((130,0),t)
+        a.position=(99,109)
+        a.measure(t+.5)
+    assert a.blocks and a.blocks[-1][2]
+    a.blocks.clear()
+    a.command((100,100),4)
+    a.position=(110,120)
+    a.measure(4.6)
+    assert not a.blocks

@@ -114,9 +114,19 @@ class TabAtlas:
         if now-stamp<.4:
             return
         self.pending=None
-        if now-stamp>2 or not self.aligned or math.dist((x,y),self.position)>3:
+        if now-stamp>2 or not self.aligned:
+            return
+        mx,my=self.position[0]-x,self.position[1]-y
+        if math.hypot(mx,my)>=32:
+            return
+        forward=(mx*dx+my*dy)/math.hypot(dx,dy)
+        if forward>3:
             return
         self.record_obstruction((x,y),(dx,dy),now)
+        if self.blocks[-1][2]:
+            log_event("audit","blocked_heading",origin=(x,y),delta=(mx,my),
+                      forward=round(forward,2),goal=self.goal)
+            self.replan()
 
     def record_obstruction(self,origin,delta,now):
         x,y=origin
