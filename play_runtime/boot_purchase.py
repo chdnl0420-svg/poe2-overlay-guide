@@ -26,13 +26,50 @@ def matches(expected,actual):
             and sorted(lines(expected.get("requirements")))==sorted(lines(actual.get("requirements"))))
 
 
+def tooltip_price(text):
+    match=re.fullmatch(r"([1-9][0-9]*)(?:[×Xx]|\)\()?엑잘티드오브",compact(text))
+    return int(match[1]) if match else None
+
+
+def inspect_tooltip(reader,frame,rows,item,price):
+    h,w=frame.shape[:2]
+    ratio=w/2560
+    prefix=compact(item["name"])
+    titles=[r for r in rows if len(compact(r["text"]))>=3 and prefix.startswith(compact(r["text"]))]
+    if len(titles)!=1:
+        return False
+    title=titles[0]
+    x=title["x"]+title["w"]//2
+    y=title["y"]
+    def crop(top,bottom,left,right,scale):
+        patch=frame[max(0,top):min(h,bottom),max(0,x-round(left*ratio)):min(w,x+round(right*ratio))]
+        return " ".join(r["text"] for r in reader.recognize_bgr(patch,upscale=scale))
+    area=crop(y-round(17*ratio),y+round(428*ratio),213,208,1.25)
+    if compact(item["name"]) not in compact(area) or "장화" not in area:
+        return False
+    values=re.findall(r"회피\s*:?\s*([0-9]+)",area)
+    if item.get("evasion") and values!=[str(item["evasion"])]:
+        log_event("session","tooltip_evasion_mismatch",expected=item["evasion"],observed=values)
+        return False
+    costs=[]
+    for row in rows:
+        cy=row["y"]+row["h"]//2
+        if not y<cy<y+round(430*ratio) or abs(row["x"]+row["w"]//2-x)>140*ratio:
+            continue
+        if "저항" in row["text"]:
+            area+=" "+crop(cy-round(22*ratio),cy+round(24*ratio),145,145,1.25)
+        if price and "엑잘티드오브" in compact(row["text"]):
+            costs.append(tooltip_price(crop(cy-round(22*ratio),cy+round(24*ratio),160,160,1.25)))
+    return (not price or costs==[item["exalted"]]) and tooltip_matches(item,area,False)
+
+
 def tooltip_matches(item,text,price):
     value=compact(text)
     if compact(item["name"]) not in value or "타락" in value or "미확인" in value:
         return False
     if not item["mods"] or any(compact(m) not in value for m in lines(item["mods"])):
         return False
-    if item.get("evasion") and not re.search(r"회피:?"+str(item["evasion"])+r"(?!\d)",value):
+    if item.get("evasion") and not re.search(r"회피\s*:?\s*"+str(item["evasion"])+r"(?!\d)",text):
         return False
     if price:
         costs=re.findall(r"(?<![\d.,])([0-9]+)\s*엑잘티드\s*오브",text)
@@ -127,6 +164,7 @@ class Purchase:
         self.typed=False
         self.submitted=False
         self.owns_portal=False
+        self.approved_listing=self.display_evasion=None
         self.order_file=root/"boot_order.json"
 
     def allows(self,name,storage):
@@ -139,9 +177,15 @@ class Purchase:
 
     def authorize(self,message):
         parts=[p.strip() for p in message.split("|")]
-        if self.stage or len(parts)!=4 or parts[0]!="장화 구매 장착" or not parts[2].isdigit():
+        if self.stage or len(parts) not in (4,6) or parts[0]!="장화 구매 장착" or not parts[2].isdigit():
             return False
-        _,name,cost,previous=parts
+        _,name,cost,previous=parts[:4]
+        self.approved_listing=self.display_evasion=None
+        if len(parts)==6:
+            if not re.fullmatch("[a-f0-9]{64}",parts[4]) or not re.fullmatch("[1-9][0-9]{0,4}",parts[5]):
+                return False
+            self.approved_listing=parts[4]
+            self.display_evasion=int(parts[5])
         if not 0<len(cost)<=4 or int(cost)<1 or not previous or not re.fullmatch("[가-힣a-zA-Z0-9 ]{3,80}",name):
             return False
         prior=read(self.order_file)
@@ -178,6 +222,13 @@ class Purchase:
             self.mark("unavailable")
             self.stage=None
             return {"ok":False,"reason":"동일 매물 미발견 · 대체 구매 금지"}
+        if self.approved_listing:
+            if self.approved_listing!=match["listing"]:
+                self.mark("unavailable")
+                self.stage=None
+                return {"ok":False,"reason":"승인된 매물 ID 불일치"}
+            self.item=dict(self.item,listing=self.approved_listing,advertisedEvasion=self.item.get("evasion"),
+                           evasion=self.display_evasion)
         self.match=match
         self.mark("town")
         return {"ok":True,"listing":match["listing"],"base":match["base"]}
@@ -871,10 +922,11 @@ def hover_match(app,shot,point,item,price):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr
     reader=PersistentWinRtOcr("ko")
     try:
-        text=" ".join(row["text"] for row in reader.recognize_bgr(frame,upscale=1))
+        rows=reader.recognize_bgr(frame,upscale=1)
+        text=" ".join(row["text"] for row in rows)
+        verified=(inspect_tooltip(reader,frame,rows,item,price) if "mods" in item else compact(item["name"]) in compact(text))
     finally:
         reader.close()
-    verified=(tooltip_matches(item,text,price) if "mods" in item else compact(item["name"]) in compact(text))
     if not verified:
         phase="seller" if price else "item" if "mods" in item else "previous"
         suffix=f"_{point[0]}_{point[1]}" if price else ""

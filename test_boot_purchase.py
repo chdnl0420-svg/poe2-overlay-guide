@@ -465,3 +465,28 @@ def test_no_coordinates_can_only_resolve_via_unique_verified_tooltip(monkeypatch
     assert order.resolve_tooltip(app,{},points,sample())==points[1]
     assert order.resolve_tooltip(app,{},points,sample()) is None
     assert order.resolve_tooltip(app,{},points,sample()) is None
+
+
+def test_price_requires_explicit_digits_and_currency():
+    assert order.tooltip_price("1)( 엑잘티드 오브")==1
+    assert order.tooltip_price("11× 엑잘티드 오브")==11
+    assert order.tooltip_price("lx 엑잘티드 오브") is None
+    assert order.tooltip_price("1× 신성한 오브") is None
+    assert order.tooltip_price("0.1 엑잘티드 오브") is None
+    assert order.tooltip_price("1× 엑잘티드 오브 2× 엑잘티드 오브") is None
+
+
+def test_listing_bound_display_value_keeps_original_offer_and_requires_same_listing(tmp_path,monkeypatch):
+    monkeypatch.setattr(order,"receipt",lambda *args:sample())
+    p=order.Purchase(tmp_path)
+    message="장화 구매 장착 | 테스트 장화 | 1 | 기존 장화 | "+("a"*64)+" | 65"
+    assert p.authorize(message)
+    assert p.item["evasion"]==78
+    monkeypatch.setattr(order,"lookup",lambda item,level:dict(listing="b"*64,base="장화"))
+    assert not p.check(38)["ok"]
+    assert p.stage is None
+    assert p.authorize(message)
+    monkeypatch.setattr(order,"lookup",lambda item,level:dict(listing="a"*64,base="장화"))
+    assert p.check(38)["ok"]
+    assert p.item["evasion"]==65
+    assert not order.Purchase(tmp_path).authorize(message.replace("a"*64,"bad"))
