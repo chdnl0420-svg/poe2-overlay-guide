@@ -207,6 +207,15 @@ def hood_exit(frame,zone):
     return None
 
 def vendor_exit(frame,zone):
+    if frame is not None and "은신처" in (zone or "") and frame.shape[:2]==(576,960):
+        if frame[304:360,372:498].mean()>45:
+            return None
+        rows=passive_text(frame[270:380,355:680])
+        matches=[r for r in rows if normalize_ko_text(r["text"])=="떠나기" and r["y"]>55 and r["x"]>200]
+        if len(matches)==1:
+            row=matches[0]
+            return 355+int(row["x"]+row["w"]/2),270+int(row["y"]+row["h"]/2)
+        return None
     if frame is None or zone!="모래에 휩쓸린 습지" or not in_marsh_camp(frame):
         return None
     anchor=npc_point(frame,"open_vendor",zone,True)

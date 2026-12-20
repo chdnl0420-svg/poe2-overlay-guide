@@ -762,7 +762,32 @@ class GameComputer:
         if "보관" in message or "정리" in message:
             self.stash_request_until=time.monotonic()+180
 
+    def automatic_stash_hold(self):
+        import json
+        from datetime import datetime
+        try:
+            stamp=(self.root/"panel_hold.flag").stat().st_mtime
+            with (self.root/"session.jsonl").open("rb") as f:
+                f.seek(max(0,f.seek(0,2)-65536))
+                rows=[json.loads(line) for line in f.read().splitlines()[1:]]
+            for i in range(len(rows)-1,0,-1):
+                event=rows[i]
+                if event.get("event")!="bag_blocked":
+                    continue
+                prior=next((v for v in reversed(rows[:i]) if v.get("event")!="boot_order_step"),{})
+                if not prior or abs((datetime.fromisoformat(event["time"])-datetime.fromisoformat(prior["time"])).total_seconds())>5:
+                    return False
+                return (event.get("reason")=="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+                        and abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.1
+                        and prior.get("pid")==event.get("pid") and prior.get("event")=="service_wait"
+                        and prior.get("phase")=="open_stash" and prior.get("panels")==[])
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        return False
+
     def start_stash(self,organize_equipment=False):
+        from ui_header_detector import detect_ui_headers
+        from .panels import service_label
         if (time.monotonic()>=self.stash_request_until or self.stop.is_set() or self.storage not in (None,"check_bag")
                 or self.passive_open or self.passive_choice or self.inventory_opened):
             return {"ok":False,"reason":"no_active_stash_request"}
@@ -779,6 +804,26 @@ class GameComputer:
         self.review_until=time.monotonic()+3
         _,frame=self.capture()
         zone=read_latest_zone_from_log(find_poe2_log_path())
+        if (self.manual and self.ready() and frame is not None and town(zone) and self.automatic_stash_hold()
+                and not detect_ui_headers(frame).visible_panels and service_label(frame,"open_stash",zone)
+                and (self.safe_field(frame) or inventory.vendor_exit(frame,zone))):
+            self.origin=zone
+            self.stash_request_until=0
+            self.storage="open_stash"
+            self.collect_all=self.cleanup_authorized=True
+            self.in_camp=self.at_camp=self.stash_opened=False
+            self.gear_reference=None
+            self.keep_cells=None
+            self.next_service=self.failures=0
+            self.no_stash_space=self.deposit_deferred=self.deposit_retried=False
+            self.item_tabs.clear()
+            self.unverified_cells.clear()
+            self.full_tabs.clear()
+            self.service_cards.clear()
+            (self.root/"panel_hold.flag").unlink(missing_ok=True)
+            self.manual=False
+            log_event("session","stash_label_recovered",zone=zone)
+            return {"ok":True,"next":"개인 보관함 열기 절차를 진행하세요."}
         if (not self.ready() or frame is None or stash_title(frame)!="stash" or
                 not (zone=="모래에 휩쓸린 습지" or town(zone)) or bag_mask(frame) is None
                 or (self.gear_reference is not None and not same_gear(self.gear_reference,frame))):
@@ -1348,6 +1393,8 @@ class GameComputer:
             self.next_service=now+2
             return None
         if self.storage=="open_stash" and self.stash_opened and panels=={"inventory","stash"}:
+            if self.gear_reference is None and stash_title(frame)=="stash":
+                self.gear_reference=frame.copy()
             self.storage="deposit"
         self.service_cards.clear()
         self.service_image=frame.copy()

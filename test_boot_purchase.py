@@ -334,3 +334,44 @@ def test_trade_title_reads_center_without_decoration(monkeypatch):
     assert order.merchant_visible(f)
     monkeypatch.setattr(order,"words",lambda patch:"상인 보관함")
     assert not order.merchant_visible(f)
+
+
+def test_private_stash_excludes_guild_and_needs_exact_second_read(monkeypatch):
+    from play_runtime import panels
+    f=np.full((576,960,3),90,np.uint8)
+    f[160:173,434:470]=5
+    monkeypatch.setattr(panels,"passive_text",lambda patch:[dict(text="보관함")])
+    assert panels.private_label(f,452,166)==(452,166)
+    f[160:173,413:435]=5
+    assert panels.private_label(f,452,166) is None
+    f[160:173,413:434]=90
+    monkeypatch.setattr(panels,"passive_text",lambda patch:[dict(text="길드 보관함")])
+    assert panels.private_label(f,452,166) is None
+
+
+def test_hideout_dialog_exit_requires_leave_text(monkeypatch):
+    from play_runtime import inventory
+    f=np.zeros((576,960,3),np.uint8)
+    monkeypatch.setattr(inventory,"passive_text",lambda patch:[dict(text="떠나기",x=270,y=78,w=24,h=8)])
+    assert inventory.vendor_exit(f,"테스트 은신처")
+    monkeypatch.setattr(inventory,"passive_text",lambda patch:[dict(text="아이템 구매",x=270,y=78,w=24,h=8)])
+    assert not inventory.vendor_exit(f,"테스트 은신처")
+
+
+def test_stash_recovery_must_match_automatic_hold(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from play_runtime.computer import GameComputer
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    now=flag.stat().st_mtime
+    events=[dict(event="service_wait",phase="open_stash",panels=[]),dict(event="boot_order_step"),
+            dict(event="bag_blocked",reason="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.")]
+    def check(offset):
+        records=[json.dumps(dict(e,pid=12,time=datetime.fromtimestamp(now+offset).isoformat())) for e in events]
+        (tmp_path/"session.jsonl").write_text("{}\n"+"\n".join(records))
+        return GameComputer.automatic_stash_hold(SimpleNamespace(root=tmp_path))
+    assert check(0)
+    assert not check(1)
+    events[0]["phase"]="check_bag"
+    assert not check(0)

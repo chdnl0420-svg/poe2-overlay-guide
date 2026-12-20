@@ -71,6 +71,26 @@ def portal_marker(frame,action,origin):
     return None
 
 
+def private_label(frame,x,y):
+    from .poe2_quest_goal_matcher import normalize_ko_text
+    if not 40<x<frame.shape[1]-40 or not 20<y<frame.shape[0]-20:
+        return None
+    dark=cv2.cvtColor(frame[y-5:y+6,x-35:x+36],cv2.COLOR_BGR2GRAY).min(axis=0)<24
+    if not dark[35]:
+        return None
+    left=right=35
+    while left and dark[left-1]:
+        left-=1
+    while right<70 and dark[right+1]:
+        right+=1
+    if not 29<=right-left+1<=40:
+        return None
+    cx=x+(left+right+1)//2-35
+    rows=passive_text(frame[y-11:y+11,cx-22:cx+22])
+    if len(rows)==1 and normalize_ko_text(rows[0]["text"])=="보관함":
+        return cx,y
+
+
 def service_label(frame, action, origin):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr, normalize_ko_text
     if action not in ("open_stash","enter_portal","return") or not origin:
@@ -101,6 +121,16 @@ def service_label(frame, action, origin):
         engine.close()
     matches=[(int(70+r["x"]+r["w"]/2),int(74+r["y"]+r["h"]/2)) for r in lines
              if normalize_ko_text(r["text"])=="보관함" and 6<=r["h"]<=20]
+    if not matches:
+        for row in lines:
+            title=normalize_ko_text(row["text"])
+            if not title.endswith("보관함") or "길드" in title or not 6<=row["h"]<=20:
+                continue
+            x=70+row["x"]+row["w"]-12
+            y=74+row["y"]+row["h"]//2
+            point=private_label(frame,x,y)
+            if point:
+                matches.append(point)
     return matches[0] if len(matches)==1 else None
 
 
