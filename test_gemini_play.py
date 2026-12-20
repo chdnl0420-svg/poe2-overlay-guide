@@ -1946,3 +1946,20 @@ def test_defence_character_overrides_ambiguous_left_header_only_with_stats(monke
     assert dr.panel_x(f,"character")== (327,51)
     monkeypatch.setattr(dr,"passive_text",lambda _:[dict(text="보관함")])
     assert dr.panel_x(f,"character") is None
+
+def test_inspection_recovers_only_same_session_bag_hold(tmp_path):
+    import json,threading,datetime
+    from play_runtime.computer import GameComputer
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    stamp=datetime.datetime.fromtimestamp(flag.stat().st_mtime).astimezone().isoformat()
+    app=GameComputer(tmp_path,threading.Event())
+    events=[dict(pid=1,event="defence_attempt",success=False,pending=True),
+            dict(pid=1,event="service_wait",phase="check_bag",panels=["inventory"]),
+            dict(pid=1,event="bag_blocked",reason="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.",time=stamp)]
+    path=tmp_path/"session.jsonl"
+    path.write_text(chr(10).join(map(json.dumps,events)))
+    assert app.field_bag_hold()
+    events[0]["pid"]=2
+    path.write_text(chr(10).join(map(json.dumps,events)))
+    assert not app.field_bag_hold()

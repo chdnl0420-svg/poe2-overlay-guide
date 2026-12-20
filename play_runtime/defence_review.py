@@ -101,7 +101,7 @@ def inspect(app,recover=False):
             shot,frame=capture()
             point=panel_x(frame,panel)
             if not point:
-                if frame is not None and not detect_ui_headers(frame).visible_panels and not bot.detect_any_ui_panel_open_bgr(frame):
+                if frame is not None and not close_point(frame,938,51) and not close_point(frame,327,51) and not detect_ui_headers(frame).visible_panels and not bot.detect_any_ui_panel_open_bgr(frame):
                     return True
                 if app.stop.wait(.12):
                     break
@@ -156,7 +156,14 @@ def inspect(app,recover=False):
                     return None
                 log_event("session","defence_stage",panel=panel,stage="detail")
                 detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.3)
-                if not detail.get("ok") or not panel_x(capture()[1],panel):
+                if panel=="inventory":
+                    neutral=bot.img_to_screen_xy(480,268,shot)
+                    if bot.smooth_move_cursor(bot.call_worker,*neutral,native=True)!=neutral or app.stop.wait(.3):
+                        return None
+                _,after=capture()
+                if not detail.get("ok") or not panel_x(after,panel):
+                    return None
+                if panel=="inventory" and not same_gear(frame,after):
                     return None
                 image=cv2.imread(detail["path"])
                 if image is None:

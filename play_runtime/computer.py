@@ -385,10 +385,21 @@ class GameComputer:
             stamp=(self.root/"panel_hold.flag").stat().st_mtime
             with (self.root/"session.jsonl").open("rb") as log:
                 log.seek(max(0,log.seek(0,2)-65536))
-                for line in reversed(log.read().splitlines()):
+                history=log.read().splitlines()
+                for line in reversed(history):
                     if b'"bag_blocked"' not in line:
                         continue
                     event=json.loads(line)
+                    if (event.get("event")=="bag_blocked" and event.get("pid")
+                            and event.get("reason")=="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+                            and abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.1):
+                        index=history.index(line)
+                        prior=[json.loads(raw) for raw in history[max(0,index-12):index]]
+                        return bool(prior and prior[-1].get("phase")=="check_bag"
+                                    and prior[-1].get("panels")==["inventory"]
+                                    and prior[-1].get("pid")==event["pid"]
+                                    and any(e.get("pid")==event["pid"] and e.get("event")=="defence_attempt"
+                                            and e.get("pending") and not e.get("success") for e in prior))
                     return (event.get("event")=="bag_blocked" and
                             event.get("reason")=="장착 상태를 확인할 수 없어 소지품을 열어 둡니다." and
                             abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.1)
