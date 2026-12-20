@@ -490,3 +490,34 @@ def test_listing_bound_display_value_keeps_original_offer_and_requires_same_list
     assert p.check(38)["ok"]
     assert p.item["evasion"]==65
     assert not order.Purchase(tmp_path).authorize(message.replace("a"*64,"bad"))
+
+
+def test_recover_only_paid_item_never_rebuys(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    from datetime import datetime
+    p=order.Purchase(tmp_path)
+    app=Mock(storage=None,manual=True)
+    app.stop.is_set.return_value=False
+    app.ready.return_value=True
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    stamp=flag.stat().st_mtime
+    record=dict(id="receipt",stage="buy_sent",time=stamp-3,item=sample(),previous="old")
+    order.save(p.order_file,record)
+    log=dict(time=datetime.fromtimestamp(stamp).isoformat(),event="bag_blocked",reason="장화 거래 확인 필요 · 구매한 물품 확인 실패")
+    (tmp_path/"session.jsonl").write_text(json.dumps(log))
+    f=np.zeros((576,960,3),np.uint8)
+    f[320:374,622:676]=155
+    app.capture.return_value=({},f)
+    monkeypatch.setattr(order,"settle",lambda app,shot:f)
+    monkeypatch.setattr(order,"in_hideout",lambda:True)
+    monkeypatch.setattr(order,"hover_match",lambda *args,**kwargs:True)
+    monkeypatch.setattr(order,"log_event",Mock())
+    from types import SimpleNamespace
+    monkeypatch.setattr(order,"detect_ui_headers",lambda f:SimpleNamespace(visible_panels={"inventory"}))
+    assert not p.resume_paid(app,"wrong")
+    assert p.resume_paid(app,"receipt")
+    assert p.stage=="bought" and p.cell==(0,0)
+    assert not p.step(app,p.token,"buy",200,140)["ok"]
+    assert not p.resume_paid(app,"receipt")
+    assert not flag.exists()

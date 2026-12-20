@@ -175,6 +175,62 @@ class Purchase:
         return name=="computer_storage" or (storage=="deposit" and name in
                 ("computer_store_batch","computer_route_items","computer_balance"))
 
+    def resume_paid(self,app,receipt_id):
+        from datetime import datetime
+        record=read(self.order_file)
+        if (self.stage or not receipt_id or record.get("id")!=receipt_id or record.get("stage")!="buy_sent"
+                or not app.manual or app.storage or app.stop.is_set() or not app.ready() or not in_hideout()):
+            return False
+        flag=self.root/"panel_hold.flag"
+        try:
+            stamp=flag.stat().st_mtime
+            if not 0<=stamp-record["time"]<=30:
+                return False
+            with (self.root/"session.jsonl").open("rb") as f:
+                f.seek(max(0,f.seek(0,2)-131072))
+                line=next(l for l in reversed(f.read().splitlines()) if b'"bag_blocked"' in l)
+                event=json.loads(line)
+            if (event["reason"]!="장화 거래 확인 필요 · 구매한 물품 확인 실패"
+                    or abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)>.1):
+                return False
+        except (OSError,KeyError,ValueError,StopIteration):
+            return False
+        shot,_=app.capture()
+        if shot is None:
+            return False
+        frame=settle(app,shot)
+        if frame is None or detect_ui_headers(frame).visible_panels!={"inventory"} or stash_title(frame):
+            return False
+        item=record["item"]
+        previous=record["previous"]
+        if not hover_match(app,shot,BOOT,{"name":previous},False,review=True):
+            return False
+        matches=[]
+        cells=bag_mask(frame)
+        for y,x in np.argwhere(np.lib.stride_tricks.sliding_window_view(cells,(2,2)).all(axis=(2,3))):
+            col,row=int(x),int(y)
+            if (col and cells[row,col-1]) or (row and cells[row-1,col]):
+                continue
+            slot=col,row
+            if hover_match(app,shot,bag_point(slot),item,False,review=True):
+                matches.append(slot)
+        current=settle(app,shot)
+        if (len(matches)!=1 or current is None or not same_gear(frame,current)
+                or not np.array_equal(cells,bag_mask(current)) or not app.ready() or app.stop.is_set()
+                or not flag.exists() or flag.stat().st_mtime!=stamp or read(self.order_file)!=record):
+            return False
+        self.token=receipt_id
+        self.cell=matches[0]
+        self.item,self.previous=item,previous
+        self.gear=current.copy()
+        self.expires=time.time()+600
+        self.mark("bought")
+        flag.unlink()
+        app.manual=False
+        app.storage="purchase"
+        log_event("session","boot_bought",name=item["name"],price=item["exalted"],recovered=True,cell=self.cell)
+        return True
+
     def authorize(self,message):
         parts=[p.strip() for p in message.split("|")]
         if self.stage or len(parts) not in (4,6) or parts[0]!="장화 구매 장착" or not parts[2].isdigit():
@@ -377,7 +433,7 @@ class Purchase:
               "search":self.search_instruction(),
               "make_space":"가방에 2×2 공간이 필요합니다. 상인/소지품 창이 열려 있으면 close, 둘 다 닫혔으면 stash를 요청하세요. 구매하지 마세요.",
               "seller":"상인과 소지품이 이미 열렸으면 merchant 금지. 화면에 승인된 장화가 강조되어 있으면 buy 호출. 강조 위치와 툴팁은 앱이 확인합니다. 상인 창이 닫혔을 때만 merchant.",
-              "bought":"상점 상단 X를 close로 닫고 소지품만 열려 있으면 equip. 빈 화면이면 inventory로 열기.",
+              "bought":"이미 구매 완료, buy 금지. 상점과 NPC 대화를 각각 close로 닫고 inventory로 소지품을 열고 equip으로 장착하세요.",
               "equipped":"보관함 접근을 위해 close로 소지품을 닫고 stash로 기존 신발을 개인 보관함에 보관하세요."}
         if self.stage not in info:
             self.halt(app,"중복 실행 방지. 직전 물품의 상태가 불명확합니다.")
@@ -614,12 +670,24 @@ class Purchase:
             return sent(True,"bought")
         if self.stage=="bought" and action=="close" and merchant_visible(frame):
             return sent(guarded_click(app,shot,frame,merchant_close(frame),merchant_visible,stable=False),"bought")
+        if self.stage=="equipped" and action=="close" and panels=={"inventory"}:
+            point=(938,51)
         if self.stage in ("bought","equipped") and action=="close" and point:
             if self.stage=="bought" and (point[0]>570 or not merchant_visible(frame)):
                 return {"ok":False}
             if self.stage=="equipped" and panels!={"inventory"}:
                 return {"ok":False}
             return sent(app.panel_action("close_panel",*point,frame,shot,panels).get("state")=="sent",self.stage)
+        if self.stage=="bought" and not panels and in_hideout():
+            from .inventory import vendor_exit
+            leave=vendor_exit(frame,read_zone())
+            if leave:
+                if action!="close":
+                    return {"ok":False,"instruction":"상인 대화창에서 close로 떠나기를 완료하세요."}
+                def same_dialog(current):
+                    target=vendor_exit(current,read_zone())
+                    return target and np.linalg.norm(np.subtract(target,leave))<=4
+                return sent(guarded_click(app,shot,frame,leave,same_dialog,stable=False),"bought")
         if self.stage=="bought" and action=="inventory" and not panels and in_hideout():
             return sent(press("inventory"),"bought")
         if self.stage=="bought" and action=="equip" and panels=={"inventory"} and in_hideout():
@@ -653,7 +721,8 @@ class Purchase:
             app.stash_opened=False
             app.collect_all=True
             app.keep_cells={self.cell:""}
-            app.in_camp=True
+            app.origin=read_zone()
+            app.in_camp=not trade_zone()
             app.at_camp=False
             app.item_tabs={self.cell:"창고"}
             app.full_tabs.clear()
@@ -713,9 +782,13 @@ def trade_zone():
     return town(read_latest_zone_from_log(find_poe2_log_path()))
 
 
-def in_hideout():
+def read_zone():
     from .poe2_quest_goal_matcher import find_poe2_log_path,read_latest_zone_from_log
-    zone=read_latest_zone_from_log(find_poe2_log_path()) or ""
+    return read_latest_zone_from_log(find_poe2_log_path()) or ""
+
+
+def in_hideout():
+    zone=read_zone()
     return "은신처" in zone or "hideout" in zone.lower()
 
 
@@ -906,8 +979,8 @@ def resolve_tooltip(app,shot,options,item):
     return verified[0] if len(verified)==1 else None
 
 
-def hover_match(app,shot,point,item,price):
-    if not app.ready() or app.manual or not bot.game_window_matches(shot):
+def hover_match(app,shot,point,item,price,review=False):
+    if not app.ready() or app.stop.is_set() or (app.manual and not review) or not bot.game_window_matches(shot):
         return False
     dest=bot.img_to_screen_xy(*point,shot)
     if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.4):
@@ -924,7 +997,10 @@ def hover_match(app,shot,point,item,price):
     try:
         rows=reader.recognize_bgr(frame,upscale=1)
         text=" ".join(row["text"] for row in rows)
-        verified=(inspect_tooltip(reader,frame,rows,item,price) if "mods" in item else compact(item["name"]) in compact(text))
+        if "mods" not in item:
+            verified=compact(item["name"]) in compact(text)
+        else:
+            verified=(not price and tooltip_matches(item,text,False)) or inspect_tooltip(reader,frame,rows,item,price)
     finally:
         reader.close()
     if not verified:

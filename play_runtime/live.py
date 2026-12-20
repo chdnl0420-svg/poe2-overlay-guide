@@ -78,6 +78,7 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("resume_paid_boot","사용자가 요청한 구매 완료 장화 실물과 기존 장착품 확인 전용입니다. 새 거래를 생성하지 않습니다.",{},[]),
     declaration("attribute_plan","기존 패시브 능력치 전환 계산 전용. 실측한 힘 민첩 지능 순 총 능력치, 장비와 젬 최대 요구치, 전환 가능한 기존 노드 개수, 노드당 수치를 입력하세요. 미확인 시 호출 금지.",
                 {**{k:{"type":"ARRAY","items":{"type":"INTEGER"}} for k in ("values","required","nodes")},"step":{"type":"INTEGER"}},
                 ["values","required","nodes","step"]),
@@ -172,6 +173,7 @@ class Live(threading.Thread):
         self.advice=Advice(root,events)
         from .boot_purchase import Purchase
         self.order=Purchase(root)
+        self.recovery_id=None
         self.loadout={}
         self.loadout_until=0
         from .defence_review import PendingReview
@@ -321,6 +323,10 @@ class Live(threading.Thread):
                             self.defence_review.request()
                             log_event("session","loadout_requested")
                             continue
+                        if value.startswith("구매한 장화 장착 복구 |"):
+                            self.recovery_id=value.split("|",1)[1].strip()
+                            prompt("구매한 장화의 가방 실물 확인 후 장착만 재개하도록 resume_paid_boot를 호출하세요. 재구매 금지.")
+                            continue
                         if value.startswith("장화 구매 장착 |"):
                             accepted=self.order.authorize(value)
                             log_event("session","boot_order_request",accepted=bool(accepted))
@@ -446,7 +452,14 @@ class Live(threading.Thread):
                 for call in msg.get("toolCall", {}).get("functionCalls", []):
                     name, args = call["name"], call.get("args", {})
                     result = {"ok": True}
-                    if name=="computer_boot_order":
+                    if name=="resume_paid_boot":
+                        ok=self.order.resume_paid(self.computer,self.recovery_id)
+                        result={"ok":ok,"stage":self.order.stage}
+                        log_event("session","paid_boot_review",ok=ok)
+                        if ok:
+                            self.recovery_id=None
+                            result.update(token=self.order.token,instruction="기존 구매 확인 완료. computer_boot_order의 close로 상인 창을 닫고 장착을 계속하세요.")
+                    elif name=="computer_boot_order":
                         stage=self.order.stage
                         result=self.order.step(self.computer,args.get("token"),args.get("action"),args.get("x"),args.get("y"))
                         if self.order.stage=="search" and args.get("token")==self.order.token and result.get("reason")!="expired":
