@@ -769,9 +769,14 @@ def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatc
     cv2.rectangle(image,(15,15),(305,220),255,2)
     assert atlas.observe(image,(150,100),None,1)
     atlas.revisiting=True
-    atlas.plan(2,bot._trace_grid_path,"gemini","test","objective")
+    atlas.plan(2,bot._trace_grid_path,"gemini","test","objective",cv2.cvtColor(image,cv2.COLOR_GRAY2BGR))
     req=atlas.review
-    assert req and (tmp_path/"map_choices.png").exists()
+    assert req
+    from play_runtime.live import map_parts
+    parts=map_parts(tmp_path,req)
+    assert [x["inlineData"]["mimeType"] for x in parts[1:]]==["image/png","image/jpeg"]
+    (tmp_path/"map_reviews"/(req["id"]+"_tab.jpg")).unlink()
+    assert not map_parts(tmp_path,req)
     (tmp_path/"map_answer.json").write_text(json.dumps(dict(id=req["id"],choice=2)))
     atlas.plan(3,bot._trace_grid_path,"gemini","test","objective")
     assert atlas.assisted and atlas.path[-1]==req["points"][1]
@@ -801,3 +806,21 @@ def test_open_lane_extends_but_stops_before_barrier(monkeypatch):
     nav["goalKind"]="corridor"
     a.hazards=[{}]
     assert bot.extend_move(img,a,(560,270))==(560,270)
+
+def test_wide_textured_body_keeps_full_height():
+    img=np.full((180,160,3),90,np.uint8)
+    img[30:106,51:109]=np.tile(np.array([45,135],np.uint8),29)[None,:,None]
+    assert 68<=bot.body_extent(img,80,30,52,109)<=86
+
+def test_atlas_aim_follows_diagonal_instead_of_rounding_to_compass(monkeypatch):
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        nav=dict(originImg=(480,270),moveImg=None,goalKind="corridor",
+                 atlasPath=[(480,270),(484,270),(488,274),(492,274),(496,278),(500,278),(504,282)])
+        a=SimpleNamespace(navigation=nav,hsv=np.zeros((576,960,3),np.uint8),hazards=[],patterns=[],boxes=[])
+        monkeypatch.setattr(bot,"safe_move_point",lambda a,pt:True)
+        x,y=v.explore_point(a,5)
+        assert x>660 and .35<(y-270)/(x-480)<.6
+    finally:
+        v.close()

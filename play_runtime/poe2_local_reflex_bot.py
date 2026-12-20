@@ -407,10 +407,19 @@ def body_extent(image,cx,top,width,limit):
     right=patch[:,-band:].mean(axis=1)
     body=patch[:,radius-band:radius+band].mean(axis=1)
     contrast=np.minimum(np.abs(body-left).max(axis=1),np.abs(body-right).max(axis=1))
+    gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
+    texture=np.minimum(gray[:,:radius].std(axis=1),gray[:,radius:].std(axis=1))
+    broad=cv2.morphologyEx((texture>13).astype(np.uint8)[:,None],cv2.MORPH_CLOSE,np.ones((band,1),np.uint8))
+    for contour in cv2.findContours(broad,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        _,offset,_,height=cv2.boundingRect(contour)
+        if offset<=band*2 and height>=width:
+            fallback=max(fallback,offset+height)
     mask=(contrast>=18).astype(np.uint8)[:,None]
     mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((band,1),np.uint8))
     spans=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]
     ends=[y+h for _,y,_,h in map(cv2.boundingRect,spans) if y<=band and h>=band]
+    if fallback>=width:
+        ends.append(fallback)
     return min(limit,max(band*2,max(ends,default=fallback)))
 
 
@@ -3268,7 +3277,7 @@ def ground_label_at(frame,point):
 
 def extend_move(frame,analysis,point):
     nav=analysis.navigation
-    if not point or nav["goalKind"] in ("label","gold") or analysis.boxes or analysis.hazards or analysis.patterns:
+    if not point or nav.get("directRoute") or nav["goalKind"] in ("label","gold") or analysis.boxes or analysis.hazards or analysis.patterns:
         return point
     cx,cy=nav["originImg"]
     dx,dy=point[0]-cx,point[1]-cy
@@ -3682,6 +3691,24 @@ class ReflexVision:
             cx,cy=nav["originImg"]
             x,y=route[min(4,len(route)-1)]
             nav["atlasGuidance"]=True
+            if not analysis.hazards and not analysis.boxes:
+                scale=.08
+                radius=analysis.hsv.shape[0]*.43
+                ahead=[]
+                for px,py in route[1:]:
+                    distance=math.hypot(px-cx,py-cy)
+                    if distance<scale*radius*.4:
+                        continue
+                    factor=min(1/scale,radius/distance)
+                    aim=round(cx+(px-cx)*factor),round(cy+(py-cy)*factor)
+                    direction=_nearest_explore_dir_idx(px-cx,py-cy)
+                    if self.blocked_until.get(direction,0)<=now and safe_move_point(analysis,aim):
+                        ahead.append(aim)
+                    if distance>=scale*radius:
+                        break
+                if ahead:
+                    nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
+                    return ahead[-1]
             step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
             if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
                 nav.update(pathImg=route,goalImg=route[-1])
@@ -3878,7 +3905,10 @@ class ReflexVision:
                     if write_json_safe(trial_file,trial):
                         log_event("audit","trial_start",start=now)
                 self.map_mode=trial_mode(trial,now)
-                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
+                core=walls[:,walls.shape[1]//5:4*walls.shape[1]//5]
+                visible=cv2.countNonZero(core)>core.size*.001 and (core.any(axis=1)).sum()>core.shape[0]*.16
+                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""),
+                           tab_frame=img if visible else None)
                 self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
             x,y=atlas.position

@@ -128,7 +128,7 @@ class TabAtlas:
         if 0<=v<valid.shape[0] and 0<=u<valid.shape[1] and valid[v,u]:
             return x,y
 
-    def plan(self,now,trace,mode="local",zone="",objective=""):
+    def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None):
         if not self.aligned:
             return
         l,t,r,b=self.bounds
@@ -197,7 +197,7 @@ class TabAtlas:
             edge=cv2.dilate(grid(self.fog),np.ones((9,9),np.uint8))>10
             score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-d*.18
             gx,gy=cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
-            if mode=="gemini" and self.revisiting and now>=self.next_review and zone:
+            if mode=="gemini" and tab_frame is not None and now>=self.next_review and zone:
                 points=[]
                 candidates=valid.astype(np.uint8)
                 for _ in range(3):
@@ -212,8 +212,15 @@ class TabAtlas:
                         center=(px-self.bounds[0],py-self.bounds[1])
                         cv2.circle(image,center,13,(0,0,0),-1)
                         cv2.putText(image,str(n),(center[0]-6,center[1]+7),0,.65,(255,255,255),2)
-                    if cv2.imwrite(str(ROOT/"map_choices.png"),image):
-                        self.review=dict(id=uuid.uuid4().hex,points=points,origin=self.position,
+                    key=uuid.uuid4().hex
+                    folder=ROOT/"map_reviews"
+                    folder.mkdir(exist_ok=True)
+                    if (cv2.imwrite(str(folder/(key+"_atlas.png")),image)
+                            and cv2.imwrite(str(folder/(key+"_tab.jpg")),tab_frame,[cv2.IMWRITE_JPEG_QUALITY,93])):
+                        for old in sorted(folder.glob("*_atlas.png"),key=lambda p:p.stat().st_mtime)[:-50]:
+                            old.with_name(old.name.replace("_atlas.png","_tab.jpg")).unlink(missing_ok=True)
+                            old.unlink(missing_ok=True)
+                        self.review=dict(id=key,points=points,origin=self.position,
                                          zone=zone,objective=objective,expires=now+15)
                         log_event("audit","map_review",**self.review)
                 self.next_review=now+45
