@@ -121,3 +121,28 @@ def test_market_requires_verified_title_and_separate_search_controls(monkeypatch
     assert order.market_control("type",None)==(178,93)
     assert order.market_control("filter",(826,220)) is None
     assert order.market_control("travel",None) is None
+
+
+def test_market_row_match_is_unique_and_verifies_price():
+    rows=[(175,"다른 장화 가격 1 엑잘티드 오브"),(360,"테스트 장화 가격 1 엑잘티드 오브")]
+    assert order.travel_target(sample(),rows)==(852,360)
+    assert order.travel_target(sample(),rows+rows) is None
+    assert order.travel_target(sample(),[(160,"테스트 장화 가격 11 엑잘티드 오브")]) is None
+    assert order.travel_target(sample(),[]) is None
+
+
+def test_danger_does_not_consume_portal_attempts(tmp_path,monkeypatch):
+    import time
+    from unittest.mock import Mock
+    p=order.Purchase(tmp_path)
+    p.stage="town"
+    p.item=sample()
+    p.token="order"
+    p.expires=time.time()+60
+    app=Mock(root=tmp_path,manual=False,storage=None,passive_choice=None)
+    app.busy.return_value=app.stop.is_set.return_value=False
+    app.safe_field.return_value=False
+    monkeypatch.setattr(order,"read",lambda path:dict(mode="MOVE",currentZone="field"))
+    assert p.prompt(app,10) is None and p.attempts==0
+    assert not p.step(app,"order","town")["ok"]
+    assert app.storage is None

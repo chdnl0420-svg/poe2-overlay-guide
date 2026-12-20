@@ -171,6 +171,22 @@ class Purchase:
         self.mark("town")
         return {"ok":True,"listing":match["listing"],"base":match["base"]}
 
+    def can_depart(self,app):
+        state=read(app.root/"reflex_bot_status.json")
+        if state.get("mode")!="MOVE" or state.get("detectedMonsters") or state.get("bossPattern"):
+            return False
+        debug=read(app.root/"reflex_debug_boxes.json")
+        if not 0<=time.time()-debug.get("ts",0)<1:
+            return False
+        path=(debug.get("gameFrame") or {}).get("path")
+        if not path:
+            return False
+        from pathlib import Path
+        if Path(path).parent!=app.root/"reflex_live_frames":
+            return False
+        frame=cv2.imread(path)
+        return frame is not None and app.safe_field(frame)
+
     def prompt(self,app,now):
         if not self.stage:
             return None
@@ -179,7 +195,7 @@ class Purchase:
         if time.time()>self.expires or self.attempts>=8:
             self.halt(app,"시간 초과")
             return []
-        if self.stage=="lookup" and app.busy():
+        if self.stage=="lookup" and app.busy() and read(app.root/"reflex_bot_status.json").get("mode")!="UI_OPEN_SAFE_PAUSE":
             return None
         if self.stage=="town":
             if not app.busy() and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE":
@@ -191,12 +207,19 @@ class Purchase:
                 app.storage=None
             if app.storage in ("town_portal","enter_portal"):
                 _,frame=app.capture()
-                if frame is None or not safe_zone(frame):
+                if frame is None:
+                    return None
+                if not safe_zone(frame):
+                    if app.storage=="town_portal" and bot.detect_top_boss_bar_bgr(frame):
+                        app.storage=None
+                        app.service_cards.clear()
+                        self.attempts=0
+                        self.next_prompt=now+3
                     return None
                 app.storage="purchase"
                 app.service_cards.clear()
                 self.mark("market")
-            elif app.busy() or app.passive_choice:
+            elif app.busy() or app.passive_choice or not self.can_depart(app):
                 return None
         if self.stage=="storage_pending":
             if app.keep_cells=={} and app.storage not in ("deposit","open_stash") and not app.stash_opened:
@@ -221,7 +244,7 @@ class Purchase:
               "town":"town으로 안전한 마을 이동을 시작하세요.",
               "market":"market으로 게임 거래소를 여세요.",
               "search":("type 한 번만 호출하세요. 좌표 불필요. 결과를 기다리세요." if not self.typed else
-                        "자동완성 항목은 filter(x,y), 검색하기는 submit, 일치하는 매물의 이동 버튼만 travel(x,y). 좌표는 960×576 기준. 실패 시 진행하지 말고 화면을 다시 확인하세요."),
+                        "검색하기는 submit. 로딩이 끝나고 일치하는 결과가 보이면 travel을 호출하세요. 매물 위치는 앱이 재검증합니다. 결과 로딩 중 취소 금지."),
               "seller":"판매자 은신처에서 판매 상인 이름이 보이면 merchant, 상인과 소지품이 열리면 지정된 장화 중심으로 buy.",
               "bought":"상점 상단 X를 close로 닫고 소지품만 열려 있으면 equip. 빈 화면이면 inventory로 열기.",
               "equipped":"보관함 접근을 위해 close로 소지품을 닫고 stash로 기존 신발을 개인 보관함에 보관하세요."}
@@ -259,7 +282,7 @@ class Purchase:
                 from .poe2_quest_goal_matcher import find_poe2_log_path
                 app.level=latest_player_level(find_poe2_log_path()) or 1
             result=self.check(app.level)
-            if result.get("ok") and not app.busy():
+            if result.get("ok") and not app.manual and not app.storage and not app.inventory_opened:
                 state=read(app.root/"reflex_bot_status.json")
                 if state.get("mode")=="UI_OPEN_SAFE_PAUSE":
                     app.storage="purchase"
@@ -274,7 +297,7 @@ class Purchase:
             return result
         if action=="town" and self.stage=="town" and not app.busy():
             state=read(app.root/"reflex_bot_status.json")
-            if state.get("mode")!="MOVE" or state.get("detectedMonsters") or state.get("bossPattern"):
+            if not self.can_depart(app):
                 return {"ok":False,"reason":"combat"}
             if not state.get("currentZone"):
                 return {"ok":False,"reason":"zone_unknown"}
@@ -302,6 +325,12 @@ class Purchase:
             return app.ready() and bot.game_window_matches(shot) and bot.call_worker("game_panel",dict(panel=panel)).get("ok")
         if self.stage=="search":
             point=market_control(action,point)
+            if action=="travel":
+                if not self.typed or not market_visible(frame):
+                    return {"ok":False,"reason":"승인 매물 검색부터 수행하세요"}
+                point=result_button(app,shot,frame,self.item)
+                if not point:
+                    return {"ok":False,"reason":"동일 이름과 가격의 행을 확인하지 못했습니다. 검색 결과를 기다리세요."}
         if self.stage=="search" and action=="close" and point and market_visible(frame):
             from .panels import close_point
             if close_point(frame,*point) and guarded_click(app,shot,frame,point,market_visible,stable=False):
@@ -315,10 +344,13 @@ class Purchase:
         if self.stage=="search" and action in ("type","filter","travel","submit") and point:
             if not market_visible(frame):
                 return {"ok":False,"reason":"market_not_visible"}
-            if action=="travel" and (not self.typed or not listing_visible(frame,self.item,point)):
-                return {"ok":False,"reason":"listing_changed"}
-            if not guarded_click(app,shot,frame,point,market_visible,stable=False):
+            verify=market_visible
+            if action=="travel":
+                verify=lambda current:market_visible(current) and same_result(frame,current,point)
+            if not guarded_click(app,shot,frame,point,verify,stable=False):
                 return {"ok":False,"reason":"market_changed"}
+            if action=="submit":
+                app.stop.wait(1.5)
             if action=="type":
                 if not app.ready() or not bot.game_window_matches(shot):
                     return {"ok":False}
@@ -483,9 +515,57 @@ def merchant_visible(frame):
     return "상인" in compact(words(frame[28:80,12:568]))
 
 
-def listing_visible(frame,item,point):
+def travel_target(item,rows):
+    matches=[]
+    for y,text in rows:
+        if compact(item["name"]) not in compact(text):
+            continue
+        prices=re.findall(r"(?<![\d.,])(\d+)\s*(?:[x×]\s*)?엑잘티드\s*오브",text)
+        if prices==[str(item["exalted"])]:
+            matches.append((852,y))
+    return matches[0] if len(matches)==1 else None
+
+
+def travel_buttons(frame):
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    contrast=np.minimum(gray[:,843:861].std(axis=1),gray[:,867:885].std(axis=1))
+    indices=np.flatnonzero(contrast>17)
+    groups=np.split(indices,np.flatnonzero(np.diff(indices)>1)+1)
+    return [int(np.mean(g)) for g in groups if len(g)>=9 and 130<g[0]<530]
+
+
+def result_button(app,shot,frame,item):
+    ys=travel_buttons(frame)
+    if not ys or not app.ready() or not bot.game_window_matches(shot):
+        return None
+    detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.4)
+    if not detail.get("ok"):
+        return None
+    image=cv2.imread(detail["path"])
+    if image is None:
+        return None
+    h,w=image.shape[:2]
+    cv2.imwrite(str(app.root/"order_market.jpg"),image)
+    from .poe2_quest_goal_matcher import PersistentWinRtOcr
+    reader=PersistentWinRtOcr("ko")
+    try:
+        rows=[]
+        for y in ys:
+            area=image[round(max(57,y-145)*h/576):round((y+28)*h/576),round(w*.52):round(w*.97)]
+            text=" ".join(r["text"] for r in reader.recognize_bgr(area,upscale=1.35))
+            rows.append((y,text))
+            log_event("session","order_row",y=y,nameMatch=compact(item["name"]) in compact(text),
+                      currencyVisible="엑잘티드" in compact(text))
+        return travel_target(item,rows)
+    finally:
+        reader.close()
+
+
+def same_result(before,current,point):
     y=point[1]
-    return compact(item["name"]) in compact(words(frame[max(35,y-150):y,490:800]))
+    a=before[max(57,y-125):y+11,500:920]
+    b=current[max(57,y-125):y+11,500:920]
+    return bool(cv2.absdiff(a,b).mean()<4 and any(abs(v-y)<=3 for v in travel_buttons(current)))
 
 
 def guarded_click(app,shot,frame,point,verify,stable=True):
