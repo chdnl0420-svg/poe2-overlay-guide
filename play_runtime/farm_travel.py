@@ -19,14 +19,16 @@ def destination_visible(frame,name,point):
 def waypoint_name(frame):
     labels=_match_local_labels(frame)[1]
     for row in labels:
-        if row["text"]!="거점" or row["score"]<.72:
+        if row["text"]!="거점":
             continue
         x=row["x"]+row["w"]//2
         y=row["y"]+row["h"]//2
         if not 65<x<895 or not 95<y<444:
             continue
         blue=cv2.inRange(cv2.cvtColor(frame[y-50:y+50,x-60:x+60],cv2.COLOR_BGR2HSV),(94,70,115),(130,255,255))
-        if cv2.countNonZero(blue)>420:
+        if cv2.countNonZero(blue)<=420:
+            continue
+        if row["score"]>=.72 or any(normalize_ko_text(t["text"])=="거점" for t in passive_text(frame[y-15:y+15,x-36:x+36])):
             return x,y
     return None
 
@@ -77,6 +79,12 @@ def step(app,action,x=None,y=None,*,trade_target=None):
                 and (app.storage=="purchase" if trade_target else read(bot.STREAM_STATUS_FILE).get("farmDestination")==target))
     if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters") or agent.get("bossPattern"):
         return denied
+    if trade_target and not map_open(f) and action!="waypoint":
+        return {"ok":False,"reason":"map_closed","instruction":"거점 창이 닫혀 있습니다. waypoint만 요청하고 새 화면을 확인하세요."}
+    if trade_target and map_open(f):
+        cv2.imwrite(str(app.root/"trade_waypoint.jpg"),f)
+        if action=="waypoint":
+            return {"ok":False,"reason":"map_open","instruction":f"거점 창이 열려 있습니다. {target}가 있는 장을 선택하고 파란 마을 거점에 hover를 요청하세요."}
     if action=="portal":
         if (town(zone) or not zone or not field(f) or not valid() or marsh_camp(f,zone)
                 or agent.get("lastHpRatio",0)<.8 or service_label(f,"enter_portal",zone)):
@@ -115,6 +123,9 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         _,v=app.capture()
         ok=map_open(v) and destination_visible(v,target,(x,y))
         app.farm_hover=(target,(x,y),time.monotonic()) if ok else None
+        if trade_target:
+            log_event("session","trade_hover",target=target,matched=bool(ok),point=(x,y))
+            return {"ok":bool(ok),"destination":target if ok else None,"instruction":"travel로 이동하세요." if ok else f"{target} 이름이 확인되지 않았습니다. 다른 마을 거점을 확인하세요."}
         return {"ok":bool(ok),"destination":target if ok else None}
     elif action=="travel" and app.farm_hover and app.farm_hover[0]==target and time.monotonic()-app.farm_hover[2]<20:
         point=app.farm_hover[1]

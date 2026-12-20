@@ -231,3 +231,16 @@ def test_trade_town_requires_visit_and_excludes_field_camp_and_sellers(tmp_path)
     assert order.trade_destination(log)=="테스트 야영지"
     log.write_text("[SCENE] Set Source [테스트 필드]\n",encoding="utf8")
     assert order.trade_destination(log) is None
+
+
+def test_waypoint_crosschecks_weak_template_against_text_and_blue(monkeypatch):
+    from play_runtime import farm_travel as travel
+    f=np.zeros((576,960,3),np.uint8)
+    f[210:280,320:385]=(220,130,80)
+    row=dict(x=340,y=238,w=24,h=12,score=.65,text="거점")
+    monkeypatch.setattr(travel,"_match_local_labels",lambda frame:("",[row]))
+    monkeypatch.setattr(travel,"passive_text",lambda frame:[dict(text="거점")])
+    assert travel.waypoint_name(f)==(352,244)
+    assert travel.waypoint_name(f*0) is None
+    monkeypatch.setattr(travel,"passive_text",lambda frame:[dict(text="체크포인트")])
+    assert travel.waypoint_name(f) is None

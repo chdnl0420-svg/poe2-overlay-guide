@@ -322,14 +322,17 @@ class Purchase:
             if trade_zone():
                 self.mark("market")
                 return {"ok":True,"stage":"market"}
-            if action=="close":
-                shot,frame=app.capture()
-                if market_visible(frame):
+            shot,frame=app.capture()
+            if market_visible(frame):
+                if action!="close":
+                    return {"ok":False,"reason":"market_open","instruction":"시장을 close로 닫으세요."}
+                if action=="close":
                     return {"ok":guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)}
             from .farm_travel import step
             result=step(app,action,x,y,trade_target=self.trade_target)
             if result.get("ok"):
                 self.next_prompt=0
+                self.attempts=0
             return result
         if self.stage=="search" and action not in (self.search_action(),"close"):
             return {"ok":False,"reason":"out_of_sequence","nextAction":self.search_action(),
