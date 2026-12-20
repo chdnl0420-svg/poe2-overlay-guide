@@ -124,11 +124,25 @@ def test_market_requires_verified_title_and_separate_search_controls(monkeypatch
 
 
 def test_market_row_match_is_unique_and_verifies_price():
-    rows=[(175,"다른 장화 가격 1 엑잘티드 오브"),(360,"테스트 장화 가격 1 엑잘티드 오브")]
-    assert order.travel_target(sample(),rows)==(852,360)
-    assert order.travel_target(sample(),rows+rows) is None
-    assert order.travel_target(sample(),[(160,"테스트 장화 가격 11 엑잘티드 오브")]) is None
-    assert order.travel_target(sample(),[]) is None
+    from unittest.mock import Mock
+    import numpy as np
+    from unittest.mock import patch
+    image=np.zeros((576,960,3),dtype=np.uint8)
+    item=dict(name="테스트 장화",mods=["화염 저항 +15%","마나 +11"],exalted=1)
+    def check(price,title="테스트 장화",second="마나 +11"):
+        reader=Mock()
+        reader.recognize_bgr.side_effect=[[dict(text=t)] for t in
+            (price,title,title,"화염 저항 +15%",second,"엑잘티드 오브")]
+        with patch.object(order,"log_event"):
+            return order.market_row(reader,image,175,item)
+    assert check("1)")
+    assert not check("IX")
+    assert not check("11X")
+    assert not check("1X","다른 장화")
+    assert not check("1X",second="마나 +10")
+    assert order.travel_target([175])==(852,175)
+    assert order.travel_target([175,360]) is None
+    assert order.travel_target([]) is None
 
 
 def test_danger_does_not_consume_portal_attempts(tmp_path,monkeypatch):

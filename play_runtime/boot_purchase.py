@@ -532,15 +532,8 @@ def merchant_visible(frame):
     return "상인" in compact(words(frame[28:80,12:568]))
 
 
-def travel_target(item,rows):
-    matches=[]
-    for y,text in rows:
-        if compact(item["name"]) not in compact(text):
-            continue
-        prices=re.findall(r"(?<![\d.,])(\d+)\s*(?:[x×]\s*)?엑잘티드\s*오브",text)
-        if prices==[str(item["exalted"])]:
-            matches.append((852,y))
-    return matches[0] if len(matches)==1 else None
+def travel_target(matches):
+    return (852,matches[0]) if len(matches)==1 else None
 
 
 def travel_buttons(frame):
@@ -551,29 +544,51 @@ def travel_buttons(frame):
     return [int(np.mean(g)) for g in groups if len(g)>=9 and 130<g[0]<530]
 
 
+def market_row(reader,image,y,item):
+    h,w=image.shape[:2]
+    def crop(left,top,right,bottom):
+        return image[round(max(0,y+top)*h/576):round((y+bottom)*h/576),round(w*left/960):round(w*right/960)]
+    def text(area,scale):
+        return compact(" ".join(r["text"] for r in reader.recognize_bgr(area,upscale=scale)))
+    title=crop(510,-122,780,-75)
+    currency=crop(794,-91,932,-48)
+    mods=crop(540,-39,760,11)
+    number=cv2.cvtColor(crop(800,-73,836,-57),cv2.COLOR_BGR2GRAY)
+    number=cv2.threshold(number,110,255,cv2.THRESH_BINARY_INV)[1]
+    number=cv2.copyMakeBorder(number,15,15,15,15,cv2.BORDER_CONSTANT,value=255)
+    amount=text(cv2.cvtColor(number,cv2.COLOR_GRAY2BGR),3)
+    # The crop ends inside the multiplier glyph. Never infer a missing digit.
+    price=re.fullmatch(r"([0-9]+)[xX×)]?",amount)
+    names=[text(title,scale) for scale in (1.35,2)]
+    options=[text(mods,scale) for scale in (1,2)]
+    required=lines(item["mods"])
+    checks=dict(nameMatch=any(compact(item["name"]) in t for t in names),
+                currencyVisible="엑잘티드오브" in text(currency,1),
+                priceMatch=bool(price and price[1]==str(item["exalted"])),
+                modsMatch=bool(required) and all(any(compact(m) in t for t in options) for m in required))
+    log_event("session","order_row",y=y,**checks)
+    return all(checks.values())
+
+
 def result_button(app,shot,frame,item):
     ys=travel_buttons(frame)
     if not ys or not app.ready() or not bot.game_window_matches(shot):
+        log_event("session","order_capture_failed",reason="no_rows" if not ys else "window_not_ready")
         return None
     detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.4)
     if not detail.get("ok"):
+        log_event("session","order_capture_failed",reason="worker")
         return None
     image=cv2.imread(detail["path"])
     if image is None:
+        log_event("session","order_capture_failed",reason="image")
         return None
-    h,w=image.shape[:2]
     cv2.imwrite(str(app.root/"order_market.jpg"),image)
     from .poe2_quest_goal_matcher import PersistentWinRtOcr
     reader=PersistentWinRtOcr("ko")
     try:
-        rows=[]
-        for y in ys:
-            area=image[round(max(57,y-145)*h/576):round((y+28)*h/576),round(w*.52):round(w*.97)]
-            text=" ".join(r["text"] for r in reader.recognize_bgr(area,upscale=1.35))
-            rows.append((y,text))
-            log_event("session","order_row",y=y,nameMatch=compact(item["name"]) in compact(text),
-                      currencyVisible="엑잘티드" in compact(text))
-        return travel_target(item,rows)
+        matches=[y for y in ys if market_row(reader,image,y,item)]
+        return travel_target(matches)
     finally:
         reader.close()
 
