@@ -1135,3 +1135,37 @@ def test_short_unvisited_branch_is_not_excluded_by_nearby_visited_path():
     fog[11,10]=255
     valid=frontier_candidates(reached,trail,np.full_like(trail,3),np.full_like(trail,12),fog)
     assert valid[12,10] and not valid[15,10]
+
+
+def test_unexecutable_route_retires_only_after_active_stall(monkeypatch):
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    atlas.position=(100,100)
+    atlas.aligned=True
+    atlas.set_destination((220,100),0,"frontier")
+    atlas.best=120
+    for t in list(range(12))+list(range(120,128)):
+        atlas.observe_execution(t,True,False)
+    assert atlas.goal
+    atlas.progress=128
+    atlas.position=(112,100)
+    for t in range(128,144):
+        atlas.observe_execution(t,True,False)
+    assert atlas.goal
+    for t in range(144,165):
+        atlas.observe_execution(t,True,False)
+    assert not atlas.goal and atlas.failed_branches
+    assert atlas.objective is None
+
+
+def test_exit_requires_exact_objective_and_live_marker(monkeypatch):
+    frame=np.zeros((576,960,3),np.uint8)
+    goal=dict(currentZone="A",goalProfile=dict(currentZone="A",goalKeywords=["목표 지역"]),
+              goalPoints=[(500,300,"목표 지역")])
+    monkeypatch.setattr(bot,"detect_zone_portal_exits_bgr",lambda *a:[(505,310)])
+    assert bot.quest_exit(frame,None,goal)==(500,300,"목표 지역")
+    for wrong in ("거점","목표 지역 찾기","다른 지역"):
+        assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[(500,300,wrong)]))
+    assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[(700,300,"목표 지역")]))
+    assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[]))

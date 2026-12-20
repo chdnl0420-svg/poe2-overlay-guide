@@ -3309,6 +3309,20 @@ def extend_move(frame,analysis,point):
     return best
 
 
+def quest_exit(frame,hsv,goal):
+    profile=goal.get("goalProfile") or {}
+    if not goal.get("currentZone") or profile.get("currentZone")!=goal["currentZone"]:
+        return None
+    labels=[(x,y,text) for x,y,text in goal.get("goalPoints",[])
+            if classify_label_target(text,profile)=="goal" and not is_interaction_label(text)]
+    if len(labels)!=1:
+        return None
+    x,y,text=labels[0]
+    markers=detect_zone_portal_exits_bgr(frame,hsv)
+    if any(math.hypot(x-u,y-v)<=frame.shape[1]*.045 for u,v in markers):
+        return x,y,text
+
+
 def clear_move_target(frame, analysis, point):
     if not ground_label_at(frame,point):
         return point
@@ -3422,7 +3436,11 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         zones = _zones_for_frame(frame, hsv, latest)
         if zones.forbidden[y, x] or _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
             return {"ok": False, "error": "FORBIDDEN_POINT"}
-        if event=="click" and params.get("button")=="left" and ground_label_at(frame,aim):
+        exit_target=analysis.navigation.get("questExit") if action=="move" else None
+        if exit_target:
+            if aim!=exit_target[:2] or quest_exit(frame,hsv,latest)!=exit_target:
+                return {"ok":False,"error":"EXIT_CHANGED"}
+        elif event=="click" and params.get("button")=="left" and ground_label_at(frame,aim):
             return {"ok":False,"error":"FORBIDDEN_POINT"}
         if analysis.danger is not None:
             if attack or not _verify_escape(analysis, frame, hsv, zones, aim, time.time()-ts):
@@ -4487,7 +4505,12 @@ def main(*, manual_navigation=False) -> None:
             if exploring:
                 if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
                     nav["mapScale"] = .125
-                candidate = vision.explore_point(perception, now)
+                destination=quest_exit(img,perception.hsv,goal)
+                if destination and safe_move_point(perception,destination[:2]):
+                    candidate=destination[:2]
+                    nav.update(questExit=destination,goalKind="label",matchedGoalText=destination[2])
+                else:
+                    candidate = vision.explore_point(perception, now)
                 if candidate != nav["moveImg"]:
                     nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
             if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
@@ -4586,7 +4609,7 @@ def main(*, manual_navigation=False) -> None:
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
-                    point = clear_move_target(img, perception, nav["moveImg"])
+                    point = nav["moveImg"] if nav.get("questExit") else clear_move_target(img, perception, nav["moveImg"])
                     if point:
                         point=extend_move(img,perception,point)
                         action = "move"
@@ -4603,6 +4626,11 @@ def main(*, manual_navigation=False) -> None:
                 ax, ay = img_to_screen_xy(*aim, shot)
                 screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
             move_point = point if action == "move" else None
+            active_route=(mode=="MOVE" and not manual_navigation and not vision.navigation_paused
+                          and not stream.get("live",{}).get("guard") and not danger and not boxes
+                          and nav.get("atlasPosition") and nav.get("destinationActive")
+                          and nav["goalKind"] not in ("label","gold"))
+            vision.atlas.observe_execution(now,active_route,action=="move")
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),
                                                "PAUSED" if vision.navigation_paused else mode,
                                                exploring and not action and not boxes and not danger)
@@ -4661,6 +4689,9 @@ def main(*, manual_navigation=False) -> None:
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
             reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key,volley)
+            if nav.get("questExit") and action=="move":
+                log_event("audit","exit_attempt",zone=zone,label=nav["questExit"][2],
+                          accepted=bool(reply.get("ok")),reason=reply.get("error"))
             if not reply.get("ok"):
                 volley.release("input_cancelled")
                 if action=="RMB":

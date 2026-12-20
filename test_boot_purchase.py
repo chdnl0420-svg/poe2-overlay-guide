@@ -182,3 +182,26 @@ def test_town_handoff_has_one_owner(tmp_path,monkeypatch):
     assert app.storage=="town_portal"
     p.halt(app,"cancel")
     assert app.storage is None and not app.cleanup_authorized
+
+
+def test_search_sequence_recovers_from_premature_buy(tmp_path):
+    from unittest.mock import Mock
+    import time
+    p=order.Purchase(tmp_path)
+    p.item=sample()
+    p.previous="기존 장화"
+    p.expires=time.time()+60
+    p.token="order"
+    p.mark("search")
+    app=Mock(manual=False,storage="purchase")
+    app.stop.is_set.return_value=False
+    for expected in ("type","submit","travel"):
+        answer=p.step(app,p.token,"buy")
+        assert not answer["ok"] and answer["nextAction"]==expected
+        assert p.stage=="search"
+        if expected=="type":
+            p.typed=True
+        else:
+            p.submitted=True
+    app.capture.assert_not_called()
+    assert not p.step(app,"wrong","travel")["ok"]

@@ -81,6 +81,7 @@ class TabAtlas:
         self.avoid=[]
         self.failed_branches=[]
         self.failed_crossings=[]
+        self.execution=None
         self.retry=0.
         self.aligned=False
         self.frames=0
@@ -276,7 +277,26 @@ class TabAtlas:
     def replan(self):
         self.path=[]
 
+    def observe_execution(self,now,active,issued):
+        if not active or not self.aligned or not self.goal or not self.position:
+            self.execution=None
+            return
+        if not self.execution:
+            self.execution=(now,now,self.position,self.progress,0)
+            return
+        since,last,origin,progress,sent=self.execution
+        if now-last>3 or progress!=self.progress or math.dist(origin,self.position)>16:
+            self.execution=(now,now,self.position,self.progress,0)
+            return
+        self.execution=(since,now,origin,progress,sent+int(issued))
+        if now-since>=24:
+            log_event("audit","route_stalled",goal=self.goal,position=self.position,
+                      seconds=round(now-since),issued=sent+int(issued),temporary=self.temporary_barrier)
+            self.set_destination(None,now,"blocked_crossing")
+            self.temporary_barrier=False
+
     def set_destination(self,goal,now,reason,assisted=False):
+        self.execution=None
         previous=self.goal
         if self.retrying:
             log_event("audit","boss_return_result",point=previous,reason=reason)
