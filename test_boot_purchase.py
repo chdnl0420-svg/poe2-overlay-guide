@@ -129,13 +129,14 @@ def test_market_row_match_is_unique_and_verifies_price():
     from unittest.mock import patch
     image=np.zeros((576,960,3),dtype=np.uint8)
     item=dict(name="테스트 장화",mods=["화염 저항 +15%","마나 +11"],exalted=1)
-    def check(price,title="테스트 장화",second="마나 +11"):
+    def check(price,title="테스트 장화",second="마나 +11",binary="다른 장화"):
         reader=Mock()
         reader.recognize_bgr.side_effect=[[dict(text=t)] for t in
-            (price,title,title,"화염 저항 +15%",second,"엑잘티드 오브")]
+            (price,title,title,"화염 저항 +15%",second,"엑잘티드 오브",binary,binary)]
         with patch.object(order,"log_event"):
             return order.market_row(reader,image,175,item)
     assert check("1)")
+    assert check("1X","오독 장화",binary="테스트 장화")
     assert not check("IX")
     assert not check("11X")
     assert not check("1X","다른 장화")

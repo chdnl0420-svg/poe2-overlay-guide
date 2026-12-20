@@ -580,6 +580,12 @@ def market_row(reader,image,y,item):
                 currencyVisible="엑잘티드오브" in text(currency,1),
                 priceMatch=bool(price and price[1]==str(item["exalted"])),
                 modsMatch=bool(required) and all(any(compact(m) in t for t in options) for m in required))
+    if not checks["nameMatch"] and all(checks[k] for k in ("currencyVisible","priceMatch","modsMatch")):
+        for cutoff in (135,160):
+            binary=cv2.threshold(title[:,:,2],cutoff,255,cv2.THRESH_BINARY_INV)[1]
+            if compact(item["name"]) in text(cv2.cvtColor(binary,cv2.COLOR_GRAY2BGR),1.5):
+                checks["nameMatch"]=True
+                break
     log_event("session","order_row",y=y,**checks)
     return all(checks.values())
 
@@ -648,9 +654,13 @@ def hover_match(app,shot,point,item,price):
         text=" ".join(row["text"] for row in reader.recognize_bgr(frame,upscale=1))
     finally:
         reader.close()
-    if "mods" not in item:
-        return compact(item["name"]) in compact(text)
-    return tooltip_matches(item,text,price)
+    verified=(tooltip_matches(item,text,price) if "mods" in item else compact(item["name"]) in compact(text))
+    if not verified:
+        phase="seller" if price else "item" if "mods" in item else "previous"
+        cv2.imwrite(str(app.root/("order_tooltip_"+phase+".png")),frame)
+        log_event("session","order_tooltip_failed",phase=phase,nameMatch=compact(item["name"]) in compact(text),
+                  currencyVisible="엑잘티드오브" in compact(text))
+    return verified
 
 
 def transfer(app,shot,point,slot,mode):
