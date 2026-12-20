@@ -87,6 +87,20 @@ SLOTS={"boots":(854,220),"gloves":(715,220),"amulet":(839,136),
        "ring_left":(729,172),"ring_right":(839,172),"quiver":(893,131)}
 
 
+def attribute_plan(values,required,nodes,step):
+    if type(step)!=int or step<=0 or not all(isinstance(row,list) and len(row)==3 and
+            all(type(n)==int and n>=0 for n in row) for row in (values,required,nodes)):
+        return None
+    base=[v-n*step for v,n in zip(values,nodes)]
+    if min(base)<0:
+        return None
+    minimum=[max(0,(r-b+step-1)//step) for b,r in zip(base,required)]
+    if sum(minimum)>sum(nodes):
+        return None
+    minimum[1]+=sum(nodes)-sum(minimum)
+    return minimum
+
+
 def evaluate_set(stats,old,rows):
     from itertools import permutations
     if not rows or set(old)!=set(rows) or not set(rows)<=SLOTS.keys()-{"quiver"}:

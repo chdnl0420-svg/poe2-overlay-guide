@@ -16,7 +16,7 @@ def destination_visible(frame,name,point):
     return any(normalize_ko_text(r["text"])==normalize_ko_text(name) for r in lines)
 
 
-def waypoint_name(frame):
+def waypoint_name(frame,verified=None):
     labels=_match_local_labels(frame)[1]
     for row in labels:
         if row["text"]!="거점":
@@ -28,9 +28,17 @@ def waypoint_name(frame):
         blue=cv2.inRange(cv2.cvtColor(frame[y-50:y+50,x-60:x+60],cv2.COLOR_BGR2HSV),(94,70,115),(130,255,255))
         if cv2.countNonZero(blue)<=420:
             continue
-        if row["score"]>=.72 or any(normalize_ko_text(t["text"])=="거점" for t in passive_text(frame[y-15:y+15,x-36:x+36])):
+        if verified is not None:
+            if math.dist(verified,(x,y))<=3:
+                return x,y
+            continue
+        if row["score"]>=.72 or any(normalize_ko_text(t["text"])=="거점" for dy in (0,1,-1) for t in passive_text(frame[y-15+dy:y+15+dy,x-36:x+36])):
             return x,y
     return None
+
+
+def same_waypoint(frame,point):
+    return waypoint_name(frame,verified=point) is not None
 
 
 def prompt(app,info,now):
@@ -94,8 +102,8 @@ def step(app,action,x=None,y=None,*,trade_target=None):
     if action in ("waypoint","enter"):
         locate=waypoint_name if action=="waypoint" else lambda v:service_label(v,"enter_portal",zone)
         if not field(f) or not (point:=locate(f)):
-            return denied
-        verify=lambda v:field(v) and locate(v)==point
+            return {"ok":False,"reason":"field_or_label_unverified","instruction":"현재 화면에서 거점 이름이 보이는지 확인하세요."}
+        verify=lambda v:field(v) and (same_waypoint(v,point) if action=="waypoint" else locate(v)==point)
     elif action=="new":
         if not info.get("instanceResetNeeded") or type(x)!=int or type(y)!=int or not (130<x<830 and 90<y<470):
             return denied

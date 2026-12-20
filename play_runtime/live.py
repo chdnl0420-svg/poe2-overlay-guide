@@ -78,6 +78,9 @@ def boot_offers(level,budget,speed,resistance):
 
 
 TOOLS = [
+    declaration("attribute_plan","기존 패시브 능력치 전환 계산 전용. 실측한 힘 민첩 지능 순 총 능력치, 장비와 젬 최대 요구치, 전환 가능한 기존 노드 개수, 노드당 수치를 입력하세요. 미확인 시 호출 금지.",
+                {**{k:{"type":"ARRAY","items":{"type":"INTEGER"}} for k in ("values","required","nodes")},"step":{"type":"INTEGER"}},
+                ["values","required","nodes","step"]),
     declaration("compare_loadout","실측 후 부위별 1엑잘 이하 매물을 조회합니다. 화살통은 비교 전용입니다.",
                 {"slot":{"type":"STRING","enum":["gloves","amulet","ring","quiver"]},
                  "resistance":{"type":"INTEGER"}},["slot","resistance"]),
@@ -312,6 +315,7 @@ class Live(threading.Thread):
                     if uid is None:
                         if value=="장비 조합 실측 및 비교":
                             self.loadout={}
+                            self.loadout_until=0
                             self.defence_review.full_set=True
                             self.defence_review.next_try=0
                             self.defence_review.request()
@@ -452,7 +456,7 @@ class Live(threading.Thread):
                         log_event("session","boot_order_step",stage=stage,action=args.get("action"),result=result,x=args.get("x"),y=args.get("y"))
                         if stage=="equipped" and result.get("stage")=="storage_pending":
                             self.defence_review.request()
-                    elif self.order.stage and name not in ("game_status","reply","computer_storage","computer_store_batch"):
+                    elif not self.order.allows(name,self.computer.storage):
                         result={"ok":False,"reason":"장화 거래 중"}
                     elif name=="inspect_defence":
                         self.defence_review.request()
@@ -483,6 +487,11 @@ class Live(threading.Thread):
                                 and time.time()<map_request["expires"] and type(index) in (int,float)
                                 and 1<=index<=len(map_request["points"]) and int(index)==index
                                 and write_json_safe(self.root/"map_answer.json",dict(id=args["id"],choice=int(index))))}
+                    elif name=="attribute_plan":
+                        from .gear_advice import attribute_plan
+                        plan=attribute_plan(*(args.get(k) for k in ("values","required","nodes","step")))
+                        result={"ok":plan is not None,"targetNodes":plan}
+                        log_event("session","attribute_plan",target=plan)
                     elif name=="compare_loadout":
                         from .gear_advice import offers,save
                         slot=args.get("slot")
@@ -493,7 +502,7 @@ class Live(threading.Thread):
                                 and self.computer.level>1):
                             if slot not in self.loadout:
                                 try:
-                                    rows=offers(slot,self.computer.level,1,int(minimum))
+                                    rows=offers(slot,self.computer.level,1,0 if slot=="quiver" else int(minimum))
                                     self.loadout[slot]={slot+str(i):row for i,row in enumerate(rows) if row.get("listing")}
                                     save(self.root/"loadout_candidates.json",self.loadout)
                                     log_event("session","loadout_search",slot=slot,count=len(rows))
@@ -501,6 +510,10 @@ class Live(threading.Thread):
                                     log_event("session","loadout_search_error",slot=slot,reason=type(exc).__name__)
                             if slot in self.loadout:
                                 result={"ok":True,"rows":self.loadout[slot]}
+                                if len(self.loadout)==4:
+                                    result["instruction"]="이 응답의 전체 조합 매물과 장착 사진을 대조해 report_loadout으로 기록하세요."
+                                    result["combined"]={k:{field:v.get(field) for field in ("name","mods","requirements","exalted")}
+                                                        for group in self.loadout.values() for k,v in group.items()}
                     elif name=="report_loadout":
                         from .gear_advice import save
                         ids=args.get("ids")
@@ -511,7 +524,8 @@ class Live(threading.Thread):
                                 and isinstance(ids,list) and len(ids)==5 and all(isinstance(k,str) and
                                 (not k or k in self.loadout.get(slot,{})) for slot,k in zip(slots,ids))
                                 and (not ids[2] or ids[2]!=ids[3])):
-                            save(self.root/"loadout_review.json",dict(time=time.time(),ids=ids,report=report))
+                            save(self.root/"loadout_review.json",dict(time=time.time(),ids=ids,report=report,
+                                 candidates=self.loadout))
                             self.events.put(("reply",report))
                             log_event("session","loadout_report",ids=ids)
                             result={"ok":True}

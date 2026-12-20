@@ -244,3 +244,37 @@ def test_waypoint_crosschecks_weak_template_against_text_and_blue(monkeypatch):
     assert travel.waypoint_name(f*0) is None
     monkeypatch.setattr(travel,"passive_text",lambda frame:[dict(text="체크포인트")])
     assert travel.waypoint_name(f) is None
+
+
+def test_order_storage_dependency_has_only_its_own_tools(tmp_path):
+    p=order.Purchase(tmp_path)
+    p.stage="town"
+    assert p.allows("computer_route_items","deposit")
+    assert p.allows("computer_balance","deposit")
+    assert not p.allows("computer_route_items","purchase")
+    assert not p.allows("computer_click","deposit")
+    p.stage="search"
+    assert not p.allows("computer_storage","purchase")
+    p.stage="storage_pending"
+    assert p.allows("computer_storage","open_stash")
+
+
+def test_attributes_shift_only_verified_nodes_and_keep_required_floor():
+    from play_runtime.gear_advice import attribute_plan
+    assert attribute_plan([12,147,39],[26,130,32],[0,4,1],5)==[3,2,0]
+    assert attribute_plan([37,147,39],[26,145,32],[2,4,1],5)==[0,7,0]
+    assert attribute_plan([12,147,32],[26,140,32],[0,1,0],5) is None
+    assert attribute_plan([12,147,32],[26,140,32],[0,1,0],0) is None
+
+
+def test_waypoint_recheck_tolerates_alignment_jitter_only(monkeypatch):
+    from play_runtime import farm_travel as t
+    f=np.zeros((576,960,3),np.uint8)
+    f[180:260,240:310]=(220,130,80)
+    row=dict(x=264,y=222,w=24,h=12,score=.65,text="거점")
+    monkeypatch.setattr(t,"_match_local_labels",lambda frame:("",[row]))
+    assert t.same_waypoint(f,(276,227))
+    assert not t.same_waypoint(f,(260,226))
+    assert not t.same_waypoint(f*0,(276,227))
+    row["text"]="체크포인트"
+    assert not t.same_waypoint(f,(276,227))

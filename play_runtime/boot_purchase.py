@@ -129,6 +129,14 @@ class Purchase:
         self.owns_portal=False
         self.order_file=root/"boot_order.json"
 
+    def allows(self,name,storage):
+        if not self.stage or name in ("game_status","reply"):
+            return True
+        if self.stage not in ("town","lookup","storage_pending") or not storage or storage=="purchase":
+            return False
+        return name=="computer_storage" or (storage=="deposit" and name in
+                ("computer_store_batch","computer_route_items","computer_balance"))
+
     def authorize(self,message):
         parts=[p.strip() for p in message.split("|")]
         if self.stage or len(parts)!=4 or parts[0]!="장화 구매 장착" or not parts[2].isdigit():
