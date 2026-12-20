@@ -120,7 +120,6 @@ class TabAtlas:
         req=self.review
         index=answer.get("choice")
         if (not req or answer.get("id")!=req["id"] or now>req["expires"]
-                or math.dist(self.position,req["origin"])>36
                 or type(index)!=int or not 1<=index<=len(req["points"])):
             return None
         x,y=req["points"][index-1]
@@ -160,7 +159,9 @@ class TabAtlas:
             if self.assisted:
                 self.goal=None
                 self.assisted=False
-        if self.review and (now>self.review["expires"] or self.review["objective"]!=objective):
+        if self.review and (now>self.review["expires"] or self.review["objective"]!=objective or self.review["zone"]!=zone):
+            log_event("audit","map_discarded",id=self.review["id"],
+                      reason="expired" if now>self.review["expires"] else "objective_changed")
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
         if self.goal:
@@ -181,6 +182,9 @@ class TabAtlas:
             for (ax,ay),_ in self.avoid:
                 valid&=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2>12**2
             selected=self.select_review(answer,valid,l,t,now)
+            if self.review and answer.get("id")==self.review["id"] and not selected:
+                log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
+                self.review=None
             if selected:
                 self.goal=selected
                 self.assisted=True

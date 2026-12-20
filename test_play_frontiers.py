@@ -758,6 +758,8 @@ def test_map_trial_switches_and_rejects_stale_or_blocked(monkeypatch):
     assert not atlas.select_review(dict(id="r",choice=1),valid,0,0,60)
     valid[:]=1
     assert atlas.select_review(dict(id="r",choice=1),valid,0,0,60)==(130,120)
+    atlas.position=(50,60)
+    assert atlas.select_review(dict(id="r",choice=1),valid,0,0,60)==(130,120)
 
 def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatch):
     import json,cv2
