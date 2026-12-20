@@ -325,7 +325,7 @@ class Purchase:
               "market":"market으로 게임 거래소를 여세요.",
               "search":self.search_instruction(),
               "make_space":"가방에 2×2 공간이 필요합니다. 상인/소지품 창이 열려 있으면 close, 둘 다 닫혔으면 stash를 요청하세요. 구매하지 마세요.",
-              "seller":"상인과 소지품이 이미 열렸으면 merchant 금지. 화면의 승인 장화 중심으로 buy(x,y)를 호출하세요. 상인 창이 닫혔을 때만 merchant.",
+              "seller":"상인과 소지품이 이미 열렸으면 merchant 금지. 화면에 승인된 장화가 강조되어 있으면 buy 호출. 강조 위치와 툴팁은 앱이 확인합니다. 상인 창이 닫혔을 때만 merchant.",
               "bought":"상점 상단 X를 close로 닫고 소지품만 열려 있으면 equip. 빈 화면이면 inventory로 열기.",
               "equipped":"보관함 접근을 위해 close로 소지품을 닫고 stash로 기존 신발을 개인 보관함에 보관하세요."}
         if self.stage not in info:
@@ -368,7 +368,7 @@ class Purchase:
             self.halt(app,"장화 주문 중단")
             return {"ok":True}
         if self.stage in ("results","seller_wait"):
-            return {"ok":True,"state":"waiting","instruction":"앱이 실제 화면을 확인 중입니다. 도구 요청을 멈추고 다음 안내를 기다리세요."}
+            return {"ok":False,"executed":False,"state":"waiting","instruction":"입력 미실행. 구매와 장착 모두 미완료. 앱의 다음 안내를 기다리세요."}
         if self.stage=="town" and self.owns_portal and app.storage in ("town_portal","enter_portal"):
             return {"ok":True,"state":"waiting_for_town","instruction":"포털 이동 중입니다. 다음 화면 안내를 기다리세요."}
         if self.stage=="waypoint":
@@ -474,8 +474,17 @@ class Purchase:
             if free_slot(bag_mask(frame)) is None:
                 self.mark("make_space")
                 return {"ok":False,"reason":"need_2x2","instruction":"close 후 stash를 요청하세요."}
-            if action=="merchant":
-                return {"ok":True,"instruction":"상인 창이 이미 열렸습니다. 지정된 장화 중심을 확인하고 buy를 요청하세요."}
+            if action=="buy" and merchant_close(frame)==(475,94):
+                marked=highlighted_boot(frame)
+                if marked:
+                    point=marked
+                else:
+                    options=seller_squares(frame)
+                    if point is None or not any(math.dist(point,c)<24 for c in options):
+                        return {"ok":False,"reason":"choose_visible_item","candidates":options,
+                                "instruction":"장화와 일치하는 상점 칸을 화면에서 확인하고 제시한 후보 중 해당 중심 x,y를 buy에 포함하세요. 다른 물품은 선택 금지."}
+            if action!="buy":
+                return {"ok":False,"reason":"merchant_already_open","instruction":"상인 창이 열렸습니다. 지정된 장화가 강조되어 있으면 buy 요청만 하세요. 앱이 툴팁과 가격을 검증합니다."}
         if self.stage in ("market","search") and not trade_zone():
             self.prepare_market(app,frame)
             return {"ok":False,"reason":"town_required","stage":self.stage}
@@ -695,6 +704,33 @@ def market_control(action,point):
 def merchant_label(frame,point):
     x,y=point
     return "상인" in compact(words(frame[y-15:y+16,max(0,x-85):x+86]))
+
+
+def seller_squares(frame):
+    b,g,_=cv2.split(frame[130:454,145:469].astype(np.int16))
+    cells=((b-g>12).reshape(12,27,12,27).mean(axis=(1,3))>.30).astype(np.uint8)
+    parts=cv2.connectedComponentsWithStats(cells,connectivity=4)[2]
+    return [(145+round(327*(x+1)/12),130+round(327*(y+1)/12))
+            for x,y,w,h,count in parts[1:] if (w,h,count)==(2,2,4)]
+
+
+def highlighted_boot(frame):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return None
+    hits=[]
+    for row in range(11):
+        for col in range(11):
+            x,y=145+round(327*col/12),130+round(327*row/12)
+            patch=frame[y:y+55,x:x+55]
+            blue,green,_=cv2.split(patch.astype(np.int16))
+            if (blue-green>12).mean()<.45:
+                continue
+            gray=cv2.cvtColor(frame[y-3:y+58,x-3:x+58],cv2.COLOR_BGR2GRAY)
+            if any(edge[:7,7:-7].mean(axis=1).max()<50 for edge in
+                   (gray,gray[::-1],gray.T,gray.T[::-1])):
+                continue
+            hits.append((x+27,y+27))
+    return hits[0] if len(hits)==1 else None
 
 
 def merchant_close(frame):

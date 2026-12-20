@@ -451,7 +451,7 @@ class Live(threading.Thread):
                         result=self.order.step(self.computer,args.get("token"),args.get("action"),args.get("x"),args.get("y"))
                         if self.order.stage=="search" and args.get("token")==self.order.token and result.get("reason")!="expired":
                             result.update(nextAction=self.order.search_action(),instruction=self.order.search_instruction())
-                        elif self.order.stage=="seller" and result.get("ok"):
+                        elif self.order.stage=="seller" and result.get("ok") and "instruction" not in result:
                             result.update(instruction="판매자 은신처가 로드되면 판매 상인 이름 위치에 merchant를 요청하세요. 상점이 열린 뒤에만 buy를 요청하세요.")
                         log_event("session","boot_order_step",stage=stage,action=args.get("action"),result=result,x=args.get("x"),y=args.get("y"))
                         if stage=="equipped" and result.get("stage")=="storage_pending":

@@ -432,3 +432,23 @@ def test_search_waits_for_rows_without_repeating_submission(monkeypatch,tmp_path
     assert p.step(app,p.token,"travel")["state"]=="waiting"
     assert p.prompt(app,time.monotonic()+1)
     assert p.stage=="search" and p.search_action()=="travel"
+
+
+def test_highlighted_seller_boot_needs_unique_outline():
+    import cv2
+    f=np.zeros((576,960,3),np.uint8)
+    assert order.highlighted_boot(f) is None
+    for x,y in [(282,212),(363,321)]:
+        cv2.rectangle(f,(x,y),(x+53,y+53),(60,5,5),-1)
+        cv2.rectangle(f,(x+1,y+1),(x+52,y+52),(120,120,120),2)
+        if x==282:
+            assert np.linalg.norm(np.array(order.highlighted_boot(f))-(309,239))<3
+    assert order.highlighted_boot(f) is None
+
+
+def test_seller_squares_exclude_larger_equipment():
+    f=np.zeros((576,960,3),np.uint8)
+    f[130:184,199:253,0]=65
+    f[211:292,307:361,0]=65
+    points=order.seller_squares(f)
+    assert len(points)==1 and np.linalg.norm(np.array(points[0])-(226,157))<2
