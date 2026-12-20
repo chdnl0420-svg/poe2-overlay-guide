@@ -99,6 +99,7 @@ class PendingReview:
         self.next_try=0
         self.attempts=0
         self.recover=False
+        self.full_set=False
 
     def restore(self,root):
         try:
@@ -130,7 +131,7 @@ class PendingReview:
             return None
         self.next_try=now+30
         self.attempts+=1
-        result=inspect(app,recover=True) if recovery else inspect(app)
+        result=inspect(app,recover=recovery,full_set=True) if self.full_set else inspect(app,recover=True) if recovery else inspect(app)
         if result:
             self.recover=False
         self.pending=not result and self.attempts<4
@@ -138,7 +139,7 @@ class PendingReview:
         return result
 
 
-def inspect(app,recover=False):
+def inspect(app,recover=False,full_set=False):
     state=read(app.root/"reflex_bot_status.json")
     if app.busy() or app.stop.is_set() or (not recover and (state.get("mode")!="MOVE" or state.get("detectedMonsters")
             or state.get("bossPattern") or state.get("lastHpRatio",0)<.85)):
@@ -210,6 +211,26 @@ def inspect(app,recover=False):
                 if panel=="inventory":
                     if app.gear_reference is not None and not same_gear(app.gear_reference,frame):
                         return None
+                    if full_set:
+                        from .gear_advice import SLOTS
+                        for slot,point in SLOTS.items():
+                            if slot=="boots":
+                                continue
+                            if app.manual or app.stop.is_set() or not app.ready() or not bot.game_window_matches(shot):
+                                return None
+                            pos=bot.img_to_screen_xy(*point,shot)
+                            if bot.smooth_move_cursor(bot.call_worker,*pos,native=True)!=pos or app.stop.wait(.45):
+                                return None
+                            detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.3)
+                            if not detail.get("ok") or not bot.game_window_matches(shot):
+                                return None
+                            photo=cv2.imread(detail["path"])
+                            if photo is None:
+                                return None
+                            jpg=cv2.imencode(".jpg",photo,[cv2.IMWRITE_JPEG_QUALITY,93])[1].tobytes()
+                            (app.root/("defence_"+slot+".jpg")).write_bytes(jpg)
+                            parts.extend([{"text":slot},{"inlineData":{"mimeType":"image/jpeg","data":base64.b64encode(jpg).decode("ascii")}}])
+                        parts.append({"text":"boots"})
                     # Hover only. The boot slot is never a click target.
                     dest=bot.img_to_screen_xy(854,220,shot)
                     if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.42):

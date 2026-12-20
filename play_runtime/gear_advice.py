@@ -83,6 +83,54 @@ def compare_resists(mods,stats):
                 net=sum(filled)-sum(lost),caps=caps)
 
 
+SLOTS={"boots":(854,220),"gloves":(715,220),"amulet":(839,136),
+       "ring_left":(729,172),"ring_right":(839,172),"quiver":(893,131)}
+
+
+def evaluate_set(stats,old,rows):
+    from itertools import permutations
+    if not rows or set(old)!=set(rows) or not set(rows)<=SLOTS.keys()-{"quiver"}:
+        return None
+    if any(not row.get("listing") or row.get("exalted")!=1 for row in rows.values()):
+        return None
+    if len({row["listing"] for row in rows.values()})!=len(rows):
+        return None
+    if not all(isinstance(stats.get(k),list) and len(stats[k])==3 and all(type(n)==int for n in stats[k])
+               for k in ("total","caps","attributes","required")):
+        return None
+    zero=dict(total=[0]*3,equipped=[0]*3,caps=stats["caps"])
+    removed=compare_resists([m for slot in old for m in old[slot]],zero)
+    if removed is None:
+        return None
+    result=compare_resists([m for row in rows.values() for m in row["mods"]],dict(stats,equipped=removed["after"]))
+    if result is None or result["net"]<0:
+        return None
+    attributes=("힘","민첩","지능")
+    deltas={}
+    for slot,row in rows.items():
+        delta=[0]*3
+        for sign,mods in ((-1,old[slot]),(1,row["mods"])):
+            for line in lines(mods):
+                if not any(k in line for k in (*attributes,"능력치")):
+                    continue
+                m=re.fullmatch(r"(힘|민첩|지능|모든 능력치)\s*([+-]\d+)",line.strip())
+                if not m:
+                    return None
+                for i,key in enumerate(attributes):
+                    if m[1] in (key,"모든 능력치"):
+                        delta[i]+=sign*int(m[2])
+        deltas[slot]=delta
+    for order in permutations(rows):
+        values=stats["attributes"][:]
+        for slot in order:
+            values=[a+b for a,b in zip(values,deltas[slot])]
+            if any(v<r for v,r in zip(values,stats["required"])):
+                break
+        else:
+            return dict(order=list(order),attributes=values,resistance=result,exalted=len(rows))
+    return None
+
+
 def resistance_lines(result):
     if not result:
         return []

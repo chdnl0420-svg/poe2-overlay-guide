@@ -603,7 +603,11 @@ def result_button(app,shot,frame,item):
     if image is None:
         log_event("session","order_capture_failed",reason="image")
         return None
-    cv2.imwrite(str(app.root/"order_market.jpg"),image)
+    ok,jpg=cv2.imencode(".jpg",image)
+    if not ok:
+        return None
+    (app.root/"order_market.jpg").write_bytes(jpg.tobytes())
+    image=cv2.imdecode(jpg,cv2.IMREAD_COLOR)
     from .poe2_quest_goal_matcher import PersistentWinRtOcr
     reader=PersistentWinRtOcr("ko")
     try:

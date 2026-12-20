@@ -206,3 +206,20 @@ def test_search_sequence_recovers_from_premature_buy(tmp_path):
             p.submitted=True
     app.capture.assert_not_called()
     assert not p.step(app,"wrong","travel")["ok"]
+
+
+def test_combined_replacements_account_for_removed_stats_and_two_distinct_rings():
+    from play_runtime.gear_advice import evaluate_set
+    old={"ring_left":["번개 저항 +20%","민첩 +10"],"ring_right":["화염 저항 +20%"]}
+    rows={"ring_left":dict(listing="a",exalted=1,mods=["화염 저항 +20%"]),
+          "ring_right":dict(listing="b",exalted=1,mods=["모든 원소 저항 +20%","민첩 +10"])}
+    stats=dict(total=[70,35,75],caps=[75]*3,attributes=[27,147,32],required=[26,145,32])
+    plan=evaluate_set(stats,old,rows)
+    assert plan["order"]==["ring_right","ring_left"]
+    assert plan["resistance"]["after"]==[90,55,75]
+    assert plan["resistance"]["net"]==25
+    assert plan["attributes"]==[27,147,32]
+    assert not evaluate_set(stats,old,dict(rows,ring_left=rows["ring_right"]))
+    assert not evaluate_set(stats,old,dict(rows,quiver=rows["ring_left"]))
+    rows["ring_right"]["mods"]=["모든 원소 저항 +20%"]
+    assert not evaluate_set(stats,old,rows)
