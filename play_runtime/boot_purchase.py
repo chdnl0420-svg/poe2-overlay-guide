@@ -481,8 +481,9 @@ class Purchase:
                 else:
                     options=seller_squares(frame)
                     if point is None or not any(math.dist(point,c)<24 for c in options):
-                        return {"ok":False,"reason":"choose_visible_item","candidates":options,
-                                "instruction":"장화와 일치하는 상점 칸을 화면에서 확인하고 제시한 후보 중 해당 중심 x,y를 buy에 포함하세요. 다른 물품은 선택 금지."}
+                        point=resolve_tooltip(app,shot,options,self.item)
+                        if not point:
+                            return {"ok":False,"reason":"tooltip_or_price","instruction":"일치하는 툴팁과 가격을 검증하지 못했습니다. 구매 미실행."}
             if action!="buy":
                 return {"ok":False,"reason":"merchant_already_open","instruction":"상인 창이 열렸습니다. 지정된 장화가 강조되어 있으면 buy 요청만 하세요. 앱이 툴팁과 가격을 검증합니다."}
         if self.stage in ("market","search") and not trade_zone():
@@ -844,11 +845,22 @@ def guarded_click(app,shot,frame,point,verify,stable=True):
     return bool(bot.smooth_click(guard,*bot.img_to_screen_xy(x,y,shot),native=True).get("ok"))
 
 
+def resolve_tooltip(app,shot,options,item):
+    verified=[]
+    for point in options:
+        if app.stop.is_set() or app.manual or not app.ready():
+            return None
+        if hover_match(app,shot,point,item,True):
+            verified.append(point)
+    return verified[0] if len(verified)==1 else None
+
+
 def hover_match(app,shot,point,item,price):
     if not app.ready() or app.manual or not bot.game_window_matches(shot):
         return False
     dest=bot.img_to_screen_xy(*point,shot)
     if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.4):
+        log_event("session","order_hover_failed",reason="cursor")
         return False
     detail=bot.call_worker("screenshot",dict(hwnd=shot["gameHwnd"],gemDetail=True,inlineImage=False),timeout=1.3)
     if not detail.get("ok"):
@@ -865,7 +877,8 @@ def hover_match(app,shot,point,item,price):
     verified=(tooltip_matches(item,text,price) if "mods" in item else compact(item["name"]) in compact(text))
     if not verified:
         phase="seller" if price else "item" if "mods" in item else "previous"
-        cv2.imwrite(str(app.root/("order_tooltip_"+phase+".png")),frame)
+        suffix=f"_{point[0]}_{point[1]}" if price else ""
+        cv2.imwrite(str(app.root/("order_tooltip_"+phase+suffix+".png")),frame)
         log_event("session","order_tooltip_failed",phase=phase,nameMatch=compact(item["name"]) in compact(text),
                   currencyVisible="엑잘티드오브" in compact(text))
     return verified

@@ -452,3 +452,16 @@ def test_seller_squares_exclude_larger_equipment():
     f[211:292,307:361,0]=65
     points=order.seller_squares(f)
     assert len(points)==1 and np.linalg.norm(np.array(points[0])-(226,157))<2
+
+
+def test_no_coordinates_can_only_resolve_via_unique_verified_tooltip(monkeypatch):
+    from unittest.mock import Mock
+    app=Mock(manual=False)
+    app.stop.is_set.return_value=False
+    app.ready.return_value=True
+    check=Mock(side_effect=[False,True,True,True,False,False])
+    monkeypatch.setattr(order,"hover_match",check)
+    points=[(10,20),(30,40)]
+    assert order.resolve_tooltip(app,{},points,sample())==points[1]
+    assert order.resolve_tooltip(app,{},points,sample()) is None
+    assert order.resolve_tooltip(app,{},points,sample()) is None
