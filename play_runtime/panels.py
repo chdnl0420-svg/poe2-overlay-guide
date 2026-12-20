@@ -91,10 +91,31 @@ def private_label(frame,x,y):
         return cx,y
 
 
+def stash_marker(frame):
+    from .poe2_quest_goal_matcher import _label_features
+    if frame.shape[:2]!=(576,960):
+        return None
+    label=_label_features()["stash"]
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    scores=cv2.matchTemplate(gray[74:426,70:820],label,cv2.TM_CCOEFF_NORMED)
+    found=[]
+    for _ in range(3):
+        _,score,_,(x,y)=cv2.minMaxLoc(scores)
+        if score<.7:
+            break
+        point=private_label(frame,x+70+label.shape[1]//2,y+74+label.shape[0]//2)
+        if point:
+            found.append(point)
+        scores[max(0,y-10):y+11,max(0,x-24):x+25]=0
+    return found[0] if len(found)==1 else None
+
+
 def service_label(frame, action, origin):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr, normalize_ko_text
     if action not in ("open_stash","enter_portal","return") or not origin:
         return None
+    if action=="open_stash" and "은신처" in origin:
+        return stash_marker(frame)
     engine=PersistentWinRtOcr("ko")
     try:
         if action!="open_stash":

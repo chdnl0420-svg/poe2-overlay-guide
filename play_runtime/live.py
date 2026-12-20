@@ -545,6 +545,7 @@ class Live(threading.Thread):
                         result=step(self.computer,args.get("action"),args.get("x"),args.get("y"))
                     elif name=="resume_stash":
                         result=self.computer.start_stash(args.get("store_equipment",False))
+                        log_event("session","stash_resume_result",result=result)
                     elif name=="computer_route_items":
                         result=self.computer.route_items(args.get("ids"),args.get("tab"))
                     elif name=="computer_store_batch":

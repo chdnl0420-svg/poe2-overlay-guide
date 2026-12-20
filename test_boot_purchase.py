@@ -375,3 +375,18 @@ def test_stash_recovery_must_match_automatic_hold(tmp_path):
     assert not check(1)
     events[0]["phase"]="check_bag"
     assert not check(0)
+
+
+def test_stash_template_verification_when_full_frame_ocr_fails(monkeypatch):
+    from play_runtime import panels,poe2_quest_goal_matcher as m
+    import cv2
+    f=np.full((576,960,3),90,np.uint8)
+    f[180:193,300:336]=5
+    t=np.random.default_rng(42).integers(0,200,(12,30),dtype=np.uint8)
+    t[6,:]=0
+    f[180:192,303:333]=cv2.cvtColor(t,cv2.COLOR_GRAY2BGR)
+    monkeypatch.setattr(m,"_label_features",lambda:{"stash":t})
+    monkeypatch.setattr(panels,"passive_text",lambda patch:[dict(text="보관함")])
+    assert panels.stash_marker(f)==(318,186)
+    monkeypatch.setattr(panels,"passive_text",lambda patch:[dict(text="길드 보관함")])
+    assert panels.stash_marker(f) is None
