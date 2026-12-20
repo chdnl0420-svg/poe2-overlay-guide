@@ -278,3 +278,15 @@ def test_waypoint_recheck_tolerates_alignment_jitter_only(monkeypatch):
     assert not t.same_waypoint(f*0,(276,227))
     row["text"]="체크포인트"
     assert not t.same_waypoint(f,(276,227))
+
+
+def test_trade_marker_detects_square_only_and_rejects_ambiguity():
+    import cv2
+    from play_runtime import farm_travel as t
+    f=np.zeros((576,960,3),np.uint8)
+    cv2.circle(f,(155,220),12,(255,255,255),2)
+    assert t.town_marker(f) is None
+    cv2.rectangle(f,(370,143),(394,167),(255,255,255),2)
+    assert np.linalg.norm(np.array(t.town_marker(f))-(382,155))<3
+    cv2.rectangle(f,(470,243),(494,267),(255,255,255),2)
+    assert t.town_marker(f) is None

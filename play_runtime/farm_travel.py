@@ -10,6 +10,21 @@ from .poe2_quest_goal_matcher import normalize_ko_text, _match_local_labels
 from .state import read,log_event
 
 
+def town_marker(frame):
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    points=[]
+    for c in cv2.findContours(cv2.Canny(gray,95,190),cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,w,h=cv2.boundingRect(c)
+        if not (18<=w<=30 and abs(w-h)<=3 and 45<x<885 and 76<y<445):
+            continue
+        if len(cv2.approxPolyDP(c,2,True))!=4 or cv2.contourArea(c)<.71*w*h:
+            continue
+        point=x+w//2,y+h//2
+        if not any(math.dist(point,other)<4 for other in points):
+            points.append(point)
+    return points[0] if len(points)==1 else None
+
+
 def destination_visible(frame,name,point):
     x,y=point
     lines=passive_text(frame[max(20,y-210):y+66,max(0,x-200):x+200])
@@ -91,6 +106,8 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         return {"ok":False,"reason":"map_closed","instruction":"거점 창이 닫혀 있습니다. waypoint만 요청하고 새 화면을 확인하세요."}
     if trade_target and map_open(f):
         cv2.imwrite(str(app.root/"trade_waypoint.jpg"),f)
+        if action=="travel" and not app.farm_hover:
+            return {"ok":False,"reason":"hover_required","instruction":"먼저 hover를 요청하세요. 마을 아이콘을 자동으로 찾습니다."}
         if action=="waypoint":
             return {"ok":False,"reason":"map_open","instruction":f"거점 창이 열려 있습니다. {target}가 있는 장을 선택하고 파란 마을 거점에 hover를 요청하세요."}
     if action=="portal":
@@ -120,10 +137,13 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         point={"act1":(438,53),"act2":(480,53),"act3":(522,53),"close":(612,32)}[action]
         verify=map_open
     elif action=="hover":
+        marker=town_marker(f) if trade_target else None
+        if marker:
+            x,y=marker
         if type(x)!=int or type(y)!=int or not (45<x<908 and 76<y<469) or not valid():
             return denied
         patch=cv2.cvtColor(f[y-10:y+11,x-10:x+11],cv2.COLOR_BGR2HSV)
-        if cv2.countNonZero(cv2.inRange(patch,(85,65,142),(132,255,255)))<10:
+        if not marker and cv2.countNonZero(cv2.inRange(patch,(85,65,142),(132,255,255)))<10:
             return denied
         dest=bot.img_to_screen_xy(x,y,shot)
         if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or app.stop.wait(.33):
@@ -132,6 +152,8 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         ok=map_open(v) and destination_visible(v,target,(x,y))
         app.farm_hover=(target,(x,y),time.monotonic()) if ok else None
         if trade_target:
+            if v is not None:
+                cv2.imwrite(str(app.root/"trade_hover.png"),v)
             log_event("session","trade_hover",target=target,matched=bool(ok),point=(x,y))
             return {"ok":bool(ok),"destination":target if ok else None,"instruction":"travel로 이동하세요." if ok else f"{target} 이름이 확인되지 않았습니다. 다른 마을 거점을 확인하세요."}
         return {"ok":bool(ok),"destination":target if ok else None}
@@ -157,4 +179,6 @@ def step(app,action,x=None,y=None,*,trade_target=None):
     app.farm_hover=None
     app.farm_next=time.monotonic()+2
     log_event("session","trade_travel" if trade_target else "farm_travel",destination=target,action=action,ok=success)
+    if success and trade_target and action.startswith("act"):
+        return {"ok":True,"destination":target,"instruction":"이제 hover만 요청하세요. 앱이 사각 마을 아이콘을 찾고 이름을 검증합니다."}
     return {"ok":success,"destination":target}

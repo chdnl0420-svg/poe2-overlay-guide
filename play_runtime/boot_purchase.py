@@ -235,7 +235,7 @@ class Purchase:
             if not app.busy() and read(app.root/"reflex_bot_status.json").get("mode")=="UI_OPEN_SAFE_PAUSE":
                 app.storage="purchase"
                 _,current=app.capture()
-                if market_visible(current):
+                if market_visible(current) or (current is not None and detect_ui_headers(current).visible_panels=={"waypoint"}):
                     self.prepare_market(app,current)
                     return []
                 app.storage=None
@@ -258,6 +258,12 @@ class Purchase:
                 return None
         if self.stage=="waypoint" and trade_zone():
             self.mark("market")
+        if self.stage=="seller_wait":
+            if not in_hideout():
+                if time.time()-self.departure>25:
+                    self.halt(app,"판매자 지역 진입이 확인되지 않았습니다.")
+                return []
+            self.mark("seller")
         if self.stage=="storage_pending":
             if app.keep_cells=={} and app.storage not in ("deposit","open_stash") and not app.stash_opened:
                 self.mark("stored")
@@ -308,7 +314,7 @@ class Purchase:
             app.block_storage("장화 거래 확인 필요 · "+reason)
         else:
             if app.storage=="purchase":
-                if self.stage=="search" and app.ready():
+                if self.stage in ("search","seller_wait") and app.ready():
                     shot,frame=app.capture()
                     if market_visible(frame):
                         guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)
@@ -334,13 +340,14 @@ class Purchase:
             if market_visible(frame):
                 if action!="close":
                     return {"ok":False,"reason":"market_open","instruction":"시장을 close로 닫으세요."}
-                if action=="close":
-                    return {"ok":guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)}
+                return {"ok":guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)}
             from .farm_travel import step
             result=step(app,action,x,y,trade_target=self.trade_target)
             if result.get("ok"):
                 self.next_prompt=0
-                self.attempts=0
+                if getattr(self,"last_waypoint_action",None)!=action:
+                    self.attempts=0
+                self.last_waypoint_action=action
             return result
         if self.stage=="search" and action not in (self.search_action(),"close"):
             return {"ok":False,"reason":"out_of_sequence","nextAction":self.search_action(),
@@ -356,7 +363,7 @@ class Purchase:
                 if state.get("mode")=="UI_OPEN_SAFE_PAUSE":
                     app.storage="purchase"
                     _,frame=app.capture()
-                    if frame is not None and market_visible(frame):
+                    if frame is not None and (market_visible(frame) or detect_ui_headers(frame).visible_panels=={"waypoint"}):
                         self.prepare_market(app,frame)
                         result["stage"]=self.stage
                     else:
@@ -434,7 +441,10 @@ class Purchase:
                     return {"ok":False}
                 self.typed=bool(bot.call_worker("market_text",dict(text=self.item["name"])).get("ok"))
                 return sent(self.typed,"search")
-            return sent(True,"seller" if action=="travel" else "search")
+            if action=="travel":
+                self.departure=time.time()
+                return sent(True,"seller_wait")
+            return sent(True,"search")
         if self.stage=="seller" and action=="merchant" and point and not panels and in_hideout():
             return sent(guarded_click(app,shot,frame,point,lambda f:merchant_label(f,point)),"seller")
         if self.stage=="seller" and action=="buy" and point and in_hideout():
