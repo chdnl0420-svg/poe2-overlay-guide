@@ -1,4 +1,4 @@
-"""A user-approved pair of boots. Gemini chooses each step from the current screen."""
+"""Validated equipment changes and recovery for an existing purchase."""
 import json
 import re
 import time

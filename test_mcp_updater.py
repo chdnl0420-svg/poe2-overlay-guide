@@ -79,8 +79,8 @@ class TestMCPServer(unittest.TestCase):
                 "evaluate_item",
                 "lookup_trade_price",
                 "send_tutorial_command",
-                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_gemini_task",
-                "start_gemini_play", "stop_gemini_play", "check_update", "update_guide",
+                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_local_task",
+                "start_local_play", "stop_local_play", "check_update", "update_guide",
             },
         )
 
@@ -270,7 +270,7 @@ def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatc
         return server.handle_request(dict(id=7, method="tools/call", params=dict(name=name, arguments=args)))["result"]
     (tmp_path/"reflex_bot_status.json").write_text(json.dumps(dict(running=True, updatedAt=time.time(),
         currentZone="습지", moves=42, token="secret", apiKey="secret")))
-    (tmp_path/"continuous_stream_status.json").write_text(json.dumps(dict(running=True, live=dict(state="streaming", frames=65))))
+    (tmp_path/"continuous_stream_status.json").write_text(json.dumps(dict(running=True, live=dict(state="local", frames=65))))
     (tmp_path/"agent.jsonl").write_text('{"event":"hold"}\n{"event":"input"}\n', encoding="utf-8")
     status = call("get_play_status")
     assert not status["isError"] and "secret" not in str(status)
@@ -280,7 +280,7 @@ def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatc
     assert call("get_play_log", source="../user_state")["isError"]
     assert call("get_play_log", limit=50000)["isError"]
     assert call("get_play_screenshot")["isError"]
-    assert call("start_gemini_play", command="anything")["isError"]
+    assert call("start_local_play", command="anything")["isError"]
 
 
 def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(tmp_path):
@@ -292,7 +292,7 @@ def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(t
         called.append(action)
         return {"state": "starting"}
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(guide_control.request, tmp_path, "start_gemini_play")
+        job = pool.submit(guide_control.request, tmp_path, "start_local_play")
         for _ in range(100):
             guide_control.dispatch(tmp_path, handle)
             if job.done():
@@ -300,7 +300,7 @@ def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(t
             time.sleep(.02)
         assert job.result()["state"] == "starting"
     guide_control.dispatch(tmp_path, handle)
-    assert called == ["start_gemini_play"]
+    assert called == ["start_local_play"]
     assert not list(tmp_path.rglob("*.request"))
     assert not list(tmp_path.rglob("*.reply"))
 
@@ -310,14 +310,14 @@ def test_control_does_not_replay_expired_requests_or_accept_an_arbitrary_command
     import time
     folder = tmp_path / "mcp_control"
     folder.mkdir()
-    for name, data in [("old", {"action": "start_gemini_play", "expires": time.time()-10}),
+    for name, data in [("old", {"action": "start_local_play", "expires": time.time()-10}),
                        ("bad", {"action": "arbitrary", "expires": time.time()+3})]:
         (folder / (name + ".request")).write_text(json.dumps(data))
     called = []
     guide_control.dispatch(tmp_path, called.append)
     assert not called and not list(folder.iterdir())
     with unittest.TestCase().assertRaises(TimeoutError):
-        guide_control.request(tmp_path, "start_gemini_play", timeout=.01)
+        guide_control.request(tmp_path, "start_local_play", timeout=.01)
     guide_control.dispatch(tmp_path, called.append)
     assert not called
 
@@ -330,10 +330,10 @@ def test_gui_routes_mcp_controls_to_existing_handlers():
                             btn_check_update=Mock(), _start_update_check=Mock())
     state.play_chat.start_session.side_effect = lambda: setattr(state.play_chat, "session", Mock(is_alive=lambda: True))
     invoke = lambda name: Poe2OverlayWindow._handle_play_command(state, name)
-    assert invoke("start_gemini_play")["state"] == "starting"
-    assert invoke("start_gemini_play")["state"] == "active"
+    assert invoke("start_local_play")["state"] == "starting"
+    assert invoke("start_local_play")["state"] == "active"
     state.play_chat.start_session.assert_called_once()
-    assert invoke("stop_gemini_play")["state"] == "stopping"
+    assert invoke("stop_local_play")["state"] == "stopping"
     state.play_chat.send.assert_called_once_with("정지")
     assert invoke("update_guide")["state"] == "checking"
     state._start_update_check.assert_called_once_with(silent=False)
@@ -359,7 +359,7 @@ def test_automatic_update_checks_at_startup_and_every_five_minutes(monkeypatch):
     window._start_update_check.assert_called_with(silent=True)
 
 
-def test_gemini_task_goes_only_to_live_chat(monkeypatch,tmp_path):
+def test_local_task_is_allowlisted(monkeypatch,tmp_path):
     from overlay_ui import Poe2OverlayWindow
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -369,11 +369,11 @@ def test_gemini_task_goes_only_to_live_chat(monkeypatch,tmp_path):
     chat.session.is_alive.return_value=True
     chat.session.live.connected=True
     owner=SimpleNamespace(_quitting=False,play_chat=chat)
-    msg={"message":"남은 화폐와 젬을 개인 보관함에 보관하고 잔액 보고"}
+    msg={"message":"가방 정리"}
     folder=tmp_path/"mcp_control"
     folder.mkdir()
-    (folder/"1.request").write_text(json.dumps(dict(action="send_gemini_task",args=msg,expires=time.time()+3)))
+    (folder/"1.request").write_text(json.dumps(dict(action="send_local_task",args=msg,expires=time.time()+3)))
     guide_control.dispatch(tmp_path,lambda a,p:Poe2OverlayWindow._handle_play_command(owner,a,p))
     chat.send.assert_called_once_with(msg["message"])
     chat.session.live.computer.control.assert_not_called()
-    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_gemini_task",{"message":"정지"})
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"정지"})

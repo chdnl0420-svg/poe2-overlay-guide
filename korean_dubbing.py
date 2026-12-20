@@ -1,16 +1,9 @@
-"""Google AI Studio Gemini TTS 기반 POE2 실시간 한국어 AI 더빙 엔진.
-
-외부 SDK 없이 Python 표준 라이브러리(urllib.request, wave, winsound)만 사용하며,
-한 번 생성한 음성은 dub_cache/ 폴더에 영구 캐시하여 동일 대사 재등장 시
-API 호출 없이 0ms 즉시 무료 재생합니다.
-"""
+"""Windows 내장 음성 기반 한국어 더빙."""
 from __future__ import annotations
 
-import base64
 import difflib
 import hashlib
 import io
-import json
 import os
 import queue
 import re
@@ -18,9 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import wave
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -31,16 +21,6 @@ except ImportError:  # pragma: no cover - non-Windows fallback
     winsound = None  # type: ignore[assignment]
 
 from data_loader import BASE_DIR
-
-GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview"
-GEMINI_TTS_FALLBACK_MODELS: Tuple[str, ...] = (
-    "gemini-3.1-flash-tts-preview",
-    "gemini-2.5-flash-preview-tts",
-)
-GEMINI_TTS_ENDPOINT_TEMPLATE = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={api_key}"
-)
 
 DEFAULT_SAMPLE_RATE = 24000
 DEFAULT_CHANNELS = 1
@@ -71,7 +51,7 @@ def _texts_are_similar(norm_a: str, norm_b: str) -> bool:
         return True
     return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.72
 
-# 화자별 Gemini TTS 음성 매핑 키워드
+# 화자별 Windows 음성 매핑 키워드
 # 주의: "여왕"이 "왕"을 포함하므로 여성 키워드를 남성/보스 키워드보다 먼저 검사합니다.
 FEMALE_SPEAKER_KEYWORDS: Tuple[str, ...] = (
     "우나",
@@ -157,7 +137,7 @@ _SYSTEM_KEYWORDS: Tuple[str, ...] = (
 
 
 def select_voice_for_speaker(speaker: str) -> str:
-    """화자 이름에 따라 가장 어울리는 Gemini TTS 음성을 선택합니다.
+    """화자 이름에 따라 가장 어울리는 Windows 음성을 선택합니다.
 
     - 여성 NPC 키워드 -> "Kore"
     - 남성/보스 키워드 -> "Charon"
@@ -295,24 +275,6 @@ def build_cache_path(cache_dir: Path, voice_name: str, text: str) -> Path:
     return cache_dir / f"{digest}.wav"
 
 
-def _format_dubbing_error(exc: Exception) -> str:
-    """사용자에게 보여줄 간결한 한국어 오류 사유 문자열을 만듭니다 (API 키는 절대 미포함)."""
-    if isinstance(exc, urllib.error.HTTPError):
-        code = exc.code
-        if code == 429:
-            return "HTTP 429 할당량 초과"
-        if code in (400, 401, 403):
-            return f"HTTP {code} API 키/권한 오류"
-        if code == 404:
-            return "HTTP 404 모델 미지원"
-        return f"HTTP {code}"
-    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
-        return "응답 시간 초과(Timeout)"
-    if isinstance(exc, urllib.error.URLError):
-        return "네트워크 연결 실패"
-    return type(exc).__name__
-
-
 def synthesize_windows_sapi_wav(
     text: str,
     out_path: Path,
@@ -320,7 +282,6 @@ def synthesize_windows_sapi_wav(
 ) -> Optional[Path]:
     """Windows 내장 한국어 TTS(System.Speech / SAPI)로 .wav 폴백 음성을 생성합니다.
 
-    Gemini TTS가 할당량 초과(429)·오프라인·시간 초과 등으로 실패했을 때만 호출됩니다.
     대사와 경로는 PowerShell 인자 인젝션을 막기 위해 환경 변수로 전달합니다.
     """
     if sys.platform != "win32":
@@ -358,78 +319,6 @@ def synthesize_windows_sapi_wav(
     return None
 
 
-def request_gemini_tts_wav(
-    api_key: str,
-    text: str,
-    voice_name: str,
-    speaker: str = "",
-    timeout_sec: float = 30.0,
-    model: str = GEMINI_TTS_MODEL,
-) -> bytes:
-    """Google AI Studio Gemini TTS API를 호출해 유효한 WAV 바이트를 반환합니다."""
-    clean_key = (api_key or "").strip()
-    if not clean_key:
-        raise ValueError("Google AI Studio API 키가 비어 있습니다.")
-
-    if speaker:
-        prompt = (
-            f"다크 판타지 RPG 게임 캐릭터 '{speaker}'의 한국어 대사를 "
-            f"자연스럽고 몰입감 있는 성우 연기 톤으로 읽어주세요. 대사만 말하세요:\n{text}"
-        )
-    else:
-        prompt = (
-            "다크 판타지 RPG 게임의 한국어 대사를 자연스러운 성우 연기 톤으로 "
-            f"읽어주세요. 대사만 말하세요:\n{text}"
-        )
-
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": voice_name,
-                    }
-                }
-            },
-        },
-    }
-
-    encoded_key = urllib.parse.quote(clean_key, safe="")
-    encoded_model = urllib.parse.quote(model or GEMINI_TTS_MODEL, safe="")
-    url = GEMINI_TTS_ENDPOINT_TEMPLATE.format(model=encoded_model, api_key=encoded_key)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw_json = resp.read().decode("utf-8")
-
-    data = json.loads(raw_json)
-    candidates = data.get("candidates") or []
-    for cand in candidates:
-        parts = (cand.get("content") or {}).get("parts") or []
-        for part in parts:
-            inline = part.get("inlineData") or part.get("inline_data")
-            if not isinstance(inline, dict):
-                continue
-            b64_audio = inline.get("data")
-            if not b64_audio:
-                continue
-            mime_type = str(inline.get("mimeType") or inline.get("mime_type") or "")
-            audio_bytes = base64.b64decode(b64_audio)
-            if "wav" in mime_type.lower() and audio_bytes[:4] == b"RIFF":
-                return audio_bytes
-            sample_rate = parse_pcm_sample_rate(mime_type, default=DEFAULT_SAMPLE_RATE)
-            return pcm_to_wav_bytes(audio_bytes, sample_rate=sample_rate)
-
-    raise RuntimeError("Gemini TTS 응답에서 오디오 데이터를 찾지 못했습니다.")
-
-
 class KoreanDubbingEngine:
     """실시간 로그 NPC 대사를 백그라운드에서 순차적으로 한국어 AI 더빙 재생하는 엔진."""
 
@@ -442,7 +331,7 @@ class KoreanDubbingEngine:
         play_audio: bool = True,
         timeout_sec: float = 30.0,
         on_status: Optional[Callable[[str], None]] = None,
-        models: Sequence[str] = GEMINI_TTS_FALLBACK_MODELS,
+        models: Sequence[str] = (),
         sapi_fallback: bool = True,
         dedup_window_sec: float = DEFAULT_DEDUP_WINDOW_SEC,
         same_speaker_window_sec: float = DEFAULT_SAME_SPEAKER_WINDOW_SEC,
@@ -450,13 +339,11 @@ class KoreanDubbingEngine:
         self._lock = threading.Lock()
         self._play_lock = threading.Lock()
         self._enabled = bool(enabled)
-        self._api_key = (api_key or "").strip()
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_DUB_CACHE_DIR
         self._max_queue_size = max(1, int(max_queue_size))
         self._play_audio = bool(play_audio)
         self._timeout_sec = float(timeout_sec)
         self._on_status = on_status
-        self._models: Tuple[str, ...] = tuple(models) or GEMINI_TTS_FALLBACK_MODELS
         self._sapi_fallback = bool(sapi_fallback)
         self._dedup_window_sec = max(0.0, float(dedup_window_sec))
         self._same_speaker_window_sec = max(0.0, float(same_speaker_window_sec))
@@ -492,12 +379,11 @@ class KoreanDubbingEngine:
             except Exception:
                 pass
 
-    def set_config(self, enabled: bool, api_key: str) -> None:
-        """더빙 활성화 여부와 Google AI Studio API 키를 런타임에 갱신합니다."""
+    def set_config(self, enabled: bool, api_key: str='') -> None:
+        """더빙 활성화 여부를 갱신합니다."""
         with self._lock:
             self._enabled = bool(enabled)
-            self._api_key = (api_key or "").strip()
-        if self._enabled and self._api_key:
+        if self._enabled:
             self._start_worker()
 
     def _is_duplicate_locked(
@@ -594,8 +480,7 @@ class KoreanDubbingEngine:
         """KakaoClient.txt 로그 한 줄을 받아 NPC 대사이면 더빙 큐에 넣습니다."""
         with self._lock:
             enabled = self._enabled
-            api_key = self._api_key
-        if not enabled or not api_key:
+        if not enabled:
             return False
 
         extracted = extract_npc_dialogue(line)
@@ -608,9 +493,7 @@ class KoreanDubbingEngine:
     def test_speak(self, text: str, speaker: str = "안내") -> bool:
         """설정 화면 등에서 테스트 대사를 즉시 더빙 재생 큐에 넣습니다."""
         clean_text = (text or "").strip()
-        with self._lock:
-            api_key = self._api_key
-        if not api_key or not clean_text:
+        if not clean_text:
             return False
         return self._enqueue(speaker, clean_text, source="test", bypass_dedup=True)
 
@@ -619,73 +502,21 @@ class KoreanDubbingEngine:
         clean_text = (text or "").strip()
         with self._lock:
             enabled = self._enabled
-            api_key = self._api_key
-        if not enabled or not api_key or not clean_text:
+        if not enabled or not clean_text:
             return False
         return self._enqueue((speaker or "NPC").strip() or "NPC", clean_text, source=source)
 
     def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
-        """캐시를 우선 확인하고, 없을 때만 Gemini TTS(폴백 체인 + Windows SAPI 폴백)로 .wav를 생성합니다."""
-        clean_text = (text or "").strip()
+        clean_text=(text or "").strip()
         if not clean_text:
             return None
-
-        with self._lock:
-            api_key = self._api_key
-        if not api_key:
-            return None
-
-        voice_name = select_voice_for_speaker(speaker)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = build_cache_path(self.cache_dir, voice_name, clean_text)
-
-        # 영구 캐시 히트: API 호출 0회, 0ms 즉시 반환
-        if cache_path.exists() and cache_path.stat().st_size > 44:
-            self._emit_status(f"🔊 캐시 즉시 재생: {speaker or '안내'}")
-            return cache_path
-
-        self._emit_status("⏳ 음성 생성 중...")
-        last_error_reason = "알 수 없는 오류"
-        for model_name in self._models:
-            try:
-                wav_bytes = request_gemini_tts_wav(
-                    api_key=api_key,
-                    text=clean_text,
-                    voice_name=voice_name,
-                    speaker=speaker,
-                    timeout_sec=self._timeout_sec,
-                    model=model_name,
-                )
-                tmp_path = cache_path.with_suffix(".wav.tmp")
-                tmp_path.write_bytes(wav_bytes)
-                os.replace(tmp_path, cache_path)
-                self._emit_status(f"🔊 재생 중 (Gemini TTS · {voice_name})")
-                return cache_path
-            except (
-                urllib.error.URLError,
-                urllib.error.HTTPError,
-                TimeoutError,
-                ValueError,
-                RuntimeError,
-                OSError,
-            ) as exc:
-                last_error_reason = _format_dubbing_error(exc)
-                # API 키 자체가 틀린 400/401/403은 다른 모델로 재시도해도 동일하므로 즉시 중단
-                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403):
-                    break
-
-        # Gemini 전체 실패 시 Windows 내장 한국어 SAPI 음성으로 자동 폴백 (영구 Gemini 캐시는 오염시키지 않음)
-        if self._sapi_fallback:
-            fallback_path = synthesize_windows_sapi_wav(
-                clean_text,
-                self.cache_dir / "_sapi_fallback.wav",
-            )
-            if fallback_path is not None:
-                self._emit_status(f"⚠ Gemini 오류({last_error_reason}) → Windows 기본 한국어 음성 재생")
-                return fallback_path
-
-        self._emit_status(f"⚠ 더빙 오류: {last_error_reason}")
-        return None
+        path=build_cache_path(self.cache_dir,"windows-ko",clean_text)
+        if path.exists() and path.stat().st_size>44:
+            return path
+        result=synthesize_windows_sapi_wav(clean_text,path)
+        if not result:
+            self._emit_status("Windows 음성 생성을 확인할 수 없습니다.")
+        return result
 
     def _play_wav_file(self, wav_path: Path) -> None:
         if not self._play_audio or winsound is None:

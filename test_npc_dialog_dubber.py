@@ -73,48 +73,13 @@ class TestNpcDialogDubber(unittest.TestCase):
         self.assertIsNone(detect_npc_dialog_box(np.full((720, 1280, 3), 16, dtype=np.uint8)))
         self.assertIsNone(detect_npc_dialog_box(np.full((720, 1280, 3), 210, dtype=np.uint8)))
 
-    def test_extract_and_translate_dialog_mock_http_and_empty_guard(self) -> None:
-        dummy_crop = np.full((240, 640, 3), 20, dtype=np.uint8)
-
-        def fake_post_ok(_url: str, _payload: bytes, _timeout: float) -> bytes:
-            body = {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "text": json.dumps(
-                                        {
-                                            "speaker": "바릭",
-                                            "korean_text": "선봉대는 백작을 위해 기꺼이 무기를 드는 온갖 부족민들로 이루어져 있소.",
-                                        },
-                                        ensure_ascii=False,
-                                    )
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-            return json.dumps(body).encode("utf-8")
-
-        res = extract_and_translate_dialog(dummy_crop, "fake-key-for-test", http_post=fake_post_ok)
-        self.assertIsNotNone(res)
-        self.assertEqual(res[0], "바릭")
-        self.assertIn("선봉대", res[1])
-
-        # 대화창이 아닐 때 빈 JSON -> None
-        def fake_post_empty(_url: str, _payload: bytes, _timeout: float) -> bytes:
-            body = {
-                "candidates": [
-                    {"content": {"parts": [{"text": '{"speaker": "", "korean_text": ""}'}]}}
-                ]
-            }
-            return json.dumps(body).encode("utf-8")
-
-        self.assertIsNone(extract_and_translate_dialog(dummy_crop, "fake-key-for-test", http_post=fake_post_empty))
-        # API 키 미입력 시 즉시 None
-        self.assertIsNone(extract_and_translate_dialog(dummy_crop, "", http_post=fake_post_ok))
+    def test_local_ocr_ignores_controls(self):
+        from unittest.mock import patch
+        sample=np.zeros((90,300,3),np.uint8)
+        rows=[dict(text=text,y=i*10) for i,text in enumerate(["바릭","이곳을 떠나야 합니다.","계속"])]
+        with patch("play_runtime.panels.passive_text",return_value=rows):
+            self.assertEqual(extract_and_translate_dialog(sample),("바릭","이곳을 떠나야 합니다."))
+        self.assertIsNone(extract_and_translate_dialog(None))
 
     def test_watcher_deduplicates_same_dialog_and_triggers_on_next_line(self) -> None:
         if not NPC_DIALOG_SHOT.is_file():

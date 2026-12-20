@@ -28,7 +28,7 @@ from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, class
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
-from .tab_atlas import TabAtlas, trial_mode, instance_key
+from .tab_atlas import TabAtlas, instance_key
 from .boss_motion import BossMotion, same_title
 from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
@@ -3962,17 +3962,8 @@ class ReflexVision:
             atlas.measure(now)
             refresh_preview=now>=self.atlas_next
             if refresh_preview or atlas.route_outdated():
-                trial_file=BASE_DIR/"map_trial.json"
-                trial=read_json_safe(trial_file) or {}
-                if trial.get("armed") and atlas.aligned:
-                    trial={"start":now}
-                    if write_json_safe(trial_file,trial):
-                        log_event("audit","trial_start",start=now)
-                self.map_mode=trial_mode(trial,now)
-                core=walls[:,walls.shape[1]//5:4*walls.shape[1]//5]
-                visible=cv2.countNonZero(core)>core.size*.001 and (core.any(axis=1)).sum()>core.shape[0]*.16
-                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""),
-                           tab_frame=img if visible else None)
+                self.map_mode="local"
+                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
             if refresh_preview:
                 self.atlas_next=now+.8
                 self.atlas_view=atlas.preview()

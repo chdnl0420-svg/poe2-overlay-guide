@@ -1,4 +1,4 @@
 {
-  "version": "1.1.123",
-  "release_notes": "Gemini 선불 크레딧 소진과 일반 연결 오류를 구분해 표시하고, 충전 후 재연결 상태를 기록합니다."
+  "version": "1.1.124",
+  "release_notes": "자동 진행을 로컬 전용으로 전환했습니다. Gemini 연결과 외부 AI 방향 분석을 제거하고, OpenCV 경로 탐색과 Windows OCR 기반 획득·가방 정리, Windows 음성 더빙을 지원합니다."
 }

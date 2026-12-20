@@ -3,7 +3,7 @@
 - 외부 AI/메모리 접근 없이 순수 cv2 + numpy로 ~2~3ms 만에 하늘색 지도 윤곽선을 추출하고
   cv2.phaseCorrelate()로 캐릭터 이동 변위를 추적해 1024x1024 도화지에 전체 지도를 누적 합성합니다.
 - 누적된 전체 지도(하늘색 벽 + 초록 탐색 발자취 + 빨강/노랑 현재 위치 + N/E/S/W 방위)를
-  512x512 선명한 이미지로 렌더링해 Jev/Gemini 방향 판단의 정확도를 극대화합니다.
+  512x512 선명한 이미지로 렌더링해 로컬 경로 분석기 방향 판단의 정확도를 극대화합니다.
 """
 from __future__ import annotations
 
@@ -1165,7 +1165,7 @@ class MinimapStitcher:
         self._maybe_auto_save(force=True)
 
     def set_predicted_direction(self, direction: str, confidence: float) -> None:
-        """Jev/Gemini가 판단한 8방향과 신뢰도를 저장하고, 맵 위 예상 목적지 월드 좌표를 고정(anchor)합니다."""
+        """로컬 경로 분석기가 판단한 8방향과 신뢰도를 저장하고, 맵 위 예상 목적지 월드 좌표를 고정(anchor)합니다."""
         d = str(direction or "NONE").strip().upper()
         c = max(0.0, min(1.0, float(confidence or 0.0)))
         self._target_world_pos = None

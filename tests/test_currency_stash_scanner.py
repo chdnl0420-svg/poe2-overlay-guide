@@ -113,67 +113,9 @@ class TestCurrencyStashScanner(unittest.TestCase):
         self.assertIn("화폐 정리 시", rec["upgrades"][0]["shortfall_text"])
         self.assertEqual(rec["save_progress_pct"], 100)
 
-    def test_scan_key_priority_timeout_and_retry_guard(self) -> None:
-        import inspect
-        import urllib.error
-        from unittest import mock
-
-        import currency_stash_scanner as mod
-
-        # 1) 기본 timeout은 고해상도 Vision 응답을 감당하도록 25초 이상이어야 함
-        sig = inspect.signature(mod.scan_currency_stash_image)
-        self.assertGreaterEqual(float(sig.parameters["timeout"].default), 25.0)
-
-        # 2) AIza 유료 키가 비-AIza(AQ. 등) 키보다 우선 시도되고, 400/403/429 시 같은 키의 타 모델을 낭비하지 않아야 함
-        called_urls = []
-
-        class _FakeResp:
-            def __init__(self, payload: bytes) -> None:
-                self._payload = payload
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self) -> bytes:
-                return self._payload
-
-        def _fake_urlopen(req, timeout=0):
-            url = req.full_url
-            called_urls.append(url)
-            if "key=AIzaPaidKey123" in url:
-                body = b'{"candidates":[{"content":{"parts":[{"text":"{\\"is_currency_stash\\":true,\\"currencies\\":{\\"exalted\\":3,\\"chaos\\":1}}"}]}}]}'
-                return _FakeResp(body)
-            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
-
-        img = np.full((600, 1000, 3), 40, dtype=np.uint8)
-        with mock.patch.object(mod, "_load_computer_use_gemini_key", return_value="AIzaPaidKey123"), \
-             mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = mod.scan_currency_stash_image(img, api_key="AQ.InvalidVertexKey")
-        self.assertIsNotNone(res)
-        self.assertEqual(res["exalted"], 3)
-        self.assertEqual(len(called_urls), 1)
-        self.assertIn("key=AIzaPaidKey123", called_urls[0])
-
-        # 3) 스캔 실패 시 reset_for_retry() 호출 후 쿨다운이 지나면 보관함이 계속 열려 있어도 자동 재시도 가능해야 함
-        guard = mod.CurrencyStashTriggerGuard(cooldown_sec=5.0)
-        self.assertTrue(guard.should_trigger(is_open=True, now=100.0))
-        self.assertFalse(guard.should_trigger(is_open=True, now=106.0))
-        guard.reset_for_retry()
-        self.assertFalse(guard.should_trigger(is_open=True, now=102.0))
-        self.assertTrue(guard.should_trigger(is_open=True, now=106.0))
-
-    def test_stash_scan_prompt_specifies_exact_poe2_slot_layout_and_excludes_scrolls_runes(self) -> None:
-        from currency_stash_scanner import _STASH_SCAN_PROMPT
-
-        # 감정 주문서/룬/파편이 mirror·divine·jeweller로 오인식되지 않도록 슬롯 배치와 제외 규칙이 명시돼야 함
-        self.assertIn("감정 주문서", _STASH_SCAN_PROMPT)
-        self.assertIn("룬", _STASH_SCAN_PROMPT)
-        self.assertIn("중앙 2행", _STASH_SCAN_PROMPT)
-        self.assertIn("우측 상단", _STASH_SCAN_PROMPT)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    def test_scan_never_uses_an_api_key(self):
+        from unittest.mock import patch
+        from currency_stash_scanner import scan_currency_stash_image
+        with patch("urllib.request.urlopen",side_effect=AssertionError("network disabled")):
+            self.assertIsNone(scan_currency_stash_image(None,api_key="unused"))
+            self.assertIsNone(scan_currency_stash_image(np.zeros((576,960,3),np.uint8)))

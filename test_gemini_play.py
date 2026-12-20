@@ -2,7 +2,7 @@ import json
 import time
 from PySide6 import QtWidgets
 
-from gemini_play import PlayChat, snapshot
+from local_play import PlayChat, snapshot
 
 
 def save(root, name, **data):
@@ -11,7 +11,7 @@ def save(root, name, **data):
 
 def running(root):
     save(root, 'reflex_bot_status', running=True, mode='MOVE', currentZone='습지', moves=17, attacks=4)
-    save(root, 'continuous_stream_status', running=True, live=dict(state='streaming', lastFrameAt=time.time()*1000))
+    save(root, 'continuous_stream_status', running=True, live=dict(state='local', lastFrameAt=time.time()*1000))
     save(root, 'overlay_heartbeat', running=True, ts=time.time())
 
 
@@ -148,7 +148,7 @@ def test_ui_does_not_choose_for_the_user(tmp_path):
     view.close()
 
 
-def test_read_existing_key_without_copying_it(tmp_path, monkeypatch):
+def test_ignore_existing_keys_without_copying_them(tmp_path, monkeypatch):
     from play_runtime import state
     monkeypatch.setattr(state, "STATE_FILE", tmp_path / "user_state.json")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -156,9 +156,8 @@ def test_read_existing_key_without_copying_it(tmp_path, monkeypatch):
     fallback = tmp_path / ".gemini/antigravity/computer-use"
     fallback.mkdir(parents=True)
     save(fallback, "settings", geminiApiKey="local-test")
-    assert state.api_key() == "local-test"
+    assert not hasattr(state,"api_key")
     save(tmp_path, "user_state", dubbing_api_key="guide-test")
-    assert state.api_key() == "guide-test"
     state.initialize(tmp_path / "play")
     assert all("guide-test" not in f.read_text(encoding="utf-8") for f in (tmp_path / "play").glob("*.*"))
 
@@ -197,29 +196,15 @@ def test_navigation_stall_and_revisit():
         vision.close()
 
 
-def test_live_hunts_without_asking_but_keeps_passive_choices(tmp_path, monkeypatch):
-    import queue
-    import threading
+def test_local_hunt_never_invokes_remote_choices(tmp_path):
+    from play_runtime.live import Live
     from unittest.mock import Mock
-    from play_runtime import live
-
-    (tmp_path / "poe2_play_lessons.txt").write_text("", encoding="utf-8")
-    monkeypatch.setattr(live, "api_key", lambda: "test")
-    client = live.Live(tmp_path, threading.Event(), queue.Queue())
-    socket = Mock()
-    monkeypatch.setattr(live.websocket, "create_connection", lambda *a, **k: socket)
-    calls = [
-        {"id": "1", "name": "combat_mode", "args": {"mode": "hunt"}},
-        {"id": "2", "name": "ask_user", "args": {"topic": "hunt", "question": "사냥할까요?"}},
-        {"id": "3", "name": "ask_user", "args": {"topic": "passive", "question": "패시브 선택", "options": ["A", "B"]}},
-    ]
-    socket.recv_data.side_effect=lambda:(1,socket.recv())
-    socket.recv.side_effect = [json.dumps(m) for m in (
-        {"setupComplete": {}}, {"toolCall": {"functionCalls": calls}}, {"goAway": {}})]
-    client.session()
-    assert client.decisions.pending[1:] == ("패시브 선택", ["A", "B"])
-    assert client.events.qsize() == 1
-    assert not any(t["name"] == "combat_mode" for t in live.TOOLS)
+    import threading,queue
+    client=Live(tmp_path,threading.Event(),queue.Queue())
+    client.computer.inspect=Mock(return_value=None)
+    client.tick("image")
+    assert client.decisions.pending is None
+    client.computer.inspect.assert_called_once_with("image")
 
 
 def test_long_stride_respects_walls_and_checkpoint():
@@ -561,14 +546,13 @@ def test_revival_uses_supervisor_heartbeat_and_validates_worker_pid(tmp_path, mo
 
 def test_resume_once_on_app_launch_and_cancel_on_stop(tmp_path, monkeypatch):
     from unittest.mock import Mock
-    import gemini_play
+    import local_play
     from play_runtime import controller
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     session = Mock()
     session.is_alive.return_value = True
     factory = Mock(return_value=session)
     monkeypatch.setattr(controller, "Session", factory)
-    monkeypatch.setattr(gemini_play, "api_key", lambda: "test")
     tab = PlayChat(tmp_path)
     assert not tab.resume_on_launch()
     (tmp_path / "resume_play.flag").touch()
@@ -935,12 +919,9 @@ def test_loot_guard_detects_changed_nameplate():
     assert not same_label(original, changed, box)
 
 
-def test_gemini_tools_do_not_allow_arbitrary_mouse_or_keyboard():
-    from play_runtime.live import TOOLS
-    schemas = {t["name"]: t["parameters"] for t in TOOLS}
-    assert "computer_click" in schemas
-    assert set(schemas["computer_click"]["properties"]) == {"target_id","category"}
-    assert "press_key" not in schemas and "drag" not in schemas
+def test_local_commands_do_not_expose_mouse_or_keyboard():
+    from play_runtime import live
+    assert not hasattr(live,"TOOLS") and not hasattr(live.Live,"session")
 
 
 def test_manual_session_start_clears_stale_panel_hold_flag(tmp_path, monkeypatch):
@@ -1148,28 +1129,17 @@ def test_guide_control_and_worker_support_ctrl_click():
     ps1 = Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8")
     assert "'ctrl_click'" in ps1
 
-def test_live_reconnects_once_when_startup_check_expires(tmp_path,monkeypatch):
-    import queue,threading
+def test_local_expired_offer_is_never_sent(tmp_path):
+    from play_runtime.live import Live
+    import threading,queue
     from unittest.mock import Mock
-    from play_runtime import live
-    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
-    monkeypatch.setattr(live,"api_key",lambda:"test")
-    sock=Mock()
-    sock.recv_data.side_effect=lambda:(1,sock.recv())
-    sock.recv.side_effect=['{"setupComplete":{}}','{"goAway":{}}']
-    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:sock)
-    monkeypatch.setattr(live,"log_event",Mock())
-    client=live.Live(tmp_path,threading.Event(),queue.Queue())
-    client.frame=lambda:"frame"
-    app=client.computer
-    app.storage="check_bag"
-    app.service_cards={"old":("check_bag",None)}
-    app.next_service=0
-    app.failures=1
-    app.inspect=Mock(return_value=None)
-    client.session()
-    assert not app.service_cards and app.failures==2 and not app.manual
-    app.inspect.assert_not_called()
+    app=Live(tmp_path,threading.Event(),queue.Queue())
+    app.computer.service_cards={"old":("check_bag",None)}
+    app.computer.ready=Mock(return_value=True)
+    app.computer.next_service=0
+    app.computer.storage_step=Mock()
+    app.local_storage(app.computer)
+    app.computer.storage_step.assert_not_called()
 
 def test_damage_tracking_does_not_credit_disappearance_or_another_target(tmp_path,monkeypatch):
     from play_runtime import play_audit as pa
@@ -1226,7 +1196,7 @@ def test_quest_stall_distinguishes_no_path_from_combat(tmp_path,monkeypatch):
     assert a.progress("다음 지역","새 목표",133,None,"MOVE",False)["goalSeconds"]==0
 
 def test_audit_ui_describes_uncertain_outcomes_and_no_path():
-    from gemini_play import audit_text
+    from local_play import audit_text
     text=audit_text(dict(questAudit=dict(reason="no_path",goal="지구라트 찾기",goalSeconds=270),
                          combatAudit=dict(hit=4,kill=1,suspect=2,unknown=3,unchanged=5,detected=8),
                          detectedMonsters=2))
@@ -1250,7 +1220,7 @@ def test_audit_flags_prolonged_target_without_attack(tmp_path,monkeypatch):
 
 def test_audit_real_log_signature_and_saved_image(tmp_path,monkeypatch):
     from play_runtime import play_audit as pa,state
-    from gemini_play import audit_rows
+    from local_play import audit_rows
     import os,time,numpy as np
     monkeypatch.setattr(state,"ROOT",tmp_path)
     a=pa.PlayAudit(tmp_path)
@@ -1337,18 +1307,9 @@ def test_strafe_uses_open_side_and_never_crosses_a_wall():
     zones.transit_blocked[272,:]=255
     assert not b.combat_step(a,(590,271),None)
 
-def test_live_search_returns_only_kakao_public_boot_stats(monkeypatch):
+def test_automatic_play_has_no_trade_search_tool():
     from play_runtime import live
-    from unittest.mock import Mock
-    import rare_trade_search
-    item=dict(verified=True,name="테스트 장화",typeLine="실측",explicitMods=[dict(description="[Resistances|화염] 저항 +21%")],
-              requirements=[],extended=dict(ev=190))
-    request=Mock(side_effect=[dict(id="active",result=["abc"]),dict(result=[dict(item=item,listing={"account":"private","price":{"amount":2,"currency":"exalted"}})])])
-    monkeypatch.setattr(rare_trade_search,"_default_http_request",request)
-    data=live.boot_offers(37.0,16,20,45)
-    assert "화염" in str(data) and "private" not in str(data)
-    assert request.call_args_list[0].args[0].startswith("https://poe2.kakaogames.com/api/trade/search/poe2/")
-    assert request.call_args_list[0].args[1]["query"]["status"]["option"]=="securable"
+    assert not hasattr(live,"boot_offers")
 
 
 def test_boss_full_frame_saved_with_time_and_without_an_attack(tmp_path,monkeypatch):
@@ -2005,22 +1966,12 @@ def test_dodge_key_follows_current_input_scheme():
     assert dodge_binding(raw.replace("=70","=0")) is None
 
 
-def test_gemini_credit_close_is_explicit_and_clears_on_reconnect(tmp_path,monkeypatch):
-    import queue,threading
-    from unittest.mock import Mock
+def test_local_session_does_not_read_cloud_credits(tmp_path,monkeypatch):
     from play_runtime import live
-    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf8")
-    sock=Mock()
-    sock.recv_data.side_effect=[(8,(1011).to_bytes(2,"big")+b"Your prepayment credits are depleted. Private project info"),
-                                (1,b'{"setupComplete":{}}')]
-    sock.recv.return_value='{"goAway":{}}'
-    monkeypatch.setattr(live,"api_key",lambda:"test")
-    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:sock)
-    monkeypatch.setattr(live,"log_event",Mock())
+    import threading,queue
+    from unittest.mock import Mock
     client=live.Live(tmp_path,threading.Event(),queue.Queue())
-    client.frame=lambda:None
-    client.session()
-    assert not client.connected and client.connection_issue=="credits_depleted"
-    assert "Private" not in str(live.log_event.call_args)
-    client.session()
-    assert not client.connection_issue and client.sessions==1
+    monkeypatch.setattr(live,"log_event",Mock())
+    client.stop.set()
+    client.run()
+    assert client.connection_issue is None and not client.connected

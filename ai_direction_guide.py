@@ -1,24 +1,12 @@
-"""Jev(TypeSafe) + Gemini 비전 겸용 POE2 8방향 AI 방향 판단 및 미니멀 화살표 오버레이 모듈.
-
-- 외부 AI SDK 없이 표준 urllib.request + cv2 + PySide6만 사용합니다.
-- TypeSafe API 키(UI 입력 또는 환경변수 TYPESAFE_API_KEY -> JEV_API_KEY -> TYPESAFE_KEY)가 있으면
-  Jev(POST https://api.typesafe.ai/v1/systemone, Choice 프리미티브)로 8방향을 판단합니다.
-- TypeSafe 키가 없을 때는 Google AI Studio Gemini 2.5 Flash 비전 API로 자동 폴백합니다.
-- 오버레이 UI는 궤도 원·배경 박스 없이 시야를 방해하지 않는 슬림 반투명 화살표(셰브론) +
-  아주 작은 방향 라벨(예: '북동 84%')만 표시합니다.
-"""
+"""선택형 로컬 방향 가이드와 화살표 표시."""
 from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-import json
 import math
 import os
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import cv2
@@ -33,63 +21,8 @@ from win_utils import (
     set_window_rect_physical,
 )
 
-TYPESAFE_SYSTEMONE_URL = "https://api.typesafe.ai/v1/systemone"
-TYPESAFE_DEFAULT_MODEL = "jev-latest"
-TYPESAFE_ENV_KEYS: Tuple[str, ...] = (
-    "TYPESAFE_API_KEY",
-    "JEV_API_KEY",
-    "TYPESAFE_KEY",
-)
-
-GEMINI_VISION_MODEL = "gemini-flash-latest"
-GEMINI_VISION_LITE_MODEL = "gemini-flash-lite-latest"
-GEMINI_VISION_ENDPOINT_TEMPLATE = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{GEMINI_VISION_MODEL}:generateContent?key={{api_key}}"
-)
-AI_STUDIO_ENDPOINT_TEMPLATE = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={api_key}"
-)
-
-AI_NAV_PROVIDERS: Tuple[Tuple[str, str], ...] = (
-    ("gemini_flash", "Gemini Flash (고정확도)"),
-    ("gemini_flash_lite", "Gemini Flash-Lite (가성비)"),
-    ("jev", "Jev (초저가)"),
-)
-_VALID_AI_NAV_PROVIDER_KEYS = frozenset(k for k, _ in AI_NAV_PROVIDERS)
-GEMINI_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
-    "gemini-flash-latest": (0.30, 2.50),
-    "gemini-flash-lite-latest": (0.10, 0.40),
-    "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.5-flash-lite": (0.10, 0.40),
-}
-
-
-def normalize_ai_nav_provider(raw: Any, default: str = "jev") -> str:
-    """AI 방향 가이드 엔진 키를 gemini_flash | gemini_flash_lite | jev 중 하나로 정규화합니다."""
-    val = str(raw or "").strip().lower()
-    if val in _VALID_AI_NAV_PROVIDER_KEYS:
-        return val
-    return default if default in _VALID_AI_NAV_PROVIDER_KEYS else "jev"
-
-
-def get_ai_nav_provider_display_name(provider_mode: str) -> str:
-    """AI 방향 가이드 엔진 키를 사용자 표시명(Gemini Flash / Gemini Flash-Lite / Jev)으로 변환합니다."""
-    val = str(provider_mode or "").strip().lower()
-    if val in ("gemini_flash", "gemini"):
-        return "Gemini Flash"
-    if val in ("gemini_flash_lite", "gemini-flash-lite", "flash_lite"):
-        return "Gemini Flash-Lite"
-    return "Jev"
-
-
-def build_gemini_vision_endpoint(model: str, api_key: str) -> str:
-    """실측 200 OK 검증된 generativelanguage.googleapis.com Gemini 엔드포인트 URL을 생성합니다 (AQ./AIza 모두 지원)."""
-    clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
-    clean_key = (api_key or "").strip()
-    quoted_key = urllib.parse.quote(clean_key, safe="")
-    return AI_STUDIO_ENDPOINT_TEMPLATE.format(model=clean_model, api_key=quoted_key)
+def get_ai_nav_provider_display_name(provider_mode):
+    return "로컬 BFS"
 
 
 def extract_quest_panel_jpg_b64(bgr: Optional[np.ndarray], max_width: int = 384) -> str:
@@ -282,7 +215,7 @@ class DirectionResult:
     direction: str  # N, NE, E, SE, S, SW, W, NW, NONE
     confidence: float  # 0.0 ~ 1.0
     reason: str = ""
-    provider: str = "jev"  # "jev" | "gemini"
+    provider: str = "local"
     input_tokens: int = 0
     cost_usd: float = 0.0
     resolved_target: str = ""
@@ -396,7 +329,7 @@ def should_display_direction(
     result: Optional[DirectionResult],
     min_confidence_pct: int = DEFAULT_MIN_CONFIDENCE_PCT,
 ) -> bool:
-    """Jev/AI 방향 결과가 사용자 지정 최소 확률(%) 기준을 충족해 화면에 표시해야 하는지 판정합니다."""
+    """로컬 방향 결과가 사용자 지정 최소 확률(%) 기준을 충족해 화면에 표시해야 하는지 판정합니다."""
     if result is None:
         return False
     norm_d = _normalize_direction(getattr(result, "direction", "NONE"))
@@ -405,22 +338,6 @@ def should_display_direction(
     threshold_pct = float(clamp_min_confidence_pct(min_confidence_pct))
     conf_pct = _clamp_confidence(getattr(result, "confidence", 0.0)) * 100.0
     return (conf_pct + 1e-9) >= threshold_pct
-
-
-def resolve_typesafe_api_key(explicit_key: str = "") -> Tuple[str, str]:
-    """TypeSafe(Jev) API 키를 UI 입력값 우선, 없으면 환경변수에서 자동 조회합니다.
-
-    반환값: (api_key, source) — source는 "ui", "env", 또는 "" 입니다.
-    키 원문은 절대 로그나 상태 메시지에 출력하지 않습니다.
-    """
-    direct = (explicit_key or "").strip()
-    if direct:
-        return direct, "ui"
-    for env_name in TYPESAFE_ENV_KEYS:
-        val = (os.environ.get(env_name) or "").strip()
-        if val:
-            return val, "env"
-    return "", ""
 
 
 def _normalize_direction(raw: Any) -> str:
@@ -528,457 +445,23 @@ def prepare_nav_images(
     return screen_b64, minimap_b64
 
 
-def query_jev_direction(
-    screen_jpg_b64: str,
-    minimap_jpg_b64: str,
-    zone_name: str,
-    api_key: str,
-    timeout_sec: float = 15.0,
-    active_quest: str = "",
-    has_stitched_map: bool = False,
-    goal_type: str = "",
-    goal_target: str = "",
-    discovered_portals: str = "",
-    layout_hint: str = "",
-    previous_direction: str = "NONE",
-    open_directions: Optional[List[str]] = None,
-    blocked_directions: Optional[List[str]] = None,
-    exploration_context: str = "",
-) -> DirectionResult:
-    """TypeSafe Jev System One API(POST /v1/systemone)로 8방향 Choice 판단을 수행합니다."""
-    clean_key = (api_key or "").strip()
-    if not clean_key:
-        raise ValueError("TypeSafe API 키가 비어 있습니다.")
-
-    state_obj: Dict[str, Any] = {
-        "zone_name": zone_name or "알 수 없는 구역",
-        "minimap_image": "poe2-minimap",
-    }
-    if not has_stitched_map:
-        state_obj["screen_image"] = "poe2-screen"
-    if (active_quest or "").strip():
-        state_obj["active_quest"] = active_quest.strip()
-    if (goal_type or "").strip():
-        state_obj["goal_type"] = goal_type.strip()
-    if (goal_target or "").strip():
-        state_obj["goal_target"] = goal_target.strip()
-    if (discovered_portals or "").strip():
-        state_obj["discovered_portals"] = discovered_portals.strip()
-    if (layout_hint or "").strip():
-        state_obj["layout_hint"] = layout_hint.strip()
-    prev_dir_norm = _normalize_direction(previous_direction)
-    allow_backtrack = "되돌아가기" in (goal_target or "")
-    if prev_dir_norm != "NONE":
-        state_obj["previous_direction"] = prev_dir_norm
-    clean_open = [_normalize_direction(d) for d in (open_directions or []) if _normalize_direction(d) != "NONE"]
-    clean_blocked = [_normalize_direction(d) for d in (blocked_directions or []) if _normalize_direction(d) != "NONE"]
-    if clean_open:
-        state_obj["open_directions"] = clean_open
-    if clean_blocked:
-        state_obj["blocked_directions"] = clean_blocked
-    if (exploration_context or "").strip():
-        state_obj["exploration_context"] = exploration_context.strip()
-
-    if has_stitched_map:
-        dir_instructions = (
-            "Inspect ONLY the single accumulated stitched full map `minimap_image` from Path of Exile 2 "
-            "(current area: `zone_name`, active quest: `active_quest`, current goal: `goal_type` / `goal_target`, "
-            "discovered portals: `discovered_portals`, layout hint: `layout_hint` if provided). "
-            "Legend in `minimap_image` (real POE2 minimap mosaic): "
-            "dark charcoal-gray floor = already-explored walkable corridor, "
-            "black area BEYOND lavender/purple lines = IMPASSABLE solid wall or cliff (NEVER choose this!), "
-            "black area BEYOND bright glowing cyan lines/arcs = UNEXPLORED walkable passage you can still enter (MUST prioritize moving toward these bright cyan arcs!), "
-            "orange square/doorway icon (if visible) = zone entrance/portal, "
-            "red/yellow crosshair = current player position, N/E/S/W = compass directions. "
-            "Navigation rules: "
-            "(0) TOP PRIORITY — VISIBLE QUEST LABELS & ICONS: If Korean place labels already visible on `minimap_image` "
-            "(e.g. `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), orange zone doorway icons, or yellow/gold quest icons "
-            "match or relate to `active_quest` or `goal_target`, ALWAYS choose the direction toward that visible label/icon as #1 priority over distant unexplored fog! "
-            "(1) CRITICAL — distinguish impassable vs unexplored: lavender line + black behind it = DEAD END / WALL (blocked); bright cyan arc + black behind it = OPEN UNEXPLORED PASSAGE. "
-            "NEVER choose any direction listed in `blocked_directions`; whenever `open_directions` is non-empty, STRONGLY prioritize choosing one of the listed `open_directions` where bright cyan fog-of-war arcs lead into the unexplored black area beyond them. "
-            "(2) Do NOT pick a direction that stays only inside already-explored gray floor unless backtracking; extend toward the bright cyan fog-of-war boundary into unseen territory! "
-            "(3) If `goal_type`/`goal_target` is a zone entrance, waypoint exit, or backtracking (`맵 입구`, `경유지 출구`, `되돌아가기`) "
-            "and `discovered_portals` already lists a matching exit direction, prioritize moving toward that exit (or toward an unexplored cyan arc if not yet found). "
-            "(4) If `goal_type`/`goal_target` is a monster/boss (`몬스터·보스`) or interactable object (`오브젝트`), "
-            "avoid backtracking into already-explored gray floor and prioritize bright cyan fog-of-war arcs and `layout_hint`. "
-            "Ignore optional side bosses with no main quest requirement or permanent reward (passive points, spirit, resistance, life, ascendancy) and prioritize the next main zone exit instead. "
-            "(5) Unless `goal_target` explicitly says `되돌아가기`, do NOT reverse 180 degrees opposite to `previous_direction` "
-            "(already-explored path); prefer an unexplored cyan-arc direction instead. "
-            "(6) ENTRY START vs NEW EXIT: NEVER backtrack toward the entry `START` marker/entrance listed in `exploration_context` "
-            "(unless `goal_target` explicitly says `되돌아가기`); prioritize newly detected orange exit doorways and top unexplored fog-ratio directions! "
-            "Choose the single best 8-way compass direction from the current crosshair. "
-            "Choose NONE only if the map is nearly empty or no clear open path exists."
-        )
-        reason_instructions = (
-            "What is the primary map cue in `minimap_image` supporting the best movement direction?"
-        )
-        assets_obj: Dict[str, Any] = {
-            "poe2-minimap": {
-                "type": "image",
-                "format": "jpeg",
-                "data_base64": minimap_jpg_b64,
-            },
-        }
-    else:
-        dir_instructions = (
-            "Inspect `screen_image` and the top-right `minimap_image` from Path of Exile 2 "
-            "(current area: `zone_name`, current objective: `active_quest` if provided). "
-            "Choose the single best 8-way compass direction the player should move next to reach "
-            "the active quest objective, quest marker, zone exit, or unexplored corridor. "
-            "Choose NONE if a full-screen menu/loading/town UI is open or no clear direction exists."
-        )
-        reason_instructions = (
-            "What is the primary visual cue in `minimap_image` and `screen_image` supporting "
-            "the best movement direction?"
-        )
-        assets_obj = {
-            "poe2-screen": {
-                "type": "image",
-                "format": "jpeg",
-                "data_base64": screen_jpg_b64,
-            },
-            "poe2-minimap": {
-                "type": "image",
-                "format": "jpeg",
-                "data_base64": minimap_jpg_b64,
-            },
-        }
-
-    payload: Dict[str, Any] = {
-        "model": TYPESAFE_DEFAULT_MODEL,
-        "state": state_obj,
-        "assets": assets_obj,
-        "questions": {
-            "best_direction": {
-                "type": "choice",
-                "instructions": dir_instructions,
-                "criteria": {
-                    "N": "North (straight up on map)",
-                    "NE": "Northeast (up-right)",
-                    "E": "East (straight right)",
-                    "SE": "Southeast (down-right)",
-                    "S": "South (straight down)",
-                    "SW": "Southwest (down-left)",
-                    "W": "West (straight left)",
-                    "NW": "Northwest (up-left)",
-                    "NONE": "Empty/unclear map, menu, loading screen, or town UI",
-                },
-            },
-            "reason_category": {
-                "type": "choice",
-                "instructions": reason_instructions,
-                "criteria": {
-                    "quest_marker": "Quest icon or yellow/orange objective marker on the minimap",
-                    "zone_exit": "Zone transition, doorway, bridge, or area exit path",
-                    "unexplored": "Unexplored fog-of-war corridor or open walkable path",
-                    "boss_or_poi": "Boss arena, checkpoint, or point of interest",
-                    "none": "No clear navigation cue",
-                },
-            },
-        },
-    }
-
-    req = urllib.request.Request(
-        TYPESAFE_SYSTEMONE_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {clean_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "TypeSafe-Danger-Zone-Images": "true",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    answers = data.get("answers") or {}
-    dir_ans = answers.get("best_direction") or {}
-    direction = _normalize_direction(dir_ans.get("choice"))
-    confidence = _clamp_confidence(dir_ans.get("confidence"))
-    probs = dir_ans.get("probabilities") if isinstance(dir_ans.get("probabilities"), dict) else {}
-    if confidence == 0.0 and probs:
-        confidence = _clamp_confidence(probs.get(direction, 0.0))
-
-    # 1) 막힌 길 하드 가드: blocked_directions에 페널티(×0.08)를 적용해 막힌 길 오선택 차단
-    if probs and clean_blocked and clean_open and not allow_backtrack:
-        filt_dir, filt_prob = apply_blocked_direction_filter(
-            probs,
-            open_directions=clean_open,
-            blocked_directions=clean_blocked,
-            allow_backtrack=allow_backtrack,
-        )
-        if filt_dir != "NONE" and filt_prob >= MIN_DISPLAY_CONFIDENCE:
-            direction = filt_dir
-            confidence = filt_prob
-
-    # 2) NONE이 1위이거나 신뢰도가 10% 미만, 또는 직전 방향과 180도 핑퐁 가능성이 있으면 anti-oscillation 적용
-    if probs:
-        if (
-            direction == "NONE"
-            or confidence < MIN_DISPLAY_CONFIDENCE
-            or (prev_dir_norm != "NONE" and not allow_backtrack and direction == OPPOSITE_DIR.get(prev_dir_norm, ""))
-        ):
-            # 막힌 길 페널티가 반영된 확률 맵 위에서 anti-oscillation 수행
-            adj_probs = dict(probs)
-            if clean_blocked and clean_open and not allow_backtrack:
-                for bd in clean_blocked:
-                    if bd in adj_probs:
-                        adj_probs[bd] = _clamp_confidence(adj_probs[bd]) * 0.08
-            adj_dir, adj_prob = apply_anti_oscillation(
-                adj_probs,
-                prev_direction=prev_dir_norm,
-                allow_backtrack=allow_backtrack,
-            )
-            if adj_dir != "NONE" and adj_prob >= MIN_DISPLAY_CONFIDENCE:
-                direction = adj_dir
-                confidence = adj_prob
-
-    reason_ans = answers.get("reason_category") or {}
-    reason_key = str(reason_ans.get("choice") or "none").strip().lower()
-    reason = JEV_REASON_KO_MAP.get(reason_key, "")
-
-    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    raw_tokens = (
-        usage.get("input_tokens")
-        or usage.get("prompt_tokens")
-        or usage.get("total_tokens")
-    )
-    try:
-        input_tokens = int(raw_tokens) if raw_tokens is not None else 0
-    except (TypeError, ValueError):
-        input_tokens = 0
-    if input_tokens <= 0:
-        input_tokens = JEV_EST_TOKENS_STITCHED if has_stitched_map else JEV_EST_TOKENS_DUAL
-
-    raw_cost = data.get("cost_usd")
-    if raw_cost is None and isinstance(usage, dict):
-        raw_cost = usage.get("cost_usd")
-    try:
-        cost_usd = float(raw_cost) if raw_cost is not None else -1.0
-    except (TypeError, ValueError):
-        cost_usd = -1.0
-    if cost_usd < 0.0:
-        cost_usd = float(input_tokens) * JEV_INPUT_USD_PER_1M_TOKENS / 1_000_000.0
-
-    return DirectionResult(
-        direction=direction,
-        confidence=confidence,
-        reason=reason,
-        provider="jev",
-        input_tokens=input_tokens,
-        cost_usd=cost_usd,
-    )
-
-
-def query_gemini_vision_direction(
-    screen_jpg_b64: str,
-    minimap_jpg_b64: str,
-    zone_name: str,
-    api_key: str,
-    timeout_sec: float = 20.0,
-    active_quest: str = "",
-    has_stitched_map: bool = False,
-    goal_type: str = "",
-    goal_target: str = "",
-    discovered_portals: str = "",
-    layout_hint: str = "",
-    previous_direction: str = "NONE",
-    open_directions: Optional[List[str]] = None,
-    blocked_directions: Optional[List[str]] = None,
-    exploration_context: str = "",
-    model: str = GEMINI_VISION_MODEL,
-    quest_panel_jpg_b64: str = "",
-) -> DirectionResult:
-    """Vertex AI Express(AQ.) 또는 Google AI Studio(AIza) Gemini 비전 API로 8방향 + 자율 목표 JSON 판단을 수행합니다."""
-    clean_key = (api_key or "").strip()
-    if not clean_key:
-        raise ValueError("Google AI Studio / Vertex AI API 키가 비어 있습니다.")
-
-    ctx_bits = []
-    if (active_quest or "").strip():
-        ctx_bits.append(f"현재 활성 퀘스트 전체 목록: {active_quest.strip()}")
-    if (goal_type or "").strip() or (goal_target or "").strip():
-        ctx_bits.append(f"참고 목표: {(goal_type or '').strip()} / {(goal_target or '').strip()}".strip(" /"))
-    if (discovered_portals or "").strip():
-        ctx_bits.append(f"발견된 맵 입구(주황 사각 마커): {discovered_portals.strip()}")
-    if (layout_hint or "").strip():
-        ctx_bits.append(f"지형 힌트: {layout_hint.strip()}")
-    if (exploration_context or "").strip():
-        ctx_bits.append(f"탐험 요약: {exploration_context.strip()}")
-    clean_open = [_normalize_direction(d) for d in (open_directions or []) if _normalize_direction(d) != "NONE"]
-    clean_blocked = [_normalize_direction(d) for d in (blocked_directions or []) if _normalize_direction(d) != "NONE"]
-    if clean_open:
-        ctx_bits.append(f"열린 미탐색 방향: {', '.join(clean_open)}")
-    if clean_blocked:
-        ctx_bits.append(f"벽으로 막힌 방향: {', '.join(clean_blocked)}")
-    quest_clause = (" " + " · ".join(ctx_bits) + ".") if ctx_bits else ""
-
-    has_quest_panel = bool((quest_panel_jpg_b64 or "").strip())
-    has_screen = bool((screen_jpg_b64 or "").strip())
-
-    quest_self_rule = (
-        "자율 퀘스트 우선순위 규칙(매우 중요!): "
-        "전달된 현재 활성 퀘스트 전체 목록과 현재 구역명을 스스로 비교·분석해 이 맵에서 지금 가장 먼저 찾아야 할 대상을 결정하고 JSON의 `target` 필드에 짧게 적으세요(예: `의식 제단`, `오검 마을 입구`, `처형자`). "
-        "우선순위: ① 현재 맵 내부 목표(의식 제단 정화, 보스/몬스터 처치, 퀘스트 오브젝트 회수) → ② 현재 맵에서 연결된 다음 퀘스트 구역 입구 → ③ 마을 복귀/NPC 보고. "
-        "단, 메인 퀘스트 필수 보스나 영구 보상(패시브 포인트·정신력·저항·생명력·전직 해금)이 없는 보상 없는 선택 보스는 무시하고 다음 메인 구역 출구를 우선 안내하세요. "
-    )
-    if has_quest_panel:
-        quest_self_rule += (
-            "이미지 1은 누적 미니맵, 이미지 2는 현재 화면 우측에 떠 있는 실제 퀘스트 목록입니다. "
-            "이미지 2에서 금색으로 강조(하이라이트)된 현재 구역 퀘스트와 모든 퀘스트 문구를 직접 읽고 "
-            "현재 구역에서 가장 먼저 찾아야 할 대상을 스스로 판단해 `target`과 `direction`을 반환하세요. "
-        )
-
-    if has_stitched_map or not has_screen:
-        prompt = (
-            f"Path of Exile 2 현재 구역({zone_name or '미상'})의 원본 미니맵 모자이크 누적 지도입니다.{quest_clause} "
-            f"{quest_self_rule}"
-            "지도 범례(중요!): 어두운 회색 바닥=이미 밝혀진 걸어갈 수 있는 길, "
-            "연보라색 선 너머 검정 영역=갈 수 없는 막힌 벽·절벽(절대 선택 금지!), "
-            "밝은 하늘색 둥근 선(호) 너머 검정 영역=아직 보이진 않지만 더 갈 수 있는 미탐색 통로(반드시 이 밝은 하늘색 호가 열린 방향으로 진행!), "
-            "빨강/노랑 십자=현재 캐릭터 위치, N/E/S/W=방위. "
-            "탐색 규칙: (0) 최우선 — 지도 이미지 위에 이미 보이는 한글 지명 라벨(예: `우나의 집`, `사냥터`, `으스스한 덩굴`, `붉은 계곡`), 주황색 구역 문 아이콘, 노란/황금색 퀘스트 아이콘이 현재 퀘스트·목표와 일치하면 멀리 있는 미탐색 안개보다 그 방향을 1순위로 선택하세요! "
-            "(1) 이미 밝혀진 회색 바닥 안에서만 고르지 말고, 밝은 하늘색 둥근 안개 호 너머의 미탐색 검정 영역으로 뻗어 나가는 방향을 최우선 선택하세요. `열린 미탐색 방향` 목록이 주어지면 반드시 그중 하나를 우선 선택하세요. "
-            "(2) 연보라색 벽선으로 막힌 방향은 절대 선택하지 마세요. "
-            "(3) 진입 시작 입구(START)로 되돌아가지 말고, 새로 감지된 주황색 출구와 미탐색 안개량 상위 방향을 우선 선택하세요. "
-            "최적의 8방향(N, NE, E, SE, S, SW, W, NW) 하나를 고르고, 지도가 거의 비어 있을 때만 NONE을 반환하세요. "
-            "reason은 12자 이내 짧은 한국어 한 줄로, target은 지금 찾는 핵심 대상명(15자 이내)으로 적으세요."
-        )
-        parts: list[Dict[str, Any]] = [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
-        ]
-        if has_quest_panel:
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": quest_panel_jpg_b64}})
-    else:
-        prompt = (
-            f"Path of Exile 2 현재 구역({zone_name or '미상'})의 전체 화면과 우상단 미니맵 이미지입니다.{quest_clause} "
-            f"{quest_self_rule}"
-            "퀘스트 목표·마커, 다음 구역 출구, 미탐험 통로를 보고 지금 이동할 최적의 8방향(N, NE, E, SE, S, SW, W, NW)을 고르세요. "
-            "메뉴·로딩·마을 UI이거나 방향을 알 수 없으면 NONE을 반환하세요. "
-            "reason은 12자 이내 짧은 한국어 한 줄로, target은 지금 찾는 핵심 대상명(15자 이내)으로 적으세요."
-        )
-        parts = [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/jpeg", "data": screen_jpg_b64}},
-            {"inline_data": {"mime_type": "image/jpeg", "data": minimap_jpg_b64}},
-        ]
-        if has_quest_panel:
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": quest_panel_jpg_b64}})
-
-    clean_model = (model or GEMINI_VISION_MODEL).strip() or GEMINI_VISION_MODEL
-    gen_config: Dict[str, Any] = {
-        "responseMimeType": "application/json",
-        "responseSchema": {
-            "type": "OBJECT",
-            "properties": {
-                "direction": {"type": "STRING", "enum": list(VALID_DIRECTIONS)},
-                "confidence": {"type": "NUMBER"},
-                "reason": {"type": "STRING"},
-                "target": {"type": "STRING"},
-            },
-            "required": ["direction", "confidence", "reason"],
-        },
-        "temperature": 0.1,
-    }
-    # gemini-flash-lite-latest는 thinkingConfig 전달 시 HTTP 400을 반환하므로 lite가 아닐 때만 포함
-    if "lite" not in clean_model.lower():
-        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-
-    payload: Dict[str, Any] = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": parts,
-            }
-        ],
-        "generationConfig": gen_config,
-    }
-
-    url = build_gemini_vision_endpoint(clean_model, clean_key)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    candidates = data.get("candidates") or []
-    text_out = ""
-    for cand in candidates:
-        c_parts = (cand.get("content") or {}).get("parts") or []
-        for part in c_parts:
-            if isinstance(part.get("text"), str) and part["text"].strip():
-                text_out = part["text"].strip()
-                break
-        if text_out:
-            break
-
-    parsed = json.loads(text_out) if text_out else {}
-    direction = _normalize_direction(parsed.get("direction"))
-    confidence = _clamp_confidence(parsed.get("confidence"))
-    reason = str(parsed.get("reason") or "").strip()[:30]
-    resolved_target = str(parsed.get("target") or "").strip()[:40]
-
-    allow_backtrack = "되돌아가기" in (goal_target or "") or "되돌아가기" in (active_quest or "")
-    prev_dir_norm = _normalize_direction(previous_direction)
-    if direction != "NONE" and confidence > 0.0:
-        syn_probs: Dict[str, float] = {direction: confidence}
-        if clean_blocked and clean_open and not allow_backtrack and direction in clean_blocked and confidence < 0.55:
-            direction, confidence = apply_blocked_direction_filter(
-                syn_probs,
-                open_directions=clean_open,
-                blocked_directions=clean_blocked,
-                allow_backtrack=allow_backtrack,
-            )
-        if prev_dir_norm != "NONE" and not allow_backtrack and direction == OPPOSITE_DIR.get(prev_dir_norm, ""):
-            direction, confidence = apply_anti_oscillation(
-                {direction: confidence},
-                prev_direction=prev_dir_norm,
-                allow_backtrack=allow_backtrack,
-            )
-
-    usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-    prompt_tokens = int(usage.get("promptTokenCount") or 0)
-    cand_tokens = int(usage.get("candidatesTokenCount") or 0)
-    in_price, out_price = GEMINI_PRICING_PER_1M.get(clean_model, (0.30, 2.50))
-    cost_usd = (prompt_tokens * in_price + cand_tokens * out_price) / 1_000_000.0
-
-    return DirectionResult(
-        direction=direction,
-        confidence=confidence,
-        reason=reason,
-        provider="gemini",
-        input_tokens=prompt_tokens,
-        cost_usd=cost_usd,
-        resolved_target=resolved_target,
-    )
-
-
 class AiDirectionEngine:
-    """백그라운드 스레드에서 중복 호출을 막으며 Jev/Gemini 8방향 판단을 수행하는 엔진."""
+    """백그라운드 스레드에서 중복 호출을 막으며 로컬 8방향 판단을 수행하는 엔진."""
 
     def __init__(
         self,
         enabled: bool = False,
         interval_sec: int = DEFAULT_INTERVAL_SEC,
-        typesafe_api_key: str = "",
-        gemini_api_key: str = "",
         on_result: Optional[Callable[[DirectionResult], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
-        provider_mode: str = "jev",
+        provider_mode: str = "local",
         arrival_recall_sec: int = DEFAULT_ARRIVAL_RECALL_SEC,
     ) -> None:
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
         self._interval_sec = clamp_interval_sec(interval_sec)
         self._arrival_recall_sec = clamp_arrival_recall_sec(arrival_recall_sec)
-        self._typesafe_api_key = (typesafe_api_key or "").strip()
-        self._gemini_api_key = (gemini_api_key or "").strip()
-        self._provider_mode = normalize_ai_nav_provider(provider_mode, default="jev")
+        self._provider_mode = "local"
         self._on_result = on_result
         self._on_status = on_status
         self._in_flight = False
@@ -1058,8 +541,6 @@ class AiDirectionEngine:
         self,
         enabled: bool,
         interval_sec: int,
-        typesafe_api_key: str,
-        gemini_api_key: str,
         min_confidence_pct: Optional[int] = None,
         provider_mode: Optional[str] = None,
         arrival_recall_sec: Optional[int] = None,
@@ -1067,19 +548,17 @@ class AiDirectionEngine:
         with self._lock:
             self._enabled = bool(enabled)
             self._interval_sec = clamp_interval_sec(interval_sec)
-            self._typesafe_api_key = (typesafe_api_key or "").strip()
-            self._gemini_api_key = (gemini_api_key or "").strip()
             if min_confidence_pct is not None:
                 self._min_confidence_pct = clamp_min_confidence_pct(min_confidence_pct)
             if provider_mode is not None:
-                self._provider_mode = normalize_ai_nav_provider(provider_mode, default=self._provider_mode)
+                self._provider_mode = "local"
             if arrival_recall_sec is not None:
                 self._arrival_recall_sec = clamp_arrival_recall_sec(arrival_recall_sec)
             if not self._enabled:
                 self._stationary_paused = False
 
     def get_next_call_status(self, now: Optional[float] = None) -> Tuple[str, Optional[int]]:
-        """다음 Jev/AI 탐색까지 남은 시간과 상태 문구 `(label, remaining_sec)`를 반환합니다."""
+        """다음 로컬 탐색까지 남은 시간과 상태 문구 `(label, remaining_sec)`를 반환합니다."""
         now_ts = time.monotonic() if now is None else float(now)
         with self._lock:
             if self._in_flight:
@@ -1134,7 +613,7 @@ class AiDirectionEngine:
         """비동기 8방향 AI 판단을 요청합니다.
 
         자동 주기 호출(force=False)에서 같은 구역이고 미니맵 지형 변화가 임계값 미만이면
-        API 호출을 생략하고 기존 화살표를 그대로 유지한 채 False를 반환합니다.
+        분석을 생략하고 기존 화살표를 그대로 유지한 채 False를 반환합니다.
         목적지 근처 도달(near_target=True) 시 arrival_recall_sec(기본 5초) 이상 경과했으면 즉시 재호출합니다.
         """
         curr_thumb = extract_minimap_thumb(bgr)
@@ -1146,12 +625,6 @@ class AiDirectionEngine:
                 return False
             if not force and not self._enabled:
                 return False
-            explicit_ts = self._typesafe_api_key
-            gemini_key = self._gemini_api_key
-            ts_key, ts_src = resolve_typesafe_api_key(explicit_ts)
-            if not ts_key and not gemini_key:
-                return False
-            # 목적지 근처 도달 자동 재호출: 최소 딜레이(arrival_recall_sec) 미만이면 연타 차단
             if near_target and not force:
                 if self._last_req_ts > 0.0 and (now_ts - self._last_req_ts) < float(self._arrival_recall_sec):
                     return False
@@ -1192,88 +665,18 @@ class AiDirectionEngine:
             return False
 
         frame_copy = bgr.copy()
-        stitched_copy = stitched_map_bgr.copy() if isinstance(stitched_map_bgr, np.ndarray) else None
-        use_stitched = stitched_copy is not None
-
         def _worker() -> None:
             t0 = time.monotonic()
             try:
-                self._emit_status("🧭 AI 방향 분석 중...")
-                screen_b64, minimap_b64 = prepare_nav_images(frame_copy, stitched_map_bgr=stitched_copy)
-                result: Optional[DirectionResult] = None
-                last_err = ""
-
-                with self._lock:
-                    prev_dir_for_req = self._last_direction if zone_name == self._last_zone_name else "NONE"
-                    active_provider_mode = self._provider_mode
-
-                def _call_jev() -> Optional[DirectionResult]:
-                    nonlocal last_err
-                    if not ts_key:
-                        return None
-                    try:
-                        return query_jev_direction(
-                            screen_b64,
-                            minimap_b64,
-                            zone_name,
-                            ts_key,
-                            active_quest=active_quest,
-                            has_stitched_map=use_stitched,
-                            goal_type=goal_type,
-                            goal_target=goal_target,
-                            discovered_portals=discovered_portals,
-                            layout_hint=layout_hint,
-                            previous_direction=prev_dir_for_req,
-                            open_directions=open_directions,
-                            blocked_directions=blocked_directions,
-                            exploration_context=exploration_context,
-                        )
-                    except Exception as exc:
-                        last_err = f"Jev {type(exc).__name__}"
-                        return None
-
-                def _call_gemini(model_name: str) -> Optional[DirectionResult]:
-                    nonlocal last_err
-                    if not gemini_key:
-                        return None
-                    try:
-                        quest_panel_b64 = extract_quest_panel_jpg_b64(frame_copy)
-                        return query_gemini_vision_direction(
-                            screen_b64,
-                            minimap_b64,
-                            zone_name,
-                            gemini_key,
-                            active_quest=active_quest,
-                            has_stitched_map=use_stitched,
-                            goal_type=goal_type,
-                            goal_target=goal_target,
-                            discovered_portals=discovered_portals,
-                            layout_hint=layout_hint,
-                            previous_direction=prev_dir_for_req,
-                            open_directions=open_directions,
-                            blocked_directions=blocked_directions,
-                            exploration_context=exploration_context,
-                            model=model_name,
-                            quest_panel_jpg_b64=quest_panel_b64,
-                        )
-                    except Exception as exc:
-                        last_err = f"Gemini {type(exc).__name__}"
-                        return None
-
-                if active_provider_mode in ("gemini_flash", "gemini_flash_lite"):
-                    gemini_model = (
-                        GEMINI_VISION_LITE_MODEL
-                        if active_provider_mode == "gemini_flash_lite"
-                        else GEMINI_VISION_MODEL
-                    )
-                    result = _call_gemini(gemini_model)
-                    if result is None:
-                        result = _call_jev()
+                from play_runtime.poe2_local_reflex_bot import choose_bfs_frontier_direction_from_map_bgr, DIR_NAMES
+                blocked={i:t0+1 for i,name in enumerate(DIR_NAMES) if name in (blocked_directions or [])}
+                current=DIR_NAMES.index(self._last_direction) if self._last_direction in DIR_NAMES else 0
+                route=choose_bfs_frontier_direction_from_map_bgr(frame_copy,current,blocked,t0,return_debug=True,
+                    zone_name=zone_name,goal_text=active_quest)
+                if route and route[4]["renderInfo"]["usedTabRidge"] and route[1] in DIR_NAMES and route[0] not in blocked:
+                    result=DirectionResult(route[1],1.0,"Tab 지도 경로","local")
                 else:
-                    result = _call_jev()
-                    if result is None:
-                        result = _call_gemini(GEMINI_VISION_MODEL)
-
+                    result=DirectionResult("NONE",0.0,"지도 경로 대기","local")
                 with self._lock:
                     if self._stopped:
                         return
@@ -1298,10 +701,10 @@ class AiDirectionEngine:
                         ko = DIRECTION_KO_LABELS.get(result.direction, result.direction)
                         arr = DIRECTION_ARROWS.get(result.direction, "")
                         pct = int(round(result.confidence * 100))
-                        src_tag = "Jev" if result.provider == "jev" else "Gemini"
+                        src_tag = "로컬 BFS"
                         self._emit_status(f"🧭 {arr} {ko} {pct}% ({src_tag} · {elapsed:.2f}초)")
                 else:
-                    self._emit_status(f"⚠ AI 방향 분석 실패 ({last_err or '오류'})")
+                    self._emit_status("경로 확인 대기")
             finally:
                 with self._lock:
                     self._in_flight = False
@@ -1427,7 +830,7 @@ class AiDirectionOverlay(QtWidgets.QWidget):
             return
         self._live_angle_deg = float(angle_deg)
         if self._result is None:
-            self._result = DirectionResult(direction=norm_d, confidence=conf, reason="", provider="jev")
+            self._result = DirectionResult(direction=norm_d, confidence=conf, reason="", provider="local")
         else:
             self._result = DirectionResult(
                 direction=norm_d,

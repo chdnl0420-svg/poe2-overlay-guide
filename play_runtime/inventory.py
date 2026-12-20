@@ -86,6 +86,21 @@ def tab_kind(kind):
     return None
 
 
+def tooltip_tab(rows):
+    texts=[normalize_ko_text(r["text"]) for r in rows]
+    if not texts or any("퀘스트" in text or "임무아이템" in text for text in texts):
+        return None
+    known=set()
+    for text in texts:
+        if re.fullmatch(r"[가-힣]+오브|감정주문서|화폐",text):
+            known.add("화폐")
+        elif re.fullmatch(r"미가공(?:스킬|보조|정신력)젬|스킬젬|보조젬",text):
+            known.add("스킬")
+        elif text in ("장화","장갑","갑옷","투구","반지","목걸이","화살통","활","마법봉","방패","한손검","양손검","허리띠","주얼","경유석","서판","에센스","플라스크"):
+            known.add(tab_kind(text))
+    return known.pop() if len(known)==1 else None
+
+
 def accepts(tab,kind):
     if kind=="창고":
         return safe_tab_name(tab)

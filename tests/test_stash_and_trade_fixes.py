@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from currency_stash_scanner import (
-    DEFAULT_STASH_SCAN_MODEL,
     detect_currency_stash_panel,
     scan_currency_stash_image,
 )
@@ -35,48 +34,11 @@ def test_detect_currency_stash_panel_matches_golden_banner_template():
     assert rect is not None, "Must detect stash panel via golden '보관함' header banner"
 
 
-def test_scan_currency_stash_image_uses_high_res_png_and_flash_model():
-    assert "lite" not in DEFAULT_STASH_SCAN_MODEL.lower(), "Must use high-accuracy non-lite model"
-
-    frame = np.zeros((1600, 2560, 3), dtype=np.uint8)
-    captured_payload = {}
-
-    class _FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return json.dumps(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": '{"is_currency_stash": true, "currencies": {"exalted": 3, "divine": 0}}'
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-
-    def _fake_urlopen(req, timeout=12.0):
-        captured_payload["url"] = req.full_url
-        captured_payload["body"] = json.loads(req.data.decode("utf-8"))
-        return _FakeResp()
-
-    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-        res = scan_currency_stash_image(frame, api_key="test-key")
-
-    assert res is not None and res["exalted"] == 3 and res["divine"] == 0
-    parts = captured_payload["body"]["contents"][0]["parts"]
-    inline = parts[1]["inline_data"]
-    assert inline["mime_type"] == "image/png", "Must encode stash crop as lossless PNG for crisp orb numbers"
+def test_local_stash_scan_never_guesses_an_unseen_balance():
+    frame=np.zeros((576,960,3),np.uint8)
+    with mock.patch("currency_stash_scanner.detect_currency_stash_panel",return_value=(0,0,340,420)), mock.patch("play_runtime.panels.passive_text",return_value=[]), mock.patch("play_runtime.inventory.currency_stack",return_value=("엑잘티드 오브",16)):
+        data=scan_currency_stash_image(frame)
+        assert data["exalted"]==16 and data["divine"] is None
 
 
 def test_roadmap_currency_fields_readonly_and_trade_button_opens():

@@ -1,25 +1,16 @@
 """POE2 화폐 보관함(Currency Stash) 자동 감지 및 전체 보유 커런시 총 환산 재산 스캐너."""
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-DEFAULT_STASH_SCAN_MODEL = "gemini-3-flash-preview"
-_STASH_SCAN_FALLBACK_MODELS = (
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-2.5-flash-lite",
-)
 _STASH_BANNER_TEMPLATE_CACHE: Optional[np.ndarray] = None
 _STASH_BANNER_TEMPLATE_LOADED: bool = False
 
@@ -69,26 +60,6 @@ DEFAULT_CURRENCY_RATES_EX: Dict[str, float] = {
     "transmutation": 0.05,
     "augmentation": 0.05,
 }
-
-_STASH_SCAN_PROMPT = (
-    "이 고해상도 이미지가 Path of Exile 2(POE2)의 화폐 보관함(Currency Stash)인지 판별하고, "
-    "맞으면 아래 지정된 슬롯 중 1개 이상 실제로 밝게 채워져 있고 좌상단에 선명한 흰색 숫자가 찍힌 화폐만 정수 JSON으로 정확히 답하세요. "
-    "절대 규칙: 비어 있거나 어둡게 음영 처리된 슬롯은 반드시 0(생략)으로 처리하세요. "
-    "하단의 파편(4칸) 및 룬/소켓류(맨 아래 2줄), 그리고 우측의 빨간 두루마리 '감정 주문서'는 화폐가 아니므로 절대 세지 말고 JSON에서 제외하세요. "
-    "특히 감정 주문서를 mirror로, 방어구 장인의 고철/대장장이의 숫돌을 jeweller로, 하단 룬을 divine/chance로 착각하는 실수를 절대 하지 마세요. "
-    "POE2 화폐 보관함 정확한 행·열 슬롯 위치: "
-    "[좌측 1열 위→아래 5칸] 1행=transmutation(진화, 파란 구슬), 2행=augmentation(확장, 파란 두 얼굴), 3행=regal(제왕, 파란/금 두 얼굴), 4행=exalted(엑잘티드, 황금 구슬), 5행=chaos(카오스, 회색 세 얼굴). (2열·3열은 상급/완벽한 슬롯이므로 비어 있으면 무시) "
-    "[중앙 1행 3칸(좌→우)] alchemy(연금술, 황금 머리), vaal(바알, 붉은 머리), annul(소멸, 회색 머리). "
-    "[중앙 2행 3칸(좌→우)] chance(기회), divine(디바인, 황금 사람 얼굴), mirror(칼란드라의 거울). 어둡게 비어 있으면 절대 0! "
-    "[우측 상단 1행 3칸(좌→우)] lesser_jeweller(하급 쥬얼러), greater_jeweller(상급 쥬얼러), perfect_jeweller(완벽한 쥬얼러). 어둡게 비어 있으면 절대 0! "
-    "[우측 중단 품질/소켓 영역] 2행 맨오른쪽=artificer(장인의 오브, 둥근 금속), 3행(좌→우 3칸)=arcanist(비전학자의 식각기, 뾰족한 도구), armourer(방어구 장인의 고철, 철판), blacksmith(대장장이의 숫돌, 흰 돌), 4행(좌→우 2칸)=glassblower(유리직공, 녹색 병), gemcutter(세공사, 프리즘). "
-    "[제외 영역] 5행 우측 빨간 두루마리=감정 주문서(제외), 중앙 세로 긴 칸 아래 4칸=파편(제외), 맨 아래 2줄=룬/영혼핵/기타(제외). "
-    "허용 키 목록: mirror, divine, perfect_jeweller, greater_jeweller, lesser_jeweller, annul, chance, chaos, exalted, regal, "
-    "alchemy, vaal, gemcutter, artificer, glassblower, blacksmith, armourer, arcanist, augmentation, transmutation. "
-    "화폐 보관함이 아니면 is_currency_stash를 false로 반환하세요. "
-    '형식: {"is_currency_stash": true, "currencies": {"transmutation": 44, "augmentation": 51, "regal": 8, "exalted": 3, "chaos": 1, "alchemy": 2}}'
-)
-
 
 def compute_currency_net_worth(
     currencies: Optional[Dict[str, Any]],
@@ -262,7 +233,7 @@ def detect_currency_stash_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int
 
 
 def parse_currency_counts_from_json_text(text: str) -> Optional[Dict[str, Any]]:
-    """Gemini Vision JSON 응답에서 화폐 보관함 여부 및 전체 보유 커런시·총 재산을 안전 파싱합니다."""
+    """JSON 응답에서 화폐 보관함 여부 및 전체 보유 커런시·총 재산을 안전 파싱합니다."""
     raw = (text or "").strip()
     if not raw:
         return None
@@ -345,100 +316,19 @@ class CurrencyStashTriggerGuard:
         self._was_open = False
 
 
-def _load_computer_use_gemini_key() -> str:
-    """유료 결제 계정의 computer-use/settings.json에서 Gemini API 키를 로드합니다."""
-    try:
-        cu_cfg = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "computer-use", "settings.json")
-        if os.path.exists(cu_cfg):
-            return str(json.loads(open(cu_cfg, encoding="utf-8").read()).get("geminiApiKey") or "").strip()
-    except Exception:
-        pass
-    return ""
-
-
-def scan_currency_stash_image(
-    bgr: Optional[np.ndarray],
-    api_key: str = "",
-    model: str = DEFAULT_STASH_SCAN_MODEL,
-    timeout: float = 25.0,
-) -> Optional[Dict[str, Any]]:
-    """좌측 보관함 영역(x: 0~40%, y: 0~95%)을 크롭해 Gemini Vision으로 전체 화폐 보유 개수를 판독합니다."""
-    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3:
+def scan_currency_stash_image(bgr,api_key="",**kwargs):
+    if detect_currency_stash_panel(bgr) is None:
         return None
-    raw_candidates: List[str] = []
-    # AIza 유료/표준 Gemini API 키를 최우선 배치하고, 비-AIza 키(AQ. 등)는 후순위로 폴백
-    for cand in (
-        _load_computer_use_gemini_key(),
-        os.environ.get("GEMINI_API_KEY", "").strip(),
-        os.environ.get("GOOGLE_API_KEY", "").strip(),
-        (api_key or "").strip(),
-    ):
-        if cand and cand not in raw_candidates:
-            raw_candidates.append(cand)
-    candidate_keys = [k for k in raw_candidates if k.startswith("AIza")] + [
-        k for k in raw_candidates if not k.startswith("AIza")
-    ]
-    if not candidate_keys:
+    from play_runtime.panels import passive_text
+    from play_runtime.inventory import currency_stack
+    rows=passive_text(bgr[:int(.6*bgr.shape[0]),:int(.52*bgr.shape[1])])
+    pair=currency_stack(rows)
+    if not pair:
         return None
-
-    h, w = bgr.shape[:2]
-    # 전체 화면이면 좌측 42% 크롭, 이미 보관함만 크롭된 세로형 이미지면 전체 유지
-    crop = bgr[0 : max(1, int(h * 0.95)), 0 : max(1, int(w * 0.42))] if w > int(h * 1.25) else bgr
-    if crop.size == 0:
+    names={v:k for k,v in CURRENCY_KO_NAMES.items()}
+    names.update({"신성한 오브":"divine","엑잘티드 오브":"exalted"})
+    key=names.get(pair[0])
+    if not key:
         return None
-    ch, cw = crop.shape[:2]
-    if cw > 1600:
-        scale = 1600.0 / float(cw)
-        crop = cv2.resize(crop, (1600, max(1, int(round(ch * scale)))), interpolation=cv2.INTER_AREA)
-
-    ok, buf = cv2.imencode(".png", crop)
-    if not ok:
-        return None
-    b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
-
-    req_model = (model or DEFAULT_STASH_SCAN_MODEL).strip() or DEFAULT_STASH_SCAN_MODEL
-    models_to_try: List[str] = [req_model] + [m for m in _STASH_SCAN_FALLBACK_MODELS if m != req_model]
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": _STASH_SCAN_PROMPT},
-                    {"inline_data": {"mime_type": "image/png", "data": b64_img}},
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.0,
-            "maxOutputTokens": 1024,
-            "responseMimeType": "application/json",
-        },
-    }
-    encoded_body = json.dumps(payload).encode("utf-8")
-    for k_try in candidate_keys:
-        for use_model in models_to_try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{use_model}:generateContent?key={k_try}"
-            try:
-                req = urllib.request.Request(
-                    endpoint,
-                    data=encoded_body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                cands = data.get("candidates") or []
-                if not cands:
-                    continue
-                parts = ((cands[0].get("content") or {}).get("parts")) or []
-                text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
-                parsed = parse_currency_counts_from_json_text(text)
-                if parsed is not None:
-                    return parsed
-            except urllib.error.HTTPError as e:
-                # 400/401/403/429 키·할당량 오류면 같은 키로 다른 모델을 낭비하지 않고 즉시 다음 키로 이동
-                if int(getattr(e, "code", 0) or 0) in (400, 401, 403, 429):
-                    break
-                continue
-            except Exception:
-                continue
-    return None
+    return {"is_currency_stash":True,"currencies":{key:pair[1]},"exalted":pair[1] if key=="exalted" else None,
+            "divine":pair[1] if key=="divine" else None}

@@ -116,182 +116,27 @@ class TestKoreanDubbing(unittest.TestCase):
         # 이미 WAV인 데이터를 다시 넣어도 헤더가 중복 생성되지 않아야 함
         self.assertEqual(pcm_to_wav_bytes(wav_bytes), wav_bytes)
 
-    def test_engine_caches_wav_and_skips_http_on_second_call(self) -> None:
-        raw_pcm = b"\x01\x02" * 480  # 24kHz 16-bit mono PCM
-        fake_response_payload = {
-            "candidates": [
-                {
-                    "content": {
-                        "parts": [
-                            {
-                                "inlineData": {
-                                    "mimeType": "audio/L16;rate=24000",
-                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-
-        captured_requests = []
-
-        def _fake_urlopen(req, timeout=20.0):
-            captured_requests.append(
-                {
-                    "url": req.full_url,
-                    "body": json.loads(req.data.decode("utf-8")),
-                    "timeout": timeout,
-                }
-            )
-            return _FakeHttpResponse(fake_response_payload)
-
+    def test_local_speech_caches_wave_without_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp) / "dub_cache"
-            engine = KoreanDubbingEngine(
-                enabled=True,
-                api_key="test-api-key-123",
-                cache_dir=cache_dir,
-                play_audio=False,
-                dedup_window_sec=0.0,
-                same_speaker_window_sec=0.0,
-            )
+            engine=KoreanDubbingEngine(enabled=True,cache_dir=Path(tmp),play_audio=False)
+            def synth(text,path):
+                path.write_bytes(pcm_to_wav_bytes(bytes(200)))
+                return path
             try:
-                log_line = (
-                    "2026/12/14 13:20:00 123456 [INFO Client 1234] "
-                    "백작 게오노르: 네놈의 피로 대지를 물들이겠다!"
-                )
-                with patch("korean_dubbing.urllib.request.urlopen", side_effect=_fake_urlopen) as mock_open:
-                    # 1차 호출: HTTP 1회 호출 후 영구 캐시 .wav 파일 생성
-                    self.assertTrue(engine.on_log_line(log_line))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                    self.assertEqual(mock_open.call_count, 1)
-
-                    expected_cache = build_cache_path(
-                        cache_dir,
-                        "Charon",
-                        "네놈의 피로 대지를 물들이겠다!",
-                    )
-                    self.assertTrue(expected_cache.exists())
-                    cached_bytes = expected_cache.read_bytes()
-                    self.assertEqual(cached_bytes[:4], b"RIFF")
-                    self.assertEqual(cached_bytes[8:12], b"WAVE")
-
-                    # 요청 페이로드 검증
-                    self.assertEqual(len(captured_requests), 1)
-                    req_body = captured_requests[0]["body"]
-                    self.assertEqual(req_body["generationConfig"]["responseModalities"], ["AUDIO"])
-                    self.assertEqual(
-                        req_body["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-                        "Charon",
-                    )
-
-                    # 2차 동일 대사 호출: 캐시 히트로 추가 HTTP 호출 0회!
-                    self.assertTrue(engine.on_log_line(log_line))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                    self.assertEqual(mock_open.call_count, 1)
+                with patch("korean_dubbing.synthesize_windows_sapi_wav",side_effect=synth) as call:
+                    first=engine.synthesize_to_cache("로컬 음성")
+                    self.assertEqual(first,engine.synthesize_to_cache("로컬 음성"))
+                    self.assertEqual(first.read_bytes()[:4],b"RIFF")
+                    call.assert_called_once()
             finally:
                 engine.stop()
 
-    def test_engine_silently_ignores_when_api_key_missing(self) -> None:
+    def test_local_speech_failure_does_not_use_remote_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
-            engine = KoreanDubbingEngine(
-                enabled=True,
-                api_key="",
-                cache_dir=Path(tmp) / "dub_cache",
-                play_audio=False,
-            )
+            engine=KoreanDubbingEngine(cache_dir=Path(tmp),play_audio=False)
             try:
-                with patch("korean_dubbing.urllib.request.urlopen") as mock_open:
-                    self.assertFalse(
-                        engine.on_log_line(
-                            "2026/12/14 13:21:00 123456 [INFO Client 1234] 렌프리: 조심해서 나아가라."
-                        )
-                    )
-                    self.assertFalse(engine.test_speak("테스트 음성입니다."))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=2.0))
-                    self.assertEqual(mock_open.call_count, 0)
-            finally:
-                engine.stop()
-
-    def test_engine_model_fallback_and_realtime_status_callbacks(self) -> None:
-        """1순위 TTS 모델 실패(Timeout/404) 시 2순위 모델로 자동 폴백하고 상태 콜백을 전달해야 함."""
-        raw_pcm = b"\x02\x03" * 240
-        fake_ok_payload = {
-            "candidates": [
-                {
-                    "content": {
-                        "parts": [
-                            {
-                                "inlineData": {
-                                    "mimeType": "audio/l16; rate=24000; channels=1",
-                                    "data": base64.b64encode(raw_pcm).decode("ascii"),
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-        seen_urls = []
-
-        def _flaky_urlopen(req, timeout=30.0):
-            seen_urls.append(req.full_url)
-            if len(seen_urls) == 1:
-                raise TimeoutError("The read operation timed out")
-            return _FakeHttpResponse(fake_ok_payload)
-
-        statuses = []
-        with tempfile.TemporaryDirectory() as tmp:
-            engine = KoreanDubbingEngine(
-                enabled=False,  # 비활성 상태여도 test_speak는 동작해야 함
-                api_key="test-key-xyz",
-                cache_dir=Path(tmp) / "dub_cache",
-                play_audio=False,
-                on_status=statuses.append,
-            )
-            try:
-                with patch("korean_dubbing.urllib.request.urlopen", side_effect=_flaky_urlopen):
-                    self.assertTrue(engine.test_speak("유배자여, 환영하오."))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                self.assertEqual(len(seen_urls), 2)
-                self.assertNotEqual(seen_urls[0], seen_urls[1])
-                self.assertTrue(any("생성 중" in s for s in statuses), msg=f"statuses={statuses}")
-                self.assertTrue(any("Gemini TTS" in s for s in statuses), msg=f"statuses={statuses}")
-            finally:
-                engine.stop()
-
-    def test_engine_sapi_fallback_on_quota_error_does_not_pollute_gemini_cache(self) -> None:
-        """Gemini 전체 실패(HTTP 429) 시 Windows SAPI 폴백으로 재생하고 구체적 오류 사유를 알림."""
-        import urllib.error
-
-        def _err_429(req, timeout=30.0):
-            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
-
-        statuses = []
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp) / "dub_cache"
-            engine = KoreanDubbingEngine(
-                enabled=True,
-                api_key="test-key-xyz",
-                cache_dir=cache_dir,
-                play_audio=False,
-                on_status=statuses.append,
-            )
-            try:
-                fake_sapi_wav = cache_dir / "_sapi_fallback.wav"
-                with (
-                    patch("korean_dubbing.urllib.request.urlopen", side_effect=_err_429),
-                    patch("korean_dubbing.synthesize_windows_sapi_wav", return_value=fake_sapi_wav) as mock_sapi,
-                ):
-                    self.assertTrue(engine.test_speak("할당량 테스트 대사입니다."))
-                    self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-                self.assertEqual(mock_sapi.call_count, 1)
-                self.assertTrue(any("429" in s and "Windows" in s for s in statuses), msg=f"statuses={statuses}")
-                # Gemini 영구 캐시에는 폴백 파일이 저장되지 않아야 함
-                expected_gemini_cache = build_cache_path(cache_dir, "Puck", "할당량 테스트 대사입니다.")
-                self.assertFalse(expected_gemini_cache.exists())
+                with patch("korean_dubbing.synthesize_windows_sapi_wav",return_value=None):
+                    self.assertIsNone(engine.synthesize_to_cache("로컬 음성"))
             finally:
                 engine.stop()
 
@@ -328,7 +173,7 @@ class TestKoreanDubbing(unittest.TestCase):
                     "우나: 어둠이 숲 전체를 덮고 있으니 부디 조심하세요."
                 )
                 with (
-                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch("korean_dubbing.synthesize_windows_sapi_wav", side_effect=lambda text,path:path),
                     patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
                 ):
                     self.assertTrue(engine.on_log_line(log_line))
@@ -375,7 +220,7 @@ class TestKoreanDubbing(unittest.TestCase):
             )
             try:
                 with (
-                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch("korean_dubbing.synthesize_windows_sapi_wav", side_effect=lambda text,path:path),
                     patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
                 ):
                     # 1) 로그(영어 원문) 1차 재생
@@ -433,7 +278,7 @@ class TestKoreanDubbing(unittest.TestCase):
                     "잃어버린 자 라클란: 뭐...? 뭐죠? 대체 무슨 일이 벌어진 겁니까?"
                 )
                 with (
-                    patch("korean_dubbing.urllib.request.urlopen", return_value=_FakeHttpResponse(fake_payload)),
+                    patch("korean_dubbing.synthesize_windows_sapi_wav", side_effect=lambda text,path:path),
                     patch.object(engine, "_play_wav_file", side_effect=played_paths.append),
                 ):
                     # 1) 로그 1번 대사 -> 팝업에 완전히 다른 2번 대사 -> 둘 다 정상 재생!

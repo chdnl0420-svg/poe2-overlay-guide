@@ -774,11 +774,7 @@ def test_map_trial_reroutes_only_to_current_reachable_choice(tmp_path,monkeypatc
     atlas.plan(2,bot._trace_grid_path,"gemini","test","objective",cv2.cvtColor(image,cv2.COLOR_GRAY2BGR))
     req=atlas.review
     assert req
-    from play_runtime.live import map_parts
-    parts=map_parts(tmp_path,req)
-    assert [x["inlineData"]["mimeType"] for x in parts[1:]]==["image/png","image/jpeg"]
-    (tmp_path/"map_reviews"/(req["id"]+"_tab.jpg")).unlink()
-    assert not map_parts(tmp_path,req)
+    assert (tmp_path/"map_reviews"/(req["id"]+"_tab.jpg")).is_file()
     (tmp_path/"map_answer.json").write_text(json.dumps(dict(id=req["id"],choice=2)))
     atlas.plan(3,bot._trace_grid_path,"gemini","test","objective")
     assert atlas.assisted and atlas.path[-1]==req["points"][1]

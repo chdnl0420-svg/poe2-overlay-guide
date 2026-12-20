@@ -31,9 +31,6 @@ from ai_direction_guide import (
     extract_minimap_thumb,
     format_jev_budget_summary,
     prepare_nav_images,
-    query_gemini_vision_direction,
-    query_jev_direction,
-    resolve_typesafe_api_key,
 )
 
 
@@ -67,120 +64,11 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertTrue(len(screen_b64) > 100)
         self.assertTrue(len(minimap_b64) > 100)
 
-    def test_jev_request_structure_and_choice_response_parsing(self) -> None:
-        captured = {}
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured["url"] = req.full_url
-            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.13.0",
-                    "answers": {
-                        "best_direction": {
-                            "type": "choice",
-                            "choice": "NE",
-                            "confidence": 0.84,
-                            "probabilities": {"NE": 0.88, "N": 0.06, "E": 0.06},
-                        },
-                        "reason_category": {
-                            "type": "choice",
-                            "choice": "quest_marker",
-                            "confidence": 0.81,
-                            "probabilities": {"quest_marker": 0.85},
-                        },
-                    },
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_jev_direction("AAAA", "BBBB", "클리어펠", api_key="ts-secret-key")
-
-        self.assertEqual(captured["url"], "https://api.typesafe.ai/v1/systemone")
-        self.assertEqual(captured["headers"].get("typesafe-danger-zone-images"), "true")
-        self.assertEqual(captured["headers"].get("authorization"), "Bearer ts-secret-key")
-        body = captured["body"]
-        self.assertIn("assets", body)
-        self.assertIn("poe2-screen", body["assets"])
-        self.assertIn("poe2-minimap", body["assets"])
-        self.assertEqual(body["assets"]["poe2-screen"].get("format"), "jpeg")
-        self.assertEqual(body["assets"]["poe2-minimap"].get("format"), "jpeg")
-        self.assertEqual(body["questions"]["best_direction"]["type"], "choice")
-        criteria_keys = set(body["questions"]["best_direction"]["criteria"].keys())
-        self.assertEqual(criteria_keys, set(VALID_DIRECTIONS))
-
-        self.assertEqual(res.direction, "NE")
-        self.assertAlmostEqual(res.confidence, 0.84, places=2)
-        self.assertEqual(res.provider, "jev")
-        self.assertTrue(len(res.reason) > 0)
-
-    def test_resolve_typesafe_api_key_from_env_and_ui(self) -> None:
-        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "env-ts-1", "JEV_API_KEY": "env-jev-2"}, clear=False):
-            key_ui, src_ui = resolve_typesafe_api_key("ui-explicit-key")
-            self.assertEqual((key_ui, src_ui), ("ui-explicit-key", "ui"))
-
-            key_env, src_env = resolve_typesafe_api_key("")
-            self.assertEqual((key_env, src_env), ("env-ts-1", "env"))
-
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("TYPESAFE_API_KEY", "JEV_API_KEY", "TYPESAFE_KEY")}
-        with patch.dict(os.environ, clean_env, clear=True):
-            self.assertEqual(resolve_typesafe_api_key(""), ("", ""))
-
-    def test_gemini_vision_fallback_when_typesafe_key_empty(self) -> None:
-        captured_urls = []
-
-        def _fake_urlopen(req, timeout=20.0):
-            captured_urls.append(req.full_url)
-            return _FakeHttpResponse(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            {
-                                                "direction": "NW",
-                                                "confidence": 0.78,
-                                                "reason": "북서쪽 미탐험 통로",
-                                            },
-                                            ensure_ascii=False,
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            )
-
-        results = []
-        statuses = []
-        engine = AiDirectionEngine(
-            enabled=True,
-            interval_sec=30,
-            typesafe_api_key="",
-            gemini_api_key="gem-secret-key",
-            on_result=results.append,
-            on_status=statuses.append,
-        )
-        bgr = self._make_dummy_bgr(640, 360)
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("TYPESAFE_API_KEY", "JEV_API_KEY", "TYPESAFE_KEY")}
-        with (
-            patch.dict(os.environ, clean_env, clear=True),
-            patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen),
-        ):
-            self.assertTrue(engine.request_judge(bgr, "붉은 계곡"))
-            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-
-        self.assertEqual(len(captured_urls), 1)
-        self.assertIn("gemini-flash-latest:generateContent", captured_urls[0])
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].direction, "NW")
-        self.assertAlmostEqual(results[0].confidence, 0.78, places=2)
-        self.assertEqual(results[0].provider, "gemini")
-        self.assertEqual(results[0].reason, "북서쪽 미탐험 통로")
+    def test_legacy_keys_do_not_activate_a_provider(self):
+        with patch.dict(os.environ,{"GEMINI_API_KEY":"unused","TYPESAFE_API_KEY":"unused"}):
+            engine=AiDirectionEngine()
+            self.assertEqual(engine.provider_mode,"local")
+            self.assertFalse(engine.request_judge(self._make_dummy_bgr()))
 
     def test_interval_sec_default_and_clamping(self) -> None:
         self.assertEqual(DEFAULT_INTERVAL_SEC, 30)
@@ -193,9 +81,9 @@ class TestAiDirectionGuide(unittest.TestCase):
 
         engine = AiDirectionEngine()
         self.assertEqual(engine.interval_sec, 30)
-        engine.set_config(True, 2, "", "")
+        engine.set_config(True, 2)
         self.assertEqual(engine.interval_sec, 5)
-        engine.set_config(True, 300, "", "")
+        engine.set_config(True, 300)
         self.assertEqual(engine.interval_sec, 120)
 
     def test_overlay_shows_valid_direction_and_hides_low_confidence_or_none(self) -> None:
@@ -249,321 +137,20 @@ class TestAiDirectionGuide(unittest.TestCase):
         finally:
             ov.close()
 
-    def test_stitched_map_bgr_sent_to_jev_with_full_map_legend_prompt(self) -> None:
-        """누적 전체 지도(stitched_map_bgr)가 전달되면 512x512 JPEG + 범례 프롬프트로 Jev에 전송되어야 함."""
-        import base64
-        import cv2
+    def test_local_direction_no_external_provider(self):
+        import ai_direction_guide as guide
+        self.assertFalse(hasattr(guide,"query_jev_direction"))
+        self.assertFalse(hasattr(guide,"query_gemini_vision_direction"))
+        self.assertEqual(guide.get_ai_nav_provider_display_name("gemini_flash"),"로컬 BFS")
 
-        bgr = self._make_dummy_bgr(1280, 720)
-        stitched = np.zeros((512, 512, 3), dtype=np.uint8)
-        stitched[100:200, 100:200] = (248, 189, 56)  # cyan wall
-
-        screen_b64, map_b64 = prepare_nav_images(bgr, stitched_map_bgr=stitched)
-        self.assertEqual(screen_b64, "", "누적 지도가 있으면 전체 화면 JPEG 인코딩을 생략해야 합니다")
-        raw_bytes = base64.b64decode(map_b64)
-        dec = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        self.assertIsNotNone(dec)
-        self.assertEqual(dec.shape[:2], (512, 512))
-
-        captured_bodies = []
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured_bodies.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.14.0",
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.88},
-                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.82},
-                    },
-                }
-            )
-
-        results = []
-        engine = AiDirectionEngine(
-            enabled=True,
-            interval_sec=30,
-            typesafe_api_key="ts-key-stitched",
-            gemini_api_key="",
-            on_result=results.append,
-        )
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            self.assertTrue(engine.request_judge(bgr, "그렐우드", stitched_map_bgr=stitched))
-            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-
-        self.assertEqual(len(captured_bodies), 1)
-        body = captured_bodies[0]
-        self.assertEqual(set(body["assets"].keys()), {"poe2-minimap"}, "누적 지도 사용 시 poe2-screen 없이 poe2-minimap 1장만 전송해야 합니다")
-        self.assertNotIn("screen_image", body["state"])
-        instr = body["questions"]["best_direction"]["instructions"]
-        self.assertNotIn("screen_image", instr)
-        self.assertIn("cyan lines", instr)
-        self.assertNotIn("green line", instr)
-        self.assertIn("crosshair", instr)
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].direction, "E")
-
-    def test_stitched_map_bgr_sent_to_gemini_excludes_screen_image(self) -> None:
-        """누적 전체 지도(has_stitched_map=True) 사용 시 Gemini 요청 parts에는 지도 이미지 1장만 포함되어야 함."""
-        captured_bodies = []
-
-        def _fake_urlopen(req, timeout=20.0):
-            captured_bodies.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            {
-                                                "direction": "SE",
-                                                "confidence": 0.91,
-                                                "reason": "남동쪽 열린 통로",
-                                            },
-                                            ensure_ascii=False,
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_gemini_vision_direction(
-                "",
-                "MAP_ONLY_B64",
-                "그렐우드",
-                api_key="gem-secret-key",
-                has_stitched_map=True,
-            )
-
-        self.assertEqual(len(captured_bodies), 1)
-        parts = captured_bodies[0]["contents"][0]["parts"]
-        img_parts = [p for p in parts if "inline_data" in p]
-        self.assertEqual(len(img_parts), 1, "누적 지도 단독 모드에서는 이미지가 1장만 전송되어야 합니다")
-        self.assertEqual(img_parts[0]["inline_data"]["data"], "MAP_ONLY_B64")
-        prompt_text = parts[0]["text"]
-        self.assertIn("하늘색", prompt_text)
-        self.assertNotIn("전체 화면", prompt_text)
-        self.assertEqual(res.direction, "SE")
-        self.assertEqual(res.provider, "gemini")
-
-    def test_jev_cost_calculation_and_budget_summary(self) -> None:
-        """Jev 호출의 실제 usage/추정 토큰 비용 계산 및 남은 금액·잔여 시간 포맷이 정확해야 함."""
-        self.assertAlmostEqual(JEV_INPUT_USD_PER_1M_TOKENS, 0.042, places=6)
-        self.assertAlmostEqual(JEV_DEFAULT_BUDGET_USD, 18.0, places=4)
-        self.assertEqual(JEV_EST_TOKENS_STITCHED, 1000)
-        self.assertEqual(JEV_EST_TOKENS_DUAL, 1800)
-
-        # 1) 응답에 usage.input_tokens가 있는 경우 실제 토큰 기반 비용 계산
-        def _fake_with_usage(req, timeout=15.0):
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.14.0",
-                    "usage": {"input_tokens": 2500},
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "N", "confidence": 0.9},
-                    },
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_with_usage):
-            r_usage = query_jev_direction("", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=True)
-        self.assertEqual(r_usage.input_tokens, 2500)
-        self.assertAlmostEqual(r_usage.cost_usd, 2500 * 0.042 / 1_000_000.0, places=9)
-
-        # 2) 응답에 usage가 없는 경우: stitched=True -> 1000 토큰, False -> 1800 토큰 추정
-        def _fake_no_usage(req, timeout=15.0):
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.14.0",
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "NE", "confidence": 0.85},
-                    },
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_no_usage):
-            r_stitched = query_jev_direction("", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=True)
-            r_dual = query_jev_direction("SCR_B64", "MAP_B64", "그렐우드", api_key="ts-key", has_stitched_map=False)
-
-        self.assertEqual(r_stitched.input_tokens, 1000)
-        self.assertAlmostEqual(r_stitched.cost_usd, 0.000042, places=9)
-        self.assertEqual(r_dual.input_tokens, 1800)
-        self.assertAlmostEqual(r_dual.cost_usd, 1800 * 0.042 / 1_000_000.0, places=9)
-
-        # 3) 잔여 시간 및 요약 문구 검증 ($18, 30초 간격, $0.000042/회 -> 약 3,571시간)
-        hrs = estimate_jev_remaining_hours(budget_usd=18.0, spent_usd=0.0, interval_sec=30, call_count=0)
-        self.assertAlmostEqual(hrs, 18.0 / (0.000042 * 120.0), places=2)
-        self.assertGreater(hrs, 3570.0)
-        self.assertLess(hrs, 3573.0)
-
-        summary_big = format_jev_budget_summary(
-            budget_usd=18.0,
-            total_spent_usd=0.0012,
-            interval_sec=30,
-            call_count=28,
-            last_call_usd=0.000042,
-            session_spent_usd=0.0012,
-        )
-        self.assertIn("방금 $0.00004", summary_big)
-        self.assertIn("이번 실행 $0.0012", summary_big)
-        self.assertIn("남은 $17.9988", summary_big)
-        self.assertIn("약 3,500시간", summary_big)
-
-        # 4) 100시간 미만일 때는 소수 1자리 표시 (예: 남은 $0.0504, 30초 간격 -> 10.0시간)
-        summary_small = format_jev_budget_summary(
-            budget_usd=0.0504,
-            total_spent_usd=0.0,
-            interval_sec=30,
-            call_count=0,
-            last_call_usd=0.0,
-            session_spent_usd=0.0,
-        )
-        self.assertIn("방금 $0.00000", summary_small)
-        self.assertIn("이번 실행 $0.0000", summary_small)
-        self.assertIn("남은 $0.0504", summary_small)
-        self.assertIn("약 10.0시간", summary_small)
-
-    def test_overlay_jev_cost_label_updates_on_result_and_interval_change(self) -> None:
-        """Jev 방향 결과 수신 및 주기 변경 시 대시보드 lbl_ai_nav_cost가 4항목으로 즉시 갱신되어야 함."""
-        from overlay_ui import Poe2OverlayWindow
-
-        with patch("overlay_ui.save_user_state"):
-            win = Poe2OverlayWindow()
-            try:
-                self.assertTrue(hasattr(win, "lbl_ai_nav_cost"))
-                win.jev_budget_usd = 18.0
-                win.jev_spent_usd = 0.0
-                win.jev_call_count = 0
-                win._jev_session_spent_usd = 0.0
-                win._jev_last_call_usd = 0.0
-                win.spin_ai_nav_interval.setValue(30)
-
-                win._on_ai_direction_result(
-                    DirectionResult(
-                        direction="NE",
-                        confidence=0.86,
-                        reason="미탐험 통로",
-                        provider="jev",
-                        input_tokens=1000,
-                        cost_usd=0.000042,
-                    )
-                )
-                txt = win.lbl_ai_nav_cost.text()
-                self.assertIn("방금 $0.00004", txt)
-                self.assertIn("이번 실행 $0.0000", txt)
-                self.assertIn("남은 $18.0000", txt)
-                self.assertIn("약 3,571시간", txt)
-                self.assertTrue(win.lbl_ai_nav_cost.wordWrap())
-
-                # 주기 60초로 변경 시 예상 사용 가능 시간이 약 2배로 즉시 재계산
-                win.spin_ai_nav_interval.setValue(60)
-                txt2 = win.lbl_ai_nav_cost.text()
-                self.assertIn("약 7,143시간", txt2)
-            finally:
-                win._quitting = True
-                win.close()
-                self._app.processEvents()
-
-    def test_jev_and_gemini_include_goal_portals_and_layout_hint_context(self) -> None:
-        """Jev/Gemini 요청에 goal_type, goal_target, discovered_portals, layout_hint가 정확히 전달되어야 함."""
-        bgr = self._make_dummy_bgr(1280, 720)
-        stitched = np.zeros((512, 512, 3), dtype=np.uint8)
-        stitched[100:200, 100:200] = (248, 189, 56)
-
-        captured_jev = []
-
-        def _fake_jev(req, timeout=15.0):
-            captured_jev.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.14.0",
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "NW", "confidence": 0.92},
-                        "reason_category": {"type": "choice", "choice": "zone_exit", "confidence": 0.90},
-                    },
-                }
-            )
-
-        results = []
-        engine = AiDirectionEngine(
-            enabled=True,
-            interval_sec=30,
-            typesafe_api_key="ts-key-goal",
-            gemini_api_key="",
-            on_result=results.append,
-        )
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_jev):
-            self.assertTrue(
-                engine.request_judge(
-                    bgr,
-                    "붉은 계곡",
-                    stitched_map_bgr=stitched,
-                    goal_type="맵 입구",
-                    goal_target="그렐우드 입구 (되돌아가기)",
-                    discovered_portals="NW(약 82px)",
-                    layout_hint="북서쪽 외곽에 그렐우드 연결 입구 위치",
-                )
-            )
-            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-
-        self.assertEqual(len(captured_jev), 1)
-        state = captured_jev[0]["state"]
-        self.assertEqual(state.get("goal_type"), "맵 입구")
-        self.assertEqual(state.get("goal_target"), "그렐우드 입구 (되돌아가기)")
-        self.assertEqual(state.get("discovered_portals"), "NW(약 82px)")
-        self.assertEqual(state.get("layout_hint"), "북서쪽 외곽에 그렐우드 연결 입구 위치")
-        instr = captured_jev[0]["questions"]["best_direction"]["instructions"]
-        self.assertIn("orange square", instr.lower())
-        self.assertEqual(results[0].direction, "NW")
-
-        # Gemini 폴백 프롬프트에도 4개 컨텍스트가 모두 포함되는지 확인
-        captured_gem = []
-
-        def _fake_gem(req, timeout=20.0):
-            captured_gem.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            {"direction": "NW", "confidence": 0.88, "reason": "그렐우드 입구"},
-                                            ensure_ascii=False,
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gem):
-            res_g = query_gemini_vision_direction(
-                "",
-                "MAP_ONLY_B64",
-                "붉은 계곡",
-                api_key="gem-key-goal",
-                has_stitched_map=True,
-                goal_type="몬스터·보스",
-                goal_target="가시나무 마녀",
-                discovered_portals="NW(약 82px)",
-                layout_hint="중앙~북동쪽 넓은 공터에 보스 위치",
-            )
-        prompt_g = captured_gem[0]["contents"][0]["parts"][0]["text"]
-        self.assertIn("몬스터·보스", prompt_g)
-        self.assertIn("가시나무 마녀", prompt_g)
-        self.assertIn("NW(약 82px)", prompt_g)
-        self.assertIn("중앙~북동쪽 넓은 공터", prompt_g)
-        self.assertEqual(res_g.direction, "NW")
+    def test_local_direction_rejects_blocked_and_missing_map(self):
+        for used,blocked in ((True,["E"]),(False,[])):
+            results=[]
+            engine=AiDirectionEngine(enabled=True,on_result=results.append)
+            with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",return_value=(2,"E",1,0,{"renderInfo":{"usedTabRidge":used}})):
+                self.assertTrue(engine.request_judge(self._make_dummy_bgr(),blocked_directions=blocked))
+                self.assertTrue(engine.wait_until_idle())
+                self.assertEqual(results[0].direction,"NONE")
 
     def _make_textured_minimap_bgr(self, shift_x: int = 0, shift_y: int = 0) -> np.ndarray:
         """우상단 미니맵(x: 72~100%, y: 0~32%)에 뚜렷한 지형 패턴이 그려진 테스트 프레임을 생성합니다."""
@@ -587,19 +174,9 @@ class TestAiDirectionGuide(unittest.TestCase):
     def test_stationary_minimap_skips_api_moves_resumes_and_force_overrides(self) -> None:
         api_calls = []
 
-        def _fake_urlopen(req, timeout=15.0):
-            url = getattr(req, "full_url", str(req))
-            if "typesafe.ai" in url:
-                api_calls.append(url)
-            return _FakeHttpResponse(
-                {
-                    "model": "jev-1.13.0",
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "NE", "confidence": 0.86},
-                        "reason_category": {"type": "choice", "choice": "quest_marker", "confidence": 0.80},
-                    },
-                }
-            )
+        def _local(*args,**kwargs):
+            api_calls.append(kwargs["zone_name"])
+            return 1,"NE",1,-1,{"renderInfo":{"usedTabRidge":True}}
 
         base_bgr = self._make_textured_minimap_bgr(0, 0)
         noisy_bgr = np.clip(base_bgr.astype(np.int16) + 1, 0, 255).astype(np.uint8)
@@ -617,13 +194,11 @@ class TestAiDirectionGuide(unittest.TestCase):
         engine = AiDirectionEngine(
             enabled=True,
             interval_sec=30,
-            typesafe_api_key="ts-secret-key",
-            gemini_api_key="",
             on_result=results.append,
             on_status=statuses.append,
         )
 
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",side_effect=_local):
             # 1) 최초 판단 -> API 1회 호출, 화살표 NE 표시
             self.assertTrue(engine.request_judge(base_bgr, "클리어펠", force=False))
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
@@ -652,31 +227,6 @@ class TestAiDirectionGuide(unittest.TestCase):
             self.assertTrue(engine.request_judge(moved_bgr, "그렐우드", force=False))
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
             self.assertEqual(len(api_calls), 4)
-
-    def test_jev_picks_best_non_none_direction_when_prob_at_least_10_percent(self) -> None:
-        """Jev가 NONE을 1위로 뽑더라도 8방향 중 최고 확률이 10% 이상이면 그 방향을 채택해야 함."""
-        fake_resp = _FakeHttpResponse(
-            {
-                "answers": {
-                    "best_direction": {
-                        "type": "choice",
-                        "choice": "NONE",
-                        "confidence": 0.62,
-                        "probabilities": {
-                            "NONE": 0.62,
-                            "NE": 0.19,
-                            "E": 0.08,
-                            "N": 0.05,
-                        },
-                    },
-                    "reason_category": {"type": "choice", "choice": "unexplored_edge", "confidence": 0.55},
-                }
-            }
-        )
-        with patch("ai_direction_guide.urllib.request.urlopen", return_value=fake_resp):
-            res = query_jev_direction("AAAA", "BBBB", "그렐우드", api_key="ts-key")
-        self.assertEqual(res.direction, "NE")
-        self.assertAlmostEqual(res.confidence, 0.19, places=2)
 
     def test_anti_oscillation_blocks_180_ping_pong_unless_overwhelming_or_backtrack_allowed(self) -> None:
         """직전 방향 E에서 비압도적 정반대 W(0.25) vs 미탐색 N(0.22)이면 핑퐁을 차단하고 N을 선택해야 함."""
@@ -710,40 +260,6 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertEqual(d, "E")
         self.assertAlmostEqual(p, 0.28, places=2)
 
-        # query_jev_direction 통합 검증: state에 open_directions/blocked_directions 포함 + 막힌 W -> 열린 E 교정
-        captured = {}
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {
-                            "type": "choice",
-                            "choice": "W",
-                            "confidence": 0.42,
-                            "probabilities": {"W": 0.42, "E": 0.28, "N": 0.15, "NONE": 0.15},
-                        },
-                        "reason_category": {"type": "choice", "choice": "unexplored_edge", "confidence": 0.60},
-                    }
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_jev_direction(
-                "AAAA",
-                "BBBB",
-                "그렐우드",
-                api_key="ts-key",
-                has_stitched_map=True,
-                open_directions=["E", "NE"],
-                blocked_directions=["W", "NW"],
-            )
-        self.assertEqual(res.direction, "E")
-        self.assertAlmostEqual(res.confidence, 0.28, places=2)
-        self.assertEqual(captured["body"]["state"].get("open_directions"), ["E", "NE"])
-        self.assertEqual(captured["body"]["state"].get("blocked_directions"), ["W", "NW"])
-
     def test_engine_next_call_status_countdown_busy_disabled_and_stationary(self) -> None:
         """AiDirectionEngine.get_next_call_status()가 비활성/분석 중/쿨다운 카운트다운/이동 대기 상태를 정확히 반환해야 함."""
         engine = AiDirectionEngine(enabled=False, interval_sec=30)
@@ -751,7 +267,7 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertIn("꺼짐", txt)
         self.assertIsNone(rem)
 
-        engine.set_config(enabled=True, interval_sec=30, typesafe_api_key="ts-key", gemini_api_key="")
+        engine.set_config(enabled=True, interval_sec=30)
         engine._last_req_ts = 100.0
         txt, rem = engine.get_next_call_status(now=112.4)
         self.assertEqual(rem, 18)
@@ -784,40 +300,6 @@ class TestAiDirectionGuide(unittest.TestCase):
         )
         self.assertEqual(d, "W", "prob>=0.55 고신뢰 퀘스트 지명 방향은 blocked 페널티에서 예외 처리되어야 함")
         self.assertAlmostEqual(p, 0.68, places=2)
-
-        # 2) Jev 프롬프트에 지도 위 한글 지명·퀘스트 아이콘 최우선 판독 규칙 포함 확인
-        captured = {}
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {
-                            "type": "choice",
-                            "choice": "W",
-                            "confidence": 0.72,
-                            "probabilities": {"W": 0.72, "E": 0.18},
-                        },
-                        "reason_category": {"type": "choice", "choice": "quest_marker", "confidence": 0.85},
-                    }
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_jev_direction(
-                "",
-                "MAP_B64",
-                "그렐우드",
-                api_key="ts-key",
-                active_quest="우나의 집 찾기",
-                has_stitched_map=True,
-                open_directions=["E"],
-                blocked_directions=["W"],
-            )
-        instr = captured["body"]["questions"]["best_direction"]["instructions"]
-        self.assertIn("우나의 집", instr)
-        self.assertEqual(res.direction, "W")
 
     def test_format_jev_search_target_and_engine_tracking(self) -> None:
         """format_jev_search_target() 포맷 규칙과 AiDirectionEngine.last_search_target / get_search_target_text() 추적 검증."""
@@ -854,7 +336,7 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertEqual(t5, "🎯 찾는 대상: 현재 구역 퀘스트·출구 탐색 중")
 
         # 6) AiDirectionEngine.last_search_target 및 get_search_target_text()
-        engine = AiDirectionEngine(enabled=True, interval_sec=30, typesafe_api_key="ts-key")
+        engine = AiDirectionEngine(enabled=True, interval_sec=30)
         self.assertEqual(engine.last_search_target, "")
         # Jev 첫 호출 전에도 인자로 현재 구역/목표를 넘기면 즉시 포맷 반환
         self.assertEqual(
@@ -864,17 +346,7 @@ class TestAiDirectionGuide(unittest.TestCase):
 
         # request_judge() 호출 시 last_search_target이 자동 갱신됨
         bgr = self._make_dummy_bgr(1280, 720)
-        with patch(
-            "ai_direction_guide.urllib.request.urlopen",
-            return_value=_FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.8},
-                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.7},
-                    }
-                }
-            ),
-        ):
+        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",return_value=None):
             ok = engine.request_judge(
                 bgr,
                 "오감 농지",
@@ -943,8 +415,8 @@ class TestAiDirectionGuide(unittest.TestCase):
         self.assertFalse(should_display_direction(res_18, 30))
         self.assertTrue(should_display_direction(res_30, 30))
 
-        engine = AiDirectionEngine(enabled=True, interval_sec=30, typesafe_api_key="ts-key")
-        engine.set_config(True, 30, "ts-key", "", min_confidence_pct=45)
+        engine = AiDirectionEngine(enabled=True, interval_sec=30)
+        engine.set_config(True, 30, min_confidence_pct=45)
         self.assertEqual(engine.min_confidence_pct, 45)
         self.assertAlmostEqual(engine.min_confidence, 0.45, places=4)
 
@@ -1011,41 +483,6 @@ class TestAiDirectionGuide(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
-    def test_exploration_context_injected_into_jev_and_gemini_prompts(self) -> None:
-        """exploration_context(START/주황 출구/미탐색 안개량 요약)가 Jev state와 프롬프트 규칙에 주입되어야 함."""
-        captured = {}
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {
-                            "type": "choice",
-                            "choice": "NE",
-                            "confidence": 0.78,
-                            "probabilities": {"NE": 0.78, "W": 0.10},
-                        },
-                        "reason_category": {"type": "choice", "choice": "zone_exit", "confidence": 0.82},
-                    }
-                }
-            )
-
-        ctx_text = "시작 입구(START): W(210px) | 새 구역 입구(주황 문): NE(180px) | 미탐색 안개량 상위: NE 55%, N 30%"
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_jev_direction(
-                "",
-                "MAP_B64",
-                "그렐우드",
-                api_key="ts-key",
-                has_stitched_map=True,
-                exploration_context=ctx_text,
-            )
-        self.assertEqual(res.direction, "NE")
-        self.assertEqual(captured["body"]["state"].get("exploration_context"), ctx_text)
-        instr = captured["body"]["questions"]["best_direction"]["instructions"]
-        self.assertIn("START", instr)
-
     def test_direction_label_rect_never_overlaps_arrow_at_all_angles(self) -> None:
         """0°~345°(15° 간격 전 24개 각도)에서 화살표 사각형(ax±12, ay±12)과 확률 라벨 사각형이 단 1px도 겹치지 않아야 함."""
         import math
@@ -1079,200 +516,18 @@ class TestAiDirectionGuide(unittest.TestCase):
                 f"라벨({l_left:.1f},{l_top:.1f},{l_right:.1f},{l_bottom:.1f})이 겹침",
             )
 
-    def test_gemini_endpoint_routing_thinking_budget_cost_and_provider_priority(self) -> None:
-        """AQ. Vertex AI Express vs AIza AI Studio 엔드포인트 분기, thinkingBudget=0, 미니맵 단독, 비용 계산, provider_mode 우선순위 검증."""
-        from ai_direction_guide import (
-            AI_NAV_PROVIDERS,
-            build_gemini_vision_endpoint,
-            normalize_ai_nav_provider,
-        )
-
-        # 1) AQ. 키와 AIza 키 모두 실측 200 OK인 generativelanguage.googleapis.com 엔드포인트 사용
-        ep_aq = build_gemini_vision_endpoint("gemini-flash-latest", "AQ.Ab8RN6TestKey")
-        self.assertTrue(
-            ep_aq.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=")
-        )
-        ep_aiza = build_gemini_vision_endpoint("gemini-flash-lite-latest", "AIzaSyTestKey123")
-        self.assertTrue(
-            ep_aiza.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=")
-        )
-
-        # 2) provider 정규화
-        self.assertEqual(len(AI_NAV_PROVIDERS), 3)
-        self.assertEqual(normalize_ai_nav_provider("gemini_flash"), "gemini_flash")
-        self.assertEqual(normalize_ai_nav_provider("gemini_flash_lite"), "gemini_flash_lite")
-        self.assertEqual(normalize_ai_nav_provider("jev"), "jev")
-        self.assertEqual(normalize_ai_nav_provider("unknown", default="gemini_flash"), "gemini_flash")
-
-        # 3) query_gemini_vision_direction: thinkingBudget=0 + 미니맵 단독(screen_jpg_b64="") + usageMetadata 비용 계산
-        captured_urls = []
-        captured_bodies = []
-
-        def _fake_gemini(req, timeout=20.0):
-            captured_urls.append(getattr(req, "full_url", str(req)))
-            captured_bodies.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            {"direction": "SE", "confidence": 0.88, "reason": "남동쪽 안개 출구"}
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ],
-                    "usageMetadata": {
-                        "promptTokenCount": 1000,
-                        "candidatesTokenCount": 40,
-                    },
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gemini):
-            res = query_gemini_vision_direction(
-                "",
-                "MINIMAP_ONLY_B64",
-                "오검 농지",
-                api_key="AQ.Ab8TestVertex",
-                has_stitched_map=False,
-                model="gemini-flash-latest",
-            )
-            # Flash-Lite 호출 시에는 thinkingConfig를 생략해야 HTTP 400이 안 남!
-            query_gemini_vision_direction(
-                "",
-                "MINIMAP_ONLY_B64",
-                "오검 농지",
-                api_key="AQ.Ab8TestVertex",
-                has_stitched_map=False,
-                model="gemini-flash-lite-latest",
-            )
-        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_urls[0])
-        self.assertEqual(captured_bodies[0]["contents"][0].get("role"), "user")
-        gen_cfg = captured_bodies[0]["generationConfig"]
-        self.assertEqual(gen_cfg.get("thinkingConfig"), {"thinkingBudget": 0})
-        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent", captured_urls[1])
-        self.assertNotIn("thinkingConfig", captured_bodies[1]["generationConfig"], "lite 모델에는 thinkingConfig를 생략해야 함")
-        parts = captured_bodies[0]["contents"][0]["parts"]
-        # screen_jpg_b64가 비어 있으면 텍스트 1개 + 미니맵 이미지 1개만 전송
-        self.assertEqual(len(parts), 2)
-        self.assertEqual(res.direction, "SE")
-        self.assertEqual(res.provider, "gemini")
-        self.assertEqual(res.input_tokens, 1000)
-        # Flash: (1000 * 0.30 + 40 * 2.50) / 1_000_000 = 0.0004
-        self.assertAlmostEqual(res.cost_usd, 0.0004, places=6)
-
-        # 4) AiDirectionEngine provider_mode="gemini_flash" -> Jev 키가 같이 있어도 Gemini 1순위 호출!
-        called_endpoints = []
-
-        def _fake_both(req, timeout=20.0):
-            url = getattr(req, "full_url", str(req))
-            called_endpoints.append(url)
-            return _fake_gemini(req, timeout=timeout)
-
-        results = []
-        engine = AiDirectionEngine(
-            enabled=True,
-            interval_sec=30,
-            typesafe_api_key="ts-key-ignored-when-gemini-first",
-            gemini_api_key="AQ.Ab8PrimaryKey",
-            provider_mode="gemini_flash",
-            on_result=results.append,
-        )
-        bgr = self._make_dummy_bgr(1280, 720)
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_both):
-            self.assertTrue(engine.request_judge(bgr, "오검 농지", force=True))
-            self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
-        self.assertEqual(len(called_endpoints), 1)
-        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", called_endpoints[0])
-        self.assertEqual(results[0].provider, "gemini")
-
-        # 5) quest_panel_jpg_b64 첨부 시 이미지 2장(미니맵 + 우측 퀘스트 목록 크롭) 전송 + JSON target -> resolved_target 파싱
-        captured_q_bodies = []
-
-        def _fake_gemini_with_quest_img(req, timeout=20.0):
-            captured_q_bodies.append(json.loads(req.data.decode("utf-8")))
-            return _FakeHttpResponse(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": json.dumps(
-                                            {
-                                                "direction": "N",
-                                                "confidence": 0.91,
-                                                "reason": "북쪽 의식 제단",
-                                                "target": "의식 제단",
-                                            }
-                                        )
-                                    }
-                                ]
-                            }
-                        }
-                    ],
-                    "usageMetadata": {"promptTokenCount": 1400, "candidatesTokenCount": 50},
-                }
-            )
-
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_gemini_with_quest_img):
-            res_q = query_gemini_vision_direction(
-                "",
-                "MINIMAP_B64",
-                "프레이쏜",
-                api_key="AQ.Ab8QuestImg",
-                has_stitched_map=True,
-                quest_panel_jpg_b64="QUEST_PANEL_B64",
-            )
-        q_parts = captured_q_bodies[0]["contents"][0]["parts"]
-        img_parts = [p for p in q_parts if "inline_data" in p]
-        self.assertEqual(len(img_parts), 2, "미니맵 + 우측 퀘스트 목록 크롭 이미지 2장이 함께 전송되어야 함")
-        self.assertEqual(img_parts[0]["inline_data"]["data"], "MINIMAP_B64")
-        self.assertEqual(img_parts[1]["inline_data"]["data"], "QUEST_PANEL_B64")
-        self.assertEqual(res_q.resolved_target, "의식 제단")
-
-    def test_overlay_combo_ai_nav_provider_defaults_saves_and_switches(self) -> None:
-        """대시보드 combo_ai_nav_provider가 dubbing_api_key 유무에 따라 기본 선택되고 변경 시 user_state 및 엔진에 즉시 반영되어야 함."""
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtWidgets import QApplication
+    def test_no_api_fields_in_dashboard(self):
         from overlay_ui import Poe2OverlayWindow
-
-        app = QApplication.instance() or QApplication([])
-        # dubbing_api_key가 이미 있고 ai_nav_provider 미설정 시 자동으로 gemini_flash 선택
-        fake_state = {"dubbing_api_key": "AQ.Ab8ExistingKey"}
-        with (
-            patch("overlay_ui.load_user_state", return_value=fake_state),
-            patch("overlay_ui.save_user_state") as mock_save,
-        ):
-            win = Poe2OverlayWindow()
-            try:
-                self.assertTrue(hasattr(win, "combo_ai_nav_provider"))
-                self.assertEqual(win.combo_ai_nav_provider.currentData(), "gemini_flash")
-                self.assertEqual(win.ai_direction_engine.provider_mode, "gemini_flash")
-
-                # Flash-Lite로 전환 -> user_state 저장 + 엔진 즉시 반영
-                idx_lite = win.combo_ai_nav_provider.findData("gemini_flash_lite")
-                self.assertGreaterEqual(idx_lite, 0)
-                win.combo_ai_nav_provider.setCurrentIndex(idx_lite)
-                self.assertEqual(win.user_state.get("ai_nav_provider"), "gemini_flash_lite")
-                self.assertEqual(win.ai_direction_engine.provider_mode, "gemini_flash_lite")
-                self.assertTrue(mock_save.called)
-
-                # Jev로 전환 -> user_state 저장 + 엔진 즉시 반영
-                idx_jev = win.combo_ai_nav_provider.findData("jev")
-                self.assertGreaterEqual(idx_jev, 0)
-                win.combo_ai_nav_provider.setCurrentIndex(idx_jev)
-                self.assertEqual(win.user_state.get("ai_nav_provider"), "jev")
-                self.assertEqual(win.ai_direction_engine.provider_mode, "jev")
-            finally:
-                win._quitting = True
-                win.close()
-                app.processEvents()
+        win=Poe2OverlayWindow()
+        try:
+            self.assertFalse(hasattr(win,"combo_ai_nav_provider"))
+            self.assertFalse(hasattr(win,"txt_dub_api_key"))
+            self.assertFalse(hasattr(win,"txt_typesafe_api_key"))
+            self.assertEqual(win.ai_direction_engine.provider_mode,"local")
+        finally:
+            win._quitting=True
+            win.close()
+            self._app.processEvents()
 
     def test_is_town_zone_whitelist_matches_all_poe2_towns_and_hideouts_only(self) -> None:
         """is_town_zone()은 POE2 실제 마을·은신처 화이트리스트만 True를 반환하고 '오검 마을' 등 사냥터는 False여야 함."""
@@ -1328,25 +583,17 @@ class TestAiDirectionGuide(unittest.TestCase):
         # 2) near_target=True일 때 3초 경과 -> 차단, 5초 경과 -> interval=30초여도 즉시 재호출!
         calls = []
 
-        def _fake_call(req, timeout=20.0):
-            calls.append(getattr(req, "full_url", str(req)))
-            return _FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "E", "confidence": 0.85},
-                        "reason_category": {"type": "choice", "choice": "unexplored", "confidence": 0.8},
-                    }
-                }
-            )
+        def _fake_call(*args,**kwargs):
+            calls.append(kwargs)
+            return None
 
         eng = AiDirectionEngine(
             enabled=True,
             interval_sec=30,
-            typesafe_api_key="ts-key",
             arrival_recall_sec=5,
         )
         bgr = self._make_dummy_bgr(1280, 720)
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_call):
+        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr", side_effect=_fake_call):
             eng._last_req_ts = 100.0
             # 3초 경과 -> 차단
             self.assertFalse(eng.request_judge(bgr, "오검 농지", near_target=True, now=103.0))
@@ -1417,10 +664,6 @@ class TestAiDirectionGuide(unittest.TestCase):
                     )
                     app.sendEvent(w, ev)
 
-                before_combo = win.combo_ai_nav_provider.currentIndex()
-                _send_wheel(win.combo_ai_nav_provider)
-                self.assertEqual(win.combo_ai_nav_provider.currentIndex(), before_combo)
-
                 before_spin = win.spin_ai_nav_interval.value()
                 _send_wheel(win.spin_ai_nav_interval)
                 self.assertEqual(win.spin_ai_nav_interval.value(), before_spin)
@@ -1487,51 +730,10 @@ class TestAiDirectionGuide(unittest.TestCase):
             win.close()
             app.processEvents()
 
-    def test_ai_nav_provider_display_name_in_status_and_result(self) -> None:
-        """엔진별 표시명(Gemini Flash / Gemini Flash-Lite / Jev)이 분석 중 상태와 결과 상태바에 정확히 반영되어야 함."""
-        from ai_direction_guide import AiDirectionEngine, get_ai_nav_provider_display_name
-        from PySide6 import QtWidgets
-        from overlay_ui import Poe2OverlayWindow
-
-        self.assertEqual(get_ai_nav_provider_display_name("gemini_flash"), "Gemini Flash")
-        self.assertEqual(get_ai_nav_provider_display_name("gemini_flash_lite"), "Gemini Flash-Lite")
-        self.assertEqual(get_ai_nav_provider_display_name("jev"), "Jev")
-        self.assertEqual(get_ai_nav_provider_display_name("unknown"), "Jev")
-
-        eng = AiDirectionEngine()
-        eng.set_config(True, 15, "", "dummy_key", provider_mode="gemini_flash")
-        eng._in_flight = True
-        txt_gf, rem_gf = eng.get_next_call_status()
-        self.assertEqual(txt_gf, "🔄 Gemini Flash 분석 중...")
-        self.assertEqual(rem_gf, 0)
-
-        eng.set_config(True, 15, "", "dummy_key", provider_mode="gemini_flash_lite")
-        txt_gfl, _ = eng.get_next_call_status()
-        self.assertEqual(txt_gfl, "🔄 Gemini Flash-Lite 분석 중...")
-
-        eng.set_config(True, 15, "dummy_ts", "", provider_mode="jev")
-        txt_jev, _ = eng.get_next_call_status()
-        self.assertEqual(txt_jev, "🔄 Jev 분석 중...")
-
-        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        with patch("overlay_ui.save_user_state"):
-            win = Poe2OverlayWindow()
-            try:
-                win.ai_nav_provider = "gemini_flash"
-                win.ai_nav_min_confidence_pct = 20
-                win._on_ai_direction_result(
-                    DirectionResult(
-                        direction="NE",
-                        confidence=0.82,
-                        reason="열린 길",
-                        provider="gemini_flash",
-                    )
-                )
-                self.assertIn("🧭 Gemini Flash 결과:", win.lbl_ai_nav_status.text())
-            finally:
-                win._quitting = True
-                win.close()
-                app.processEvents()
+    def test_local_status_during_detection(self):
+        engine=AiDirectionEngine(enabled=True)
+        engine._in_flight=True
+        self.assertIn("로컬 BFS",engine.get_next_call_status()[0])
 
 
 if __name__ == "__main__":

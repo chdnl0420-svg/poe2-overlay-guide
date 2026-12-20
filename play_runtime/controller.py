@@ -652,7 +652,7 @@ class Session(threading.Thread):
             farm_info = self.farm.status(zone)
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
-                live=dict(state="streaming" if self.live.connected else "reconnecting",
+                live=dict(state="local" if self.live.connected else "starting",
                           connectionIssue=self.live.connection_issue,
                           guard=self.live.computer.busy() or rest_hold,
                           sessions=self.live.sessions, frames=self.live.frames),
@@ -716,7 +716,7 @@ class Session(threading.Thread):
             if self.live.computer.busy() or data.get("mode")=="UI_OPEN_SAFE_PAUSE":
                 self.tools(True, False)
                 continue
-            if not self.live.connected and not armed:
+            if not self.live.connected:
                 continue
             zone = data.get("currentZone", "")
             if not zone or any(t in zone.lower() for t in ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout")):

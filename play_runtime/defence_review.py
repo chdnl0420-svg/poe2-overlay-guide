@@ -1,4 +1,4 @@
-"""Read-only gear observations for the app's Gemini session."""
+"""Read-only gear observations for the local controller."""
 import base64
 import json
 import re

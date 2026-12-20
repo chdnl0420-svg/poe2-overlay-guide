@@ -236,8 +236,7 @@ def test_live_storage_needs_a_confirmed_full_bag_and_single_use_offer(tmp_path,m
     app.begin_storage()
     assert app.busy() and app.storage=="town_portal"
     assert not app.storage_step("made_up")["ok"]
-    schemas={t["name"]:set(t["parameters"]["properties"]) for t in live.TOOLS}
-    assert schemas.get("computer_storage")=={"target_id"}
+    assert not hasattr(live,"TOOLS")
 
 
 def test_service_close_requires_matching_gear(tmp_path,monkeypatch):
@@ -1014,62 +1013,26 @@ def test_unplanned_stash_rejects_gear_change_during_mouse_move(monkeypatch,tmp_p
     assert not app.close_unplanned_stash({},base)
     computer.bot.call_worker.assert_not_called()
 
-def test_gemini_can_manage_items_and_passives_but_cannot_steer_the_hunt(tmp_path,monkeypatch):
-    from play_runtime import controller
+def test_local_item_cleanup_uses_only_authorized_cards(tmp_path):
     from unittest.mock import Mock
-    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
-    monkeypatch.setattr(live,"api_key",lambda:"fake")
     app=live.Live(tmp_path,threading.Event(),queue.Queue())
-    socket=Mock()
-    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
-    calls=[{"name":"route","id":"r","args":{"direction":"SW"}},
-           {"name":"ask_user","id":"q","args":{"topic":"quest","question":"이동할까요?"}},
-           {"name":"computer_passive","id":"p","args":{"action":"apply","x":427,"y":500}}]
-    socket.recv_data.side_effect=lambda:(1,socket.recv())
-    socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"toolCall":{"functionCalls":calls}},{"goAway":{}})]
-    app.session()
-    schemas={d["name"]:d for d in live.TOOLS}
-    assert "route" not in schemas and {"computer_passive","computer_click","computer_storage"}<=schemas.keys()
-    assert "quest" not in schemas["ask_user"]["parameters"]["properties"]["topic"]["enum"]
-    assert not app.decisions.pending and not app.computer.busy()
-    responses=[json.loads(s.args[0])["toolResponse"]["functionResponses"][0] for s in socket.send.call_args_list if "toolResponse" in s.args[0]]
-    assert len(responses)==3 and all(r["response"]["output"]["ok"] is False for r in responses)
-    write=Mock()
-    monkeypatch.setattr(controller.bot,"write_json_safe",write)
-    session=controller.Session(queue.Queue())
-    session.live.direction="W"
-    session.tools(True,True)
-    assert write.call_args.args[1]["move_direction"]=="AUTO"
+    c=app.computer
+    c.service_cards={"unsafe":("move",None)}
+    c.ready=Mock(return_value=True)
+    c.storage_step=Mock()
+    c.next_service=float("inf")
+    app.local_storage(c)
+    c.storage_step.assert_not_called()
 
 
-def test_only_approved_passive_is_queued_and_waiting_does_not_block_screen_checks(tmp_path,monkeypatch):
+def test_passive_never_applied_from_local_free_text(tmp_path):
     from unittest.mock import Mock
-    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
-    monkeypatch.setattr(live,"api_key",lambda:"fake")
-    socket=Mock()
-    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
-    monkeypatch.setattr(live,"log_event",Mock())
-    choice="원소 피해 및 감전 확률"
-    calls=[{"name":"ask_user","id":"q","args":{"topic":"passive","question":"패시브를 선택하세요","options":[choice,"보류"]}}]
-    for answer in (choice,None,"보류"):
-        app=live.Live(tmp_path,threading.Event(),queue.Queue())
-        app.frame=lambda:"sample"
-        inspect=app.computer.inspect=Mock(return_value=None)
-        ticks=iter(range(1,100))
-        monkeypatch.setattr(live.time,"monotonic",lambda:next(ticks))
-        def receive():
-            yield json.dumps({"setupComplete":{}})
-            yield json.dumps({"toolCall":{"functionCalls":calls}})
-            assert not app.computer.busy() and inspect.call_count>=2
-            app.messages.put((app.decisions.pending[0],answer))
-            yield "{}"
-            yield json.dumps({"goAway":{}})
-        socket.recv_data.side_effect=lambda:(1,socket.recv())
-        socket.recv.side_effect=receive()
-        app.session()
-        assert not app.decisions.pending
-        assert app.computer.passive_choice==(choice if answer==choice else None)
-        assert not app.computer.manual
+    app=live.Live(tmp_path,threading.Event(),queue.Queue())
+    app.computer.inspect=Mock(return_value=None)
+    app.messages.put((None,"패시브 변경"))
+    app.tick("image")
+    assert app.computer.passive_choice is None
+    app.computer.inspect.assert_called_once()
 
 
 def test_live_passive_requires_safe_town_verified_hover_and_one_user_choice(tmp_path,monkeypatch):
@@ -1174,10 +1137,10 @@ def test_passive_gained_only_from_new_system_events(tmp_path):
                         LogEvent("quest","거점 활성화","[INFO Client 99] : 거점 활성화")])
     assert app.messages.empty()
     app.passive_events([LogEvent("level",36,"[INFO Client 99] : 토끼 님이 36레벨이 되었습니다.")])
-    msg=app.messages.get_nowait()
-    assert msg[0] is None and "36" in msg[1] and "ask_user" in msg[1] and "토끼" not in msg[1]
+    msg=app.events.get_nowait()
+    assert msg[0]=="notice" and "36" in msg[1] and "패시브" in msg[1] and "토끼" not in msg[1]
     app.passive_events([LogEvent("quest","패시브 스킬 포인트 2포인트를 획득했습니다.","[INFO Client 99] : 패시브 스킬 포인트 2포인트를 획득했습니다.")])
-    assert "ask_user" in app.messages.get_nowait()[1]
+    assert "패시브" in app.events.get_nowait()[1]
     assert app.computer.passive_choice is None and not app.computer.busy()
 
 
@@ -1279,23 +1242,9 @@ def test_loot_receipt_preserves_before_and_after_stacks_as_bag_only(tmp_path):
     b=cv2.imread(str(tmp_path/receipt["bag"]))
     assert a.shape==b.shape==(135,324,3) and b[5,4,0]>a[5,4,0]+80
 
-def test_gemini_does_not_start_an_audio_reply_before_first_drop(tmp_path,monkeypatch):
-    from unittest.mock import Mock
-    (tmp_path/"poe2_play_lessons.txt").write_text("",encoding="utf-8")
-    monkeypatch.setattr(live,"api_key",lambda:"fake")
-    socket=Mock()
-    monkeypatch.setattr(live.websocket,"create_connection",lambda *a,**k:socket)
+def test_no_audio_connection_on_start(tmp_path):
     app=live.Live(tmp_path,threading.Event(),queue.Queue())
-    app.frame=lambda:"sample"
-    offer=[{"text":"test drop"}]
-    app.computer.inspect=Mock(return_value=offer)
-    socket.recv_data.side_effect=lambda:(1,socket.recv())
-    socket.recv.side_effect=[json.dumps(v) for v in ({"setupComplete":{}},{"goAway":{}})]
-    app.session()
-    sent=[json.loads(c.args[0]) for c in socket.send.call_args_list]
-    prompts=[v["clientContent"]["turns"][0]["parts"] for v in sent if "clientContent" in v]
-    assert prompts==[offer]
-    assert "systemInstruction" in sent[0]["setup"]
+    assert not hasattr(app,"session") and not hasattr(live,"websocket")
 
 def test_scattered_ice_and_sand_edges_are_not_a_menu():
     f=np.full((576,960,3),90,np.uint8)

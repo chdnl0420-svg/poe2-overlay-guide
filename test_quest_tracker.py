@@ -14,7 +14,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtWidgets
 
-from ai_direction_guide import query_jev_direction
 from data_loader import GuideDataStore
 from log_watcher import match_zone
 from quest_tracker_ocr import (
@@ -68,19 +67,15 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             {"title": "소집", "objective": "클리어펠 야영지(으)로 이동하기"},
         ]
 
-        def fake_post_ok(_url: str, _payload: bytes, _timeout: float) -> bytes:
-            body = {
-                "candidates": [
-                    {"content": {"parts": [{"text": json.dumps(sample_quests, ensure_ascii=False)}]}}
-                ]
-            }
-            return json.dumps(body).encode("utf-8")
-
-        parsed = extract_active_quests(crop, "fake-key", http_post=fake_post_ok)
-        self.assertEqual(len(parsed), 2)
-        self.assertEqual(parsed[0]["title"], "수수께끼의 그늘")
-        self.assertIn("으스스한 덩굴", parsed[0]["objective"])
-        self.assertEqual(extract_active_quests(crop, "", http_post=fake_post_ok), [])
+        local=np.zeros((120,300,3),np.uint8)
+        rows=[]
+        for i,q in enumerate(sample_quests):
+            local[40*i:40*i+10,:100]=(30,160,235)
+            rows.extend([dict(text=q[key],x=0,y=40*i+j*15,w=100,h=10)
+                         for j,key in enumerate(("title","objective"))])
+        with patch("play_runtime.panels.passive_text",return_value=rows):
+            self.assertEqual(extract_active_quests(local),sample_quests)
+        self.assertEqual(extract_active_quests(None),[])
 
         # 3) 노이즈 내성 해시 + 동일 퀘스트 중복 호출 차단 + 퀘스트 변경 시 재추출
         noisy = np.clip(crop.astype(np.int16) + 1, 0, 255).astype(np.uint8)
@@ -136,28 +131,12 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             self.assertEqual(z.get("act"), 1)
 
     def test_jev_payload_includes_active_quest_and_overlay_banner_updates(self) -> None:
-        captured = {}
-
-        def _fake_urlopen(req, timeout=15.0):
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return _FakeHttpResponse(
-                {
-                    "answers": {
-                        "best_direction": {"type": "choice", "choice": "NE", "confidence": 0.88},
-                        "reason_category": {"type": "choice", "choice": "quest_marker", "confidence": 0.85},
-                    }
-                }
-            )
-
         q_summary = format_active_quest_summary(
             [{"title": "수수께끼의 그늘", "objective": "그렐우드에 있는 으스스한 덩굴 입구 찾기"}]
         )
         self.assertIn("수수께끼의 그늘", q_summary)
 
-        with patch("ai_direction_guide.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = query_jev_direction("AAAA", "BBBB", "그렐우드", api_key="ts-key", active_quest=q_summary)
-        self.assertEqual(res.direction, "NE")
-        self.assertIn("으스스한 덩굴", captured["body"]["state"].get("active_quest", ""))
+        self.assertIn("으스스한 덩굴",q_summary)
 
     def test_watcher_retries_after_empty_failure_and_refreshes_after_max_stale_sec(self) -> None:
         """1차 추출 실패/빈 응답 후 같은 sig여도 재시도 성공 + max_stale_sec 경과 시 같은 sig여도 강제 재추출."""
@@ -254,75 +233,6 @@ class TestQuestTrackerAndSync(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
-    def test_vertex_aq_key_uses_aiplatform_and_role_user_for_quest_and_npc_dubber(self) -> None:
-        """AQ. Vertex AI Express 키 전달 시 quest_tracker_ocr과 npc_dialog_dubber가 aiplatform.googleapis.com 및 role='user'를 사용해야 함."""
-        import json
-        import numpy as np
-        from quest_tracker_ocr import build_gemini_quest_endpoint, extract_active_quests
-        from npc_dialog_dubber import extract_and_translate_dialog
-
-        # 1) build_gemini_quest_endpoint 통일 확인 (AQ. / AIza 모두 generativelanguage gemini-flash-latest)
-        self.assertIn(
-            "generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=AQ.TestVertexKey",
-            build_gemini_quest_endpoint("AQ.TestVertexKey"),
-        )
-        self.assertIn(
-            "generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=AIzaTestStudioKey",
-            build_gemini_quest_endpoint("AIzaTestStudioKey"),
-        )
-
-        # 2) extract_active_quests: AQ. 키 -> aiplatform URL + role='user' + thinkingBudget=0
-        crop = np.full((120, 240, 3), 24, dtype=np.uint8)
-        captured_q = {}
-
-        def _fake_q_post(url: str, payload: bytes, timeout: float) -> bytes:
-            captured_q["url"] = url
-            captured_q["body"] = json.loads(payload.decode("utf-8"))
-            return json.dumps(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {"text": '[{"title": "불길한 제단", "objective": "의식 제단을 찾아 정화하기"}]'}
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-
-        res_q = extract_active_quests(crop, "AQ.TestVertexKey", http_post=_fake_q_post)
-        self.assertEqual(len(res_q), 1)
-        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_q["url"])
-        self.assertEqual(captured_q["body"]["contents"][0].get("role"), "user")
-        self.assertEqual(captured_q["body"]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
-
-        # 3) npc_dialog_dubber.extract_and_translate_dialog: AQ. 키 -> aiplatform URL + role='user'
-        captured_npc = {}
-
-        def _fake_npc_post(url: str, payload: bytes, timeout: float) -> bytes:
-            captured_npc["url"] = url
-            captured_npc["body"] = json.loads(payload.decode("utf-8"))
-            return json.dumps(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {"text": '{"speaker": "바릭", "korean_text": "어서 오게, 유배자."}'}
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-
-        res_npc = extract_and_translate_dialog(crop, "AQ.TestVertexKey", http_post=_fake_npc_post)
-        self.assertEqual(res_npc, ("바릭", "어서 오게, 유배자."))
-        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", captured_npc["url"])
-        self.assertEqual(captured_npc["body"]["contents"][0].get("role"), "user")
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    def test_no_cloud_quest_endpoint(self):
+        import quest_tracker_ocr as tracker
+        self.assertFalse(hasattr(tracker,"build_gemini_quest_endpoint"))

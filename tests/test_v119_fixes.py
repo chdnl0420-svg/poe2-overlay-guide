@@ -10,7 +10,6 @@ from unittest import mock
 
 from PySide6 import QtWidgets
 
-from currency_stash_scanner import DEFAULT_STASH_SCAN_MODEL, _STASH_SCAN_PROMPT
 from equipped_compare import ItemPriceCheckWindow
 from in_app_game_views import InAppBuildRoadmapWidget
 from win_utils import WindowRectInfo
@@ -37,9 +36,10 @@ def test_roadmap_trade_button_passes_valid_signature_and_gets_filtered_id():
     assert opened[0].endswith("/H4sI_FILTERED_TEST_ID"), f"Expected filtered POST search ID URL, got: {opened[0]}"
 
 
-def test_stash_scanner_uses_live_model_and_grid_prompt():
-    assert DEFAULT_STASH_SCAN_MODEL == "gemini-3-flash-preview"
-    assert "4행" in _STASH_SCAN_PROMPT and "엑잘티드" in _STASH_SCAN_PROMPT
+def test_stash_scanner_has_no_cloud_model():
+    import currency_stash_scanner as scanner
+    assert not hasattr(scanner,"DEFAULT_STASH_SCAN_MODEL")
+    assert not hasattr(scanner,"_load_computer_use_gemini_key")
 
 
 def test_price_check_window_clamps_inside_poe_rect_with_dpi():

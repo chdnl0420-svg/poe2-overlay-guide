@@ -1,7 +1,7 @@
 """POE2 오버레이 가이드 내장 표준 JSON-RPC 2.0 stdio MCP 서버.
 
 - 외부 패키지 없이 순수 Python 표준 라이브러리만 사용 (PyInstaller 번들 100% 호환)
-- 기존 가이드 도구와 Gemini 제어·로그·업데이트 도구:
+- 기존 가이드 도구와 로컬 제어·로그·업데이트 도구:
   1. get_build_status
   2. get_passive_plan
   3. evaluate_item
@@ -126,19 +126,19 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 
 PLAY_TOOLS = {
-    "send_gemini_task": "사용자의 게임 목표를 실행 중인 앱 Gemini에 자연어로 전달합니다. 좌표나 키 입력은 받지 않습니다.",
-    "game_panel": "Codex 직접 사용 금지. 사용자 게임 요청은 send_gemini_task를 이용합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
-    "get_play_status": "가이드 버전과 Gemini 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
+    "send_local_task": "실행 중인 앱에 가방 정리 요청을 전달합니다. 좌표나 키 입력은 받지 않습니다.",
+    "game_panel": "Codex 직접 사용 금지. 사용자 게임 요청은 send_local_task를 이용합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
+    "get_play_status": "가이드 버전과 로컬 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
     "get_play_log": "최근 이동·전투 또는 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
     "get_play_screenshot": "현재 실행 중인 자동 진행에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
-    "start_gemini_play": "열린 PoE2Guide에서 Gemini 자동 진행을 시작합니다. 게임 화면 전송과 입력이 시작되며 API 비용이 발생할 수 있습니다.",
-    "stop_gemini_play": "열린 PoE2Guide에서 Gemini 진행과 재실행 시 자동 재개를 중지합니다.",
+    "start_local_play": "열린 PoE2Guide에서 로컬 자동 진행을 시작합니다. 화면을 이 PC에서 분석합니다.",
+    "stop_local_play": "열린 PoE2Guide에서 로컬 진행과 재실행 시 자동 재개를 중지합니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
-    "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작되며 진행 중인 Gemini는 자동으로 재개됩니다.",
+    "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작되며 진행 중인 로컬 세션은 자동으로 재개됩니다.",
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
-    if name=="send_gemini_task":
+    if name=="send_local_task":
         properties={"message":{"type":"string","minLength":1,"maxLength":600}}
     if name == "game_panel":
         properties = {"action": {"type": "string", "enum": list(guide_control.PANEL_ACTIONS)},
@@ -208,7 +208,7 @@ class Poe2GuideMCPServer:
                 "goalText", "questAudit", "combatAudit")
         result = {k: bot.get(k) for k in keys}
         result.update(version=load_version_config(self.base_dir)["version"], running=running,
-                      modulesReady=ready, connected=running and live.get("state") == "streaming",
+                      modulesReady=ready, connected=running and live.get("state") == "local",
                       frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file(),
                       resting=bool(stream.get("resting", False)),
                       restRemainingSec=int(stream.get("restRemainingSec", 0) or 0),
@@ -222,7 +222,7 @@ class Poe2GuideMCPServer:
         return result
 
     def _play_tool(self, name, args):
-        if name=="send_gemini_task":
+        if name=="send_local_task":
             if not isinstance(args,dict) or set(args)!={"message"} or not isinstance(args["message"],str) or not 0<len(args["message"].strip())<=600:
                 raise ValueError("게임 목표를 한 문장으로 전달하세요.")
             return guide_control.request(self.base_dir,name,args=args)

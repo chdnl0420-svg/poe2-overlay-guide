@@ -1,34 +1,16 @@
-"""POE2 NPC 대화 팝업 자동 감지 및 Gemini Vision 영어→한국어 번역 더빙 연동 모듈."""
+"""POE2 NPC 대화 팝업 자동 감지 및 로컬 한국어 OCR 더빙 연동 모듈."""
 from __future__ import annotations
 
-import base64
 import difflib
 import hashlib
 import json
 import re
 import threading
 import time
-import urllib.request
 from typing import Callable, List, Optional, Tuple
 
 import cv2
 import numpy as np
-
-GEMINI_FLASH_ENDPOINT = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-flash-latest:generateContent"
-)
-
-_TRANSLATE_PROMPT = (
-    "이 이미지는 패스 오브 엑자일 2(Path of Exile 2) 게임의 NPC 대화 팝업입니다.\n"
-    "상단 이름표의 화자 이름(speaker)과 중앙 대화창의 대사(korean_text)를 JSON으로 추출하세요.\n"
-    "- 대사가 영어라면 중세 다크 판타지 RPG 한국어 게임 대사 톤으로 자연스럽게 번역하세요.\n"
-    "- 대사가 이미 한국어라면 원문 그대로 추출하세요.\n"
-    "- 하단의 '계속' 버튼이나 배경 미니맵 글자는 절대 대사에 포함하지 마세요.\n"
-    "- NPC 대화 팝업이 아니거나 읽을 대사가 없으면 {\"speaker\": \"\", \"korean_text\": \"\"}를 반환하세요.\n"
-    "반드시 순수 JSON 객체만 출력하세요: {\"speaker\": \"...\", \"korean_text\": \"...\"}"
-)
-
 
 def _cluster_indices(indices: np.ndarray, gap: int = 6) -> list[int]:
     """인접한 행/열 인덱스를 하나의 대표 중심 인덱스로 묶습니다."""
@@ -303,73 +285,15 @@ def _dialog_texts_similar(norm_a: str, norm_b: str) -> bool:
     return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.78
 
 
-def _default_http_post(url: str, payload: bytes, timeout: float) -> bytes:
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
-
-
-def extract_and_translate_dialog(
-    crop_bgr: Optional[np.ndarray],
-    gemini_api_key: str,
-    timeout: float = 12.0,
-    http_post: Optional[Callable[[str, bytes, float], bytes]] = None,
-) -> Optional[Tuple[str, str]]:
-    """크롭된 NPC 대화창 이미지를 Gemini 2.5 Flash로 읽어 (화자, 한국어 대사) 튜플을 반환합니다."""
-    api_key = str(gemini_api_key or "").strip()
-    if not api_key or crop_bgr is None or not isinstance(crop_bgr, np.ndarray) or crop_bgr.size == 0:
+def extract_and_translate_dialog(crop_bgr,legacy_key="",**kwargs):
+    if crop_bgr is None or not crop_bgr.size:
         return None
-
-    h, w = crop_bgr.shape[:2]
-    send_img = crop_bgr
-    if w > 900:
-        sc = 900.0 / float(w)
-        send_img = cv2.resize(crop_bgr, (900, max(32, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
-
-    ok, enc = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-    if not ok:
+    from play_runtime.panels import passive_text
+    rows=[r["text"].strip() for r in sorted(passive_text(crop_bgr),key=lambda r:r["y"])
+          if re.search("[가-힣]",r["text"]) and r["text"].strip() not in ("계속","떠나기","닫기")]
+    if len(rows)<2 or len(rows[0])>24:
         return None
-    b64_img = base64.b64encode(enc.tobytes()).decode("ascii")
-
-    body = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": _TRANSLATE_PROMPT},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-        },
-    }
-    url = f"{GEMINI_FLASH_ENDPOINT}?key={api_key}"
-    poster = http_post or _default_http_post
-    try:
-        raw_bytes = poster(url, json.dumps(body).encode("utf-8"), timeout)
-        data = json.loads(raw_bytes.decode("utf-8"))
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
-        if not text:
-            return None
-        # 혹시 코드 펜스가 감싸고 있으면 제거
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
-        parsed = json.loads(cleaned)
-        speaker = str(parsed.get("speaker", "")).strip()
-        korean_text = str(parsed.get("korean_text", "")).strip()
-        if not korean_text:
-            return None
-        return (speaker or "NPC", korean_text)
-    except Exception:
-        return None
+    return rows[0]," ".join(rows[1:])
 
 
 class NpcDialogWatcher:
@@ -415,13 +339,11 @@ class NpcDialogWatcher:
     def process_frame(
         self,
         bgr: Optional[np.ndarray],
-        gemini_api_key: str,
+        legacy_key: str,
         on_dialogue_ready: Callable[[str, str], None],
         blocking: bool = False,
     ) -> bool:
         """현재 프레임에서 NPC 대화창을 확인하고, 새 대사일 때만 비동기 번역 후 콜백을 호출합니다."""
-        if not str(gemini_api_key or "").strip():
-            return False
 
         rect = detect_npc_dialog_box(bgr)
         if rect is None:
@@ -450,7 +372,7 @@ class NpcDialogWatcher:
 
         def _worker() -> None:
             try:
-                res = self._translator(crop, gemini_api_key)
+                res = self._translator(crop, legacy_key)
                 if res is not None:
                     speaker, korean_text = res
                     if korean_text:

@@ -20,14 +20,6 @@ def read(path):
         return {}
 
 
-def api_key():
-    key = read(STATE_FILE).get("dubbing_api_key") or os.environ.get("GEMINI_API_KEY")
-    if not key:
-        path = Path.home() / ".gemini" / "antigravity" / "computer-use" / "settings.json"
-        key = read(path).get("geminiApiKey")
-    return key.strip() if isinstance(key, str) else ""
-
-
 def initialize(root):
     root.mkdir(parents=True, exist_ok=True)
     (root / "screenshots").mkdir(exist_ok=True)

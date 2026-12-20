@@ -5,7 +5,7 @@ import json
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from play_runtime.state import ROOT, read, api_key
+from play_runtime.state import ROOT, read
 from play_runtime import gear_advice
 
 
@@ -15,7 +15,7 @@ def snapshot(root):
     overlay = read(root / "overlay_heartbeat.json")
     live = stream.get("live") or {}
     state["online"] = bool(state.get("running") and stream.get("running") and overlay.get("running")
-                           and time.time()-overlay.get("ts", 0) < 1.25 and live.get("state") == "streaming")
+                           and time.time()-overlay.get("ts", 0) < 1.25 and live.get("state") == "local")
     state["running"] = bool(state.get("running"))
     state["sessions"] = live.get("sessions", 0)
     if state["running"] and stream.get("farmingFallback"):
@@ -105,7 +105,7 @@ class PlayChat(QtWidgets.QWidget):
         layout.setContentsMargins(24, 19, 24, 16)
         layout.setSpacing(12)
         header = QtWidgets.QHBoxLayout()
-        title = QtWidgets.QLabel("✦  Gemini 자동 진행")
+        title = QtWidgets.QLabel("✦  로컬 자동 진행")
         title.setStyleSheet("font-size:20px; font-weight:bold; color:#dff4ff")
         header.addWidget(title)
         header.addStretch()
@@ -120,6 +120,13 @@ class PlayChat(QtWidgets.QWidget):
         self.stop_button.clicked.connect(lambda: self.send("정지"))
         audit_button=QtWidgets.QPushButton("전투 기록")
         audit_button.clicked.connect(self.show_audit)
+        tidy=QtWidgets.QPushButton("가방 정리")
+        tidy.clicked.connect(lambda:self.send("가방 정리"))
+        self.equip_paid=QtWidgets.QPushButton("구매 장화 장착")
+        self.equip_paid.setToolTip("기존 결제 기록과 가방 실물을 확인합니다. 추가 구매는 하지 않습니다.")
+        self.equip_paid.clicked.connect(lambda:self.send("구매 장화 장착"))
+        header.addWidget(self.equip_paid)
+        header.addWidget(tidy)
         header.addWidget(audit_button)
         header.addWidget(self.start_button)
         header.addWidget(self.stop_button)
@@ -150,7 +157,7 @@ class PlayChat(QtWidgets.QWidget):
         choices = QtWidgets.QHBoxLayout()
         self.options = QtWidgets.QComboBox()
         self.options.setPlaceholderText("답변을 선택하세요")
-        self.options.setAccessibleName("Gemini 선택 요청")
+        self.options.setAccessibleName("로컬 선택 요청")
         choices.addWidget(self.options, 1)
         self.reject = QtWidgets.QPushButton("거절")
         self.accept = QtWidgets.QPushButton("승인")
@@ -167,22 +174,20 @@ class PlayChat(QtWidgets.QWidget):
         compose.setObjectName("Compose")
         row = QtWidgets.QHBoxLayout(compose)
         self.entry = QtWidgets.QLineEdit()
-        self.entry.setPlaceholderText("진행 상황을 묻거나 탐색 방향을 알려 주세요")
+        self.entry.setPlaceholderText("실행 · 정지 · 상태 · 가방 정리")
         self.entry.setMaxLength(600)
-        self.entry.setAccessibleName("Gemini에게 메시지 보내기")
+        self.entry.setAccessibleName("로컬 명령 입력")
         self.entry.returnPressed.connect(lambda: self.send(self.entry.text()))
         row.addWidget(self.entry, 1)
         submit = QtWidgets.QPushButton("보내기 ↑")
         submit.clicked.connect(lambda: self.send(self.entry.text()))
         row.addWidget(submit)
         layout.addWidget(compose)
-        footer = QtWidgets.QLabel("실행 중 게임 화면과 대화를 Gemini에 전송합니다. API 사용료가 발생할 수 있습니다.   Esc  긴급 정지")
+        footer = QtWidgets.QLabel("게임 화면은 이 PC에서만 분석합니다.   Esc  긴급 정지")
         footer.setStyleSheet("color:#93abc4; font-size:11px")
         footer.setWordWrap(True)
         layout.addWidget(footer)
-        self.say("진행 도우미", "로컬 도구가 사냥과 퀘스트를 진행하고, Gemini가 아이템을 줍고 정리합니다.\n패시브는 여기서 선택하면 Gemini가 안전한 곳에서 적용합니다.")
-        for row in gear_advice.pending(self.root):
-            self.show_gear(row)
+        self.say("진행 도우미", "사냥·전투·회피·길찾기와 가방 정리를 이 PC에서 처리합니다.\n장착품과 판독되지 않은 물품은 판매하지 않습니다.")
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(450)
@@ -292,37 +297,20 @@ class PlayChat(QtWidgets.QWidget):
         if not pix.save(str(path)):
             self.say("진행 도우미","옵션 이미지 저장 실패\n"+"\n".join(lines))
         source="실착 확인" if current.get("checked") else "등록 장비 · 실착 미확인"
-        self.say("Gemini",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n{source} {current.get("name")}\n{row["reason"]}')
+        self.say("로컬",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n{source} {current.get("name")}\n{row["reason"]}')
         url=QtCore.QUrl.fromLocalFile(str(path))
         self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource,url,pix)
         self.log.append(f'<img width="320" src="{escape(url.toString())}"><br>거래소 옵션 카드 · 조회 당시 매물<br>'
                         f'<a href="gear:{escape(key)}" style="color:#7ddcff">확인 · 이 추천 반복 종료</a>')
-        if row["slot"]=="boots" and current.get("name"):
-            self.log.append(f'<a href="boot:{escape(key)}" style="color:#ffda83">장화 구매 및 장착 · {escape(str(item["exalted"]))}엑잘</a>')
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def confirm_gear(self,url):
-        if url.scheme()=="boot":
-            row=next((r for r in gear_advice.pending(self.root) if r["id"]==url.path() and r["slot"]=="boots"),None)
-            if not row or not self.session or not self.session.live.connected:
-                self.say("진행 도우미","Gemini 연결과 추천 상태를 확인하세요.")
-                return
-            item=row["offer"]
-            previous=row["current"]["name"].split(" / ")[0]
-            price=item["exalted"]
-            body=f"{item['name']} · {price}엑잘\n{previous} 교체 및 개인 보관함 보관\n게임 거래 수수료가 적용될 수 있습니다."
-            answer=QtWidgets.QMessageBox.question(self,"장화 구매 및 교체",body,
-                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.No)
-            if answer==QtWidgets.QMessageBox.StandardButton.Yes:
-                self.send(f"장화 구매 장착 | {item['name']} | {price} | {previous}")
-            return
         if url.scheme()=="gear" and gear_advice.ack(self.root,url.path()):
             self.say("진행 도우미","이 추천을 확인했습니다. 다음 보고에서 제외합니다. 구매는 진행하지 않습니다.")
 
     def ask(self, data):
         self.request, prompt, items = data
-        self.question.setText("Gemini  ·  승인 요청" if items == ["승인"] else "Gemini  ·  선택 요청")
+        self.question.setText("로컬  ·  승인 요청" if items == ["승인"] else "로컬  ·  선택 요청")
         self.options.clear()
         self.options.addItems(items)
         simple = items == ["승인"]
@@ -332,7 +320,7 @@ class PlayChat(QtWidgets.QWidget):
         self.accept.setEnabled(simple)
         self.card.show()
         self.decisionPending.emit(True)
-        self.say("Gemini", prompt)
+        self.say("로컬", prompt)
         self.entry.setEnabled(False)
 
     def answer(self, yes):
@@ -356,10 +344,6 @@ class PlayChat(QtWidgets.QWidget):
 
     def start_session(self, *, resuming=False):
         if self.session and self.session.is_alive():
-            return
-        if not api_key():
-            (self.root / "resume_play.flag").unlink(missing_ok=True)
-            self.say("진행 도우미", "대시보드의 Gemini API 키를 먼저 저장하세요.")
             return
         from play_runtime.controller import Session
         self.session = Session(self.events, resuming=resuming)
@@ -391,7 +375,7 @@ class PlayChat(QtWidgets.QWidget):
         elif self.session and self.session.live.connected:
             self.session.live.messages.put((None, message))
         else:
-            self.say("진행 도우미", "Gemini 연결 후 질문을 보내 주세요. ‘상태’로 현재 진행 상황을 확인할 수 있습니다.")
+            self.say("진행 도우미", "실행 후 명령을 입력하세요. ‘상태’로 현재 진행 상황을 확인할 수 있습니다.")
         self.refresh()
 
     def refresh(self):
@@ -411,16 +395,20 @@ class PlayChat(QtWidgets.QWidget):
                 self.entry.setEnabled(True)
                 self.say("진행 도우미", "연결이 바뀌어 이전 선택 요청을 취소했습니다.")
             else:
-                self.say("Gemini" if kind == "reply" else "진행 도우미", data)
+                self.say("로컬" if kind == "reply" else "진행 도우미", data)
         state = snapshot(self.root)
         active = bool(self.session and self.session.is_alive())
+        self.equip_paid.setVisible(read(self.root/"boot_order.json").get("stage")=="buy_sent")
+        self.equip_paid.setEnabled(bool(active and self.session.live.connected))
         self.start_button.setEnabled(not active)
         self.stop_button.setEnabled(active or state["online"])
-        self.status.setText("●  연결됨" if state["online"] else "◌  연결 중" if active else "○  대기")
+        self.status.setText("●  로컬 실행 중" if state["online"] else "◌  준비 중" if active else "○  대기")
         if active and state.get("lastAction") == "GAME_NOT_FOREGROUND":
             self.status.setText("○  게임 창 대기")
         mode = {"MOVE": "탐색", "COMBAT": "전투", "EVADE": "회피", "DEATH_DIAGNOSED": "부활 대기",
                 "UI_OPEN_SAFE_PAUSE": "창 닫기 대기", "LOADING_SAFE_PAUSE": "게임 화면 대기"}.get(state.get("mode"), "준비 중")
+        if active and self.session.live.computer.manual:
+            mode="보호 정지"
         if not active and not state["online"]:
             mode = "대기"
         zone = state.get("currentZone") or "게임 창 대기"

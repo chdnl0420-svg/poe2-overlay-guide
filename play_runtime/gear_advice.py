@@ -1,4 +1,4 @@
-"""Gemini chooses the slot, search criteria, timing and individual listing."""
+"""Saved gear comparison data and local attribute checks."""
 import json
 import re
 import threading
