@@ -222,6 +222,7 @@ class GameComputer:
         self.candidate=None
         self.reviewed=set()
         self.read_errors=0
+        self.portal_retry_at=0.
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
         self.cleanup_authorized=False
@@ -527,7 +528,7 @@ class GameComputer:
                 cells=bag_mask(self.gear_reference)
                 room=bag_fits(cells,2,4) if cells is not None else None
                 result["roomForLargeItem"]=room
-                blocked=room is False or (category in ("rare","unique") and result["labelGone"] is False and change["newCells"]==0)
+                blocked=category in ("rare","unique") and (room is False or (result["labelGone"] is False and change["newCells"]==0))
                 if category=="gem" and result.get("newItemObserved"):
                     from .gem_upgrade import new_cell
                     point=new_cell(self.pick_baseline,self.gear_reference)
@@ -854,6 +855,8 @@ class GameComputer:
         return {"ok":True,"verifiedSummary":summary}
 
     def begin_storage(self,needs_equipment_space=False):
+        if not self.requested_stash and time.monotonic()<self.portal_retry_at:
+            return
         cells = bag_mask(self.gear_reference)
         self.space_needed=(2,4) if needs_equipment_space else (1,1)
         if cells is None or (not self.requested_stash and bag_fits(cells,*self.space_needed)):
@@ -1262,6 +1265,8 @@ class GameComputer:
             self.cleanup_authorized=False
             self.cleanup_checked=False
             self.check_bag_after=now+90
+            if portal_timeout:
+                self.portal_retry_at=self.check_bag_after
             self.failures=0
             log_event("session","bag_check_deferred",reason="portal_unavailable" if portal_timeout else "no_confirmed_inspection")
             return None

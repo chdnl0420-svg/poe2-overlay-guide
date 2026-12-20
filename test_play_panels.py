@@ -1381,7 +1381,7 @@ def test_loot_receipt_distinguishes_missing_gear_and_schedules_early_cleanup(tmp
         result=app.pick("a",category,1)
         assert result["pickupStatus"]==expected
         assert result["roomForLargeItem"] is False
-        app.begin_storage.assert_called_with(needs_equipment_space=True)
+        app.begin_storage.assert_called_with(needs_equipment_space=category in ("rare","unique"))
     assert app.save_pickup.call_count==4
 
 def test_gemini_field_bag_review_requires_matching_hold_and_verified_close(tmp_path,monkeypatch):
@@ -1411,3 +1411,18 @@ def test_gemini_field_bag_review_requires_matching_hold_and_verified_close(tmp_p
     assert not app.finish_bag_review(True)["ok"] and flag.exists()
     app.capture=Mock(side_effect=[({},frame),({},field)])
     assert app.finish_bag_review(True)["ok"] and not flag.exists() and not app.manual
+
+def test_portal_backoff_applies_to_loot_trigger_too(tmp_path,monkeypatch):
+    from unittest.mock import Mock
+    app=computer.GameComputer(tmp_path,threading.Event())
+    app.gear_reference=np.full((576,960,3),100,np.uint8)
+    app.portal_retry_at=150
+    monkeypatch.setattr(computer.time,"monotonic",lambda:120)
+    monkeypatch.setattr(computer,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(computer,"read_latest_zone_from_log",lambda _: "field")
+    monkeypatch.setattr(computer,"log_event",Mock())
+    app.begin_storage(True)
+    assert app.storage is None
+    monkeypatch.setattr(computer.time,"monotonic",lambda:151)
+    app.begin_storage(True)
+    assert app.storage=="town_portal"
