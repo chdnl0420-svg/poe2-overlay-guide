@@ -271,12 +271,25 @@ class Purchase:
                 return None
         if self.stage=="waypoint" and trade_zone():
             self.mark("market")
+        if self.stage=="results":
+            if now>self.results_deadline:
+                self.halt(app,"거래소 결과 화면 확인 시간 초과")
+                return []
+            if now<self.next_prompt or not app.ready():
+                return []
+            self.next_prompt=now+.5
+            _,frame=app.capture()
+            if frame is None or not market_visible(frame) or not travel_buttons(frame):
+                return []
+            self.mark("search")
+            log_event("session","market_results_ready")
         if self.stage=="seller_wait":
-            if not in_hideout():
+            _,current=app.capture()
+            if not in_hideout() or current is None or market_visible(current):
                 if time.time()-self.departure>25:
                     self.halt(app,"판매자 지역 진입이 확인되지 않았습니다.")
                 return []
-            if not self.resume_seller(app.capture()[1]):
+            if not self.resume_seller(current):
                 self.mark("seller")
         if self.stage=="make_space":
             if app.storage!="purchase":
@@ -338,7 +351,7 @@ class Purchase:
             app.block_storage("장화 거래 확인 필요 · "+reason)
         else:
             if app.storage=="purchase":
-                if self.stage in ("search","seller_wait") and app.ready():
+                if self.stage in ("search","results","seller_wait") and app.ready():
                     shot,frame=app.capture()
                     if market_visible(frame):
                         guarded_click(app,shot,frame,market_control("close",None),market_visible,stable=False)
@@ -354,6 +367,8 @@ class Purchase:
         if action=="cancel":
             self.halt(app,"장화 주문 중단")
             return {"ok":True}
+        if self.stage in ("results","seller_wait"):
+            return {"ok":True,"state":"waiting","instruction":"앱이 실제 화면을 확인 중입니다. 도구 요청을 멈추고 다음 안내를 기다리세요."}
         if self.stage=="town" and self.owns_portal and app.storage in ("town_portal","enter_portal"):
             return {"ok":True,"state":"waiting_for_town","instruction":"포털 이동 중입니다. 다음 화면 안내를 기다리세요."}
         if self.stage=="waypoint":
@@ -492,7 +507,10 @@ class Purchase:
                 return {"ok":False,"reason":"market_changed"}
             if action=="submit":
                 self.submitted=True
-                app.stop.wait(1.5)
+                self.results_deadline=time.monotonic()+40
+                self.mark("results")
+                self.next_prompt=time.monotonic()+1.5
+                return {"ok":True,"state":"waiting","instruction":"검색이 시작됐습니다. 앱이 실제 결과를 확인할 때까지 도구 호출 없이 기다리세요."}
             if action=="type":
                 if not app.ready() or not bot.game_window_matches(shot):
                     return {"ok":False}

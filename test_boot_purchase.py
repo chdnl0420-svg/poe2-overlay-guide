@@ -407,3 +407,28 @@ def test_guild_suffix_cannot_become_private_when_background_is_bright(monkeypatc
     assert panels.stash_marker(f)==(364,249)
     f[298:310,482:512]=cv2.cvtColor(label,cv2.COLOR_GRAY2BGR)
     assert panels.stash_marker(f) is None
+
+
+def test_search_waits_for_rows_without_repeating_submission(monkeypatch,tmp_path):
+    from unittest.mock import Mock
+    import time
+    app=Mock(manual=False,storage="purchase")
+    app.stop.is_set.return_value=False
+    app.ready.return_value=True
+    frame=np.zeros((576,960,3),np.uint8)
+    app.capture.return_value=({},frame)
+    p=order.Purchase(tmp_path)
+    p.token="token"
+    p.item=sample()
+    p.previous="old"
+    p.expires=time.time()+600
+    p.typed=p.submitted=True
+    p.results_deadline=time.monotonic()+30
+    p.mark("results")
+    monkeypatch.setattr(order,"market_visible",lambda f:True)
+    monkeypatch.setattr(order,"travel_buttons",Mock(side_effect=[[],[156]]))
+    assert p.prompt(app,time.monotonic())==[]
+    assert p.stage=="results"
+    assert p.step(app,p.token,"travel")["state"]=="waiting"
+    assert p.prompt(app,time.monotonic()+1)
+    assert p.stage=="search" and p.search_action()=="travel"
