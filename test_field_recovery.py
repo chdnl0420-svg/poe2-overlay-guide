@@ -361,3 +361,107 @@ def test_send_local_task_allows_gold_goal_and_blocks_stop(tmp_path):
     chat.send.assert_called_once_with("골드 목표 10500")
     assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"골드 목표 10500 삭제"})
     assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"정지"})
+
+
+def _setup_move_input(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from unittest.mock import Mock
+    for key in ("STOP_FLAG","PAUSE_FLAG","STREAM_STATUS_FILE","DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot,key,tmp_path/key)
+    shot=dict(ok=True,imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+    frame=np.full((576,960,3),90,np.uint8)
+    zero=np.zeros((576,960),np.uint8)
+    monkeypatch.setattr(bot,"game_window_matches",lambda *a:True)
+    monkeypatch.setattr(bot,"load_tools_state",lambda:dict(auto_move=True))
+    monkeypatch.setattr(bot,"check_all_modules_ready",lambda *a:(True,""))
+    monkeypatch.setattr(bot,"capture_game_frame",lambda **kw:(shot,frame,frame,None))
+    monkeypatch.setattr(bot,"_zones_for_frame",lambda *a:SimpleNamespace(
+        forbidden=zero,transit_blocked=zero,waypoint_mask=None,waypoints=[]))
+    monkeypatch.setattr(bot,"ground_label_at",lambda *a:False)
+    monkeypatch.setattr(bot,"detect_attack_cues",lambda *a:[])
+    monkeypatch.setattr(bot,"predict_attacks",lambda *a:None)
+    monkeypatch.setattr(bot,"extract_tab_fog_bgr",lambda roi,w:np.zeros(roi.shape[:2],np.uint8))
+    monkeypatch.setattr(bot,"smooth_click",lambda fn,x,y,**kw:fn("click",dict(x=x,y=y,button="left",holdMs=30)))
+    monkeypatch.setattr(bot,"call_worker",Mock(return_value=dict(ok=True)))
+    monkeypatch.setattr(bot,"log_event",Mock())
+    goal={"currentZone":"모래에 휩쓸린 습지"}
+    quest=Mock(step=lambda f:{"currentZone":"모래에 휩쓸린 습지","zoneChanged":False})
+    analysis=SimpleNamespace(danger=None,patterns=[],navigation={"originImg":(480,288),"centeredTab":True,"mapScale":0.25})
+    return shot,frame,goal,quest,analysis
+
+
+def test_send_frame_input_move_clears_origin_marker_radius_only(tmp_path,monkeypatch):
+    import numpy as np,time
+    shot,frame,goal,quest,analysis=_setup_move_input(tmp_path,monkeypatch)
+    wall_offset={"px":6}
+    def fake_walls(roi,rx0,ry0,w,h):
+        mask=np.zeros(roi.shape[:2],np.uint8)
+        mask[288-ry0,480+wall_offset["px"]-rx0]=255
+        return mask,1
+    monkeypatch.setattr(bot,"extract_tab_minimap_walls_bgr",fake_walls)
+    ts=time.time()
+    bot.write_json_safe(bot.DEBUG_BOXES_FILE,dict(ts=ts,mode="MOVE",boxes=[]))
+    ok_reply=bot.send_frame_input(shot,frame,(600,288),"move",None,ts,goal,quest,analysis)
+    assert ok_reply.get("ok") is True and ok_reply.get("error")!="PATH_BLOCKED"
+    wall_offset["px"]=14
+    blocked_reply=bot.send_frame_input(shot,frame,(600,288),"move",None,ts,goal,quest,analysis)
+    assert blocked_reply=={"ok":False,"error":"PATH_BLOCKED","observedOrigin":(480,288)}
+
+
+def test_send_frame_input_move_stale_frame_window_and_ts_match(tmp_path,monkeypatch):
+    import numpy as np
+    shot,frame,goal,quest,analysis=_setup_move_input(tmp_path,monkeypatch)
+    monkeypatch.setattr(bot,"extract_tab_minimap_walls_bgr",lambda roi,*a:(np.zeros(roi.shape[:2],np.uint8),0))
+    now={"t":1000.0}
+    monkeypatch.setattr(bot.time,"time",lambda:now["t"])
+    publish_ts=998.8
+    bot.write_json_safe(bot.DEBUG_BOXES_FILE,dict(ts=publish_ts,mode="MOVE",boxes=[]))
+    res=bot.send_frame_input(shot,frame,(600,288),"move",None,publish_ts,goal,quest,analysis)
+    assert res.get("ok") is True
+    bot.write_json_safe(bot.DEBUG_BOXES_FILE,dict(ts=publish_ts-0.1,mode="MOVE",boxes=[]))
+    assert bot.send_frame_input(shot,frame,(600,288),"move",None,publish_ts,goal,quest,analysis)=={"ok":False,"error":"STALE_FRAME"}
+    bot.write_json_safe(bot.DEBUG_BOXES_FILE,dict(ts=publish_ts,mode="MOVE",boxes=[]))
+    now["t"]=publish_ts+1.8
+    assert bot.send_frame_input(shot,frame,(600,288),"move",None,publish_ts,goal,quest,analysis)=={"ok":False,"error":"STALE_FRAME"}
+
+
+def test_record_block_uses_latest_timestamp_and_revisiting_stuck_escapes_atlas_path():
+    import numpy as np,time
+    from types import SimpleNamespace
+    v=bot.ReflexVision()
+    try:
+        old_now=time.time()-2.5
+        v.record_block(old_now,2)
+        assert v.blocked_until[2]>=time.time()+9.0
+        v.record_block(old_now+0.8,2)
+        v.record_block(old_now+1.6,2)
+        assert v.stuck_count==3
+        assert v.blocked_until[1]>=time.time()+1.5
+        assert v.blocked_until[3]>=time.time()+1.5
+        # Stuck >= 4 with revisiting and blocked atlasPath escapes via detour and records obstruction
+        v.stuck_count=4
+        v.atlas.position=(100,100)
+        v.atlas_next=999.0
+        mask=np.zeros((576,960),np.uint8)
+        info=dict(usedTabRidge=True,roiRect=(0,0,960,576),wallMaskRoi=mask,wallGrid=mask,movementGrid=mask)
+        nav=dict(originImg=(480,288),moveImg=None,goalKind="corridor",zone="모래에 휩쓸린 습지",
+                 atlasPath=[(480,288),(490,288),(500,288),(510,288),(520,288)],
+                 destinationActive=True,revisiting=True,renderInfo=info)
+        zones=SimpleNamespace(forbidden=mask,waypoint_mask=mask,transit_blocked=mask)
+        analysis=SimpleNamespace(navigation=nav,hsv=np.full((576,960,3),120,np.uint8),
+                                 zones=zones,hazards=[],patterns=[],boxes=[])
+        now=time.time()
+        v.blocked_until[2]=now+10
+        v.direction=2
+        escaped=v.explore_point(analysis,now)
+        assert escaped is not None
+        assert "atlasGuidance" not in nav
+        assert v.atlas_next==0.0
+        assert len(v.atlas.blocks)>=1
+        # Unblocked atlasPath with destinationActive & revisiting still stays on route
+        v.blocked_until.clear()
+        kept=v.explore_point(analysis,now)
+        assert kept is not None and nav.get("atlasGuidance") is True and kept[0]>480
+    finally:
+        v.close()

@@ -1885,7 +1885,7 @@ def choose_bfs_frontier_direction_from_map_bgr(
     recovered = cv2.subtract(walls, observed)
     if centered or center == (round(w*.5), round(h*.47)):
         walls = walls.copy()
-        cv2.circle(walls, (center[0]-x0, center[1]-y0), 4, 0, -1)
+        cv2.circle(walls, (center[0]-x0, center[1]-y0), max(8, round(h * 0.015)), 0, -1)
     sx, sy = grid(*center)
     tab = pool(walls)
     blocked = tab | pool(zones.transit_blocked[crop])
@@ -3517,7 +3517,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             centered=analysis.navigation.get("centeredTab") and (w,h)==(960,576)
             origin = (480,288) if centered else _tab_origin(hsv, walls, (x0, y0))
             if centered or origin == (round(w*.5), round(h*.47)):
-                cv2.circle(walls, (origin[0]-x0, origin[1]-y0), 4, 0, -1)
+                cv2.circle(walls, (origin[0]-x0, origin[1]-y0), max(8, round(h * 0.015)), 0, -1)
             step = _map_step(analysis.navigation, origin, aim)
             rejection=path_rejection(center,origin,step,aim,walls,(x0,y0),zones.transit_blocked)
             if rejection:
@@ -3531,7 +3531,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if is_town_or_ui_safe_pause(stream) or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
             return {"ok": False, "pause": "PAUSED_FOR_SUPERVISOR"}
         payload = read_json_safe(DEBUG_BOXES_FILE) or {}
-        if payload.get("ts") != ts or time.time()-ts > 1.0:
+        max_age = 1.5 if action == "move" else 1.0
+        if payload.get("ts") != ts or time.time() - ts > max_age:
             return {"ok": False, "error": "STALE_FRAME"}
         if analysis.danger is not None:
             plan = payload.get("bossPattern") or {}
@@ -3774,9 +3775,10 @@ class ReflexVision:
         self.next_block = now + 0.75
         self.stuck_count += 1
         if direction is not None:
+            stamp = max(now, time.time())
             if self.stuck_count >= 3:
-                block_stuck_direction(self.blocked_until, direction, now, 2, 3)
-            self.blocked_until[direction] = max(now+6, self.blocked_until.get(direction, 0))
+                block_stuck_direction(self.blocked_until, direction, stamp, 2, 3)
+            self.blocked_until[direction] = max(stamp + 10, self.blocked_until.get(direction, 0))
 
     def remember_route(self, hsv, direction, now):
         h, w = hsv.shape[:2]
@@ -3803,50 +3805,65 @@ class ReflexVision:
         if nav.get("destinationActive") and not route:
             nav["routeBlocked"]=True
             return None
+        bypassed = False
         if route and (nav.get("destinationActive") or not nav.get("frontierImg") or nav.get("revisiting")):
             cx,cy=nav["originImg"]
             x,y=route[min(4,len(route)-1)]
-            nav["atlasGuidance"]=True
-            if not analysis.hazards and not analysis.boxes:
-                scale=.08
-                radius=analysis.hsv.shape[0]*.43
-                ahead=[]
-                for px,py in route[1:]:
-                    distance=math.hypot(px-cx,py-cy)
-                    if distance<scale*radius*.4:
-                        continue
-                    factor=min(1/scale,radius/distance)
-                    aim=round(cx+(px-cx)*factor),round(cy+(py-cy)*factor)
-                    direction=_nearest_explore_dir_idx(px-cx,py-cy)
-                    if self.blocked_until.get(direction,0)<=now and safe_move_point(analysis,aim):
-                        ahead.append(aim)
-                    if distance>=scale*radius:
-                        break
-                if ahead:
-                    nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
-                    return ahead[-1]
-            if nav.get("temporaryBarrier"):
-                nav["routeBlocked"]=True
-                return None
-            step=self.detour(analysis,now,heading=_nearest_explore_dir_idx(x-cx,y-cy))
-            if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
-                nav.update(pathImg=route,goalImg=route[-1])
-                return step
-            nav.pop("atlasGuidance",None)
-            if nav.get("destinationActive"):
-                nav["routeBlocked"]=True
-                if now>=self.next_block and not analysis.hazards and not analysis.boxes:
-                    self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now)
-                    self.atlas_next=0.
-                    self.record_block(now,None)
-                return None
+            route_dir = _nearest_explore_dir_idx(x-cx, y-cy)
+            if self.stuck_count >= 4 and nav.get("revisiting") and self.blocked_until.get(route_dir, 0) > now:
+                bypassed = True
+                if self.atlas.position is not None:
+                    self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
+                self.atlas_next = 0.
+            else:
+                nav["atlasGuidance"]=True
+                if not analysis.hazards and not analysis.boxes:
+                    scale=.08
+                    radius=analysis.hsv.shape[0]*.43
+                    ahead=[]
+                    for px,py in route[1:]:
+                        distance=math.hypot(px-cx,py-cy)
+                        if distance<scale*radius*.4:
+                            continue
+                        factor=min(1/scale,radius/distance)
+                        aim=round(cx+(px-cx)*factor),round(cy+(py-cy)*factor)
+                        direction=_nearest_explore_dir_idx(px-cx,py-cy)
+                        if self.blocked_until.get(direction,0)<=now and safe_move_point(analysis,aim):
+                            ahead.append(aim)
+                        if distance>=scale*radius:
+                            break
+                    if ahead:
+                        nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
+                        return ahead[-1]
+                if nav.get("temporaryBarrier"):
+                    nav["routeBlocked"]=True
+                    return None
+                step=self.detour(analysis,now,heading=route_dir)
+                if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
+                    nav.update(pathImg=route,goalImg=route[-1])
+                    return step
+                nav.pop("atlasGuidance",None)
+                if nav.get("destinationActive"):
+                    if self.stuck_count >= 4 and nav.get("revisiting"):
+                        bypassed = True
+                        if self.atlas.position is not None:
+                            self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
+                        self.atlas_next = 0.
+                    else:
+                        nav["routeBlocked"]=True
+                        if now>=self.next_block and not analysis.hazards and not analysis.boxes:
+                            if self.atlas.position is not None:
+                                self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now)
+                            self.atlas_next=0.
+                            self.record_block(now,None)
+                        return None
         if nav.get("zone")=="모래에 휩쓸린 습지":
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
             side=None if nav.get("revisiting") else marsh_gate_step(analysis,self.blocked_until,now)
             if side:
                 return side
-        if self.frontier and not self.confirmed:
+        if not bypassed and self.frontier and not self.confirmed:
             return None
         cx, cy = nav["originImg"]
         markers = getattr(analysis.zones,"waypoint_mask",None)
@@ -3876,7 +3893,7 @@ class ReflexVision:
             for step in (ahead,point):
                 if step and (step[0]-cx)*(guide[0]-cx)+(step[1]-cy)*(guide[1]-cy)>0:
                     return step
-            return None
+            return self.detour(analysis, now) if bypassed else None
         if not target and nav.get("zone")=="모래에 휩쓸린 습지" and nav.get("mapScale")==.125:
             heading=self.direction if self.travel_direction is None else self.travel_direction
             seen=[]
@@ -3900,6 +3917,8 @@ class ReflexVision:
                 ahead = self.detour(analysis, now, heading=self.travel_direction)
                 if ahead:
                     return ahead
+        if bypassed and (point is None or self.blocked_until.get(_nearest_explore_dir_idx(point[0]-cx, point[1]-cy), 0) > now or not safe_move_point(analysis, point)):
+            return self.detour(analysis, now)
         if point is None:
             return None
         distance = math.dist((cx, cy), point)
@@ -4721,11 +4740,12 @@ def main(*, manual_navigation=False) -> None:
             stats.update(mode=mode, detectedMonsters=len(boxes), targetSource=box["kind"] if box else "none",
                          bossPattern=pattern_debug, stuckCount=vision.stuck_count,
                          lastAction="evade_hold" if danger else "tracking" if box else "move_hold")
+            publish_ts = time.time()
             published = write_debug_boxes(
                 screen_boxes, screen_aim, mode, len(boxes),
                 hazards=[img_hazard_to_screen_box(hz, shot) for hz in perception.hazards],
                 my_attacks=[img_rect_to_screen_rect(r, shot) for r in perception.effects],
-                nav_debug=nav_debug, zone=zone, goal_text=goal_text, ts=now, stuck_count=vision.stuck_count,
+                nav_debug=nav_debug, zone=zone, goal_text=goal_text, ts=publish_ts, stuck_count=vision.stuck_count,
                 boss_pattern=pattern_debug,
                 game_frame={key: shot[key] for key in ("path", "imageWidth", "imageHeight", "cropX", "cropY", "cropWidth", "cropHeight")},
             )
@@ -4764,7 +4784,7 @@ def main(*, manual_navigation=False) -> None:
                 skill_key = skills.travel(now)
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
-            reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key,volley)
+            reply = send_frame_input(shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key,volley)
             if reply.get("correctedAim"):
                 point=reply["correctedAim"]
                 box=reply["correctedBox"]

@@ -1378,3 +1378,167 @@ def test_portal_backoff_applies_to_loot_trigger_too(tmp_path,monkeypatch):
     monkeypatch.setattr(computer.time,"monotonic",lambda:151)
     app.begin_storage(True)
     assert app.storage=="town_portal"
+
+
+def test_passive_tooltip_matches_korean_stat_with_ocr_allocate_and_rejects_similar(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels, poe2_quest_goal_matcher as goal
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = Mock()
+    monkeypatch.setattr(goal, "PersistentWinRtOcr", lambda lang: reader)
+
+    reader.recognize_bgr.return_value = [
+        {"text": "동결 축적 15% 증가"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert panels.passive_tooltip(f, 400, 260, "동결 축적")
+    assert panels.passive_tooltip(f, 400, 260, "동결축적")
+    assert panels.passive_tooltip(f, 20, 60, "동결 축적")
+
+    reader.recognize_bgr.return_value = [{"text": "동결 축적 15% 증가"}]
+    assert not panels.passive_tooltip(f, 400, 260, "동결 축적")
+
+    reader.recognize_bgr.return_value = [
+        {"text": "원소 피해 및 감전 확률"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert not panels.passive_tooltip(f, 400, 260, "원소 피해")
+    assert panels.passive_tooltip(f, 400, 260, "원소 피해 및 감전 확률")
+
+
+def test_live_local_passive_end_to_end_camp_zero_points_and_not_found(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import panels, poe2_quest_goal_matcher as goal
+
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    app = client.computer
+    frame = np.zeros((576, 960, 3), np.uint8)
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    source = base64.b64encode(cv2.imencode(".jpg", frame)[1]).decode()
+
+    agent = {"mode": "MOVE", "detectedMonsters": 0, "bossPattern": False, "lastHpRatio": 0.95, "currentZone": "모래에 휩쓸린 습지"}
+    monkeypatch.setattr(computer, "read", lambda p: agent)
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda p: "모래에 휩쓸린 습지")
+    monkeypatch.setattr(computer, "marsh_camp", lambda f, z: True)
+    monkeypatch.setattr(computer, "close_point", lambda f, x, y: (x, y) == (612, 32))
+    monkeypatch.setattr(computer, "log_event", Mock())
+    monkeypatch.setattr(live, "log_event", computer.log_event)
+
+    app.ready = lambda: True
+    app.safe_field = lambda f: True
+    app.capture = lambda: (shot, frame)
+
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda s: True)
+    monkeypatch.setattr(computer.bot, "smooth_move_cursor", lambda fn, x, y, **kw: (x, y))
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda fn, x, y, **kw: fn("click", {"x": x, "y": y}))
+
+    visible = set()
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState(set(visible)))
+
+    points_state = {"val": 2}
+    apply_pt_state = {"val": None}
+    reader = Mock()
+    monkeypatch.setattr(goal, "PersistentWinRtOcr", lambda lang: reader)
+    monkeypatch.setattr(panels, "passive_points", lambda f: points_state["val"])
+    monkeypatch.setattr(computer, "passive_points", lambda f: points_state["val"])
+    monkeypatch.setattr(panels, "passive_apply_point", lambda f: apply_pt_state["val"])
+    monkeypatch.setattr(computer, "passive_apply_point", lambda f: apply_pt_state["val"])
+    monkeypatch.setattr(panels, "passive_tooltip", lambda f, x, y, n: n == "동결 축적" and (x, y) == (400, 260))
+    monkeypatch.setattr(computer, "passive_tooltip", lambda f, x, y, n: n == "동결 축적" and (x, y) == (400, 260))
+
+    # Fixed transform projecting node (-10954.12, -597.77) to (400, 260)
+    fake_tf = SimpleNamespace(tree_to_img=lambda rx, ry: (400.0, 260.0) if abs(rx - (-10954.12)) < 1.0 else (10.0, 10.0))
+    client.passive_tracker = SimpleNamespace(
+        estimate_transform=lambda f: fake_tf,
+        build_node_response_map=lambda f: np.zeros((576, 960), np.float32),
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(live.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(computer.time, "monotonic", lambda: clock[0])
+
+    # Free/blocked commands must not set passive_choice
+    for bad in ("패시브 변경", "패시브 초기화", "패시브 환불"):
+        client.messages.put((None, bad))
+        client.tick(source)
+        assert app.passive_choice is None
+
+    # Valid command -> camp direct open (no portal)
+    client.messages.put((None, "패시브 동결 축적"))
+    client.tick(source)
+    assert app.passive_choice == "동결 축적"
+    assert app.storage == "passive"
+    assert not app.passive_portaled
+    worker.assert_called_with("game_panel", {"panel": "passives"})
+
+    # Panel opens -> hover candidate
+    visible.add("passive")
+    clock[0] += 1.0
+    client.tick(source)
+    assert app.hover[:2] == (400, 260)
+
+    # Hover verified -> select
+    clock[0] += 0.5
+    client.tick(source)
+    assert app.selected and app.points_before == 2
+
+    # Selected -> apply
+    apply_pt_state["val"] = (425, 500)
+    clock[0] += 0.6
+    client.tick(source)
+    assert app.applied
+
+    # Applied -> service_prompt verifies point decrement & apply button gone, then closes with (612, 32)
+    points_state["val"] = 1
+    apply_pt_state["val"] = None
+    # Verify service_prompt never triggers block_storage even when called >5 times while passive_open
+    for _ in range(7):
+        app.next_service = 0.0
+        app.service_prompt(frame, clock[0], "모래에 휩쓸린 습지")
+    assert not app.manual
+
+    clock[0] += 0.7
+    client.tick(source)
+    assert app.points_before is None
+    assert app.storage is None
+    assert not app.in_camp
+    assert not app.passive_choice
+    assert not app.manual and not (tmp_path / "panel_hold.flag").exists()
+    assert any(e.args[1] == "passive_verified" for e in computer.log_event.call_args_list)
+    assert ("click", {"x": 612, "y": 32}) in [(c.args[0], c.args[1]) for c in worker.call_args_list]
+
+    # Case: 0 points -> safe close without panel_hold
+    visible.clear()
+    app.passive_open = False
+    points_state["val"] = 0
+    clock[0] += 2.0
+    client.messages.put((None, "패시브 동결 축적"))
+    client.tick(source)
+    visible.add("passive")
+    clock[0] += 1.0
+    client.tick(source)
+    assert app.storage is None
+    assert not app.manual and not (tmp_path / "panel_hold.flag").exists()
+
+    # Case: node not found after 2 zoom_outs -> passive_not_found + safe close without panel_hold
+    visible.clear()
+    app.passive_open = False
+    points_state["val"] = 1
+    client.passive_tracker = False
+    monkeypatch.setattr("passive_vision.PassiveVisionTracker.detect_node_peaks", staticmethod(lambda r, max_peaks=45: np.zeros((0, 3))))
+    clock[0] += 2.0
+    client.messages.put((None, "패시브 없는노드"))
+    client.tick(source)
+    visible.add("passive")
+    for _ in range(4):
+        clock[0] += 1.0
+        client.tick(source)
+    assert client.passive_zooms == 0
+    assert app.storage is None
+    assert not app.manual and not (tmp_path / "panel_hold.flag").exists()
+    assert any(e.args[1] == "passive_not_found" for e in computer.log_event.call_args_list)

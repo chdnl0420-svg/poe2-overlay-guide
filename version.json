@@ -1,4 +1,4 @@
 {
-  "version": "1.1.132",
-  "release_notes": "상점 슬롯 복사 타임아웃(BAG_COPY_TIMEOUT) 해결을 위해 호버 이벤트·1회 재시도, 다중 칸 장비 판매 누락 방지, 워커 상태 응답 여유, send_local_task 골드 목표 설정을 추가했습니다."
+  "version": "1.1.133",
+  "release_notes": "순수 로컬 사용자 승인 패시브 배분(동결 축적 등 툴팁 OCR·트리 투영·안전 종료)과 습지 야영지 입구 PATH_BLOCKED/STALE_FRAME/atlasGuidance 정체 수정(원점 반경 통일, 발행 시각 기준 분리, 반복 막힘 탈출)을 반영했습니다."
 }

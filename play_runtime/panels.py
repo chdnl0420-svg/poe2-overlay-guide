@@ -1,3 +1,4 @@
+import re
 import cv2
 import numpy as np
 
@@ -327,11 +328,22 @@ def passive_points(frame):
 def passive_tooltip(frame,x,y,node):
     from .poe2_quest_goal_matcher import _label_features,normalize_ko_text
     roi=frame[max(50,y-205):min(470,y+205),max(6,x-180):min(950,x+180)]
+    if roi.size==0:
+        return False
     label=_label_features()["allocate"]
     gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
-    if cv2.minMaxLoc(cv2.matchTemplate(gray,label,cv2.TM_CCOEFF_NORMED))[1]<.78:
+    tpl_score=float(cv2.minMaxLoc(cv2.matchTemplate(gray,label,cv2.TM_CCOEFF_NORMED))[1]) if (roi.shape[0]>=label.shape[0] and roi.shape[1]>=label.shape[1]) else 0.0
+    lines=passive_text(roi)
+    if tpl_score<0.78 and not any("클릭하여할당" in normalize_ko_text(r["text"]) for r in lines):
         return False
-    return any(normalize_ko_text(line["text"])==normalize_ko_text(node) for line in passive_text(roi))
+    target=normalize_ko_text(node)
+    if not target:
+        return False
+    for r in lines:
+        norm=normalize_ko_text(r["text"])
+        if norm==target or re.sub(r"\d+(?:증가|감소|추가|감폭|증폭)?$","",norm)==target:
+            return True
+    return False
 
 
 def passive_apply_point(frame):

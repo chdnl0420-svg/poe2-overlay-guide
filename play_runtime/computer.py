@@ -194,7 +194,7 @@ class GameComputer:
         self.until = self.next_scan = self.review_until = 0.
         self.passive_open = self.selected = False
         self.passive_choice = self.points_before = None
-        self.passive_trip = self.applied = False
+        self.passive_trip = self.applied = self.passive_portaled = False
         self.hover = None
         self.gear_reference = self.pick_baseline = None
         self.bag_checked_at = time.monotonic()
@@ -831,9 +831,12 @@ class GameComputer:
             if ok and action=="apply":
                 self.applied=True
             if ok and action=="close":
+                need_return = self.passive_portaled and not town(self.origin)
                 self.passive_choice=self.points_before=None
-                self.passive_trip=self.applied=False
-                self.storage=None if town(self.origin) else "return"
+                self.passive_trip=self.applied=self.passive_portaled=False
+                self.storage="return" if need_return else None
+                if not need_return:
+                    self.in_camp=False
                 self.review_until=time.monotonic()+1.5
         if ok:
             self.failures=0
@@ -1535,11 +1538,12 @@ class GameComputer:
             self.service_cards.clear()
             self.failures=0
             log_event("session","deposit_deferred",reason="no_local_decision")
-        self.failures += 1
-        if self.failures>5:
-            reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
-            self.block_storage(reason)
-            return None
+        if not (self.storage == "passive" and self.passive_open):
+            self.failures += 1
+            if self.failures>5:
+                reason="패시브 트리와 적용 결과를 확인할 수 없습니다." if self.storage=="passive" else "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+                self.block_storage(reason)
+                return None
         if self.storage=="enter_portal" and (town(zone) or marsh_camp(frame,zone)):
             self.in_camp=marsh_camp(frame,zone)
             self.storage="passive" if self.passive_trip else "camp_approach" if self.in_camp else "identify"
@@ -1931,7 +1935,8 @@ class GameComputer:
                 self.origin=zone
                 self.passive_trip=True
                 self.in_camp=marsh_camp(frame,zone)
-                self.storage="passive" if self.in_camp or town(zone) else "town_portal"
+                self.passive_portaled = not (self.in_camp or town(zone))
+                self.storage="town_portal" if self.passive_portaled else "passive"
                 self.next_service=self.failures=0
         if self.storage:
             frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
@@ -2101,7 +2106,7 @@ class GameComputer:
             self.manual = self.inventory_opened = False
             self.cleanup_authorized=False
             self.passive_choice=self.points_before=None
-            self.passive_trip=self.applied=self.passive_open=self.selected=False
+            self.passive_trip=self.applied=self.passive_open=self.selected=self.passive_portaled=False
             self.closing_stash=None
             self.close_attempts=0
             self.storage = None
