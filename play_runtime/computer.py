@@ -243,6 +243,7 @@ class GameComputer:
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
         self.cleanup_authorized=False
+        self.in_combat=False
         self.deferred_service=None
         self.at_camp=False
         self.evidence_slot = 0
@@ -296,7 +297,7 @@ class GameComputer:
         if self.cards:
             self.image = frame.copy()
             self.until = now+15
-            self.next_scan = now+3
+            self.next_scan = now+0.8
         return self.cards.copy()
 
     def ready(self):
@@ -672,6 +673,7 @@ class GameComputer:
     def block_storage(self, reason):
         self.manual = True
         self.cleanup_authorized=False
+        self.in_combat=False
         (self.root/"panel_hold.flag").touch()
         self.storage = None
         self.inventory_opened = False
@@ -778,7 +780,16 @@ class GameComputer:
                 cells=bag_mask(self.gear_reference)
                 room=bag_fits(cells,2,4) if cells is not None else None
                 result["roomForLargeItem"]=room
-                blocked=category in ("rare","unique") and (room is False or (result["labelGone"] is False and change["newCells"]==0))
+                pickup_blocked=bool(
+                    result.get("clicked")
+                    and result.get("labelGone") is False
+                    and change["newCells"]==0
+                    and not result.get("stackChanges")
+                )
+                blocked=(
+                    (category in ("rare","unique") and room is False)
+                    or (category in ("rare","unique","currency","gem","jewel") and pickup_blocked)
+                )
                 if category=="gem" and result.get("newItemObserved"):
                     from .gem_upgrade import new_cell
                     point=new_cell(self.pick_baseline,self.gear_reference)
@@ -801,6 +812,8 @@ class GameComputer:
                         status="stack_changed"
                 result["pickupStatus"]=status
                 evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
+            if result.get("clicked"):
+                self.next_scan=now+0.8
             log_event("session", "computer_click", target=target_id, category=category, rect=box, evidence=evidence, **result)
             return result
         finally:
@@ -1281,13 +1294,16 @@ class GameComputer:
         self.keep_cells=None
         self.service_cards.clear()
         self.reset()
+        bag_full=not bag_fits(cells,*self.space_needed)
         if self.rare_sale_due:
             self.cleanup_authorized=True
             self.rare_sale_due=False
             log_event("session","rare_sale_trip",area=self.origin)
+        elif bag_full:
+            self.cleanup_authorized=True
         self.storage = "identify" if town(self.origin) else "town_portal"
         self.next_service = self.failures = 0
-        log_event("session","bag_full" if not bag_fits(cells,*self.space_needed) else "bag_service",area=self.origin,free=int((~cells).sum()),needed=self.space_needed)
+        log_event("session","bag_full" if bag_full else "bag_service",area=self.origin,free=int((~cells).sum()),needed=self.space_needed)
 
     def continue_cleanup(self):
         if (not self.cleanup_authorized or not self.storage or self.manual or self.passive_trip
@@ -2255,14 +2271,19 @@ class GameComputer:
                 if frame is not None and not self.close_unplanned_stash(shot,frame) and self.close_checkpoint(shot,frame):
                     log_event("session","checkpoint_map_closed")
             return None
+        if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters"):
+            self.in_combat=True
         if agent.get("mode") != "MOVE" or agent.get("detectedMonsters") or town(agent.get("currentZone")):
             self.reset()
             return None
+        if self.in_combat:
+            self.next_scan=0.
         if now < self.next_scan:
             return None
         frame = cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8), 1)
         if frame is None or not self.safe_field(frame):
             return None
+        self.in_combat=False
         cards = self.offer(frame, now)
         if not cards:
             return None

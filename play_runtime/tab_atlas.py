@@ -82,6 +82,8 @@ class TabAtlas:
         self.best=math.inf
         self.progress=0.
         self.avoid=[]
+        self.arrived_avoid=[]
+        self.heading=None
         self.failed_branches=[]
         self.failed_crossings=[]
         self.execution=None
@@ -152,6 +154,7 @@ class TabAtlas:
             self.position=pos
             x,y=pos[0]-ox,pos[1]-oy
             self.anchor=None
+            self.heading=None
             self.relocating=False
             self.set_destination(self.retry_point,now,"boss_return")
         elif self.position is None:
@@ -192,6 +195,7 @@ class TabAtlas:
             self.path=[]
             self.failed_branches=[((u+512,v+512),stamp) for (u,v),stamp in self.failed_branches]
             self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
+            self.arrived_avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.arrived_avoid]
             if self.goal:
                 self.goal=tuple(v+512 for v in self.goal)
             self.review=None
@@ -210,6 +214,18 @@ class TabAtlas:
         if self.anchor is None or math.dist(self.anchor,new)>36:
             self.anchor=new
             self.arrival=now
+        if self.position is not None:
+            step_dx,step_dy=new[0]-self.position[0],new[1]-self.position[1]
+            step_len=math.hypot(step_dx,step_dy)
+            if 2.0<=step_len<48.0:
+                ux,uy=step_dx/step_len,step_dy/step_len
+                if self.heading is None:
+                    self.heading=(ux,uy)
+                else:
+                    bx=self.heading[0]*.5+ux*.5
+                    by=self.heading[1]*.5+uy*.5
+                    bn=math.hypot(bx,by)
+                    self.heading=(bx/bn,by/bn) if bn>1e-6 else (ux,uy)
         self.revisiting=now-self.arrival>=12
         self.position=new
         self.frames+=1
@@ -275,7 +291,7 @@ class TabAtlas:
         if not self.path or not self.position:
             return False
         # The first BFS cell is adjacent to the origin on a four-pixel grid.
-        return math.dist(self.position,self.path[0])>8
+        return math.dist(self.position,self.path[0])>8 or len(self.path)<4
 
     def replan(self):
         self.path=[]
@@ -307,12 +323,15 @@ class TabAtlas:
         if reason=="objective_changed":
             self.failed_branches.clear()
             self.avoid.clear()
+            self.arrived_avoid.clear()
         elif previous and reason in ("unreachable","blocked_crossing"):
             self.failed_branches.append((previous,now))
         elif previous and reason=="arrived":
             self.failed_branches=[entry for entry in self.failed_branches if math.dist(previous,entry[0])>48]
-        if previous and reason in ("arrived","unreachable","blocked_crossing"):
+        if previous and reason in ("unreachable","blocked_crossing"):
             self.avoid.append((previous,now+45))
+        elif previous and reason=="arrived":
+            self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
         self.goal=goal
         self.assisted=assisted
@@ -453,9 +472,12 @@ class TabAtlas:
             unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
             fog_band=cv2.dilate(fog,np.ones((5,5),np.uint8))>10
             self.avoid=[entry for entry in self.avoid if entry[1]>now]
+            self.arrived_avoid=[entry for entry in self.arrived_avoid if entry[1]>now]
             avoid=np.zeros(free.shape,bool)
             for (ax,ay),_ in self.avoid:
                 avoid|=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2<=12**2
+            for (ax,ay),_ in self.arrived_avoid:
+                avoid|=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2<=2**2
             valid=frontier_candidates(reached,trail,clear,d,fog,avoid)
             nav_grid=free
             if terrain is not None and not (valid&fog_band).any():
@@ -501,8 +523,13 @@ class TabAtlas:
             if not valid.any():
                 return
             edge=cv2.dilate(fog,np.ones((9,9),np.uint8))>10
+            fog_density=cv2.blur((fog>10).astype(np.float32),(13,13))
+            heading_bonus=np.zeros(free.shape,dtype=np.float32)
+            if self.heading is not None:
+                hx,hy=self.heading
+                heading_bonus=(((xx-sx)*hx+(yy-sy)*hy)>0).astype(np.float32)*6.0
             cost=walking_distance(nav_grid,start,valid.astype(np.uint8))
-            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18-cost*.18
+            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18+fog_density*14.0+heading_bonus-cost*.18
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
             for (bx,by),stamp in self.failed_branches:

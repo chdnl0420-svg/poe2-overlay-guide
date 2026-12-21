@@ -1475,3 +1475,193 @@ def test_combat_timing_halved_and_continuous_orbit_kiting(monkeypatch):
     worker_calls.assert_called_once_with("ice_release", {})
 
 
+def test_continuous_fog_shrinking_atlas_inertia_seamless_arrival_and_fast_move(monkeypatch):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Tuning values updated for continuous non-stopping field movement
+    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.18
+    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.30
+    tuning_disk = json.loads((Path(bot.__file__).parent / "reflex_tuning.json").read_text(encoding="utf-8"))
+    assert tuning_disk["move_interval_min"] == 0.18
+    assert tuning_disk["move_interval_max"] == 0.30
+
+    # 2) TabAtlas heading inertia & fog density prefer pushing dense forward fog, and arrived re-plans in the same tick
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 320), np.uint8)
+    cv2.rectangle(walls, (15, 15), (305, 225), 255, 2)
+    fog = np.zeros_like(walls)
+    # Dense fog block to the East, tiny 1px speck to the West
+    cv2.rectangle(fog, (240, 80), (295, 160), 255, -1)
+    fog[120, 40] = 255
+
+    assert atlas.observe(walls, (140, 120), None, 1.0, fog=fog)
+    assert atlas.observe(walls, (152, 120), None, 1.2, fog=fog)
+    assert atlas.heading is not None and atlas.heading[0] > 0.9
+
+    # Give atlas a current goal right within arrival distance (< 16px) and verify single plan() transitions seamlessly
+    x, y = atlas.position
+    atlas.set_destination((x + 8, y), 1.3, "frontier")
+    atlas.plan(1.4, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[0] > x + 40
+    assert atlas.path
+
+    #route_outdated triggers early when remaining path length < 4 cells (< 16px)
+    atlas.path = [(x + 4, y), (x + 8, y), (x + 12, y)]
+    assert atlas.route_outdated()
+
+    # 3) send_frame_input with action="move" uses fast combat-style smooth_click (hold 16..32ms, combat=True)
+    captured_calls = []
+    monkeypatch.setattr(bot, "smooth_click", lambda fn, sx, sy, **kw: captured_calls.append(kw) or {"ok": True})
+    shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
+    img = np.zeros((576, 960, 3), np.uint8)
+    zones = SimpleNamespace(forbidden=np.zeros((576, 960), np.uint8), transit_blocked=np.zeros((576, 960), np.uint8), waypoint_mask=None, waypoints=[])
+    analysis = SimpleNamespace(danger=None, patterns=[], navigation={"originImg": (480, 271)}, zones=zones)
+    reply = bot.send_frame_input(shot, img, (600, 271), "move", None, 10.0, {}, Mock(step=lambda f: {}), analysis)
+    assert reply.get("ok") is True
+    assert captured_calls and captured_calls[0]["combat"] is True
+    assert 16 <= captured_calls[0]["hold_ms"] <= 32
+
+
+def test_post_combat_loot_scan_clears_cooldown_and_resumes_fast(tmp_path, monkeypatch):
+    import base64
+    import cv2
+    import numpy as np
+    from play_runtime import computer
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    # 1) Ground loot label candidate detector catches bordered item label and ignores empty frame / chat HUD
+    empty = np.full((576, 960, 3), 132, np.uint8)
+    assert bot.detect_ground_loot_label_candidates_bgr(empty) == []
+
+    loot_frame = empty.copy()
+    cv2.rectangle(loot_frame, (462, 307), (558, 323), (0, 42, 42), -1)
+    cv2.rectangle(loot_frame, (462, 307), (558, 323), (10, 210, 220), 1)
+    cv2.putText(loot_frame, "RARE ITEM", (472, 318), cv2.FONT_HERSHEY_SIMPLEX, .39, (0, 255, 255), 1, cv2.LINE_AA)
+    assert bot.detect_ground_loot_label_candidates_bgr(loot_frame)
+
+    # 2) GameComputer clears stale next_scan cooldown immediately on COMBAT -> MOVE transition
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.local_only = True
+    app.next_scan = 999.0
+    app.safe_field = lambda f: True
+    monkeypatch.setattr(computer, "read", lambda p: {"mode": "COMBAT", "detectedMonsters": 1, "currentZone": "습지"})
+    encoded = base64.b64encode(cv2.imencode(".jpg", loot_frame)[1]).decode("ascii")
+    assert app.inspect(encoded) is None
+    assert app.in_combat is True
+
+    clock = [100.0]
+    monkeypatch.setattr(computer.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(computer, "read", lambda p: {"mode": "MOVE", "detectedMonsters": 0, "currentZone": "습지"})
+    cards = app.inspect(encoded)
+    assert isinstance(cards, dict) and len(cards) == 1
+    assert app.in_combat is False
+    assert abs(app.next_scan - 100.8) < 1e-6
+
+    # After pick() completes, next_scan is 0.8s (not 3s) and app.busy() is False
+    key = next(iter(cards))
+    app.send_click = Mock(return_value={"ok": True, "clicked": True, "labelGone": True, "stackChanges": [], "inventory": None})
+    app.save_pickup = Mock(return_value={})
+    monkeypatch.setattr(computer, "log_event", Mock())
+    res = app.pick(key, "rare", 100.2)
+    assert res["ok"] is True
+    assert abs(app.next_scan - 101.0) < 1e-6
+    assert not app.busy()
+
+
+def test_bag_full_without_gold_goal_authorizes_cleanup_and_triggers_on_blocked_pick(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import computer
+
+    monkeypatch.setattr(computer, "log_event", Mock())
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda p: "모래에 휩쓸린 습지")
+
+    # 1) gold_check=False, rare_sale_due=False, bag full -> begin_storage sets cleanup_authorized=True
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.gold_check = False
+    app.rare_sale_due = False
+    app.gear_reference = np.zeros((576, 960, 3), np.uint8)
+    app.gear_reference[320:455, 622:946] = 120
+    app.begin_storage(needs_equipment_space=True)
+    assert app.storage == "town_portal"
+    assert app.cleanup_authorized is True
+
+    # continue_cleanup immediately drives town_portal without stalling
+    app.ready = lambda: True
+    app.service_cards = {"tp": ("town_portal", None)}
+    app.service_image = app.gear_reference
+    app.next_service = float("inf")
+    app.storage_action = Mock(return_value={"ok": True})
+    assert app.continue_cleanup() is True
+    app.storage_action.assert_called_once()
+
+    # 2) Failed currency pickup due to full bag (clicked=True, labelGone=False, newCells=0, no stackChanges) triggers begin_storage(True)
+    app2 = computer.GameComputer(tmp_path / "pick_full", threading.Event())
+    app2.gear_reference = np.zeros((576, 960, 3), np.uint8)
+    app2.gear_reference[320:401, 622:946] = 110
+    app2.pick_baseline = app2.gear_reference.copy()
+    app2.begin_storage = Mock()
+    app2.save_pickup = Mock(return_value={})
+
+    cur_frame = np.full((576, 960, 3), 132, np.uint8)
+    cv2.rectangle(cur_frame, (462, 307), (558, 323), (180, 206, 245), -1)
+    cv2.rectangle(cur_frame, (462, 307), (558, 323), (10, 210, 220), 1)
+    cv2.putText(cur_frame, "EXALTED ORB", (470, 318), cv2.FONT_HERSHEY_SIMPLEX, .39, (0, 0, 0), 1, cv2.LINE_AA)
+    app2.cards = {"orb": computer.find_labels(cur_frame)[0]}
+    app2.image = cur_frame
+    app2.until = 10.0
+    app2.send_click = Mock(return_value=dict(
+        ok=True, clicked=True, labelGone=False, stackChanges=[],
+        inventory=dict(newCells=0, free=2, gearUnchanged=True),
+    ))
+    app2.pick("orb", "currency", 1.0)
+    app2.begin_storage.assert_called_once_with(needs_equipment_space=True)
+
+
+def test_unique_boss_bar_active_reapproaches_last_seen_direction():
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    vision = bot.ReflexVision()
+    try:
+        z = np.zeros((576, 960), np.uint8)
+        zones = SimpleNamespace(forbidden=z.copy(), transit_blocked=z.copy(), waypoint_mask=z.copy(), waypoints=[])
+        nav = dict(originImg=(480, 271), renderInfo=dict(wallMaskRoi=z.copy(), roiRect=(0, 0, 960, 576)))
+        boss_bar = ("boss", 58, None, None)
+
+        # Observe boss to the East-Northeast while boss_bar[0] == "boss"
+        boss_box = {"x": 680, "y": 150, "w": 80, "h": 110, "aimX": 720, "aimY": 205, "kind": "motion", "largeBody": True}
+        vision.observe_boss_target([boss_box], boss_bar, 960, 576, 10.0)
+        assert vision.last_boss_seen_vec is not None and vision.last_boss_seen_vec[0] > 200
+        assert vision.last_boss_seen_ts == 10.0
+
+        # Boss moves off-screen -> boxes becomes empty, boss_bar still active at 58%, hp >= 0.45 -> reapproach!
+        analysis = SimpleNamespace(
+            hsv=np.full((576, 960, 3), 80, np.uint8),
+            boxes=[], danger=None, patterns=[], hazards=[], zones=zones, navigation=nav,
+        )
+        pt = bot.boss_reapproach_point(analysis, vision, boss_bar, hp=0.78, now=12.0, w=960, h=576)
+        assert pt is not None
+        assert pt[0] > 480 + 120 and pt[1] < 271
+
+        # Timeout (> 8s), low hp (< 0.45), danger active, or boss bar gone -> None
+        assert bot.boss_reapproach_point(analysis, vision, boss_bar, hp=0.78, now=18.5, w=960, h=576) is None
+        assert bot.boss_reapproach_point(analysis, vision, boss_bar, hp=0.40, now=12.0, w=960, h=576) is None
+        assert bot.boss_reapproach_point(analysis, vision, None, hp=0.78, now=12.0, w=960, h=576) is None
+        analysis.danger = SimpleNamespace(kind="circle")
+        assert bot.boss_reapproach_point(analysis, vision, boss_bar, hp=0.78, now=12.0, w=960, h=576) is None
+    finally:
+        vision.close()
+
+
+

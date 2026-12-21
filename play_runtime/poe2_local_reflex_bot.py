@@ -56,8 +56,8 @@ DEFAULT_TUNING: Dict[str, float] = {
     "w_cooldown": 2.2,
     "orbit_step_deg": 52.0,
     "dodge_hp_drop": 0.15,
-    "move_interval_min": 0.28,
-    "move_interval_max": 0.48,
+    "move_interval_min": 0.18,
+    "move_interval_max": 0.30,
     "combat_move_scale": 0.48,
 }
 
@@ -3698,6 +3698,113 @@ def _verify_escape(analysis, frame, hsv, zones, point, dt):
     return _escape_clearance(observed, center, point, h*0.038) > 0
 
 
+def detect_ground_loot_label_candidates_bgr(
+    img_bgr: np.ndarray,
+    zones: Optional[InteractionZones] = None,
+) -> List[Tuple[int, int, int, int]]:
+    """전투 직후 바닥 전리품 이름표 후보가 화면에 존재하는지 가볍게 탐지."""
+    if img_bgr is None or img_bgr.ndim != 3:
+        return []
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 200:
+        return []
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    r = max(4, round(h * 0.0105))
+    center = cv2.dilate(gray, np.ones((3, 5), np.uint8))
+    line = np.zeros_like(gray)
+    line[r:-r] = ((gray[:-2*r] < 61) & (gray[2*r:] < 61) & (center[r:-r] > 78)) * 255
+    line = cv2.morphologyEx(line, cv2.MORPH_CLOSE, np.ones((1, 10), np.uint8))
+    line = cv2.morphologyEx(line, cv2.MORPH_OPEN, np.ones((1, max(16, round(w * 0.02))), np.uint8))
+    found: List[Tuple[int, int, int, int]] = []
+
+    def _allowed(cx: float, cy: float) -> bool:
+        if not (.08 * w < cx < .74 * w and .14 * h < cy < .75 * h):
+            return False
+        if cx < w * 0.39 and cy > h * 0.65:
+            return False
+        if _is_in_hud_mask(cx / float(w), cy / float(h)):
+            return False
+        if zones is not None and zones.forbidden[min(h - 1, max(0, int(cy))), min(w - 1, max(0, int(cx)))]:
+            return False
+        return True
+
+    for c in cv2.findContours(line, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(c)
+        cy = y + bh // 2
+        cx = x + bw // 2
+        if not (w * .026 <= bw < w * .22 and bh <= r + 4) or not _allowed(cx, cy):
+            continue
+        top = max(0, cy - r)
+        bot = min(h - 1, cy + r)
+        mid = gray[top + 2:max(top + 3, bot - 1), x:x + bw]
+        edges = gray[[top, min(h - 1, top + 1), max(0, bot - 1), bot], x:x + bw]
+        lit = mid > 80
+        if (edges < 61).mean() < .88 or not .1 < lit.mean() < .78 or lit.any(axis=0).mean() < .50:
+            continue
+        if np.count_nonzero(lit[:, 1:] != lit[:, :-1]) < bw * 1.10:
+            continue
+        found.append((x, top, bw, bot - top + 1))
+
+    left, top_roi = round(.02 * w), round(.12 * h)
+    crop = gray[top_roi:round(.78 * h), left:round(.74 * w)]
+    edges_canny = cv2.morphologyEx(cv2.Canny(crop, 36, 85), cv2.MORPH_CLOSE, np.ones((2, 3), np.uint8))
+    for c in cv2.findContours(edges_canny, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(c)
+        x, y = x + left, y + top_roi
+        cx, cy = x + bw / 2, y + bh / 2
+        if not (.026 * w <= bw < .22 * w and 10 <= bh <= 24) or not _allowed(cx, cy):
+            continue
+        if cv2.contourArea(c) < bw * bh * .61:
+            continue
+        patch = gray[y + 2:y + bh - 2, x + 3:x + bw - 3].astype(np.int16)
+        if patch.size == 0:
+            continue
+        fg = np.abs(patch - np.median(patch)) > 37
+        if not .07 < fg.mean() < .55 or np.count_nonzero(fg[:, 1:] != fg[:, :-1]) < bw * .85:
+            continue
+        if not any(abs(cx - u - a / 2) < max(a, bw) * .40 and abs(cy - v - b / 2) < max(b, bh) * .50 for u, v, a, b in found):
+            found.append((x, y, bw, bh))
+    return found
+
+
+def boss_reapproach_point(
+    analysis: FrameAnalysis,
+    vision: "ReflexVision",
+    boss_bar: Any,
+    hp: float,
+    now: float,
+    w: int,
+    h: int,
+) -> Optional[Tuple[int, int]]:
+    """상단 보스 체력바가 활성인 상태에서 보스가 화면 밖으로 벗어나면 마지막 관측 방향으로 재접근 좌표를 반환."""
+    if not (boss_bar and boss_bar[0] == "boss"):
+        return None
+    if analysis.boxes or analysis.danger is not None or hp < 0.45:
+        return None
+    if vision.last_boss_seen_vec is None or (now - vision.last_boss_seen_ts) > 8.0:
+        return None
+    dx, dy = vision.last_boss_seen_vec
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return None
+    ux, uy = dx / length, dy / length
+    nav = analysis.navigation or {}
+    cx, cy = nav.get("originImg") or (round(w * 0.5), round(h * 0.47))
+    base_angle = math.atan2(uy, ux)
+    for ratio in (0.28, 0.22, 0.16):
+        for deg in (0, 20, -20, 40, -40):
+            if ratio == 0.28 and deg == 0:
+                px = round(cx + ux * h * ratio)
+                py = round(cy + uy * h * ratio)
+            else:
+                ang = base_angle + math.radians(deg)
+                px = round(cx + math.cos(ang) * h * ratio)
+                py = round(cy + math.sin(ang) * h * ratio)
+            if 4 <= px < w - 4 and 4 <= py < h - 4 and safe_move_point(analysis, (px, py)):
+                return (px, py)
+    return None
+
+
 def ground_label_at(frame,point):
     x,y = point
     value = cv2.cvtColor(frame[y-17:y+18,x-32:x+33],cv2.COLOR_BGR2GRAY)
@@ -4255,8 +4362,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             return {"ok":False,"error":"DODGE_UNBOUND"}
         return guarded_worker("press_key", {"keys":skills.dodge_key,"dodge":True})
     combat_move = action in ("strafe", "evade_step")
-    hold = random.randint(12, 26) if combat_move else random.randint(24, 62)
-    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=hold, settle_fn=settle, native=native, combat=combat_move)
+    fast_move = combat_move or action == "move"
+    hold = random.randint(12, 26) if combat_move else random.randint(16, 32)
+    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=hold, settle_fn=settle, native=native, combat=fast_move)
 
 
 @dataclass
@@ -4376,6 +4484,8 @@ class ReflexVision:
         self.prev_tracks_snapshot = []
         if keep_route:
             return
+        self.last_boss_seen_vec = None
+        self.last_boss_seen_ts = -math.inf
         self.mark_tracker.clear()
         self.tab_history.reset()
         self.blocked_until.clear()
@@ -4721,7 +4831,7 @@ class ReflexVision:
             atlas=self.atlas
             atlas.measure(now)
             refresh_preview=now>=self.atlas_next
-            if refresh_preview or atlas.route_outdated():
+            if refresh_preview or atlas.route_outdated() or (atlas.goal is not None and not atlas.path):
                 self.map_mode="local"
                 atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
             if refresh_preview:
@@ -4739,6 +4849,32 @@ class ReflexVision:
                 nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
+
+    def observe_boss_target(
+        self,
+        boxes: List[Dict[str, Any]],
+        boss_bar: Any,
+        w: int,
+        h: int,
+        now: float,
+    ) -> None:
+        """상단 boss 체력바 활성 시 보스 타겟 박스의 화면 중심 대비 마지막 관측 방향을 기록."""
+        if not (boss_bar and boss_bar[0] == "boss"):
+            return
+        boss_box = next(
+            (b for b in boxes if "bossTitle" in b or b.get("largeBody") or b.get("kind") == "boss_hold"),
+            None,
+        )
+        if boss_box is None:
+            return
+        bx = float(boss_box.get("aimX", boss_box["x"] + boss_box["w"] * 0.5))
+        by = float(boss_box.get("aimY", boss_box["y"] + boss_box["h"] * 0.5))
+        dx, dy = bx - w * 0.5, by - h * 0.47
+        if math.hypot(dx, dy) >= 4.0:
+            self.last_boss_seen_vec = (dx, dy)
+            self.last_boss_seen_ts = float(now)
+        elif self.last_boss_seen_vec is not None:
+            self.last_boss_seen_ts = float(now)
 
     def _update_boss_hold(
         self,
@@ -5242,7 +5378,8 @@ def main(*, manual_navigation=False) -> None:
     motion=BossMotion(BASE_DIR)
     motion_shots = 0
     motion_cooldown = 0.0
-    next_move = last_nav = last_dodge = last_escape = loot_wait = danger_until = 0.0
+    next_move = last_nav = last_dodge = last_escape = loot_wait = loot_grace_until = danger_until = 0.0
+    loot_grace_checked = False
     shots_since_orbit = 0
     just_strafed = False
     evaded_pattern = None
@@ -5257,8 +5394,10 @@ def main(*, manual_navigation=False) -> None:
 
     def pause(mode, reason, game_frame=None):
         nonlocal motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
-        nonlocal evaded_pattern, pending_bar, danger_until
+        nonlocal evaded_pattern, pending_bar, danger_until, loot_wait, loot_grace_until, loot_grace_checked
         danger_until=0.
+        loot_wait = loot_grace_until = 0.0
+        loot_grace_checked = False
         pending_bar = None
         motion.reset()
         stats.pop("bossRequest",None)
@@ -5393,7 +5532,8 @@ def main(*, manual_navigation=False) -> None:
                 history.clear()
                 motion_shots = shots_since_orbit = 0
                 just_strafed = False
-                next_move = motion_cooldown = last_nav = 0.0
+                next_move = motion_cooldown = last_nav = loot_wait = loot_grace_until = 0.0
+                loot_grace_checked = False
             stats.update(currentZone=zone, goalText=goal_text, misbehavior=None, lastError=None)
             move_due = cfg["auto_move"] and now >= next_move
             if motion_shots >= 2:
@@ -5457,10 +5597,29 @@ def main(*, manual_navigation=False) -> None:
                         0 if b.get("frozen") else 1,
                     )
                 )
+            vision.observe_boss_target(boxes, boss_bar, w, h, now)
+            chasing_boss = (
+                bool(boss_bar and boss_bar[0] == "boss")
+                and not boxes
+                and perception.danger is None
+                and vision.last_boss_seen_vec is not None
+                and (now - vision.last_boss_seen_ts) <= 8.0
+                and hp >= 0.45
+            )
             if boxes and cfg["auto_attack"] and "live" in stream:
-                loot_wait = now+1.15
-            elif not boxes and not perception.danger and now < loot_wait:
-                move_due = False
+                loot_wait = now + 0.35
+                loot_grace_until = now + 0.72
+                loot_grace_checked = False
+            elif not boxes and not perception.danger and not chasing_boss:
+                if now < loot_wait:
+                    move_due = False
+                elif now < loot_grace_until:
+                    if not loot_grace_checked:
+                        loot_grace_checked = True
+                        if not detect_ground_loot_label_candidates_bgr(img, perception.zones):
+                            loot_grace_until = 0.0
+                    if now < loot_grace_until:
+                        move_due = False
             skills.scan(img, now)
             skills.load_dodge(BASE_DIR/"dodge_profile.json",now)
             dodge_ready=skills.dodge_ready(now,last_dodge)
@@ -5468,7 +5627,8 @@ def main(*, manual_navigation=False) -> None:
                          dodgeInterval=skills.dodge_interval,dodgeReady=dodge_ready)
             if volley.active and not boxes:
                 volley.release("target_lost")
-            if (cfg["auto_attack"] and not boxes and perception.danger is None and now-skills.last_secondary >= 12
+            if (cfg["auto_attack"] and not boxes and perception.danger is None and not (boss_bar and boss_bar[0] == "boss")
+                    and now-skills.last_secondary >= 12
                     and any(n >= 9 for n in skills.keys) and game_window_matches(shot)
                     and check_all_modules_ready(cfg)[0]):
                 skills.last_secondary = now
@@ -5494,16 +5654,21 @@ def main(*, manual_navigation=False) -> None:
             exploring = (not manual_navigation and move_due and not boxes and perception.danger is None
                          and not stream.get("live", {}).get("guard"))
             if exploring:
-                if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
-                    nav["mapScale"] = .125
-                destination=quest_exit(img,perception.hsv,goal)
-                if destination and safe_move_point(perception,destination[:2]):
-                    candidate=destination[:2]
-                    nav.update(questExit=destination,goalKind="label",matchedGoalText=destination[2])
+                boss_chase = boss_reapproach_point(perception, vision, boss_bar, hp, now, w, h) if chasing_boss else None
+                if boss_chase:
+                    candidate = boss_chase
+                    nav.update(moveImg=candidate, pathImg=[nav["originImg"], candidate], goalKind="boss_chase")
                 else:
-                    candidate = vision.explore_point(perception, now)
-                if candidate != nav["moveImg"]:
-                    nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
+                    if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
+                        nav["mapScale"] = .125
+                    destination=quest_exit(img,perception.hsv,goal)
+                    if destination and safe_move_point(perception,destination[:2]):
+                        candidate=destination[:2]
+                        nav.update(questExit=destination,goalKind="label",matchedGoalText=destination[2])
+                    else:
+                        candidate = vision.explore_point(perception, now)
+                    if candidate != nav["moveImg"]:
+                        nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
             if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
@@ -5611,9 +5776,10 @@ def main(*, manual_navigation=False) -> None:
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
-                    point = nav["moveImg"] if nav.get("questExit") else clear_move_target(img, perception, nav["moveImg"])
+                    point = nav["moveImg"] if (nav.get("questExit") or nav.get("goalKind") == "boss_chase") else clear_move_target(img, perception, nav["moveImg"])
                     if point:
-                        point=extend_move(img,perception,point)
+                        if nav.get("goalKind") != "boss_chase":
+                            point=extend_move(img,perception,point)
                         action = "move"
                     else:
                         vision.record_block(now, None)
@@ -5631,7 +5797,7 @@ def main(*, manual_navigation=False) -> None:
             active_route=(mode=="MOVE" and not manual_navigation and not vision.navigation_paused
                           and not stream.get("live",{}).get("guard") and not danger and not boxes
                           and nav.get("atlasPosition") and nav.get("destinationActive")
-                          and nav["goalKind"] not in ("label","gold"))
+                          and nav["goalKind"] not in ("label","gold","boss_chase"))
             vision.atlas.observe_execution(now,active_route,action=="move")
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),
                                                "PAUSED" if vision.navigation_paused else mode,
@@ -5791,18 +5957,18 @@ def main(*, manual_navigation=False) -> None:
                 interval=human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
                 if action in ("strafe", "evade_step"):
                     interval*=tuning.get("combat_move_scale", 0.48)
-                if action=="move" and nav["goalKind"] not in ("label","gold") and not danger and not boxes:
+                if action=="move" and nav["goalKind"] not in ("label","gold","boss_chase") and not danger and not boxes:
                     next_move=max(sent+.04,now+interval)
                 else:
                     next_move=sent+interval
                 if action in ("move", "evade_step"):
                     if action == "move":
                         vision.previous_move = img
-                        if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold"):
+                        if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold","boss_chase"):
                             cx,cy=nav["originImg"]
                             vision.atlas.command((point[0]-cx,point[1]-cy),sent)
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
-                    if action == "move" and nav["goalKind"] not in ("label", "gold"):
+                    if action == "move" and nav["goalKind"] not in ("label", "gold", "boss_chase"):
                         vision.remember_route(hsv, vision.direction, sent)
                     stats["moves"] += 1
                     if vision.stuck_count:
