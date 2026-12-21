@@ -249,6 +249,7 @@ class GameComputer:
         self.evidence_slot = 0
         self.cards = {}
         self.skipped = []
+        self.failed_labels = []
         self.image = None
 
     def busy(self):
@@ -271,6 +272,16 @@ class GameComputer:
         self.reset()
 
     def skipped_before(self,frame,x,y,w,h):
+        if self.failed_labels:
+            region_f=frame[max(0,y-4):y+h+4,max(0,x-10):x+w+10]
+            cx,cy=x+w//2,y+h//2
+            for _,fx,fy,patch in self.failed_labels:
+                if abs(cx-fx)<=96 and abs(cy-fy)<=72:
+                    return True
+                if (patch is not None and min(patch.shape[:2])>=4
+                        and region_f.shape[0]>=patch.shape[0] and region_f.shape[1]>=patch.shape[1]):
+                    if cv2.minMaxLoc(cv2.matchTemplate(region_f,patch,cv2.TM_CCOEFF_NORMED))[1]>.74:
+                        return True
         if not self.skipped or not label_hint(frame[y+2:y+h-2,x+2:x+w-2]).startswith(("흰색","파랑")):
             return False
         region=frame[y-3:y+h+3,x-8:x+w+8]
@@ -279,6 +290,28 @@ class GameComputer:
                 if cv2.minMaxLoc(cv2.matchTemplate(region,patch,cv2.TM_CCOEFF_NORMED))[1]>.72:
                     return True
         return False
+
+    def record_failed_label(self, frame, box, reason, now):
+        if reason not in ("label_moved_or_ambiguous","label_changed_or_unsafe","input_blocked"):
+            return
+        x,y,w,h = box
+        patch = None
+        if frame is not None and h>4 and w>4:
+            sub = frame[max(0,y+2):min(frame.shape[0],y+h-2),max(0,x+2):min(frame.shape[1],x+w-2)]
+            if sub.size:
+                patch = sub.copy()
+        agent = read(self.root / "reflex_bot_status.json")
+        fast_or_combat = bool(
+            self.in_combat
+            or agent.get("detectedMonsters")
+            or agent.get("bossPattern")
+            or agent.get("mode") != "MOVE"
+            or float(agent.get("lastBgShiftPx") or 0.0) >= 8.0
+        )
+        cooldown = 10.0 if fast_or_combat else 6.0
+        self.failed_labels = [e for e in self.failed_labels if now < e[0]]
+        self.failed_labels.append((now + cooldown, x + w // 2, y + h // 2, patch))
+        self.failed_labels = self.failed_labels[-12:]
 
     def offer(self, frame, now):
         if self.manual or now < self.until or self.stop.is_set() or now < self.next_scan:
@@ -291,6 +324,7 @@ class GameComputer:
             return {}
         zones = bot.build_interaction_zones_bgr(frame)
         self.skipped = [s for s in self.skipped if now<s[0]]
+        self.failed_labels = [e for e in self.failed_labels if now<e[0]]
         candidates={}
         for x,y,w,h in boxes:
             if not zones.forbidden[y+h//2,x+w//2] and not self.skipped_before(frame,x,y,w,h):
@@ -690,8 +724,8 @@ class GameComputer:
     def send_click(self, before, box):
         self.until = time.monotonic()+8
         baseline = self.gear_reference
-        bag_checked = baseline is None or self.refresh_bag or time.monotonic()-self.bag_checked_at>15
-        if bag_checked:
+        need_pre_bag = baseline is None
+        if need_pre_bag:
             _, current = self.capture()
             if not self.safe_field(current) or locate_label(before,current,box) is None:
                 return {"ok":False,"reason":"label_moved_or_ambiguous"}
@@ -700,7 +734,7 @@ class GameComputer:
             return {"ok":False,"reason":"bag_not_closed"}
         _, stable = self.capture()
         located = locate_label(before,stable,box)
-        if not located and not bag_checked and not self.stop.wait(0.25):
+        if not located and not need_pre_bag and not self.stop.wait(0.25):
             _, stable = self.capture()
             if self.safe_field(stable):
                 located = locate_label(before,stable,box)
@@ -778,9 +812,12 @@ class GameComputer:
             log_event("session","drop_blocked",target=target_id,category=category,reason="plain_or_magic_label")
             return {"ok":False,"reason":"plain_or_magic_label"}
         try:
-            if category in ("gem","rare"):
-                self.refresh_bag=True
+            was_refresh = self.refresh_bag
             result = self.send_click(frame, box)
+            if not result.get("ok"):
+                self.refresh_bag = was_refresh
+                self.record_failed_label(frame, box, result.get("reason"), now)
+                self.next_scan = max(self.next_scan, now + 1.2)
             change = result.get("inventory")
             if change and change["gearUnchanged"]:
                 cells=bag_mask(self.gear_reference)

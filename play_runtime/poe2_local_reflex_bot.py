@@ -4770,6 +4770,8 @@ class ReflexVision:
             route_dir = _nearest_explore_dir_idx(x-cx, y-cy)
             if self.stuck_count >= 4 and nav.get("revisiting") and self.blocked_until.get(route_dir, 0) > now:
                 bypassed = True
+                nav.pop("atlasGuidance", None)
+                nav.pop("directRoute", None)
                 if self.atlas.position is not None:
                     self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
                 self.atlas_next = 0.
@@ -4779,10 +4781,12 @@ class ReflexVision:
                     scale=.08
                     h_img,w_img=analysis.hsv.shape[:2]
                     ahead=[]
+                    prev_px,prev_py=cx,cy
                     for px,py in route[1:]:
                         dx,dy=px-cx,py-cy
                         distance=math.hypot(dx,dy)
                         if distance<scale*h_img*.14:
+                            prev_px,prev_py=px,py
                             continue
                         ux,uy=dx/distance,dy/distance
                         max_r=w_img*.44
@@ -4798,8 +4802,14 @@ class ReflexVision:
                         factor=min(1/scale,max_r/distance)
                         aim=round(cx+dx*factor),round(cy+dy*factor)
                         direction=_nearest_explore_dir_idx(dx,dy)
-                        if (nav.get("destinationActive") or self.blocked_until.get(direction,0)<=now) and safe_move_point(analysis,aim):
+                        if ((nav.get("destinationActive") or self.blocked_until.get(direction,0)<=now)
+                                and safe_move_point(analysis,aim)):
                             ahead.append(aim)
+                            prev_px,prev_py=px,py
+                        elif ahead and not _clear_segment((cx,cy),(px,py),analysis.navigation.get("renderInfo",{}).get("wallMaskRoi"),analysis.navigation.get("renderInfo",{}).get("roiRect",(0,0))[:2]) if analysis.navigation.get("renderInfo",{}).get("wallMaskRoi") is not None else False:
+                            break
+                        else:
+                            prev_px,prev_py=px,py
                         if distance>=scale*w_img*.46:
                             break
                     if ahead:
@@ -4810,8 +4820,20 @@ class ReflexVision:
                     return None
                 step=self.detour(analysis,now,heading=route_dir)
                 if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
-                    nav.update(pathImg=route,goalImg=route[-1])
-                    return step
+                    ri_nav=nav.get("renderInfo") or {}
+                    w_roi=ri_nav.get("wallMaskRoi")
+                    r_off=ri_nav.get("roiRect",(0,0))[:2]
+                    step_map=_map_step(nav,(cx,cy),step)
+                    on_corridor=(
+                        w_roi is None
+                        or any(
+                            math.hypot(step_map[0]-rx,step_map[1]-ry)<=14 and _clear_segment(step_map,(rx,ry),w_roi,r_off)
+                            for rx,ry in route[1:min(len(route),16)]
+                        )
+                    )
+                    if on_corridor:
+                        nav.update(pathImg=route,goalImg=route[-1])
+                        return step
                 if nav.get("destinationActive"):
                     nav.update(pathImg=route,goalImg=route[-1])
                 else:
@@ -4819,6 +4841,8 @@ class ReflexVision:
                 if nav.get("destinationActive"):
                     if self.stuck_count >= 4 and nav.get("revisiting"):
                         bypassed = True
+                        nav.pop("atlasGuidance", None)
+                        nav.pop("directRoute", None)
                         if self.atlas.position is not None:
                             self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
                         self.atlas_next = 0.
@@ -4891,7 +4915,12 @@ class ReflexVision:
                 if ahead:
                     return ahead
         if bypassed and (point is None or self.blocked_until.get(_nearest_explore_dir_idx(point[0]-cx, point[1]-cy), 0) > now or not safe_move_point(analysis, point)):
-            return self.detour(analysis, now)
+            step_b = self.detour(analysis, now)
+            if step_b and nav.get("destinationActive"):
+                nav.update(pathImg=[nav["originImg"], _map_step(nav, (cx, cy), step_b)], goalImg=None)
+            return step_b
+        if bypassed and point is not None and nav.get("destinationActive"):
+            nav.update(pathImg=[nav["originImg"], _map_step(nav, (cx, cy), point)], goalImg=None)
         if point is None:
             return None
         distance = math.dist((cx, cy), point)
@@ -5992,7 +6021,11 @@ def main(*, manual_navigation=False) -> None:
                     else:
                         candidate = vision.explore_point(perception, now)
                     if candidate != nav["moveImg"]:
-                        nav.update(moveImg=candidate, pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []))
+                        nav.update(
+                            moveImg=candidate,
+                            pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []),
+                            goalImg=nav.get("goalImg") if (nav.get("frontierImg") or nav.get("atlasGuidance")) else None,
+                        )
             if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):

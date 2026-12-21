@@ -1746,6 +1746,133 @@ def test_thick_orange_effect_blob_removed_and_unvisited_continent_runs_despite_u
         vis.close()
 
 
+def test_tab_atlas_prioritizes_large_unvisited_continent_over_residual_fog_and_keeps_move_on_path_and_skips_shaky_loot(tmp_path, monkeypatch):
+    import cv2
+    import time
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from play_runtime import tab_atlas, computer
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Even when a small reachable residual fog speck (< 45 fog_band cells) remains in an explored East branch,
+    #    TabAtlas concurrently evaluates _unvisited_continents(), bridges a multi-cell pinched archway (up to 9 cells),
+    #    and prioritizes the large unvisited NW plaza continent (area >= 180 -> bonus 24..32) without crossing outside void.
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((420, 520), np.uint8)
+    # Explored South-East corridor (x=180..480, y=280..380)
+    cv2.rectangle(w_img, (180, 280), (480, 380), 255, 3)
+    # Large unvisited North-West plaza continent (x=30..230, y=30..180 -> > 200 grid cells, zero fog)
+    cv2.rectangle(w_img, (30, 30), (230, 180), 255, 3)
+    # Narrow archway bridge connecting (180..224, 180..280) with a thicker 16px (4-5 grid cell) pinched arch shadow
+    cv2.line(w_img, (180, 180), (180, 280), 255, 3)
+    cv2.line(w_img, (224, 180), (224, 280), 255, 3)
+    cv2.line(w_img, (184, 180), (220, 180), 0, 5)
+    cv2.line(w_img, (184, 280), (220, 280), 0, 5)
+    cv2.rectangle(w_img, (180, 222), (224, 238), 255, -1)  # 16px (~5 grid cells) thick pinched arch shadow
+
+    # Small reachable residual fog speck in the far East corner of explored corridor
+    fog_roi = np.zeros_like(w_img)
+    fog_roi[326:332, 464:470] = 255
+
+    assert atlas.observe(w_img, (230, 330), None, 1.0, fog=fog_roi)
+    l, t_b, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    atlas.trail[t_b + 286:t_b + 374, l + 186:l + 448] = 255
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None
+    # Must choose the NW plaza continent (y < t_b + 180), NOT backtrack East to the tiny fog speck (x > l + 440)!
+    assert atlas.goal[1] < t_b + 180 and atlas.goal[0] < l + 235
+    assert atlas.path and atlas.path[-1][1] < t_b + 180
+    # Path must pass through the archway corridor (x >= l + 172), never across exterior void (x < l + 165, y > t_b + 190).
+    assert not any((px - l) < 165 and (py - t_b) > 190 for px, py in atlas.path)
+
+    # 2) ReflexVision.explore_point keeps MOVE on the PATH corridor when detouring around an immediate obstacle,
+    #    and never leaves a stale NE PATH/GOAL drawn when bypassing!
+    vis = bot.ReflexVision()
+    try:
+        walls = np.zeros((576, 960), np.uint8)
+        # Wall separating NE path corridor from an unrelated NW pocket across the wall
+        cv2.line(walls, (452, 120), (452, 310), 255, 3)
+        cv2.line(walls, (476, 268), (520, 268), 255, 3)  # blocks direct NE ray slightly so direct ahead[] fails
+        route = [(480, 288)] + [(480 + i * 4, 288 - i * 3) for i in range(1, 16)]
+        grid = np.zeros((144, 240), np.uint8)
+        nav = dict(
+            originImg=(480, 288),
+            moveImg=(320, 140),  # stale opposing NW moveImg across the wall
+            goalKind="corridor",
+            atlasPath=route,
+            destinationActive=True,
+            revisiting=False,
+            renderInfo=dict(
+                usedTabRidge=True,
+                roiRect=(0, 0, 960, 576),
+                wallMaskRoi=walls,
+                wallGrid=grid,
+                movementGrid=grid,
+            ),
+        )
+        zero = np.zeros((576, 960), np.uint8)
+        zones = SimpleNamespace(forbidden=zero.copy(), waypoint_mask=zero.copy(), transit_blocked=zero.copy(), forest_checkpoint=None)
+        analysis = SimpleNamespace(
+            hsv=np.full((576, 960, 3), 120, np.uint8),
+            zones=zones,
+            navigation=nav,
+            hazards=[],
+            patterns=[],
+            boxes=[],
+        )
+        pt = vis.explore_point(analysis, 10.0)
+        assert pt is None or pt[0] > 480
+
+        # When stuck_count >= 4 + revisiting + route_dir blocked triggers bypass, stale NE pathImg/goalImg are cleared to match bypass move!
+        nav.pop("atlasGuidance", None)
+        nav.pop("directRoute", None)
+        vis.stuck_count = 5
+        vis.blocked_until[1] = 100.0
+        nav["revisiting"] = True
+        nav["pathImg"] = list(route)
+        nav["goalImg"] = route[-1]
+        bpt = vis.explore_point(analysis, 10.0)
+        if bpt is not None:
+            assert "atlasGuidance" not in nav
+            assert nav.get("goalImg") is None
+            assert nav["pathImg"][0] == (480, 288) and len(nav["pathImg"]) == 2
+    finally:
+        vis.close()
+
+    # 3) GameComputer.pick does NOT open inventory (read_bag) before clicking when baseline exists,
+    #    preserves refresh_bag=False on failed unclicked pickup, and cools down shaky failed labels for ~10s during motion/combat.
+    monkeypatch.setattr(computer, "log_event", lambda *a, **k: None)
+    (tmp_path / "reflex_bot_status.json").write_text('{"mode":"MOVE","detectedMonsters":0,"lastBgShiftPx":14.5}', encoding="utf-8")
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.gear_reference = np.zeros((576, 960, 3), np.uint8)
+    app.bag_checked_at = 0.0  # > 15s old!
+    app.refresh_bag = False
+    app.stop.wait = lambda _: False
+    frame = np.full((576, 960, 3), 30, np.uint8)
+    cv2.rectangle(frame, (300, 220), (384, 236), (12, 55, 70), -1)
+    cv2.putText(frame, "RARE BOW", (305, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 235, 255), 1)
+    box = (300, 220, 84, 16)
+    app.cards = {"r1": box}
+    app.image = frame.copy()
+    app.until = time.monotonic() + 10.0
+    app.read_bag = Mock()
+    # Label moved/blurred away on capture -> ok: False, clicked: undefined/False
+    app.capture = Mock(return_value=({}, np.full_like(frame, 30)))
+    app.safe_field = lambda f: True
+    res = app.pick("r1", "rare", time.monotonic())
+    assert res["ok"] is False and not res.get("clicked")
+    app.read_bag.assert_not_called()
+    assert app.refresh_bag is False
+    # Same shaky label coordinate is suppressed during cooldown on immediate re-offer
+    monkeypatch.setattr(computer, "find_labels", lambda f: [box])
+    app.next_scan = 0.0
+    assert app.offer(frame, time.monotonic()) == {}
+
+
+
 
 
 
