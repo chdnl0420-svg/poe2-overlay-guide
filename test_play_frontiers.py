@@ -1641,6 +1641,53 @@ def test_tab_atlas_bridges_fogless_unvisited_continent_across_thin_choke_and_pin
     assert atlas2.path and atlas2.path[-1][1] < t2 + 125
 
 
+def test_tab_atlas_retires_pacing_stall_seals_baked_gaps_and_extend_move_caps_at_goal(monkeypatch):
+    import cv2, math
+    from types import SimpleNamespace
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Pacing +/-20px back and forth without reducing goal distance retires stalled goal after 24s.
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 260), np.uint8)
+    cv2.rectangle(walls, (16, 16), (244, 224), 255, 3)
+    assert atlas.observe(walls, (100, 120), None, 1.0)
+    l, t_b, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    stuck_goal = (cx + 80, cy)
+    atlas.set_destination(stuck_goal, 10.0, "frontier")
+    for sec in range(26):
+        atlas.position = (cx + (20 if sec % 2 else 0), cy)
+        atlas.observe_execution(11.0 + sec, True, True)
+    assert atlas.goal is None
+    assert any(pt == stuck_goal for pt, _ in atlas.failed_branches)
+    assert any(pt == stuck_goal for pt, _ in atlas.avoid)
+
+    # 2) Adjacent baked_walls segments separated by a 1-cell gap seal via MORPH_CLOSE(5,5).
+    atlas2 = tab_atlas.TabAtlas()
+    assert atlas2.observe(walls, (100, 120), None, 1.0)
+    l2, t2, _, _ = atlas2.bounds
+    cv2.line(atlas2.baked_walls, (l2 + 140, t2 + 16), (l2 + 140, t2 + 114), 255, 4)
+    cv2.line(atlas2.baked_walls, (l2 + 140, t2 + 124), (l2 + 140, t2 + 224), 255, 4)  # 10px (~2.5-cell) gap
+    atlas2.plan(2.0, bot._trace_grid_path)
+    assert atlas2.goal is not None and atlas2.goal[0] < l2 + 140
+
+    # 3) extend_move never extrapolates past route[-1] (GOAL) when atlasPath is short.
+    nav = dict(
+        originImg=(480, 270),
+        goalKind="corridor",
+        atlasGuidance=True,
+        atlasPath=[(480, 270), (492, 260)],  # dist~15.6px * 12.5 = 195px screen limit
+    )
+    a = SimpleNamespace(navigation=nav, hazards=[], patterns=[], boxes=[])
+    img = np.zeros((576, 960, 3), np.uint8)
+    monkeypatch.setattr(bot, "ground_label_at", lambda f, p: False)
+    monkeypatch.setattr(bot, "safe_move_point", lambda a_, p: True)
+    ext = bot.extend_move(img, a, (550, 212))
+    assert math.hypot(ext[0] - 480, ext[1] - 270) <= 200
+
+
 
 
 

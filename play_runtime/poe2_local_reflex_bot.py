@@ -3992,8 +3992,9 @@ def extend_move(frame,analysis,point):
     if nav.get("directRoute") and length>=limit-24:
         return point
     route=nav.get("atlasPath") if nav.get("atlasGuidance") else nav.get("pathImg")
-    if route and len(route)>2:
+    if route and len(route)>=2:
         scale=.08 if nav.get("atlasGuidance") else nav.get("mapScale",1.)
+        limit=min(limit,math.dist((cx,cy),route[-1])/scale)
         for x,y in route[1:]:
             if abs((x-cx)*dy-(y-cy)*dx)>length*max(3,h*.04*scale):
                 limit=min(limit,math.dist((cx,cy),(x,y))/scale)
@@ -6080,7 +6081,10 @@ def main(*, manual_navigation=False) -> None:
                 vision.blocked_until.clear()
                 vision.frontier=None
                 vision.confirmed=False
-                vision.atlas.replan()
+                if vision.atlas.goal is not None:
+                    vision.atlas.set_destination(None,now,"stalled")
+                else:
+                    vision.atlas.replan()
                 vision.atlas_next=0.
                 if action=="move":
                     action=point=move_point=None

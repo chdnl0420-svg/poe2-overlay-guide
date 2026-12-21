@@ -1,4 +1,4 @@
 {
-  "version": "1.1.157",
-  "release_notes": "TabAtlas plan()/bridge_disconnected_fog()가 주황 fog가 없는 원거리 미방문 파란 회랑 대륙도 get_thin_free()·단거리 회랑 지지 핀치 목 브릿지로 연결해 하단 구역 잔여 탐색만 반복하지 않고 북부·북서부 미탐사 대륙으로 돌파하도록 개선하고, MORPH_CLOSE(17,17) 외곽 경계 접착을 차단했습니다."
+  "version": "1.1.158",
+  "release_notes": "TabAtlas 목적지 정체 타임아웃(24초 미진척·audit replan 시 stalled 퇴역 및 avoid 반경 16셀 확대), baked_walls MORPH_CLOSE(5,5) 바늘구멍 밀봉, 중형 바위섬(area>=65) 도넛 제외, extend_move GOAL 초과 과외삽 방지, 및 enter_portal 밝은 사막/포털 후광 라벨 클릭 검증 보완을 적용했습니다."
 }

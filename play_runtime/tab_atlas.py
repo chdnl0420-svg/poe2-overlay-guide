@@ -226,6 +226,7 @@ class TabAtlas:
         self.failed_branches=[]
         self.failed_crossings=[]
         self.execution=None
+        self.goal_stall=None
         self.retry=0.
         self.aligned=False
         self.frames=0
@@ -477,9 +478,32 @@ class TabAtlas:
         self.path=[]
 
     def observe_execution(self,now,active,issued):
-        if not active or not self.aligned or not self.goal or not self.position:
+        if not self.aligned or not self.goal or not self.position:
             self.execution=None
+            self.goal_stall=None
             return
+        if not active:
+            self.execution=None
+            if self.goal_stall is not None:
+                self.goal_stall[2]=None
+            return
+        dist_now=len(self.path)*4 if self.path else math.dist(self.position,self.goal)
+        if self.goal_stall is None:
+            self.goal_stall=[dist_now,0.0,now,self.progress]
+        else:
+            best_dist,elapsed,last_ts,prog=self.goal_stall
+            if prog!=self.progress or (last_ts is not None and now-last_ts>3) or dist_now<=best_dist-16:
+                self.goal_stall=[dist_now,0.0,now,self.progress]
+            else:
+                dt=min(1.5,max(0.0,now-last_ts)) if last_ts is not None else 0.0
+                elapsed+=dt
+                self.goal_stall=[best_dist,elapsed,now,self.progress]
+                if elapsed>=24.0:
+                    log_event("audit","route_stalled",goal=self.goal,position=self.position,
+                              seconds=round(elapsed),issued=int(issued),reason="no_goal_progress")
+                    self.set_destination(None,now,"stalled")
+                    self.temporary_barrier=False
+                    return
         if not self.execution:
             self.execution=(now,now,self.position,self.progress,0)
             return
@@ -496,6 +520,7 @@ class TabAtlas:
 
     def set_destination(self,goal,now,reason,assisted=False):
         self.execution=None
+        self.goal_stall=None
         previous=self.goal
         if self.retrying:
             log_event("audit","boss_return_result",point=previous,reason=reason)
@@ -504,12 +529,12 @@ class TabAtlas:
             self.failed_branches.clear()
             self.avoid.clear()
             self.arrived_avoid.clear()
-        elif previous and reason in ("unreachable","blocked_crossing"):
+        elif previous and reason in ("unreachable","blocked_crossing","stalled"):
             self.failed_branches.append((previous,now))
         elif previous and reason=="arrived":
             self.failed_branches=[entry for entry in self.failed_branches if math.dist(previous,entry[0])>48]
-        if previous and reason in ("unreachable","blocked_crossing"):
-            self.avoid.append((previous,now+45))
+        if previous and reason in ("unreachable","blocked_crossing","stalled"):
+            self.avoid.append((previous,now+(90 if reason in ("blocked_crossing","stalled") else 45)))
         elif previous and reason=="arrived":
             self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
@@ -569,10 +594,13 @@ class TabAtlas:
         def grid(img):
             return cv2.resize(img[t:b,l:r],size,interpolation=cv2.INTER_AREA)
         wall=cv2.resize(cv2.dilate(self.walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)
-        baked=(cv2.resize(cv2.dilate(self.baked_walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)>=40).astype(np.uint8)
+        sx,sy=(x-l)//4,(y-t)//4
+        baked_raw=(cv2.resize(cv2.dilate(self.baked_walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)>=40).astype(np.uint8)
+        baked=cv2.morphologyEx(baked_raw,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+        if 0<=sy<baked.shape[0] and 0<=sx<baked.shape[1]:
+            baked[sy,sx]=baked_raw[sy,sx]
         trail=grid(self.trail)
         fog=grid(self.fog)
-        sx,sy=(x-l)//4,(y-t)//4
         barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
         barrier=np.maximum(barrier,baked)
         # Detect enclosed interior donut-hole voids (cliffs/forests trapped inside corridor loops)
@@ -589,12 +617,12 @@ class TabAtlas:
             dt_wout=cv2.distanceTransform((w_out!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
             for pid in range(1,n_wpk):
                 m=(wpk_lbl==pid)
-                if int(np.count_nonzero(m))<180 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]):
+                if int(np.count_nonzero(m))<65 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]):
                     continue
-                if float(dt_wout[m].min())<8.5:
+                if float(dt_wout[m].min())<6.5:
                     continue
                 dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
-                if dt_pk.max()>=9.0 and not ((trail>60)&m&(dt_pk>=4.0)).any():
+                if dt_pk.max()>=5.5 and not ((trail>60)&m&(dt_pk>=4.0)).any():
                     donut[m]=1
         if donut.any():
             if (fog>10).any():
@@ -742,7 +770,7 @@ class TabAtlas:
             self.arrived_avoid=[entry for entry in self.arrived_avoid if entry[1]>now]
             avoid=np.zeros(free.shape,bool)
             for (ax,ay),_ in self.avoid:
-                avoid|=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2<=12**2
+                avoid|=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2<=16**2
             for (ax,ay),_ in self.arrived_avoid:
                 avoid|=(xx-(ax-l)/4)**2+(yy-(ay-t)/4)**2<=2**2
             valid=frontier_candidates(reached,trail,clear,d,fog,avoid)

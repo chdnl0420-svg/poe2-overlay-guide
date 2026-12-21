@@ -2013,3 +2013,31 @@ def test_field_travel_hold_recovers_enter_portal_wait_without_touching_open_stas
     assert app.recover_field_travel_hold() == {"ok": True}
     assert not flag.exists() and not app.manual
 
+
+def test_enter_portal_clicks_over_bright_halo_and_refreshes_shifted_label(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels
+
+    frame = np.full((576, 960, 3), 135, np.uint8)  # bright sunlit desert sand > 108 mean
+    cv2.putText(frame, "TOWN", (458, 204), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (25, 25, 25), 2)
+    before = frame.copy()
+    # Simulate slightly shifted portal frame on action capture
+    shifted = np.full((576, 960, 3), 135, np.uint8)
+    cv2.putText(shifted, "TOWN", (472, 204), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (25, 25, 25), 2)
+
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.ready = lambda: True
+    app.safe_field = lambda f: True
+    app.capture = lambda: ({"gameHwnd": 1}, shifted)
+    app.storage = "enter_portal"
+    app.origin = "모래에 휩쓸린 습지"
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda p: "모래에 휩쓸린 습지")
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda s: True)
+    monkeypatch.setattr(computer.bot, "img_to_screen_xy", lambda x, y, s: (x, y))
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda g, x, y: {"ok": True, "clicked": (x, y)})
+    monkeypatch.setattr(panels, "service_label", lambda f, a, o: (485, 200))
+    monkeypatch.setattr(computer, "log_event", Mock())
+
+    res = app.storage_action("enter_portal", before, (470, 200))
+    assert res == {"ok": True}
+

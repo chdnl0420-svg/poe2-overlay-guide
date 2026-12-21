@@ -1601,15 +1601,24 @@ class GameComputer:
         if action=="open_stash" and not (town(zone) or self.in_camp):
             return blocked
         x,y=point
+        is_portal=action in ("enter_portal","return")
         if not same_label(before,frame,(x-16,y-5,32,11)):
-            return blocked
-        reply = self.click_label(shot,frame,x,y)
+            if not is_portal:
+                return blocked
+            from .panels import service_label
+            refreshed=service_label(frame,action,self.origin)
+            if not refreshed:
+                log_event("session","storage_click_rejected",action=action,point=[x,y],error="label_changed")
+                return blocked
+            x,y=refreshed
+        reply = self.click_label(shot,frame,x,y,portal=True) if is_portal else self.click_label(shot,frame,x,y)
         if reply.get("ok"):
             if action=="open_stash":
                 self.stash_opened=True
             if action=="return":
                 self.storage="returning"
             return {"ok":True}
+        log_event("session","storage_click_rejected",action=action,point=[x,y],error=reply.get("error"))
         return blocked
 
     def local_tab(self,before,point):
@@ -2602,24 +2611,32 @@ class GameComputer:
             return bot.call_worker(name,params)
         return bot.smooth_click(guarded,*bot.img_to_screen_xy(x,y,shot),native=True)
 
-    def click_label(self,shot,frame,x,y):
+    def click_label(self,shot,frame,x,y,portal=False):
         h,w = frame.shape[:2]
         if not .15*w<x<.82*w or not .14*h<y<.72*h:
             from .panels import service_label
             zone=read_latest_zone_from_log(find_poe2_log_path())
-            verified=service_label(frame,"return",zone) if zone else None
+            verified=(service_label(frame,"return",zone) or service_label(frame,"enter_portal",zone)) if zone else None
             if not verified or abs(verified[0]-x)>5 or abs(verified[1]-y)>4:
                 return {"ok":False,"error":"게임 조작 영역 바깥입니다."}
-        roi = frame[y-9:y+10,x-27:x+28]
-        if roi.mean()>108 or roi.std()<18:
+        roi = frame[max(0,y-9):min(h,y+10),max(0,x-27):min(w,x+28)]
+        if roi.mean()>(185 if portal else 108) or roi.std()<(12 if portal else 18):
             return {"ok":False,"error":"이름표 확인 실패"}
         def guarded(name, params):
             if not self.ready():
                 return {"ok":False}
             if name=="click":
                 again, fresh = self.capture()
-                if fresh is None or not same_label(frame,fresh,(x-24,y-6,48,13)) or not bot.game_window_matches(shot):
+                if fresh is None or not bot.game_window_matches(shot):
                     return {"ok":False}
+                if not same_label(frame,fresh,(x-24,y-6,48,13)):
+                    if not portal:
+                        return {"ok":False}
+                    from .panels import service_label
+                    zone=read_latest_zone_from_log(find_poe2_log_path())
+                    verified=(service_label(fresh,"return",zone) or service_label(fresh,"enter_portal",zone)) if zone else None
+                    if not verified or math.hypot(verified[0]-x,verified[1]-y)>12:
+                        return {"ok":False}
             return bot.call_worker(name,params)
         bot._LAST_CURSOR_XY = None
         return bot.smooth_click(guarded,*bot.img_to_screen_xy(x,y,shot))
