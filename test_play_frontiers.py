@@ -2212,6 +2212,87 @@ def test_multihop_bridged_goal_persists_across_follow_frames_and_recovers_sole_n
     assert bot.quest_exit(gate_edge, hsv_e, goal_lr) == (830, 339, "지구라트 야영지")
 
 
+def test_persisted_bridge_corridors_cleanup_deferred_orphan_inventory_close_and_ui_panel_atlas_shield(tmp_path, monkeypatch):
+    import base64
+    import cv2
+    import threading
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import tab_atlas, computer, panels
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(computer, "log_event", lambda *a, **k: None)
+
+    # 1) TabAtlas persists active bridge_corridors and snaps 1-2 cell wall-smoothed goal pixels so
+    #    multi-hop bridged destinations never drop after 3 frames when new local frontiers appear.
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((320, 400), np.uint8)
+    cv2.rectangle(w_img, (210, 180), (370, 290), 255, 2)
+    cv2.rectangle(w_img, (24, 24), (160, 120), 255, 2)
+    cv2.line(w_img, (160, 100), (210, 180), 255, 2)
+    cv2.line(w_img, (176, 90), (226, 170), 255, 2)
+    cv2.rectangle(w_img, (178, 125), (206, 138), 255, -1)  # pinched bridge neck
+    fog_roi = np.zeros_like(w_img)
+    fog_roi[32:40, 36:60] = 255
+    assert atlas.observe(w_img, (290, 235), None, 1.0, fog=fog_roi)
+    l, t_b, _, _ = atlas.bounds
+    atlas.trail[t_b + 186:t_b + 284, l + 216:l + 364] = 255
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and cv2.countNonZero(atlas.bridge_corridors) > 0
+    saved_goal = atlas.goal
+    # Even if goal pixel itself gets touched by a 1-cell wall update, follow() snaps to adjacent reachable cell & keeps routing!
+    atlas.walls[saved_goal[1] - 1:saved_goal[1] + 2, saved_goal[0] - 1:saved_goal[0] + 2] = 255
+    for step in range(3, 8):
+        atlas.frames += 1
+        atlas.replan()
+        atlas.plan(float(step), bot._trace_grid_path)
+        assert atlas.goal is not None and atlas.path and not atlas.failed_frames
+
+    # 2) GameComputer.inspect marks inventory_opened=True when cleanup_deferred interrupts an open inventory panel,
+    #    and automatically closes an orphan {"inventory"} panel via X (938, 51) during UI_OPEN_SAFE_PAUSE (zero Esc!).
+    app = computer.GameComputer(tmp_path, threading.Event())
+    inv_frame = np.full((576, 960, 3), 40, np.uint8)
+    _, buf = cv2.imencode(".jpg", inv_frame)
+    b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+    app.storage = "enter_portal"
+    app.gear_reference = inv_frame.copy()
+    (tmp_path / "reflex_bot_status.json").write_text('{"running":true,"mode":"COMBAT","detectedMonsters":2,"currentZone":"모래에 휩쓸린 습지","lastHpRatio":0.95}', encoding="utf-8")
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda _: ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(computer, "bag_mask", lambda _: np.zeros((5, 12), bool))
+    app.inspect(b64_img)
+    assert app.storage is None and app.deferred_service == "enter_portal"
+    assert app.inventory_opened is True
+
+    # Also test direct UI_OPEN_SAFE_PAUSE orphan inventory auto-close via X button (938, 51)!
+    app2 = computer.GameComputer(tmp_path, threading.Event())
+    app2.gear_reference = inv_frame.copy()
+    app2.ready = lambda: True
+    app2.capture = lambda: ({"ok": True, "gameHwnd": 1}, inv_frame.copy())
+    app2.close_camp_ui = lambda *a: False
+    app2.close_unplanned_stash = lambda *a: False
+    app2.recheck_gear = lambda s, f, p: (s, f)
+    monkeypatch.setattr(computer, "close_point", lambda f, x, y: (x, y) == (938, 51))
+    closed_calls = []
+    app2.panel_action = lambda act, x, y, f, s, p: closed_calls.append((act, x, y)) or {"state": "sent"}
+    (tmp_path / "reflex_bot_status.json").write_text('{"running":true,"mode":"UI_OPEN_SAFE_PAUSE","detectedMonsters":0,"currentZone":"모래에 휩쓸린 습지","lastHpRatio":0.95}', encoding="utf-8")
+    app2.inspect(b64_img)
+    assert closed_calls == [("close_panel", 938, 51)]
+
+    # 3) ReflexVision._navigate skips TabAtlas map_frame accumulation whenever any UI header panel (e.g. inventory) is open!
+    vis = bot.ReflexVision()
+    try:
+        map_called = []
+        monkeypatch.setattr(vis, "map_frame", lambda *a, **k: map_called.append(True) or True)
+        monkeypatch.setattr(bot, "choose_bfs_frontier_direction_from_map_bgr", lambda *a, **k: (0, "N", None, None, {"zone": "모래에 휩쓸린 습지", "originImg": (480, 288), "renderInfo": {"usedTabRidge": True}}))
+        fut = Future()
+        fut.set_result(np.zeros((576, 960), np.uint8))
+        vis._navigate(inv_frame, inv_frame, fut, fut, {"currentZone": "모래에 휩쓸린 습지"}, 10.0)
+        assert map_called == []
+    finally:
+        vis.close()
+
+
 
 
 

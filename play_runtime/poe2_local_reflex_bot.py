@@ -5070,6 +5070,16 @@ class ReflexVision:
         if paused:
             nav.update(atlasView=None,frontierImg=None,moveImg=None)
             return nav
+        open_ui_panels=set()
+        if w>=320 and h>=240:
+            try:
+                from ui_header_detector import detect_ui_headers
+                open_ui_panels=detect_ui_headers(img).visible_panels
+            except Exception:
+                open_ui_panels=set()
+        if open_ui_panels:
+            nav.update(atlasView=self.atlas_view,frontierImg=None,moveImg=None)
+            return nav
         if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning and not self.atlas.relocating):
             self.atlas_zone=nav["zone"]
             self.atlas_pages.clear()

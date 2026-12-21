@@ -283,6 +283,7 @@ class TabAtlas:
         self.review=None
         self.next_review=0
         self.assisted=False
+        self.bridge_corridors=np.zeros_like(self.walls)
 
     def note_boss(self,zone,instance,now):
         if self.aligned and self.frames>=3 and self.position and zone and instance:
@@ -366,7 +367,7 @@ class TabAtlas:
                 if score<.44:
                     return False
         if x<16 or y<16 or x+w+16>self.walls.shape[1] or y+h+16>self.walls.shape[0]:
-            for key in ("walls","trail","fog","baked_walls"):
+            for key in ("walls","trail","fog","baked_walls","bridge_corridors"):
                 setattr(self,key,cv2.copyMakeBorder(getattr(self,key),512,512,512,512,cv2.BORDER_CONSTANT))
             x,y=x+512,y+512
             self.position=tuple(v+512 for v in self.position)
@@ -590,6 +591,8 @@ class TabAtlas:
             self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
         self.goal=goal
+        if goal is None:
+            self.bridge_corridors.fill(0)
         self.assisted=assisted
         self.failed_frames.clear()
         self.best=math.inf
@@ -921,6 +924,11 @@ class TabAtlas:
                             cur_grid[sy,sx]=1
                         cur_reached=_flood_reached(cur_grid,start)
             return cur_grid,cur_reached,target_all
+        def _remember_bridges(base_g,cur_g):
+            added=((cur_g>0)&(base_g==0)).astype(np.uint8)*255
+            if added.any():
+                up=cv2.resize(added,(r-l,b-t),interpolation=cv2.INTER_NEAREST)
+                cv2.max(self.bridge_corridors[t:b,l:r],up,self.bridge_corridors[t:b,l:r])
         if self.goal:
             self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
             if self.goal and (not self.path or self.temporary_barrier):
@@ -935,25 +943,51 @@ class TabAtlas:
                 )
                 if not goal_blocked_by_confirmed and 0<=gy<free.shape[0] and 0<=gx<free.shape[1] and not baked[gy,gx]:
                     tf=get_thin_free()
-                    if tf[gy,gx] and _flood_reached(tf,start)[gy,gx]==2:
+                    saved_br=(grid(self.bridge_corridors)>32)&(baked==0)&(~excl_mask.astype(bool))
+                    for bx,by in confirmed:
+                        ug,vg=(bx-l)//4,(by-t)//4
+                        if 0<=vg<saved_br.shape[0] and 0<=ug<saved_br.shape[1]:
+                            y0_c,y1_c=max(0,vg-2),min(saved_br.shape[0],vg+3)
+                            x0_c,x1_c=max(0,ug-2),min(saved_br.shape[1],ug+3)
+                            saved_br[y0_c:y1_c,x0_c:x1_c]=False
+                    tf_saved=tf.copy()
+                    if saved_br.any():
+                        tf_saved[saved_br]=1
+                    if tf_saved[gy,gx] and _flood_reached(tf_saved,start)[gy,gx]==2:
                         self.failed_frames.discard(self.frames)
-                        self.follow(tf,start,l,t,trace,now)
+                        self.follow(tf_saved,start,l,t,trace,now)
                     if self.goal and not self.path:
-                        reached_tf=_flood_reached(tf,start)
+                        reached_tf=_flood_reached(tf_saved,start)
                         yy_g,xx_g=np.indices(free.shape,dtype=np.float32)
                         d_g=cv2.magnitude(xx_g-sx,yy_g-sy)
                         clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
                         allow_open=not frontier_candidates(reached,trail,clear_g,d_g,fog).any()
                         for base_grid,base_reached,base_barrier,raw_b in (
                             (free,reached,barrier,wall_only_barrier),
-                            (tf,reached_tf,thin_barrier,thin_wall_only),
+                            (tf_saved,reached_tf,thin_barrier,thin_wall_only),
                         ):
                             cur_grid,cur_reached,_=_bridge_continents_grid(base_grid,base_reached,base_barrier,raw_b,allow_open,extra_goal=(gx,gy))
                             if cur_reached[gy,gx]==2:
+                                _remember_bridges(base_grid,cur_grid)
                                 self.failed_frames.discard(self.frames)
                                 self.follow(cur_grid,start,l,t,trace,now)
                                 if self.path:
                                     break
+                        # If exact (gx, gy) fell onto a newly-smoothed wall pixel by 1-2 cells, snap within radius 3
+                        if self.goal and not self.path and not cur_grid[gy,gx]:
+                            best_nb=None
+                            for dy_n in range(-3,4):
+                                for dx_n in range(-3,4):
+                                    nx_,ny_=gx+dx_n,gy+dy_n
+                                    if 0<=ny_<cur_reached.shape[0] and 0<=nx_<cur_reached.shape[1] and cur_reached[ny_,nx_]==2 and not baked[ny_,nx_]:
+                                        dn=dx_n*dx_n+dy_n*dy_n
+                                        if best_nb is None or dn<best_nb[0]:
+                                            best_nb=(dn,nx_,ny_)
+                            if best_nb is not None:
+                                _,nx_,ny_=best_nb
+                                self.goal=(l+nx_*4+2,t+ny_*4+2)
+                                self.failed_frames.discard(self.frames)
+                                self.follow(cur_grid,start,l,t,trace,now)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -1011,6 +1045,7 @@ class TabAtlas:
                             reached_bridge=_flood_reached(bridged,start)
                             valid_bridge=frontier_candidates(reached_bridge,trail,base_clear,d,fog,avoid)
                             if (valid_bridge&fog_band).any():
+                                _remember_bridges(base_grid,bridged)
                                 reached=reached_bridge
                                 valid=valid_bridge
                                 nav_grid=bridged
@@ -1022,7 +1057,8 @@ class TabAtlas:
                 if reached_thin is None:
                     reached_thin=_flood_reached(tf_probe,start)
                 probe_mask,probe_areas=_unvisited_continents(tf_probe,reached_thin,trail,baked,avoid,min_area=35,min_unvis=28,return_areas=True)
-                if int(np.count_nonzero(probe_mask))>=120 or (probe_areas>=120).any():
+                tf_unlocked_cnt=int(np.count_nonzero((free==1)&(reached!=2)&(reached_thin==2)&(trail<=40)))
+                if int(np.count_nonzero(probe_mask))>=120 or (probe_areas>=120).any() or tf_unlocked_cnt>=120:
                     need_continent_eval=True
             if need_continent_eval:
                 tf=get_thin_free()
@@ -1068,18 +1104,30 @@ class TabAtlas:
                                 max_chain=max((int(np.count_nonzero((b_lbl==bid)&joined)) for bid in (set(np.unique(b_lbl[joined]).tolist())-{0})),default=0)
                                 if best_bridge is None or (max_chain,joined_cnt)>(best_bridge[0],best_bridge[1]):
                                     best_bridge=(max_chain,joined_cnt,cur_grid,cur_reached,valid_bridge,joined,base_grid is tf)
+                def _apply_tf_unlocked_bonus():
+                    if int(np.count_nonzero(tf_new_cont))>=30 and (valid_thin&(reached!=2)).any():
+                        _,tf_lbl=cv2.connectedComponents(((tf==1)&(reached!=2)&(baked==0)).astype(np.uint8),connectivity=4)
+                        for tid in (set(np.unique(tf_lbl[tf_new_cont]).tolist())-{0}):
+                            tm=(tf_lbl==tid)&(reached_thin==2)
+                            ta=int(np.count_nonzero(tm&(trail<=40)))
+                            t_bonus=min(72.0,46.0+(ta-600.0)*0.02) if ta>=600 else (min(42.0,28.0+(ta-180.0)*0.028) if ta>=180 else 18.0)
+                            continent_bonus[tm]=np.maximum(continent_bonus[tm],t_bonus)
+                        return True
+                    return False
                 if best_bridge is not None:
                     _,_,cur_grid,cur_reached,valid_bridge,joined,used_tf=best_bridge
+                    _remember_bridges(tf if used_tf else free,cur_grid)
                     _apply_continent_bonus(cur_grid,joined)
+                    if used_tf and _apply_tf_unlocked_bonus():
+                        valid_bridge=valid_bridge|valid_thin
                     reached=cur_reached
                     valid=valid|valid_bridge if fog_front_cells>0 else valid_bridge
                     nav_grid=cur_grid
                     if used_tf and unblocked is None:
                         unblocked=cur_grid
-                elif fog_front_cells==0 and int(np.count_nonzero(tf_new_cont))>=30 and (valid_thin&(reached!=2)).any():
-                    continent_bonus[reached!=2]=18.0
+                elif (fog_front_cells==0 or int(np.count_nonzero(tf_new_cont))>=180) and _apply_tf_unlocked_bonus():
                     reached=reached_thin
-                    valid=valid_thin
+                    valid=valid|valid_thin if fog_front_cells>0 else valid_thin
                     nav_grid=tf
                     if unblocked is None:
                         unblocked=tf
@@ -1109,7 +1157,27 @@ class TabAtlas:
             if not reachable_valid.any():
                 return
             valid=reachable_valid
-            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18+fog_density*14.0+continent_bonus+heading_bonus-np.minimum(cost*.18,np.where(continent_bonus>=42.0,32.0,1e6))
+            plaza_bonus=np.zeros(free.shape,dtype=np.float32)
+            unvis_open=((reached==2)&(trail<=40)&(clear>=2.4)).astype(np.uint8)
+            if int(np.count_nonzero(unvis_open))>=180:
+                n_ub,ub_lbl=cv2.connectedComponents(unvis_open,connectivity=4)
+                for uid in range(1,n_ub):
+                    um=(ub_lbl==uid)
+                    ucnt=int(np.count_nonzero(um))
+                    if ucnt<180:
+                        continue
+                    dt_ub=cv2.distanceTransform(um.astype(np.uint8),cv2.DIST_L2,5)
+                    max_r=float(dt_ub.max())
+                    if max_r<6.5:
+                        continue
+                    # Reward large wide-open unvisited plazas (e.g. Ziggurat entrance square & distant staircase tips)
+                    # over narrow residual side corridors, without suppressing active orange fog exit frontiers.
+                    base_pb=min(28.0,12.0+(ucnt-180.0)*0.010+max(0.0,max_r-6.5)*0.9)
+                    um_expand=cv2.dilate(um.astype(np.uint8),np.ones((9,9),np.uint8))>0
+                    tip_boost=np.minimum(10.0,np.maximum(0.0,cost-45.0)*0.05)
+                    plaza_bonus[um_expand]=np.maximum(plaza_bonus[um_expand],base_pb+tip_boost[um_expand])
+            high_priority=(continent_bonus>=42.0)|(plaza_bonus>=22.0)
+            score=np.minimum(unseen,22)+np.minimum(clear,5)*1.5+edge*24+fog_density*16.0+continent_bonus+plaza_bonus+heading_bonus-np.minimum(cost*.18,np.where(high_priority,32.0,1e6))
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
             for (bx,by),stamp in self.failed_branches:

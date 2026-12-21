@@ -1,4 +1,4 @@
 {
-  "version": "1.1.163",
-  "release_notes": "TabAtlas 다단 아치교 핀치 브릿지 그리드(_bridge_continents_grid)를 목적지 탐색과 follow() 연속 추적에 일원화해 북서 광장 목표가 3프레임 만에 unreachable로 해제되던 문제를 해결하고, 좁은 아치교 난간 접촉 오탐 baked_walls 방어·감쇠 및 유일 통로 목 복구, 다리 진입 전 중심선 정렬(pre-bridge waypoint), 화면 전방향 출구 라벨(quest_exit/OCR) 인식을 강화했습니다."
+  "version": "1.1.164",
+  "release_notes": "TabAtlas 다단 브릿지 통로 영속화(bridge_corridors) 및 목표 셀 인접 스냅과 대형 미방문 광장(plaza_bonus) 우선 탐색 보강, cleanup_deferred 및 UI_OPEN_SAFE_PAUSE 시 열린 소지품 창 우상단 X 자동 닫기 복구, 열린 UI 패널 감지 시 TabAtlas 벽 오염 차단을 적용했습니다."
 }

@@ -2331,6 +2331,13 @@ class GameComputer:
                           or agent.get("mode") in ("COMBAT","EVADE") or bot.detect_top_boss_bar_bgr(frame)))
             if unsafe_check or agent.get("detectedMonsters") or agent.get("bossPattern"):
                 if self.storage in ("check_bag","town_portal","enter_portal"):
+                    if frame is not None:
+                        from ui_header_detector import detect_ui_headers
+                        open_panels=detect_ui_headers(frame).visible_panels
+                        if open_panels=={"inventory"}:
+                            if self.gear_reference is None and bag_mask(frame) is not None:
+                                self.gear_reference=frame.copy()
+                            self.inventory_opened=True
                     if self.storage!="check_bag" and not self.passive_trip:
                         self.deferred_service=self.storage
                     self.check_bag_after=now+4
@@ -2351,8 +2358,19 @@ class GameComputer:
                 shot,frame=self.capture()
                 if frame is not None and self.close_camp_ui(shot,frame,agent.get("currentZone") or read_latest_zone_from_log(find_poe2_log_path())):
                     return None
-                if frame is not None and not self.close_unplanned_stash(shot,frame) and self.close_checkpoint(shot,frame):
-                    log_event("session","checkpoint_map_closed")
+                if frame is not None and not self.close_unplanned_stash(shot,frame):
+                    from ui_header_detector import detect_ui_headers
+                    open_panels=detect_ui_headers(frame).visible_panels
+                    if open_panels=={"inventory"} and close_point(frame,938,51):
+                        if self.gear_reference is None and bag_mask(frame) is not None:
+                            self.gear_reference=frame.copy()
+                        self.inventory_opened=True
+                        shot,checked=self.recheck_gear(shot,frame,open_panels)
+                        if checked is not None and self.panel_action("close_panel",938,51,checked,shot,open_panels).get("state")=="sent":
+                            log_event("session","orphan_inventory_closed")
+                            return None
+                    if self.close_checkpoint(shot,frame):
+                        log_event("session","checkpoint_map_closed")
             return None
         if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters"):
             self.in_combat=True
