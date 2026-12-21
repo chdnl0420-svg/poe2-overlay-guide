@@ -24,6 +24,15 @@ def town(zone):
     return any(k in (zone or "").lower() for k in ("야영지", "은신처", "아르두라", "아르듀라", "지구라트 도시", "hideout", "encampment", "caravan"))
 
 
+def camp_safe(frame, zone):
+    return marsh_camp(frame, zone) or (
+        zone == "모래에 휩쓸린 습지"
+        and frame is not None
+        and frame.shape[:2] == (576, 960)
+        and inventory.in_marsh_camp(frame)
+    )
+
+
 def label_hint(patch):
     hsv = cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
     bright = hsv[hsv[:,:,2]>98]
@@ -436,18 +445,39 @@ class GameComputer:
             "반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다.",
             "목적지 거점 이름을 확인하지 못해 반복 사냥 이동을 중단했습니다.",
         }
+        portal_phases=("town_portal","enter_portal","return","returning","camp_depart","camp_approach")
         try:
             stamp=(self.root/"panel_hold.flag").stat().st_mtime
             with (self.root/"session.jsonl").open("rb") as log:
-                log.seek(max(0,log.seek(0,2)-65536))
-                for line in reversed(log.read().splitlines()):
-                    if b'"bag_blocked"' not in line:
+                offset=max(0,log.seek(0,2)-65536)
+                log.seek(offset)
+                lines=log.read().splitlines()
+                if offset>0:
+                    lines=lines[1:]
+                for index in range(len(lines)-1,-1,-1):
+                    if b'"bag_blocked"' not in lines[index]:
                         continue
-                    event=json.loads(line)
+                    event=json.loads(lines[index])
                     if event.get("event")!="bag_blocked":
                         continue
-                    return (event.get("reason") in recoverable
-                            and abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.5)
+                    blocked_ts=datetime.fromisoformat(event["time"]).timestamp()
+                    if event.get("reason") in recoverable:
+                        return abs(blocked_ts-stamp)<.5
+                    if (event.get("reason")=="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+                            and abs(blocked_ts-stamp)<2.0):
+                        for raw in reversed(lines[:index]):
+                            if not raw.strip():
+                                continue
+                            prior=json.loads(raw)
+                            if prior.get("event")=="boot_order_step":
+                                continue
+                            prior_ts=datetime.fromisoformat(prior["time"]).timestamp()
+                            return (prior.get("pid")==event.get("pid")
+                                    and 0<=blocked_ts-prior_ts<10.0
+                                    and prior.get("event")=="service_wait"
+                                    and prior.get("panels")==[]
+                                    and prior.get("phase") in portal_phases)
+                    return False
         except (OSError,ValueError,KeyError,TypeError):
             pass
         return False
@@ -459,7 +489,10 @@ class GameComputer:
         _,frame=self.capture()
         if frame is None or detect_ui_headers(frame).visible_panels or not bot.is_active_ingame_hud_bgr(frame):
             return {"ok":False}
+        saved_passive=self.passive_choice
         self.control("resume")
+        if saved_passive:
+            self.passive_choice=saved_passive
         self.travel_failures=0
         self.farm_next=time.monotonic()+20
         log_event("session","local_travel_hold_recovered")
@@ -974,13 +1007,15 @@ class GameComputer:
         zone=read_latest_zone_from_log(find_poe2_log_path())
         panels=detect_ui_headers(frame).visible_panels
         if action=="open":
-            if (panels or self.passive_open or not (town(zone) or marsh_camp(frame,zone))
+            if (panels or self.passive_open or not (town(zone) or camp_safe(frame,zone))
                     or not self.safe_field(frame) or not self.ready() or not bot.game_window_matches(shot)):
                 return blocked
             self.passive_open=bool(bot.call_worker("game_panel",{"panel":"passives"}).get("ok"))
             self.selected=self.applied=False
             self.hover=None
             ok=self.passive_open
+            if ok and camp_safe(frame,zone) and not town(zone):
+                self.in_camp=True
         else:
             if (panels!={"passive"} or not self.passive_open or
                     not (town(zone) or (self.in_camp and zone==self.origin))):
@@ -1469,6 +1504,10 @@ class GameComputer:
                 return blocked
             self.stash_opened=False
             self.organize_equipment=False
+            if self.no_stash_space:
+                cooldown=time.monotonic()+240
+                self.portal_retry_at=max(self.portal_retry_at,cooldown)
+                self.check_bag_after=max(self.check_bag_after,cooldown)
             self.storage=None if self.at_camp or town(self.origin) else "return"
             self.inventory_opened=not self.storage
             self.at_camp=False
@@ -1695,6 +1734,23 @@ class GameComputer:
             self.failures=0
             log_event("session","bag_check_deferred",reason="portal_unavailable" if portal_timeout else "no_confirmed_inspection")
             return None
+        if (portal_timeout and self.passive_trip and not self.inventory_opened
+                and not panels and self.safe_field(frame)):
+            if town(zone) or camp_safe(frame,zone):
+                self.service_cards.clear()
+                self.in_camp=not town(zone)
+                self.passive_portaled=False
+                self.storage="passive"
+                self.failures=0
+                self.next_service=now+.3
+            else:
+                self.service_cards.clear()
+                self.storage=None
+                self.passive_trip=self.passive_portaled=False
+                self.portal_retry_at=self.check_bag_after=now+45
+                self.failures=0
+                log_event("session","passive_trip_deferred",reason="portal_unavailable")
+                return None
         if self.storage=="review" and self.candidate and self.failures>=2 and self.service_cards:
             point,text=self.candidate
             self.keep_cells[point]=text
@@ -2118,13 +2174,15 @@ class GameComputer:
             frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
             zone=read_latest_zone_from_log(find_poe2_log_path())
             if zone and self.safe_field(frame):
-                self.reset()
-                self.origin=zone
-                self.passive_trip=True
-                self.in_camp=marsh_camp(frame,zone)
-                self.passive_portaled = not (self.in_camp or town(zone))
-                self.storage="town_portal" if self.passive_portaled else "passive"
-                self.next_service=self.failures=0
+                safe_here=camp_safe(frame,zone)
+                if safe_here or town(zone) or now>=self.portal_retry_at:
+                    self.reset()
+                    self.origin=zone
+                    self.passive_trip=True
+                    self.in_camp=safe_here
+                    self.passive_portaled = not (self.in_camp or town(zone))
+                    self.storage="town_portal" if self.passive_portaled else "passive"
+                    self.next_service=self.failures=0
         if self.storage:
             frame=cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8),1)
             unsafe_check=(self.storage=="check_bag" and (frame is None or agent.get("lastHpRatio",1)<.82
@@ -2402,7 +2460,7 @@ class GameComputer:
         elif action in ("town_portal","inventory","passives","options"):
             if action=="town_portal" and in_town:
                 return {"state":"in_town","zone":zone}
-            if action in ("passives","options") and not (in_town or marsh_camp(frame,zone)):
+            if action in ("passives","options") and not (in_town or camp_safe(frame,zone)):
                 return {"error":"마을이나 귀환한 안전 지점에서만 열 수 있습니다."}
             reply = bot.call_worker("game_panel", {"panel":action})
             self.passive_open = bool(reply.get("ok") and action == "passives")

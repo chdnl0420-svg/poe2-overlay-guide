@@ -1701,3 +1701,159 @@ def test_local_passive_search_ring_priority_and_zoom_out_failure_preserves_tried
         (1, "constellation"),
         (2, "constellation"),
     ]
+
+
+def test_marsh_camp_stash_pair_opens_passive_directly_without_town_portal(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+
+    app = computer.GameComputer(tmp_path, threading.Event())
+    frame = np.full((576, 960, 3), 55, np.uint8)
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    source = base64.b64encode(cv2.imencode(".jpg", frame)[1]).decode()
+    agent = {
+        "mode": "MOVE",
+        "detectedMonsters": 0,
+        "bossPattern": False,
+        "lastHpRatio": 0.95,
+        "currentZone": "모래에 휩쓸린 습지",
+    }
+
+    monkeypatch.setattr(computer, "read", lambda path: agent)
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda _: "모래에 휩쓸린 습지")
+    monkeypatch.setattr(computer, "log_event", Mock())
+    monkeypatch.setattr(computer, "marsh_camp", lambda f, z: False)
+    monkeypatch.setattr(computer.inventory, "in_marsh_camp", lambda f: True)
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState())
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda s: True)
+
+    app.ready = lambda: True
+    app.safe_field = lambda f: True
+    app.capture = lambda: (shot, frame)
+    app.passive_choice = "동결 축적"
+
+    trip = app.inspect(source)
+    assert app.storage == "passive"
+    assert app.in_camp is True
+    assert app.passive_portaled is False
+    assert trip and "town_portal" not in trip[0]["text"] and "computer_passive" in trip[0]["text"]
+
+    res = app.passive_step("open")
+    assert res["ok"] is True
+    worker.assert_called_once_with("game_panel", {"panel": "passives"})
+
+
+def test_passive_portal_timeout_switches_in_camp_or_defers_without_hold(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+
+    frame = np.zeros((576, 960, 3), np.uint8)
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState())
+    monkeypatch.setattr(computer, "marsh_camp", lambda f, z: False)
+
+    # Case 1: in_marsh_camp is True -> switches directly to passive in camp without panel_hold.flag
+    camp_dir = tmp_path / "camp"
+    camp_dir.mkdir()
+    app = computer.GameComputer(camp_dir, threading.Event())
+    app.safe_field = lambda f: True
+    app.passive_trip = True
+    app.passive_portaled = True
+    app.passive_choice = "동결 축적"
+    app.storage = "enter_portal"
+    app.failures = 5
+    app.next_service = 0
+    app.origin = "모래에 휩쓸린 습지"
+
+    monkeypatch.setattr(computer.inventory, "in_marsh_camp", lambda f: True)
+    monkeypatch.setattr(computer, "log_event", Mock())
+    res = app.service_prompt(frame, 100.0, "모래에 휩쓸린 습지")
+    assert res and "computer_passive" in res[0]["text"]
+    assert app.storage == "passive"
+    assert app.passive_portaled is False
+    assert app.in_camp is True
+    assert not app.manual and not (camp_dir / "panel_hold.flag").exists()
+
+    # Case 2: normal field (in_marsh_camp=False, town=False) -> defers without panel_hold.flag
+    field_dir = tmp_path / "field"
+    field_dir.mkdir()
+    app = computer.GameComputer(field_dir, threading.Event())
+    app.safe_field = lambda f: True
+    app.passive_trip = True
+    app.passive_portaled = True
+    app.passive_choice = "동결 축적"
+    app.storage = "enter_portal"
+    app.failures = 5
+    app.next_service = 0
+    app.origin = "습지"
+
+    monkeypatch.setattr(computer.inventory, "in_marsh_camp", lambda f: False)
+    log_mock = Mock()
+    monkeypatch.setattr(computer, "log_event", log_mock)
+    res = app.service_prompt(frame, 100.0, "습지")
+    assert res is None
+    assert not app.manual and not (field_dir / "panel_hold.flag").exists()
+    assert app.storage is None
+    assert app.passive_choice == "동결 축적"
+    assert any(e.args[1] == "passive_trip_deferred" for e in log_mock.call_args_list)
+
+
+def test_field_travel_hold_recovers_enter_portal_wait_without_touching_open_stash_hold(tmp_path, monkeypatch):
+    import datetime
+    import os
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+
+    flag = tmp_path / "panel_hold.flag"
+    flag.touch()
+    stamp = datetime.datetime.fromtimestamp(flag.stat().st_mtime).astimezone().isoformat()
+    pid = os.getpid()
+
+    def write_session(phase):
+        rows = [
+            {"event": "session_started", "time": stamp, "pid": pid},
+            {"event": "service_wait", "time": stamp, "pid": pid, "phase": phase, "panels": [], "attempt": 5},
+            {
+                "event": "bag_blocked",
+                "time": stamp,
+                "pid": pid,
+                "reason": "보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.",
+            },
+        ]
+        (tmp_path / "session.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf8",
+        )
+
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.manual = True
+    app.ready = lambda: True
+    hud_frame = np.zeros((576, 960, 3), np.uint8)
+    app.capture = lambda: ({}, hud_frame)
+    visible = set()
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState(set(visible)))
+    monkeypatch.setattr(computer.bot, "is_active_ingame_hud_bgr", lambda f: f is hud_frame)
+    monkeypatch.setattr(computer, "log_event", Mock())
+
+    # open_stash wait must NOT be treated as field_travel_hold (keeps automatic_stash_hold intact)
+    write_session("open_stash")
+    assert app.automatic_stash_hold() is True
+    assert app.field_travel_hold() is False
+    assert app.recover_field_travel_hold() == {"ok": False}
+    assert flag.exists() and app.manual
+
+    # enter_portal wait IS recovered by recover_field_travel_hold only when no UI panels are open
+    write_session("enter_portal")
+    assert app.automatic_stash_hold() is False
+    assert app.field_travel_hold() is True
+
+    visible.add("inventory")
+    assert app.recover_field_travel_hold() == {"ok": False}
+    assert flag.exists() and app.manual
+
+    visible.clear()
+    assert app.recover_field_travel_hold() == {"ok": True}
+    assert not flag.exists() and not app.manual
+

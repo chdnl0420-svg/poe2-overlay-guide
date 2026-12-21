@@ -1,4 +1,4 @@
 {
-  "version": "1.1.136",
-  "release_notes": "한손 철퇴 등 장비 footprint 크기 보강, 보관함 deposit cell_unchanged 시 가득 찬 탭 감지·failures 초기화, sell_cell 가드 실패 원인 로깅, stash_full_hold 자동 복구(창고 가득참 시 안전 종료 및 사냥 복귀)를 추가했습니다."
+  "version": "1.1.137",
+  "release_notes": "습지 야영지 보관함 영역(camp_safe) 패시브 직접 오픈, 패시브 포털 타임아웃 전환·유예, 빈 화면 포털 대기 홀드 자동 해제 및 보관함 가득참 후 재귀환 쿨다운을 추가했습니다."
 }
