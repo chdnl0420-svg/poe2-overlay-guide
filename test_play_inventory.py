@@ -190,7 +190,7 @@ def test_Gemini_sale_guard_checks_cell_merchant_gear_and_text(tmp_path,monkeypat
     assert not app.sell_cell(frame,(0,0))["ok"]
     c.bot.call_worker.assert_not_called()
     frame[124:184,661:708]=0
-    monkeypatch.setattr(inventory,"gold_amount",lambda _:125)
+    monkeypatch.setattr(app,"merchant_gold",lambda _:125)
     c.bot.call_worker.return_value={"ok":True,"item":item(name="다른 아이템")}
     assert not app.sell_cell(frame,(0,0))["ok"]
     assert all(call.args[0]=="inspect_bag" for call in c.bot.call_worker.call_args_list)
@@ -218,7 +218,7 @@ def test_merchant_transfer_must_remove_only_the_checked_item_and_add_gold(tmp_pa
     app.capture=lambda:(pos,after.copy() if sent else original.copy())
     monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
     monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
-    monkeypatch.setattr(inventory,"gold_amount",lambda f:125 if not f[325,630,0] else 100)
+    monkeypatch.setattr(app,"merchant_gold",lambda f:125 if not f[325,630,0] else 100)
     monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
     monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
     def worker(name,params,**kwargs):

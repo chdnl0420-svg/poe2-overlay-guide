@@ -683,13 +683,17 @@ class GameComputer:
                 bot.smooth_move_cursor(bot.call_worker,*bot.img_to_screen_xy(480,268,shot),native=True)
 
     def merchant_gold(self,frame):
-        value=inventory.gold_amount(frame)
-        if value is not None or not self.ready():
-            return value
+        if frame is None or not self.ready():
+            return None
         reply=bot.call_worker("inventory_gold",{})
         if reply.get("ok") and isinstance(reply.get("image"),str):
             roi=cv2.imdecode(np.frombuffer(base64.b64decode(reply["image"]),np.uint8),1)
-            return inventory.gold_amount(roi)
+            if roi is None or not self.ready():
+                return None
+            amount=inventory.gold_amount(roi)
+            cv2.imwrite(str(self.root/"gold_latest.png"),roi)
+            log_event("session","gold_read",balance=amount,resolution="native",width=roi.shape[1])
+            return amount
         return None
 
     def sell_cell(self,before,point):

@@ -71,3 +71,18 @@ def test_ocr_charge():
     text="마나 플라스크 3.50초 동안 248 마나 회복 사용 시 충전 75 중 10 소모 요구 사항 레벨 23 적 처치 시 24%의 확휼로 충전 획득"
     assert parse(text)[6]==24
     assert not parse(text.replace("24%","?"))
+
+
+def test_native_gold_beats_repeated_thumbnail_error(tmp_path,monkeypatch):
+    import cv2,base64,threading
+    import numpy as np
+    from play_runtime import computer as c
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.ready=lambda:True
+    frame=np.zeros((576,960,3),np.uint8)
+    roi=np.zeros((60,156,3),np.uint8)
+    monkeypatch.setattr(c.inventory,"gold_amount",lambda f:1417 if f is frame else 3417)
+    monkeypatch.setattr(c.bot,"call_worker",lambda *a:dict(ok=True,image=base64.b64encode(cv2.imencode(".png",roi)[1]).decode()))
+    assert app.merchant_gold(frame)==3417
+    monkeypatch.setattr(c.bot,"call_worker",lambda *a:dict(ok=False))
+    assert app.merchant_gold(frame) is None
