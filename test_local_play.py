@@ -662,3 +662,213 @@ def test_forbidden_point_blocks_left_move_only_and_allows_rmb_skills_and_space(t
         shot, frame, (480, 30), "Space", None, ts, goal, quest,
         SimpleNamespace(danger=SimpleNamespace(kind="circle"), patterns=[], navigation=nav), skills=skills,
     ) == {"ok": False, "error": "FORBIDDEN_POINT"}
+
+
+def test_detect_frozen_state_distinguishes_frozen_from_normal_and_chilled_moving_mobs(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    monkeypatch.setattr(bot, "DEBUG_BOXES_FILE", tmp_path / "reflex_debug_boxes.json")
+
+    h, w = 576, 960
+    # Warm sand/mud background (R > B, so B >= R + 16 never triggers).
+    img = np.full((h, w, 3), (65, 90, 115), np.uint8)
+
+    # 1) Frozen hp_bar mob at (300, 220): frost crystals in body ROI [aimX-22:aimX+22, y+4:y+52].
+    frozen_hp_box = {
+        "x": 274, "y": 210, "w": 52, "h": 54, "kind": "hp_bar",
+        "aimX": 300, "aimY": 238, "trackId": 10, "hits": 2, "confirmed": True,
+    }
+    # Bright cyan-ice crystal patch: BGR (230, 195, 130) -> H~100, S~110, V=230, B-R=100.
+    img[220:255, 282:318] = (230, 195, 130)
+
+    # 2) Normal stationary mob on sand at (500, 220): no frost pixels.
+    normal_hp_box = {
+        "x": 474, "y": 210, "w": 52, "h": 54, "kind": "hp_bar",
+        "aimX": 500, "aimY": 238, "trackId": 11, "hits": 2, "confirmed": True,
+    }
+    img[220:255, 482:518] = (60, 85, 120)
+
+    # 3) Chilled-but-walking mob with frost pixels at (680, 220): moved > 3.2px or high flowMag.
+    chilled_moving_box = {
+        "x": 654, "y": 210, "w": 52, "h": 54, "kind": "hp_bar",
+        "aimX": 680, "aimY": 238, "trackId": 12, "hits": 2, "confirmed": True,
+    }
+    img[220:255, 662:698] = (230, 195, 130)
+
+    chilled_flow_box = {
+        "x": 654, "y": 310, "w": 52, "h": 54, "kind": "motion",
+        "aimX": 680, "aimY": 337, "trackId": 13, "hits": 3, "flowMag": 1.65, "confirmed": True,
+    }
+    img[318:355, 662:698] = (230, 195, 130)
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # Camera shifted by (+6, -4) since previous frame.
+    prev_tracks = [
+        {"id": 10, "cx": 293.0, "cy": 243.0},   # residual = hypot(300 - 299, 238 - 239) = 1.41 <= 3.2
+        {"id": 11, "cx": 494.0, "cy": 242.0},   # stationary, but no frost pixels
+        {"id": 12, "cx": 665.0, "cy": 242.0},   # residual = 9.0 > 3.2 (walking on ice)
+        {"id": 13, "cx": 674.0, "cy": 341.0},   # residual = 0, but flowMag=1.65 >= 1.35
+    ]
+
+    assert bot.detect_frozen_state_bgr(img, hsv, frozen_hp_box, 6.0, -4.0, prev_tracks, False, False) is True
+    assert bot.detect_frozen_state_bgr(img, hsv, normal_hp_box, 6.0, -4.0, prev_tracks, False, False) is False
+    assert bot.detect_frozen_state_bgr(img, hsv, chilled_moving_box, 6.0, -4.0, prev_tracks, False, False) is False
+    assert bot.detect_frozen_state_bgr(img, hsv, chilled_flow_box, 6.0, -4.0, prev_tracks, False, False) is False
+
+    # Condition A: boss_hold with boss_active=True & recent_ice_hit=True -> True even without frost pixels.
+    boss_hold_box = {
+        "x": 420, "y": 150, "w": 50, "h": 50, "kind": "boss_hold",
+        "aimX": 445, "aimY": 175, "trackId": -2, "confirmed": True,
+    }
+    assert bot.detect_frozen_state_bgr(img, hsv, boss_hold_box, 0.0, 0.0, [], True, True) is True
+    assert bot.detect_frozen_state_bgr(img, hsv, boss_hold_box, 0.0, 0.0, [], True, False) is False
+
+    # Priority: select_attack_box keeps bossTitle > largeBody > frozen > normal.
+    frozen_tagged = dict(frozen_hp_box, frozen=True)
+    normal_tagged = dict(normal_hp_box, frozen=False)
+    large_tagged = dict(normal_hp_box, trackId=14, largeBody=True, frozen=False)
+    title_tagged = dict(normal_hp_box, trackId=-1, bossTitle=np.ones((11, 352), np.uint8), frozen=False)
+    assert bot.select_attack_box([normal_tagged, frozen_tagged]) == frozen_tagged
+    assert bot.select_attack_box([frozen_tagged, large_tagged]) == large_tagged
+    assert bot.select_attack_box([frozen_tagged, large_tagged, title_tagged]) == title_tagged
+
+    # write_debug_boxes persists frozenTargets and img_box_to_screen_box preserves frozen.
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropX": 0, "cropY": 0, "cropWidth": 960, "cropHeight": 576}
+    screen_boxes = [bot.img_box_to_screen_box(b, shot) for b in (frozen_tagged, normal_tagged)]
+    assert bot.write_debug_boxes(screen_boxes, {"x": 300, "y": 238, "kind": "hp_bar"}, "COMBAT", 2)
+    payload = bot.read_json_safe(bot.DEBUG_BOXES_FILE)
+    assert payload["frozenTargets"] == 1
+    assert payload["boxes"][0]["frozen"] is True
+    assert payload["boxes"][1]["frozen"] is False
+
+
+def test_frozen_target_triggers_q_w_e_combo_and_consumes_follow_up():
+    from play_runtime.skill_bar import SkillBar
+
+    bar = SkillBar()
+    bar.slots = {
+        "RMB": "Ice_Shot",
+        "Q": "Snipers_Mark",
+        "W": "Barrage",
+        "E": "Snipe",
+        "R": "Escape_Shot",
+    }
+    bar.ready = set(bar.slots)
+
+    # Close range (distance=0.14), crowded (enemies=4), unestablished hp_bar hits=1 -> bypassed when frozen=True!
+    assert bar.choose(10.0, 0.14, 4, 0.50, 0.25, False, False, frozen=True) == "Q"
+    bar.used("Q", 10.0)
+    assert bar.choose(10.3, 0.14, 4, 0.50, 0.25, False, False, frozen=True) == "W"
+    bar.used("W", 10.3)
+    assert bar.follow_up > 10.6
+    # Immediately after W, E (Snipe) must fire and consume follow_up instead of RMB!
+    assert bar.choose(10.6, 0.14, 4, 0.50, 0.25, False, False, frozen=True) == "E"
+    bar.used("E", 10.6)
+    assert bar.follow_up == 0.0
+    # Once Q/W/E are all on cooldown, falls back to RMB (or area if bound).
+    assert bar.choose(10.9, 0.14, 4, 0.50, 0.25, False, False, frozen=True) == "RMB"
+
+    # Urgent retreat still takes priority even when target is frozen.
+    assert bar.choose(11.0, 0.10, 4, 0.50, 0.25, True, True, frozen=True) == "R"
+
+    # Dynamic keybind support: rebinding Q/W/E to T/F/Ctrl+E still executes mark -> buff -> channel.
+    rebound = SkillBar()
+    rebound.slots = {
+        "RMB": "Ice_Shot",
+        "T": "Snipers_Mark",
+        "F": "Barrage",
+        "Ctrl+E": "Snipe",
+        "R": "Escape_Shot",
+    }
+    rebound.ready = set(rebound.slots)
+    assert rebound.choose(20.0, 0.14, 4, 0.80, 0.80, False, False, frozen=True) == "T"
+    rebound.used("T", 20.0)
+    assert rebound.choose(20.3, 0.14, 4, 0.80, 0.80, False, False, frozen=True) == "F"
+    rebound.used("F", 20.3)
+    assert rebound.choose(20.6, 0.14, 4, 0.80, 0.80, False, False, frozen=True) == "Ctrl+E"
+    rebound.used("Ctrl+E", 20.6)
+    assert rebound.choose(20.9, 0.14, 4, 0.80, 0.80, False, False, frozen=True) == "RMB"
+
+
+def test_frozen_combo_releases_volley_and_beats_strafe(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime.skill_bar import SkillBar
+
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(bot, "call_worker", worker)
+    monkeypatch.setattr(bot, "log_event", Mock())
+    monkeypatch.setattr(bot, "combat_step", lambda *a, **kw: (540, 290))
+
+    skills = SkillBar()
+    skills.slots = {
+        "RMB": "Ice_Shot",
+        "Q": "Snipers_Mark",
+        "W": "Barrage",
+        "E": "Snipe",
+        "R": "Escape_Shot",
+    }
+    skills.ready = set(skills.slots)
+
+    frozen_box = {
+        "x": 580, "y": 210, "w": 52, "h": 54, "kind": "boss_hold",
+        "aimX": 606, "aimY": 237, "trackId": -2, "hits": 1, "misses": 0,
+        "confirmed": True, "frozen": True,
+    }
+    perception = SimpleNamespace(
+        boxes=[frozen_box],
+        zones=SimpleNamespace(forbidden=np.zeros((576, 960), np.uint8)),
+        navigation={"originImg": (480, 271)},
+        hazards=[],
+        patterns=[],
+        danger=None,
+    )
+
+    volley = bot.IceVolley()
+    volley.start(frozen_box, (606, 237), 9.0)
+    volley.locked = True
+    volley.last_step = 8.0
+
+    # Even with volley.active & volley.locked & move_due & dist < 0.13 (strafe condition),
+    # frozen target must release volley ("frozen_combo") and fire Q -> W -> E without RMB overwrite.
+    action1, point1 = bot.resolve_combat_action(
+        frozen_box, (606, 237), [frozen_box], perception, skills, volley,
+        now=10.0, dist=0.11, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=5, limit=3, previous_side=None,
+    )
+    assert action1 == "Q" and point1 == (606, 237)
+    assert volley.active is False
+    worker.assert_called_once_with("ice_release", {})
+    skills.used("Q", 10.0)
+
+    action2, point2 = bot.resolve_combat_action(
+        frozen_box, (606, 237), [frozen_box], perception, skills, volley,
+        now=10.3, dist=0.11, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=5, limit=3, previous_side=None,
+    )
+    assert action2 == "W" and point2 == (606, 237)
+    skills.used("W", 10.3)
+
+    action3, point3 = bot.resolve_combat_action(
+        frozen_box, (606, 237), [frozen_box], perception, skills, volley,
+        now=10.6, dist=0.11, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=5, limit=3, previous_side=None,
+    )
+    assert action3 == "E" and point3 == (606, 237)
+    skills.used("E", 10.6)
+
+    # Once Q/W/E are on cooldown, normal strafe / RMB resumes.
+    action4, _ = bot.resolve_combat_action(
+        frozen_box, (606, 237), [frozen_box], perception, skills, volley,
+        now=10.9, dist=0.11, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=5, limit=3, previous_side=None,
+    )
+    assert action4 == "strafe"

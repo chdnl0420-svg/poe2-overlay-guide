@@ -208,7 +208,7 @@ class SkillBar:
         elif role in ("primary", "area", "channel"):
             self.follow_up = 0.
 
-    def choose(self, now, distance, enemies, hp, mp, established, can_retreat):
+    def choose(self, now, distance, enemies, hp, mp, established, can_retreat, frozen=False):
         available = {}
         for key, name in self.slots.items():
             if key in self.ready and now >= self.until.get(name, 0):
@@ -218,8 +218,27 @@ class SkillBar:
         primary = available.get("primary")
         area = available.get("area")
         direct = (area if enemies >= 3 else None) or primary or area
+        if frozen and hp >= .38 and mp >= .18:
+            if self.follow_up > now and "channel" in available:
+                return available["channel"]
+            for role in ("mark", "buff", "channel"):
+                if role in available:
+                    return available[role]
+            for key in ("Q", "W", "E"):
+                name = self.slots.get(key)
+                if name and key in self.ready and now >= self.until.get(name, 0):
+                    role = self.meta.get(name, (None, None))[1]
+                    if role in INTERVAL and role not in ("retreat", "travel", "primary"):
+                        return key
+            return direct
         duel = enemies==1 and distance>=.13 and hp>=.76 and mp>=.4
-        if not established or (distance < .18 and not duel) or hp < .55 or mp < .27 or self.follow_up > now:
+        if not established or hp < .55 or mp < .27:
+            return direct
+        if self.follow_up > now:
+            if "channel" in available and enemies <= 3:
+                return available["channel"]
+            return direct
+        if distance < .18 and not duel:
             return direct
         if distance >= .22 or duel:
             for role in ("mark", "buff", "deploy"):
