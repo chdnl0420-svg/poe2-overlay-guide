@@ -1,4 +1,4 @@
 {
-  "version": "1.1.158",
-  "release_notes": "TabAtlas 목적지 정체 타임아웃(24초 미진척·audit replan 시 stalled 퇴역 및 avoid 반경 16셀 확대), baked_walls MORPH_CLOSE(5,5) 바늘구멍 밀봉, 중형 바위섬(area>=65) 도넛 제외, extend_move GOAL 초과 과외삽 방지, 및 enter_portal 밝은 사막/포털 후광 라벨 클릭 검증 보완을 적용했습니다."
+  "version": "1.1.159",
+  "release_notes": "TabAtlas 두꺼운 보스/모닥불 주황 이펙트 블롭(extract_tab_fog_bgr dt>=4.2px 및 4x4 grid MORPH_CLOSE dt>=2.25) 제거, 전투 박스·이펙트·장판 영역의 맵 벽/안개 누적 마스킹, 및 도달 불가 fog 픽셀이 남아 있더라도 _unvisited_continents(다단계 핀치 아치문 관통 포함) 폴백이 항상 동작하도록 개선했습니다."
 }

@@ -1769,6 +1769,13 @@ def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
         fog = cv2.morphologyEx(fog, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         fog[hud_y:, :] = 0
         fog[:boss_y, boss_x0:boss_x1] = 0
+    if cv2.countNonZero(fog):
+        n_fg, fg_lbl = cv2.connectedComponents((fog > 0).astype(np.uint8), connectivity=8)
+        dt_px = cv2.distanceTransform((fog > 0).astype(np.uint8), cv2.DIST_L2, 3)
+        for fid in range(1, n_fg):
+            fm = fg_lbl == fid
+            if float(dt_px[fm].max()) >= 4.2:
+                fog[fm] = 0
     return fog
 
 
@@ -4974,7 +4981,7 @@ class ReflexVision:
         self.blocked_until.clear()
         return True
 
-    def _navigate(self, img, hsv, zones_job, fog_job, goal, now):
+    def _navigate(self, img, hsv, zones_job, fog_job, goal, now, defer_atlas: bool = False):
         h, w = img.shape[:2]
         x0, x1, y0, y1 = _map_bounds(w, h)
         shape = (12, y1-y0, x1-x0)
@@ -5017,8 +5024,58 @@ class ReflexVision:
         ox,oy=nav["originImg"][0]-x0,nav["originImg"][1]-y0
         vx,vy=round(ox*120/(x1-x0)),round(oy*72/(y1-y0))
         cv2.circle(self.visited_grid,(vx,vy),2,1,-1)
-        if info["usedTabRidge"] and self.map_frame(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
-                                                    self.tab_history.shift,now,info["fogMaskRoi"]):
+        nav["_atlasCtx"] = (walls, ox, oy, x0, y0)
+        if not defer_atlas:
+            self._apply_nav_atlas(nav, goal, now)
+        return nav
+
+    def _apply_nav_atlas(self, nav, goal, now, combat_items=None):
+        ctx = nav.pop("_atlasCtx", None)
+        if ctx is None:
+            return
+        walls, ox, oy, x0, y0 = ctx
+        info = nav["renderInfo"]
+        fog_roi = info.get("fogMaskRoi")
+        walls_roi = walls
+        if info["usedTabRidge"] and combat_items and fog_roi is not None:
+            roi_h, roi_w = fog_roi.shape[:2]
+            fog_copied = False
+            walls_copied = False
+            for it in combat_items:
+                bx = int(it.get("x", 0))
+                by = int(it.get("y", 0))
+                bw = int(it.get("w", 0))
+                bh = int(it.get("h", 0))
+                if bw <= 0 or bh <= 0:
+                    continue
+                fx0 = max(0, bx - 12 - x0)
+                fy0 = max(0, by - 12 - y0)
+                fx1 = min(roi_w, bx + bw + 12 - x0)
+                fy1 = min(roi_h, by + bh + 12 - y0)
+                if fx1 > fx0 and fy1 > fy0:
+                    if not fog_copied:
+                        fog_roi = fog_roi.copy()
+                        fog_copied = True
+                    fog_roi[fy0:fy1, fx0:fx1] = 0
+                if (
+                    it.get("kind") in ("my_atk", "aoe", "proj")
+                    or it.get("bossTitle")
+                    or it.get("largeBody")
+                    or bw * bh >= 2400
+                ):
+                    wx0 = max(0, bx - 6 - x0)
+                    wy0 = max(0, by - 6 - y0)
+                    wx1 = min(roi_w, bx + bw + 6 - x0)
+                    wy1 = min(roi_h, by + bh + 6 - y0)
+                    if wx1 > wx0 and wy1 > wy0:
+                        if not walls_copied:
+                            walls_roi = walls_roi.copy()
+                            walls_copied = True
+                        walls_roi[wy0:wy1, wx0:wx1] = 0
+            if fog_copied:
+                info["fogMaskRoi"] = fog_roi
+        if info["usedTabRidge"] and self.map_frame(cv2.subtract(walls_roi,fog_roi),(ox,oy),
+                                                    self.tab_history.shift,now,fog_roi):
             atlas=self.atlas
             atlas.measure(now, bg_shift=self.last_shift)
             refresh_preview=now>=self.atlas_next
@@ -5059,7 +5116,6 @@ class ReflexVision:
                             if info.get("movementGrid") is not None:
                                 info["movementGrid"] = info["movementGrid"] | baked_grid
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
-        return nav
 
     def observe_boss_target(
         self,
@@ -5238,7 +5294,7 @@ class ReflexVision:
                 if -dx*ux-dy*uy > .5*self.last_shift:
                     self.travel_direction = _nearest_explore_dir_idx(-dx, -dy)
             self.previous_move = None
-        nav_job = self.pool.submit(self._navigate, img, hsv, zone_job, fog_job, goal, now)
+        nav_job = self.pool.submit(self._navigate, img, hsv, zone_job, fog_job, goal, now, True)
         zones = zone_job.result()
         ignore = zones.waypoint_mask if zones.waypoints else None
         if overlay is not None:
@@ -5305,6 +5361,7 @@ class ReflexVision:
         self.patterns = patterns
         self.pattern_ts = now
         nav = nav_job.result()
+        self._apply_nav_atlas(nav, goal, now, combat_items=boxes + hazards + effects)
         nav_ri = nav.get("renderInfo") or {}
         tab_walls = nav_ri.get("wallMaskRoi")
         tab_roi_offset = nav_ri.get("roiRect", (0, 0))[:2] if tab_walls is not None else None

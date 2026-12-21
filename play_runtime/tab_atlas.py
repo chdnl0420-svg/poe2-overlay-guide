@@ -124,11 +124,12 @@ def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avo
         unreached_free=((nav_grid==1)&(reached!=2)&(baked==0)).astype(np.uint8)
         _,cc_lbl=cv2.connectedComponents(unreached_free,connectivity=4)
         fog_near=cv2.dilate(unreached_fog.astype(np.uint8),np.ones((3,3),np.uint8))>0
-        fog_labels=set(np.unique(cc_lbl[fog_near]).tolist())-{0}
+        fog_labels=[cid for cid in (set(np.unique(cc_lbl[fog_near]).tolist())-{0})
+                    if int(np.count_nonzero((cc_lbl==cid)&(fog<=10)))>=8]
         if fog_labels:
-            target_mask=np.isin(cc_lbl,list(fog_labels))
+            target_mask=np.isin(cc_lbl,fog_labels)
         else:
-            target_mask=unreached_fog.copy()
+            return None
     elif not target_mask.any():
         return None
     sup=_corridor_support(barrier,13)
@@ -612,6 +613,16 @@ class TabAtlas:
         w_out=cv2.copyMakeBorder(w_known,1,1,1,1,cv2.BORDER_CONSTANT)
         cv2.floodFill(w_out,None,(0,0),2)
         w_in=w_out[1:-1,1:-1]
+        if (fog>10).any():
+            f_bin=(fog>10).astype(np.uint8)
+            n_fg,fg_lbl=cv2.connectedComponents(f_bin,connectivity=8)
+            f_cl=cv2.morphologyEx(f_bin,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+            dt_fg=cv2.distanceTransform(f_cl,cv2.DIST_L2,5)
+            fog=fog.copy()
+            for fid in range(1,n_fg):
+                fm=(fg_lbl==fid)
+                if float(dt_fg[fm].max())>=2.25 and np.count_nonzero(fm&(w_in==2))>=max(1,int(np.count_nonzero(fm)*0.25)):
+                    fog[fm]=0
         n_wpk,wpk_lbl=cv2.connectedComponents((w_in==0).astype(np.uint8),connectivity=4)
         if n_wpk>1:
             dt_wout=cv2.distanceTransform((w_out!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
@@ -752,12 +763,21 @@ class TabAtlas:
                     clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
                     allow_open=not frontier_candidates(reached,trail,clear_g,d_g,fog).any()
                     for base_grid,base_reached,base_barrier in ((free,reached,barrier),(tf,reached_tf,thin_barrier)):
-                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy),allow_open_gap=allow_open,excluded=donut)
-                        if bridged is not None:
-                            self.failed_frames.discard(self.frames)
-                            self.follow(bridged,start,l,t,trace,now)
-                            if self.path:
+                        cur_grid,cur_reached=base_grid,base_reached
+                        for hop in range(3):
+                            bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy),allow_open_gap=(allow_open and hop==0),excluded=donut)
+                            if bridged is None:
                                 break
+                            cur_grid=bridged
+                            if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
+                                cur_grid[sy,sx]=1
+                            cur_reached=_flood_reached(cur_grid,start)
+                            if 0<=gy<cur_reached.shape[0] and 0<=gx<cur_reached.shape[1] and cur_reached[gy,gx]==2:
+                                self.failed_frames.discard(self.frames)
+                                self.follow(cur_grid,start,l,t,trace,now)
+                                break
+                        if self.path:
+                            break
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -817,7 +837,7 @@ class TabAtlas:
                                 valid=valid_bridge
                                 nav_grid=bridged
                                 break
-                elif not has_fog:
+                if not (valid&fog_band).any():
                     tf_new_cont=(free==1)&(reached!=2)&(reached_thin==2)&(trail<=40)
                     if int(np.count_nonzero(tf_new_cont))>=30 and (valid_thin&(reached!=2)).any():
                         continent_bonus[reached!=2]=18.0
@@ -827,24 +847,33 @@ class TabAtlas:
                         if unblocked is None:
                             unblocked=tf
                     else:
-                        unvis_cont=_unvisited_continents(tf,reached_thin,trail,baked,avoid)
-                        if unvis_cont.any():
-                            for base_grid,base_reached,base_barrier,base_clear in (
-                                (free,reached,barrier,clear),
-                                (tf,reached_thin,thin_barrier,thin_clear),
-                            ):
-                                bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=not valid.any(),target_mask=unvis_cont,excluded=donut)
-                                if bridged is not None:
-                                    if 0<=sy<bridged.shape[0] and 0<=sx<bridged.shape[1]:
-                                        bridged[sy,sx]=1
-                                    reached_bridge=_flood_reached(bridged,start)
-                                    valid_bridge=frontier_candidates(reached_bridge,trail,base_clear,d,fog,avoid)
-                                    if (valid_bridge&unvis_cont).any():
-                                        continent_bonus[unvis_cont]=18.0
-                                        reached=reached_bridge
-                                        valid=valid_bridge
-                                        nav_grid=bridged
-                                        break
+                        for base_grid,base_reached,base_barrier,base_clear in (
+                            (free,reached,barrier,clear),
+                            (tf,reached_thin,thin_barrier,thin_clear),
+                        ):
+                            base_unvis=_unvisited_continents(base_grid,base_reached,trail,baked,avoid)
+                            if not base_unvis.any():
+                                continue
+                            cur_grid,cur_reached=base_grid,base_reached
+                            for hop in range(4):
+                                rem_unvis=base_unvis&(cur_reached!=2)
+                                if not rem_unvis.any():
+                                    break
+                                bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=(not valid.any() and hop==0),target_mask=rem_unvis,excluded=donut)
+                                if bridged is None:
+                                    break
+                                cur_grid=bridged
+                                if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
+                                    cur_grid[sy,sx]=1
+                                cur_reached=_flood_reached(cur_grid,start)
+                            if cur_grid is not base_grid:
+                                valid_bridge=frontier_candidates(cur_reached,trail,base_clear,d,fog,avoid)
+                                if int(np.count_nonzero((cur_reached==2)&base_unvis))>=30 and (valid_bridge&base_unvis).any():
+                                    continent_bonus[base_unvis]=18.0
+                                    reached=cur_reached
+                                    valid=valid_bridge
+                                    nav_grid=cur_grid
+                                    break
             selected=self.select_review(answer,valid,l,t,now)
             if self.review and answer.get("id")==self.review["id"] and not selected:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")

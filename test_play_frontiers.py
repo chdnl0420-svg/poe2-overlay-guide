@@ -1688,6 +1688,65 @@ def test_tab_atlas_retires_pacing_stall_seals_baked_gaps_and_extend_move_caps_at
     assert math.hypot(ext[0] - 480, ext[1] - 270) <= 200
 
 
+def test_thick_orange_effect_blob_removed_and_unvisited_continent_runs_despite_unreachable_fog(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) extract_tab_fog_bgr preserves thin 3px Tab fog stroke and drops thick boss-fire orange blob.
+    hsv = np.full((576, 960, 3), (130, 20, 30), np.uint8)
+    cv2.line(hsv, (460, 240), (520, 240), (102, 125, 165), 3)  # real thin Tab fog line
+    cv2.circle(hsv, (340, 260), 16, (102, 165, 200), -1)        # thick boss fire blob (dt >= 4.2px)
+    fog_px = bot.extract_tab_fog_bgr(hsv, 960)
+    assert cv2.countNonZero(fog_px[234:246, 455:525]) > 0
+    assert cv2.countNonZero(fog_px[240:280, 320:360]) == 0
+
+    # 2) TabAtlas.plan strips thick (dt_cl >= 2.25) orange blob AND still falls back to _unvisited_continents
+    #    even when a disconnected unreachable small fog speck exists elsewhere.
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((380, 440), np.uint8)
+    cv2.rectangle(w_img, (30, 270), (350, 350), 255, 3)   # South visited room
+    cv2.rectangle(w_img, (30, 110), (350, 190), 255, 3)   # North unvisited corridor continent (zero fog)
+    cv2.line(w_img, (130, 190), (130, 270), 255, 3)
+    cv2.line(w_img, (210, 190), (210, 270), 255, 3)
+    cv2.line(w_img, (134, 190), (206, 190), 0, 5)
+    cv2.line(w_img, (134, 270), (206, 270), 0, 5)
+    cv2.line(w_img, (130, 230), (210, 230), 255, 2)       # pinched archway barrier
+    # Small unreachable orange noise speck far in exterior void + thick fire blob on the left
+    fog_roi = np.zeros_like(w_img)
+    cv2.circle(fog_roi, (70, 230), 16, 255, -1)           # thick blob in exterior (must be filtered)
+    fog_roi[30:36, 410:416] = 255                         # tiny isolated speck far outside walls (>17 cells away)
+    assert atlas.observe(w_img, (170, 310), None, 1.0, fog=fog_roi)
+    l, t_b, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    atlas.trail[cy - 35:cy + 35, cx - 150:cx + 170] = 255
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[1] < t_b + 225
+    assert atlas.path and atlas.path[-1][1] < t_b + 225
+
+    # 3) _apply_nav_atlas masks combat boxes/effects out of fogMaskRoi (and large effects/bosses out of walls) before map_frame.
+    vis = bot.ReflexVision()
+    try:
+        captured = {}
+        monkeypatch.setattr(vis, "map_frame", lambda w_m, origin, shift, now, fog_m: captured.update(w=w_m.copy(), f=fog_m.copy()) or False)
+        roi_fog = np.zeros((100, 100), np.uint8)
+        roi_fog[20:40, 20:40] = 255
+        roi_walls = np.zeros((100, 100), np.uint8)
+        roi_walls[20:40, 20:40] = 200
+        nav = dict(
+            zone="모래에 휩쓸린 습지",
+            renderInfo=dict(usedTabRidge=True, fogMaskRoi=roi_fog, wallMaskRoi=roi_walls),
+        )
+        nav["_atlasCtx"] = (roi_walls, 50, 50, 100, 100)
+        vis._apply_nav_atlas(nav, {"goalText": ""}, 1.0, combat_items=[{"x": 115, "y": 115, "w": 30, "h": 30, "kind": "aoe"}])
+        assert cv2.countNonZero(captured["f"]) == 0
+        assert cv2.countNonZero(captured["w"]) == 0
+    finally:
+        vis.close()
+
+
+
 
 
 
