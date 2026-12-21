@@ -1594,6 +1594,53 @@ def test_tab_atlas_suppresses_enclosed_donut_hole_void_and_routes_around_loop(mo
         assert not any(l + 115 <= px <= l + 285 and t_b + 115 <= py <= t_b + 205 for px, py in atlas.path)
 
 
+def test_tab_atlas_bridges_fogless_unvisited_continent_across_thin_choke_and_pinched_neck(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) No fog anywhere (fog == 0), narrow 8px choke separates explored lower room from unvisited upper continent.
+    #    Even with small unvisited corners left in lower room, thin_free unlocks and prioritizes the upper continent.
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((300, 340), np.uint8)
+    cv2.rectangle(walls, (20, 20), (320, 280), 255, 3)
+    cv2.line(walls, (20, 150), (166, 150), 255, 2)
+    cv2.line(walls, (174, 150), (320, 150), 255, 2)  # 8px choke at x=166..174
+    assert atlas.observe(walls, (170, 215), None, 1.0, fog=np.zeros_like(walls))
+    l, t_b, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    atlas.trail[cy - 45:cy + 45, cx - 125:cx + 125] = 255
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[1] < t_b + 145
+    assert atlas.path and atlas.path[-1][1] < t_b + 145
+
+    # Active goal on the fogless upper continent stays routable on the next frame.
+    prev_goal = atlas.goal
+    atlas.frames += 1
+    atlas.plan(3.0, bot._trace_grid_path)
+    assert atlas.goal == prev_goal and atlas.path
+
+    # 2) No fog anywhere, corridor-supported pinched 2px neck seals the bridge between lower and upper continents.
+    #    bridge_disconnected_fog opens the pinched neck (unless blocked by baked_walls).
+    atlas2 = tab_atlas.TabAtlas()
+    w2 = np.zeros((300, 340), np.uint8)
+    cv2.rectangle(w2, (20, 20), (320, 120), 255, 3)
+    cv2.rectangle(w2, (20, 180), (320, 280), 255, 3)
+    cv2.line(w2, (130, 120), (130, 180), 255, 3)
+    cv2.line(w2, (210, 120), (210, 180), 255, 3)
+    cv2.line(w2, (134, 120), (206, 120), 0, 5)
+    cv2.line(w2, (134, 180), (206, 180), 0, 5)
+    cv2.line(w2, (130, 150), (210, 150), 255, 2)  # pinched 2px corridor neck barrier
+    assert atlas2.observe(w2, (170, 230), None, 1.0, fog=np.zeros_like(w2))
+    l2, t2, _, _ = atlas2.bounds
+    cx2, cy2 = atlas2.position
+    atlas2.trail[cy2 - 35:cy2 + 35, cx2 - 120:cx2 + 120] = 255
+    atlas2.plan(2.0, bot._trace_grid_path)
+    assert atlas2.goal is not None and atlas2.goal[1] < t2 + 125
+    assert atlas2.path and atlas2.path[-1][1] < t2 + 125
+
+
 
 
 

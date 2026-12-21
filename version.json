@@ -1,4 +1,4 @@
 {
-  "version": "1.1.156",
-  "release_notes": "TabAtlas plan()/build_free()에서 고리형 회랑 내부에 갇힌 미관측 도넛 구멍(절벽/수풀 코어)과 그 가장자리 MORPH_CLOSE(17,17) 경계·내부 주황 화로/횃불 오탐 fog를 함께 제외해 중앙 절벽 오진입(PATH_BLOCKED)을 차단하고 실제 외곽 회랑으로 주행하도록 개선했습니다."
+  "version": "1.1.157",
+  "release_notes": "TabAtlas plan()/bridge_disconnected_fog()가 주황 fog가 없는 원거리 미방문 파란 회랑 대륙도 get_thin_free()·단거리 회랑 지지 핀치 목 브릿지로 연결해 하단 구역 잔여 탐색만 반복하지 않고 북부·북서부 미탐사 대륙으로 돌파하도록 개선하고, MORPH_CLOSE(17,17) 외곽 경계 접착을 차단했습니다."
 }
