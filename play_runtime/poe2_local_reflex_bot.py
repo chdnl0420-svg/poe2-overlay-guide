@@ -4032,7 +4032,9 @@ def quest_exit(frame,hsv,goal):
     for x,y,text in labels:
         if any(math.hypot(x-u,y-v)<=w*.055 for u,v in markers):
             return x,y,text
-        if 0.06*w<=x<=0.76*w and 0.06*h<=y<=0.80*h and not _is_in_hud_mask(x/float(w),y/float(h)):
+        nx,ny=x/float(w),y/float(h)
+        in_exit_hud=(ny>0.80 or ny<0.03 or (nx<0.22 and ny>0.71) or (nx>0.82 and ny>0.71) or (nx>0.72 and ny<0.42) or (nx<0.08 and 0.14<=ny<=0.50))
+        if 0.03*w<=x<=0.95*w and 0.03*h<=y<=0.80*h and not in_exit_hud:
             if dark_boxes is None:
                 dark_boxes=extract_dark_label_boxes_bgr(frame)
             for bx,by,bw,bh in dark_boxes:
@@ -4793,6 +4795,7 @@ class ReflexVision:
                     ri_nav=nav.get("renderInfo") or {}
                     w_roi=ri_nav.get("wallMaskRoi")
                     r_off=ri_nav.get("roiRect",(0,0))[:2]
+                    first_ux=first_uy=None
                     for px,py in route[1:]:
                         if w_roi is not None and not _clear_segment((prev_px,prev_py),(px,py),w_roi,r_off):
                             break
@@ -4804,6 +4807,18 @@ class ReflexVision:
                         if w_roi is not None and not _clear_segment((cx,cy),(px,py),w_roi,r_off):
                             break
                         ux,uy=dx/distance,dy/distance
+                        if first_ux is None:
+                            first_ux,first_uy=ux,uy
+                        elif ahead:
+                            seg_dx,seg_dy=px-prev_px,py-prev_py
+                            seg_len=math.hypot(seg_dx,seg_dy)
+                            if seg_len>1e-6 and (seg_dx/seg_len)*first_ux+(seg_dy/seg_len)*first_uy<0.80:
+                                break
+                            if w_roi is not None:
+                                rx_i,ry_i=int(round(px-r_off[0])),int(round(py-r_off[1]))
+                                if 4<=ry_i<w_roi.shape[0]-4 and 4<=rx_i<w_roi.shape[1]-4:
+                                    if np.count_nonzero(w_roi[ry_i-4:ry_i+5,rx_i-4:rx_i+5]>0)>=6:
+                                        break
                         max_r=w_img*.44
                         if ux>1e-6:
                             max_r=min(max_r,(w_img*.94-cx)/ux)

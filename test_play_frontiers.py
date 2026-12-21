@@ -2091,6 +2091,128 @@ def test_deadend_circular_arena_detours_via_real_corridor_to_distant_exit_fog_an
     assert bot.quest_exit(gate_img, hsv, goal_multi) == (130, 59, "지구라트 야영치")
 
 
+def test_multihop_bridged_goal_persists_across_follow_frames_and_recovers_sole_narrow_throat_baked_wall(monkeypatch):
+    import cv2
+    from types import SimpleNamespace
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) A multi-hop pinched-archway destination to a large unvisited NW plaza + exit fog must:
+    #    - NOT be severed by MORPH_ELLIPSE(9,9) ext_void when flanked by narrow parallel bridge walls (sup_bridge),
+    #    - Recover across a stale handrail baked_wall when that narrow 2-walled archway is the SOLE throat to a >=120-cell continent,
+    #    - Stay continuously routable (path_len > 0, temporary_barrier == False, failed_frames == set()) across 6+ consecutive follow() frames!
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((420, 520), np.uint8)
+    # Explored SE loop with an enclosed central donut cliff (x=220..420, y=220..340) so donut/ext_void suppression is active!
+    cv2.rectangle(w_img, (180, 180), (470, 390), 255, 2)
+    cv2.rectangle(w_img, (240, 230), (410, 340), 255, 2)  # central enclosed donut cliff
+    # Narrow 16px-wide West bridge (x=152..168, y=135..195) -> intermediate arch island (x=125..185, y=95..140) -> giant NW plaza (x=16..180, y=16..78)
+    cv2.line(w_img, (152, 135), (152, 185), 255, 2)
+    cv2.line(w_img, (168, 135), (168, 185), 255, 2)
+    cv2.line(w_img, (155, 180), (165, 180), 0, 5)
+    cv2.rectangle(w_img, (125, 95), (185, 140), 255, 2)
+    cv2.line(w_img, (155, 140), (165, 140), 0, 5)
+    cv2.line(w_img, (142, 74), (142, 98), 255, 2)
+    cv2.line(w_img, (158, 74), (158, 98), 255, 2)
+    cv2.rectangle(w_img, (142, 83), (158, 90), 255, -1)  # pinched arch 2
+    cv2.rectangle(w_img, (16, 16), (180, 78), 255, 2)
+
+    fog_roi = np.zeros_like(w_img)
+    fog_roi[22:30, 24:48] = 255  # NW Ziggurat exit fog
+
+    assert atlas.observe(w_img, (210, 365), None, 1.0, fog=fog_roi)
+    atlas.frames = 60
+    atlas.walls = (atlas.walls > 0).astype(np.uint8) * 58
+    l, t_b, _, _ = atlas.bounds
+    # Mark SE corridor loop explored
+    atlas.trail[t_b + 186:t_b + 224, l + 186:l + 464] = 255
+    atlas.trail[t_b + 346:t_b + 384, l + 186:l + 464] = 255
+    atlas.trail[t_b + 186:t_b + 384, l + 186:l + 234] = 255
+    atlas.trail[t_b + 186:t_b + 384, l + 416:l + 464] = 255
+
+    # Paint a false-positive handrail baked_wall bar right across the narrow 16px sole West bridge throat!
+    cv2.line(atlas.baked_walls, (l + 151, t_b + 162), (l + 169, t_b + 162), 255, 3)
+
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None
+    initial_goal = atlas.goal
+    # Must select the NW Ziggurat exit fog / NW plaza (x < l + 180, y < t_b + 80)!
+    assert initial_goal[0] < l + 180 and initial_goal[1] < t_b + 80
+    assert len(atlas.path) > 40 and not atlas.temporary_barrier
+
+    # Across 6 consecutive active-goal follow() frames, goal MUST never drop as "unreachable"!
+    for step in range(3, 9):
+        atlas.frames += 1
+        atlas.replan()
+        atlas.plan(float(step), bot._trace_grid_path)
+        assert atlas.goal == initial_goal
+        assert len(atlas.path) > 40
+        assert not atlas.temporary_barrier
+        assert not atlas.failed_frames
+
+    # 2) Narrow corridor throat requires 3 total hits (2 prior hits) before painting permanent baked_walls,
+    #    while still confirming short-term blocks on the 2nd hit.
+    throat_atlas = tab_atlas.TabAtlas()
+    tw = np.zeros((160, 160), np.uint8)
+    cv2.rectangle(tw, (16, 16), (144, 144), 255, 2)
+    cv2.line(tw, (72, 40), (72, 120), 255, 2)
+    cv2.line(tw, (88, 40), (88, 120), 255, 2)  # 16px narrow corridor throat
+    assert throat_atlas.observe(tw, (80, 100), None, 1.0)
+    ox_t, oy_t = throat_atlas.position
+    throat_atlas.record_obstruction((ox_t, oy_t), (0, -60), 2.0)
+    throat_atlas.record_obstruction((ox_t, oy_t), (0, -60), 3.0)
+    assert throat_atlas.blocks[-1][2] is True
+    assert cv2.countNonZero(throat_atlas.baked_walls) == 0  # Protected on 2nd hit inside narrow throat!
+    throat_atlas.record_obstruction((ox_t, oy_t), (0, -60), 4.0)
+    assert cv2.countNonZero(throat_atlas.baked_walls) > 0   # Painted only after 3rd repeated hit!
+
+    # 3) explore_point stops lookahead at a pre-bridge turn/choke waypoint so the character aligns to the bridge centerline
+    #    instead of clicking diagonally across the bridge handrail, and quest_exit accepts far-left / lower-right world exits.
+    vis = bot.ReflexVision()
+    try:
+        w_mask = np.zeros((576, 960), np.uint8)
+        # Route approaches NE from (480, 288) to pre-bridge mouth (500, 276), then turns sharply NW into a narrow bridge (488, 252)
+        route = [(480, 288), (490, 282), (500, 276), (494, 264), (488, 252), (482, 240)]
+        nav = {
+            "moveImg": (510, 270),
+            "goalKind": "corridor",
+            "originImg": (480, 288),
+            "atlasPath": route,
+            "destinationActive": True,
+            "revisiting": False,
+            "renderInfo": {"usedTabRidge": True, "roiRect": (0, 0, 960, 576), "wallGrid": np.zeros((144, 240), np.uint8), "wallMaskRoi": w_mask},
+        }
+        analysis = SimpleNamespace(
+            navigation=nav,
+            patterns=[],
+            hazards=[],
+            boxes=[],
+            hsv=np.zeros((576, 960, 3), np.uint8),
+            zones=SimpleNamespace(forbidden=np.zeros((576, 960), bool), transit_blocked=np.zeros((576, 960), np.uint8), waypoint_mask=None),
+        )
+        pt = vis.explore_point(analysis, 10.0)
+        assert pt is not None
+        # Must align toward the NE pre-bridge waypoint (pt[0] > 500) before turning NW into the bridge!
+        assert pt[0] > 500 and pt[1] < 288
+    finally:
+        vis.close()
+
+    # Far-left (x=42 ~ 0.044*w) and lower-right (x=830 ~ 0.86*w, y=340 ~ 0.59*h > 0.42*h) dark exit labels are both accepted!
+    profile = build_goal_profile("모래에 휩쓸린 습지", "지구라트 찾기")
+    gate_edge = np.full((576, 960, 3), 110, np.uint8)
+    cv2.rectangle(gate_edge, (12, 24), (82, 46), (16, 16, 16), -1)
+    cv2.putText(gate_edge, "ZIG", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (225, 210, 175), 1, cv2.LINE_AA)
+    cv2.rectangle(gate_edge, (790, 328), (870, 350), (16, 16, 16), -1)
+    cv2.putText(gate_edge, "ZIG", (798, 344), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (225, 210, 175), 1, cv2.LINE_AA)
+    hsv_e = cv2.cvtColor(gate_edge, cv2.COLOR_BGR2HSV)
+    goal_left = dict(currentZone="모래에 휩쓸린 습지", goalProfile=profile, goalPoints=[(45, 35, "지구라트 야영지")])
+    assert bot.quest_exit(gate_edge, hsv_e, goal_left) == (45, 35, "지구라트 야영지")
+    goal_lr = dict(currentZone="모래에 휩쓸린 습지", goalProfile=profile, goalPoints=[(830, 339, "지구라트 야영지")])
+    assert bot.quest_exit(gate_edge, hsv_e, goal_lr) == (830, 339, "지구라트 야영지")
+
+
+
 
 
 

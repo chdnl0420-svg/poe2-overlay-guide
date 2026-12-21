@@ -1,4 +1,4 @@
 {
-  "version": "1.1.162",
-  "release_notes": "TabAtlas 막다른 원형 의식 아레나 인접 개방 절벽·중앙 수풀 도넛 보이드 차단(MORPHELLIPSE 9x9 외곽 만 봉인 및 코리더 지지 sup7 보존 측지 확장)으로 남서쪽 실제 벽 안쪽 회랑 우회 후 좌상단 지구라트 야영지 출구 안개까지 다단 브릿지(22홉·출구 안개 체인 보너스) 직결, directRoute 벽 투시 지름길 클릭 방지, 및 지구라트 야영지 출구 라벨 OCR·quest_exit 인식 보강을 적용했습니다."
+  "version": "1.1.163",
+  "release_notes": "TabAtlas 다단 아치교 핀치 브릿지 그리드(_bridge_continents_grid)를 목적지 탐색과 follow() 연속 추적에 일원화해 북서 광장 목표가 3프레임 만에 unreachable로 해제되던 문제를 해결하고, 좁은 아치교 난간 접촉 오탐 baked_walls 방어·감쇠 및 유일 통로 목 복구, 다리 진입 전 중심선 정렬(pre-bridge waypoint), 화면 전방향 출구 라벨(quest_exit/OCR) 인식을 강화했습니다."
 }
