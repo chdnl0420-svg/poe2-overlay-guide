@@ -58,6 +58,7 @@ DEFAULT_TUNING: Dict[str, float] = {
     "dodge_hp_drop": 0.15,
     "move_interval_min": 0.28,
     "move_interval_max": 0.48,
+    "combat_move_scale": 0.48,
 }
 
 DIR_NAME_TO_VEC: Dict[str, Tuple[float, float]] = {
@@ -902,10 +903,12 @@ def smooth_move_cursor(
     start_xy: Optional[Tuple[int, int]] = None,
     settle_fn: Any = time.sleep,
     native: bool = False,
+    combat: bool = False,
 ) -> Tuple[int, int] | Dict[str, Any]:
     global _LAST_CURSOR_XY
     if native:
-        result = worker_fn("mouse_curve", {"x":int(tx),"y":int(ty),"duration":random.randint(48,78)})
+        duration = random.randint(22, 38) if combat else random.randint(48, 78)
+        result = worker_fn("mouse_curve", {"x":int(tx),"y":int(ty),"duration":duration})
         if not result.get("ok") or result.get("emergencyStopped"):
             _LAST_CURSOR_XY = None
             return result
@@ -925,11 +928,15 @@ def smooth_move_cursor(
     dist = math.hypot(tx - sx, ty - sy)
     if dist <= 25:
         steps = 1 if dist <= 8 else 2
-        total_sec = random.uniform(0.012, 0.026)
+        total_sec = random.uniform(0.006, 0.013) if combat else random.uniform(0.012, 0.026)
         bend = 0.0
     else:
-        steps = max(5, min(11, int(round(5.0 + dist / 140.0)) + random.randint(-1, 1)))
-        total_sec = random.uniform(0.055, 0.125)
+        if combat:
+            steps = max(3, min(6, int(round(3.0 + dist / 220.0))))
+            total_sec = random.uniform(0.025, 0.058)
+        else:
+            steps = max(5, min(11, int(round(5.0 + dist / 140.0)) + random.randint(-1, 1)))
+            total_sec = random.uniform(0.055, 0.125)
         bend = min(90.0, dist * random.uniform(0.07, 0.17)) * random.choice((-1, 1))
     cx = 0.5 * (sx + tx) - (ty - sy) * bend / max(1.0, dist)
     cy = 0.5 * (sy + ty) + (tx - sx) * bend / max(1.0, dist)
@@ -956,16 +963,18 @@ def smooth_click(
     tx: int,
     ty: int,
     button: str = "left",
-    hold_ms: int = 24,
+    hold_ms: Optional[int] = None,
     settle_fn: Any = time.sleep,
     native: bool = False,
+    combat: bool = False,
 ) -> Dict[str, Any]:
     """연속 곡선 마우스 이동 후 자연스럽게 클릭 실행."""
-    moved = smooth_move_cursor(worker_fn, tx, ty, settle_fn=settle_fn, native=native)
+    moved = smooth_move_cursor(worker_fn, tx, ty, settle_fn=settle_fn, native=native, combat=combat)
     if isinstance(moved, dict):
         return moved
     fx, fy = moved
-    return worker_fn("click", {"x": fx, "y": fy, "button": button, "holdMs": int(hold_ms)})
+    actual_hold = int(hold_ms) if hold_ms is not None else (random.randint(12, 26) if combat else 24)
+    return worker_fn("click", {"x": fx, "y": fy, "button": button, "holdMs": actual_hold})
 
 
 def aim_and_fire_target(
@@ -977,18 +986,20 @@ def aim_and_fire_target(
     settle_fn: Any = time.sleep,
     hold_ms: int = 0,
     native: bool = False,
+    combat: bool = True,
 ) -> Dict[str, Any]:
     if action != "rmb" and not valid_key(action):
         return {"ok": False, "error": "UNSUPPORTED_ATTACK"}
     ax = int(sx) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
     ay = int(sy) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
-    moved = smooth_move_cursor(worker_fn, ax, ay, settle_fn=settle_fn, native=native)
+    moved = smooth_move_cursor(worker_fn, ax, ay, settle_fn=settle_fn, native=native, combat=combat)
     if isinstance(moved, dict):
         return moved
-    settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
+    settle_fn(human_delay(0.010, 0.024, mean_ratio=0.42) if combat else human_delay(0.025, 0.055, mean_ratio=0.45))
     if action == "rmb" or action in MOUSE:
         button = "right" if action == "rmb" else MOUSE[action]
-        return worker_fn("click", {"x": ax, "y": ay, "button": button, "holdMs": hold_ms or random.randint(16, 34)})
+        default_hold = random.randint(12, 26) if combat else random.randint(16, 34)
+        return worker_fn("click", {"x": ax, "y": ay, "button": button, "holdMs": hold_ms or default_hold})
     return worker_fn("press_key", {"keys": action, "holdMs": hold_ms})
 
 
@@ -1459,13 +1470,13 @@ def build_interaction_zones_bgr(
             goals.append((x, y, text))
     camp_npcs=[]
     if zone_name in ("","모래에 휩쓸린 습지"):
+        from .inventory import npc_point
+        for task in ("identify","open_vendor"):
+            anchor=npc_point(img,task,"모래에 휩쓸린 습지",True,False)
+            if anchor:
+                camp_npcs.append(anchor)
         pair = stash_pair(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY))
         if pair:
-            from .inventory import npc_point
-            for task in ("identify","open_vendor"):
-                anchor=npc_point(img,task,"모래에 휩쓸린 습지",True)
-                if anchor:
-                    camp_npcs.append(anchor)
             for (x,y), name in zip(pair, ("길드 보관함","보관함")):
                 if not any(abs(x-a.get("cx",-100))<12 and abs(y-a.get("cy",-100))<10 for a in avoid):
                     avoid.append(dict(x=x-25,y=y-7,w=50,h=14,cx=x,cy=y,label=name))
@@ -3907,12 +3918,13 @@ def _fire_channel_skill(
     tracker: SnipeTimingTracker,
     settle_fn: Any = time.sleep,
     native: bool = False,
+    combat: bool = True,
 ) -> Dict[str, Any]:
     """저격(channel) 스킬을 keyDown 상태로 유지하며 활끝 절정 섬광 피크를 감지해 릴리스합니다."""
-    moved = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle_fn, native=native)
+    moved = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle_fn, native=native, combat=combat)
     if isinstance(moved, dict):
         return moved
-    settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
+    settle_fn(human_delay(0.010, 0.024, mean_ratio=0.42) if combat else human_delay(0.025, 0.055, mean_ratio=0.45))
 
     start_resp = guarded_worker("channel_start", {"keys": skill_key, "x": int(sx), "y": int(sy)})
     if not start_resp.get("ok"):
@@ -4206,7 +4218,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 )
         else:
             def fire():
-                return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=0, native=native)
+                return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=0, native=native, combat=True)
         reply=fire()
         if correction is None or reply.get("error")!="TARGET_LOST":
             return reply
@@ -4235,14 +4247,16 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             result["correctedFrame"]=fresh
         return result
     if action == "Space":
-        result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native)
+        result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native, combat=True)
         if isinstance(result, dict):
             return result
         skills.reload_keys()
         if not skills.dodge_key:
             return {"ok":False,"error":"DODGE_UNBOUND"}
         return guarded_worker("press_key", {"keys":skills.dodge_key,"dodge":True})
-    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=random.randint(24, 62), settle_fn=settle, native=native)
+    combat_move = action in ("strafe", "evade_step")
+    hold = random.randint(12, 26) if combat_move else random.randint(24, 62)
+    return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=hold, settle_fn=settle, native=native, combat=combat_move)
 
 
 @dataclass
@@ -5029,23 +5043,24 @@ def burst_limit(boxes,w,h,hp,mp,damaging):
     center=w*.5,h*.47
     gaps=[math.dist(center,(b["aimX"]+2*b.get("vx",0),b["aimY"]+2*b.get("vy",0)))/w for b in boxes]
     nearest=min(gaps,default=1.)
-    if nearest<.13 or hp<.62 or sum(g<.21 for g in gaps)>=3:
+    if nearest<.16 or hp<.72 or mp<.28 or not damaging or sum(g<.24 for g in gaps)>=2:
         return 1
-    if nearest<.19 or hp<.8 or mp<.28:
-        return 2
-    return 4 if damaging else 3
+    return 2
 
 
 def combat_step(analysis,aim,previous):
     h,w=analysis.zones.forbidden.shape
     cx,cy=analysis.navigation["originImg"]
     angle=math.atan2(aim[1]-cy,aim[0]-cx)
+    ax,ay=aim[0]-cx,aim[1]-cy
+    px,py=(previous[0]-cx,previous[1]-cy) if previous else (0.0,0.0)
+    prev_cross=ax*py-ay*px if previous else 0.0
     enemies=[(b["aimX"]+2*b.get("vx",0),b["aimY"]+2*b.get("vy",0)) for b in analysis.boxes]
     nearest=min((math.dist((cx,cy),p) for p in enemies),default=w)
     best,score=None,-math.inf
-    for turn in (85,-85,115,-115,145,-145,180):
+    for turn in (65,-65,90,-90,120,-120,150,-150,180):
         heading=angle+math.radians(turn)
-        for radius in (.29,.22,.16):
+        for radius in (.28,.22,.16,.12):
             dx,dy=math.cos(heading)*radius*h,math.sin(heading)*radius*h
             point=round(cx+dx),round(cy+dy)
             if not safe_move_point(analysis,point):
@@ -5057,8 +5072,18 @@ def combat_step(analysis,aim,previous):
             if not floor or gap<min(nearest,w*.17):
                 continue
             value=min(gap,w*.24)+floor*30-abs(math.dist(point,aim)-w*.24)*.45
-            if previous and math.dist(previous,point)<h*.12:
-                value-=h*.07
+            if previous:
+                cand_cross=ax*dy-ay*dx
+                cross_min=0.05*math.hypot(ax,ay)*math.hypot(dx,dy)
+                if prev_cross and abs(cand_cross)>cross_min:
+                    if cand_cross*prev_cross>0:
+                        value+=18.0
+                    else:
+                        value-=14.0
+                if px*dx+py*dy<0:
+                    value-=14.0
+                if math.dist(previous,point)<h*.06:
+                    value-=h*.07
             if value>score:
                 best,score=point,value
     return best
@@ -5177,13 +5202,15 @@ def resolve_combat_action(
     if volley.active and volley.locked and not action and not frozen_combo and not periodic_mark:
         choice = "RMB"
     side_due = (
-        (volley.locked and now - volley.last_step >= max(.48, limit * .34))
+        ((now - volley.last_step >= max(.22, limit * .16)) if volley.locked else (now - volley.last_step >= .26))
         if volley.active
         else (not just_strafed and (dist < .13 or shots_since_orbit >= limit))
     )
     if not action and move_due and side_due and not frozen_combo:
         side = combat_step(perception, aim, previous_side)
         if side:
+            if volley.active and not volley.locked:
+                volley.release("reposition")
             action, point = "strafe", side
     if not action and choice:
         action, point = choice, aim
@@ -5652,7 +5679,7 @@ def main(*, manual_navigation=False) -> None:
                 if aim and box and not _is_in_hud_mask(aim[0] / w, aim[1] / h) and game_window_matches(shot):
                     sx, sy = img_to_screen_xy(*aim, shot)
                     if _LAST_CURSOR_XY is None or math.dist(_LAST_CURSOR_XY, (sx, sy)) > 10:
-                        moved = smooth_move_cursor(call_worker, sx, sy, native=True)
+                        moved = smooth_move_cursor(call_worker, sx, sy, native=True, combat=True)
                         if isinstance(moved, tuple):
                             keep_x, keep_y = moved
                             volley.aim = aim
@@ -5669,7 +5696,7 @@ def main(*, manual_navigation=False) -> None:
                     log_event("agent", "hold", mode=mode, reason=reason, stuck=vision.stuck_count,
                               enemies=len(boxes), surrounding=len(group), hp=round(hp, 3))
                     last_sample = now
-                time.sleep(0.015)
+                time.sleep(0.006 if mode == "COMBAT" else 0.015)
                 continue
             skill_key = action if action in skills.ready else None
             if action == "evade_step":
@@ -5762,6 +5789,8 @@ def main(*, manual_navigation=False) -> None:
                 if danger:
                     evaded_pattern = danger
                 interval=human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                if action in ("strafe", "evade_step"):
+                    interval*=tuning.get("combat_move_scale", 0.48)
                 if action=="move" and nav["goalKind"] not in ("label","gold") and not danger and not boxes:
                     next_move=max(sent+.04,now+interval)
                 else:

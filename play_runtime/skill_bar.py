@@ -10,7 +10,7 @@ import numpy as np
 CONFIG = Path.home() / "Documents/My Games/Path of Exile 2/poe2_production_Config.ini"
 MOUSE = {"LMB": "left", "MMB": "middle", "RMB": "right", "X1": "x1", "X2": "x2"}
 CENTERS = ((770, 518), (796, 518), (823, 518), (717, 552), (743, 552), (769, 552), (796, 552), (823, 552))
-INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 1.6, "deploy": 3., "primary": .12, "channel": 2., "travel": 3.}
+INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 0.9, "deploy": 3., "primary": .06, "channel": 2., "travel": 3.}
 
 
 def valid_key(key):

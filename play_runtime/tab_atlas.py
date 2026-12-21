@@ -422,13 +422,18 @@ class TabAtlas:
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
         thin_free=None
+        thin_clear=None
         def get_thin_free():
-            nonlocal thin_free
+            nonlocal thin_free, thin_clear
             if thin_free is not None:
                 return thin_free
             raw_wall=grid(self.walls)
             thin_barrier=(raw_wall>=min(65,12+self.frames*8)).astype(np.uint8)
             thin_barrier[fog>35]=0
+            trail_core=cv2.erode(self.trail[t:b,l:r],np.ones((5,5),np.uint8))
+            grid_core=cv2.resize(trail_core,size,interpolation=cv2.INTER_AREA)
+            thin_barrier[grid_core>160]=0
+            thin_clear=cv2.distanceTransform(1-thin_barrier,cv2.DIST_L2,3)
             thin_free=build_free(thin_barrier)
             for bx,by in confirmed:
                 cv2.circle(thin_free,((bx-l)//4,(by-t)//4),2,0,-1)
@@ -473,7 +478,7 @@ class TabAtlas:
                 tf=get_thin_free()
                 reached_thin=tf.copy()
                 cv2.floodFill(reached_thin,None,(sx,sy),2)
-                valid_thin=frontier_candidates(reached_thin,trail,clear,d,fog,avoid)
+                valid_thin=frontier_candidates(reached_thin,trail,thin_clear,d,fog,avoid)
                 if (valid_thin&fog_band).any():
                     reached=reached_thin
                     valid=valid_thin

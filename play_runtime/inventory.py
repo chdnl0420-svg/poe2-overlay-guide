@@ -146,7 +146,7 @@ def _has_dark_label_band(frame,x,y,w,h):
     return float(np.percentile(gray,35))<68 and float(gray.max()-gray.min())>=42
 
 
-def npc_point(frame,action,zone,in_camp):
+def npc_point(frame,action,zone,in_camp,allow_ocr=True):
     if frame is None or frame.shape[:2]!=(576,960) or action not in ("identify","open_vendor"):
         return None
     marsh=zone=="모래에 휩쓸린 습지" and in_camp
@@ -170,6 +170,8 @@ def npc_point(frame,action,zone,in_camp):
         px,py=40+wx,55+wy
         if wscore>=.72 and _has_dark_label_band(frame,px,py,ztpl.shape[1],ztpl.shape[0]):
             return px+ztpl.shape[1]//2,py+ztpl.shape[0]//2
+        if not allow_ocr:
+            return None
         vendor_names=("자르카","오즈왈드","렌리","우나","zarka","oswald","renly","una")
         hits=[]
         for row in passive_text(frame[55:475,40:910]):
@@ -258,44 +260,58 @@ def in_marsh_camp(frame):
     from .panels import marsh_camp
     return marsh_camp(frame,"모래에 휩쓸린 습지") or bool(stash_pair(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)))
 
+def _dialog_exit_point(frame):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return None
+    tpl=_label_features().get("dialogexit")
+    if tpl is None or tpl.size==0:
+        return None
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    area=gray[270:550,260:850]
+    if area.shape[0]<tpl.shape[0] or area.shape[1]<tpl.shape[1]:
+        return None
+    _,score,_,(dx,dy)=cv2.minMaxLoc(cv2.matchTemplate(area,tpl,cv2.TM_CCOEFF_NORMED))
+    if score<=.80:
+        return None
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    y0,y1=max(0,dy+205),min(576,dy+284)
+    x0,x1=max(0,dx+25),min(960,dx+185)
+    if y1<=y0 or x1<=x0 or hsv[y0:y1,x0:x1,2].mean()>=60:
+        return None
+    return 260+dx+tpl.shape[1]//2,270+dy+tpl.shape[0]//2
+
 def hood_exit(frame,zone):
     if frame is None or zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
         return None
     anchor=npc_point(frame,"identify",zone,True)
-    if not anchor or not in_marsh_camp(frame):
-        return None
-    x,y=anchor
-    if x<116 or x+158>960 or y+221>576 or frame[y+139:y+218,x-116:x+44].mean()>45:
-        return None
-    lines=passive_text(frame[y+200:y+221,x+102:x+158])
-    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
-        line=lines[0]
-        return x+102+int(line["x"]+line["w"]/2),y+200+int(line["y"]+line["h"]/2)
-    return None
+    if anchor and in_marsh_camp(frame):
+        x,y=anchor
+        if x>=116 and x+158<=960 and y+221<=576 and frame[y+139:y+218,x-116:x+44].mean()<=45:
+            lines=passive_text(frame[y+200:y+221,x+102:x+158])
+            if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
+                line=lines[0]
+                return x+102+int(line["x"]+line["w"]/2),y+200+int(line["y"]+line["h"]/2)
+    return _dialog_exit_point(frame)
 
 def vendor_exit(frame,zone):
     if frame is not None and "은신처" in (zone or "") and frame.shape[:2]==(576,960):
-        if frame[304:360,372:498].mean()>45:
-            return None
-        rows=passive_text(frame[270:380,355:680])
-        matches=[r for r in rows if normalize_ko_text(r["text"])=="떠나기" and r["y"]>55 and r["x"]>200]
-        if len(matches)==1:
-            row=matches[0]
-            return 355+int(row["x"]+row["w"]/2),270+int(row["y"]+row["h"]/2)
-        return None
-    if frame is None or zone!="모래에 휩쓸린 습지" or not in_marsh_camp(frame):
-        return None
-    anchor=npc_point(frame,"open_vendor",zone,True)
-    if not anchor:
-        return None
-    x,y=anchor
-    if x<140 or x+151>960 or y+214>576 or frame[y+135:y+200,x-140:x].mean()>45:
-        return None
-    lines=passive_text(frame[y+193:y+214,x+95:x+151])
-    if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
-        line=lines[0]
-        return x+95+int(line["x"]+line["w"]/2),y+193+int(line["y"]+line["h"]/2)
-    return None
+        if frame[304:360,372:498].mean()<=45:
+            rows=passive_text(frame[270:380,355:680])
+            matches=[r for r in rows if normalize_ko_text(r["text"])=="떠나기" and r["y"]>55 and r["x"]>200]
+            if len(matches)==1:
+                row=matches[0]
+                return 355+int(row["x"]+row["w"]/2),270+int(row["y"]+row["h"]/2)
+        return _dialog_exit_point(frame)
+    if frame is not None and zone=="모래에 휩쓸린 습지" and in_marsh_camp(frame):
+        anchor=npc_point(frame,"open_vendor",zone,True)
+        if anchor:
+            x,y=anchor
+            if x>=140 and x+151<=960 and y+214<=576 and frame[y+135:y+200,x-140:x].mean()<=45:
+                lines=passive_text(frame[y+193:y+214,x+95:x+151])
+                if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="떠나기":
+                    line=lines[0]
+                    return x+95+int(line["x"]+line["w"]/2),y+193+int(line["y"]+line["h"]/2)
+    return _dialog_exit_point(frame)
 
 def currency_stack(lines):
     known=("엑잘티드 오브","카오스 오브","신성한 오브","확장의 오브","진화의 오브","제왕의 오브","연금술의 오브","감정 주문서")

@@ -1,1 +1,1 @@
-{"hp_flask_threshold": 0.72, "mp_flask_threshold": 0.35, "w_escape_dist_ratio": 0.2, "w_cooldown": 1.95, "q_burst_cooldown": 4.0, "orbit_step_deg": 52.0, "dodge_hp_drop": 0.15, "move_interval_min": 0.28, "move_interval_max": 0.48}
+{"hp_flask_threshold": 0.72, "mp_flask_threshold": 0.35, "w_escape_dist_ratio": 0.2, "w_cooldown": 1.95, "q_burst_cooldown": 4.0, "orbit_step_deg": 52.0, "dodge_hp_drop": 0.15, "move_interval_min": 0.28, "move_interval_max": 0.48, "combat_move_scale": 0.48}

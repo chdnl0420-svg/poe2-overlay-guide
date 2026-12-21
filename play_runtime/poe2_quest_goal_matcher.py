@@ -233,7 +233,7 @@ def is_waypoint_label(text: str) -> bool:
 def is_interaction_label(text: str) -> bool:
     tn = normalize_ko_text(text)
     return is_waypoint_label(text) or any(word in tn for word in (
-        "상자", "성소", "제단", "보급품", "보관함", "금고", "chest", "shrine", "stash",
+        "상자", "성소", "제단", "보급품", "보관함", "금고", "길드보관함", "우물", "탐험일지", "자르카", "두건쓴자", "chest", "shrine", "stash",
     ))
 
 

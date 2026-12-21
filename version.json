@@ -1,4 +1,4 @@
 {
-  "version": "1.1.147",
-  "release_notes": "E(저격) 키 실시간 홀드(channel_start/release) 및 활끝 절정 타이밍 섬광 피크 감지·공속 자동보정 릴리스를 적용했습니다."
+  "version": "1.1.148",
+  "release_notes": "좁은 다리 trail_core 전역 안개 탐색 복구, 야영지 NPC 회피·떠나기 자동 복구, 전투 입력 텀 50% 단축 및 연속 원형 무빙샷 카이팅을 적용했습니다."
 }

@@ -1264,3 +1264,214 @@ def test_call_worker_expands_timeout_for_hold_ms(tmp_path, monkeypatch):
     out = bot.call_worker("press_key", {"keys": "E", "holdMs": 950}, timeout=0.35)
     assert out == {"ok": True}
     assert seen_timeouts == [0.95 + 0.45]
+
+
+def test_crossed_narrow_bridge_without_fog_routes_to_global_fog_over_broad(monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((280, 280), np.uint8)
+    cv2.rectangle(walls, (16, 16), (264, 264), 255, 3)
+    # Dividing wall at x=140 with a narrow 8px bridge opening at y=136..144.
+    # 3x3 dilation seals x=140, and add mild 1px bridge-edge noise so raw_wall alone also needs trail_core.
+    cv2.line(walls, (140, 16), (140, 134), 255, 2)
+    cv2.line(walls, (140, 146), (140, 264), 255, 2)
+    cv2.line(walls, (136, 139), (144, 139), 255, 1)
+
+    # Fog exists ONLY in the far North-West room (none left on the bridge).
+    fog_roi = np.zeros_like(walls)
+    cv2.line(fog_roi, (56, 56), (56, 120), 255, 4)
+
+    # Observe from the South-East room (broad unwalked space remains around (210, 210)),
+    # while player previously walked across the 8px bridge (trail painted across x=120..200, y=140).
+    for t in range(1, 10):
+        assert atlas.observe(walls, (200, 140), None, t, fog=fog_roi)
+    l, t_b, _, _ = atlas.bounds
+    cv2.line(atlas.trail, (l + 110, t_b + 140), (l + 205, t_b + 140), 255, 9)
+    cv2.circle(atlas.trail, (l + 200, t_b + 140), 5, 255, -1)
+
+    atlas.plan(10, bot._trace_grid_path)
+    # Must choose global NW fog_band across the bridge instead of local SE broad margin.
+    assert atlas.goal is not None and atlas.goal[0] < l + 100
+    assert atlas.path and atlas.path[-1][0] < l + 100
+
+    # Active goal remains routable on subsequent frames via thin_free + trail_core.
+    goal_before = atlas.goal
+    assert atlas.observe(walls, (200, 140), None, 11, fog=fog_roi)
+    atlas.plan(11, bot._trace_grid_path)
+    assert atlas.goal == goal_before and atlas.path
+
+
+def test_camp_npcs_forbidden_without_stash_pair_and_interaction_labels_avoid(monkeypatch):
+    import numpy as np
+    from play_runtime import inventory as inv
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import poe2_quest_goal_matcher as gm
+
+    # 1) Even when stash_pair is None (off-screen), camp NPCs in 모래에 휩쓸린 습지 are forbidden
+    #    and OCR fallback is NOT triggered inside build_interaction_zones_bgr.
+    monkeypatch.setattr(bot, "stash_pair", lambda g: None)
+    monkeypatch.setattr(inv, "passive_text", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no OCR in reflex loop")))
+    rng = np.random.default_rng(77)
+    hood_tpl = rng.integers(10, 220, (12, 42), np.uint8)
+    zarka_tpl = rng.integers(10, 220, (12, 34), np.uint8)
+    monkeypatch.setattr(inv, "_label_features", lambda: {"hood": hood_tpl, "zarka": zarka_tpl, "zarkamap": zarka_tpl})
+
+    frame = np.full((576, 960, 3), 85, np.uint8)
+    frame[220:232, 310:352] = hood_tpl[:, :, None]   # hood center: (331, 226)
+    frame[300:312, 620:654] = zarka_tpl[:, :, None]  # zarka center: (637, 306)
+
+    for zname in ("", "모래에 휩쓸린 습지"):
+        zones = bot.build_interaction_zones_bgr(frame, zone_name=zname)
+        assert zones.forbidden[260, 331]
+        assert zones.forbidden[350, 637]
+        assert not zones.forbidden[260, 120]
+
+    # 2) Camp non-combat labels are classified as avoid by is_interaction_label / classify_label_target.
+    profile = gm.build_goal_profile("모래에 휩쓸린 습지", "지구라트 야영지 찾기")
+    for text in ("길드 보관함", "우물", "탐험 일지", "자르카", "두건 쓴 자"):
+        assert gm.is_interaction_label(text), text
+        assert gm.classify_label_target(text, profile) == "avoid", text
+
+
+def test_vendor_exit_dialogexit_template_recovers_without_marsh_camp(tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    import numpy as np
+    import ui_header_detector as ui
+    from play_runtime import computer as comp
+    from play_runtime import inventory as inv
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    tpl = inv._label_features()["dialogexit"]
+    th, tw = tpl.shape
+    frame = np.full((576, 960, 3), 80, np.uint8)
+    # Dark dialog panel region (V < 60) matching dy+205:dy+284, dx+25:dx+185 where dx=300, dy=210 -> (560, 480)
+    dx, dy = 300, 210
+    px, py = 260 + dx, 270 + dy
+    frame[dy + 205:dy + 284, dx + 25:dx + 185] = (20, 20, 20)
+    frame[py:py + th, px:px + tw] = tpl[:, :, None]
+
+    monkeypatch.setattr(inv, "in_marsh_camp", lambda f: False)
+    expected = (px + tw // 2, py + th // 2)
+    assert inv.vendor_exit(frame, "모래에 휩쓸린 습지") == expected
+    assert inv.vendor_exit(frame, "붉은 숲") == expected
+
+    # Bright background rejects false-positive dialogexit match.
+    bright = frame.copy()
+    bright[dy + 205:dy + 284, dx + 25:dx + 185] = (180, 180, 180)
+    assert inv.vendor_exit(bright, "모래에 휩쓸린 습지") is None
+
+    # GameComputer.close_camp_ui uses vendor_exit without Esc to click '떠나기'.
+    app = comp.GameComputer(tmp_path, threading.Event())
+    app.ready = lambda: True
+    app.capture = lambda: (dict(imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576), frame)
+    monkeypatch.setattr(comp, "log_event", Mock())
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState(set()))
+    monkeypatch.setattr(bot, "game_window_matches", lambda s: True)
+    clicked = []
+    monkeypatch.setattr(bot, "smooth_click", lambda fn, x, y, **kw: fn("click", {"x": x, "y": y}))
+    monkeypatch.setattr(bot, "call_worker", lambda act, p=None, **kw: clicked.append((act, p)) or {"ok": True})
+    assert app.close_camp_ui(dict(imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576), frame, "모래에 휩쓸린 습지")
+    assert clicked == [("click", {"x": expected[0], "y": expected[1]})]
+
+
+def test_combat_timing_halved_and_continuous_orbit_kiting(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import skill_bar
+
+    # 1) SkillBar primary & area intervals halved, combat_move_scale configured.
+    assert skill_bar.INTERVAL["primary"] == 0.06
+    assert skill_bar.INTERVAL["area"] == 0.9
+    assert bot.DEFAULT_TUNING["combat_move_scale"] == 0.48
+
+    # 2) smooth_move_cursor / smooth_click / aim_and_fire_target with combat=True halve native curve duration,
+    #    non-native steps/sleep, click holdMs, and aim settle delay.
+    native_durations = []
+    click_holds = []
+
+    def fake_worker(act, params):
+        if act == "mouse_curve":
+            native_durations.append(params["duration"])
+        elif act == "click":
+            click_holds.append(params["holdMs"])
+        return {"ok": True}
+
+    for _ in range(10):
+        bot.smooth_click(fake_worker, 600, 260, native=True, combat=True)
+    assert all(22 <= d <= 38 for d in native_durations)
+    assert all(12 <= h <= 26 for h in click_holds)
+
+    waits_combat = []
+    waits_normal = []
+    bot.smooth_move_cursor(fake_worker, 600, 260, start_xy=(100, 100), settle_fn=waits_combat.append, native=False, combat=True)
+    bot.smooth_move_cursor(fake_worker, 600, 260, start_xy=(100, 100), settle_fn=waits_normal.append, native=False, combat=False)
+    assert 3 <= len(waits_combat) <= 6
+    assert sum(waits_combat) < 0.065
+    assert sum(waits_combat) < sum(waits_normal)
+
+    fire_waits = []
+    bot.aim_and_fire_target(fake_worker, 610, 260, action="rmb", jitter_px=0, settle_fn=fire_waits.append, native=True, combat=True)
+    assert len(fire_waits) == 1 and 0.010 <= fire_waits[0] <= 0.024
+
+    # 3) burst_limit stays <= 2 so kiting happens every 1-2 shots.
+    far_enemy = dict(aimX=720, aimY=271, vx=0, vy=0)
+    assert bot.burst_limit([far_enemy], 960, 576, 0.95, 0.85, True) == 2
+    assert bot.burst_limit([far_enemy], 960, 576, 0.65, 0.85, True) == 1
+    assert bot.burst_limit([dict(far_enemy, aimX=680), dict(far_enemy, aimX=660)], 960, 576, 0.95, 0.85, True) == 1
+
+    # 4) combat_step maintains circular orbit direction when previous strafe point is supplied.
+    z = np.zeros((576, 960), np.uint8)
+    zones = SimpleNamespace(forbidden=z.copy(), transit_blocked=z.copy())
+    nav = dict(originImg=(480, 271), renderInfo=dict(wallMaskRoi=z.copy(), roiRect=(0, 0, 960, 576)))
+    enemy_box = dict(aimX=620, aimY=271, x=600, y=240, w=40, h=60, trackId=1, kind="hp_bar", hits=2, misses=0)
+    analysis = SimpleNamespace(
+        hsv=np.full((576, 960, 3), 120, np.uint8),
+        zones=zones, navigation=nav, hazards=[], patterns=[], boxes=[enemy_box], danger=None,
+    )
+    # Previous step was downward/clockwise-in-image (y > 271); next step should stay on y > 271 side.
+    prev_cw = (440, 390)
+    step_cw = bot.combat_step(analysis, (620, 271), prev_cw)
+    assert step_cw is not None and step_cw[1] > 271
+    # Previous step on y < 271 side keeps y < 271 orbit.
+    prev_ccw = (440, 150)
+    step_ccw = bot.combat_step(analysis, (620, 271), prev_ccw)
+    assert step_ccw is not None and step_ccw[1] < 271
+
+    # 5) IceVolley unlocked reposition releases volley ("reposition") and returns "strafe" after 0.26s.
+    worker_calls = Mock(return_value={"ok": True})
+    monkeypatch.setattr(bot, "call_worker", worker_calls)
+    monkeypatch.setattr(bot, "log_event", Mock())
+    skills = skill_bar.SkillBar()
+    skills.slots = {"RMB": "Ice_Shot"}
+    skills.ready = {"RMB"}
+    volley = bot.IceVolley()
+    volley.start(enemy_box, (620, 271), 10.0)
+    volley.locked = False
+
+    act_early, _ = bot.resolve_combat_action(
+        enemy_box, (620, 271), [enemy_box], analysis, skills, volley,
+        now=10.15, dist=0.20, hp=0.95, mp=0.95, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=0, limit=2, previous_side=None,
+    )
+    assert act_early == "RMB" and volley.active is True
+
+    act_repo, pt_repo = bot.resolve_combat_action(
+        enemy_box, (620, 271), [enemy_box], analysis, skills, volley,
+        now=10.28, dist=0.20, hp=0.95, mp=0.95, retreat=False,
+        action=None, point=None, move_due=True, just_strafed=False,
+        shots_since_orbit=0, limit=2, previous_side=None,
+    )
+    assert act_repo == "strafe" and pt_repo is not None
+    assert volley.active is False
+    worker_calls.assert_called_once_with("ice_release", {})
+
+
