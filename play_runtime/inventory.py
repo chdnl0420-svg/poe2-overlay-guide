@@ -105,12 +105,24 @@ def next_tab(tabs,full):
 
 def footprint(text):
     slot=classify(text).kind.lower()
-    if slot in ("갑옷","갑옷 방어구","body armour","body armours"):
-        return 2,3
-    if slot in ("장화","장갑","투구","boots","gloves","helmets"):
-        return 2,2
-    if slot in ("창","지팡이","양손검","양손 철퇴","육척봉","활","spears","bows","staves","quarterstaves"):
+    if slot in ("창","지팡이","양손검","양손 검","양손 철퇴","육척봉","활",
+                "spear","spears","bow","bows","staff","staves","quarterstaff","quarterstaves",
+                "two hand sword","two hand swords","two hand mace","two hand maces"):
         return 1,4
+    if slot in ("갑옷","갑옷 방어구","body armour","body armours",
+                "한손 철퇴","양손 도끼","한손 도끼","철퇴","철퇴류","방패","버클러","집중구","셉터","화살통",
+                "one hand mace","one hand maces","two hand axe","two hand axes","one hand axe","one hand axes",
+                "mace","maces","shield","shields","buckler","bucklers","focus","foci","sceptre","sceptres",
+                "quiver","quivers"):
+        return 2,3
+    if slot in ("장화","장화 방어구","장갑","투구","boot","boots","glove","gloves","helmet","helmets"):
+        return 2,2
+    if slot in ("마법봉","단검","한손 검","한손검","wand","wands","dagger","daggers","one hand sword","one hand swords"):
+        return 1,3
+    if slot in ("허리띠","belt","belts"):
+        return 2,1
+    if slot in ("플라스크","생명력 플라스크","마나 플라스크","flask","flasks","life flask","life flasks","mana flask","mana flasks"):
+        return 1,2
     return 1,1
 
 

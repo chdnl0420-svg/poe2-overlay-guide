@@ -499,6 +499,11 @@ class Live(threading.Thread):
                 if app.recover_vendor_sale_hold().get("ok"):
                     self.events.put(("notice","상점 판매 지연 보류 자동 복구 · 장착품 대조 후 정리를 이어갑니다."))
                     return
+            if time.monotonic()>=self.order_next and app.stash_full_hold():
+                self.order_next=time.monotonic()+2
+                if app.recover_stash_full_hold().get("ok"):
+                    self.events.put(("notice","보관함 가득참 보류 자동 복구 · 장착품 확인 후 창을 닫고 복귀합니다."))
+                    return
             if time.monotonic()>=self.order_next and app.field_bag_hold():
                 self.order_next=time.monotonic()+2
                 if app.gear_reference is None and (self.root/"verified_bag.png").is_file():

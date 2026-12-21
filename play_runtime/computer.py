@@ -527,9 +527,91 @@ class GameComputer:
             return {"ok":True,"mode":"field"}
         return {"ok":False,"reason":"unrecognized_state"}
 
+    def stash_full_hold(self):
+        import json
+        from datetime import datetime
+        if not self.manual or self.stop.is_set():
+            return False
+        try:
+            stamp=(self.root/"panel_hold.flag").stat().st_mtime
+            with (self.root/"session.jsonl").open("rb") as log:
+                log.seek(max(0,log.seek(0,2)-65536))
+                history=log.read().splitlines()
+                for index in range(len(history)-1,-1,-1):
+                    line=history[index]
+                    if b'"bag_blocked"' not in line:
+                        continue
+                    event=json.loads(line)
+                    if event.get("event")!="bag_blocked":
+                        continue
+                    if event.get("reason")!="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다.":
+                        return False
+                    blocked_ts=datetime.fromisoformat(event["time"]).timestamp()
+                    if abs(blocked_ts-stamp)>=2.0:
+                        return False
+                    pid=event.get("pid")
+                    for raw in reversed(history[:index]):
+                        if b'"cell_unchanged"' not in raw:
+                            continue
+                        try:
+                            prior=json.loads(raw)
+                            prior_ts=datetime.fromisoformat(prior["time"]).timestamp()
+                        except (ValueError,KeyError,TypeError):
+                            continue
+                        if pid is not None and prior.get("pid")!=pid:
+                            continue
+                        if (prior.get("event")=="storage" and prior.get("action")=="deposit"
+                                and prior.get("reason")=="cell_unchanged" and 0<=blocked_ts-prior_ts<15.0):
+                            return True
+                    return False
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        return False
+
+    def recover_stash_full_hold(self):
+        if not self.stash_full_hold() or not self.ready():
+            return {"ok":False,"reason":"not_recoverable"}
+        if self.gear_reference is None and (self.root/"verified_bag.png").is_file():
+            self.gear_reference=cv2.imread(str(self.root/"verified_bag.png"))
+        shot,frame=self.capture()
+        if frame is None or self.gear_reference is None:
+            return {"ok":False,"reason":"no_reference"}
+        from ui_header_detector import detect_ui_headers
+        panels=detect_ui_headers(frame).visible_panels
+        if panels=={"inventory","stash"} and stash_title(frame)=="stash":
+            if not same_gear(self.gear_reference,frame):
+                return {"ok":False,"reason":"gear_mismatch"}
+            selected=inventory.selected_tab(frame)
+            if selected and inventory.safe_tab_name(selected[0]):
+                self.full_tabs.add(selected[0])
+            (self.root/"panel_hold.flag").unlink(missing_ok=True)
+            self.manual=False
+            self.gear_reference=frame.copy()
+            zone=read_latest_zone_from_log(find_poe2_log_path()) or "모래에 휩쓸린 습지"
+            self.origin=zone
+            self.in_camp=not town(zone)
+            self.stash_opened=True
+            self.storage="deposit"
+            self.cleanup_authorized=True
+            self.no_stash_space=inventory.next_tab(inventory.tab_rows(frame),self.full_tabs) is None
+            self.failures=0
+            self.next_service=0.0
+            self.service_cards.clear()
+            log_event("session","stash_full_hold_recovered",tab=selected[0] if selected else None,noSpace=self.no_stash_space)
+            return {"ok":True,"mode":"stash_close" if self.no_stash_space else "stash_next_tab"}
+        if panels=={"inventory"} and same_gear(self.gear_reference,frame):
+            return self.finish_bag_review(True)
+        if not panels and bot.is_active_ingame_hud_bgr(frame):
+            (self.root/"panel_hold.flag").unlink(missing_ok=True)
+            self.manual=False
+            self.storage=None
+            log_event("session","stash_full_hold_recovered",mode="field")
+            return {"ok":True,"mode":"field"}
+        return {"ok":False,"reason":"unrecognized_state"}
+
     def finish_bag_review(self,confirmed):
         from ui_header_detector import detect_ui_headers
-        if confirmed is not True or not (self.field_bag_hold() or self.vendor_sale_hold()) or not self.ready():
+        if confirmed is not True or not (self.field_bag_hold() or self.vendor_sale_hold() or self.stash_full_hold()) or not self.ready():
             return {"ok":False}
         shot,frame=self.capture()
         if (frame is None or detect_ui_headers(frame).visible_panels!={"inventory"}
@@ -545,7 +627,7 @@ class GameComputer:
             _,field=self.capture()
             if (field is not None and bot.is_active_ingame_hud_bgr(field)
                     and not detect_ui_headers(field).visible_panels and not bot.detect_any_ui_panel_open_bgr(field)
-                    and (self.field_bag_hold() or self.vendor_sale_hold())):
+                    and (self.field_bag_hold() or self.vendor_sale_hold() or self.stash_full_hold())):
                 self.gear_reference=frame.copy()
                 self.control("resume")
                 log_event("session","local_bag_recovered")
@@ -752,24 +834,38 @@ class GameComputer:
         from ui_header_detector import detect_ui_headers
         if (self.manual or self.stop.is_set() or not self.ready() or self.storage!="review" or
                 not point or len(point)!=2 or not all(type(k)==int for k in point)):
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="invalid_state_or_point")
             return None
         col,row=point
         if not (0<=col<12 and 0<=row<5 and same_gear(self.gear_reference,before)):
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="invalid_cell_or_gear")
             return None
         shot,frame=self.capture()
         if frame is None or not same_gear(before,frame) or not bag_mask(frame)[row,col]:
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="bag_or_gear_changed")
             return None
         if not inventory.vendor_open(frame,detect_ui_headers(frame).visible_panels):
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="vendor_not_open")
             return None
         x,y=636+27*col,334+27*row
         box=np.s_[y-10:y+10,x-10:x+10]
         if not same_bag_item(before[box],frame[box]):
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="bag_item_changed_before_hover")
             return None
         dest=bot.img_to_screen_xy(x,y,shot)
         if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or self.stop.wait(.18):
+            if sell:
+                log_event("session","sell_guard_failed",cell=point,reason="cursor_move_failed")
             return None
         try:
             if not self.ready() or not bot.game_window_matches(shot):
+                if sell:
+                    log_event("session","sell_guard_failed",cell=point,reason="window_or_ready_failed")
                 return None
             args=dict(col=col,row=row,x=dest[0],y=dest[1])
             copied=bot.call_worker("inspect_bag",args,timeout=1.8)
@@ -783,14 +879,27 @@ class GameComputer:
             if not text or not sell:
                 return text
             if self.candidate!=(point,text) or inventory.classify(text,self.level).action!="review":
+                log_event("session","sell_guard_failed",cell=point,
+                          reason="candidate_mismatch" if self.candidate!=(point,text) else "not_reviewable")
                 return None
             _,fresh=self.capture()
-            if (fresh is None or not inventory.vendor_open(fresh,detect_ui_headers(fresh).visible_panels)
-                    or not same_bag_item(before[box],fresh[box]) or not self.ready()
-                    or self.manual or self.stop.is_set() or not bot.game_window_matches(shot)):
+            fresh_reason=None
+            if fresh is None:
+                fresh_reason="fresh_missing"
+            elif not inventory.vendor_open(fresh,detect_ui_headers(fresh).visible_panels):
+                fresh_reason="vendor_not_open"
+            elif not same_bag_item(before[box],fresh[box]):
+                fresh_reason="bag_item_changed"
+            elif not self.ready() or self.manual or self.stop.is_set():
+                fresh_reason="not_ready"
+            elif not bot.game_window_matches(shot):
+                fresh_reason="window_mismatch"
+            if fresh_reason:
+                log_event("session","sell_guard_failed",cell=point,reason=fresh_reason)
                 return None
             if bot.call_worker("stash_deposit",args).get("ok"):
                 return text
+            log_event("session","sell_guard_failed",cell=point,reason="stash_deposit_failed")
             return None
         finally:
             if self.ready() and bot.game_window_matches(shot):
@@ -1345,10 +1454,13 @@ class GameComputer:
                     self.keep_cells.pop(point,None)
                 elif result.get("stored") is False:
                     selected=inventory.selected_tab(frame)
-                    if selected and inventory.safe_tab_name(selected[0]) and not inventory.stash_space(frame):
+                    size=inventory.footprint(self.keep_cells[point]) if (self.keep_cells and self.keep_cells.get(point)) else (1,1)
+                    if selected and inventory.safe_tab_name(selected[0]) and (not inventory.stash_space(frame,*size) or result.get("reason")=="cell_unchanged"):
                         self.full_tabs.add(selected[0])
+                        log_event("session","stash_tab_full",tab=selected[0],cell=point,size=list(size),reason=result.get("reason"))
                     else:
                         self.unverified_cells.add(point)
+                    self.failures=0
                 return result
             if (not self.deposit_deferred and not self.no_stash_space and not self.stash_done(bag_mask(frame))) or not close_point(frame,327,51):
                 return blocked

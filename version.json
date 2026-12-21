@@ -1,4 +1,4 @@
 {
-  "version": "1.1.135",
-  "release_notes": "상점 판매(sell_cell) 후 6회 지연 제거 폴링, inspect_bag 타임아웃 1.8초 상향 및 HTTP_ERROR 1회 재시도, 다중 칸 아이템 판매 누락 방지, 판매 지연 보류(vendor_sale_hold) 자동 복구를 추가했습니다."
+  "version": "1.1.136",
+  "release_notes": "한손 철퇴 등 장비 footprint 크기 보강, 보관함 deposit cell_unchanged 시 가득 찬 탭 감지·failures 초기화, sell_cell 가드 실패 원인 로깅, stash_full_hold 자동 복구(창고 가득참 시 안전 종료 및 사냥 복귀)를 추가했습니다."
 }

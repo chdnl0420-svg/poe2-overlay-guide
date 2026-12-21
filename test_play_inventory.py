@@ -1269,3 +1269,125 @@ def test_deposit_waits_for_delayed_cell_change(tmp_path,monkeypatch):
     monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"stash","inventory"}))
     assert app.verify_deposit(0,0)["stored"]
     assert app.capture.call_count==2
+
+
+def test_footprint_returns_mace_and_equipment_sizes():
+    from play_runtime import inventory
+    mace_ko=item(slot="한손 철퇴",name="가시 몽둥이")
+    mace_en="Item Class: One Hand Maces\nRarity: Rare\nSpiked Club\n--------\nItem Level: 34\n--------\n+5 to Strength"
+    assert inventory.footprint(mace_ko)==(2,3)
+    assert inventory.footprint(mace_en)==(2,3)
+    assert inventory.footprint(item(slot="양손 철퇴",name="거대 철퇴"))==(1,4)
+    assert inventory.footprint(item(slot="갑옷"))==(2,3)
+    assert inventory.footprint(item(slot="장화"))==(2,2)
+    assert inventory.footprint(item(slot="마법봉"))==(1,3)
+    assert inventory.footprint(item(slot="허리띠"))==(2,1)
+    assert inventory.footprint(item(slot="반지"))==(1,1)
+
+    frame=np.full((576,960,3),12,np.uint8)
+    frame[82:406,13:337]=86
+    for row,col in ((0,0),(2,3),(5,7),(9,10)):
+        frame[82+27*row:82+27*(row+1),13+27*col:13+27*(col+1)]=5
+    assert inventory.stash_space(frame,1,1)
+    assert not inventory.stash_space(frame,*inventory.footprint(mace_ko))
+
+
+def test_deposit_cell_unchanged_marks_safe_tab_full_and_resets_failures(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=120
+    app.gear_reference=frame.copy()
+    app.storage="deposit"
+    app.stash_opened=app.in_camp=True
+    app.keep_cells={(0,0):item(slot="한손 철퇴",name="가시 몽둥이")}
+    app.failures=4
+    app.ready=lambda:True
+    app.capture=lambda:({},frame)
+    app.deposit=Mock(return_value={"ok":False,"stored":False,"free":54,"reason":"cell_unchanged"})
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda _:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"selected_tab",lambda _:("창고",203))
+    result=app.storage_action("deposit",frame,(0,0))
+    assert result=={"ok":False,"stored":False,"free":54,"reason":"cell_unchanged"}
+    assert "창고" in app.full_tabs
+    assert app.failures==0
+
+
+def test_stash_full_hold_recovers_only_after_cell_unchanged_and_matching_gear(tmp_path,monkeypatch):
+    import json
+    from datetime import datetime,timedelta,timezone
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    kst=timezone(timedelta(hours=9))
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    before=np.zeros((576,960,3),np.uint8)
+    before[321:345,624:646]=120
+    gear_changed=before.copy()
+    gear_changed[100:140,700:740]=200
+    reason="보관함 또는 포털 위치를 확인할 수 없어 임의 입력을 중지했습니다."
+
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    stamp=datetime.fromtimestamp(flag.stat().st_mtime,kst).isoformat()
+    def write_log(events):
+        rows=[{"time":stamp,"pid":12,"event":"start"},*events]
+        (tmp_path/"session.jsonl").write_text(
+            "\n".join(json.dumps(row,ensure_ascii=False) for row in rows)+"\n",
+            encoding="utf-8",
+        )
+
+    write_log([
+        {"time":stamp,"pid":12,"event":"storage","action":"deposit","cell":[0,0],"ok":False,"stored":False,"free":54,"reason":"cell_unchanged"},
+        {"time":stamp,"pid":12,"event":"bag_blocked","reason":reason},
+    ])
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.manual=True
+    app.storage=None
+    app.cleanup_authorized=False
+    app.ready=lambda:True
+    app.gear_reference=before.copy()
+    app.capture=lambda:(shot,before.copy())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c,"stash_title",lambda *a:"stash")
+    monkeypatch.setattr(c,"personal_tab_selected",lambda *a:True)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda *a:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"selected_tab",lambda *a:("창고",203))
+    monkeypatch.setattr(inventory,"tab_rows",lambda *a:[("창고",203),("~price 1",215)])
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda *a:True)
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+
+    assert app.stash_full_hold() is True
+    assert app.recover_stash_full_hold().get("ok") is True
+    assert not flag.exists()
+    assert app.manual is False
+    assert "창고" in app.full_tabs
+    assert app.no_stash_space is True
+    assert any(call.args[:2]==("session","stash_full_hold_recovered") for call in log.call_args_list)
+
+    flag.touch()
+    stamp=datetime.fromtimestamp(flag.stat().st_mtime,kst).isoformat()
+    write_log([
+        {"time":stamp,"pid":12,"event":"storage","action":"deposit","cell":[0,0],"ok":False,"stored":False,"free":54,"reason":"cell_unchanged"},
+        {"time":stamp,"pid":12,"event":"bag_blocked","reason":reason},
+    ])
+    app.manual=True
+    app.storage=None
+    app.cleanup_authorized=False
+    app.full_tabs.clear()
+    app.no_stash_space=False
+    app.capture=lambda:(shot,gear_changed.copy())
+    assert app.stash_full_hold() is True
+    assert app.recover_stash_full_hold()=={"ok":False,"reason":"gear_mismatch"}
+    assert flag.exists()
+
+    write_log([
+        {"time":stamp,"pid":12,"event":"bag_blocked","reason":reason},
+    ])
+    assert app.stash_full_hold() is False
+    assert flag.exists()
+
