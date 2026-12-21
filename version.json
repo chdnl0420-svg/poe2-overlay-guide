@@ -1,4 +1,4 @@
 {
-  "version": "1.1.124",
-  "release_notes": "자동 진행을 로컬 전용으로 전환했습니다. Gemini 연결과 외부 AI 방향 분석을 제거하고, OpenCV 경로 탐색과 Windows OCR 기반 획득·가방 정리, Windows 음성 더빙을 지원합니다."
+  "version": "1.1.125",
+  "release_notes": "보호 정지 중 자동 창 활성화를 멈추고, 기존 구매 장화 확인 요청은 화면 캡처 전에도 접수합니다."
 }

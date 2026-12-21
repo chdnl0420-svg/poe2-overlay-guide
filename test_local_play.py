@@ -151,3 +151,17 @@ def test_local_loot_yields_to_combat(tmp_path):
     client.tick("image")
     assert not client.computer.cards
     client.local_loot.assert_not_called()
+
+
+def test_protected_order_waits_for_explicit_review_before_focus(tmp_path):
+    client=live.Live(tmp_path,threading.Event(),queue.Queue())
+    client.computer.manual=True
+    assert not client.focus_allowed()
+    client.request_paid_review()
+    assert client.focus_allowed()
+    client.stop.set()
+    assert not client.focus_allowed()
+    client.stop.clear()
+    client.review_requested=False
+    client.computer.manual=False
+    assert client.focus_allowed()

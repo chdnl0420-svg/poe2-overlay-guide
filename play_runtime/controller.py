@@ -654,6 +654,7 @@ class Session(threading.Thread):
                 running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="local" if self.live.connected else "starting",
                           connectionIssue=self.live.connection_issue,
+                          protected=self.live.computer.manual,reviewRequested=self.live.review_requested,
                           guard=self.live.computer.busy() or rest_hold,
                           sessions=self.live.sessions, frames=self.live.frames),
                 **rest_info,
@@ -662,7 +663,7 @@ class Session(threading.Thread):
             foreground = bot.foreground_game_hwnd() == hwnd
             if not foreground:
                 self.tools(True, False)
-            if self.live.decisions.pending is None and focus.due(now, foreground, 0 if foreground else focus.idle_seconds()):
+            if self.live.focus_allowed() and self.live.decisions.pending is None and focus.due(now, foreground, 0 if foreground else focus.idle_seconds()):
                 if self.stop_event.is_set() or any(f.exists() for f in self.flags):
                     return False
                 if game_target() == (hwnd, pid) and (focus.idle_seconds() or 0)>=180:

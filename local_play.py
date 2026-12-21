@@ -373,7 +373,11 @@ class PlayChat(QtWidgets.QWidget):
         elif message in ("상태", "진행 상황"):
             self.say("진행 도우미", self.metrics.text())
         elif self.session and self.session.live.connected:
-            self.session.live.messages.put((None, message))
+            if message=="구매 장화 장착" and read(self.root/"boot_order.json").get("stage")=="buy_sent":
+                self.session.live.request_paid_review()
+                self.say("진행 도우미","장착 확인 요청을 받았습니다. 게임 화면을 확인할 때까지 구매와 이동은 차단됩니다.")
+            else:
+                self.session.live.messages.put((None, message))
         else:
             self.say("진행 도우미", "실행 후 명령을 입력하세요. ‘상태’로 현재 진행 상황을 확인할 수 있습니다.")
         self.refresh()
@@ -409,6 +413,7 @@ class PlayChat(QtWidgets.QWidget):
                 "UI_OPEN_SAFE_PAUSE": "창 닫기 대기", "LOADING_SAFE_PAUSE": "게임 화면 대기"}.get(state.get("mode"), "준비 중")
         if active and self.session.live.computer.manual:
             mode="보호 정지"
+            self.status.setText("○  장착 확인 대기" if self.session.live.review_requested else "○  보호 정지")
         if not active and not state["online"]:
             mode = "대기"
         zone = state.get("currentZone") or "게임 창 대기"

@@ -213,6 +213,12 @@ class Live(threading.Thread):
         if self.order_failures>=3 and not app.manual:
             app.block_storage("장화 상태를 확인하지 못했습니다. 현재 장비와 가방을 유지합니다.")
 
+    def request_paid_review(self):
+        self.review_requested=True
+
+    def focus_allowed(self):
+        return not self.stop.is_set() and (not self.computer.manual or self.review_requested)
+
     def tick(self,image):
         app=self.computer
         order=read(self.root/"boot_order.json")
