@@ -414,3 +414,251 @@ def test_top_right_play_area_not_masked_by_hud():
     aims = [(b["aimX"], b["aimY"]) for b in boxes]
     assert any(abs(ax - int(round(960 * 0.80))) <= 12 and int(round(576 * 0.16)) < ay <= int(round(576 * 0.16)) + 36 for ax, ay in aims), aims
     assert any(abs(ax - int(round(960 * 0.76))) <= 12 and int(round(576 * 0.06)) < ay <= int(round(576 * 0.06)) + 36 for ax, ay in aims), aims
+
+
+def test_rare_top_bar_enables_large_body_detection_priority_and_boss_hold(monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    rng = np.random.default_rng(45)
+    bg = cv2.GaussianBlur(rng.integers(35, 95, (576, 960, 3), np.uint8), (5, 5), 1.0)
+    body = cv2.GaussianBlur(rng.integers(105, 165, (200, 160, 3), np.uint8), (5, 5), 1.0)
+
+    def make_scene(rx, ry, mob_xy=None):
+        f = bg.copy()
+        f[ry:ry + 200, rx:rx + 160] = body
+        if mob_xy is not None:
+            mx, my = mob_xy
+            f[my - 7:my + 7, mx - 20:mx + 20] = (120, 120, 120)
+            f[my - 2:my + 2, mx - 15:mx + 15] = (24, 27, 130)
+        return f
+
+    rare_title = np.zeros((11, 124), np.uint8)
+    rare_title[:, 30:75] = 255
+    rare_hp = {"pct": 75, "alive": True}
+
+    monkeypatch.setattr(bot, "detect_top_boss_bar_bgr", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        bot,
+        "special_bar",
+        lambda *a, **kw: ("rare", rare_hp["pct"], rare_title, None) if rare_hp["alive"] else None,
+    )
+
+    f0 = make_scene(560, 140, mob_xy=(340, 260))
+    f1 = make_scene(574, 140, mob_xy=(340, 260))
+    _, motion_boxes = bot.detect_moving_monsters_with_boxes_bgr(f0, f1)
+    assert any(b.get("largeBody") for b in motion_boxes), motion_boxes
+
+    vision = bot.ReflexVision()
+    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
+    try:
+        for i, rx in enumerate((560, 574, 588, 602)):
+            f = make_scene(rx, 140, mob_xy=(340, 260))
+            a = vision.analyze(f, cv2.cvtColor(f, cv2.COLOR_BGR2HSV), goal, 10.0 + i * 0.1, False, True, False)
+        assert a.boss is True
+        assert a.boxes and a.boxes[0].get("largeBody") is True
+        assert any(b["kind"] == "hp_bar" for b in a.boxes)
+        picked = bot.select_attack_box(a.boxes)
+        assert picked is not None and picked.get("largeBody") is True
+        orig_x, orig_y = picked["aimX"], picked["aimY"]
+
+        # Rare freezes (0 motion) and mob disappears -> boss_hold stays active using sb[1]/100.0.
+        frozen = bg.copy()
+        a_hold = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 12.0, False, True, False)
+        assert a_hold.boss is True
+        assert len(a_hold.boxes) == 1 and a_hold.boxes[0]["kind"] == "boss_hold"
+        assert abs(a_hold.boxes[0]["aimX"] - orig_x) <= 4
+        assert abs(a_hold.boxes[0]["aimY"] - orig_y) <= 4
+
+        # Rare HP drops -> boss_hold refreshes beyond initial 5s timeout.
+        rare_hp["pct"] = 55
+        a_prog = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 16.5, False, True, False)
+        assert len(a_prog.boxes) == 1 and a_prog.boxes[0]["kind"] == "boss_hold"
+
+        # Rare dies -> boss_hold clears immediately.
+        rare_hp["alive"] = False
+        a_dead = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 17.0, False, True, False)
+        assert a_dead.boss is False and a_dead.boxes == []
+    finally:
+        vision.close()
+
+
+def test_boss_motion_supports_rare_and_resets_on_target_switch_or_bar_timeout(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    from play_runtime import boss_motion as bm
+
+    monkeypatch.setattr(bm, "log_event", lambda *a, **k: None)
+
+    rng = np.random.default_rng(77)
+    bg = np.zeros((576, 960, 3), np.uint8)
+    tex1 = cv2.GaussianBlur(rng.integers(60, 220, (70, 70, 3), np.uint8), (3, 3), 0.7)
+    tex2 = cv2.GaussianBlur(rng.integers(40, 240, (70, 70, 3), np.uint8), (3, 3), 0.7)
+
+    frame1 = bg.copy()
+    frame1[205:275, 575:645] = tex1
+    frame2 = bg.copy()
+    frame2[245:315, 225:295] = tex2
+
+    rare_title_1 = np.zeros((11, 124), np.uint8)
+    rare_title_1[:, 12:48] = 255
+    rare_title_2 = np.zeros((11, 124), np.uint8)
+    rare_title_2[:, 70:112] = 255
+    boss_title = np.zeros((11, 352), np.uint8)
+    boss_title[:, 140:185] = 255
+
+    bar1 = ("rare", 88, rare_title_1, None)
+    bar2 = ("rare", 82, rare_title_2, None)
+    bar_boss = ("boss", 95, boss_title, None)
+
+    # Larger hp_bar mob box must be ignored; largest motion box must be seeded.
+    boxes1 = [
+        {"x": 140, "y": 140, "w": 180, "h": 180, "aimX": 230, "aimY": 230, "kind": "hp_bar", "blobArea": 5000},
+        {"x": 300, "y": 300, "w": 40, "h": 40, "aimX": 320, "aimY": 320, "kind": "motion", "blobArea": 120},
+        {"x": 575, "y": 205, "w": 70, "h": 70, "aimX": 610, "aimY": 240, "kind": "motion", "blobArea": 950},
+    ]
+
+    engine = bm.BossMotion(tmp_path)
+    pt1 = engine.locate(frame1, bar1, boxes1, now=10.0, zone="모래에 휩쓸린 습지")
+    assert pt1 is not None and abs(pt1[0] - 610) <= 2 and abs(pt1[1] - 240) <= 2
+    assert engine.template is not None and engine.bar_kind == "rare"
+    tpl1 = engine.template.copy()
+
+    # observe() also confirms streak >= 2 on rare and injects bossTitle at boxes[0].
+    zones = SimpleNamespace(forbidden=np.zeros((576, 960), np.uint8))
+    analysis = SimpleNamespace(boxes=[], danger=None, patterns=[], zones=zones)
+    engine.observe(frame1, bar1, "모래에 휩쓸린 습지", 10.1, 0.92, analysis)
+    assert engine.streak == 1
+    engine.observe(frame1, bar1, "모래에 휩쓸린 습지", 10.2, 0.92, analysis)
+    assert analysis.boxes and "bossTitle" in analysis.boxes[0] and analysis.boxes[0]["trackId"] == -1
+
+    # Brief bar loss (< 2.5s) preserves template; >= 2.5s resets template to None.
+    assert engine.locate(frame1, None, boxes1, now=11.5, zone="모래에 휩쓸린 습지") is None
+    assert engine.template is not None
+    assert engine.locate(frame1, None, boxes1, now=12.8, zone="모래에 휩쓸린 습지") is None
+    assert engine.template is None
+
+    # Re-seed rare 1, then switch to different rare title -> resets and re-seeds from rare 2's motion box.
+    assert engine.locate(frame1, bar1, boxes1, now=13.0, zone="모래에 휩쓸린 습지") is not None
+    boxes2 = [
+        {"x": 575, "y": 205, "w": 70, "h": 70, "aimX": 610, "aimY": 240, "kind": "hp_bar", "blobArea": 5000},
+        {"x": 225, "y": 245, "w": 70, "h": 70, "aimX": 260, "aimY": 280, "kind": "motion", "blobArea": 850},
+    ]
+    pt2 = engine.locate(frame2, bar2, boxes2, now=13.2, zone="모래에 휩쓸린 습지")
+    assert pt2 is not None and abs(pt2[0] - 260) <= 2 and abs(pt2[1] - 280) <= 2
+    assert not np.array_equal(engine.template, tpl1)
+
+    # Switch bar kind ("rare" -> "boss") with different title shape -> resets safely and re-seeds.
+    pt3 = engine.locate(frame1, bar_boss, boxes1, now=13.4, zone="모래에 휩쓸린 습지")
+    assert pt3 is not None and abs(pt3[0] - 610) <= 2 and abs(pt3[1] - 240) <= 2
+    assert engine.bar_kind == "boss"
+
+
+def test_forbidden_point_blocks_left_move_only_and_allows_rmb_skills_and_space(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    for key in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot, key, tmp_path / key)
+
+    forbidden = np.zeros((576, 960), np.uint8)
+    # Tab-map checkpoint icon mask near center play area.
+    forbidden[292:312, 527:547] = 255
+    zones = SimpleNamespace(
+        forbidden=forbidden,
+        transit_blocked=np.zeros((576, 960), np.uint8),
+        waypoint_mask=None,
+        waypoints=[],
+    )
+
+    # _aim_for_target ignores zones.forbidden (checkpoint icon) while still respecting _is_in_hud_mask.
+    forb_box = {"x": 527, "y": 292, "w": 20, "h": 20, "kind": "motion", "aimX": 537, "aimY": 302, "trackId": 11, "confirmed": True}
+    hud_box = {"x": 465, "y": 20, "w": 30, "h": 20, "kind": "motion", "aimX": 480, "aimY": 30, "trackId": 12, "confirmed": True}
+    picked_box, picked_aim = bot._aim_for_target([forb_box], zones)
+    assert picked_box == forb_box and picked_aim is not None
+    assert bot._aim_for_target([hud_box], zones) == (None, None)
+
+    shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
+    frame = np.zeros((576, 960, 3), np.uint8)
+    ts = 1000.0
+    goal = {"currentZone": "모래에 휩쓸린 습지"}
+    quest = Mock(step=lambda f: {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False})
+    nav = {"originImg": (480, 288), "centeredTab": True, "mapScale": 0.25}
+
+    monkeypatch.setattr(bot.time, "time", lambda: ts)
+    monkeypatch.setattr(bot, "game_window_matches", lambda *a: True)
+    monkeypatch.setattr(bot, "load_tools_state", lambda: dict(auto_attack=True, auto_move=True))
+    monkeypatch.setattr(bot, "check_all_modules_ready", lambda *a: (True, ""))
+    monkeypatch.setattr(bot, "capture_game_frame", lambda **kw: (shot, frame, frame, None))
+    monkeypatch.setattr(bot, "_zones_for_frame", lambda *a: zones)
+    monkeypatch.setattr(bot, "ground_label_at", lambda *a: False)
+    monkeypatch.setattr(bot, "detect_attack_cues", lambda *a: [])
+    monkeypatch.setattr(bot, "predict_attacks", lambda *a: None)
+    monkeypatch.setattr(bot, "extract_tab_fog_bgr", lambda roi, w: np.zeros(roi.shape[:2], np.uint8))
+    monkeypatch.setattr(bot, "extract_tab_minimap_walls_bgr", lambda roi, *a: (np.zeros(roi.shape[:2], np.uint8), 0))
+    monkeypatch.setattr(bot, "_current_target_present", lambda *a: True)
+    monkeypatch.setattr(bot, "smooth_move_cursor", lambda fn, tx, ty, **kw: (tx, ty))
+    monkeypatch.setattr(bot, "smooth_click", lambda fn, tx, ty, button="left", **kw: fn("click", dict(x=tx, y=ty, button=button, holdMs=30)))
+    monkeypatch.setattr(bot, "log_event", Mock())
+
+    # 1) Left-click move on zones.forbidden MUST still return FORBIDDEN_POINT.
+    bot.write_json_safe(bot.DEBUG_BOXES_FILE, dict(ts=ts, mode="MOVE", boxes=[]))
+    worker_move = Mock(return_value=dict(ok=True))
+    monkeypatch.setattr(bot, "call_worker", worker_move)
+    res_move = bot.send_frame_input(shot, frame, (537, 302), "move", None, ts, goal, quest, SimpleNamespace(danger=None, patterns=[], navigation=nav))
+    assert res_move == {"ok": False, "error": "FORBIDDEN_POINT"}
+    worker_move.assert_not_called()
+
+    # 2) RMB attack on zones.forbidden MUST pass (button="right").
+    bot.write_json_safe(
+        bot.DEBUG_BOXES_FILE,
+        dict(ts=ts, mode="COMBAT", boxes=[bot.img_box_to_screen_box(forb_box, shot)], activeAim=dict(x=537, y=302, kind="motion")),
+    )
+    worker_rmb = Mock(return_value=dict(ok=True))
+    monkeypatch.setattr(bot, "call_worker", worker_rmb)
+    res_rmb = bot.send_frame_input(shot, frame, (537, 302), "RMB", forb_box, ts, goal, quest, SimpleNamespace(danger=None, patterns=[], navigation=nav))
+    assert res_rmb.get("ok") is True
+    assert worker_rmb.call_args[0][0] == "click" and worker_rmb.call_args[0][1]["button"] == "right"
+
+    # 3) Skill key ("R") on zones.forbidden MUST pass (press_key).
+    skills = SimpleNamespace(confirm=lambda f, k: True, role=lambda k: "primary", slots={"R": "Escape_Shot"}, reload_keys=lambda: None, dodge_key="Space")
+    worker_key = Mock(return_value=dict(ok=True))
+    monkeypatch.setattr(bot, "call_worker", worker_key)
+    res_key = bot.send_frame_input(
+        shot, frame, (537, 302), "R", forb_box, ts, goal, quest,
+        SimpleNamespace(danger=None, patterns=[], navigation=nav), skills=skills, skill_key="R",
+    )
+    assert res_key.get("ok") is True
+    worker_key.assert_called_once_with("press_key", {"keys": "R", "holdMs": 0})
+
+    # 4) Space dodge roll on zones.forbidden MUST pass.
+    bot.write_json_safe(
+        bot.DEBUG_BOXES_FILE,
+        dict(ts=ts, mode="EVADE", boxes=[], bossPattern=dict(state="ROLL", escapePoint=dict(x=537, y=302))),
+    )
+    monkeypatch.setattr(bot, "_verify_escape", lambda *a: True)
+    worker_space = Mock(return_value=dict(ok=True))
+    monkeypatch.setattr(bot, "call_worker", worker_space)
+    res_space = bot.send_frame_input(
+        shot, frame, (537, 302), "Space", None, ts, goal, quest,
+        SimpleNamespace(danger=SimpleNamespace(kind="circle"), patterns=[], navigation=nav), skills=skills,
+    )
+    assert res_space.get("ok") is True
+    worker_space.assert_called_once_with("press_key", {"keys": "Space", "dodge": True})
+
+    # 5) _is_in_hud_mask MUST STILL block RMB and Space with FORBIDDEN_POINT.
+    bot.write_json_safe(
+        bot.DEBUG_BOXES_FILE,
+        dict(ts=ts, mode="COMBAT", boxes=[bot.img_box_to_screen_box(hud_box, shot)], activeAim=dict(x=480, y=30, kind="motion")),
+    )
+    assert bot.send_frame_input(
+        shot, frame, (480, 30), "RMB", hud_box, ts, goal, quest, SimpleNamespace(danger=None, patterns=[], navigation=nav)
+    ) == {"ok": False, "error": "FORBIDDEN_POINT"}
+    assert bot.send_frame_input(
+        shot, frame, (480, 30), "Space", None, ts, goal, quest,
+        SimpleNamespace(danger=SimpleNamespace(kind="circle"), patterns=[], navigation=nav), skills=skills,
+    ) == {"ok": False, "error": "FORBIDDEN_POINT"}

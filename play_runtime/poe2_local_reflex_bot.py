@@ -807,7 +807,7 @@ def detect_moving_monsters_with_boxes_bgr(
 
     if boss_active is None:
         sb = special_bar(cur_img)
-        boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] == "boss"))
+        boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] in ("boss", "rare")))
 
     if mag < 1.0 and w >= 900:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
@@ -2980,9 +2980,21 @@ def sample_aim_point_in_box(box: Dict[str, Any]) -> Tuple[int, int]:
 
 
 def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    valid = [
+        box for box in raw_boxes
+        if box.get("kind") in ("hp_bar", "motion", "boss_hold")
+        and box.get("confirmed", True)
+        and not box.get("misses")
+    ]
+    for box in valid:
+        if "bossTitle" in box:
+            return box
+    for box in valid:
+        if box.get("largeBody"):
+            return box
     for kind in ("hp_bar", "motion", "boss_hold"):
-        for box in raw_boxes:
-            if box.get("kind") == kind and box.get("confirmed", True) and not box.get("misses"):
+        for box in valid:
+            if box.get("kind") == kind:
                 return box
     return None
 
@@ -3270,7 +3282,7 @@ def _aim_for_target(boxes, zones):
             continue
         for _ in range(8):
             x, y = sample_aim_point_in_box(box)
-            if not _is_in_hud_mask(x/w, y/h) and not zones.forbidden[y, x]:
+            if 0 <= x < w and 0 <= y < h and not _is_in_hud_mask(x/w, y/h):
                 return box, (x, y)
     return None, None
 
@@ -3298,10 +3310,10 @@ def reacquire_bar(box,hits,shift):
 def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
     if box["kind"] == "boss_hold":
-        if not detect_top_boss_bar_bgr(current):
+        current_bar = special_bar(current)
+        if not detect_top_boss_bar_bgr(current) and not (current_bar and current_bar[0] in ("boss", "rare")):
             return False
         if box.get("bossTitle") is not None:
-            current_bar = special_bar(current)
             if current_bar is not None and not same_title(current_bar, box["bossTitle"]):
                 return False
         return True
@@ -3542,7 +3554,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if latest.get("zoneChanged") or latest.get("currentZone") != goal.get("currentZone"):
             return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
         zones = _zones_for_frame(frame, hsv, latest)
-        if zones.forbidden[y, x] or _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
+        if _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
+            return {"ok": False, "error": "FORBIDDEN_POINT"}
+        is_evade_input = action == "Space" or (analysis.danger is not None and event == "press_key")
+        is_left_click = event == "click" and params.get("button", "right" if action == "RMB" else "left") == "left"
+        is_attack_non_left = attack and not is_left_click
+        if zones.forbidden[y, x] and not is_evade_input and not is_attack_non_left:
             return {"ok": False, "error": "FORBIDDEN_POINT"}
         exit_target=analysis.navigation.get("questExit") if action=="move" else None
         if exit_target:
@@ -3638,7 +3655,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             return reply
         moved,fresh,check,zones=correction
         new_aim=sample_aim_point_in_box(moved)
-        if zones.forbidden[new_aim[1],new_aim[0]] or img_to_screen_xy(*new_aim,check)!=img_to_screen_xy(*new_aim,shot):
+        if _is_in_hud_mask(new_aim[0]/fresh.shape[1], new_aim[1]/fresh.shape[0]) or (action == "LMB" and zones.forbidden[new_aim[1],new_aim[0]]) or img_to_screen_xy(*new_aim,check)!=img_to_screen_xy(*new_aim,shot):
             return reply
         payload=read_json_safe(DEBUG_BOXES_FILE) or {}
         old=img_box_to_screen_box(box,shot)
@@ -4270,7 +4287,7 @@ class ReflexVision:
         dx, dy, shift = bg_job.result()
         boss_bar_ratio = measure_top_boss_bar_ratio_bgr(img, hsv=hsv)
         sb = special_bar(img)
-        boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] == "boss"))
+        boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] in ("boss", "rare")))
         motion_job = None
         if allow_motion and self.previous is not None and shift < 9.5:
             motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift, boss_active)
@@ -4287,13 +4304,18 @@ class ReflexVision:
         detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
         tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
         boxes = [t for t in tracked if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion")]
-        boxes = self._update_boss_hold(boxes, boss_bar_ratio, dx, dy, w, h, zones, now)
+        if boss_active:
+            boxes.sort(key=lambda b: (0 if "bossTitle" in b else 1 if b.get("largeBody") else 2))
+        hold_bar_ratio = boss_bar_ratio
+        if hold_bar_ratio <= 0.0 and sb and sb[0] in ("boss", "rare") and sb[1] > 0:
+            hold_bar_ratio = float(sb[1]) / 100.0
+        boxes = self._update_boss_hold(boxes, hold_bar_ratio, dx, dy, w, h, zones, now)
         effects = effects_job.result()
         hazards = _add_melee_predictions(hazard_job.result(), hp, w, h)
         self.projectiles = [(r["cx"], r["cy"]) for r in hazards if r["kind"] == "proj"]
         self.previous = img
         self.previous_overlay = boxes + hazards + effects
-        boss = (boss_bar_ratio > 0.0) or any(t[3] for t in hp)
+        boss = (hold_bar_ratio > 0.0) or any(t[3] for t in hp)
         patterns = cues_job.result()
         if boss:
             patterns.extend(charge_cues(boxes))
@@ -4795,7 +4817,9 @@ def main(*, manual_navigation=False) -> None:
             if escape:
                 box,aim,_,exit_point=escape
             else:
-                if boxes and "bossTitle" in boxes[0] and volley.active:
+                if boxes and volley.active and volley.target != boxes[0]["trackId"] and (
+                    "bossTitle" in boxes[0] or (boss_bar and boss_bar[0] in ("boss", "rare") and boxes[0].get("largeBody"))
+                ):
                     volley.release("boss_priority")
                 ordered=sorted(boxes,key=lambda b:b["trackId"]!=volley.target) if volley.active else boxes
                 box, aim = _aim_for_target(ordered, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
@@ -4929,7 +4953,7 @@ def main(*, manual_navigation=False) -> None:
                 volley.release("overlay")
             if published and volley.active and action in ("RMB",None):
                 keep_x, keep_y = 0, 0
-                if aim and box and not perception.zones.forbidden[aim[1], aim[0]] and game_window_matches(shot):
+                if aim and box and not _is_in_hud_mask(aim[0] / w, aim[1] / h) and game_window_matches(shot):
                     sx, sy = img_to_screen_xy(*aim, shot)
                     if _LAST_CURSOR_XY is None or math.dist(_LAST_CURSOR_XY, (sx, sy)) > 10:
                         moved = smooth_move_cursor(call_worker, sx, sy, native=True)

@@ -1,6 +1,7 @@
 """Boss-local wind-up observations. Only verified frame matches enter combat."""
 import json
 import math
+import time
 import uuid
 from collections import deque
 
@@ -76,11 +77,18 @@ class MotionMemory:
         return sum(1 for _ in self.matches(key,vector,distance))>=2
 
 
-def same_title(bar,title):
-    if not bar or bar[0]!="boss" or title is None:
+def same_title(bar, title):
+    if not bar or len(bar) < 3 or bar[0] not in ("boss", "rare") or title is None:
         return False
-    a=bar[2]
-    return 2*cv2.countNonZero(a & title)>=.80*(cv2.countNonZero(a)+cv2.countNonZero(title))
+    a = bar[2]
+    if a is None or a.shape != title.shape:
+        return False
+    a_bin = a > 0
+    t_bin = title > 0
+    total = int(np.count_nonzero(a_bin)) + int(np.count_nonzero(t_bin))
+    if total <= 0:
+        return False
+    return 2 * int(np.count_nonzero(a_bin & t_bin)) >= 0.80 * total
 
 
 class BossMotion:
@@ -92,19 +100,91 @@ class BossMotion:
 
     def reset(self):
         self.zone=self.title=self.name=self.template=self.request=None
+        self.bar_kind=None
         self.next_request=self.last_seen=self.last_alarm=0
+        self.last_bar_seen_ts=0.0
         self.streak=0
         self.shots=0
         self.last_health=None
         self.frames.clear()
 
+    def _seed_from_boxes(self, gray, boxes, bar_kind, now, forbidden=None):
+        fh_g, fw_g = gray.shape[:2]
+        candidates = []
+        for b in boxes or ():
+            if b.get("kind") != "motion":
+                continue
+            ax = int(b.get("aimX", int(b.get("x", 0)) + int(b.get("w", 0)) // 2))
+            ay = int(b.get("aimY", int(b.get("y", 0)) + int(b.get("h", 0)) // 2))
+            if not (40 < ax < min(920, fw_g - 32) and 80 < ay < min(470, fh_g - 32)):
+                continue
+            if ax - 32 < 0 or ay - 32 < 0 or math.dist((ax, ay), (480, 271)) <= 48:
+                continue
+            if forbidden is not None and 0 <= ay < forbidden.shape[0] and 0 <= ax < forbidden.shape[1] and forbidden[ay, ax]:
+                continue
+            candidates.append((int(b.get("blobArea") or 0), int(b.get("w", 0)) * int(b.get("h", 0)), ax, ay))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, ax, ay in candidates:
+            tile = gray[ay - 32:ay + 32, ax - 32:ax + 32]
+            if tile.shape == (64, 64) and tile.std() > 12:
+                self.shots = 0
+                self.template = tile.copy()
+                self.name = self.name or ("local_rare" if bar_kind == "rare" else "local_boss")
+                self.last_seen = now
+                self.streak = 0
+                return True
+        return False
+
+    def _sync_target_bar(self, bar, zone, now):
+        if not bar or len(bar) < 3 or bar[0] not in ("boss", "rare"):
+            if not self.last_bar_seen_ts or (now - self.last_bar_seen_ts) >= 2.5:
+                self.reset()
+            else:
+                self.streak = 0
+                self.frames.clear()
+            return False
+        switched = (
+            (zone is not None and self.zone != zone)
+            or (self.bar_kind is not None and self.bar_kind != bar[0])
+            or (self.title is not None and not same_title(bar, self.title))
+            or (self.bar_kind is not None and self.title is None and bar[2] is not None)
+        )
+        if switched:
+            self.reset()
+        if zone is not None:
+            self.zone = zone
+        self.bar_kind = bar[0]
+        if bar[2] is not None:
+            self.title = bar[2].copy()
+        self.last_bar_seen_ts = now
+        return True
+
+    def locate(self, frame, bar, boxes=None, *, now=None, zone=None, forbidden=None):
+        cur_now = time.time() if now is None else float(now)
+        if not self._sync_target_bar(bar, zone, cur_now):
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        if self.template is None or (cur_now - self.last_seen > 1.5):
+            self._seed_from_boxes(gray, boxes, bar[0], cur_now, forbidden=forbidden)
+        if self.template is None:
+            return None
+        point = locate(gray, self.template)
+        if not point and self.streak and cur_now - self.last_seen < 0.5:
+            lower = locate(gray, self.template[32:])
+            if lower:
+                candidate = (lower[0], lower[1] - 16)
+                if math.dist(candidate, self.point) < 38:
+                    point = candidate
+        return point
+
     def observe(self,frame,bar,zone,now,hp,analysis):
-        if not zone or not bar or bar[0]!="boss":
+        if not zone:
             self.reset()
             return None
-        if self.zone!=zone or not same_title(bar,self.title):
-            self.reset()
-            self.zone,self.title=zone,bar[2].copy()
+        if not self._sync_target_bar(bar, zone, now):
+            return None
         gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
         seeded_external=False
         if self.request:
@@ -126,33 +206,9 @@ class BossMotion:
                         self.last_seen=now
                         self.streak=0
                         seeded_external=True
+        forb=getattr(getattr(analysis,"zones",None),"forbidden",None)
         if not seeded_external and (self.template is None or now-self.last_seen>1.5):
-            fh_g,fw_g=gray.shape[:2]
-            forb=getattr(getattr(analysis,"zones",None),"forbidden",None)
-            candidates=[]
-            for b in getattr(analysis,"boxes",None) or ():
-                if b.get("kind")=="hp_bar" or b.get("kind")!="motion":
-                    continue
-                ax=int(b.get("aimX",int(b.get("x",0))+int(b.get("w",0))//2))
-                ay=int(b.get("aimY",int(b.get("y",0))+int(b.get("h",0))//2))
-                if not (40<ax<min(920,fw_g-32) and 80<ay<min(470,fh_g-32)):
-                    continue
-                if ax-32<0 or ay-32<0 or math.dist((ax,ay),(480,271))<=48:
-                    continue
-                if forb is not None and 0<=ay<forb.shape[0] and 0<=ax<forb.shape[1] and forb[ay,ax]:
-                    continue
-                candidates.append((int(b.get("blobArea") or 0),int(b.get("w",0))*int(b.get("h",0)),ax,ay))
-            if candidates:
-                candidates.sort(key=lambda item:(item[0],item[1]),reverse=True)
-                for _,_,ax,ay in candidates:
-                    tile=gray[ay-32:ay+32,ax-32:ax+32]
-                    if tile.shape==(64,64) and tile.std()>12:
-                        self.shots=0
-                        self.template=tile.copy()
-                        self.name=self.name or "local_boss"
-                        self.last_seen=now
-                        self.streak=0
-                        break
+            self._seed_from_boxes(gray, getattr(analysis, "boxes", None), bar[0], now, forbidden=forb)
         if now>=self.next_request and (self.template is None or now-self.last_seen>1):
             key=uuid.uuid4().hex[:8]
             self.reference=gray
@@ -167,7 +223,7 @@ class BossMotion:
                 candidate=(lower[0],lower[1]-16)
                 if math.dist(candidate,self.point)<38:
                     point=candidate
-        if not point or not (40<point[0]<920 and 75<point[1]<475) or math.dist(point,(480,271))<46 or analysis.zones.forbidden[point[1],point[0]]:
+        if not point or not (40<point[0]<920 and 75<point[1]<475) or math.dist(point,(480,271))<46 or (forb is not None and forb[point[1],point[0]]):
             self.streak=0
             self.frames.clear()
             return None
@@ -184,7 +240,9 @@ class BossMotion:
             log_event("audit","boss_tracked",zone=zone,name=self.name,point=point)
         # A matched torso supplies a target even when the overhead bar is hidden.
         boss=dict(x=x-23,y=y-23,w=46,h=46,aimX=x,aimY=y,kind="motion",
-                  trackId=-1,hits=self.streak,confirmed=True,bossTitle=self.title)
+                  trackId=-1,hits=self.streak,confirmed=True)
+        if self.title is not None:
+            boss["bossTitle"]=self.title
         if self.last_health is not None and bar[1]<self.last_health:
             self.shots=0
         self.last_health=bar[1]
@@ -193,6 +251,9 @@ class BossMotion:
             analysis.boxes.insert(0,boss)
         elif now>=self.next_request:
             self.template=None
+        if self.title is None:
+            self.frames.clear()
+            return None
         key=self.memory.identity(zone,self.name,self.title)
         distance=math.dist(point,(480,271))
         own_effect=any(r["x"]<=x<=r["x"]+r["w"] and r["y"]<=y<=r["y"]+r["h"]
