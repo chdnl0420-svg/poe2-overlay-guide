@@ -4796,11 +4796,25 @@ def main(*, manual_navigation=False) -> None:
             history.append({"t": now, "hp": hp, "action": action, "stuck": bool(vision.stuck_count), "surrounded": bool(group),
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})
             write_json_safe(STATUS_FILE, stats)
+    except Exception as exc:
+        import traceback
+        shutdown_reason="agent_exception"
+        stats["lastError"]=type(exc).__name__
+        log_event("agent","agent_exception",trace=traceback.format_exc(limit=12),
+                  zone=stats.get("currentZone"),mode=stats.get("mode"),action=stats.get("lastAction"),
+                  hp=stats.get("lastHpRatio"),targets=stats.get("detectedMonsters"))
+        raise
     finally:
         volley.release("shutdown")
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
-        stats["tools"] = shutdown_all_linked_tools(shutdown_reason)
+        if shutdown_reason=="agent_exception" and "--managed" in sys.argv:
+            stats["tools"]=dict(auto_detect_monsters=False,auto_attack=False,auto_move=False,move_direction="AUTO")
+            write_json_safe(TOOLS_STATE_FILE,stats["tools"])
+        else:
+            stats["tools"] = shutdown_all_linked_tools(shutdown_reason)
+        stats["lastObservation"]={k:stats.get(k) for k in ("mode","lastAction","detectedMonsters","targetSource","lastHpRatio")}
+        log_event("agent","agent_exit",reason=shutdown_reason,stopRequested=STOP_FLAG.exists(),observation=stats["lastObservation"])
         stats.update(running=False, mode="STOPPED", lastAction=shutdown_reason, detectedMonsters=0, targetSource="none", bossPattern=None)
         write_debug_boxes([], None, "STOPPED", 0)
         write_json_safe(STATUS_FILE, stats)

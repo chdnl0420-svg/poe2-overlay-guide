@@ -458,6 +458,7 @@ class Session(threading.Thread):
         self.children = []
         self.worker = None
         self.last_fault = None
+        self.exit_reason=None
         self.flags = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
 
     def _clear_stale_panel_hold(self, reason):
@@ -471,12 +472,14 @@ class Session(threading.Thread):
 
     def fault(self, reason, restart):
         self.last_fault = {"time": time.time(), "reason": reason, "restart": restart}
+        log_event("session","module_fault",detail=self.last_fault)
         bot.write_json_safe(ROOT / "last_fault.json", self.last_fault)
         self.notice(reason + (" 모듈을 다시 시작합니다." if restart else ""))
         return restart
 
-    def stop(self, *, closing=False):
+    def stop(self, *, closing=False, reason="stop_request"):
         if not self.stop_event.is_set():
+            self.exit_reason="app_close" if closing else reason
             self.keep_resume = closing and not any(flag.exists() for flag in self.flags)
         self.stop_event.set()
         if not closing:
@@ -522,7 +525,7 @@ class Session(threading.Thread):
         import ctypes
         while not self.stop_event.wait(.025):
             if ctypes.windll.user32.GetAsyncKeyState(0x1B)&0x8000:
-                self.stop()
+                self.stop(reason="escape")
                 log_event("session","escape_stop")
                 return
 
@@ -534,7 +537,8 @@ class Session(threading.Thread):
             self.stop_event.set()
             if not self.keep_resume:
                 self.resume_file.unlink(missing_ok=True)
-            log_event("session", "end", resume=self.keep_resume, fault=bool(self.last_fault))
+            log_event("session", "end", resume=self.keep_resume, fault=bool(self.last_fault),
+                      reason=self.exit_reason or self.live.connection_issue or ("module_fault" if self.last_fault else "session_closed"))
 
     def _run_session(self):
         initialize(ROOT)
@@ -583,7 +587,10 @@ class Session(threading.Thread):
                     break
                 self.stop_event.wait(2 ** (failures-1))
         except Exception as exc:
-            self.notice("게임 연결 오류로 정지했습니다. " + type(exc).__name__)
+            import traceback
+            self.exit_reason="controller_exception"
+            log_event("session","controller_exception",trace=traceback.format_exc(limit=12))
+            self.fault("게임 연결 오류로 정지했습니다. " + type(exc).__name__,False)
         finally:
             self.stop_event.set()
             self.close_children()
@@ -616,15 +623,21 @@ class Session(threading.Thread):
         bad = 0
         while not self.stop_event.wait(.1):
             if self.worker.poll() is not None or not psutil.pid_exists(pid):
+                self.exit_reason="worker_exit" if self.worker.poll() is not None else "game_exit"
                 self.notice("게임 또는 워커가 종료됐습니다.")
                 return False
             status = bot.call_worker("status", timeout=.85)
             if status.get("emergencyStopped"):
+                self.exit_reason="emergency_stop"
                 self.keep_resume = False
                 self.resume_file.unlink(missing_ok=True)
                 log_event("session", "emergency_stop")
                 return False
-            if any(f.exists() for f in self.flags):
+            if self.stop_event.is_set():
+                return False
+            if flag:=next((f for f in self.flags if f.exists()),None):
+                self.exit_reason=flag.name
+                log_event("session","stop_signal",flag=flag.name,agent=agent.pid)
                 return False
             if not status.get("ok"):
                 bad += 1
@@ -633,11 +646,15 @@ class Session(threading.Thread):
                     return self.fault("캡처 워커가 상태 조회에 연속 3회 실패했습니다.", False)
                 continue
             bad = 0
+            data = read(bot.STATUS_FILE)
+            if (data.get("pid")==agent.pid and data.get("running") is False
+                    and data.get("lastAction")=="agent_exception"):
+                self.tools(False,False)
+                return self.fault(f"플레이 모듈 오류 ({data.get('lastError')})",True)
             for role, proc in (("오버레이", overlay), ("플레이", agent)):
                 if proc.poll() is not None:
                     return self.fault(f"{role} 프로세스가 종료됐습니다. (코드 {proc.returncode})", True)
             now = time.monotonic()
-            data = read(bot.STATUS_FILE)
             hb = read(bot.OVERLAY_HEARTBEAT_FILE)
             wall = time.time()
             overlay_ok = (hb.get("pid") == overlay.pid and hb.get("running") and

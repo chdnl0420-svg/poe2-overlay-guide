@@ -64,7 +64,7 @@ def test_escape(monkeypatch):
     session.stop_event.wait.return_value=False
     monkeypatch.setattr(ctypes.windll.user32,"GetAsyncKeyState",lambda key:32768 if key==27 else 0)
     Session.watch_escape(session)
-    session.stop.assert_called_once_with()
+    session.stop.assert_called_once_with(reason='escape')
 
 def test_ocr_charge():
     from play_runtime.flask_upgrade import parse
