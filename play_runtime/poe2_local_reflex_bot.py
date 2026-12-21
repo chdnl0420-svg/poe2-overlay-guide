@@ -56,8 +56,8 @@ DEFAULT_TUNING: Dict[str, float] = {
     "w_cooldown": 2.2,
     "orbit_step_deg": 52.0,
     "dodge_hp_drop": 0.15,
-    "move_interval_min": 0.18,
-    "move_interval_max": 0.30,
+    "move_interval_min": 0.14,
+    "move_interval_max": 0.24,
     "combat_move_scale": 0.48,
 }
 
@@ -3823,7 +3823,7 @@ def ground_label_at(frame,point):
 
 def extend_move(frame,analysis,point):
     nav=analysis.navigation
-    if not point or nav.get("directRoute") or nav["goalKind"] in ("label","gold") or analysis.boxes or analysis.hazards or analysis.patterns:
+    if not point or nav["goalKind"] in ("label","gold","boss_chase") or analysis.boxes or analysis.hazards or analysis.patterns:
         return point
     cx,cy=nav["originImg"]
     dx,dy=point[0]-cx,point[1]-cy
@@ -3831,7 +3831,18 @@ def extend_move(frame,analysis,point):
     h,w=frame.shape[:2]
     if length<h*.06:
         return point
-    limit=h*.43
+    ux,uy=dx/length,dy/length
+    limit=w*.44
+    if ux>1e-6:
+        limit=min(limit,(w*.94-cx)/ux)
+    elif ux<-1e-6:
+        limit=min(limit,(cx-w*.06)/(-ux))
+    if uy>1e-6:
+        limit=min(limit,(h*.77-cy)/uy)
+    elif uy<-1e-6:
+        limit=min(limit,(cy-h*.13)/(-uy))
+    if nav.get("directRoute") and length>=limit-24:
+        return point
     route=nav.get("atlasPath") if nav.get("atlasGuidance") else nav.get("pathImg")
     if route and len(route)>2:
         scale=.08 if nav.get("atlasGuidance") else nav.get("mapScale",1.)
@@ -4363,7 +4374,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         return guarded_worker("press_key", {"keys":skills.dodge_key,"dodge":True})
     combat_move = action in ("strafe", "evade_step")
     fast_move = combat_move or action == "move"
-    hold = random.randint(12, 26) if combat_move else random.randint(16, 32)
+    hold = random.randint(12, 26) if combat_move else random.randint(45, 75)
     return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=hold, settle_fn=settle, native=native, combat=fast_move)
 
 
@@ -4472,6 +4483,9 @@ class ReflexVision:
         self.boss_hold = None
         self.previous = None
         self.previous_move = None
+        self.previous_move_ts = 0.0
+        self.previous_move_atlas_pos = None
+        self.low_shift_streak = 0
         self.projectiles = []
         self.patterns = []
         self.pattern_ts = 0.0
@@ -4558,6 +4572,8 @@ class ReflexVision:
             self.blocked_until[direction] = max(stamp + 10, self.blocked_until.get(direction, 0))
 
     def remember_route(self, hsv, direction, now):
+        if self.atlas.aligned:
+            return
         h, w = hsv.shape[:2]
         scene = cv2.resize(hsv[h//6:5*h//6, w//6:5*w//6, 2], (32, 18), interpolation=cv2.INTER_AREA)
         if self.routes and now-self.routes[-1][2] < 90 and cv2.norm(scene, self.routes[-1][0], cv2.NORM_L1) < 12*scene.size:
@@ -4596,18 +4612,30 @@ class ReflexVision:
                 nav["atlasGuidance"]=True
                 if not analysis.hazards and not analysis.boxes:
                     scale=.08
-                    radius=analysis.hsv.shape[0]*.43
+                    h_img,w_img=analysis.hsv.shape[:2]
                     ahead=[]
                     for px,py in route[1:]:
-                        distance=math.hypot(px-cx,py-cy)
-                        if distance<scale*radius*.4:
+                        dx,dy=px-cx,py-cy
+                        distance=math.hypot(dx,dy)
+                        if distance<scale*h_img*.14:
                             continue
-                        factor=min(1/scale,radius/distance)
-                        aim=round(cx+(px-cx)*factor),round(cy+(py-cy)*factor)
-                        direction=_nearest_explore_dir_idx(px-cx,py-cy)
-                        if self.blocked_until.get(direction,0)<=now and safe_move_point(analysis,aim):
+                        ux,uy=dx/distance,dy/distance
+                        max_r=w_img*.44
+                        if ux>1e-6:
+                            max_r=min(max_r,(w_img*.94-cx)/ux)
+                        elif ux<-1e-6:
+                            max_r=min(max_r,(cx-w_img*.06)/(-ux))
+                        if uy>1e-6:
+                            max_r=min(max_r,(h_img*.77-cy)/uy)
+                        elif uy<-1e-6:
+                            max_r=min(max_r,(cy-h_img*.13)/(-uy))
+                        max_r=max(h_img*.15,max_r)
+                        factor=min(1/scale,max_r/distance)
+                        aim=round(cx+dx*factor),round(cy+dy*factor)
+                        direction=_nearest_explore_dir_idx(dx,dy)
+                        if (nav.get("destinationActive") or self.blocked_until.get(direction,0)<=now) and safe_move_point(analysis,aim):
                             ahead.append(aim)
-                        if distance>=scale*radius:
+                        if distance>=scale*w_img*.46:
                             break
                     if ahead:
                         nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
@@ -4619,7 +4647,10 @@ class ReflexVision:
                 if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
                     nav.update(pathImg=route,goalImg=route[-1])
                     return step
-                nav.pop("atlasGuidance",None)
+                if nav.get("destinationActive"):
+                    nav.update(pathImg=route,goalImg=route[-1])
+                else:
+                    nav.pop("atlasGuidance",None)
                 if nav.get("destinationActive"):
                     if self.stuck_count >= 4 and nav.get("revisiting"):
                         bypassed = True
@@ -4713,7 +4744,7 @@ class ReflexVision:
         x0, y0, x1, y1 = ri["roiRect"]
         grid = ri["wallGrid"]
         cx, cy = nav["originImg"]
-        h = analysis.hsv.shape[0]
+        h, w = analysis.hsv.shape[:2]
         if heading is not None:
             grid = ri.get("movementGrid", grid)
             base = math.radians(heading*45-90)
@@ -4729,19 +4760,21 @@ class ReflexVision:
             angles = [base+math.radians(turn+delta) for turn in (90, -90, 135, -135, 180, 45, -45, 0)
                       for delta in (0, 15, -15)]
             minimum = 0
-        for radius in (.28, .24, .21, .16, .12, .095, .06):
+        for radius in (.68, .56, .45, .36, .28, .21, .16, .12, .095, .06):
             if h*radius < minimum:
                 break
             for angle in angles:
                 if heading is not None and radius*math.cos(angle-base) < .035:
                     continue
                 point = x, y = round(cx+math.cos(angle)*h*radius), round(cy+math.sin(angle)*h*radius)
-                if not (x0 <= x < x1 and max(y0, h*.14) < y < min(y1, h*.76)):
+                if not (w*.06 <= x < w*.94 and h*.13 < y < h*.77):
                     continue
                 direction = _nearest_explore_dir_idx(x-cx, y-cy)
                 if self.blocked_until.get(direction, 0) > now:
                     continue
                 gx,gy=_map_step(nav,(cx,cy),point)
+                if not (x0 <= gx < x1 and y0 <= gy < y1):
+                    continue
                 if grid[(gy-y0)*grid.shape[0]//(y1-y0), (gx-x0)*grid.shape[1]//(x1-x0)]:
                     continue
                 if not safe_move_point(analysis, point):
@@ -4846,6 +4879,9 @@ class ReflexVision:
             if atlas.path and atlas.frames>=3:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
+                if nav.get("destinationActive"):
+                    nav["pathImg"]=nav["atlasPath"]
+                    nav["goalImg"]=nav["atlasPath"][-1]
                 nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
@@ -4984,9 +5020,18 @@ class ReflexVision:
             dx, dy, self.last_shift = (bg_job.result() if self.previous_move is self.previous
                                        else estimate_background_shift_vec(self.previous_move, img))
             self.travel_direction = None
-            if self.last_shift < 2.2:
-                self.record_block(now, self.direction)
+            atlas_moved = (
+                self.atlas.aligned
+                and self.atlas.position is not None
+                and self.previous_move_atlas_pos is not None
+                and math.dist(self.atlas.position, self.previous_move_atlas_pos) >= 2.0
+            )
+            if self.last_shift < 2.2 and not atlas_moved:
+                self.low_shift_streak += 1
+                if self.low_shift_streak >= 2 or (self.previous_move_ts > 0 and now - self.previous_move_ts >= 0.35):
+                    self.record_block(now, self.direction)
             else:
+                self.low_shift_streak = 0
                 self.stuck_count = 0
                 ux, uy = EXPLORE_DIRS[self.direction]
                 if -dx*ux-dy*uy > .5*self.last_shift:
@@ -5964,6 +6009,8 @@ def main(*, manual_navigation=False) -> None:
                 if action in ("move", "evade_step"):
                     if action == "move":
                         vision.previous_move = img
+                        vision.previous_move_ts = sent
+                        vision.previous_move_atlas_pos = vision.atlas.position if vision.atlas.aligned else None
                         if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold","boss_chase"):
                             cx,cy=nav["originImg"]
                             vision.atlas.command((point[0]-cx,point[1]-cy),sent)

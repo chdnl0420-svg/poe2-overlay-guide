@@ -1487,11 +1487,11 @@ def test_continuous_fog_shrinking_atlas_inertia_seamless_arrival_and_fast_move(m
     monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
 
     # 1) Tuning values updated for continuous non-stopping field movement
-    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.18
-    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.30
+    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.14
+    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.24
     tuning_disk = json.loads((Path(bot.__file__).parent / "reflex_tuning.json").read_text(encoding="utf-8"))
-    assert tuning_disk["move_interval_min"] == 0.18
-    assert tuning_disk["move_interval_max"] == 0.30
+    assert tuning_disk["move_interval_min"] == 0.14
+    assert tuning_disk["move_interval_max"] == 0.24
 
     # 2) TabAtlas heading inertia & fog density prefer pushing dense forward fog, and arrived re-plans in the same tick
     atlas = tab_atlas.TabAtlas()
@@ -1517,7 +1517,7 @@ def test_continuous_fog_shrinking_atlas_inertia_seamless_arrival_and_fast_move(m
     atlas.path = [(x + 4, y), (x + 8, y), (x + 12, y)]
     assert atlas.route_outdated()
 
-    # 3) send_frame_input with action="move" uses fast combat-style smooth_click (hold 16..32ms, combat=True)
+    # 3) send_frame_input with action="move" uses fast curve (combat=True) with longer continuous hold (45..75ms)
     captured_calls = []
     monkeypatch.setattr(bot, "smooth_click", lambda fn, sx, sy, **kw: captured_calls.append(kw) or {"ok": True})
     shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
@@ -1527,7 +1527,36 @@ def test_continuous_fog_shrinking_atlas_inertia_seamless_arrival_and_fast_move(m
     reply = bot.send_frame_input(shot, img, (600, 271), "move", None, 10.0, {}, Mock(step=lambda f: {}), analysis)
     assert reply.get("ok") is True
     assert captured_calls and captured_calls[0]["combat"] is True
-    assert 16 <= captured_calls[0]["hold_ms"] <= 32
+    assert 45 <= captured_calls[0]["hold_ms"] <= 75
+
+    # 4) Long-range horizontal projection reaches near screen edge (~w*0.44) and remember_route skips when atlas aligned
+    v = bot.ReflexVision()
+    try:
+        v.atlas.aligned = True
+        scene = np.full((576, 960, 3), 80, np.uint8)
+        v.remember_route(scene, 2, 10.0)
+        v.remember_route(scene, 2, 15.0)
+        assert not v.blocked_until
+
+        nav = dict(
+            originImg=(480, 271),
+            moveImg=(530, 271),
+            frontierImg=(450, 271),
+            goalKind="corridor",
+            destinationActive=True,
+            atlasPath=[(480, 271), (488, 271), (496, 271), (504, 271), (512, 271), (520, 271)],
+            renderInfo=dict(usedTabRidge=True, wallGrid=np.zeros((576, 960), np.uint8), wallMaskRoi=np.zeros((576, 960), np.uint8), roiRect=(0, 0, 960, 576)),
+        )
+        a_long = SimpleNamespace(hsv=scene, zones=zones, navigation=nav, hazards=[], patterns=[], boxes=[])
+        monkeypatch.setattr(bot, "safe_move_point", lambda a, pt: True)
+        monkeypatch.setattr(bot, "ground_label_at", lambda f, pt: False)
+        far_pt = v.explore_point(a_long, 20.0)
+        assert far_pt is not None and far_pt[0] >= 880
+        assert nav["goalImg"] == (520, 271)
+        extended_pt = bot.extend_move(scene, SimpleNamespace(navigation=dict(originImg=(480, 271), goalKind="corridor"), hazards=[], patterns=[], boxes=[]), (560, 271))
+        assert extended_pt[0] >= 880
+    finally:
+        v.close()
 
 
 def test_post_combat_loot_scan_clears_cooldown_and_resumes_fast(tmp_path, monkeypatch):
