@@ -31,7 +31,7 @@ def classify(text,level=1):
     name=" / ".join(line.strip() for line in header.splitlines() if line.strip() and ":" not in line)
     if re.search(r"퀘스트|임무 아이템|quest",text,re.I):
         return BagItem("leave",name,kind,grade)
-    protected=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|주얼|쥬얼|jewels?\b|미확인|미식별|식별되지|미감정|unidentified"
+    protected=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|피의 손가락|굴착자|고통의 밑창|마엘스트롬 손아귀|으스스한 관절|솔 구원|마음의 올가미|룬 문자 고삐|검은 심장|구울의 유지|주얼|쥬얼|jewels?\b|미확인|미식별|식별되지|미감정|unidentified"
     equipment=r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|활|화살통|반지|목걸이|허리띠|버클러|집중구|셉터|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)|bows?|quivers?|rings?|amulets?|belts?|bucklers?|foci|sceptres?"
     ordinary=grade in ("일반","마법","normal","magic")
     flask=ordinary and re.fullmatch(r"(?:생명력 |마나 )?플라스크|(?:life |mana )?flasks?",kind,re.I)
@@ -123,21 +123,72 @@ def stash_space(frame,width=1,height=1):
     return bag_fits(occupied,width,height)
 
 
+def _has_dark_label_band(frame,x,y,w,h):
+    ih,iw=frame.shape[:2]
+    y0,y1=max(0,y-2),min(ih,y+h+2)
+    x0,x1=max(0,x-4),min(iw,x+w+4)
+    patch=frame[y0:y1,x0:x1]
+    if patch.size==0:
+        return False
+    gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
+    return float(np.percentile(gray,35))<68 and float(gray.max()-gray.min())>=42
+
+
 def npc_point(frame,action,zone,in_camp):
     if frame is None or frame.shape[:2]!=(576,960) or action not in ("identify","open_vendor"):
         return None
     marsh=zone=="모래에 휩쓸린 습지" and in_camp
     if not marsh and not any(t in zone for t in ("야영지","아르듀라","아르두라","은신처","지구라트 도시")):
         return None
-    tpl=_label_features()["hood" if action=="identify" else "zarka"]
+    features=_label_features()
+    tpl=features["hood" if action=="identify" else "zarka"]
     crop=cv2.cvtColor(frame[77:461,52:830],cv2.COLOR_BGR2GRAY)
     _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(crop,tpl,cv2.TM_CCOEFF_NORMED))
-    if marsh and action=="open_vendor" and score<.79:
-        tpl=_label_features()["zarkamap"]
-        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(crop,tpl,cv2.TM_CCOEFF_NORMED))
+    if marsh and action=="open_vendor" and score<.79 and "zarkamap" in features:
+        mtpl=features["zarkamap"]
+        _,mscore,_,(mx,my)=cv2.minMaxLoc(cv2.matchTemplate(crop,mtpl,cv2.TM_CCOEFF_NORMED))
+        if mscore>.79 or mscore>=score:
+            tpl,score,x,y=mtpl,mscore,mx,my
     if score>=(.73 if action=="identify" else .79):
         return 52+x+tpl.shape[1]//2,77+y+tpl.shape[0]//2
+    if action=="open_vendor":
+        ztpl=features["zarka"]
+        wide=cv2.cvtColor(frame[55:475,40:910],cv2.COLOR_BGR2GRAY)
+        _,wscore,_,(wx,wy)=cv2.minMaxLoc(cv2.matchTemplate(wide,ztpl,cv2.TM_CCOEFF_NORMED))
+        px,py=40+wx,55+wy
+        if wscore>=.72 and _has_dark_label_band(frame,px,py,ztpl.shape[1],ztpl.shape[0]):
+            return px+ztpl.shape[1]//2,py+ztpl.shape[0]//2
+        vendor_names=("자르카","오즈왈드","렌리","우나","zarka","oswald","renly","una")
+        hits=[]
+        for row in passive_text(frame[55:475,40:910]):
+            name=normalize_ko_text(row.get("text",""))
+            if name not in vendor_names or row.get("h",0)<7 or row.get("h",0)>24:
+                continue
+            rx,ry=40+int(row["x"]),55+int(row["y"])
+            rw,rh=max(8,int(row["w"])),max(8,int(row["h"]))
+            if _has_dark_label_band(frame,rx,ry,rw,rh):
+                hits.append((rx+rw//2,ry+rh//2))
+        if len(hits)==1:
+            return hits[0]
     return None
+
+
+def vendor_dialog_trade(frame,zone):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return None
+    if zone!="모래에 휩쓸린 습지" and not any(t in (zone or "") for t in ("야영지","아르듀라","아르두라","은신처","지구라트 도시")):
+        return None
+    targets=("아이템구매및판매","구매및판매","아이템구매","구매또는판매","buyorsellitems")
+    hits=[]
+    for row in passive_text(frame[170:510,250:770]):
+        name=normalize_ko_text(row.get("text",""))
+        if name not in targets:
+            continue
+        rx,ry=250+int(row["x"]),170+int(row["y"])
+        rw,rh=max(12,int(row["w"])),max(8,int(row["h"]))
+        if frame[max(0,ry-6):min(576,ry+rh+6),max(0,rx-24):min(960,rx+rw+24)].mean()<68:
+            hits.append((rx+rw//2,ry+rh//2))
+    return hits[0] if len(hits)==1 else None
 
 
 def tab_rows(frame):

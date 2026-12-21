@@ -171,3 +171,139 @@ def test_ownerless_copy_requires_two_matching_new_samples():
     code=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
     assert "owner != 0 && owner != pid" in code
     assert "BAG_COPY_UNCONFIRMED" in code and "confirmed != text" in code
+
+
+def test_open_vendor_ocr_fallback_and_dialog_trade(monkeypatch,tmp_path):
+    import numpy as np,threading,cv2
+    from unittest.mock import Mock
+    from play_runtime import inventory,computer as c
+    import ui_header_detector as ui
+    f=np.full((576,960,3),95,np.uint8)
+    # Dark nameplate strip around OCR vendor text "자르카"
+    f[200:222,740:800]=(18,18,18)
+    f[206:216,748:792]=(210,190,130)
+    rng=np.random.default_rng(9)
+    blank=rng.integers(10,200,(12,34),np.uint8)
+    monkeypatch.setattr(inventory,"_label_features",lambda:{"hood":blank,"zarka":blank,"zarkamap":blank})
+    monkeypatch.setattr(inventory,"passive_text",lambda patch:[dict(text="자르카",x=706,y=149,w=36,h=13)])
+    assert inventory.npc_point(f,"open_vendor","모래에 휩쓸린 습지",True)==(764,210)
+    # Dialog trade menu detection
+    dialog=np.full((576,960,3),22,np.uint8)
+    monkeypatch.setattr(inventory,"passive_text",lambda patch:[dict(text="아이템 구매 및 판매",x=120,y=180,w=120,h=14)])
+    assert inventory.vendor_dialog_trade(dialog,"모래에 휩쓸린 습지")==(430,357)
+    # Protected newly swapped gear must never be classified as review/sell
+    for name in ("고통의 밑창","마엘스트롬 손아귀","으스스한 관절","피의 손가락","굴착자","솔 구원","마음의 올가미","룬 문자 고삐"):
+        raw=f"아이템 종류: 반지\n희귀도: 희귀\n{name}\n--------\n아이템 레벨: 34\n--------\n화염 저항 +10%"
+        assert classify(raw).action=="stash",name
+    # Computer offers vendor_trade when dialog menu is open instead of closing vendor
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="open_vendor"
+    app.in_camp=True
+    app.next_service=app.failures=0
+    app.ready=lambda:True
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState(set()))
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app.service_prompt(dialog,10,"모래에 휩쓸린 습지")
+    assert list(app.service_cards.values())==[("vendor_trade",(430,357))]
+
+
+def test_open_vendor_approaches_camp_before_skipping(monkeypatch,tmp_path):
+    import numpy as np,threading
+    from unittest.mock import Mock
+    from play_runtime import inventory,computer as c
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="open_vendor"
+    app.in_camp=True
+    app.safe_field=lambda *a:True
+    app.failures=1
+    app.next_service=0
+    f=np.full((576,960,3),80,np.uint8)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState(set()))
+    monkeypatch.setattr(inventory,"vendor_dialog_trade",lambda *a:None)
+    monkeypatch.setattr(inventory,"vendor_exit",lambda *a:None)
+    monkeypatch.setattr(inventory,"hood_exit",lambda *a:None)
+    monkeypatch.setattr(inventory,"npc_point",lambda *a:None)
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app.service_prompt(f,10,"모래에 휩쓸린 습지")
+    assert list(app.service_cards.values())==[("vendor_approach",None)]
+    app.vendor_approached=True
+    app.failures=4
+    app.next_service=0
+    assert app.service_prompt(f,12,"모래에 휩쓸린 습지") is None
+    assert app.storage=="open_stash"
+
+
+def test_story_zone_gold_farming_does_not_force_reset_and_live_skips_60s_bag_spam(tmp_path,monkeypatch):
+    import queue,threading
+    from unittest.mock import Mock
+    from play_runtime.controller import FallbackFarmTracker
+    from play_runtime.live import Live
+    farm=FallbackFarmTracker()
+    assert farm.gold_update("모래에 휩쓸린 습지",10500,3590,allow_reset=False)=="start"
+    farm.update_progress("모래에 휩쓸린 습지",0,mode="MOVE",detected_monsters=0,has_frontier=True)
+    farm.update_progress("모래에 휩쓸린 습지",1500,mode="MOVE",detected_monsters=0,has_frontier=True)
+    assert not farm.instance_reset_needed
+    client=Live(tmp_path,threading.Event(),queue.Queue())
+    client.gold_target=10500
+    client.computer.verified_gold=3590
+    client.computer.cleanup_checked=True
+    client.gold_next=0
+    client.computer.inspect=Mock(return_value=None)
+    client.tick("frame")
+    assert client.computer.cleanup_checked is True
+
+
+def test_field_travel_hold_recovers_and_reset_defers_in_field(tmp_path,monkeypatch):
+    import json,numpy as np,threading,time
+    from datetime import datetime,timezone,timedelta
+    from unittest.mock import Mock
+    from play_runtime import computer as c,farm_travel as ft
+    import ui_header_detector as ui
+    kst=timezone(timedelta(hours=9))
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    stamp=datetime.fromtimestamp(flag.stat().st_mtime,kst).isoformat()
+    (tmp_path/"session.jsonl").write_text(
+        json.dumps({"time":stamp,"event":"bag_blocked","reason":"반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다."})+"\n",
+        encoding="utf-8",
+    )
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.manual=True
+    app.ready=lambda:True
+    f=np.zeros((576,960,3),np.uint8)
+    app.capture=lambda:({},f)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState(set()))
+    monkeypatch.setattr(c.bot,"is_active_ingame_hud_bgr",lambda *a:True)
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app.field_travel_hold()
+    assert app.recover_field_travel_hold()["ok"] and not app.manual and not flag.exists()
+    # local_reset backs off in field instead of calling block_storage
+    app.farm_next=0
+    app.travel_failures=2
+    app.block_storage=Mock()
+    monkeypatch.setattr(ft,"read",lambda *a:{"mode":"MOVE","detectedMonsters":0,"currentZone":"모래에 휩쓸린 습지"})
+    monkeypatch.setattr(ft,"passive_text",lambda *a:[])
+    monkeypatch.setattr(ft,"waypoint_name",lambda *a:None)
+    monkeypatch.setattr(ft,"service_label",lambda *a:(400,200))
+    monkeypatch.setattr(ft,"step",lambda *a:{"ok":False})
+    monkeypatch.setattr(ft,"log_event",Mock())
+    assert ft.local_reset(app,{"farmDestination":"모래에 휩쓸린 습지"},time.monotonic())
+    app.block_storage.assert_not_called()
+    assert app.travel_failures==0
+
+
+def test_reacquire_bar_pack_and_hp_orb_ignores_es_overlay():
+    import numpy as np
+    old=dict(kind="hp_bar",aimX=260,aimY=205,x=250,y=180,w=24,h=50,barPixels=30)
+    best=dict(old,aimX=268,x=256,barPixels=26)
+    other=dict(old,aimX=295,x=283,barPixels=28)
+    assert bot.reacquire_bar(old,[other,best],(0,0))==best
+    # Full red globe with right-edge cyan ES crescent must read near 1.0 and stay flat as ES changes
+    f0=np.zeros((576,960,3),np.uint8)
+    f0[474:556,28:96]=(12,18,195)
+    f1=f0.copy()
+    f1[476:554,82:96]=(220,190,70)
+    r0,_=bot.estimate_hp_mp_ratio_bgr(f0)
+    r1,_=bot.estimate_hp_mp_ratio_bgr(f1)
+    assert r0>=0.98 and abs(r0-r1)<0.01

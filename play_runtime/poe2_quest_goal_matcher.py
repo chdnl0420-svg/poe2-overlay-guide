@@ -145,6 +145,18 @@ def build_goal_profile(
     if zone_norm=="모래에휩쓸린습지":
         goal_keywords=["지구라트 야영지","지구라트"]
         goal_summary="지구라트 찾기"
+    elif "정글유적" in zone_norm:
+        goal_keywords=["독액 지하실","침수된 도시","성가신 들개"]
+        goal_summary="독액 지하실 · 침수된 도시"
+    elif "독액지하실" in zone_norm:
+        goal_keywords=["독액","정글 유적"]
+        goal_summary="독액 지하실 보상"
+    elif "아자크습지대" in zone_norm:
+        goal_keywords=["이그나그둑","습지 마녀","침수된 도시"]
+        goal_summary="이그나그둑 (영구 정신력)"
+    elif "침수된도시" in zone_norm:
+        goal_keywords=["아자크 습지대","혼돈의 사원","더러운 첨탑"]
+        goal_summary="아자크 습지대 · 혼돈의 사원"
     elif "통곡의길" in zone_norm:
         goal_keywords = ["데샤르의 첨탑"]
         avoid_keywords.append("데샤르")

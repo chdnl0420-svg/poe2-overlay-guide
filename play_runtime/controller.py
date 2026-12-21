@@ -202,8 +202,9 @@ class FallbackFarmTracker:
         self._reset_timer()
 
         self.gold_target=0
+        self.allow_gold_reset=True
 
-    def gold_update(self,zone,target,balance):
+    def gold_update(self,zone,target,balance,*,allow_reset=True):
         if self.active and not self.gold_target or self.returning:
             return
         if not target and not self.gold_target:
@@ -211,13 +212,20 @@ class FallbackFarmTracker:
         if not target or balance is not None and balance>=target:
             self.active=False
             self.gold_target=0
+            self.allow_gold_reset=True
             self.instance_reset_needed=False
             self._reset_timer()
             return "complete" if target else "cancel"
         if self.active:
             self.gold_target=target
+            if self.origin_zone==self.fallback_zone:
+                self.allow_gold_reset=bool(allow_reset)
+                if not self.allow_gold_reset:
+                    self.instance_reset_needed=False
+                    self.reset_reason=""
         elif balance is not None and not _is_town_zone(zone):
             self.gold_target=target
+            self.allow_gold_reset=bool(allow_reset)
             self.active=True
             self.origin_zone=self.fallback_zone=zone
             self.arrived=True
@@ -291,6 +299,10 @@ class FallbackFarmTracker:
                 self._reset_timer()
                 return ("fallback_farming_complete", info)
         if self.instance_reset_needed:
+            return None
+        if self.gold_target and not self.allow_gold_reset and self.origin_zone==self.fallback_zone:
+            self.last_tick=None
+            self._empty_since=None
             return None
         if self.last_tick is not None:
             self.elapsed+=max(0.,now-self.last_tick)
@@ -725,7 +737,7 @@ class Session(threading.Thread):
             app=self.live.computer
             target=self.live.gold_target
             balance=app.verified_gold
-            change=self.farm.gold_update(zone if in_field else "",target,balance)
+            change=self.farm.gold_update(zone if in_field else "",target,balance,allow_reset=False)
             if change:
                 if change=="complete":
                     self.live.set_gold(0)
@@ -822,6 +834,14 @@ class Session(threading.Thread):
                     self.tools(True, False)
                     self.stop_event.wait(.3)
                 continue
+            if in_field and not self.live.computer.inventory_opened and not data.get("deathFrame") and data.get("mode")!="UI_OPEN_SAFE_PAUSE":
+                tuning = bot.load_tuning()
+                for key, stat, threshold, cooldown in (("1", "lastHpRatio", "hp_flask_threshold", 1.6),
+                                                       ("2", "lastMpRatio", "mp_flask_threshold", 2.5)):
+                    if .01 < data.get(stat, 1) < tuning[threshold] and now-last[key] > cooldown and not self.stop_event.is_set():
+                        result = bot.call_worker("press_key", {"keys": key})
+                        log_event("session", "flask", key=key, value=data[stat], accepted=bool(result.get("ok")))
+                        last[key] = now
             if rest_hold:
                 self.tools(True, False)
                 continue
@@ -846,11 +866,4 @@ class Session(threading.Thread):
                 armed = True
                 log_event("session", "armed", zone=zone, agent=agent.pid, overlay=overlay.pid, worker=self.worker.pid)
             self.tools(True, True)
-            tuning = bot.load_tuning()
-            for key, stat, threshold, cooldown in (("1", "lastHpRatio", "hp_flask_threshold", 1.6),
-                                                   ("2", "lastMpRatio", "mp_flask_threshold", 2.5)):
-                if .01 < data.get(stat, 1) < tuning[threshold] and now-last[key] > cooldown and not self.stop_event.is_set():
-                    result = bot.call_worker("press_key", {"keys": key})
-                    log_event("session", "flask", key=key, value=data[stat], accepted=bool(result.get("ok")))
-                    last[key] = now
         return False

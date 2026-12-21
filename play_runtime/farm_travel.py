@@ -131,7 +131,14 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         locate=waypoint_name if action=="waypoint" else lambda v:service_label(v,"enter_portal",zone)
         if not field(f) or not (point:=locate(f)):
             return {"ok":False,"reason":"field_or_label_unverified","instruction":"현재 화면에서 거점 이름이 보이는지 확인하세요."}
-        verify=lambda v:field(v) and (same_waypoint(v,point) if action=="waypoint" else locate(v)==point)
+        def _verify_enter(v):
+            if not field(v):
+                return False
+            if action=="waypoint":
+                return same_waypoint(v,point)
+            found=locate(v)
+            return found is not None and math.dist(found,point)<=10
+        verify=_verify_enter
     elif action=="new":
         if not info.get("instanceResetNeeded") or type(x)!=int or type(y)!=int or not (130<x<830 and 90<y<470):
             return denied
@@ -250,6 +257,12 @@ def local_reset(app,info,now):
     result=step(app,action,*args)
     app.travel_failures=0 if result.get("ok") or action=="hover" else getattr(app,"travel_failures",0)+1
     if app.travel_failures>=3:
-        app.block_storage("반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다.")
+        app.travel_failures=0
+        app.farm_next=now+20
+        app.review_until=0
+        if detect_ui_headers(frame).visible_panels:
+            app.block_storage("반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다.")
+        else:
+            log_event("session","local_reset_deferred",destination=target,reason="field_travel_retry")
     log_event("session","local_reset_step",action=action,destination=target,ok=result.get("ok"))
     return True

@@ -658,8 +658,22 @@ def estimate_hp_mp_ratio_bgr(img_bgr: np.ndarray) -> Tuple[float, float]:
         cv2.inRange(hp_hsv, np.array([0, 110, 70]), np.array([12, 255, 255])),
         cv2.inRange(hp_hsv, np.array([168, 110, 70]), np.array([180, 255, 255])),
     )
+    es_blue = cv2.inRange(hp_hsv, np.array([80, 40, 60]), np.array([130, 255, 255]))
+    rh, rw = hp_red.shape[:2]
+    core_red = hp_red[int(rh * 0.08):int(rh * 0.88), int(rw * 0.24):int(rw * 0.66)]
+    core_es = es_blue[int(rh * 0.08):int(rh * 0.88), int(rw * 0.24):int(rw * 0.66)]
+    if core_red.size > 0:
+        row_valid = (core_es == 0).sum(axis=1)
+        row_red = ((core_red > 0) & (core_es == 0)).sum(axis=1)
+        usable = row_valid > 0
+        if np.any(usable):
+            hp_ratio = float(np.mean((row_red[usable] / row_valid[usable]) > 0.25))
+        else:
+            hp_ratio = 0.0
+    else:
+        hp_ratio = min(1.0, float(np.mean(hp_red > 0)) / 0.58)
     mp_blue = cv2.inRange(mp_hsv, np.array([95, 100, 65]), np.array([135, 255, 255]))
-    return min(1.0, float(np.mean(hp_red > 0)) / 0.58), min(1.0, float(np.mean(mp_blue > 0)) / 0.58)
+    return max(0.0, min(1.0, hp_ratio)), min(1.0, float(np.mean(mp_blue > 0)) / 0.58)
 
 
 def estimate_background_shift_vec(
@@ -753,7 +767,7 @@ def detect_moving_monsters_with_boxes_bgr(
         return [], []
 
     mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
-    if mag >= 2.5:
+    if mag >= 9.5:
         return [], []
 
     if mag < 1.0 and w >= 900:
@@ -761,6 +775,9 @@ def detect_moving_monsters_with_boxes_bgr(
                                                        base_mag_threshold=1.1)
         flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.6 or (
             p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
+    elif mag >= 2.5:
+        flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
+                                                       base_mag_threshold=1.85, min_coherence=0.76)
     else:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask)
     cx, cy = w * 0.50, h * 0.47
@@ -3202,10 +3219,19 @@ def reacquire_bar(box,hits,shift):
     if box.get("kind")!="hp_bar" or not box.get("barPixels") or "bossTitle" in box:
         return None
     expected=box["aimX"]+shift[0],box["aimY"]+shift[1]
-    nearby=[b for b in hits if b.get("kind")=="hp_bar" and
-            math.dist(expected,(b["aimX"],b["aimY"]))<=max(24,min(48,box["w"]))]
-    if len(nearby)==1 and abs((nearby[0].get("barPixels") or 0)-box["barPixels"])<=3 and nearby[0].get("barPixels"):
+    radius=max(28,min(68,round(box["w"]*1.3)))
+    nearby=[b for b in hits if b.get("kind")=="hp_bar" and b.get("barPixels") and
+            math.dist(expected,(b["aimX"],b["aimY"]))<=radius and
+            abs((b.get("barPixels") or 0)-box["barPixels"])<=6]
+    if not nearby:
+        return None
+    if len(nearby)==1:
         return nearby[0]
+    def cost(b):
+        return math.dist(expected,(b["aimX"],b["aimY"]))+abs((b.get("barPixels") or 0)-box["barPixels"])*1.5
+    ranked=sorted(nearby,key=cost)
+    if cost(ranked[1])-cost(ranked[0])>=8.0:
+        return ranked[0]
     return None
 
 
@@ -3213,7 +3239,7 @@ def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
     if box["kind"] == "hp_bar":
         _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
-        return any(b["x"] < x < b["x"]+b["w"] and b["y"] < y < b["y"]+b["h"] for b in hits)
+        return any(b["x"]-8 <= x <= b["x"]+b["w"]+8 and b["y"]-10 <= y <= b["y"]+b["h"]+10 for b in hits)
     if "bossTitle" in box and not same_title(special_bar(current),box["bossTitle"]):
         return False
     x0, y0 = box["x"], box["y"]
@@ -4057,7 +4083,7 @@ class ReflexVision:
             ignore = cv2.bitwise_or(overlay, ignore) if ignore is not None else overlay
         dx, dy, shift = bg_job.result()
         motion_job = None
-        if allow_motion and self.previous is not None and shift < 2.5:
+        if allow_motion and self.previous is not None and shift < 9.5:
             motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift)
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
@@ -4067,7 +4093,7 @@ class ReflexVision:
             for m in motion_job.result()[1]:
                 if not any(abs(m["aimX"]-x) < w*0.045 and abs(m["aimY"]-y) < h*0.12 for x, y, _, _ in hp):
                     detections.append(m)
-        else:
+        elif not allow_motion:
             self.tracker.clear_motion_tracks()
         detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
         tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
@@ -4451,7 +4477,7 @@ def main(*, manual_navigation=False) -> None:
             now = time.time()
             goal = quest.step(img, now=now)
             zone = goal.get("currentZone", "")
-            if stream.get("goldFarming") and stream.get("farmingFallback") and stream.get("fallbackZone")==zone:
+            if stream.get("goldFarming") and stream.get("farmingFallback") and stream.get("fallbackZone")==zone and stream.get("originZone")!=zone:
                 goal=dict(goal,goalPoints=[],goalProfile={},goalText="골드 마련 · 미탐험 통로")
             goal_text = goal.get("goalText", "")
             if vision.atlas.relocating and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
@@ -4626,8 +4652,9 @@ def main(*, manual_navigation=False) -> None:
                     urgent = drop >= tuning["dodge_hp_drop"] or (not perception.patterns and detect_danger_telegraph_bgr(img))
                     if urgent and safe_move_point(perception, target):
                         action, point = "Space", target
+                retreat_dist = 0.115 if len(boxes) <= 1 and hp >= 0.80 else tuning["w_escape_dist_ratio"]
                 retreat = (cfg["auto_move"] and not action and can_trigger_escape(
-                    box["kind"], dist, tuning["w_escape_dist_ratio"], now, last_escape, tuning["w_cooldown"])
+                    box["kind"], dist, retreat_dist, now, last_escape, tuning["w_cooldown"])
                     and clear_retreat(perception, aim))
                 choice = skills.choose(now, dist, len(boxes), hp, mp,
                                        box["kind"] == "hp_bar" and box.get("hits", 0) >= 2, retreat)
@@ -4710,7 +4737,15 @@ def main(*, manual_navigation=False) -> None:
             if not published:
                 volley.release("overlay")
             if published and volley.active and action in ("RMB",None):
-                if not game_window_matches(shot) or not call_worker("ice_keep",dict(x=0,y=0)).get("ok"):
+                keep_x, keep_y = 0, 0
+                if aim and box and not perception.zones.forbidden[aim[1], aim[0]] and game_window_matches(shot):
+                    sx, sy = img_to_screen_xy(*aim, shot)
+                    if _LAST_CURSOR_XY is None or math.dist(_LAST_CURSOR_XY, (sx, sy)) > 10:
+                        moved = smooth_move_cursor(call_worker, sx, sy, native=True)
+                        if isinstance(moved, tuple):
+                            keep_x, keep_y = moved
+                            volley.aim = aim
+                if not game_window_matches(shot) or not call_worker("ice_keep",dict(x=keep_x,y=keep_y)).get("ok"):
                     volley.release("keep_failed")
                 else:
                     stats["lastAction"]="ice_locked" if volley.locked else "ice_aiming"
@@ -4772,7 +4807,7 @@ def main(*, manual_navigation=False) -> None:
                 continue
             if not reply.get("ok"):
                 stats["lastAction"] = reply.get("error", "input_held")
-                if needs_escape_recheck(role,stats["lastAction"]):
+                if needs_escape_recheck(role,stats["lastAction"]) and (group or hp < 0.72 or drop >= tuning["dodge_hp_drop"]):
                     danger_until=max(danger_until,time.time()+.65)
                     log_event("audit","retreat_recheck",reason=stats["lastAction"],hp=hp)
                 if action=="move" and stats["lastAction"]=="ORIGIN_CHANGED":

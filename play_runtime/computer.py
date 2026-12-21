@@ -211,6 +211,7 @@ class GameComputer:
         self.no_stash_space=False
         self.deposit_deferred=False
         self.deposit_retried=False
+        self.vendor_approached=False
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
@@ -424,6 +425,44 @@ class GameComputer:
         except (OSError,ValueError,KeyError,TypeError):
             pass
         return False
+
+    def field_travel_hold(self):
+        import json
+        from datetime import datetime
+        if not self.manual or self.stop.is_set():
+            return False
+        recoverable={
+            "반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다.",
+            "목적지 거점 이름을 확인하지 못해 반복 사냥 이동을 중단했습니다.",
+        }
+        try:
+            stamp=(self.root/"panel_hold.flag").stat().st_mtime
+            with (self.root/"session.jsonl").open("rb") as log:
+                log.seek(max(0,log.seek(0,2)-65536))
+                for line in reversed(log.read().splitlines()):
+                    if b'"bag_blocked"' not in line:
+                        continue
+                    event=json.loads(line)
+                    if event.get("event")!="bag_blocked":
+                        continue
+                    return (event.get("reason") in recoverable
+                            and abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<.5)
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        return False
+
+    def recover_field_travel_hold(self):
+        from ui_header_detector import detect_ui_headers
+        if not self.field_travel_hold() or not self.ready():
+            return {"ok":False}
+        _,frame=self.capture()
+        if frame is None or detect_ui_headers(frame).visible_panels or not bot.is_active_ingame_hud_bgr(frame):
+            return {"ok":False}
+        self.control("resume")
+        self.travel_failures=0
+        self.farm_next=time.monotonic()+20
+        log_event("session","local_travel_hold_recovered")
+        return {"ok":True}
 
     def finish_bag_review(self,confirmed):
         from ui_header_detector import detect_ui_headers
@@ -980,6 +1019,7 @@ class GameComputer:
         self.no_stash_space=False
         self.deposit_deferred=False
         self.deposit_retried=False
+        self.vendor_approached=False
         self.keep_cells=None
         self.service_cards.clear()
         self.reset()
@@ -1018,8 +1058,8 @@ class GameComputer:
         if action=="deposit":
             if not self.keep_cells or point not in self.keep_cells:
                 return False
-        elif len(self.service_cards)!=1 or action not in ("town_portal","enter_portal","camp_approach",
-                "identify","leave_identifier","leave_vendor","open_vendor","close_vendor","open_stash","stash_tab","close_stash",
+        elif len(self.service_cards)!=1 or action not in ("town_portal","enter_portal","camp_approach","vendor_approach",
+                "identify","leave_identifier","leave_vendor","open_vendor","vendor_trade","close_vendor","open_stash","stash_tab","close_stash",
                 "close_bag","camp_depart","return"):
             return False
         self.storage_step(key)
@@ -1117,6 +1157,22 @@ class GameComputer:
             return blocked
         panels = detect_ui_headers(frame).visible_panels
         zone = read_latest_zone_from_log(find_poe2_log_path())
+        if action=="vendor_trade" and self.storage=="open_vendor":
+            def matches_trade(f):
+                found=inventory.vendor_dialog_trade(f,zone)
+                return found and point and math.dist(found,point)<=4
+            if panels or not point or not matches_trade(frame):
+                return blocked
+            def guarded_trade(name,params):
+                if not self.ready() or self.manual or not bot.game_window_matches(shot):
+                    return {"ok":False}
+                if name=="click" and not matches_trade(self.capture()[1]):
+                    return {"ok":False}
+                return bot.call_worker(name,params)
+            ok=bool(bot.smooth_click(guarded_trade,*bot.img_to_screen_xy(*point,shot),native=True).get("ok"))
+            if ok:
+                self.storage="review"
+            return {"ok":ok}
         if action in ("leave_identifier","leave_vendor") and self.storage in ("check_bag","open_vendor","open_stash"):
             locate=inventory.vendor_exit if action=="leave_vendor" else inventory.hood_exit
             def matches(f):
@@ -1225,9 +1281,13 @@ class GameComputer:
             return {"ok":self.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
         if panels or action!=self.storage or not self.safe_field(frame):
             return blocked
-        if action in ("camp_approach","camp_depart") and self.in_camp:
+        if action in ("camp_approach","camp_depart","vendor_approach") and self.in_camp:
             if self.camp_step(shot,frame,zone,action).get("ok"):
-                self.storage=("open_stash" if self.balance_due else "identify") if action=="camp_approach" else "return"
+                if action=="vendor_approach":
+                    self.vendor_approached=True
+                    self.failures=0
+                else:
+                    self.storage=("open_stash" if self.balance_due else "identify") if action=="camp_approach" else "return"
                 return {"ok":True}
             return blocked
         if action=="town_portal" and not town(zone):
@@ -1406,6 +1466,14 @@ class GameComputer:
         self.next_service = now+12
         panels=detect_ui_headers(frame).visible_panels
         if not panels and self.storage in ("check_bag","open_vendor","open_stash"):
+            if self.storage=="open_vendor":
+                trade_point=inventory.vendor_dialog_trade(frame,zone)
+                if trade_point:
+                    key=uuid.uuid4().hex[:8]
+                    self.service_cards={key:("vendor_trade",trade_point)}
+                    self.service_image=frame.copy()
+                    self.next_service=now+3
+                    return [{"text":f"상인 대화에서 아이템 구매 및 판매를 선택하세요. computer_storage {key} vendor_trade"}]
             for action,locate in (("leave_vendor",inventory.vendor_exit),("leave_identifier",inventory.hood_exit)):
                 point=locate(frame,zone)
                 if point:
@@ -1620,7 +1688,9 @@ class GameComputer:
                 point=inventory.npc_point(frame,self.storage,zone,self.in_camp)
                 if point:
                     offer(self.storage,point)
-                elif self.failures>=3:
+                elif self.storage=="open_vendor" and self.in_camp and not self.vendor_approached and self.failures>=2:
+                    offer("vendor_approach",None)
+                elif self.failures>=(4 if self.storage=="open_vendor" else 3):
                     log_event("session","merchant_skipped",reason=self.storage)
                     self.storage="open_stash"
                     self.failures=0
@@ -2162,7 +2232,10 @@ class GameComputer:
     def camp_step(self, shot, frame, zone, action):
         from .panels import service_label
         leaving=action=="camp_depart"
-        x,y = ((748,310),(649,395),(687,239))[min(2,max(0,self.depart_attempts-1))] if leaving else (208,204)
+        if action=="vendor_approach":
+            x,y=360,268
+        else:
+            x,y = ((748,310),(649,395),(687,239))[min(2,max(0,self.depart_attempts-1))] if leaving else (208,204)
         if zone!="모래에 휩쓸린 습지" or frame.shape[:2]!=(576,960):
             return {"ok":False}
         anchor=service_label(frame,"open_stash",zone) if leaving else None

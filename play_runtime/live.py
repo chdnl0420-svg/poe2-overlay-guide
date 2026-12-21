@@ -195,8 +195,8 @@ class Live(threading.Thread):
                 decision="sell" if item.action=="review" and not any(name and (name in item.name or name in app.candidate[1]) for name in self.protected_names) else "keep"
                 if action!=decision:
                     continue
-            elif action not in ("check_bag","town_portal","enter_portal","camp_approach","camp_depart",
-                                "identify","leave_identifier","leave_vendor","open_vendor","close_vendor",
+            elif action not in ("check_bag","town_portal","enter_portal","camp_approach","vendor_approach","camp_depart",
+                                "identify","leave_identifier","leave_vendor","open_vendor","vendor_trade","close_vendor",
                                 "open_stash","stash_tab","deposit","close_stash","close_bag","return"):
                 continue
             app.storage_step(key)
@@ -269,6 +269,11 @@ class Live(threading.Thread):
             app.manual=True
             return
         if app.manual:
+            if time.monotonic()>=self.order_next and app.field_travel_hold():
+                self.order_next=time.monotonic()+2
+                if app.recover_field_travel_hold().get("ok"):
+                    self.events.put(("notice","반복 사냥 이동 보류 자동 해제 · 전투와 탐색을 재개합니다."))
+                    return
             if time.monotonic()>=self.order_next and app.field_bag_hold():
                 self.order_next=time.monotonic()+2
                 if app.gear_reference is None and (self.root/"verified_bag.png").is_file():
@@ -308,7 +313,7 @@ class Live(threading.Thread):
         app.gold_check=bool(self.gold_target)
         if self.gold_target and not app.storage and not app.inventory_opened:
             now=time.monotonic()
-            if now>=self.gold_next:
+            if app.verified_gold is None and now>=self.gold_next:
                 app.cleanup_checked=False
                 self.gold_next=now+60
             info=read(self.root/"continuous_stream_status.json")
