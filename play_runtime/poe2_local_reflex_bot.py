@@ -4403,7 +4403,7 @@ def main(*, manual_navigation=False) -> None:
 
     try:
         while not STOP_FLAG.exists():
-            status = call_worker("status", {}, timeout=0.68 if error_streak else 0.22)
+            status = call_worker("status", {}, timeout=0.75 if error_streak else 0.45)
             shut, error_streak, reason = is_worker_shutdown_signal(status, error_streak)
             if shut:
                 shutdown_reason = reason

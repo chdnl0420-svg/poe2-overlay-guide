@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -2214,8 +2215,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return {"error":"유효한 로컬 요청이 필요합니다."}
             if not active or not session.live.connected:
                 return {"error":"로컬 진행을 실행한 뒤 다시 시도하세요."}
-            if msg.strip() not in ("가방 정리","인벤토리 정리","정리","보관"):
-                return {"error":"로컬 가방 정리 명령만 지원합니다."}
+            if msg.strip() not in ("가방 정리","인벤토리 정리","정리","보관") and not re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)", msg.strip()):
+                return {"error":"로컬 가방 정리 또는 골드 목표 명령만 지원합니다."}
             self.play_chat.send(msg.strip())
             return {"state":"queued"}
         if action == "game_panel":

@@ -307,3 +307,57 @@ def test_reacquire_bar_pack_and_hp_orb_ignores_es_overlay():
     r0,_=bot.estimate_hp_mp_ratio_bgr(f0)
     r1,_=bot.estimate_hp_mp_ratio_bgr(f1)
     assert r0>=0.98 and abs(r0-r1)<0.01
+
+
+def test_bag_copy_timeout_retries_once_and_does_not_block_adjacent_cell(tmp_path,monkeypatch):
+    import threading,numpy as np
+    from unittest.mock import Mock
+    from play_runtime import computer as c,inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="review"
+    app.in_camp=True
+    app.ready=lambda:True
+    app.stop.wait=lambda *a:False
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=120
+    frame[321:345,651:673]=120
+    app.gear_reference=frame.copy()
+    app.capture=lambda:({"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576},frame.copy())
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda *a:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    monkeypatch.setattr(c,"log_event",Mock())
+    worker=Mock(side_effect=[{"ok":False,"error":"BAG_COPY_TIMEOUT"},{"ok":True,"item":item_text()}])
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    assert app.read_cell(frame,(0,0))==item_text()
+    assert worker.call_count==2
+    # Persistent timeout during sell_cell leaves keep_cells[point]=None so adjacent cell still sells
+    app.keep_cells={}
+    app.candidate=((0,0),item_text())
+    monkeypatch.setattr(app,"merchant_gold",lambda *a:3613)
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda *a:"모래에 휩쓸린 습지")
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":False,"error":"BAG_COPY_TIMEOUT"}))
+    app.storage_action("sell",frame,(0,0))
+    assert app.keep_cells[(0,0)] is None
+    assert item_text() not in app.keep_cells.values()
+
+
+def item_text():
+    return "아이템 종류: 투구\n희귀도: 일반\n평범한 투구\n--------\n아이템 레벨: 30\n--------\n방어도: 10"
+
+
+def test_send_local_task_allows_gold_goal_and_blocks_stop(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from overlay_ui import Poe2OverlayWindow
+    chat=Mock()
+    chat.session.is_alive.return_value=True
+    chat.session.live.connected=True
+    owner=SimpleNamespace(_quitting=False,play_chat=chat)
+    assert Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"골드 목표 10500"})=={"state":"queued"}
+    chat.send.assert_called_once_with("골드 목표 10500")
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"골드 목표 10500 삭제"})
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"정지"})

@@ -212,6 +212,7 @@ class GameComputer:
         self.deposit_deferred=False
         self.deposit_retried=False
         self.vendor_approached=False
+        self.last_copy_error=None
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
@@ -703,16 +704,20 @@ class GameComputer:
         if not same_bag_item(before[box],frame[box]):
             return None
         dest=bot.img_to_screen_xy(x,y,shot)
-        if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or self.stop.wait(.13):
+        if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest or self.stop.wait(.18):
             return None
         try:
             if not self.ready() or not bot.game_window_matches(shot):
                 return None
             args=dict(col=col,row=row,x=dest[0],y=dest[1])
-            copied=bot.call_worker("inspect_bag",args,timeout=.8)
+            copied=bot.call_worker("inspect_bag",args,timeout=1.1)
+            if (not copied.get("ok") and copied.get("error")=="BAG_COPY_TIMEOUT"
+                    and not self.stop.wait(.16) and self.ready() and bot.game_window_matches(shot)):
+                copied=bot.call_worker("inspect_bag",args,timeout=1.1)
             text=copied.get("item") if copied.get("ok") else None
+            self.last_copy_error=None if text else (copied.get("error") or "no_verified_text")
             if not text:
-                log_event("session","bag_copy_failed",cell=point,reason=copied.get("error") or "no_verified_text")
+                log_event("session","bag_copy_failed",cell=point,reason=self.last_copy_error)
             if not text or not sell:
                 return text
             if self.candidate!=(point,text) or inventory.classify(text,self.level).action!="review":
@@ -1213,6 +1218,10 @@ class GameComputer:
                 if result.get("sold") or self.manual or self.candidate is None:
                     return result
                 log_event("session","sale_skipped",reason=result.get("reason"),cell=point)
+                if self.last_copy_error=="BAG_COPY_TIMEOUT":
+                    self.keep_cells[point]=None
+                    self.candidate=None
+                    return {"ok":True,"kept":True}
             self.keep_cells[point]=self.candidate[1]
             self.candidate=None
             return {"ok":True,"kept":True}

@@ -133,6 +133,7 @@ public static class AgComputerUseNative
     private const uint SPI_SETCURSORS = 0x0057;
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
+    private const uint MouseEventMove = 0x0001;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -705,13 +706,32 @@ public static class AgComputerUseNative
     {
         error = "BAG_CURSOR_CHANGED";
         if (!BagCursor(x, y, hwnd, pid, dir)) return null;
+        SendMouseFlag(MouseEventMove);
+        Thread.Sleep(24);
         var previous = Clipboard.GetDataObject();
         var sequence = GetClipboardSequenceNumber();
         error = "BAG_COPY_CANCELLED";
         if (!PressKeys("Ctrl+C", 25, hwnd, pid, dir)) return null;
-        for (var i = 0; i < 25 && sequence == GetClipboardSequenceNumber(); i++)
+        var changed = sequence;
+        for (var i = 0; i < 18 && changed == sequence; i++)
+        {
             Thread.Sleep(12);
-        var changed = GetClipboardSequenceNumber();
+            changed = GetClipboardSequenceNumber();
+        }
+        if (changed == sequence)
+        {
+            error = "BAG_CURSOR_CHANGED";
+            if (!BagCursor(x, y, hwnd, pid, dir)) return null;
+            SendMouseFlag(MouseEventMove);
+            Thread.Sleep(24);
+            error = "BAG_COPY_CANCELLED";
+            if (!PressKeys("Ctrl+C", 25, hwnd, pid, dir)) return null;
+            for (var i = 0; i < 18 && changed == sequence; i++)
+            {
+                Thread.Sleep(12);
+                changed = GetClipboardSequenceNumber();
+            }
+        }
         uint owner;
         GetWindowThreadProcessId(GetClipboardOwner(), out owner);
         error = "BAG_COPY_TIMEOUT";
