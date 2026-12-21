@@ -165,3 +165,128 @@ def test_protected_order_waits_for_explicit_review_before_focus(tmp_path):
     client.review_requested=False
     client.computer.manual=False
     assert client.focus_allowed()
+
+
+def _make_boss_test_frame(bar_w: int = 206, mob_xy: tuple[int, int] | None = None, shift: tuple[int, int] = (0, 0)):
+    import cv2
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    tile = rng.integers(55, 115, (576, 960), np.uint8)
+    tile = cv2.GaussianBlur(tile, (5, 5), 1.2)
+    sx, sy = shift
+    if sx or sy:
+        tile = np.roll(np.roll(tile, sy, axis=0), sx, axis=1)
+    frame = np.stack([tile, tile, tile], axis=2)
+    if bar_w > 0:
+        frame[29:41, 293:293 + bar_w] = (20, 22, 180)
+    if mob_xy is not None:
+        mx, my = mob_xy
+        frame[my - 4:my + 4, mx - 18:mx + 18] = (70, 70, 70)
+        frame[my - 2:my + 2, mx - 15:mx + 15] = (24, 27, 155)
+    return frame
+
+
+def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, monkeypatch):
+    import cv2
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    for key in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot, key, tmp_path / key)
+
+    vision = bot.ReflexVision()
+    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
+    try:
+        frame1 = _make_boss_test_frame(bar_w=206, mob_xy=(525, 220))
+        hsv1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2HSV)
+        a1 = vision.analyze(frame1, hsv1, goal, 10.0, False, True, False)
+        assert a1.boss is True and len(a1.boxes) == 1
+        orig_x, orig_y = a1.boxes[0]["aimX"], a1.boxes[0]["aimY"]
+
+        # Boss freezes (no overhead HP bar, 0 pixel motion) while camera shifts (+24, -12).
+        frame2 = _make_boss_test_frame(bar_w=206, mob_xy=None, shift=(24, -12))
+        hsv2 = cv2.cvtColor(frame2, cv2.COLOR_BGR2HSV)
+        a2 = vision.analyze(frame2, hsv2, goal, 11.5, False, True, False)
+        assert a2.boss is True and len(a2.boxes) == 1
+        hold_box = a2.boxes[0]
+        assert hold_box["kind"] == "boss_hold"
+        assert bot.select_attack_box(a2.boxes) == hold_box
+        assert abs(hold_box["aimX"] - (orig_x + 24)) <= 2
+        assert abs(hold_box["aimY"] - (orig_y - 12)) <= 2
+
+        # send_frame_input accepts boss_hold target while top boss bar remains active.
+        shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
+        aim = (hold_box["aimX"], hold_box["aimY"])
+        ts = 11.5
+        bot.write_json_safe(
+            bot.DEBUG_BOXES_FILE,
+            dict(
+                ts=ts,
+                mode="COMBAT",
+                boxes=[bot.img_box_to_screen_box(hold_box, shot)],
+                activeAim=dict(x=aim[0], y=aim[1], kind="boss_hold"),
+            ),
+        )
+        monkeypatch.setattr(bot.time, "time", lambda: ts)
+        monkeypatch.setattr(bot, "game_window_matches", lambda *a: True)
+        monkeypatch.setattr(bot, "load_tools_state", lambda: dict(auto_attack=True))
+        monkeypatch.setattr(bot, "check_all_modules_ready", lambda *a: (True, ""))
+        monkeypatch.setattr(bot, "capture_game_frame", lambda **kw: (shot, frame2, hsv2, None))
+        monkeypatch.setattr(bot, "_zones_for_frame", lambda *a: a2.zones)
+        monkeypatch.setattr(bot, "detect_attack_cues", lambda *a: [])
+        monkeypatch.setattr(bot, "predict_attacks", lambda *a: None)
+        monkeypatch.setattr(bot, "aim_and_fire_target", lambda fn, x, y, **kw: fn("click", dict(x=x, y=y)))
+        worker = Mock(return_value=dict(ok=True))
+        monkeypatch.setattr(bot, "call_worker", worker)
+        monkeypatch.setattr(bot, "log_event", Mock())
+
+        reply = bot.send_frame_input(
+            shot, frame2, aim, "RMB", hold_box, ts, goal, Mock(step=lambda f: goal),
+            SimpleNamespace(danger=None, patterns=[]),
+        )
+        assert reply.get("ok") is True
+        worker.assert_called_once_with("click", dict(x=aim[0], y=aim[1]))
+
+        # Boss HP bar drops -> progress timer refreshes past initial 5s window.
+        frame3 = _make_boss_test_frame(bar_w=165, mob_xy=None, shift=(24, -12))
+        a3 = vision.analyze(frame3, cv2.cvtColor(frame3, cv2.COLOR_BGR2HSV), goal, 14.0, False, True, False)
+        assert len(a3.boxes) == 1 and a3.boxes[0]["kind"] == "boss_hold"
+
+        frame4 = _make_boss_test_frame(bar_w=165, mob_xy=None, shift=(24, -12))
+        a4 = vision.analyze(frame4, cv2.cvtColor(frame4, cv2.COLOR_BGR2HSV), goal, 17.0, False, True, False)
+        assert len(a4.boxes) == 1 and a4.boxes[0]["kind"] == "boss_hold"
+
+        # Boss dies (top bar disappears) -> boss_hold clears immediately.
+        frame5 = _make_boss_test_frame(bar_w=0, mob_xy=None, shift=(24, -12))
+        a5 = vision.analyze(frame5, cv2.cvtColor(frame5, cv2.COLOR_BGR2HSV), goal, 17.5, False, True, False)
+        assert a5.boss is False and a5.boxes == []
+    finally:
+        vision.close()
+
+
+def test_boss_hold_times_out_when_boss_hp_unchanged_to_prevent_air_shooting():
+    import cv2
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    vision = bot.ReflexVision()
+    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
+    try:
+        frame1 = _make_boss_test_frame(bar_w=206, mob_xy=(525, 220))
+        a1 = vision.analyze(frame1, cv2.cvtColor(frame1, cv2.COLOR_BGR2HSV), goal, 20.0, False, True, False)
+        assert len(a1.boxes) == 1
+
+        # Boss disappears without taking damage: holds temporarily, then times out after 5s.
+        empty_boss = _make_boss_test_frame(bar_w=206, mob_xy=None)
+        hsv_empty = cv2.cvtColor(empty_boss, cv2.COLOR_BGR2HSV)
+        a2 = vision.analyze(empty_boss, hsv_empty, goal, 22.0, False, True, False)
+        assert len(a2.boxes) == 1 and a2.boxes[0]["kind"] == "boss_hold"
+
+        a3 = vision.analyze(empty_boss, hsv_empty, goal, 25.1, False, True, False)
+        assert a3.boxes == [] and bot.select_attack_box(a3.boxes) is None
+
+        a4 = vision.analyze(empty_boss, hsv_empty, goal, 26.0, False, True, False)
+        assert a4.boxes == []
+    finally:
+        vision.close()

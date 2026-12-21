@@ -339,23 +339,57 @@ def detect_danger_telegraph_bgr(img_bgr: np.ndarray) -> bool:
     return float(np.mean(cv2.bitwise_or(m_red, m_mag) > 0)) >= 0.075
 
 
-def detect_top_boss_bar_bgr(img_bgr: np.ndarray) -> bool:
-    """화면 상단 중앙(보스/타겟 HUD 큰 체력바, 예: 파리둔 보병) 존재 여부 판별."""
+def _top_boss_bar_max_width(
+    img_bgr: np.ndarray,
+    hsv: Optional[np.ndarray] = None,
+) -> Tuple[int, int]:
+    """상단 중앙 보스/타겟 HUD 체력바 ROI에서 유효 빨간 바 최대 폭(px)과 ROI 폭(px)을 반환."""
+    if img_bgr is None or img_bgr.ndim != 3:
+        return 0, 0
     h, w = img_bgr.shape[:2]
-    roi = img_bgr[int(h * 0.03):int(h * 0.14), int(w * 0.28):int(w * 0.72)]
-    if roi.size == 0:
-        return False
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    m1 = cv2.inRange(hsv, np.array([0, 110, 45]), np.array([10, 255, 255]))
-    m2 = cv2.inRange(hsv, np.array([166, 110, 45]), np.array([180, 255, 255]))
+    y0, y1 = int(h * 0.03), int(h * 0.14)
+    x0, x1 = int(w * 0.28), int(w * 0.72)
+    if y1 <= y0 or x1 <= x0:
+        return 0, 0
+    if hsv is not None and hsv.shape[:2] == (h, w):
+        roi_hsv = hsv[y0:y1, x0:x1]
+    else:
+        roi_hsv = cv2.cvtColor(img_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    m1 = cv2.inRange(roi_hsv, np.array([0, 110, 45]), np.array([10, 255, 255]))
+    m2 = cv2.inRange(roi_hsv, np.array([166, 110, 45]), np.array([180, 255, 255]))
     mask = cv2.bitwise_or(m1, m2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 15), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_bw = 0
+    min_bw = int(w * 0.08)
+    max_bh = int(h * 0.04)
     for c in cnts:
         _, _, bw, bh = cv2.boundingRect(c)
-        if bw >= int(w * 0.08) and 3 <= bh <= int(h * 0.04):
-            return True
-    return False
+        if bw >= min_bw and 3 <= bh <= max_bh:
+            best_bw = max(best_bw, bw)
+    return best_bw, int(x1 - x0)
+
+
+def detect_top_boss_bar_bgr(img_bgr: np.ndarray) -> bool:
+    """화면 상단 중앙(보스/타겟 HUD 큰 체력바, 예: 파리둔 보병) 존재 여부 판별."""
+    best_bw, _ = _top_boss_bar_max_width(img_bgr)
+    return best_bw > 0
+
+
+def measure_top_boss_bar_ratio_bgr(
+    img_bgr: np.ndarray,
+    hsv: Optional[np.ndarray] = None,
+) -> float:
+    """상단 보스 체력바가 활성일 때 현재 체력바 채움 비율(0.0~1.0)을 반환."""
+    if img_bgr is None or img_bgr.ndim != 3 or not detect_top_boss_bar_bgr(img_bgr):
+        return 0.0
+    best_bw, roi_w = _top_boss_bar_max_width(img_bgr, hsv=hsv)
+    if best_bw > 0 and roi_w > 0:
+        return min(1.0, float(best_bw) / float(roi_w))
+    sb = special_bar(img_bgr)
+    if sb and sb[0] == "boss" and sb[1] > 0:
+        return min(1.0, float(sb[1]) / 100.0)
+    return 1.0
 
 
 def build_overlay_ignore_mask(
@@ -2920,7 +2954,7 @@ def sample_aim_point_in_box(box: Dict[str, Any]) -> Tuple[int, int]:
 
 
 def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    for kind in ("hp_bar", "motion"):
+    for kind in ("hp_bar", "motion", "boss_hold"):
         for box in raw_boxes:
             if box.get("kind") == kind and box.get("confirmed", True) and not box.get("misses"):
                 return box
@@ -3237,6 +3271,14 @@ def reacquire_bar(box,hits,shift):
 
 def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
+    if box["kind"] == "boss_hold":
+        if not detect_top_boss_bar_bgr(current):
+            return False
+        if box.get("bossTitle") is not None:
+            current_bar = special_bar(current)
+            if current_bar is not None and not same_title(current_bar, box["bossTitle"]):
+                return False
+        return True
     if box["kind"] == "hp_bar":
         _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
         return any(b["x"]-8 <= x <= b["x"]+b["w"]+8 and b["y"]-10 <= y <= b["y"]+b["h"]+10 for b in hits)
@@ -3699,8 +3741,12 @@ class ReflexVision:
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reset()
 
+    BOSS_HOLD_TIMEOUT_SEC = 5.0
+    BOSS_HOLD_MIN_RATIO_DROP = 0.008
+
     def reset(self, keep_route=False):
         self.tracker.reset()
+        self.boss_hold = None
         self.previous = None
         self.previous_move = None
         self.projectiles = []
@@ -4073,6 +4119,93 @@ class ReflexVision:
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
 
+    def _update_boss_hold(
+        self,
+        boxes: List[Dict[str, Any]],
+        boss_bar_ratio: float,
+        bg_dx: float,
+        bg_dy: float,
+        w: int,
+        h: int,
+        zones: InteractionZones,
+        now: float,
+    ) -> List[Dict[str, Any]]:
+        """상단 보스 체력바가 활성인 동안 빙결·정지 등으로 탐지 박스가 비면 최근 보스 좌표를 유지."""
+        if boss_bar_ratio <= 0.0:
+            self.boss_hold = None
+            return boxes
+        if boxes:
+            anchor = next((b for b in boxes if "bossTitle" in b), None)
+            if anchor is None and self.previous_aim is not None:
+                px, py = self.previous_aim
+                anchor = min(
+                    boxes,
+                    key=lambda b: (
+                        0 if (b["x"] <= px <= b["x"] + b["w"] and b["y"] <= py <= b["y"] + b["h"]) else 1,
+                        math.hypot(b["aimX"] - px, b["aimY"] - py),
+                    ),
+                )
+            if anchor is None:
+                anchor = boxes[0]
+            bw = max(24, int(anchor.get("w", 46)))
+            bh = max(28, int(anchor.get("h", 56)))
+            self.boss_hold = {
+                "cx": float(anchor.get("aimX", anchor["x"] + bw * 0.5)),
+                "cy": float(anchor.get("aimY", anchor["y"] + bh * 0.5)),
+                "w": bw,
+                "h": bh,
+                "trackId": int(anchor.get("trackId", -2)),
+                "bossTitle": anchor.get("bossTitle"),
+                "last_progress_ts": float(now),
+                "min_ratio": float(boss_bar_ratio),
+            }
+            return boxes
+
+        hold = self.boss_hold
+        if hold is None:
+            return boxes
+        hold["cx"] += float(bg_dx)
+        hold["cy"] += float(bg_dy)
+        ax = int(round(hold["cx"]))
+        ay = int(round(hold["cy"]))
+        if (
+            not (4 <= ax < w - 4 and 4 <= ay < h - 4)
+            or _is_in_hud_mask(ax / float(w), ay / float(h))
+            or bool(zones.waypoint_mask[ay, ax])
+        ):
+            self.boss_hold = None
+            return boxes
+        if boss_bar_ratio <= hold["min_ratio"] - self.BOSS_HOLD_MIN_RATIO_DROP:
+            hold["min_ratio"] = float(boss_bar_ratio)
+            hold["last_progress_ts"] = float(now)
+        elif float(now) - hold["last_progress_ts"] >= self.BOSS_HOLD_TIMEOUT_SEC:
+            self.boss_hold = None
+            return boxes
+
+        bw, bh = hold["w"], hold["h"]
+        bx = max(0, min(w - bw, int(round(hold["cx"] - bw * 0.5))))
+        by = max(0, min(h - bh, int(round(hold["cy"] - bh * 0.5))))
+        hold_box: Dict[str, Any] = {
+            "x": bx,
+            "y": by,
+            "w": bw,
+            "h": bh,
+            "kind": "boss_hold",
+            "aimX": ax,
+            "aimY": ay,
+            "trackId": hold["trackId"],
+            "vx": 0.0,
+            "vy": 0.0,
+            "barPixels": None,
+            "hits": 1,
+            "misses": 0,
+            "confirmed": True,
+            "bossHold": True,
+        }
+        if hold.get("bossTitle") is not None:
+            hold_box["bossTitle"] = hold["bossTitle"]
+        return [hold_box]
+
     def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):
         h, w = img.shape[:2]
         if goal.get("zoneChanged") or (self.previous is not None and self.previous.shape != img.shape):
@@ -4117,12 +4250,14 @@ class ReflexVision:
         detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
         tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
         boxes = [t for t in tracked if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion")]
+        boss_bar_ratio = measure_top_boss_bar_ratio_bgr(img, hsv=hsv)
+        boxes = self._update_boss_hold(boxes, boss_bar_ratio, dx, dy, w, h, zones, now)
         effects = effects_job.result()
         hazards = _add_melee_predictions(hazard_job.result(), hp, w, h)
         self.projectiles = [(r["cx"], r["cy"]) for r in hazards if r["kind"] == "proj"]
         self.previous = img
         self.previous_overlay = boxes + hazards + effects
-        boss = any(t[3] for t in hp)
+        boss = (boss_bar_ratio > 0.0) or any(t[3] for t in hp)
         patterns = cues_job.result()
         if boss:
             patterns.extend(charge_cues(boxes))

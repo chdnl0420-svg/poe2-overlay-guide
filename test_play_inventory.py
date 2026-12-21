@@ -1391,3 +1391,106 @@ def test_stash_full_hold_recovers_only_after_cell_unchanged_and_matching_gear(tm
     assert app.stash_full_hold() is False
     assert flag.exists()
 
+
+def test_sell_retries_transient_fresh_capture_missing(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="review"
+    app.ready=lambda:True
+    app.stop.wait=Mock(return_value=False)
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[321:345,624:646]=120
+    app.gear_reference=frame.copy()
+    mace_text=item(slot="한손 철퇴",name="가시 몽둥이")
+    app.candidate=((0,0),mace_text)
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    captures=[(shot,frame.copy()),(None,None),(None,None),(shot,frame.copy())]
+    app.capture=Mock(side_effect=captures)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    sent=[]
+    def worker(name,params,**kwargs):
+        if name=="inspect_bag":
+            return {"ok":True,"item":mace_text}
+        sent.append((name,params))
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+
+    assert app.read_cell(frame,(0,0),sell=True)==mace_text
+    assert sent==[("stash_deposit",{"col":0,"row":0,"x":636,"y":334})]
+    assert app.capture.call_count==4
+    assert not any(call.args[:2]==("session","sell_guard_failed") for call in log.call_args_list)
+
+
+def test_sell_rechecks_unhovered_slot_when_tall_item_tooltip_occludes_cell(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    before=np.zeros((576,960,3),np.uint8)
+    x,y=636+27*2,334
+    before[y-12:y+12,x-12:x+12]=120
+    occluded=before.copy()
+    occluded[y-12:y+12,x-12:x+12]=245
+    changed=before.copy()
+    changed[y-12:y+12,x-12:x+12]=0
+
+    bow_text=item(slot="활",name="사냥꾼의 활")
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+
+    # 1) 호버 중 툴팁이 셀을 가렸지만, 중립 위치(480, 268) 이동 후 미호버 화면이 일치하면 dest 복귀 후 판매
+    app=c.GameComputer(tmp_path/"ok",threading.Event())
+    app.storage="review"
+    app.ready=lambda:True
+    app.stop.wait=Mock(return_value=False)
+    app.gear_reference=before.copy()
+    app.candidate=((2,0),bow_text)
+    app.capture=Mock(side_effect=[(shot,before.copy()),(shot,occluded.copy()),(shot,before.copy())])
+    moves=[]
+    def move_cursor(fn,mx,my,**kw):
+        moves.append((mx,my))
+        return (mx,my)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",move_cursor)
+    sent=[]
+    def worker(name,params,**kwargs):
+        if name=="inspect_bag":
+            return {"ok":True,"item":bow_text}
+        sent.append((name,params))
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+
+    assert app.read_cell(before,(2,0),sell=True)==bow_text
+    assert moves==[(x,y),(480,268),(x,y),(480,268)]
+    assert sent==[("stash_deposit",{"col":2,"row":0,"x":x,"y":y})]
+    assert not any(call.args[:2]==("session","sell_guard_failed") for call in log.call_args_list)
+
+    # 2) 중립 위치 이동 후 미호버 화면마저 다르면 bag_item_changed 로 안전 차단
+    app2=c.GameComputer(tmp_path/"changed",threading.Event())
+    app2.storage="review"
+    app2.ready=lambda:True
+    app2.stop.wait=Mock(return_value=False)
+    app2.gear_reference=before.copy()
+    app2.candidate=((2,0),bow_text)
+    app2.capture=Mock(side_effect=[(shot,before.copy()),(shot,occluded.copy()),(shot,changed.copy())])
+    moves.clear()
+    sent.clear()
+    log2=Mock()
+    monkeypatch.setattr(c,"log_event",log2)
+
+    assert app2.read_cell(before,(2,0),sell=True) is None
+    assert moves==[(x,y),(480,268),(480,268)]
+    assert sent==[]
+    assert any(
+        call.args[:2]==("session","sell_guard_failed") and call.kwargs.get("reason")=="bag_item_changed"
+        for call in log2.call_args_list
+    )
+
+

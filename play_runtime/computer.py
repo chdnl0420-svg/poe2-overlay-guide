@@ -915,7 +915,35 @@ class GameComputer:
                 log_event("session","sell_guard_failed",cell=point,
                           reason="candidate_mismatch" if self.candidate!=(point,text) else "not_reviewable")
                 return None
-            _,fresh=self.capture()
+            def capture_fresh():
+                _,fresh_frame=self.capture()
+                for _ in range(3):
+                    if fresh_frame is not None or self.stop.is_set() or self.stop.wait(.08):
+                        break
+                    _,fresh_frame=self.capture()
+                return fresh_frame
+            fresh=capture_fresh()
+            if (fresh is not None and inventory.vendor_open(fresh,detect_ui_headers(fresh).visible_panels)
+                    and not same_bag_item(before[box],fresh[box])):
+                if not self.ready() or self.manual or self.stop.is_set():
+                    log_event("session","sell_guard_failed",cell=point,reason="not_ready")
+                    return None
+                if not bot.game_window_matches(shot):
+                    log_event("session","sell_guard_failed",cell=point,reason="window_mismatch")
+                    return None
+                neutral=bot.img_to_screen_xy(480,268,shot)
+                if bot.smooth_move_cursor(bot.call_worker,*neutral,native=True)!=neutral or self.stop.wait(.12):
+                    log_event("session","sell_guard_failed",cell=point,
+                              reason="not_ready" if self.stop.is_set() else "cursor_move_failed")
+                    return None
+                unhovered=capture_fresh()
+                if (unhovered is not None
+                        and inventory.vendor_open(unhovered,detect_ui_headers(unhovered).visible_panels)
+                        and same_bag_item(before[box],unhovered[box])):
+                    if bot.smooth_move_cursor(bot.call_worker,*dest,native=True)!=dest:
+                        log_event("session","sell_guard_failed",cell=point,reason="cursor_move_failed")
+                        return None
+                fresh=unhovered
             fresh_reason=None
             if fresh is None:
                 fresh_reason="fresh_missing"
