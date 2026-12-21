@@ -22,9 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from .inventory import _has_dark_label_band
 from .poe2_boss_patterns import AttackPattern, charge_cues, detect_attack_cues, predict_attacks
 from .poe2_monster_detector import _get_hanning, _is_in_hud_mask, detect_monsters_residual_flow_bgr
-from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, is_interaction_label, match_portal_label
+from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, extract_dark_label_boxes_bgr, is_interaction_label, match_portal_label
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
@@ -799,6 +800,7 @@ def detect_moving_monsters_with_boxes_bgr(
     ignore_mask: Optional[np.ndarray] = None,
     bg_shift: Optional[float] = None,
     boss_active: Optional[bool] = None,
+    max_shift: Optional[float] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
     """배경 카메라 이동을 상쇄한 잔여 광학 흐름(poe2_monster_detector)으로 살아 움직이는 풀피 몬스터를 탐지."""
     if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
@@ -807,13 +809,13 @@ def detect_moving_monsters_with_boxes_bgr(
     if h < 120 or w < 160:
         return [], []
 
-    mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
-    if mag >= 9.5:
-        return [], []
-
     if boss_active is None:
         sb = special_bar(cur_img)
         boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] in ("boss", "rare")))
+    eff_max_shift = float(max_shift) if max_shift is not None else (38.0 if boss_active else 9.5)
+    mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
+    if mag >= eff_max_shift:
+        return [], []
 
     if mag < 1.0 and w >= 900:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
@@ -822,7 +824,8 @@ def detect_moving_monsters_with_boxes_bgr(
             p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
     elif mag >= 2.5:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=1.85, min_coherence=0.76,
+                                                       base_mag_threshold=1.60 if boss_active else 1.85,
+                                                       min_coherence=0.76,
                                                        boss_active=bool(boss_active))
     else:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
@@ -1497,7 +1500,7 @@ def build_interaction_zones_bgr(
         if label or near:
             goals = [p for p in goals if p not in near]
             goals.append((ex, ey, label or near[0][2]))
-        else:
+        elif not zone_name and not profile.get("goalKeywords"):
             exits.append((ex, ey))
     for x, y in labels:
         if not any(abs(ex-x) <= 0.018*w and abs(ey-y) <= 0.045*h for ex, ey in exits):
@@ -3296,6 +3299,31 @@ def detect_frozen_state_bgr(
     return ice_ratio >= 0.085
 
 
+_KIND_ATTACK_PRIO = {"hp_bar": 0, "motion": 1, "boss_hold": 2}
+
+
+def _is_boss_grade_box(box: Dict[str, Any]) -> bool:
+    return bool(
+        "bossTitle" in box
+        or box.get("largeBody")
+        or (box.get("barPixels") or 0) >= 105
+    )
+
+
+def _attack_box_priority_key(box: Dict[str, Any]) -> Tuple[int, int, int]:
+    tier = (
+        0 if "bossTitle" in box
+        else 1 if (box.get("largeBody") or (box.get("barPixels") or 0) >= 105)
+        else 2 if box.get("bossHold")
+        else 3
+    )
+    return (
+        tier,
+        0 if box.get("frozen") else 1,
+        _KIND_ATTACK_PRIO.get(str(box.get("kind")), 9),
+    )
+
+
 def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     valid = [
         box for box in raw_boxes
@@ -3305,15 +3333,7 @@ def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     ]
     if not valid:
         return None
-    kind_prio = {"hp_bar": 0, "motion": 1, "boss_hold": 2}
-    return min(
-        valid,
-        key=lambda box: (
-            0 if "bossTitle" in box else 1 if box.get("largeBody") else 2,
-            0 if box.get("frozen") else 1,
-            kind_prio.get(str(box.get("kind")), 9),
-        ),
-    )
+    return min(valid, key=_attack_box_priority_key)
 
 
 def _point_hits_hazard(px: float, py: float, raw_hazards: List[Dict[str, Any]], margin: int = 14) -> bool:
@@ -3864,6 +3884,9 @@ def extend_move(frame,analysis,point):
 
 
 def quest_exit(frame,hsv,goal):
+    if frame is None or frame.ndim!=3:
+        return None
+    h,w=frame.shape[:2]
     profile=goal.get("goalProfile") or {}
     if not goal.get("currentZone") or profile.get("currentZone")!=goal["currentZone"]:
         return None
@@ -3873,8 +3896,13 @@ def quest_exit(frame,hsv,goal):
         return None
     x,y,text=labels[0]
     markers=detect_zone_portal_exits_bgr(frame,hsv)
-    if any(math.hypot(x-u,y-v)<=frame.shape[1]*.045 for u,v in markers):
+    if any(math.hypot(x-u,y-v)<=w*.045 for u,v in markers):
         return x,y,text
+    if 0.14*w<=x<=0.72*w and 0.10*h<=y<=0.76*h and not _is_in_hud_mask(x/float(w),y/float(h)):
+        for bx,by,bw,bh in extract_dark_label_boxes_bgr(frame):
+            if (bx-4)<=x<=(bx+bw+4) and (by-4)<=y<=(by+bh+4) and _has_dark_label_band(frame,bx,by,bw,bh):
+                return x,y,text
+    return None
 
 
 def clear_move_target(frame, analysis, point):
@@ -4945,15 +4973,22 @@ class ReflexVision:
         zones: InteractionZones,
         now: float,
     ) -> List[Dict[str, Any]]:
-        """상단 보스 체력바가 활성인 동안 빙결·정지 등으로 탐지 박스가 비면 최근 보스 좌표를 유지."""
+        """상단 보스 체력바가 활성인 동안 빙결·정지·소환수 혼재 등으로 본체 탐지가 비면 최근 보스 좌표를 유지·합산."""
         if boss_bar_ratio <= 0.0:
             self.boss_hold = None
             return boxes
-        hold_candidates = [b for b in boxes if "bossTitle" in b or b.get("kind") != "hp_bar"]
+        boss_candidates = [b for b in boxes if _is_boss_grade_box(b)]
+        hold_candidates = boss_candidates or (
+            [b for b in boxes if b.get("kind") != "hp_bar"]
+            if self.boss_hold is None
+            else []
+        )
         if hold_candidates:
             anchor = next((b for b in hold_candidates if "bossTitle" in b), None)
             if anchor is None:
                 anchor = next((b for b in hold_candidates if b.get("largeBody")), None)
+            if anchor is None:
+                anchor = next((b for b in hold_candidates if (b.get("barPixels") or 0) >= 105), None)
             if anchor is None and self.previous_aim is not None:
                 px, py = self.previous_aim
                 anchor = min(
@@ -4974,14 +5009,10 @@ class ReflexVision:
                 "h": bh,
                 "trackId": int(anchor.get("trackId", -2)),
                 "bossTitle": anchor.get("bossTitle"),
+                "largeBody": bool(anchor.get("largeBody")),
                 "last_progress_ts": float(now),
                 "min_ratio": float(boss_bar_ratio),
             }
-            return boxes
-        if boxes:
-            if self.boss_hold is not None:
-                self.boss_hold["cx"] += float(bg_dx)
-                self.boss_hold["cy"] += float(bg_dy)
             return boxes
 
         hold = self.boss_hold
@@ -5027,7 +5058,9 @@ class ReflexVision:
         }
         if hold.get("bossTitle") is not None:
             hold_box["bossTitle"] = hold["bossTitle"]
-        return [hold_box]
+        if hold.get("largeBody"):
+            hold_box["largeBody"] = True
+        return list(boxes) + [hold_box]
 
     def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):
         h, w = img.shape[:2]
@@ -5070,8 +5103,12 @@ class ReflexVision:
         sb = special_bar(img)
         boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] in ("boss", "rare")))
         motion_job = None
-        if allow_motion and self.previous is not None and shift < 9.5:
-            motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift, boss_active)
+        motion_max_shift = 38.0 if boss_active else 9.5
+        if allow_motion and self.previous is not None and shift < motion_max_shift:
+            motion_job = self.pool.submit(
+                detect_moving_monsters_with_boxes_bgr,
+                self.previous, img, ignore, shift, boss_active, motion_max_shift,
+            )
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
@@ -5120,12 +5157,7 @@ class ReflexVision:
             state_marked = self.mark_tracker.matches(b, now, boss_active=boss_active)
             visual_marked = detect_mark_emblem_bgr(img, hsv, b)
             b["marked"] = bool(state_marked or visual_marked)
-        boxes.sort(
-            key=lambda b: (
-                0 if "bossTitle" in b else 1 if b.get("largeBody") else 2,
-                0 if b.get("frozen") else 1,
-            )
-        )
+        boxes.sort(key=_attack_box_priority_key)
         if boxes or danger is not None:
             self.atlas.pending = None
         if self.navigation_paused:
@@ -5611,10 +5643,14 @@ def main(*, manual_navigation=False) -> None:
                 loot_grace_checked = False
             stats.update(currentZone=zone, goalText=goal_text, misbehavior=None, lastError=None)
             move_due = cfg["auto_move"] and now >= next_move
-            if motion_shots >= 2:
+            boss_bar = special_bar(img)
+            is_special_bar = bool(boss_bar and boss_bar[0] in ("boss", "rare"))
+            if motion_shots >= 2 and not is_special_bar:
                 motion_shots, motion_cooldown, _ = update_motion_combat_guard("motion", now, motion_shots, motion_cooldown)
                 vision.tracker.clear_motion_tracks()
-            motion_ok = now >= max(motion_cooldown, cfg["force_move_until"])
+            elif is_special_bar:
+                motion_shots = 0
+            motion_ok = now >= cfg["force_move_until"] and (is_special_bar or now >= motion_cooldown)
             heartbeat = read_json_safe(OVERLAY_HEARTBEAT_FILE) or {}
             if vision.previous_move is None and cfg["move_direction"] in DIR_NAMES:
                 vision.direction = DIR_NAMES.index(cfg["move_direction"])
@@ -5625,7 +5661,6 @@ def main(*, manual_navigation=False) -> None:
                     log_event("agent","boss_review_result",**answer)
                     if answer["choice"]!="skip":
                         stats["policyUpdate"]=answer["id"]
-            boss_bar=special_bar(img)
             vision.learned=policy.match(zone,boss_bar)
             goal["navigationPaused"]=bool(stream.get("live",{}).get("guard"))
             if now < loot_grace_until or now < loot_wait:
@@ -5668,12 +5703,7 @@ def main(*, manual_navigation=False) -> None:
                         state_marked = vision.mark_tracker.matches(b, now, boss_active=boss_bar_active)
                         visual_marked = detect_mark_emblem_bgr(img, hsv, b)
                         b["marked"] = bool(state_marked or visual_marked)
-                boxes.sort(
-                    key=lambda b: (
-                        0 if "bossTitle" in b else 1 if b.get("largeBody") else 2,
-                        0 if b.get("frozen") else 1,
-                    )
-                )
+                boxes.sort(key=_attack_box_priority_key)
             vision.observe_boss_target(boxes, boss_bar, w, h, now)
             chasing_boss = (
                 bool(boss_bar and boss_bar[0] == "boss")
@@ -5774,7 +5804,11 @@ def main(*, manual_navigation=False) -> None:
                 if boxes and volley.active and volley.target != boxes[0]["trackId"] and (
                     "bossTitle" in boxes[0]
                     or boxes[0].get("frozen")
-                    or (boss_bar and boss_bar[0] in ("boss", "rare") and boxes[0].get("largeBody"))
+                    or (boss_bar and boss_bar[0] in ("boss", "rare") and (
+                        boxes[0].get("largeBody")
+                        or boxes[0].get("bossHold")
+                        or (boxes[0].get("barPixels") or 0) >= 105
+                    ))
                 ):
                     volley.release("boss_priority")
                 ordered=sorted(boxes,key=lambda b:b["trackId"]!=volley.target) if volley.active else boxes
@@ -6077,8 +6111,10 @@ def main(*, manual_navigation=False) -> None:
                     if box and box.get("barPixels") is not None:
                         pending_bar = (sent, box["trackId"], box["barPixels"])
                     shots_since_orbit += 1
-                    if box["kind"] == "motion":
+                    if box["kind"] == "motion" and not is_special_bar and not _is_boss_grade_box(box):
                         motion_shots += 1
+                    elif is_special_bar or _is_boss_grade_box(box):
+                        motion_shots = 0
             stats["lastAction"] = f"{action} {point}"
             history.append({"t": now, "hp": hp, "action": action, "stuck": bool(vision.stuck_count), "surrounded": bool(group),
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})

@@ -381,9 +381,10 @@ def test_boss_hold_ignores_hp_bar_only_mobs_and_keeps_boss_targets():
         out3 = vision._update_boss_hold(boss_box, 0.85, 0.0, 0.0, 960, 576, zones, 11.0)
         assert out3 == boss_box and vision.boss_hold is not None
 
-        # Subsequent hp_bar mob does not overwrite boss_hold anchor.
+        # Subsequent hp_bar mob does not overwrite boss_hold anchor and preserves hold_box alongside mobs.
         out4 = vision._update_boss_hold(hp_mob, 0.85, 4.0, -2.0, 960, 576, zones, 11.2)
-        assert out4 == hp_mob
+        assert len(out4) == 2 and out4[0] == hp_mob[0] and out4[1]["kind"] == "boss_hold"
+        assert bot.select_attack_box(out4) == out4[1]
         assert abs(vision.boss_hold["cx"] - 629.0) < 1e-6 and abs(vision.boss_hold["cy"] - 238.0) < 1e-6
 
         out5 = vision._update_boss_hold([], 0.85, 0.0, 0.0, 960, 576, zones, 11.4)
@@ -1861,6 +1862,73 @@ def test_combat_and_loot_clear_atlas_pending_without_drawing_baked_walls(monkeyp
         assert cv2.countNonZero(v.atlas.baked_walls) == 0
     finally:
         v.close()
+
+
+def test_boss_kiting_high_shift_detects_large_body_and_beats_summoned_hp_bars():
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    rng = np.random.default_rng(123)
+    bg = cv2.GaussianBlur(rng.integers(32, 112, (576, 960, 3), np.uint8), (3, 3), 0.7)
+    body = cv2.GaussianBlur(rng.integers(100, 168, (200, 160, 3), np.uint8), (3, 3), 0.7)
+    body[30:90, 40:120] = cv2.GaussianBlur(rng.integers(125, 172, (60, 80, 3), np.uint8), (3, 3), 0.7)
+    body[110:170, 30:130] = cv2.GaussianBlur(rng.integers(75, 115, (60, 100, 3), np.uint8), (3, 3), 0.7)
+
+    def make_kiting_scene(shift_xy, boss_xy, mobs):
+        sx, sy = shift_xy
+        frame = np.roll(np.roll(bg, sy, axis=0), sx, axis=1).copy()
+        frame[29:41, 293:499] = (20, 22, 180)  # Top unique boss bar active
+        bx, by = boss_xy
+        frame[by - 100:by + 100, bx - 80:bx + 80] = body
+        for mx, my in mobs:
+            frame[my - 7:my + 7, mx - 20:mx + 20] = (120, 120, 120)
+            frame[my - 2:my + 2, mx - 15:mx + 15] = (24, 27, 130)
+        return frame
+
+    mobs = [(310, 360), (380, 385)]
+    f0 = make_kiting_scene((0, 0), (590, 240), mobs)
+    f1 = make_kiting_scene((24, -8), (628, 232), mobs)  # ~25px strafe shift + 14px boss move
+    assert bot.detect_moving_monsters_with_boxes_bgr(f0, f1, boss_active=False)[1] == []
+    _, high_shift_boxes = bot.detect_moving_monsters_with_boxes_bgr(f0, f1, boss_active=True)
+    assert any(b.get("largeBody") for b in high_shift_boxes), high_shift_boxes
+
+    vision = bot.ReflexVision()
+    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
+    try:
+        # 4 kiting frames with ~25px camera shifts and summoned hp_bar minions present.
+        for i in range(4):
+            fi = make_kiting_scene((i * 24, -i * 8), (580 + i * 38, 240 - i * 8), mobs)
+            a = vision.analyze(fi, cv2.cvtColor(fi, cv2.COLOR_BGR2HSV), goal, 10.0 + i * 0.12, False, True, False)
+        assert a.boss is True
+        assert any(b.get("largeBody") for b in a.boxes), a.boxes
+        assert any(b["kind"] == "hp_bar" for b in a.boxes)
+        picked = bot.select_attack_box(a.boxes)
+        assert picked is not None and picked.get("largeBody") is True
+
+        # Boss pauses (no body motion) while hp_bar minions remain -> boss_hold stays merged & prioritized.
+        frozen_with_mobs = np.roll(np.roll(bg, -30, axis=0), 92, axis=1).copy()
+        frozen_with_mobs[29:41, 293:499] = (20, 22, 180)
+        for mx, my in mobs:
+            frozen_with_mobs[my - 7:my + 7, mx - 20:mx + 20] = (120, 120, 120)
+            frozen_with_mobs[my - 2:my + 2, mx - 15:mx + 15] = (24, 27, 130)
+        a_hold = vision.analyze(frozen_with_mobs, cv2.cvtColor(frozen_with_mobs, cv2.COLOR_BGR2HSV), goal, 10.6, False, True, False)
+        assert any(b["kind"] == "boss_hold" for b in a_hold.boxes), a_hold.boxes
+        assert any(b["kind"] == "hp_bar" for b in a_hold.boxes)
+        picked_hold = bot.select_attack_box(a_hold.boxes)
+        assert picked_hold is not None and picked_hold["kind"] == "boss_hold"
+
+        # Close-range surround escape still sees close hp_bar minions even when boss_hold is present.
+        close_mobs = [
+            {"kind": "hp_bar", "aimX": 430, "aimY": 271, "misses": 0},
+            {"kind": "hp_bar", "aimX": 530, "aimY": 271, "misses": 0},
+            {"kind": "hp_bar", "aimX": 480, "aimY": 215, "misses": 0},
+            {"kind": "hp_bar", "aimX": 480, "aimY": 325, "misses": 0},
+        ]
+        assert len(bot._surrounding_enemies(close_mobs + [picked_hold], 960, 576)) == 4
+    finally:
+        vision.close()
+
 
 
 

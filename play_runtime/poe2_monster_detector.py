@@ -27,8 +27,33 @@ def _get_hanning(w: int, h: int) -> np.ndarray:
 
 
 def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) -> Tuple[float, float]:
-    """HUD를 제외한 중앙 플레이 영역에서 전역 카메라 이동량(dx, dy)을 위상 상관으로 추정합니다."""
+    """HUD와 중앙 보스/플레이어 영역을 제외한 배경 4구역 위상 상관 중앙값으로 전역 카메라 이동량(dx, dy)을 추정합니다."""
     fh, fw = prev_gray.shape[:2]
+    rois = (
+        (int(fh * 0.16), int(fh * 0.42), int(fw * 0.10), int(fw * 0.34)),
+        (int(fh * 0.52), int(fh * 0.76), int(fw * 0.10), int(fw * 0.34)),
+        (int(fh * 0.16), int(fh * 0.42), int(fw * 0.64), int(fw * 0.84)),
+        (int(fh * 0.52), int(fh * 0.76), int(fw * 0.64), int(fw * 0.88)),
+    )
+    dxs: List[float] = []
+    dys: List[float] = []
+    for y0, y1, x0, x1 in rois:
+        if y1 - y0 < 20 or x1 - x0 < 20:
+            continue
+        p0 = prev_gray[y0:y1, x0:x1].astype(np.float32)
+        p1 = curr_gray[y0:y1, x0:x1].astype(np.float32)
+        if float(np.std(p0)) < 1.0 and float(np.std(p1)) < 1.0:
+            continue
+        p0 -= float(np.mean(p0))
+        p1 -= float(np.mean(p1))
+        win = _get_hanning(p0.shape[1], p0.shape[0])
+        (dx, dy), resp = cv2.phaseCorrelate(p0, p1, win)
+        if resp >= 0.10 and math.isfinite(dx) and math.isfinite(dy):
+            dxs.append(float(dx))
+            dys.append(float(dy))
+    if len(dxs) >= 3:
+        return float(np.median(dxs)), float(np.median(dys))
+
     y0, y1 = int(fh * 0.12), int(fh * 0.76)
     x0, x1 = int(fw * 0.20), int(fw * 0.76)
     if y1 - y0 < 32 or x1 - x0 < 32:
@@ -142,7 +167,8 @@ def detect_monsters_residual_flow_bgr(
     curr_small_bgr, curr_gray = _to_small_bgr_and_gray(curr_bgr, fw, fh)
 
     cam_dx, cam_dy = _estimate_global_camera_shift(prev_gray, curr_gray)
-    if math.hypot(cam_dx, cam_dy) > fw * 0.018:
+    max_cam_ratio = 0.042 if boss_active else 0.018
+    if math.hypot(cam_dx, cam_dy) > fw * max_cam_ratio:
         return []
     warp_mat = np.float32([[1.0, 0.0, cam_dx], [0.0, 1.0, cam_dy]])
     if abs(cam_dx) > 0.05 or abs(cam_dy) > 0.05:
@@ -158,7 +184,11 @@ def detect_monsters_residual_flow_bgr(
 
     curr_diff = cv2.absdiff(curr_gray, prev_aligned_gray)
     valid = _build_base_valid_mask(fw, fh)
-    valid[:, :5] = valid[:, -5:] = 0
+    cam_pad_x = max(5, min(fw // 5, int(math.ceil(abs(cam_dx))) + 2))
+    cam_pad_y = min(fh // 5, int(math.ceil(abs(cam_dy))) + 2) if (abs(cam_dx) > 0.05 or abs(cam_dy) > 0.05) else 0
+    valid[:, :cam_pad_x] = valid[:, fw - cam_pad_x:] = 0
+    if cam_pad_y > 0:
+        valid[:cam_pad_y, :] = valid[fh - cam_pad_y:, :] = 0
     changed = cv2.bitwise_and(cv2.compare(curr_diff, 18, cv2.CMP_GE), valid)
     changed_count = cv2.countNonZero(changed)
     max_changed_ratio = 0.38 if boss_active else 0.30
@@ -215,7 +245,16 @@ def detect_monsters_residual_flow_bgr(
         fx_mask = cv2.bitwise_or(fx_prev, _build_skill_effect_mask_bgr(curr_small_bgr))
         valid[fx_mask > 0] = 0
 
-    mag_thr = float(base_mag_threshold) + max(0.0, cam_speed - 1.5) * 0.55
+    if boss_active:
+        res_cam_speed = math.hypot(med_fx, med_fy)
+        warp_cam_speed = math.hypot(cam_dx, cam_dy)
+        mag_thr = (
+            float(base_mag_threshold)
+            + max(0.0, res_cam_speed - 1.5) * 0.55
+            + min(0.45, max(0.0, warp_cam_speed - 2.5) * 0.08)
+        )
+    else:
+        mag_thr = float(base_mag_threshold) + max(0.0, cam_speed - 1.5) * 0.55
 
     motion = ((rmag >= mag_thr) & (valid > 0)).astype(np.uint8) * 255
     motion = cv2.morphologyEx(motion, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))

@@ -630,7 +630,7 @@ class QuestGoalTracker:
         for line in self._ocr_fn(mid_crop) or []:
             labels.append(dict(line, x=mx0+int(line.get("x", 0)), y=my0+int(line.get("y", 0))))
         if self._ocr_engine:
-            for x, y, bw, bh in extract_dark_label_boxes_bgr(img_bgr)[:4]:
+            for x, y, bw, bh in [b for b in extract_dark_label_boxes_bgr(img_bgr) if b[0] < int(w * 0.74)][:6]:
                 if any(abs(l["x"] - x) < 16 and abs(l["y"] - y) < 10 for l in labels):
                     continue
                 crop = img_bgr[max(0, y-6):y+bh+6, max(0, x-6):x+bw+6]

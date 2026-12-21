@@ -1365,3 +1365,41 @@ def test_narrow_choke_opens_via_thin_free_and_top_boss_bar_fog_is_masked(monkeyp
     assert atlas.path
 
 
+def test_marsh_unlabeled_flame_not_blocked_while_wrong_exit_and_dark_goal_nameplate_work():
+    import cv2
+    from play_runtime.poe2_quest_goal_matcher import build_goal_profile
+
+    # 1) Unlabeled orange flame/effect in 모래에 휩쓸린 습지 must NOT create EXIT X forbidden circle/cone.
+    marsh_img = np.full((576, 960, 3), 85, np.uint8)
+    cv2.rectangle(marsh_img, (475, 195), (485, 209), (0, 118, 235), -1)  # orange flame north of player
+    assert bot.detect_zone_portal_exits_bgr(marsh_img) == [(480, 202)]
+    marsh_zones = bot.build_interaction_zones_bgr(marsh_img, zone_name="모래에 휩쓸린 습지", goal_text="지구라트 찾기")
+    assert marsh_zones.exits == []
+    assert not marsh_zones.forbidden[202, 480]
+
+    # 2) Explicit wrong-zone exit label in avoid_boxes MUST still be blocked with EXIT X.
+    wrong_exit = {"label": "데샤르", "x": 455, "y": 195, "w": 50, "h": 14, "cx": 480, "cy": 202}
+    road_zones = bot.build_interaction_zones_bgr(marsh_img, avoid_boxes=[wrong_exit], zone_name="통곡의 길", goal_text="데샤르의 첨탑")
+    assert (480, 202) in road_zones.exits
+    assert road_zones.forbidden[202, 480]
+
+    # 3) Dark world nameplate ("지구라트 야영지") works in quest_exit even without an orange portal marker,
+    #    while right-side quest tracker HUD (x > 0.72*w) is strictly rejected.
+    gate_img = np.full((576, 960, 3), 110, np.uint8)
+    # Draw dark world nameplate box at (400, 180, 120, 22) with bright text inside.
+    cv2.rectangle(gate_img, (400, 180), (520, 202), (18, 18, 18), -1)
+    cv2.putText(gate_img, "ZIGGURAT", (412, 196), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 205, 165), 1, cv2.LINE_AA)
+    # Draw a fake dark box in right quest tracker HUD (x=760..850).
+    cv2.rectangle(gate_img, (760, 140), (850, 162), (18, 18, 18), -1)
+    cv2.putText(gate_img, "ZIGGURAT", (766, 156), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 205, 165), 1, cv2.LINE_AA)
+
+    hsv = cv2.cvtColor(gate_img, cv2.COLOR_BGR2HSV)
+    profile = build_goal_profile("모래에 휩쓸린 습지", "지구라트 찾기")
+    goal_world = dict(currentZone="모래에 휩쓸린 습지", goalProfile=profile, goalPoints=[(460, 191, "지구라트 야영지")])
+    assert bot.quest_exit(gate_img, hsv, goal_world) == (460, 191, "지구라트 야영지")
+
+    goal_hud = dict(currentZone="모래에 휩쓸린 습지", goalProfile=profile, goalPoints=[(805, 151, "지구라트 야영지")])
+    assert bot.quest_exit(gate_img, hsv, goal_hud) is None
+
+
+
