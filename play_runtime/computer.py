@@ -240,6 +240,8 @@ class GameComputer:
         self.reviewed=set()
         self.read_errors=0
         self.portal_retry_at=0.
+        self.portal_backoff_zone=None
+        self.camp_return_tried=False
         self.check_bag_after=time.monotonic()+4
         self.cleanup_checked=False
         self.cleanup_authorized=False
@@ -1306,7 +1308,12 @@ class GameComputer:
         return {"ok":True,"verifiedSummary":summary}
 
     def begin_storage(self,needs_equipment_space=False):
-        if not self.requested_stash and time.monotonic()<self.portal_retry_at:
+        now_m = time.monotonic()
+        current_zone = read_latest_zone_from_log(find_poe2_log_path())
+        if current_zone and self.portal_backoff_zone and current_zone != self.portal_backoff_zone:
+            self.portal_retry_at = 0.
+            self.portal_backoff_zone = None
+        if not self.requested_stash and now_m<self.portal_retry_at:
             return
         cells = bag_mask(self.gear_reference)
         self.space_needed=(2,4) if needs_equipment_space else (1,1)
@@ -1314,10 +1321,11 @@ class GameComputer:
             self.rare_sale_due=False
         if cells is None or (not self.rare_sale_due and not self.requested_stash and bag_fits(cells,*self.space_needed)):
             return
-        self.origin = read_latest_zone_from_log(find_poe2_log_path())
+        self.origin = current_zone
         if not self.origin:
             return
         self.in_camp=self.stash_opened=False
+        self.camp_return_tried=False
         self.depart_attempts=0
         if not self.requested_stash:
             self.organize_equipment=False
@@ -1830,16 +1838,35 @@ class GameComputer:
                     self.next_service=now+3
                     return [{"text":f"NPC 대화에서 떠나기만 선택하세요. computer_storage {key} {action}"}]
         check_timeout=self.storage=="check_bag" and self.failures>=3
-        portal_timeout=self.storage in ("town_portal","enter_portal","return","returning","camp_depart","camp_approach","open_stash") and self.failures>=5
+        camp_stash_deadend=(
+            self.storage=="open_stash"
+            and self.in_camp
+            and self.identify_approached
+            and self.vendor_approached
+            and self.failures>=2
+            and not service_label(frame,"open_stash",self.origin or zone)
+        )
+        portal_timeout=(self.storage in ("town_portal","enter_portal","return","returning","camp_depart","camp_approach","open_stash") and self.failures>=5) or camp_stash_deadend
         if ((check_timeout or portal_timeout) and not self.inventory_opened and not self.passive_trip
                 and not detect_ui_headers(frame).visible_panels and self.safe_field(frame)):
+            backoff=now+(420 if (portal_timeout and (self.in_camp or zone=="모래에 휩쓸린 습지")) else 180 if portal_timeout else 90)
+            self.check_bag_after=backoff
+            if portal_timeout:
+                self.portal_retry_at=backoff
+                self.portal_backoff_zone=zone or self.origin
+            if (portal_timeout and self.storage=="open_stash" and self.in_camp and not self.camp_return_tried
+                    and service_label(frame,"return",self.origin or zone)):
+                self.camp_return_tried=True
+                self.service_cards.clear()
+                self.storage="return"
+                self.failures=0
+                self.next_service=now+.25
+                log_event("session","camp_stash_missing_returning",area=zone or self.origin)
+                return None
             self.service_cards.clear()
             self.storage=None
             self.cleanup_authorized=False
             self.cleanup_checked=False
-            self.check_bag_after=now+90
-            if portal_timeout:
-                self.portal_retry_at=self.check_bag_after
             self.failures=0
             log_event("session","bag_check_deferred",reason="portal_unavailable" if portal_timeout else "no_confirmed_inspection")
             return None
@@ -2209,6 +2236,10 @@ class GameComputer:
             return None
         now = time.monotonic()
         agent = read(self.root / "reflex_bot_status.json")
+        active_zone = agent.get("currentZone")
+        if active_zone and self.portal_backoff_zone and active_zone != self.portal_backoff_zone:
+            self.portal_retry_at = 0.
+            self.portal_backoff_zone = None
         if self.inventory_opened:
             shot,frame = self.capture()
             if frame is not None:

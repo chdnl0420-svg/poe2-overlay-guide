@@ -1872,6 +1872,116 @@ def test_tab_atlas_prioritizes_large_unvisited_continent_over_residual_fog_and_k
     assert app.offer(frame, time.monotonic()) == {}
 
 
+def test_faded_walls_multihop_continent_chain_follow_none_guard_and_camp_portal_backoff(tmp_path, monkeypatch):
+    import cv2
+    import threading
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import tab_atlas, computer, panels
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(computer, "log_event", lambda *a, **k: None)
+
+    # 1) Faded walls (wall_val = 58 after observe() decay over 40+ frames) do NOT evaporate under 4x4 downsampling,
+    #    and multi-hop chained unvisited continents (hop 1 -> hop 2 -> large plaza) sum connected component area
+    #    so the multi-archway NW chain beats an isolated dead-end pocket without crossing exterior void.
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((560, 620), np.uint8)
+    # Explored South-East corridor (x=280..580, y=420..520)
+    cv2.rectangle(w_img, (280, 420), (580, 520), 255, 2)
+    # Isolated small East dead-end pocket (x=470..560, y=280..360 -> ~360 grid cells total, single hop)
+    cv2.rectangle(w_img, (470, 280), (560, 360), 255, 2)
+    cv2.line(w_img, (500, 360), (500, 420), 255, 2)
+    cv2.line(w_img, (532, 360), (532, 420), 255, 2)
+    cv2.line(w_img, (504, 360), (528, 360), 0, 5)
+    cv2.line(w_img, (504, 420), (528, 420), 0, 5)
+    cv2.rectangle(w_img, (500, 386), (532, 396), 255, -1)  # 10px pinch
+
+    # Multi-hop NW archway chain:
+    # Room 1 (x=220..320, y=290..360) -> Room 2 (x=150..240, y=180..245) -> Giant Ziggurat Plaza (x=24..220, y=24..140)
+    cv2.rectangle(w_img, (220, 290), (320, 360), 255, 2)
+    cv2.line(w_img, (280, 360), (280, 420), 255, 2)
+    cv2.line(w_img, (316, 360), (316, 420), 255, 2)
+    cv2.line(w_img, (284, 360), (312, 360), 0, 5)
+    cv2.line(w_img, (284, 420), (312, 420), 0, 5)
+    cv2.rectangle(w_img, (280, 384), (316, 396), 255, -1)  # Arch 1 pinch
+
+    cv2.rectangle(w_img, (150, 180), (240, 245), 255, 2)
+    cv2.line(w_img, (216, 245), (216, 290), 255, 2)
+    cv2.line(w_img, (248, 245), (248, 290), 255, 2)
+    cv2.line(w_img, (220, 245), (244, 245), 0, 5)
+    cv2.line(w_img, (220, 290), (244, 290), 0, 5)
+    cv2.rectangle(w_img, (216, 262), (248, 274), 255, -1)  # Arch 2 pinch
+
+    cv2.rectangle(w_img, (24, 24), (220, 140), 255, 2)
+    cv2.line(w_img, (156, 140), (156, 180), 255, 2)
+    cv2.line(w_img, (188, 140), (188, 180), 255, 2)
+    cv2.line(w_img, (160, 140), (184, 140), 0, 5)
+    cv2.line(w_img, (160, 180), (184, 180), 0, 5)
+    cv2.rectangle(w_img, (156, 154), (188, 166), 255, -1)  # Arch 3 pinch
+
+    assert atlas.observe(w_img, (320, 470), None, 1.0, fog=np.zeros_like(w_img))
+    # Simulate 40 frames of movement so wall threshold reaches 55 while decayed walls stay at 58!
+    atlas.frames = 40
+    atlas.walls = (atlas.walls > 0).astype(np.uint8) * 58
+    l, t_b, _, _ = atlas.bounds
+    atlas.trail[t_b + 426:t_b + 514, l + 286:l + 574] = 255
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and len(atlas.path) > 15
+    # Must select the NW multi-hop chain (x < l + 325, y < t_b + 365), NOT the isolated East pocket (x > l + 465)!
+    assert atlas.goal[0] < l + 325 and atlas.goal[1] < t_b + 365
+    # Next frame active-goal follow must also keep tracing through the multi-hop chain without dropping the goal!
+    atlas.frames += 1
+    atlas.replan()
+    atlas.plan(3.0, bot._trace_grid_path)
+    assert atlas.goal is not None and len(atlas.path) > 15
+
+    # 2) TabAtlas.follow() defensive guards never raise TypeError when goal/position/free/trace outputs are None or OOB.
+    grid = np.ones((20, 20), np.uint8)
+    atlas.goal = None
+    atlas.follow(grid, (5, 5), 0, 0, lambda *a: None, 4.0)
+    assert atlas.path == []
+    atlas.goal = (40, 40)
+    atlas.follow(grid, (5, 5), 0, 0, lambda *a: [None, (5, 5), (6, 5), (7, 5), (8, 5)], 4.0)
+    assert len(atlas.path) == 4
+    atlas.goal = (9999, 9999)  # Out of bounds -> cleanly marks unreachable without exception
+    atlas.follow(grid, (5, 5), 0, 0, lambda *a: None, 5.0)
+    assert atlas.goal is None
+
+    # 3) GameComputer Marsh starting camp portal/stash loop prevention:
+    #    - When identify & open_vendor were both skipped in camp and open_stash is absent, fails fast (>=2)
+    #      with a 420s portal backoff, and transitions directly to "return" if the return portal is visible!
+    #    - Resets portal_retry_at immediately when currentZone changes to a newly entered zone (e.g. "지구라트 야영지").
+    app = computer.GameComputer(tmp_path, threading.Event())
+    app.safe_field = lambda f: True
+    app.origin = "모래에 휩쓸린 습지"
+    app.in_camp = True
+    app.identify_approached = True
+    app.vendor_approached = True
+    app.storage = "open_stash"
+    app.failures = 2
+    app.next_service = 0.0
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda _: ui.UiHeaderState(set()))
+    monkeypatch.setattr(panels, "service_label", lambda frame, action, zone=None: (560, 180) if action == "return" else None)
+    f_camp = np.zeros((576, 960, 3), np.uint8)
+    assert app.service_prompt(f_camp, 100.0, "모래에 휩쓸린 습지") is None
+    assert app.storage == "return" and app.camp_return_tried is True
+    assert app.portal_retry_at >= 520.0 and app.check_bag_after >= 520.0
+    assert app.portal_backoff_zone == "모래에 휩쓸린 습지"
+
+    # Zone change to "지구라트 야영지" immediately clears portal_retry_at backoff!
+    app.gear_reference = np.full((576, 960, 3), 100, np.uint8)
+    monkeypatch.setattr(computer, "bag_mask", lambda _: np.ones((5, 12), bool))
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda _: "지구라트 야영지")
+    monkeypatch.setattr(computer.time, "monotonic", lambda: 150.0)
+    app.storage = None
+    app.begin_storage(True)
+    assert app.portal_retry_at == 0.0 and app.portal_backoff_zone is None
+    assert app.storage == "identify"
+
+
+
 
 
 
