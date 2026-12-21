@@ -1693,4 +1693,175 @@ def test_unique_boss_bar_active_reapproaches_last_seen_direction():
         vision.close()
 
 
+def test_tab_atlas_walkable_forward_clears_baked_walls_and_confirms_trail(monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 280), np.uint8)
+    cv2.rectangle(walls, (12, 12), (268, 228), 255, 3)
+
+    assert atlas.observe(walls, (100, 120), None, 1.0)
+    x0, y0 = atlas.position
+    # Simulate an earlier unconfirmed block + stray baked wall pixel on the open path
+    atlas.blocks.append(((x0 + 10, y0), 21.0, False))
+    cv2.line(atlas.baked_walls, (x0 + 4, y0 - 4), (x0 + 4, y0 + 4), 255, 3)
+
+    # Medium-range move command (>= 45px) and actual forward movement (> 3.2px)
+    atlas.command((60, 0), 1.1)
+    assert atlas.pending is not None
+    # Character walks east by 8px on the atlas (origin moves east to (108, 120) on the same map)
+    assert atlas.observe(walls, (108, 120), (8, 0), 1.6)
+    atlas.measure(1.6, bg_shift=6.0)
+
+    # Walked path cleared baked_walls along centerline and confirmed trail, without adding blocks
+    assert atlas.blocks == []
+    assert int(atlas.baked_walls[y0, x0 + 4]) == 0
+    assert int(atlas.trail[y0, x0 + 4]) == 255
+
+
+def test_tab_atlas_baked_wall_persists_past_expiry_detours_and_projects_local_roi(monkeypatch):
+    import cv2
+    import math
+    import numpy as np
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 280), np.uint8)
+    cv2.rectangle(walls, (14, 14), (266, 226), 255, 3)
+    # Upper narrow passage (y=70..170) separated by partial internal walls except open at y=185..215
+    cv2.line(walls, (165, 16), (165, 110), 255, 3)
+    cv2.line(walls, (165, 134), (165, 175), 255, 3)
+    # Invisible obstacle across the direct gap (y=110..134) at x=165! (Blank on Tab minimap)
+    fog = np.zeros_like(walls)
+    cv2.rectangle(fog, (210, 90), (245, 150), 255, -1)
+
+    for t in (1.0, 1.2, 1.4):
+        assert atlas.observe(walls, (152, 122), None, t, fog=fog)
+    x, y = atlas.position
+    atlas.set_destination((x + 60, y), 1.5, "frontier")
+
+    # 2 failed move commands toward East (+80, 0) with <= 2.2 forward progress
+    for stamp in (2.0, 3.0):
+        atlas.command((80, 0), stamp)
+        assert atlas.observe(walls, (151, 122), None, stamp + 0.5, fog=fog)
+        atlas.measure(stamp + 0.5, bg_shift=1.0)
+
+    # Confirmed perpendicular wall painted at hit=(x+10, y) vertically
+    assert int(atlas.baked_walls[y, x + 10]) == 255
+    assert int(atlas.baked_walls[y - 6, x + 10]) == 255
+    assert int(atlas.baked_walls[y + 6, x + 10]) == 255
+    # Safety guard: player's own position radius 5px stays clean
+    assert int(atlas.baked_walls[y, x]) == 0
+
+    # Even 120 seconds later (well past 60s blocks expiry!), blocks is empty yet route detours around baked wall
+    atlas.plan(125.0, bot._trace_grid_path)
+    assert atlas.blocks == []
+    assert atlas.path
+    # Path must detour through the south opening (y > y + 40) instead of piercing (x + 10, y)
+    assert any(py > y + 40 for _, py in atlas.path)
+    assert all(math.dist((px, py), (x + 10, y)) > 5 for px, py in atlas.path)
+
+    # preview() renders baked_walls in vivid red-orange (45, 75, 245)
+    preview = atlas.preview()
+    l, t_b, _, _ = atlas.bounds
+    assert tuple(preview[y - t_b, (x + 10) - l]) == (45, 75, 245)
+
+    # ReflexVision._navigate merges baked_walls into wallMaskRoi & bakedMaskRoi so safe_move_point blocks it
+    v = bot.ReflexVision()
+    try:
+        v.atlas = atlas
+        v.atlas_zone = "습지"
+        img = np.zeros((576, 960, 3), np.uint8)
+        x0, x1, y0, y1 = bot._map_bounds(960, 576)
+        roi_h, roi_w = y1 - y0, x1 - x0
+        local_walls = np.zeros((roi_h, roi_w), np.uint8)
+        cv2.rectangle(local_walls, (20, 20), (roi_w - 20, roi_h - 20), 255, 3)
+        ox, oy = roi_w // 2, roi_h // 2
+        origin_img = (x0 + ox, y0 + oy)
+        nav_stub = dict(
+            zone="습지",
+            originImg=origin_img,
+            moveImg=(origin_img[0] + 100, origin_img[1]),
+            goalKind="corridor",
+            pathImg=[],
+            fogTargets=[],
+            renderInfo=dict(
+                usedTabRidge=True,
+                roiRect=(x0, y0, x1, y1),
+                gridW=120,
+                gridH=72,
+                sx=60,
+                sy=36,
+                wallGrid=np.zeros((72, 120), np.uint8),
+                movementGrid=np.zeros((72, 120), np.uint8),
+                wallMaskRoi=local_walls.copy(),
+                forbiddenMaskRoi=np.zeros((roi_h, roi_w), np.uint8),
+                fogMaskRoi=np.zeros((roi_h, roi_w), np.uint8),
+            ),
+        )
+        monkeypatch.setattr(bot, "extract_tab_minimap_walls_bgr", lambda *a, **k: (local_walls.copy(), None))
+        monkeypatch.setattr(bot, "choose_bfs_frontier_direction_from_map_bgr", lambda *a, **k: (2, "E", 1.0, 0.0, nav_stub))
+        v.map_frame = lambda *a, **k: True
+        job = Future()
+        job.set_result(None)
+        nav_out = v._navigate(img, img, job, job, dict(currentZone="습지", goalText=""), 126.0)
+        ri_out = nav_out["renderInfo"]
+        assert cv2.countNonZero(ri_out["bakedMaskRoi"]) > 0
+        assert int(ri_out["wallMaskRoi"][oy, ox + 10]) == 255
+
+        z = np.zeros((576, 960), np.uint8)
+        zones = SimpleNamespace(forbidden=z, transit_blocked=z, waypoint_mask=z, waypoints=[])
+        analysis = SimpleNamespace(zones=zones, hazards=[], patterns=[], boxes=[], navigation=nav_out)
+        # Clicking through the newly baked wall on screen is immediately blocked by safe_move_point
+        assert not bot.safe_move_point(analysis, (origin_img[0] + 180, origin_img[1]))
+
+        dbg = bot.render_nav_debug_view_bgr(img, nav_out)
+        assert np.any(np.all(dbg == np.array([45, 75, 245], np.uint8), axis=2))
+    finally:
+        v.close()
+
+
+def test_combat_and_loot_clear_atlas_pending_without_drawing_baked_walls(monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    v = bot.ReflexVision()
+    try:
+        walls = np.zeros((200, 200), np.uint8)
+        cv2.rectangle(walls, (12, 12), (188, 188), 255, 3)
+        assert v.atlas.observe(walls, (100, 100), None, 1.0)
+        v.atlas.command((100, 0), 1.1)
+        assert v.atlas.pending is not None
+
+        # Combat boxes active -> pending is cleared immediately, zero blocks or baked_walls drawn
+        boxes = [{"x": 500, "y": 240, "w": 40, "h": 50, "trackId": 1, "kind": "hp_bar"}]
+        bot.sync_atlas_pending_state(v, "COMBAT", boxes, None, 1.6, 0.0)
+        assert v.atlas.pending is None
+        v.atlas.measure(1.6, bg_shift=0.5)
+        assert not v.atlas.blocks
+        assert cv2.countNonZero(v.atlas.baked_walls) == 0
+
+        # Loot grace active -> pending is also cleared
+        v.atlas.command((100, 0), 2.0)
+        assert v.atlas.pending is not None
+        bot.sync_atlas_pending_state(v, "MOVE", [], None, 2.5, loot_grace_until=3.0)
+        assert v.atlas.pending is None
+        v.atlas.measure(2.5, bg_shift=0.5)
+        assert not v.atlas.blocks
+        assert cv2.countNonZero(v.atlas.baked_walls) == 0
+    finally:
+        v.close()
+
+
+
 

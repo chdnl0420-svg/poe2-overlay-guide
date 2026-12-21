@@ -69,6 +69,7 @@ class TabAtlas:
         self.encounter=None
         self.retrying=self.relocating=False
         self.walls=np.zeros((2048,2048),np.uint8)
+        self.baked_walls=np.zeros_like(self.walls)
         self.trail=np.zeros_like(self.walls)
         self.fog=np.zeros_like(self.walls)
         self.position=None
@@ -180,7 +181,7 @@ class TabAtlas:
                 if score<.44:
                     return False
         if x<16 or y<16 or x+w+16>self.walls.shape[1] or y+h+16>self.walls.shape[0]:
-            for key in ("walls","trail","fog"):
+            for key in ("walls","trail","fog","baked_walls"):
                 setattr(self,key,cv2.copyMakeBorder(getattr(self,key),512,512,512,512,cv2.BORDER_CONSTANT))
             x,y=x+512,y+512
             self.position=tuple(v+512 for v in self.position)
@@ -217,6 +218,8 @@ class TabAtlas:
         if self.position is not None:
             step_dx,step_dy=new[0]-self.position[0],new[1]-self.position[1]
             step_len=math.hypot(step_dx,step_dy)
+            if 3.0<=step_len<32.0:
+                cv2.line(self.baked_walls,self.position,new,0,3)
             if 2.0<=step_len<48.0:
                 ux,uy=step_dx/step_len,step_dy/step_len
                 if self.heading is None:
@@ -232,29 +235,66 @@ class TabAtlas:
         self.aligned=True
         return True
 
+    @staticmethod
+    def expected_step(delta):
+        return min(18.0,max(5.0,math.hypot(*delta)*0.08*0.35))
+
     def command(self,delta,now):
-        if self.aligned and math.hypot(*delta)>=75:
+        if self.aligned and math.hypot(*delta)>=45:
             self.pending=self.position,delta,now
 
-    def measure(self,now):
+    def measure(self,now,bg_shift=None):
         if not self.pending:
             return
         (x,y),(dx,dy),stamp=self.pending
-        if now-stamp<.4:
+        dt=now-stamp
+        if dt<.38:
             return
         self.pending=None
-        if now-stamp>2 or not self.aligned:
+        if dt>2.0 or not self.aligned or self.position is None:
+            return
+        cmd_len=math.hypot(dx,dy)
+        if cmd_len<1:
             return
         mx,my=self.position[0]-x,self.position[1]-y
-        if math.hypot(mx,my)>=32:
+        moved_dist=math.hypot(mx,my)
+        forward=(mx*dx+my*dy)/cmd_len
+        expected_forward=self.expected_step((dx,dy))
+        if forward>=max(3.2,expected_forward*0.45) or moved_dist>=24.0:
+            hit=(round(x+10*dx/cmd_len),round(y+10*dy/cmd_len))
+            self.blocks=[e for e in self.blocks if e[2] or math.dist(e[0],hit)>=10]
             return
-        forward=(mx*dx+my*dy)/math.hypot(dx,dy)
-        if forward>3:
+        if forward<=2.2 and moved_dist<16.0 and (bg_shift is None or bg_shift<4.5):
+            self.record_obstruction((x,y),(dx,dy),now)
+            if self.blocks and self.blocks[-1][2]:
+                log_event("audit","blocked_heading",origin=(x,y),delta=(mx,my),
+                          forward=round(forward,2),goal=self.goal)
+
+    def paint_blocked_wall(self,hit,direction):
+        ux,uy=direction
+        px,py=-uy,ux
+        half_span=7
+        p1=(round(hit[0]-px*half_span),round(hit[1]-py*half_span))
+        p2=(round(hit[0]+px*half_span),round(hit[1]+py*half_span))
+        h,w=self.baked_walls.shape
+        x0=max(0,min(p1[0],p2[0],hit[0])-8)
+        y0=max(0,min(p1[1],p2[1],hit[1])-8)
+        x1=min(w,max(p1[0],p2[0],hit[0])+9)
+        y1=min(h,max(p1[1],p2[1],hit[1])+9)
+        if x1<=x0 or y1<=y0:
             return
-        self.record_obstruction((x,y),(dx,dy),now)
-        if self.blocks[-1][2]:
-            log_event("audit","blocked_heading",origin=(x,y),delta=(mx,my),
-                      forward=round(forward,2),goal=self.goal)
+        patch=np.zeros((y1-y0,x1-x0),np.uint8)
+        cv2.line(patch,(p1[0]-x0,p1[1]-y0),(p2[0]-x0,p2[1]-y0),255,3)
+        if self.position is not None:
+            cx,cy=self.position
+            if x0-6<=cx<x1+6 and y0-6<=cy<y1+6:
+                cv2.circle(patch,(round(cx-x0),round(cy-y0)),5,0,-1)
+        tx0,ty0=max(0,x0-2),max(0,y0-2)
+        tx1,ty1=min(w,x1+2),min(h,y1+2)
+        trail_eroded=cv2.erode(self.trail[ty0:ty1,tx0:tx1],np.ones((5,5),np.uint8))
+        trail_core=trail_eroded[(y0-ty0):(y1-ty0),(x0-tx0):(x1-tx0)]>180
+        patch[trail_core]=0
+        cv2.max(self.baked_walls[y0:y1,x0:x1],patch,self.baked_walls[y0:y1,x0:x1])
 
     def record_obstruction(self,origin,delta,now):
         x,y=origin
@@ -262,11 +302,13 @@ class TabAtlas:
         length=math.hypot(dx,dy)
         if length<1:
             return
-        hit=(round(x+12*dx/length),round(y+12*dy/length))
-        confirmed=any(now<expiry and math.dist(pt,hit)<8 for pt,expiry,_ in self.blocks)
+        ux,uy=dx/length,dy/length
+        hit=(round(x+10*ux),round(y+10*uy))
+        confirmed=any(now<expiry and math.dist(pt,hit)<10 for pt,expiry,_ in self.blocks)
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
 
         if confirmed:
+            self.paint_blocked_wall(hit,(ux,uy))
             self.replan()
             if self.goal and math.isfinite(self.best):
                 self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
@@ -389,6 +431,7 @@ class TabAtlas:
         def grid(img):
             return cv2.resize(img[t:b,l:r],size,interpolation=cv2.INTER_AREA)
         wall=cv2.resize(cv2.dilate(self.walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)
+        baked=(cv2.resize(cv2.dilate(self.baked_walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)>=40).astype(np.uint8)
         trail=grid(self.trail)
         fog=grid(self.fog)
         sx,sy=(x-l)//4,(y-t)//4
@@ -404,6 +447,7 @@ class TabAtlas:
                 g[sy,sx]=1
             return g
         barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
+        barrier=np.maximum(barrier,baked)
         free=build_free(barrier)
         self.blocks=[e for e in self.blocks if e[1]>now]
         confirmed=[(bx,by) for (bx,by),_,ok in self.blocks if ok and math.dist(self.position,(bx,by))>9]
@@ -452,6 +496,7 @@ class TabAtlas:
             trail_core=cv2.erode(self.trail[t:b,l:r],np.ones((5,5),np.uint8))
             grid_core=cv2.resize(trail_core,size,interpolation=cv2.INTER_AREA)
             thin_barrier[grid_core>160]=0
+            thin_barrier=np.maximum(thin_barrier,baked)
             thin_clear=cv2.distanceTransform(1-thin_barrier,cv2.DIST_L2,3)
             thin_free=build_free(thin_barrier)
             for bx,by in confirmed:
@@ -573,6 +618,7 @@ class TabAtlas:
         img[self.walls[roi]>50]=(215,165,90)
         img[self.fog[roi]>0]=(30,178,235)
         img[self.trail[roi]>0]=(100,177,49)
+        img[self.baked_walls[roi]>0]=(45,75,245)
         for (x,y),_,confirmed in self.blocks:
             if confirmed:
                 cv2.circle(img,(x-l,y-t),6,(55,55,235),2)

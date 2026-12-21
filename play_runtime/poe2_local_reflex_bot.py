@@ -2295,6 +2295,10 @@ def render_nav_debug_view_bgr(
         lines = cv2.resize(walls, size, interpolation=cv2.INTER_AREA)
         binary = cv2.threshold(lines, 28 if "wallMaskRoi" in ri else 0, 1, cv2.THRESH_BINARY)[1]
         canvas[_thin_view_lines(binary) > 0] = (255, 216, 15)
+    baked = ri.get("bakedMaskRoi")
+    if baked is not None:
+        baked_lines = cv2.resize(baked, size, interpolation=cv2.INTER_AREA)
+        canvas[baked_lines > 20] = (45, 75, 245)
     if ri.get("fogMaskRoi") is not None:
         fog = cv2.resize(ri["fogMaskRoi"], size, interpolation=cv2.INTER_AREA)
         canvas[fog > 20] = (255, 132, 64)
@@ -4486,6 +4490,7 @@ class ReflexVision:
         self.previous_move_ts = 0.0
         self.previous_move_atlas_pos = None
         self.low_shift_streak = 0
+        self.atlas.pending = None
         self.projectiles = []
         self.patterns = []
         self.pattern_ts = 0.0
@@ -4862,7 +4867,7 @@ class ReflexVision:
         if info["usedTabRidge"] and self.map_frame(cv2.subtract(walls,info["fogMaskRoi"]),(ox,oy),
                                                     self.tab_history.shift,now,info["fogMaskRoi"]):
             atlas=self.atlas
-            atlas.measure(now)
+            atlas.measure(now, bg_shift=self.last_shift)
             refresh_preview=now>=self.atlas_next
             if refresh_preview or atlas.route_outdated() or (atlas.goal is not None and not atlas.path):
                 self.map_mode="local"
@@ -4883,6 +4888,23 @@ class ReflexVision:
                     nav["pathImg"]=nav["atlasPath"]
                     nav["goalImg"]=nav["atlasPath"][-1]
                 nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
+            if atlas.aligned and info.get("wallMaskRoi") is not None:
+                local_walls = info["wallMaskRoi"]
+                h_roi, w_roi = local_walls.shape[:2]
+                ax, ay = x - ox, y - oy
+                if 0 <= ax and 0 <= ay and ay + h_roi <= atlas.baked_walls.shape[0] and ax + w_roi <= atlas.baked_walls.shape[1]:
+                    baked_roi = atlas.baked_walls[ay:ay+h_roi, ax:ax+w_roi]
+                    if cv2.countNonZero(baked_roi) > 0:
+                        local_walls = local_walls.copy()
+                        cv2.max(local_walls, baked_roi, local_walls)
+                        info["wallMaskRoi"] = local_walls
+                        info["bakedMaskRoi"] = baked_roi.copy()
+                        if info.get("wallGrid") is not None:
+                            gw, gh = info["gridW"], info["gridH"]
+                            baked_grid = (cv2.resize(baked_roi, (gw, gh), interpolation=cv2.INTER_AREA) >= 35).astype(np.uint8)
+                            info["wallGrid"] = info["wallGrid"] | baked_grid
+                            if info.get("movementGrid") is not None:
+                                info["movementGrid"] = info["movementGrid"] | baked_grid
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
         return nav
 
@@ -5104,6 +5126,8 @@ class ReflexVision:
                 0 if b.get("frozen") else 1,
             )
         )
+        if boxes or danger is not None:
+            self.atlas.pending = None
         if self.navigation_paused:
             return FrameAnalysis(boxes,hazards,effects,zones,nav,boss,patterns,danger,hsv)
         if self.tab_history.shift:
@@ -5398,6 +5422,12 @@ def resolve_combat_action(
     return action, point
 
 
+def sync_atlas_pending_state(vision: ReflexVision, mode: str, boxes: List[Dict[str, Any]], danger: Any, now: float, loot_grace_until: float) -> None:
+    """Clear pending TabAtlas movement measurement during combat, danger evasion, or loot grace."""
+    if mode != "MOVE" or boxes or danger is not None or now < loot_grace_until:
+        vision.atlas.pending = None
+
+
 def main(*, manual_navigation=False) -> None:
     global _LAST_CURSOR_XY
     cv2.setNumThreads(4)
@@ -5598,6 +5628,8 @@ def main(*, manual_navigation=False) -> None:
             boss_bar=special_bar(img)
             vision.learned=policy.match(zone,boss_bar)
             goal["navigationPaused"]=bool(stream.get("live",{}).get("guard"))
+            if now < loot_grace_until or now < loot_wait:
+                vision.atlas.pending = None
             perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
             h, w = img.shape[:2]
             hp, mp = estimate_hp_mp_ratio_bgr(img)
@@ -5829,6 +5861,7 @@ def main(*, manual_navigation=False) -> None:
                     else:
                         vision.record_block(now, None)
 
+            sync_atlas_pending_state(vision, mode, boxes, danger, now, loot_grace_until)
             if volley.active and (mode!="COMBAT" or action not in (None,"RMB","strafe")):
                 volley.release("skill_or_evade")
             stats.update(iceHeld=volley.active,iceLocked=volley.locked)
