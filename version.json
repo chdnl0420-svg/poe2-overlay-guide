@@ -1,4 +1,4 @@
 {
-  "version": "1.1.154",
-  "release_notes": "Tab 전체 지도에서 외곽 검은 허공(outside) 횡단 및 1px 얇은 벽 관통을 막고(MORPH_CLOSE 17x17, 4x4 block-max thin_barrier, corridor_support·단절 free 컴포넌트 입구 우선 브릿지, baked_walls/확정 장애물 반경 5 영구 제외), 로컬 바닥 라벨 OCR 사전 필터링(filter_loot)으로 비수집 라벨 스캔 시 불필요한 navigation_paused/resumed 플리커를 제거했습니다."
+  "version": "1.1.155",
+  "release_notes": "TabAtlas에서 플레이어 위치 근접 확정 장애물(confirmed)로 인해 start 셀이 0이 되어 floodFill이 0-영역(외곽 허공)을 범람하고 (0,0) 코너를 반복 선택해 no_path에 빠지던 버그를 _flood_reached·np.isfinite(cost) 가드로 차단하고, 외곽 허공 브릿지 차단 및 로컬 바닥 라벨 OCR 사전 필터링(navigation_paused 플리커 제거)을 포함했습니다."
 }

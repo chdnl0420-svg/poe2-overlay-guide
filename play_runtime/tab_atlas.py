@@ -35,6 +35,16 @@ def walking_distance(free,start,targets):
     return distance
 
 
+def _flood_reached(grid,start):
+    """Flood-fill passable region from start without ever flooding 0-cells."""
+    reached=grid.copy()
+    sx,sy=start
+    if 0<=sy<reached.shape[0] and 0<=sx<reached.shape[1]:
+        reached[sy,sx]=1
+        cv2.floodFill(reached,None,(sx,sy),2)
+    return reached
+
+
 def frontier_candidates(reached,trail,clear,d,fog,avoid=None):
     # Visited cells are transit space. Only the endpoint needs to be unexplored.
     unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
@@ -564,9 +574,14 @@ class TabAtlas:
                 cv2.circle(terrain,((bx-l)//4,(by-t)//4),2,0,-1)
         for bx,by in confirmed:
             cv2.circle(free,((bx-l)//4,(by-t)//4),2,0,-1)
-        reached=free.copy()
-        cv2.floodFill(reached,None,(sx,sy),2)
+        if 0<=sy<free.shape[0] and 0<=sx<free.shape[1]:
+            free[sy,sx]=1
+            if terrain is not None:
+                terrain[sy,sx]=1
+            if unblocked is not None:
+                unblocked[sy,sx]=1
         start=(sx,sy)
+        reached=_flood_reached(free,start)
         self.path=[]
         if objective and self.objective and self.objective!=objective:
             if self.pending_objective==objective:
@@ -608,6 +623,8 @@ class TabAtlas:
             thin_free=build_free(thin_barrier)
             for bx,by in confirmed:
                 cv2.circle(thin_free,((bx-l)//4,(by-t)//4),2,0,-1)
+            if 0<=sy<thin_free.shape[0] and 0<=sx<thin_free.shape[1]:
+                thin_free[sy,sx]=1
             return thin_free
         if self.goal:
             self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
@@ -619,8 +636,7 @@ class TabAtlas:
                 gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
                 if 0<=gy<free.shape[0] and 0<=gx<free.shape[1] and not baked[gy,gx]:
                     tf=get_thin_free()
-                    reached_tf=tf.copy()
-                    cv2.floodFill(reached_tf,None,(sx,sy),2)
+                    reached_tf=_flood_reached(tf,start)
                     yy_g,xx_g=np.indices(free.shape,dtype=np.float32)
                     d_g=cv2.magnitude(xx_g-sx,yy_g-sy)
                     clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
@@ -650,16 +666,14 @@ class TabAtlas:
             valid=frontier_candidates(reached,trail,clear,d,fog,avoid)
             nav_grid=free
             if terrain is not None and not (valid&fog_band).any():
-                reached_terrain=terrain.copy()
-                cv2.floodFill(reached_terrain,None,(sx,sy),2)
+                reached_terrain=_flood_reached(terrain,start)
                 valid_terrain=frontier_candidates(reached_terrain,trail,clear,d,fog,avoid)
                 if valid_terrain.any() and ((valid_terrain&fog_band).any() or not valid.any()):
                     reached=reached_terrain
                     valid=valid_terrain
                     nav_grid=terrain
             if unblocked is not None and not (valid&fog_band).any() and (fog>10).any():
-                reached_unblocked=unblocked.copy()
-                cv2.floodFill(reached_unblocked,None,(sx,sy),2)
+                reached_unblocked=_flood_reached(unblocked,start)
                 valid_unblocked=frontier_candidates(reached_unblocked,trail,clear,d,fog,avoid)
                 if (valid_unblocked&fog_band).any():
                     reached=reached_unblocked
@@ -667,8 +681,7 @@ class TabAtlas:
                     nav_grid=unblocked
             if not (valid&fog_band).any() and (fog>10).any():
                 tf=get_thin_free()
-                reached_thin=tf.copy()
-                cv2.floodFill(reached_thin,None,(sx,sy),2)
+                reached_thin=_flood_reached(tf,start)
                 valid_thin=frontier_candidates(reached_thin,trail,thin_clear,d,fog,avoid)
                 if (valid_thin&fog_band).any():
                     reached=reached_thin
@@ -683,8 +696,9 @@ class TabAtlas:
                     ):
                         bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=not valid.any())
                         if bridged is not None:
-                            reached_bridge=bridged.copy()
-                            cv2.floodFill(reached_bridge,None,(sx,sy),2)
+                            if 0<=sy<bridged.shape[0] and 0<=sx<bridged.shape[1]:
+                                bridged[sy,sx]=1
+                            reached_bridge=_flood_reached(bridged,start)
                             valid_bridge=frontier_candidates(reached_bridge,trail,base_clear,d,fog,avoid)
                             if (valid_bridge&fog_band).any():
                                 reached=reached_bridge
@@ -713,6 +727,10 @@ class TabAtlas:
                 hx,hy=self.heading
                 heading_bonus=(((xx-sx)*hx+(yy-sy)*hy)>0).astype(np.float32)*6.0
             cost=walking_distance(nav_grid,start,valid.astype(np.uint8))
+            reachable_valid=valid&np.isfinite(cost)
+            if not reachable_valid.any():
+                return
+            valid=reachable_valid
             score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18+fog_density*14.0+heading_bonus-cost*.18
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]

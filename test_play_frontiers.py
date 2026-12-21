@@ -1536,6 +1536,30 @@ def test_tab_atlas_never_bridges_exterior_void_and_switches_around_baked_bridge_
     assert not bridged[30, 12:21].any() and bridged[30, 58:67].any()
 
 
+def test_tab_atlas_near_confirmed_block_never_floods_zeros_or_picks_origin_corner(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 260), np.uint8)
+    cv2.rectangle(walls, (20, 20), (240, 220), 255, 3)
+    fog_roi = np.zeros_like(walls)
+    cv2.line(fog_roi, (200, 80), (200, 160), 255, 4)
+    assert atlas.observe(walls, (80, 120), None, 1.0, fog=fog_roi)
+    l, t, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    # Confirmed block at ~9.5px from player position previously cleared free[sy, sx]=0,
+    # causing floodFill to flood all 0s and minMaxLoc to pick (0, 0) == (l+2, t+2).
+    atlas.blocks = [((cx - 7, cy - 7), 100.0, True)]
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None
+    assert atlas.goal != (l + 2, t + 2)
+    assert atlas.goal[0] > cx + 40
+    assert atlas.path
+
+
+
 
 
 
