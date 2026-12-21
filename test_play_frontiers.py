@@ -1981,6 +1981,117 @@ def test_faded_walls_multihop_continent_chain_follow_none_guard_and_camp_portal_
     assert app.storage == "identify"
 
 
+def test_deadend_circular_arena_detours_via_real_corridor_to_distant_exit_fog_and_clicks_ziggurat_exit(monkeypatch):
+    import cv2
+    from types import SimpleNamespace
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Dead-end circular arena adjacent to a large central cliff/forest donut void and an open northern exterior cliff:
+    #    TabAtlas must NEVER jump across the northern exterior cliff or central donut void, and MUST route out the SE arena
+    #    bridge, around the South-West walled corridor chain, up into the NW plaza and top-left orange exit fog!
+    atlas = tab_atlas.TabAtlas()
+    w_img = np.zeros((460, 560), np.uint8)
+    # NW Ziggurat plaza (x=20..180, y=40..180) + top exit staircase (x=68..104, y=10..40)
+    cv2.rectangle(w_img, (20, 40), (180, 180), 255, 2)
+    cv2.rectangle(w_img, (68, 10), (104, 40), 255, 2)
+    cv2.line(w_img, (74, 40), (98, 40), 0, 5)
+    cv2.rectangle(w_img, (68, 22), (104, 30), 255, -1)  # pinched exit stair neck
+
+    # West corridor (x=60..112, y=180..380) + South corridor (x=60..460, y=380..432) + East corridor (x=412..460, y=210..432)
+    cv2.rectangle(w_img, (60, 180), (112, 380), 255, 2)
+    cv2.line(w_img, (66, 180), (106, 180), 0, 5)
+    cv2.rectangle(w_img, (60, 220), (112, 232), 255, -1)  # West bridge pinch
+    cv2.rectangle(w_img, (60, 380), (460, 432), 255, 2)
+    cv2.line(w_img, (66, 380), (106, 380), 0, 5)
+    cv2.rectangle(w_img, (250, 380), (262, 432), 255, -1)  # South corridor pinch
+    cv2.rectangle(w_img, (412, 210), (460, 432), 255, 2)
+    cv2.line(w_img, (418, 380), (454, 380), 0, 5)
+
+    # Dead-end circular ritual arena at (x=290..385, y=170..275), connected ONLY to East corridor via SE bridge (x=385..412, y=230..265).
+    # Its West/NW wall is open/broken toward the central donut void (x=115..410, y=185..375), while baked_walls seal its immediate West!
+    cv2.line(w_img, (315, 170), (385, 170), 255, 2)
+    cv2.line(w_img, (385, 170), (385, 230), 255, 2)
+    cv2.line(w_img, (385, 265), (385, 275), 255, 2)
+    cv2.line(w_img, (320, 275), (385, 275), 255, 2)
+    cv2.line(w_img, (385, 230), (412, 230), 255, 2)
+    cv2.line(w_img, (385, 265), (412, 265), 255, 2)
+    cv2.line(w_img, (412, 235), (412, 260), 0, 5)
+
+    fog_roi = np.zeros_like(w_img)
+    fog_roi[12:20, 74:98] = 255       # Real distant Ziggurat exit fog at top-left!
+    fog_roi[188:194, 355:365] = 255   # Small local fog speck inside circular arena
+
+    assert atlas.observe(w_img, (345, 252), None, 1.0, fog=fog_roi)
+    atlas.frames = 40
+    atlas.walls = (atlas.walls > 0).astype(np.uint8) * 58
+    l, t_b, _, _ = atlas.bounds
+    # Red baked wall sealing West side of arena where player collided
+    cv2.rectangle(atlas.baked_walls, (l + 285, t_b + 195), (l + 325, t_b + 275), 255, -1)
+    cv2.circle(atlas.trail, atlas.position, 16, 255, -1)
+
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and len(atlas.path) > 100
+    # Must select the top-left Ziggurat exit fog / NW plaza (x < l + 180, y < t_b + 180)!
+    assert atlas.goal[0] < l + 180 and atlas.goal[1] < t_b + 180
+    # Every point of the path must avoid the central trapped forest void (x in 135..275, y in 200..360)!
+    assert not any((l + 135 <= px <= l + 275 and t_b + 200 <= py <= t_b + 360) for px, py in atlas.path)
+    # Active goal follow on next frame preserves the multi-hop route!
+    atlas.frames += 1
+    atlas.replan()
+    atlas.plan(3.0, bot._trace_grid_path)
+    assert atlas.goal is not None and len(atlas.path) > 100
+
+    # 2) explore_point stops directRoute lookahead before wallMaskRoi barriers instead of shortcutting across walls.
+    vis = bot.ReflexVision()
+    try:
+        w_mask = np.zeros((576, 960), np.uint8)
+        cv2.line(w_mask, (420, 250), (540, 250), 255, 4)  # Wall directly North of origin (480, 288)
+        # L-shaped route going East first (480,288)->(560,288), then North around the wall (560,220)->(480,220)
+        route = [(480, 288), (500, 288), (530, 288), (560, 288), (560, 250), (560, 220), (480, 220)]
+        nav = {
+            "moveImg": (540, 288),
+            "goalKind": "corridor",
+            "originImg": (480, 288),
+            "atlasPath": route,
+            "destinationActive": True,
+            "revisiting": False,
+            "renderInfo": {"usedTabRidge": True, "roiRect": (0, 0, 960, 576), "wallGrid": np.zeros((144, 240), np.uint8), "wallMaskRoi": w_mask},
+        }
+        analysis = SimpleNamespace(
+            navigation=nav,
+            patterns=[],
+            hazards=[],
+            boxes=[],
+            hsv=np.zeros((576, 960, 3), np.uint8),
+            zones=SimpleNamespace(forbidden=np.zeros((576, 960), bool), transit_blocked=np.zeros((576, 960), np.uint8), waypoint_mask=None),
+        )
+        pt = vis.explore_point(analysis, 10.0)
+        assert pt is not None
+        # Must move East along the first clear leg (pt[0] > 520), NOT shortcut straight North across the wall at x=480!
+        assert pt[0] > 520
+    finally:
+        vis.close()
+
+    # 3) quest_exit & classify_label_target recognize minor OCR variations ("지구라트 야영지" / "지구라트 야영치")
+    #    near the top-left world border and ignore simultaneous right-side quest tracker HUD labels!
+    profile = build_goal_profile("모래에 휩쓸린 습지", "지구라트 찾기")
+    assert classify_label_target("지구라트 야영치", profile) == "goal"
+    assert classify_label_target("지구라트 야영지 찾기", profile) == "neutral"
+    gate_img = np.full((576, 960, 3), 110, np.uint8)
+    cv2.rectangle(gate_img, (72, 48), (188, 70), (16, 16, 16), -1)
+    cv2.putText(gate_img, "ZIGGURAT", (82, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (225, 210, 175), 1, cv2.LINE_AA)
+    hsv = cv2.cvtColor(gate_img, cv2.COLOR_BGR2HSV)
+    goal_multi = dict(
+        currentZone="모래에 휩쓸린 습지",
+        goalProfile=profile,
+        goalPoints=[(820, 140, "지구라트 야영지"), (130, 59, "지구라트 야영치")],
+    )
+    assert bot.quest_exit(gate_img, hsv, goal_multi) == (130, 59, "지구라트 야영치")
+
+
+
 
 
 

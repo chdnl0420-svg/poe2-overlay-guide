@@ -264,9 +264,16 @@ def classify_label_target(text: str, goal_profile: Dict[str, Any]) -> str:
         if _fuzzy_match_keyword(tn, an):
             return "avoid"
 
+    if any(verb in tn for verb in ("찾기", "이동하기", "처치하기", "쓰러뜨리기", "대화하기", "열기")):
+        return "neutral"
+
     for gkw in goal_profile.get("goalKeywords") or []:
         gn = normalize_ko_text(gkw)
-        if gn and tn == gn:
+        if not gn:
+            continue
+        if tn == gn:
+            return "goal"
+        if len(gn) >= 4 and len(tn) >= 4 and abs(len(tn) - len(gn)) <= 2 and _fuzzy_match_keyword(tn, gn):
             return "goal"
     return "neutral"
 
@@ -630,7 +637,7 @@ class QuestGoalTracker:
         for line in self._ocr_fn(mid_crop) or []:
             labels.append(dict(line, x=mx0+int(line.get("x", 0)), y=my0+int(line.get("y", 0))))
         if self._ocr_engine:
-            for x, y, bw, bh in [b for b in extract_dark_label_boxes_bgr(img_bgr) if b[0] < int(w * 0.74)][:6]:
+            for x, y, bw, bh in [b for b in extract_dark_label_boxes_bgr(img_bgr) if not (b[0] > int(w * 0.72) and b[1] < int(h * 0.42))][:8]:
                 if any(abs(l["x"] - x) < 16 and abs(l["y"] - y) < 10 for l in labels):
                     continue
                 crop = img_bgr[max(0, y-6):y+bh+6, max(0, x-6):x+bw+6]

@@ -4023,16 +4023,24 @@ def quest_exit(frame,hsv,goal):
     if not goal.get("currentZone") or profile.get("currentZone")!=goal["currentZone"]:
         return None
     labels=[(x,y,text) for x,y,text in goal.get("goalPoints",[])
-            if classify_label_target(text,profile)=="goal" and not is_interaction_label(text)]
-    if len(labels)!=1:
+            if classify_label_target(text,profile)=="goal" and not is_interaction_label(text)
+            and not (x>0.72*w and y<0.42*h)]
+    if not labels:
         return None
-    x,y,text=labels[0]
     markers=detect_zone_portal_exits_bgr(frame,hsv)
-    if any(math.hypot(x-u,y-v)<=w*.045 for u,v in markers):
-        return x,y,text
-    if 0.14*w<=x<=0.72*w and 0.10*h<=y<=0.76*h and not _is_in_hud_mask(x/float(w),y/float(h)):
-        for bx,by,bw,bh in extract_dark_label_boxes_bgr(frame):
-            if (bx-4)<=x<=(bx+bw+4) and (by-4)<=y<=(by+bh+4) and _has_dark_label_band(frame,bx,by,bw,bh):
+    dark_boxes=None
+    for x,y,text in labels:
+        if any(math.hypot(x-u,y-v)<=w*.055 for u,v in markers):
+            return x,y,text
+        if 0.06*w<=x<=0.76*w and 0.06*h<=y<=0.80*h and not _is_in_hud_mask(x/float(w),y/float(h)):
+            if dark_boxes is None:
+                dark_boxes=extract_dark_label_boxes_bgr(frame)
+            for bx,by,bw,bh in dark_boxes:
+                if (bx-6)<=x<=(bx+bw+6) and (by-6)<=y<=(by+bh+6) and _has_dark_label_band(frame,bx,by,bw,bh):
+                    return x,y,text
+            x0,y0=max(0,int(x-52)),max(0,int(y-12))
+            x1,y1=min(w,int(x+52)),min(h,int(y+12))
+            if x1-x0>=36 and y1-y0>=10 and _has_dark_label_band(frame,x0,y0,x1-x0,y1-y0):
                 return x,y,text
     return None
 
@@ -4782,12 +4790,19 @@ class ReflexVision:
                     h_img,w_img=analysis.hsv.shape[:2]
                     ahead=[]
                     prev_px,prev_py=cx,cy
+                    ri_nav=nav.get("renderInfo") or {}
+                    w_roi=ri_nav.get("wallMaskRoi")
+                    r_off=ri_nav.get("roiRect",(0,0))[:2]
                     for px,py in route[1:]:
+                        if w_roi is not None and not _clear_segment((prev_px,prev_py),(px,py),w_roi,r_off):
+                            break
                         dx,dy=px-cx,py-cy
                         distance=math.hypot(dx,dy)
                         if distance<scale*h_img*.14:
                             prev_px,prev_py=px,py
                             continue
+                        if w_roi is not None and not _clear_segment((cx,cy),(px,py),w_roi,r_off):
+                            break
                         ux,uy=dx/distance,dy/distance
                         max_r=w_img*.44
                         if ux>1e-6:
@@ -4806,8 +4821,6 @@ class ReflexVision:
                                 and safe_move_point(analysis,aim)):
                             ahead.append(aim)
                             prev_px,prev_py=px,py
-                        elif ahead and not _clear_segment((cx,cy),(px,py),analysis.navigation.get("renderInfo",{}).get("wallMaskRoi"),analysis.navigation.get("renderInfo",{}).get("roiRect",(0,0))[:2]) if analysis.navigation.get("renderInfo",{}).get("wallMaskRoi") is not None else False:
-                            break
                         else:
                             prev_px,prev_py=px,py
                         if distance>=scale*w_img*.46:

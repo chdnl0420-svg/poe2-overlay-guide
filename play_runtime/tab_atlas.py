@@ -663,7 +663,10 @@ class TabAtlas:
                     continue
                 if dt_pk.max()>=5.5 and not ((trail>60)&m&(dt_pk>=4.0)).any():
                     donut[m]=1
+        sup7=None
+        ext_void=np.zeros(barrier.shape,bool)
         if donut.any():
+            sup7=_corridor_support(barrier,7)
             if (fog>10).any():
                 d5=cv2.dilate(donut,np.ones((5,5),np.uint8))
                 n_fg,fg_lbl=cv2.connectedComponents((fog>10).astype(np.uint8),connectivity=8)
@@ -674,12 +677,19 @@ class TabAtlas:
                         fog[fm]=0
             fog_keep=cv2.dilate((fog>10).astype(np.uint8),np.ones((5,5),np.uint8))>0
             yy_d,xx_d=np.indices(barrier.shape)
-            allow=((barrier==0)&(trail<=40)&(w_in!=2)&(~fog_keep)&(((xx_d-sx)**2+(yy_d-sy)**2)>9)).astype(np.uint8)
+            allow=((barrier==0)&(trail<=40)&(w_in!=2)&(~fog_keep)&(sup7==0)&(((xx_d-sx)**2+(yy_d-sy)**2)>9)).astype(np.uint8)
             exp=donut.copy()
             k3=np.ones((3,3),np.uint8)
-            for _ in range(11):
+            for _ in range(16):
                 exp=cv2.dilate(exp,k3)&allow
             donut|=exp
+            seal_v=((barrier>0)|(fog>10)).astype(np.uint8)
+            sp9=cv2.copyMakeBorder(seal_v,5,5,5,5,cv2.BORDER_CONSTANT,value=0)
+            kc9=cv2.morphologyEx(sp9,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))[5:-5,5:-5]
+            vs9=cv2.copyMakeBorder(kc9,1,1,1,1,cv2.BORDER_CONSTANT)
+            cv2.floodFill(vs9,None,(0,0),2)
+            ext_void=(vs9[1:-1,1:-1]==2)&(trail<=40)&(fog<=10)
+        excl_mask=((donut>0)|ext_void).astype(np.uint8)
         def build_free(b_mask):
             seal=((b_mask>0)|(fog>10)).astype(np.uint8)
             seal_pad=cv2.copyMakeBorder(seal,9,9,9,9,cv2.BORDER_CONSTANT,value=0)
@@ -687,15 +697,15 @@ class TabAtlas:
             outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
             cv2.floodFill(outside,None,(0,0),2)
             out_inner=outside[1:-1,1:-1]
-            # Suppress unvisited enclosed donut-hole voids (cliffs/forest cores trapped inside corridor loops).
+            # Suppress unvisited enclosed donut-hole voids (cliffs/forest cores trapped inside corridor loops)
+            # and wide open exterior bays (>8 cells open to exterior void).
             if donut.any():
                 out_inner[donut>0]=2
-                seal_c=cv2.copyMakeBorder(seal,6,6,6,6,cv2.BORDER_CONSTANT,value=0)
-                known_c=cv2.morphologyEx(seal_c,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(11,11)))[6:-6,6:-6]
+                seal_c=cv2.copyMakeBorder(seal,5,5,5,5,cv2.BORDER_CONSTANT,value=0)
+                known_c=cv2.morphologyEx(seal_c,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))[5:-5,5:-5]
                 void_seed=cv2.copyMakeBorder(known_c,1,1,1,1,cv2.BORDER_CONSTANT)
                 cv2.floodFill(void_seed,None,(0,0),2)
-                near_donut=cv2.dilate((donut>0).astype(np.uint8),np.ones((9,9),np.uint8))>0
-                out_inner[(void_seed[1:-1,1:-1]==2)&near_donut&(trail<=40)&(fog<=10)]=2
+                out_inner[(void_seed[1:-1,1:-1]==2)&(trail<=40)&(fog<=10)]=2
             pockets=(out_inner==0).astype(np.uint8)
             n_pk,pk_lbl=cv2.connectedComponents(pockets,connectivity=4)
             if n_pk>1:
@@ -797,9 +807,16 @@ class TabAtlas:
                     clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
                     allow_open=not frontier_candidates(reached,trail,clear_g,d_g,fog).any()
                     for base_grid,base_reached,base_barrier in ((free,reached,barrier),(tf,reached_tf,thin_barrier)):
+                        base_unvis_g=_unvisited_continents(base_grid,base_reached,trail,baked,min_area=20,min_unvis=16)
+                        target_g=base_unvis_g|((fog>10)&(base_reached!=2)&(baked==0))
+                        if 0<=gy<target_g.shape[0] and 0<=gx<target_g.shape[1]:
+                            target_g[gy,gx]=True
                         cur_grid,cur_reached=base_grid,base_reached
-                        for hop in range(10):
-                            bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy),allow_open_gap=(allow_open and hop==0),excluded=donut)
+                        for hop in range(22):
+                            rem_g=target_g&(cur_reached!=2)
+                            if not rem_g.any():
+                                break
+                            bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,target_mask=rem_g,allow_open_gap=(allow_open and hop==0),excluded=excl_mask)
                             if bridged is None:
                                 break
                             cur_grid=bridged
@@ -862,7 +879,7 @@ class TabAtlas:
                         (free,reached,barrier,clear),
                         (tf,reached_thin,thin_barrier,thin_clear),
                     ):
-                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=not valid.any(),excluded=donut)
+                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=not valid.any(),excluded=excl_mask)
                         if bridged is not None:
                             if 0<=sy<bridged.shape[0] and 0<=sx<bridged.shape[1]:
                                 bridged[sy,sx]=1
@@ -891,16 +908,21 @@ class TabAtlas:
                 def _apply_continent_bonus(cur_g,joined_mask):
                     _,bridged_lbl=cv2.connectedComponents(((cur_g==1)&(reached!=2)&(baked==0)).astype(np.uint8),connectivity=4)
                     eff_areas=np.zeros_like(bridged_lbl)
+                    fog_chain=np.zeros(bridged_lbl.shape,bool)
                     for bid in (set(np.unique(bridged_lbl[joined_mask]).tolist())-{0}):
                         bm=(bridged_lbl==bid)&joined_mask
                         eff_areas[bm]=int(np.count_nonzero(bm))
+                        if ((bridged_lbl==bid)&(fog>10)).any():
+                            fog_chain|=bm
                     ea=eff_areas[joined_mask]
                     bonus_vals=np.where(
                         ea>=600,
-                        np.minimum(56.0,42.0+(ea-600.0)*0.02),
-                        np.where(ea>=180,np.minimum(40.0,28.0+(ea-180.0)*0.028),18.0),
+                        np.minimum(72.0,46.0+(ea-600.0)*0.02),
+                        np.where(ea>=180,np.minimum(42.0,28.0+(ea-180.0)*0.028),18.0),
                     ).astype(np.float32)
                     continent_bonus[joined_mask]=np.maximum(continent_bonus[joined_mask],bonus_vals)
+                    if fog_chain.any():
+                        continent_bonus[fog_chain&(fog_band|((fog>10)))]+=24.0
                 tf_new_cont=(free==1)&(reached!=2)&(reached_thin==2)&(trail<=40)
                 best_bridge=None
                 for base_grid,base_reached,base_barrier,base_clear in (
@@ -909,16 +931,18 @@ class TabAtlas:
                 ):
                     base_unvis,base_areas=_unvisited_continents(
                         base_grid,base_reached,trail,baked,avoid,
-                        min_area=35,min_unvis=28,return_areas=True,
+                        min_area=20,min_unvis=16,return_areas=True,
                     )
-                    if not base_unvis.any():
+                    unreached_fog=(fog>10)&(base_reached!=2)&(baked==0)&(~avoid)
+                    target_all=base_unvis|unreached_fog
+                    if not target_all.any():
                         continue
                     cur_grid,cur_reached=base_grid,base_reached
-                    for hop in range(10):
-                        rem_unvis=base_unvis&(cur_reached!=2)
+                    for hop in range(22):
+                        rem_unvis=target_all&(cur_reached!=2)
                         if not rem_unvis.any():
                             break
-                        bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=(not valid.any() and hop==0),target_mask=rem_unvis,excluded=donut)
+                        bridged=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=(not valid.any() and hop==0),target_mask=rem_unvis,excluded=excl_mask)
                         if bridged is None:
                             break
                         cur_grid=bridged
@@ -926,12 +950,13 @@ class TabAtlas:
                             cur_grid[sy,sx]=1
                         cur_reached=_flood_reached(cur_grid,start)
                     if cur_grid is not base_grid:
-                        joined=base_unvis&(cur_reached==2)
+                        joined=target_all&(cur_reached==2)
                         joined_cnt=int(np.count_nonzero(joined))
                         min_req=30 if fog_front_cells==0 else 120
                         if joined_cnt>=min_req:
                             cont_front=frontier_candidates(cur_reached,trail,base_clear,d,np.zeros_like(fog),avoid)&joined
-                            valid_bridge=frontier_candidates(cur_reached,trail,base_clear,d,fog,avoid)|cont_front
+                            fog_front_b=((cur_reached==2)&(trail==0)&(d>6)&(~avoid)&(fog_band|(fog>10)))&joined
+                            valid_bridge=frontier_candidates(cur_reached,trail,base_clear,d,fog,avoid)|cont_front|fog_front_b
                             if (valid_bridge&joined).any():
                                 _,b_lbl=cv2.connectedComponents(((cur_grid==1)&(base_reached!=2)&(baked==0)).astype(np.uint8),connectivity=4)
                                 max_chain=max((int(np.count_nonzero((b_lbl==bid)&joined)) for bid in (set(np.unique(b_lbl[joined]).tolist())-{0})),default=0)
@@ -978,7 +1003,7 @@ class TabAtlas:
             if not reachable_valid.any():
                 return
             valid=reachable_valid
-            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18+fog_density*14.0+continent_bonus+heading_bonus-cost*.18
+            score=np.minimum(unseen,17)+np.minimum(clear,5)*1.5+edge*18+fog_density*14.0+continent_bonus+heading_bonus-np.minimum(cost*.18,np.where(continent_bonus>=42.0,32.0,1e6))
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
             for (bx,by),stamp in self.failed_branches:
