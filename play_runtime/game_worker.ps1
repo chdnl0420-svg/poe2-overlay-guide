@@ -717,10 +717,25 @@ public static class AgComputerUseNative
         error = "BAG_COPY_TIMEOUT";
         if (changed == sequence) return null;
         error = "BAG_OWNER_MISMATCH";
-        if (owner != pid) return null;
+        if (owner != 0 && owner != pid) return null;
         error = "BAG_CLIPBOARD_CHANGED";
         var text = Clipboard.GetText();
         if (GetClipboardSequenceNumber() != changed) return null;
+        if (owner == 0)
+        {
+            error = "BAG_COPY_UNCONFIRMED";
+            if (!BagCursor(x, y, hwnd, pid, dir) || !IsGame(hwnd, pid) ||
+                !PressKeys("Ctrl+C", 25, hwnd, pid, dir)) return null;
+            for (var i = 0; i < 25 && changed == GetClipboardSequenceNumber(); i++)
+                Thread.Sleep(12);
+            var secondSequence = GetClipboardSequenceNumber();
+            if (secondSequence == changed) return null;
+            GetWindowThreadProcessId(GetClipboardOwner(), out owner);
+            if (owner != 0 && owner != pid) return null;
+            var confirmed = Clipboard.GetText();
+            if (confirmed != text || GetClipboardSequenceNumber() != secondSequence ||
+                !IsGame(hwnd, pid) || !BagCursor(x, y, hwnd, pid, dir)) return null;
+        }
         if (previous != null)
             Clipboard.SetDataObject(previous, true, 2, 15);
         error = "BAG_CURSOR_CHANGED";

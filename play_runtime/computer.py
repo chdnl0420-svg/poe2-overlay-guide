@@ -12,7 +12,7 @@ from . import inventory
 from .poe2_quest_goal_matcher import find_poe2_log_path, read_latest_zone_from_log
 from .state import log_event, read
 from .guide_control import PANEL_ACTIONS
-from .panels import passive_apply_point, passive_points, passive_tooltip
+from .panels import passive_apply_point, passive_points, passive_tooltip, passive_text
 from .panels import bag_fits, bag_mask, changed_stacks, checkpoint_map, close_point, inventory_change, marsh_camp, personal_tab_selected, same_bag_item, same_gear, stash_title
 
 

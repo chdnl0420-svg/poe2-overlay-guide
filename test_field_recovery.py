@@ -141,3 +141,33 @@ def test_reaim_updates_overlay_before_one_verified_attack(tmp_path,monkeypatch):
     x,y=result["correctedAim"]
     assert 305<x<325 and 180<y<230
     bot.call_worker.assert_called_once_with("click",dict(x=x,y=y))
+
+
+def test_stash_ocr_when_clipboard_verification_fails(tmp_path,monkeypatch):
+    from play_runtime import computer as c
+    import ui_header_detector as ui
+    from unittest.mock import Mock
+    import threading,numpy as np,cv2
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.storage="deposit"
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[322:345,625:645]=150
+    app.gear_reference=frame
+    app.capture=lambda:({"gameHwnd":5},frame)
+    app.ready=lambda:True
+    app.stop.wait=lambda t:False
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory","stash"}))
+    monkeypatch.setattr(c,"stash_title",lambda f:"stash")
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+    path=str(tmp_path/"tooltip.png")
+    cv2.imwrite(path,frame)
+    monkeypatch.setattr(c.bot,"call_worker",Mock(side_effect=[dict(ok=False,error="BAG_OWNER_MISMATCH"),dict(ok=True,path=path)]))
+    monkeypatch.setattr(c,"passive_text",lambda img:[dict(text="주얼")])
+    assert app.local_tab(frame,(0,0))=="창고"
+
+def test_ownerless_copy_requires_two_matching_new_samples():
+    from pathlib import Path
+    code=Path("play_runtime/game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "owner != 0 && owner != pid" in code
+    assert "BAG_COPY_UNCONFIRMED" in code and "confirmed != text" in code
