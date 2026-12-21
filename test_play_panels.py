@@ -1476,9 +1476,16 @@ def test_live_local_passive_end_to_end_camp_zero_points_and_not_found(tmp_path, 
     assert not app.passive_portaled
     worker.assert_called_with("game_panel", {"panel": "passives"})
 
-    # Panel opens -> hover candidate
+    # Panel opens -> search first, then hover candidate
     visible.add("passive")
     clock[0] += 1.0
+    client.tick(source)
+    assert client.passive_searched
+    assert (tmp_path / "passive_open_latest.jpg").is_file()
+    assert any(e.args[1] == "passive_search_typed" for e in computer.log_event.call_args_list)
+    assert app.hover is None
+
+    clock[0] += 0.5
     client.tick(source)
     assert app.hover[:2] == (400, 260)
 
@@ -1525,7 +1532,7 @@ def test_live_local_passive_end_to_end_camp_zero_points_and_not_found(tmp_path, 
     assert app.storage is None
     assert not app.manual and not (tmp_path / "panel_hold.flag").exists()
 
-    # Case: node not found after 2 zoom_outs -> passive_not_found + safe close without panel_hold
+    # Case: node not found after 3 zoom_outs -> passive_not_found + safe close without panel_hold
     visible.clear()
     app.passive_open = False
     points_state["val"] = 1
@@ -1535,10 +1542,162 @@ def test_live_local_passive_end_to_end_camp_zero_points_and_not_found(tmp_path, 
     client.messages.put((None, "패시브 없는노드"))
     client.tick(source)
     visible.add("passive")
-    for _ in range(4):
+    for _ in range(5):
         clock[0] += 1.0
         client.tick(source)
     assert client.passive_zooms == 0
+    assert not client.passive_searched
+    assert (tmp_path / "passive_not_found_latest.jpg").is_file()
     assert app.storage is None
     assert not app.manual and not (tmp_path / "panel_hold.flag").exists()
     assert any(e.args[1] == "passive_not_found" for e in computer.log_event.call_args_list)
+
+
+def test_passive_step_search_requires_open_passive_panel_and_types_query(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+
+    app = computer.GameComputer(tmp_path, threading.Event())
+    frame = np.zeros((576, 960, 3), np.uint8)
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    app.capture = lambda: (shot, frame)
+    app.ready = lambda: True
+    app.stop.wait = lambda _: False
+    app.passive_choice = "동결 축적!"
+    app.storage = "passive"
+    app.origin = "아르듀라 카라반"
+
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda _: "아르듀라 카라반")
+    monkeypatch.setattr(computer, "log_event", Mock())
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda _: True)
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda fn, x, y, **kw: fn("click", {"x": x, "y": y}))
+
+    visible = set()
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState(set(visible)))
+
+    # Rejected when passive panel is closed or header mismatch
+    assert not app.passive_step("search")["ok"]
+    app.passive_open = True
+    assert not app.passive_step("search")["ok"]
+    visible.add("inventory")
+    assert not app.passive_step("search")["ok"]
+    worker.assert_not_called()
+
+    # Accepted when passive_open=True and panels == {"passive"}
+    visible.clear()
+    visible.add("passive")
+    app.hover = (400, 260, 1.0)
+    res = app.passive_step("search")
+    assert res == {"ok": True, "sent": "search"}
+    assert app.hover is None
+    assert [(c.args[0], c.args[1]) for c in worker.call_args_list] == [
+        ("click", {"x": 885, "y": 133}),
+        ("market_text", {"text": "동결 축적"}),
+    ]
+
+    # Rejected when query is shorter than 2 characters after sanitization
+    app.passive_choice = "!"
+    assert not app.passive_step("search")["ok"]
+
+
+def test_local_passive_search_ring_priority_and_zoom_out_failure_preserves_tried(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import panels
+
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    app = client.computer
+    frame = np.zeros((576, 960, 3), np.uint8)
+    # Draw gold connection near (300, 250) and bright search ring around (300, 250)
+    cv2.circle(frame, (340, 250), 10, (40, 150, 210), -1)  # gold in 14..95 donut of (300, 250)
+    cv2.circle(frame, (300, 250), 10, (180, 180, 180), 2)  # bright ring in 5..18 donut
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    source = base64.b64encode(cv2.imencode(".jpg", frame)[1]).decode()
+
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda _: "아르듀라 카라반")
+    monkeypatch.setattr(computer, "log_event", Mock())
+    monkeypatch.setattr(live, "log_event", computer.log_event)
+    monkeypatch.setattr(computer, "close_point", lambda f, x, y: (x, y) == (612, 32))
+
+    app.ready = lambda: True
+    app.capture = lambda: (shot, frame)
+    app.stop.wait = lambda _: False
+    app.passive_choice = "동결 축적"
+    app.storage = "passive"
+    app.passive_open = True
+
+    zoom_ok = {"val": False}
+
+    def fake_worker(action, params):
+        if action == "tree_zoom":
+            return {"ok": zoom_ok["val"]}
+        return {"ok": True}
+
+    worker = Mock(side_effect=fake_worker)
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda _: True)
+    monkeypatch.setattr(computer.bot, "smooth_move_cursor", lambda fn, x, y, **kw: (x, y))
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda fn, x, y, **kw: fn("click", {"x": x, "y": y}))
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState({"passive"}))
+    monkeypatch.setattr(panels, "passive_points", lambda f: 1)
+    monkeypatch.setattr(panels, "passive_tooltip", lambda *a: False)
+
+    fake_tf = SimpleNamespace(
+        method="constellation",
+        tree_to_img=lambda rx, ry: (520.0, 260.0) if abs(rx - (-10954.12)) < 1.0 else (10.0, 10.0),
+    )
+    client.passive_tracker = SimpleNamespace(
+        estimate_transform=lambda f: fake_tf,
+        build_node_response_map=lambda f: np.zeros((576, 960), np.float32),
+    )
+    peaks_state = {"val": np.array([[300.0, 250.0, 10.0]], dtype=np.float64)}
+    monkeypatch.setattr("passive_vision.PassiveVisionTracker.detect_node_peaks", staticmethod(lambda r, max_peaks=60: peaks_state["val"]))
+
+    clock = [100.0]
+    monkeypatch.setattr(live.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(computer.time, "monotonic", lambda: clock[0])
+
+    # Tick 1: initial search runs once and saves passive_open_latest.jpg
+    client.tick(source)
+    assert client.passive_searched
+    assert (tmp_path / "passive_open_latest.jpg").is_file()
+    assert any(e.args[1] == "passive_search_typed" and e.kwargs["ok"] for e in computer.log_event.call_args_list)
+
+    # Tick 2: Priority 0 bright-ring peak (300, 250) chosen before Priority 1 transform (520, 260)
+    clock[0] += 0.5
+    client.tick(source)
+    assert client.passive_tried == [(300, 250)]
+
+    # Tick 3: Priority 1 transform candidate (520, 260) chosen next
+    clock[0] += 0.5
+    client.tick(source)
+    assert client.passive_tried == [(300, 250), (520, 260)]
+
+    # Tick 4: No more candidates -> zoom_out fails (ok=False) -> passive_tried must NOT be cleared!
+    clock[0] += 0.5
+    client.tick(source)
+    assert client.passive_zooms == 1
+    assert client.passive_tried == [(300, 250), (520, 260)]
+
+    # Tick 5: Still no untried candidates -> no duplicate hover; tries zoom_out again with ok=True -> passive_tried cleared!
+    zoom_ok["val"] = True
+    clock[0] += 0.6
+    client.tick(source)
+    assert client.passive_zooms == 2
+    assert client.passive_tried == []
+
+    # Tick 6: Now cleared, can hover (300, 250) again on the new zoom level
+    clock[0] += 0.6
+    client.tick(source)
+    assert client.passive_tried == [(300, 250)]
+    tf_events = [e for e in computer.log_event.call_args_list if e.args[1] == "passive_transform"]
+    assert [(e.kwargs["zoom"], e.kwargs["method"]) for e in tf_events] == [
+        (0, "constellation"),
+        (1, "constellation"),
+        (2, "constellation"),
+    ]

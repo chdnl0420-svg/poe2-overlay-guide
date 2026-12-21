@@ -496,8 +496,25 @@ public static class AgComputerUseNative
 
     public static bool ZoomOut(long hwnd, uint pid, string dir)
     {
-        if (!CanMove(hwnd, pid, dir) || !File.Exists(Path.Combine(dir, "panel_hold.flag"))) return false;
-        SendMouseFlag(0x0800, unchecked((uint)-120));
+        if (!CanMove(hwnd, pid, dir))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (!CanMove(hwnd, pid, dir))
+            {
+                return false;
+            }
+
+            SendMouseFlag(MOUSEEVENTF_WHEEL, unchecked((uint)-120));
+            if (i < 2)
+            {
+                Thread.Sleep(25);
+            }
+        }
+
         return true;
     }
 

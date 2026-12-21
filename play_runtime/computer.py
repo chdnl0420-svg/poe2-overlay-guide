@@ -815,6 +815,8 @@ class GameComputer:
                     return blocked
                 op="passive_apply"
                 x,y=target
+            elif action=="search" and not self.selected and not self.applied:
+                op,x,y="passive_search",885,133
             elif action in ("hover","select","zoom_out") and not self.selected and not self.applied:
                 if type(x)!=int or type(y)!=int or not (120<x<810 and 100<y<450):
                     return blocked
@@ -2027,7 +2029,7 @@ class GameComputer:
         elif action == "filter_click":
             if panels != {"options"}:
                 return {"error":"설정 창을 확인할 수 없습니다."}
-        elif action in ("passive_hover","passive_select","passive_apply","tree_zoom"):
+        elif action in ("passive_hover","passive_select","passive_apply","tree_zoom","passive_search"):
             if panels != {"passive"} or not self.passive_open:
                 return {"error":"안전한 곳에서 연 패시브 트리에서만 사용할 수 있습니다."}
             if action == "passive_select":
@@ -2079,6 +2081,22 @@ class GameComputer:
         elif action == "passive_hover":
             ok = bot.smooth_move_cursor(guarded,*dest) == dest
             self.hover = (x,y,time.monotonic()) if ok else None
+        elif action == "passive_search":
+            self.hover = None
+            query = re.sub(r"[^가-힣A-Za-z0-9 ]+", " ", self.passive_choice or "").strip()[:40]
+            if len(query) < 2:
+                ok = False
+            else:
+                ok = bool(bot.smooth_click(guarded, *dest, native=True).get("ok"))
+                if ok and not self.stop.wait(0.12):
+                    _, fresh = self.capture()
+                    ok = bool(
+                        fresh is not None
+                        and detect_ui_headers(fresh).visible_panels == panels
+                        and guarded("market_text", {"text": query}).get("ok")
+                    )
+                else:
+                    ok = False
         elif action == "ctrl_click":
             ok = bot.smooth_move_cursor(guarded,*dest) == dest and guarded("ctrl_click",{"x":dest[0],"y":dest[1]}).get("ok")
             if ok:

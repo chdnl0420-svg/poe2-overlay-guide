@@ -89,6 +89,8 @@ class Live(threading.Thread):
         self.gold_next=0.
         self.passive_tried = []
         self.passive_zooms = 0
+        self.passive_searched = False
+        self.passive_tf_logged = set()
         self.passive_tracker = None
         self.passive_next = 0.0
         self.passive_verify_deadline = 0.0
@@ -221,6 +223,8 @@ class Live(threading.Thread):
         from ui_header_detector import detect_ui_headers
         panels = detect_ui_headers(frame).visible_panels
         if not app.passive_open or "passive" not in panels:
+            self.passive_searched = False
+            self.passive_tf_logged.clear()
             app.passive_step("open")
             self.passive_next = now + 0.8
             return
@@ -243,6 +247,8 @@ class Live(threading.Thread):
                 self.events.put(("notice", "패시브 배분 및 적용 확인 완료"))
                 self.passive_tried.clear()
                 self.passive_zooms = 0
+                self.passive_searched = False
+                self.passive_tf_logged.clear()
                 self.passive_verify_deadline = 0.0
             self.passive_next = now + 0.6
             return
@@ -258,8 +264,20 @@ class Live(threading.Thread):
                 self.events.put(("notice", "사용 가능한 패시브 포인트가 없어 트리를 닫습니다."))
                 self.passive_tried.clear()
                 self.passive_zooms = 0
+                self.passive_searched = False
+                self.passive_tf_logged.clear()
                 app.passive_step("close")
                 self.passive_next = now + 0.6
+                return
+            if not self.passive_searched:
+                try:
+                    cv2.imwrite(str(self.root / "passive_open_latest.jpg"), frame)
+                except Exception:
+                    pass
+                self.passive_searched = True
+                sr = app.passive_step("search")
+                log_event("session", "passive_search_typed", query=app.passive_choice, ok=bool(sr.get("ok")))
+                self.passive_next = now + 0.45
                 return
             if app.hover:
                 hx, hy, _ = app.hover
@@ -269,8 +287,6 @@ class Live(threading.Thread):
                     return
             def _not_tried(cx, cy):
                 return all(math.hypot(cx - tx, cy - ty) > 12.0 for tx, ty in self.passive_tried)
-            b, g, r = cv2.split(frame)
-            gold = ((b < 140) & (g > 115) & (r > 165) & ((r.astype(np.int16) - b.astype(np.int16)) > 55)).astype(np.uint8)
             if self.passive_tracker is None:
                 try:
                     from passive_vision import PassiveVisionTracker
@@ -278,18 +294,61 @@ class Live(threading.Thread):
                     self.passive_tracker = PassiveVisionTracker(resolve_full_tree_json_path().parent)
                 except Exception:
                     self.passive_tracker = False
-            candidates = []
+            b, g, r = cv2.split(frame)
+            gold = ((b < 140) & (g > 115) & (r > 165) & ((r.astype(np.int16) - b.astype(np.int16)) > 55)).astype(np.uint8)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            bright = (gray > 115).astype(np.uint8)
             resp = None
+            peaks = ()
+            try:
+                from passive_vision import PassiveVisionTracker
+                if self.passive_tracker and hasattr(self.passive_tracker, "build_node_response_map"):
+                    resp = self.passive_tracker.build_node_response_map(frame)
+                else:
+                    resp = PassiveVisionTracker.build_node_response_map(frame)
+                peaks = PassiveVisionTracker.detect_node_peaks(resp, max_peaks=60)
+            except Exception:
+                peaks = ()
+            h, w = frame.shape[:2]
+            peak_scored = []
+            for px_f, py_f, _ in peaks:
+                cx, cy = int(round(px_f)), int(round(py_f))
+                if not (121 <= cx <= 809 and 101 <= cy <= 449):
+                    continue
+                if not _not_tried(cx, cy):
+                    continue
+                y0, y1 = max(0, cy - 95), min(h, cy + 96)
+                x0, x1 = max(0, cx - 95), min(w, cx + 96)
+                yy, xx = np.ogrid[y0:y1, x0:x1]
+                d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+                sub_gold = gold[y0:y1, x0:x1]
+                sub_bright = bright[y0:y1, x0:x1]
+                near_gold = int(sub_gold[(d2 >= 14**2) & (d2 <= 95**2)].sum())
+                if near_gold <= 0:
+                    continue
+                inner_gold = int(sub_gold[d2 <= 7**2].sum())
+                ring_bright = int(sub_bright[(d2 >= 5**2) & (d2 <= 18**2)].sum())
+                peak_scored.append((inner_gold >= 14, -ring_bright, -near_gold, ring_bright, cx, cy))
+            peak_scored.sort(key=lambda item: (item[0], item[1], item[2]))
+            priority0 = []
+            for _, _, _, ring_bright, cx, cy in peak_scored:
+                if ring_bright >= 12 and all(math.hypot(cx - ox, cy - oy) > 12.0 for ox, oy in priority0):
+                    priority0.append((cx, cy))
+            candidates = list(priority0)
             if self.passive_tracker:
                 try:
                     tf = self.passive_tracker.estimate_transform(frame)
                 except Exception:
                     tf = None
+                if self.passive_zooms not in self.passive_tf_logged:
+                    self.passive_tf_logged.add(self.passive_zooms)
+                    log_event(
+                        "session",
+                        "passive_transform",
+                        zoom=self.passive_zooms,
+                        method=getattr(tf, "method", None) if tf else None,
+                    )
                 if tf is not None:
-                    try:
-                        resp = self.passive_tracker.build_node_response_map(frame)
-                    except Exception:
-                        resp = None
                     try:
                         from poe2_full_tree import load_full_passive_tree
                         from .poe2_quest_goal_matcher import normalize_ko_text
@@ -319,8 +378,8 @@ class Live(threading.Thread):
                                     cy = max(101, min(449, y0s + int(py_rel)))
                             if not _not_tried(cx, cy):
                                 continue
-                            y0, y1 = max(0, cy - 95), min(576, cy + 96)
-                            x0, x1 = max(0, cx - 95), min(960, cx + 96)
+                            y0, y1 = max(0, cy - 95), min(h, cy + 96)
+                            x0, x1 = max(0, cx - 95), min(w, cx + 96)
                             yy, xx = np.ogrid[y0:y1, x0:x1]
                             d2 = (xx - cx) ** 2 + (yy - cy) ** 2
                             sub_gold = gold[y0:y1, x0:x1]
@@ -333,45 +392,33 @@ class Live(threading.Thread):
                                 candidates.append((cx, cy))
                     except Exception:
                         pass
-            try:
-                from passive_vision import PassiveVisionTracker
-                if resp is None:
-                    resp = PassiveVisionTracker.build_node_response_map(frame)
-                peaks = PassiveVisionTracker.detect_node_peaks(resp, max_peaks=45)
-                for px_f, py_f, _ in peaks:
-                    cx, cy = int(round(px_f)), int(round(py_f))
-                    if not (121 <= cx <= 809 and 101 <= cy <= 449):
-                        continue
-                    if not _not_tried(cx, cy) or any(math.hypot(cx - ox, cy - oy) <= 12.0 for ox, oy in candidates):
-                        continue
-                    y0, y1 = max(0, cy - 90), min(576, cy + 91)
-                    x0, x1 = max(0, cx - 90), min(960, cx + 91)
-                    yy, xx = np.ogrid[y0:y1, x0:x1]
-                    d2 = (xx - cx) ** 2 + (yy - cy) ** 2
-                    sub_gold = gold[y0:y1, x0:x1]
-                    near_gold = int(sub_gold[d2 <= 90**2].sum())
-                    inner_gold = int(sub_gold[d2 <= 8**2].sum())
-                    if near_gold > 0 and inner_gold < 10:
-                        candidates.append((cx, cy))
-            except Exception:
-                pass
-            if candidates and len(self.passive_tried) < 14:
+            for _, _, _, ring_bright, cx, cy in peak_scored:
+                if ring_bright < 12 and all(math.hypot(cx - ox, cy - oy) > 12.0 for ox, oy in candidates):
+                    candidates.append((cx, cy))
+            if candidates and len(self.passive_tried) < 16:
                 cx, cy = candidates[0]
                 self.passive_tried.append((cx, cy))
                 app.passive_step("hover", int(cx), int(cy))
                 self.passive_next = now + 0.30
                 return
-            if self.passive_zooms < 2:
+            if self.passive_zooms < 3:
                 self.passive_zooms += 1
-                self.passive_tried.clear()
-                app.passive_step("zoom_out", 480, 280)
-                self.passive_next = now + 0.6
+                zr = app.passive_step("zoom_out", 480, 280)
+                if zr.get("ok"):
+                    self.passive_tried.clear()
+                self.passive_next = now + 0.55
                 return
+            try:
+                cv2.imwrite(str(self.root / "passive_not_found_latest.jpg"), frame)
+            except Exception:
+                pass
             log_event("session", "passive_not_found", node=app.passive_choice)
             self.events.put(("notice", f"패시브 ‘{app.passive_choice}’ 노드를 화면에서 확정하지 못해 보류하고 사냥을 재개합니다."))
             app.passive_step("close")
+            self.passive_searched = False
             self.passive_tried.clear()
             self.passive_zooms = 0
+            self.passive_tf_logged.clear()
             self.passive_next = now + 0.6
             return
 
@@ -473,11 +520,15 @@ class Live(threading.Thread):
                     app.passive_choice = None
                     self.passive_tried.clear()
                     self.passive_zooms = 0
+                    self.passive_searched = False
+                    self.passive_tf_logged.clear()
                     self.events.put(("notice", "패시브 배분 요청을 취소했습니다."))
                 else:
                     app.passive_choice = choice
                     self.passive_tried.clear()
                     self.passive_zooms = 0
+                    self.passive_searched = False
+                    self.passive_tf_logged.clear()
                     self.passive_next = 0.0
                     self.passive_verify_deadline = 0.0
                     self.events.put(("notice", f"패시브 ‘{choice}’ 로컬 배분 예약 · 안전 지점에서 확인 후 적용합니다."))
