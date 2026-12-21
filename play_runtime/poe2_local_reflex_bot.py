@@ -3198,6 +3198,17 @@ def _aim_for_target(boxes, zones):
     return None, None
 
 
+def reacquire_bar(box,hits,shift):
+    if box.get("kind")!="hp_bar" or not box.get("barPixels") or "bossTitle" in box:
+        return None
+    expected=box["aimX"]+shift[0],box["aimY"]+shift[1]
+    nearby=[b for b in hits if b.get("kind")=="hp_bar" and
+            math.dist(expected,(b["aimX"],b["aimY"]))<=max(24,min(48,box["w"]))]
+    if len(nearby)==1 and abs((nearby[0].get("barPixels") or 0)-box["barPixels"])<=3 and nearby[0].get("barPixels"):
+        return nearby[0]
+    return None
+
+
 def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
     if box["kind"] == "hp_bar":
@@ -3409,7 +3420,10 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
     attack = action == "rmb" or valid_key(action)
     tool = "auto_attack" if attack else "auto_move"
 
+    correction=None
+
     def guarded_worker(event, params):
+        nonlocal correction
         if STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
             return {"ok": False, "error": "INPUT_CANCELLED"}
         if event in ("mouse_move", "mouse_curve", "status"):
@@ -3459,6 +3473,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 if pack and _pack_exit_score(pack,(w*.5,h*.47),retreat_landing(aim,w,h),h)<=.08:
                     return {"ok":False,"error":"UNSAFE_RETREAT"}
             if not _current_target_present(img, frame, hsv, zones, box, aim):
+                if correction is None and box.get("kind")=="hp_bar" and time.time()-ts<.65:
+                    hits=detect_monsters_with_boxes_bgr(frame,zones.waypoint_mask,hsv=hsv)[1]
+                    shift=estimate_background_shift_vec(img,frame)[:2]
+                    moved=reacquire_bar(box,hits,shift)
+                    if moved:
+                        correction=moved,frame,check,zones
                 return {"ok": False, "error": "TARGET_LOST"}
         else:
             h, w = frame.shape[:2]
@@ -3516,7 +3536,35 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
     native = (read_json_safe(STREAM_STATUS_FILE) or {}).get("supervisorMode") == "local"
     if attack or skill_key:
         hold = 550 if skill_key and skills.role(skill_key) == "channel" else 0
-        return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold, native=native)
+        def fire():
+            return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold, native=native)
+        reply=fire()
+        if correction is None or reply.get("error")!="TARGET_LOST":
+            return reply
+        moved,fresh,check,zones=correction
+        new_aim=sample_aim_point_in_box(moved)
+        if zones.forbidden[new_aim[1],new_aim[0]] or img_to_screen_xy(*new_aim,check)!=img_to_screen_xy(*new_aim,shot):
+            return reply
+        payload=read_json_safe(DEBUG_BOXES_FILE) or {}
+        old=img_box_to_screen_box(box,shot)
+        if payload.get("ts")!=ts or old not in payload.get("boxes",[]) or payload.get("mode")!="COMBAT":
+            return reply
+        img=fresh
+        box=dict(box,**moved)
+        aim=new_aim
+        x,y=aim
+        sx,sy=img_to_screen_xy(x,y,shot)
+        payload["boxes"][payload["boxes"].index(old)]=img_box_to_screen_box(box,shot)
+        payload["activeAim"]=dict(x=sx,y=sy,kind="hp_bar")
+        if not write_json_safe(DEBUG_BOXES_FILE,payload):
+            return reply
+        result=fire()
+        log_event("agent","aim_rechecked",point=aim,ok=bool(result.get("ok")),error=result.get("error"))
+        if result.get("ok"):
+            result["correctedAim"]=aim
+            result["correctedBox"]=box
+            result["correctedFrame"]=fresh
+        return result
     if action == "Space":
         result = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native)
         if isinstance(result, dict):
@@ -4682,6 +4730,10 @@ def main(*, manual_navigation=False) -> None:
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
             reply = send_frame_input(shot, img, point, action, box, now, goal, quest, perception, skills, skill_key,volley)
+            if reply.get("correctedAim"):
+                point=reply["correctedAim"]
+                box=reply["correctedBox"]
+                img=reply["correctedFrame"]
             if nav.get("questExit") and action=="move":
                 log_event("audit","exit_attempt",zone=zone,label=nav["questExit"][2],
                           accepted=bool(reply.get("ok")),reason=reply.get("error"))
@@ -4730,7 +4782,7 @@ def main(*, manual_navigation=False) -> None:
                     cx, cy = nav["originImg"]
                     vision.record_block(now, _nearest_explore_dir_idx(point[0]-cx, point[1]-cy))
                     next_move = time.time() + tuning["move_interval_min"]
-                if stats["lastAction"]=="TARGET_LOST" and box:
+                if stats["lastAction"]=="TARGET_LOST" and box and box.get("kind")!="hp_bar":
                     vision.tracker.discard(box["trackId"])
                 if danger or stats["lastAction"] in ("TARGET_LOST", "PATTERN_CHANGED"):
                     last_nav = 0.0

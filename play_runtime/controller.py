@@ -450,6 +450,7 @@ class Session(threading.Thread):
         self.resume_file = ROOT / "resume_play.flag"
         self.keep_resume = False
         self.events = events
+        self.cancelled = threading.Event()
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
         self._stale_panel_hold = (bool(self.live.computer.manual) and read(ROOT/"boot_order.json").get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending"))
@@ -478,9 +479,10 @@ class Session(threading.Thread):
         return restart
 
     def stop(self, *, closing=False, reason="stop_request"):
-        if not self.stop_event.is_set():
+        if not self.cancelled.is_set() or not closing:
             self.exit_reason="app_close" if closing else reason
-            self.keep_resume = closing and not any(flag.exists() for flag in self.flags)
+            self.keep_resume = closing
+        self.cancelled.set()
         self.stop_event.set()
         if not closing:
             self.keep_resume = False
@@ -506,7 +508,10 @@ class Session(threading.Thread):
                 break
             if read(bot.WORKER_FILE).get("pid") == self.worker.pid:
                 info = bot.call_worker("status")
-                return info.get("pid") == self.worker.pid and not info.get("emergencyStopped")
+                if info.get("emergencyStopped"):
+                    self.stop(reason="emergency_stop")
+                    return False
+                return info.get("pid") == self.worker.pid
         return False
 
     def close_children(self):
@@ -523,17 +528,51 @@ class Session(threading.Thread):
 
     def watch_escape(self):
         import ctypes
-        while not self.stop_event.wait(.025):
+        while not self.cancelled.wait(.025):
             if ctypes.windll.user32.GetAsyncKeyState(0x1B)&0x8000:
                 self.stop(reason="escape")
                 log_event("session","escape_stop")
                 return
 
     def run(self):
+        self.resume_file.parent.mkdir(parents=True,exist_ok=True)
+        self.resume_file.touch()
         threading.Thread(target=self.watch_escape,daemon=True).start()
+        failures=0
         try:
-            self._run_session()
+            while not self.cancelled.is_set():
+                started=time.monotonic()
+                try:
+                    self._run_session()
+                except Exception:
+                    import traceback
+                    self.exit_reason="session_exception"
+                    log_event("session","session_exception",trace=traceback.format_exc(limit=12))
+                self.stop_event.set()
+                if self.cancelled.is_set():
+                    break
+                while self.live.is_alive() and not self.cancelled.is_set():
+                    self.live.join(.2)
+                failures=1 if time.monotonic()-started>120 else failures+1
+                delay=min(30,2**min(5,failures-1))
+                reason=self.exit_reason or self.live.connection_issue or "session_interrupted"
+                log_event("session","recovery_wait",reason=reason,delay=delay,attempt=failures)
+                self.notice(f"자동 진행 연결이 끊겨 {delay}초 뒤 복구합니다. 정지 또는 Esc로 취소할 수 있습니다.")
+                if self.cancelled.wait(delay):
+                    break
+                level=self.live.computer.level
+                self.stop_event=threading.Event()
+                self.live=Live(ROOT,self.stop_event,self.events)
+                self.live.computer.level=level
+                self.resuming=True
+                self._stale_panel_hold=False
+                self.worker=None
+                self.exit_reason=None
+                self.last_fault=None
+                self.farm.last_tick=None
+                self.farm._empty_since=None
         finally:
+            self.cancelled.set()
             self.stop_event.set()
             if not self.keep_resume:
                 self.resume_file.unlink(missing_ok=True)
@@ -554,7 +593,10 @@ class Session(threading.Thread):
         if not target and self.resuming:
             self.notice("게임 창을 기다립니다. 정지 또는 Esc를 누르면 자동 재개를 취소합니다.")
             while not target:
-                if self.stop_event.wait(.1) or ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                if self.stop_event.wait(.1):
+                    return
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    self.stop(reason="escape")
                     return
                 target = game_target()
         if not target:
@@ -572,7 +614,6 @@ class Session(threading.Thread):
             if self.stop_event.is_set():
                 return
             self.live.start()
-            self.resume_file.touch()
             failures = 0
             while not self.stop_event.is_set():
                 started = time.monotonic()
@@ -583,7 +624,7 @@ class Session(threading.Thread):
                     self.close_children()
                 failures = 1 if time.monotonic()-started > 120 else failures+1
                 if failures > 3:
-                    self.notice("모듈 오류가 반복되어 안전하게 정지했습니다.")
+                    self.exit_reason="repeated_module_fault"
                     break
                 self.stop_event.wait(2 ** (failures-1))
         except Exception as exc:
@@ -602,7 +643,8 @@ class Session(threading.Thread):
                 except subprocess.TimeoutExpired:
                     self.worker.terminate()
             bot.write_json_safe(bot.STREAM_STATUS_FILE, {"running": False, "lastFault": self.last_fault})
-            self.notice("자동 진행을 종료했습니다.")
+            if self.cancelled.is_set():
+                self.notice("자동 진행을 종료했습니다.")
 
     def cycle(self, hwnd, pid):
         for f in self.flags:
@@ -628,15 +670,15 @@ class Session(threading.Thread):
                 return False
             status = bot.call_worker("status", timeout=.85)
             if status.get("emergencyStopped"):
-                self.exit_reason="emergency_stop"
-                self.keep_resume = False
-                self.resume_file.unlink(missing_ok=True)
+                self.stop(reason="emergency_stop")
                 log_event("session", "emergency_stop")
                 return False
             if self.stop_event.is_set():
                 return False
             if flag:=next((f for f in self.flags if f.exists()),None):
                 self.exit_reason=flag.name
+                if flag.read_text(encoding="utf8",errors="ignore").strip()=="EMERGENCY_STOPPED":
+                    self.stop(reason="emergency_stop")
                 log_event("session","stop_signal",flag=flag.name,agent=agent.pid)
                 return False
             if not status.get("ok"):

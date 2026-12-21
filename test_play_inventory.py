@@ -19,17 +19,17 @@ def item(kind="희귀",slot="장화",name="평범한 장화",mods="기절 한계
     return f"아이템 종류: {slot}\n희귀도: {kind}\n{name}\n--------\n아이템 레벨: 34\n--------\n{mods}"
 
 
-def test_sale_is_optional_only_for_identified_low_value_equipment():
+def test_sale_excludes_protected_and_unidentified_gear():
     from play_runtime.inventory import classify
     assert classify(item()).action=="review"
     assert classify(item(slot="창",mods="힘 +10")).action=="review"
     for raw in (item(kind="고유"),item(slot="화폐"),item(slot="스킬 젬"),
                 item(name="여우 그림자"),item(name="유황 창"),item(name="과부우박"),
-                item(slot="화살통"),item(slot="활"),item(slot="목걸이"),item(slot="반지"),
+                item(slot="주얼"),item(slot="Jewels"),
                 item(slot="플라스크"),item(slot="부적"),item(mods="미확인"),item(mods="미식별"),
-                item(mods="이동 속도 25% 증가"), item(mods="정신력 +30"),item(mods="소켓: S"),
-                item(mods="최대 생명력 +70\n냉기 저항 +27%\n채집 희귀도 +14%"),
-                item(mods="품질: +15%"),item(mods="타락"),item(mods="모든 투사체 스킬 레벨 +2"),
+                item(kind="일반",slot="주얼"),item(kind="마법",slot="주얼"),
+                item(slot="심연 주얼"),
+                item(kind="고유"),
                 item(slot="지도"),item(slot="미지원"),item(kind="Unknown")):
         assert classify(raw).action=="stash",raw
     for raw in ("", "상점 열기", item(slot="퀘스트 아이템")):
@@ -995,14 +995,14 @@ def test_stash_all_does_not_stop_after_first_free_space(tmp_path):
     assert app.stash_done(~np.ones_like(cells))
 
 
-def test_vendor_reviews_only_bag_flasks_and_unprotected_equipment():
+def test_vendor_ignores_scores_and_keeps_protected_items():
     from play_runtime.inventory import classify
     for name in ("마나 플라스크","생명력 플라스크"):
         assert classify(item(kind="마법",slot="플라스크",name=name,mods="회복량 51% 증가")).action=="review"
     assert classify(item(kind="고유",slot="플라스크",name="고유 플라스크")).action=="stash"
     assert classify(item(kind="일반",slot="양손 검",name="원호 칼날",mods="")).action=="review"
-    assert classify(item(slot="마법봉",name="진노의 노래",mods="주문 피해 36% 증가\n시전 속도 16% 증가")).action=="stash"
-    assert classify(item(slot="장갑",mods="공격 시 냉기 피해 10~17 추가\n힘 +17")).action=="stash"
+    assert classify(item(slot="마법봉",name="진노의 노래",mods="주문 피해 36% 증가\n시전 속도 16% 증가")).action=="review"
+    assert classify(item(slot="장갑",mods="공격 시 냉기 피해 10~17 추가\n힘 +17")).action=="review"
     assert classify(item(slot="장갑",name="승리자의 얼굴")).action=="stash"
     assert classify(item(slot="화폐",name="감정 주문서")).action=="stash"
 

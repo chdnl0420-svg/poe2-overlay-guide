@@ -564,14 +564,14 @@ def test_resume_once_on_app_launch_and_cancel_on_stop(tmp_path, monkeypatch):
     tab.close()
 
 
-def test_app_exit_keeps_resume_but_emergency_and_fault_clear_it(tmp_path, monkeypatch):
+def test_app_exit_keeps_resume_but_manual_and_emergency_clear_it(tmp_path, monkeypatch):
     import queue
     from play_runtime import controller as c
     from play_runtime import state
     monkeypatch.setattr(state, "ROOT", tmp_path)
     monkeypatch.setattr(c, "ROOT", tmp_path)
     monkeypatch.setattr(c.bot, "STOP_FLAG", tmp_path / "stop")
-    for reason in ("app_exit", "manual", "emergency", "fault"):
+    for reason in ("app_exit", "manual", "emergency"):
         s = c.Session(queue.Queue())
         s.flags = (tmp_path / "stop",)
         s.flags[0].unlink(missing_ok=True)
@@ -584,10 +584,8 @@ def test_app_exit_keeps_resume_but_emergency_and_fault_clear_it(tmp_path, monkey
                 s.stop()
                 s.stop(closing=True)
             elif reason == "emergency":
-                s.flags[0].touch()
+                s.stop(reason="emergency_stop")
                 s.stop(closing=True)
-            else:
-                s.stop_event.set()
         monkeypatch.setattr(s, "_run_session", simulate)
         s.run()
         assert flag.exists() == (reason == "app_exit")

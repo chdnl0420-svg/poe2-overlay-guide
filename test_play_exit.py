@@ -87,3 +87,39 @@ def test_supervisor_replaces_crashed_child_then_honors_stop(tmp_path,monkeypatch
     assert session.exit_reason=="stop_request" and not session.keep_resume
     assert all(p.wait.called for p in children)
     assert not state.read(bot.TOOLS_STATE_FILE)["auto_move"]
+
+
+@pytest.mark.parametrize("reason",["worker_exit","module_fault","game_exit","local_error","controller_exception"])
+def test_recover_until_user_cancels(tmp_path,monkeypatch,reason):
+    isolate(tmp_path,monkeypatch)
+    s=c.Session(queue.Queue())
+    monkeypatch.setattr(s,"watch_escape",lambda:None)
+    attempts=[]
+    def cycle():
+        attempts.append(s.live)
+        assert not s.stop_event.is_set()
+        if len(attempts)==1:
+            s.exit_reason=reason
+            s.stop_event.set()
+            return
+        assert s.resuming
+        s.stop()
+    monkeypatch.setattr(s,"_run_session",cycle)
+    s.run()
+    assert len(attempts)==2 and attempts[0] is not attempts[1]
+    assert not s.resume_file.exists()
+
+
+def test_stop_during_backoff(tmp_path,monkeypatch):
+    isolate(tmp_path,monkeypatch)
+    s=c.Session(queue.Queue())
+    monkeypatch.setattr(s,"watch_escape",lambda:None)
+    s._run_session=Mock(side_effect=s.stop_event.set)
+    def cancel(seconds):
+        assert seconds>0 and s.resume_file.exists()
+        s.stop(reason="escape")
+        return True
+    monkeypatch.setattr(s.cancelled,"wait",cancel)
+    s.run()
+    s._run_session.assert_called_once()
+    assert not s.resume_file.exists()

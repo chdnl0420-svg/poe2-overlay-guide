@@ -35,6 +35,8 @@ class Decisions:
 
 def category(hint,text):
     name=re.sub(r"\s+","",text)
+    if re.fullmatch(r"(?:[가-힣]+)?(?:주얼|쥬얼|에메랄드|사파이어|루비|다이아몬드)|(?:[a-z]+)*(?:jewel|emerald|sapphire|ruby|diamond)",name,re.I):
+        return "jewel"
     if not name or hint.startswith("파랑") or re.search(r"플라스[크그]|플래스크|flask|거점|체크포인트|포털|전이문|보관함|상인|야영지|은신처|골드|퀘스트목표",name,re.I):
         return None
     if "미가공" in name or "스킬젬" in name:
@@ -152,7 +154,13 @@ class Live(threading.Thread):
         if self.reader is None:
             from .poe2_quest_goal_matcher import PersistentWinRtOcr
             self.reader=PersistentWinRtOcr("ko")
-        for key,(x,y,w,h) in list(app.cards.items()):
+        cards=list(app.cards.items())
+        if self.gold_target:
+            def priority(card):
+                x,y,w,h=card[1]
+                return not label_hint(app.image[y+2:y+h-2,x+2:x+w-2]).startswith("노랑")
+            cards.sort(key=priority)
+        for key,(x,y,w,h) in cards:
             patch=app.image[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
             hint=label_hint(app.image[y+2:y+h-2,x+2:x+w-2])
             rows=self.reader.recognize_bgr(patch,upscale=4)
@@ -161,8 +169,6 @@ class Live(threading.Thread):
                 inspect_drop(app,self.reader,(x,y,w,h))
                 app.skip(time.monotonic())
                 return
-            if hint.startswith("파랑"):
-                continue
             kind=category(hint," ".join(row["text"] for row in rows))
             if kind and not self.stop.is_set() and app.ready():
                 app.pick(key,kind,time.monotonic())
@@ -263,6 +269,15 @@ class Live(threading.Thread):
             app.manual=True
             return
         if app.manual:
+            if time.monotonic()>=self.order_next and app.field_bag_hold():
+                self.order_next=time.monotonic()+2
+                if app.gear_reference is None and (self.root/"verified_bag.png").is_file():
+                    import cv2
+                    app.gear_reference=cv2.imread(str(self.root/"verified_bag.png"))
+                if app.gear_reference is not None and app.finish_bag_review(True).get("ok"):
+                    app.check_bag_after=time.monotonic()+15
+                    app.cleanup_checked=False
+                    self.events.put(("notice","장착품 재확인 완료 · 가방을 닫고 진행을 재개합니다."))
             return
         if message:
             _,value=message

@@ -31,6 +31,15 @@ def same_gear(before, after):
     if before is None or after is None or before.shape != after.shape or before.shape[:2] != (576,960):
         return False
     diff = cv2.absdiff(before[75:309,649:921],after[75:309,649:921])
+    if cv2.boxFilter(diff,cv2.CV_32F,(14,14)).max() < 15:
+        return True
+    for x,channel in ((718,2),(851,0)):
+        area=np.s_[269:306,x-9:x+9]
+        fluid=np.zeros((37,18),bool)
+        for frame in (before,after):
+            bottle=frame[area].astype(np.int16)
+            fluid|=(bottle[:,:,channel]>55)&(bottle[:,:,channel]>bottle[:,:,1]+30)
+        diff[194:231,x-658:x-640][fluid]=0
     return cv2.boxFilter(diff,cv2.CV_32F,(14,14)).max() < 15
 
 

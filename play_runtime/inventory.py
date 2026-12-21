@@ -1,15 +1,12 @@
 import re
 from dataclasses import dataclass
-from functools import lru_cache
 
 import cv2
 import numpy as np
 
 from clipboard_eval import ItemClipboardEvaluator
-from data_loader import DEFAULT_ITEM_EVAL_RULES, DATA_DIR
 from .panels import close_point, passive_text
 from .poe2_quest_goal_matcher import normalize_ko_text, _label_features
-from .state import read
 
 
 @dataclass(frozen=True)
@@ -20,37 +17,27 @@ class BagItem:
     grade: str
 
 
-@lru_cache(maxsize=1)
-def evaluator():
-    return ItemClipboardEvaluator(read(DATA_DIR/"item_eval_rules.json") or DEFAULT_ITEM_EVAL_RULES)
-
-
 def classify(text,level=1):
-    if not isinstance(text,str) or not ItemClipboardEvaluator.is_poe_item_text(text):
+    parser=ItemClipboardEvaluator
+    if not isinstance(text,str) or not parser.is_poe_item_text(text):
         return BagItem("leave","","","")
-    ev=evaluator().evaluate(text,current_level=level)
-    item=ev.name
+    header=text.split("--------",1)[0]
+    kinds=parser.ITEM_CLASS_RE.findall(header)
+    rarity=parser.RARITY_RE.findall(header)
+    if len(kinds)!=1 or len(rarity)!=1:
+        return BagItem("leave","","","")
+    kind=kinds[0].strip()
+    grade=rarity[0].strip().lower()
+    name=" / ".join(line.strip() for line in header.splitlines() if line.strip() and ":" not in line)
     if re.search(r"퀘스트|임무 아이템|quest",text,re.I):
-        return BagItem("leave",item,ev.item_class,ev.grade)
-    protect=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|미확인|미식별|식별되지|미감정|unidentified|품질|소켓|타락|복제|고정된 속성|quality|sockets?|corrupted|mirrored|fractured"
-    mods=r"정신력|이동 속도|스킬 레벨|희귀도|추가.*투사체|모든 원소 저항|카오스 저항|spirit|movement speed|level of|rarity of items|additional projectile|chaos resistance"
-    ordinary=re.fullmatch(r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)",ev.item_class,re.I)
-    name_ok=item and item!=ev.item_class
-    rarity=ev.rarity.lower()
-    flask=re.fullmatch(r"(?:생명력 |마나 )?플라스크|(?:life |mana )?flasks?",ev.item_class,re.I)
-    if name_ok and ev.item_level and (ordinary or flask) and rarity in ("일반","마법","normal","magic") and not re.search(protect,text,re.I):
-        return BagItem("review",item,ev.item_class,ev.grade)
-    rare=rarity in ("희귀","rare")
-    if rare and re.search(r"공격 시 .+ 피해 .+ 추가|시전 속도|공격 속도|치명타|cast speed|attack speed|to attacks|critical",text,re.I):
-        return BagItem("stash",item,ev.item_class,ev.grade)
-    low=ev.grade=="C" or ev.slot_key=="unknown"
-    if (ordinary and name_ok and ev.item_level and ev.item_level<60 and low
-            and ev.rarity.lower() in ("일반","마법","희귀","normal","magic","rare")
-            and not re.search(protect,text,re.I) and not re.search(mods,text.split("--------",1)[1],re.I)
-            and (not rare or len(text.split("--------"))>=3 and re.search(r"\d",text.rsplit("--------",1)[-1]))
-            and not (re.search(r"생명력|life",text,re.I) and re.search(r"저항|resistance",text,re.I))):
-        return BagItem("review",item,ev.item_class,ev.grade)
-    return BagItem("stash",item,ev.item_class,ev.grade)
+        return BagItem("leave",name,kind,grade)
+    protected=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|검은 심장|구울의 유지|주얼|쥬얼|jewels?\b|미확인|미식별|식별되지|미감정|unidentified"
+    equipment=r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|활|화살통|반지|목걸이|허리띠|버클러|집중구|셉터|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)|bows?|quivers?|rings?|amulets?|belts?|bucklers?|foci|sceptres?"
+    ordinary=grade in ("일반","마법","normal","magic")
+    flask=ordinary and re.fullmatch(r"(?:생명력 |마나 )?플라스크|(?:life |mana )?flasks?",kind,re.I)
+    sell=(name and parser.ILVL_RE.search(text) and not re.search(protected,text,re.I)
+          and (flask or (ordinary or grade in ("희귀","rare")) and re.fullmatch(equipment,kind,re.I)))
+    return BagItem("review" if sell else "stash",name,kind,grade)
 
 
 def vendor_close(frame):
@@ -75,13 +62,15 @@ SPECIAL_TABS={"currencytab":"화폐","skilltab":"스킬","maptab":"지도","deli
 
 
 def tab_kind(kind):
+    if re.search("주얼|쥬얼|jewel",kind,re.I):
+        return "창고"
     for label,pattern in (("스킬","젬|gem"),("에센스","에센스|essence"),("환영","환영|delirium"),
                           ("서판","서판|tablet"),("지도","지도|경유석|waystone|maps?"),
                           ("합성재료","합성 ?재료|recombina"),("플라스크","플라스크|flask"),
                           ("화폐","화폐|currency|오브|주문서|scroll|orb")):
         if re.search(pattern,kind,re.I):
             return label
-    if re.search("장화|장갑|갑옷|투구|철퇴|창|단검|지팡이|마법봉|방패|검|도끼|석궁|육척봉|활|화살통|갑주|반지|목걸이|허리띠|장비|주얼|부적|equipment|armour|bow|helmet|ring|glove|wand|belt|boots|sword|spear|shield|amulet|jewel",kind,re.I):
+    if re.search("장화|장갑|갑옷|투구|철퇴|창|단검|지팡이|마법봉|방패|검|도끼|석궁|육척봉|활|화살통|갑주|반지|목걸이|허리띠|장비|주얼|쥬얼|부적|equipment|armour|bow|helmet|ring|glove|wand|belt|boots|sword|spear|shield|amulet|jewel",kind,re.I):
         return "창고"
     return None
 

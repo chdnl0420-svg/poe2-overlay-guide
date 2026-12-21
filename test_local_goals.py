@@ -61,7 +61,7 @@ def test_escape(monkeypatch):
     from play_runtime.controller import Session,ctypes
     from unittest.mock import Mock
     session=Mock()
-    session.stop_event.wait.return_value=False
+    session.cancelled.wait.return_value=False
     monkeypatch.setattr(ctypes.windll.user32,"GetAsyncKeyState",lambda key:32768 if key==27 else 0)
     Session.watch_escape(session)
     session.stop.assert_called_once_with(reason='escape')
