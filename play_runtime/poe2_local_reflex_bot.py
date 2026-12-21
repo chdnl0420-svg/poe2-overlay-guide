@@ -1584,8 +1584,12 @@ def _join_aligned_walls(walls: np.ndarray, max_gap: int) -> Tuple[np.ndarray, in
 
 
 def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
+    roi_h, roi_w = hsv.shape[:2]
+    hud_y = round(roi_h * (0.79 if roi_w >= full_w * 0.9 else 0.94))
     mask = cv2.inRange(hsv, (90, 43, 92), (114, 194, 222))
+    mask[hud_y:, :] = 0
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    mask[hud_y:, :] = 0
     out = np.zeros_like(mask)
     for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, w, h = cv2.boundingRect(c)
@@ -1600,9 +1604,11 @@ def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
     fog = cv2.bitwise_and(out, mask)
     if cv2.countNonZero(fog):
         weak = cv2.inRange(hsv, (90, 29, 92), (117, 199, 222))
+        weak[hud_y:, :] = 0
         cv2.bitwise_and(weak, cv2.dilate(fog, np.ones((25, 25), np.uint8)), weak)
         cv2.bitwise_or(fog, weak, fog)
         fog = cv2.morphologyEx(fog, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        fog[hud_y:, :] = 0
     return fog
 
 

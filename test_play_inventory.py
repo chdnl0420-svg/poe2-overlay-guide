@@ -1494,3 +1494,176 @@ def test_sell_rechecks_unhovered_slot_when_tall_item_tooltip_occludes_cell(tmp_p
     )
 
 
+def test_identify_skip_transitions_to_open_vendor_and_sells_identified_gear(tmp_path,monkeypatch):
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+    app=c.GameComputer(tmp_path,threading.Event())
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    bow_frame=np.zeros((576,960,3),np.uint8)
+    # 2x4 bow occupying columns 2..3, rows 0..3
+    bow_frame[321:425,678:728]=120
+    after_sale=np.zeros((576,960,3),np.uint8)
+    sold_flag=[False]
+
+    app.origin="모래에 휩쓸린 습지"
+    app.in_camp=True
+    app.collect_all=True
+    app.cleanup_authorized=True
+    app.identify_approached=True
+    app.storage="identify"
+    app.failures=2
+    app.next_service=0
+    app.gear_reference=bow_frame.copy()
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    app.capture=lambda:(shot,after_sale.copy() if sold_flag[0] else bow_frame.copy())
+    app.stop.wait=lambda _:False
+    clock=[10.0]
+    monkeypatch.setattr(c.time,"monotonic",lambda:clock[0])
+
+    panels_state=[set()]
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState(set(panels_state[0])))
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:app.origin)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(inventory,"npc_point",lambda f,action,*a:(445,279) if action=="open_vendor" else None)
+    monkeypatch.setattr(inventory,"vendor_dialog_trade",lambda *a:None)
+    monkeypatch.setattr(inventory,"vendor_exit",lambda *a:None)
+    monkeypatch.setattr(inventory,"hood_exit",lambda *a:None)
+    monkeypatch.setattr(inventory,"vendor_open",lambda f,p:p=={"inventory"})
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+
+    bow_text=item(slot="활",name="사냥꾼의 활")
+    def worker(name,params,**kwargs):
+        if name=="inspect_bag":
+            return {"ok":True,"item":bow_text}
+        if name=="stash_deposit":
+            sold_flag[0]=True
+            return {"ok":True}
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    monkeypatch.setattr(app,"merchant_gold",lambda f:140 if sold_flag[0] else 100)
+
+    # 1) 3rd identify failure skips to open_vendor instead of open_stash
+    assert app.service_prompt(bow_frame,clock[0],app.origin) is None
+    assert app.storage=="open_vendor" and app.failures==0
+    assert any(
+        call.args[:2]==("session","merchant_skipped") and call.kwargs.get("reason")=="identify"
+        for call in log.call_args_list
+    )
+
+    # 2) Next prompt offers open_vendor (Zarka) -> enters review -> sells identified bow
+    clock[0]=25.0
+    assert app.service_prompt(bow_frame,clock[0],app.origin)
+    assert list(app.service_cards.values())==[("open_vendor",(445,279))]
+    assert app.continue_cleanup()
+    assert app.storage=="review"
+
+    panels_state[0]={"inventory"}
+    app.next_service=0
+    clock[0]=40.0
+    assert app.service_prompt(bow_frame,clock[0],app.origin)
+    assert set(app.service_cards.values())=={("sell",(2,0)),("keep",(2,0))}
+    sale=app.storage_action("sell",bow_frame,(2,0))
+    assert sale.get("sold") and sale["goldGain"]==40
+
+    # 3) If open_vendor itself fails >=4 after vendor_approached, it then falls back to open_stash
+    panels_state[0]=set()
+    app.storage="open_vendor"
+    app.vendor_approached=True
+    app.failures=3
+    app.next_service=0
+    clock[0]=55.0
+    monkeypatch.setattr(inventory,"npc_point",lambda *a:None)
+    assert app.service_prompt(bow_frame,clock[0],app.origin) is None
+    assert app.storage=="open_stash" and app.failures==0
+    assert any(
+        call.args[:2]==("session","merchant_skipped") and call.kwargs.get("reason")=="open_vendor"
+        for call in log.call_args_list
+    )
+
+
+def test_camp_identify_missing_offers_extra_camp_approach_once_then_continues(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import inventory
+    import ui_header_detector as ui
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+    app=c.GameComputer(tmp_path,threading.Event())
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    frame=np.full((576,960,3),70,np.uint8)
+    app.origin="모래에 휩쓸린 습지"
+    app.in_camp=True
+    app.cleanup_authorized=True
+    app.storage="camp_approach"
+    app.next_service=0
+    app.failures=0
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    app.capture=lambda:(shot,frame)
+    clock=[10.0]
+    monkeypatch.setattr(c.time,"monotonic",lambda:clock[0])
+
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState(set()))
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda _:app.origin)
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(c,"marsh_camp",lambda f,z:False)
+    monkeypatch.setattr(inventory,"in_marsh_camp",lambda f:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"ground_label_at",lambda *a:False)
+    monkeypatch.setattr(c.bot,"build_interaction_zones_bgr",lambda f:SimpleNamespace(forbidden=np.zeros((576,960),bool)))
+    monkeypatch.setattr(c.bot,"img_to_screen_xy",lambda x,y,s:(x,y))
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",{"x":x,"y":y}))
+    monkeypatch.setattr(c.bot,"call_worker",Mock(return_value={"ok":True}))
+
+    # Initial camp_approach transitions to identify without setting identify_approached
+    assert app.service_prompt(frame,clock[0],app.origin)
+    assert list(app.service_cards.values())==[("camp_approach",None)]
+    assert app.continue_cleanup()
+    assert app.storage=="identify" and not app.identify_approached and app.failures==0
+
+    # Identify misses on first check -> offers one extra camp_approach in camp
+    npc_target={"identify":None,"open_vendor":(445,279)}
+    monkeypatch.setattr(inventory,"npc_point",lambda f,action,*a:npc_target.get(action))
+    app.next_service=0
+    clock[0]=20.0
+    assert app.service_prompt(frame,clock[0],app.origin)
+    assert list(app.service_cards.values())==[("camp_approach",None)]
+    assert app.continue_cleanup()
+    assert app.storage=="identify" and app.identify_approached and app.failures==0
+
+    # After extra camp_approach, if identify label appears, it proceeds to identify
+    npc_target["identify"]=(364,265)
+    app.next_service=0
+    clock[0]=30.0
+    assert app.service_prompt(frame,clock[0],app.origin)
+    assert list(app.service_cards.values())==[("identify",(364,265))]
+
+    # If identify label still stays missing, camp_approach is NOT repeated; 3 misses move to open_vendor
+    npc_target["identify"]=None
+    app.service_cards.clear()
+    app.failures=0
+    for ts in (40.0,55.0):
+        clock[0]=ts
+        app.next_service=0
+        assert app.service_prompt(frame,clock[0],app.origin) is None
+        assert app.storage=="identify"
+    clock[0]=70.0
+    app.next_service=0
+    assert app.service_prompt(frame,clock[0],app.origin) is None
+    assert app.storage=="open_vendor" and app.failures==0
+
+    # Next prompt in open_vendor finds Zarka immediately
+    clock[0]=85.0
+    app.next_service=0
+    assert app.service_prompt(frame,clock[0],app.origin)
+    assert list(app.service_cards.values())==[("open_vendor",(445,279))]
+
+    # reset() clears identify_approached
+    app.reset()
+    assert not app.identify_approached
+
+
+

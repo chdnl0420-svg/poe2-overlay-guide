@@ -1165,3 +1165,88 @@ def test_exit_requires_exact_objective_and_live_marker(monkeypatch):
         assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[(500,300,wrong)]))
     assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[(700,300,"목표 지역")]))
     assert not bot.quest_exit(frame,None,dict(goal,goalPoints=[]))
+
+
+def test_frontier_prefers_fog_boundary_over_already_revealed_broad_area(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    reached=np.full((40,60),2,np.uint8)
+    trail=np.zeros_like(reached)
+    trail[20,25:35]=255
+    clear=np.full((40,60),4.0,np.float32)
+    yy,xx=np.indices(reached.shape,dtype=np.float32)
+    d=cv2.magnitude(xx-30,yy-20)
+    fog=np.zeros_like(reached)
+    fog[20,48]=255
+    valid=tab_atlas.frontier_candidates(reached,trail,clear,d,fog)
+    assert valid[20,46] and not valid[20,10]
+    avoid=np.zeros(reached.shape,bool)
+    avoid[15:26,42:55]=True
+    fallback=tab_atlas.frontier_candidates(reached,trail,clear,d,fog,avoid)
+    assert fallback[20,10] and not fallback[20,46]
+
+    atlas=tab_atlas.TabAtlas()
+    walls=np.zeros((240,320),np.uint8)
+    cv2.rectangle(walls,(15,15),(305,220),255,2)
+    fog_roi=np.zeros_like(walls)
+    cv2.line(fog_roi,(268,96),(268,144),255,3)
+    assert atlas.observe(walls,(140,120),None,1,fog=fog_roi)
+    x,y=atlas.position
+    atlas.plan(2,bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[0]>x+90
+
+
+def test_sealed_corridor_blocks_fall_back_to_terrain_for_fog_exit_and_active_goal(monkeypatch):
+    import cv2,math
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    walls=np.zeros((280,260),np.uint8)
+    cv2.rectangle(walls,(16,16),(244,264),255,4)
+    # Narrow central corridor around y=130 with opening x=106..154 (48px wide).
+    cv2.line(walls,(16,130),(106,130),255,4)
+    cv2.line(walls,(154,130),(244,130),255,4)
+    fog_roi=np.zeros_like(walls)
+    cv2.line(fog_roi,(112,232),(148,232),255,3)
+    assert atlas.observe(walls,(130,84),None,1,fog=fog_roi)
+    x,y=atlas.position
+    # Multiple confirmed blocks seal `free` across the corridor, plus 1 recent block within 18px.
+    near_block=(x,y+14)
+    atlas.blocks=[
+        ((x-18,y+44),100,True),
+        ((x-6,y+44),100,True),
+        ((x+6,y+44),100,True),
+        ((x+18,y+44),100,True),
+        (near_block,100,True),
+    ]
+    atlas.plan(2,bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[1]>y+100
+    assert atlas.path and atlas.path[-1][1]>y+100
+    assert all(math.dist(p,near_block)>4 for p in atlas.path)
+
+    # Active goal beyond the sealed corridor also survives and stays routable across frames.
+    goal_before=atlas.goal
+    for t in (3,4,5,6):
+        assert atlas.observe(walls,(130,84),None,t,fog=fog_roi)
+        atlas.plan(t,bot._trace_grid_path)
+    assert atlas.goal==goal_before and not atlas.failed_frames and atlas.path
+
+
+def test_extract_tab_fog_masks_bottom_hud_border():
+    import cv2
+    hsv=np.full((576,960,3),(130,20,30),np.uint8)
+    # Real map fog opening in the middle of the ROI.
+    cv2.line(hsv,(460,240),(510,240),(102,125,165),3)
+    # Fake orange HUD border along bottom HUD strip (inside _map_bounds y1=472 and full-frame bottom).
+    cv2.line(hsv,(320,456),(640,456),(102,140,175),4)
+    cv2.line(hsv,(320,512),(640,512),(102,140,175),4)
+
+    x0,x1,y0,y1=bot._map_bounds(960,576)
+    roi_fog=bot.extract_tab_fog_bgr(hsv[y0:y1,x0:x1],960)
+    assert cv2.countNonZero(roi_fog[:350,:])>0
+    assert cv2.countNonZero(roi_fog[450-y0:,:])==0
+
+    full_fog=bot.extract_tab_fog_bgr(hsv,960)
+    assert cv2.countNonZero(full_fog[:400,:])>0
+    assert cv2.countNonZero(full_fog[450:,:])==0

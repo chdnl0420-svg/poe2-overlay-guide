@@ -221,6 +221,7 @@ class GameComputer:
         self.deposit_deferred=False
         self.deposit_retried=False
         self.vendor_approached=False
+        self.identify_approached=False
         self.last_copy_error=None
         self.keep_cells=None
         self.level=1
@@ -257,6 +258,7 @@ class GameComputer:
         self.cards.clear()
         self.image = None
         self.until = 0.
+        self.identify_approached = False
 
     def skip(self,now):
         if self.image is not None:
@@ -1275,6 +1277,7 @@ class GameComputer:
         self.deposit_deferred=False
         self.deposit_retried=False
         self.vendor_approached=False
+        self.identify_approached=False
         self.keep_cells=None
         self.service_cards.clear()
         self.reset()
@@ -1545,15 +1548,25 @@ class GameComputer:
                 self.block_storage("장착품 대조에 실패해 소지품을 유지합니다.")
                 return blocked
             return {"ok":self.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
-        if panels or action!=self.storage or not self.safe_field(frame):
+        allowed_action=(
+            action==self.storage
+            or (action=="camp_approach" and self.storage=="identify" and self.in_camp)
+            or (action=="vendor_approach" and self.storage=="open_vendor" and self.in_camp)
+        )
+        if panels or not allowed_action or not self.safe_field(frame):
             return blocked
         if action in ("camp_approach","camp_depart","vendor_approach") and self.in_camp:
             if self.camp_step(shot,frame,zone,action).get("ok"):
                 if action=="vendor_approach":
                     self.vendor_approached=True
                     self.failures=0
+                elif action=="camp_approach":
+                    if self.storage=="identify":
+                        self.identify_approached=True
+                        self.failures=0
+                    self.storage="open_stash" if self.balance_due else "identify"
                 else:
-                    self.storage=("open_stash" if self.balance_due else "identify") if action=="camp_approach" else "return"
+                    self.storage="return"
                 return {"ok":True}
             return blocked
         if action=="town_portal" and not town(zone):
@@ -1972,11 +1985,13 @@ class GameComputer:
                 point=inventory.npc_point(frame,self.storage,zone,self.in_camp)
                 if point:
                     offer(self.storage,point)
-                elif self.storage=="open_vendor" and self.in_camp and not self.vendor_approached and self.failures>=2:
+                elif self.storage=="identify" and self.in_camp and not self.identify_approached and 1<=self.failures<3:
+                    offer("camp_approach",None)
+                elif self.storage=="open_vendor" and self.in_camp and not self.vendor_approached and 2<=self.failures<4:
                     offer("vendor_approach",None)
                 elif self.failures>=(4 if self.storage=="open_vendor" else 3):
                     log_event("session","merchant_skipped",reason=self.storage)
-                    self.storage="open_stash"
+                    self.storage="open_vendor" if self.storage=="identify" and not self.balance_due else "open_stash"
                     self.failures=0
             elif self.storage=="check_bag":
                 offer("check_bag",None)
@@ -2547,7 +2562,7 @@ class GameComputer:
         def clear(f):
             if not self.safe_field(f):
                 return False
-            known = same_label(frame,f,(anchor[0]-14,anchor[1]-6,28,13)) if leaving else marsh_camp(f,zone)
+            known = same_label(frame,f,(anchor[0]-14,anchor[1]-6,28,13)) if leaving else (camp_safe(f,zone) if self.storage else marsh_camp(f,zone))
             return (known and not bot.ground_label_at(f,(x,y))
                     and not bot.build_interaction_zones_bgr(f).forbidden[y,x])
         if not clear(frame):
