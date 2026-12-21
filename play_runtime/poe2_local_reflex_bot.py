@@ -150,6 +150,11 @@ def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: f
     st = read_json_safe(WORKER_FILE)
     if not st or not st.get("port") or not st.get("token"):
         return {"ok": False, "error": "NO_WORKER"}
+    if isinstance(params, dict) and params.get("holdMs") is not None:
+        try:
+            timeout = max(timeout, float(params["holdMs"]) / 1000.0 + 0.45)
+        except (TypeError, ValueError):
+            pass
     body = json.dumps({"action": action, "params": params or {}}).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{int(st['port'])}/action",
@@ -1592,11 +1597,20 @@ def _join_aligned_walls(walls: np.ndarray, max_gap: int) -> Tuple[np.ndarray, in
 
 def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
     roi_h, roi_w = hsv.shape[:2]
-    hud_y = round(roi_h * (0.79 if roi_w >= full_w * 0.9 else 0.94))
+    is_full = roi_w >= full_w * 0.9
+    hud_y = round(roi_h * (0.79 if is_full else 0.94))
+    boss_y = round(roi_h * (0.14 if is_full else 0.06))
+    if is_full:
+        boss_x0, boss_x1 = round(roi_w * 0.25), round(roi_w * 0.75)
+    else:
+        boss_x0 = max(0, round(full_w * 0.25) - round(full_w * 0.15))
+        boss_x1 = min(roi_w, round(full_w * 0.75) - round(full_w * 0.15))
     mask = cv2.inRange(hsv, (90, 43, 92), (114, 194, 222))
     mask[hud_y:, :] = 0
+    mask[:boss_y, boss_x0:boss_x1] = 0
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     mask[hud_y:, :] = 0
+    mask[:boss_y, boss_x0:boss_x1] = 0
     out = np.zeros_like(mask)
     for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, w, h = cv2.boundingRect(c)
@@ -1612,10 +1626,12 @@ def extract_tab_fog_bgr(hsv: np.ndarray, full_w: int) -> np.ndarray:
     if cv2.countNonZero(fog):
         weak = cv2.inRange(hsv, (90, 29, 92), (117, 199, 222))
         weak[hud_y:, :] = 0
+        weak[:boss_y, boss_x0:boss_x1] = 0
         cv2.bitwise_and(weak, cv2.dilate(fog, np.ones((25, 25), np.uint8)), weak)
         cv2.bitwise_or(fog, weak, fog)
         fog = cv2.morphologyEx(fog, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         fog[hud_y:, :] = 0
+        fog[:boss_y, boss_x0:boss_x1] = 0
     return fog
 
 
@@ -3808,7 +3824,248 @@ def path_rejection(expected,origin,step,aim,walls,offset,transit):
     return None
 
 
-def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None):
+def measure_snipe_bow_flash_bgr(
+    frame: Optional[np.ndarray],
+    aim_xy: Optional[Tuple[int, int]] = None,
+) -> float:
+    """활끝(Snipe 절정 타이밍) 고휘도 백색·청백색·금백색 섬광 에너지를 [0, ~1.5] 정규화 점수로 측정합니다."""
+    if frame is None or frame.size == 0 or frame.ndim < 3:
+        return 0.0
+    h, w = frame.shape[:2]
+    cx, cy = w * 0.50, h * 0.47
+    if aim_xy is not None:
+        dx, dy = float(aim_xy[0]) - cx, float(aim_xy[1]) - cy
+        dist = math.hypot(dx, dy)
+    else:
+        dx, dy, dist = 1.0, 0.0, 1.0
+    ux, uy = (dx / dist, dy / dist) if dist > 1e-6 else (1.0, 0.0)
+    bx = round(cx + ux * (w * 0.032))
+    by = round(cy + uy * (h * 0.052))
+    r = max(18, round(min(w, h) * 0.045))
+    x0, x1 = max(0, bx - r), min(w, bx + r + 1)
+    y0, y1 = max(0, by - r), min(h, by + r + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    roi = frame[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+    core_mask = (v_ch >= 225) & (
+        (s_ch <= 105)
+        | ((h_ch >= 78) & (h_ch <= 122))
+        | ((h_ch >= 12) & (h_ch <= 38))
+    )
+    if not np.any(core_mask):
+        return 0.0
+    v_norm = np.where(core_mask, (v_ch.astype(np.float32) - 220.0) / 35.0, 0.0)
+    white_core = (v_ch >= 242) & (s_ch <= 85)
+    v_norm = np.where(white_core, v_norm * 1.5, v_norm)
+    area = max(1.0, float(roi.shape[0] * roi.shape[1]))
+    mean_energy = float(v_norm.sum()) / area
+    flat = np.sort(v_norm.ravel())
+    top_k = max(8, min(len(flat), int(round(area * 0.06))))
+    top_energy = float(flat[-top_k:].mean())
+    return float(0.60 * mean_energy + 0.40 * top_energy)
+
+
+class SnipeTimingTracker:
+    """활끝 섬광 피크 실측치로 캐릭터 공속/순풍/격분 변화에 맞춰 저격 절정 타이밍을 온라인 보정합니다."""
+
+    def __init__(self, est_ms: float = 820.0, min_ms: float = 460.0, max_ms: float = 1150.0):
+        self.min_ms = float(min_ms)
+        self.max_ms = float(max_ms)
+        self.est_ms = float(max(self.min_ms, min(self.max_ms, est_ms)))
+        self.samples = 0
+        self.last_held_ms = 0.0
+        self.last_reason = ""
+
+    def update(self, held_ms: float, reason: str) -> float:
+        self.last_held_ms = float(held_ms)
+        self.last_reason = str(reason)
+        if reason in ("climax_flash", "flash_spike", "flash_crest"):
+            clamped = max(self.min_ms, min(self.max_ms, float(held_ms)))
+            self.est_ms = max(self.min_ms, min(self.max_ms, 0.72 * self.est_ms + 0.28 * clamped))
+            self.samples += 1
+        return self.est_ms
+
+
+_SNIPE_TIMING_TRACKER = SnipeTimingTracker()
+
+
+def _fire_channel_skill(
+    guarded_worker: Any,
+    shot: Dict[str, Any],
+    img: np.ndarray,
+    aim: Tuple[int, int],
+    sx: int,
+    sy: int,
+    skill_key: str,
+    ts: float,
+    goal: Dict[str, Any],
+    analysis: Any,
+    tracker: SnipeTimingTracker,
+    settle_fn: Any = time.sleep,
+    native: bool = False,
+) -> Dict[str, Any]:
+    """저격(channel) 스킬을 keyDown 상태로 유지하며 활끝 절정 섬광 피크를 감지해 릴리스합니다."""
+    moved = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle_fn, native=native)
+    if isinstance(moved, dict):
+        return moved
+    settle_fn(human_delay(0.025, 0.055, mean_ratio=0.45))
+
+    start_resp = guarded_worker("channel_start", {"keys": skill_key, "x": int(sx), "y": int(sy)})
+    if not start_resp.get("ok"):
+        err = str(start_resp.get("error") or "")
+        if "unknown action" in err.lower():
+            return guarded_worker("press_key", {"keys": skill_key, "holdMs": round(tracker.est_ms)})
+        return start_resp
+
+    start_ts = time.monotonic()
+    last_keep_ts = start_ts
+    start_hp, _ = estimate_hp_mp_ratio_bgr(img)
+    est_ms = max(tracker.min_ms, min(tracker.max_ms, float(tracker.est_ms)))
+    secondary = bool(skill_key and skill_key.startswith("Ctrl+"))
+    live_mode = "live" in (read_json_safe(STREAM_STATUS_FILE) or {})
+    wp_mask = (
+        analysis.zones.waypoint_mask
+        if getattr(analysis, "zones", None) is not None and getattr(analysis.zones, "waypoints", None)
+        else None
+    )
+    prev_cues = list(getattr(analysis, "patterns", None) or [])
+    prev_cue_ts = start_ts
+
+    baseline_samples: List[float] = []
+    baseline_score = 0.0
+    peak_score = 0.0
+    spike_seen = False
+    spike_start_ms = 0.0
+    held_ms = 0.0
+    release_reason = "adaptive_climax"
+    abort_resp: Optional[Dict[str, Any]] = None
+
+    try:
+        while True:
+            if STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
+                release_reason = "danger_release"
+                abort_resp = {"ok": False, "error": "INPUT_CANCELLED"}
+                break
+            tools = load_tools_state()
+            if not tools.get("auto_attack"):
+                release_reason = "danger_release"
+                abort_resp = {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+                break
+
+            c_shot, c_frame, c_hsv, c_pause = capture_game_frame(live=live_mode, secondary=secondary)
+            now_mono = time.monotonic()
+            held_ms = max(0.0, (now_mono - start_ts) * 1000.0)
+
+            if c_shot.get("emergencyStopped") or c_shot.get("error") == "EMERGENCY_STOPPED":
+                release_reason = "danger_release"
+                abort_resp = c_shot
+                break
+            if c_pause:
+                release_reason = "danger_release"
+                abort_resp = {"ok": False, "pause": c_pause}
+                break
+            if not c_shot.get("ok") or c_frame is None or c_hsv is None:
+                release_reason = "danger_release"
+                abort_resp = c_shot if not c_shot.get("ok") else {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
+                break
+
+            cur_hp, _ = estimate_hp_mp_ratio_bgr(c_frame)
+            if cur_hp < start_hp - 0.14:
+                release_reason = "danger_release"
+                break
+
+            c_cues = detect_attack_cues(c_hsv, wp_mask)
+            if c_cues:
+                dt_cue = max(0.02, now_mono - prev_cue_ts)
+                danger_cue = predict_attacks(c_cues, prev_cues, dt_cue, c_frame.shape[1], c_frame.shape[0])
+                if danger_cue is not None or any(not hasattr(c, "outline") for c in c_cues):
+                    release_reason = "danger_release"
+                    break
+            prev_cues = c_cues
+            prev_cue_ts = now_mono
+
+            flash_score = measure_snipe_bow_flash_bgr(c_frame, aim)
+            peak_score = max(peak_score, flash_score)
+
+            if held_ms <= 360.0:
+                if 80.0 <= held_ms <= 280.0:
+                    baseline_samples.append(flash_score)
+                    baseline_score = float(np.median(baseline_samples))
+                if now_mono - last_keep_ts >= 0.18:
+                    keep_resp = guarded_worker("channel_keep", {"x": int(sx), "y": int(sy)})
+                    last_keep_ts = now_mono
+                    if not keep_resp.get("ok"):
+                        release_reason = "danger_release"
+                        break
+                time.sleep(0.022)
+                continue
+
+            if baseline_samples:
+                baseline_score = float(np.median(baseline_samples))
+
+            if now_mono - last_keep_ts >= 0.18:
+                keep_resp = guarded_worker("channel_keep", {"x": int(sx), "y": int(sy)})
+                last_keep_ts = now_mono
+                if not keep_resp.get("ok"):
+                    release_reason = "danger_release"
+                    break
+
+            if held_ms >= 380.0:
+                delta = flash_score - baseline_score
+                spike_thresh = max(0.14, baseline_score * 0.60 + 0.10)
+                strong_thresh = max(0.24, baseline_score * 0.90 + 0.20)
+                if delta >= strong_thresh and flash_score >= 0.30:
+                    release_reason = "climax_flash"
+                    break
+                if delta >= spike_thresh and flash_score >= 0.18:
+                    if not spike_seen:
+                        spike_seen = True
+                        spike_start_ms = held_ms
+                        peak_score = flash_score
+                    elif flash_score > peak_score:
+                        peak_score = flash_score
+                    elif flash_score <= peak_score * 0.95 or (held_ms - spike_start_ms) >= 22.0:
+                        release_reason = "climax_flash"
+                        break
+                elif spike_seen:
+                    release_reason = "climax_flash"
+                    break
+
+            if held_ms >= est_ms or held_ms >= 1180.0:
+                release_reason = "adaptive_climax"
+                break
+
+            time.sleep(0.022)
+    finally:
+        guarded_worker("channel_release", {})
+
+    est_after = tracker.update(held_ms, release_reason)
+    snipe_meta = {
+        "heldMs": round(held_ms, 1),
+        "reason": release_reason,
+        "estMs": round(est_after, 1),
+    }
+    log_event(
+        "agent",
+        "snipe_release",
+        heldMs=snipe_meta["heldMs"],
+        reason=release_reason,
+        estMs=snipe_meta["estMs"],
+        flashPeak=round(peak_score, 3),
+        baseline=round(baseline_score, 3),
+    )
+    if abort_resp is not None:
+        out = dict(abort_resp)
+        out["lastSnipe"] = snipe_meta
+        return out
+    return {"ok": True, "channelReleased": True, "lastSnipe": snipe_meta}
+
+
+def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None, snipe_tracker=None):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
     attack = action == "rmb" or valid_key(action)
@@ -3818,8 +4075,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
 
     def guarded_worker(event, params):
         nonlocal correction
+        if event == "channel_release":
+            return call_worker("channel_release", params)
         if STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
             return {"ok": False, "error": "INPUT_CANCELLED"}
+        if event == "channel_keep":
+            return call_worker("channel_keep", params)
         if event in ("mouse_move", "mouse_curve", "status"):
             tools = load_tools_state()
             if not tools[tool] or not check_all_modules_ready(tools)[0]:
@@ -3935,9 +4196,17 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
 
     native = (read_json_safe(STREAM_STATUS_FILE) or {}).get("supervisorMode") == "local"
     if attack or skill_key:
-        hold = 550 if skill_key and skills.role(skill_key) == "channel" else 0
-        def fire():
-            return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=hold, native=native)
+        if skill_key and skills.role(skill_key) == "channel":
+            tracker = snipe_tracker or _SNIPE_TIMING_TRACKER
+            def fire():
+                return _fire_channel_skill(
+                    guarded_worker, shot, img, aim, sx, sy,
+                    skill_key, ts, goal, analysis, tracker,
+                    settle_fn=settle, native=native,
+                )
+        else:
+            def fire():
+                return aim_and_fire_target(guarded_worker, sx, sy, action=skill_key or action, jitter_px=0, settle_fn=settle, hold_ms=0, native=native)
         reply=fire()
         if correction is None or reply.get("error")!="TARGET_LOST":
             return reply
@@ -4936,7 +5205,7 @@ def main(*, manual_navigation=False) -> None:
         "running": True, "pid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "mode": "MODULES_NOT_READY_PAUSE", "attacks": 0, "moves": 0, "flasks": 0,
         "dodges": 0, "strafes": 0, "skillUses": {}, "escapeSkills": 0, "deaths": 0, "unstucks": 0,
-        "frozenTargets": 0, "markedTargets": 0, "lastAction": "starting", "lastHpRatio": 1.0, "lastMpRatio": 1.0, "lastError": None,
+        "frozenTargets": 0, "markedTargets": 0, "lastSnipe": None, "lastAction": "starting", "lastHpRatio": 1.0, "lastMpRatio": 1.0, "lastError": None,
     }
     shutdown_reason = "stopped_by_flag"
     error_streak = 0
@@ -4967,6 +5236,9 @@ def main(*, manual_navigation=False) -> None:
         motion.reset()
         stats.pop("bossRequest",None)
         volley.release(mode)
+        if stats.get("channelHeld"):
+            call_worker("channel_release", {})
+            stats["channelHeld"] = False
         stats.update(iceHeld=False,iceLocked=False)
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
@@ -5405,6 +5677,8 @@ def main(*, manual_navigation=False) -> None:
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
             reply = send_frame_input(shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key,volley)
+            if reply.get("lastSnipe"):
+                stats["lastSnipe"] = reply["lastSnipe"]
             if reply.get("correctedAim"):
                 point=reply["correctedAim"]
                 box=reply["correctedBox"]
@@ -5544,6 +5818,11 @@ def main(*, manual_navigation=False) -> None:
         raise
     finally:
         volley.release("shutdown")
+        if stats.get("channelHeld"):
+            try:
+                call_worker("channel_release", {})
+            except Exception:
+                pass
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
         if shutdown_reason=="agent_exception" and "--managed" in sys.argv:

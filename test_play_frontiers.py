@@ -1331,3 +1331,37 @@ def test_thin_diagonal_wall_with_adjacent_trail_detours_instead_of_piercing(monk
             assert (rx1+ry1-240)*(rx2+ry2-240)>0
 
 
+def test_narrow_choke_opens_via_thin_free_and_top_boss_bar_fog_is_masked(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    # 1) extract_tab_fog_bgr masks top-center boss/rare bar border (0.25 <= nx <= 0.75, y <= 0.14*h).
+    hsv = np.full((576, 960, 3), (130, 20, 30), np.uint8)
+    cv2.line(hsv, (460, 240), (510, 240), (102, 125, 165), 3)  # real map fog
+    cv2.line(hsv, (340, 42), (620, 42), (102, 150, 185), 4)    # top boss bar gold border
+    cv2.line(hsv, (340, 68), (620, 68), (102, 150, 185), 4)    # lower boss bar trim inside tab ROI
+    x0, x1, y0, y1 = bot._map_bounds(960, 576)
+    roi_fog = bot.extract_tab_fog_bgr(hsv[y0:y1, x0:x1], 960)
+    assert cv2.countNonZero(roi_fog[100:, :]) > 0
+    assert cv2.countNonZero(roi_fog[:80 - y0, 300 - x0:660 - x0]) == 0
+    full_fog = bot.extract_tab_fog_bgr(hsv, 960)
+    assert cv2.countNonZero(full_fog[150:, :]) > 0
+    assert cv2.countNonZero(full_fog[:80, 240:720]) == 0
+
+    # 2) Narrow 8px choke between two rooms: 3x3 dilation seals it, thin_free opens it when fog exists.
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((240, 240), np.uint8)
+    cv2.rectangle(walls, (16, 16), (224, 224), 255, 3)
+    # Vertical dividing wall at x=120 with a narrow 8px gap at y=116..124.
+    cv2.line(walls, (120, 16), (120, 114), 255, 2)
+    cv2.line(walls, (120, 126), (120, 224), 255, 2)
+    fog_roi = np.zeros_like(walls)
+    cv2.line(fog_roi, (176, 80), (176, 160), 255, 4)
+    for t in range(1, 10):
+        assert atlas.observe(walls, (70, 120), None, t, fog=fog_roi)
+    atlas.plan(10, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[0] > atlas.bounds[0] + 130
+    assert atlas.path
+
+

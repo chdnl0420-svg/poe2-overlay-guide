@@ -1067,3 +1067,200 @@ def test_mark_tracker_emblem_detection_and_tab_wall_freeze_guard(tmp_path, monke
         frost_img, frost_hsv, corpse_box, 0.0, 0.0, prev_tracks, False, True,
         require_ice_hit=True,
     ) is True
+
+
+def test_snipe_bow_flash_measurement_and_channel_climax_release(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    for key in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot, key, tmp_path / key)
+
+    h, w = 576, 960
+    aim = (660, 220)
+    cx, cy = w * 0.50, h * 0.47
+    dx, dy = aim[0] - cx, aim[1] - cy
+    dist = (dx * dx + dy * dy) ** 0.5
+    ux, uy = dx / dist, dy / dist
+    bx, by = round(cx + ux * (w * 0.032)), round(cy + uy * (h * 0.052))
+
+    # 1) measure_snipe_bow_flash_bgr: bow-tip white/cyan-white flash scores much higher than dark aimed frame.
+    dark_frame = np.full((h, w, 3), (38, 42, 48), np.uint8)
+    # Paint healthy HP globe so estimate_hp_mp_ratio_bgr stays ~1.0.
+    cv2.rectangle(dark_frame, (28, 495), (68, 565), (25, 25, 210), -1)
+
+    flash_white = dark_frame.copy()
+    cv2.circle(flash_white, (bx, by), 10, (255, 252, 248), -1)
+    flash_cyan = dark_frame.copy()
+    cv2.circle(flash_cyan, (bx, by), 10, (255, 235, 175), -1)
+
+    base_score = bot.measure_snipe_bow_flash_bgr(dark_frame, aim)
+    white_score = bot.measure_snipe_bow_flash_bgr(flash_white, aim)
+    cyan_score = bot.measure_snipe_bow_flash_bgr(flash_cyan, aim)
+    assert base_score < 0.05
+    assert white_score > 0.45 and white_score > base_score + 0.35
+    assert cyan_score > 0.35 and cyan_score > base_score + 0.25
+
+    # 2) channel skill (E) holds with channel_start and releases immediately at ~760ms flash peak, updating est_ms.
+    box = {"x": 635, "y": 195, "w": 50, "h": 50, "kind": "hp_bar", "aimX": aim[0], "aimY": aim[1], "trackId": 10, "confirmed": True}
+    shot = dict(ok=True, imageWidth=w, imageHeight=h, cropWidth=w, cropHeight=h)
+    ts = 500.0
+    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
+    quest = Mock(step=lambda f: goal)
+    dark_hsv = cv2.cvtColor(dark_frame, cv2.COLOR_BGR2HSV)
+    flash_hsv = cv2.cvtColor(flash_white, cv2.COLOR_BGR2HSV)
+    bot.write_json_safe(
+        bot.DEBUG_BOXES_FILE,
+        dict(ts=ts, mode="COMBAT", boxes=[bot.img_box_to_screen_box(box, shot)], activeAim=dict(x=aim[0], y=aim[1], kind="hp_bar")),
+    )
+
+    monkeypatch.setattr(bot.time, "time", lambda: ts)
+    monkeypatch.setattr(bot.time, "sleep", lambda *a: None)
+    monkeypatch.setattr(bot, "game_window_matches", lambda *a: True)
+    monkeypatch.setattr(bot, "load_tools_state", lambda: dict(auto_attack=True))
+    monkeypatch.setattr(bot, "check_all_modules_ready", lambda *a: (True, ""))
+    monkeypatch.setattr(bot, "_zones_for_frame", lambda *a: SimpleNamespace(forbidden=np.zeros((h, w), np.uint8), waypoint_mask=None, waypoints=[]))
+    monkeypatch.setattr(bot, "detect_attack_cues", lambda *a: [])
+    monkeypatch.setattr(bot, "predict_attacks", lambda *a: None)
+    monkeypatch.setattr(bot, "_current_target_present", lambda *a: True)
+    monkeypatch.setattr(bot, "smooth_move_cursor", lambda fn, tx, ty, **kw: (tx, ty))
+    monkeypatch.setattr(bot, "log_event", Mock())
+
+    clock = {"now": 10.0}
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock["now"])
+
+    # Guarded initial capture + 6 charging frames ending with flash peak at +760ms.
+    schedule_ms = [None, 100.0, 220.0, 320.0, 500.0, 640.0, 760.0, 900.0]
+    idx = {"i": 0}
+
+    def fake_capture(**kw):
+        i = idx["i"]
+        idx["i"] += 1
+        t_ms = schedule_ms[min(i, len(schedule_ms) - 1)]
+        if t_ms is not None:
+            clock["now"] = 10.0 + t_ms / 1000.0
+        if t_ms == 760.0:
+            return shot, flash_white, flash_hsv, None
+        return shot, dark_frame, dark_hsv, None
+
+    monkeypatch.setattr(bot, "capture_game_frame", fake_capture)
+
+    calls = []
+
+    def fake_worker(act, params=None, timeout=0.35):
+        calls.append((act, dict(params or {})))
+        return {"ok": True, "channelHeld": act in ("channel_start", "channel_keep")}
+
+    monkeypatch.setattr(bot, "call_worker", fake_worker)
+    skills = SimpleNamespace(confirm=lambda f, k: True, role=lambda k: "channel", slots={"E": "Snipe"}, reload_keys=lambda: None)
+    tracker = bot.SnipeTimingTracker(est_ms=820.0)
+
+    res = bot.send_frame_input(
+        shot, dark_frame, aim, "E", box, ts, goal, quest,
+        SimpleNamespace(danger=None, patterns=[]), skills=skills, skill_key="E", snipe_tracker=tracker,
+    )
+    assert res.get("ok") is True
+    assert res["lastSnipe"]["reason"] == "climax_flash"
+    assert abs(res["lastSnipe"]["heldMs"] - 760.0) < 1.0
+    assert abs(tracker.est_ms - (0.72 * 820.0 + 0.28 * 760.0)) < 0.2
+    actions = [c[0] for c in calls]
+    assert actions[0] == "channel_start"
+    assert "channel_keep" in actions
+    assert actions[-1] == "channel_release"
+    assert idx["i"] == 7  # stopped right at 760ms without waiting for 900ms frame
+
+    # 3) Exception mid-charge still guarantees channel_release via finally.
+    calls.clear()
+    clock["now"] = 20.0
+    boom_idx = {"i": 0}
+
+    def fake_capture_boom(**kw):
+        i = boom_idx["i"]
+        boom_idx["i"] += 1
+        if i == 0:
+            return shot, dark_frame, dark_hsv, None
+        clock["now"] = 20.15
+        raise RuntimeError("capture_boom")
+
+    monkeypatch.setattr(bot, "capture_game_frame", fake_capture_boom)
+    try:
+        bot.send_frame_input(
+            shot, dark_frame, aim, "E", box, ts, goal, quest,
+            SimpleNamespace(danger=None, patterns=[]), skills=skills, skill_key="E", snipe_tracker=tracker,
+        )
+        assert False, "Expected RuntimeError"
+    except RuntimeError as exc:
+        assert "capture_boom" in str(exc)
+    assert [c[0] for c in calls] == ["channel_start", "channel_release"]
+
+    # 4) Danger cue / HP drop mid-charge triggers immediate danger_release + channel_release.
+    calls.clear()
+    clock["now"] = 30.0
+    danger_idx = {"i": 0}
+
+    def fake_capture_danger(**kw):
+        i = danger_idx["i"]
+        danger_idx["i"] += 1
+        if i == 0:
+            return shot, dark_frame, dark_hsv, None
+        clock["now"] = 30.12
+        hurt_frame = dark_frame.copy()
+        hurt_frame[495:565, 28:68] = (20, 20, 20)  # HP drops from ~1.0 to 0.0
+        return shot, hurt_frame, dark_hsv, None
+
+    monkeypatch.setattr(bot, "capture_game_frame", fake_capture_danger)
+    res_danger = bot.send_frame_input(
+        shot, dark_frame, aim, "E", box, ts, goal, quest,
+        SimpleNamespace(danger=None, patterns=[]), skills=skills, skill_key="E", snipe_tracker=tracker,
+    )
+    assert res_danger.get("ok") is True
+    assert res_danger["lastSnipe"]["reason"] == "danger_release"
+    assert [c[0] for c in calls] == ["channel_start", "channel_release"]
+
+    # 5) Legacy mock worker returning Unknown action: channel_start falls back to press_key(holdMs=round(est_ms))
+    #    and call_worker expands HTTP timeout to >= holdMs/1000 + 0.45.
+    monkeypatch.setattr(bot, "capture_game_frame", lambda **kw: (shot, dark_frame, dark_hsv, None))
+    fb_calls = []
+
+    def legacy_worker(act, params=None, timeout=0.35):
+        fb_calls.append((act, dict(params or {})))
+        if act == "channel_start":
+            return {"ok": False, "error": "Unknown action: channel_start"}
+        return {"ok": True}
+
+    monkeypatch.setattr(bot, "call_worker", legacy_worker)
+    res_fb = bot.send_frame_input(
+        shot, dark_frame, aim, "E", box, ts, goal, quest,
+        SimpleNamespace(danger=None, patterns=[]), skills=skills, skill_key="E", snipe_tracker=tracker,
+    )
+    assert res_fb.get("ok") is True
+    assert fb_calls[-1] == ("press_key", {"keys": "E", "holdMs": round(tracker.est_ms)})
+
+
+def test_call_worker_expands_timeout_for_hold_ms(tmp_path, monkeypatch):
+    import json
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    wf = tmp_path / "worker.json"
+    wf.write_text(json.dumps({"port": 47842, "token": "tok"}), encoding="utf-8")
+    monkeypatch.setattr(bot, "WORKER_FILE", wf)
+    seen_timeouts = []
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=None):
+        seen_timeouts.append(timeout)
+        return FakeResp()
+
+    monkeypatch.setattr(bot.urllib.request, "urlopen", fake_urlopen)
+    out = bot.call_worker("press_key", {"keys": "E", "holdMs": 950}, timeout=0.35)
+    assert out == {"ok": True}
+    assert seen_timeouts == [0.95 + 0.45]

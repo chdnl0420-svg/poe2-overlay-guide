@@ -373,16 +373,19 @@ class TabAtlas:
         trail=grid(self.trail)
         fog=grid(self.fog)
         sx,sy=(x-l)//4,(y-t)//4
+        def build_free(b_mask):
+            seal=((b_mask>0)|(fog>10)).astype(np.uint8)
+            known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((23,23),np.uint8))
+            outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
+            cv2.floodFill(outside,None,(0,0),2)
+            g=((outside[1:-1,1:-1]!=2)&(b_mask==0)).astype(np.uint8)
+            g[(trail>120)&(b_mask==0)]=1
+            g[(fog>10)&(b_mask==0)]=1
+            if 0<=sy<g.shape[0] and 0<=sx<g.shape[1]:
+                g[sy,sx]=1
+            return g
         barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
-        seal=((barrier>0)|(fog>10)).astype(np.uint8)
-        known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((23,23),np.uint8))
-        outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
-        cv2.floodFill(outside,None,(0,0),2)
-        free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
-        free[(trail>120)&(barrier==0)]=1
-        free[(fog>10)&(barrier==0)]=1
-        if 0<=sy<free.shape[0] and 0<=sx<free.shape[1]:
-            free[sy,sx]=1
+        free=build_free(barrier)
         self.blocks=[e for e in self.blocks if e[1]>now]
         confirmed=[(bx,by) for (bx,by),_,ok in self.blocks if ok and math.dist(self.position,(bx,by))>9]
         terrain=None
@@ -418,8 +421,24 @@ class TabAtlas:
                       reason="expired" if now>self.review["expires"] else "objective_changed")
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
+        thin_free=None
+        def get_thin_free():
+            nonlocal thin_free
+            if thin_free is not None:
+                return thin_free
+            raw_wall=grid(self.walls)
+            thin_barrier=(raw_wall>=min(65,12+self.frames*8)).astype(np.uint8)
+            thin_barrier[fog>35]=0
+            thin_free=build_free(thin_barrier)
+            for bx,by in confirmed:
+                cv2.circle(thin_free,((bx-l)//4,(by-t)//4),2,0,-1)
+            return thin_free
         if self.goal:
             self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
+            if self.goal and not self.path and (fog>10).any():
+                tf=get_thin_free()
+                self.failed_frames.discard(self.frames)
+                self.follow(tf,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked if unblocked is not None else tf)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -450,6 +469,17 @@ class TabAtlas:
                     reached=reached_unblocked
                     valid=valid_unblocked
                     nav_grid=unblocked
+            if not (valid&fog_band).any() and (fog>10).any():
+                tf=get_thin_free()
+                reached_thin=tf.copy()
+                cv2.floodFill(reached_thin,None,(sx,sy),2)
+                valid_thin=frontier_candidates(reached_thin,trail,clear,d,fog,avoid)
+                if (valid_thin&fog_band).any():
+                    reached=reached_thin
+                    valid=valid_thin
+                    nav_grid=tf
+                    if unblocked is None:
+                        unblocked=tf
             selected=self.select_review(answer,valid,l,t,now)
             if self.review and answer.get("id")==self.review["id"] and not selected:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")

@@ -1,4 +1,4 @@
 {
-  "version": "1.1.146",
-  "release_notes": "TabAtlas 1px 대각선 벽 희석 및 플레이어 궤적(trail)의 벽 침식으로 인한 벽 관통 경로 버그를 수정했습니다."
+  "version": "1.1.147",
+  "release_notes": "E(저격) 키 실시간 홀드(channel_start/release) 및 활끝 절정 타이밍 섬광 피크 감지·공속 자동보정 릴리스를 적용했습니다."
 }

@@ -240,6 +240,7 @@ public static class AgComputerUseNative
                 if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
                     EmergencyStopped = true;
                 try { WatchIce(); } catch { ReleaseIce(); }
+                try { WatchChannel(); } catch { ReleaseChannel(); }
                 Thread.Sleep(15);
             }
         });
@@ -579,6 +580,110 @@ public static class AgComputerUseNative
                 return false;
             }
             iceDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+            return true;
+        }
+    }
+
+    private static readonly object channelLock = new object();
+    private static long channelWindow;
+    private static uint channelPid;
+    private static string channelDir;
+    private static ushort channelVk;
+    private static readonly List<ushort> channelMods = new List<ushort>();
+    private static long channelDeadline;
+
+    public static bool ChannelHeld
+    {
+        get { lock (channelLock) return channelWindow != 0 && channelVk != 0; }
+    }
+
+    public static void ReleaseChannel()
+    {
+        lock (channelLock)
+        {
+            if (channelWindow == 0 && channelVk == 0 && channelMods.Count == 0) return;
+            if (channelVk != 0)
+            {
+                SendVk(channelVk, true);
+            }
+            for (int i = channelMods.Count - 1; i >= 0; i--)
+            {
+                SendVk(channelMods[i], true);
+            }
+            channelMods.Clear();
+            channelWindow = 0;
+            channelPid = 0;
+            channelDir = null;
+            channelVk = 0;
+            channelDeadline = 0;
+        }
+    }
+
+    private static void WatchChannel()
+    {
+        lock (channelLock)
+        {
+            if (channelWindow == 0 && channelVk == 0) return;
+            if (EmergencyStopped
+                || Stopwatch.GetTimestamp() >= channelDeadline
+                || !CanMove(channelWindow, channelPid, channelDir)
+                || File.Exists(Path.Combine(channelDir, "panel_hold.flag")))
+            {
+                ReleaseChannel();
+            }
+        }
+    }
+
+    public static bool ChannelSkill(string keyCombo, int x, int y, bool hasPos, long hwnd, uint pid, string dir, bool start)
+    {
+        lock (channelLock)
+        {
+            WatchChannel();
+            if (EmergencyStopped || !CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            {
+                ReleaseChannel();
+                return false;
+            }
+            if (start)
+            {
+                if (channelWindow != 0 || channelVk != 0)
+                {
+                    ReleaseChannel();
+                }
+                if (string.IsNullOrWhiteSpace(keyCombo)) return false;
+                var parts = keyCombo.Split('+');
+                var keys = new List<ushort>();
+                foreach (var part in parts)
+                {
+                    var vk = ResolveKey(part);
+                    if (vk == 0 || vk == VK_ESCAPE) return false;
+                    keys.Add(vk);
+                }
+                if (keys.Count == 0) return false;
+                if (hasPos) SetCursorPos(x, y);
+                channelWindow = hwnd;
+                channelPid = pid;
+                channelDir = dir;
+                channelMods.Clear();
+                for (int i = 0; i < keys.Count - 1; i++)
+                {
+                    SendVk(keys[i], false);
+                    channelMods.Add(keys[i]);
+                    Thread.Sleep(8);
+                }
+                channelVk = keys[keys.Count - 1];
+                SendVk(channelVk, false);
+            }
+            else
+            {
+                if (channelWindow != hwnd || channelPid != pid || channelVk == 0)
+                {
+                    ReleaseChannel();
+                    return false;
+                }
+                if (hasPos) SetCursorPos(x, y);
+            }
+            channelDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.5);
             return true;
         }
     }
@@ -1062,7 +1167,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   if (-not $Dodge -and $Key -cin @('1','2','Space')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
@@ -1170,8 +1275,15 @@ function Handle-Action([string]$action, $p) {
     [AgComputerUseNative]::ReleaseIce()
     return @{ok=$true}
   }
+  if ($action -eq 'channel_release') {
+    [AgComputerUseNative]::ReleaseChannel()
+    return @{ok=$true}
+  }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
+  }
+  if ($action -in $MUTATING_ACTIONS -and $action -notin 'channel_keep','mouse_move','mouse_curve','channel_start') {
+    [AgComputerUseNative]::ReleaseChannel()
   }
   if ($MUTATING_ACTIONS -contains $action -and [AgComputerUseNative]::EmergencyStopped) {
     return @{
@@ -1187,7 +1299,8 @@ function Handle-Action([string]$action, $p) {
       if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) { throw 'INVALID_KEY' }
-    if ($action -in 'transfer_boots','ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor') {
+    if ($action -eq 'channel_start' -and -not (Test-SkillBinding ([string]$p.keys) $false)) { throw 'INVALID_KEY' }
+    if ($action -in 'transfer_boots','ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor' -or ($action -in 'channel_start','channel_keep' -and $null -ne $p.x -and $null -ne $p.y)) {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -1213,6 +1326,7 @@ function Handle-Action([string]$action, $p) {
         mouseX           = $sm[4]
         mouseY           = $sm[5]
         iceHeld          = [bool][AgComputerUseNative]::IceHeld
+        channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
@@ -1299,6 +1413,14 @@ function Handle-Action([string]$action, $p) {
       }
       return @{ok=$ok; iceHeld=[AgComputerUseNative]::IceHeld}
     }
+    { $_ -in 'channel_start','channel_keep' } {
+      $hasPos = ($null -ne $p.x -and $null -ne $p.y)
+      $cx = if ($hasPos) { [int]$p.x } else { 0 }
+      $cy = if ($hasPos) { [int]$p.y } else { 0 }
+      $keys = if ($p.PSObject.Properties.Name -contains 'keys' -and $p.keys) { [string]$p.keys } else { '' }
+      $ok = [AgComputerUseNative]::ChannelSkill($keys, $cx, $cy, $hasPos, $GameHwnd, $GamePid, $StateDir, ($action -eq 'channel_start'))
+      return @{ ok = $ok; channelHeld = [bool][AgComputerUseNative]::ChannelHeld }
+    }
     'click' {
       $hasPos = ($null -ne $p.x -and $null -ne $p.y)
       $x = if ($hasPos) { [int]$p.x } else { 0 }
@@ -1312,7 +1434,7 @@ function Handle-Action([string]$action, $p) {
     }
     'press_key' {
       $keys = [string]$p.keys
-      $hold = [Math]::Max(0, [Math]::Min(650, [int]$p.holdMs))
+      $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
       $ok = [AgComputerUseNative]::PressKeys($keys, $hold, $GameHwnd, $GamePid, $StateDir)
       if (-not $ok) { return @{ ok = $false; error = "지원하지 않는 키 조합입니다: $keys" } }
       return @{ ok = $true; keys = $keys }
@@ -1397,6 +1519,7 @@ try {
   }
 } finally {
   [AgComputerUseNative]::ReleaseIce()
+  [AgComputerUseNative]::ReleaseChannel()
   Complete-WorkerCaptures -Wait
   $capturePool.Dispose()
 
