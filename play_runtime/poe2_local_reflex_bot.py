@@ -818,7 +818,7 @@ def detect_spectral_boss_body_bgr(
     cv2.circle(valid, (int(w * 0.50), int(h * 0.47)), int(min(w, h) * 0.075), 0, -1)
     if ignore_mask is not None and ignore_mask.shape[:2] == (h, w):
         valid[ignore_mask > 0] = 0
-    for rect in (effects or ()) + (hazards or ()):
+    for rect in list(effects or ()) + list(hazards or ()):
         rx0 = max(0, int(rect.get("x", 0)) - 4)
         ry0 = max(0, int(rect.get("y", 0)) - 4)
         rx1 = min(w, int(rect.get("x", 0)) + int(rect.get("w", 0)) + 4)

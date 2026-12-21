@@ -277,61 +277,6 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         vision.close()
 
 
-def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(monkeypatch):
-    import cv2
-    import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
-
-    # 1) Spectral green aura inside a dark boss silhouette is detected (even on upper-left field x~140),
-    #    while a bright compact green projectile orb on bright sand is rejected.
-    frame = np.full((576, 960, 3), (120, 128, 134), np.uint8)
-    frame[29:41, 293:499] = (20, 22, 180)  # Active top unique boss bar
-    # Boss dark silhouette at upper-left (140, 155) with spectral emerald glow
-    frame[95:225, 100:182] = (26, 28, 26)
-    cv2.circle(frame, (140, 138), 7, (95, 138, 42), -1)
-    cv2.circle(frame, (132, 152), 5, (88, 125, 36), -1)
-    # Compact bright green projectile orb on sand at (370, 165)
-    cv2.circle(frame, (370, 165), 14, (135, 195, 65), -1)
-    cv2.circle(frame, (370, 165), 6, (215, 250, 160), -1)
-    # Minion hp_bar standing right in front of the boss
-    frame[172:176, 135:165] = (24, 27, 155)
-
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    spec = bot.detect_spectral_boss_body_bgr(frame, hsv=hsv)
-    assert spec is not None
-    assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
-    assert spec["largeBody"] is True and spec["spectralBoss"] is True
-
-    # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
-    vision = bot.ReflexVision()
-    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
-    try:
-        vision.analyze(frame, hsv, goal, 10.0, False, True, False)
-        a2 = vision.analyze(frame, hsv, goal, 10.1, False, True, False)
-        picked = bot.select_attack_box(a2.boxes)
-        assert picked is not None and picked.get("largeBody") is True
-        assert 115 <= picked["aimX"] <= 165
-        box_aim, aim_pt = bot._aim_for_target(a2.boxes, a2.zones)
-        assert box_aim is not None and box_aim.get("largeBody") is True and aim_pt is not None
-
-        # 2) When boss_hold is active and micro-motion (flowMag>=0.95, blobArea>=18) is near hold,
-        #    _update_boss_hold gently recenters boss_hold toward the micro-motion center.
-        vision.boss_hold = {
-            "cx": 600.0, "cy": 200.0, "w": 68, "h": 98,
-            "trackId": -1, "bossTitle": None, "largeBody": True,
-            "last_progress_ts": 10.0, "min_ratio": 0.80,
-        }
-        updated = vision._update_boss_hold(
-            [], 0.80, 0.0, 0.0, 960, 576, a2.zones, 11.0,
-            micro_motions=[{"aimX": 630, "aimY": 216, "flowMag": 1.05, "blobArea": 24}],
-        )
-        assert len(updated) == 1 and updated[0]["kind"] == "boss_hold"
-        assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
-    finally:
-        vision.close()
-
-
-
 def test_boss_hold_times_out_when_boss_hp_unchanged_to_prevent_air_shooting():
     import cv2
     from play_runtime import poe2_local_reflex_bot as bot
@@ -360,61 +305,6 @@ def test_boss_hold_times_out_when_boss_hp_unchanged_to_prevent_air_shooting():
         assert a4.boxes == []
     finally:
         vision.close()
-
-
-def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(monkeypatch):
-    import cv2
-    import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
-
-    # 1) Spectral green aura inside a dark boss silhouette is detected (even on upper-left field x~140),
-    #    while a bright compact green projectile orb on bright sand is rejected.
-    frame = np.full((576, 960, 3), (120, 128, 134), np.uint8)
-    frame[29:41, 293:499] = (20, 22, 180)  # Active top unique boss bar
-    # Boss dark silhouette at upper-left (140, 155) with spectral emerald glow
-    frame[95:225, 100:182] = (26, 28, 26)
-    cv2.circle(frame, (140, 138), 7, (95, 138, 42), -1)
-    cv2.circle(frame, (132, 152), 5, (88, 125, 36), -1)
-    # Compact bright green projectile orb on sand at (370, 165)
-    cv2.circle(frame, (370, 165), 14, (135, 195, 65), -1)
-    cv2.circle(frame, (370, 165), 6, (215, 250, 160), -1)
-    # Minion hp_bar standing right in front of the boss
-    frame[172:176, 135:165] = (24, 27, 155)
-
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    spec = bot.detect_spectral_boss_body_bgr(frame, hsv=hsv)
-    assert spec is not None
-    assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
-    assert spec["largeBody"] is True and spec["spectralBoss"] is True
-
-    # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
-    vision = bot.ReflexVision()
-    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
-    try:
-        vision.analyze(frame, hsv, goal, 10.0, False, True, False)
-        a2 = vision.analyze(frame, hsv, goal, 10.1, False, True, False)
-        picked = bot.select_attack_box(a2.boxes)
-        assert picked is not None and picked.get("largeBody") is True
-        assert 115 <= picked["aimX"] <= 165
-        box_aim, aim_pt = bot._aim_for_target(a2.boxes, a2.zones)
-        assert box_aim is not None and box_aim.get("largeBody") is True and aim_pt is not None
-
-        # 2) When boss_hold is active and micro-motion (flowMag>=0.95, blobArea>=18) is near hold,
-        #    _update_boss_hold gently recenters boss_hold toward the micro-motion center.
-        vision.boss_hold = {
-            "cx": 600.0, "cy": 200.0, "w": 68, "h": 98,
-            "trackId": -1, "bossTitle": None, "largeBody": True,
-            "last_progress_ts": 10.0, "min_ratio": 0.80,
-        }
-        updated = vision._update_boss_hold(
-            [], 0.80, 0.0, 0.0, 960, 576, a2.zones, 11.0,
-            micro_motions=[{"aimX": 630, "aimY": 216, "flowMag": 1.05, "blobArea": 24}],
-        )
-        assert len(updated) == 1 and updated[0]["kind"] == "boss_hold"
-        assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
-    finally:
-        vision.close()
-
 
 
 def test_large_boss_motion_detection_and_local_boss_motion_seeding(tmp_path, monkeypatch):
@@ -504,61 +394,6 @@ def test_boss_hold_ignores_hp_bar_only_mobs_and_keeps_boss_targets():
         assert len(out5) == 1 and out5[0]["kind"] == "boss_hold" and out5[0]["aimX"] == 629 and out5[0]["aimY"] == 238
     finally:
         vision.close()
-
-
-def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(monkeypatch):
-    import cv2
-    import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
-
-    # 1) Spectral green aura inside a dark boss silhouette is detected (even on upper-left field x~140),
-    #    while a bright compact green projectile orb on bright sand is rejected.
-    frame = np.full((576, 960, 3), (120, 128, 134), np.uint8)
-    frame[29:41, 293:499] = (20, 22, 180)  # Active top unique boss bar
-    # Boss dark silhouette at upper-left (140, 155) with spectral emerald glow
-    frame[95:225, 100:182] = (26, 28, 26)
-    cv2.circle(frame, (140, 138), 7, (95, 138, 42), -1)
-    cv2.circle(frame, (132, 152), 5, (88, 125, 36), -1)
-    # Compact bright green projectile orb on sand at (370, 165)
-    cv2.circle(frame, (370, 165), 14, (135, 195, 65), -1)
-    cv2.circle(frame, (370, 165), 6, (215, 250, 160), -1)
-    # Minion hp_bar standing right in front of the boss
-    frame[172:176, 135:165] = (24, 27, 155)
-
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    spec = bot.detect_spectral_boss_body_bgr(frame, hsv=hsv)
-    assert spec is not None
-    assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
-    assert spec["largeBody"] is True and spec["spectralBoss"] is True
-
-    # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
-    vision = bot.ReflexVision()
-    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
-    try:
-        vision.analyze(frame, hsv, goal, 10.0, False, True, False)
-        a2 = vision.analyze(frame, hsv, goal, 10.1, False, True, False)
-        picked = bot.select_attack_box(a2.boxes)
-        assert picked is not None and picked.get("largeBody") is True
-        assert 115 <= picked["aimX"] <= 165
-        box_aim, aim_pt = bot._aim_for_target(a2.boxes, a2.zones)
-        assert box_aim is not None and box_aim.get("largeBody") is True and aim_pt is not None
-
-        # 2) When boss_hold is active and micro-motion (flowMag>=0.95, blobArea>=18) is near hold,
-        #    _update_boss_hold gently recenters boss_hold toward the micro-motion center.
-        vision.boss_hold = {
-            "cx": 600.0, "cy": 200.0, "w": 68, "h": 98,
-            "trackId": -1, "bossTitle": None, "largeBody": True,
-            "last_progress_ts": 10.0, "min_ratio": 0.80,
-        }
-        updated = vision._update_boss_hold(
-            [], 0.80, 0.0, 0.0, 960, 576, a2.zones, 11.0,
-            micro_motions=[{"aimX": 630, "aimY": 216, "flowMag": 1.05, "blobArea": 24}],
-        )
-        assert len(updated) == 1 and updated[0]["kind"] == "boss_hold"
-        assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
-    finally:
-        vision.close()
-
 
 
 def test_top_right_play_area_not_masked_by_hud():
@@ -651,61 +486,6 @@ def test_rare_top_bar_enables_large_body_detection_priority_and_boss_hold(monkey
         assert a_dead.boss is False and a_dead.boxes == []
     finally:
         vision.close()
-
-
-def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(monkeypatch):
-    import cv2
-    import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
-
-    # 1) Spectral green aura inside a dark boss silhouette is detected (even on upper-left field x~140),
-    #    while a bright compact green projectile orb on bright sand is rejected.
-    frame = np.full((576, 960, 3), (120, 128, 134), np.uint8)
-    frame[29:41, 293:499] = (20, 22, 180)  # Active top unique boss bar
-    # Boss dark silhouette at upper-left (140, 155) with spectral emerald glow
-    frame[95:225, 100:182] = (26, 28, 26)
-    cv2.circle(frame, (140, 138), 7, (95, 138, 42), -1)
-    cv2.circle(frame, (132, 152), 5, (88, 125, 36), -1)
-    # Compact bright green projectile orb on sand at (370, 165)
-    cv2.circle(frame, (370, 165), 14, (135, 195, 65), -1)
-    cv2.circle(frame, (370, 165), 6, (215, 250, 160), -1)
-    # Minion hp_bar standing right in front of the boss
-    frame[172:176, 135:165] = (24, 27, 155)
-
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    spec = bot.detect_spectral_boss_body_bgr(frame, hsv=hsv)
-    assert spec is not None
-    assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
-    assert spec["largeBody"] is True and spec["spectralBoss"] is True
-
-    # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
-    vision = bot.ReflexVision()
-    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
-    try:
-        vision.analyze(frame, hsv, goal, 10.0, False, True, False)
-        a2 = vision.analyze(frame, hsv, goal, 10.1, False, True, False)
-        picked = bot.select_attack_box(a2.boxes)
-        assert picked is not None and picked.get("largeBody") is True
-        assert 115 <= picked["aimX"] <= 165
-        box_aim, aim_pt = bot._aim_for_target(a2.boxes, a2.zones)
-        assert box_aim is not None and box_aim.get("largeBody") is True and aim_pt is not None
-
-        # 2) When boss_hold is active and micro-motion (flowMag>=0.95, blobArea>=18) is near hold,
-        #    _update_boss_hold gently recenters boss_hold toward the micro-motion center.
-        vision.boss_hold = {
-            "cx": 600.0, "cy": 200.0, "w": 68, "h": 98,
-            "trackId": -1, "bossTitle": None, "largeBody": True,
-            "last_progress_ts": 10.0, "min_ratio": 0.80,
-        }
-        updated = vision._update_boss_hold(
-            [], 0.80, 0.0, 0.0, 960, 576, a2.zones, 11.0,
-            micro_motions=[{"aimX": 630, "aimY": 216, "flowMag": 1.05, "blobArea": 24}],
-        )
-        assert len(updated) == 1 and updated[0]["kind"] == "boss_hold"
-        assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
-    finally:
-        vision.close()
-
 
 
 def test_boss_motion_supports_rare_and_resets_on_target_switch_or_bar_timeout(tmp_path, monkeypatch):
@@ -1917,61 +1697,6 @@ def test_unique_boss_bar_active_reapproaches_last_seen_direction():
         vision.close()
 
 
-def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(monkeypatch):
-    import cv2
-    import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
-
-    # 1) Spectral green aura inside a dark boss silhouette is detected (even on upper-left field x~140),
-    #    while a bright compact green projectile orb on bright sand is rejected.
-    frame = np.full((576, 960, 3), (120, 128, 134), np.uint8)
-    frame[29:41, 293:499] = (20, 22, 180)  # Active top unique boss bar
-    # Boss dark silhouette at upper-left (140, 155) with spectral emerald glow
-    frame[95:225, 100:182] = (26, 28, 26)
-    cv2.circle(frame, (140, 138), 7, (95, 138, 42), -1)
-    cv2.circle(frame, (132, 152), 5, (88, 125, 36), -1)
-    # Compact bright green projectile orb on sand at (370, 165)
-    cv2.circle(frame, (370, 165), 14, (135, 195, 65), -1)
-    cv2.circle(frame, (370, 165), 6, (215, 250, 160), -1)
-    # Minion hp_bar standing right in front of the boss
-    frame[172:176, 135:165] = (24, 27, 155)
-
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    spec = bot.detect_spectral_boss_body_bgr(frame, hsv=hsv)
-    assert spec is not None
-    assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
-    assert spec["largeBody"] is True and spec["spectralBoss"] is True
-
-    # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
-    vision = bot.ReflexVision()
-    goal = {"currentZone": "모래에 휩쓸린 습지", "zoneChanged": False}
-    try:
-        vision.analyze(frame, hsv, goal, 10.0, False, True, False)
-        a2 = vision.analyze(frame, hsv, goal, 10.1, False, True, False)
-        picked = bot.select_attack_box(a2.boxes)
-        assert picked is not None and picked.get("largeBody") is True
-        assert 115 <= picked["aimX"] <= 165
-        box_aim, aim_pt = bot._aim_for_target(a2.boxes, a2.zones)
-        assert box_aim is not None and box_aim.get("largeBody") is True and aim_pt is not None
-
-        # 2) When boss_hold is active and micro-motion (flowMag>=0.95, blobArea>=18) is near hold,
-        #    _update_boss_hold gently recenters boss_hold toward the micro-motion center.
-        vision.boss_hold = {
-            "cx": 600.0, "cy": 200.0, "w": 68, "h": 98,
-            "trackId": -1, "bossTitle": None, "largeBody": True,
-            "last_progress_ts": 10.0, "min_ratio": 0.80,
-        }
-        updated = vision._update_boss_hold(
-            [], 0.80, 0.0, 0.0, 960, 576, a2.zones, 11.0,
-            micro_motions=[{"aimX": 630, "aimY": 216, "flowMag": 1.05, "blobArea": 24}],
-        )
-        assert len(updated) == 1 and updated[0]["kind"] == "boss_hold"
-        assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
-    finally:
-        vision.close()
-
-
-
 def test_tab_atlas_walkable_forward_clears_baked_walls_and_confirms_trail(monkeypatch):
     import cv2
     import numpy as np
@@ -2232,6 +1957,15 @@ def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(m
     assert spec is not None
     assert 115 <= spec["aimX"] <= 165 and 130 <= spec["aimY"] <= 180
     assert spec["largeBody"] is True and spec["spectralBoss"] is True
+    # Must handle mixed non-empty effects list with empty hazards (and vice versa) without TypeError.
+    spec_fx = bot.detect_spectral_boss_body_bgr(
+        frame, hsv=hsv, effects=[{"x": 460, "y": 240, "w": 30, "h": 30}], hazards=[],
+    )
+    assert spec_fx is not None
+    spec_hz = bot.detect_spectral_boss_body_bgr(
+        frame, hsv=hsv, effects=[], hazards=[{"x": 460, "y": 240, "w": 30, "h": 30}],
+    )
+    assert spec_hz is not None
 
     # ReflexVision confirms spectral boss in 2 frames and prioritizes it over minion hp_bar.
     vision = bot.ReflexVision()
@@ -2260,7 +1994,6 @@ def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(m
         assert updated[0]["aimX"] > 605 and updated[0]["aimY"] > 204
     finally:
         vision.close()
-
 
 
 
