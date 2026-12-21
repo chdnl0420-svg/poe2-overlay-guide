@@ -1559,6 +1559,42 @@ def test_tab_atlas_near_confirmed_block_never_floods_zeros_or_picks_origin_corne
     assert atlas.path
 
 
+def test_tab_atlas_suppresses_enclosed_donut_hole_void_and_routes_around_loop(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # Donut-shaped corridor loop (outer box 40..360 x 40..280, inner cliff 100..300 x 100..220)
+    # with fog on the NW side (68, 70..110) and player at bottom-center (200, 250).
+    # Even with small wall breaks on the inner cliff wall, the enclosed central void must be excluded
+    # so the path follows the corridor loop instead of cutting through the central dark cliff.
+    for break_inner_wall, brazier_only in ((False, False), (True, False), (True, True)):
+        atlas = tab_atlas.TabAtlas()
+        walls = np.zeros((320, 400), np.uint8)
+        cv2.rectangle(walls, (40, 40), (360, 280), 255, 3)
+        cv2.rectangle(walls, (100, 100), (300, 220), 255, 3)
+        if break_inner_wall:
+            cv2.line(walls, (186, 220), (214, 220), 0, 5)  # 28px break near bottom inner cliff wall
+
+        fog_roi = np.zeros_like(walls)
+        if not brazier_only:
+            cv2.line(fog_roi, (68, 60), (68, 110), 255, 4)
+        # In-world background orange brazier/torch sitting inside / near inner rim of central donut cliff
+        cv2.circle(fog_roi, (205, 165), 10, 255, -1)
+
+        for t in range(1, 5):
+            assert atlas.observe(walls, (200, 250), None, float(t), fog=fog_roi)
+        l, t_b, _, _ = atlas.bounds
+        # Mark bottom & right corridor visited so it prefers routing through the remaining corridor,
+        # without ever cutting into the central enclosed cliff (x=120..280, y=120..200) or targeting the brazier.
+        atlas.trail[t_b + 230:t_b + 270, l + 160:l + 340] = 255
+        atlas.plan(5.0, bot._trace_grid_path)
+        assert atlas.goal is not None and atlas.path
+        assert not any(l + 115 <= px <= l + 285 and t_b + 115 <= py <= t_b + 205 for px, py in atlas.path)
+
+
+
 
 
 

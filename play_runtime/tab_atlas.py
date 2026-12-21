@@ -547,19 +547,73 @@ class TabAtlas:
         trail=grid(self.trail)
         fog=grid(self.fog)
         sx,sy=(x-l)//4,(y-t)//4
+        barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
+        barrier=np.maximum(barrier,baked)
+        # Detect enclosed interior donut-hole voids (cliffs/forests trapped inside corridor loops)
+        # from barriers alone, then strip in-world orange brazier/torch blobs inside those voids
+        # and geodesically expand the void back into its MORPH_CLOSE(17,17) rim.
+        donut=np.zeros(barrier.shape,np.uint8)
+        w_known=cv2.morphologyEx((barrier>0).astype(np.uint8),cv2.MORPH_CLOSE,np.ones((17,17),np.uint8))
+        w_out=cv2.copyMakeBorder(w_known,1,1,1,1,cv2.BORDER_CONSTANT)
+        cv2.floodFill(w_out,None,(0,0),2)
+        w_in=w_out[1:-1,1:-1]
+        n_wpk,wpk_lbl=cv2.connectedComponents((w_in==0).astype(np.uint8),connectivity=4)
+        if n_wpk>1:
+            dt_wout=cv2.distanceTransform((w_out!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
+            for pid in range(1,n_wpk):
+                m=(wpk_lbl==pid)
+                if int(np.count_nonzero(m))<180 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]):
+                    continue
+                if float(dt_wout[m].min())<8.5:
+                    continue
+                dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
+                if dt_pk.max()>=9.0 and not ((trail>60)&m&(dt_pk>=4.0)).any():
+                    donut[m]=1
+        if donut.any():
+            if (fog>10).any():
+                d5=cv2.dilate(donut,np.ones((5,5),np.uint8))
+                n_fg,fg_lbl=cv2.connectedComponents((fog>10).astype(np.uint8),connectivity=8)
+                fog=fog.copy()
+                for fid in range(1,n_fg):
+                    fm=(fg_lbl==fid)
+                    if np.count_nonzero(fm&d5)>=max(1,int(np.count_nonzero(fm)*0.25)):
+                        fog[fm]=0
+            fog_keep=cv2.dilate((fog>10).astype(np.uint8),np.ones((5,5),np.uint8))>0
+            yy_d,xx_d=np.indices(barrier.shape)
+            allow=((barrier==0)&(trail<=40)&(w_in!=2)&(~fog_keep)&(((xx_d-sx)**2+(yy_d-sy)**2)>9)).astype(np.uint8)
+            exp=donut.copy()
+            k3=np.ones((3,3),np.uint8)
+            for _ in range(6):
+                exp=cv2.dilate(exp,k3)&allow
+            donut|=exp
         def build_free(b_mask):
             seal=((b_mask>0)|(fog>10)).astype(np.uint8)
             known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((17,17),np.uint8))
             outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
             cv2.floodFill(outside,None,(0,0),2)
-            g=((outside[1:-1,1:-1]!=2)&(b_mask==0)).astype(np.uint8)
+            out_inner=outside[1:-1,1:-1]
+            # Suppress unvisited enclosed donut-hole voids (cliffs/forest cores trapped inside corridor loops).
+            if donut.any():
+                out_inner[donut>0]=2
+            pockets=(out_inner==0).astype(np.uint8)
+            n_pk,pk_lbl=cv2.connectedComponents(pockets,connectivity=4)
+            if n_pk>1:
+                dt_out=cv2.distanceTransform((outside!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
+                for pid in range(1,n_pk):
+                    m=(pk_lbl==pid)
+                    if int(np.count_nonzero(m))<180 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]) or (fog[m]>10).any():
+                        continue
+                    if float(dt_out[m].min())<8.5:
+                        continue
+                    dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
+                    if dt_pk.max()>=9.0 and not ((trail>60)&m&(dt_pk>=4.0)).any():
+                        out_inner[m]=2
+            g=((out_inner!=2)&(b_mask==0)).astype(np.uint8)
             g[(trail>120)&(b_mask==0)]=1
             g[(fog>10)&(b_mask==0)]=1
             if 0<=sy<g.shape[0] and 0<=sx<g.shape[1]:
                 g[sy,sx]=1
             return g
-        barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
-        barrier=np.maximum(barrier,baked)
         free=build_free(barrier)
         self.blocks=[e for e in self.blocks if e[1]>now]
         confirmed=[(bx,by) for (bx,by),_,ok in self.blocks if ok and math.dist(self.position,(bx,by))>9]

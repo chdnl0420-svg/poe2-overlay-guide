@@ -1,4 +1,4 @@
 {
-  "version": "1.1.155",
-  "release_notes": "TabAtlas에서 플레이어 위치 근접 확정 장애물(confirmed)로 인해 start 셀이 0이 되어 floodFill이 0-영역(외곽 허공)을 범람하고 (0,0) 코너를 반복 선택해 no_path에 빠지던 버그를 _flood_reached·np.isfinite(cost) 가드로 차단하고, 외곽 허공 브릿지 차단 및 로컬 바닥 라벨 OCR 사전 필터링(navigation_paused 플리커 제거)을 포함했습니다."
+  "version": "1.1.156",
+  "release_notes": "TabAtlas plan()/build_free()에서 고리형 회랑 내부에 갇힌 미관측 도넛 구멍(절벽/수풀 코어)과 그 가장자리 MORPH_CLOSE(17,17) 경계·내부 주황 화로/횃불 오탐 fog를 함께 제외해 중앙 절벽 오진입(PATH_BLOCKED)을 차단하고 실제 외곽 회랑으로 주행하도록 개선했습니다."
 }
