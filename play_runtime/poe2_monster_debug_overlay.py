@@ -646,6 +646,17 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         if QtWidgets.QApplication.platformName() == "windows":
             scale = self.devicePixelRatioF()
             w_size = (win_rect[2] / scale, win_rect[3] / scale)
+        p.save()
+        p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),3))
+        p.drawRoundedRect(QtCore.QRectF(3,3,w_size[0]-6,w_size[1]-6),9,9)
+        badge=QtCore.QRectF(w_size[0]/2-167,4,334,29)
+        p.setBrush(QtGui.QColor(12,24,41,235))
+        p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),1))
+        p.drawRoundedRect(badge,7,7)
+        p.setFont(QtGui.QFont("Malgun Gothic",10,600))
+        p.setPen(QtGui.QColor("#ecfbff"))
+        p.drawText(badge,QtCore.Qt.AlignmentFlag.AlignCenter,"● 로컬 자동 진행    Esc  컴퓨터 사용·자동 진행 종료")
+        p.restore()
         payload = self._payload
         warning = payload.get("bossPattern")
         if warning:

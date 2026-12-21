@@ -214,6 +214,7 @@ class GameComputer:
         self.keep_cells=None
         self.level=1
         self.pending_gem=None
+        self.verified_gold=None
         self.farm_next=0.
         self.farm_hover=None
         self.collect_all=self.balance_due=False
@@ -330,7 +331,7 @@ class GameComputer:
                 return fresh,current
         return None,None
 
-    def read_bag(self):
+    def read_bag(self,inspect=None):
         from ui_header_detector import detect_ui_headers
         shot,frame = self.capture()
         if not self.safe_field(frame) or detect_ui_headers(frame).visible_panels or not self.ready():
@@ -357,6 +358,19 @@ class GameComputer:
             if frame is None:
                 self.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
                 return None
+            if inspect:
+                frame=inspect(frame)
+                if (frame is None or detect_ui_headers(frame).visible_panels!={"inventory"}
+                        or not close_point(frame,938,51) or bag_mask(frame) is None):
+                    self.block_storage("플라스크와 가방 상태를 확인하지 못해 입력을 중단했습니다.")
+                    return None
+            if getattr(self,"gold_check",False):
+                amount=self.merchant_gold(frame)
+                _,second=self.capture()
+                if (amount is not None and second is not None and detect_ui_headers(second).visible_panels=={"inventory"}
+                        and amount==self.merchant_gold(second)):
+                    self.verified_gold=amount
+                    log_event("session","gold_observed",balance=amount)
             self.gear_reference = frame.copy()
             self.bag_checked_at = time.monotonic()
             if self.panel_action("close_panel",938,51,frame,shot,{"inventory"}).get("state") == "sent":
@@ -704,6 +718,7 @@ class GameComputer:
             self.block_storage("판매한 칸과 골드 증가를 확인할 수 없어 추가 판매를 중지했습니다.")
             return blocked
         self.gear_reference=current.copy()
+        self.verified_gold=amount
         return {"ok":True,"sold":True,"goldGain":amount-gold,"gearUnchanged":True}
 
     def passive_step(self,action,x=None,y=None):

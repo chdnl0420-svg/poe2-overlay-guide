@@ -193,3 +193,63 @@ def step(app,action,x=None,y=None,*,trade_target=None):
     if success and trade_target and action.startswith("act"):
         return {"ok":True,"destination":target,"instruction":"이제 hover만 요청하세요. 앱이 사각 마을 아이콘을 찾고 이름을 검증합니다."}
     return {"ok":success,"destination":target}
+
+
+def new_instance_point(rows,target):
+    names=[normalize_ko_text(r["text"]) for r in rows]
+    if normalize_ko_text(target) not in names or not any("인스턴스" in name for name in names):
+        return
+    points=[(round(r["x"]+95+r["w"]/2),round(r["y"]+30+r["h"]/2))
+            for r,name in zip(rows,names) if name in ("신규","새로만들기","새로생성","새인스턴스","새로만들기신규")]
+    if len(points)==1:
+        return points[0]
+
+
+def local_reset(app,info,now):
+    if info.get("resting") or app.manual or app.passive_open or app.stop.is_set():
+        return False
+    state=read(app.root/"reflex_bot_status.json")
+    if state.get("detectedMonsters") or state.get("bossPattern") or state.get("mode") in ("COMBAT","EVADE"):
+        app.review_until=0
+        return False
+    app.review_until=now+4
+    if now<app.farm_next:
+        return True
+    if not app.ready():
+        return True
+    _,frame=app.capture()
+    if frame is None:
+        return True
+    target=info["farmDestination"]
+    app.farm_next=now+1
+    if point:=new_instance_point(passive_text(frame[30:512,95:865]),target):
+        action,args="new",point
+    elif detect_ui_headers(frame).visible_panels=={"waypoint"}:
+        if app.farm_hover and app.farm_hover[0]==target and now-app.farm_hover[2]<20:
+            action,args="travel",()
+        else:
+            mask=cv2.inRange(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV),(85,65,142),(132,255,255))
+            components=cv2.connectedComponentsWithStats(cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5))))
+            points=[(round(x+w/2),round(y+h/2)) for x,y,w,h,area in components[2][1:].tolist()
+                    if 45<x<900 and 76<y<460 and 7<w<50 and 7<h<50 and area>60]
+            index=getattr(app,"marker_index",0)
+            if not points or index>=len(points):
+                app.marker_index=0
+                app.block_storage("목적지 거점 이름을 확인하지 못해 반복 사냥 이동을 중단했습니다.")
+                return True
+            app.marker_index=index+1
+            action,args="hover",points[index]
+    elif waypoint_name(frame):
+        app.marker_index=0
+        action,args="waypoint",()
+    elif service_label(frame,"enter_portal",state.get("currentZone","")):
+        action,args="enter",()
+    else:
+        action,args="portal",()
+        app.farm_next=now+5
+    result=step(app,action,*args)
+    app.travel_failures=0 if result.get("ok") or action=="hover" else getattr(app,"travel_failures",0)+1
+    if app.travel_failures>=3:
+        app.block_storage("반복 사냥 이동 조건을 확인하지 못해 입력을 중단했습니다.")
+    log_event("session","local_reset_step",action=action,destination=target,ok=result.get("ok"))
+    return True

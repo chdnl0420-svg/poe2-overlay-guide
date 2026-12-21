@@ -4403,6 +4403,8 @@ def main(*, manual_navigation=False) -> None:
             now = time.time()
             goal = quest.step(img, now=now)
             zone = goal.get("currentZone", "")
+            if stream.get("goldFarming") and stream.get("farmingFallback") and stream.get("fallbackZone")==zone:
+                goal=dict(goal,goalPoints=[],goalProfile={},goalText="골드 마련 · 미탐험 통로")
             goal_text = goal.get("goalText", "")
             if vision.atlas.relocating and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
                 log_event("audit","boss_return_discarded",reason="instance_changed")

@@ -28,6 +28,10 @@ def snapshot(root):
             state["farmLabel"]="이전 지역 이동 중"
     elif state["running"] and stream.get("farmReturning"):
         state["farmLabel"]="퀘스트 지역 복귀 중"
+    if state["running"] and stream.get("goldTarget"):
+        amount=stream.get("verifiedGold")
+        current=f"{amount:,}" if amount is not None else "확인 중"
+        state["farmLabel"]=(state.get("farmLabel","")+f" 골드 {current} / {stream['goldTarget']:,}").strip()
     return state
 
 
@@ -174,7 +178,7 @@ class PlayChat(QtWidgets.QWidget):
         compose.setObjectName("Compose")
         row = QtWidgets.QHBoxLayout(compose)
         self.entry = QtWidgets.QLineEdit()
-        self.entry.setPlaceholderText("실행 · 정지 · 상태 · 가방 정리")
+        self.entry.setPlaceholderText("실행 · 정지 · 가방 정리 · 골드 목표 금액/취소")
         self.entry.setMaxLength(600)
         self.entry.setAccessibleName("로컬 명령 입력")
         self.entry.returnPressed.connect(lambda: self.send(self.entry.text()))

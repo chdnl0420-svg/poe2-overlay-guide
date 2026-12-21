@@ -79,6 +79,16 @@ class Live(threading.Thread):
         self.protected=False
         self.review_requested=False
         self.instance_key=""
+        self.gold_target=read(root/"gold_goal.json").get("target",0)
+        self.gold_next=0.
+
+    def set_gold(self,target):
+        from . import poe2_local_reflex_bot as bot
+        bot.write_json_safe(self.root/"gold_goal.json",dict(target=target))
+        if target:
+            self.computer.verified_gold=None
+        self.gold_target=target
+        self.gold_next=0.
 
     def passive_events(self, events):
         for event in events:
@@ -145,9 +155,14 @@ class Live(threading.Thread):
         for key,(x,y,w,h) in list(app.cards.items()):
             patch=app.image[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
             hint=label_hint(app.image[y+2:y+h-2,x+2:x+w-2])
+            rows=self.reader.recognize_bgr(patch,upscale=4)
+            if re.search(r"플라스[크그]|플래스크|flask","".join(row["text"] for row in rows),re.I):
+                from .flask_upgrade import inspect_drop
+                inspect_drop(app,self.reader,(x,y,w,h))
+                app.skip(time.monotonic())
+                return
             if hint.startswith("파랑"):
                 continue
-            rows=self.reader.recognize_bgr(patch,upscale=4)
             kind=category(hint," ".join(row["text"] for row in rows))
             if kind and not self.stop.is_set() and app.ready():
                 app.pick(key,kind,time.monotonic())
@@ -223,6 +238,7 @@ class Live(threading.Thread):
         app=self.computer
         order=read(self.root/"boot_order.json")
         self.protected_names={order.get("previous"),(order.get("item") or {}).get("name")}
+        self.protected_names.update(read(self.root/"gear_changes.json").get("protected",[]))
         if self.stop.is_set():
             return
         message=self.messages.get_nowait() if not self.messages.empty() else None
@@ -250,12 +266,16 @@ class Live(threading.Thread):
             return
         if message:
             _,value=message
-            if value in ("정리","가방 정리","보관","인벤토리 정리"):
+            if match:=re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)",value):
+                target=int(match[1]) if match[1].isdigit() else 0
+                self.set_gold(target)
+                self.events.put(("notice",f"골드 목표 {target:,} · 안전할 때 잔액을 확인합니다." if target else "골드 목표 해제"))
+            elif value in ("정리","가방 정리","보관","인벤토리 정리"):
                 app.authorize_task("정리")
                 result=app.start_stash(False)
                 self.events.put(("notice","가방 정리 요청을 받았습니다." if result.get("ok") else "안전한 가방 점검 시점에 다시 시도하세요."))
             else:
-                self.events.put(("notice","로컬 명령은 실행, 정지, 상태, 가방 정리를 지원합니다."))
+                self.events.put(("notice","실행, 정지, 상태, 가방 정리, 골드 목표 숫자, 골드 목표 취소를 지원합니다."))
         if app.cards:
             status=read(self.root/"reflex_bot_status.json")
             if status.get("detectedMonsters") or status.get("bossPattern") or status.get("mode")!="MOVE":
@@ -270,6 +290,18 @@ class Live(threading.Thread):
                 and not self.state().get("detectedMonsters")):
             self.local_storage(app)
             return
+        app.gold_check=bool(self.gold_target)
+        if self.gold_target and not app.storage and not app.inventory_opened:
+            now=time.monotonic()
+            if now>=self.gold_next:
+                app.cleanup_checked=False
+                self.gold_next=now+60
+            info=read(self.root/"continuous_stream_status.json")
+            if (app.cleanup_checked and info.get("instanceResetNeeded") and info.get("goldFarming")
+                    and info.get("farmDestination") and info.get("fallbackZone")==info.get("farmDestination")):
+                from .farm_travel import local_reset
+                if local_reset(app,info,now):
+                    return
         parts=app.inspect(image)
         if parts and app.storage:
             self.local_storage(app)
@@ -287,7 +319,8 @@ class Live(threading.Thread):
         except Exception as exc:
             self.computer.manual=True
             self.connection_issue=type(exc).__name__
-            log_event("session","local_error",reason=type(exc).__name__)
+            import traceback
+            log_event("session","local_error",reason=type(exc).__name__,trace=traceback.format_exc(limit=6))
             self.events.put(("notice","로컬 처리 오류로 입력을 중지했습니다. "+type(exc).__name__))
             self.stop.set()
         finally:

@@ -201,6 +201,32 @@ class FallbackFarmTracker:
         self.returning=False
         self._reset_timer()
 
+        self.gold_target=0
+
+    def gold_update(self,zone,target,balance):
+        if self.active and not self.gold_target or self.returning:
+            return
+        if not target and not self.gold_target:
+            return
+        if not target or balance is not None and balance>=target:
+            self.active=False
+            self.gold_target=0
+            self.instance_reset_needed=False
+            self._reset_timer()
+            return "complete" if target else "cancel"
+        if self.active:
+            self.gold_target=target
+        elif balance is not None and not _is_town_zone(zone):
+            self.gold_target=target
+            self.active=True
+            self.origin_zone=self.fallback_zone=zone
+            self.arrived=True
+            self.instance_key=""
+            self.instance_resets=0
+            self.start_level=None
+            self._reset_timer()
+            return "start"
+
     def _reset_timer(self):
         self.elapsed=0.
         self.last_tick=None
@@ -249,7 +275,7 @@ class FallbackFarmTracker:
             self._empty_since=None
             return None
         self.arrived=True
-        if level is not None and int(level)>1:
+        if not self.gold_target and level is not None and int(level)>1:
             if self.start_level is None:
                 self.start_level = int(level)
             elif int(level) > self.start_level:
@@ -492,10 +518,20 @@ class Session(threading.Thread):
                 proc.wait(2)
         self.children.clear()
 
+    def watch_escape(self):
+        import ctypes
+        while not self.stop_event.wait(.025):
+            if ctypes.windll.user32.GetAsyncKeyState(0x1B)&0x8000:
+                self.stop()
+                log_event("session","escape_stop")
+                return
+
     def run(self):
+        threading.Thread(target=self.watch_escape,daemon=True).start()
         try:
             self._run_session()
         finally:
+            self.stop_event.set()
             if not self.keep_resume:
                 self.resume_file.unlink(missing_ok=True)
             log_event("session", "end", resume=self.keep_resume, fault=bool(self.last_fault))
@@ -627,8 +663,25 @@ class Session(threading.Thread):
                     self.notice(f"{ev_data['playMinutes']}분 플레이 완료 — {ev_data['restMinutes']}분 휴식합니다.")
                 elif ev_name == "rest_end":
                     self.notice(f"휴식을 마쳤습니다. 사냥을 재개합니다. (다음 휴식 약 {ev_data['nextPlayMinutes']}분 후)")
-            if self.farm.active and zone==self.farm.fallback_zone and in_field and self.live.instance_key:
-                reset=self.farm.confirm_instance(zone,self.live.instance_key,now)
+            app=self.live.computer
+            target=self.live.gold_target
+            balance=app.verified_gold
+            change=self.farm.gold_update(zone if in_field else "",target,balance)
+            if change:
+                if change=="complete":
+                    self.live.set_gold(0)
+                log_event("session","gold_farm_"+change,zone=zone,target=target,balance=balance)
+                self.notice({"start":f"골드 마련 시작 · {balance:,} / {target:,}" if balance is not None else "",
+                             "complete":"목표 골드 확인 · 반복 사냥 종료, 퀘스트 재개",
+                             "cancel":"골드 목표 취소"}[change])
+            if self.farm.active and zone==self.farm.fallback_zone and in_field:
+                key=self.live.instance_key or self.farm.instance_key
+                if not key or self.farm.instance_reset_needed and now>=getattr(self,"seed_check",0):
+                    self.seed_check=now+3
+                    key=bot.instance_key(find_poe2_log_path()) or key
+                    if key:
+                        self.live.instance_key=key
+                reset=self.farm.confirm_instance(zone,key,now)
                 if reset:
                     log_event("session",reset[0],**reset[1])
                     self.notice("새 인스턴스를 확인했습니다. 반복 사냥을 다시 시작합니다.")
@@ -650,6 +703,7 @@ class Session(threading.Thread):
                     self.notice("원래 퀘스트 지역에 복귀했습니다." if farm_evt[0]=="fallback_return_verified" else "레벨업을 확인해 원래 퀘스트 지역으로 복귀합니다.")
             rest_info = self.rest.status(now)
             farm_info = self.farm.status(zone)
+            farm_info.update(goldTarget=self.live.gold_target,verifiedGold=balance,goldFarming=bool(self.farm.gold_target))
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="local" if self.live.connected else "starting",
