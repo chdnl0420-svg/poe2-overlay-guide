@@ -804,9 +804,10 @@ def test_skill_policy_follows_icon_not_key_and_obeys_availability():
     bar.ready = {"Q", "E", "RMB", "W"}
     assert bar.choose(11, .34, 1, .9, .9, True, False) == "Q"
     bar.used("Q", 11)
-    assert bar.choose(12, .34, 1, .9, .9, True, False) == "W"
+    assert bar.choose(12, .34, 1, .9, .9, True, False) == "RMB"
+    assert bar.choose(12, .34, 1, .9, .9, True, False, frozen=True) == "W"
     bar.used("W", 12)
-    assert bar.choose(13, .34, 1, .9, .9, True, False) == "E"
+    assert bar.choose(13, .34, 1, .9, .9, True, False, frozen=True) == "E"
     bar.used("E", 13)
     assert bar.choose(13.5, .34, 1, .9, .9, True, False) == "RMB"
     bar.slots = {"T":"Lightning_Arrow", "Ctrl+Q":"Rain_of_Arrows"}

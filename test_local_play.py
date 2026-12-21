@@ -872,3 +872,198 @@ def test_frozen_combo_releases_volley_and_beats_strafe(monkeypatch):
         shots_since_orbit=5, limit=3, previous_side=None,
     )
     assert action4 == "strafe"
+
+
+def test_periodic_mark_and_frozen_marked_branching_in_skill_bar_and_resolver(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime.skill_bar import SkillBar
+
+    bar = SkillBar()
+    bar.slots = {
+        "RMB": "Ice_Shot",
+        "Q": "Snipers_Mark",
+        "W": "Barrage",
+        "E": "Snipe",
+        "R": "Escape_Shot",
+    }
+    bar.ready = set(bar.slots)
+
+    # 1) Non-frozen combat: periodic Q fires regardless of close distance / unestablished state when not marked,
+    #    and W/E are saved for frozen timing.
+    assert bar.choose(10.0, 0.08, 4, 0.45, 0.20, False, False, frozen=False, marked=False) == "Q"
+    bar.used("Q", 10.0)
+    # Even after Q cooldown expires at 17.0, marked=True prevents duplicate Q and keeps RMB firing.
+    assert bar.choose(17.0, 0.30, 1, 0.90, 0.90, True, False, frozen=False, marked=True) == "RMB"
+    # Once mark is gone (marked=False), Q fires again periodically.
+    assert bar.choose(17.1, 0.08, 4, 0.45, 0.20, False, False, frozen=False, marked=False) == "Q"
+
+    # 2) Frozen combat with marked=True ("이미 q걸려있으면 we만"): skips Q and fires W -> E only.
+    bar_marked = SkillBar()
+    bar_marked.slots = dict(bar.slots)
+    bar_marked.ready = set(bar_marked.slots)
+    assert bar_marked.choose(20.0, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=True) == "W"
+    bar_marked.used("W", 20.0)
+    assert bar_marked.choose(20.3, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=True) == "E"
+    bar_marked.used("E", 20.3)
+    assert bar_marked.choose(20.6, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=True) == "RMB"
+
+    # 3) Frozen combat with marked=False ("q 안걸려있으면 q먼저사용"): fires Q -> W -> E.
+    bar_unmarked = SkillBar()
+    bar_unmarked.slots = dict(bar.slots)
+    bar_unmarked.ready = set(bar_unmarked.slots)
+    assert bar_unmarked.choose(30.0, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=False) == "Q"
+    bar_unmarked.used("Q", 30.0)
+    assert bar_unmarked.choose(30.3, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=False) == "W"
+    bar_unmarked.used("W", 30.3)
+    assert bar_unmarked.choose(30.6, 0.14, 2, 0.80, 0.80, True, False, frozen=True, marked=False) == "E"
+    bar_unmarked.used("E", 30.6)
+
+    # 4) Resolver: periodic Q during non-frozen IceVolley releases volley ("periodic_mark") instead of RMB overwrite.
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(bot, "call_worker", worker)
+    monkeypatch.setattr(bot, "log_event", Mock())
+    monkeypatch.setattr(bot, "combat_step", lambda *a, **kw: (540, 290))
+
+    unfrozen_unmarked = {
+        "x": 580, "y": 210, "w": 52, "h": 54, "kind": "hp_bar",
+        "aimX": 606, "aimY": 237, "trackId": 31, "hits": 2, "misses": 0,
+        "confirmed": True, "frozen": False, "marked": False,
+    }
+    perception = SimpleNamespace(
+        boxes=[unfrozen_unmarked],
+        zones=SimpleNamespace(forbidden=np.zeros((576, 960), np.uint8)),
+        navigation={"originImg": (480, 271)},
+        hazards=[],
+        patterns=[],
+        danger=None,
+    )
+    volley = bot.IceVolley()
+    volley.start(unfrozen_unmarked, (606, 237), 40.0)
+    volley.locked = True
+    volley.last_step = 40.0
+
+    act, pt = bot.resolve_combat_action(
+        unfrozen_unmarked, (606, 237), [unfrozen_unmarked], perception, bar_unmarked, volley,
+        now=41.0, dist=0.22, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=False, just_strafed=False,
+        shots_since_orbit=0, limit=3, previous_side=None,
+    )
+    assert act == "Q" and pt == (606, 237)
+    assert volley.active is False
+    worker.assert_called_once_with("ice_release", {})
+
+    # 5) Resolver: frozen + marked=True skips Q and fires W -> E, then MarkTracker clears on E consumption.
+    tracker = bot.MarkTracker()
+    frozen_marked = {
+        "x": 580, "y": 210, "w": 52, "h": 54, "kind": "hp_bar",
+        "aimX": 606, "aimY": 237, "trackId": 31, "hits": 2, "misses": 0,
+        "confirmed": True, "frozen": True, "marked": True,
+    }
+    tracker.record(frozen_marked, 41.1, boss_active=False)
+    assert tracker.matches(frozen_marked, 41.5, boss_active=False) is True
+
+    fresh_bar = SkillBar()
+    fresh_bar.slots = dict(bar.slots)
+    fresh_bar.ready = set(fresh_bar.slots)
+    act_w, _ = bot.resolve_combat_action(
+        frozen_marked, (606, 237), [frozen_marked], perception, fresh_bar, volley,
+        now=42.0, dist=0.14, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=False, just_strafed=False,
+        shots_since_orbit=0, limit=3, previous_side=None,
+    )
+    assert act_w == "W"
+    fresh_bar.used("W", 42.0)
+    act_e, _ = bot.resolve_combat_action(
+        frozen_marked, (606, 237), [frozen_marked], perception, fresh_bar, volley,
+        now=42.3, dist=0.14, hp=0.90, mp=0.90, retreat=False,
+        action=None, point=None, move_due=False, just_strafed=False,
+        shots_since_orbit=0, limit=3, previous_side=None,
+    )
+    assert act_e == "E"
+    tracker.clear()
+    assert tracker.matches(frozen_marked, 42.4, boss_active=False) is False
+
+
+def test_mark_tracker_emblem_detection_and_tab_wall_freeze_guard(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    monkeypatch.setattr(bot, "DEBUG_BOXES_FILE", tmp_path / "reflex_debug_boxes.json")
+
+    # 1) MarkTracker: trackId match, camera shift + 46px distance match, boss_target match, expiry & clear.
+    tracker = bot.MarkTracker()
+    box = {"x": 280, "y": 200, "w": 40, "h": 48, "kind": "hp_bar", "aimX": 300, "aimY": 224, "trackId": 77}
+    tracker.record(box, 100.0, boss_active=False)
+    tracker.advance(-12.0, 5.0)
+    shifted_same_pos = {"x": 268, "y": 205, "w": 40, "h": 48, "kind": "hp_bar", "aimX": 292, "aimY": 229, "trackId": -1}
+    far_other = {"x": 400, "y": 205, "w": 40, "h": 48, "kind": "hp_bar", "aimX": 420, "aimY": 229, "trackId": 88}
+    same_tid = {"x": 400, "y": 205, "w": 40, "h": 48, "kind": "hp_bar", "aimX": 420, "aimY": 229, "trackId": 77}
+    assert tracker.matches(shifted_same_pos, 102.0, boss_active=False) is True
+    assert tracker.matches(far_other, 102.0, boss_active=False) is False
+    assert tracker.matches(same_tid, 102.0, boss_active=False) is True
+    assert tracker.matches(same_tid, 108.1, boss_active=False) is False
+    assert tracker.state is None
+
+    boss_box = {"x": 300, "y": 150, "w": 80, "h": 90, "kind": "motion", "aimX": 340, "aimY": 195, "trackId": -1, "largeBody": True}
+    boss_hold = {"x": 500, "y": 260, "w": 70, "h": 80, "kind": "boss_hold", "aimX": 535, "aimY": 300, "trackId": -2}
+    tracker.record(boss_box, 200.0, boss_active=True)
+    assert tracker.matches(boss_hold, 201.0, boss_active=True) is True
+    assert tracker.matches(boss_hold, 201.0, boss_active=False) is False
+
+    # 2) Visual emblem detection (HSV H:42..78, S:120..255, V:145..255 and G>=R+28, G>=B+35, >=10px cluster).
+    h, w = 576, 960
+    img = np.full((h, w, 3), (45, 55, 65), np.uint8)
+    marked_box = {"x": 400, "y": 200, "w": 44, "h": 50, "kind": "hp_bar", "aimX": 422, "aimY": 225, "trackId": 5, "marked": True}
+    unmarked_box = {"x": 600, "y": 200, "w": 44, "h": 50, "kind": "hp_bar", "aimX": 622, "aimY": 225, "trackId": 6, "marked": False}
+    # Neon green Sniper's Mark emblem above target: BGR (35, 220, 75) -> H~67, S~214, V=220, G-R=145, G-B=185.
+    img[180:184, 418:424] = (35, 220, 75)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    assert bot.detect_mark_emblem_bgr(img, hsv, marked_box) is True
+    assert bot.detect_mark_emblem_bgr(img, hsv, unmarked_box) is False
+
+    # write_debug_boxes / img_box_to_screen_box preserve marked and markedTargets.
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropX": 0, "cropY": 0, "cropWidth": 960, "cropHeight": 576}
+    sboxes = [bot.img_box_to_screen_box(b, shot) for b in (marked_box, unmarked_box)]
+    assert bot.write_debug_boxes(sboxes, {"x": 422, "y": 225, "kind": "hp_bar"}, "COMBAT", 2)
+    dbg = bot.read_json_safe(bot.DEBUG_BOXES_FILE)
+    assert dbg["markedTargets"] == 1
+    assert dbg["boxes"][0]["marked"] is True
+    assert dbg["boxes"][1]["marked"] is False
+
+    # 3) Tab-map cyan wall line / thin outline must NOT trigger freeze false positive; require_ice_hit enforced.
+    tab_img = np.full((h, w, 3), (45, 50, 55), np.uint8)
+    corpse_box = {"x": 274, "y": 210, "w": 52, "h": 54, "kind": "hp_bar", "aimX": 300, "aimY": 238, "trackId": 99}
+    prev_tracks = [{"id": 99, "cx": 300.0, "cy": 238.0}]
+    # Draw 2px cyan tab-map wall lines crossing the corpse ROI.
+    cv2.line(tab_img, (265, 220), (335, 250), (225, 190, 80), 2)
+    cv2.line(tab_img, (275, 255), (325, 215), (225, 190, 80), 2)
+    tab_hsv = cv2.cvtColor(tab_img, cv2.COLOR_BGR2HSV)
+    tab_walls = np.zeros((h, w), np.uint8)
+    cv2.line(tab_walls, (265, 220), (335, 250), 255, 2)
+    cv2.line(tab_walls, (275, 255), (325, 215), 255, 2)
+    assert bot.detect_frozen_state_bgr(
+        tab_img, tab_hsv, corpse_box, 0.0, 0.0, prev_tracks, False, True,
+        tab_walls=tab_walls, require_ice_hit=True,
+    ) is False
+    # Even without tab_walls, thin 2px cyan outlines are filtered out.
+    assert bot.detect_frozen_state_bgr(
+        tab_img, tab_hsv, corpse_box, 0.0, 0.0, prev_tracks, False, True,
+        tab_walls=None, require_ice_hit=True,
+    ) is False
+
+    # Solid frost patch requires recent_ice_hit=True when require_ice_hit=True.
+    frost_img = np.full((h, w, 3), (65, 90, 115), np.uint8)
+    frost_img[220:255, 282:318] = (230, 195, 130)
+    frost_hsv = cv2.cvtColor(frost_img, cv2.COLOR_BGR2HSV)
+    assert bot.detect_frozen_state_bgr(
+        frost_img, frost_hsv, corpse_box, 0.0, 0.0, prev_tracks, False, False,
+        require_ice_hit=True,
+    ) is False
+    assert bot.detect_frozen_state_bgr(
+        frost_img, frost_hsv, corpse_box, 0.0, 0.0, prev_tracks, False, True,
+        require_ice_hit=True,
+    ) is True

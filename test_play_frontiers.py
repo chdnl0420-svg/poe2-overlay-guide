@@ -353,7 +353,8 @@ def test_single_close_enemy_gets_mark_and_buff_only_when_it_is_safe():
     assert bar.choose(1,.14,1,.89,.64,True,True)=="E"
     assert bar.choose(1,.14,1,.89,.64,True,False)=="T"
     bar.used("T",1)
-    assert bar.choose(2,.14,1,.89,.64,True,False)=="Q"
+    assert bar.choose(2,.14,1,.89,.64,True,False)=="RMB"
+    assert bar.choose(2,.14,1,.89,.64,True,False,frozen=True)=="Q"
     assert bar.choose(2,.14,1,.55,.64,True,False)=="RMB"
     assert bar.choose(2,.14,4,.89,.64,True,False)=="RMB"
     assert bar.choose(2,.14,1,.89,.15,True,False)=="RMB"
