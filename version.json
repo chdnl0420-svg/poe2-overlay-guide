@@ -1,4 +1,4 @@
 {
-  "version": "1.1.144",
-  "release_notes": "평상시 주기적 Q(저격수의 징표) 사용 및 동결된 적 대상 Q 걸림 유무별 WE / QWE 자동 분기, 탭 지도 선 동결 오탐 차단을 적용했습니다."
+  "version": "1.1.145",
+  "release_notes": "개방형 맵의 넓은 안개 출구 외부 floodFill 역류 차단 및 다중 blocks 통로 단절 시 unblocked 안개 전선 복구를 적용했습니다."
 }

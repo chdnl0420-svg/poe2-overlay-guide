@@ -1251,3 +1251,54 @@ def test_extract_tab_fog_masks_bottom_hud_border():
     full_fog=bot.extract_tab_fog_bgr(hsv,960)
     assert cv2.countNonZero(full_fog[:400,:])>0
     assert cv2.countNonZero(full_fog[450:,:])==0
+
+
+def test_wide_open_fog_exit_seals_outside_floodfill_and_routes_to_fog_front(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    walls=np.zeros((280,320),np.uint8)
+    # U-shaped corridor 120px wide (30 grid cells > 19) open at the bottom toward y=232.
+    cv2.line(walls,(100,40),(220,40),255,3)
+    cv2.line(walls,(100,40),(100,232),255,3)
+    cv2.line(walls,(220,40),(220,232),255,3)
+    fog_roi=np.zeros_like(walls)
+    cv2.ellipse(fog_roi,(160,232),(60,12),0,0,180,255,3)
+    assert atlas.observe(walls,(160,92),None,1,fog=fog_roi)
+    x,y=atlas.position
+    atlas.plan(2,bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[1]>y+100
+    assert atlas.path and atlas.path[-1][1]>y+100
+
+
+def test_narrow_bridge_blocked_by_near_and_multiple_blocks_falls_back_to_unblocked(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    walls=np.zeros((280,260),np.uint8)
+    cv2.rectangle(walls,(16,16),(244,264),255,4)
+    # Narrow 16px bridge opening (x=122..138) at y=130 so even a single radius-2 block seals terrain.
+    cv2.line(walls,(16,130),(122,130),255,4)
+    cv2.line(walls,(138,130),(244,130),255,4)
+    fog_roi=np.zeros_like(walls)
+    cv2.line(fog_roi,(112,232),(148,232),255,3)
+    assert atlas.observe(walls,(130,114),None,1,fog=fog_roi)
+    x,y=atlas.position
+    # Near confirmed block (<=18px) right in the 16px bridge + downstream confirmed block.
+    atlas.blocks=[
+        ((x,y+14),100,True),
+        ((x,y+26),100,True),
+    ]
+    atlas.plan(2,bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[1]>y+90
+    assert atlas.path and atlas.path[-1][1]>y+90
+
+    # Active goal continues to route through unblocked fallback on subsequent frames.
+    goal_before=atlas.goal
+    for t in (3,4,5,6):
+        assert atlas.observe(walls,(130,114),None,t,fog=fog_roi)
+        atlas.plan(t,bot._trace_grid_path)
+    assert atlas.goal==goal_before and not atlas.failed_frames and atlas.path
+

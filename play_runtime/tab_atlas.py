@@ -322,27 +322,29 @@ class TabAtlas:
         self.replan()
         log_event("audit","destination",previous=previous,goal=goal,reason=reason,assisted=assisted)
 
-    def follow(self,free,start,l,t,trace,now,terrain=None,bypass_stale=False):
+    def follow(self,free,start,l,t,trace,now,terrain=None,bypass_stale=False,unblocked=None):
         self.temporary_barrier=False
         gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
         path=trace(free,start,(gx,gy)) if free[gy,gx] else []
         if not path and (gx,gy)!=start:
-            if terrain is not None and terrain[gy,gx]:
-                route=trace(terrain,start,(gx,gy))
-                if route:
-                    self.failed_frames.clear()
-                    prefix=[]
-                    for u,v in route:
-                        if not free[v,u]:
-                            break
-                        prefix.append((l+u*4+2,t+v*4+2))
-                    if free[gy,gx] and (bypass_stale or len(prefix)<3):
-                        path=route
-                    else:
-                        # A temporary block can split a corridor. Follow only its safe prefix.
-                        self.temporary_barrier=True
-                        self.path=prefix
-                        return
+            for alt in (terrain,unblocked):
+                if alt is not None and alt[gy,gx]:
+                    route=trace(alt,start,(gx,gy))
+                    if route:
+                        self.failed_frames.clear()
+                        prefix=[]
+                        for u,v in route:
+                            if not free[v,u]:
+                                break
+                            prefix.append((l+u*4+2,t+v*4+2))
+                        if free[gy,gx] and (bypass_stale or len(prefix)<3):
+                            path=route
+                        else:
+                            # A temporary block can split a corridor. Follow only its safe prefix.
+                            self.temporary_barrier=True
+                            self.path=prefix
+                            return
+                        break
             if not path:
                 self.failed_frames.add(self.frames)
                 if len(self.failed_frames)>=3:
@@ -369,17 +371,22 @@ class TabAtlas:
             return cv2.resize(img[t:b,l:r],size,interpolation=cv2.INTER_AREA)
         wall=grid(self.walls)
         trail=grid(self.trail)
+        fog=grid(self.fog)
         sx,sy=(x-l)//4,(y-t)//4
         barrier=(wall>=min(55,5+self.frames*6)).astype(np.uint8)
-        known=cv2.morphologyEx(barrier,cv2.MORPH_CLOSE,np.ones((19,19),np.uint8))
+        seal=((barrier>0)|(fog>10)).astype(np.uint8)
+        known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((23,23),np.uint8))
         outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
         cv2.floodFill(outside,None,(0,0),2)
         free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
         free[trail>120]=1
+        free[(fog>10)&(barrier==0)]=1
         self.blocks=[e for e in self.blocks if e[1]>now]
         confirmed=[(bx,by) for (bx,by),_,ok in self.blocks if ok and math.dist(self.position,(bx,by))>9]
         terrain=None
+        unblocked=None
         if confirmed:
+            unblocked=free.copy()
             terrain=free.copy()
             near=[pt for pt in confirmed if math.dist(self.position,pt)<=18]
             if near:
@@ -410,7 +417,7 @@ class TabAtlas:
             self.review=None
         answer=read(ROOT/"map_answer.json") if self.review else {}
         if self.goal:
-            self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2)
+            self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -418,7 +425,6 @@ class TabAtlas:
             d=cv2.magnitude(xx-sx,yy-sy)
             clear=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
             unseen=cv2.distanceTransform((trail==0).astype(np.uint8),cv2.DIST_L2,3)
-            fog=grid(self.fog)
             fog_band=cv2.dilate(fog,np.ones((5,5),np.uint8))>10
             self.avoid=[entry for entry in self.avoid if entry[1]>now]
             avoid=np.zeros(free.shape,bool)
@@ -434,6 +440,14 @@ class TabAtlas:
                     reached=reached_terrain
                     valid=valid_terrain
                     nav_grid=terrain
+            if unblocked is not None and not (valid&fog_band).any() and (fog>10).any():
+                reached_unblocked=unblocked.copy()
+                cv2.floodFill(reached_unblocked,None,(sx,sy),2)
+                valid_unblocked=frontier_candidates(reached_unblocked,trail,clear,d,fog,avoid)
+                if (valid_unblocked&fog_band).any():
+                    reached=reached_unblocked
+                    valid=valid_unblocked
+                    nav_grid=unblocked
             selected=self.select_review(answer,valid,l,t,now)
             if self.review and answer.get("id")==self.review["id"] and not selected:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
@@ -444,7 +458,7 @@ class TabAtlas:
                 self.review=None
             if self.goal:
                 if selected:
-                    self.follow(nav_grid,start,l,t,trace,now,terrain,len(confirmed)>=2)
+                    self.follow(nav_grid,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
                 return
             self.assisted=False
             if not valid.any():
@@ -486,7 +500,7 @@ class TabAtlas:
                         log_event("audit","map_review",**self.review)
                 self.next_review=now+45
             self.set_destination((l+gx*4+2,t+gy*4+2),now,"frontier")
-            self.follow(nav_grid,start,l,t,trace,now,terrain,len(confirmed)>=2)
+            self.follow(nav_grid,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
 
     def preview(self):
         l,t,r,b=self.bounds
