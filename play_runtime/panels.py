@@ -325,25 +325,47 @@ def passive_points(frame):
     return numbers[0] if len(numbers)==1 else None
 
 
-def passive_tooltip(frame,x,y,node):
-    from .poe2_quest_goal_matcher import _label_features,normalize_ko_text
-    roi=frame[max(50,y-205):min(470,y+205),max(6,x-180):min(950,x+180)]
-    if roi.size==0:
+def passive_text_matches(text, node):
+    from .poe2_quest_goal_matcher import normalize_ko_text
+    target = normalize_ko_text(node)
+    norm = normalize_ko_text(text)
+    if not target or not norm:
         return False
-    label=_label_features()["allocate"]
-    gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
-    tpl_score=float(cv2.minMaxLoc(cv2.matchTemplate(gray,label,cv2.TM_CCOEFF_NORMED))[1]) if (roi.shape[0]>=label.shape[0] and roi.shape[1]>=label.shape[1]) else 0.0
-    lines=passive_text(roi)
-    if tpl_score<0.78 and not any("클릭하여할당" in normalize_ko_text(r["text"]) for r in lines):
-        return False
-    target=normalize_ko_text(node)
-    if not target:
-        return False
-    for r in lines:
-        norm=normalize_ko_text(r["text"])
-        if norm==target or re.sub(r"\d+(?:증가|감소|추가|감폭|증폭)?$","",norm)==target:
+    stem = re.sub(r"\d+(?:증가|감소|추가|감폭|증폭)?$", "", norm)
+    if norm == target or stem == target:
+        return True
+    if len(target) >= 3 and stem.endswith(target):
+        prefix = stem[:-len(target)]
+        if prefix.endswith(("시", "로", "의", "및")) or "및" not in prefix:
             return True
     return False
+
+
+def passive_tooltip_detail(frame, x, y, node):
+    from .poe2_quest_goal_matcher import _label_features, normalize_ko_text
+    roi = frame[max(50, y - 205):min(470, y + 205), max(6, x - 180):min(950, x + 180)]
+    if roi.size == 0:
+        return False, []
+    label = _label_features()["allocate"]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    tpl_score = (
+        float(cv2.minMaxLoc(cv2.matchTemplate(gray, label, cv2.TM_CCOEFF_NORMED))[1])
+        if (roi.shape[0] >= label.shape[0] and roi.shape[1] >= label.shape[1])
+        else 0.0
+    )
+    lines = passive_text(roi)
+    if tpl_score < 0.78 and not any("클릭하여할당" in normalize_ko_text(r["text"]) for r in lines):
+        return False, lines
+    target = normalize_ko_text(node)
+    if not target:
+        return False, lines
+    matched = any(passive_text_matches(r["text"], target) for r in lines)
+    return matched, lines
+
+
+def passive_tooltip(frame, x, y, node):
+    matched, _ = passive_tooltip_detail(frame, x, y, node)
+    return matched
 
 
 def passive_apply_point(frame):

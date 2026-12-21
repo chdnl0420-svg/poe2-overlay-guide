@@ -14,6 +14,8 @@ from .state import read, log_event
 from .computer import GameComputer, label_hint
 from . import computer, inventory, panels as panel_mod
 
+_DEFAULT_PASSIVE_TOOLTIP = panel_mod.passive_tooltip
+
 
 class Decisions:
     def __init__(self):
@@ -90,6 +92,7 @@ class Live(threading.Thread):
         self.passive_tried = []
         self.passive_zooms = 0
         self.passive_searched = False
+        self.passive_pre_search = None
         self.passive_tf_logged = set()
         self.passive_tracker = None
         self.passive_next = 0.0
@@ -224,6 +227,7 @@ class Live(threading.Thread):
         panels = detect_ui_headers(frame).visible_panels
         if not app.passive_open or "passive" not in panels:
             self.passive_searched = False
+            self.passive_pre_search = None
             self.passive_tf_logged.clear()
             app.passive_step("open")
             self.passive_next = now + 0.8
@@ -248,6 +252,7 @@ class Live(threading.Thread):
                 self.passive_tried.clear()
                 self.passive_zooms = 0
                 self.passive_searched = False
+                self.passive_pre_search = None
                 self.passive_tf_logged.clear()
                 self.passive_verify_deadline = 0.0
             self.passive_next = now + 0.6
@@ -265,6 +270,7 @@ class Live(threading.Thread):
                 self.passive_tried.clear()
                 self.passive_zooms = 0
                 self.passive_searched = False
+                self.passive_pre_search = None
                 self.passive_tf_logged.clear()
                 app.passive_step("close")
                 self.passive_next = now + 0.6
@@ -274,6 +280,7 @@ class Live(threading.Thread):
                     cv2.imwrite(str(self.root / "passive_open_latest.jpg"), frame)
                 except Exception:
                     pass
+                self.passive_pre_search = frame.copy()
                 self.passive_searched = True
                 sr = app.passive_step("search")
                 log_event("session", "passive_search_typed", query=app.passive_choice, ok=bool(sr.get("ok")))
@@ -281,7 +288,20 @@ class Live(threading.Thread):
                 return
             if app.hover:
                 hx, hy, _ = app.hover
-                if panel_mod.passive_tooltip(frame, int(hx), int(hy), app.passive_choice):
+                if panel_mod.passive_tooltip is _DEFAULT_PASSIVE_TOOLTIP:
+                    matched, lines = panel_mod.passive_tooltip_detail(frame, int(hx), int(hy), app.passive_choice)
+                    if lines:
+                        log_event(
+                            "session",
+                            "passive_hover_tooltip",
+                            x=int(hx),
+                            y=int(hy),
+                            matched=bool(matched),
+                            lines=[r["text"] for r in lines[:5] if isinstance(r, dict) and "text" in r],
+                        )
+                else:
+                    matched = bool(panel_mod.passive_tooltip(frame, int(hx), int(hy), app.passive_choice))
+                if matched:
                     app.passive_step("select", int(hx), int(hy))
                     self.passive_next = now + 0.5
                     return
@@ -298,6 +318,10 @@ class Live(threading.Thread):
             gold = ((b < 140) & (g > 115) & (r > 165) & ((r.astype(np.int16) - b.astype(np.int16)) > 55)).astype(np.uint8)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             bright = (gray > 115).astype(np.uint8)
+            diff = None
+            if self.passive_pre_search is not None and self.passive_pre_search.shape == frame.shape:
+                pre_gray = cv2.cvtColor(self.passive_pre_search, cv2.COLOR_BGR2GRAY).astype(np.int16)
+                diff = np.clip(gray.astype(np.int16) - pre_gray, 0, 255)
             resp = None
             peaks = ()
             try:
@@ -311,6 +335,7 @@ class Live(threading.Thread):
                 peaks = ()
             h, w = frame.shape[:2]
             peak_scored = []
+            diff_scored = []
             for px_f, py_f, _ in peaks:
                 cx, cy = int(round(px_f)), int(round(py_f))
                 if not (121 <= cx <= 809 and 101 <= cy <= 449):
@@ -326,15 +351,24 @@ class Live(threading.Thread):
                 near_gold = int(sub_gold[(d2 >= 14**2) & (d2 <= 95**2)].sum())
                 if near_gold <= 0:
                     continue
+                near_gold_diff = int(sub_gold[(d2 >= 14**2) & (d2 <= 85**2)].sum())
                 inner_gold = int(sub_gold[d2 <= 7**2].sum())
                 ring_bright = int(sub_bright[(d2 >= 5**2) & (d2 <= 18**2)].sum())
+                if diff is not None and near_gold_diff > 0:
+                    search_diff_px = int((diff[y0:y1, x0:x1][d2 <= 16**2] >= 24).sum())
+                    if search_diff_px >= 6:
+                        diff_scored.append((inner_gold >= 14, -search_diff_px, -near_gold_diff, cx, cy))
                 peak_scored.append((inner_gold >= 14, -ring_bright, -near_gold, ring_bright, cx, cy))
+            diff_scored.sort(key=lambda item: (item[0], item[1], item[2]))
+            priority_diff = []
+            for _, _, _, cx, cy in diff_scored:
+                if all(math.hypot(cx - ox, cy - oy) > 12.0 for ox, oy in priority_diff):
+                    priority_diff.append((cx, cy))
             peak_scored.sort(key=lambda item: (item[0], item[1], item[2]))
-            priority0 = []
+            candidates = list(priority_diff)
             for _, _, _, ring_bright, cx, cy in peak_scored:
-                if ring_bright >= 12 and all(math.hypot(cx - ox, cy - oy) > 12.0 for ox, oy in priority0):
-                    priority0.append((cx, cy))
-            candidates = list(priority0)
+                if ring_bright >= 12 and all(math.hypot(cx - ox, cy - oy) > 12.0 for ox, oy in candidates):
+                    candidates.append((cx, cy))
             if self.passive_tracker:
                 try:
                     tf = self.passive_tracker.estimate_transform(frame)
@@ -355,13 +389,9 @@ class Live(threading.Thread):
                         target = normalize_ko_text(app.passive_choice)
                         scored = []
                         for n in load_full_passive_tree().get("nodes", {}).values():
-                            matched = normalize_ko_text(n.get("name_ko", "")) == target
+                            matched = panel_mod.passive_text_matches(n.get("name_ko", ""), target)
                             if not matched:
-                                for st in n.get("stats") or ():
-                                    sn = normalize_ko_text(st)
-                                    if sn == target or re.sub(r"\d+(?:증가|감소|추가|감폭|증폭)?$", "", sn) == target:
-                                        matched = True
-                                        break
+                                matched = any(panel_mod.passive_text_matches(st, target) for st in (n.get("stats") or ()))
                             if not matched:
                                 continue
                             px_f, py_f = tf.tree_to_img(n["x"], n["y"])
@@ -399,13 +429,14 @@ class Live(threading.Thread):
                 cx, cy = candidates[0]
                 self.passive_tried.append((cx, cy))
                 app.passive_step("hover", int(cx), int(cy))
-                self.passive_next = now + 0.30
+                self.passive_next = now + 0.38
                 return
             if self.passive_zooms < 3:
                 self.passive_zooms += 1
                 zr = app.passive_step("zoom_out", 480, 280)
                 if zr.get("ok"):
                     self.passive_tried.clear()
+                    self.passive_pre_search = None
                 self.passive_next = now + 0.55
                 return
             try:
@@ -416,6 +447,7 @@ class Live(threading.Thread):
             self.events.put(("notice", f"패시브 ‘{app.passive_choice}’ 노드를 화면에서 확정하지 못해 보류하고 사냥을 재개합니다."))
             app.passive_step("close")
             self.passive_searched = False
+            self.passive_pre_search = None
             self.passive_tried.clear()
             self.passive_zooms = 0
             self.passive_tf_logged.clear()
@@ -531,6 +563,7 @@ class Live(threading.Thread):
                     self.passive_tried.clear()
                     self.passive_zooms = 0
                     self.passive_searched = False
+                    self.passive_pre_search = None
                     self.passive_tf_logged.clear()
                     self.events.put(("notice", "패시브 배분 요청을 취소했습니다."))
                 else:
@@ -538,6 +571,7 @@ class Live(threading.Thread):
                     self.passive_tried.clear()
                     self.passive_zooms = 0
                     self.passive_searched = False
+                    self.passive_pre_search = None
                     self.passive_tf_logged.clear()
                     self.passive_next = 0.0
                     self.passive_verify_deadline = 0.0

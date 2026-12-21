@@ -1406,6 +1406,66 @@ def test_passive_tooltip_matches_korean_stat_with_ocr_allocate_and_rejects_simil
     assert panels.passive_tooltip(f, 400, 260, "원소 피해 및 감전 확률")
 
 
+def test_passive_tooltip_matches_prefixed_conditional_freeze_and_compound_suffix(monkeypatch):
+    from unittest.mock import Mock
+    from play_runtime import panels, poe2_quest_goal_matcher as goal
+
+    f = np.zeros((576, 960, 3), np.uint8)
+    reader = Mock()
+    monkeypatch.setattr(goal, "PersistentWinRtOcr", lambda lang: reader)
+
+    # Title + conditional stat line + allocate prompt
+    reader.recognize_bgr.return_value = [
+        {"text": "강화된 공격 동결 축적"},
+        {"text": "강화된 공격 시 동결 축적 20% 증가"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert panels.passive_tooltip(f, 596, 201, "동결 축적")
+
+    # Conditional stat line only + allocate prompt
+    reader.recognize_bgr.return_value = [
+        {"text": "강화된 공격 시 동결 축적 20% 증가"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert panels.passive_tooltip(f, 596, 201, "동결 축적")
+
+    # Title only + allocate prompt
+    reader.recognize_bgr.return_value = [
+        {"text": "강화된 공격 동결 축적"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert panels.passive_tooltip(f, 596, 201, "동결 축적")
+
+    # Compound node title ending with target after "및"
+    for title in ("공격 냉기 피해 및 동결 축적", "원소 피해 및 동결 축적"):
+        reader.recognize_bgr.return_value = [
+            {"text": title},
+            {"text": "클릭하여 할당"},
+        ]
+        assert panels.passive_tooltip(f, 596, 201, "동결 축적")
+
+    # Unallocatable (no allocate prompt) must still be rejected
+    reader.recognize_bgr.return_value = [
+        {"text": "강화된 공격 동결 축적"},
+        {"text": "강화된 공격 시 동결 축적 20% 증가"},
+    ]
+    assert not panels.passive_tooltip(f, 596, 201, "동결 축적")
+
+    # Existing rejection cases remain rejected
+    reader.recognize_bgr.return_value = [
+        {"text": "원소 피해 및 감전 확률"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert not panels.passive_tooltip(f, 400, 260, "원소 피해")
+    assert panels.passive_tooltip(f, 400, 260, "원소 피해 및 감전 확률")
+
+    reader.recognize_bgr.return_value = [
+        {"text": "동결 한계치 15% 증가"},
+        {"text": "클릭하여 할당"},
+    ]
+    assert not panels.passive_tooltip(f, 400, 260, "동결 축적")
+
+
 def test_live_local_passive_end_to_end_camp_zero_points_and_not_found(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -1701,6 +1761,102 @@ def test_local_passive_search_ring_priority_and_zoom_out_failure_preserves_tried
         (1, "constellation"),
         (2, "constellation"),
     ]
+
+
+def test_local_passive_prioritizes_search_diff_over_static_bright_and_logs_hover_tooltip(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import ui_header_detector as ui
+    from play_runtime import panels, poe2_quest_goal_matcher as goal
+
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    app = client.computer
+
+    pre_frame = np.zeros((576, 960, 3), np.uint8)
+    # Static bright keystone/node at (400, 200) with gold neighbor at (440, 200)
+    cv2.circle(pre_frame, (440, 200), 10, (40, 150, 210), -1)
+    cv2.circle(pre_frame, (400, 200), 12, (200, 200, 200), 3)
+    # Gold neighbor near (596, 201) at (609, 187), distance ~19.2 (inside 14..85)
+    cv2.circle(pre_frame, (609, 187), 5, (40, 150, 210), -1)
+
+    post_frame = pre_frame.copy()
+    # Search highlight ring turns on around (596, 201) after search
+    cv2.circle(post_frame, (596, 201), 10, (170, 170, 170), 2)
+
+    shot = {"imageWidth": 960, "imageHeight": 576, "cropWidth": 960, "cropHeight": 576}
+    cur = {"frame": pre_frame}
+
+    monkeypatch.setattr(computer, "find_poe2_log_path", lambda: None)
+    monkeypatch.setattr(computer, "read_latest_zone_from_log", lambda _: "아르듀라 카라반")
+    monkeypatch.setattr(computer, "log_event", Mock())
+    monkeypatch.setattr(live, "log_event", computer.log_event)
+
+    app.ready = lambda: True
+    app.capture = lambda: (shot, cur["frame"])
+    app.stop.wait = lambda _: False
+    app.passive_choice = "동결 축적"
+    app.storage = "passive"
+    app.passive_open = True
+
+    worker = Mock(return_value={"ok": True})
+    monkeypatch.setattr(computer.bot, "call_worker", worker)
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda _: True)
+    monkeypatch.setattr(computer.bot, "smooth_move_cursor", lambda fn, x, y, **kw: (x, y))
+    monkeypatch.setattr(computer.bot, "smooth_click", lambda fn, x, y, **kw: fn("click", {"x": x, "y": y}))
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState({"passive"}))
+    monkeypatch.setattr(panels, "passive_points", lambda f: 1)
+    monkeypatch.setattr(computer, "passive_points", lambda f: 1)
+    monkeypatch.setattr(panels, "passive_apply_point", lambda f: None)
+    monkeypatch.setattr(computer, "passive_apply_point", lambda f: None)
+
+    reader = Mock()
+    reader.recognize_bgr.return_value = [
+        {"text": "강화된 공격 동결 축적"},
+        {"text": "강화된 공격 시 동결 축적 20% 증가"},
+        {"text": "클릭하여 할당"},
+    ]
+    monkeypatch.setattr(goal, "PersistentWinRtOcr", lambda lang: reader)
+
+    client.passive_tracker = SimpleNamespace(
+        estimate_transform=lambda f: None,
+        build_node_response_map=lambda f: np.zeros((576, 960), np.float32),
+    )
+    peaks = np.array([[400.0, 200.0, 20.0], [596.0, 201.0, 10.0]], dtype=np.float64)
+    monkeypatch.setattr("passive_vision.PassiveVisionTracker.detect_node_peaks", staticmethod(lambda r, max_peaks=60: peaks))
+
+    clock = [100.0]
+    monkeypatch.setattr(live.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(computer.time, "monotonic", lambda: clock[0])
+
+    # Tick 1: pre-search saved and search typed
+    client.local_passive(app)
+    assert client.passive_searched
+    assert client.passive_pre_search is not None and client.passive_pre_search.shape == pre_frame.shape
+
+    # Switch to post-search frame -> priority_diff hovers (596, 201) ahead of static bright (400, 200)
+    cur["frame"] = post_frame
+    clock[0] += 0.5
+    client.local_passive(app)
+    assert client.passive_tried == [(596, 201)]
+    assert app.hover[:2] == (596, 201)
+
+    # Hover cooldown is 0.38s: at +0.30s it must still wait
+    clock[0] += 0.30
+    client.local_passive(app)
+    assert not app.selected
+
+    # At +0.38s total, tooltip OCR runs, logs passive_hover_tooltip, and selects (596, 201)
+    clock[0] += 0.10
+    client.local_passive(app)
+    assert app.selected
+    hover_events = [e for e in computer.log_event.call_args_list if e.args[1] == "passive_hover_tooltip"]
+    assert len(hover_events) == 1
+    assert hover_events[0].kwargs == {
+        "x": 596,
+        "y": 201,
+        "matched": True,
+        "lines": ["강화된 공격 동결 축적", "강화된 공격 시 동결 축적 20% 증가", "클릭하여 할당"],
+    }
 
 
 def test_marsh_camp_stash_pair_opens_passive_directly_without_town_portal(tmp_path, monkeypatch):
