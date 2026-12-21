@@ -792,6 +792,7 @@ def detect_moving_monsters_with_boxes_bgr(
     cur_img: np.ndarray,
     ignore_mask: Optional[np.ndarray] = None,
     bg_shift: Optional[float] = None,
+    boss_active: Optional[bool] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
     """배경 카메라 이동을 상쇄한 잔여 광학 흐름(poe2_monster_detector)으로 살아 움직이는 풀피 몬스터를 탐지."""
     if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
@@ -804,16 +805,22 @@ def detect_moving_monsters_with_boxes_bgr(
     if mag >= 9.5:
         return [], []
 
+    if boss_active is None:
+        sb = special_bar(cur_img)
+        boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] == "boss"))
+
     if mag < 1.0 and w >= 900:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=1.1)
-        flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.6 or (
+                                                       base_mag_threshold=1.1, boss_active=bool(boss_active))
+        flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.6 or p.get("largeBody") or (
             p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
     elif mag >= 2.5:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=1.85, min_coherence=0.76)
+                                                       base_mag_threshold=1.85, min_coherence=0.76,
+                                                       boss_active=bool(boss_active))
     else:
-        flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask)
+        flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
+                                                       boss_active=bool(boss_active))
     cx, cy = w * 0.50, h * 0.47
     targets: List[Tuple[int, int, float, bool]] = []
     out_boxes: List[Dict[str, Any]] = []
@@ -2750,9 +2757,11 @@ class MonsterTracker:
                     if track.get("kind") != "motion" or track["misses"]:
                         continue
                     vx, vy = dcx - track["cx"] - bg_dx, dcy - track["cy"] - bg_dy
-                    if math.hypot(vx, vy) > max(18.0, min(match_r, track["w"] * 1.2)):
+                    is_large_motion = bool(det.get("largeBody") or track.get("largeBody"))
+                    max_step = max(24.0, match_r) if is_large_motion else max(18.0, min(match_r, track["w"] * 1.2))
+                    if math.hypot(vx, vy) > max_step:
                         continue
-                    if "flowX" in det:
+                    if "flowX" in det and not is_large_motion:
                         fx, fy = float(det["flowX"]), float(det["flowY"])
                         if vx * fx + vy * fy < 0.35 * math.hypot(vx, vy) * math.hypot(fx, fy):
                             continue
@@ -2805,6 +2814,8 @@ class MonsterTracker:
                     "vy": new_vy,
                     "kind": kind,
                     "barPixels": det.get("barPixels"),
+                    "blobArea": det.get("blobArea", t.get("blobArea")),
+                    "largeBody": bool(det.get("largeBody") or t.get("largeBody")),
                     "hits": hits,
                     "misses": 0,
                     "confirmed": confirmed,
@@ -2840,6 +2851,8 @@ class MonsterTracker:
                     "vx": float(t["vx"]) * 0.85,
                     "vy": float(t["vy"]) * 0.85,
                     "kind": t["kind"],
+                    "blobArea": t.get("blobArea"),
+                    "largeBody": bool(t.get("largeBody")),
                     "hits": int(t["hits"]),
                     "misses": misses,
                     "confirmed": True,
@@ -2872,6 +2885,8 @@ class MonsterTracker:
                 "vy": 0.0,
                 "kind": det_kind,
                 "barPixels": det.get("barPixels"),
+                "blobArea": det.get("blobArea"),
+                "largeBody": bool(det.get("largeBody")),
                 "hits": 1,
                 "misses": 0,
                 "confirmed": confirmed,
@@ -2892,7 +2907,7 @@ class MonsterTracker:
         for t in self._tracks:
             if not t["confirmed"]:
                 continue
-            confirmed_boxes.append({
+            item: Dict[str, Any] = {
                 "x": int(t["x"]),
                 "y": int(t["y"]),
                 "w": int(t["w"]),
@@ -2906,7 +2921,12 @@ class MonsterTracker:
                 "hits": int(t["hits"]),
                 "misses": int(t["misses"]),
                 "confirmed": True,
-            })
+            }
+            if t.get("blobArea") is not None:
+                item["blobArea"] = int(t["blobArea"])
+            if t.get("largeBody"):
+                item["largeBody"] = True
+            confirmed_boxes.append(item)
         confirmed_boxes.sort(
             key=lambda b: (
                 self._KIND_PRIO.get(str(b["kind"]), 9),
@@ -4140,19 +4160,22 @@ class ReflexVision:
         if boss_bar_ratio <= 0.0:
             self.boss_hold = None
             return boxes
-        if boxes:
-            anchor = next((b for b in boxes if "bossTitle" in b), None)
+        hold_candidates = [b for b in boxes if "bossTitle" in b or b.get("kind") != "hp_bar"]
+        if hold_candidates:
+            anchor = next((b for b in hold_candidates if "bossTitle" in b), None)
+            if anchor is None:
+                anchor = next((b for b in hold_candidates if b.get("largeBody")), None)
             if anchor is None and self.previous_aim is not None:
                 px, py = self.previous_aim
                 anchor = min(
-                    boxes,
+                    hold_candidates,
                     key=lambda b: (
                         0 if (b["x"] <= px <= b["x"] + b["w"] and b["y"] <= py <= b["y"] + b["h"]) else 1,
                         math.hypot(b["aimX"] - px, b["aimY"] - py),
                     ),
                 )
             if anchor is None:
-                anchor = boxes[0]
+                anchor = hold_candidates[0]
             bw = max(24, int(anchor.get("w", 46)))
             bh = max(28, int(anchor.get("h", 56)))
             self.boss_hold = {
@@ -4165,6 +4188,11 @@ class ReflexVision:
                 "last_progress_ts": float(now),
                 "min_ratio": float(boss_bar_ratio),
             }
+            return boxes
+        if boxes:
+            if self.boss_hold is not None:
+                self.boss_hold["cx"] += float(bg_dx)
+                self.boss_hold["cy"] += float(bg_dy)
             return boxes
 
         hold = self.boss_hold
@@ -4240,9 +4268,12 @@ class ReflexVision:
             cv2.bitwise_and(overlay, cv2.inRange(hsv, (0, 80, 155), (180, 255, 255)), overlay)
             ignore = cv2.bitwise_or(overlay, ignore) if ignore is not None else overlay
         dx, dy, shift = bg_job.result()
+        boss_bar_ratio = measure_top_boss_bar_ratio_bgr(img, hsv=hsv)
+        sb = special_bar(img)
+        boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] == "boss"))
         motion_job = None
         if allow_motion and self.previous is not None and shift < 9.5:
-            motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift)
+            motion_job = self.pool.submit(detect_moving_monsters_with_boxes_bgr, self.previous, img, ignore, shift, boss_active)
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
@@ -4256,7 +4287,6 @@ class ReflexVision:
         detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
         tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
         boxes = [t for t in tracked if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion")]
-        boss_bar_ratio = measure_top_boss_bar_ratio_bgr(img, hsv=hsv)
         boxes = self._update_boss_hold(boxes, boss_bar_ratio, dx, dy, w, h, zones, now)
         effects = effects_job.result()
         hazards = _add_melee_predictions(hazard_job.result(), hp, w, h)

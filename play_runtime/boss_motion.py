@@ -106,6 +106,7 @@ class BossMotion:
             self.reset()
             self.zone,self.title=zone,bar[2].copy()
         gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        seeded_external=False
         if self.request:
             answer=read(self.root/"boss_location.json")
             if now>self.request["expires"]:
@@ -115,15 +116,43 @@ class BossMotion:
                 x,y=answer.get("x"),answer.get("y")
                 name=answer.get("name")
                 if (isinstance(name,str) and 1<len(name)<=60 and type(x)==type(y)==int
-                        and 40<x<920 and 100<y<470 and math.dist((x,y),(480,271))>48):
+                        and 40<x<920 and 75<y<475 and math.dist((x,y),(480,271))>48):
                     tile=self.reference[y-32:y+32,x-32:x+32]
-                    if tile.std()>12:
+                    if tile.shape==(64,64) and tile.std()>12:
                         if name!=self.name:
                             self.frames.clear()
                         self.shots=0
                         self.template,self.name=tile.copy(),name
                         self.last_seen=now
                         self.streak=0
+                        seeded_external=True
+        if not seeded_external and (self.template is None or now-self.last_seen>1.5):
+            fh_g,fw_g=gray.shape[:2]
+            forb=getattr(getattr(analysis,"zones",None),"forbidden",None)
+            candidates=[]
+            for b in getattr(analysis,"boxes",None) or ():
+                if b.get("kind")=="hp_bar" or b.get("kind")!="motion":
+                    continue
+                ax=int(b.get("aimX",int(b.get("x",0))+int(b.get("w",0))//2))
+                ay=int(b.get("aimY",int(b.get("y",0))+int(b.get("h",0))//2))
+                if not (40<ax<min(920,fw_g-32) and 80<ay<min(470,fh_g-32)):
+                    continue
+                if ax-32<0 or ay-32<0 or math.dist((ax,ay),(480,271))<=48:
+                    continue
+                if forb is not None and 0<=ay<forb.shape[0] and 0<=ax<forb.shape[1] and forb[ay,ax]:
+                    continue
+                candidates.append((int(b.get("blobArea") or 0),int(b.get("w",0))*int(b.get("h",0)),ax,ay))
+            if candidates:
+                candidates.sort(key=lambda item:(item[0],item[1]),reverse=True)
+                for _,_,ax,ay in candidates:
+                    tile=gray[ay-32:ay+32,ax-32:ax+32]
+                    if tile.shape==(64,64) and tile.std()>12:
+                        self.shots=0
+                        self.template=tile.copy()
+                        self.name=self.name or "local_boss"
+                        self.last_seen=now
+                        self.streak=0
+                        break
         if now>=self.next_request and (self.template is None or now-self.last_seen>1):
             key=uuid.uuid4().hex[:8]
             self.reference=gray
@@ -138,7 +167,7 @@ class BossMotion:
                 candidate=(lower[0],lower[1]-16)
                 if math.dist(candidate,self.point)<38:
                     point=candidate
-        if not point or not (40<point[0]<920 and 100<point[1]<470) or math.dist(point,(480,271))<46 or analysis.zones.forbidden[point[1],point[0]]:
+        if not point or not (40<point[0]<920 and 75<point[1]<475) or math.dist(point,(480,271))<46 or analysis.zones.forbidden[point[1],point[0]]:
             self.streak=0
             self.frames.clear()
             return None
@@ -170,6 +199,9 @@ class BossMotion:
                        for r in getattr(analysis,"effects",[]))
         if (own_effect or analysis.danger or any(p.kind!="charge" for p in analysis.patterns) or len(others)>1 or distance>235
                 or any(math.dist((b["aimX"],b["aimY"]),point)>45 for b in others)):
+            self.frames.clear()
+            return None
+        if y-32<0 or y+32>gray.shape[0] or x-32<0 or x+32>gray.shape[1]:
             self.frames.clear()
             return None
         tile=gray[y-32:y+32,x-32:x+32].copy()

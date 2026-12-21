@@ -45,8 +45,8 @@ def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) 
 
 
 def _is_in_hud_mask(nx: float, ny: float) -> bool:
-    """상하단 HUD · 상단 타겟/보스 바 · 좌/우하단 HP/MP 텍스트 · 좌측 파티원 UI · 우상단 미니맵 제외."""
-    if ny > 0.80 or ny < 0.09:
+    """상하단 HUD · 상단 타겟/보스 바 · 좌/우하단 HP/MP 텍스트 · 좌측 파티원 UI · 우측 끝 지역/퀘스트 텍스트 제외."""
+    if ny > 0.80 or ny < 0.035:
         return True
     if 0.28 <= nx <= 0.72 and ny <= 0.14:
         return True
@@ -58,15 +58,15 @@ def _is_in_hud_mask(nx: float, ny: float) -> bool:
         return True
     if nx < 0.18 and 0.12 <= ny <= 0.50:
         return True
-    if nx > 0.78 and ny < 0.45:
+    if nx > 0.85 and ny < 0.30:
         return True
     return False
 
 
 def _build_base_valid_mask(fw: int, fh: int) -> np.ndarray:
-    """HUD · 상단 보스바 · 좌/우하단 텍스트 · 좌측 파티원 · 우상단 미니맵 · 중앙 캐릭터(0.075) 제외 마스크."""
+    """HUD · 상단 보스바 · 좌/우하단 텍스트 · 좌측 파티원 · 우측 끝 지역/퀘스트 · 중앙 캐릭터(0.075) 제외 마스크."""
     valid = np.zeros((fh, fw), dtype=np.uint8)
-    y_top = int(fh * 0.09)
+    y_top = int(fh * 0.035)
     y_bot = int(fh * 0.80)
     if y_bot > y_top:
         valid[y_top:y_bot, :] = 255
@@ -76,7 +76,7 @@ def _build_base_valid_mask(fw: int, fh: int) -> np.ndarray:
     valid[int(fh * 0.71):, int(fw * 0.82):] = 0
     valid[:int(fh * 0.16), :int(fw * 0.16)] = 0
     valid[int(fh * 0.12):int(fh * 0.50), :int(fw * 0.18)] = 0
-    valid[:int(fh * 0.45), int(fw * 0.78):] = 0
+    valid[:int(fh * 0.30), int(fw * 0.85):] = 0
 
     cx, cy = int(fw * 0.50), int(fh * 0.47)
     player_r = int(min(fw, fh) * 0.075)
@@ -110,6 +110,7 @@ def detect_monsters_residual_flow_bgr(
     base_mag_threshold: float = DEFAULT_BASE_MAG_THRESHOLD,
     min_coherence: float = DEFAULT_MIN_COHERENCE,
     min_fill_ratio: float = DEFAULT_MIN_FILL_RATIO,
+    boss_active: bool = False,
 ) -> List[Dict[str, Any]]:
     """잔여 광학 흐름 + 방향 일관성(Mean Resultant Length)으로 살아 움직이는 몬스터를 검출합니다.
 
@@ -121,10 +122,11 @@ def detect_monsters_residual_flow_bgr(
         base_mag_threshold: 잔여 흐름 크기 하한(px, 축소 해상도 기준).
         min_coherence: 뭉치 내부 흐름 벡터 방향 일관성 하한 (0~1, 기본 0.65).
         min_fill_ratio: 바운딩 박스 대비 연속 픽셀 채움률 하한 (기본 0.38).
+        boss_active: 상단 보스 체력바 활성 여부 (True일 때 대형 보스 본체 크기 상한·일관성 완화).
 
     Returns:
         `poe2_local_reflex_bot.py` 호환 딕셔너리 리스트 (화면 중앙에서 가까운 순):
-        [{"x", "y", "w", "h", "aimX", "aimY", "kind": "motion", "flowMag", "coherence"}, ...]
+        [{"x", "y", "w", "h", "aimX", "aimY", "kind": "motion", "flowMag", "coherence", "blobArea", "largeBody"}, ...]
     """
     if prev_bgr is None or curr_bgr is None:
         return []
@@ -159,7 +161,8 @@ def detect_monsters_residual_flow_bgr(
     valid[:, :5] = valid[:, -5:] = 0
     changed = cv2.bitwise_and(cv2.compare(curr_diff, 18, cv2.CMP_GE), valid)
     changed_count = cv2.countNonZero(changed)
-    if changed_count < 8 or changed_count > cv2.countNonZero(valid) * 0.30:
+    max_changed_ratio = 0.38 if boss_active else 0.30
+    if changed_count < 8 or changed_count > cv2.countNonZero(valid) * max_changed_ratio:
         return []
     density = cv2.blur(changed, (5, 5))
     if cv2.minMaxLoc(density)[1] < 255 * min_fill_ratio:
@@ -222,11 +225,12 @@ def detect_monsters_residual_flow_bgr(
         return []
 
     min_area = max(20, int(fw * fh * 0.00045))
-    max_area = int(fw * fh * 0.035)
+    max_area = int(fw * fh * (0.18 if boss_active else 0.035))
     min_bw = max(4, int(fw * 0.013))
     min_bh = max(5, int(fh * 0.024))
-    max_bw = int(fw * 0.18)
-    max_bh = int(fh * 0.25)
+    max_bw = int(fw * (0.38 if boss_active else 0.18))
+    max_bh = int(fh * (0.50 if boss_active else 0.25))
+    large_blob_area = int(fw * fh * 0.012)
 
     sx = orig_w / float(fw)
     sy = orig_h / float(fh)
@@ -276,7 +280,9 @@ def detect_monsters_residual_flow_bgr(
         mean_ux = float(np.mean(roi_rfx / safe_mag))
         mean_uy = float(np.mean(roi_rfy / safe_mag))
         coherence = math.hypot(mean_ux, mean_uy)
-        if coherence < float(min_coherence):
+        large_blob = bool(boss_active and blob_area >= large_blob_area)
+        eff_min_coherence = float(min_coherence) * 0.55 if large_blob else float(min_coherence)
+        if coherence < eff_min_coherence:
             continue
 
         flow_mag = float(np.mean(roi_rmag))
@@ -291,8 +297,10 @@ def detect_monsters_residual_flow_bgr(
         offset = 0.5 if coherence >= 0.90 else 0.0
         aim_x = round((bx + float(np.mean(xs_m)) + 0.5) * sx + offset*flow_x)
         aim_y = round((by + float(np.mean(ys_m)) + 0.5) * sy + offset*flow_y)
-        ow = round(min(orig_w*0.09, max(orig_w*0.027, (bw-8)*sx)))
-        oh = round(min(orig_h*0.18, max(orig_h*0.061, (bh-8)*sy)))
+        max_ow = orig_w * (0.24 if boss_active else 0.09)
+        max_oh = orig_h * (0.36 if boss_active else 0.18)
+        ow = round(min(max_ow, max(orig_w*0.027, (bw-8)*sx)))
+        oh = round(min(max_oh, max(orig_h*0.061, (bh-8)*sy)))
         ox = max(0, min(orig_w-ow, aim_x-ow//2))
         oy = max(0, min(orig_h-oh, aim_y-oh//2))
 
@@ -304,24 +312,25 @@ def detect_monsters_residual_flow_bgr(
         if dist < orig_player_r:
             continue
 
-        results.append(
-            (
-                dist,
-                {
-                    "x": ox,
-                    "y": oy,
-                    "w": ow,
-                    "h": oh,
-                    "aimX": aim_x,
-                    "aimY": aim_y,
-                    "kind": "motion",
-                    "flowMag": round(flow_mag, 3),
-                    "flowX": round(flow_x, 3),
-                    "flowY": round(flow_y, 3),
-                    "coherence": round(coherence, 3),
-                },
-            )
-        )
+        is_large = bool(large_blob or (ow * oh >= orig_w * orig_h * 0.012))
+        box_dict: Dict[str, Any] = {
+            "x": ox,
+            "y": oy,
+            "w": ow,
+            "h": oh,
+            "aimX": aim_x,
+            "aimY": aim_y,
+            "kind": "motion",
+            "flowMag": round(flow_mag, 3),
+            "flowX": round(flow_x, 3),
+            "flowY": round(flow_y, 3),
+            "coherence": round(coherence, 3),
+            "blobArea": blob_area,
+        }
+        if is_large:
+            box_dict["largeBody"] = True
+
+        results.append((dist, box_dict))
 
     results.sort(key=lambda item: item[0])
     return [box for _, box in results]
