@@ -1402,4 +1402,54 @@ def test_marsh_unlabeled_flame_not_blocked_while_wrong_exit_and_dark_goal_namepl
     assert bot.quest_exit(gate_img, hsv, goal_hud) is None
 
 
+def test_tab_atlas_bridges_faded_gap_to_disconnected_fog_island_and_respects_baked_walls(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((320, 420), np.uint8)
+    # Main explored continent on bottom-right (x=220..390, y=170..290) with a faded NW corridor mouth.
+    cv2.line(walls, (220, 170), (390, 170), 255, 3)
+    cv2.line(walls, (390, 170), (390, 290), 255, 3)
+    cv2.line(walls, (220, 290), (390, 290), 255, 3)
+    cv2.line(walls, (220, 215), (220, 290), 255, 3)
+    # Disconnected NW fog island (x=40..130, y=35..120), gap ~120px (>23 grid cells) across faded bridge.
+    cv2.line(walls, (40, 35), (130, 35), 255, 3)
+    cv2.line(walls, (40, 35), (40, 120), 255, 3)
+    cv2.line(walls, (40, 120), (110, 120), 255, 3)
+    cv2.line(walls, (130, 35), (130, 95), 255, 3)
+
+    fog_roi = np.zeros_like(walls)
+    cv2.line(fog_roi, (56, 52), (56, 98), 255, 4)
+
+    assert atlas.observe(walls, (310, 230), None, 1.0, fog=fog_roi)
+    l, t, _, _ = atlas.bounds
+    cx, cy = atlas.position
+    # Mark main continent explored so no local fog remains there.
+    atlas.trail[cy - 55:cy + 55, cx - 80:cx + 75] = 255
+
+    atlas.plan(2.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.goal[0] < l + 130 and atlas.goal[1] < t + 120
+    assert atlas.path and atlas.path[-1][0] < l + 130 and atlas.path[-1][1] < t + 120
+
+    # Active goal on the island keeps routing across the faded gap on subsequent frames.
+    atlas.frames += 1
+    atlas.replan()
+    atlas.plan(3.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.path
+
+    # If a permanent baked wall blocks the entire gap, bridging MUST refuse and retire the island goal.
+    island_goal = atlas.goal
+    bx, by = l + 170, t + 145
+    cv2.line(atlas.baked_walls, (bx - 160, by + 160), (bx + 160, by - 160), 255, 10)
+    atlas.replan()
+    for step in range(4, 8):
+        atlas.frames += 1
+        atlas.plan(float(step), bot._trace_grid_path)
+    assert atlas.goal != island_goal
+    assert atlas.goal is None or atlas.goal[0] >= l + 130
+
+
+
 

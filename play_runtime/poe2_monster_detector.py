@@ -79,9 +79,9 @@ def _is_in_hud_mask(nx: float, ny: float) -> bool:
         return True
     if nx > 0.82 and ny > 0.71:
         return True
-    if nx < 0.16 and ny < 0.16:
+    if nx < 0.12 and ny < 0.14:
         return True
-    if nx < 0.18 and 0.12 <= ny <= 0.50:
+    if nx < 0.08 and 0.12 <= ny <= 0.50:
         return True
     if nx > 0.85 and ny < 0.30:
         return True
@@ -99,8 +99,8 @@ def _build_base_valid_mask(fw: int, fh: int) -> np.ndarray:
     valid[:int(fh * 0.14), int(fw * 0.28):int(fw * 0.72)] = 0
     valid[int(fh * 0.71):, :int(fw * 0.22)] = 0
     valid[int(fh * 0.71):, int(fw * 0.82):] = 0
-    valid[:int(fh * 0.16), :int(fw * 0.16)] = 0
-    valid[int(fh * 0.12):int(fh * 0.50), :int(fw * 0.18)] = 0
+    valid[:int(fh * 0.14), :int(fw * 0.12)] = 0
+    valid[int(fh * 0.12):int(fh * 0.50), :int(fw * 0.08)] = 0
     valid[:int(fh * 0.30), int(fw * 0.85):] = 0
 
     cx, cy = int(fw * 0.50), int(fh * 0.47)
@@ -263,7 +263,7 @@ def detect_monsters_residual_flow_bgr(
     if num_labels <= 1:
         return []
 
-    min_area = max(20, int(fw * fh * 0.00045))
+    min_area = max(18 if boss_active else 20, int(fw * fh * 0.00045))
     max_area = int(fw * fh * (0.18 if boss_active else 0.035))
     min_bw = max(4, int(fw * 0.013))
     min_bh = max(5, int(fh * 0.024))

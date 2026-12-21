@@ -794,6 +794,110 @@ def _build_skill_effect_mask_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
     return cv2.dilate(cv2.bitwise_or(ice, flash), np.ones((7, 7), np.uint8))
 
 
+def detect_spectral_boss_body_bgr(
+    img_bgr: np.ndarray,
+    ignore_mask: Optional[np.ndarray] = None,
+    hsv: Optional[np.ndarray] = None,
+    effects: Optional[List[Dict[str, Any]]] = None,
+    hazards: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """상단 보스 체력바 활성 시 비표준 대형 보스(예: 뿌리준설자)의 유령 발광 오라+어두운 대형 실루엣 본체를 로컬 탐지."""
+    if img_bgr is None or getattr(img_bgr, "ndim", 0) != 3:
+        return None
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 160:
+        return None
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+
+    valid = np.zeros((h, w), dtype=np.uint8)
+    valid[int(h * 0.14):int(h * 0.75), int(w * 0.04):int(w * 0.92)] = 255
+    valid[:int(h * 0.50), :int(w * 0.08)] = 0
+    valid[:int(h * 0.35), int(w * 0.80):] = 0
+    cv2.circle(valid, (int(w * 0.50), int(h * 0.47)), int(min(w, h) * 0.075), 0, -1)
+    if ignore_mask is not None and ignore_mask.shape[:2] == (h, w):
+        valid[ignore_mask > 0] = 0
+    for rect in (effects or ()) + (hazards or ()):
+        rx0 = max(0, int(rect.get("x", 0)) - 4)
+        ry0 = max(0, int(rect.get("y", 0)) - 4)
+        rx1 = min(w, int(rect.get("x", 0)) + int(rect.get("w", 0)) + 4)
+        ry1 = min(h, int(rect.get("y", 0)) + int(rect.get("h", 0)) + 4)
+        if rx1 > rx0 and ry1 > ry0:
+            valid[ry0:ry1, rx0:rx1] = 0
+
+    g_mask = cv2.bitwise_and(cv2.inRange(hsv, (50, 82, 85), (92, 255, 255)), valid)
+    if not np.any(g_mask):
+        return None
+
+    k = max(15, int(round(w * 0.026)) | 1)
+    grouped = cv2.dilate(g_mask, np.ones((k, k), np.uint8))
+    num, lbl, stats_cc, _ = cv2.connectedComponentsWithStats(grouped)
+    min_raw = max(32, int(w * h * 0.000058))
+    rx = max(24, int(w * 0.048))
+    ry_up = max(24, int(h * 0.075))
+    ry_dn = max(36, int(h * 0.125))
+    box_w = max(48, int(round(w * 0.072)))
+    box_h = max(68, int(round(h * 0.17)))
+
+    best: Optional[Tuple[float, Dict[str, Any]]] = None
+    for i in range(1, num):
+        x, y, bw, bh, _ = [int(v) for v in stats_cc[i]]
+        comp_mask = (lbl[y:y + bh, x:x + bw] == i) & (g_mask[y:y + bh, x:x + bw] > 0)
+        raw_cnt = int(np.count_nonzero(comp_mask))
+        if raw_cnt < min_raw:
+            continue
+        ys_c, xs_c = np.nonzero(comp_mask)
+        gw = int(xs_c.max()) - int(xs_c.min()) + 1
+        gh = int(ys_c.max()) - int(ys_c.min()) + 1
+        glow_fill = float(raw_cnt) / float(max(1, gw * gh))
+        sub_hsv = hsv[y:y + bh, x:x + bw][comp_mask]
+        med_v = float(np.median(sub_hsv[:, 2]))
+        bright_ratio = float(np.mean(sub_hsv[:, 2] >= 180))
+        if (
+            raw_cnt >= 140
+            and gw <= w * 0.06
+            and gh <= h * 0.10
+            and bright_ratio >= 0.12
+            and glow_fill >= 0.22
+        ):
+            continue
+
+        cx = x + int(round(float(np.mean(xs_c))))
+        cy = y + int(round(float(np.mean(ys_c))))
+        bx0, by0 = max(0, cx - rx), max(0, cy - ry_up)
+        bx1, by1 = min(w, cx + rx), min(h, cy + ry_dn)
+        body_gray = gray[by0:by1, bx0:bx1]
+        if body_gray.size == 0:
+            continue
+        dark55 = float(np.mean(body_gray < 55))
+        dark38 = float(np.mean(body_gray < 38))
+        if dark55 < 0.40 or dark38 < 0.18:
+            continue
+
+        aim_x = cx
+        aim_y = min(h - 10, cy + int(round(h * 0.032)))
+        if _is_in_hud_mask(aim_x / float(w), aim_y / float(h)):
+            continue
+        score = float(raw_cnt) * (0.5 + dark55)
+        cand = {
+            "x": max(0, min(w - box_w, aim_x - box_w // 2)),
+            "y": max(0, min(h - box_h, aim_y - box_h // 2)),
+            "w": box_w,
+            "h": box_h,
+            "kind": "motion",
+            "aimX": aim_x,
+            "aimY": aim_y,
+            "flowMag": 0.0,
+            "blobArea": max(180, raw_cnt * 2),
+            "largeBody": True,
+            "spectralBoss": True,
+        }
+        if best is None or score > best[0]:
+            best = (score, cand)
+    return best[1] if best else None
+
+
 def detect_moving_monsters_with_boxes_bgr(
     prev_img: Optional[np.ndarray],
     cur_img: np.ndarray,
@@ -801,6 +905,7 @@ def detect_moving_monsters_with_boxes_bgr(
     bg_shift: Optional[float] = None,
     boss_active: Optional[bool] = None,
     max_shift: Optional[float] = None,
+    micro_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
     """배경 카메라 이동을 상쇄한 잔여 광학 흐름(poe2_monster_detector)으로 살아 움직이는 풀피 몬스터를 탐지."""
     if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
@@ -818,8 +923,16 @@ def detect_moving_monsters_with_boxes_bgr(
         return [], []
 
     if mag < 1.0 and w >= 900:
+        base_thr = 0.95 if (boss_active and micro_out is not None) else 1.1
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=1.1, boss_active=bool(boss_active))
+                                                       base_mag_threshold=base_thr, boss_active=bool(boss_active))
+        if boss_active and micro_out is not None:
+            for p in flow_boxes:
+                if p.get("flowMag", 0.0) >= 0.95 and (p.get("blobArea") or 0) >= 18:
+                    mx = int(p.get("aimX", int(p["x"]) + int(p["w"]) // 2))
+                    my = int(p.get("aimY", int(p["y"]) + int(p["h"]) // 2))
+                    if not _is_in_hud_mask(mx / float(w), my / float(h)):
+                        micro_out.append(dict(p))
         flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.6 or p.get("largeBody") or (
             p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
     elif mag >= 2.5:
@@ -828,8 +941,18 @@ def detect_moving_monsters_with_boxes_bgr(
                                                        min_coherence=0.76,
                                                        boss_active=bool(boss_active))
     else:
+        base_thr = 0.95 if (boss_active and micro_out is not None) else 1.60
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
+                                                       base_mag_threshold=base_thr,
                                                        boss_active=bool(boss_active))
+        if boss_active and micro_out is not None:
+            for p in flow_boxes:
+                if p.get("flowMag", 0.0) >= 0.95 and (p.get("blobArea") or 0) >= 18:
+                    mx = int(p.get("aimX", int(p["x"]) + int(p["w"]) // 2))
+                    my = int(p.get("aimY", int(p["y"]) + int(p["h"]) // 2))
+                    if not _is_in_hud_mask(mx / float(w), my / float(h)):
+                        micro_out.append(dict(p))
+            flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.60 or p.get("largeBody")]
     cx, cy = w * 0.50, h * 0.47
     targets: List[Tuple[int, int, float, bool]] = []
     out_boxes: List[Dict[str, Any]] = []
@@ -2832,7 +2955,8 @@ class MonsterTracker:
                 cur_kind = str(t.get("kind") or "motion")
                 kind = det_kind if self._KIND_PRIO.get(det_kind, 9) <= self._KIND_PRIO.get(cur_kind, 9) else cur_kind
                 hits = int(t["hits"]) + 1
-                confirmed = bool(t["confirmed"]) or (kind in ("hp_bar", "ai_mob")) or (hits >= self.confirm_hits)
+                req_hits = 2 if det.get("spectralBoss") else self.confirm_hits
+                confirmed = bool(t["confirmed"]) or (kind in ("hp_bar", "ai_mob")) or (hits >= req_hits)
 
                 bw = max(10, int(det.get("w", t["w"])))
                 bh = max(12, int(det.get("h", t["h"])))
@@ -4507,7 +4631,7 @@ class ReflexVision:
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reset()
 
-    BOSS_HOLD_TIMEOUT_SEC = 5.0
+    BOSS_HOLD_TIMEOUT_SEC = 8.0
     BOSS_HOLD_MIN_RATIO_DROP = 0.008
 
     def reset(self, keep_route=False):
@@ -4972,6 +5096,7 @@ class ReflexVision:
         h: int,
         zones: InteractionZones,
         now: float,
+        micro_motions: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """상단 보스 체력바가 활성인 동안 빙결·정지·소환수 혼재 등으로 본체 탐지가 비면 최근 보스 좌표를 유지·합산."""
         if boss_bar_ratio <= 0.0:
@@ -5020,6 +5145,26 @@ class ReflexVision:
             return boxes
         hold["cx"] += float(bg_dx)
         hold["cy"] += float(bg_dy)
+        if micro_motions:
+            search_r = max(64.0, max(hold["w"], hold["h"]) * 1.15)
+            near_micro = [
+                m for m in micro_motions
+                if float(m.get("flowMag", 0.0)) >= 0.95
+                and int(m.get("blobArea") or 0) >= 18
+                and math.hypot(float(m["aimX"]) - hold["cx"], float(m["aimY"]) - hold["cy"]) <= search_r
+            ]
+            if near_micro:
+                best_m = max(near_micro, key=lambda m: (int(m.get("blobArea") or 0), float(m.get("flowMag", 0.0))))
+                ncx = hold["cx"] * 0.45 + float(best_m["aimX"]) * 0.55
+                ncy = hold["cy"] * 0.45 + float(best_m["aimY"]) * 0.55
+                nax, nay = int(round(ncx)), int(round(ncy))
+                if (
+                    4 <= nax < w - 4
+                    and 4 <= nay < h - 4
+                    and not _is_in_hud_mask(nax / float(w), nay / float(h))
+                    and not bool(zones.waypoint_mask[nay, nax])
+                ):
+                    hold["cx"], hold["cy"] = ncx, ncy
         ax = int(round(hold["cx"]))
         ay = int(round(hold["cy"]))
         if (
@@ -5103,11 +5248,12 @@ class ReflexVision:
         sb = special_bar(img)
         boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] in ("boss", "rare")))
         motion_job = None
+        micro_motions: Optional[List[Dict[str, Any]]] = [] if boss_active else None
         motion_max_shift = 38.0 if boss_active else 9.5
         if allow_motion and self.previous is not None and shift < motion_max_shift:
             motion_job = self.pool.submit(
                 detect_moving_monsters_with_boxes_bgr,
-                self.previous, img, ignore, shift, boss_active, motion_max_shift,
+                self.previous, img, ignore, shift, boss_active, motion_max_shift, micro_motions,
             )
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
@@ -5119,6 +5265,18 @@ class ReflexVision:
                     detections.append(m)
         elif not allow_motion:
             self.tracker.clear_motion_tracks()
+        effects = effects_job.result()
+        raw_hazards = hazard_job.result()
+        is_unique_boss = bool((sb and sb[0] == "boss") or (boss_bar_ratio > 0.0 and not (sb and sb[0] == "rare")))
+        if (
+            is_unique_boss
+            and not any("bossTitle" in d or d.get("largeBody") for d in detections)
+        ):
+            spectral_boss = detect_spectral_boss_body_bgr(
+                img, ignore_mask=ignore, hsv=hsv, effects=effects, hazards=raw_hazards,
+            )
+            if spectral_boss is not None:
+                detections.append(spectral_boss)
         detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
         prev_tracks = [dict(t) for t in self.tracker._tracks]
         tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
@@ -5126,14 +5284,15 @@ class ReflexVision:
         hold_bar_ratio = boss_bar_ratio
         if hold_bar_ratio <= 0.0 and sb and sb[0] in ("boss", "rare") and sb[1] > 0:
             hold_bar_ratio = float(sb[1]) / 100.0
-        boxes = self._update_boss_hold(boxes, hold_bar_ratio, dx, dy, w, h, zones, now)
+        boxes = self._update_boss_hold(
+            boxes, hold_bar_ratio, dx, dy, w, h, zones, now, micro_motions=micro_motions,
+        )
         self.mark_tracker.advance(dx, dy)
         self.last_boss_active = boss_active
         self.last_bg_dx = float(dx)
         self.last_bg_dy = float(dy)
         self.prev_tracks_snapshot = prev_tracks
-        effects = effects_job.result()
-        hazards = _add_melee_predictions(hazard_job.result(), hp, w, h)
+        hazards = _add_melee_predictions(raw_hazards, hp, w, h)
         self.projectiles = [(r["cx"], r["cy"]) for r in hazards if r["kind"] == "proj"]
         self.previous = img
         self.previous_overlay = boxes + hazards + effects

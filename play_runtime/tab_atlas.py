@@ -47,6 +47,76 @@ def frontier_candidates(reached,trail,clear,d,fog,avoid=None):
     return fog_front if fog_front.any() else open_cell&broad
 
 
+def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avoid=None,target_cell=None,max_steps=74,max_euclid=52.0):
+    """Bridge a faded Tab gap (<=48-52 cells) to an unreached fog island without crossing walls or blocks."""
+    passable_gap=((barrier==0)&(baked==0)).astype(np.uint8)
+    for bx,by in confirmed:
+        gx,gy=(bx-l)//4,(by-t)//4
+        if 0<=gy<passable_gap.shape[0] and 0<=gx<passable_gap.shape[1]:
+            cv2.circle(passable_gap,(gx,gy),2,0,-1)
+    if target_cell is not None:
+        tx,ty=target_cell
+        if not (0<=ty<passable_gap.shape[0] and 0<=tx<passable_gap.shape[1]) or baked[ty,tx] or not passable_gap[ty,tx]:
+            return None
+        unreached_free=((nav_grid==1)&(reached!=2)&(baked==0)).astype(np.uint8)
+        n_cc,cc_lbl=cv2.connectedComponents(unreached_free)
+        if cc_lbl[ty,tx]>0:
+            target_mask=(cc_lbl==cc_lbl[ty,tx])
+        else:
+            target_mask=np.zeros_like(passable_gap,bool)
+            target_mask[ty,tx]=True
+    else:
+        unreached_fog=(fog>10)&(reached!=2)&(baked==0)
+        if avoid is not None:
+            unreached_fog=unreached_fog&~avoid
+        if not unreached_fog.any():
+            return None
+        unreached_free=((nav_grid==1)&(reached!=2)&(baked==0)).astype(np.uint8)
+        n_cc,cc_lbl=cv2.connectedComponents(unreached_free)
+        fog_labels=set(np.unique(cc_lbl[unreached_fog]).tolist())-{0}
+        target_mask=unreached_fog.copy()
+        if fog_labels:
+            target_mask|=np.isin(cc_lbl,list(fog_labels))
+    kernel=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
+    frontier=(reached==2).astype(np.uint8)
+    visited=frontier.copy()
+    layers=[frontier.copy()]
+    hit_pt=None
+    for _ in range(max_steps):
+        nxt=cv2.dilate(frontier,kernel)&passable_gap&(1-visited)
+        if not nxt.any():
+            break
+        hits=nxt&target_mask
+        if hits.any():
+            hy,hx=np.nonzero(hits)
+            hit_pt=(int(hx[0]),int(hy[0]))
+            break
+        visited|=nxt
+        layers.append(nxt.copy())
+        frontier=nxt
+    if hit_pt is None:
+        return None
+    cx,cy=hit_pt
+    bridge_pts=[(cx,cy)]
+    h,w=nav_grid.shape
+    for layer in reversed(layers):
+        choices=[(u,v) for u,v in ((cx+1,cy),(cx-1,cy),(cx,cy+1),(cx,cy-1))
+                 if 0<=u<w and 0<=v<h and layer[v,u]]
+        if not choices:
+            return None
+        cx,cy=min(choices,key=lambda p:abs(p[0]-hit_pt[0])+abs(p[1]-hit_pt[1]))
+        bridge_pts.append((cx,cy))
+    if math.hypot(bridge_pts[-1][0]-bridge_pts[0][0],bridge_pts[-1][1]-bridge_pts[0][1])>max_euclid:
+        return None
+    corridor=np.zeros_like(nav_grid)
+    for px_,py_ in bridge_pts:
+        corridor[py_,px_]=1
+    corridor=cv2.dilate(corridor,np.ones((3,3),np.uint8))&passable_gap
+    bridged=nav_grid.copy()
+    bridged[corridor>0]=1
+    return bridged
+
+
 def instance_key(path):
     from log_watcher import PoeLogParser
     if not path:
@@ -486,8 +556,9 @@ class TabAtlas:
         answer=read(ROOT/"map_answer.json") if self.review else {}
         thin_free=None
         thin_clear=None
+        thin_barrier=None
         def get_thin_free():
-            nonlocal thin_free, thin_clear
+            nonlocal thin_free, thin_clear, thin_barrier
             if thin_free is not None:
                 return thin_free
             raw_wall=grid(self.walls)
@@ -508,6 +579,19 @@ class TabAtlas:
                 tf=get_thin_free()
                 self.failed_frames.discard(self.frames)
                 self.follow(tf,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked if unblocked is not None else tf)
+            if self.goal and not self.path and (fog>10).any():
+                gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
+                if 0<=gy<free.shape[0] and 0<=gx<free.shape[1] and not baked[gy,gx]:
+                    tf=get_thin_free()
+                    reached_tf=tf.copy()
+                    cv2.floodFill(reached_tf,None,(sx,sy),2)
+                    for base_grid,base_reached,base_barrier in ((free,reached,barrier),(tf,reached_tf,thin_barrier)):
+                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy))
+                        if bridged is not None:
+                            self.failed_frames.discard(self.frames)
+                            self.follow(bridged,start,l,t,trace,now)
+                            if self.path:
+                                break
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         if not self.goal or self.review:
@@ -552,6 +636,21 @@ class TabAtlas:
                     nav_grid=tf
                     if unblocked is None:
                         unblocked=tf
+                elif ((fog>10)&(reached_thin!=2)&(baked==0)).any():
+                    for base_grid,base_reached,base_barrier,base_clear in (
+                        (free,reached,barrier,clear),
+                        (tf,reached_thin,thin_barrier,thin_clear),
+                    ):
+                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid)
+                        if bridged is not None:
+                            reached_bridge=bridged.copy()
+                            cv2.floodFill(reached_bridge,None,(sx,sy),2)
+                            valid_bridge=frontier_candidates(reached_bridge,trail,base_clear,d,fog,avoid)
+                            if (valid_bridge&fog_band).any():
+                                reached=reached_bridge
+                                valid=valid_bridge
+                                nav_grid=bridged
+                                break
             selected=self.select_review(answer,valid,l,t,now)
             if self.review and answer.get("id")==self.review["id"] and not selected:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
