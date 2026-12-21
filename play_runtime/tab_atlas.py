@@ -369,7 +369,7 @@ class TabAtlas:
         size=(r-l)//4,(b-t)//4
         def grid(img):
             return cv2.resize(img[t:b,l:r],size,interpolation=cv2.INTER_AREA)
-        wall=grid(self.walls)
+        wall=cv2.resize(cv2.dilate(self.walls[t:b,l:r],np.ones((3,3),np.uint8)),size,interpolation=cv2.INTER_AREA)
         trail=grid(self.trail)
         fog=grid(self.fog)
         sx,sy=(x-l)//4,(y-t)//4
@@ -379,8 +379,10 @@ class TabAtlas:
         outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
         cv2.floodFill(outside,None,(0,0),2)
         free=((outside[1:-1,1:-1]!=2)&(barrier==0)).astype(np.uint8)
-        free[trail>120]=1
+        free[(trail>120)&(barrier==0)]=1
         free[(fog>10)&(barrier==0)]=1
+        if 0<=sy<free.shape[0] and 0<=sx<free.shape[1]:
+            free[sy,sx]=1
         self.blocks=[e for e in self.blocks if e[1]>now]
         confirmed=[(bx,by) for (bx,by),_,ok in self.blocks if ok and math.dist(self.position,(bx,by))>9]
         terrain=None

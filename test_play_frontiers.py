@@ -1302,3 +1302,32 @@ def test_narrow_bridge_blocked_by_near_and_multiple_blocks_falls_back_to_unblock
         atlas.plan(t,bot._trace_grid_path)
     assert atlas.goal==goal_before and not atlas.failed_frames and atlas.path
 
+
+def test_thin_diagonal_wall_with_adjacent_trail_detours_instead_of_piercing(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+    monkeypatch.setattr(tab_atlas,"log_event",lambda *a,**k:None)
+    atlas=tab_atlas.TabAtlas()
+    walls=np.zeros((260,260),np.uint8)
+    cv2.rectangle(walls,(16,16),(244,244),255,3)
+    # 1px diagonal divider (x+y=240) between two parallel corridors, open past (180,60).
+    cv2.line(walls,(18,222),(180,60),255,1)
+    fog_roi=np.zeros_like(walls)
+    cv2.line(fog_roi,(68,88),(92,64),255,3)
+    for t in range(1,12):
+        assert atlas.observe(walls,(124,120),None,t,fog=fog_roi)
+        cx,cy=atlas.position
+        for dx,dy in ((0,0),(12,-12),(-12,12)):
+            cv2.circle(atlas.trail,(cx+dx,cy+dy),6,255,-1)
+    atlas.plan(12,bot._trace_grid_path)
+    l,t_b,_,_=atlas.bounds
+    assert atlas.goal is not None and atlas.path
+    assert (atlas.goal[0]-l)+(atlas.goal[1]-t_b)<220
+    assert any((px-l)>180 or (py-t_b)<60 for px,py in atlas.path)
+    for (x1,y1),(x2,y2) in zip([atlas.position]+atlas.path,atlas.path):
+        rx1,ry1=x1-l,y1-t_b
+        rx2,ry2=x2-l,y2-t_b
+        if min(rx1,rx2)<=180 and max(ry1,ry2)>=60:
+            assert (rx1+ry1-240)*(rx2+ry2-240)>0
+
+

@@ -1,4 +1,4 @@
 {
-  "version": "1.1.145",
-  "release_notes": "개방형 맵의 넓은 안개 출구 외부 floodFill 역류 차단 및 다중 blocks 통로 단절 시 unblocked 안개 전선 복구를 적용했습니다."
+  "version": "1.1.146",
+  "release_notes": "TabAtlas 1px 대각선 벽 희석 및 플레이어 궤적(trail)의 벽 침식으로 인한 벽 관통 경로 버그를 수정했습니다."
 }
