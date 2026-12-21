@@ -291,10 +291,16 @@ class GameComputer:
             return {}
         zones = bot.build_interaction_zones_bgr(frame)
         self.skipped = [s for s in self.skipped if now<s[0]]
+        candidates={}
         for x,y,w,h in boxes:
             if not zones.forbidden[y+h//2,x+w//2] and not self.skipped_before(frame,x,y,w,h):
-                self.cards[uuid.uuid4().hex[:7]] = (x,y,w,h)
-        if self.cards:
+                candidates[uuid.uuid4().hex[:7]] = (x,y,w,h)
+        if candidates and getattr(self,"loot_filter",None) is not None:
+            candidates = self.loot_filter(frame, candidates, now) or {}
+            if not candidates:
+                self.next_scan = now+0.8
+        if candidates:
+            self.cards = candidates
             self.image = frame.copy()
             self.until = now+15
             self.next_scan = now+0.8

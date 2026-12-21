@@ -1996,6 +1996,54 @@ def test_spectral_boss_detection_rejects_projectile_orb_and_recenter_boss_hold(m
         vision.close()
 
 
+def test_local_loot_filter_does_not_pause_navigation_on_non_loot_labels(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    from play_runtime import computer
+
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    app = client.computer
+    app.safe_field = lambda f: True
+    monkeypatch.setattr(computer, "read", lambda p: {"mode": "MOVE", "detectedMonsters": 0, "currentZone": "모래에 휩쓸린 습지"})
+    monkeypatch.setattr(live, "log_event", Mock())
+
+    frame = np.full((576, 960, 3), 132, np.uint8)
+    cv2.rectangle(frame, (462, 307), (558, 323), (0, 42, 42), -1)
+    cv2.rectangle(frame, (462, 307), (558, 323), (10, 210, 220), 1)
+    cv2.putText(frame, "RARE ITEM", (472, 318), cv2.FONT_HERSHEY_SIMPLEX, .39, (0, 255, 255), 1, cv2.LINE_AA)
+    encoded = base64.b64encode(cv2.imencode(".jpg", frame)[1]).decode("ascii")
+
+    # Non-loot label (e.g. gold / waypoint / magic gear) must NOT arm app.busy() or navigationPaused.
+    client.reader = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "골드 14"}])
+    assert app.inspect(encoded) in (None, {})
+    assert not app.busy()
+    assert not app.cards
+
+    # Re-scanning the same skipped non-loot label within TTL skips OCR cleanly and keeps busy() False.
+    ocr_calls = [0]
+    def count_ocr(patch, upscale=4):
+        ocr_calls[0] += 1
+        return [{"text": "골드 14"}]
+    client.reader = SimpleNamespace(recognize_bgr=count_ocr)
+    app.next_scan = 0.0
+    assert app.inspect(encoded) in (None, {})
+    assert ocr_calls[0] == 0
+    assert not app.busy()
+
+    # Genuine pickable currency label clears local_skipped cache after clearing and DOES arm busy() for pickup.
+    client.local_skipped.clear()
+    client.reader = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "엑잘티드 오브"}])
+    app.next_scan = 0.0
+    cards = app.inspect(encoded)
+    assert isinstance(cards, dict) and len(cards) == 1
+    assert app.busy()
+    key = next(iter(cards))
+    assert client.loot_kinds.get(key) == "currency"
+
+
+
 
 
 

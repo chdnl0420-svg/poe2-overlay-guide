@@ -47,19 +47,39 @@ def frontier_candidates(reached,trail,clear,d,fog,avoid=None):
     return fog_front if fog_front.any() else open_cell&broad
 
 
-def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avoid=None,target_cell=None,max_steps=74,max_euclid=52.0):
-    """Bridge a faded Tab gap (<=48-52 cells) to an unreached fog island without crossing walls or blocks."""
+def _corridor_support(barrier,radius=13):
+    """Identify cells flanked on opposing sides by mapped walls within radius cells."""
+    sup=np.zeros_like(barrier,np.uint8)
+    b=(barrier>0).astype(np.uint8)
+    k=radius*2+1
+    for dx,dy in ((1,0),(0,1),(1,1),(1,-1)):
+        r_pos=np.zeros((k,k),np.uint8)
+        r_neg=np.zeros((k,k),np.uint8)
+        cv2.line(r_pos,(radius+dx,radius+dy),(radius+dx*radius,radius+dy*radius),1)
+        cv2.line(r_neg,(radius-dx,radius-dy),(radius-dx*radius,radius-dy*radius),1)
+        sup|=(cv2.dilate(b,r_pos)&cv2.dilate(b,r_neg))
+    return sup
+
+
+def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avoid=None,target_cell=None,max_steps=48,max_euclid=34.0,allow_open_gap=True):
+    """Bridge a faded Tab corridor gap to a disconnected fog component without crossing exterior void or baked walls."""
     passable_gap=((barrier==0)&(baked==0)).astype(np.uint8)
+    gap_only=(nav_grid==0)
+    gap_blocked=np.zeros_like(passable_gap)
+    if baked.any():
+        gap_blocked|=cv2.dilate((baked>0).astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(11,11)))
     for bx,by in confirmed:
         gx,gy=(bx-l)//4,(by-t)//4
         if 0<=gy<passable_gap.shape[0] and 0<=gx<passable_gap.shape[1]:
             cv2.circle(passable_gap,(gx,gy),2,0,-1)
+            cv2.circle(gap_blocked,(gx,gy),5,1,-1)
+    passable_gap[gap_only&(gap_blocked>0)]=0
     if target_cell is not None:
         tx,ty=target_cell
         if not (0<=ty<passable_gap.shape[0] and 0<=tx<passable_gap.shape[1]) or baked[ty,tx] or not passable_gap[ty,tx]:
             return None
         unreached_free=((nav_grid==1)&(reached!=2)&(baked==0)).astype(np.uint8)
-        n_cc,cc_lbl=cv2.connectedComponents(unreached_free)
+        _,cc_lbl=cv2.connectedComponents(unreached_free,connectivity=4)
         if cc_lbl[ty,tx]>0:
             target_mask=(cc_lbl==cc_lbl[ty,tx])
         else:
@@ -72,49 +92,61 @@ def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avo
         if not unreached_fog.any():
             return None
         unreached_free=((nav_grid==1)&(reached!=2)&(baked==0)).astype(np.uint8)
-        n_cc,cc_lbl=cv2.connectedComponents(unreached_free)
-        fog_labels=set(np.unique(cc_lbl[unreached_fog]).tolist())-{0}
-        target_mask=unreached_fog.copy()
+        _,cc_lbl=cv2.connectedComponents(unreached_free,connectivity=4)
+        fog_near=cv2.dilate(unreached_fog.astype(np.uint8),np.ones((3,3),np.uint8))>0
+        fog_labels=set(np.unique(cc_lbl[fog_near]).tolist())-{0}
         if fog_labels:
-            target_mask|=np.isin(cc_lbl,list(fog_labels))
+            target_mask=np.isin(cc_lbl,list(fog_labels))
+        else:
+            target_mask=unreached_fog.copy()
+    sup=_corridor_support(barrier,13)
+    modes=[(passable_gap&((nav_grid==1)|(sup>0)),min(max_steps,34),min(max_euclid,24.0))]
+    if allow_open_gap:
+        modes.append((passable_gap,max_steps,max_euclid))
     kernel=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
-    frontier=(reached==2).astype(np.uint8)
-    visited=frontier.copy()
-    layers=[frontier.copy()]
-    hit_pt=None
-    for _ in range(max_steps):
-        nxt=cv2.dilate(frontier,kernel)&passable_gap&(1-visited)
-        if not nxt.any():
-            break
-        hits=nxt&target_mask
-        if hits.any():
-            hy,hx=np.nonzero(hits)
-            hit_pt=(int(hx[0]),int(hy[0]))
-            break
-        visited|=nxt
-        layers.append(nxt.copy())
-        frontier=nxt
-    if hit_pt is None:
-        return None
-    cx,cy=hit_pt
-    bridge_pts=[(cx,cy)]
     h,w=nav_grid.shape
-    for layer in reversed(layers):
-        choices=[(u,v) for u,v in ((cx+1,cy),(cx-1,cy),(cx,cy+1),(cx,cy-1))
-                 if 0<=u<w and 0<=v<h and layer[v,u]]
-        if not choices:
-            return None
-        cx,cy=min(choices,key=lambda p:abs(p[0]-hit_pt[0])+abs(p[1]-hit_pt[1]))
-        bridge_pts.append((cx,cy))
-    if math.hypot(bridge_pts[-1][0]-bridge_pts[0][0],bridge_pts[-1][1]-bridge_pts[0][1])>max_euclid:
-        return None
-    corridor=np.zeros_like(nav_grid)
-    for px_,py_ in bridge_pts:
-        corridor[py_,px_]=1
-    corridor=cv2.dilate(corridor,np.ones((3,3),np.uint8))&passable_gap
-    bridged=nav_grid.copy()
-    bridged[corridor>0]=1
-    return bridged
+    for allowed_gap,step_cap,euclid_cap in modes:
+        frontier=(reached==2).astype(np.uint8)
+        visited=frontier.copy()
+        layers=[frontier.copy()]
+        hit_pt=None
+        for _ in range(step_cap):
+            nxt=cv2.dilate(frontier,kernel)&allowed_gap&(1-visited)
+            if not nxt.any():
+                break
+            hits=nxt&target_mask
+            if hits.any():
+                hy,hx=np.nonzero(hits)
+                hit_pt=(int(hx[0]),int(hy[0]))
+                break
+            visited|=nxt
+            layers.append(nxt.copy())
+            frontier=nxt
+        if hit_pt is None:
+            continue
+        cx,cy=hit_pt
+        bridge_pts=[(cx,cy)]
+        ok=True
+        for layer in reversed(layers):
+            choices=[(u,v) for u,v in ((cx+1,cy),(cx-1,cy),(cx,cy+1),(cx,cy-1))
+                     if 0<=u<w and 0<=v<h and layer[v,u]]
+            if not choices:
+                ok=False
+                break
+            cx,cy=min(choices,key=lambda p:abs(p[0]-hit_pt[0])+abs(p[1]-hit_pt[1]))
+            bridge_pts.append((cx,cy))
+        if not ok:
+            continue
+        if math.hypot(bridge_pts[-1][0]-bridge_pts[0][0],bridge_pts[-1][1]-bridge_pts[0][1])>euclid_cap:
+            continue
+        corridor=np.zeros_like(nav_grid)
+        for px_,py_ in bridge_pts:
+            corridor[py_,px_]=1
+        corridor=cv2.dilate(corridor,np.ones((3,3),np.uint8))&allowed_gap
+        bridged=nav_grid.copy()
+        bridged[corridor>0]=1
+        return bridged
+    return None
 
 
 def instance_key(path):
@@ -507,7 +539,7 @@ class TabAtlas:
         sx,sy=(x-l)//4,(y-t)//4
         def build_free(b_mask):
             seal=((b_mask>0)|(fog>10)).astype(np.uint8)
-            known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((23,23),np.uint8))
+            known=cv2.morphologyEx(seal,cv2.MORPH_CLOSE,np.ones((17,17),np.uint8))
             outside=cv2.copyMakeBorder(known,1,1,1,1,cv2.BORDER_CONSTANT)
             cv2.floodFill(outside,None,(0,0),2)
             g=((outside[1:-1,1:-1]!=2)&(b_mask==0)).astype(np.uint8)
@@ -561,8 +593,12 @@ class TabAtlas:
             nonlocal thin_free, thin_clear, thin_barrier
             if thin_free is not None:
                 return thin_free
-            raw_wall=grid(self.walls)
-            thin_barrier=(raw_wall>=min(65,12+self.frames*8)).astype(np.uint8)
+            roi_w=self.walls[t:b,l:r]
+            if roi_w.shape==(size[1]*4,size[0]*4):
+                raw_wall=roi_w.reshape(size[1],4,size[0],4).max(axis=(1,3))
+            else:
+                raw_wall=cv2.resize(roi_w,size,interpolation=cv2.INTER_AREA)
+            thin_barrier=(raw_wall>=min(55,10+self.frames*6)).astype(np.uint8)
             thin_barrier[fog>35]=0
             trail_core=cv2.erode(self.trail[t:b,l:r],np.ones((5,5),np.uint8))
             grid_core=cv2.resize(trail_core,size,interpolation=cv2.INTER_AREA)
@@ -585,8 +621,12 @@ class TabAtlas:
                     tf=get_thin_free()
                     reached_tf=tf.copy()
                     cv2.floodFill(reached_tf,None,(sx,sy),2)
+                    yy_g,xx_g=np.indices(free.shape,dtype=np.float32)
+                    d_g=cv2.magnitude(xx_g-sx,yy_g-sy)
+                    clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
+                    allow_open=not frontier_candidates(reached,trail,clear_g,d_g,fog).any()
                     for base_grid,base_reached,base_barrier in ((free,reached,barrier),(tf,reached_tf,thin_barrier)):
-                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy))
+                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,target_cell=(gx,gy),allow_open_gap=allow_open)
                         if bridged is not None:
                             self.failed_frames.discard(self.frames)
                             self.follow(bridged,start,l,t,trace,now)
@@ -641,7 +681,7 @@ class TabAtlas:
                         (free,reached,barrier,clear),
                         (tf,reached_thin,thin_barrier,thin_clear),
                     ):
-                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid)
+                        bridged=bridge_disconnected_fog(base_grid,base_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid,allow_open_gap=not valid.any())
                         if bridged is not None:
                             reached_bridge=bridged.copy()
                             cv2.floodFill(reached_bridge,None,(sx,sy),2)

@@ -68,6 +68,9 @@ class Live(threading.Thread):
         self.decisions = Decisions()
         self.computer = GameComputer(root, stop)
         self.computer.local_only=True
+        self.computer.loot_filter=self.filter_loot
+        self.loot_kinds={}
+        self.local_skipped=[]
         self.protected_names=set()
         self.computer.notice = lambda text:self.events.put(("notice",text))
         self.connected = False
@@ -162,6 +165,52 @@ class Live(threading.Thread):
         self.last_frame=data["ts"]
         return base64.b64encode(image).decode("ascii")
 
+    def _local_skipped_before(self,frame,x,y,w,h):
+        if not self.local_skipped:
+            return False
+        region=frame[max(0,y-3):y+h+3,max(0,x-8):x+w+8]
+        for _,patch in self.local_skipped:
+            if region.shape[0]>=patch.shape[0] and region.shape[1]>=patch.shape[1] and min(patch.shape[:2])>=4:
+                if cv2.minMaxLoc(cv2.matchTemplate(region,patch,cv2.TM_CCOEFF_NORMED))[1]>.78:
+                    return True
+        return False
+
+    def filter_loot(self,frame,candidates,now):
+        if self.stop.is_set() or not candidates:
+            return {}
+        if self.reader is None:
+            from .poe2_quest_goal_matcher import PersistentWinRtOcr
+            self.reader=PersistentWinRtOcr("ko")
+        self.local_skipped=[s for s in self.local_skipped if now<s[0]]
+        self.loot_kinds={k:v for k,v in self.loot_kinds.items() if k in candidates}
+        kept={}
+        for key,(x,y,w,h) in candidates.items():
+            if self.stop.is_set():
+                return {}
+            if self._local_skipped_before(frame,x,y,w,h):
+                continue
+            inner=frame[y+2:y+h-2,x+2:x+w-2] if h>4 and w>4 else frame[y:y+h,x:x+w]
+            hint=label_hint(inner)
+            patch=frame[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
+            rows=self.reader.recognize_bgr(patch,upscale=4)
+            joined="".join(row["text"] for row in rows)
+            if re.search(r"플라스[크그]|플래스크|flask",joined,re.I):
+                kept[key]=(x,y,w,h)
+                self.loot_kinds[key]="flask"
+                continue
+            kind=category(hint," ".join(row["text"] for row in rows))
+            if kind:
+                kept[key]=(x,y,w,h)
+                self.loot_kinds[key]=kind
+            else:
+                if inner.size:
+                    self.local_skipped.append((now+6.0,inner.copy()))
+                    if hint.startswith(("흰색","파랑")):
+                        self.computer.skipped.append((now+30,inner.copy()))
+        self.local_skipped=self.local_skipped[-16:]
+        self.computer.skipped=self.computer.skipped[-12:]
+        return kept
+
     def local_loot(self,app):
         if not app.cards or app.image is None or not app.ready():
             return
@@ -175,15 +224,22 @@ class Live(threading.Thread):
                 return not label_hint(app.image[y+2:y+h-2,x+2:x+w-2]).startswith("노랑")
             cards.sort(key=priority)
         for key,(x,y,w,h) in cards:
-            patch=app.image[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
-            hint=label_hint(app.image[y+2:y+h-2,x+2:x+w-2])
-            rows=self.reader.recognize_bgr(patch,upscale=4)
-            if re.search(r"플라스[크그]|플래스크|flask","".join(row["text"] for row in rows),re.I):
+            kind=self.loot_kinds.pop(key,None)
+            if kind=="flask":
                 from .flask_upgrade import inspect_drop
                 inspect_drop(app,self.reader,(x,y,w,h))
                 app.skip(time.monotonic())
                 return
-            kind=category(hint," ".join(row["text"] for row in rows))
+            if kind is None:
+                patch=app.image[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
+                hint=label_hint(app.image[y+2:y+h-2,x+2:x+w-2])
+                rows=self.reader.recognize_bgr(patch,upscale=4)
+                if re.search(r"플라스[크그]|플래스크|flask","".join(row["text"] for row in rows),re.I):
+                    from .flask_upgrade import inspect_drop
+                    inspect_drop(app,self.reader,(x,y,w,h))
+                    app.skip(time.monotonic())
+                    return
+                kind=category(hint," ".join(row["text"] for row in rows))
             if kind and not self.stop.is_set() and app.ready():
                 app.pick(key,kind,time.monotonic())
                 return

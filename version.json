@@ -1,4 +1,4 @@
 {
-  "version": "1.1.153",
-  "release_notes": "Tab 전체 지도 외곽선 페이드로 단절된 안개 섬을 영구 차단 벽·확정 장애물을 피해 안전 브릿지로 연결해 건너가도록 개선하고, 뿌리준설자 등 비표준 대형 보스의 초록 유령 오라+실루엣 로컬 탐지(투사체 구슬 제외)·소환수 우선 돌파 및 boss_hold 미세 모션 재중심화·유지 시간(8초)을 보강했습니다."
+  "version": "1.1.154",
+  "release_notes": "Tab 전체 지도에서 외곽 검은 허공(outside) 횡단 및 1px 얇은 벽 관통을 막고(MORPH_CLOSE 17x17, 4x4 block-max thin_barrier, corridor_support·단절 free 컴포넌트 입구 우선 브릿지, baked_walls/확정 장애물 반경 5 영구 제외), 로컬 바닥 라벨 OCR 사전 필터링(filter_loot)으로 비수집 라벨 스캔 시 불필요한 navigation_paused/resumed 플리커를 제거했습니다."
 }

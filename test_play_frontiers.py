@@ -1451,5 +1451,91 @@ def test_tab_atlas_bridges_faded_gap_to_disconnected_fog_island_and_respects_bak
     assert atlas.goal is None or atlas.goal[0] >= l + 130
 
 
+def test_tab_atlas_never_bridges_exterior_void_and_switches_around_baked_bridge_blocks(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Parallel outer walls separated by a 68px (17-cell) exterior void must NOT be merged into free,
+    #    and a 1px thin wall must NOT be pierced by thin_free when routing to a NW fog island.
+    atlas = tab_atlas.TabAtlas()
+    walls = np.zeros((340, 380), np.uint8)
+    # Main lower-right corridor (y=230..290, x=210..350) with an exterior 1px wall gap near (210, 238..244)
+    # and a real interior corridor going East->North->West along the top (x=300..350 -> y=45..230 -> x=50..350).
+    cv2.line(walls, (210, 246), (210, 290), 255, 2)
+    cv2.line(walls, (210, 230), (210, 236), 255, 2)
+    cv2.line(walls, (210, 290), (350, 290), 255, 2)
+    cv2.line(walls, (350, 45), (350, 290), 255, 2)
+    cv2.line(walls, (45, 45), (350, 45), 255, 2)
+    cv2.line(walls, (45, 45), (45, 160), 255, 2)
+    cv2.line(walls, (45, 160), (145, 160), 255, 2)
+    # Inner wall separating the NW branch from the lower-right branch across a 68px exterior void (y=160..230).
+    cv2.line(walls, (210, 230), (295, 230), 255, 1)  # 1px thin wall
+    cv2.line(walls, (295, 105), (295, 230), 255, 2)
+    cv2.line(walls, (145, 105), (295, 105), 255, 2)
+    cv2.line(walls, (145, 105), (145, 160), 255, 2)
+
+    fog_roi = np.zeros_like(walls)
+    cv2.line(fog_roi, (64, 70), (64, 130), 255, 4)
+
+    for t in range(1, 5):
+        assert atlas.observe(walls, (250, 260), None, float(t), fog=fog_roi)
+    l, t_b, _, _ = atlas.bounds
+    atlas.plan(5.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.path
+    # Path MUST stay inside the real interior corridor (going East/North past x>295), NEVER across the exterior void (x<210, y>160).
+    assert not any((px - l) < 200 and (py - t_b) > 165 for px, py in atlas.path)
+    assert any((px - l) >= 295 for px, _ in atlas.path)
+
+    # 2) When two disconnected corridor mouths exist and a baked_wall blocks one mouth,
+    #    bridge_disconnected_fog excludes radius-5 around the baked wall and switches to the other open mouth.
+    atlas2 = tab_atlas.TabAtlas()
+    w2 = np.zeros((300, 380), np.uint8)
+    # Bottom room (y=190..270, x=30..350) and Top room (y=30..110, x=30..350), separated by an 80px (20-cell) gap
+    # with two 76px-wide (19-cell > close_17, <= 2*13 corridor_support) mouths: left (x=56..132) and right (x=236..312).
+    cv2.rectangle(w2, (30, 30), (350, 110), 255, 3)
+    cv2.rectangle(w2, (30, 190), (350, 270), 255, 3)
+    for mx0, mx1 in ((56, 132), (236, 312)):
+        cv2.line(w2, (mx0, 110), (mx0, 190), 255, 3)
+        cv2.line(w2, (mx1, 110), (mx1, 190), 255, 3)
+        cv2.line(w2, (mx0 + 4, 110), (mx1 - 4, 110), 0, 5)
+        cv2.line(w2, (mx0 + 4, 190), (mx1 - 4, 190), 0, 5)
+
+    fog2 = np.zeros_like(w2)
+    cv2.line(fog2, (190, 52), (190, 88), 255, 4)
+    assert atlas2.observe(w2, (94, 230), None, 1.0, fog=fog2)
+    l2, t2, _, _ = atlas2.bounds
+    cx2, cy2 = atlas2.position
+    atlas2.trail[cy2 - 35:cy2 + 35, cx2 - 60:cx2 + 250] = 255
+    # Place a baked_wall block sealing the left mouth (x=56..132, y=150).
+    cv2.line(atlas2.baked_walls, (l2 + 56, t2 + 150), (l2 + 132, t2 + 150), 255, 4)
+    atlas2.plan(2.0, bot._trace_grid_path)
+    assert atlas2.goal is not None and atlas2.path
+    # Bridge MUST switch to the open right mouth (x >= l2 + 230) instead of crossing the left baked_wall!
+    assert any((px - l2) >= 230 and t2 + 115 <= py <= t2 + 185 for px, py in atlas2.path)
+
+    # 3) Direct bridge_disconnected_fog test: even a narrow 1-cell baked block in a 9-cell corridor neck
+    #    excludes a radius-5 circle on nav_grid==0, forcing bridge_disconnected_fog to switch to the alternate neck.
+    nav = np.zeros((60, 80), np.uint8)
+    nav[40:55, 5:75] = 1   # bottom continent
+    nav[5:20, 5:75] = 1    # top island
+    rch = nav.copy()
+    rch[40:55, 5:75] = 2
+    bar = np.ones((60, 80), np.uint8)
+    bar[40:55, 5:75] = 0
+    bar[5:20, 5:75] = 0
+    bar[20:40, 12:21] = 0  # left 9-cell corridor neck
+    bar[20:40, 58:67] = 0  # right 9-cell corridor neck
+    bkd = np.zeros((60, 80), np.uint8)
+    bkd[30, 16] = 1        # single-cell baked block at center of 9-cell left neck (gap <= 4 cells each side)
+    fg = np.zeros((60, 80), np.uint8)
+    fg[10, 40] = 255
+    bridged = tab_atlas.bridge_disconnected_fog(nav, rch, bar, bkd, fg, [], 0, 0)
+    assert bridged is not None
+    assert not bridged[30, 12:21].any() and bridged[30, 58:67].any()
+
+
+
 
 
