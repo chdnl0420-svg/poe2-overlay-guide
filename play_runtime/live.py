@@ -494,6 +494,11 @@ class Live(threading.Thread):
                 if app.recover_field_travel_hold().get("ok"):
                     self.events.put(("notice","반복 사냥 이동 보류 자동 해제 · 전투와 탐색을 재개합니다."))
                     return
+            if time.monotonic()>=self.order_next and app.vendor_sale_hold():
+                self.order_next=time.monotonic()+2
+                if app.recover_vendor_sale_hold().get("ok"):
+                    self.events.put(("notice","상점 판매 지연 보류 자동 복구 · 장착품 대조 후 정리를 이어갑니다."))
+                    return
             if time.monotonic()>=self.order_next and app.field_bag_hold():
                 self.order_next=time.monotonic()+2
                 if app.gear_reference is None and (self.root/"verified_bag.png").is_file():

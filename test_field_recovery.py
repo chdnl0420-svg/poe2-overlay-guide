@@ -465,3 +465,156 @@ def test_record_block_uses_latest_timestamp_and_revisiting_stuck_escapes_atlas_p
         assert kept is not None and nav.get("atlasGuidance") is True and kept[0]>480
     finally:
         v.close()
+
+
+def test_sell_cell_polls_delayed_removal_and_blocks_on_timeout_or_gear_change(tmp_path,monkeypatch):
+    import threading,numpy as np
+    from unittest.mock import Mock
+    from play_runtime import computer as c,inventory
+    from play_runtime.panels import bag_mask
+    import ui_header_detector as ui
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    before=np.zeros((576,960,3),np.uint8)
+    before[403:426,624:647]=120
+    cleared=before.copy()
+    cleared[401:428,622:649]=0
+    gear_changed=before.copy()
+    gear_changed[100:140,700:740]=200
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda *a:True)
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+
+    def make_app(subdir):
+        root=tmp_path/subdir
+        root.mkdir(parents=True,exist_ok=True)
+        app=c.GameComputer(root,threading.Event())
+        app.storage="review"
+        app.in_camp=True
+        app.ready=lambda:True
+        app.stop.wait=lambda *a:False
+        app.gear_reference=before.copy()
+        app.candidate=((0,3),item_text())
+        return app
+
+    # read_cell uses timeout=1.8 and retries once on HTTP_ERROR
+    app_read=make_app("read")
+    app_read.capture=lambda:(shot,before.copy())
+    worker=Mock(side_effect=[{"ok":False,"error":"HTTP_ERROR"},{"ok":True,"item":item_text()}])
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+    monkeypatch.setattr(c,"log_event",Mock())
+    assert app_read.read_cell(before,(0,3))==item_text()
+    assert worker.call_count==2
+    assert all(call.args[0]=="inspect_bag" and call.kwargs.get("timeout")==1.8 for call in worker.call_args_list)
+
+    # sell_cell succeeds when [0, 3] clears on 3rd (attempt == 2) post-sale capture
+    app_ok=make_app("ok")
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+    monkeypatch.setattr(app_ok,"read_cell",lambda *a,**kw:item_text())
+    monkeypatch.setattr(app_ok,"merchant_gold",lambda f:3613 if bag_mask(f)[3,0] else 3701)
+    cap_ok=Mock(side_effect=[(shot,before.copy()),(shot,before.copy()),(shot,cleared.copy())])
+    app_ok.capture=cap_ok
+    assert app_ok.sell_cell(before,(0,3))=={"ok":True,"sold":True,"goldGain":88,"gearUnchanged":True}
+    assert cap_ok.call_count==3
+    assert app_ok.verified_gold==3701
+    assert any(call.args[:2]==("session","vendor_sale_verified")
+               and call.kwargs.get("before")==3613
+               and call.kwargs.get("after")==3701
+               and call.kwargs.get("gain")==88 for call in log.call_args_list)
+
+    # sell_cell blocks if [0, 3] remains occupied across all 6 post-sale captures
+    app_timeout=make_app("timeout")
+    monkeypatch.setattr(app_timeout,"read_cell",lambda *a,**kw:item_text())
+    monkeypatch.setattr(app_timeout,"merchant_gold",lambda f:3613)
+    app_timeout.block_storage=Mock(wraps=app_timeout.block_storage)
+    cap_timeout=Mock(side_effect=[(shot,before.copy()) for _ in range(6)])
+    app_timeout.capture=cap_timeout
+    res_timeout=app_timeout.sell_cell(before,(0,3))
+    assert res_timeout.get("ok") is False
+    assert cap_timeout.call_count==6
+    app_timeout.block_storage.assert_called_once_with("판매한 칸과 골드 증가를 확인할 수 없어 추가 판매를 중지했습니다.")
+
+    # sell_cell blocks immediately when same_gear fails mid-polling
+    app_gear=make_app("gear")
+    monkeypatch.setattr(app_gear,"read_cell",lambda *a,**kw:item_text())
+    monkeypatch.setattr(app_gear,"merchant_gold",lambda f:3613)
+    app_gear.block_storage=Mock(wraps=app_gear.block_storage)
+    cap_gear=Mock(side_effect=[(shot,before.copy()),(shot,gear_changed.copy())])
+    app_gear.capture=cap_gear
+    res_gear=app_gear.sell_cell(before,(0,3))
+    assert res_gear.get("ok") is False
+    assert cap_gear.call_count==2
+    app_gear.block_storage.assert_called_once_with("판매 후 상점과 장착품을 대조할 수 없어 다음 판매를 멈췄습니다.")
+
+
+def test_vendor_sale_hold_recovers_only_with_matching_reason_and_gear(tmp_path,monkeypatch):
+    import json,threading,numpy as np
+    from datetime import datetime,timezone,timedelta
+    from unittest.mock import Mock
+    from play_runtime import computer as c,inventory
+    import ui_header_detector as ui
+    kst=timezone(timedelta(hours=9))
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    before=np.zeros((576,960,3),np.uint8)
+    gear_changed=before.copy()
+    gear_changed[100:140,700:740]=200
+    flag=tmp_path/"panel_hold.flag"
+    flag.touch()
+    stamp=datetime.fromtimestamp(flag.stat().st_mtime,kst).isoformat()
+    reason="판매한 칸과 골드 증가를 확인할 수 없어 추가 판매를 중지했습니다."
+    (tmp_path/"session.jsonl").write_text(
+        json.dumps({"time":stamp,"event":"bag_blocked","reason":reason})+"\n",
+        encoding="utf-8",
+    )
+    app=c.GameComputer(tmp_path,threading.Event())
+    app.manual=True
+    app.ready=lambda:True
+    app.gear_reference=before.copy()
+    app.storage=None
+    app.cleanup_authorized=False
+    app.reviewed={(0,0)}
+    app.keep_cells={(0,1):"keep"}
+    app.candidate=((0,3),item_text())
+    app.verified_gold=3613
+    app.capture=lambda:(shot,before.copy())
+    monkeypatch.setattr(app,"merchant_gold",lambda *a:3701)
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda *a:ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(inventory,"vendor_open",lambda *a:True)
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda *a:True)
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+
+    assert app.vendor_sale_hold()
+    assert app.recover_vendor_sale_hold()=={"ok":True,"mode":"vendor_open"}
+    assert not flag.exists()
+    assert app.manual is False
+    assert app.storage=="review"
+    assert app.cleanup_authorized is True
+    assert app.reviewed==set()
+    assert app.keep_cells=={}
+    assert app.candidate is None
+    assert app.verified_gold==3701
+    assert any(call.args[:2]==("session","vendor_sale_hold_recovered") for call in log.call_args_list)
+
+    # Gear mismatch preserves panel_hold.flag and rejects recovery
+    flag.touch()
+    stamp=datetime.fromtimestamp(flag.stat().st_mtime,kst).isoformat()
+    (tmp_path/"session.jsonl").write_text(
+        json.dumps({"time":stamp,"event":"bag_blocked","reason":reason})+"\n",
+        encoding="utf-8",
+    )
+    app.manual=True
+    app.capture=lambda:(shot,gear_changed.copy())
+    assert app.vendor_sale_hold()
+    assert app.recover_vendor_sale_hold()=={"ok":False,"reason":"gear_mismatch"}
+    assert flag.exists()
+    assert app.manual is True
+
+    # Different bag_blocked reason fails vendor_sale_hold() and preserves flag
+    (tmp_path/"session.jsonl").write_text(
+        json.dumps({"time":stamp,"event":"bag_blocked","reason":"보관함의 장착품 대조가 일치하지 않습니다."})+"\n",
+        encoding="utf-8",
+    )
+    assert app.vendor_sale_hold() is False
+    assert flag.exists()

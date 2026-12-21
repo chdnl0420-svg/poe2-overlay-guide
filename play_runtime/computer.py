@@ -465,9 +465,71 @@ class GameComputer:
         log_event("session","local_travel_hold_recovered")
         return {"ok":True}
 
+    def vendor_sale_hold(self):
+        import json
+        from datetime import datetime
+        if not self.manual or self.stop.is_set():
+            return False
+        try:
+            stamp=(self.root/"panel_hold.flag").stat().st_mtime
+            with (self.root/"session.jsonl").open("rb") as log:
+                log.seek(max(0,log.seek(0,2)-65536))
+                for line in reversed(log.read().splitlines()):
+                    if b'"bag_blocked"' not in line:
+                        continue
+                    event=json.loads(line)
+                    if event.get("event")!="bag_blocked":
+                        continue
+                    return (event.get("reason")=="판매한 칸과 골드 증가를 확인할 수 없어 추가 판매를 중지했습니다."
+                            and abs(datetime.fromisoformat(event["time"]).timestamp()-stamp)<2.0)
+        except (OSError,ValueError,KeyError,TypeError):
+            pass
+        return False
+
+    def recover_vendor_sale_hold(self):
+        if not self.vendor_sale_hold() or not self.ready():
+            return {"ok":False,"reason":"not_recoverable"}
+        if self.gear_reference is None and (self.root/"verified_bag.png").is_file():
+            self.gear_reference=cv2.imread(str(self.root/"verified_bag.png"))
+        shot,frame=self.capture()
+        if frame is None or self.gear_reference is None:
+            return {"ok":False,"reason":"no_reference"}
+        from ui_header_detector import detect_ui_headers
+        panels=detect_ui_headers(frame).visible_panels
+        if inventory.vendor_open(frame,panels):
+            if not same_gear(self.gear_reference,frame):
+                return {"ok":False,"reason":"gear_mismatch"}
+            amount=self.merchant_gold(frame)
+            if amount is not None:
+                self.verified_gold=amount
+            (self.root/"panel_hold.flag").unlink(missing_ok=True)
+            self.manual=False
+            self.gear_reference=frame.copy()
+            zone=read_latest_zone_from_log(find_poe2_log_path()) or "모래에 휩쓸린 습지"
+            self.origin=zone
+            self.in_camp=not town(zone)
+            self.storage="review"
+            self.cleanup_authorized=True
+            self.reviewed=set()
+            self.keep_cells={}
+            self.candidate=None
+            self.read_errors=self.failures=0
+            self.next_service=0.0
+            log_event("session","vendor_sale_hold_recovered",mode="vendor_open",gold=amount)
+            return {"ok":True,"mode":"vendor_open"}
+        if panels=={"inventory"} and same_gear(self.gear_reference,frame):
+            return self.finish_bag_review(True)
+        if not panels and bot.is_active_ingame_hud_bgr(frame):
+            (self.root/"panel_hold.flag").unlink(missing_ok=True)
+            self.manual=False
+            self.storage=None
+            log_event("session","vendor_sale_hold_recovered",mode="field")
+            return {"ok":True,"mode":"field"}
+        return {"ok":False,"reason":"unrecognized_state"}
+
     def finish_bag_review(self,confirmed):
         from ui_header_detector import detect_ui_headers
-        if confirmed is not True or not self.field_bag_hold() or not self.ready():
+        if confirmed is not True or not (self.field_bag_hold() or self.vendor_sale_hold()) or not self.ready():
             return {"ok":False}
         shot,frame=self.capture()
         if (frame is None or detect_ui_headers(frame).visible_panels!={"inventory"}
@@ -483,7 +545,7 @@ class GameComputer:
             _,field=self.capture()
             if (field is not None and bot.is_active_ingame_hud_bgr(field)
                     and not detect_ui_headers(field).visible_panels and not bot.detect_any_ui_panel_open_bgr(field)
-                    and self.field_bag_hold()):
+                    and (self.field_bag_hold() or self.vendor_sale_hold())):
                 self.gear_reference=frame.copy()
                 self.control("resume")
                 log_event("session","local_bag_recovered")
@@ -710,10 +772,10 @@ class GameComputer:
             if not self.ready() or not bot.game_window_matches(shot):
                 return None
             args=dict(col=col,row=row,x=dest[0],y=dest[1])
-            copied=bot.call_worker("inspect_bag",args,timeout=1.1)
-            if (not copied.get("ok") and copied.get("error")=="BAG_COPY_TIMEOUT"
+            copied=bot.call_worker("inspect_bag",args,timeout=1.8)
+            if (not copied.get("ok") and copied.get("error") in ("BAG_COPY_TIMEOUT","HTTP_ERROR")
                     and not self.stop.wait(.16) and self.ready() and bot.game_window_matches(shot)):
-                copied=bot.call_worker("inspect_bag",args,timeout=1.1)
+                copied=bot.call_worker("inspect_bag",args,timeout=1.8)
             text=copied.get("item") if copied.get("ok") else None
             self.last_copy_error=None if text else (copied.get("error") or "no_verified_text")
             if not text:
@@ -763,15 +825,26 @@ class GameComputer:
             return blocked
         sold_item=inventory.classify(self.candidate[1],self.level)
         self.candidate=None
-        self.stop.wait(.32)
-        _,current=self.capture()
-        if current is None or not same_gear(before,current) or not inventory.vendor_open(current,detect_ui_headers(current).visible_panels):
-            self.block_storage("판매 후 상점과 장착품을 대조할 수 없어 다음 판매를 멈췄습니다.")
-            return blocked
-        amount=self.merchant_gold(current)
         col,row=point
-        removed=bag_mask(before)&~bag_mask(current)
-        if not removed[row,col] or amount is None or amount<=gold:
+        current=None
+        amount=None
+        cell_removed=False
+        before_mask=bag_mask(before)
+        for attempt in range(6):
+            if self.stop.wait(.28):
+                return blocked
+            _,current=self.capture()
+            if current is None or not same_gear(before,current) or not inventory.vendor_open(current,detect_ui_headers(current).visible_panels):
+                self.block_storage("판매 후 상점과 장착품을 대조할 수 없어 다음 판매를 멈췄습니다.")
+                return blocked
+            current_mask=bag_mask(current)
+            removed=(before_mask & ~current_mask) if (before_mask is not None and current_mask is not None) else None
+            if removed is not None and removed[row,col]:
+                cell_removed=True
+                amount=self.merchant_gold(current)
+                if amount is not None and amount>gold:
+                    break
+        if not cell_removed or amount is None or amount<=gold:
             self.block_storage("판매한 칸과 골드 증가를 확인할 수 없어 추가 판매를 중지했습니다.")
             return blocked
         self.gear_reference=current.copy()
@@ -1223,7 +1296,7 @@ class GameComputer:
                 if result.get("sold") or self.manual or self.candidate is None:
                     return result
                 log_event("session","sale_skipped",reason=result.get("reason"),cell=point)
-                if self.last_copy_error=="BAG_COPY_TIMEOUT":
+                if self.last_copy_error in ("BAG_COPY_TIMEOUT","HTTP_ERROR"):
                     self.keep_cells[point]=None
                     self.candidate=None
                     return {"ok":True,"kept":True}
