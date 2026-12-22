@@ -361,33 +361,50 @@ public static class AgComputerUseNative
 
     private static bool IsPhysicalUserMouseButtonDown()
     {
-        if (!MoveHeld && (GetAsyncKeyState(0x01) & 0x8000) != 0) return true;
-        if (!IceHeld && (GetAsyncKeyState(0x02) & 0x8000) != 0) return true;
-        if ((GetAsyncKeyState(0x04) & 0x8000) != 0) return true;
-        if ((GetAsyncKeyState(0x05) & 0x8000) != 0 || (GetAsyncKeyState(0x06) & 0x8000) != 0) return true;
+        if ((GetAsyncKeyState(1) & 0x8000) != 0 && System.Threading.Interlocked.Read(ref moveWindow) == 0)
+        {
+            return true;
+        }
+        if ((GetAsyncKeyState(2) & 0x8000) != 0 && System.Threading.Interlocked.Read(ref iceWindow) == 0)
+        {
+            return true;
+        }
+        if ((GetAsyncKeyState(4) & 0x8000) != 0 || (GetAsyncKeyState(5) & 0x8000) != 0 || (GetAsyncKeyState(6) & 0x8000) != 0)
+        {
+            return true;
+        }
         return false;
     }
 
     private static bool DetectRisingUserKeyEdge()
     {
+        long window = System.Threading.Interlocked.Read(ref channelWindow);
+        ushort key = System.Threading.Volatile.Read(ref channelVk);
+        bool held = window != 0 && key != 0;
         bool anyRising = false;
+
         for (int vk = 0x08; vk <= 0xDF; vk++)
         {
-            if (!IsMonitorableUserKey(vk)) continue;
-            if ((vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5)) && ChannelHeld)
+            if (!IsMonitorableUserKey(vk))
+            {
+                continue;
+            }
+
+            if (held && (vk == key || (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5)))
             {
                 prevKeyDown[vk] = false;
                 continue;
             }
-            if (ChannelHeld && vk == channelVk)
-            {
-                prevKeyDown[vk] = false;
-                continue;
-            }
+
             bool nowDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
-            if (nowDown && !prevKeyDown[vk]) anyRising = true;
+            if (nowDown && !prevKeyDown[vk])
+            {
+                anyRising = true;
+            }
+
             prevKeyDown[vk] = nowDown;
         }
+
         return anyRising;
     }
 

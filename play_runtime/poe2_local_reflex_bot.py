@@ -4083,6 +4083,63 @@ def _clear_segment(start, end, mask, offset=(0, 0)):
     return not cv2.countNonZero(line & mask[y0-offset[1]:y1-offset[1], x0-offset[0]:x1-offset[0]])
 
 
+def ambient_label_motion(gray, box):
+    if box.get("kind") != "motion":
+        return False
+
+    if box.get("aimX") is None or box.get("aimY") is None:
+        return False
+
+    h, w = gray.shape
+    ax, ay = int(box["aimX"]), int(box["aimY"])
+    if not (0 <= ax < w and 0 <= ay < h):
+        return False
+
+    x0 = max(0, ax - int(w * 0.13))
+    x1 = min(w, ax + int(w * 0.13) + 1)
+    y1 = min(h, ay + int(h * 0.14) + 1)
+    roi = gray[ay:y1, x0:x1]
+    if roi.size == 0:
+        return False
+
+    dark = cv2.inRange(roi, 0, 35)
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (max(3, int(w * 0.009) | 1), max(3, int(h * 0.012) | 1)),
+    )
+    closed = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(
+        closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    for contour in contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if not (0.014 * h <= bh <= 0.053 * h):
+            continue
+        if not (0.036 * w <= bw <= 0.22 * w):
+            continue
+        if not (2.2 <= bw / bh <= 12):
+            continue
+        if abs(x0 + x + bw * 0.5 - ax) > 0.8 * bw:
+            continue
+        if y > 5.5 * bh:
+            continue
+        if cv2.contourArea(contour) < 0.70 * bw * bh:
+            continue
+
+        band = roi[y:y + bh, x:x + bw]
+        bright = band > 90
+        ratio = np.count_nonzero(bright) / band.size
+        if not (0.025 <= ratio <= 0.55):
+            continue
+
+        transitions = np.count_nonzero(bright[:, 1:] != bright[:, :-1])
+        if transitions >= 0.6 * bw:
+            return True
+
+    return False
+
+
 def attack_marker(zones, point):
     mask = getattr(zones, "attack_mask", None)
     if mask is None:
@@ -6523,7 +6580,10 @@ class ReflexVision:
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
         hp, detections = ([], []) if in_town_zone else detect_monsters_with_boxes_bgr(img, ignore, hsv=hsv)
         if motion_job is not None:
+            motion_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             for m in motion_job.result()[1]:
+                if ambient_label_motion(motion_gray, m):
+                    continue
                 mx_a = int(m.get("aimX", m["x"] + m["w"] * 0.5))
                 my_a = int(m.get("aimY", m["y"] + m["h"] * 0.5))
                 if not (mx_a > w * 0.72 and my_a < h * 0.36) and ground_label_at(img, (mx_a, my_a)):

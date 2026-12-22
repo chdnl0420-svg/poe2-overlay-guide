@@ -504,3 +504,31 @@ def test_marker_appearing_at_last_frame_blocks_counterattack(tmp_path, monkeypat
 
     assert result["error"] == "INTERACTION_LABEL"
     bot.call_worker.assert_not_called()
+
+
+def test_ambient_label_motion():
+    import cv2
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import ambient_label_motion
+
+    gray = np.full((576, 960), 65, dtype=np.uint8)
+    cv2.rectangle(gray, (640, 447), (710, 460), 12, -1)
+    cv2.putText(
+        gray, "ENTRANCE", (644, 458),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.35, 215, 1, cv2.LINE_8,
+    )
+
+    motion = {"kind": "motion", "aimX": 690, "aimY": 410}
+    assert ambient_label_motion(gray, motion) is True
+
+    offside = dict(motion, aimX=595)
+    assert ambient_label_motion(gray, offside) is False
+
+    hp_bar = dict(motion, kind="hp_bar")
+    assert ambient_label_motion(gray, hp_bar) is False
+
+    blank = np.full_like(gray, 65)
+    assert ambient_label_motion(blank, motion) is False
+
+    cv2.rectangle(blank, (640, 447), (710, 460), 12, -1)
+    assert ambient_label_motion(blank, motion) is False
