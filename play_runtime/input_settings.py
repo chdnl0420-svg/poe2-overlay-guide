@@ -7,6 +7,11 @@ from .state import read
 TAB = {"입력", "입력설정", "input"}
 SWITCH = {"키보드입력방식전환", "키보드입력방법전환", "togglekeyboardinputmethod"}
 SAVE = {"저장", "적용", "save", "apply"}
+MENU = (176, 133, 310, 213)
+MOUSE = {"마우스및키보드", "마우스와키보드", "키보드및마우스", "마우스",
+         "키보드와마우스", "mouse&keyboard", "mouseandkeyboard", "mouse",
+         "keyboard&mouse", "keyboardandmouse", "마우스&키보드", "키보드&마우스"}
+ARROW = (301, 122)
 
 
 class Blocked(Exception):
@@ -100,6 +105,41 @@ def switch_point(lines):
     return match(candidates, SWITCH | TOGGLE)
 
 
+def crop_point(engine, frame, box, labels):
+    left, top, right, bottom = box
+    crop = frame[top:bottom, left:right]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    point = None
+    for image, scale in ((crop, 6), (cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR), 8)):
+        lines = engine.recognize_bgr(image, upscale=scale)
+        hit = match([r for r in lines if 0 <= r["x"] < r["x"]+r["w"] <= right-left
+                     and 0 <= r["y"] < r["y"]+r["h"] <= bottom-top], labels)
+        if hit:
+            if point and max(abs(a-b) for a, b in zip(point, hit)) > 5:
+                raise Blocked("입력 방식 항목 위치가 불분명합니다.")
+            point = hit
+    if point:
+        return int(left + point[0]), int(top + point[1])
+
+
+def dropdown(engine, frame):
+    if not layout(frame) or current() != "wasd" or frame[119:126, 297:305].max() < 45:
+        return None
+    value_box = (192, 114, 229, 131)
+    if (crop_point(engine, frame, (36, 111, 107, 131), {"입력방식", "inputmethod"})
+            and crop_point(engine, frame, value_box, {"wasd"})):
+        return ARROW
+
+    # Korean WinRT can lose the row label and read the final D as O.
+    lines = engine.recognize_bgr(frame[90:165, 36:314], upscale=3)
+    aim = match([r for r in lines if 0 <= r["x"] < r["x"] + r["w"] <= 140
+                 and 0 <= r["y"] < r["y"] + r["h"] <= 75], {"조준모드"})
+    if aim and abs(90 + aim[1] - 164) <= 8 and crop_point(
+            engine, frame, value_box, {"wasd", "waso"}):
+        return ARROW
+
+
 def locate(frame, labels):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr
     if labels == SWITCH:
@@ -112,6 +152,10 @@ def locate(frame, labels):
     engine = PersistentWinRtOcr("ko")
     points = []
     try:
+        if labels == MOUSE:
+            return crop_point(engine, frame, MENU, MOUSE)
+        if labels == SWITCH and dropdown(engine, frame):
+            return ARROW
         for left, top, right, bottom, scale in regions:
             crop = frame[top:bottom, left:right]
             if scale >= 5:
@@ -125,6 +169,8 @@ def locate(frame, labels):
                 pos = int(point[0]+left), int(point[1]+top)
                 if labels != SWITCH:
                     return pos
+                if 176 <= pos[0] <= 310 and 113 <= pos[1] <= 132:
+                    continue
                 if points and any(abs(a-b) > 8 for a,b in zip(points[0], pos)):
                     raise Blocked("전환 버튼 위치가 일치하지 않습니다.")
                 points.append(pos)
@@ -166,8 +212,14 @@ def input_active(frame):
 
 def click(app, labels, description):
     _, before = capture(app, True)
+    before = before.copy()
     try:
-        send_click(app, labels, description, before)
+        expanded = send_click(app, labels, description, before)
+        if expanded:
+            closed = before
+            _, before = capture(app, True)
+            before = before.copy()
+            send_click(app, MOUSE, "마우스 입력 방식 선택", before, closed)
     except Exception:
         if labels == SWITCH and app.root.is_dir():
             path = app.root / "input_settings_failed.png"
@@ -179,30 +231,44 @@ def click(app, labels, description):
         raise
 
 
-def send_click(app, labels, description, before):
-    if labels == SWITCH and not input_active(before):
+def send_click(app, labels, description, before, closed=None):
+    switching = labels in (SWITCH, MOUSE)
+    if switching and (not input_active(before) or current() != "wasd"):
         raise Blocked("입력 탭 선택을 확인하지 못했습니다.")
     point = locate(before, labels)
     if not point:
         raise Blocked(description + " 문구를 확대 인식하지 못했습니다.")
     shot, frame = capture(app, True)
     x, y = point
+    opening = labels == SWITCH and point == ARROW
     def patch(image):
         return image[max(0,y-9):y+10, max(0,x-40):x+41]
-    if before.shape != frame.shape or cv2.absdiff(patch(before), patch(frame)).mean() > 3:
+    def unchanged(a, b, limit):
+        if a.shape != b.shape or cv2.absdiff(patch(a), patch(b)).mean() > limit:
+            return False
+        if opening or labels == MOUSE:
+            for left, right in ((36, 107), (176, 310)):
+                if cv2.absdiff(a[113:132, left:right], b[113:132, left:right]).mean() > limit:
+                    return False
+        return True
+    if labels == MOUSE and (closed is None or
+            cv2.absdiff(patch(closed), patch(before)).mean() <= 6):
+        raise Blocked("펼쳐진 입력 방식 목록을 확인하지 못했습니다.")
+    if not unchanged(before, frame, 3):
         raise Blocked(description + " 위치의 화면이 바뀌었습니다.")
-    if labels == SWITCH and (not input_active(frame) or current() != "wasd"):
+    if switching and (not input_active(frame) or current() != "wasd"):
         raise Blocked("전환 직전 WASD 상태가 바뀌었습니다.")
     def validate(fresh):
         return (app.manual and not app.stop.is_set() and layout(fresh)
                 and safe(read(app.root/"reflex_bot_status.json"), True)
-                and (labels != SWITCH or (input_active(fresh) and current() == "wasd"
-                     and cv2.absdiff(patch(frame), patch(fresh)).mean() <= 6)))
+                and (not switching or (input_active(fresh) and current() == "wasd"
+                     and unchanged(frame, fresh, 6))))
 
     if app.panel_action("filter_click", x, y, frame, shot, {"options"},
                         validate_click=validate).get("state") != "sent":
         raise Blocked(description + " 입력이 차단됐습니다.")
     app.stop.wait(.5)
+    return opening
 
 
 def change(app, agent):

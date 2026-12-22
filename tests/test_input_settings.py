@@ -130,3 +130,81 @@ def test_existing_options_preserves_manual_hold(monkeypatch, tmp_path):
     bot.call_worker.assert_not_called()
     app.control.assert_not_called()
     assert flag.exists()
+
+
+@pytest.mark.parametrize("label,value,mode,opens", [
+    ("입력 방식", "WASD", "wasd", True),
+    ("조준 모드", "WASD", "wasd", False),
+    ("입력 방식", "WASD 사용", "wasd", False),
+    ("입력 방식", "WASD", "mouse", False),
+])
+def test_dropdown(monkeypatch, label, value, mode, opens):
+    import numpy as np
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[120:124, 299:303] = 90
+    engine = Mock()
+    def recognize(crop, upscale):
+        return [dict(x=3, y=4, w=20, h=6, text=label if crop.shape[1] > 40 else value)]
+    engine.recognize_bgr.side_effect = recognize
+    monkeypatch.setattr(settings, "current", lambda: mode)
+    monkeypatch.setattr(settings, "layout", lambda frame: True)
+    assert bool(settings.dropdown(engine, frame)) == opens
+
+
+@pytest.mark.parametrize("case", ["observed", "wrong_y", "wrong_value", "wrong_context",
+                                  "no_arrow", "no_layout", "mouse", "outside"])
+def test_korean_dropdown_context(monkeypatch, case):
+    import numpy as np
+    frame = np.zeros((576, 960, 3), np.uint8)
+    if case != "no_arrow":
+        frame[122, 301] = 90
+    monkeypatch.setattr(settings, "layout", lambda frame: case != "no_layout")
+    monkeypatch.setattr(settings, "current", lambda: "mouse" if case == "mouse" else "wasd")
+    def recognize(crop, upscale):
+        if crop.shape[:2] == (75, 278) and upscale == 3:
+            return [dict(x=5, y=35 if case == "wrong_y" else 66, w=48, h=9,
+                         text="조준 감도" if case == "wrong_context" else "조준 모드")]
+        if crop.shape[:2] == (17, 37):
+            return [dict(x=-1 if case == "outside" else 2, y=3, w=30, h=10,
+                         text="WASQ" if case == "wrong_value" else "WASO")]
+        return [dict(x=2, y=3, w=40, h=10, text="일력탕44")]
+    engine = Mock()
+    engine.recognize_bgr.side_effect = recognize
+    assert settings.dropdown(engine, frame) == (settings.ARROW if case == "observed" else None)
+
+
+def test_saved_input_panel(monkeypatch):
+    import os
+    from pathlib import Path
+    import numpy as np
+    for key, suffix in (("APPDATA", "Poe2Guide/play"), ("TEMP", "")):
+        if os.getenv(key):
+            path = Path(os.environ[key]) / suffix / "input_settings_failed.png"
+            if path.is_file():
+                break
+    else:
+        pytest.skip("No local input panel capture")
+    frame = settings.cv2.imdecode(np.fromfile(path, dtype=np.uint8), settings.cv2.IMREAD_COLOR)
+    monkeypatch.setattr(settings, "current", lambda: "wasd")
+    assert settings.layout(frame)
+    assert settings.locate(frame, settings.SWITCH) == settings.ARROW
+
+
+@pytest.mark.parametrize("text,y,found", [
+    ("마우스와 키보드", 7, True), ("Mouse & Keyboard", 30, True),
+    ("마우스", -1, False), ("마우스", 100, False), ("마우스 감도", 4, False),
+])
+def test_menu_region(text, y, found):
+    import numpy as np
+    engine = Mock()
+    engine.recognize_bgr.return_value = [dict(text=text, x=10, y=y, w=60, h=8)]
+    frame = np.zeros((576, 960, 3), np.uint8)
+    assert bool(settings.crop_point(engine, frame, settings.MENU, settings.MOUSE)) == found
+    assert engine.recognize_bgr.call_args_list[0].args[0].shape == (80, 134, 3)
+
+
+def test_saved_mouse_config(tmp_path, monkeypatch):
+    config = tmp_path / "settings.ini"
+    monkeypatch.setattr(settings, "CONFIG", config)
+    config.write_text("[GENERAL]\nuser_input_mode=mouse\nlast_selected_KBM_input_mode=keyboard\n")
+    assert settings.current() == "mouse"
