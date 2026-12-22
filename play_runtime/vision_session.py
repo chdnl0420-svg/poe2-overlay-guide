@@ -258,6 +258,7 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
     guard()
     if not preview:
         from .vision_actions import VisionActions, _point, _plan
+        from .vision_feedback import Feedback, executed
         actions = VisionActions()
         # Only consume unchanged, empty stop markers from a completed session.
         _require(all(item is None or item[2] == 0 for item in initial))
@@ -267,6 +268,8 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
                 path.unlink()
         initial = (None,) * len(flags)
         guard()
+        feedback = Feedback(root, bot)
+        stack.callback(feedback.close)
         session = controller.Session(queue.Queue())
         stack.callback(_shutdown, session, bot, read)
         threading.Thread(target=session.watch_escape, daemon=True).start()
@@ -315,6 +318,8 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         sample = dict(pid=os.getpid(), running=True, mode="vision", frameId=shot["frameId"])
         if not preview:
             check_input()
+            if 0 <= time.monotonic() - after <= .16:
+                feedback.offer(frame, after)
             _require(bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(sample, ts=time.time())))
         prediction = _predict(predictor, frame)
         guard()
@@ -342,9 +347,14 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
                 continue
 
         latest = after
+        sent = []
+        followups = []
+        before = None
+        last_screen = None
+        completed = None
 
         def allow():
-            nonlocal latest
+            nonlocal latest, last_screen
             try:
                 guard()
                 latest = max(latest, time.monotonic())
@@ -364,13 +374,31 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
                 check_input()
                 _capture_ok(current, hwnd, None)
                 _require(rect == demo._client(hwnd) and 0 <= time.monotonic() - after < .4)
+                last_screen = (screen, latest)
                 return True
             except Exception:
                 lost.set()
                 raise
 
-        actions.step(prediction, shot=shot, frame=frame, bindings=bindings,
-                     allow=allow, worker=lambda action, params: _dispatch(
-                         bot.call_worker, lost, action, params))
+        def worker(action, params):
+            nonlocal before, completed
+            result = _dispatch(bot.call_worker, lost, action, params)
+            labels = executed(action, params, bindings)
+            if labels:
+                completed = time.monotonic()
+                if before is None:
+                    before = last_screen
+                else:
+                    followups.append(last_screen)
+                sent.extend(labels)
+            return result
+
+        success = actions.step(prediction, shot=shot, frame=frame, bindings=bindings,
+                               allow=allow, worker=worker)
         guard()
+        if success and sent and before is not None:
+            cursor = [(target_pixel["x"] - left) / width, (target_pixel["y"] - top) / height]
+            feedback.offer(*before, completed, sent, cursor)
+            for observation in followups:
+                feedback.offer(*observation)
         after = latest

@@ -1,5 +1,7 @@
 ﻿"""Screen-only behavior cloning. Produces a candidate, never installs it."""
 import argparse
+import hashlib
+import io
 from collections import Counter
 import json
 import math
@@ -17,24 +19,43 @@ DIM = 576 * 6
 ACTION = re.compile(r"move_(up|down|left|right)|mouse_(left|right|middle|x1|x2)|dodge|skill_[0-9]{1,2}")
 
 
-def _split(root):
-    base = root.resolve() / "sessions"
+def _folders(root, name):
+    base = root.resolve() / name
     if base.resolve() != base:
         raise ValueError("Redirected sessions")
+    if not base.exists():
+        return []
     sessions = []
     for folder in base.iterdir():
         manifest = folder / "manifest.jsonl"
         if (manifest.resolve() == manifest and manifest.is_file()
                 and manifest.stat().st_nlink == 1):
             sessions.append((manifest.stat().st_mtime_ns, folder))
-    ordered = [p for _, p in sorted(sessions)]
+    return [p for _, p in sorted(sessions)]
+
+
+def _split(root, prior=None):
+    ordered = _folders(root, "sessions")
+    if prior is not None:
+        train, val = ([name.casefold() for name in prior[field]]
+                      for field in ("train_sessions", "validation_sessions"))
+        known = set(train + val)
+        if not train or not val or len(known) != len(train + val):
+            raise ValueError("Invalid previous split")
+        fresh = [p for p in ordered if p.name.casefold() not in known]
+        cut = len(fresh) - (max(1, len(fresh)//5) if len(fresh) >= 2 else 0)
+        training = [p for p in ordered if p.name.casefold() in train] + fresh[:cut]
+        heldout = [p for p in ordered if p.name.casefold() in val] + fresh[cut:]
+        if not training or not heldout:
+            raise ValueError("Missing human training or validation data")
+        return training, heldout
     if len(ordered) < 2:
         raise ValueError("Need separate training and validation sessions")
     cut = len(ordered) * 4 // 5
     return ordered[:cut], ordered[cut:]
 
 
-def _rows(folder):
+def _rows(folder, feedback=False):
     rows = []
     with (folder / "manifest.jsonl").open("rb") as stream:
         for line in stream:
@@ -43,6 +64,12 @@ def _rows(folder):
                 t, keys = float(row["t"]), row["actions"]
                 if not math.isfinite(t) or not isinstance(keys, list) or not all(
                         isinstance(k, str) and ACTION.fullmatch(k) for k in keys):
+                    continue
+                if feedback:
+                    reward = row.get("reward")
+                    if type(reward) not in (int, float) or not -1 <= reward <= 1:
+                        continue
+                elif "reward" in row:
                     continue
                 rel = Path(row["frame"])
                 path = folder / rel
@@ -54,6 +81,8 @@ def _rows(folder):
                 if not (isinstance(xy, list) and len(xy) == 2 and all(
                         type(x) in (int, float) and 0 <= x <= 1 for x in xy)):
                     xy = [math.nan, math.nan]
+                if feedback:
+                    xy = [reward, 0.]
                 rows.append((t, path, sorted(set(keys)), xy, row.get("segment")))
             except (KeyError, TypeError, ValueError, OverflowError, OSError, RuntimeError):
                 continue
@@ -197,12 +226,12 @@ class VisionPolicy:
                     cursor=probs[-2:].tolist(), confidence=float(torch.maximum(p, 1-p).min()))
 
 
-def _extract(folders, net, device):
+def _extract(folders, net, device, feedback=False):
     sequences = []
     for folder in folders:
         group = []
         last = object()
-        for _, path, keys, xy, segment in _rows(folder):
+        for _, path, keys, xy, segment in _rows(folder, feedback):
             if group and segment != last:
                 sequences.append(group)
                 group = []
@@ -237,7 +266,7 @@ def _extract(folders, net, device):
         if chunks:
             features = torch.cat((torch.cat(chunks), torch.stack(flows)), 1)
             result.append((features, labels, torch.tensor(cursors, dtype=torch.float32)))
-    if not result:
+    if not result and not feedback:
         raise ValueError("No valid frames in split")
     return result
 
@@ -296,8 +325,53 @@ def _chunks(data, keys):
     return tuple(torch.cat(column) for column in zip(*batches))
 
 
-def _fit(data, keys):
-    model = _MotionHead(keys)
+def _expand(old, previous, keys):
+    model = _MotionHead(keys) if isinstance(old, _MotionHead) else _Head(len(keys))
+    state = model.state_dict()
+    indices = [keys.index(k) for k in previous] + [len(keys), len(keys)+1]
+    for name, tensor in old.state_dict().items():
+        if name in ("out.weight", "out.bias", "skip.weight"):
+            state[name][indices] = tensor
+        elif name != "movement":
+            state[name] = tensor
+    model.load_state_dict(state)
+    return model
+
+
+def _reward_loss(logits, chosen, rewards):
+    # Bernoulli likelihood only for keys actually pressed.
+    penalty = nn.functional.softplus(-logits * rewards.sign().unsqueeze(-1))
+    per_frame = (penalty * chosen).sum(-1) / chosen.sum(-1).clamp_min(1)
+    return (per_frame * rewards.abs()).sum() / rewards.ne(0).sum().clamp_min(1)
+
+
+def _auxiliary(data, keys):
+    sequences = []
+    known = set(keys)
+    for features, labels, values in data:
+        values = values.clone()
+        for i, row in enumerate(labels):
+            if not row or not known.issuperset(row):
+                values[i, 0] = 0
+        sequences.append((features, labels, values))
+    if not sequences:
+        return None
+    x, chosen, values, valid = _chunks(sequences, keys)
+    rewards = values[..., 0] * valid
+    keep = rewards.ne(0).any(1)
+    return (x[keep], chosen[keep], rewards[keep]) if keep.any() else None
+
+
+def _forward(model, features, state=None):
+    if isinstance(model, _Head):
+        features = features[..., :DIM]
+    return model(features, state)
+
+
+def _fit(data, keys, model=None, auxiliary=None):
+    if model is None:
+        model = _MotionHead(keys)
+    model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=.002)
     features, actions, coords, valid = _chunks(data, keys)
     importance = torch.where(actions.any(-1), 1., .2) * valid
@@ -313,15 +387,24 @@ def _fit(data, keys):
     mouse = _mouse(keys, actions.flatten(0, 1)).reshape_as(valid)
     aim_weight = importance * aim_valid * (1 + 5 * mouse.float())
     aim_mass = aim_weight.sum().clamp_min(1) / batches
+    if auxiliary is not None:
+        ax, chosen, rewards = auxiliary
+        # Bound the auxiliary share by both sample count and loss coefficient.
+        weight = min(.1, int(rewards.ne(0).sum()) / int(valid.sum()))
     for _ in range(20):
         for idx in torch.randperm(len(features)).split(batch_size):
-            output, _ = model(features[idx])
+            output, _ = _forward(model, features[idx])
             bce = classify(output[..., :-2], actions[idx])
             loss = ((bce * importance[idx, :, None]).sum((0, 1)) / mass).mean()
             mask = aim_valid[idx]
             if mask.any():
                 delta = output[..., -2:][mask].sigmoid() - coords[idx][mask]
                 loss = loss + 2 * (aim_weight[idx][mask] * delta.norm(dim=-1)).sum() / aim_mass
+            if auxiliary is not None:
+                sample = torch.randint(len(ax), (len(idx),))
+                logits, _ = _forward(model, ax[sample])
+                aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample])
+                loss = (1 - weight) * loss + weight * aux
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.)
@@ -339,7 +422,7 @@ def _evaluate(model, keys, data, baseline):
     for features, _, _ in data:
         state = None
         for x in features.split(64):
-            out, state = model(x[None], state)
+            out, state = _forward(model, x[None], state)
             outputs.append(out[0])
     out = torch.cat(outputs)
     pred = torch.zeros_like(truth)
@@ -348,11 +431,40 @@ def _evaluate(model, keys, data, baseline):
                     out[:, -2:].sigmoid(), baseline)
 
 
+def _prior(root):
+    folder = root.resolve().parent / "vision-policy"
+    checkpoint, report = folder / "candidate.pt", folder / "metrics.json"
+    if not checkpoint.exists() and not report.exists():
+        return None, None
+    for path in (checkpoint, report):
+        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError("Invalid prior pair")
+    metrics = json.loads(report.read_text(encoding="utf8"))
+    raw = checkpoint.read_bytes()
+    if metrics.get("sha256") != hashlib.sha256(raw).hexdigest():
+        raise ValueError("Prior checkpoint digest mismatch")
+    for field in ("train_sessions", "validation_sessions"):
+        if not isinstance(metrics.get(field), list):
+            raise ValueError("Missing previous split")
+    policy = VisionPolicy(io.BytesIO(raw), "cpu")
+    if len(set(policy.keys)) != len(policy.keys):
+        raise ValueError("Duplicate prior actions")
+    return policy, metrics
+
+
+def _regressed(old, new):
+    return (any(new[k] < old[k] for k in ("active_accuracy", "attack_precision",
+                                          "attack_recall", "dodge_recall"))
+            or (old["cursor_error"] is not None and
+                (new["cursor_error"] is None or new["cursor_error"] > old["cursor_error"])))
+
+
 def train(root: Path, out: Path, device: str):
-    training, heldout = _split(root)
+    previous, prior = _prior(root)
+    training, heldout = _split(root, prior)
     torch.manual_seed(42)
     torch.set_num_threads(4)
-    net = _encoder(True)
+    net = previous.net if previous else _encoder(True)
     target = _device(device)
     try:
         net.to(target)
@@ -362,21 +474,43 @@ def train(root: Path, out: Path, device: str):
     data = _extract(training, net, target)
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
-    model = _fit(data, keys)
+    initial = None
+    if previous:
+        keys = sorted(set(keys).union(previous.keys))
+        initial = _expand(previous.head, previous.keys, keys)
+    feedback = _extract(_folders(root, "vision_feedback"), net,
+                        next(net.parameters()).device, feedback=True)
+    auxiliary = _auxiliary(feedback, keys)
+    model = _fit(data, keys, initial, auxiliary)
     baseline = counts.most_common(1)[0][0] if counts else ()
     validation = _extract(heldout, net, next(net.parameters()).device)
     metrics = _evaluate(model, keys, validation, baseline)
+    old = _evaluate(previous.head, previous.keys, validation, baseline) if previous else None
+    regressed = old is not None and _regressed(old, metrics)
+    if regressed:
+        metrics["promoted"] = False
+    feedback_count = int(auxiliary[2].ne(0).sum()) if auxiliary is not None else 0
+    metrics.update(resumed=previous is not None, regressed=regressed,
+                   previous_accuracy=old["active_accuracy"] if old else None,
+                   previous_active_accuracy=old["active_accuracy"] if old else None,
+                   feedback_frames=feedback_count, feedback_count=feedback_count)
     metrics.update(device=str(next(model.parameters()).device),
                    encoder_device=str(next(net.parameters()).device),
                    train_frames=sum(len(x) for x, _, _ in data),
                    validation_frames=sum(len(x) for x, _, _ in validation),
                    train_sessions=[p.name for p in training],
                    validation_sessions=[p.name for p in heldout], baseline_keys=baseline)
+    # Remember unavailable recordings too, in case they are restored later.
+    if prior:
+        for field in ("train_sessions", "validation_sessions"):
+            present = {name.casefold() for name in metrics[field]}
+            metrics[field].extend(n for n in prior[field] if n.casefold() not in present)
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as tmp:
         candidate = Path(tmp) / "candidate.pt"
         report = Path(tmp) / "metrics.json"
         torch.save(dict(keys=keys, encoder=net.cpu().state_dict(), head=model.state_dict()), candidate)
+        metrics["sha256"] = hashlib.sha256(candidate.read_bytes()).hexdigest()
         report.write_text(json.dumps(metrics, indent=2, allow_nan=False), encoding="utf8")
         candidate.replace(out / candidate.name)
         report.replace(out / report.name)

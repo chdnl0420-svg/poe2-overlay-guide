@@ -1,5 +1,7 @@
 ﻿import json
 import os
+import hashlib
+import pytest
 
 import numpy as np
 import torch
@@ -102,3 +104,67 @@ def test_mixed_chunks_cover_each_frame_once():
     assert x.shape[1] == 32
     assert x[valid].flatten().bincount().tolist() == [1, 65, 3]
     assert all(len(row[mask].unique()) == 1 for row, mask in zip(x, valid))
+
+
+def test_resume_split(tmp_path):
+    for name in "abcdefg":
+        folder = tmp_path / "sessions" / name
+        folder.mkdir(parents=True)
+        (folder / "manifest.jsonl").touch()
+    train, val = vp._split(tmp_path, dict(train_sessions=["g"], validation_sessions=["a"]))
+    assert len(train) == 5 and len(val) == 2
+    assert "g" in {p.name for p in train} and "a" in {p.name for p in val}
+
+
+def test_expand_preserves_predictions():
+    old = vp._MotionHead(["move_up", "dodge"])
+    new = vp._expand(old, ["move_up", "dodge"], ["dodge", "mouse_right", "move_up"])
+    x = torch.randn(1, 3, vp.DIM + vp._FLOW)
+    torch.testing.assert_close(old(x)[0], new(x)[0][..., [2, 0, 3, 4]])
+
+
+def test_signed_feedback_only_chosen():
+    logits = torch.zeros(3, 2, requires_grad=True)
+    vp._reward_loss(logits, torch.tensor([[1., 0.]] * 3),
+                    torch.tensor([1., -.5, 0.])).backward()
+    assert logits.grad[0, 0] < 0 < logits.grad[1, 0]
+    assert not logits.grad[:, 1].any() and not logits.grad[2].any()
+
+
+def test_feedback_exclusions(tmp_path):
+    (tmp_path / "frames").mkdir()
+    (tmp_path / "frames/a.jpg").touch()
+    rows = [dict(frame="frames/a.jpg", actions=actions, t=i, reward=reward)
+            for i, (actions, reward) in enumerate([
+                ([], 1), (["dodge", "skill_2"], 1), (["dodge"], -.4),
+                (["dodge"], 0), (["dodge"], None), (["dodge"], True), (["dodge"], 2)])]
+    (tmp_path / "manifest.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    assert not vp._rows(tmp_path)
+    parsed = vp._rows(tmp_path, feedback=True)
+    assert len(parsed) == 4
+    data = [(torch.zeros(4, 1), [r[2] for r in parsed], torch.tensor([r[3] for r in parsed]))]
+    _, _, rewards = vp._auxiliary(data, ["dodge"])
+    assert rewards.count_nonzero() == 1 and rewards[0, 2].item() == pytest.approx(-.4)
+
+
+def test_prior_pair(tmp_path, monkeypatch):
+    folder = tmp_path / "vision-policy"
+    folder.mkdir()
+    path = folder / "candidate.pt"
+    monkeypatch.setattr(vp, "_encoder", lambda pretrained: torch.nn.Identity())
+    torch.save(dict(keys=["dodge"], encoder={}, head=vp._MotionHead(["dodge"]).state_dict()), path)
+    report = dict(train_sessions=["a"], validation_sessions=["b"],
+                  sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    (folder / "metrics.json").write_text(json.dumps(report))
+    assert vp._prior(tmp_path / "training")[0].keys == ["dodge"]
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="digest"):
+        vp._prior(tmp_path / "training")
+
+
+def test_regression_each_gate():
+    old = dict(active_accuracy=.9, attack_precision=.9, attack_recall=.9,
+               dodge_recall=.9, cursor_error=.1)
+    assert not vp._regressed(old, old)
+    for key in old:
+        assert vp._regressed(old, {**old, key: .2 if key == "cursor_error" else .8})

@@ -102,8 +102,9 @@ class LearningPageTests(unittest.TestCase):
                 result = self.page.result.text()
                 self.assertIn(expected, result)
                 if train.call_count == 1:
-                    for part in ("누적 학습 80", "누적 검증 20", "신규 7", "체크포인트 저장 완료", "삭제할 수"):
+                    for part in ("누적 학습 80", "누적 검증 20", "신규 7", "체크포인트 저장 완료", "원본 녹화를 보관"):
                         self.assertIn(part, result)
+                    self.assertNotIn("삭제할 수", result)
                 if train.call_count >= 3:
                     self.assertNotIn("삭제할 수", result)
             self.assertEqual([call.kwargs for call in train.call_args_list],

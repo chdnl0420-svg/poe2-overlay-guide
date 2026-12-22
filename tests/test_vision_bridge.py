@@ -18,6 +18,19 @@ def report(tmp_path):
                 cursor_error=.12, center_error=.3)
 
 
+def test_regression_never_commits(tmp_path, monkeypatch, report):
+    from unittest.mock import Mock
+    worker = Mock()
+    worker.receive.return_value = dict(report, regressed=True)
+    monkeypatch.setattr(bridge, "_base", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "available", lambda: True)
+    monkeypatch.setattr(bridge, "_Worker", Mock(return_value=worker))
+    result = bridge.train_vision(tmp_path / "training", threading.Event(), Mock())
+    assert "성능 하락" in result
+    worker.send.assert_not_called()
+    worker.close.assert_called_once()
+
+
 def test_pair(tmp_path, report):
     assert not bridge.model_ready(tmp_path)
     path = tmp_path / "metrics.json"

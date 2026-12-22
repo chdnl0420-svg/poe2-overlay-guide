@@ -224,12 +224,25 @@ class LearningPage(QtWidgets.QWidget):
         row.addStretch()
         label("학습할 때마다 이전 체크포인트가 있으면 자동으로 불러와 새 자료를 추가합니다. "
               "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.")
-        label("체크포인트 저장이 완료된 자료만 원본 녹화를 직접 삭제할 수 있습니다. "
-              "저장이 끝나지 않았다면 원본을 보관하세요. 자동으로 삭제하지 않습니다.")
+        label("시각 AI가 학습과 검증에 다시 사용하는 원본 녹화는 계속 보관하세요. 자동으로 삭제하지 않습니다.")
         label("신경망 시각 AI · PC에 저장한 녹화만 사용 · API 채점 설정과 무관하게 API 비용 없음").setStyleSheet(
             "color:#74dbff;font-weight:bold;border-top:1px solid #30435c;padding-top:8px")
-        label("신경망은 재학습할 때 현재 보관 중인 모든 녹화를 사용합니다. 원본 녹화를 삭제하지 마세요. "
-              "기존 CPU 체크포인트에서 이어 학습하지 않습니다. AI 플레이에서는 좌클릭이 차단됩니다.")
+        label("호환되는 기존 시각 모델에서 이어 학습합니다. 녹화와 실제 AI 플레이 결과를 PC에서만 학습합니다. "
+              "플레이는 직접 시작해야 하며 좌클릭은 차단됩니다. AI 정지를 누르면 자동 학습도 꺼집니다.")
+        self._marker = self.root / "vision_auto.enabled"
+        self._attempt = self.root / "vision_attempt.json"
+        self._auto_job = False
+        self.vision_auto = QtWidgets.QCheckBox("지속 자동 학습")
+        self.vision_auto.setStyleSheet("color:#cedff3")
+        layout.addWidget(self.vision_auto)
+        self.vision_auto.setChecked(self._marker.is_file())
+        self.vision_auto.toggled.connect(self._toggle_auto)
+        self.auto_status = label("자동 학습 대기 · 30초마다 확인" if self.vision_auto.isChecked() else "자동 학습 꺼짐")
+        self.auto_history = label("")
+        self._auto_log()
+        self._auto_timer = QtCore.QTimer(self)
+        self._auto_timer.timeout.connect(self._auto_tick)
+        self._auto_timer.start(30000)
         row = QtWidgets.QHBoxLayout()
         layout.addLayout(row)
         self.vision_train = button("시각 AI 학습", lambda: self._vision("vision_train"))
@@ -452,7 +465,8 @@ class LearningPage(QtWidgets.QWidget):
             self.operation.setText(message)
 
     def _sync_vision(self):
-        self.vision_stop.setEnabled(self._job in _VISION and not self._cancel.is_set())
+        self.vision_stop.setEnabled(self.vision_auto.isChecked() or
+                                    (self._job in _VISION and not self._cancel.is_set()))
         available = candidate = ready = False
         if not (self._closing or self._job or self._recording):
             folder = self.root.parent / "vision-policy"
@@ -471,6 +485,12 @@ class LearningPage(QtWidgets.QWidget):
             except (OSError, ValueError):
                 metrics = None
             if isinstance(metrics, dict):
+                if "resumed" in metrics:
+                    parts.append("이어 학습" if metrics["resumed"] else "신규 학습")
+                for key in ("feedback_frames", "feedback_count", "feedback_samples", "feedback"):
+                    if type(metrics.get(key)) is int:
+                        parts.append(f"피드백 {metrics[key]:,}건")
+                        break
                 for key, title, fmt in (
                     ("active_accuracy", "행동 조합 정확도", ".1%"), ("baseline", "기준", ".1%"),
                     ("attack_precision", "공격 정밀도", ".1%"), ("attack_recall", "공격 재현율", ".1%"),
@@ -518,9 +538,74 @@ class LearningPage(QtWidgets.QWidget):
         self._sync_vision()
         return getattr(self, job).isEnabled()
 
-    def _vision(self, job):
-        if not self._vision_allowed(job):
+    def _toggle_auto(self, enabled):
+        try:
+            if enabled:
+                self.root.mkdir(parents=True, exist_ok=True)
+                self._marker.touch()
+            else:
+                self._marker.unlink(missing_ok=True)
+            self.auto_status.setText("자동 학습 대기 · 30초마다 확인" if enabled else "자동 학습 꺼짐")
+        except OSError:
+            self.auto_status.setText("자동 학습 설정 저장 실패 · 폴더 권한을 확인하세요.")
+        self._sync_vision()
+
+    def _auto_log(self, message=None):
+        path = self.root / "vision_auto.log"
+        try:
+            rows = path.read_text(encoding="utf8").splitlines() if path.is_file() else []
+            if message:
+                rows.append(time.strftime("%m/%d %H:%M ") + message)
+                path.write_text("\n".join(rows[-100:]), encoding="utf8")
+            self.auto_history.setText("최근 자동 학습 기록\n" + "\n".join(rows[-3:]) if rows else "")
+        except (OSError, ValueError):
+            self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
+
+    def _auto_tick(self):
+        if self._closing or not self.vision_auto.isChecked():
             return
+        if self._job or self._recording or self.block_play():
+            self.auto_status.setText("자동 학습 중" if self._auto_job else "자동 학습 대기 · 작업 종료 후 확인")
+            return
+        self._vision("vision_train", automatic=True)
+
+    def _mark_attempt(self, automatic):
+        try:
+            current = {}
+            for group in ("sessions", "vision_feedback"):
+                for path in (self.root / group).glob("*/manifest.jsonl"):
+                    stat = path.stat()
+                    if stat.st_size and path.is_file():
+                        current[path.relative_to(self.root).as_posix()] = [stat.st_size, stat.st_mtime_ns]
+            try:
+                previous = json.loads(self._attempt.read_text(encoding="utf8"))
+            except (FileNotFoundError, ValueError):
+                previous = {}
+            if not isinstance(previous, dict):
+                previous = {}
+            if automatic and not any(previous.get(k) != v for k, v in current.items()):
+                self.auto_status.setText("자동 학습 대기 · 새 녹화 또는 피드백 없음")
+                return False
+            self.root.mkdir(parents=True, exist_ok=True)
+            tmp = self._attempt.with_suffix(".tmp")
+            tmp.write_text(json.dumps(current), encoding="utf8")
+            tmp.replace(self._attempt)
+        except OSError:
+            self.auto_status.setText("학습 자료 변경 기록 실패 · 저장 폴더를 확인하세요.")
+            return not automatic
+        return True
+
+    def _vision(self, job, *, automatic=False):
+        if not self._vision_allowed(job):
+            if automatic:
+                self.auto_status.setText("자동 학습 대기 · 실행 환경 확인 필요")
+            return
+        if job == "vision_train" and not self._mark_attempt(automatic):
+            return
+        if automatic:
+            self._auto_job = True
+            self.auto_status.setText("자동 학습 중")
+            self._auto_log("자동 학습 시작")
         if job == "vision_play" and (not self._confirm_vision_play() or not self._vision_allowed(job)):
             return
         self._cancel.clear()
@@ -542,19 +627,23 @@ class LearningPage(QtWidgets.QWidget):
     def eventFilter(self, obj, event):
         if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
                 and self._job in _PLAYBACK):
-            self._stop_vision()
+            self._cancel_vision()
         return super().eventFilter(obj, event)
 
     def _check_escape(self):
         import ctypes
         if self._job in _PLAYBACK and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
-            self._stop_vision()
+            self._cancel_vision()
 
     def _end_escape_watch(self):
         self._escape_timer.stop()
         QtWidgets.QApplication.instance().removeEventFilter(self)
 
     def _stop_vision(self):
+        self.vision_auto.setChecked(False)
+        self._cancel_vision()
+
+    def _cancel_vision(self):
         if self._job in _VISION:
             self._cancel.set()
             self._end_escape_watch()
@@ -738,6 +827,11 @@ class LearningPage(QtWidgets.QWidget):
             self._end_escape_watch()
             self.vision_status.setText(f"작업 실패 · {error}" if error else
                                        "시각 AI 정지" if self._cancel.is_set() else str(result))
+            if self._auto_job:
+                self._auto_job = False
+                self._auto_log(self.vision_status.text())
+                if self.vision_auto.isChecked():
+                    self.auto_status.setText("자동 학습 대기 · 30초마다 확인")
             self._sync()
             return
         if job == "stop":
@@ -756,7 +850,7 @@ class LearningPage(QtWidgets.QWidget):
             if promoted is not None:
                 lines.append("새 모델 적용" if promoted else "기존 모델 유지")
             if complete:
-                lines.append("체크포인트 저장 완료 · 이번에 반영된 원본 녹화만 직접 삭제할 수 있습니다.")
+                lines.append("체크포인트 저장 완료 · 시각 AI 학습과 검증을 위해 원본 녹화를 보관하세요.")
             else:
                 lines.append("학습과 체크포인트 저장이 모두 완료됐는지 확인할 수 없습니다. 원본 녹화를 보관하세요.")
             if getattr(self, "_history_error", False):
@@ -769,6 +863,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def shutdown(self):
         self._closing = True
+        self._auto_timer.stop()
         self._end_escape_watch()
         self.timer.stop()
         self._hide_badge()

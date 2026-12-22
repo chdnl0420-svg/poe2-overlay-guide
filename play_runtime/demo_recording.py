@@ -156,6 +156,16 @@ def _guard():
         raise _End("menu_or_edit")
 
 
+def _load_bindings():
+    from .skill_bar import CONFIG
+    config = CONFIG
+    if not config.is_file():
+        documents = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, documents) == 0:
+            config = Path(documents.value).joinpath(*CONFIG.parts[-3:])
+    return _bindings(config.read_text(encoding="utf-8-sig", errors="replace"))
+
+
 def _foreground_game():
     import psutil
     from .controller import game_target
@@ -229,7 +239,6 @@ class DemoRecorder:
             try:
                 from . import controller
                 from . import poe2_local_reflex_bot as bot
-                from .skill_bar import CONFIG
                 stage = "stop_flags"
                 paths = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
                 baseline = _flags(paths)
@@ -238,12 +247,7 @@ class DemoRecorder:
                     if saved != {"flags": json.loads(json.dumps(baseline))}:
                         raise _End("stop_flag")
                 stage = "bindings"
-                config = CONFIG
-                if not config.is_file():
-                    documents = ctypes.create_unicode_buffer(260)
-                    if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, documents) == 0:
-                        config = Path(documents.value).joinpath(*CONFIG.parts[-3:])
-                keys = _bindings(config.read_text(encoding="utf-8-sig", errors="replace"))
+                keys = _load_bindings()
                 stage = "focus"
                 target = None if resume else _activate(controller, ctypes.windll.user32, ctypes.windll.kernel32.GetCurrentThreadId())
                 self._stop.clear()
@@ -256,7 +260,7 @@ class DemoRecorder:
                     with self._lock:
                         if self._thread is not threading.current_thread():
                             return
-                    self._run(bot, paths, baseline, keys, target)
+                    self._run(bot, paths, baseline, None if resume else keys, target)
 
                 self._thread = threading.Thread(target=run, daemon=True)
                 self._thread.start()
@@ -286,10 +290,40 @@ class DemoRecorder:
             thread.join()
 
     def _run(self, bot, paths, baseline, keys, target):
-        source = None
         reason = "capture_failed"
         error = ""
         self._stage = "focus"
+        try:
+            while True:
+                try:
+                    self._capture(bot, paths, baseline, keys, target)
+                    break
+                except _End as exc:
+                    if str(exc) != "target_changed" or not self.pending():
+                        raise
+                    if _flags(paths) != baseline:
+                        raise _End("stop_flag")
+                    with self._lock:
+                        if self._stop.is_set():
+                            raise _End("stopped")
+                        target = keys = None
+                        self._stage = "waiting"
+                        self._state.update(target=None, session=None, last_frame_t=None)
+                        self._publish(self._stage, running=True)
+        except _End as exc:
+            reason = str(exc)
+            if reason in ("stop_flag", "invalid_capture"):
+                self.cancel()
+        except Exception as exc:
+            error = type(exc).__name__
+        finally:
+            with self._lock:
+                if reason != "stopped" or _flags(paths) != baseline:
+                    self._intent.unlink(missing_ok=True)
+                self._publish(self._stage, reason, error)
+
+    def _capture(self, bot, paths, baseline, keys, target):
+        source = None
         try:
             deadline = time.monotonic() + 3
             while not self._stop.is_set():
@@ -300,8 +334,9 @@ class DemoRecorder:
                     if target is None:
                         self._stop.wait(.1)
                         continue
-                    with self._lock:
-                        self._state["target"] = target
+                    if keys is None:
+                        self._stage = "bindings"
+                        keys = _load_bindings()
                     break
                 _verify(target)
                 if _target(target) == target:
@@ -337,6 +372,7 @@ class DemoRecorder:
 
             self._stage = "capture"
             with self._lock:
+                self._state["target"] = target
                 self._publish(self._stage, running=True)
             next_id = itertools.count(1).__next__
             retry_at = 0.0
@@ -367,29 +403,20 @@ class DemoRecorder:
                 return shot, image
 
             self._record(read_frame, target[0], bot, keys, check, lost)
-        except _End as exc:
-            reason = str(exc)
-            if reason in ("stop_flag", "invalid_capture"):
-                self.cancel()
-        except Exception as exc:
-            error = type(exc).__name__
         finally:
-            try:
-                if source:
-                    source.close()
-            finally:
-                with self._lock:
-                    if reason != "stopped" or _flags(paths) != baseline:
-                        self._intent.unlink(missing_ok=True)
-                    self._publish(self._stage, reason, error)
+            if source is not None:
+                source.close()
 
     def _record(self, read_frame, hwnd, bot, keys, check, lost):
         folder = None
         previous = set()
         after = None
-        index = segment = stable = 0
+        stable = 0
+        index = self._state["frames"]
+        elapsed = self._state.get("recorded_seconds", 0.0)
+        recording_folders = self._state.get("recording_folders", ())
+        segment = len(recording_folders)
         clock = RecordingClock()
-        recording_folders = ()
         paused = ""
         due = time.monotonic()
         while True:
@@ -474,10 +501,10 @@ class DemoRecorder:
             index += 1
             with self._lock:
                 self._state.update(session=folder.name, reason="", frames=index,
-                                   recorded_seconds=clock.seconds, last_frame_t=t,
+                                   recorded_seconds=elapsed + clock.seconds, last_frame_t=t,
                                    recording_folders=recording_folders,
                                    events=self._state["events"] + len(edges))
-                if paused or index == 1 or index % 14 == 0:
+                if paused or self._state["stage"] != "recording" or index % 14 == 0:
                     self._publish("recording", running=True)
             due = max(due + 1/14, time.monotonic())
             paused = ""

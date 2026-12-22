@@ -163,6 +163,9 @@ def _child_main():
             policy['train'](Path.cwd() / 'training', stage, 'cuda')
             model, report = stage / target.name, stage / 'metrics.json'
             m = json.loads(report.read_text(encoding='utf8'))
+            if m.get('regressed') is True:
+                send(m)
+                sys.exit(0)
             if not model.stat().st_size or type(m['promoted']) is not bool:
                 sys.exit(3)
             m['sha256'] = hashlib.sha256(model.read_bytes()).hexdigest()
@@ -332,6 +335,8 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         status("로컬 화면 학습 및 별도 세션 검증 중")
         worker = _Worker("train", cancel)
         report = worker.receive(6 * 3600)
+        if report.get("regressed") is True:
+            return "검증 성능 하락으로 기존 모델과 지표를 유지했습니다."
         if type(report["promoted"]) is not bool:
             raise ValueError()
         passed = _qualified(report)

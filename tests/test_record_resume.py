@@ -56,6 +56,41 @@ def test_restore_waits_then_uses_verified_window(tmp_path, monkeypatch):
     assert rec.pending()
 
 
+@pytest.mark.parametrize("end", ["shutdown", "cancel", "stop_flag", "invalid_capture"])
+def test_target_change_rearms_passively(tmp_path, monkeypatch, end):
+    rec = demo.DemoRecorder(tmp_path)
+    rec._remember((None,))
+    flag = tmp_path / "stop"
+    old, new = (7, 1, 2), (8, 3, 4)
+    monkeypatch.setattr(demo, "_verify", Mock())
+    monkeypatch.setattr(demo, "_target", lambda target: target)
+    monkeypatch.setattr(demo, "_activate", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(demo, "_load_bindings", lambda: {2: "fresh"})
+    resolve = Mock(side_effect=[None, new])
+    monkeypatch.setattr(demo, "_foreground_game", resolve)
+    states = []
+
+    def wait(delay):
+        states.append(rec.status())
+        if end == "shutdown":
+            rec.shutdown()
+        elif end == "cancel":
+            rec.cancel()
+        elif end == "stop_flag":
+            flag.touch()
+
+    monkeypatch.setattr(rec._stop, "wait", wait)
+    rec._record = Mock(side_effect=[demo._End("target_changed"), demo._End("invalid_capture")])
+    rec._run(None, [flag], (None,), {}, old)
+    assert states[0]["stage"] == "waiting" and states[0]["running"]
+    assert rec.pending() == (end == "shutdown")
+    if end == "invalid_capture":
+        assert rec._record.call_args.args[1:4] == (8, None, {2: "fresh"})
+        assert rec.status()["reason"] == end
+    else:
+        rec._record.assert_called_once()
+
+
 def test_failed_start_clears_intent(tmp_path, monkeypatch):
     rec = demo.DemoRecorder(tmp_path)
     rec._remember((None,))

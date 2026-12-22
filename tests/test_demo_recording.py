@@ -120,6 +120,40 @@ class RecorderTests(unittest.TestCase):
             self.assertTrue(source.closed)
         return polled
 
+    def test_game_restart_splits_sessions_and_preserves_totals(self):
+        first, second = FakeFrames("normal"), FakeFrames("normal")
+        self.rec._remember((None,))
+        snapshots = []
+
+        def resolve():
+            snapshots.append((first.closed, self.rec.status()))
+            return (7, 3, 4)  # Reused HWND, new process.
+
+        def verify(target):
+            if target == (7, 1, 2) and self.rec.status()["frames"] == 1:
+                raise demo._End("target_changed")
+            if self.rec.status()["frames"] == 2 or second.n >= 2:
+                raise demo._End("stopped")
+
+        with patch.object(demo, "_verify", side_effect=verify), \
+                patch.object(demo, "_target", side_effect=lambda target: target), \
+                patch.object(demo, "_foreground_game", side_effect=resolve), \
+                patch.object(demo, "_load_bindings", return_value={2: "new"}), \
+                patch.object(demo, "GameFrames", side_effect=[first, second]), \
+                patch.object(demo, "_client", return_value=(-100, 20, 960, 576)), \
+                patch.object(demo, "_check_screen"), patch.object(demo, "_guard"), \
+                patch.object(demo, "_down", return_value=True):
+            self.rec._run(None, [self.root / "stop"], (None,), {2: "old"}, (7, 1, 2))
+        closed, waiting = snapshots[0]
+        self.assertTrue(closed and second.closed and self.rec.pending())
+        state = self.rec.status()
+        self.assertEqual(state["frames"], 2)
+        self.assertEqual(state["events"], 2)
+        self.assertEqual(state["recorded_seconds"], waiting["recorded_seconds"])
+        rows = [json.loads((self.root / "sessions" / folder / "manifest.jsonl").read_text())
+                for folder in state["recording_folders"]]
+        self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(0, ["old"]), (1, ["new"])])
+
     def test_unsafe_before_action_sampling(self):
         for scenario, reason in (("focus", "focus_lost"), ("chat", "unsafe_screen"),
                                  ("fallback", "invalid_capture"), ("flag", "stop_flag"),
