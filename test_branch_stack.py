@@ -536,3 +536,43 @@ def test_recovery_step(monkeypatch):
     nav["renderInfo"]["usedTabRidge"] = False
     assert b.recovery_step(vision, analysis, frame, now) is None
     assert detour_calls == []
+
+
+def test_origin_artifact():
+    import cv2
+    from play_runtime.tab_atlas import mask_origin_artifact
+
+    origin = (335, 200)
+    tile = np.zeros((400, 670), dtype=np.uint8)
+    cv2.circle(tile, origin, 5, 100, -1)
+    tile[150:250, 400] = 255
+    tile[200, 341] = 120
+
+    assert mask_origin_artifact(tile, origin) is True
+    assert tile[200, 335] == 0
+    assert tile[200, 340] == 0
+    assert tile[200, 341] == 120
+    assert np.all(tile[150:250, 400] == 255)
+    assert mask_origin_artifact(tile, origin) is False
+
+    tile.fill(0)
+    tile[200, 300:370] = 100
+    before = tile.copy()
+
+    assert mask_origin_artifact(tile, origin) is False
+    np.testing.assert_array_equal(tile, before)
+
+    tile.fill(0)
+    tile[199:202, 334:337] = [
+        [55, 55, 55],
+        [55, 255, 54],
+        [0, 0, 0],
+    ]
+    before = tile.copy()
+
+    assert mask_origin_artifact(tile, origin) is False
+    np.testing.assert_array_equal(tile, before)
+
+    tile[200, 336] = 55
+    assert mask_origin_artifact(tile, origin) is True
+    assert not np.any(tile)

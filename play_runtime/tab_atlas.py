@@ -14,6 +14,22 @@ import cv2
 import numpy as np
 
 
+def mask_origin_artifact(tile, origin):
+    h, w = tile.shape[:2]
+    ox, oy = map(int, origin)
+    if not (0 <= ox < w and 0 <= oy < h):
+        return False
+
+    neighbors = tile[max(0, oy - 1):oy + 2, max(0, ox - 1):ox + 2]
+    count = np.count_nonzero(neighbors >= 55) - int(tile[oy, ox] >= 55)
+    if count < 5:
+        return False
+
+    radius = max(3, min(7, round(w * 0.008)))
+    cv2.circle(tile, (ox, oy), radius, 0, -1)
+    return True
+
+
 def nearest_fog_candidates(valid, fog_band, cost, trail):
     valid = np.asarray(valid, dtype=bool)
     candidates = valid & np.asarray(fog_band, dtype=bool) & np.isfinite(cost) & (trail <= 40)
@@ -510,6 +526,7 @@ class TabAtlas:
         tile=self.walls[rect]
         cv2.addWeighted(tile,.82,mask,.18,0,tile)
         cv2.max(tile,cv2.min(mask,58),tile)
+        mask_origin_artifact(tile,origin)
         if fog is not None:
             self.fog[rect]=fog
         if self.baked_walls.any():
