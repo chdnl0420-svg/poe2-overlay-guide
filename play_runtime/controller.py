@@ -1,7 +1,6 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -477,21 +476,7 @@ class FocusRecovery:
         self.next_try = 0
         self.attempts = 0
 
-    @staticmethod
-    def idle_seconds():
-        class LastInput(ctypes.Structure):
-            _fields_=[("cbSize",wt.UINT),("dwTime",wt.DWORD)]
-        value=LastInput()
-        value.cbSize=ctypes.sizeof(value)
-        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(value)):
-            return None
-        return ((ctypes.windll.kernel32.GetTickCount()-value.dwTime)&0xffffffff)/1000
-
-    def due(self, now, foreground, idle=180):
-        if not foreground and (idle is None or idle<180):
-            self.attempts=0
-            self.next_try=0
-            return False
+    def due(self, now, foreground):
         if foreground:
             self.attempts = 0
             self.next_try = 0
@@ -500,95 +485,6 @@ class FocusRecovery:
         self.attempts += 1
         self.next_try = now + (2 if self.attempts < 3 else 10)
         return True
-
-
-class UserPauseTracker:
-    """사용자 물리 마우스·키보드 입력 및 비활성 창 전환 시 3분(180초) 자동 대기를 추적합니다."""
-
-    def __init__(self, duration: float = 180.0):
-        self.duration = float(duration)
-        self.pause_until = 0.0
-        self.reason = ""
-        self.last_seq = 0
-        self.last_mouse_sustained_seq = 0
-        self.last_mouse_touch_seq = 0
-        self.paused = False
-        self.grace_until = 0.0
-
-    def grant_grace(self, now: float, seconds: float = 1.5):
-        self.grace_until = max(self.grace_until, float(now) + float(seconds))
-
-    def reset(self, seq: int = 0, now: float = None, grace_sec: float = 0.0, *, mouse_sustained_seq: int = 0, mouse_touch_seq: int = 0):
-        self.pause_until = 0.0
-        self.reason = ""
-        self.paused = False
-        self.last_seq = max(self.last_seq, int(seq or 0))
-        self.last_mouse_sustained_seq = max(self.last_mouse_sustained_seq, int(mouse_sustained_seq or 0))
-        self.last_mouse_touch_seq = max(self.last_mouse_touch_seq, int(mouse_touch_seq or 0))
-        if now is not None and grace_sec > 0.0:
-            self.grant_grace(now, grace_sec)
-
-    def update(self, now: float, *, foreground: bool, idle_sec, worker_seq: int = 0, mouse_sustained_seq: int = 0, mouse_touch_seq: int = 0, resume_requested: bool = False):
-        seq = int(worker_seq or 0)
-        m_sus = int(mouse_sustained_seq or 0)
-        m_touch = int(mouse_touch_seq or 0)
-        if resume_requested:
-            self.reset(seq, now=now, grace_sec=1.5, mouse_sustained_seq=m_sus, mouse_touch_seq=m_touch)
-            return {
-                "remainingSec": 0.0,
-                "reason": "",
-                "newUserInput": False,
-                "resumedFromPause": False,
-                "justExpired": False,
-            }
-
-        in_grace = float(now) < self.grace_until
-        key_trigger = (not in_grace) and (seq > self.last_seq)
-        mouse_trigger = (not in_grace) and (m_sus > self.last_mouse_sustained_seq)
-        touch_reset = (not in_grace) and self.paused and (self.reason == "user_input") and (m_touch > self.last_mouse_touch_seq)
-        if seq > self.last_seq:
-            self.last_seq = seq
-        if m_sus > self.last_mouse_sustained_seq:
-            self.last_mouse_sustained_seq = m_sus
-        if m_touch > self.last_mouse_touch_seq:
-            self.last_mouse_touch_seq = m_touch
-        new_user_input = key_trigger or mouse_trigger or touch_reset
-        if new_user_input:
-            self.pause_until = now + self.duration
-            self.reason = "user_input"
-
-        was_paused = self.paused
-        fg_wait = 0.0
-        if not foreground:
-            if idle_sec is None:
-                fg_wait = self.duration
-            elif float(idle_sec) < self.duration:
-                fg_wait = max(0.0, self.duration - float(idle_sec))
-
-        user_rem = max(0.0, self.pause_until - now) if self.pause_until > 0 else 0.0
-        if user_rem <= 0.0 and self.pause_until > 0.0 and foreground:
-            self.pause_until = 0.0
-            if self.reason == "user_input":
-                self.reason = ""
-
-        remaining = max(user_rem, fg_wait)
-        if remaining > 0.0:
-            reason = "user_input" if user_rem >= fg_wait and self.reason == "user_input" else ("user_input" if user_rem > 0 else "game_not_foreground")
-            self.reason = reason
-            self.paused = True
-        else:
-            self.reason = ""
-            self.paused = False
-            self.pause_until = 0.0
-
-        return {
-            "remainingSec": remaining,
-            "reason": self.reason,
-            "newUserInput": new_user_input,
-            "enteredPause": bool(not was_paused and self.paused and self.reason == "user_input"),
-            "resumedFromPause": bool(was_paused and not self.paused),
-            "justExpired": bool(was_paused and user_rem <= 0.0 and fg_wait <= 0.0),
-        }
 
 
 def pending_gem_review(log):
@@ -617,14 +513,12 @@ class Session(threading.Thread):
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
         self._stale_panel_hold = (bool(self.live.computer.manual) and read(ROOT/"boot_order.json").get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending"))
-        self.resume_now_flag = ROOT / "resume_now.flag"
         self.rest = RestScheduler()
         self.farm = FallbackFarmTracker()
         self.children = []
         self.worker = None
         self.last_fault = None
         self.exit_reason=None
-        self._activate_on_start = not resuming
         self.flags = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
 
     def _clear_stale_panel_hold(self, reason):
@@ -649,7 +543,6 @@ class Session(threading.Thread):
             self.keep_resume = closing
         self.cancelled.set()
         self.stop_event.set()
-        self.resume_now_flag.unlink(missing_ok=True)
         if not closing:
             self.keep_resume = False
             self.resume_file.unlink(missing_ok=True)
@@ -813,13 +706,6 @@ class Session(threading.Thread):
             if self.cancelled.is_set():
                 self.notice("자동 진행을 종료했습니다.")
 
-    def request_immediate_resume(self):
-        try:
-            self.resume_now_flag.parent.mkdir(parents=True, exist_ok=True)
-            self.resume_now_flag.touch()
-        except OSError:
-            pass
-
     def _activate_game_window(self, hwnd, pid):
         if self.stop_event.is_set() or any(f.exists() for f in self.flags):
             return False
@@ -841,7 +727,7 @@ class Session(threading.Thread):
         return bot.foreground_game_hwnd() == hwnd
 
     def cycle(self, hwnd, pid):
-        for f in (*self.flags, self.resume_now_flag):
+        for f in self.flags:
             f.unlink(missing_ok=True)
         self.tools(True, False)
         for role in ("overlay", "bot"):
@@ -850,7 +736,6 @@ class Session(threading.Thread):
         started = time.monotonic()
         watch = Heartbeats(started)
         focus = FocusRecovery()
-        user_pause = UserPauseTracker(duration=180.0)
         handled = recorded = 0
         recap=None
         awaiting_revive = False
@@ -941,97 +826,13 @@ class Session(threading.Thread):
                     log_event("session",reset[0],**reset[1])
                     self.notice("새 인스턴스를 확인했습니다. 반복 사냥을 다시 시작합니다.")
             foreground = bot.foreground_game_hwnd() == hwnd
-            resume_now = self.resume_now_flag.exists()
-            can_restore_tools = bool(
-                foreground
-                and overlay_ok and bot_ok and hb.get("captureExcluded")
-                and not rest_hold
-                and not self.live.computer.busy()
-                and not data.get("deathFrame")
-                and data.get("mode") in ("MOVE", "EVADE", "COMBAT")
-                and self.live.connected
-                and zone
-            )
-            if resume_now:
-                self.resume_now_flag.unlink(missing_ok=True)
-                focus.attempts = 0
-                focus.next_try = 0
-                if self.live.focus_allowed() and self.live.decisions.pending is None and not foreground:
-                    self._activate_game_window(hwnd, pid)
-                reset_info = bot.call_worker("reset_user_input")
-                user_pause.reset(
-                    reset_info.get("userKeySeq", reset_info.get("userInputSeq", status.get("userInputSeq", 0))),
-                    now=now,
-                    grace_sec=1.5,
-                    mouse_sustained_seq=reset_info.get("userMouseSustainedSeq", status.get("userMouseSustainedSeq", 0)),
-                    mouse_touch_seq=reset_info.get("userMouseTouchSeq", status.get("userMouseTouchSeq", 0)),
-                )
-                foreground = bot.foreground_game_hwnd() == hwnd
-                if foreground and overlay_ok and bot_ok and hb.get("captureExcluded") and not rest_hold and not self.live.computer.busy() and not data.get("deathFrame") and data.get("mode") in ("MOVE", "EVADE", "COMBAT") and self.live.connected and zone:
-                    if _is_town_zone(zone):
-                        if not any(h in zone.lower() for h in ("은신처", "hideout")):
-                            self.tools(True, False, move=True)
-                        else:
-                            self.tools(True, False)
-                    else:
-                        self.tools(True, True)
-                log_event("session", "user_pause_resumed", manual=True, foreground=foreground)
-                self.notice("대기를 해제하고 자동 진행을 즉시 재개합니다.")
-                pause_state = {"remainingSec": 0.0, "reason": "", "newUserInput": False, "resumedFromPause": False, "justExpired": False}
-            else:
-                if not foreground and self._activate_on_start:
-                    self._activate_on_start = False
-                    if self.live.focus_allowed() and self.live.decisions.pending is None:
-                        restored = self._activate_game_window(hwnd, pid)
-                        reset_info = bot.call_worker("reset_user_input")
-                        user_pause.reset(
-                            reset_info.get("userKeySeq", reset_info.get("userInputSeq", status.get("userInputSeq", 0))),
-                            now=now,
-                            grace_sec=1.5,
-                            mouse_sustained_seq=reset_info.get("userMouseSustainedSeq", status.get("userMouseSustainedSeq", 0)),
-                            mouse_touch_seq=reset_info.get("userMouseTouchSeq", status.get("userMouseTouchSeq", 0)),
-                        )
-                        log_event("session", "focus_start", restored=restored)
-                        foreground = bot.foreground_game_hwnd() == hwnd
-                idle_sec = 0.0 if foreground else focus.idle_seconds()
-                has_split_seq = ("userKeySeq" in status) or ("userMouseSustainedSeq" in status)
-                pause_state = user_pause.update(
-                    now,
-                    foreground=foreground,
-                    idle_sec=idle_sec,
-                    worker_seq=status.get("userKeySeq", 0) if has_split_seq else status.get("userInputSeq", 0),
-                    mouse_sustained_seq=status.get("userMouseSustainedSeq", 0),
-                    mouse_touch_seq=status.get("userMouseTouchSeq", 0),
-                )
-                if pause_state["newUserInput"]:
-                    self.tools(True, False)
-                    bot.call_worker("move_release")
-                    bot.call_worker("ice_release")
-                    log_event("session", "user_input_pause", seq=user_pause.last_seq, seconds=180)
-                    if pause_state.get("enteredPause"):
-                        self.notice("사용자 마우스/키보드 입력이 감지되어 3분간 대기합니다. 앱에서 '▶ 즉시 재개'로 바로 이어갈 수 있습니다.")
-                if pause_state["resumedFromPause"]:
-                    user_pause.grant_grace(now, 1.5)
-                    if can_restore_tools:
-                        if _is_town_zone(zone):
-                            if not any(h in zone.lower() for h in ("은신처", "hideout")):
-                                self.tools(True, False, move=True)
-                            else:
-                                self.tools(True, False)
-                        else:
-                            self.tools(True, True)
-                    log_event("session", "user_pause_resumed", manual=False, foreground=foreground)
-                    self.notice("3분 대기가 끝나 자동 진행을 재개합니다.")
-
-            user_pause_rem = float(pause_state["remainingSec"])
-            user_pause_reason = str(pause_state["reason"])
             farm_evt = self.farm.update_progress(
                 zone,
                 now,
                 mode=str(data.get("mode") or ""),
                 detected_monsters=int(data.get("detectedMonsters") or 0),
                 has_frontier=bool(data.get("hasFrontier",True) or data.get("bossPattern")),
-                paused=rest_hold or user_pause_rem > 0 or self.live.computer.busy() or not (bot_ok and overlay_ok) or not foreground,
+                paused=rest_hold or self.live.computer.busy() or not (bot_ok and overlay_ok) or not foreground,
                 level=self.live.computer.level,
             )
             if farm_evt:
@@ -1046,35 +847,26 @@ class Session(threading.Thread):
             farm_info.update(goldTarget=self.live.gold_target,verifiedGold=balance,goldFarming=bool(self.farm.gold_target))
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
-                userPauseRemainingSec=int(math.ceil(user_pause_rem)) if user_pause_rem > 0 else 0,
-                userPauseReason=user_pause_reason if user_pause_rem > 0 else "",
                 live=dict(state="local" if self.live.connected else "starting",
                           connectionIssue=self.live.connection_issue,
                           protected=self.live.computer.manual,reviewRequested=self.live.review_requested,
-                          guard=self.live.computer.busy() or rest_hold or (user_pause_rem > 0),
+                          guard=self.live.computer.busy() or rest_hold,
                           sessions=self.live.sessions, frames=self.live.frames),
                 **rest_info,
                 **farm_info,
             ))
             if not foreground:
                 self.tools(True, False)
-            if self.live.focus_allowed() and self.live.decisions.pending is None and focus.due(now, foreground, 0 if foreground else focus.idle_seconds()):
+            if self.live.focus_allowed() and self.live.decisions.pending is None and focus.due(now, foreground):
                 if self.stop_event.is_set() or any(f.exists() for f in self.flags):
                     return False
-                if game_target() == (hwnd, pid) and (focus.idle_seconds() or 0)>=180:
+                if game_target() == (hwnd, pid):
                     restored = self._activate_game_window(hwnd, pid)
-                    reset_info = bot.call_worker("reset_user_input")
-                    user_pause.last_seq = max(user_pause.last_seq, int(reset_info.get("userKeySeq", reset_info.get("userInputSeq", 0)) or 0))
-                    user_pause.last_mouse_sustained_seq = max(user_pause.last_mouse_sustained_seq, int(reset_info.get("userMouseSustainedSeq", 0) or 0))
-                    user_pause.last_mouse_touch_seq = max(user_pause.last_mouse_touch_seq, int(reset_info.get("userMouseTouchSeq", 0) or 0))
                     log_event("session","focus_retry",restored=restored,attempt=focus.attempts)
                     foreground = bot.foreground_game_hwnd() == hwnd
                 if focus.attempts == 3 and not foreground:
                     self.notice("게임 창 활성화를 기다리고 있습니다. 입력을 멈추고 10초마다 다시 시도합니다.")
             if not foreground:
-                continue
-            if user_pause_rem > 0:
-                self.tools(True, False)
                 continue
             if not (overlay_ok and bot_ok and hb.get("captureExcluded")):
                 self.tools(True, False)

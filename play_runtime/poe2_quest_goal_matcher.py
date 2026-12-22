@@ -387,6 +387,113 @@ def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return False
 
 
+def canonical_exit(text, profile):
+    import difflib
+
+    query = normalize_ko_text(text or "")
+    current = normalize_ko_text((profile or {}).get("currentZone") or "")
+    if not query or not current:
+        return ""
+
+    catalog = _load_zone_catalog()
+    zone = catalog.get(current)
+    if not zone:
+        return ""
+
+    candidates = {}
+    for connected in zone.get("connected_zones") or []:
+        key = normalize_ko_text(connected or "")
+        if not key:
+            continue
+
+        entry = catalog.get(key) or {}
+        name = entry.get("name_ko") or connected
+        aliases = candidates.setdefault(name, set())
+        for alias in (name, connected, *(entry.get("aliases_ko") or [])):
+            normalized = normalize_ko_text(alias or "")
+            if normalized:
+                aliases.add(normalized)
+
+    exact = [name for name, aliases in candidates.items() if query in aliases]
+    if exact:
+        return exact[0] if len(exact) == 1 else ""
+
+    if len(query) < 4:
+        return ""
+
+    contained = [
+        name
+        for name, aliases in candidates.items()
+        if any(len(alias) >= 4 and alias in query for alias in aliases)
+    ]
+    if contained:
+        return contained[0] if len(contained) == 1 else ""
+
+    scores = []
+    for name, aliases in candidates.items():
+        score = max(
+            (
+                difflib.SequenceMatcher(None, query, alias).ratio()
+                for alias in aliases
+                if len(alias) >= 4
+            ),
+            default=0.0,
+        )
+        scores.append((score, name))
+
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < 0.74:
+        return ""
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < 0.15:
+        return ""
+
+    return scores[0][1]
+
+
+def same_exit(old, fresh, profile):
+    import math
+
+    if old is None or fresh is None:
+        return False
+
+    if math.hypot(old[0] - fresh[0], old[1] - fresh[1]) > 4:
+        return False
+
+    old_name = normalize_ko_text(old[2] or "")
+    fresh_name = normalize_ko_text(fresh[2] or "")
+    if not old_name or not fresh_name:
+        return False
+
+    if old_name == fresh_name:
+        return True
+
+    old_exit = canonical_exit(old[2], profile)
+    return bool(old_exit and old_exit == canonical_exit(fresh[2], profile))
+
+
+def object_mission(entry, objective, action_kind):
+    if not isinstance(entry, dict):
+        return None
+    goal_type = str(entry.get("default_goal_type") or "").strip().lower()
+    if goal_type != "object":
+        return None
+    target = str(entry.get("default_goal_target") or "").strip()
+    if not target:
+        return None
+    if str(action_kind or "").strip().lower() == "deliver":
+        return None
+    raw_zones = entry.get("connected_zones") or []
+    if isinstance(raw_zones, str):
+        zones = [raw_zones.strip()] if raw_zones.strip() else []
+    else:
+        zones = [
+            str(zone).strip()
+            for zone in raw_zones
+            if zone is not None and str(zone).strip()
+        ]
+    return (target, zones)
+
+
 def build_goal_profile(
     current_zone: str,
     quest_objective: str = "",
@@ -468,6 +575,13 @@ def build_goal_profile(
             if not goal_summary and tokens:
                 goal_summary = " ".join(tokens[:2])
 
+    entry = _load_zone_catalog().get(zone_norm)
+    mission = object_mission(entry, obj, _classify_action_kind(obj)[0])
+    if mission:
+        target, connected = mission
+        goal_keywords=[target]
+        goal_summary=target
+        avoid_keywords.extend(connected)
     if visited_zones:
         for vz in visited_zones:
             vzs = str(vz or "").strip()
@@ -1045,6 +1159,10 @@ class QuestGoalTracker:
             self.portal_observations = []
             for line in detail + labels:
                 text = str(line.get("text") or "").strip()
+                if "portalX" in line:
+                    text = canonical_exit(text,self.goal_profile)
+                    if not text:
+                        continue
                 kind = classify_label_target(text, self.goal_profile)
                 if kind == "neutral":
                     continue

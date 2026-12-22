@@ -22,8 +22,6 @@ def snapshot(root):
                            and time.time()-overlay.get("ts", 0) < 1.25 and live.get("state") == "local")
     state["running"] = bool(state.get("running"))
     state["streamRunning"] = bool(stream.get("running"))
-    state["userPauseRemainingSec"] = max(0, int(stream.get("userPauseRemainingSec") or 0))
-    state["userPauseReason"] = str(stream.get("userPauseReason") or "")
     state["sessions"] = live.get("sessions", 0)
     if state["running"] and stream.get("farmingFallback"):
         remaining=stream.get("farmRemainingSec")
@@ -94,7 +92,6 @@ class PlayChat(QtWidgets.QWidget):
         self.events = Queue()
         self.request = None
         self.last = None
-        self._resume_pending_until = 0.0
         self.setObjectName("PlayChat")
         self.setStyleSheet("""
             #PlayChat {background:#0b1018;}
@@ -104,8 +101,6 @@ class PlayChat(QtWidgets.QWidget):
             #PlayChat QPushButton:focus, #PlayChat QComboBox:focus {border:1px solid #70dbff;}
             #PlayChat QPushButton#Primary {background:#67d8ff; color:#081627; border:none;}
             #PlayChat QPushButton#Primary:hover {background:#99e7ff;}
-            #PlayChat QPushButton#ResumeWait {background:#ffd46b; color:#1f1605; border:none;}
-            #PlayChat QPushButton#ResumeWait:hover {background:#ffe399;}
             #PlayChat QPushButton#Stop {background:#371f29; color:#ffa9ae; border-color:#824252;}
             #PlayChat QPushButton:disabled, #PlayChat QPushButton#Stop:disabled,
             #PlayChat QPushButton#Primary:disabled {background:#141e2b; color:#718499; border:1px solid #263548;}
@@ -142,16 +137,10 @@ class PlayChat(QtWidgets.QWidget):
         self.debug_view_button = QtWidgets.QPushButton("디버그 화면 ON (F10)")
         self.debug_view_button.setToolTip("자동 진행은 멈추지 않고 화면의 디버그 박스·경로·미니맵 표시만 켜거나 끕니다 (단축키: F10)")
         self.debug_view_button.clicked.connect(self.toggle_debug_view)
-        self.resume_wait_button = QtWidgets.QPushButton("▶ 즉시 재개")
-        self.resume_wait_button.setObjectName("ResumeWait")
-        self.resume_wait_button.setToolTip("3분 사용자 입력 대기를 즉시 해제하고 게임 창을 활성화해 사냥을 재개합니다.")
-        self.resume_wait_button.clicked.connect(lambda: self.resume_wait_now())
-        self.resume_wait_button.hide()
         header.addWidget(self.equip_paid)
         header.addWidget(self.debug_view_button)
         header.addWidget(tidy)
         header.addWidget(audit_button)
-        header.addWidget(self.resume_wait_button)
         header.addWidget(self.start_button)
         header.addWidget(self.stop_button)
         layout.addLayout(header)
@@ -426,23 +415,6 @@ class PlayChat(QtWidgets.QWidget):
         self._sync_debug_view_button()
         return new_vis
 
-    def resume_wait_now(self, focus_fn=None):
-        self._resume_pending_until = time.monotonic() + 2.0
-        if self.root.exists():
-            (self.root / "resume_now.flag").touch()
-        if self.session and hasattr(self.session, "request_immediate_resume"):
-            self.session.request_immediate_resume()
-        if focus_fn is None:
-            from win_utils import focus_poe2_window
-            focus_fn = focus_poe2_window
-        try:
-            focus_fn()
-        except Exception:
-            pass
-        self.resume_wait_button.hide()
-        self.say("진행 도우미", "3분 대기를 즉시 해제하고 게임 창 활성화 및 자동 진행을 재개합니다.")
-        self.refresh()
-
     def refresh(self):
         while True:
             try:
@@ -468,20 +440,8 @@ class PlayChat(QtWidgets.QWidget):
         self.equip_paid.setEnabled(bool(active and self.session.live.connected))
         self.start_button.setEnabled(not active)
         self.stop_button.setEnabled(active or state["online"])
-        pause_sec = int(state.get("userPauseRemainingSec") or 0)
-        if pause_sec <= 0:
-            self._resume_pending_until = 0.0
-        pending_until = getattr(self, "_resume_pending_until", 0.0)
-        resume_pending = (self.root / "resume_now.flag").exists() or (pending_until > 0.0 and time.monotonic() < pending_until)
-        show_resume = bool((active or state.get("streamRunning")) and pause_sec > 0 and not resume_pending)
-        if show_resume:
-            mins, secs = divmod(pause_sec, 60)
-            self.resume_wait_button.setText(f"▶ 즉시 재개 (남은 {mins}분 {secs:02d}초)")
-        self.resume_wait_button.setVisible(show_resume)
         self.status.setText("●  로컬 실행 중" if state["online"] else "◌  준비 중" if active else "○  대기")
-        if show_resume:
-            self.status.setText("⏸  3분 대기 중" if state.get("userPauseReason") == "user_input" else "○  게임 창 대기")
-        elif active and state.get("lastAction") == "GAME_NOT_FOREGROUND":
+        if active and state.get("lastAction") == "GAME_NOT_FOREGROUND":
             self.status.setText("○  게임 창 대기")
         mode = {"MOVE": "탐색", "COMBAT": "전투", "EVADE": "회피", "DEATH_DIAGNOSED": "부활 대기",
                 "UI_OPEN_SAFE_PAUSE": "창 닫기 대기", "LOADING_SAFE_PAUSE": "게임 화면 대기"}.get(state.get("mode"), "준비 중")

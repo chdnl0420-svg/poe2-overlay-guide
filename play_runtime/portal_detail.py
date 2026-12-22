@@ -35,6 +35,163 @@ def orange_markers(frame):
     return markers
 
 
+def read_pin_caption(native, reader, mx, my):
+    if not isinstance(native, np.ndarray) or native.ndim != 3 or native.shape[2] != 3:
+        return []
+    if native.size == 0 or native.dtype != np.uint8:
+        return []
+
+    h, w = native.shape[:2]
+    try:
+        mx, my = int(round(mx)), int(round(my))
+    except (TypeError, ValueError, OverflowError):
+        return []
+
+    if not (0 <= mx < w and 0 <= my < h):
+        return []
+
+    dx = max(1, round(w * 0.16))
+    dy = max(1, round(h * 0.16))
+    x0, x1 = max(0, mx - dx), min(w, mx + dx + 1)
+    y0, y1 = max(0, my - dy), my
+    if x1 <= x0 or y1 <= y0:
+        return []
+
+    strip = native[y0:y1, x0:x1]
+    low = strip.min(axis=2)
+    high = strip.max(axis=2)
+    mask = ((low >= 155) & ((high - low) <= 59)).astype(np.uint8) * 255
+    if not cv2.countNonZero(mask):
+        return []
+
+    dark = (high <= 90).astype(np.uint8) * 255
+    radius = max(1, round(h * 0.009))
+    outline_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+    )
+    near_dark = cv2.dilate(dark, outline_kernel)
+
+    kw = max(3, round(w * 0.014)) | 1
+    kh = max(1, round(h * 0.009)) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh))
+    grouped = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(grouped, 8)
+    candidates = []
+
+    for i in range(1, count):
+        x, y, bw, bh, _ = map(int, stats[i])
+        if bw <= w * 0.035 or bh < max(3, h * 0.015) or bh > h * 0.12:
+            continue
+
+        component = labels[y:y + bh, x:x + bw] == i
+        glyphs = component & (mask[y:y + bh, x:x + bw] != 0)
+        ys, xs = np.nonzero(glyphs)
+        if xs.size == 0:
+            continue
+
+        left = x + int(xs.min())
+        right = x + int(xs.max()) + 1
+        top = y + int(ys.min())
+        bottom = y + int(ys.max()) + 1
+        tw, th = right - left, bottom - top
+
+        if tw <= w * 0.035 or tw <= th:
+            continue
+
+        offset = abs(x0 + (left + right) / 2 - mx)
+        if offset > w * 0.045:
+            continue
+
+        density = xs.size / (tw * th)
+        if not 0.06 <= density <= 0.80:
+            continue
+
+        outlined = near_dark[y:y + bh, x:x + bw][glyphs]
+        if np.count_nonzero(outlined) < xs.size * 0.45:
+            continue
+
+        gap = my - (y0 + bottom)
+        candidates.append((gap, offset, left, top, right, bottom))
+
+    if not candidates:
+        return []
+
+    _, _, left, top, right, bottom = min(candidates)
+    text_height = bottom - top
+    pad_x = max(2, round(text_height * 0.35))
+    pad_y = max(1, round(text_height * 0.20))
+    border = max(3, round(text_height * 0.40))
+
+    left = max(0, left - pad_x)
+    right = min(mask.shape[1], right + pad_x)
+    top = max(0, top - pad_y)
+    bottom = min(mask.shape[0], bottom + pad_y)
+
+    band = mask[top:bottom, left:right]
+    if band.size == 0:
+        return []
+
+    crop = cv2.copyMakeBorder(
+        cv2.bitwise_not(band),
+        border, border, border, border,
+        cv2.BORDER_CONSTANT,
+        value=255,
+    )
+    crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+
+    try:
+        rows = reader.recognize_bgr(crop, upscale=4)
+    except Exception:
+        return []
+
+    if not isinstance(rows, (list, tuple)):
+        return []
+
+    origin_x = x0 + left - border
+    origin_y = y0 + top - border
+    result = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        text = row.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+
+        try:
+            rx, ry, rw, rh = (
+                int(round(float(row[key]))) for key in ("x", "y", "w", "h")
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+        if rw <= 0 or rh <= 0:
+            continue
+
+        ax = max(border, rx)
+        ay = max(border, ry)
+        bx = min(crop.shape[1] - border, rx + rw)
+        by = min(crop.shape[0] - border, ry + rh)
+        if bx <= ax or by <= ay:
+            continue
+
+        if not np.any(crop[ay:by, ax:bx, 0] == 0):
+            continue
+
+        result.append({
+            **row,
+            "text": text.strip(),
+            "x": origin_x + ax,
+            "y": origin_y + ay,
+            "w": bx - ax,
+            "h": by - ay,
+        })
+
+    return result
+
+
 def read_portal_detail(frame, reader, worker, *, index=0):
     marker = None
     native_size = None
@@ -96,7 +253,8 @@ def read_portal_detail(frame, reader, worker, *, index=0):
             return finish("marker_missing")
 
         sx, sy = w / nw, h / nh
-        for row in reader.recognize_bgr(native, upscale=3) or []:
+        rows = read_pin_caption(native,reader,mx/sx,my/sy)
+        for row in rows or reader.recognize_bgr(native, upscale=3) or []:
             text = (row.get("text") or "").strip()
             if not text:
                 continue

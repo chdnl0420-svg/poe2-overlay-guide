@@ -406,11 +406,33 @@ def compute_outside_legend_pos(
     return None
 
 
+def map_panel_layout(game_rect, geoms):
+    for scale in (1, .9, .8, .7, .6, .5):
+        width = round(1448 * scale) + 20
+        height = round(432 * scale) + 40
+        pos = compute_outside_legend_pos(
+            game_rect, geoms, badge_w=width, badge_h=height + 80
+        )
+        if pos is not None:
+            x, y = pos
+            return x, y + 80, width, height
+    return None
+
+
 def _position_panel(widget: QtWidgets.QWidget, rect, offset_y: int) -> bool:
     app = QtWidgets.QApplication.instance()
     screens = sorted(app.screens(), key=lambda s: s != app.primaryScreen())
     geoms = [(g.x(), g.y(), g.width(), g.height(), screen.devicePixelRatio())
              for screen in screens for g in (screen.geometry(),)]
+    if isinstance(widget,NavVisionDebugWindow):
+        layout = map_panel_layout(rect,geoms)
+        if layout is None:
+            widget.hide()
+            return False
+        x,y,width,height = layout
+        widget.setFixedSize(width,height)
+        widget.move(x,y)
+        return True
     position = compute_outside_legend_pos(rect, geoms)
     if position is None:
         widget.hide()
@@ -628,7 +650,7 @@ class NavVisionDebugWindow(QtWidgets.QWidget):
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedSize(380, 256)
+        self.setFixedSize(1468, 472)
         self._view_file = view_file
         self._payload: Dict[str, Any] = {}
         self._pixmap: Optional[QtGui.QPixmap] = None
@@ -712,7 +734,7 @@ class NavVisionDebugWindow(QtWidgets.QWidget):
         p.setBrush(QtGui.QColor(12, 14, 20, 232))
         p.drawRoundedRect(QtCore.QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 8.0, 8.0)
 
-        image_rect = QtCore.QRectF(10.0, 10.0, 360.0, 216.0)
+        image_rect = QtCore.QRectF(10.0, 10.0, self.width()-20, self.height()-40)
         if self._pixmap is not None and not self._pixmap.isNull():
             p.drawPixmap(image_rect, self._pixmap, QtCore.QRectF(self._pixmap.rect()))
         else:
@@ -722,9 +744,9 @@ class NavVisionDebugWindow(QtWidgets.QWidget):
         x = 12
         for text, color in (("벽", "#17D8FF"), ("안개", "#4084FF"), ("방문", "#719EC9"), ("WP / EXIT", "#FF6060"),
                             ("입구", "#FFD515"), ("PATH", "#61FF9F"), ("GOAL", "#FF66BC"), ("MOVE", "#FFFFFF")):
-            p.fillRect(QtCore.QRect(x, 237, 7, 7), QtGui.QColor(color))
+            p.fillRect(QtCore.QRect(x, self.height()-19, 7, 7), QtGui.QColor(color))
             p.setPen(QtGui.QColor("#EBF3FF"))
-            p.drawText(QtCore.QRect(x+10, 231, 62, 18), QtCore.Qt.AlignmentFlag.AlignVCenter, text)
+            p.drawText(QtCore.QRect(x+10, self.height()-25, 62, 18), QtCore.Qt.AlignmentFlag.AlignVCenter, text)
             x += p.fontMetrics().horizontalAdvance(text) + 19
 
 

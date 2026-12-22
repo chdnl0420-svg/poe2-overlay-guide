@@ -32,7 +32,7 @@ from .poe2_monster_detector import (
     detect_monster_hp_bars_bgr,
     detect_monsters_residual_flow_bgr,
 )
-from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, extract_dark_label_boxes_bgr, is_interaction_label, match_portal_label
+from .poe2_quest_goal_matcher import same_exit, QuestGoalTracker, build_goal_profile, classify_label_target, extract_dark_label_boxes_bgr, is_interaction_label, match_portal_label
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
 from .state import ROOT as BASE_DIR, log_event
@@ -2465,6 +2465,44 @@ def _thin_view_lines(lines: np.ndarray) -> np.ndarray:
             flags = cv2.filter2D(lines, -1, kernel, borderType=cv2.BORDER_CONSTANT)
             cv2.bitwise_and(lines, cv2.LUT(flags, table), lines)
     return lines
+
+
+def compose_map_pair(local, atlas, status):
+    width, height, header, gap = 720, 432, 20, 8
+    dark = (18, 18, 18)
+    out = np.full((height, width * 2 + gap, 3), dark, dtype=np.uint8)
+    out[:, :width] = local
+    right = out[:, width + gap:]
+
+    if atlas is None or atlas.size == 0:
+        label = "ATLAS  |  WAIT"
+        color = (160, 160, 160)
+    else:
+        if status == "stale":
+            label = "ATLAS  |  LAST ALIGNED"
+            color = (80, 190, 245)
+        else:
+            label = "ATLAS  |  SYNC"
+            color = (120, 225, 150)
+
+        ah, aw = atlas.shape[:2]
+        scale = min(width / aw, (height - header) / ah)
+        rw = max(1, round(aw * scale))
+        rh = max(1, round(ah * scale))
+        interpolation = cv2.INTER_NEAREST if scale >= 1 else cv2.INTER_AREA
+        resized = cv2.resize(atlas, (rw, rh), interpolation=interpolation)
+        x = (width - rw) // 2
+        y = header + (height - header - rh) // 2
+        right[y:y + rh, x:x + rw] = resized
+
+    right[:header] = (24, 24, 24)
+    cv2.putText(
+        right, label, (7, 14), cv2.FONT_HERSHEY_SIMPLEX,
+        0.43, color, 1, cv2.LINE_AA
+    )
+    cv2.line(right, (0, header - 1), (width - 1, header - 1),
+             (70, 70, 70), 1)
+    return out
 
 
 def render_nav_debug_view_bgr(
@@ -5355,7 +5393,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if zones.forbidden[y, x] and not is_evade_input and not is_attack_non_left:
             return {"ok": False, "error": "FORBIDDEN_POINT"}
         if exit_target:
-            if aim!=exit_target[:2] or quest_exit(frame,hsv,latest)!=exit_target:
+            fresh_exit=quest_exit(frame,hsv,latest)
+            if aim!=exit_target[:2] or not same_exit(exit_target,fresh_exit,latest.get("goalProfile")):
+                log_event("audit","exit_recheck_failed",previous=exit_target,current=fresh_exit)
                 return {"ok":False,"error":"EXIT_CHANGED"}
         elif event=="click" and params.get("button")=="left" and ground_label_at(frame,aim):
             return {"ok":False,"error":"FORBIDDEN_POINT"}
@@ -5606,6 +5646,9 @@ class ReflexVision:
         self.tab_history = TabMapHistory()
         self.atlas=TabAtlas()
         self.atlas_zone=None
+        self.atlas_key=""
+        self.atlas_store=None
+        self.last_saved_at=0.
         self.atlas_pages=[]
         self.navigation_paused=False
         self.unmatched_since=None
@@ -5743,7 +5786,13 @@ class ReflexVision:
                 break
         self.routes.append((scene, direction, now))
 
+    def save_mapping(self):
+        if self.atlas_store and self.atlas_key and self.atlas_zone and self.atlas.frames>=2 and not self.atlas.relocating:
+            if not self.atlas_store.save(self.atlas_zone,self.atlas_key,self.atlas):
+                log_event("audit","atlas_save_failed",zone=self.atlas_zone)
+
     def close(self):
+        self.save_mapping()
         self.pool.shutdown(wait=True)
 
     def reset_steering(self):
@@ -6284,6 +6333,8 @@ class ReflexVision:
         zone_str = str(goal.get("currentZone") or nav.get("zone") or "")
         if _is_town_or_camp_zone(zone_str):
             if self.atlas_zone != nav["zone"] or goal.get("zoneChanged"):
+                self.save_mapping()
+                self.atlas_key=""
                 self.atlas_zone = nav["zone"]
                 self.atlas_pages.clear()
                 self.unmatched_since = None
@@ -6380,11 +6431,17 @@ class ReflexVision:
                 routeEndImg=move_cand or clamped_goal,
             )
             return nav
-        if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning and not self.atlas.relocating):
+        key = (goal.get("instanceKey") or "").replace(":","__")
+        if self.atlas_zone!=nav["zone"] or key!=self.atlas_key or (goal.get("zoneChanged") and not returning and not self.atlas.relocating):
+            self.save_mapping()
             self.atlas_zone=nav["zone"]
+            self.atlas_key=key
             self.atlas_pages.clear()
             self.unmatched_since=None
-            self.atlas=TabAtlas()
+            restored = self.atlas_store.load(self.atlas_zone,key) if self.atlas_store and key else None
+            self.atlas=restored or TabAtlas()
+            if restored:
+                log_event("audit","atlas_loaded",zone=self.atlas_zone,key=key,frames=restored.frames)
             self.atlas_next=0.
             self.atlas_view=None
             self.latched_local_offset=None
@@ -6472,8 +6529,11 @@ class ReflexVision:
                 )
             if refresh_preview:
                 self.atlas_next=now+.8
-                self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
+            self.atlas_view=atlas.preview()
+            if now-self.last_saved_at>=5:
+                self.save_mapping()
+                self.last_saved_at=now
             x,y=atlas.position
             self.latched_atlas_pos=(float(x),float(y))
             self.latched_atlas_ts=float(now)
@@ -7280,6 +7340,9 @@ def main(*, manual_navigation=False) -> None:
     tuning = load_tuning()
     skills = SkillBar()
     vision = ReflexVision()
+    from .atlas_store import AtlasStore
+    if "--managed" in sys.argv:
+        vision.atlas_store=AtlasStore(BASE_DIR)
     quest = QuestGoalTracker(ocr_interval_sec=0.6, enable_async_ocr=True)
     quest.portal_worker = call_worker
     previous_hover = None
@@ -7393,17 +7456,12 @@ def main(*, manual_navigation=False) -> None:
 
     def render_view(img, nav, visited, move, zone, goal, count, danger):
         view = render_nav_debug_view_bgr(img, nav, visited_grid=visited, move_xy_img=move,
-                                         zone_name=zone, goal_text=goal, monster_count=count, threat=danger)
+                                         zone_name=zone, goal_text=goal, monster_count=count, threat=danger, out_w=720, out_h=432)
         atlas=nav.get("atlasView")
-        if atlas is not None:
-            if nav.get("saveAtlas"):
-                save_nav_debug_view_jpg(atlas,BASE_DIR/"reflex_atlas.jpg",94)
-            scale=min(113/atlas.shape[1],72/atlas.shape[0])
-            thumb=cv2.resize(atlas,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
-            h,w=thumb.shape[:2]
-            view[-h-3:-3,-w-3:-3]=thumb
-            cv2.rectangle(view,(view.shape[1]-w-4,view.shape[0]-h-4),(view.shape[1]-3,view.shape[0]-3),(162,120,65),1)
-        return save_nav_debug_view_jpg(view)
+        if atlas is not None and nav.get("saveAtlas"):
+            save_nav_debug_view_jpg(atlas,BASE_DIR/"reflex_atlas.jpg",94)
+        status = "aligned" if nav.get("alignmentStatus") == "aligned" else "stale"
+        return save_nav_debug_view_jpg(compose_map_pair(view,atlas,status))
 
     try:
         while not STOP_FLAG.exists():
@@ -7521,7 +7579,7 @@ def main(*, manual_navigation=False) -> None:
             elif is_farming_override:
                 goal=dict(goal,goalPoints=[],goalProfile={},goalText="골드 마련 · 미탐험 통로")
             goal_text = goal.get("goalText", "")
-            if vision.atlas.relocating and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
+            if vision.atlas.relocating and not vision.atlas.cache_restore and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
                 log_event("audit","boss_return_discarded",reason="instance_changed")
                 vision.atlas=TabAtlas()
                 vision.atlas_pages.clear()

@@ -362,3 +362,58 @@ def test_blocked_run():
     for i in range(4):
         assert not move(i, now=i * 1.5)
     assert len(samples) == 3
+
+
+def test_read_pin_caption():
+    import numpy as np
+    import cv2
+    from play_runtime.portal_detail import read_pin_caption
+
+    class MockReader:
+        def __init__(self):
+            self.calls = 0
+
+        def recognize_bgr(self, crop, upscale=4):
+            self.calls += 1
+            assert upscale == 4
+            assert crop.ndim == 3 and crop.shape[2] == 3
+            assert crop.dtype == np.uint8
+            assert np.all(crop[0] == 255)
+            assert np.all(crop[-1] == 255)
+            assert np.all(crop[:, 0] == 255)
+            assert np.all(crop[:, -1] == 255)
+            assert np.all((crop == 0) | (crop == 255))
+
+            ink = (crop[:, :, 0] == 0).astype(np.uint8)
+            assert cv2.countNonZero(ink) > 0
+            x, y, w, h = cv2.boundingRect(ink)
+            return [{"text": "TEST", "x": x, "y": y, "w": w, "h": h}]
+
+    reader = MockReader()
+    native = np.full((219, 595, 3), (110, 105, 100), dtype=np.uint8)
+    h, w = native.shape[:2]
+    mx, my = w // 2, round(h * 0.83)
+
+    assert read_pin_caption(native, reader, mx, my) == []
+    assert reader.calls == 0
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.5
+    caption = "TEST"
+    (tw, th), _ = cv2.getTextSize(caption, font, scale, 1)
+    origin = (mx - tw // 2, my - round(h * 0.045))
+
+    cv2.putText(native, caption, origin, font, scale, (0, 0, 0), 3, cv2.LINE_8)
+    cv2.putText(native, caption, origin, font, scale, (255, 255, 255), 1, cv2.LINE_8)
+
+    expected_mask = (native.min(axis=2) >= 155).astype(np.uint8)
+    ex, ey, ew, eh = cv2.boundingRect(expected_mask)
+
+    rows = read_pin_caption(native, reader, mx, my)
+    assert reader.calls == 1
+    assert rows == [{"text": caption, "x": ex, "y": ey, "w": ew, "h": eh}]
+
+    assert read_pin_caption(None, reader, mx, my) == []
+    assert read_pin_caption(native, reader, -1, my) == []
+    assert read_pin_caption(native, reader, mx, h) == []
+    assert reader.calls == 1

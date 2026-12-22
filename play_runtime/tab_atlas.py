@@ -14,6 +14,14 @@ import cv2
 import numpy as np
 
 
+def nearest_fog_candidates(valid, fog_band, cost, trail):
+    valid = np.asarray(valid, dtype=bool)
+    candidates = valid & np.asarray(fog_band, dtype=bool) & np.isfinite(cost) & (trail <= 40)
+    if not candidates.any():
+        return valid
+    return candidates & (cost == cost[candidates].min())
+
+
 def walking_distance(free,start,targets):
     """Four-neighbour BFS using the same passable cells as route tracing."""
     distance=np.full(free.shape,np.inf,np.float32)
@@ -371,6 +379,10 @@ class TabAtlas:
         self.pending=None
         self.blocks=[]
         self.move_samples=[]
+        from .branch_stack import BranchStack
+        self.branches = BranchStack()
+        self.cache_restore = False
+        self.no_route_since = None
         self.review=None
         self.next_review=0
         self.assisted=False
@@ -437,7 +449,11 @@ class TabAtlas:
             self.anchor=None
             self.heading=None
             self.relocating=False
-            self.set_destination(self.retry_point,now,"boss_return",code_path="TabAtlas.observe:boss_return")
+            if self.cache_restore:
+                self.cache_restore=False
+                log_event("audit","atlas_relocalized",position=pos)
+            else:
+                self.set_destination(self.retry_point,now,"boss_return",code_path="TabAtlas.observe:boss_return")
         elif self.position is None:
             x,y=1024-ox,1024-oy
         else:
@@ -475,6 +491,7 @@ class TabAtlas:
             self.blocks.clear()
             self.failed_crossings.clear()
             self.bounds=tuple(v+512 for v in self.bounds)
+            self.branches.shift((512,512))
             self.path=[]
             self.failed_branches=[((u+512,v+512),stamp) for (u,v),stamp in self.failed_branches]
             self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
@@ -523,6 +540,7 @@ class TabAtlas:
                     self.heading=(bx/bn,by/bn) if bn>1e-6 else (ux,uy)
         self.revisiting=now-self.arrival>=12
         self.position=new
+        self.branches.visit(new)
         self.frames+=1
         self.aligned=True
         return True
@@ -729,6 +747,7 @@ class TabAtlas:
             self.bridge_corridors.fill(0)
         self.assisted=assisted
         self.failed_frames.clear()
+        self.no_route_since=None
         self.best=math.inf
         self.progress=now
         self.replan()
@@ -774,10 +793,9 @@ class TabAtlas:
                         break
             if not path:
                 self.failed_frames.add(self.frames)
-                fail_span=(now-self.last_goal_set_ts) if self.last_goal_set_ts>0 else 999.0
-                if len(self.failed_frames)>=7 or (len(self.failed_frames)>=3 and fail_span>=3.5):
-                    self.set_destination(None,now,"unreachable",code_path="TabAtlas.follow:sustained_no_route")
-                elif self.last_valid_path and self.position is not None:
+                if self.no_route_since is None or len(self.failed_frames)==1:
+                    self.no_route_since=now
+                if self.last_valid_path and self.position is not None:
                     px_now,py_now=self.position
                     best_idx=min(range(len(self.last_valid_path)),key=lambda k:math.dist((px_now,py_now),self.last_valid_path[k]))
                     if math.dist((px_now,py_now),self.last_valid_path[best_idx])<=24 and len(self.last_valid_path)-best_idx>=3:
@@ -785,6 +803,7 @@ class TabAtlas:
                         self.route_terminal=self.path[-1]
                 return
         self.failed_frames.clear()
+        self.no_route_since=None
         remaining=len(path)*4
         euclid_to_goal=math.dist(self.position,self.goal)
         euclid_to_terminal=math.dist(self.position,target_world)
@@ -1227,6 +1246,9 @@ class TabAtlas:
                                 term_nb=(l+nx_*4+2,t+ny_*4+2)
                                 self.failed_frames.discard(self.frames)
                                 self.follow(cur_grid,start,l,t,trace,now,target_override=term_nb)
+            if (self.goal and self.frames in self.failed_frames and len(self.failed_frames)>=3
+                    and self.no_route_since is not None and now-self.no_route_since>=3.5):
+                self.set_destination(None,now,"unreachable",code_path="TabAtlas.follow:sustained_no_route")
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         def _unseal_self_trapped_pocket():
@@ -1497,7 +1519,12 @@ class TabAtlas:
             for (bx,by),stamp in self.failed_branches:
                 distance=cv2.magnitude(xx-(bx-l)/4,yy-(by-t)/4)
                 score-=18*(1-(now-stamp)/600)*np.maximum(0,1-distance/12)
-            gx,gy=cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
+            if mode=="local":
+                valid=nearest_fog_candidates(valid,fog_band,cost,trail)
+            branch=self.branches.select(valid,nav_grid,score,trail,start,l,t) if mode=="local" else None
+            gx,gy=branch or cv2.minMaxLoc(score,mask=valid.astype(np.uint8))[3]
+            if branch:
+                log_event("audit","branch_frontier",depth=len(self.branches.stack),goal=(l+gx*4+2,t+gy*4+2),fog=bool(fog_band[gy,gx]),steps=int(cost[gy,gx]))
             if mode=="gemini" and tab_frame is not None and now>=self.next_review and zone:
                 points=[]
                 candidates=valid.astype(np.uint8)

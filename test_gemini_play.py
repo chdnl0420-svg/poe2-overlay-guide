@@ -1680,16 +1680,13 @@ def test_focus_retry_releases_thread_link_on_failure():
     assert not FocusRecovery.restore(user,7,99)
     assert [c.args for c in user.AttachThreadInput.call_args_list]==[(7,4,True),(7,4,False)]
 
-def test_other_window_waits_for_three_idle_minutes():
+def test_other_window_retries_focus_immediately():
     from play_runtime.controller import FocusRecovery
-    f=FocusRecovery()
-    assert not f.due(100,False,1)
-    assert not f.due(278,False,179)
-    assert not f.due(279,False,0)
-    assert f.due(459,False,180)
-    assert not f.due(460,True,0)
-    assert f.attempts==0
-    assert not f.due(461,False,None)
+    focus=FocusRecovery()
+    assert focus.due(1,False)
+    assert not focus.due(1.5,False)
+    assert not focus.due(2,True)
+    assert focus.due(2.1,False)
 
 
 def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_manual_start(tmp_path, monkeypatch):
@@ -1727,8 +1724,6 @@ def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_m
     ]
     assert [call.args[:3] for call in user.keybd_event.call_args_list] == [(0x12, 0, 1), (0x12, 0, 3)]
 
-    # 3) Manual start (resuming=False) activates game window right away without waiting 180s idle,
-    #    while resuming=True keeps the 180s idle guard and activates immediately when idle >= 180.
     monkeypatch.setattr(c, "log_event", Mock())
     monkeypatch.setattr(c, "ROOT", tmp_path)
     monkeypatch.setattr(c, "game_target", lambda: (7, 3))
@@ -1749,7 +1744,6 @@ def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_m
     ))
     fg_state = {"hwnd": 0}
     monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda: fg_state["hwnd"])
-    monkeypatch.setattr(c.FocusRecovery, "idle_seconds", staticmethod(lambda: 0.0))
     act_calls = []
     def fake_activate(hwnd, pid):
         act_calls.append((hwnd, pid))
@@ -1758,10 +1752,6 @@ def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_m
     monkeypatch.setattr(manual_sess, "_activate_game_window", fake_activate)
     assert manual_sess.cycle(7, 3) is False
     assert act_calls == [(7, 3)]
-
-    # Resuming session with idle=10s does NOT steal focus; once idle=180s it activates on attempt 1
-    resume_sess = c.Session(queue.Queue(), resuming=True)
-    assert resume_sess._activate_on_start is False
 
     # 4) PlayChat.start_session triggers focus_fn only on manual start
     QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -1775,163 +1765,76 @@ def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_m
     assert seen == ["manual"]
 
 
-def test_user_input_pause_3min_reset_auto_resume_and_immediate_resume_button(tmp_path, monkeypatch):
-    import json
+def test_no_user_input_timer_or_resume_button(tmp_path, monkeypatch):
     import queue
+    import json
     from unittest.mock import Mock
+    from PySide6 import QtWidgets
+    from local_play import PlayChat
     from play_runtime import controller as c
 
-    # 1) UserPauseTracker unit rules: bot inputs (seq unchanged) never pause; user seq pauses 180s,
-    #    resets on new user input, and auto-resumes after 180s.
-    tracker = c.UserPauseTracker(duration=180.0)
-    st = tracker.update(100.0, foreground=True, idle_sec=0.0, worker_seq=0)
-    assert st["remainingSec"] == 0.0 and st["reason"] == ""
-    st = tracker.update(110.0, foreground=True, idle_sec=0.0, worker_seq=1)
-    assert st["remainingSec"] == 180.0 and st["reason"] == "user_input" and st["newUserInput"]
-    st = tracker.update(160.0, foreground=True, idle_sec=0.0, worker_seq=2)
-    assert st["remainingSec"] == 180.0 and st["newUserInput"]
-    st = tracker.update(340.0, foreground=True, idle_sec=0.0, worker_seq=2)
-    assert st["remainingSec"] == 0.0 and st["resumedFromPause"] and st["justExpired"]
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tab = PlayChat(tmp_path)
+    try:
+        assert not hasattr(tab, "resume_wait_button")
+    finally:
+        tab.close()
 
-    # Other window non-foreground exposes remaining 180 - idle_sec
-    st = tracker.update(400.0, foreground=False, idle_sec=20.0, worker_seq=2)
-    assert st["remainingSec"] == 160.0 and st["reason"] == "game_not_foreground"
-
-    # 2) Session.cycle pauses immediately on user input even while game window IS foreground,
-    #    releases MoveHold/IceAttack, disables auto tools, exposes userPauseRemainingSec,
-    #    and resumes immediately when resume_now.flag is set.
-    monkeypatch.setattr(c, "log_event", Mock())
     monkeypatch.setattr(c, "ROOT", tmp_path)
-    monkeypatch.setattr(c, "game_target", lambda: (7, 3))
+    monkeypatch.setattr(c, "log_event", Mock())
+
+    session = c.Session(queue.Queue())
+    session.flags = [tmp_path / "stop"]
+    session.worker = Mock()
+    session.worker.poll = lambda: None
+    session.spawn = Mock(side_effect=[
+        Mock(pid=1, poll=lambda: None),
+        Mock(pid=2, poll=lambda: None),
+    ])
+    session.live.connected = True
+    session.tools = Mock()
+
+    monkeypatch.setattr(
+        c.bot, "call_worker",
+        lambda *a, **kw: dict(
+            ok=True,
+            userInputSeq=50,
+            userKeySeq=50,
+            userMouseSustainedSeq=48,
+        ),
+    )
+    monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda *a, **kw: 7)
+
+    streams = []
+
+    def capture_stream(path, data, *args, **kwargs):
+        streams.append(json.loads(json.dumps(data)))
+
+    monkeypatch.setattr(c.bot, "write_json_safe", Mock(side_effect=capture_stream))
+    monkeypatch.setattr(c.bot, "load_tuning", lambda *a, **kw: c.bot.DEFAULT_TUNING)
     monkeypatch.setattr(c.psutil, "pid_exists", lambda pid: True)
-    written_streams = []
-    monkeypatch.setattr(c.bot, "write_json_safe", lambda path, payload: (written_streams.append(dict(payload)) if path == c.bot.STREAM_STATUS_FILE else None) or True)
-    monkeypatch.setattr(c.bot, "load_tuning", lambda: c.bot.DEFAULT_TUNING)
-    monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda: 7)
-    monkeypatch.setattr(c, "read", lambda path: (
-        dict(pid=2, running=True, updatedAt=time.time(), currentZone="습지", mode="MOVE")
-        if path == c.bot.STATUS_FILE else dict(pid=1, running=True, captureExcluded=True, ts=time.time())
-    ))
-
-    seq_iter = iter([0, 1, 1, 1])
-    worker_calls = []
-    def fake_worker(action, params=None, timeout=1.0):
-        worker_calls.append(action)
-        if action == "status":
-            cur_seq = next(seq_iter, 1)
-            return {"ok": True, "userInputSeq": cur_seq}
-        if action == "reset_user_input":
-            return {"ok": True, "userInputSeq": 1}
-        return {"ok": True}
-    monkeypatch.setattr(c.bot, "call_worker", fake_worker)
-
-    sess = c.Session(queue.Queue(), resuming=True)
-    sess.flags = [tmp_path / "stop"]
-    sess.worker = Mock(poll=lambda: None)
-    sess.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
-    sess.live.connected = True
-    sess.tools = Mock()
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(c.time, "monotonic", Mock(side_effect=[0.0, 10.0, 10.2, 10.4, 10.6]))
-    sess.stop_event.wait = Mock(side_effect=[False, False, False, False, True])
-
-    # Trigger resume_now.flag before 4th loop step
-    orig_wait = sess.stop_event.wait
-    step = {"i": 0}
-    def wait_step(dt):
-        step["i"] += 1
-        if step["i"] == 3:
-            sess.request_immediate_resume()
-        return orig_wait(dt)
-    sess.stop_event.wait = wait_step
-
-    assert sess.cycle(7, 3) is False
-    monkeypatch.setattr(c.time, "monotonic", real_monotonic)
-    assert "move_release" in worker_calls and "ice_release" in worker_calls and "reset_user_input" in worker_calls
-    # Tick 1 (seq=0): arms tools(True, True); Tick 2 (seq=1): user pause sets tools(True, False); Tick 3 (resume_now): re-arms tools(True, True)
-    assert (True, True) in [call.args for call in sess.tools.call_args_list]
-    assert (True, False) in [call.args for call in sess.tools.call_args_list]
-    assert any(s.get("userPauseRemainingSec") == 180 and s.get("userPauseReason") == "user_input" for s in written_streams)
-    assert written_streams[-1].get("userPauseRemainingSec") == 0
-
-    # Verify reflex_tools_state.json actually restores auto_move=True, auto_attack=True on resume_now
-    # AND residual userInputSeq within 1.5s grace does NOT re-trigger pause!
-    monkeypatch.setattr(c.bot, "write_json_safe", lambda path, payload: (path.write_text(json.dumps(payload), encoding="utf8") or True) if path == c.bot.TOOLS_STATE_FILE else True)
-    tools_path = tmp_path / "tools_state.json"
-    monkeypatch.setattr(c.bot, "TOOLS_STATE_FILE", tools_path)
-    stream_path = tmp_path / "stream_status.json"
-    monkeypatch.setattr(c.bot, "STREAM_STATUS_FILE", stream_path)
-    # seq=1 enters pause -> seq=2 right at resume_now within 1.5s grace MUST be ignored -> tools stay True
-    seq_iter2 = iter([0, 1, 2])
-    monkeypatch.setattr(c.bot, "call_worker", lambda action, params=None, timeout=1.0: (
-        {"ok": True, "userInputSeq": next(seq_iter2, 2)} if action == "status"
-        else {"ok": True, "userInputSeq": 1} if action == "reset_user_input" else {"ok": True}
-    ))
-    sess2 = c.Session(queue.Queue(), resuming=True)
-    sess2.flags = [tmp_path / "stop2"]
-    sess2.worker = Mock(poll=lambda: None)
-    sess2.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
-    sess2.live.connected = True
-    monkeypatch.setattr(c.time, "monotonic", Mock(side_effect=[0.0, 10.0, 10.2, 10.5]))
-    step2 = {"i": 0}
-    orig_seq = Mock(side_effect=[False, False, False, True])
-    def wait_step2(dt):
-        step2["i"] += 1
-        if step2["i"] == 3:
-            sess2.request_immediate_resume()
-        return orig_seq(dt)
-    sess2.stop_event.wait = wait_step2
-    assert sess2.cycle(7, 3) is False
-    monkeypatch.setattr(c.time, "monotonic", real_monotonic)
-    restored_tools = json.loads(tools_path.read_text(encoding="utf8"))
-    assert restored_tools["auto_move"] is True and restored_tools["auto_attack"] is True
-
-    # 2b) Micro mouse jitter (<75px) & brief <5s mouse moves must NOT pause; >=5.0s sustained mouse triggers 3-min pause
-    from pathlib import Path
-    ps_script = (Path(__file__).resolve().parent / "play_runtime" / "game_worker.ps1").read_text(encoding="utf8")
-    assert "UserMouseMoveThresholdPx = 75" in ps_script
-    assert "UserMouseSustainSec = 5.0" in ps_script
-    assert "ShouldDetectUserInput" in ps_script and "CheckSustainedMouseStreak" in ps_script
-    assert "DetectRisingUserKeyEdge" in ps_script and "IsMonitorableUserKey" in ps_script and "SnapshotUserInputState" in ps_script
-
-    # Touching/moving mouse briefly (<5s: mouse_touch_seq advances while mouse_sustained_seq stays 0) does NOT enter pause
-    brief_tracker = c.UserPauseTracker(duration=180.0)
-    assert brief_tracker.update(10.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=0, mouse_touch_seq=1)["remainingSec"] == 0.0
-    assert brief_tracker.update(12.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=0, mouse_touch_seq=2)["remainingSec"] == 0.0
-    # Once sustained mouse usage >= 5.0s completes (mouse_sustained_seq advances), 3-min pause activates,
-    # and subsequent touch during active pause resets the 180s timer.
-    st_sus = brief_tracker.update(20.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=1, mouse_touch_seq=2)
-    assert st_sus["remainingSec"] == 180.0 and st_sus["reason"] == "user_input"
-    st_rst = brief_tracker.update(70.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=1, mouse_touch_seq=3)
-    assert st_rst["remainingSec"] == 180.0 and st_rst["newUserInput"]
-
-    # 3) UI button '▶ 즉시 재개 (남은 M분 SS초)' shows only during user pause and triggers resume_now + focus
-    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    ui_dir = tmp_path / "ui"
-    ui_dir.mkdir()
-    running(ui_dir)
-    (ui_dir / "continuous_stream_status.json").write_text(
-        json.dumps({"running": True, "userPauseRemainingSec": 165, "userPauseReason": "user_input", "live": {"state": "local"}}),
-        encoding="utf8",
+    monkeypatch.setattr(
+        session.stop_event, "wait", Mock(side_effect=[False, False, True])
     )
-    tab = PlayChat(ui_dir)
-    tab.refresh()
-    assert not tab.resume_wait_button.isHidden()
-    assert "즉시 재개" in tab.resume_wait_button.text() and "2분 45초" in tab.resume_wait_button.text()
-
-    focused = []
-    tab.resume_wait_now(focus_fn=lambda: focused.append("focused"))
-    assert focused == ["focused"]
-    assert (ui_dir / "resume_now.flag").exists()
-    assert tab.resume_wait_button.isHidden()
-
-    # Clear userPauseRemainingSec -> stays hidden
-    (ui_dir / "continuous_stream_status.json").write_text(
-        json.dumps({"running": True, "userPauseRemainingSec": 0, "userPauseReason": "", "live": {"state": "local"}}),
-        encoding="utf8",
+    monkeypatch.setattr(
+        c, "read",
+        lambda path, *a, **kw: dict(
+            pid=2 if path == c.bot.STATUS_FILE else 1,
+            running=True,
+            updatedAt=c.time.time(),
+            ts=c.time.time(),
+            captureExcluded=True,
+            currentZone="field",
+            mode="MOVE",
+        ),
     )
-    tab.refresh()
-    assert tab.resume_wait_button.isHidden()
+
+    session.cycle(7, 3)
+
+    session.tools.assert_any_call(True, True)
+    assert streams
+    assert all("userPauseRemainingSec" not in stream for stream in streams)
+
 
 def test_lost_target_preserves_other_monsters():
     from play_runtime.poe2_local_reflex_bot import MonsterTracker
