@@ -2222,8 +2222,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             stripped = msg.strip()
             passive_match = re.fullmatch(r"패시브\s+([가-힣A-Za-z0-9%+\- ]{2,40})", stripped)
             passive_ok = bool(passive_match and passive_match[1].strip() not in ("변경", "초기화", "환불"))
-            if stripped not in ("가방 정리","인벤토리 정리","정리","보관") and not re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)", stripped) and not passive_ok:
-                return {"error":"로컬 가방 정리, 골드 목표 또는 패시브 명령만 지원합니다."}
+            if stripped not in ("가방 정리","인벤토리 정리","정리","보관","마우스 이동으로 변경") and not re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)", stripped) and not passive_ok:
+                return {"error":"가방 정리, 골드 목표, 패시브 또는 ‘마우스 이동으로 변경’만 지원합니다."}
             self.play_chat.send(stripped)
             return {"state":"queued"}
         if action == "game_panel":

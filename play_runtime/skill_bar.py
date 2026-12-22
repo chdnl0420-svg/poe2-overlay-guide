@@ -27,11 +27,11 @@ def movement_bindings(text):
             values[field] = value.strip() if field not in values else None
     invalid = ("unsupported", {})
     mode = values.get(("[GENERAL]", "user_input_mode"))
-    if mode != values.get(("[GENERAL]", "last_selected_KBM_input_mode")):
-        return invalid
-    if mode in ("mouse", "keyboard", "kbm", "click_to_move"):
+    selected = values.get(("[GENERAL]", "last_selected_KBM_input_mode"))
+    mouse_modes = ("mouse", "keyboard", "kbm", "click_to_move")
+    if mode in mouse_modes and selected in mouse_modes:
         return "mouse", {}
-    if mode != "wasd":
+    if mode != "wasd" or selected != "wasd":
         return invalid
     keys = {}
     for direction in ("up", "left", "down", "right"):

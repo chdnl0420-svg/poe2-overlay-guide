@@ -670,6 +670,15 @@ class Live(threading.Thread):
             return
         message=self.messages.get_nowait() if not self.messages.empty() else None
         agent=read(self.root/"reflex_bot_status.json")
+        if message == (None, "마우스 이동으로 변경"):
+            from .input_settings import change
+            if self.order.stage or order.get("stage") in ("buy_sent","bought","swap_sent","equipped","storage_pending"):
+                result = "장비 거래 진행 중에는 이동 설정을 변경할 수 없습니다."
+            else:
+                result = change(app, agent)
+            log_event("session", "input_settings", reason=result)
+            self.events.put(("notice", result))
+            return
         startup=self._startup_allowed(agent,order,message)
         moved=agent.get("uiAutoMoveAt")
         token=agent.get("autoMoveAt") or moved
