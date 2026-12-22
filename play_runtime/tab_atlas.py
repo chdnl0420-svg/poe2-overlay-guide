@@ -317,8 +317,14 @@ class TabAtlas:
         self.path=[]
         self.temporary_barrier=False
         self.goal=None
+        self.destination_id=None
+        self.destination_seq=0
+        self.route_terminal=None
         self.objective=None
+        self.confirmed_stage_id=None
         self.pending_objective=None
+        self.last_objective_seq=None
+        self.objective_obs_count=0
         self.failed_frames=set()
         self.best=math.inf
         self.progress=0.
@@ -402,7 +408,7 @@ class TabAtlas:
             self.anchor=None
             self.heading=None
             self.relocating=False
-            self.set_destination(self.retry_point,now,"boss_return")
+            self.set_destination(self.retry_point,now,"boss_return",code_path="TabAtlas.observe:boss_return")
         elif self.position is None:
             x,y=1024-ox,1024-oy
         else:
@@ -426,6 +432,8 @@ class TabAtlas:
                 if score<.44:
                     return False
         if x<16 or y<16 or x+w+16>self.walls.shape[1] or y+h+16>self.walls.shape[0]:
+            prev_pos=self.position
+            prev_goal=self.goal
             for key in ("walls","trail","fog","baked_walls","bridge_corridors"):
                 setattr(self,key,cv2.copyMakeBorder(getattr(self,key),512,512,512,512,cv2.BORDER_CONSTANT))
             x,y=x+512,y+512
@@ -443,8 +451,14 @@ class TabAtlas:
             self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
             self.arrived_avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.arrived_avoid]
             self.last_valid_path=[(u+512,v+512) for u,v in self.last_valid_path]
+            if self.route_terminal:
+                self.route_terminal=tuple(v+512 for v in self.route_terminal)
             if self.goal:
                 self.goal=tuple(v+512 for v in self.goal)
+            log_event("audit","atlas_expanded",reason="canvas_border_expand",shift=(512,512),
+                      previousPosition=prev_pos,position=self.position,
+                      previousGoal=prev_goal,goal=self.goal,destinationId=self.destination_id,
+                      codePath="TabAtlas.observe:canvas_border_expand")
             self.review=None
         rect=np.s_[y:y+h,x:x+w]
         tile=self.walls[rect]
@@ -587,7 +601,7 @@ class TabAtlas:
                 self.failed_crossings.append(((x,y),now))
                 nearby=[stamp for pt,stamp in self.failed_crossings if math.dist(pt,(x,y))<=24]
                 if len(nearby)>=4 and now-nearby[0]>=20:
-                    self.set_destination(None,now,"blocked_crossing")
+                    self.set_destination(None,now,"blocked_crossing",code_path="TabAtlas.record_obstruction:blocked_crossing")
 
     def select_review(self,answer,valid,l,t,now):
         req=self.review
@@ -633,7 +647,7 @@ class TabAtlas:
                 if elapsed>=24.0:
                     log_event("audit","route_stalled",goal=self.goal,position=self.position,
                               seconds=round(elapsed),issued=int(issued),reason="no_goal_progress")
-                    self.set_destination(None,now,"stalled")
+                    self.set_destination(None,now,"stalled",code_path="TabAtlas.observe_execution:goal_stall")
                     self.temporary_barrier=False
                     return
         if not self.execution:
@@ -647,13 +661,14 @@ class TabAtlas:
         if now-since>=24:
             log_event("audit","route_stalled",goal=self.goal,position=self.position,
                       seconds=round(now-since),issued=sent+int(issued),temporary=self.temporary_barrier)
-            self.set_destination(None,now,"blocked_crossing")
+            self.set_destination(None,now,"blocked_crossing",code_path="TabAtlas.observe_execution:execution_stall")
             self.temporary_barrier=False
 
-    def set_destination(self,goal,now,reason,assisted=False):
+    def set_destination(self,goal,now,reason,assisted=False,code_path="TabAtlas.set_destination"):
         self.execution=None
         self.goal_stall=None
         previous=self.goal
+        previous_id=self.destination_id
         if self.retrying:
             log_event("audit","boss_return_result",point=previous,reason=reason)
         self.retrying=reason=="boss_return"
@@ -671,6 +686,12 @@ class TabAtlas:
             self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
         self.goal=goal
+        self.route_terminal=goal
+        if goal is None:
+            self.destination_id=None
+        elif goal!=previous or self.destination_id is None:
+            self.destination_seq+=1
+            self.destination_id=f"dest_{self.destination_seq}"
         self.last_valid_path=[]
         if goal is not None:
             self.last_goal_set_ts=float(now)
@@ -682,9 +703,10 @@ class TabAtlas:
         self.best=math.inf
         self.progress=now
         self.replan()
-        log_event("audit","destination",previous=previous,goal=goal,reason=reason,assisted=assisted)
+        log_event("audit","destination",previous=previous,goal=goal,reason=reason,assisted=assisted,
+                  previousDestinationId=previous_id,destinationId=self.destination_id,codePath=code_path)
 
-    def follow(self,free,start,l,t,trace,now,terrain=None,bypass_stale=False,unblocked=None):
+    def follow(self,free,start,l,t,trace,now,terrain=None,bypass_stale=False,unblocked=None,target_override=None):
         self.temporary_barrier=False
         if self.goal is None or self.position is None or free is None or free.size==0:
             self.path=[]
@@ -694,9 +716,10 @@ class TabAtlas:
         if not (0<=sy<h_f and 0<=sx<w_f):
             self.path=[]
             return
-        gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
+        target_world=target_override if target_override is not None else self.goal
+        gx,gy=(target_world[0]-l)//4,(target_world[1]-t)//4
         if not (0<=gy<h_f and 0<=gx<w_f):
-            self.set_destination(None,now,"unreachable")
+            self.set_destination(None,now,"unreachable",code_path="TabAtlas.follow:goal_outside_bounds")
             return
         raw_path=trace(free,start,(gx,gy)) if free[gy,gx] else []
         path=[pt for pt in (raw_path or []) if pt is not None and len(pt)==2]
@@ -715,33 +738,37 @@ class TabAtlas:
                         if free[gy,gx] and (bypass_stale or len(prefix)<3):
                             path=route
                         else:
-                            # A temporary block can split a corridor. Follow only its safe prefix.
                             self.temporary_barrier=True
                             self.path=prefix
+                            self.route_terminal=prefix[-1] if prefix else None
                             return
                         break
             if not path:
                 self.failed_frames.add(self.frames)
                 fail_span=(now-self.last_goal_set_ts) if self.last_goal_set_ts>0 else 999.0
                 if len(self.failed_frames)>=7 or (len(self.failed_frames)>=3 and fail_span>=3.5):
-                    self.set_destination(None,now,"unreachable")
+                    self.set_destination(None,now,"unreachable",code_path="TabAtlas.follow:sustained_no_route")
                 elif self.last_valid_path and self.position is not None:
                     px_now,py_now=self.position
                     best_idx=min(range(len(self.last_valid_path)),key=lambda k:math.dist((px_now,py_now),self.last_valid_path[k]))
                     if math.dist((px_now,py_now),self.last_valid_path[best_idx])<=24 and len(self.last_valid_path)-best_idx>=3:
                         self.path=list(self.last_valid_path[best_idx:])
+                        self.route_terminal=self.path[-1]
                 return
         self.failed_frames.clear()
         remaining=len(path)*4
-        if remaining<16:
-            self.set_destination(None,now,"arrived")
+        euclid_to_goal=math.dist(self.position,self.goal)
+        euclid_to_terminal=math.dist(self.position,target_world)
+        if remaining<16 and (euclid_to_goal<24.0 or euclid_to_terminal<16.0):
+            self.set_destination(None,now,"arrived",code_path="TabAtlas.follow:arrived")
             return
         if remaining<self.best:
             self.best,self.progress=remaining,now
         self.path=[(l+u*4+2,t+v*4+2) for u,v in path]
+        self.route_terminal=self.path[-1] if self.path else target_world
         self.last_valid_path=list(self.path)
 
-    def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None,_retrying_unseal=False):
+    def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None,_retrying_unseal=False,*,objective_seq=None,stage_id=None):
         if not self.aligned:
             return
         l,t,r,b=self.bounds
@@ -913,17 +940,38 @@ class TabAtlas:
         start=(sx,sy)
         reached=_flood_reached(free,start)
         self.path=[]
-        if objective and self.objective and self.objective!=objective:
-            if self.pending_objective==objective:
-                self.set_destination(None,now,"objective_changed")
-                self.objective=objective
-                self.pending_objective=None
-            else:
-                self.pending_objective=objective
-        else:
-            self.pending_objective=None
-            if objective:
-                self.objective=objective
+        if not _retrying_unseal:
+            if stage_id is not None:
+                stage_token=str(stage_id).strip()
+                if stage_token:
+                    if objective_seq is None or objective_seq!=self.last_objective_seq:
+                        self.last_objective_seq=objective_seq
+                        self.objective_obs_count+=1
+                    if self.confirmed_stage_id is not None and self.confirmed_stage_id!=stage_token:
+                        self.set_destination(None,now,"objective_changed",code_path="TabAtlas.plan:confirmed_stage_changed")
+                    self.confirmed_stage_id=stage_token
+                    if objective:
+                        self.objective=objective
+                    self.pending_objective=None
+            elif objective:
+                is_new_sample=(objective_seq is None) or (objective_seq!=self.last_objective_seq)
+                if objective_seq is not None and is_new_sample:
+                    self.last_objective_seq=objective_seq
+                    self.objective_obs_count+=1
+                elif objective_seq is None:
+                    self.objective_obs_count+=1
+                if not self.objective:
+                    self.objective=objective
+                    self.pending_objective=None
+                elif self.objective!=objective and is_new_sample:
+                    if self.pending_objective==objective:
+                        self.set_destination(None,now,"objective_changed",code_path="TabAtlas.plan:independent_objective_changed")
+                        self.objective=objective
+                        self.pending_objective=None
+                    else:
+                        self.pending_objective=objective
+                elif self.objective==objective and is_new_sample:
+                    self.pending_objective=None
         if mode!="gemini":
             self.review=None
         if self.review and (now>self.review["expires"] or self.review["objective"]!=objective or self.review["zone"]!=zone):
@@ -1115,10 +1163,10 @@ class TabAtlas:
                                         best_tfs=(dn,nx_,ny_)
                         if best_tfs is not None:
                             _,nx_,ny_=best_tfs
-                            self.goal=(l+nx_*4+2,t+ny_*4+2)
+                            term_world=(l+nx_*4+2,t+ny_*4+2)
                             gx,gy=nx_,ny_
                             self.failed_frames.discard(self.frames)
-                            self.follow(tf_saved,start,l,t,trace,now)
+                            self.follow(tf_saved,start,l,t,trace,now,target_override=term_world)
                     if self.goal and not self.path:
                         reached_tf=_flood_reached(tf_saved,start)
                         yy_g,xx_g=np.indices(free.shape,dtype=np.float32)
@@ -1136,7 +1184,6 @@ class TabAtlas:
                                 self.follow(cur_grid,start,l,t,trace,now)
                                 if self.path:
                                     break
-                        # If exact (gx, gy) fell onto a newly-smoothed wall or minor baked pixel within 4 cells, snap to nearest reachable neighbor
                         if self.goal and (self.goal or prev_goal_saved) and not self.path and not cur_grid[gy,gx]:
                             best_nb=None
                             for dy_n in range(-4,5):
@@ -1148,9 +1195,9 @@ class TabAtlas:
                                             best_nb=(dn,nx_,ny_)
                             if best_nb is not None:
                                 _,nx_,ny_=best_nb
-                                self.goal=(l+nx_*4+2,t+ny_*4+2)
+                                term_nb=(l+nx_*4+2,t+ny_*4+2)
                                 self.failed_frames.discard(self.frames)
-                                self.follow(cur_grid,start,l,t,trace,now)
+                                self.follow(cur_grid,start,l,t,trace,now,target_override=term_nb)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
         def _unseal_self_trapped_pocket():
@@ -1348,7 +1395,7 @@ class TabAtlas:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
                 self.review=None
             if selected:
-                self.set_destination(selected,now,"gemini",assisted=True)
+                self.set_destination(selected,now,"gemini",assisted=True,code_path="TabAtlas.plan:gemini_review")
                 log_event("audit","map_selected",zone=zone,goal=self.goal,choice=answer["choice"],id=self.review["id"])
                 self.review=None
             if self.goal:
@@ -1360,7 +1407,7 @@ class TabAtlas:
                 self.isolated_frames.add(self.frames)
                 if len(self.isolated_frames)>=2 and not _retrying_unseal and _unseal_self_trapped_pocket():
                     self.isolated_frames.clear()
-                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True)
+                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True,objective_seq=objective_seq,stage_id=stage_id)
                 return
             cost=walking_distance(nav_grid,start,valid.astype(np.uint8))
             reachable_valid=valid&np.isfinite(cost)
@@ -1368,7 +1415,7 @@ class TabAtlas:
                 self.isolated_frames.add(self.frames)
                 if len(self.isolated_frames)>=2 and not _retrying_unseal and _unseal_self_trapped_pocket():
                     self.isolated_frames.clear()
-                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True)
+                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True,objective_seq=objective_seq,stage_id=stage_id)
                 return
             self.isolated_frames.clear()
             valid=reachable_valid
@@ -1449,7 +1496,7 @@ class TabAtlas:
                                          zone=zone,objective=objective,expires=now+15)
                         log_event("audit","map_review",**self.review)
                 self.next_review=now+45
-            self.set_destination((l+gx*4+2,t+gy*4+2),now,"frontier")
+            self.set_destination((l+gx*4+2,t+gy*4+2),now,"frontier",code_path="TabAtlas.plan:frontier_selected")
             self.follow(nav_grid,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
 
     def preview(self):

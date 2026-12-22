@@ -2384,7 +2384,8 @@ def render_nav_debug_view_bgr(
     elif nav.get("goalImg"):
         dest = pixel(*nav["goalImg"])
         cv2.circle(canvas, dest, 6, (160, 48, 255), 2, cv2.LINE_AA)
-        labels.append(("GOAL", dest, (196, 125, 255), -1, -1))
+        g_tag = "GOAL?" if nav.get("alignmentStatus") in ("lost_hold", "relocalizing") else "GOAL"
+        labels.append((g_tag, dest, (196, 125, 255), -1, -1))
     if move_xy_img:
         move = pixel(*move_xy_img)
         if threat is not None:
@@ -3554,6 +3555,20 @@ def build_nav_debug_payload(
     if isinstance(g_raw, (list, tuple)) and len(g_raw) == 2:
         gx, gy = img_to_screen_xy(int(g_raw[0]), int(g_raw[1]), shot)
         goal_obj = {"x": gx, "y": gy}
+    goal_proj_obj = None
+    gp_raw = nav_info.get("goalProjectedImg")
+    if isinstance(gp_raw, (list, tuple)) and len(gp_raw) == 2:
+        px_g, py_g = img_to_screen_xy(int(gp_raw[0]), int(gp_raw[1]), shot)
+        goal_proj_obj = {"x": px_g, "y": py_g}
+    world_goal_obj = None
+    wg_raw = nav_info.get("worldGoal")
+    if isinstance(wg_raw, (list, tuple)) and len(wg_raw) == 2:
+        world_goal_obj = {"x": int(wg_raw[0]), "y": int(wg_raw[1])}
+    route_end_obj = None
+    re_raw = nav_info.get("routeEndImg")
+    if isinstance(re_raw, (list, tuple)) and len(re_raw) == 2:
+        rx_e, ry_e = img_to_screen_xy(int(re_raw[0]), int(re_raw[1]), shot)
+        route_end_obj = {"x": rx_e, "y": ry_e}
     move_obj = None
     if isinstance(move_xy_img, (list, tuple)) and len(move_xy_img) == 2:
         mx, my = img_to_screen_xy(int(move_xy_img[0]), int(move_xy_img[1]), shot)
@@ -3561,11 +3576,18 @@ def build_nav_debug_payload(
     return {
         "path": path_pts,
         "goal": goal_obj,
+        "goalProjected": goal_proj_obj,
+        "goalClamped": bool(nav_info.get("goalClamped", False)),
+        "worldGoal": world_goal_obj,
+        "destinationId": nav_info.get("destinationId"),
+        "alignmentStatus": str(nav_info.get("alignmentStatus") or "local"),
+        "routeEnd": route_end_obj,
         "movePoint": move_obj,
         "blockedDirs": [str(d) for d in (nav_info.get("blockedDirs") or [])],
         "zone": str(nav_info.get("zone") or ""),
         "goalText": str(nav_info.get("goalText") or ""),
         "matchedGoalText": str(nav_info.get("matchedGoalText") or ""),
+        "goalCodePath": str(nav_info.get("goalCodePath") or ""),
     }
 
 
@@ -4035,6 +4057,44 @@ def extend_move(frame,analysis,point):
             break
         best=aim
     return best
+
+
+def _is_town_or_camp_zone(zone_name: str) -> bool:
+    low = (zone_name or "").strip().lower()
+    if not low:
+        return False
+    return any(k in low for k in ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout"))
+
+
+def _town_preferred_exit_vector(zone_name: str) -> Tuple[float, float]:
+    from .poe2_quest_goal_matcher import _load_zone_catalog, normalize_ko_text
+    entry = _load_zone_catalog().get(normalize_ko_text(zone_name))
+    if isinstance(entry, dict) and entry.get("nav_angle_deg") is not None:
+        rad = math.radians(float(entry["nav_angle_deg"]))
+        return math.cos(rad), math.sin(rad)
+    return 0.0, -1.0
+
+
+def detect_tab_exit_pins_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> List[Tuple[float, float, int]]:
+    if img_bgr is None or img_bgr.ndim != 3:
+        return []
+    h, w = img_bgr.shape[:2]
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    x0, x1, y0, y1 = _map_bounds(w, h)
+    orange = cv2.inRange(hsv[y0:y1, x0:x1], (6, 155, 160), (19, 255, 255))
+    n_cc, _, stats_cc, centroids = cv2.connectedComponentsWithStats(orange)
+    pins: List[Tuple[float, float, int]] = []
+    for cid in range(1, n_cc):
+        _, _, cw, ch, area = stats_cc[cid]
+        if not (10 <= int(area) <= 72 and 3 <= int(cw) <= 10 and 3 <= int(ch) <= 10):
+            continue
+        px = float(centroids[cid][0] + x0)
+        py = float(centroids[cid][1] + y0)
+        if _is_in_hud_mask(px / float(w), py / float(h)):
+            continue
+        pins.append((px, py, int(area)))
+    return pins
 
 
 def _is_quest_exit_hud_blocked(nx: float, ny: float) -> bool:
@@ -4535,7 +4595,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 cv2.circle(walls, (origin[0]-x0, origin[1]-y0), max(8, round(h * 0.015)), 0, -1)
             step = _map_step(analysis.navigation, origin, aim)
             rejection=path_rejection(center,origin,step,aim,walls,(x0,y0),zones.transit_blocked)
-            if rejection:
+            if rejection and not _is_town_or_camp_zone(str(goal.get("currentZone") or "")):
+                return {"ok":False,"error":rejection,"observedOrigin":origin}
+            if rejection in ("ORIGIN_CHANGED", "TRANSIT_BLOCKED") and _is_town_or_camp_zone(str(goal.get("currentZone") or "")):
                 return {"ok":False,"error":rejection,"observedOrigin":origin}
         tools = load_tools_state()
         if not check_all_modules_ready(tools)[0]:
@@ -4768,6 +4830,9 @@ class ReflexVision:
         self.latched_local_ts: float = 0.0
         self.latched_atlas_pos: Optional[Tuple[float, float]] = None
         self.latched_atlas_ts: float = 0.0
+        self.town_exit_vec: Optional[Tuple[float, float]] = None
+        self.town_exit_pin: Optional[Tuple[int, int]] = None
+        self.town_exit_ts: float = 0.0
         self.last_boss_seen_vec = None
         self.last_boss_seen_ts = -math.inf
         self.mark_tracker.clear()
@@ -4993,7 +5058,7 @@ class ReflexVision:
     def explore_point(self, analysis, now):
         nav = analysis.navigation
         point = nav["moveImg"]
-        if nav["goalKind"] in ("label", "gold") or analysis.patterns:
+        if nav["goalKind"] in ("label", "gold", "town_exit_pin") or analysis.patterns:
             return point
         route=nav.get("atlasPath")
         if nav.get("destinationActive") and not route:
@@ -5104,7 +5169,8 @@ class ReflexVision:
                             if ahead:
                                 break
                     if ahead:
-                        nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
+                        keep_goal = nav.get("goalImg") if nav.get("destinationActive") and nav.get("goalImg") is not None else route[-1]
+                        nav.update(pathImg=route, routeEndImg=route[-1], goalImg=keep_goal, directRoute=True)
                         return ahead[-1]
                 if nav.get("temporaryBarrier"):
                     nav["routeBlocked"]=True
@@ -5129,7 +5195,8 @@ class ReflexVision:
                         )
                     )
                     if on_corridor:
-                        nav.update(pathImg=route,goalImg=route[-1])
+                        keep_goal = nav.get("goalImg") if nav.get("destinationActive") and nav.get("goalImg") is not None else route[-1]
+                        nav.update(pathImg=route, routeEndImg=route[-1], goalImg=keep_goal)
                         return step
                 if nav.get("destinationActive"):
                     if self.stuck_count >= 4 and nav.get("revisiting"):
@@ -5141,7 +5208,8 @@ class ReflexVision:
                         self.atlas.replan()
                         self.atlas_next = 0.
                     else:
-                        nav.update(pathImg=route,goalImg=route[-1])
+                        keep_goal = nav.get("goalImg") if nav.get("goalImg") is not None else route[-1]
+                        nav.update(pathImg=route, routeEndImg=route[-1], goalImg=keep_goal)
                         nav["routeBlocked"]=True
                         if now>=self.next_block and not analysis.hazards and not analysis.boxes:
                             if self.atlas.position is not None:
@@ -5172,7 +5240,9 @@ class ReflexVision:
         h = analysis.hsv.shape[0]
         target = nav.get("frontierImg")
         if target:
-            nav["goalImg"] = target
+            if not nav.get("destinationActive"):
+                nav["goalImg"] = target
+                nav["goalCodePath"] = "explore_point:local_frontier"
             guide=target
             if nav.get("mapScale"):
                 route=frontier_route(nav)
@@ -5216,10 +5286,22 @@ class ReflexVision:
         if bypassed and (point is None or self.blocked_until.get(_nearest_explore_dir_idx(point[0]-cx, point[1]-cy), 0) > now or not safe_move_point(analysis, point)):
             step_b = self.detour(analysis, now)
             if step_b and nav.get("destinationActive"):
-                nav.update(pathImg=[nav["originImg"], _map_step(nav, (cx, cy), step_b)], goalImg=None)
+                seg_end = _map_step(nav, (cx, cy), step_b)
+                has_real_dest = bool(self.atlas.goal is not None or nav.get("worldGoal") is not None)
+                nav.update(
+                    pathImg=[nav["originImg"], seg_end],
+                    routeEndImg=seg_end,
+                    goalImg=nav.get("goalImg") if has_real_dest else None,
+                )
             return step_b
         if bypassed and point is not None and nav.get("destinationActive"):
-            nav.update(pathImg=[nav["originImg"], _map_step(nav, (cx, cy), point)], goalImg=None)
+            seg_end = _map_step(nav, (cx, cy), point)
+            has_real_dest = bool(self.atlas.goal is not None or nav.get("worldGoal") is not None)
+            nav.update(
+                pathImg=[nav["originImg"], seg_end],
+                routeEndImg=seg_end,
+                goalImg=nav.get("goalImg") if has_real_dest else None,
+            )
         if point is None:
             return None
         distance = math.dist((cx, cy), point)
@@ -5349,7 +5431,7 @@ class ReflexVision:
         )
         nav = result[4]
         if paused:
-            nav.update(atlasView=None,frontierImg=None,moveImg=None)
+            nav.update(atlasView=None,frontierImg=None,moveImg=None,pathImg=[],goalImg=None,alignmentStatus="paused",goalCodePath="navigate:paused")
             return nav
         open_ui_panels=set()
         if w>=320 and h>=240:
@@ -5359,7 +5441,122 @@ class ReflexVision:
             except Exception:
                 open_ui_panels=set()
         if open_ui_panels:
-            nav.update(atlasView=self.atlas_view,frontierImg=None,moveImg=None)
+            rx0_u, ry0_u, rx1_u, ry1_u = nav["renderInfo"].get("roiRect", (x0, y0, x1, y1))
+            ox_u, oy_u = nav["originImg"][0] - x0, nav["originImg"][1] - y0
+            if self.atlas.goal is not None and (self.atlas.position is not None or self.latched_atlas_pos is not None):
+                ref_pos = self.atlas.position if self.atlas.position is not None else self.latched_atlas_pos
+                ux_p = int(round(self.atlas.goal[0] - ref_pos[0] + ox_u + x0))
+                uy_p = int(round(self.atlas.goal[1] - ref_pos[1] + oy_u + y0))
+                cx_p = max(rx0_u, min(rx1_u - 1, ux_p))
+                cy_p = max(ry0_u, min(ry1_u - 1, uy_p))
+                nav.update(
+                    atlasView=self.atlas_view, frontierImg=None, moveImg=None, pathImg=[],
+                    goalImg=(cx_p, cy_p), goalProjectedImg=(ux_p, uy_p),
+                    goalClamped=((cx_p, cy_p) != (ux_p, uy_p)),
+                    worldGoal=self.atlas.goal, destinationId=self.atlas.destination_id,
+                    destinationActive=True, alignmentStatus="ui_open_hold", goalCodePath="navigate:ui_open_hold",
+                )
+            else:
+                nav.update(atlasView=self.atlas_view,frontierImg=None,moveImg=None,pathImg=[],goalImg=None,alignmentStatus="ui_open",goalCodePath="navigate:ui_open")
+            return nav
+        zone_str = str(goal.get("currentZone") or nav.get("zone") or "")
+        if _is_town_or_camp_zone(zone_str):
+            if self.atlas_zone != nav["zone"] or goal.get("zoneChanged"):
+                self.atlas_zone = nav["zone"]
+                self.atlas_pages.clear()
+                self.unmatched_since = None
+                self.atlas = TabAtlas()
+                self.atlas_view = None
+                self.town_exit_vec = None
+                self.town_exit_pin = None
+                self.reset_steering()
+            info = nav["renderInfo"]
+            info["wallMaskRoi"] = np.zeros_like(walls)
+            if info.get("wallGrid") is not None:
+                info["wallGrid"] = np.zeros_like(info["wallGrid"])
+            if info.get("movementGrid") is not None:
+                info["movementGrid"] = np.zeros_like(info["movementGrid"])
+            if any(h_kw in zone_str.lower() for h_kw in ("은신처", "hideout")):
+                nav.update(
+                    atlasView=None, frontierImg=None, fogTargets=[], moveImg=None,
+                    pathImg=[], goalImg=None, destinationActive=False,
+                    alignmentStatus="town_idle", goalCodePath="navigate:hideout_idle",
+                )
+                return nav
+            cx_t, cy_t = nav["originImg"]
+            pref_ux, pref_uy = _town_preferred_exit_vector(zone_str)
+            pins = detect_tab_exit_pins_bgr(img, hsv)
+            chosen_pin: Optional[Tuple[int, int]] = None
+            chosen_vec: Optional[Tuple[float, float]] = None
+            if pins:
+                scored_pins = []
+                for px_p, py_p, _area in pins:
+                    dx_p, dy_p = px_p - cx_t, py_p - cy_t
+                    dist_p = math.hypot(dx_p, dy_p)
+                    if dist_p < 4.0:
+                        continue
+                    ux_p, uy_p = dx_p / dist_p, dy_p / dist_p
+                    align_pref = ux_p * pref_ux + uy_p * pref_uy
+                    stick_bonus = 0.35 * (ux_p * self.town_exit_vec[0] + uy_p * self.town_exit_vec[1]) if self.town_exit_vec is not None else 0.0
+                    scored_pins.append((align_pref + stick_bonus, (int(round(px_p)), int(round(py_p))), (ux_p, uy_p)))
+                if scored_pins:
+                    scored_pins.sort(key=lambda item: item[0], reverse=True)
+                    best_score, best_pin, best_vec = scored_pins[0]
+                    if len(scored_pins) == 1 or best_score >= -0.35:
+                        chosen_pin = best_pin
+                        chosen_vec = best_vec
+            if chosen_vec is not None:
+                self.town_exit_vec = chosen_vec
+                self.town_exit_pin = chosen_pin
+                self.town_exit_ts = float(now)
+            elif self.town_exit_vec is not None and (now - self.town_exit_ts) <= 8.0:
+                chosen_vec = self.town_exit_vec
+                sh_dx, sh_dy = self.tab_history.shift or (0, 0)
+                if self.town_exit_pin is not None:
+                    self.town_exit_pin = (int(round(self.town_exit_pin[0] + sh_dx)), int(round(self.town_exit_pin[1] + sh_dy)))
+                chosen_pin = self.town_exit_pin
+            else:
+                chosen_vec = (pref_ux, pref_uy)
+                chosen_pin = (int(round(cx_t + pref_ux * (h * 0.28))), int(round(cy_t + pref_uy * (h * 0.28))))
+            zones_cur = zones_job.result()
+            move_cand = None
+            for r_step in (h * 0.30, h * 0.25, h * 0.20, h * 0.15):
+                for turn_deg in (0.0, -18.0, 18.0, -35.0, 35.0):
+                    ang = math.atan2(chosen_vec[1], chosen_vec[0]) + math.radians(turn_deg)
+                    tx = int(round(cx_t + math.cos(ang) * r_step))
+                    ty = int(round(cy_t + math.sin(ang) * r_step))
+                    if not (w * 0.06 <= tx < w * 0.94 and h * 0.13 < ty < h * 0.77):
+                        continue
+                    if _is_in_hud_mask(tx / float(w), ty / float(h)):
+                        continue
+                    if zones_cur.forbidden[ty, tx] or not _clear_segment((cx_t, cy_t), (tx, ty), zones_cur.transit_blocked):
+                        continue
+                    if ground_label_at(img, (tx, ty)):
+                        continue
+                    move_cand = (tx, ty)
+                    break
+                if move_cand is not None:
+                    break
+            goal_px = chosen_pin if chosen_pin is not None else move_cand
+            rx0_t, ry0_t, rx1_t, ry1_t = info.get("roiRect", (x0, y0, x1, y1))
+            clamped_goal = (max(rx0_t, min(rx1_t - 1, goal_px[0])), max(ry0_t, min(ry1_t - 1, goal_px[1]))) if goal_px is not None else None
+            nav.update(
+                atlasView=None,
+                frontierImg=None,
+                fogTargets=[],
+                mapScale=0.125,
+                goalKind="town_exit_pin",
+                destinationId="town_exit_1",
+                destinationActive=bool(clamped_goal is not None),
+                alignmentStatus="town_pin",
+                goalProjectedImg=goal_px,
+                goalImg=clamped_goal,
+                goalClamped=bool(goal_px is not None and clamped_goal != goal_px),
+                goalCodePath="navigate:town_exit_pin",
+                moveImg=move_cand,
+                pathImg=[nav["originImg"], move_cand] if move_cand is not None else ([nav["originImg"], clamped_goal] if clamped_goal is not None else []),
+                routeEndImg=move_cand or clamped_goal,
+            )
             return nav
         if self.atlas_zone!=nav["zone"] or (goal.get("zoneChanged") and not returning and not self.atlas.relocating):
             self.atlas_zone=nav["zone"]
@@ -5432,7 +5629,25 @@ class ReflexVision:
             refresh_preview=now>=self.atlas_next
             if refresh_preview or atlas.route_outdated() or (atlas.goal is not None and not atlas.path):
                 self.map_mode="local"
-                atlas.plan(now,_trace_grid_path,self.map_mode,nav["zone"],goal.get("goalText",""))
+                stage_token = (
+                    goal.get("questStageId")
+                    or goal.get("confirmedStageId")
+                    or goal.get("stageId")
+                    or (goal.get("goalProfile") or {}).get("stageId")
+                )
+                obs_seq = (
+                    goal.get("obsSeq")
+                    if goal.get("obsSeq") is not None
+                    else (
+                        goal.get("ocrObservationSeq")
+                        if goal.get("ocrObservationSeq") is not None
+                        else goal.get("ocrSeq", goal.get("observationSeq"))
+                    )
+                )
+                atlas.plan(
+                    now, _trace_grid_path, self.map_mode, nav["zone"], goal.get("goalText", ""),
+                    objective_seq=obs_seq, stage_id=stage_token,
+                )
             if refresh_preview:
                 self.atlas_next=now+.8
                 self.atlas_view=atlas.preview()
@@ -5441,19 +5656,30 @@ class ReflexVision:
             self.latched_atlas_pos=(float(x),float(y))
             self.latched_atlas_ts=float(now)
             nav["atlasPosition"]=(x,y)
+            nav["alignmentStatus"]="aligned"
+            nav["destinationId"]=atlas.destination_id
+            nav["worldGoal"]=atlas.goal
             nav["destinationActive"]=bool(atlas.goal and atlas.aligned and atlas.frames>=2)
             nav["temporaryBarrier"]=atlas.temporary_barrier
             nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
             rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
             if atlas.goal is not None and atlas.frames>=2:
-                gx_proj = max(rx0, min(rx1 - 1, int(round(atlas.goal[0] - x + ox + x0))))
-                gy_proj = max(ry0, min(ry1 - 1, int(round(atlas.goal[1] - y + oy + y0))))
+                raw_gx = int(round(atlas.goal[0] - x + ox + x0))
+                raw_gy = int(round(atlas.goal[1] - y + oy + y0))
+                gx_proj = max(rx0, min(rx1 - 1, raw_gx))
+                gy_proj = max(ry0, min(ry1 - 1, raw_gy))
                 steady_goal_img = (gx_proj, gy_proj)
+                nav["goalProjectedImg"] = (raw_gx, raw_gy)
+                nav["goalClamped"] = (steady_goal_img != (raw_gx, raw_gy))
+                nav["goalCodePath"] = "apply_nav_atlas:aligned_projection"
             else:
                 steady_goal_img = None
+                nav["goalProjectedImg"] = None
+                nav["goalClamped"] = False
             if atlas.path and atlas.frames>=2:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
+                nav["routeEndImg"]=nav["atlasPath"][-1]
                 if nav.get("destinationActive"):
                     nav["pathImg"]=nav["atlasPath"]
                     nav["goalImg"]=steady_goal_img or nav["atlasPath"][-1]
@@ -5463,6 +5689,7 @@ class ReflexVision:
             elif nav.get("destinationActive") and steady_goal_img is not None:
                 nav["goalImg"] = steady_goal_img
                 nav["pathImg"] = [nav["originImg"], nav["goalImg"]]
+                nav["routeEndImg"] = nav["goalImg"]
                 self.latched_local_offset=(float(atlas.goal[0]-x),float(atlas.goal[1]-y))
                 self.latched_local_ts=float(now)
             if atlas.aligned and info.get("wallMaskRoi") is not None:
@@ -5488,26 +5715,39 @@ class ReflexVision:
                             if info.get("movementGrid") is not None:
                                 info["movementGrid"] = info["movementGrid"] | baked_grid
         else:
-            # Atlas alignment dropped momentarily (1-4s) or local corridor fallback active:
-            # hold dead-reckoned world goal offset so GOAL marker & heading do not jump every 0.5s!
+            self.atlas.pending = None
             rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
             sh_dx, sh_dy = self.tab_history.shift or (0, 0)
-            if self.atlas.goal is not None and self.latched_atlas_pos is not None and (now - self.latched_atlas_ts) <= 3.5:
-                est_x = self.latched_atlas_pos[0] - sh_dx
-                est_y = self.latched_atlas_pos[1] - sh_dy
-                self.latched_atlas_pos = (est_x, est_y)
-                gx_p = max(rx0, min(rx1 - 1, int(round(self.atlas.goal[0] - est_x + ox + x0))))
-                gy_p = max(ry0, min(ry1 - 1, int(round(self.atlas.goal[1] - est_y + oy + y0))))
+            if self.atlas.goal is not None and (self.latched_atlas_pos is not None or self.atlas.position is not None):
+                base_pos = self.latched_atlas_pos if self.latched_atlas_pos is not None else (float(self.atlas.position[0]), float(self.atlas.position[1]))
+                within_short_hold = (self.latched_atlas_ts > 0 and (now - self.latched_atlas_ts) <= 3.5)
+                est_x = base_pos[0] - (sh_dx if within_short_hold else 0.0)
+                est_y = base_pos[1] - (sh_dy if within_short_hold else 0.0)
+                if within_short_hold:
+                    self.latched_atlas_pos = (est_x, est_y)
+                raw_gx = int(round(self.atlas.goal[0] - est_x + ox + x0))
+                raw_gy = int(round(self.atlas.goal[1] - est_y + oy + y0))
+                gx_p = max(rx0, min(rx1 - 1, raw_gx))
+                gy_p = max(ry0, min(ry1 - 1, raw_gy))
                 nav["atlasPosition"] = (int(round(est_x)), int(round(est_y)))
                 nav["destinationActive"] = True
+                nav["destinationId"] = self.atlas.destination_id
+                nav["worldGoal"] = self.atlas.goal
+                nav["alignmentStatus"] = "lost_hold" if within_short_hold else "relocalizing"
+                nav["goalProjectedImg"] = (raw_gx, raw_gy)
+                nav["goalClamped"] = ((gx_p, gy_p) != (raw_gx, raw_gy))
                 nav["goalImg"] = (gx_p, gy_p)
-                if self.atlas.last_valid_path:
+                nav["goalCodePath"] = "apply_nav_atlas:alignment_loss_hold"
+                if within_short_hold and self.atlas.last_valid_path:
                     est_route = [(int(round(cx_p - est_x + ox + x0)), int(round(cy_p - est_y + oy + y0))) for cx_p, cy_p in self.atlas.last_valid_path]
                     nav["atlasPath"] = [nav["originImg"]] + est_route
                     nav["pathImg"] = nav["atlasPath"]
+                    nav["routeEndImg"] = nav["atlasPath"][-1]
                 else:
                     nav["pathImg"] = [nav["originImg"], nav["goalImg"]]
+                    nav["routeEndImg"] = nav["goalImg"]
             elif nav.get("goalKind") not in ("label", "gold") and "originImg" in nav:
+                nav["alignmentStatus"] = "local"
                 cur_g = nav.get("goalImg")
                 orig_x, orig_y = nav["originImg"]
                 if self.latched_local_offset is not None and (now - self.latched_local_ts) <= 4.0 and self.stuck_count < 3:
@@ -5515,15 +5755,26 @@ class ReflexVision:
                     ly_off = self.latched_local_offset[1] + sh_dy
                     if math.hypot(lx_off, ly_off) >= 24.0:
                         self.latched_local_offset = (lx_off, ly_off)
-                        gx_l = max(rx0, min(rx1 - 1, int(round(orig_x + lx_off))))
-                        gy_l = max(ry0, min(ry1 - 1, int(round(orig_y + ly_off))))
+                        raw_lx = int(round(orig_x + lx_off))
+                        raw_ly = int(round(orig_y + ly_off))
+                        gx_l = max(rx0, min(rx1 - 1, raw_lx))
+                        gy_l = max(ry0, min(ry1 - 1, raw_ly))
+                        nav["goalProjectedImg"] = (raw_lx, raw_ly)
+                        nav["goalClamped"] = ((gx_l, gy_l) != (raw_lx, raw_ly))
                         nav["goalImg"] = (gx_l, gy_l)
+                        nav["goalCodePath"] = "apply_nav_atlas:local_offset_latch"
                     elif cur_g is not None:
                         self.latched_local_offset = (float(cur_g[0] - orig_x), float(cur_g[1] - orig_y))
                         self.latched_local_ts = float(now)
+                        nav["goalProjectedImg"] = cur_g
+                        nav["goalClamped"] = False
+                        nav["goalCodePath"] = "apply_nav_atlas:local_bfs"
                 elif cur_g is not None:
                     self.latched_local_offset = (float(cur_g[0] - orig_x), float(cur_g[1] - orig_y))
                     self.latched_local_ts = float(now)
+                    nav["goalProjectedImg"] = cur_g
+                    nav["goalClamped"] = False
+                    nav["goalCodePath"] = "apply_nav_atlas:local_bfs"
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
 
     def observe_boss_target(
@@ -5716,22 +5967,24 @@ class ReflexVision:
         motion_job = None
         micro_motions: Optional[List[Dict[str, Any]]] = [] if boss_active else None
         motion_max_shift = 88.0 if boss_active else 84.0
-        if allow_motion and self.previous is not None and shift < motion_max_shift:
+        in_town_zone = _is_town_or_camp_zone(str(goal.get("currentZone") or ""))
+        eff_allow_motion = bool(allow_motion and not in_town_zone)
+        if eff_allow_motion and self.previous is not None and shift < motion_max_shift:
             motion_job = self.pool.submit(
                 detect_moving_monsters_with_boxes_bgr,
                 self.previous, img, ignore, shift, boss_active, motion_max_shift, micro_motions, self.multi_motion,
             )
-        elif not allow_motion or shift >= motion_max_shift:
+        elif not eff_allow_motion or shift >= motion_max_shift:
             self.multi_motion.reset()
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
-        hp, detections = detect_monsters_with_boxes_bgr(img, ignore, hsv=hsv)
+        hp, detections = ([], []) if in_town_zone else detect_monsters_with_boxes_bgr(img, ignore, hsv=hsv)
         if motion_job is not None:
             for m in motion_job.result()[1]:
                 if not any(abs(m["aimX"]-x) < w*0.045 and abs(m["aimY"]-y) < h*0.12 for x, y, _, _ in hp):
                     detections.append(m)
-        elif not allow_motion:
+        elif not eff_allow_motion:
             self.tracker.clear_motion_tracks()
         effects = effects_job.result()
         raw_hazards = hazard_job.result()
@@ -5790,10 +6043,11 @@ class ReflexVision:
             self.atlas.pending = None
         if self.navigation_paused:
             return FrameAnalysis(boxes,hazards,effects,zones,nav,boss,patterns,danger,hsv)
-        if self.tab_history.shift:
-            self.shift_frontiers(*self.tab_history.shift)
-        nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
-                                                  fighting=bool(boxes or danger))
+        if not in_town_zone:
+            if self.tab_history.shift:
+                self.shift_frontiers(*self.tab_history.shift)
+            nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
+                                                      fighting=bool(boxes or danger))
         return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv)
 
 
@@ -6314,14 +6568,19 @@ def main(*, manual_navigation=False) -> None:
             now = time.time()
             goal = quest.step(img, now=now)
             zone = goal.get("currentZone", "")
-            if stream.get("goldFarming") and stream.get("farmingFallback") and stream.get("fallbackZone")==zone and stream.get("originZone")!=zone:
+            is_farming_override = bool(stream.get("goldFarming") and stream.get("farmingFallback") and stream.get("fallbackZone")==zone and stream.get("originZone")!=zone)
+            if hasattr(quest, "set_farming_mode"):
+                quest.set_farming_mode(is_farming_override, "골드 마련 · 미탐험 통로")
+                if is_farming_override:
+                    goal = dict(goal, goalPoints=[], goalProfile={}, goalText="골드 마련 · 미탐험 통로", stageId="farming:골드마련미탐험통로")
+            elif is_farming_override:
                 goal=dict(goal,goalPoints=[],goalProfile={},goalText="골드 마련 · 미탐험 통로")
             goal_text = goal.get("goalText", "")
             if vision.atlas.relocating and instance_key(getattr(quest,"log_path",None))!=vision.atlas.retry_key:
                 log_event("audit","boss_return_discarded",reason="instance_changed")
                 vision.atlas=TabAtlas()
                 vision.atlas_pages.clear()
-            if goal.get("zoneChanged") or stats.get("currentZone") != zone:
+            if goal.get("zoneChanged") or goal.get("instanceChanged") or stats.get("currentZone") != zone:
                 volley.release("zone_changed")
                 release_move_hold("zone_changed")
                 last_click_img_pt = None
@@ -6467,7 +6726,11 @@ def main(*, manual_navigation=False) -> None:
                     destination=quest_exit(img,perception.hsv,goal)
                     if destination and safe_move_point(perception,destination[:2],allow_exit_hud=True):
                         candidate=destination[:2]
-                        nav.update(questExit=destination,goalKind="label",matchedGoalText=destination[2])
+                        nav.update(
+                            questExit=destination, goalKind="label", matchedGoalText=destination[2],
+                            goalImg=candidate, goalProjectedImg=candidate, goalClamped=False,
+                            goalCodePath="main:quest_exit_label",
+                        )
                     else:
                         candidate = vision.explore_point(perception, now)
                     if candidate != nav["moveImg"]:
@@ -6645,7 +6908,8 @@ def main(*, manual_navigation=False) -> None:
             vision.atlas.observe_execution(now,active_route,action=="move")
             stats["questAudit"]=audit.progress(zone,goal_text,now,nav.get("atlasPosition"),
                                                "PAUSED" if vision.navigation_paused else mode,
-                                               exploring and not action and not boxes and not danger)
+                                               exploring and not action and not boxes and not danger,
+                                               stage_id=goal.get("stageId"))
             stats["bossReturn"]=dict(active=vision.atlas.retrying,relocating=vision.atlas.relocating,
                                      goal=vision.atlas.goal if vision.atlas.retrying else None)
             if audit.replan_due(now):
@@ -6818,13 +7082,18 @@ def main(*, manual_navigation=False) -> None:
                       target=box.get("trackId") if box else None, surrounding=len(group),
                       dodgeReady=dodge_ready,dodgeKey=skills.dodge_key,dodgeMode=skills.dodge_mode, threat=danger.kind if danger else "hp_drop" if dodge_point else None,
                       escapePoint=exit_point, escapeBlocked=bool(group and not danger and not exit_point),
-                      goal=nav.get("goalImg"), frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
+                      goal=nav.get("goalImg"), goalProjected=nav.get("goalProjectedImg"),
+                      goalClamped=bool(nav.get("goalClamped")), goalCodePath=nav.get("goalCodePath"),
+                      routeEnd=nav.get("routeEndImg"), alignmentStatus=nav.get("alignmentStatus"),
+                      frontier=nav.get("frontierImg"), stuck=vision.stuck_count,
                       visitHeading=nav.get("visitHeading"),mapShift=vision.tab_history.shift,
                       goalKind=nav["goalKind"],exitLabel=nav.get("matchedGoalText"),bossReturn=vision.atlas.retrying,
                       expectedOrigin=nav["originImg"],observedOrigin=reply.get("observedOrigin"),
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
                       revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,
-                      destination=vision.atlas.goal,routeRemaining=len(vision.atlas.path)*4 if vision.atlas.path else None,
+                      destination=vision.atlas.goal,destinationId=vision.atlas.destination_id,
+                      routeTerminal=vision.atlas.route_terminal,
+                      routeRemaining=len(vision.atlas.path)*4 if vision.atlas.path else None,
                       moveHeld=move_held, moveHoldAction=reply.get("moveHoldAction"),
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)

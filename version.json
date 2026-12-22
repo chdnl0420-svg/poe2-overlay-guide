@@ -1,4 +1,4 @@
 {
-  "version": "1.1.170",
-  "release_notes": "① 키보드 엣지 감지 + IME/특수키 제외 + status 단일 스냅샷으로 userInputSeq 무한 폭주(초당 150회 3분 대기 루프) 근본 해결, ② 수동 가방 정리 경로(live.local_storage)의 거점(Waypoint) 자동 복귀 6개 액션 허용, ③ 사용자 입력 1.5초 유예 및 즉시 재개 시 auto_move 복원 보강 핫픽스입니다."
+  "version": "1.1.171",
+  "release_notes": "① 확정 퀘스트 단계(stageId)·최종 목적지(TabAtlas destinationId)·경로 끝(routeTerminal)·화면 GOAL 투영의 4단 책임 분리로 0.5초마다 목적지가 바뀌던 현상 근본 해결, ② 동일 OCR 흔들림 흡수 및 실제 단계 전환 단일 반영, ③ 벽 인접 경로 종단 보정·캔버스 확장 시 물리 목적지 보존 및 우회/일시정지/UI 열림 시 GOAL 덮어쓰기 차단, ④ 마을 비전투 주황 출구 핀 직행 라우팅 및 밀림 유적 진출 지원 업데이트입니다."
 }

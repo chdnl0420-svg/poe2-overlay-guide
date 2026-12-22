@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+from difflib import SequenceMatcher
 from functools import lru_cache
 import json
 import math
@@ -51,8 +52,28 @@ _ZONE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 
 _NON_ZONE_SCENE_RE = re.compile(r"^(?:\(null\)|\d+장|act\s*\d+|world|login|character|title)$", re.IGNORECASE)
 
+_SEED_PATTERN = re.compile(r'Generating\s+level\s+\d+\s+area\s+"([^"]+)"\s+with\s+seed\s+(\d+)', re.IGNORECASE)
+
 _MOVE_OBJECTIVE_RE = re.compile(
-    r"([가-힣A-Za-z0-9\s]{2,20}?)(?:으로|로|에)\s*(?:이동|진입|가기|들어가기|이동하기)"
+    r"([가-힣A-Za-z0-9\s]{2,20}?)(?:으로|로|에)\s*(?:이동|진입|가기|들어가기|들어가서|입장|이동하기)"
+)
+
+_KNOWN_QUEST_TITLES_NORM: Tuple[str, ...] = (
+    "바알의유산",
+    "수수께끼의그늘",
+    "고대인의유산",
+    "관례의대가",
+    "타락의흔적",
+    "사막의피",
+    "영원한제국",
+)
+
+_ACTION_VERB_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("deliver", ("반납하기", "반납", "전달하기", "전달", "건네기", "돌려주기", "보고하기", "대화하기", "대화")),
+    ("kill", ("처치하기", "처치", "쓰러뜨리기", "쓰러뜨리", "물리치기", "물리치")),
+    ("collect", ("회수하기", "회수", "수집하기", "수집", "모으기", "얻기")),
+    ("find", ("들어가기", "들어가서", "진입하기", "진입", "이동하기", "이동", "찾아가기", "찾기", "가기", "건너기")),
+    ("interact", ("해방하기", "해방", "활성화", "사용하기", "열기")),
 )
 
 
@@ -98,14 +119,22 @@ def parse_zone_entry_line(line: str) -> Optional[str]:
     return None
 
 
-def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536, *, since_byte: int = 0) -> Optional[str]:
-    """로그 파일 끝부분(tail_bytes)을 역순 탐색해 가장 최근 진입한 구역 이름을 반환합니다."""
+def read_latest_instance_state(
+    log_path: Optional[Path],
+    tail_bytes: int = 65536,
+    *,
+    since_byte: int = 0,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """클라이언트 로그 끝부분에서 (최신 구역 이름, 지역 코드, 인스턴스 시드)를 역순 추출합니다."""
     if log_path is None:
-        return None
+        return None, None, None
+    zone_found: Optional[str] = None
+    area_found: Optional[str] = None
+    seed_found: Optional[str] = None
     try:
         p = Path(log_path)
         if not p.exists():
-            return None
+            return None, None, None
         with p.open("rb") as fp:
             pos = fp.seek(0, os.SEEK_END)
             carry = b""
@@ -115,16 +144,160 @@ def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536,
                 fp.seek(pos)
                 lines = (fp.read(size) + carry).split(b"\n")
                 carry = lines.pop(0) if pos else b""
-                for line in reversed(lines):
-                    if b"]" in line:
-                        zone = parse_zone_entry_line(line.decode("utf-8", errors="replace"))
-                        if zone:
-                            return zone
+                for raw in reversed(lines):
+                    if b"]" not in raw:
+                        continue
+                    text = raw.decode("utf-8", errors="replace")
+                    if zone_found is None:
+                        z = parse_zone_entry_line(text)
+                        if z:
+                            zone_found = z
+                    if seed_found is None:
+                        m = _SEED_PATTERN.search(text)
+                        if m:
+                            area_found = m.group(1).strip()
+                            seed_found = m.group(2).strip()
+                    if zone_found is not None and seed_found is not None:
+                        return zone_found, area_found, seed_found
                 if pos + len(carry) <= since_byte:
                     break
     except Exception:
-        return None
-    return None
+        return zone_found, area_found, seed_found
+    return zone_found, area_found, seed_found
+
+
+def read_latest_zone_from_log(log_path: Optional[Path], tail_bytes: int = 65536, *, since_byte: int = 0) -> Optional[str]:
+    """로그 파일 끝부분(tail_bytes)을 역순 탐색해 가장 최근 진입한 구역 이름을 반환합니다."""
+    zone, _, _ = read_latest_instance_state(log_path, tail_bytes=tail_bytes, since_byte=since_byte)
+    return zone
+
+
+@lru_cache(maxsize=1)
+def _load_zone_catalog() -> Dict[str, Dict[str, Any]]:
+    """`data/acts_zones.json`의 구역·기본 목표 메타데이터를 정규화 이름으로 색인합니다."""
+    catalog: Dict[str, Dict[str, Any]] = {}
+    acts_path = Path(__file__).resolve().parent.parent / "data" / "acts_zones.json"
+    if not acts_path.is_file():
+        return catalog
+    try:
+        data = json.loads(acts_path.read_text(encoding="utf-8-sig"))
+        for entry in data.get("zones") or []:
+            if not isinstance(entry, dict):
+                continue
+            name_ko = str(entry.get("name_ko") or "").strip()
+            if name_ko:
+                catalog[normalize_ko_text(name_ko)] = entry
+            for alias in entry.get("aliases_ko") or []:
+                alias_s = str(alias or "").strip()
+                if alias_s:
+                    catalog.setdefault(normalize_ko_text(alias_s), entry)
+    except Exception:
+        pass
+    return catalog
+
+
+def _classify_action_kind(raw: str) -> Tuple[str, str]:
+    norm = normalize_ko_text(raw)
+    if not norm:
+        return "unknown", ""
+    for kind, stems in _ACTION_VERB_PATTERNS:
+        for stem in stems:
+            idx = norm.find(stem)
+            if idx >= 0:
+                target_part = norm[:idx]
+                return kind, target_part or norm
+    return "unknown", norm
+
+
+def _is_quest_title_only_line(text: str) -> bool:
+    raw = str(text or "").strip()
+    tn = normalize_ko_text(raw)
+    if not tn:
+        return True
+    action_kind, _ = _classify_action_kind(raw)
+    if action_kind != "unknown":
+        return False
+    if re.fullmatch(r"\(?\d{1,4}\s*[/,']\s*\d{1,4}\)?", raw):
+        return True
+    ko = re.sub(r"[^가-힣]", "", raw)
+    if ko.endswith("유산") and len(ko) <= 6:
+        return True
+    for title in _KNOWN_QUEST_TITLES_NORM:
+        if title in tn or tn in title:
+            return True
+        if len(ko) >= 3 and len(ko) <= len(title) + 2 and SequenceMatcher(None, ko, title).ratio() >= 0.55:
+            return True
+    return len(tn) <= 6
+
+
+def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[str, Any]:
+    """원문 OCR 1건의 노이즈 비율·행동 동사·대상 명사를 분석해 유효 단계 후보 여부를 판정합니다."""
+    raw = str(raw_text or "").strip()
+    norm = normalize_ko_text(raw)
+    ko = re.sub(r"[^가-힣]", "", raw)
+    non_space = re.sub(r"\s+", "", raw)
+    clean_chars = re.sub(r"[^가-힣A-Za-z0-9·•:,()/'\-]", "", non_space)
+    bad_chars = len(non_space) - len(clean_chars)
+    digit_chars = len(re.findall(r"[0-9A-Za-z]", non_space))
+    noise_ratio = (bad_chars + digit_chars * 0.6) / float(max(1, len(non_space)))
+
+    action_kind, target_norm = _classify_action_kind(raw)
+    title_only = _is_quest_title_only_line(raw)
+    zone_norm = normalize_ko_text(current_zone)
+    zone_echo = bool(
+        zone_norm
+        and norm
+        and (norm == zone_norm or (len(ko) >= 3 and SequenceMatcher(None, ko, re.sub(r"[^가-힣]", "", current_zone)).ratio() >= 0.78))
+    )
+    farming_line = ("골드" in ko and ("마련" in ko or "/" in raw or bool(re.search(r"\d", raw))))
+
+    target_ko = re.sub(r"[^가-힣]", "", target_norm)
+    catalog = _load_zone_catalog()
+    catalog_target = any(
+        len(tkey) >= 3 and tkey in norm
+        for z in catalog.values()
+        for tkey in (normalize_ko_text(z.get("name_ko") or ""), normalize_ko_text(z.get("default_goal_target") or ""))
+        if tkey
+    )
+    has_action_and_target = action_kind != "unknown" and len(target_ko) >= 2
+    valid = bool(
+        raw
+        and not title_only
+        and not zone_echo
+        and not farming_line
+        and len(ko) >= 4
+        and noise_ratio <= 0.22
+        and (has_action_and_target or catalog_target)
+    )
+    stage_key = f"{action_kind}:{target_norm}" if (action_kind != "unknown" and target_norm) else norm
+    return {
+        "raw": raw,
+        "norm": norm,
+        "ko": ko,
+        "noise_ratio": noise_ratio,
+        "action_kind": action_kind,
+        "target_norm": target_norm,
+        "stage_key": stage_key,
+        "display_goal": raw,
+        "is_valid": valid,
+    }
+
+
+def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """서로 다른 행동 동사('처치' vs '반납' 등)를 문자열 유사도로 합치지 않도록 단계 동일성을 판정합니다."""
+    ak, bk = a.get("action_kind", "unknown"), b.get("action_kind", "unknown")
+    if ak != "unknown" and bk != "unknown" and ak != bk:
+        return False
+    if a.get("stage_key") and a.get("stage_key") == b.get("stage_key"):
+        return True
+    at, bt = a.get("target_norm", ""), b.get("target_norm", "")
+    if not at or not bt:
+        return False
+    if at == bt:
+        return True
+    if ak == bk and len(at) >= 4 and len(bt) >= 4:
+        return SequenceMatcher(None, at, bt).ratio() >= 0.78
+    return False
 
 
 def build_goal_profile(
@@ -136,7 +309,6 @@ def build_goal_profile(
     zone = str(current_zone or "").strip()
     obj = str(quest_objective or "").strip()
     zone_norm = normalize_ko_text(zone)
-    obj_norm = normalize_ko_text(obj)
 
     goal_keywords: List[str] = []
     avoid_keywords: List[str] = list(ALWAYS_AVOID_KEYWORDS)
@@ -145,11 +317,16 @@ def build_goal_profile(
     if zone_norm=="모래에휩쓸린습지":
         goal_keywords=["지구라트 야영지","지구라트"]
         goal_summary="지구라트 찾기"
-    elif "정글유적" in zone_norm:
-        goal_keywords=["독액 지하실","침수된 도시","성가신 들개"]
-        goal_summary="독액 지하실 · 침수된 도시"
+    elif zone_norm=="지구라트야영지":
+        goal_keywords=["밀림 유적","정글 유적","독액 지하실"]
+        avoid_keywords.append("모래에 휩쓸린 습지")
+        goal_summary="밀림 유적"
+    elif "밀림유적" in zone_norm or "정글유적" in zone_norm:
+        goal_keywords=["독액 지하실","마틀란 수로","침수된 도시","성가신 들개"]
+        avoid_keywords.append("지구라트 야영지")
+        goal_summary="독액 지하실 · 마틀란 수로"
     elif "독액지하실" in zone_norm:
-        goal_keywords=["독액","정글 유적"]
+        goal_keywords=["독액","밀림 유적","정글 유적"]
         goal_summary="독액 지하실 보상"
     elif "아자크습지대" in zone_norm:
         goal_keywords=["이그나그둑","습지 마녀","침수된 도시"]
@@ -170,26 +347,39 @@ def build_goal_profile(
         avoid_keywords.extend(["통곡의 길"])
         goal_summary = "데샤르의 첨탑"
 
+    if not goal_summary and zone_norm:
+        entry = _load_zone_catalog().get(zone_norm)
+        if entry:
+            nxt = str(entry.get("next_zone_ko") or "").strip()
+            dft = str(entry.get("default_goal_target") or "").strip()
+            if nxt and nxt not in goal_keywords:
+                goal_keywords.append(nxt)
+            if dft and dft not in goal_keywords:
+                goal_keywords.append(dft)
+            goal_summary = dft or nxt
+
     if obj:
-        m = _MOVE_OBJECTIVE_RE.search(obj)
-        if m:
-            target_place = m.group(1).strip()
-            t_norm = normalize_ko_text(target_place)
-            if t_norm and t_norm not in zone_norm:
-                if target_place not in goal_keywords:
-                    goal_keywords.insert(0, target_place)
-                if not goal_summary:
-                    goal_summary = target_place
-        tokens = [
-            tok for tok in re.split(r"[\s·•:]+", obj)
-            if len(normalize_ko_text(tok)) >= 2
-            and normalize_ko_text(tok) not in ("이동하기", "쓰러뜨리기", "처치하기", "찾기", "열기", "대화하기", "가기")
-        ]
-        for tok in tokens[:4] if not goal_keywords else ():
-            if normalize_ko_text(tok) not in zone_norm and tok not in goal_keywords:
-                goal_keywords.append(tok)
-        if not goal_summary and tokens:
-            goal_summary = " ".join(tokens[:2])
+        obs = _extract_quest_observation(obj, zone)
+        if obs["is_valid"]:
+            m = _MOVE_OBJECTIVE_RE.search(obj)
+            if m:
+                target_place = m.group(1).strip()
+                t_norm = normalize_ko_text(target_place)
+                if t_norm and t_norm not in zone_norm:
+                    if target_place not in goal_keywords:
+                        goal_keywords.insert(0, target_place)
+                    if not goal_summary:
+                        goal_summary = target_place
+            tokens = [
+                tok for tok in re.split(r"[\s·•:]+", obj)
+                if len(normalize_ko_text(tok)) >= 2
+                and normalize_ko_text(tok) not in ("이동하기", "쓰러뜨리기", "처치하기", "찾기", "열기", "대화하기", "가기", "회수하기", "반납하기", "들어가기")
+            ]
+            for tok in tokens[:4] if not goal_keywords else ():
+                if normalize_ko_text(tok) not in zone_norm and tok not in goal_keywords:
+                    goal_keywords.append(tok)
+            if not goal_summary and tokens:
+                goal_summary = " ".join(tokens[:2])
 
     if visited_zones:
         for vz in visited_zones:
@@ -556,6 +746,11 @@ def parse_quest_and_zone_from_ocr_lines(lines: List[Dict[str, Any]], crop_h: int
                 zone_txt = t
         elif y >= int(crop_h * 0.42):
             quest_lines.append(t)
+    actionable = [q for q in quest_lines if not _is_quest_title_only_line(q)]
+    if actionable:
+        primary = [q for q in actionable if "위험에처한" not in normalize_ko_text(q) and "보급품" not in normalize_ko_text(q)]
+        chosen = primary[:1] if primary else actionable[:1]
+        return zone_txt, " ".join(chosen).strip()
     return zone_txt, " ".join(quest_lines[:2]).strip()
 
 
@@ -585,16 +780,63 @@ class QuestGoalTracker:
         self._log_zone: Optional[str] = None
         self._epoch = 0
         self._changed = False
+        self._instance_changed = False
         self._reference: Optional[np.ndarray] = None
         self._last_ocr_ts = -math.inf
 
         self.current_zone: str = ""
+        self.instance_area: str = ""
+        self.instance_seed: str = ""
+        self.instance_key: str = ""
         self.quest_objective: str = ""
+        self.raw_quest_ocr: str = ""
         self.visited_zones: List[str] = []
         self.goal_profile: Dict[str, Any] = build_goal_profile("", "", [])
         self.avoid_boxes: List[Dict[str, Any]] = []
         self.goal_points: List[Tuple[int, int, str]] = []
         self.matched_goal_text: str = ""
+
+        self.stage_id: str = ""
+        self.stage_seq: int = 0
+        self.stage_change_count: int = 0
+        self.action_kind: str = "unknown"
+        self.confirmed_goal: str = ""
+        self._confirmed_obs: Optional[Dict[str, Any]] = None
+        self._pending_stage: Optional[Dict[str, Any]] = None
+        self._obs_seq: int = 0
+        self._independent_obs_count: int = 0
+        self._last_obs_id: Optional[str] = None
+        self._farming_active: bool = False
+        self._farming_label: str = "골드 마련 · 미탐험 통로"
+        self._story_snapshot: Optional[Dict[str, Any]] = None
+
+    def set_farming_mode(self, active: bool, label: str = "골드 마련 · 미탐험 통로") -> None:
+        with self._lock:
+            want = bool(active)
+            if want and not self._farming_active:
+                self._story_snapshot = {
+                    "stage_id": self.stage_id,
+                    "quest_objective": self.quest_objective,
+                    "goal_profile": dict(self.goal_profile),
+                    "confirmed_goal": self.confirmed_goal,
+                    "action_kind": self.action_kind,
+                    "confirmed_obs": dict(self._confirmed_obs) if self._confirmed_obs else None,
+                }
+                self._farming_active = True
+                self._farming_label = str(label or "골드 마련 · 미탐험 통로")
+                self._pending_stage = None
+            elif not want and self._farming_active:
+                self._farming_active = False
+                snap = self._story_snapshot
+                self._story_snapshot = None
+                self._pending_stage = None
+                if snap:
+                    self.stage_id = snap["stage_id"]
+                    self.quest_objective = snap["quest_objective"]
+                    self.goal_profile = dict(snap["goal_profile"])
+                    self.confirmed_goal = snap["confirmed_goal"]
+                    self.action_kind = snap["action_kind"]
+                    self._confirmed_obs = snap["confirmed_obs"]
 
     def close(self) -> None:
         self.invalidate_frame()
@@ -612,20 +854,72 @@ class QuestGoalTracker:
             self.goal_points = []
             self.matched_goal_text = ""
 
-    def _apply_zone_update(self, new_zone: Optional[str], new_quest: Optional[str]) -> None:
+    def _default_stage_id(self, zone: str) -> str:
+        zn = normalize_ko_text(zone)
+        return f"{zn}:default" if zn else ""
+
+    def _apply_zone_update(self, new_zone: Optional[str], new_quest: Optional[str], obs_seq: Optional[int] = None) -> None:
         z = str(new_zone or "").strip()
         if z and normalize_ko_text(z) != normalize_ko_text(self.current_zone):
             if self.current_zone and self.current_zone not in self.visited_zones:
                 self.visited_zones.append(self.current_zone)
             self.current_zone = z
             self.quest_objective = ""
+            self._pending_stage = None
+            self._confirmed_obs = None
+            self.action_kind = "find"
+            self.stage_id = self._default_stage_id(z)
+            self.stage_seq += 1
+            self.stage_change_count += 1
+            self.goal_profile = build_goal_profile(self.current_zone, "", self.visited_zones)
+            self.confirmed_goal = str(self.goal_profile.get("goalSummary") or z)
             self.invalidate_frame()
             self._changed = True
-        if new_quest:
-            self.quest_objective = new_quest.strip()
-        self.goal_profile = build_goal_profile(self.current_zone, self.quest_objective, self.visited_zones)
 
-    def _process_frame_ocr(self, img_bgr: np.ndarray, epoch: int) -> None:
+        q_raw = str(new_quest or "").strip()
+        if q_raw:
+            self.raw_quest_ocr = q_raw
+            if self._farming_active:
+                return
+            obs = _extract_quest_observation(q_raw, self.current_zone)
+            if not obs["is_valid"]:
+                return
+            if self._confirmed_obs is not None and _stages_equivalent(self._confirmed_obs, obs):
+                self._pending_stage = None
+                return
+            cur_obs_seq = self._obs_seq if obs_seq is None else int(obs_seq)
+            if self._pending_stage is not None and _stages_equivalent(self._pending_stage, obs):
+                if cur_obs_seq != self._pending_stage["last_obs_seq"]:
+                    self._pending_stage["count"] += 1
+                    self._pending_stage["last_obs_seq"] = cur_obs_seq
+                    self._pending_stage["raw"] = obs["raw"]
+            else:
+                self._pending_stage = dict(obs, count=1, last_obs_seq=cur_obs_seq)
+
+            if self._pending_stage["count"] >= 2:
+                chosen = self._pending_stage
+                self._pending_stage = None
+                self._confirmed_obs = chosen
+                zone_prefix = normalize_ko_text(self.current_zone) or "unknown"
+                new_stage_id = f"{zone_prefix}:{chosen['stage_key']}"
+                if new_stage_id != self.stage_id:
+                    self.stage_id = new_stage_id
+                    self.stage_seq += 1
+                    self.stage_change_count += 1
+                self.action_kind = chosen["action_kind"]
+                self.quest_objective = chosen["raw"]
+                self.goal_profile = build_goal_profile(self.current_zone, self.quest_objective, self.visited_zones)
+                if self.action_kind == "deliver":
+                    self.confirmed_goal = chosen["raw"]
+                    self.goal_profile["goalSummary"] = self.confirmed_goal
+                else:
+                    self.confirmed_goal = str(self.goal_profile.get("goalSummary") or chosen["raw"])
+        elif not self.stage_id and self.current_zone:
+            self.stage_id = self._default_stage_id(self.current_zone)
+            self.goal_profile = build_goal_profile(self.current_zone, self.quest_objective, self.visited_zones)
+            self.confirmed_goal = str(self.goal_profile.get("goalSummary") or self.current_zone)
+
+    def _process_frame_ocr(self, img_bgr: np.ndarray, epoch: int, obs_seq: Optional[int] = None) -> None:
         h, w = img_bgr.shape[:2]
         if h < 120 or w < 160:
             return
@@ -650,7 +944,7 @@ class QuestGoalTracker:
             if self._epoch != epoch:
                 return
             zone = local_zone or (zone if len(normalize_ko_text(zone)) >= 3 else "")
-            self._apply_zone_update(self._log_zone or zone, quest)
+            self._apply_zone_update(self._log_zone or zone, quest, obs_seq=obs_seq)
             self.avoid_boxes = []
             self.goal_points = []
             accepted = []
@@ -683,6 +977,7 @@ class QuestGoalTracker:
         img_bgr: Optional[np.ndarray],
         now: Optional[float] = None,
         sync_ocr: bool = False,
+        obs_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         cur = time.time() if now is None else float(now)
         if self.log_path is not None:
@@ -694,33 +989,80 @@ class QuestGoalTracker:
             if stamp != self._log_stamp:
                 prev = self._log_stamp
                 appended = stamp and prev and stamp[2] == prev[2] and stamp[0] > prev[0]
-                log_zone = read_latest_zone_from_log(self.log_path, since_byte=prev[0] if appended else 0)
+                log_zone, area_code, seed = read_latest_instance_state(self.log_path, since_byte=prev[0] if appended else 0)
                 self._log_stamp = stamp
                 with self._lock:
+                    if seed and seed != self.instance_seed:
+                        had_seed = bool(self.instance_seed)
+                        self.instance_seed = seed
+                        if area_code:
+                            self.instance_area = area_code
+                        self.instance_key = f"{self.instance_area}:{self.instance_seed}"
+                        if had_seed:
+                            self._instance_changed = True
+                            self._pending_stage = None
+                            self.invalidate_frame()
+                    elif area_code and not self.instance_area:
+                        self.instance_area = area_code
+                        if self.instance_seed:
+                            self.instance_key = f"{self.instance_area}:{self.instance_seed}"
                     if log_zone or not appended:
                         self._log_zone = log_zone
                     if log_zone:
                         self._apply_zone_update(log_zone, None)
         with self._lock:
-            if img_bgr is not None and cur - self._last_ocr_ts >= self.ocr_interval_sec:
+            same_obs = obs_id is not None and obs_id == self._last_obs_id
+            if img_bgr is not None and not same_obs and cur - self._last_ocr_ts >= self.ocr_interval_sec:
+                self._obs_seq += 1
+                self._independent_obs_count += 1
+                if obs_id is not None:
+                    self._last_obs_id = obs_id
+                seq_for_run = self._obs_seq
                 if sync_ocr:
-                    self._process_frame_ocr(img_bgr, self._epoch)
+                    self._process_frame_ocr(img_bgr, self._epoch, obs_seq=seq_for_run)
                     self._last_ocr_ts = cur
                 elif self.enable_async_ocr and (self._worker is None or not self._worker.is_alive()):
                     self._last_ocr_ts = cur
-                    self._worker = threading.Thread(target=self._process_frame_ocr, args=(img_bgr, self._epoch), daemon=True)
+                    self._worker = threading.Thread(
+                        target=self._process_frame_ocr,
+                        args=(img_bgr, self._epoch, seq_for_run),
+                        daemon=True,
+                    )
                     self._worker.start()
             changed, self._changed = self._changed, False
+            inst_changed, self._instance_changed = self._instance_changed, False
             goals = [p for p in self.goal_points if self._same_label(img_bgr, p[0], p[1])]
             avoid = [dict(b) for b in self.avoid_boxes if self._same_label(img_bgr, b["cx"], b["cy"])]
             matched = goals[0][2] if goals else ""
+            if self._farming_active:
+                story_id = self._story_snapshot["stage_id"] if self._story_snapshot else self.stage_id
+                goal_text = self._farming_label
+                stage_id_out = f"farming:{normalize_ko_text(self._farming_label)}"
+                profile_out = dict(self.goal_profile, goalSummary=goal_text)
+            else:
+                story_id = self.stage_id
+                stage_id_out = self.stage_id
+                profile_out = dict(self.goal_profile)
+                goal_text = str(profile_out.get("goalSummary") or self.confirmed_goal or "")
             return {
                 "zoneChanged": changed,
+                "instanceChanged": inst_changed,
+                "instanceSeed": self.instance_seed,
+                "instanceKey": self.instance_key,
                 "currentZone": self.current_zone,
                 "questObjective": self.quest_objective,
-                "goalProfile": dict(self.goal_profile),
+                "rawQuestOcr": self.raw_quest_ocr,
+                "goalProfile": profile_out,
                 "avoidBoxes": avoid,
                 "goalPoints": goals,
                 "matchedGoalText": matched,
-                "goalText": str(self.goal_profile.get("goalSummary") or ""),
+                "goalText": goal_text,
+                "stageId": stage_id_out,
+                "storyStageId": story_id,
+                "stageSeq": self.stage_seq,
+                "stageChangeCount": self.stage_change_count,
+                "actionKind": self.action_kind,
+                "obsSeq": self._obs_seq,
+                "independentObsCount": self._independent_obs_count,
+                "farmingMode": self._farming_active,
             }

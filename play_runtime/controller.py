@@ -640,9 +640,10 @@ class Session(threading.Thread):
         if ROOT.exists():
             bot.STOP_FLAG.touch()
 
-    def tools(self, detect, enabled):
+    def tools(self, detect, enabled, *, move=None):
+        move_flag = enabled if move is None else bool(move)
         bot.write_json_safe(bot.TOOLS_STATE_FILE, dict(auto_detect_monsters=detect,
-                            auto_move=enabled, auto_attack=enabled, move_direction="AUTO"))
+                            auto_move=move_flag, auto_attack=enabled, move_direction="AUTO"))
 
     def spawn(self, args):
         return subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -933,7 +934,6 @@ class Session(threading.Thread):
                 and data.get("mode") in ("MOVE", "EVADE", "COMBAT")
                 and self.live.connected
                 and zone
-                and not _is_town_zone(zone)
             )
             if resume_now:
                 self.resume_now_flag.unlink(missing_ok=True)
@@ -950,8 +950,14 @@ class Session(threading.Thread):
                     mouse_touch_seq=reset_info.get("userMouseTouchSeq", status.get("userMouseTouchSeq", 0)),
                 )
                 foreground = bot.foreground_game_hwnd() == hwnd
-                if foreground and overlay_ok and bot_ok and hb.get("captureExcluded") and not rest_hold and not self.live.computer.busy() and not data.get("deathFrame") and data.get("mode") in ("MOVE", "EVADE", "COMBAT") and self.live.connected and zone and not _is_town_zone(zone):
-                    self.tools(True, True)
+                if foreground and overlay_ok and bot_ok and hb.get("captureExcluded") and not rest_hold and not self.live.computer.busy() and not data.get("deathFrame") and data.get("mode") in ("MOVE", "EVADE", "COMBAT") and self.live.connected and zone:
+                    if _is_town_zone(zone):
+                        if not any(h in zone.lower() for h in ("은신처", "hideout")):
+                            self.tools(True, False, move=True)
+                        else:
+                            self.tools(True, False)
+                    else:
+                        self.tools(True, True)
                 log_event("session", "user_pause_resumed", manual=True, foreground=foreground)
                 self.notice("대기를 해제하고 자동 진행을 즉시 재개합니다.")
                 pause_state = {"remainingSec": 0.0, "reason": "", "newUserInput": False, "resumedFromPause": False, "justExpired": False}
@@ -990,7 +996,13 @@ class Session(threading.Thread):
                 if pause_state["resumedFromPause"]:
                     user_pause.grant_grace(now, 1.5)
                     if can_restore_tools:
-                        self.tools(True, True)
+                        if _is_town_zone(zone):
+                            if not any(h in zone.lower() for h in ("은신처", "hideout")):
+                                self.tools(True, False, move=True)
+                            else:
+                                self.tools(True, False)
+                        else:
+                            self.tools(True, True)
                     log_event("session", "user_pause_resumed", manual=False, foreground=foreground)
                     self.notice("3분 대기가 끝나 자동 진행을 재개합니다.")
 
@@ -1092,8 +1104,15 @@ class Session(threading.Thread):
             if not self.live.connected:
                 continue
             zone = data.get("currentZone", "")
-            if not zone or any(t in zone.lower() for t in ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout")):
+            if not zone:
                 self.tools(True, False)
+                continue
+            if any(t in zone.lower() for t in ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout")):
+                is_hideout = any(h in zone.lower() for h in ("은신처", "hideout"))
+                if not is_hideout and data.get("mode") == "MOVE" and not data.get("deathFrame"):
+                    self.tools(True, False, move=True)
+                else:
+                    self.tools(True, False)
                 continue
             if data.get("mode") not in ("MOVE", "EVADE", "COMBAT"):
                 continue

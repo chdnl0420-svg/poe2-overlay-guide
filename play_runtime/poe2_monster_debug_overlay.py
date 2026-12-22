@@ -448,7 +448,10 @@ class ModeLegendWindow(QtWidgets.QWidget):
 
         nav = self._payload.get("navDebug") if isinstance(self._payload.get("navDebug"), dict) else {}
         zone_txt = str(self._payload.get("zone") or nav.get("zone") or "-")
-        goal_txt = str(nav.get("goalText") or self._payload.get("goalText") or "프론티어")
+        goal_txt = str(self._payload.get("goalText") or nav.get("goalText") or "프론티어")
+        align_state = str(nav.get("alignmentStatus") or "")
+        if align_state in ("lost_hold", "relocalizing"):
+            goal_txt = f"{goal_txt} (위치 확인 중)"
         p.setFont(QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold))
         detail = f"ZONE: {zone_txt} | GOAL: {goal_txt}"
         warning = self._payload.get("bossPattern")
@@ -501,11 +504,15 @@ class NavVisionDebugWindow(QtWidgets.QWidget):
     def set_payload(self, payload: Dict[str, Any]) -> None:
         previous = self._payload
         self._payload = dict(payload) if isinstance(payload, dict) else {}
-        if self._payload.get("zone") != previous.get("zone"):
-            self._zone_since = float(self._payload.get("ts") or 0.0) if previous else 0.0
+        cur_mode = self._payload.get("mode")
+        prev_mode = previous.get("mode")
+        if self._payload.get("zone") != previous.get("zone") or (cur_mode == "MOVE" and prev_mode not in ("MOVE", None)):
+            self._zone_since = max(self._zone_since, float(self._payload.get("ts") or 0.0) - 0.35) if previous else 0.0
+            if self._payload.get("zone") != previous.get("zone"):
+                self._pixmap = None
+        if not self._payload or cur_mode not in ("MOVE", "COMBAT", "EVADE", None):
             self._pixmap = None
-        if not self._payload or self._payload.get("mode") not in ("MOVE", "COMBAT", "EVADE", None):
-            self._pixmap = None
+            self._last_mtime_ns = -1
         self.update()
 
     def position_outside_poe2(self, poe_rect_phys: Optional[Tuple[int, int, int, int]]) -> bool:
@@ -763,9 +770,9 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         p.setPen(color)
         p.drawText(QtCore.QRectF(x + 4, ty, tw - 4, th), QtCore.Qt.AlignmentFlag.AlignVCenter, text)
 
-    def _draw_nav_tag(self, p, x, y, text, color):
+    def _draw_nav_tag(self, p, x, y, text, color, slot_key=None):
         offset = {"GOAL": (-74, -36), "MOVE": (20, 39), "PATH": (20, -27)}
-        dx, dy = offset[text]
+        dx, dy = offset[slot_key or text]
         tx = max(2, min(self.width()-48, x+dx))
         ty = max(20, min(self.height()-3, y+dy))
         p.setPen(QtGui.QPen(color, 1))
@@ -917,10 +924,12 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
             if isinstance(goal_pt, dict) and "x" in goal_pt and "y" in goal_pt:
                 gx, gy = virtual_to_local_xy(goal_pt["x"], goal_pt["y"], win_rect, w_size)
                 g_color = QtGui.QColor("#FF2D92")
-                p.setPen(QtGui.QPen(g_color, 2.2))
+                pen_style = QtCore.Qt.PenStyle.DashLine if nav.get("alignmentStatus") in ("lost_hold", "relocalizing") else QtCore.Qt.PenStyle.SolidLine
+                p.setPen(QtGui.QPen(g_color, 2.2, pen_style))
                 p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QtCore.QPointF(gx, gy), 8.0, 8.0)
-                self._draw_nav_tag(p, gx, gy, "GOAL", g_color)
+                g_label = "GOAL (위치 확인 중)" if nav.get("alignmentStatus") in ("lost_hold", "relocalizing") else "GOAL"
+                self._draw_nav_tag(p, gx, gy, g_label, g_color, slot_key="GOAL")
 
             mv_pt = nav.get("movePoint")
             if isinstance(mv_pt, dict) and "x" in mv_pt and "y" in mv_pt:

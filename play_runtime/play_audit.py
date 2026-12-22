@@ -126,14 +126,18 @@ class PlayAudit:
         self.next_replan=now+30
         return True
 
-    def progress(self,zone,goal,now,position,mode,no_path):
-        if self.quest!=(zone,goal):
-            self.quest=zone,goal
+    def progress(self,zone,goal,now,position,mode,no_path,stage_id=None):
+        quest_key=(zone,stage_id if stage_id is not None else goal)
+        if self.quest!=quest_key:
+            self.quest=quest_key
             self.next_replan=now
             self.started=self.moved=now
             self.anchor=None
             self.blocked=None
-            log_event("audit","objective",zone=zone,goal=goal)
+            payload=dict(zone=zone,goal=goal)
+            if stage_id is not None:
+                payload["stageId"]=stage_id
+            log_event("audit","objective",**payload)
         if position and (not self.anchor or math.dist(self.anchor,position)>38):
             self.anchor=position
             self.moved=now
@@ -155,6 +159,8 @@ class PlayAudit:
                 reason="exploring"
         report=dict(reason=reason,goalSeconds=int(now-self.started),sameAreaSeconds=int(now-self.moved),
                     position=position,goal=goal,zone=zone)
+        if stage_id is not None:
+            report["stageId"]=stage_id
         if reason!=self.reason:
             log_event("audit","progress",**report)
             self.reason=reason

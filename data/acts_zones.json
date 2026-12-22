@@ -448,6 +448,27 @@
       "layout_hint": "전차 갑판을 따라 북동쪽 끝까지 직진하면 액트 2 최종 보스 자만라와 전투합니다."
     },
     {
+      "id": "act3_sandswept_marsh",
+      "act": 3,
+      "name_ko": "모래에 휩쓸린 습지",
+      "name_en": "Sandswept Marsh",
+      "aliases_ko": ["모래 습지대"],
+      "level_range": "31-32",
+      "todo": [
+        "습지 북서쪽 지구라트 광장을 돌파해 액트 3 본 마을 지구라트 야영지 진입"
+      ],
+      "next_zone_ko": "지구라트 야영지",
+      "tip": "시작 야영지에서 북서쪽 아치교를 건너 지구라트 광장 끝 계단으로 올라가면 지구라트 야영지가 열립니다.",
+      "nav_angle_deg": -135,
+      "nav_hint": "북서쪽 아치교 돌파 → 지구라트 야영지",
+      "is_town": false,
+      "connected_zones": ["드레드노트", "지구라트 야영지"],
+      "permanent_reward": "",
+      "default_goal_type": "entrance",
+      "default_goal_target": "지구라트 야영지 입구",
+      "layout_hint": "북서쪽 다리를 건너 지구라트 야영지 계단 입구로 진입하세요."
+    },
+    {
       "id": "act3_ziggurat_encampment",
       "act": 3,
       "name_ko": "지구라트 야영지",
@@ -457,16 +478,38 @@
         "두건 쓴 자에게 골드로 번개 패시브 노드를 냉기/동결 노드로 리스펙",
         "얼음 화살 + 얼음의 전령 + 동결의 징표(Freezing Mark) + 저격(Snipe) 세팅"
       ],
-      "next_zone_ko": "독액 지하실",
+      "next_zone_ko": "밀림 유적",
       "tip": "★ Lv.31~33 핵심 전환점: 이제부터 얼음 화살이 주력입니다. 활에 냉기 고정 피해나 물리 피해가 높은 베이스를 챙기고 얼음의 전령 연쇄 폭발을 체감하세요.",
-      "nav_angle_deg": -90,
-      "nav_hint": "리스펙·스킬 정비 후 북쪽 출구 → 모래 습지대",
+      "nav_angle_deg": -155,
+      "nav_hint": "리스펙·스킬 정비 후 북서쪽 출구 → 밀림 유적",
       "is_town": true,
-      "connected_zones": ["드레드노트", "독액 지하실", "혼돈의 사원", "검은 내실"],
+      "connected_zones": ["드레드노트", "모래에 휩쓸린 습지", "밀림 유적", "독액 지하실", "혼돈의 사원", "검은 내실"],
       "permanent_reward": "",
       "default_goal_type": "npc",
-      "default_goal_target": "리스펙 · 마을 정비",
-      "layout_hint": "마을 북쪽 출구로 나가 정글·습지대 구역으로 진입하세요."
+      "default_goal_target": "밀림 유적 출구",
+      "layout_hint": "마을 북서쪽 돌계단 출구로 나가 밀림 유적 구역으로 진입하세요."
+    },
+    {
+      "id": "act3_jungle_ruins",
+      "act": 3,
+      "name_ko": "밀림 유적",
+      "name_en": "Jungle Ruins",
+      "aliases_ko": ["정글 유적"],
+      "level_range": "32-34",
+      "todo": [
+        "밀림 유적 외곽에서 독액 지하실 입구를 찾아 영구 버프 퀘스트 진행",
+        "실버피스트 처치(패시브 포인트 +2) 및 다음 메인 구역 진출"
+      ],
+      "next_zone_ko": "독액 지하실",
+      "tip": "밀림 유적 거점 바로 옆에 독액 지하실 입구가 있으며, 실버피스트 보스는 영구 패시브 스킬 포인트 +2를 줍니다.",
+      "nav_angle_deg": -45,
+      "nav_hint": "유적 탐색 → 독액 지하실 · 실버피스트 처치",
+      "is_town": false,
+      "connected_zones": ["지구라트 야영지", "독액 지하실"],
+      "permanent_reward": "실버피스트 처치 → 영구 패시브 포인트 +2",
+      "default_goal_type": "entrance",
+      "default_goal_target": "독액 지하실 입구",
+      "layout_hint": "밀림 유적 거점 근처의 독액 지하실과 다음 사냥터 출구를 탐색하세요."
     },
     {
       "id": "act3_venom_crypts",
@@ -475,15 +518,15 @@
       "name_en": "The Venom Crypts",
       "level_range": "33-36",
       "todo": [
-        "시체 약병 회수 후 서비(Servi)에게 반납해 영구 버프 선택(기절 한계치 또는 원소 상태이상 한계치 추천)",
-        "정글 유적·아자크 습지대 보스 처치로 정신력 +30 추가 확보"
+        "시체 약병 회수 후 세르비(Servi)에게 반납해 영구 버프 선택(기절 한계치 또는 원소 상태이상 한계치 추천)",
+        "밀림 유적·아자크 습지대 보스 처치로 정신력 +30 추가 확보"
       ],
       "next_zone_ko": "혼돈의 사원",
       "tip": "정신력이 60 이상 확보되면 얼음의 전령 + 바람 무희(Wind Dancer)를 함께 켤 수 있어 생존력이 급상승합니다.",
       "nav_angle_deg": -45,
-      "nav_hint": "지하실 탐색 → 시체 약병 회수 후 서비 보고",
+      "nav_hint": "지하실 탐색 → 시체 약병 회수 후 세르비 보고",
       "is_town": false,
-      "connected_zones": ["지구라트 야영지", "혼돈의 사원"],
+      "connected_zones": ["지구라트 야영지", "밀림 유적", "혼돈의 사원"],
       "permanent_reward": "시체 약병 반납 → 영구 버프 선택(기절·원소 상태이상 한계치)",
       "default_goal_type": "object",
       "default_goal_target": "시체 약병",
