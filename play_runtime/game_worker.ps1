@@ -1776,7 +1776,11 @@ public static class AgComputerUseNative
         {
             foreach (var vk in keys)
             {
-                if (EmergencyStopped || !IsGame(hwnd, pid))
+                if (EmergencyStopped || !IsGame(hwnd, pid) ||
+                    File.Exists(Path.Combine(dir, "reflex_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "continuous_stream_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "debug_overlay_stop.flag")) ||
+                    File.Exists(Path.Combine(dir, "reflex_pause.flag")))
                     return false;
                 SendVk(vk, false);
                 pressed++;
@@ -1941,7 +1945,33 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','move_start','move_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+function Get-WalkCombo([string]$direction) {
+  if ($direction -cnotmatch '\A(?:(?:up|down)(?:\+(?:left|right))?|left|right)\z') { throw 'INVALID_DIRECTION' }
+  $file = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini'
+  $section = ''
+  $bindings = @{}
+  $modes = @{}
+  foreach ($row in [IO.File]::ReadAllLines($file)) {
+    $line = $row.Trim()
+    if ($line.StartsWith('[')) { $section = $line; continue }
+    if ($section -ceq '[GENERAL]' -and $line -cmatch '^(last_selected_KBM_input_mode|user_input_mode)\s*=\s*(.*)$') {
+      if ($modes.ContainsKey($Matches[1]) -or $Matches[2] -cne 'wasd') { throw 'UNSUPPORTED_INPUT_MODE' }
+      $modes[$Matches[1]] = $true
+    }
+    if ($section -ceq '[WASD_ACTION_KEYS]' -and $line -cmatch '^move_(up|down|left|right)\s*=\s*(.*)$') {
+      $name = $Matches[1]
+      $code = $Matches[2]
+      if ($bindings.ContainsKey($name) -or $code -notmatch '^(6[5-9]|[78][0-9]|90)$') { throw 'INVALID_MOVEMENT_KEY' }
+      $key = [char][int]$code
+      if ($bindings.ContainsValue($key)) { throw 'DUPLICATE_MOVEMENT_KEY' }
+      $bindings[$name] = $key
+    }
+  }
+  if ($modes.Count -ne 2 -or $bindings.Count -ne 4) { throw 'INVALID_MOVEMENT_CONFIG' }
+  return (($direction.Split('+') | ForEach-Object { $bindings[$_] }) -join '+')
+}
+
+$MUTATING_ACTIONS = @('walk_pulse','market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','move_start','move_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   if (-not $Dodge -and $Key -cin @('1','2','Space')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
@@ -2133,7 +2163,7 @@ function Handle-Action([string]$action, $p) {
     return $snap
   }
   $keepIceFlask = ($action -eq 'press_key' -and $p.keys -in '1','2' -and [AgComputerUseNative]::IceHeld)
-  if (-not $keepIceFlask -and $action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
+  if (-not $keepIceFlask -and $action -in $MUTATING_ACTIONS -and $action -notin 'walk_pulse','ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
   }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'channel_keep','mouse_move','mouse_curve','channel_start') {
@@ -2337,6 +2367,21 @@ function Handle-Action([string]$action, $p) {
       if ($btn -eq 'right') { return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs; rightDownMs = [AgComputerUseNative]::LastRightDownMs } }
       return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs }
     }
+    'walk_pulse' {
+      $hold = [int]$p.holdMs
+      if ($hold -lt 100 -or $hold -gt 180) { throw 'INVALID_WALK_DURATION' }
+      $combo = Get-WalkCombo ([string]$p.direction)
+      if ($p.PSObject.Properties.Name -contains 'iceEpoch') {
+        if ([long]$p.iceEpoch -le 0 -or -not [AgComputerUseNative]::IceAttackGen(0,0,$GameHwnd,$GamePid,$StateDir,$false,[long]$p.iceEpoch,[long]$p.cmdSeq)) {
+          return @{ok=$false;error='LOCK_LOST'}
+        }
+      }
+      $ok = [AgComputerUseNative]::PressKeys($combo,$hold,$GameHwnd,$GamePid,$StateDir)
+      $snap = Get-HoldStateSnapshot
+      $snap['ok'] = [bool]$ok
+      $snap['keys'] = $combo
+      return $snap
+    }
     'press_key' {
       $keys = [string]$p.keys
       $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
@@ -2409,7 +2454,7 @@ try {
           $client = $null
           continue
         }
-        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
+        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'walk_pulse', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
         if ($act -eq 'shutdown') {
 
           Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }

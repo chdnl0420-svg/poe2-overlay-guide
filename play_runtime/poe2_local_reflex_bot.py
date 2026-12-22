@@ -5873,12 +5873,28 @@ def _fire_channel_skill(
     return {"ok": True, "channelReleased": True, "lastSnipe": snipe_meta}
 
 
-def _locked_step(volley, sx, sy, blocked, guard):
+def _walk_pulse(origin, destination, volley=None, urgent=False):
+    dx, dy = (destination[i] - origin[i] for i in (0, 1))
+    if not math.isfinite(math.hypot(dx, dy)) or not (dx or dy):
+        return {"ok": False, "error": "INVALID_DIRECTION"}
+    index = round(math.atan2(dy, dx) * 4 / math.pi) % 8
+    direction = ("right", "down+right", "down", "down+left",
+                 "left", "up+left", "up", "up+right")[index]
+    params = dict(direction=direction, holdMs=100 if urgent else random.randint(110, 145))
+    if volley is not None:
+        params.update(iceEpoch=volley.ice_epoch, cmdSeq=volley.next_cmd_seq())
+    reply = call_worker("walk_pulse", params)
+    log_event("agent", "walk_pulse", inputMode="wasd", direction=direction,
+              accepted=bool(reply.get("ok")), keys=reply.get("keys"), error=reply.get("error"))
+    return reply
+
+
+def _locked_step(volley, sx, sy, blocked, guard, pulse=None):
     # IceAttackGen releases RMB on cursor mismatch, before MouseClick runs.
     failure = guard()
     if failure:
         return failure
-    if not blocked:
+    if not blocked and not pulse:
         moved = call_worker("mouse_curve", dict(x=sx, y=sy, duration=16))
         if not moved.get("ok") or moved.get("emergencyStopped") or moved.get("error") or moved.get("pause"):
             return dict(moved, ok=False, stage="mouse_curve",
@@ -5886,9 +5902,13 @@ def _locked_step(volley, sx, sy, blocked, guard):
         failure = guard()
         if failure:
             return failure
-    event = "ice_keep" if blocked else "ice_step"
-    reply = call_worker(event, dict(x=0 if blocked else sx, y=0 if blocked else sy,
-                                    iceEpoch=volley.ice_epoch, cmdSeq=volley.next_cmd_seq()))
+    if pulse and not blocked:
+        event = "walk_pulse"
+        reply = pulse(volley)
+    else:
+        event = "ice_keep" if blocked else "ice_step"
+        reply = call_worker(event, dict(x=0 if blocked else sx, y=0 if blocked else sy,
+                                        iceEpoch=volley.ice_epoch, cmdSeq=volley.next_cmd_seq()))
     if (not reply.get("ok") or reply.get("iceHeld") is not True
             or reply.get("iceEpoch") != volley.ice_epoch or reply.get("staleEpoch")
             or reply.get("emergencyStopped") or reply.get("pause") or reply.get("error")):
@@ -5909,6 +5929,18 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 or not safe_move_point(analysis, aim)):
             return {"ok": False, "error": "UNSAFE_INTERACTION"}
         fast_verified_move = move_hold = False
+    pulse = None
+    nav = getattr(analysis, "navigation", {})
+    walking = action in ("strafe", "evade_step") or (
+        action == "move" and not interaction and not nav.get("questExit"))
+    if walking and not skill_key and skills is not None and hasattr(skills, "input_mode"):
+        skills.reload_keys()
+        if skills.input_mode == "wasd":
+            fast_verified_move = move_hold = False
+            def pulse(lock=None):
+                return _walk_pulse(nav["originImg"], aim, lock, action == "evade_step")
+        elif skills.input_mode != "mouse":
+            return {"ok": False, "error": "UNSUPPORTED_INPUT_MODE"}
     # A held left button steers as soon as the cursor moves.
     if (fast_verified_move and action=="move" and not analysis.navigation.get("questExit")
             and waypoint_destination(img,aim)):
@@ -6283,7 +6315,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                         locked = volley.locked and volley.matches(frame) and skills.confirm(frame,"RMB")
                     if not locked or not volley.active or not volley.worker_confirmed or volley.ice_epoch <= 0:
                         return {"ok":False,"error":"LOCK_LOST"}
-                return _locked_step(volley, sx, sy, blocked, step_guard)
+                return _locked_step(volley, sx, sy, blocked, step_guard, pulse)
+        if pulse:
+            return pulse()
         if event == "press_key" and params.get("dodge"):
             cx, cy = round(frame.shape[1]*.5), round(frame.shape[0]*.47)
             mode, axis, source = ("outward", None, "damage")
@@ -6366,6 +6400,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             return {"ok":False,"error":"DODGE_UNBOUND"}
         params = {"keys":skills.dodge_key,"dodge":True}
         return guarded_worker("press_key",params)
+    # Use the same destination checks as a left click, without moving the cursor.
+    if pulse:
+        return guarded_worker("click", dict(x=sx, y=sy, button="left"))
     # Validate before moving off the locked target.
     if volley is not None and volley.active and action in ("strafe", "evade_step"):
         return guarded_worker("click", dict(x=sx, y=sy, button="left"))
@@ -8575,6 +8612,7 @@ def main(*, manual_navigation=False) -> None:
         STOP_FLAG.unlink(missing_ok=True)
     tuning = load_tuning()
     skills = SkillBar()
+    logged_input_mode = None
     vision = ReflexVision()
     portals = PortalRoute(log_event)
     from .motion_check import MotionCheck
@@ -9865,7 +9903,11 @@ def main(*, manual_navigation=False) -> None:
                 vision.no_path_streak = 0
                 last_hold_steer_pt = None
             sync_atlas_pending_state(vision, mode, boxes, danger, now, loot_grace_until)
-            if move_held and (mode != "MOVE" or boxes or danger is not None or manual_navigation or stream.get("live", {}).get("guard") or nav.get("questExit") or nav.get("goalKind") in ("label", "gold", "boss_chase")):
+            skills.reload_keys()
+            if skills.input_mode != logged_input_mode:
+                logged_input_mode = skills.input_mode
+                log_event("agent", "movement_mode", inputMode=logged_input_mode)
+            if move_held and (skills.input_mode != "mouse" or mode != "MOVE" or boxes or danger is not None or manual_navigation or stream.get("live", {}).get("guard") or nav.get("questExit") or nav.get("goalKind") in ("label", "gold", "boss_chase")):
                 release_move_hold("state_change")
             keep_dodge = (volley.active and volley.locked and action=="evade_step"
                           and (holding_boss or (danger is not None and gate_ok)))
@@ -10045,12 +10087,12 @@ def main(*, manual_navigation=False) -> None:
                 time.sleep(0.006 if mode == "COMBAT" else 0.015)
                 continue
             skill_key = action if action in skills.ready else None
-            if not priority and action == "evade_step" and not keep_dodge and not (departing and danger is None):
+            if skills.input_mode == "mouse" and not priority and action == "evade_step" and not keep_dodge and not (departing and danger is None):
                 skill_key = skills.travel(now)
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
             use_fast_move_hold = bool(
-                action == "move"
+                skills.input_mode == "mouse" and action == "move" and not nav.get("questInteraction")
                 and not nav.get("questExit")
                 and nav.get("goalKind") not in ("label", "gold", "boss_chase")
                 and perception.danger is None

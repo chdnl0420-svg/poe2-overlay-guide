@@ -13,6 +13,35 @@ CENTERS = ((770, 518), (796, 518), (823, 518), (717, 552), (743, 552), (769, 552
 INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 0.9, "deploy": 3., "primary": .06, "channel": 2., "travel": 3.}
 
 
+def movement_bindings(text):
+    values = {}
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        key, sep, value = line.partition("=")
+        field = section, key.strip()
+        if sep and section in ("[GENERAL]", "[WASD_ACTION_KEYS]"):
+            values[field] = value.strip() if field not in values else None
+    invalid = ("unsupported", {})
+    mode = values.get(("[GENERAL]", "user_input_mode"))
+    if mode != values.get(("[GENERAL]", "last_selected_KBM_input_mode")):
+        return invalid
+    if mode in ("mouse", "keyboard", "kbm", "click_to_move"):
+        return "mouse", {}
+    if mode != "wasd":
+        return invalid
+    keys = {}
+    for direction in ("up", "left", "down", "right"):
+        code = values.get(("[WASD_ACTION_KEYS]", "move_" + direction))
+        if not code or not re.fullmatch("[0-9]{2}", code) or not 65 <= int(code) <= 90:
+            return invalid
+        keys[direction] = chr(int(code))
+    return ("wasd", keys) if len(set(keys.values())) == 4 else invalid
+
+
 def valid_key(key):
     return key in MOUSE or bool(re.fullmatch(r"(?:Ctrl\+|Shift\+)?(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))", key))
 
@@ -118,6 +147,7 @@ class SkillBar:
         self.slots = {}
         self.ready = set()
         self.until = {}
+        self.input_mode, self.move_keys = "unsupported", {}
         self.stamp = None
         self.dodge_key=None
         self.dodge_mode="unknown"
@@ -133,9 +163,11 @@ class SkillBar:
             if stamp == self.stamp:
                 return
             text=self.config.read_text(encoding="utf-8-sig", errors="replace")
+            self.input_mode, self.move_keys = movement_bindings(text)
             keys=bindings(text)
             self.dodge_key=dodge_binding(text)
         except OSError:
+            self.input_mode, self.move_keys = "unsupported", {}
             stamp, keys = None, {}
             self.dodge_key=None
         self.stamp, self.keys = stamp, keys
