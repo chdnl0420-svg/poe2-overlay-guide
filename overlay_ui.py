@@ -15,6 +15,7 @@ import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from local_play import PlayChat
+from play_runtime.learning_page import LearningPage
 
 import build_importer
 from clipboard_eval import ItemClipboardEvaluator, ItemEvaluation
@@ -974,6 +975,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "📈 성장 로드맵",
             "⚙️ MCP · 업데이트",
             "✦ 로컬 자동 진행",
+            "학습",
         ]
         for idx, text in enumerate(nav_items):
             btn = QtWidgets.QPushButton(text)
@@ -1014,6 +1016,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.play_fade.setDuration(170)
         self.play_fade.setStartValue(.3)
         self.play_fade.setEndValue(1.)
+        self.learning_page = LearningPage(self.play_chat.blocks_recording)
+        self.play_chat.recording_active = self.learning_page.is_recording
+        self.stack.addWidget(self.learning_page)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.learning_page.shutdown)
+        effect = QtWidgets.QGraphicsOpacityEffect(self.learning_page)
+        effect.setOpacity(1.)
+        self.learning_page.setGraphicsEffect(effect)
+        self.learning_fade = QtCore.QPropertyAnimation(effect, b"opacity", self)
+        self.learning_fade.setDuration(170)
+        self.learning_fade.setStartValue(.3)
+        self.learning_fade.setEndValue(1.)
         body_row.addWidget(self.stack, 1)
 
         root_layout.addLayout(body_row, 1)
@@ -1026,6 +1039,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.stack.setCurrentIndex(index)
             if self.stack.currentWidget() is self.play_chat:
                 self.play_fade.start()
+            elif self.stack.currentWidget() is self.learning_page:
+                self.learning_fade.start()
             for i, btn in enumerate(self.nav_buttons):
                 btn.setProperty("selected", "true" if i == index else "false")
                 btn.style().unpolish(btn)
@@ -2231,6 +2246,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return {"error": "실행 중인 로컬 세션이 필요합니다."}
             return session.live.computer.control(args.get("action"), args.get("x"), args.get("y"))
         if action == "start_local_play":
+            if self.play_chat.recording_active():
+                return {"error": "학습 화면에서 녹화를 먼저 정지하세요."}
             if active:
                 return {"state": "active"}
             self.play_chat.start_session()
@@ -2398,6 +2415,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
         try:
             self._save_window_geometry()
+            self.learning_page.shutdown()
             updater.launch_installer_and_exit(
                 Path(path_str),
                 silent=self._update_auto_silent,
@@ -4788,6 +4806,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             event.ignore()
             self.hide_to_tray()
             return
+        self.learning_page.shutdown()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
         self.passive_canvas.close()

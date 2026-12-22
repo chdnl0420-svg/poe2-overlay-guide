@@ -89,6 +89,7 @@ class PlayChat(QtWidgets.QWidget):
         super().__init__()
         self.root = root
         self.session = None
+        self.recording_active = lambda: False
         self.events = Queue()
         self.request = None
         self.last = None
@@ -348,7 +349,12 @@ class PlayChat(QtWidgets.QWidget):
         self.decisionPending.emit(False)
         self.entry.setEnabled(True)
 
+    def blocks_recording(self):
+        return bool((self.session and self.session.is_alive()) or snapshot(self.root)["online"])
+
     def resume_on_launch(self):
+        if self.recording_active():
+            return False
         if self.session is not None or not (self.root / "resume_play.flag").is_file():
             return False
         self.start_session(resuming=True)
@@ -356,6 +362,9 @@ class PlayChat(QtWidgets.QWidget):
         return True
 
     def start_session(self, *, resuming=False, focus_fn=None):
+        if self.recording_active():
+            self.say("진행 도우미", "학습 화면에서 녹화를 먼저 정지하세요.")
+            return
         if self.session and self.session.is_alive():
             return
         from play_runtime.controller import Session
@@ -438,7 +447,7 @@ class PlayChat(QtWidgets.QWidget):
         active = bool(self.session and self.session.is_alive())
         self.equip_paid.setVisible(read(self.root/"boot_order.json").get("stage")=="buy_sent")
         self.equip_paid.setEnabled(bool(active and self.session.live.connected))
-        self.start_button.setEnabled(not active)
+        self.start_button.setEnabled(not active and not self.recording_active())
         self.stop_button.setEnabled(active or state["online"])
         self.status.setText("●  로컬 실행 중" if state["online"] else "◌  준비 중" if active else "○  대기")
         if active and state.get("lastAction") == "GAME_NOT_FOREGROUND":
