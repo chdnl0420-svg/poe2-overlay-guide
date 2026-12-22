@@ -111,6 +111,64 @@ def test_insufficient_and_legacy(tmp_path):
     assert result["checkpoint_saved"] and policy.read_bytes() == b"legacy"
 
 
+def test_teacher_reaches_late_pickup_with_combat_context(tmp_path, monkeypatch):
+    from play_runtime import demo_teacher, demo_training
+
+    captured = []
+
+    def examples(root, check, status, timelines, *args):
+        for session in ("a", "b"):
+            rows = []
+            timelines.append(rows)
+            for i in range(1000):
+                label = "move_up"
+                if session == "b":
+                    label = {885: "mouse_right", 900: "mouse_left", 901: "mouse_left"}.get(i, label)
+                x = np.zeros(192)
+                rows.append((i / 10, root / session / str(i), b"digest", label, x, [.5, .5]))
+                yield False, label, x
+
+    def weights(root, timelines, *args):
+        captured.extend(timelines)
+        return []
+
+    real_weights = demo_teacher.weights
+    monkeypatch.setattr(demo_training, "_examples", examples)
+    monkeypatch.setattr(demo_teacher, "weights", weights)
+    result = train(tmp_path, Event(), lambda _: None, api_teacher=True)
+    assert result["new_train_samples"] == 2000
+    assert sum(len(rows) - 2 for rows in captured) <= 100
+    paths = [row[1] for rows in captured for row in rows]
+    assert len(paths) == len(set(paths))
+    assert paths[0].parent.name == "a" and paths[-1].parent.name == "b"
+    assert all(len({row[1].parent for row in rows}) == 1 for rows in captured)
+    pickup, = [rows for rows in captured if any(row[3] == "mouse_left" for row in rows)]
+    assert [row[0] for row in pickup] == [88.1, 88.5, 88.9, 89.6, 90, 90.4]
+
+    def judge(run, category, images):
+        run.last = dict(enemy="unknown", event="unknown", hp_before=None,
+                        hp_current=None, hp_after=None)
+        if category == "attack":
+            run.last["enemy"] = "same_bar_lower"
+        elif category == "left click":
+            run.last.update(event="probable_pickup", kind="currency", ground="Exalted Orb",
+                            clicked="Exalted Orb", received=None)
+        return demo_teacher._weight(demo_teacher.score(run.last))
+
+    monkeypatch.setattr("trade_price.TradePriceClient", object)
+    monkeypatch.setattr(demo_teacher, "api_key", lambda: "mock")
+    monkeypatch.setattr(demo_teacher.Run, "judge", judge)
+    monkeypatch.setattr(demo_teacher, "_crop", lambda root, s: str(s[1]).encode())
+    monkeypatch.setattr(demo_teacher, "_bonus", lambda client, item: 150)
+    report = {}
+    values = {label: w for label, _, w in real_weights(
+        tmp_path, captured, report, lambda: None, str)}
+    assert values["mouse_right"] == pytest.approx(1.4)
+    assert values["mouse_left"] == pytest.approx(2.2)
+    assert report["teacher"]["probable_pickups"] == 1
+    assert not report["teacher"].get("pickups")
+
+
 def test_teacher_mass_resumes_once(tmp_path, monkeypatch):
     from play_runtime import demo_teacher
     record(tmp_path)
@@ -118,7 +176,8 @@ def test_teacher_mass_resumes_once(tmp_path, monkeypatch):
 
     def weights(root, timelines, *args):
         calls.append(1)
-        _, _, _, label, x = timelines[0][0]
+        _, _, _, label, x, cursor = timelines[0][0]
+        assert cursor is None
         yield label, x, 1.1
 
     monkeypatch.setattr(demo_teacher, "weights", weights)

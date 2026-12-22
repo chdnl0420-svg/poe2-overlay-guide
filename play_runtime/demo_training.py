@@ -9,6 +9,7 @@ import math
 import os
 import stat
 import re
+from bisect import bisect_left
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -101,7 +102,7 @@ def _rows(session, check):
                     if path.parent != session / "frames" or not path.is_file():
                         continue
                     label = "+".join(sorted({a.strip() for a in actions}))
-                    rows.setdefault(t, (path, label))
+                    rows.setdefault(t, (path, label, row.get("cursor")))
                 except (ValueError, TypeError, KeyError, OverflowError, OSError, RuntimeError):
                     continue
     except OSError:
@@ -126,7 +127,7 @@ def _examples(root, check, status_fn, timelines, seen, frames, splits):
         timeline = []
         if timelines is not None:
             timelines.append(timeline)
-        for i, (t, (path, label)) in enumerate(rows):
+        for i, (t, (path, label, cursor)) in enumerate(rows):
             if i % 100 == 0:
                 status_fn(f"CPU 학습 자료 읽는 중 · {session.name} {i}/{len(rows)}")
             check()
@@ -152,8 +153,59 @@ def _examples(root, check, status_fn, timelines, seen, frames, splits):
             frames.add(identity)
             x = small.ravel().astype(np.float64) / 255
             if timelines is not None and t < split:
-                timeline.append((t, path, hashlib.sha256(raw).digest(), label, x))
+                timeline.append((t, path, hashlib.sha256(raw).digest(), label, x, cursor))
             yield t >= split, label, x
+
+
+def _teacher_timelines(timelines):
+    if sum(map(len, timelines)) <= 100:
+        return timelines
+    from .demo_teacher import _category
+
+    pickups, clicks, others = [], [], []
+    for session, rows in enumerate(timelines):
+        times = [row[0] for row in rows]
+        combat = None
+        held = False
+        for k, (t, _, _, label, *_) in enumerate(rows):
+            actions = label.split("+")
+            left = "mouse_left" in actions
+            onset, held = left and not held, left
+            i = bisect_left(times, t - .4)
+            j = bisect_left(times, t + .35)
+            if (j < len(rows) and times[i] <= t - .15 and times[j] <= t + .65
+                    and _category(label)):
+                indices = [i, k, j]
+                group = others
+                if onset:
+                    group = clicks
+                    if combat is not None and t - times[combat[1]] <= 2:
+                        group = pickups
+                        indices = sorted({*combat, i, k, j})
+                group.append((session, indices))
+                if not left and _category(label) in ("attack", "skill"):
+                    combat = (i, k, j)
+
+    # Only interior frames can consume the teacher's 100-window budget.
+    selected = []
+    occupied = set()
+
+    def take(group, limit):
+        used = 0
+        for n in np.linspace(0, len(group) - 1, min(limit, len(group)), dtype=int):
+            session, indices = group[n]
+            span = range(indices[0], indices[-1] + 1)
+            if any((session, k) in occupied for k in span):
+                continue
+            selected.append((session, indices))
+            occupied.update((session, k) for k in span)
+            used += len(indices) - 2
+        return used
+
+    used = take(pickups, 15)  # Two triples have at most four interior frames.
+    used += take(clicks, 60 - used)
+    take(others, 100 - used)
+    return [[timelines[s][k] for k in indices] for s, indices in sorted(selected)]
 
 
 def _save(root, labels, centers, result, check):
@@ -229,7 +281,7 @@ def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
         result["classes"] = len(counts)
         if api_teacher and result["new_train_samples"]:
             from .demo_teacher import weights
-            for label, x, weight in weights(root, timelines, result, check, status_fn):
+            for label, x, weight in weights(root, _teacher_timelines(timelines), result, check, status_fn):
                 sums[label] += (weight - 1) * x
                 masses[label] += weight - 1
             check()
