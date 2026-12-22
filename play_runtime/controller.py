@@ -392,6 +392,22 @@ def command(role):
     return prefix + ["--play-" + role, "--managed"]
 
 
+class WorkerHealth:
+    def __init__(self):
+        self.failed_since = None
+
+    def observe(self, ok, now):
+        if ok:
+            self.failed_since = None
+            return "ready"
+        if self.failed_since is None:
+            self.failed_since = now
+        elapsed = now - self.failed_since
+        if elapsed >= 8:
+            return "stalled"
+        return "pause" if elapsed >= 3 else "busy"
+
+
 class Heartbeats:
     def __init__(self, now):
         self.started = now
@@ -841,13 +857,13 @@ class Session(threading.Thread):
         retry_revive = 0.
         last = {"1": 0., "2": 0.}
         armed = False
-        bad = 0
-        while not self.stop_event.wait(.1):
+        health = WorkerHealth()
+        while not self.stop_event.wait(.15):
             if self.worker.poll() is not None or not psutil.pid_exists(pid):
                 self.exit_reason="worker_exit" if self.worker.poll() is not None else "game_exit"
                 self.notice("게임 또는 워커가 종료됐습니다.")
                 return False
-            status = bot.call_worker("status", timeout=.85)
+            status = bot.call_worker("status", timeout=1.25)
             if status.get("emergencyStopped"):
                 self.stop(reason="emergency_stop")
                 log_event("session", "emergency_stop")
@@ -860,13 +876,14 @@ class Session(threading.Thread):
                     self.stop(reason="emergency_stop")
                 log_event("session","stop_signal",flag=flag.name,agent=agent.pid)
                 return False
-            if not status.get("ok"):
-                bad += 1
-                self.tools(True, False)
-                if bad >= 3:
-                    return self.fault("캡처 워커가 상태 조회에 연속 3회 실패했습니다.", False)
+            health_state = health.observe(status.get("ok"), time.perf_counter())
+            if health_state != "ready":
+                if health_state != "busy" or status.get("error") != "HTTP_ERROR":
+                    self.tools(True, False)
+                log_event("session", "worker_status_delay", state=health_state, error=status.get("error"))
+                if health_state == "stalled":
+                    return self.fault("캡처 워커 상태 응답이 8초 이상 중단됐습니다.", False)
                 continue
-            bad = 0
             data = read(bot.STATUS_FILE)
             if (data.get("pid")==agent.pid and data.get("running") is False
                     and data.get("lastAction")=="agent_exception"):

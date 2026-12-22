@@ -244,10 +244,132 @@ def virtual_size_to_local_wh(
     return (float(bw) / float(max(1, poe_w))) * float(max(1, w_w)), (float(bh) / float(max(1, poe_h))) * float(max(1, w_h))
 
 
+INACTIVE_BOX_STATES = frozenset({"LOST", "DYING_SUSPECT", "DEAD_CONFIRMED"})
+
+STATE_VISUALS: Dict[str, Tuple[str, str, QtCore.Qt.PenStyle, float, int, bool]] = {
+    "DISCOVERED": ("#FFE066", "DISC", QtCore.Qt.PenStyle.DotLine, 1.8, 210, False),
+    "CANDIDATE": ("#FFE066", "CAND", QtCore.Qt.PenStyle.DotLine, 1.8, 220, False),
+    "ALIVE_CONFIRMED": ("#FF9500", "ALIVE", QtCore.Qt.PenStyle.SolidLine, 2.0, 255, True),
+    "ENGAGED": ("#30D158", "ENGAGED", QtCore.Qt.PenStyle.SolidLine, 2.4, 255, True),
+    "OCCLUDED": ("#FF9F0A", "OCCL", QtCore.Qt.PenStyle.DashLine, 2.0, 235, False),
+    "FROZEN": ("#64D2FF", "FROZEN", QtCore.Qt.PenStyle.DashLine, 2.0, 240, True),
+    "DYING_SUSPECT": ("#8E8E93", "DYING", QtCore.Qt.PenStyle.DotLine, 1.2, 120, False),
+    "LOST": ("#8E8E93", "LOST", QtCore.Qt.PenStyle.DotLine, 1.2, 110, False),
+    "DEAD_CONFIRMED": ("#636366", "DEAD", QtCore.Qt.PenStyle.DotLine, 1.1, 95, False),
+}
+
+
+def _box_source_tag(box: Dict[str, Any]) -> str:
+    if box.get("promoted") or str(box.get("sourceLabel") or "").lower() == "promoted":
+        return "promoted"
+    explicit = str(box.get("sourceLabel") or "").strip()
+    if explicit:
+        return explicit
+    kind = str(box.get("kind") or "hp_bar")
+    if "bossTitle" in box or kind == "boss_hold" or box.get("largeBody"):
+        return "boss"
+    if kind in ("hp_bar", "ai_mob"):
+        return "hp"
+    if kind == "motion":
+        return "mot"
+    return kind
+
+
+def _resolve_box_visual(box: Dict[str, Any]) -> Dict[str, Any]:
+    """6단계 디버그 상태(후보·확정·가림/동결·사망추정/소실·공격허용 강조) 스타일과 라벨을 계산합니다."""
+    kind = str(box.get("kind") or "hp_bar")
+    if kind == "ai_mob":
+        base_hex, base_tag, base_pen = ("#FF3B30", "AI_MOB", QtCore.Qt.PenStyle.DashDotLine)
+    else:
+        base_hex, base_tag, base_pen = TYPE_STYLES.get(kind, TYPE_STYLES["hp_bar"])
+
+    raw_state = str(box.get("state") or "").strip().upper()
+    has_meta = bool(
+        raw_state
+        or box.get("trackId") is not None
+        or box.get("confidence") is not None
+        or box.get("sourceLabel") is not None
+        or box.get("promoted") is not None
+        or "attackAllowed" in box
+    )
+    if raw_state in STATE_VISUALS:
+        st_hex, st_tag, pen_style, pen_w, alpha, def_atk = STATE_VISUALS[raw_state]
+        if raw_state in ("ALIVE_CONFIRMED", "ENGAGED"):
+            if box.get("promoted") or str(box.get("sourceLabel") or "").lower() == "promoted":
+                color_hex = "#FF9500"
+            elif kind in TYPE_STYLES and raw_state == "ALIVE_CONFIRMED":
+                color_hex = base_hex
+            else:
+                color_hex = st_hex
+        else:
+            color_hex = st_hex
+        attack_allowed = bool(box.get("attackAllowed", def_atk))
+        engaged = bool(raw_state == "ENGAGED" or box.get("isTarget"))
+        short_state = st_tag
+    else:
+        color_hex = base_hex
+        pen_style = base_pen
+        pen_w = 2.0
+        alpha = 255
+        if box.get("frozen"):
+            color_hex = "#64D2FF"
+            pen_style = QtCore.Qt.PenStyle.DashLine
+        attack_allowed = bool(box.get("attackAllowed", not bool(box.get("misses"))))
+        engaged = bool(box.get("isTarget"))
+        short_state = "FROZEN" if box.get("frozen") else ("NO_ATK" if not attack_allowed else "ALIVE")
+
+    color = QtGui.QColor(color_hex)
+    color.setAlpha(alpha)
+
+    if has_meta:
+        tid = box.get("trackId")
+        tid_str = f"#{tid}" if tid is not None else "#?"
+        src = _box_source_tag(box)
+        conf_val = box.get("confidence")
+        try:
+            conf_str = f"{float(conf_val):.2f}" if conf_val is not None else "--"
+        except Exception:
+            conf_str = "--"
+        state_badge = short_state
+        if not attack_allowed and raw_state not in ("DISCOVERED", "CANDIDATE", "DYING_SUSPECT", "LOST", "DEAD_CONFIRMED"):
+            state_badge = f"{short_state}:NO_ATK"
+        label = f"{tid_str} | {src} | {conf_str} | {state_badge}"
+    else:
+        label = base_tag
+
+    return {
+        "color": color,
+        "penStyle": pen_style,
+        "penWidth": pen_w,
+        "label": label,
+        "attackAllowed": attack_allowed,
+        "engaged": engaged,
+        "inactive": raw_state in INACTIVE_BOX_STATES,
+    }
+
+
+def _format_rmb_badge(payload: Dict[str, Any]) -> Tuple[str, str]:
+    """우클릭 유지 상태(HELD/WAIT_REL/OFF), 워커 확인 여부, 차단 사유(stopReason)를 요약합니다."""
+    raw_rmb = payload.get("rmbState") or payload.get("iceState")
+    if raw_rmb:
+        rmb_state = str(raw_rmb).strip().upper()
+    elif payload.get("iceHeld"):
+        rmb_state = "HELD"
+    else:
+        rmb_state = "OFF"
+    wconf = payload.get("workerConfirmed")
+    w_tag = "✓" if wconf is True else ("?" if wconf is False else "")
+    rmb_txt = f"RMB:{rmb_state}{w_tag}"
+    stop_reason = str(payload.get("stopReason") or "").strip()
+    return rmb_txt, stop_reason
+
+
 def build_legend_counts(payload: Dict[str, Any]) -> Dict[str, int]:
     """현재 프레임의 7종 탐지 카운트 집계."""
     counts = {"hp_bar": 0, "motion": 0, "aoe": 0, "proj": 0, "predicted": 0, "my_atk": 0, "activeAim": 0}
     for b in payload.get("boxes") or []:
+        if str(b.get("state") or "").strip().upper() in INACTIVE_BOX_STATES:
+            continue
         k = str(b.get("kind") or "")
         if k == "ai_mob":
             counts["hp_bar"] += 1
@@ -446,9 +568,13 @@ class ModeLegendWindow(QtWidgets.QWidget):
         p.setFont(QtGui.QFont("Segoe UI", 9, QtGui.QFont.Weight.Bold))
         mode_color = QtGui.QColor({"COMBAT": "#FF453A", "EVADE": "#FFD166"}.get(mode, "#30D158"))
         p.setPen(mode_color)
+        rmb_txt, stop_reason = _format_rmb_badge(self._payload)
+        has_combat_meta = any(k in self._payload for k in ("rmbState", "iceState", "iceHeld", "workerConfirmed", "stopReason"))
         header = (
             f"MODE: {mode} | HP:{counts['hp_bar']} MOV:{counts['motion']} "
-            f"AOE:{counts['aoe']} PROJ:{counts['proj']} PRED:{counts['predicted']} MY:{counts['my_atk']}  [F10 숨김]"
+            f"AOE:{counts['aoe']} PROJ:{counts['proj']} "
+            + (f"{rmb_txt} " if has_combat_meta else f"PRED:{counts['predicted']} MY:{counts['my_atk']} ")
+            + "[F10 숨김]"
         )
         p.drawText(QtCore.QRectF(12.0, 6.0, self.width() - 24.0, 20.0), QtCore.Qt.AlignmentFlag.AlignVCenter, header)
 
@@ -472,13 +598,17 @@ class ModeLegendWindow(QtWidgets.QWidget):
             goal_txt = f"{goal_txt} (위치 확인 중)"
         p.setFont(QtGui.QFont("Malgun Gothic", 8, QtGui.QFont.Weight.Bold))
         detail = f"ZONE: {zone_txt} | GOAL: {goal_txt}"
+        if stop_reason:
+            detail = f"{detail} | STOP:{stop_reason}"
+        if self._payload.get("alignOk") is False:
+            detail = f"[ALIGN_BAD] {detail}"
         warning = self._payload.get("bossPattern")
         if warning:
             title = PATTERN_NAMES.get(warning["kind"], "공격 예고")
             state = {"ROLL": "구르기", "STEP": "회피 이동", "HOLD": "입력 보류"}[warning["state"]]
             time_left = f"약 {warning['impactMs']}ms 후 접근" if warning["impactMs"] else "현재 위험"
             detail = f"{title}  |  {time_left}  |  {state}"
-        p.setPen(QtGui.QColor("#FFD166" if warning else "#00F5D4"))
+        p.setPen(QtGui.QColor("#FFD166" if warning else ("#FF9F0A" if stop_reason else "#00F5D4")))
         p.drawText(
             QtCore.QRectF(12.0, 49.0, self.width() - 24.0, 20.0),
             QtCore.Qt.AlignmentFlag.AlignVCenter,
@@ -637,7 +767,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self._timer.timeout.connect(self._on_tick)
 
         self._worker_timer = QtCore.QTimer(self)
-        self._worker_timer.setInterval(220)
+        self._worker_timer.setInterval(400)
         self._worker_timer.timeout.connect(self._check_worker_alive)
 
     @property
@@ -690,7 +820,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         QtWidgets.QApplication.quit()
 
     def _check_worker_alive(self) -> bool:
-        resp = query_worker_status(timeout=1.50 if self._worker_error_streak else 0.90)
+        resp = query_worker_status(timeout=0.55)
         quit_now, self._worker_error_streak = should_overlay_quit(
             resp,
             error_streak=self._worker_error_streak,
@@ -821,6 +951,27 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         p.drawText(badge,QtCore.Qt.AlignmentFlag.AlignCenter,"● 로컬 자동 진행   F10 디버그 숨김   Esc 자동 진행 종료")
         p.restore()
         payload = self._payload
+        rmb_txt, stop_reason = _format_rmb_badge(payload)
+        show_combat_strip = any(k in payload for k in ("rmbState", "iceState", "iceHeld", "workerConfirmed", "stopReason", "alignOk", "frameId"))
+        if show_combat_strip:
+            strip_parts = [rmb_txt]
+            if stop_reason:
+                strip_parts.append(f"STOP:{stop_reason}")
+            if payload.get("alignOk") is False:
+                strip_parts.append("ALIGN_BAD")
+            if payload.get("frameId") is not None:
+                strip_parts.append(f"F#{payload['frameId']}")
+            strip_txt = "  |  ".join(strip_parts)
+            p.save()
+            strip_rect = QtCore.QRectF(w_size[0] / 2 - 190, 35, 380, 20)
+            p.setBrush(QtGui.QColor(12, 24, 41, 215))
+            strip_col = "#FF453A" if "HELD" in rmb_txt else ("#FF9F0A" if stop_reason else "#50ddff")
+            p.setPen(QtGui.QPen(QtGui.QColor(strip_col), 1))
+            p.drawRoundedRect(strip_rect, 5, 5)
+            p.setFont(QtGui.QFont("Segoe UI", 8, QtGui.QFont.Weight.Bold))
+            p.setPen(QtGui.QColor("#ecfbff"))
+            p.drawText(strip_rect, QtCore.Qt.AlignmentFlag.AlignCenter, strip_txt)
+            p.restore()
         warning = payload.get("bossPattern")
         if warning:
             def local_point(pt):
@@ -835,19 +986,26 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
                 p.drawPolygon(QtGui.QPolygonF([local_point(pt) for pt in warning["source"]]))
 
         for box in payload.get("boxes") or []:
-            kind = str(box.get("kind") or "hp_bar")
-            if kind == "ai_mob":
-                hex_c, tag, pen_style = ("#FF3B30", "AI_MOB", QtCore.Qt.PenStyle.DashDotLine)
-            else:
-                hex_c, tag, pen_style = TYPE_STYLES.get(kind, TYPE_STYLES["hp_bar"])
-            color = QtGui.QColor(hex_c)
+            vis = _resolve_box_visual(box)
+            color = vis["color"]
             lx, ly = virtual_to_local_xy(box.get("x", 0), box.get("y", 0), win_rect, w_size)
             lw, lh = virtual_size_to_local_wh(box.get("w", 20), box.get("h", 20), win_rect, w_size)
             lw, lh = max(6.0, lw), max(6.0, lh)
-            p.setPen(QtGui.QPen(color, 2.0, pen_style))
+            p.setPen(QtGui.QPen(color, vis["penWidth"], vis["penStyle"]))
             p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             p.drawRect(QtCore.QRectF(lx, ly, lw, lh))
-            self._draw_tag(p, lx, ly, tag, color)
+            if vis["engaged"] and vis["attackAllowed"]:
+                hi_col = QtGui.QColor("#FFFFFF")
+                hi_col.setAlpha(220)
+                p.setPen(QtGui.QPen(hi_col, 1.5, QtCore.Qt.PenStyle.SolidLine))
+                p.drawRect(QtCore.QRectF(lx - 3.0, ly - 3.0, lw + 6.0, lh + 6.0))
+            if vis["attackAllowed"] and box.get("aimX") is not None and box.get("aimY") is not None:
+                bax, bay = virtual_to_local_xy(box["aimX"], box["aimY"], win_rect, w_size)
+                aim_col = QtGui.QColor("#30D158" if vis["engaged"] else color.name())
+                p.setPen(QtGui.QPen(aim_col, 1.5))
+                p.drawLine(QtCore.QPointF(bax - 5.0, bay), QtCore.QPointF(bax + 5.0, bay))
+                p.drawLine(QtCore.QPointF(bax, bay - 5.0), QtCore.QPointF(bax, bay + 5.0))
+            self._draw_tag(p, lx, ly, vis["label"], color)
 
         for hz in payload.get("hazards") or []:
             kind = str(hz.get("kind") or "aoe")

@@ -27,8 +27,8 @@ def _get_hanning(w: int, h: int) -> np.ndarray:
     return win
 
 
-def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) -> Tuple[float, float]:
-    """HUD와 중앙 보스/플레이어 영역을 제외한 배경 4구역 위상 상관 중앙값으로 전역 카메라 이동량(dx, dy)을 추정합니다."""
+def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) -> Tuple[float, float, bool]:
+    """HUD와 중앙 보스/플레이어 영역을 제외한 배경 4구역 위상 상관 중앙값으로 전역 카메라 이동량(dx, dy, 신뢰 여부)을 추정합니다."""
     fh, fw = prev_gray.shape[:2]
     rois = (
         (int(fh * 0.16), int(fh * 0.42), int(fw * 0.10), int(fw * 0.34)),
@@ -52,13 +52,13 @@ def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) 
         if resp >= 0.15 and math.isfinite(dx) and math.isfinite(dy):
             dxs.append(float(dx))
             dys.append(float(dy))
-    if len(dxs) >= 3 or (len(dxs) == 2 and math.hypot(dxs[0] - dxs[1], dys[0] - dys[1]) <= 1.2):
-        return float(np.median(dxs)), float(np.median(dys))
+    if len(dxs) >= 3 or (len(dxs) == 2 and math.hypot(dxs[0] - dxs[1], dys[0] - dys[1]) <= 2.2):
+        return float(np.median(dxs)), float(np.median(dys)), True
 
     y0, y1 = int(fh * 0.12), int(fh * 0.76)
     x0, x1 = int(fw * 0.20), int(fw * 0.76)
     if y1 - y0 < 32 or x1 - x0 < 32:
-        return 0.0, 0.0
+        return 0.0, 0.0, False
     p0 = prev_gray[y0:y1, x0:x1].astype(np.float32)
     p1 = curr_gray[y0:y1, x0:x1].astype(np.float32)
     p0 -= float(np.mean(p0))
@@ -66,8 +66,8 @@ def _estimate_global_camera_shift(prev_gray: np.ndarray, curr_gray: np.ndarray) 
     win = _get_hanning(p0.shape[1], p0.shape[0])
     (dx, dy), resp = cv2.phaseCorrelate(p0, p1, win)
     if resp < 0.20 or not (math.isfinite(dx) and math.isfinite(dy)):
-        return 0.0, 0.0
-    return float(dx), float(dy)
+        return 0.0, 0.0, False
+    return float(dx), float(dy), True
 
 
 def _align_prev_for_residual_flow(
@@ -76,10 +76,24 @@ def _align_prev_for_residual_flow(
     track_mask: np.ndarray,
     fw: int,
     fh: int,
-) -> Tuple[np.ndarray, float, float]:
-    """4분할 배경 타일 균등 LK 특징점 + RANSAC 호모그래피로 원근 카메라 이동을 보정하고, 위상 상관 기준선으로 전경 쏠림을 방지합니다."""
-    pc_dx, pc_dy = _estimate_global_camera_shift(prev_gray, curr_gray)
-    has_pc = abs(pc_dx) > 0.01 or abs(pc_dy) > 0.01
+    hint_dx: Optional[float] = None,
+    hint_dy: Optional[float] = None,
+) -> Tuple[np.ndarray, float, float, Dict[str, Any]]:
+    """4분할 배경 타일 균등 LK 특징점 + RANSAC 호모그래피로 카메라 이동을 보정하고 정렬 신뢰도와 잔차를 함께 반환합니다."""
+    pc_dx, pc_dy, pc_ok = _estimate_global_camera_shift(prev_gray, curr_gray)
+    hint_valid = (
+        hint_dx is not None
+        and hint_dy is not None
+        and math.isfinite(float(hint_dx))
+        and math.isfinite(float(hint_dy))
+    )
+    h_dx = float(hint_dx) if hint_valid else 0.0
+    h_dy = float(hint_dy) if hint_valid else 0.0
+    used_hint = False
+    if not pc_ok and hint_valid and (abs(h_dx) > 0.01 or abs(h_dy) > 0.01):
+        pc_dx, pc_dy = h_dx, h_dy
+        used_hint = True
+    has_pc = bool(pc_ok or used_hint) and (abs(pc_dx) > 0.01 or abs(pc_dy) > 0.01)
 
     mid_x, mid_y = fw // 2, fh // 2
     quad_slices = (
@@ -100,10 +114,26 @@ def _align_prev_for_residual_flow(
         if q_pts is not None and len(q_pts) > 0:
             pts_parts.append(q_pts)
     pts0 = np.concatenate(pts_parts, axis=0) if pts_parts else None
-    if pts0 is not None and len(pts0) >= 12:
-        pts1, status, _ = cv2.calcOpticalFlowPyrLK(
-            prev_gray, curr_gray, pts0, None, winSize=(21, 21), maxLevel=4,
-        )
+
+    chosen_H: Optional[np.ndarray] = None
+    chosen_dx = pc_dx
+    chosen_dy = pc_dy
+    align_method = "phase" if pc_ok else ("hint" if used_hint else "none")
+    inlier_ratio = 0.0
+
+    def _fit_lk_homography(use_initial_flow: bool) -> Optional[Tuple[np.ndarray, float, float, float]]:
+        if pts0 is None or len(pts0) < 12:
+            return None
+        if use_initial_flow:
+            init_pts = pts0.astype(np.float32) + np.array([[[pc_dx, pc_dy]]], dtype=np.float32)
+            pts1, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_gray, curr_gray, pts0, init_pts, winSize=(21, 21), maxLevel=4,
+                flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+            )
+        else:
+            pts1, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_gray, curr_gray, pts0, None, winSize=(21, 21), maxLevel=4,
+            )
         ok = status.ravel() == 1 if status is not None else np.zeros(len(pts0), dtype=bool)
         p0 = pts0[ok].reshape(-1, 2)
         p1 = pts1[ok].reshape(-1, 2)
@@ -113,27 +143,80 @@ def _align_prev_for_residual_flow(
             if int(np.count_nonzero(near_pc)) >= 10:
                 p0 = p0[near_pc]
                 p1 = p1[near_pc]
-        if len(p0) >= 10:
-            H, inliers = cv2.findHomography(p0, p1, cv2.RANSAC, 1.8)
-            if H is not None and inliers is not None:
-                inl = inliers.ravel().astype(bool)
-                inl_cnt = int(np.count_nonzero(inl))
-                det_a = float(H[0, 0] * H[1, 1] - H[0, 1] * H[1, 0])
-                if (
-                    inl_cnt >= 8
-                    and inl_cnt >= len(p0) * 0.35
-                    and 0.65 <= det_a <= 1.45
-                    and abs(float(H[2, 0])) < 0.002
-                    and abs(float(H[2, 1])) < 0.002
-                ):
-                    shifts = p1[inl] - p0[inl]
-                    cam_dx = float(np.median(shifts[:, 0]))
-                    cam_dy = float(np.median(shifts[:, 1]))
-                    if not has_pc or math.hypot(cam_dx - pc_dx, cam_dy - pc_dy) <= max(3.5, math.hypot(pc_dx, pc_dy) * 0.35):
-                        return H.astype(np.float32), cam_dx, cam_dy
+        if len(p0) < 10:
+            return None
+        H, inliers = cv2.findHomography(p0, p1, cv2.RANSAC, 1.8)
+        if H is None or inliers is None:
+            return None
+        inl = inliers.ravel().astype(bool)
+        inl_cnt = int(np.count_nonzero(inl))
+        det_a = float(H[0, 0] * H[1, 1] - H[0, 1] * H[1, 0])
+        if not (
+            inl_cnt >= 8
+            and inl_cnt >= len(p0) * 0.35
+            and 0.65 <= det_a <= 1.45
+            and abs(float(H[2, 0])) < 0.002
+            and abs(float(H[2, 1])) < 0.002
+        ):
+            return None
+        shifts = p1[inl] - p0[inl]
+        cam_dx = float(np.median(shifts[:, 0]))
+        cam_dy = float(np.median(shifts[:, 1]))
+        if has_pc and math.hypot(cam_dx - pc_dx, cam_dy - pc_dy) > max(3.5, math.hypot(pc_dx, pc_dy) * 0.35):
+            return None
+        return H.astype(np.float32), cam_dx, cam_dy, float(inl_cnt) / float(max(1, len(p0)))
 
-    H_tr = np.array([[1.0, 0.0, pc_dx], [0.0, 1.0, pc_dy], [0.0, 0.0, 1.0]], dtype=np.float32)
-    return H_tr, pc_dx, pc_dy
+    lk_res = _fit_lk_homography(True) if (has_pc and math.hypot(pc_dx, pc_dy) >= 2.0) else None
+    if lk_res is None:
+        lk_res = _fit_lk_homography(False)
+    if lk_res is not None:
+        chosen_H, chosen_dx, chosen_dy, inlier_ratio = lk_res
+        align_method = "lk_ransac"
+    else:
+        chosen_H = np.array([[1.0, 0.0, chosen_dx], [0.0, 1.0, chosen_dy], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    bg_sel = track_mask > 0
+    if abs(chosen_dx) > 0.05 or abs(chosen_dy) > 0.05:
+        warped = cv2.warpPerspective(prev_gray, chosen_H, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    else:
+        warped = prev_gray
+    if np.any(bg_sel):
+        diff_bg = cv2.absdiff(curr_gray, warped)[bg_sel]
+        unaligned_bg = cv2.absdiff(curr_gray, prev_gray)[bg_sel]
+        align_residual = float(np.median(diff_bg))
+        unaligned_residual = float(np.median(unaligned_bg))
+    else:
+        align_residual = 0.0
+        unaligned_residual = 0.0
+
+    hint_mag = math.hypot(h_dx, h_dy) if hint_valid else 0.0
+    cam_mag = math.hypot(chosen_dx, chosen_dy)
+    align_ok = True
+    align_reason = "ok"
+    if align_method == "none" and hint_mag >= 3.0 and align_residual >= 10.0:
+        align_ok = False
+        align_reason = "zero_align_with_hint"
+    elif align_method == "none" and unaligned_residual >= 20.0:
+        align_ok = False
+        align_reason = "unaligned_scene_cut"
+    elif align_residual >= 24.0:
+        align_ok = False
+        align_reason = "high_align_residual"
+    elif cam_mag >= 2.0 and align_residual > max(16.0, unaligned_residual * 1.15):
+        align_ok = False
+        align_reason = "warp_worsened_residual"
+
+    meta = {
+        "alignOk": align_ok,
+        "alignReason": align_reason,
+        "method": align_method,
+        "inlierRatio": round(inlier_ratio, 3),
+        "alignResidual": round(align_residual, 2),
+        "unalignedResidual": round(unaligned_residual, 2),
+        "pcOk": bool(pc_ok),
+        "usedHint": bool(used_hint),
+    }
+    return chosen_H, chosen_dx, chosen_dy, meta
 
 
 def _is_in_hud_mask(nx: float, ny: float) -> bool:
@@ -193,6 +276,49 @@ def _to_small_bgr_and_gray(img: np.ndarray, fw: int, fh: int) -> Tuple[Optional[
     return None, small_gray
 
 
+def _is_terrain_parallax_blob(
+    rmag: np.ndarray,
+    valid: np.ndarray,
+    labels: np.ndarray,
+    lbl: int,
+    bx: int,
+    by: int,
+    bw: int,
+    bh: int,
+    flow_mag: float,
+    mean_vx: float,
+    mean_vy: float,
+    cam_dx: float,
+    cam_dy: float,
+    mag_thr: float,
+    bg_p85: float,
+    bg_p90: float,
+) -> Optional[str]:
+    """배경 이동 방향과 나란하거나 주변 배경 잔류 흐름도 함께 높은 3D 지형 시차(수풀·절벽·그림자) 후보를 판별합니다."""
+    cam_speed = math.hypot(cam_dx, cam_dy)
+    if cam_speed < 2.8 or bg_p85 < 1.8:
+        return None
+    fh, fw = rmag.shape[:2]
+    pad = 3
+    rx0, ry0 = max(0, bx - pad), max(0, by - pad)
+    rx1, ry1 = min(fw, bx + bw + pad), min(fh, by + bh + pad)
+    sub_lbl = labels[ry0:ry1, rx0:rx1] == lbl
+    sub_valid = valid[ry0:ry1, rx0:rx1] > 0
+    ring_mask = sub_valid & (~cv2.dilate(sub_lbl.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool))
+    ring_p75 = 0.0
+    if int(np.count_nonzero(ring_mask)) >= 8:
+        ring_vals = rmag[ry0:ry1, rx0:rx1][ring_mask]
+        ring_p75 = float(np.percentile(ring_vals, 75))
+        if ring_p75 >= flow_mag * 0.62:
+            return "ring_parallax"
+    vec_mag = math.hypot(mean_vx, mean_vy)
+    if vec_mag >= 0.4 and cam_speed >= 3.0 and bg_p85 >= 2.0 and ring_p75 >= max(0.8, flow_mag * 0.30):
+        cos_cam = abs(mean_vx * cam_dx + mean_vy * cam_dy) / (vec_mag * cam_speed)
+        if cos_cam >= 0.80 and flow_mag < max(mag_thr * 1.45, bg_p90 * 0.95):
+            return "collinear_parallax"
+    return None
+
+
 def detect_monsters_residual_flow_bgr(
     prev_bgr: Optional[np.ndarray],
     curr_bgr: Optional[np.ndarray],
@@ -203,31 +329,36 @@ def detect_monsters_residual_flow_bgr(
     min_coherence: float = DEFAULT_MIN_COHERENCE,
     min_fill_ratio: float = DEFAULT_MIN_FILL_RATIO,
     boss_active: bool = False,
+    hint_shift: Optional[Tuple[float, float]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """잔여 광학 흐름 + 방향 일관성(Mean Resultant Length)으로 살아 움직이는 몬스터를 검출합니다.
+    """잔여 광학 흐름 + 방향 일관성(Mean Resultant Length)으로 살아 움직이는 몬스터를 검출합니다."""
+    drops: Dict[str, int] = {}
+    def _drop(key: str) -> None:
+        drops[key] = drops.get(key, 0) + 1
 
-    Args:
-        prev_bgr: 직전 프레임 (BGR 또는 Grayscale).
-        curr_bgr: 현재 프레임 (prev_bgr과 동일 해상도).
-        ignore_mask: 추가로 제외할 픽셀 마스크 (원본 해상도, 0 초과 픽셀 제외).
-        flow_size: 광학 흐름 계산용 축소 해상도 (width, height).
-        base_mag_threshold: 잔여 흐름 크기 하한(px, 축소 해상도 기준).
-        min_coherence: 뭉치 내부 흐름 벡터 방향 일관성 하한 (0~1, 기본 0.65).
-        min_fill_ratio: 바운딩 박스 대비 연속 픽셀 채움률 하한 (기본 0.38).
-        boss_active: 상단 보스 체력바 활성 여부 (True일 때 대형 보스 본체 크기 상한·일관성 완화).
+    def _finish(boxes: List[Dict[str, Any]], align_meta: Optional[Dict[str, Any]] = None, extra: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        if diagnostics is not None:
+            diagnostics.clear()
+            if align_meta:
+                diagnostics.update(align_meta)
+            diagnostics["dropCounts"] = dict(drops)
+            diagnostics["candidateCount"] = len(boxes)
+            if extra:
+                diagnostics.update(extra)
+        return boxes
 
-    Returns:
-        `poe2_local_reflex_bot.py` 호환 딕셔너리 리스트 (화면 중앙에서 가까운 순):
-        [{"x", "y", "w", "h", "aimX", "aimY", "kind": "motion", "flowMag", "coherence", "blobArea", "largeBody"}, ...]
-    """
     if prev_bgr is None or curr_bgr is None:
-        return []
+        _drop("missing_frame")
+        return _finish([], {"alignOk": False, "alignReason": "missing_frame"})
     if prev_bgr.shape[:2] != curr_bgr.shape[:2]:
-        return []
+        _drop("shape_mismatch")
+        return _finish([], {"alignOk": False, "alignReason": "shape_mismatch"})
 
     orig_h, orig_w = curr_bgr.shape[:2]
     if orig_h < 120 or orig_w < 160:
-        return []
+        _drop("too_small")
+        return _finish([], {"alignOk": False, "alignReason": "too_small"})
 
     fw, fh = int(flow_size[0]), int(flow_size[1])
     prev_small_bgr, prev_gray = _to_small_bgr_and_gray(prev_bgr, fw, fh)
@@ -251,10 +382,26 @@ def detect_monsters_residual_flow_bgr(
     track_mask = valid.copy()
     track_mask[p_prev > 0] = 0
 
-    warp_h, cam_dx, cam_dy = _align_prev_for_residual_flow(prev_gray, curr_gray, track_mask, fw, fh)
+    hint_dx = float(hint_shift[0]) * (fw / float(orig_w)) if hint_shift is not None else None
+    hint_dy = float(hint_shift[1]) * (fh / float(orig_h)) if hint_shift is not None else None
+    warp_h, cam_dx, cam_dy, align_meta = _align_prev_for_residual_flow(
+        prev_gray, curr_gray, track_mask, fw, fh, hint_dx=hint_dx, hint_dy=hint_dy,
+    )
+    cam_dx_orig = cam_dx * (orig_w / float(fw))
+    cam_dy_orig = cam_dy * (orig_h / float(fh))
+    align_meta["camDx"] = round(cam_dx_orig, 2)
+    align_meta["camDy"] = round(cam_dy_orig, 2)
+    align_meta["camMagPx"] = round(math.hypot(cam_dx_orig, cam_dy_orig), 2)
+
     max_cam_ratio = 0.092 if boss_active else 0.088
     if math.hypot(cam_dx, cam_dy) > fw * max_cam_ratio:
-        return []
+        align_meta["alignOk"] = False
+        align_meta["alignReason"] = "cam_shift_exceeded"
+        _drop("cam_shift_exceeded")
+        return _finish([], align_meta)
+    if not align_meta.get("alignOk", True):
+        _drop(str(align_meta.get("alignReason") or "align_bad"))
+        return _finish([], align_meta)
     if abs(cam_dx) > 0.05 or abs(cam_dy) > 0.05:
         prev_aligned_gray = cv2.warpPerspective(
             prev_gray, warp_h, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
@@ -283,11 +430,19 @@ def detect_monsters_residual_flow_bgr(
     changed = cv2.bitwise_and(cv2.compare(curr_diff, 18, cv2.CMP_GE), valid)
     changed_count = cv2.countNonZero(changed)
     max_changed_ratio = 0.42 if boss_active else 0.36
-    if changed_count < 8 or changed_count > cv2.countNonZero(valid) * max_changed_ratio:
-        return []
+    valid_nz = cv2.countNonZero(valid)
+    if changed_count < 8:
+        _drop("changed_too_few")
+        return _finish([], align_meta, {"changedCount": changed_count})
+    if changed_count > valid_nz * max_changed_ratio:
+        align_meta["alignOk"] = False
+        align_meta["alignReason"] = "excess_changed_ratio"
+        _drop("changed_excess")
+        return _finish([], align_meta, {"changedCount": changed_count})
     density = cv2.blur(changed, (5, 5))
     if cv2.minMaxLoc(density)[1] < 255 * min_fill_ratio:
-        return []
+        _drop("density_low")
+        return _finish([], align_meta)
 
     flow = cv2.calcOpticalFlowFarneback(
         curr_gray,
@@ -306,7 +461,8 @@ def detect_monsters_residual_flow_bgr(
 
     bg_sel = valid > 0
     if not np.any(bg_sel):
-        return []
+        _drop("no_valid_bg")
+        return _finish([], align_meta)
 
     med_fx = float(np.median(fx[bg_sel]))
     med_fy = float(np.median(fy[bg_sel]))
@@ -318,6 +474,9 @@ def detect_monsters_residual_flow_bgr(
     rfx = fx - med_fx
     rfy = fy - med_fy
     rmag = cv2.magnitude(rfx, rfy)
+    bg_rmag_vals = rmag[bg_sel]
+    bg_p85 = float(np.percentile(bg_rmag_vals, 85)) if bg_rmag_vals.size else 0.0
+    bg_p90 = float(np.percentile(bg_rmag_vals, 90)) if bg_rmag_vals.size else 0.0
 
     pad_x = min(fw // 5, int(math.ceil(abs(total_cam_dx))) + 4)
     pad_y = min(fh // 5, int(math.ceil(abs(total_cam_dy))) + 4)
@@ -339,17 +498,20 @@ def detect_monsters_residual_flow_bgr(
         fx_mask = cv2.bitwise_or(fx_prev, _build_skill_effect_mask_bgr(curr_small_bgr))
         valid[fx_mask > 0] = 0
 
+    parallax_boost = min(2.10, max(0.0, bg_p85 - 1.1) * 0.52) if warp_cam_speed >= 2.5 else 0.0
     if boss_active:
         mag_thr = (
             float(base_mag_threshold)
             + max(0.0, res_cam_speed - 1.5) * 0.45
             + min(1.10, max(0.0, warp_cam_speed - 2.0) * 0.055)
+            + parallax_boost
         )
     else:
         mag_thr = (
             float(base_mag_threshold)
             + max(0.0, res_cam_speed - 1.5) * 0.45
             + min(1.30, max(0.0, warp_cam_speed - 2.0) * 0.055)
+            + parallax_boost
         )
 
     motion = ((rmag >= mag_thr) & (valid > 0)).astype(np.uint8) * 255
@@ -357,12 +519,14 @@ def detect_monsters_residual_flow_bgr(
 
     num_labels, labels, stats_cc, _ = cv2.connectedComponentsWithStats(motion, connectivity=8)
     if num_labels <= 1:
-        return []
+        _drop("no_cc")
+        return _finish([], align_meta, {"resCamSpeed": round(res_cam_speed, 2), "bgRmagP85": round(bg_p85, 2)})
 
+    small_min_area = 14
     min_area = max(18 if boss_active else 20, int(fw * fh * 0.00045))
     max_area = int(fw * fh * (0.18 if boss_active else 0.035))
-    min_bw = max(4, int(fw * 0.013))
-    min_bh = max(5, int(fh * 0.024))
+    min_bw = max(3, int(fw * 0.011))
+    min_bh = max(4, int(fh * 0.022))
     max_bw = int(fw * (0.38 if boss_active else 0.18))
     max_bh = int(fh * (0.50 if boss_active else 0.25))
     large_blob_area = int(fw * fh * 0.012)
@@ -377,7 +541,8 @@ def detect_monsters_residual_flow_bgr(
 
     for lbl in range(1, num_labels):
         blob_area = int(stats_cc[lbl, cv2.CC_STAT_AREA])
-        if blob_area < min_area or blob_area > max_area:
+        if blob_area < small_min_area or blob_area > max_area:
+            _drop("area")
             continue
 
         bx = int(stats_cc[lbl, cv2.CC_STAT_LEFT])
@@ -385,23 +550,28 @@ def detect_monsters_residual_flow_bgr(
         bw = int(stats_cc[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats_cc[lbl, cv2.CC_STAT_HEIGHT])
         if bw < min_bw or bh < min_bh or bw > max_bw or bh > max_bh:
+            _drop("size")
             continue
 
         aspect = bw / float(max(1, bh))
         if aspect < 0.28 or aspect > 3.0:
+            _drop("aspect")
             continue
 
         fill_ratio = float(blob_area) / float(max(1, bw * bh))
         if fill_ratio < float(min_fill_ratio):
+            _drop("fill")
             continue
 
         if fx_mask is not None:
             fx_roi = fx_mask[by:by + bh, bx:bx + bw]
             if fx_roi.size > 0 and float(np.mean(fx_roi > 0)) >= 0.12:
+                _drop("fx_mask")
                 continue
         if ig_small is not None:
             ig_roi = ig_small[by:by + bh, bx:bx + bw]
             if ig_roi.size > 0 and float(np.mean(ig_roi > 0)) >= 0.08:
+                _drop("ignore_mask")
                 continue
 
         blob_mask = labels[by:by + bh, bx:bx + bw] == lbl
@@ -416,36 +586,55 @@ def detect_monsters_residual_flow_bgr(
         mean_uy = float(np.mean(roi_rfy / safe_mag))
         coherence = math.hypot(mean_ux, mean_uy)
         large_blob = bool(boss_active and blob_area >= large_blob_area)
-        eff_min_coherence = float(min_coherence) * 0.55 if large_blob else float(min_coherence)
+        is_small_distant = blob_area < min_area
+        eff_min_coherence = float(min_coherence) * 0.55 if large_blob else (max(float(min_coherence), 0.78) if is_small_distant else float(min_coherence))
         if coherence < eff_min_coherence:
+            _drop("coherence")
             continue
 
         flow_mag = float(np.mean(roi_rmag))
+        if is_small_distant and flow_mag < mag_thr * 1.15:
+            _drop("small_weak_flow")
+            continue
+
+        mean_vx = float(np.mean(roi_rfx))
+        mean_vy = float(np.mean(roi_rfy))
+        parallax_reason = _is_terrain_parallax_blob(
+            rmag, valid, labels, lbl, bx, by, bw, bh, flow_mag, mean_vx, mean_vy,
+            total_cam_dx, total_cam_dy, mag_thr, bg_p85, bg_p90,
+        )
+        if parallax_reason is not None:
+            _drop(parallax_reason)
+            continue
 
         roi_diff = curr_diff[by:by + bh, bx:bx + bw]
         body_mask = blob_mask & (roi_diff >= 18)
         min_diff_ratio = 0.055 if (boss_active or blob_area >= large_blob_area) else 0.12
         if np.count_nonzero(body_mask) < max(6, blob_area * min_diff_ratio):
+            _drop("body_diff")
             continue
         ys_m, xs_m = np.nonzero(body_mask)
-        flow_x = float(np.mean(roi_rfx)) * sx
-        flow_y = float(np.mean(roi_rfy)) * sy
+        flow_x = mean_vx * sx
+        flow_y = mean_vy * sy
         offset = 0.5 if coherence >= 0.90 else 0.0
-        aim_x = round((bx + float(np.mean(xs_m)) + 0.5) * sx + offset*flow_x)
-        aim_y = round((by + float(np.mean(ys_m)) + 0.5) * sy + offset*flow_y)
+        aim_x = round((bx + float(np.mean(xs_m)) + 0.5) * sx + offset * flow_x)
+        aim_y = round((by + float(np.mean(ys_m)) + 0.5) * sy + offset * flow_y)
         max_ow = orig_w * (0.24 if boss_active else 0.09)
         max_oh = orig_h * (0.36 if boss_active else 0.18)
-        ow = round(min(max_ow, max(orig_w*0.027, (bw-8)*sx)))
-        oh = round(min(max_oh, max(orig_h*0.061, (bh-8)*sy)))
-        ox = max(0, min(orig_w-ow, aim_x-ow//2))
-        oy = max(0, min(orig_h-oh, aim_y-oh//2))
+        ow = round(min(max_ow, max(orig_w * 0.027, (bw - 8) * sx)))
+        oh = round(min(max_oh, max(orig_h * 0.061, (bh - 8) * sy)))
+        ox = max(0, min(orig_w - ow, aim_x - ow // 2))
+        oy = max(0, min(orig_h - oh, aim_y - oh // 2))
 
         if not (0 <= aim_x < orig_w and 0 <= aim_y < orig_h):
+            _drop("hud_or_bounds")
             continue
         if _is_in_hud_mask(aim_x / float(orig_w), aim_y / float(orig_h)):
+            _drop("hud_or_bounds")
             continue
         dist = math.hypot(aim_x - orig_cx, aim_y - orig_cy)
         if dist < orig_player_r:
+            _drop("player_radius")
             continue
 
         is_large = bool(large_blob or (ow * oh >= orig_w * orig_h * 0.012))
@@ -469,7 +658,8 @@ def detect_monsters_residual_flow_bgr(
         results.append((dist, box_dict))
 
     results.sort(key=lambda item: item[0])
-    return [box for _, box in results]
+    out_boxes = [box for _, box in results]
+    return _finish(out_boxes, align_meta, {"resCamSpeed": round(res_cam_speed, 2), "bgRmagP85": round(bg_p85, 2)})
 
 
 def _merge_motion_boxes(
@@ -525,10 +715,12 @@ class MultiFrameMotionDetector:
         self.flow_size = (int(flow_size[0]), int(flow_size[1]))
         self._history: Deque[Dict[str, Any]] = deque(maxlen=self.max_history)
         self._last_orig_shape: Optional[Tuple[int, int]] = None
+        self.last_diagnostics: Dict[str, Any] = {}
 
     def reset(self) -> None:
         self._history.clear()
         self._last_orig_shape = None
+        self.last_diagnostics = {}
 
     @property
     def history_len(self) -> int:
@@ -561,13 +753,15 @@ class MultiFrameMotionDetector:
         max_step_cam = fw * (0.095 if boss_active else 0.088)
         for step_i in range(ref_idx + 1, curr_idx + 1):
             st = hist_list[step_i]
+            if not st.get("align_ok", True):
+                return []
             if math.hypot(float(st["cam_dx"]), float(st["cam_dy"])) > max_step_cam:
                 return []
             H_cum = st["step_H"].astype(np.float64) @ H_cum
             cum_dx += float(st["cam_dx"])
             cum_dy += float(st["cam_dy"])
 
-        max_cum_ratio = 0.22 if boss_active else 0.18
+        max_cum_ratio = (0.30 if lag <= 3 else 0.34) if boss_active else (0.26 if lag <= 3 else 0.30)
         if math.hypot(cum_dx, cum_dy) > fw * max_cum_ratio:
             return []
 
@@ -607,10 +801,10 @@ class MultiFrameMotionDetector:
         fine_track = cv2.bitwise_and(valid_base, overlap_ref)
         fine_track[p_curr > 0] = 0
         fine_track[p_ref_pre > 0] = 0
-        if cv2.countNonZero(fine_track) < 400:
+        if cv2.countNonZero(fine_track) < 320:
             return []
-        H_fine, fine_dx, fine_dy = _align_prev_for_residual_flow(ref_pre_gray, curr_gray, fine_track, fw, fh)
-        if math.hypot(fine_dx, fine_dy) > fw * 0.06:
+        H_fine, fine_dx, fine_dy, fine_meta = _align_prev_for_residual_flow(ref_pre_gray, curr_gray, fine_track, fw, fh)
+        if not fine_meta.get("alignOk", True) or math.hypot(fine_dx, fine_dy) > fw * 0.06:
             return []
         H_total = (H_fine.astype(np.float64) @ H_cum).astype(np.float32)
         total_dx = cum_dx + fine_dx
@@ -632,8 +826,8 @@ class MultiFrameMotionDetector:
         mid_pre_gray = cv2.warpPerspective(
             mid_entry["gray"], H_mid32, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
         )
-        H_mid_fine, mid_fdx, mid_fdy = _align_prev_for_residual_flow(mid_pre_gray, curr_gray, fine_track, fw, fh)
-        if math.hypot(mid_fdx, mid_fdy) <= fw * 0.06:
+        H_mid_fine, mid_fdx, mid_fdy, mid_meta = _align_prev_for_residual_flow(mid_pre_gray, curr_gray, fine_track, fw, fh)
+        if mid_meta.get("alignOk", True) and math.hypot(mid_fdx, mid_fdy) <= fw * 0.06:
             H_mid_total = (H_mid_fine.astype(np.float64) @ H_mid).astype(np.float32)
         else:
             H_mid_total = H_mid32
@@ -739,6 +933,9 @@ class MultiFrameMotionDetector:
         rfx = fx - med_fx
         rfy = fy - med_fy
         rmag = cv2.magnitude(rfx, rfy)
+        bg_rmag_vals = rmag[bg_sel]
+        bg_p85 = float(np.percentile(bg_rmag_vals, 85)) if bg_rmag_vals.size else 0.0
+        bg_p90 = float(np.percentile(bg_rmag_vals, 90)) if bg_rmag_vals.size else 0.0
 
         # 중간 프레임 광학 흐름으로 다중 프레임 일관 진행 여부 검증
         flow_mid = cv2.calcOpticalFlowFarneback(
@@ -786,8 +983,9 @@ class MultiFrameMotionDetector:
         # lag 프레임 누적 기준: 프레임당 0.45~1.3px 저속 이동(3~5프레임 누적 1.45~4.8px)만 담당하고,
         # 이미 t-1 단일 프레임 검출기가 처리하는 고속 이동(> 5.2px) 및 대형 오브젝트 소멸/가림 잔상은 제외
         base_lag_thr = 1.42 if lag <= 3 else 1.58
+        parallax_boost = min(1.60, max(0.0, bg_p85 - 1.1) * 0.45) if warp_cam_speed >= 2.5 else 0.0
         if warp_cam_speed >= 2.0:
-            base_lag_thr += min(1.25, (warp_cam_speed - 2.0) * 0.065) + max(0.0, res_cam_speed - 0.6) * 0.50
+            base_lag_thr += min(1.25, (warp_cam_speed - 2.0) * 0.065) + max(0.0, res_cam_speed - 0.6) * 0.50 + parallax_boost
         else:
             base_lag_thr += max(0.0, res_cam_speed - 0.5) * 0.45
         max_slow_Step_mag = 1.55  # 직전 1프레임 이동량이 이미 1.55px 이상이면 t-1 검출 영역이므로 다중프레임 보조 제외
@@ -799,10 +997,11 @@ class MultiFrameMotionDetector:
         if num_labels <= 1:
             return []
 
+        small_min_area = 12
         min_area = max(16 if boss_active else 18, int(fw * fh * 0.00042))
         max_area = int(fw * fh * (0.16 if boss_active else 0.032))
-        min_bw = max(4, int(fw * 0.013))
-        min_bh = max(5, int(fh * 0.024))
+        min_bw = max(3, int(fw * 0.011))
+        min_bh = max(4, int(fh * 0.022))
         max_bw = int(fw * (0.34 if boss_active else 0.16))
         max_bh = int(fh * (0.45 if boss_active else 0.23))
         min_coherence = 0.72 if warp_cam_speed >= 2.0 else 0.68
@@ -817,7 +1016,7 @@ class MultiFrameMotionDetector:
         out: List[Tuple[float, Dict[str, Any]]] = []
         for lbl in range(1, num_labels):
             blob_area = int(stats_cc[lbl, cv2.CC_STAT_AREA])
-            if blob_area < min_area or blob_area > max_area:
+            if blob_area < small_min_area or blob_area > max_area:
                 continue
             bx = int(stats_cc[lbl, cv2.CC_STAT_LEFT])
             by = int(stats_cc[lbl, cv2.CC_STAT_TOP])
@@ -848,7 +1047,8 @@ class MultiFrameMotionDetector:
 
             safe_mag = np.maximum(roi_rmag, 1e-6)
             coherence = math.hypot(float(np.mean(roi_rfx / safe_mag)), float(np.mean(roi_rfy / safe_mag)))
-            if coherence < min_coherence:
+            eff_min_coh = max(min_coherence, 0.78) if blob_area < min_area else min_coherence
+            if coherence < eff_min_coh:
                 continue
 
             # 전반부(ref->mid), 후반부(mid->curr), 그리고 직전 스텝(t-1->t 미세 차분 >= 7) 모두 실제 진행 중이어야 함
@@ -868,6 +1068,11 @@ class MultiFrameMotionDetector:
 
             mean_vx = float(np.mean(roi_rfx))
             mean_vy = float(np.mean(roi_rfy))
+            if _is_terrain_parallax_blob(
+                rmag, valid, labels, lbl, bx, by, bw, bh, float(np.mean(roi_rmag)),
+                mean_vx, mean_vy, total_dx, total_dy, base_lag_thr, bg_p85, bg_p90,
+            ) is not None:
+                continue
             mid_vx = float(np.mean(rmfx[by:by + bh, bx:bx + bw][blob_mask]))
             mid_vy = float(np.mean(rmfy[by:by + bh, bx:bx + bw][blob_mask]))
             mid_mag = float(np.mean(rmmag[by:by + bh, bx:bx + bw][blob_mask]))
@@ -956,6 +1161,8 @@ class MultiFrameMotionDetector:
         primary_boxes: Optional[List[Dict[str, Any]]] = None,
         base_mag_threshold: float = DEFAULT_BASE_MAG_THRESHOLD,
         min_coherence: float = DEFAULT_MIN_COHERENCE,
+        hint_shift: Optional[Tuple[float, float]] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """현재 프레임을 히스토리 버퍼에 누적하고 t-1 및 다중 프레임(t-3, t-5) 저속 몬스터 검출 결과를 병합 반환합니다."""
         if curr_bgr is None:
@@ -987,8 +1194,12 @@ class MultiFrameMotionDetector:
                 "step_H": np.eye(3, dtype=np.float32),
                 "cam_dx": 0.0,
                 "cam_dy": 0.0,
+                "align_ok": True,
             })
 
+        hint_dx = float(hint_shift[0]) * (fw / float(orig_w)) if hint_shift is not None else None
+        hint_dy = float(hint_shift[1]) * (fh / float(orig_h)) if hint_shift is not None else None
+        step_align_meta: Dict[str, Any] = {"alignOk": True, "alignReason": "seed"}
         curr_small_bgr, curr_gray = _to_small_bgr_and_gray(curr_bgr, fw, fh)
         if self._history:
             last_gray = self._history[-1]["gray"]
@@ -996,18 +1207,23 @@ class MultiFrameMotionDetector:
             if np.array_equal(last_gray, curr_gray):
                 step_H = np.eye(3, dtype=np.float32)
                 cam_dx, cam_dy = 0.0, 0.0
+                step_align_meta = {"alignOk": True, "alignReason": "duplicate_frame"}
             else:
-                step_H, cam_dx, cam_dy = _align_prev_for_residual_flow(last_gray, curr_gray, valid_track, fw, fh)
+                step_H, cam_dx, cam_dy, step_align_meta = _align_prev_for_residual_flow(
+                    last_gray, curr_gray, valid_track, fw, fh, hint_dx=hint_dx, hint_dy=hint_dy,
+                )
                 if math.hypot(cam_dx, cam_dy) > fw * 0.25:
                     self._history.clear()
                     step_H = np.eye(3, dtype=np.float32)
                     cam_dx, cam_dy = 0.0, 0.0
+                    step_align_meta = {"alignOk": False, "alignReason": "scene_jump_reset"}
                 self._history.append({
                     "bgr": curr_small_bgr,
                     "gray": curr_gray,
                     "step_H": step_H,
                     "cam_dx": cam_dx,
                     "cam_dy": cam_dy,
+                    "align_ok": bool(step_align_meta.get("alignOk", True)),
                 })
         else:
             self._history.append({
@@ -1016,8 +1232,10 @@ class MultiFrameMotionDetector:
                 "step_H": np.eye(3, dtype=np.float32),
                 "cam_dx": 0.0,
                 "cam_dy": 0.0,
+                "align_ok": True,
             })
 
+        single_diag: Dict[str, Any] = {}
         if primary_boxes is not None:
             merged = [dict(b) for b in primary_boxes]
         elif prev_bgr is not None:
@@ -1029,10 +1247,14 @@ class MultiFrameMotionDetector:
                 base_mag_threshold=base_mag_threshold,
                 min_coherence=min_coherence,
                 boss_active=boss_active,
+                hint_shift=hint_shift,
+                diagnostics=single_diag,
             )
         else:
             merged = []
 
+        single_count = len(merged)
+        multi_extra_count = 0
         for lag in self.lags:
             if len(self._history) <= lag:
                 continue
@@ -1046,7 +1268,18 @@ class MultiFrameMotionDetector:
                 boss_active,
             )
             if extra:
+                multi_extra_count += len(extra)
                 merged = _merge_motion_boxes(merged, extra, orig_w, orig_h)
+
+        summary_diag = dict(single_diag if single_diag else step_align_meta)
+        summary_diag["historyLen"] = len(self._history)
+        summary_diag["singleCount"] = single_count
+        summary_diag["multiExtraCount"] = multi_extra_count
+        summary_diag["mergedCount"] = len(merged)
+        self.last_diagnostics = summary_diag
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update(summary_diag)
         return merged
 
 

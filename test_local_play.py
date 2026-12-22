@@ -219,7 +219,7 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         # Boss freezes (0 pixel motion) while camera shifts (+24, -12).
         frame2 = _make_boss_test_frame(bar_w=206, boss_xy=None, shift=(24, -12))
         hsv2 = cv2.cvtColor(frame2, cv2.COLOR_BGR2HSV)
-        a2 = vision.analyze(frame2, hsv2, goal, 11.5, False, True, False)
+        a2 = vision.analyze(frame2, hsv2, goal, 11.2, False, True, False)
         assert a2.boss is True and len(a2.boxes) == 1
         hold_box = a2.boxes[0]
         assert hold_box["kind"] == "boss_hold"
@@ -230,7 +230,7 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         # send_frame_input accepts boss_hold target while top boss bar remains active.
         shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
         aim = (hold_box["aimX"], hold_box["aimY"])
-        ts = 11.5
+        ts = 11.2
         bot.write_json_safe(
             bot.DEBUG_BOXES_FILE,
             dict(
@@ -260,18 +260,18 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         assert reply.get("ok") is True
         worker.assert_called_once_with("click", dict(x=aim[0], y=aim[1]))
 
-        # Boss HP bar drops -> progress timer refreshes past initial 5s window.
+        # Boss HP bar drops -> progress timer refreshes past initial 1.2s window.
         frame3 = _make_boss_test_frame(bar_w=165, boss_xy=None, shift=(24, -12))
-        a3 = vision.analyze(frame3, cv2.cvtColor(frame3, cv2.COLOR_BGR2HSV), goal, 14.0, False, True, False)
+        a3 = vision.analyze(frame3, cv2.cvtColor(frame3, cv2.COLOR_BGR2HSV), goal, 12.1, False, True, False)
         assert len(a3.boxes) == 1 and a3.boxes[0]["kind"] == "boss_hold"
 
         frame4 = _make_boss_test_frame(bar_w=165, boss_xy=None, shift=(24, -12))
-        a4 = vision.analyze(frame4, cv2.cvtColor(frame4, cv2.COLOR_BGR2HSV), goal, 17.0, False, True, False)
+        a4 = vision.analyze(frame4, cv2.cvtColor(frame4, cv2.COLOR_BGR2HSV), goal, 12.9, False, True, False)
         assert len(a4.boxes) == 1 and a4.boxes[0]["kind"] == "boss_hold"
 
         # Boss dies (top bar disappears) -> boss_hold clears immediately.
         frame5 = _make_boss_test_frame(bar_w=0, boss_xy=None, shift=(24, -12))
-        a5 = vision.analyze(frame5, cv2.cvtColor(frame5, cv2.COLOR_BGR2HSV), goal, 17.5, False, True, False)
+        a5 = vision.analyze(frame5, cv2.cvtColor(frame5, cv2.COLOR_BGR2HSV), goal, 13.1, False, True, False)
         assert a5.boss is False and a5.boxes == []
     finally:
         vision.close()
@@ -289,19 +289,16 @@ def test_boss_hold_times_out_when_boss_hp_unchanged_to_prevent_air_shooting():
             a1 = vision.analyze(f, cv2.cvtColor(f, cv2.COLOR_BGR2HSV), goal, 20.0 + i * 0.1, False, True, False)
         assert len(a1.boxes) == 1 and a1.boxes[0]["kind"] == "motion"
 
-        # Boss disappears without taking damage: holds temporarily, then times out after 8s.
+        # Boss disappears without taking damage: holds briefly (<1.2s), then times out after 1.2s.
         empty_boss = _make_boss_test_frame(bar_w=206, boss_xy=None)
         hsv_empty = cv2.cvtColor(empty_boss, cv2.COLOR_BGR2HSV)
-        a2 = vision.analyze(empty_boss, hsv_empty, goal, 22.0, False, True, False)
+        a2 = vision.analyze(empty_boss, hsv_empty, goal, 21.1, False, True, False)
         assert len(a2.boxes) == 1 and a2.boxes[0]["kind"] == "boss_hold"
 
-        a2_mid = vision.analyze(empty_boss, hsv_empty, goal, 26.0, False, True, False)
-        assert len(a2_mid.boxes) == 1 and a2_mid.boxes[0]["kind"] == "boss_hold"
-
-        a3 = vision.analyze(empty_boss, hsv_empty, goal, 28.5, False, True, False)
+        a3 = vision.analyze(empty_boss, hsv_empty, goal, 21.7, False, True, False)
         assert a3.boxes == [] and bot.select_attack_box(a3.boxes) is None
 
-        a4 = vision.analyze(empty_boss, hsv_empty, goal, 29.0, False, True, False)
+        a4 = vision.analyze(empty_boss, hsv_empty, goal, 22.1, False, True, False)
         assert a4.boxes == []
     finally:
         vision.close()
@@ -467,22 +464,14 @@ def test_rare_top_bar_enables_large_body_detection_priority_and_boss_hold(monkey
         assert picked is not None and picked.get("largeBody") is True
         orig_x, orig_y = picked["aimX"], picked["aimY"]
 
-        # Rare freezes (0 motion) and mob disappears -> boss_hold stays active using sb[1]/100.0.
+        # Rare disappears -> does NOT fabricate virtual boss_hold box (prevents rare air-shooting).
         frozen = bg.copy()
-        a_hold = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 12.0, False, True, False)
-        assert a_hold.boss is True
-        assert len(a_hold.boxes) == 1 and a_hold.boxes[0]["kind"] == "boss_hold"
-        assert abs(a_hold.boxes[0]["aimX"] - orig_x) <= 4
-        assert abs(a_hold.boxes[0]["aimY"] - orig_y) <= 4
+        a_hold = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 11.2, False, True, False)
+        assert a_hold.boxes == []
 
-        # Rare HP drops -> boss_hold refreshes beyond initial 5s timeout.
-        rare_hp["pct"] = 55
-        a_prog = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 16.5, False, True, False)
-        assert len(a_prog.boxes) == 1 and a_prog.boxes[0]["kind"] == "boss_hold"
-
-        # Rare dies -> boss_hold clears immediately.
+        # Rare dies -> clears cleanly.
         rare_hp["alive"] = False
-        a_dead = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 17.0, False, True, False)
+        a_dead = vision.analyze(frozen, cv2.cvtColor(frozen, cv2.COLOR_BGR2HSV), goal, 12.0, False, True, False)
         assert a_dead.boss is False and a_dead.boxes == []
     finally:
         vision.close()

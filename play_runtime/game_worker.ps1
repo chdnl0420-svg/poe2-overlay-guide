@@ -1013,19 +1013,66 @@ public static class AgComputerUseNative
     private static uint icePid;
     private static string iceDir;
     private static long iceDeadline;
+    private static long iceEpoch = 0;
+    private static long iceReleaseSeq = 0;
+    private static long lastIceKeepTick = 0;
 
     public static bool IceHeld
     {
         get { lock (iceLock) return iceWindow != 0; }
     }
 
+    public static long IceEpoch
+    {
+        get { lock (iceLock) return iceEpoch; }
+    }
+
+    public static long IceReleaseSeq
+    {
+        get { lock (iceLock) return iceReleaseSeq; }
+    }
+
+    public static int LastIceKeepAgeMs
+    {
+        get
+        {
+            lock (iceLock)
+            {
+                if (lastIceKeepTick == 0) return -1;
+                double ms = (Stopwatch.GetTimestamp() - lastIceKeepTick) * 1000.0 / Stopwatch.Frequency;
+                return ms < 0 ? 0 : (ms > int.MaxValue ? int.MaxValue : (int)Math.Round(ms));
+            }
+        }
+    }
+
     public static void ReleaseIce()
+    {
+        ReleaseIceWithSeq(0);
+    }
+
+    public static long ReleaseIceWithSeq(long reqSeq)
     {
         lock (iceLock)
         {
-            if (iceWindow == 0) return;
-            SendMouseFlag(MOUSEEVENTF_RIGHTUP);
-            iceWindow = 0;
+            bool wasHeld = (iceWindow != 0);
+            if (reqSeq > 0)
+            {
+                if (reqSeq > iceReleaseSeq) iceReleaseSeq = reqSeq;
+            }
+            else if (wasHeld)
+            {
+                iceReleaseSeq++;
+            }
+            if (wasHeld)
+            {
+                SendMouseFlag(MOUSEEVENTF_RIGHTUP);
+                iceWindow = 0;
+                icePid = 0;
+                iceDir = null;
+                iceDeadline = 0;
+                iceEpoch++;
+            }
+            return iceEpoch;
         }
     }
 
@@ -1034,13 +1081,22 @@ public static class AgComputerUseNative
         lock (iceLock)
         {
             if (iceWindow == 0) return;
-            if (Stopwatch.GetTimestamp() >= iceDeadline || !CanMove(iceWindow, icePid, iceDir)
+            if (EmergencyStopped
+                || Stopwatch.GetTimestamp() >= iceDeadline
+                || !CanMove(iceWindow, icePid, iceDir)
                 || File.Exists(Path.Combine(iceDir, "panel_hold.flag")))
+            {
                 ReleaseIce();
+            }
         }
     }
 
     public static bool IceAttack(int x, int y, long hwnd, uint pid, string dir, bool start)
+    {
+        return IceAttackGen(x, y, hwnd, pid, dir, start, -1, 0);
+    }
+
+    public static bool IceAttackGen(int x, int y, long hwnd, uint pid, string dir, bool start, long expectedEpoch, long cmdSeq)
     {
         if (start)
         {
@@ -1050,22 +1106,37 @@ public static class AgComputerUseNative
         lock (iceLock)
         {
             WatchIce();
-            if (!CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            if (EmergencyStopped || !CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            {
+                ReleaseIce();
                 return false;
+            }
+            if (cmdSeq > 0 && cmdSeq <= iceReleaseSeq)
+            {
+                return false;
+            }
             if (start)
             {
                 POINT cursor;
                 if (iceWindow != 0 || !GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y
                     || (GetAsyncKeyState(0x02) & 0x8000) != 0) return false;
+                iceEpoch++;
                 iceWindow = hwnd;
                 icePid = pid;
                 iceDir = dir;
                 SendMouseFlag(MOUSEEVENTF_RIGHTDOWN);
             }
-            else if (iceWindow != hwnd || icePid != pid || (GetAsyncKeyState(0x02) & 0x8000) == 0)
+            else
             {
-                ReleaseIce();
-                return false;
+                if (expectedEpoch > 0 && expectedEpoch != iceEpoch)
+                {
+                    return false;
+                }
+                if (iceWindow != hwnd || icePid != pid || (GetAsyncKeyState(0x02) & 0x8000) == 0)
+                {
+                    ReleaseIce();
+                    return false;
+                }
             }
             POINT stepCursor;
             if (!start && (x != 0 || y != 0) && (!GetCursorPos(out stepCursor) || stepCursor.X != x || stepCursor.Y != y))
@@ -1073,7 +1144,8 @@ public static class AgComputerUseNative
                 ReleaseIce();
                 return false;
             }
-            iceDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+            lastIceKeepTick = Stopwatch.GetTimestamp();
+            iceDeadline = lastIceKeepTick + Stopwatch.Frequency * 3 / 4;
             return true;
         }
     }
@@ -1864,11 +1936,11 @@ function Save-WorkerScreenshot {
     imageWidth   = $dims[4]
     imageHeight  = $dims[5]
     bytes        = $size
-    monitors     = (Get-MonitorsArray)
+    monitors     = $shots.Monitors
   }
 }
 
-$shots = @{ Dir = $ShotDir; Hwnd = $GameHwnd; Pid = $GamePid; Slot = 0 }
+$shots = @{ Monitors = (Get-MonitorsArray); Dir = $ShotDir; Hwnd = $GameHwnd; Pid = $GamePid; Slot = 0 }
 $captureSession = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
 foreach ($name in 'Save-WorkerScreenshot', 'Get-MonitorsArray', 'Write-HttpJson') {
   $source = (Get-Item -LiteralPath "Function:$name").Definition
@@ -1906,18 +1978,41 @@ function Start-WorkerCapture($client, $params) {
   $captures.Enqueue(@{ Pipeline = $pipeline; Pending = $pipeline.BeginInvoke() })
 }
 
+function Get-HoldStateSnapshot {
+  return @{
+    iceHeld          = [bool][AgComputerUseNative]::IceHeld
+    channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
+    moveHeld         = [bool][AgComputerUseNative]::MoveHeld
+    iceEpoch         = [long][AgComputerUseNative]::IceEpoch
+    releaseSeq       = [long][AgComputerUseNative]::IceReleaseSeq
+    workerPid        = [int]$PID
+    lastIceKeepAgeMs = [int][AgComputerUseNative]::LastIceKeepAgeMs
+  }
+}
+
 function Handle-Action([string]$action, $p) {
   if ($action -eq 'ice_release') {
-    [AgComputerUseNative]::ReleaseIce()
-    return @{ok=$true}
+    $reqSeq = 0
+    if ($null -ne $p) {
+      if ($p.PSObject.Properties.Name -contains 'releaseSeq' -and $null -ne $p.releaseSeq) { $reqSeq = [long]$p.releaseSeq }
+      elseif ($p.PSObject.Properties.Name -contains 'cmdSeq' -and $null -ne $p.cmdSeq) { $reqSeq = [long]$p.cmdSeq }
+    }
+    $null = [AgComputerUseNative]::ReleaseIceWithSeq($reqSeq)
+    $snap = Get-HoldStateSnapshot
+    $snap['ok'] = (-not $snap.iceHeld)
+    return $snap
   }
   if ($action -eq 'channel_release') {
     [AgComputerUseNative]::ReleaseChannel()
-    return @{ok=$true}
+    $snap = Get-HoldStateSnapshot
+    $snap['ok'] = (-not $snap.channelHeld)
+    return $snap
   }
   if ($action -eq 'move_release') {
     [AgComputerUseNative]::ReleaseMove()
-    return @{ ok = $true; moveHeld = $false }
+    $snap = Get-HoldStateSnapshot
+    $snap['ok'] = (-not $snap.moveHeld)
+    return $snap
   }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
@@ -1968,12 +2063,13 @@ function Handle-Action([string]$action, $p) {
     }
     'status' {
       $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
-      $monitors = Get-MonitorsArray
+      $monitors = $shots.Monitors
       [long]$lastMs = 0
       $seqSnap = [AgComputerUseNative]::SnapshotUserInputState([ref]$lastMs)
       return @{
         ok               = $true
         pid              = $PID
+        workerPid        = [int]$PID
         port             = $BoundPort
         elevated         = $IsElevated
         width            = $sm[2]
@@ -1985,6 +2081,9 @@ function Handle-Action([string]$action, $p) {
         iceHeld          = [bool][AgComputerUseNative]::IceHeld
         channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
         moveHeld         = [bool][AgComputerUseNative]::MoveHeld
+        iceEpoch         = [long][AgComputerUseNative]::IceEpoch
+        releaseSeq       = [long][AgComputerUseNative]::IceReleaseSeq
+        lastIceKeepAgeMs = [int][AgComputerUseNative]::LastIceKeepAgeMs
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
@@ -2070,11 +2169,22 @@ function Handle-Action([string]$action, $p) {
       return @{ ok = [AgComputerUseNative]::Deposit($x, $y, $GameHwnd, $GamePid, $StateDir); x = $x; y = $y }
     }
     { $_ -in 'ice_start','ice_keep','ice_step' } {
-      $ok=[AgComputerUseNative]::IceAttack([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir,($action -eq 'ice_start'))
+      $expEpoch = -1
+      $cmdSeq = 0
+      if ($null -ne $p) {
+        if ($p.PSObject.Properties.Name -contains 'iceEpoch' -and $null -ne $p.iceEpoch) { $expEpoch = [long]$p.iceEpoch }
+        if ($p.PSObject.Properties.Name -contains 'cmdSeq' -and $null -ne $p.cmdSeq) { $cmdSeq = [long]$p.cmdSeq }
+      }
+      $ok=[AgComputerUseNative]::IceAttackGen([int]$p.x,[int]$p.y,$GameHwnd,$GamePid,$StateDir,($action -eq 'ice_start'),$expEpoch,$cmdSeq)
       if ($ok -and $action -eq 'ice_step') {
         [AgComputerUseNative]::MouseClick([int]$p.x,[int]$p.y,$false,'left',1,25)
       }
-      return @{ok=$ok; iceHeld=[AgComputerUseNative]::IceHeld}
+      $snap = Get-HoldStateSnapshot
+      $snap['ok'] = [bool]$ok
+      if (-not $ok -and $expEpoch -gt 0 -and $expEpoch -ne $snap.iceEpoch) {
+        $snap['staleEpoch'] = $true
+      }
+      return $snap
     }
     { $_ -in 'channel_start','channel_keep' } {
       $hasPos = ($null -ne $p.x -and $null -ne $p.y)
@@ -2082,7 +2192,9 @@ function Handle-Action([string]$action, $p) {
       $cy = if ($hasPos) { [int]$p.y } else { 0 }
       $keys = if ($p.PSObject.Properties.Name -contains 'keys' -and $p.keys) { [string]$p.keys } else { '' }
       $ok = [AgComputerUseNative]::ChannelSkill($keys, $cx, $cy, $hasPos, $GameHwnd, $GamePid, $StateDir, ($action -eq 'channel_start'))
-      return @{ ok = $ok; channelHeld = [bool][AgComputerUseNative]::ChannelHeld }
+      $snap = Get-HoldStateSnapshot
+      $snap['ok'] = [bool]$ok
+      return $snap
     }
     { $_ -in 'move_start','move_keep' } {
       $ok = [AgComputerUseNative]::MoveSteer([int]$p.x, [int]$p.y, $GameHwnd, $GamePid, $StateDir, ($action -eq 'move_start'))
@@ -2162,11 +2274,15 @@ try {
         $act = [string]$payload.action
         $params = if ($payload.params) { $payload.params } else { @{} }
         if ($act -eq 'screenshot') {
+          if ($captures.Count -ge 2) {
+            Write-HttpJson $stream 200 @{ ok = $false; error = 'CAPTURE_BUSY' }
+            continue
+          }
           Start-WorkerCapture $client $params
           $client = $null
           continue
         }
-        if ($act -notin @('status', 'emergency_stop')) { Complete-WorkerCaptures -Wait }
+        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve')) { Complete-WorkerCaptures -Wait }
         if ($act -eq 'shutdown') {
 
           Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }

@@ -97,6 +97,22 @@ class BossPolicy:
         return True
 
 
+UNCONFIRMED_REASONS = (
+    "worker_http_error",
+    "precheck_target_lost",
+    "camera_shifted",
+    "occluded_by_effect",
+    "offscreen_exit",
+    "no_hp_baseline",
+    "corpse_suspect",
+    "frozen_preserved",
+    "superseded",
+    "interrupted",
+    "short_track",
+    "inconclusive_bar",
+)
+
+
 class PlayAudit:
     def __init__(self,root):
         self.folder=root/"combat_evidence"
@@ -104,7 +120,10 @@ class PlayAudit:
         self.last_encounter={}
         self.pending={}
         self.counts=dict(hit=0,kill=0,suspect=0,unknown=0,unchanged=0,detected=0,
-                         rareShots=0,rareDamage=0,bossShots=0,bossDamage=0)
+                         rareShots=0,rareDamage=0,bossShots=0,bossDamage=0,
+                         input_accepted=0,cast_confirmed=0,hit_confirmed=0,
+                         damage_confirmed=0,kill_confirmed=0,unconfirmed=0)
+        self.unconfirmed_reasons={r:0 for r in UNCONFIRMED_REASONS}
         self.escapes=[]
         self.last_escape=None
         self.counts.update(escapeChecked=0,escapeDamage=0,escapeClear=0,escapeInside=0)
@@ -117,6 +136,8 @@ class PlayAudit:
         self.wait_since=None
         self.target_wait=0
         self.last_damage={}
+        self.last_ice_damage_ts=-math.inf
+        self.corpse_zones={}
 
     def replan_due(self,now):
         if self.reason not in ("loop","no_path") or now < self.next_replan:
@@ -176,7 +197,90 @@ class PlayAudit:
         cv2.drawMarker(tile,(point[0]-x,point[1]-y),(40,215,255),cv2.MARKER_CROSS,12,1)
         return tile
 
-    def shot(self,frame,box,skill,now):
+    def record_input_stage(self,target,skill,now,*,accepted=True,cast=False,reason="",point=None,cmd_seq=None):
+        """워커 입력 수락(input_accepted) · 실제 발사(cast_confirmed) · 발사 전 실패(unconfirmed)를 분리 집계합니다."""
+        if not accepted:
+            norm_reason=self._normalize_unconfirmed_reason(reason or "worker_http_error")
+            self.counts["unconfirmed"]+=1
+            self.unconfirmed_reasons[norm_reason]=self.unconfirmed_reasons.get(norm_reason,0)+1
+            log_event("audit","shot_stage",stage="unconfirmed",reason=norm_reason,target=target,
+                      skill=skill,point=point,cmdSeq=cmd_seq)
+            return "unconfirmed"
+        self.counts["input_accepted"]+=1
+        if cast:
+            self.counts["cast_confirmed"]+=1
+            s=self.pending.get(target)
+            if s is not None:
+                s["castConfirmed"]=True
+                if cmd_seq is not None:
+                    s["cmdSeq"]=cmd_seq
+        return "cast_confirmed" if cast else "input_accepted"
+
+    def confirm_cast(self,target=None,*,cmd_seq=None):
+        """스킬 쿨다운 진입·마나 감소·워커 iceHeld/channelHeld=True 확인 시 실제 발사(cast_confirmed)로 승격합니다."""
+        s=self.pending.get(target) if target is not None else None
+        if s is not None:
+            if not s.get("castConfirmed"):
+                s["castConfirmed"]=True
+                self.counts["cast_confirmed"]+=1
+            if cmd_seq is not None:
+                s["cmdSeq"]=cmd_seq
+        else:
+            self.counts["cast_confirmed"]+=1
+
+    def is_corpse_suppressed(self,point,now,radius=36.0):
+        """사체 의심(corpse_suspect)으로 판정된 월드/화면 보정 좌표 반경 내 재공격 억제 여부를 반환합니다."""
+        if point is None or not self.corpse_zones:
+            return False
+        px,py=float(point[0]),float(point[1])
+        expired=[k for k,v in self.corpse_zones.items() if now>=v["until"]]
+        for k in expired:
+            self.corpse_zones.pop(k,None)
+        return any(math.hypot(px-v["x"],py-v["y"])<=float(v.get("radius",radius)) for v in self.corpse_zones.values())
+
+    def clear_corpse_suppression_near(self,point,radius=42.0):
+        """같은 자리에 독립적인 새 적(실제 체력바 등)이 등장했을 때 사체 억제를 즉시 해제합니다."""
+        if point is None or not self.corpse_zones:
+            return
+        px,py=float(point[0]),float(point[1])
+        for k in [k for k,v in self.corpse_zones.items() if math.hypot(px-v["x"],py-v["y"])<=radius]:
+            self.corpse_zones.pop(k,None)
+
+    def _shift_corpse_zones(self,shift):
+        if not shift or not self.corpse_zones:
+            return
+        dx,dy=float(shift[0]),float(shift[1])
+        if not (math.isfinite(dx) and math.isfinite(dy)):
+            return
+        for v in self.corpse_zones.values():
+            v["x"]+=dx
+            v["y"]+=dy
+
+    @staticmethod
+    def _normalize_unconfirmed_reason(reason):
+        r=str(reason or "").strip()
+        low=r.lower()
+        if "http" in low or "no_worker" in low or "worker" in low or "timeout_http" in low:
+            return "worker_http_error"
+        if "target_lost" in low or "lock_lost" in low or "stale_frame" in low:
+            return "precheck_target_lost"
+        if "camera" in low or "origin_changed" in low:
+            return "camera_shifted"
+        if "occlud" in low or "effect" in low:
+            return "occluded_by_effect"
+        if "offscreen" in low or "outside" in low:
+            return "offscreen_exit"
+        if "corpse" in low or "suspect" in low:
+            return "corpse_suspect"
+        if "frozen" in low:
+            return "frozen_preserved"
+        if "no_baseline" in low or "no_hp" in low:
+            return "no_hp_baseline"
+        if r in UNCONFIRMED_REASONS:
+            return r
+        return "inconclusive_bar"
+
+    def shot(self,frame,box,skill,now,*,cast_confirmed=True,cmd_seq=None):
         self.wait_since=None
         self.target_wait=0
         target=box["trackId"]
@@ -188,19 +292,30 @@ class PlayAudit:
                 repeats=old["repeats"]+1
             self.finish(old,frame,"superseded")
         self.serial+=1
+        self.counts["input_accepted"]+=1
+        if cast_confirmed:
+            self.counts["cast_confirmed"]+=1
         bar=box.get("barPixels")
+        if bar is not None and bar>0:
+            self.clear_corpse_suppression_near(point)
         hud=special_bar(frame)
         if hud:
             self.counts[hud[0]+"Shots"]+=1
+        is_ice=any(tok in str(skill or "").lower() for tok in ("ice","frost","freez","glacial","arctic","rmb"))
         self.pending[target]=dict(special=hud[0] if hud else None,specialBefore=hud[1] if hud else None,
             specialAfter=None,specialDamage=False,hud=hud,id=self.serial,target=target,skill=skill,targetKind=box["kind"],
             before=bar,after=bar,point=point,sent=now,stable=True,missing=0,samples=0,
-            bossFocus="bossTitle" in box, hit=False,repeats=repeats,tile=self.crop(frame,point))
+            bossFocus="bossTitle" in box, hit=False,damageConfirmed=False,castConfirmed=bool(cast_confirmed),
+            cmdSeq=cmd_seq,isIce=is_ice,cameraShifted=False,offscreenExit=False,occludedByEffect=False,
+            wasFrozen=bool(box.get("frozen")),repeats=repeats,tile=self.crop(frame,point))
 
-    def observe(self,frame,boxes,now,shift):
+    def observe(self,frame,boxes,now,shift,*,effects=None):
+        self._shift_corpse_zones(shift)
         current={b["trackId"]:b for b in boxes if not b.get("misses")}
         self.counts["detected"]+=len(current.keys()-self.seen)
         self.seen.update(current)
+        if len(self.seen)>4096:
+            self.seen=set(list(self.seen)[-2048:])|set(current.keys())
         if not current:
             self.wait_since=None
         elif self.wait_since is None:
@@ -234,12 +349,21 @@ class PlayAudit:
                     s["hudAfter"]=hud[3]
                     if s["bossFocus"] and overlap>=.80 and hud[1]<s["specialBefore"]:
                         s["hit"]=True
+                        if s["specialBefore"]-hud[1]>=1:
+                            s["damageConfirmed"]=True
+                            if s.get("isIce"):
+                                self.last_ice_damage_ts=now
                         s["damageTile"]=self.crop(frame,s["point"])
                         s["damageWidth"]=None
             box=current.get(target)
             x,y=s["point"]
-            if shift is None or math.hypot(*shift)>4 or not (80<x<frame.shape[1]-80 and 100<y<frame.shape[0]-80):
+            h_img,w_img=frame.shape[:2]
+            if shift is None or math.hypot(*shift)>4:
                 s["stable"]=False
+                s["cameraShifted"]=True
+            if not (80<x<w_img-80 and 100<y<h_img-80):
+                s["stable"]=False
+                s["offscreenExit"]=True
             if box:
                 point=int(box["aimX"]),int(box["aimY"])
                 delta=math.dist(point,(x,y))
@@ -247,22 +371,42 @@ class PlayAudit:
                     s["stable"]=False
                 s["point"]=point
                 s["missing"]=0
+                if box.get("frozen"):
+                    s["wasFrozen"]=True
                 bar=box.get("barPixels")
                 if bar is not None:
                     s["after"]=bar
                     s["samples"]+=1
                     if (s["before"] and 0<bar<=s["before"]-3 and delta<48 and age<=1.5):
-                        if not s["hit"] or bar<s["damageWidth"]:
+                        if not s["hit"] or (s.get("damageWidth") is not None and bar<s["damageWidth"]):
                             s["damageTile"]=self.crop(frame,point)
                             s["damageWidth"]=bar
                         s["hit"]=True
+                        s["damageConfirmed"]=True
                         self.last_damage[target]=now
+                        if s.get("isIce"):
+                            self.last_ice_damage_ts=now
             else:
                 s["missing"]+=1
+                if effects and any(
+                    (ef.get("x",0)-18)<=x<=(ef.get("x",0)+ef.get("w",0)+18)
+                    and (ef.get("y",0)-18)<=y<=(ef.get("y",0)+ef.get("h",0)+18)
+                    for ef in effects
+                ):
+                    s["occludedByEffect"]=True
                 if any(math.dist((x,y),(b["aimX"],b["aimY"]))<60 for b in current.values()):
                     s["stable"]=False
             low=s["after"] is not None and 0<s["after"]<=9
-            if (s["stable"] and low and s["missing"]>=3 and .8<=age<=2
+            # 동결(wasFrozen)·일시 이펙트 가림(occludedByEffect)·화면 밖 이탈(offscreenExit)·카메라 급이동(cameraShifted)은
+            # 절대 kill_confirmed로 집계하지 않고, 직전 실제 피해 근거가 있던 화면 내 표적의 저체력 연속 소실만 처치로 확정!
+            can_confirm_kill=(
+                s["stable"]
+                and not s.get("cameraShifted")
+                and not s.get("offscreenExit")
+                and not s.get("occludedByEffect")
+                and not (s.get("wasFrozen") and not s.get("damageConfirmed"))
+            )
+            if (can_confirm_kill and low and s["missing"]>=3 and .8<=age<=2
                     and now-self.last_damage.get(target,-10)<2):
                 self.finish(s,frame,"low_bar_lost",kill=True)
             elif age>=1.8:
@@ -283,25 +427,69 @@ class PlayAudit:
             outcome="unknown"
         s.setdefault("observedMs",0)
         evidence=outcome
-        if outcome=="unknown":
+        unconfirmed_reason=None
+        if outcome=="hit":
+            stage="kill_confirmed" if kill else ("damage_confirmed" if s.get("damageConfirmed",True) else "hit_confirmed")
+        elif outcome=="suspect":
+            stage="unconfirmed"
+            unconfirmed_reason="corpse_suspect"
+            evidence="corpse_suspect"
+            pt=s.get("point")
+            if pt is not None:
+                self.corpse_zones[s["target"]]=dict(x=float(pt[0]),y=float(pt[1]),radius=38.0,until=float(s["sent"])+4.3)
+        elif outcome=="unchanged":
+            stage="unconfirmed"
+            unconfirmed_reason="inconclusive_bar"
+        else:
+            stage="unconfirmed"
             if reason!="timeout":
                 evidence=reason
+                unconfirmed_reason=reason if reason in ("superseded","interrupted") else self._normalize_unconfirmed_reason(reason)
+            elif s.get("cameraShifted"):
+                evidence="target_lost"
+                unconfirmed_reason="camera_shifted"
+            elif s.get("offscreenExit") and s["missing"]:
+                evidence="target_lost"
+                unconfirmed_reason="offscreen_exit"
+            elif s.get("occludedByEffect") and s["missing"]:
+                evidence="target_lost"
+                unconfirmed_reason="occluded_by_effect"
+            elif s.get("wasFrozen") and s["missing"]:
+                evidence="target_lost"
+                unconfirmed_reason="frozen_preserved"
             elif s["missing"]:
                 evidence="target_lost"
+                unconfirmed_reason="precheck_target_lost" if s["samples"]==0 else "offscreen_exit"
             elif s["before"] is None:
                 evidence="no_baseline"
+                unconfirmed_reason="no_hp_baseline"
             elif s["samples"]<2:
                 evidence="short_track"
+                unconfirmed_reason="short_track"
             else:
                 evidence="inconclusive_bar"
+                unconfirmed_reason="inconclusive_bar"
         s["evidence"]=evidence
+        s["stage"]=stage
+        s["unconfirmedReason"]=unconfirmed_reason
         hud=s.pop("hud")
         hud_after=s.pop("hudAfter",None)
         if s["hit"] and hud_after is not None and s["specialBefore"]-s["specialAfter"]>=(1 if s["bossFocus"] else 3):
             s["specialDamage"]=True
+            s["damageConfirmed"]=True
             self.counts[s["special"]+"Damage"]+=1
         self.counts[outcome]+=1
         self.counts["kill"]+=int(kill)
+        if outcome=="hit":
+            self.counts["hit_confirmed"]+=1
+            if s.get("damageConfirmed",True):
+                self.counts["damage_confirmed"]+=1
+            if kill:
+                self.counts["kill_confirmed"]+=1
+        else:
+            self.counts["unconfirmed"]+=1
+            if unconfirmed_reason:
+                self.unconfirmed_reasons[unconfirmed_reason]=self.unconfirmed_reasons.get(unconfirmed_reason,0)+1
         tile=s.pop("tile")
         damage=s.pop("damageTile",None)
         if damage is not None:
@@ -409,4 +597,7 @@ class PlayAudit:
         self.last_damage.clear()
 
     def summary(self):
-        return dict(**self.counts,lastEscape=self.last_escape,targetWait=self.target_wait,pending=len(self.pending),last=self.last)
+        return dict(**self.counts,unconfirmedReasons=dict(self.unconfirmed_reasons),
+                    lastIceDamageTs=(self.last_ice_damage_ts if math.isfinite(self.last_ice_damage_ts) else None),
+                    corpseZones=len(self.corpse_zones),
+                    lastEscape=self.last_escape,targetWait=self.target_wait,pending=len(self.pending),last=self.last)

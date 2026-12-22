@@ -39,6 +39,19 @@ from .tab_atlas import TabAtlas, instance_key
 from .boss_motion import BossMotion, same_title
 from .play_audit import BossPolicy, PlayAudit, special_bar
 from .skill_bar import SkillBar, MOUSE, valid_key
+
+try:
+    from .combat_flight_recorder import CombatFlightRecorder
+except Exception:
+    CombatFlightRecorder = None
+
+_NEXT_FRAME_ID = 0
+
+
+def _next_frame_id() -> int:
+    global _NEXT_FRAME_ID
+    _NEXT_FRAME_ID += 1
+    return _NEXT_FRAME_ID
 WORKER_FILE = BASE_DIR / "worker.json"
 STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
 DEBUG_BOXES_FILE = BASE_DIR / "reflex_debug_boxes.json"
@@ -187,6 +200,8 @@ def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: f
             timeout = max(timeout, float(params["holdMs"]) / 1000.0 + 0.45)
         except (TypeError, ValueError):
             pass
+    if action in ("mouse_curve", "screenshot", "move_keep", "move_start", "ice_start", "ice_keep"):
+        timeout = max(timeout, 1.65)
     body = json.dumps({"action": action, "params": params or {}}).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{int(st['port'])}/action",
@@ -458,11 +473,12 @@ def build_overlay_ignore_mask(
     prev_rects: Optional[List[Dict[str, Any]]] = None,
     prev_aim_xy: Optional[Tuple[int, int]] = None,
     border_pad: int = 6,
+    *,
+    nav_debug: Optional[Dict[str, Any]] = None,
+    boss_pattern: Optional[Dict[str, Any]] = None,
+    include_chrome: bool = False,
 ) -> np.ndarray:
-    """직전 틱에 오버레이가 그린 사각형 테두리(4변 ±6px)·라벨·화살표·조준선 제외 마스크 생성.
-
-    실제 몬스터 몸통 내부는 건드리지 않고 오버레이 테두리 선만 100% 제외해 자가 재인식 루프를 원천 차단합니다.
-    """
+    """직전 틱 오버레이 사각형·라벨·화살표·조준선·경로선(navDebug)·경고 다각형·상단 배지 제외 마스크 생성."""
     mask = np.zeros((h, w), dtype=np.uint8)
 
     thick = max(4, int(border_pad) * 2)
@@ -474,7 +490,7 @@ def build_overlay_ignore_mask(
         if bw <= 0 or bh <= 0:
             continue
         cv2.rectangle(mask, (x, y), (x + bw, y + bh), 255, thick)
-        cv2.rectangle(mask, (max(0, x - 4), max(0, y - 18)), (min(w - 1, x + 58), min(h - 1, y + 4)), 255, -1)
+        cv2.rectangle(mask, (max(0, x - 4), max(0, y - 18)), (min(w - 1, x + 78), min(h - 1, y + 4)), 255, -1)
         if "fromX" in r and "fromY" in r and "cx" in r and "cy" in r:
             cv2.line(mask, (int(r["fromX"]), int(r["fromY"])), (int(r["cx"]), int(r["cy"])), 255, max(6, border_pad + 2))
 
@@ -484,6 +500,37 @@ def build_overlay_ignore_mask(
         cv2.line(mask, (ax - 18, ay), (ax + 18, ay), 255, 6)
         cv2.line(mask, (ax, ay - 18), (ax, ay + 18), 255, 6)
         cv2.rectangle(mask, (max(0, ax + 6), max(0, ay - 18)), (min(w - 1, ax + 44), min(h - 1, ay + 4)), 255, -1)
+
+    if isinstance(nav_debug, dict):
+        pts = [(int(pt[0]), int(pt[1])) for pt in (nav_debug.get("pathImg") or []) if isinstance(pt, (list, tuple)) and len(pt) == 2]
+        if len(pts) >= 2:
+            cv2.polylines(mask, [np.array(pts, dtype=np.int32)], False, 255, 8)
+        g_pt = nav_debug.get("goalImg")
+        if isinstance(g_pt, (list, tuple)) and len(g_pt) == 2:
+            cv2.circle(mask, (int(g_pt[0]), int(g_pt[1])), 14, 255, -1)
+        m_pt = nav_debug.get("moveImg")
+        o_pt = nav_debug.get("originImg")
+        if isinstance(m_pt, (list, tuple)) and len(m_pt) == 2:
+            mx, my = int(m_pt[0]), int(m_pt[1])
+            cv2.circle(mask, (mx, my), 12, 255, -1)
+            if isinstance(o_pt, (list, tuple)) and len(o_pt) == 2:
+                cv2.line(mask, (int(o_pt[0]), int(o_pt[1])), (mx, my), 255, 6)
+
+    if isinstance(boss_pattern, dict):
+        for poly_key in ("area", "source"):
+            poly = boss_pattern.get(poly_key)
+            if isinstance(poly, (list, tuple)) and len(poly) >= 3:
+                arr = np.array([[int(p[0]), int(p[1])] for p in poly], dtype=np.int32)
+                cv2.polylines(mask, [arr], True, 255, 8)
+        esc = boss_pattern.get("escapePoint")
+        if isinstance(esc, (list, tuple)) and len(esc) == 2:
+            cv2.line(mask, (int(w * 0.5), int(h * 0.47)), (int(esc[0]), int(esc[1])), 255, 8)
+
+    if include_chrome:
+        cv2.rectangle(mask, (0, 0), (w - 1, h - 1), 255, 10)
+        bx0 = max(0, int(w * 0.5 - 220))
+        bx1 = min(w - 1, int(w * 0.5 + 220))
+        cv2.rectangle(mask, (bx0, 0), (bx1, min(h - 1, 62)), 255, -1)
 
     return mask
 
@@ -839,28 +886,44 @@ def detect_moving_monsters_with_boxes_bgr(
     max_shift: Optional[float] = None,
     micro_out: Optional[List[Dict[str, Any]]] = None,
     multi_detector: Optional[MultiFrameMotionDetector] = None,
+    hint_shift: Optional[Tuple[float, float]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
     """배경 카메라 이동을 상쇄한 잔여 광학 흐름(t-1 + 다중 프레임 t-3/t-5)으로 살아 움직이는 풀피·저속 몬스터를 탐지."""
     if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({"alignOk": False, "alignReason": "missing_or_mismatch"})
         return [], []
     h, w = cur_img.shape[:2]
     if h < 120 or w < 160:
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({"alignOk": False, "alignReason": "too_small"})
         return [], []
 
     if boss_active is None:
         sb = special_bar(cur_img)
         boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] in ("boss", "rare")))
     eff_max_shift = float(max_shift) if max_shift is not None else (88.0 if boss_active else 84.0)
-    mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
+    if bg_shift is None:
+        hdx, hdy, mag = estimate_background_shift_vec(prev_img, cur_img)
+        if hint_shift is None:
+            hint_shift = (hdx, hdy)
+    else:
+        mag = bg_shift
     if mag >= eff_max_shift:
-        if multi_detector is not None:
-            multi_detector.reset()
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({"alignOk": False, "alignReason": "max_shift_exceeded", "camMagPx": round(float(mag), 2)})
         return [], []
 
+    flow_diag: Dict[str, Any] = {}
     if mag < 1.0 and w >= 900:
         base_thr = 0.95 if (boss_active and micro_out is not None) else 1.1
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=base_thr, boss_active=bool(boss_active))
+                                                       base_mag_threshold=base_thr, boss_active=bool(boss_active),
+                                                       hint_shift=hint_shift, diagnostics=flow_diag)
         if boss_active and micro_out is not None:
             for p in flow_boxes:
                 if p.get("flowMag", 0.0) >= 0.95 and (p.get("blobArea") or 0) >= 18:
@@ -874,12 +937,14 @@ def detect_moving_monsters_with_boxes_bgr(
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
                                                        base_mag_threshold=1.60 if boss_active else 1.75,
                                                        min_coherence=0.72,
-                                                       boss_active=bool(boss_active))
+                                                       boss_active=bool(boss_active),
+                                                       hint_shift=hint_shift, diagnostics=flow_diag)
     else:
         base_thr = 0.95 if (boss_active and micro_out is not None) else 1.60
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
                                                        base_mag_threshold=base_thr,
-                                                       boss_active=bool(boss_active))
+                                                       boss_active=bool(boss_active),
+                                                       hint_shift=hint_shift, diagnostics=flow_diag)
         if boss_active and micro_out is not None:
             for p in flow_boxes:
                 if p.get("flowMag", 0.0) >= 0.95 and (p.get("blobArea") or 0) >= 18:
@@ -889,13 +954,24 @@ def detect_moving_monsters_with_boxes_bgr(
                         micro_out.append(dict(p))
             flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.60 or p.get("largeBody")]
     if multi_detector is not None:
+        mf_diag: Dict[str, Any] = {}
         flow_boxes = multi_detector.update_and_detect(
             cur_img,
             prev_bgr=prev_img,
             ignore_mask=ignore_mask,
             boss_active=bool(boss_active),
             primary_boxes=flow_boxes,
+            hint_shift=hint_shift,
+            diagnostics=mf_diag,
         )
+        if flow_diag:
+            mf_diag.setdefault("alignOk", flow_diag.get("alignOk", True))
+            mf_diag.setdefault("alignReason", flow_diag.get("alignReason", "ok"))
+            mf_diag["singleAlign"] = flow_diag
+        flow_diag = mf_diag
+    if diagnostics is not None:
+        diagnostics.clear()
+        diagnostics.update(flow_diag)
     cx, cy = w * 0.50, h * 0.47
     targets: List[Tuple[int, int, float, bool]] = []
     out_boxes: List[Dict[str, Any]] = []
@@ -909,6 +985,44 @@ def detect_moving_monsters_with_boxes_bgr(
         targets.append((mx, my, dist, False))
         out_boxes.append(dict(b))
     return targets, out_boxes
+
+
+def _motion_overlaps_hp_body(
+    m_box: Dict[str, Any],
+    hp_boxes: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """모션 박스가 실제 체력바 몬스터의 예상 몸통 영역과 겹치면 해당 hp_bar 박스를 반환하고, 별개 몸체면 None을 반환합니다."""
+    mx0 = int(m_box.get("x", 0))
+    my0 = int(m_box.get("y", 0))
+    mw = max(1, int(m_box.get("w", 1)))
+    mh = max(1, int(m_box.get("h", 1)))
+    mx1, my1 = mx0 + mw, my0 + mh
+    max_x = float(m_box.get("aimX", mx0 + mw * 0.5))
+    max_y = float(m_box.get("aimY", my0 + mh * 0.5))
+    mvx = float(m_box.get("flowX", 0.0))
+    mvy = float(m_box.get("flowY", 0.0))
+
+    for hb in hp_boxes:
+        hx0 = int(hb.get("x", 0))
+        hy0 = int(hb.get("y", 0))
+        hw = max(1, int(hb.get("w", 1)))
+        hh = max(1, int(hb.get("h", 1)))
+        hx1, hy1 = hx0 + hw, hy0 + hh
+        ix0, iy0 = max(mx0, hx0), max(my0, hy0)
+        ix1, iy1 = min(mx1, hx1), min(my1, hy1)
+        if ix1 > ix0 and iy1 > iy0:
+            inter = float((ix1 - ix0) * (iy1 - iy0))
+            min_area = float(min(mw * mh, hw * hh))
+            if inter / max(1.0, min_area) >= 0.35:
+                return hb
+        hax = float(hb.get("aimX", hx0 + hw * 0.5))
+        hay = float(hb.get("aimY", hy0 + hh * 0.5))
+        if abs(max_x - hax) <= max(14.0, hw * 0.40) and (hy0 - 8) <= max_y <= (hy1 + 6):
+            # 반대 방향으로 뚜렷이 이동 중인 인접 별개 적은 병합하지 않음
+            if math.hypot(mvx, mvy) >= 2.0 and (max_x - hax) * mvx + (max_y - hay) * mvy > 0:
+                continue
+            return hb
+    return None
 
 
 def detect_moving_monsters_bgr(
@@ -1525,6 +1639,7 @@ class InteractionZones:
     forbidden: np.ndarray
     transit_blocked: np.ndarray
     forest_checkpoint: Optional[Tuple[int,int]] = None
+    attack_mask: Optional[np.ndarray] = None
 
 
 def build_interaction_zones_bgr(
@@ -1649,7 +1764,20 @@ def build_interaction_zones_bgr(
     if exits and all(math.hypot(x-cx, y-cy) > radius+2 for x, y in exits):
         root = np.s_[round(cy)-1:round(cy)+2, round(cx)-1:round(cx)+2]
         transit[root] = wp_mask[root]
-    return InteractionZones(waypoints, exits, goals, wp_mask, forbidden, transit, forest_checkpoint)
+    attack_mask = wp_mask.copy()
+    for px, py in list(portals) + exits + [(gx, gy) for gx, gy, _ in goals]:
+        cv2.circle(attack_mask, (int(px), int(py)), max(5, round(h*.023)), 255, -1)
+    for rect in avoid:
+        if "x" in rect and "y" in rect:
+            ax, ay = int(rect["x"]), int(rect["y"])
+            cv2.rectangle(attack_mask, (ax, ay), (ax+int(rect.get("w",0)), ay+int(rect.get("h",0))), 255, -1)
+    gray_text = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    for lx, ly, lw, lh in extract_dark_label_boxes_bgr(img):
+        patch = gray_text[ly:ly+lh,lx:lx+lw]
+        bright = patch > 95
+        if lw >= 2*lh and .035 < bright.mean() < .62 and np.count_nonzero(bright[:,1:] != bright[:,:-1]) >= lw:
+            cv2.rectangle(attack_mask, (lx-3,ly-3), (lx+lw+3,ly+lh+3), 255, -1)
+    return InteractionZones(waypoints, exits, goals, wp_mask, forbidden, transit, forest_checkpoint, attack_mask)
 
 
 def _join_aligned_walls(walls: np.ndarray, max_gap: int) -> Tuple[np.ndarray, int]:
@@ -2553,7 +2681,7 @@ def img_box_to_screen_box(raw_box: Dict[str, Any], shot: Dict[str, Any]) -> Dict
     sx0, sy0 = img_to_screen_xy(int(raw_box["x"]), int(raw_box["y"]), shot)
     sx1, sy1 = img_to_screen_xy(int(raw_box["x"]) + int(raw_box["w"]), int(raw_box["y"]) + int(raw_box["h"]), shot)
     ax, ay = img_to_screen_xy(int(raw_box["aimX"]), int(raw_box["aimY"]), shot)
-    return {
+    out = {
         "x": sx0,
         "y": sy0,
         "w": max(4, sx1 - sx0),
@@ -2564,6 +2692,10 @@ def img_box_to_screen_box(raw_box: Dict[str, Any], shot: Dict[str, Any]) -> Dict
         "frozen": bool(raw_box.get("frozen", False)),
         "marked": bool(raw_box.get("marked", False)),
     }
+    for key in ("trackId", "state", "sourceLabel", "promoted", "confidence", "attackAllowed", "isTarget"):
+        if key in raw_box and raw_box[key] is not None:
+            out[key] = raw_box[key]
+    return out
 
 
 def detect_danger_hazards_bgr(
@@ -2820,9 +2952,10 @@ def can_trigger_escape(
 
 
 class MonsterTracker:
-    """다중 프레임 누적 확증(연속 3프레임 이상) 및 확정 적 매 프레임 예측·추적기."""
+    """개별 몬스터 9단계 생존 상태 머신 및 다중 프레임 추적기."""
 
     _KIND_PRIO = {"hp_bar": 0, "ai_mob": 1, "motion": 2}
+    _NON_ATTACK_STATES = frozenset({"DISCOVERED", "CANDIDATE", "OCCLUDED", "LOST", "DYING_SUSPECT", "DEAD_CONFIRMED"})
 
     def __init__(self, confirm_hits: int = 3, max_miss_frames: int = 3, ai_mob_ttl_sec: float = 1.2) -> None:
         self.confirm_hits = max(1, int(confirm_hits))
@@ -2830,12 +2963,60 @@ class MonsterTracker:
         self.ai_mob_ttl_sec = max(0.2, float(ai_mob_ttl_sec))
         self._next_id = 1
         self._tracks: List[Dict[str, Any]] = []
+        self._suppressed_zones: List[Dict[str, Any]] = []
+        self._dead_hp_zones: List[Dict[str, Any]] = []
+        self.debug_tracks: List[Dict[str, Any]] = []
 
-    def discard(self,track_id):
-        self._tracks=[track for track in self._tracks if track["id"]!=track_id]
+    def discard(self, track_id):
+        self._tracks = [track for track in self._tracks if track["id"] != track_id]
 
     def clear_motion_tracks(self) -> None:
         self._tracks = [t for t in self._tracks if t.get("kind") in ("hp_bar", "ai_mob")]
+
+    def record_motion_shot(
+        self,
+        track_id: int,
+        now: float,
+        max_shots_without_hp: int = 2,
+        cooldown_sec: float = 2.5,
+    ) -> bool:
+        """개별 motion 트랙에만 사격 실패를 누적해 한도 도달 시 해당 ID와 주변 사체 좌표만 억제합니다(타 적 B 보존)."""
+        for t in self._tracks:
+            if int(t.get("id", -1)) == int(track_id) and t.get("kind") == "motion":
+                shots = int(t.get("motionFailShots", 0)) + 1
+                t["motionFailShots"] = shots
+                if shots >= max(1, int(max_shots_without_hp)):
+                    until = float(now) + float(cooldown_sec)
+                    t["cooldownUntil"] = until
+                    t["state"] = "LOST"
+                    t["attackAllowed"] = False
+                    self._suppressed_zones.append({
+                        "x": float(t["cx"]),
+                        "y": float(t["cy"]),
+                        "radius": 36.0,
+                        "until": until,
+                    })
+                    return True
+                return False
+        return False
+
+    def clear_suppression_near(self, x: float, y: float, radius: float = 42.0) -> None:
+        self._suppressed_zones = [
+            z for z in self._suppressed_zones
+            if math.hypot(float(x) - z["x"], float(y) - z["y"]) > radius
+        ]
+        self._dead_hp_zones = [
+            z for z in self._dead_hp_zones
+            if math.hypot(float(x) - z["x"], float(y) - z["y"]) > radius
+        ]
+
+    def _is_suppressed_zone(self, x: float, y: float, now: float) -> bool:
+        self._suppressed_zones = [z for z in self._suppressed_zones if now < z["until"]]
+        return any(math.hypot(float(x) - z["x"], float(y) - z["y"]) <= z["radius"] for z in self._suppressed_zones)
+
+    def _is_dead_hp_zone(self, x: float, y: float, now: float) -> bool:
+        self._dead_hp_zones = [z for z in self._dead_hp_zones if now < z["until"]]
+        return any(math.hypot(float(x) - z["x"], float(y) - z["y"]) <= z["radius"] for z in self._dead_hp_zones)
 
     def record_ai_shot(self, track_id: int, max_shots_without_hp: int = 2) -> bool:
         """ai_mob 트랙에 사격 횟수를 누적하고 max_shots_without_hp회 이상 hp_bar 미승격 시 즉시 제거(True 반환)."""
@@ -2851,6 +3032,43 @@ class MonsterTracker:
 
     def reset(self) -> None:
         self._tracks.clear()
+        self._suppressed_zones.clear()
+        self._dead_hp_zones.clear()
+        self.debug_tracks.clear()
+
+    @staticmethod
+    def _box_from_track(t: Dict[str, Any]) -> Dict[str, Any]:
+        item: Dict[str, Any] = {
+            "x": int(t["x"]),
+            "y": int(t["y"]),
+            "w": int(t["w"]),
+            "h": int(t["h"]),
+            "kind": str(t["kind"]),
+            "aimX": int(t["aimX"]),
+            "aimY": int(t["aimY"]),
+            "trackId": int(t["id"]),
+            "vx": float(t["vx"]),
+            "vy": float(t["vy"]),
+            "barPixels": t.get("barPixels"),
+            "hits": int(t["hits"]),
+            "misses": int(t["misses"]),
+            "confirmed": bool(t["confirmed"]),
+            "state": str(t.get("state") or ("ALIVE_CONFIRMED" if t["confirmed"] else "CANDIDATE")),
+            "confidence": round(float(t.get("confidence", 0.5)), 2),
+            "sourceLabel": "promoted" if t.get("promoted") else ("hp" if t["kind"] == "hp_bar" else ("mot" if t["kind"] == "motion" else str(t["kind"]))),
+            "promoted": bool(t.get("promoted")),
+            "attackAllowed": bool(t.get("attackAllowed", bool(t["confirmed"] and t["misses"] == 0))),
+            "lastAliveEvidenceTs": float(t.get("lastAliveEvidenceTs", 0.0)),
+            "lastObsTs": float(t.get("lastObsTs", 0.0)),
+            "motionFailShots": int(t.get("motionFailShots", 0)),
+        }
+        if t.get("blobArea") is not None:
+            item["blobArea"] = int(t["blobArea"])
+        if t.get("largeBody"):
+            item["largeBody"] = True
+        if t.get("kind") == "motion" or t.get("flowMag"):
+            item["flowMag"] = float(t.get("flowMag", 0.0))
+        return item
 
     def update(
         self,
@@ -2860,9 +3078,33 @@ class MonsterTracker:
         img_w: int = 640,
         img_h: int = 384,
         now: Optional[float] = None,
+        *,
+        observation_valid: bool = True,
+        fx_boxes: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         cur_now = time.time() if now is None else float(now)
         match_r = max(48.0, min(float(img_w), float(img_h)) * 0.12)
+        for z in self._suppressed_zones:
+            z["x"] += float(bg_dx)
+            z["y"] += float(bg_dy)
+        self._suppressed_zones = [z for z in self._suppressed_zones if cur_now < z["until"]]
+        for z in self._dead_hp_zones:
+            z["x"] += float(bg_dx)
+            z["y"] += float(bg_dy)
+        self._dead_hp_zones = [z for z in self._dead_hp_zones if cur_now < z["until"]]
+
+        def _overlaps_fx(px: float, py: float, bw: int, bh: int) -> bool:
+            if not fx_boxes:
+                return False
+            x0, y0, x1, y1 = px - bw * 0.5, py - bh * 0.5, px + bw * 0.5, py + bh * 0.5
+            for ef in fx_boxes:
+                ex0 = float(ef.get("x", 0)) - 12.0
+                ey0 = float(ef.get("y", 0)) - 12.0
+                ex1 = ex0 + float(ef.get("w", 0)) + 24.0
+                ey1 = ey0 + float(ef.get("h", 0)) + 24.0
+                if min(x1, ex1) > max(x0, ex0) and min(y1, ey1) > max(y0, ey0):
+                    return True
+            return False
 
         predicted: List[Tuple[float, float]] = []
         for t in self._tracks:
@@ -2872,12 +3114,14 @@ class MonsterTracker:
 
         pairs: List[Tuple[float, int, int]] = []
         for ti, (px, py) in enumerate(predicted):
+            track = self._tracks[ti]
             for di, det in enumerate(detections):
+                if track.get("state") in ("DYING_SUSPECT", "DEAD_CONFIRMED") and det.get("kind") != "hp_bar":
+                    continue
                 dcx = float(det.get("aimX", det.get("x", 0) + det.get("w", 0) * 0.5))
                 dcy = float(det.get("aimY", det.get("y", 0) + det.get("h", 0) * 0.5))
                 d = math.hypot(dcx - px, dcy - py)
                 if det.get("kind") == "motion":
-                    track = self._tracks[ti]
                     if track.get("kind") != "motion" or int(track.get("misses", 0)) > self.max_miss_frames:
                         continue
                     vx, vy = dcx - track["cx"] - bg_dx, dcy - track["cy"] - bg_dy
@@ -2910,6 +3154,7 @@ class MonsterTracker:
             det_match_for_track[ti] = di
 
         next_tracks: List[Dict[str, Any]] = []
+        debug_extra: List[Dict[str, Any]] = []
         for ti, t in enumerate(self._tracks):
             if ti in det_match_for_track:
                 det = detections[det_match_for_track[ti]]
@@ -2922,15 +3167,39 @@ class MonsterTracker:
 
                 det_kind = str(det.get("kind") or "motion")
                 cur_kind = str(t.get("kind") or "motion")
+                origin_kind = str(t.get("originKind") or cur_kind)
                 kind = det_kind if self._KIND_PRIO.get(det_kind, 9) <= self._KIND_PRIO.get(cur_kind, 9) else cur_kind
+                promoted = bool(t.get("promoted")) or (origin_kind == "motion" and kind == "hp_bar")
+                if det_kind == "hp_bar":
+                    self.clear_suppression_near(dcx, dcy)
+
                 hits = int(t["hits"]) + 1
                 req_hits = 2 if det.get("spectralBoss") else self.confirm_hits
                 confirmed = bool(t["confirmed"]) or (kind in ("hp_bar", "ai_mob")) or (hits >= req_hits)
+
+                cooldown_until = 0.0 if kind == "hp_bar" else float(t.get("cooldownUntil", 0.0))
+                motion_fails = 0 if kind == "hp_bar" else int(t.get("motionFailShots", 0))
+                in_cooldown = (kind == "motion") and (cur_now < cooldown_until or self._is_suppressed_zone(dcx, dcy, cur_now))
+
+                if in_cooldown:
+                    state = "LOST"
+                    conf = 0.25
+                    atk_ok = False
+                elif confirmed:
+                    state = "ALIVE_CONFIRMED"
+                    conf = 0.94 if kind == "hp_bar" else min(0.95, 0.72 + 0.06 * max(0, hits - req_hits))
+                    atk_ok = True
+                else:
+                    state = "CANDIDATE" if hits >= 2 else "DISCOVERED"
+                    conf = 0.60 if hits >= 2 else 0.35
+                    atk_ok = False
 
                 bw = max(10, int(det.get("w", t["w"])))
                 bh = max(12, int(det.get("h", t["h"])))
                 bx = int(det.get("x", round(dcx - bw * 0.5)))
                 by = int(det.get("y", round(dcy - bh * 0.5)))
+                ev_ts = cur_now if (kind in ("hp_bar", "ai_mob") or confirmed) else float(t.get("lastAliveEvidenceTs", 0.0))
+                ev_kind = "hp_bar" if kind == "hp_bar" else ("motion_flow" if confirmed else str(t.get("lastEvidenceKind", "none")))
                 next_tracks.append({
                     "id": t["id"],
                     "cx": dcx,
@@ -2942,24 +3211,47 @@ class MonsterTracker:
                     "vx": new_vx,
                     "vy": new_vy,
                     "kind": kind,
+                    "originKind": origin_kind,
+                    "promoted": promoted,
                     "barPixels": det.get("barPixels"),
+                    "lastBarPixels": det.get("barPixels") if det.get("barPixels") is not None else t.get("lastBarPixels"),
                     "blobArea": det.get("blobArea", t.get("blobArea")),
                     "largeBody": bool(det.get("largeBody") or t.get("largeBody")),
                     "flowMag": float(det.get("flowMag", 0.0)),
                     "hits": hits,
                     "misses": 0,
                     "confirmed": confirmed,
+                    "state": state,
+                    "confidence": conf,
+                    "attackAllowed": atk_ok,
                     "created_at": float(t.get("created_at", cur_now)),
+                    "lastObsTs": cur_now,
+                    "lastAliveEvidenceTs": ev_ts,
+                    "lastEvidenceKind": ev_kind,
+                    "motionFailShots": motion_fails,
+                    "cooldownUntil": cooldown_until,
+                    "occludedCount": 0,
+                    "dyingFrames": 0,
                     "ai_shots": 0 if kind == "hp_bar" else int(t.get("ai_shots", 0)),
                     "aimX": int(round(dcx)),
                     "aimY": int(round(dcy)),
                 })
             else:
-                misses = int(t["misses"]) + 1
-                unconfirmed_tol = (t.get("kind") == "motion" and int(t.get("hits", 0)) >= 2 and misses <= 1)
+                # 정렬 실패/관측 불가 프레임에서는 misses를 소진해 삭제하지 않고 OCCLUDED 예측 보존
+                prev_misses = int(t["misses"])
+                misses = prev_misses if (not observation_valid and t["confirmed"]) else (prev_misses + 1)
+                unconfirmed_tol = (
+                    t.get("kind") == "motion"
+                    and (misses <= 2 if int(t.get("hits", 0)) >= 2 else misses <= 1)
+                )
                 if not t["confirmed"] and not unconfirmed_tol:
                     continue
                 if misses > self.max_miss_frames:
+                    is_dying_hp = t.get("state") == "DYING_SUSPECT" or t.get("kind") == "hp_bar"
+                    if t.get("kind") == "hp_bar":
+                        self._dead_hp_zones.append({"x": float(t["cx"]), "y": float(t["cy"]), "radius": 36.0, "until": cur_now + 2.0})
+                    lost_item = self._box_from_track(dict(t, misses=misses, state="DEAD_CONFIRMED" if is_dying_hp else "LOST", attackAllowed=False))
+                    debug_extra.append(lost_item)
                     continue
                 if t.get("kind") == "ai_mob" and (cur_now - float(t.get("created_at", cur_now))) >= self.ai_mob_ttl_sec:
                     continue
@@ -2971,6 +3263,27 @@ class MonsterTracker:
                 bw, bh = int(t["w"]), int(t["h"])
                 bx = max(0, min(img_w - bw, int(round(px - bw * 0.5))))
                 by = max(0, min(img_h - bh, int(round(py - bh * 0.5))))
+                last_bp = t.get("lastBarPixels")
+                occluded_fx = _overlaps_fx(px, py, bw, bh)
+                dying_frames = int(t.get("dyingFrames", 0))
+                if not t["confirmed"]:
+                    m_state = "CANDIDATE" if int(t.get("hits", 0)) >= 2 else "DISCOVERED"
+                    m_conf = max(0.20, float(t.get("confidence", 0.35)) * 0.80)
+                    occ_cnt = int(t.get("occludedCount", 0)) + 1
+                elif not observation_valid or occluded_fx:
+                    m_state = "OCCLUDED"
+                    m_conf = max(0.35, float(t.get("confidence", 0.70)) * 0.88)
+                    occ_cnt = int(t.get("occludedCount", 0)) + 1
+                elif t.get("kind") == "hp_bar" and last_bp is not None and last_bp <= 14 and not occluded_fx:
+                    m_state = "DYING_SUSPECT"
+                    m_conf = 0.25
+                    occ_cnt = int(t.get("occludedCount", 0))
+                    dying_frames += 1
+                    self._dead_hp_zones.append({"x": float(px), "y": float(py), "radius": 36.0, "until": cur_now + 2.0})
+                else:
+                    m_state = "OCCLUDED"
+                    m_conf = max(0.30, float(t.get("confidence", 0.65)) * 0.80)
+                    occ_cnt = int(t.get("occludedCount", 0)) + 1
                 next_tracks.append({
                     "id": t["id"],
                     "cx": px,
@@ -2982,13 +3295,27 @@ class MonsterTracker:
                     "vx": float(t["vx"]) * 0.85,
                     "vy": float(t["vy"]) * 0.85,
                     "kind": t["kind"],
+                    "originKind": str(t.get("originKind") or t["kind"]),
+                    "promoted": bool(t.get("promoted")),
+                    "barPixels": None,
+                    "lastBarPixels": last_bp,
                     "blobArea": t.get("blobArea"),
                     "largeBody": bool(t.get("largeBody")),
                     "flowMag": float(t.get("flowMag", 0.0)),
                     "hits": int(t["hits"]),
                     "misses": misses,
                     "confirmed": bool(t["confirmed"]),
+                    "state": m_state,
+                    "confidence": m_conf,
+                    "attackAllowed": False,
                     "created_at": float(t.get("created_at", cur_now)),
+                    "lastObsTs": float(t.get("lastObsTs", cur_now)),
+                    "lastAliveEvidenceTs": float(t.get("lastAliveEvidenceTs", 0.0)),
+                    "lastEvidenceKind": str(t.get("lastEvidenceKind", "none")),
+                    "motionFailShots": int(t.get("motionFailShots", 0)),
+                    "cooldownUntil": float(t.get("cooldownUntil", 0.0)),
+                    "occludedCount": occ_cnt,
+                    "dyingFrames": dying_frames,
                     "ai_shots": int(t.get("ai_shots", 0)),
                     "aimX": int(round(px)),
                     "aimY": int(round(py)),
@@ -3000,6 +3327,15 @@ class MonsterTracker:
             det_kind = str(det.get("kind") or "motion")
             dcx = float(det.get("aimX", det.get("x", 0) + det.get("w", 0) * 0.5))
             dcy = float(det.get("aimY", det.get("y", 0) + det.get("h", 0) * 0.5))
+            if det_kind == "hp_bar":
+                self.clear_suppression_near(dcx, dcy)
+            elif det_kind == "motion":
+                if self._is_dead_hp_zone(dcx, dcy, cur_now):
+                    continue
+                if self._is_suppressed_zone(dcx, dcy, cur_now):
+                    if float(det.get("flowMag", 0.0)) < 2.8:
+                        continue
+                    self.clear_suppression_near(dcx, dcy, radius=24.0)
             bw = max(10, int(det.get("w", 24)))
             bh = max(12, int(det.get("h", 30)))
             bx = int(det.get("x", round(dcx - bw * 0.5)))
@@ -3016,14 +3352,27 @@ class MonsterTracker:
                 "vx": 0.0,
                 "vy": 0.0,
                 "kind": det_kind,
+                "originKind": det_kind,
+                "promoted": False,
                 "barPixels": det.get("barPixels"),
+                "lastBarPixels": det.get("barPixels"),
                 "blobArea": det.get("blobArea"),
                 "largeBody": bool(det.get("largeBody")),
                 "flowMag": float(det.get("flowMag", 0.0)),
                 "hits": 1,
                 "misses": 0,
                 "confirmed": confirmed,
+                "state": "ALIVE_CONFIRMED" if confirmed else "DISCOVERED",
+                "confidence": 0.90 if det_kind == "hp_bar" else (0.75 if det_kind == "ai_mob" else 0.35),
+                "attackAllowed": confirmed,
                 "created_at": cur_now,
+                "lastObsTs": cur_now,
+                "lastAliveEvidenceTs": cur_now if confirmed else 0.0,
+                "lastEvidenceKind": det_kind if confirmed else "none",
+                "motionFailShots": 0,
+                "cooldownUntil": 0.0,
+                "occludedCount": 0,
+                "dyingFrames": 0,
                 "ai_shots": 0,
                 "aimX": int(round(dcx)),
                 "aimY": int(round(dcy)),
@@ -3037,31 +3386,17 @@ class MonsterTracker:
 
         center_x, center_y = img_w * 0.50, img_h * 0.47
         confirmed_boxes: List[Dict[str, Any]] = []
+        debug_all: List[Dict[str, Any]] = []
         for t in self._tracks:
+            box_item = self._box_from_track(t)
+            debug_all.append(box_item)
             if not t["confirmed"]:
                 continue
-            item: Dict[str, Any] = {
-                "x": int(t["x"]),
-                "y": int(t["y"]),
-                "w": int(t["w"]),
-                "h": int(t["h"]),
-                "kind": str(t["kind"]),
-                "aimX": int(t["aimX"]),
-                "aimY": int(t["aimY"]),
-                "trackId": int(t["id"]),
-                "vx":float(t["vx"]), "vy":float(t["vy"]),
-                "barPixels": t.get("barPixels"),
-                "hits": int(t["hits"]),
-                "misses": int(t["misses"]),
-                "confirmed": True,
-            }
-            if t.get("blobArea") is not None:
-                item["blobArea"] = int(t["blobArea"])
-            if t.get("largeBody"):
-                item["largeBody"] = True
-            if t.get("kind") == "motion" or t.get("flowMag"):
-                item["flowMag"] = float(t.get("flowMag", 0.0))
-            confirmed_boxes.append(item)
+            if t.get("state") in self._NON_ATTACK_STATES and int(t.get("misses", 0)) == 0:
+                continue
+            confirmed_boxes.append(box_item)
+        debug_all.extend(debug_extra)
+        self.debug_tracks = debug_all
         confirmed_boxes.sort(
             key=lambda b: (
                 self._KIND_PRIO.get(str(b["kind"]), 9),
@@ -3272,6 +3607,7 @@ def detect_frozen_state_bgr(
     tab_walls: Optional[np.ndarray] = None,
     tab_roi_offset: Optional[Tuple[int, int]] = None,
     require_ice_hit: bool = False,
+    allow_blind_boss_hold: bool = True,
 ) -> bool:
     """순수 로컬 OpenCV 색상·정지 판정으로 대상 몬스터의 동결(Freeze) 상태를 판별합니다."""
     if img is None or box is None or getattr(img, "ndim", 0) != 3:
@@ -3280,7 +3616,7 @@ def detect_frozen_state_bgr(
     if h <= 0 or w <= 0:
         return False
     kind = str(box.get("kind") or "")
-    if boss_active and recent_ice_hit and kind == "boss_hold":
+    if boss_active and recent_ice_hit and kind == "boss_hold" and allow_blind_boss_hold:
         return True
     if require_ice_hit and not recent_ice_hit:
         return False
@@ -3423,6 +3759,8 @@ def select_attack_box(raw_boxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any
         box for box in raw_boxes
         if box.get("kind") in ("hp_bar", "motion", "boss_hold")
         and box.get("confirmed", True)
+        and box.get("attackAllowed", True)
+        and str(box.get("state") or "").upper() not in ("DISCOVERED", "CANDIDATE", "OCCLUDED", "LOST", "DYING_SUSPECT", "DEAD_CONFIRMED")
         and not box.get("misses")
     ]
     if not valid:
@@ -3628,12 +3966,17 @@ def write_debug_boxes(
     stuck_count: int = 0,
     boss_pattern: Optional[Dict[str, Any]] = None,
     game_frame: Optional[Dict[str, Any]] = None,
+    frame_id: Optional[int] = None,
+    rmb_state: Optional[str] = None,
+    worker_confirmed: Optional[bool] = None,
+    stop_reason: Optional[str] = None,
+    align_ok: Optional[bool] = None,
 ) -> bool:
     """실시간 디버그 오버레이용 박스·위험·예상공격·내 공격·이동 경로(reflex_debug_boxes.json)를 고속 기록."""
     payload: Dict[str, Any] = {
         "ts": float(ts if ts is not None else time.time()),
         "mode": str(mode),
-        "detectedMonsters": len(boxes),
+        "detectedMonsters": int(detected_monsters),
         "frozenTargets": sum(1 for b in boxes if b.get("frozen")),
         "markedTargets": sum(1 for b in boxes if b.get("marked")),
         "stuckCount": int(stuck_count),
@@ -3642,11 +3985,21 @@ def write_debug_boxes(
         "boxes": boxes,
         "hazards": list(hazards) if hazards else [],
         "myAttacks": list(my_attacks) if my_attacks else [],
-        "activeAim": active_aim if boxes else None,
+        "activeAim": active_aim if detected_monsters > 0 else None,
         "navDebug": nav_debug if str(mode) == "MOVE" else None,
         "zone": str(zone or ""),
         "goalText": str(goal_text or ""),
     }
+    if frame_id is not None:
+        payload["frameId"] = int(frame_id)
+    if rmb_state is not None:
+        payload["rmbState"] = str(rmb_state)
+    if worker_confirmed is not None:
+        payload["workerConfirmed"] = bool(worker_confirmed)
+    if stop_reason:
+        payload["stopReason"] = str(stop_reason)
+    if align_ok is not None:
+        payload["alignOk"] = bool(align_ok)
     if misbehavior:
         payload["misbehavior"] = str(misbehavior)
     return write_json_safe(DEBUG_BOXES_FILE, payload)
@@ -3688,6 +4041,7 @@ def capture_game_frame(live=False, secondary=False):
         params["savePath"] = str(BASE_DIR / "reflex_live_frames" / f"frame_{next(_live_slots)}.jpg")
     shot = call_worker("capture_secondary", params, timeout=1.10) if secondary else call_worker("screenshot", params, timeout=1.10)
     shot["gameHwnd"] = hwnd
+    shot["frameId"] = _next_frame_id()
     if not shot.get("ok") or not shot.get("path") or not game_window_matches(shot):
         return shot, None, None, "LOADING_SAFE_PAUSE"
     img = cv2.imread(shot["path"])
@@ -3729,14 +4083,24 @@ def _clear_segment(start, end, mask, offset=(0, 0)):
     return not cv2.countNonZero(line & mask[y0-offset[1]:y1-offset[1], x0-offset[0]:x1-offset[0]])
 
 
+def attack_marker(zones, point):
+    mask = getattr(zones, "attack_mask", None)
+    if mask is None:
+        mask = getattr(zones, "waypoint_mask", None)
+    if mask is None:
+        return False
+    x, y = map(int,point)
+    return not (0 <= y < mask.shape[0] and 0 <= x < mask.shape[1]) or bool(mask[y,x])
+
+
 def _aim_for_target(boxes, zones):
     h, w = zones.forbidden.shape
     for box in boxes:
-        if not select_attack_box([box]):
+        if not select_attack_box([box]) or attack_marker(zones, (box["aimX"], box["aimY"])):
             continue
         for _ in range(8):
             x, y = sample_aim_point_in_box(box)
-            if 0 <= x < w and 0 <= y < h and not _is_in_hud_mask(x/w, y/h):
+            if 0 <= x < w and 0 <= y < h and not _is_in_hud_mask(x/w, y/h) and not attack_marker(zones, (x,y)):
                 return box, (x, y)
     return None, None
 
@@ -3791,6 +4155,37 @@ def _match_motion_template(before, current, box, shift=(0.0, 0.0)):
     return float(score), int(cx0 + dx), int(cy0 + dy), bw, bh
 
 
+def _has_motion_foreground_change(
+    before: np.ndarray,
+    current: np.ndarray,
+    box: Dict[str, Any],
+    exp_dx: float,
+    exp_dy: float,
+    bg_mag: float,
+) -> bool:
+    """카메라 이동 보정 후 대상 영역에 실제 전경 변화가 있는지 검사해 정지 사체 오인을 차단합니다."""
+    ch, cw = current.shape[:2]
+    bh_img, bw_img = before.shape[:2]
+    x0 = max(0, min(bw_img - 1, int(box["x"])))
+    y0 = max(0, min(bh_img - 1, int(box["y"])))
+    rw = max(8, min(bw_img - x0, int(box["w"])))
+    rh = max(8, min(bh_img - y0, int(box["h"])))
+    sx0 = max(0, min(cw - rw, int(round(x0 + float(exp_dx)))))
+    sy0 = max(0, min(ch - rh, int(round(y0 + float(exp_dy)))))
+    roi_b = before[y0:y0 + rh, x0:x0 + rw]
+    roi_c = current[sy0:sy0 + rh, sx0:sx0 + rw]
+    if roi_b.shape == roi_c.shape and roi_b.size > 0:
+        if float(np.mean(cv2.absdiff(roi_b, roi_c) >= 15)) >= 0.05:
+            return True
+    if bg_mag < 3.0:
+        uy0, ux0 = max(0, box["y"]), max(0, box["x"])
+        ub = before[uy0:box["y"] + box["h"], ux0:box["x"] + box["w"]]
+        uc = current[uy0:box["y"] + box["h"], ux0:box["x"] + box["w"]]
+        if ub.shape == uc.shape and ub.size > 0 and float(np.mean(cv2.absdiff(ub, uc) >= 18)) >= 0.08:
+            return True
+    return False
+
+
 def reacquire_motion(before, current, hsv, zones, box, shift):
     if box.get("kind") != "motion" or box.get("bossHold") or "bossTitle" in box:
         return None
@@ -3814,6 +4209,9 @@ def reacquire_motion(before, current, hsv, zones, box, shift):
     min_score = 0.45 if (box.get("largeBody") or bg_mag >= 6.0) else 0.52
     if score < min_score:
         return None
+    if not (box.get("frozen") or box.get("damageConfirmed")):
+        if not _has_motion_foreground_change(before, current, box, float(shift[0]), float(shift[1]), bg_mag):
+            return None
     ax = max(0, min(cw - 1, bx + bw // 2))
     ay = max(0, min(ch - 1, by + bh // 2))
     if _is_in_hud_mask(ax / float(cw), ay / float(ch)):
@@ -3828,7 +4226,7 @@ def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
     if box["kind"] == "boss_hold":
         current_bar = special_bar(current)
-        if not detect_top_boss_bar_bgr(current) and not (current_bar and current_bar[0] in ("boss", "rare")):
+        if not detect_top_boss_bar_bgr(current) and not (current_bar and current_bar[0] == "boss"):
             return False
         if box.get("bossTitle") is not None:
             if current_bar is not None and not same_title(current_bar, box["bossTitle"]):
@@ -3850,14 +4248,11 @@ def _current_target_present(before, current, hsv, zones, box, aim):
     bg_mag = math.hypot(float(shift[0]), float(shift[1]))
     min_score = 0.48 if (box.get("largeBody") or bg_mag >= 6.0) else 0.56
     if score >= min_score and bx - 4 <= x <= bx + bw + 4 and by - 4 <= y <= by + bh + 4:
-        return True
+        if box.get("frozen") or box.get("damageConfirmed") or (before is current and box.get("reacquired")):
+            return True
+        return _has_motion_foreground_change(before, current, box, float(shift[0]), float(shift[1]), bg_mag)
     if bg_mag < 3.0 and score >= 0.42 and bx - 4 <= x <= bx + bw + 4 and by - 4 <= y <= by + bh + 4:
-        roi_b = before[max(0, box["y"]):box["y"] + box["h"], max(0, box["x"]):box["x"] + box["w"]]
-        roi_c = current[max(0, box["y"]):box["y"] + box["h"], max(0, box["x"]):box["x"] + box["w"]]
-        if roi_b.shape == roi_c.shape and roi_b.size > 0:
-            diff_ratio = float(np.mean(cv2.absdiff(roi_b, roi_c) >= 18))
-            if diff_ratio >= 0.08:
-                return True
+        return _has_motion_foreground_change(before, current, box, 0.0, 0.0, bg_mag)
     return False
 
 
@@ -4188,6 +4583,31 @@ class IceVolley:
         self.locked=False
         self.title=None
         self.target=None
+        self.ice_epoch=0
+        self._seq=0
+        self.cmd_seq=0
+        self.release_seq=0
+        self._used_gen_seq=False
+        self.rmb_state="OFF"
+        self.worker_confirmed=True
+        self.stop_reason=""
+
+    def sync_seq(self, resp: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(resp, dict):
+            return
+        for key in ("releaseSeq", "cmdSeq"):
+            val = resp.get(key)
+            if isinstance(val, (int, float)) and int(val) > self._seq:
+                self._seq = int(val)
+        self.cmd_seq = max(self.cmd_seq, self._seq)
+        self.release_seq = max(self.release_seq, self._seq)
+
+    def next_cmd_seq(self) -> int:
+        self._seq += 1
+        self.cmd_seq = self._seq
+        self.release_seq = self._seq
+        self._used_gen_seq = True
+        return self._seq
 
     @staticmethod
     def signature(frame):
@@ -4201,13 +4621,22 @@ class IceVolley:
         letters=cv2.inRange(panel[2:13,119:273],(0,68,107),(255,255,255))
         return letters if cv2.countNonZero(letters)>=18 else None
 
-    def start(self,box,point,now):
+    def start(self,box,point,now,epoch=0,cmd_seq=0):
         self.active=True
         self.target=box["trackId"]
         self.aim=point
         self.started=self.last_step=now
         self.title=None
         self.locked=False
+        self.ice_epoch=int(epoch or 0)
+        if cmd_seq:
+            self._seq=max(self._seq, int(cmd_seq))
+            self.cmd_seq=self._seq
+            self.release_seq=self._seq
+            self._used_gen_seq=True
+        self.rmb_state="HELD"
+        self.worker_confirmed=True
+        self.stop_reason=""
 
     def matches(self,frame):
         current=self.signature(frame)
@@ -4216,8 +4645,10 @@ class IceVolley:
         return 2*cv2.countNonZero(self.title & current)>=.68*(cv2.countNonZero(self.title)+cv2.countNonZero(current))
 
     def update(self,frame,box,now):
-        if (not self.active or not box or box["trackId"]!=self.target or box["kind"]!="hp_bar"
-                or box.get("misses") or not box.get("barPixels")):
+        if (not self.active or self.rmb_state == "WAIT_REL" or not box or box["trackId"]!=self.target
+                or box["kind"]!="hp_bar" or box.get("misses") or not box.get("barPixels")
+                or not box.get("attackAllowed", True)
+                or str(box.get("state") or "").upper() in ("DISCOVERED", "CANDIDATE", "OCCLUDED", "LOST", "DYING_SUSPECT", "DEAD_CONFIRMED")):
             return False
         if self.title is not None:
             self.locked=self.matches(frame)
@@ -4228,11 +4659,55 @@ class IceVolley:
         self.title=self.signature(frame)
         return self.title is not None or now-self.started<.55
 
+    def reconcile_worker_status(self, status: Dict[str, Any]) -> None:
+        self.sync_seq(status)
+        if self.rmb_state != "WAIT_REL":
+            return
+        if status.get("ok") and not status.get("iceHeld"):
+            self.rmb_state = "OFF"
+            self.worker_confirmed = True
+            self.ice_epoch = int(status.get("iceEpoch") or self.ice_epoch)
+            return
+        try:
+            self._seq += 1
+            self.cmd_seq = self.release_seq = self._seq
+            self._used_gen_seq = True
+            rel = call_worker("ice_release", {"releaseSeq": self._seq})
+            self.sync_seq(rel)
+            if rel.get("ok") and not rel.get("iceHeld"):
+                self.rmb_state = "OFF"
+                self.worker_confirmed = True
+                self.ice_epoch = int(rel.get("iceEpoch") or self.ice_epoch)
+        except Exception:
+            pass
+
     def release(self,reason):
-        if self.active:
-            call_worker("ice_release",{})
-            log_event("agent","ice_release",reason=reason,target=self.target,
-                      durationMs=round((time.time()-self.started)*1000),locked=self.locked)
+        if self.active or self.rmb_state in ("HELD", "WAIT_REL"):
+            prev_target = self.target
+            prev_started = getattr(self, "started", time.time())
+            prev_locked = self.locked
+            self._seq += 1
+            self.cmd_seq = self.release_seq = self._seq
+            rel_params = {"releaseSeq": self._seq} if self._used_gen_seq else {}
+            rel_resp = {}
+            try:
+                rel_resp = call_worker("ice_release", rel_params)
+                self.sync_seq(rel_resp)
+            except Exception:
+                rel_resp = {"ok": False, "error": "WORKER_CALL_ERROR"}
+            confirmed = bool(rel_resp.get("ok") and not rel_resp.get("iceHeld"))
+            if confirmed:
+                self.rmb_state = "OFF"
+                self.worker_confirmed = True
+                self.ice_epoch = int(rel_resp.get("iceEpoch") or self.ice_epoch)
+            else:
+                self.rmb_state = "WAIT_REL"
+                self.worker_confirmed = False
+                self.stop_reason = "worker_release_wait"
+            if self.active:
+                log_event("agent","ice_release",reason=reason,target=prev_target,
+                          durationMs=round((time.time()-prev_started)*1000),locked=prev_locked,
+                          workerConfirmed=confirmed,releaseSeq=self._seq)
             self.active=self.locked=False
             self.target=self.title=None
 
@@ -4331,6 +4806,7 @@ def _fire_channel_skill(
     settle_fn: Any = time.sleep,
     native: bool = False,
     combat: bool = True,
+    box: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """저격(channel) 스킬을 keyDown 상태로 유지하며 활끝 절정 섬광 피크를 감지해 릴리스합니다."""
     moved = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle_fn, native=native, combat=combat)
@@ -4358,6 +4834,8 @@ def _fire_channel_skill(
     )
     prev_cues = list(getattr(analysis, "patterns", None) or [])
     prev_cue_ts = start_ts
+    last_target_check_ts = start_ts
+    ch_zones = getattr(analysis, "zones", None)
 
     baseline_samples: List[float] = []
     baseline_score = 0.0
@@ -4411,6 +4889,12 @@ def _fire_channel_skill(
                     break
             prev_cues = c_cues
             prev_cue_ts = now_mono
+
+            if box is not None and ch_zones is not None and held_ms >= 140.0 and (now_mono - last_target_check_ts) >= 0.15:
+                last_target_check_ts = now_mono
+                if not _current_target_present(img, c_frame, c_hsv, ch_zones, box, aim):
+                    release_reason = "target_lost"
+                    break
 
             flash_score = measure_snipe_bow_flash_bgr(c_frame, aim)
             peak_score = max(peak_score, flash_score)
@@ -4565,6 +5049,9 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return {"ok": False, "error": "FORBIDDEN_POINT"}
         elif _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
             return {"ok": False, "error": "FORBIDDEN_POINT"}
+        counter = bool(attack and getattr(analysis, "counterattack", False))
+        if attack and box and (attack_marker(zones,aim) or attack_marker(zones,(box["aimX"],box["aimY"]))):
+            return {"ok":False,"error":"INTERACTION_LABEL"}
         is_evade_input = action == "Space" or (analysis.danger is not None and event == "press_key")
         is_left_click = event == "click" and params.get("button", "right" if action == "RMB" else "left") == "left"
         is_attack_non_left = attack and not is_left_click
@@ -4575,7 +5062,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return {"ok":False,"error":"EXIT_CHANGED"}
         elif event=="click" and params.get("button")=="left" and ground_label_at(frame,aim):
             return {"ok":False,"error":"FORBIDDEN_POINT"}
-        if analysis.danger is not None:
+        if counter:
+            fresh = detect_attack_cues(hsv, zones.waypoint_mask if zones.waypoints else None)
+            threat = predict_attacks(fresh, analysis.patterns, time.time()-ts, frame.shape[1], frame.shape[0])
+            if threat and (analysis.danger is None or threat.kind != analysis.danger.kind):
+                return {"ok":False,"error":"PATTERN_CHANGED"}
+        elif analysis.danger is not None:
             if attack or not _verify_escape(analysis, frame, hsv, zones, aim, time.time()-ts):
                 return {"ok": False, "error": "PATTERN_CHANGED"}
         else:
@@ -4633,7 +5125,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         max_age = 1.5 if action == "move" else 1.0
         if payload.get("ts") != ts or time.time() - ts > max_age:
             return {"ok": False, "error": "STALE_FRAME"}
-        if analysis.danger is not None:
+        if analysis.danger is not None and not counter:
             plan = payload.get("bossPattern") or {}
             expected = "ROLL" if action == "Space" else "STEP"
             if (payload.get("mode") != "EVADE" or plan.get("state") != expected or
@@ -4646,12 +5138,14 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                     or (aim_obj.get("x"), aim_obj.get("y")) != (sx, sy)):
                 return {"ok": False, "error": "TARGET_LOST"}
         if event=="click" and volley is not None:
-            if action=="RMB" and skills.slots.get("RMB")=="Ice_Shot" and box["kind"]=="hp_bar":
-                return call_worker("ice_start",dict(x=sx,y=sy))
+            if not counter and action=="RMB" and skills.slots.get("RMB")=="Ice_Shot" and box["kind"]=="hp_bar":
+                seq = volley.next_cmd_seq()
+                return call_worker("ice_start",dict(x=sx,y=sy,cmdSeq=seq))
             if action=="strafe" and volley.active:
                 if not tools["auto_attack"] or not volley.locked or not volley.matches(frame) or not skills.confirm(frame,"RMB"):
                     return {"ok":False,"error":"LOCK_LOST"}
-                return call_worker("ice_step",dict(x=sx,y=sy))
+                seq = volley.next_cmd_seq()
+                return call_worker("ice_step",dict(x=sx,y=sy,iceEpoch=volley.ice_epoch,cmdSeq=seq))
         if params.get("holdMs", 0) > 150:
             return call_worker(event, params, timeout=.95)
         return call_worker(event, params)
@@ -4667,7 +5161,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return _fire_channel_skill(
                     guarded_worker, shot, img, aim, sx, sy,
                     skill_key, ts, goal, analysis, tracker,
-                    settle_fn=settle, native=native,
+                    settle_fn=settle, native=native, box=box,
                 )
         else:
             def fire():
@@ -4684,7 +5178,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if payload.get("ts")!=ts or old not in payload.get("boxes",[]) or payload.get("mode")!="COMBAT":
             return reply
         img=fresh
-        box=dict(box,**moved)
+        box=dict(box,**moved,reacquired=True)
         aim=new_aim
         x,y=aim
         sx,sy=img_to_screen_xy(x,y,shot)
@@ -4732,6 +5226,11 @@ class FrameAnalysis:
     patterns: List[AttackPattern]
     danger: Optional[AttackPattern]
     hsv: np.ndarray
+    frame_id: int = 0
+    align_ok: bool = True
+    debug_boxes: Optional[List[Dict[str, Any]]] = None
+    motion_diag: Optional[Dict[str, Any]] = None
+    counterattack: bool = False
 
 
 def marsh_gate_step(analysis,blocked,now):
@@ -4819,7 +5318,7 @@ class ReflexVision:
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reset()
 
-    BOSS_HOLD_TIMEOUT_SEC = 8.0
+    BOSS_HOLD_TIMEOUT_SEC = 1.2
     BOSS_HOLD_MIN_RATIO_DROP = 0.008
 
     def reset(self, keep_route=False):
@@ -4837,6 +5336,10 @@ class ReflexVision:
         self.pattern_ts = 0.0
         self.previous_overlay = []
         self.previous_aim = None
+        self.last_nav_overlay = None
+        self.last_boss_pattern_overlay = None
+        self.last_ice_cast_ts = -math.inf
+        self.last_ice_damage_ts = -math.inf
         self.last_ice_hit_ts = -math.inf
         self.last_boss_active = False
         self.last_bg_dx = 0.0
@@ -5836,9 +6339,10 @@ class ReflexVision:
         zones: InteractionZones,
         now: float,
         micro_motions: Optional[List[Dict[str, Any]]] = None,
+        is_unique_boss: bool = True,
     ) -> List[Dict[str, Any]]:
-        """상단 보스 체력바가 활성인 동안 빙결·정지·소환수 혼재 등으로 본체 탐지가 비면 최근 보스 좌표를 유지·합산."""
-        if boss_bar_ratio <= 0.0:
+        """고유 보스 상단 체력바가 활성인 동안 본체 탐지가 비면 최근 보스 좌표를 짧은 유예(1.2s) 동안만 유지."""
+        if boss_bar_ratio <= 0.0 or not is_unique_boss:
             self.boss_hold = None
             return boxes
         boss_candidates = [b for b in boxes if _is_boss_grade_box(b)]
@@ -5946,7 +6450,7 @@ class ReflexVision:
             hold_box["largeBody"] = True
         return list(boxes) + [hold_box]
 
-    def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded):
+    def analyze(self, img, hsv, goal, now, move_due, allow_motion, capture_excluded, frame_id: int = 0, recent_ice_damage_ts: Optional[float] = None):
         h, w = img.shape[:2]
         if goal.get("zoneChanged") or (self.previous is not None and self.previous.shape != img.shape):
             self.reset()
@@ -5954,7 +6458,16 @@ class ReflexVision:
         fog_job = self.pool.submit(extract_tab_fog_bgr, hsv[y0:y1, x0:x1], w)
         zone_job = self.pool.submit(_zones_for_frame, img, hsv, goal)
         bg_job = self.pool.submit(estimate_background_shift_vec, self.previous, img)
-        overlay = None if capture_excluded else build_overlay_ignore_mask(h, w, self.previous_overlay, self.previous_aim)
+        overlay = (
+            None
+            if capture_excluded
+            else build_overlay_ignore_mask(
+                h, w, self.previous_overlay, self.previous_aim,
+                nav_debug=self.last_nav_overlay,
+                boss_pattern=self.last_boss_pattern_overlay,
+                include_chrome=True,
+            )
+        )
         if move_due and self.previous_move is not None:
             dx, dy, self.last_shift = (bg_job.result() if self.previous_move is self.previous
                                        else estimate_background_shift_vec(self.previous_move, img))
@@ -5980,37 +6493,45 @@ class ReflexVision:
         zones = zone_job.result()
         ignore = zones.waypoint_mask if zones.waypoints else None
         if overlay is not None:
-            cv2.bitwise_and(overlay, cv2.inRange(hsv, (0, 80, 155), (180, 255, 255)), overlay)
+            overlay_color = cv2.bitwise_or(
+                cv2.inRange(hsv, (0, 80, 155), (180, 255, 255)),
+                cv2.inRange(hsv, (0, 0, 230), (180, 48, 255)),
+            )
+            cv2.bitwise_and(overlay, overlay_color, overlay)
             ignore = cv2.bitwise_or(overlay, ignore) if ignore is not None else overlay
         dx, dy, shift = bg_job.result()
         boss_bar_ratio = measure_top_boss_bar_ratio_bgr(img, hsv=hsv)
         sb = special_bar(img)
         boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] in ("boss", "rare")))
+        is_unique_boss = bool((sb and sb[0] == "boss") or (boss_bar_ratio > 0.0 and not (sb and sb[0] == "rare")))
         motion_job = None
-        micro_motions: Optional[List[Dict[str, Any]]] = [] if boss_active else None
+        motion_diag: Dict[str, Any] = {}
+        micro_motions: Optional[List[Dict[str, Any]]] = [] if is_unique_boss else None
         motion_max_shift = 88.0 if boss_active else 84.0
         in_town_zone = _is_town_or_camp_zone(str(goal.get("currentZone") or ""))
         eff_allow_motion = bool(allow_motion and not in_town_zone)
         if eff_allow_motion and self.previous is not None and shift < motion_max_shift:
             motion_job = self.pool.submit(
                 detect_moving_monsters_with_boxes_bgr,
-                self.previous, img, ignore, shift, boss_active, motion_max_shift, micro_motions, self.multi_motion,
+                self.previous, img, ignore, shift, boss_active, motion_max_shift,
+                micro_motions, self.multi_motion, (dx, dy), motion_diag,
             )
-        elif not eff_allow_motion or shift >= motion_max_shift:
-            self.multi_motion.reset()
+        elif shift >= motion_max_shift:
+            motion_diag = {"alignOk": False, "alignReason": "cam_shift_exceeded", "camMagPx": round(float(shift), 2)}
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
         hp, detections = ([], []) if in_town_zone else detect_monsters_with_boxes_bgr(img, ignore, hsv=hsv)
         if motion_job is not None:
             for m in motion_job.result()[1]:
-                if not any(abs(m["aimX"]-x) < w*0.045 and abs(m["aimY"]-y) < h*0.12 for x, y, _, _ in hp):
+                mx_a = int(m.get("aimX", m["x"] + m["w"] * 0.5))
+                my_a = int(m.get("aimY", m["y"] + m["h"] * 0.5))
+                if not (mx_a > w * 0.72 and my_a < h * 0.36) and ground_label_at(img, (mx_a, my_a)):
+                    continue
+                if _motion_overlaps_hp_body(m, detections) is None:
                     detections.append(m)
-        elif not eff_allow_motion:
-            self.tracker.clear_motion_tracks()
         effects = effects_job.result()
         raw_hazards = hazard_job.result()
-        is_unique_boss = bool((sb and sb[0] == "boss") or (boss_bar_ratio > 0.0 and not (sb and sb[0] == "rare")))
         if (
             is_unique_boss
             and not any("bossTitle" in d or d.get("largeBody") for d in detections)
@@ -6020,15 +6541,23 @@ class ReflexVision:
             )
             if spectral_boss is not None:
                 detections.append(spectral_boss)
-        detections = [d for d in detections if not zones.waypoint_mask[d["aimY"], d["aimX"]]]
+        detections = [d for d in detections if not attack_marker(zones, (d["aimX"], d["aimY"]))]
         prev_tracks = [dict(t) for t in self.tracker._tracks]
-        tracked = self.tracker.update(detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now)
-        boxes = [t for t in tracked if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion")]
-        hold_bar_ratio = boss_bar_ratio
-        if hold_bar_ratio <= 0.0 and sb and sb[0] in ("boss", "rare") and sb[1] > 0:
+        align_ok = bool(motion_diag.get("alignOk", True))
+        tracked = self.tracker.update(
+            detections, bg_dx=dx, bg_dy=dy, img_w=w, img_h=h, now=now,
+            observation_valid=align_ok, fx_boxes=effects,
+        )
+        boxes = [
+            t for t in tracked
+            if t["misses"] == 0 and t["kind"] in ("hp_bar", "motion") and t.get("attackAllowed", True)
+        ]
+        hold_bar_ratio = boss_bar_ratio if is_unique_boss else 0.0
+        if is_unique_boss and hold_bar_ratio <= 0.0 and sb and sb[0] == "boss" and sb[1] > 0:
             hold_bar_ratio = float(sb[1]) / 100.0
         boxes = self._update_boss_hold(
-            boxes, hold_bar_ratio, dx, dy, w, h, zones, now, micro_motions=micro_motions,
+            boxes, hold_bar_ratio, dx, dy, w, h, zones, now,
+            micro_motions=micro_motions, is_unique_boss=is_unique_boss,
         )
         self.mark_tracker.advance(dx, dy)
         self.last_boss_active = boss_active
@@ -6039,38 +6568,66 @@ class ReflexVision:
         self.projectiles = [(r["cx"], r["cy"]) for r in hazards if r["kind"] == "proj"]
         self.previous = img
         self.previous_overlay = boxes + hazards + effects
-        boss = (hold_bar_ratio > 0.0) or any(t[3] for t in hp)
+        boss = (hold_bar_ratio > 0.0) or (boss_bar_ratio > 0.0) or bool(sb and sb[0] in ("boss", "rare")) or any(t[3] for t in hp)
         patterns = cues_job.result()
         if boss:
             patterns.extend(charge_cues(boxes))
         danger = predict_attacks(patterns, self.patterns, now-self.pattern_ts, w, h, (dx, dy),getattr(self,'learned',None))
         self.patterns = patterns
         self.pattern_ts = now
+        self.last_boss_pattern_overlay = (
+            {"area": danger.outline.tolist() if hasattr(danger, "outline") else [], "source": []}
+            if danger is not None else None
+        )
         nav = nav_job.result()
         self._apply_nav_atlas(nav, goal, now, combat_items=boxes + hazards + effects)
+        self.last_nav_overlay = {
+            "pathImg": nav.get("pathImg"),
+            "goalImg": nav.get("goalImg"),
+            "moveImg": nav.get("moveImg"),
+            "originImg": nav.get("originImg"),
+        }
         nav_ri = nav.get("renderInfo") or {}
         tab_walls = nav_ri.get("wallMaskRoi")
         tab_roi_offset = nav_ri.get("roiRect", (0, 0))[:2] if tab_walls is not None else None
-        recent_ice_hit = (float(now) - self.last_ice_hit_ts) <= 4.5
+        dmg_ts = self.last_ice_damage_ts if recent_ice_damage_ts is None else max(self.last_ice_damage_ts, float(recent_ice_damage_ts))
+        recent_ice_hit = (float(now) - dmg_ts) <= 4.5
         for b in boxes:
             b["frozen"] = detect_frozen_state_bgr(
                 img, hsv, b, dx, dy, prev_tracks, boss_active, recent_ice_hit,
                 tab_walls=tab_walls, tab_roi_offset=tab_roi_offset, require_ice_hit=True,
+                allow_blind_boss_hold=False,
             )
+            if b["frozen"] and str(b.get("state") or "") == "ALIVE_CONFIRMED":
+                b["state"] = "FROZEN"
             state_marked = self.mark_tracker.matches(b, now, boss_active=boss_active)
             visual_marked = detect_mark_emblem_bgr(img, hsv, b)
             b["marked"] = bool(state_marked or visual_marked)
         boxes.sort(key=_attack_box_priority_key)
         if boxes or danger is not None:
             self.atlas.pending = None
+        debug_boxes = [dict(b) for b in getattr(self.tracker, "debug_tracks", [])]
+        confirmed_by_id = {b.get("trackId"): b for b in boxes if b.get("trackId") is not None}
+        for db in debug_boxes:
+            cb = confirmed_by_id.get(db.get("trackId"))
+            if cb is not None:
+                db["frozen"] = bool(cb.get("frozen"))
+                db["marked"] = bool(cb.get("marked"))
+                if cb.get("frozen"):
+                    db["state"] = "FROZEN"
+        for b in boxes:
+            if b.get("kind") == "boss_hold":
+                debug_boxes.append(dict(b, state="OCCLUDED" if not b.get("frozen") else "FROZEN", sourceLabel="boss", confidence=0.65))
         if self.navigation_paused:
-            return FrameAnalysis(boxes,hazards,effects,zones,nav,boss,patterns,danger,hsv)
+            return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv,
+                                 frame_id=frame_id, align_ok=align_ok, debug_boxes=debug_boxes, motion_diag=motion_diag)
         if not in_town_zone:
             if self.tab_history.shift:
                 self.shift_frontiers(*self.tab_history.shift)
             nav["frontierImg"] = self.track_frontier(nav["fogTargets"], nav["originImg"], h, now,
                                                       fighting=bool(boxes or danger))
-        return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv)
+        return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv,
+                             frame_id=frame_id, align_ok=align_ok, debug_boxes=debug_boxes, motion_diag=motion_diag)
 
 
 def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]], allow_exit_hud: bool = False) -> bool:
@@ -6372,6 +6929,36 @@ def sync_atlas_pending_state(vision: ReflexVision, mode: str, boxes: List[Dict[s
         vision.atlas.pending = None
 
 
+def counter_skill(skills, now):
+    for role in ("primary","area"):
+        for key,name in skills.slots.items():
+            if key in skills.ready and skills.role(key)==role and now >= skills.until.get(name,0):
+                return key
+    return None
+
+
+def _is_attack_eligible(
+    box: Optional[Dict[str, Any]],
+    volley: Any,
+    audit: Any,
+    now: float,
+) -> Tuple[bool, str]:
+    """모든 공격 스킬·채널링·유지·전투 이동이 공유하는 단일 생존 허용 게이트."""
+    if getattr(volley, "rmb_state", "OFF") == "WAIT_REL":
+        return False, "worker_release_wait"
+    if box is None:
+        return False, "no_alive_evidence"
+    st = str(box.get("state") or "").strip().upper()
+    if st in ("DISCOVERED", "CANDIDATE", "OCCLUDED", "LOST", "DYING_SUSPECT", "DEAD_CONFIRMED"):
+        return False, "no_alive_evidence"
+    if not box.get("attackAllowed", True) or box.get("misses"):
+        return False, "no_alive_evidence"
+    if box.get("kind") == "motion" and hasattr(audit, "is_corpse_suppressed"):
+        if audit.is_corpse_suppressed((box.get("aimX", 0), box.get("aimY", 0)), now):
+            return False, "corpse_suppressed"
+    return True, ""
+
+
 def main(*, manual_navigation=False) -> None:
     global _LAST_CURSOR_XY
     cv2.setNumThreads(4)
@@ -6416,6 +7003,8 @@ def main(*, manual_navigation=False) -> None:
     pending_bar = None
     audit=PlayAudit(BASE_DIR)
     volley=IceVolley()
+    flight_recorder = CombatFlightRecorder(BASE_DIR / "flight_recorder") if CombatFlightRecorder is not None else None
+    last_stop_reason = ""
     write_json_safe(STATUS_FILE, stats)
 
     def release_move_hold(reason_tag: str = "", wait_before_click: bool = False, next_pt: Optional[Tuple[int, int]] = None, span_w: float = 960.0) -> None:
@@ -6497,19 +7086,24 @@ def main(*, manual_navigation=False) -> None:
 
     try:
         while not STOP_FLAG.exists():
-            status = call_worker("status", {}, timeout=1.60 if error_streak else 0.95)
+            status = call_worker("status", {}, timeout=1.65 if error_streak else 1.15)
             shut, error_streak, reason = is_worker_shutdown_signal(status, error_streak)
             if shut:
                 shutdown_reason = reason
                 break
             if not status.get("ok"):
+                if status.get("error")=="HTTP_ERROR" and error_streak==1:
+                    log_event("agent","worker_status_delayed",streak=error_streak)
+                    continue
                 pause("MODULES_NOT_READY_PAUSE", "worker_offline")
                 continue
             if "mouseX" in status and "mouseY" in status:
                 _LAST_CURSOR_XY = int(status["mouseX"]), int(status["mouseY"])
             cfg = load_tools_state()
+            volley.reconcile_worker_status(status)
             if volley.active and (not status.get("iceHeld") or not cfg["auto_attack"]):
                 volley.release("expired_or_disabled")
+                last_stop_reason = volley.stop_reason or "expired_or_disabled"
             if "moveHeld" in status:
                 worker_move_held = bool(status.get("moveHeld"))
                 if move_held and not worker_move_held:
@@ -6620,12 +7214,9 @@ def main(*, manual_navigation=False) -> None:
             move_due = cfg["auto_move"] and now >= next_move
             boss_bar = special_bar(img)
             is_special_bar = bool(boss_bar and boss_bar[0] in ("boss", "rare"))
-            if motion_shots >= 2 and not is_special_bar:
-                motion_shots, motion_cooldown, _ = update_motion_combat_guard("motion", now, motion_shots, motion_cooldown)
-                vision.tracker.clear_motion_tracks()
-            elif is_special_bar:
+            if is_special_bar:
                 motion_shots = 0
-            motion_ok = now >= cfg["force_move_until"] and (is_special_bar or now >= motion_cooldown)
+            motion_ok = now >= cfg["force_move_until"]
             heartbeat = read_json_safe(OVERLAY_HEARTBEAT_FILE) or {}
             if vision.previous_move is None and cfg["move_direction"] in DIR_NAMES:
                 vision.direction = DIR_NAMES.index(cfg["move_direction"])
@@ -6640,7 +7231,11 @@ def main(*, manual_navigation=False) -> None:
             goal["navigationPaused"]=bool(stream.get("live",{}).get("guard"))
             if now < loot_grace_until or now < loot_wait:
                 vision.atlas.pending = None
-            perception = vision.analyze(img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False))
+            frame_id = int(shot.get("frameId") or 0)
+            perception = vision.analyze(
+                img, hsv, goal, now, move_due, motion_ok, heartbeat.get("captureExcluded", False),
+                frame_id=frame_id, recent_ice_damage_ts=getattr(audit, "last_ice_damage_ts", None),
+            )
             h, w = img.shape[:2]
             hp, mp = estimate_hp_mp_ratio_bgr(img)
             if hp > .02:
@@ -6661,7 +7256,8 @@ def main(*, manual_navigation=False) -> None:
             boxes = perception.boxes
             if any("frozen" not in b or "marked" not in b for b in boxes):
                 boss_bar_active = bool(boss_bar and boss_bar[0] in ("boss", "rare"))
-                recent_ice_hit = (now - vision.last_ice_hit_ts) <= 4.5
+                dmg_ts = max(vision.last_ice_damage_ts, float(getattr(audit, "last_ice_damage_ts", -math.inf)))
+                recent_ice_hit = (now - dmg_ts) <= 4.5
                 boss_prev = list(vision.prev_tracks_snapshot)
                 if vision.previous_aim is not None:
                     boss_prev.append({"trackId": -1, "aimX": vision.previous_aim[0], "aimY": vision.previous_aim[1]})
@@ -6673,6 +7269,7 @@ def main(*, manual_navigation=False) -> None:
                         b["frozen"] = detect_frozen_state_bgr(
                             img, hsv, b, vision.last_bg_dx, vision.last_bg_dy, boss_prev, boss_bar_active, recent_ice_hit,
                             tab_walls=tab_walls, tab_roi_offset=tab_roi_offset, require_ice_hit=True,
+                            allow_blind_boss_hold=False,
                         )
                     if "marked" not in b:
                         state_marked = vision.mark_tracker.matches(b, now, boss_active=boss_bar_active)
@@ -6711,6 +7308,9 @@ def main(*, manual_navigation=False) -> None:
                          dodgeInterval=skills.dodge_interval,dodgeReady=dodge_ready)
             if volley.active and not boxes:
                 volley.release("target_lost")
+                last_stop_reason = volley.stop_reason or "no_alive_evidence"
+                if flight_recorder is not None:
+                    flight_recorder.trigger("target_lost_or_dead", now=now, extra={"frameId": perception.frame_id})
             if (cfg["auto_attack"] and not boxes and perception.danger is None and not (boss_bar and boss_bar[0] == "boss")
                     and now-skills.last_secondary >= 12
                     and any(n >= 9 for n in skills.keys) and game_window_matches(shot)
@@ -6729,7 +7329,27 @@ def main(*, manual_navigation=False) -> None:
                 encounter=vision.atlas.encounter
                 key=encounter[1] if encounter else instance_key(getattr(quest,"log_path",None))
                 vision.atlas.note_boss(zone,key,now)
-            audit.observe(img,boxes,now,vision.tab_history.shift)
+            audit.observe(img,boxes,now,vision.tab_history.shift,effects=perception.effects)
+            if getattr(audit, "last_ice_damage_ts", None) is not None and math.isfinite(audit.last_ice_damage_ts):
+                vision.last_ice_damage_ts = max(vision.last_ice_damage_ts, float(audit.last_ice_damage_ts))
+            if flight_recorder is not None:
+                dbg_list = perception.debug_boxes if perception.debug_boxes is not None else boxes
+                flight_recorder.record_frame(
+                    img,
+                    meta={
+                        "mode": "COMBAT" if boxes else "MOVE",
+                        "boxes": boxes,
+                        "candidates": [b for b in dbg_list if str(b.get("state") or "") in ("DISCOVERED", "CANDIDATE")],
+                        "lostTargets": [b for b in dbg_list if str(b.get("state") or "") in ("OCCLUDED", "LOST", "DYING_SUSPECT", "DEAD_CONFIRMED")],
+                        "motionDiag": perception.motion_diag,
+                        "worker": {"iceHeld": volley.active, "releasePending": volley.rmb_state == "WAIT_REL", "iceEpoch": volley.ice_epoch},
+                        "stopReason": last_stop_reason or None,
+                    },
+                    frame_id=perception.frame_id,
+                    frame_ts=now,
+                )
+                if any(b.get("kind") == "motion" and b.get("hits") == 1 for b in dbg_list):
+                    flight_recorder.trigger("first_motion_candidate", now=now, extra={"frameId": perception.frame_id})
             stats["mapReview"]=vision.atlas.review if nav.get("atlasPosition") else None
             stats["mapMode"]=getattr(vision,"map_mode","local")
             stats["combatAudit"]=audit.summary()
@@ -6788,6 +7408,7 @@ def main(*, manual_navigation=False) -> None:
                 if exit_point:
                     danger = perception.danger
                     evaded_pattern = None
+            eligible_ordered = []
             if escape:
                 box,aim,_,exit_point=escape
             else:
@@ -6802,11 +7423,27 @@ def main(*, manual_navigation=False) -> None:
                 ):
                     volley.release("boss_priority")
                 ordered=sorted(boxes,key=lambda b:b["trackId"]!=volley.target) if volley.active else boxes
-                box, aim = _aim_for_target(ordered, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+                eligible_ordered = [b for b in ordered if _is_attack_eligible(b, volley, audit, now)[0]]
+                if ordered and not eligible_ordered:
+                    _, last_stop_reason = _is_attack_eligible(ordered[0], volley, audit, now)
+                box, aim = _aim_for_target(eligible_ordered, perception.zones) if cfg["auto_attack"] and danger is None else (None, None)
+            gate_ok, gate_reason = _is_attack_eligible(box, volley, audit, now)
+            if box is not None and (attack_marker(perception.zones,aim) or attack_marker(perception.zones,(box["aimX"],box["aimY"]))):
+                gate_ok,gate_reason=False,"interaction_label"
+                escape=None
+            if box is not None and not gate_ok:
+                last_stop_reason = gate_reason
+                box = aim = None
+            elif box is not None:
+                last_stop_reason = ""
             if volley.active and (danger or escape or stream.get("live",{}).get("guard") or
                     skills.slots.get("RMB")!="Ice_Shot" or "RMB" not in skills.ready or
+                    not gate_ok or
                     not volley.update(img,box,now)):
                 volley.release("target_or_safety")
+                last_stop_reason = volley.stop_reason or gate_reason or "target_or_safety"
+                if flight_recorder is not None:
+                    flight_recorder.trigger("ice_release", now=now, extra={"frameId": perception.frame_id, "reason": last_stop_reason})
             mode = "COMBAT" if box else "MOVE"
             action = point = None
             if danger is None:
@@ -6906,6 +7543,18 @@ def main(*, manual_navigation=False) -> None:
                 elif move_due and not manual_navigation and not stream.get("live", {}).get("guard"):
                     vision.no_path_streak += 1
 
+            if danger is not None and action is None and cfg["auto_attack"] and not stream.get("live",{}).get("guard"):
+                counter_box, counter_aim = _aim_for_target(eligible_ordered, perception.zones)
+                counter_key = counter_skill(skills, now)
+                if counter_box and counter_key and _is_attack_eligible(counter_box, volley, audit, now)[0]:
+                    box, aim = counter_box, counter_aim
+                    action, point, mode = counter_key, aim, "COMBAT"
+                    gate_ok = True
+                    perception.counterattack = True
+                    log_event("agent","counterattack",target=box["trackId"],threat=danger.kind)
+            if volley.rmb_state == "WAIT_REL" and action not in (None, "move", "Space", "evade_step"):
+                last_stop_reason = "worker_release_wait"
+                action, point, mode = None, None, "MOVE"
             if mode != "MOVE" or boxes or danger is not None:
                 vision.reset_steering()
                 vision.no_path_streak = 0
@@ -6915,11 +7564,27 @@ def main(*, manual_navigation=False) -> None:
                 release_move_hold("state_change")
             if volley.active and (mode!="COMBAT" or action not in (None,"RMB","strafe")):
                 volley.release("skill_or_evade")
-            stats.update(iceHeld=volley.active,iceLocked=volley.locked,moveHeld=move_held)
-            screen_boxes = [img_box_to_screen_box(b, shot) for b in boxes]
+                last_stop_reason = volley.stop_reason or "skill_or_evade"
+            stats.update(iceHeld=volley.active,iceLocked=volley.locked,moveHeld=move_held,
+                         rmbState=volley.rmb_state,workerConfirmed=volley.worker_confirmed,
+                         stopReason=last_stop_reason or None)
+            if box is not None:
+                box["state"] = "ENGAGED"
+                box["isTarget"] = True
+                for b_ex in boxes:
+                    if b_ex.get("trackId") == box.get("trackId"):
+                        b_ex["state"] = "ENGAGED"
+                        b_ex["isTarget"] = True
+            debug_src = list(perception.debug_boxes) if perception.debug_boxes is not None else list(boxes)
+            if box is not None:
+                for db in debug_src:
+                    if db.get("trackId") == box.get("trackId"):
+                        db["state"] = "ENGAGED"
+                        db["isTarget"] = True
+            screen_boxes = [img_box_to_screen_box(b, shot) for b in debug_src]
             screen_aim = None
             vision.previous_aim = aim
-            if aim:
+            if aim and box is not None:
                 ax, ay = img_to_screen_xy(*aim, shot)
                 screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
             move_point = point if action == "move" else None
@@ -6950,13 +7615,13 @@ def main(*, manual_navigation=False) -> None:
                           goalKind=nav["goalKind"], frontier=nav.get("frontierImg"),
                           atlasPath=bool(nav.get("atlasPath")))
             nav_debug = build_nav_debug_payload(shot, nav, move_point) if (mode == "MOVE" or nav.get("destinationActive")) else None
-            pattern_debug = _boss_pattern_payload(danger, shot, point, action)
+            pattern_debug = _boss_pattern_payload(danger, shot, None if perception.counterattack else point, action)
             stats.update(mode=mode, detectedMonsters=len(boxes),
                          frozenTargets=sum(1 for b in boxes if b.get("frozen")),
                          markedTargets=sum(1 for b in boxes if b.get("marked")),
                          targetSource=box["kind"] if box else "none",
                          bossPattern=pattern_debug, stuckCount=vision.stuck_count,
-                         lastAction="evade_hold" if danger else "tracking" if box else "move_hold")
+                         lastAction="counterattack" if perception.counterattack else "evade_hold" if danger else "tracking" if box else "move_hold")
             publish_ts = time.time()
             published = write_debug_boxes(
                 screen_boxes, screen_aim, mode, len(boxes),
@@ -6965,6 +7630,11 @@ def main(*, manual_navigation=False) -> None:
                 nav_debug=nav_debug, zone=zone, goal_text=goal_text, ts=publish_ts, stuck_count=vision.stuck_count,
                 boss_pattern=pattern_debug,
                 game_frame={key: shot[key] for key in ("path", "imageWidth", "imageHeight", "cropX", "cropY", "cropWidth", "cropHeight")},
+                frame_id=perception.frame_id,
+                rmb_state=volley.rmb_state,
+                worker_confirmed=volley.worker_confirmed,
+                stop_reason=last_stop_reason or None,
+                align_ok=perception.align_ok,
             )
             if (danger or now-last_nav >= 0.18) and (render_job is None or render_job.done()):
                 render_job = vision.pool.submit(render_view, img, nav, vision.visited_grid.copy(),
@@ -6973,7 +7643,10 @@ def main(*, manual_navigation=False) -> None:
             write_json_safe(STATUS_FILE, stats)
             if not published:
                 volley.release("overlay")
-            if published and volley.active and action in ("RMB",None):
+            if volley.active and attack_marker(perception.zones,volley.aim):
+                volley.release("interaction_label")
+                continue
+            if published and volley.active and action in ("RMB",None) and gate_ok:
                 keep_x, keep_y = 0, 0
                 if aim and box and not _is_in_hud_mask(aim[0] / w, aim[1] / h) and game_window_matches(shot):
                     sx, sy = img_to_screen_xy(*aim, shot)
@@ -6982,10 +7655,13 @@ def main(*, manual_navigation=False) -> None:
                         if isinstance(moved, tuple):
                             keep_x, keep_y = moved
                             volley.aim = aim
-                if not game_window_matches(shot) or not call_worker("ice_keep",dict(x=keep_x,y=keep_y)).get("ok"):
+                keep_rep = call_worker("ice_keep", dict(x=keep_x, y=keep_y, iceEpoch=volley.ice_epoch, cmdSeq=volley.next_cmd_seq())) if game_window_matches(shot) else {"ok": False}
+                volley.sync_seq(keep_rep)
+                if not keep_rep.get("ok"):
                     volley.release("keep_failed")
+                    last_stop_reason = volley.stop_reason or "keep_failed"
                 else:
-                    vision.last_ice_hit_ts = time.time()
+                    vision.last_ice_cast_ts = time.time()
                     stats["lastAction"]="ice_locked" if volley.locked else "ice_aiming"
                 continue
             if not published or not action:
@@ -7018,7 +7694,7 @@ def main(*, manual_navigation=False) -> None:
                     reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not dodge_ready
                               else "no_escape" if danger else "tracking" if box else "moving" if not move_due else "no_path")
                     log_event("agent", "hold", mode=mode, reason=reason, stuck=vision.stuck_count,
-                              enemies=len(boxes), surrounding=len(group), hp=round(hp, 3))
+                              enemies=len(boxes), surrounding=len(group), hp=round(hp, 3), threat=danger.kind if danger else None, eligible=len(eligible_ordered))
                     last_sample = now
                 time.sleep(0.006 if mode == "COMBAT" else 0.015)
                 continue
@@ -7087,12 +7763,45 @@ def main(*, manual_navigation=False) -> None:
                 log_event("audit","exit_attempt",zone=zone,label=nav["questExit"][2],
                           accepted=bool(reply.get("ok")),reason=reply.get("error"))
             if not reply.get("ok"):
+                was_active = volley.active
+                volley.sync_seq(reply)
                 volley.release("input_cancelled")
-                if action=="RMB":
-                    call_worker("ice_release",{})
+                if action=="RMB" and not was_active:
+                    rel_seq = volley.next_cmd_seq()
+                    rel_r = call_worker("ice_release", {"releaseSeq": rel_seq})
+                    volley.sync_seq(rel_r)
+                    if rel_r.get("ok") and not rel_r.get("iceHeld"):
+                        volley.rmb_state = "OFF"
+                        volley.worker_confirmed = True
+                    else:
+                        volley.rmb_state = "WAIT_REL"
+                        volley.worker_confirmed = False
+                if box is not None and action not in (None, "move", "Space", "evade_step", "strafe"):
+                    if hasattr(audit, "record_input_stage"):
+                        audit.record_input_stage(box.get("trackId"), skill or action, time.time(),
+                                                 accepted=False, reason=str(reply.get("error") or reply.get("pause") or "rejected"),
+                                                 point=point)
+                if flight_recorder is not None:
+                    flight_recorder.attach_command(
+                        perception.frame_id, action=action, target_id=box.get("trackId") if box else None,
+                        issued_ts=publish_ts, reply_ts=time.time(),
+                        result=str(reply.get("error") or reply.get("pause") or "rejected"), worker_state=reply,
+                    )
+                    flight_recorder.trigger(
+                        "worker_error" if "HTTP" in str(reply.get("error") or "") else "target_lost_or_dead",
+                        extra={"frameId": perception.frame_id, "error": reply.get("error")},
+                    )
             elif action=="RMB" and reply.get("iceHeld"):
-                volley.start(box,point,time.time())
-                log_event("agent","ice_start",target=volley.target)
+                volley.sync_seq(reply)
+                volley.start(box,point,time.time(),epoch=reply.get("iceEpoch", 0),cmd_seq=reply.get("cmdSeq", volley.cmd_seq))
+                log_event("agent","ice_start",target=volley.target,iceEpoch=volley.ice_epoch)
+                if flight_recorder is not None:
+                    flight_recorder.attach_command(
+                        perception.frame_id, action=action, cmd_seq=reply.get("cmdSeq"),
+                        target_id=volley.target, issued_ts=publish_ts, reply_ts=time.time(),
+                        result="accepted", worker_state=reply,
+                    )
+                    flight_recorder.trigger("attack_approved", extra={"frameId": perception.frame_id, "target": volley.target})
             elif action=="strafe" and volley.active:
                 volley.last_step=time.time()
                 log_event("agent","ice_locked_step",target=volley.target,point=point)
@@ -7161,9 +7870,9 @@ def main(*, manual_navigation=False) -> None:
                         vision.mark_tracker.clear()
                         box["marked"] = False
                 if action == "RMB" or role == "primary" or any(tok in skill.lower() for tok in ("ice", "frost", "freez", "glacial", "arctic")):
-                    vision.last_ice_hit_ts = sent
+                    vision.last_ice_cast_ts = sent
             elif action == "RMB":
-                vision.last_ice_hit_ts = sent
+                vision.last_ice_cast_ts = sent
             if action in ("move", "strafe", "Space", "evade_step"):
                 if danger:
                     evaded_pattern = danger
@@ -7215,6 +7924,7 @@ def main(*, manual_navigation=False) -> None:
                         pending_bar = (sent, box["trackId"], box["barPixels"])
                     shots_since_orbit += 1
                     if box["kind"] == "motion" and not is_special_bar and not _is_boss_grade_box(box):
+                        vision.tracker.record_motion_shot(box["trackId"], sent, max_shots_without_hp=2, cooldown_sec=2.5)
                         motion_shots += 1
                     elif is_special_bar or _is_boss_grade_box(box):
                         motion_shots = 0
@@ -7255,6 +7965,8 @@ def main(*, manual_navigation=False) -> None:
         stats.update(running=False, mode="STOPPED", lastAction=shutdown_reason, detectedMonsters=0, frozenTargets=0, markedTargets=0, targetSource="none", bossPattern=None)
         write_debug_boxes([], None, "STOPPED", 0)
         write_json_safe(STATUS_FILE, stats)
+        if flight_recorder is not None:
+            flight_recorder.close()
         quest.close()
         vision.close()
 
