@@ -264,8 +264,23 @@ public static class AgComputerUseNative
         {
             uint tick = GetLastInputTick();
             if (tick != 0) lastKnownInputTick = tick;
-            hasBotCursor = false;
-            userInputSeqValue = 0;
+            POINT pt = new POINT();
+            if (GetCursorPos(out pt))
+            {
+                hasRefCursor = true;
+                refCursorX = pt.X;
+                refCursorY = pt.Y;
+            }
+            else
+            {
+                hasRefCursor = false;
+            }
+            userKeySeqValue = 0;
+            userMouseSustainedSeqValue = 0;
+            userMouseTouchSeqValue = 0;
+            mouseStreakActive = false;
+            mouseStreakStartTs = 0;
+            mouseLastActiveTs = 0;
             lastUserInputUnixMsValue = 0;
         }
         watching = true;
@@ -289,17 +304,75 @@ public static class AgComputerUseNative
     private static readonly object inputLock = new object();
     private static int botInputDepth = 0;
     private static uint lastKnownInputTick = 0;
-    private static bool hasBotCursor = false;
-    private static int botCursorX = 0;
-    private static int botCursorY = 0;
+    private static bool hasRefCursor = false;
+    private static int refCursorX = 0;
+    private static int refCursorY = 0;
     private static long botInputMuteUntilTick = 0;
+    private static long botCursorMuteUntilTick = 0;
     private static long f10IgnoreUntilTick = 0;
-    private static int userInputSeqValue = 0;
+    private static bool mouseStreakActive = false;
+    private static long mouseStreakStartTs = 0;
+    private static long mouseLastActiveTs = 0;
+    private static int userKeySeqValue = 0;
+    private static int userMouseSustainedSeqValue = 0;
+    private static int userMouseTouchSeqValue = 0;
     private static long lastUserInputUnixMsValue = 0;
+    public const int UserMouseMoveThresholdPx = 75;
+    public const int UserMouseStepThresholdPx = 28;
+    public const double UserMouseSustainSec = 5.0;
+    public const double UserMouseGapResetSec = 1.8;
+
+    public static bool ShouldDetectUserInput(int dx, int dy, bool buttonOrKeyDown)
+    {
+        if (buttonOrKeyDown) return true;
+        long distSq = (long)dx * dx + (long)dy * dy;
+        return distSq >= (long)UserMouseMoveThresholdPx * UserMouseMoveThresholdPx;
+    }
+
+    public static bool CheckSustainedMouseStreak(double activeSec, double gapSec)
+    {
+        return gapSec <= UserMouseGapResetSec && activeSec >= UserMouseSustainSec;
+    }
+
+    private static bool IsPhysicalUserMouseButtonDown()
+    {
+        if (!MoveHeld && (GetAsyncKeyState(0x01) & 0x8000) != 0) return true;
+        if (!IceHeld && (GetAsyncKeyState(0x02) & 0x8000) != 0) return true;
+        if ((GetAsyncKeyState(0x04) & 0x8000) != 0) return true;
+        if ((GetAsyncKeyState(0x05) & 0x8000) != 0 || (GetAsyncKeyState(0x06) & 0x8000) != 0) return true;
+        return false;
+    }
+
+    private static bool IsPhysicalUserKeyDown()
+    {
+        for (int vk = 0x08; vk <= 0xFE; vk++)
+        {
+            if (vk == VK_ESCAPE || vk == 0x79 || vk == 0xFF) continue;
+            if ((vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5)) && ChannelHeld) continue;
+            if (ChannelHeld && vk == channelVk) continue;
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+        }
+        return false;
+    }
+
+    public static int UserKeySeq
+    {
+        get { PollUserInput(); lock (inputLock) return userKeySeqValue; }
+    }
+
+    public static int UserMouseSustainedSeq
+    {
+        get { PollUserInput(); lock (inputLock) return userMouseSustainedSeqValue; }
+    }
+
+    public static int UserMouseTouchSeq
+    {
+        get { PollUserInput(); lock (inputLock) return userMouseTouchSeqValue; }
+    }
 
     public static int UserInputSeq
     {
-        get { PollUserInput(); lock (inputLock) return userInputSeqValue; }
+        get { PollUserInput(); lock (inputLock) return userKeySeqValue + userMouseSustainedSeqValue; }
     }
 
     public static long LastUserInputUnixMs
@@ -324,17 +397,25 @@ public static class AgComputerUseNative
     {
         uint tick = GetLastInputTick();
         POINT pt = new POINT();
-        bool gotPt = syncCursorFromOS && GetCursorPos(out pt);
+        bool gotPt = GetCursorPos(out pt);
+        long nowTs = Stopwatch.GetTimestamp();
         lock (inputLock)
         {
-            if (tick != 0) lastKnownInputTick = tick;
-            if (syncCursorFromOS && gotPt)
+            if (!syncCursorFromOS && tick != 0) lastKnownInputTick = tick;
+            if (gotPt && (syncCursorFromOS || !hasRefCursor))
             {
-                hasBotCursor = true;
-                botCursorX = pt.X;
-                botCursorY = pt.Y;
+                hasRefCursor = true;
+                refCursorX = pt.X;
+                refCursorY = pt.Y;
             }
-            botInputMuteUntilTick = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 75L / 1000L);
+            if (syncCursorFromOS)
+            {
+                botCursorMuteUntilTick = nowTs + (Stopwatch.Frequency * 15L / 1000L);
+            }
+            else
+            {
+                botInputMuteUntilTick = nowTs + (Stopwatch.Frequency * 35L / 1000L);
+            }
             if (botInputDepth > 0) botInputDepth--;
         }
     }
@@ -349,20 +430,36 @@ public static class AgComputerUseNative
     public static void ResetUserInputTracking()
     {
         uint tick = GetLastInputTick();
+        POINT pt = new POINT();
+        bool gotPt = GetCursorPos(out pt);
+        long nowTs = Stopwatch.GetTimestamp();
         lock (inputLock)
         {
             if (tick != 0) lastKnownInputTick = tick;
-            hasBotCursor = false;
-            botInputMuteUntilTick = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 120L / 1000L);
+            if (gotPt)
+            {
+                hasRefCursor = true;
+                refCursorX = pt.X;
+                refCursorY = pt.Y;
+            }
+            else
+            {
+                hasRefCursor = false;
+            }
+            mouseStreakActive = false;
+            mouseStreakStartTs = 0;
+            mouseLastActiveTs = 0;
+            botInputMuteUntilTick = nowTs + (Stopwatch.Frequency * 150L / 1000L);
+            botCursorMuteUntilTick = botInputMuteUntilTick;
         }
     }
 
     public static void PollUserInput()
     {
         if (EmergencyStopped) return;
-        bool detected = false;
+        bool triggeredPause = false;
         uint curTick = GetLastInputTick();
-        POINT pt;
+        POINT pt = new POINT();
         bool gotPt = GetCursorPos(out pt);
         bool f10Down = (GetAsyncKeyState(0x79) & 0x8000) != 0;
         long nowTs = Stopwatch.GetTimestamp();
@@ -373,48 +470,109 @@ public static class AgComputerUseNative
             {
                 f10IgnoreUntilTick = nowTs + (Stopwatch.Frequency * 350L / 1000L);
                 if (curTick != 0) lastKnownInputTick = curTick;
-                return;
-            }
-            if (botInputDepth > 0 || nowTs < botInputMuteUntilTick || nowTs < f10IgnoreUntilTick)
-            {
-                if (curTick != 0) lastKnownInputTick = curTick;
-                if (gotPt && botInputDepth > 0)
+                if (gotPt)
                 {
-                    botCursorX = pt.X;
-                    botCursorY = pt.Y;
+                    hasRefCursor = true;
+                    refCursorX = pt.X;
+                    refCursorY = pt.Y;
                 }
                 return;
             }
+            if (botInputDepth > 0 || nowTs < f10IgnoreUntilTick)
+            {
+                if (curTick != 0) lastKnownInputTick = curTick;
+                if (gotPt && (botInputDepth > 0 || !hasRefCursor))
+                {
+                    hasRefCursor = true;
+                    refCursorX = pt.X;
+                    refCursorY = pt.Y;
+                }
+                return;
+            }
+
+            bool tickMuted = nowTs < botInputMuteUntilTick;
+            bool cursorMuted = nowTs < botCursorMuteUntilTick;
+            bool tickChanged = false;
             if (curTick != 0)
             {
-                if (lastKnownInputTick == 0)
+                if (lastKnownInputTick == 0 || tickMuted)
                 {
                     lastKnownInputTick = curTick;
                 }
                 else if (curTick != lastKnownInputTick)
                 {
                     lastKnownInputTick = curTick;
-                    detected = true;
+                    tickChanged = true;
                 }
             }
-            if (gotPt && hasBotCursor)
+            if (gotPt && !hasRefCursor)
             {
-                int dx = pt.X - botCursorX;
-                int dy = pt.Y - botCursorY;
-                if (dx * dx + dy * dy >= 22 * 22)
-                {
-                    detected = true;
-                }
+                hasRefCursor = true;
+                refCursorX = pt.X;
+                refCursorY = pt.Y;
             }
-            if (detected)
+
+            int dx = (gotPt && hasRefCursor) ? (pt.X - refCursorX) : 0;
+            int dy = (gotPt && hasRefCursor) ? (pt.Y - refCursorY) : 0;
+            long distSq = (long)dx * dx + (long)dy * dy;
+            bool keyDown = (!tickMuted) && IsPhysicalUserKeyDown();
+            if (keyDown)
             {
-                hasBotCursor = false;
-                userInputSeqValue++;
+                userKeySeqValue++;
                 lastUserInputUnixMsValue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                triggeredPause = true;
+                if (gotPt)
+                {
+                    refCursorX = pt.X;
+                    refCursorY = pt.Y;
+                }
+            }
+
+            bool mouseClick = (!tickMuted) && IsPhysicalUserMouseButtonDown();
+            bool cursorMovedBig = (!cursorMuted) && (distSq >= (long)UserMouseMoveThresholdPx * UserMouseMoveThresholdPx);
+            bool cursorMovedStep = (!cursorMuted) && (distSq >= (long)UserMouseStepThresholdPx * UserMouseStepThresholdPx);
+            bool mouseTickStep = tickChanged && !keyDown && (!cursorMuted) && (distSq >= 12L * 12L);
+            bool mouseActiveNow = mouseClick || cursorMovedBig || cursorMovedStep || mouseTickStep;
+
+            if (mouseClick || cursorMovedBig)
+            {
+                userMouseTouchSeqValue++;
+            }
+
+            if (mouseActiveNow)
+            {
+                if (gotPt)
+                {
+                    refCursorX = pt.X;
+                    refCursorY = pt.Y;
+                }
+                if (!mouseStreakActive)
+                {
+                    mouseStreakActive = true;
+                    mouseStreakStartTs = nowTs;
+                }
+                mouseLastActiveTs = nowTs;
+                double activeSec = (double)(nowTs - mouseStreakStartTs) / Stopwatch.Frequency;
+                if (activeSec >= UserMouseSustainSec)
+                {
+                    userMouseSustainedSeqValue++;
+                    lastUserInputUnixMsValue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    mouseStreakStartTs = nowTs;
+                    triggeredPause = true;
+                }
+            }
+            else if (mouseStreakActive)
+            {
+                double gapSec = (double)(nowTs - mouseLastActiveTs) / Stopwatch.Frequency;
+                if (gapSec > UserMouseGapResetSec)
+                {
+                    mouseStreakActive = false;
+                    mouseStreakStartTs = 0;
+                }
             }
         }
 
-        if (detected)
+        if (triggeredPause)
         {
             ReleaseMove();
             ReleaseIce();
@@ -1737,7 +1895,13 @@ function Handle-Action([string]$action, $p) {
     }
     'reset_user_input' {
       [AgComputerUseNative]::ResetUserInputTracking()
-      return @{ ok = $true; userInputSeq = [AgComputerUseNative]::UserInputSeq }
+      return @{
+        ok = $true
+        userInputSeq = [AgComputerUseNative]::UserInputSeq
+        userKeySeq = [AgComputerUseNative]::UserKeySeq
+        userMouseSustainedSeq = [AgComputerUseNative]::UserMouseSustainedSeq
+        userMouseTouchSeq = [AgComputerUseNative]::UserMouseTouchSeq
+      }
     }
     'status' {
       $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
@@ -1760,6 +1924,9 @@ function Handle-Action([string]$action, $p) {
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
         userInputSeq     = [int][AgComputerUseNative]::UserInputSeq
+        userKeySeq       = [int][AgComputerUseNative]::UserKeySeq
+        userMouseSustainedSeq = [int][AgComputerUseNative]::UserMouseSustainedSeq
+        userMouseTouchSeq = [int][AgComputerUseNative]::UserMouseTouchSeq
         lastUserInputMs  = [long][AgComputerUseNative]::LastUserInputUnixMs
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }

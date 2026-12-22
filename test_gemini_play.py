@@ -1854,6 +1854,56 @@ def test_user_input_pause_3min_reset_auto_resume_and_immediate_resume_button(tmp
     assert any(s.get("userPauseRemainingSec") == 180 and s.get("userPauseReason") == "user_input" for s in written_streams)
     assert written_streams[-1].get("userPauseRemainingSec") == 0
 
+    # Verify reflex_tools_state.json actually restores auto_move=True, auto_attack=True on resume_now
+    # AND residual userInputSeq within 1.5s grace does NOT re-trigger pause!
+    monkeypatch.setattr(c.bot, "write_json_safe", lambda path, payload: (path.write_text(json.dumps(payload), encoding="utf8") or True) if path == c.bot.TOOLS_STATE_FILE else True)
+    tools_path = tmp_path / "tools_state.json"
+    monkeypatch.setattr(c.bot, "TOOLS_STATE_FILE", tools_path)
+    stream_path = tmp_path / "stream_status.json"
+    monkeypatch.setattr(c.bot, "STREAM_STATUS_FILE", stream_path)
+    # seq=1 enters pause -> seq=2 right at resume_now within 1.5s grace MUST be ignored -> tools stay True
+    seq_iter2 = iter([0, 1, 2])
+    monkeypatch.setattr(c.bot, "call_worker", lambda action, params=None, timeout=1.0: (
+        {"ok": True, "userInputSeq": next(seq_iter2, 2)} if action == "status"
+        else {"ok": True, "userInputSeq": 1} if action == "reset_user_input" else {"ok": True}
+    ))
+    sess2 = c.Session(queue.Queue(), resuming=True)
+    sess2.flags = [tmp_path / "stop2"]
+    sess2.worker = Mock(poll=lambda: None)
+    sess2.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
+    sess2.live.connected = True
+    monkeypatch.setattr(c.time, "monotonic", Mock(side_effect=[0.0, 10.0, 10.2, 10.5]))
+    step2 = {"i": 0}
+    orig_seq = Mock(side_effect=[False, False, False, True])
+    def wait_step2(dt):
+        step2["i"] += 1
+        if step2["i"] == 3:
+            sess2.request_immediate_resume()
+        return orig_seq(dt)
+    sess2.stop_event.wait = wait_step2
+    assert sess2.cycle(7, 3) is False
+    monkeypatch.setattr(c.time, "monotonic", real_monotonic)
+    restored_tools = json.loads(tools_path.read_text(encoding="utf8"))
+    assert restored_tools["auto_move"] is True and restored_tools["auto_attack"] is True
+
+    # 2b) Micro mouse jitter (<75px) & brief <5s mouse moves must NOT pause; >=5.0s sustained mouse triggers 3-min pause
+    from pathlib import Path
+    ps_script = (Path(__file__).resolve().parent / "play_runtime" / "game_worker.ps1").read_text(encoding="utf8")
+    assert "UserMouseMoveThresholdPx = 75" in ps_script
+    assert "UserMouseSustainSec = 5.0" in ps_script
+    assert "ShouldDetectUserInput" in ps_script and "CheckSustainedMouseStreak" in ps_script
+
+    # Touching/moving mouse briefly (<5s: mouse_touch_seq advances while mouse_sustained_seq stays 0) does NOT enter pause
+    brief_tracker = c.UserPauseTracker(duration=180.0)
+    assert brief_tracker.update(10.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=0, mouse_touch_seq=1)["remainingSec"] == 0.0
+    assert brief_tracker.update(12.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=0, mouse_touch_seq=2)["remainingSec"] == 0.0
+    # Once sustained mouse usage >= 5.0s completes (mouse_sustained_seq advances), 3-min pause activates,
+    # and subsequent touch during active pause resets the 180s timer.
+    st_sus = brief_tracker.update(20.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=1, mouse_touch_seq=2)
+    assert st_sus["remainingSec"] == 180.0 and st_sus["reason"] == "user_input"
+    st_rst = brief_tracker.update(70.0, foreground=True, idle_sec=0.0, worker_seq=0, mouse_sustained_seq=1, mouse_touch_seq=3)
+    assert st_rst["remainingSec"] == 180.0 and st_rst["newUserInput"]
+
     # 3) UI button '▶ 즉시 재개 (남은 M분 SS초)' shows only during user pause and triggers resume_now + focus
     QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     ui_dir = tmp_path / "ui"
