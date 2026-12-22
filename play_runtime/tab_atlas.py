@@ -558,7 +558,7 @@ class TabAtlas:
         patch[trail_core&(~near_mapped_wall)]=0
         cv2.max(self.baked_walls[y0:y1,x0:x1],patch,self.baked_walls[y0:y1,x0:x1])
 
-    def record_obstruction(self,origin,delta,now):
+    def record_obstruction(self,origin,delta,now,*,bake=True):
         x,y=origin
         dx,dy=delta
         length=math.hypot(dx,dy)
@@ -571,12 +571,13 @@ class TabAtlas:
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
 
         if confirmed:
-            cv2.circle(self.bridge_corridors,hit,52,0,-1)
-            cv2.circle(self.bridge_corridors,(round(x),round(y)),36,0,-1)
-            if not _narrow_throat_at(self.walls,hit,(ux,uy),20) or prior_hits>=2:
-                self.paint_blocked_wall(hit,(ux,uy))
+            if bake:
+                cv2.circle(self.bridge_corridors,hit,52,0,-1)
+                cv2.circle(self.bridge_corridors,(round(x),round(y)),36,0,-1)
+                if not _narrow_throat_at(self.walls,hit,(ux,uy),20) or prior_hits>=2:
+                    self.paint_blocked_wall(hit,(ux,uy))
             self.replan()
-            if self.goal and math.isfinite(self.best):
+            if bake and self.goal and math.isfinite(self.best):
                 self.failed_crossings=[(pt,stamp) for pt,stamp in self.failed_crossings
                                        if stamp>self.progress]
                 self.failed_crossings.append(((x,y),now))

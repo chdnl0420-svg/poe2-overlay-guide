@@ -53,14 +53,20 @@ STREAM_STATUS_FILE = BASE_DIR / "continuous_stream_status.json"
 DEFAULT_TUNING: Dict[str, float] = {
     "hp_flask_threshold": 0.60,
     "mp_flask_threshold": 0.35,
-    "w_escape_dist_ratio": 0.17,
-    "w_cooldown": 2.2,
+    "w_escape_dist_ratio": 0.115,
+    "w_cooldown": 3.2,
     "orbit_step_deg": 52.0,
     "dodge_hp_drop": 0.15,
-    "move_interval_min": 0.14,
-    "move_interval_max": 0.24,
+    "move_interval_min": 0.10,
+    "move_interval_max": 0.20,
     "combat_move_scale": 0.48,
 }
+
+MAX_MELEE_ESCAPE_DIST_RATIO = 0.13
+MIN_MOVE_START_GAP_MIN = 0.22
+MIN_MOVE_START_GAP_MAX = 0.40
+POST_MOVE_RELEASE_CLICK_DELAY_MIN = 0.05
+POST_MOVE_RELEASE_CLICK_DELAY_MAX = 0.15
 
 DIR_NAME_TO_VEC: Dict[str, Tuple[float, float]] = {
     "N": (0.0, -0.90),
@@ -339,6 +345,21 @@ def human_delay(min_s: float, max_s: float, mean_ratio: float = 0.45) -> float:
     if random.random() < 0.10:
         val += random.uniform(span * 0.12, span * 0.28)
     return max(min_s, min(max_s, val))
+
+
+def click_distance_extra_delay(
+    prev_pt: Optional[Tuple[float, float]],
+    cur_pt: Optional[Tuple[float, float]],
+    ref_span: float = 960.0,
+) -> float:
+    """이전 클릭/조향 좌표와 현재 목표 좌표 사이 거리가 멀수록 약간 더 긴 인간형 추가 딜레이(0.00 ~ ~0.085s)를 반환."""
+    if prev_pt is None or cur_pt is None or ref_span <= 1.0:
+        return 0.0
+    d_norm = min(1.35, math.dist(prev_pt, cur_pt) / float(ref_span))
+    if d_norm <= 0.04:
+        return 0.0
+    base = 0.058 * (d_norm ** 0.85)
+    return round(base * random.uniform(0.84, 1.18), 4)
 
 
 def detect_danger_telegraph_bgr(img_bgr: np.ndarray) -> bool:
@@ -1036,10 +1057,18 @@ def smooth_move_cursor(
     settle_fn: Any = time.sleep,
     native: bool = False,
     combat: bool = False,
+    duration_override: Optional[int] = None,
 ) -> Tuple[int, int] | Dict[str, Any]:
     global _LAST_CURSOR_XY
     if native:
-        duration = random.randint(22, 38) if combat else random.randint(48, 78)
+        ref_xy = start_xy if start_xy is not None else _LAST_CURSOR_XY
+        cursor_dist = math.hypot(int(tx) - ref_xy[0], int(ty) - ref_xy[1]) if ref_xy is not None else 180.0
+        dist_bonus_ms = min(38, int(max(0.0, cursor_dist - 80.0) / 30.0))
+        if duration_override is not None:
+            duration = min(125, int(duration_override) + int(dist_bonus_ms * 0.75))
+        else:
+            base_dur = random.randint(22, 36) if combat else random.randint(44, 68)
+            duration = min(125, base_dur + dist_bonus_ms)
         result = worker_fn("mouse_curve", {"x":int(tx),"y":int(ty),"duration":duration})
         if not result.get("ok") or result.get("emergencyStopped"):
             _LAST_CURSOR_XY = None
@@ -2558,8 +2587,8 @@ def diagnose_and_tune_on_death(
         cause = "고유 몬스터 교전 중 사망 추정 · 공통 설정 유지"
     elif recent_melee >= 2:
         cause = "근접 몬스터 접근/포위"
-        tuning["w_escape_dist_ratio"] = min(0.26, round(tuning["w_escape_dist_ratio"] + 0.03, 3))
-        tuning["w_cooldown"] = max(1.4, round(tuning["w_cooldown"] - 0.25, 2))
+        tuning["w_escape_dist_ratio"] = min(MAX_MELEE_ESCAPE_DIST_RATIO, round(tuning["w_escape_dist_ratio"] + 0.015, 3))
+        tuning["w_cooldown"] = max(2.6, round(tuning["w_cooldown"] - 0.25, 2))
         changes.append(f"탈출 스킬 거리 {tuning['w_escape_dist_ratio']}로 확대, 쿨 {tuning['w_cooldown']}s로 단축")
     elif recent_stuck >= 2 and history[0]["hp"] > history[-1]["hp"] + 0.1:
         cause = "벽/지형 끼임 중 피격"
@@ -2818,6 +2847,9 @@ def pack_retreat(analysis, group, skills, now):
     if not key or not group:
         return None
     h,w=analysis.hsv.shape[:2]
+    center=(w*.5,h*.47)
+    if min((math.dist(center,p) for p in group),default=math.inf)>h*0.18:
+        return None
     best,score=None,.08
     for target in analysis.boxes:
         if target["kind"]!="hp_bar" or (target["aimX"],target["aimY"]) not in group:
@@ -2864,7 +2896,8 @@ def can_trigger_escape(
 ) -> bool:
     if str(target_kind) != "hp_bar":
         return False
-    return float(dist_ratio) < float(w_escape_dist_ratio) and (float(now) - float(last_w_ts)) >= float(w_cooldown)
+    effective_limit = min(float(w_escape_dist_ratio), MAX_MELEE_ESCAPE_DIST_RATIO)
+    return float(dist_ratio) < effective_limit and (float(now) - float(last_w_ts)) >= float(w_cooldown)
 
 
 class MonsterTracker:
@@ -4390,7 +4423,7 @@ def _fire_channel_skill(
     return {"ok": True, "channelReleased": True, "lastSnipe": snipe_meta}
 
 
-def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None, snipe_tracker=None):
+def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analysis, skills=None, skill_key=None,volley=None, snipe_tracker=None, *, fast_verified_move: bool = False, move_hold: bool = False, move_already_held: bool = False):
     x, y = aim
     sx, sy = img_to_screen_xy(x, y, shot)
     attack = action == "rmb" or valid_key(action)
@@ -4410,6 +4443,38 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
             tools = load_tools_state()
             if not tools[tool] or not check_all_modules_ready(tools)[0]:
                 return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+            return call_worker(event, params)
+        if fast_verified_move and action == "move" and not attack and analysis.danger is None and not analysis.navigation.get("questExit"):
+            tools = load_tools_state()
+            if not tools[tool] or not check_all_modules_ready(tools)[0]:
+                return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
+            if _is_in_hud_mask(x / img.shape[1], y / img.shape[0]):
+                return {"ok": False, "error": "FORBIDDEN_POINT"}
+            zones_cur = getattr(analysis, "zones", None)
+            if zones_cur is not None and zones_cur.forbidden[y, x]:
+                return {"ok": False, "error": "FORBIDDEN_POINT"}
+            is_left_move_event = event in ("move_start", "move_keep") or (event == "click" and params.get("button", "left") == "left")
+            if is_left_move_event and ground_label_at(img, aim):
+                return {"ok": False, "error": "FORBIDDEN_POINT"}
+            stream = read_json_safe(STREAM_STATUS_FILE) or {}
+            if not tools[tool] or STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
+                return {"ok": False, "error": "INPUT_CANCELLED"}
+            if is_town_or_ui_safe_pause(stream) or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
+                return {"ok": False, "pause": "PAUSED_FOR_SUPERVISOR"}
+            payload = read_json_safe(DEBUG_BOXES_FILE) or {}
+            if payload.get("ts") != ts or time.time() - ts > 1.5:
+                return {"ok": False, "error": "STALE_FRAME"}
+            if event in ("move_start", "move_keep"):
+                resp = call_worker(event, {"x": int(params.get("x", sx)), "y": int(params.get("y", sy))})
+                if resp.get("ok"):
+                    return dict(resp, moveHoldAction=event)
+                if event == "move_keep":
+                    # NEVER send click / LEFTDOWN during move_keep!
+                    return {"ok": False, "error": resp.get("error") or "MOVE_HOLD_LOST", "moveHeld": False}
+                err_str = str(resp.get("error") or "").lower()
+                if "unknown action" in err_str:
+                    return call_worker("click", {"x": int(params.get("x", sx)), "y": int(params.get("y", sy)), "button": "left", "holdMs": random.randint(45, 75)})
+                return resp
             return call_worker(event, params)
         secondary = bool(skill_key and skill_key.startswith("Ctrl+"))
         tools = load_tools_state()
@@ -4572,6 +4637,14 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         return guarded_worker("press_key", {"keys":skills.dodge_key,"dodge":True})
     combat_move = action in ("strafe", "evade_step")
     fast_move = combat_move or action == "move"
+    if move_hold and fast_verified_move and action == "move":
+        steer_dur = random.randint(30, 50)
+        moved = smooth_move_cursor(guarded_worker, sx, sy, settle_fn=settle, native=native, combat=True, duration_override=steer_dur)
+        if isinstance(moved, dict):
+            return moved
+        fx, fy = moved
+        hold_event = "move_keep" if move_already_held else "move_start"
+        return guarded_worker(hold_event, {"x": fx, "y": fy})
     hold = random.randint(12, 26) if combat_move else random.randint(45, 75)
     return smooth_click(guarded_worker, sx, sy, button="left", hold_ms=hold, settle_fn=settle, native=native, combat=fast_move)
 
@@ -4800,8 +4873,20 @@ class ReflexVision:
         bypassed = False
         if route and (nav.get("destinationActive") or not nav.get("frontierImg") or nav.get("revisiting")):
             cx,cy=nav["originImg"]
+            ri_head=nav.get("renderInfo") or {}
+            w_roi_head=ri_head.get("wallMaskRoi")
+            r_off_head=ri_head.get("roiRect",(0,0))[:2]
             x,y=route[min(4,len(route)-1)]
-            route_dir = _nearest_explore_dir_idx(x-cx, y-cy)
+            for idx_lk in range(1, min(11, len(route))):
+                lx, ly = route[idx_lk]
+                if w_roi_head is not None and not _clear_segment((cx, cy), (lx, ly), w_roi_head, r_off_head):
+                    if idx_lk == 1:
+                        x, y = lx, ly
+                    break
+                x, y = lx, ly
+            look_dx, look_dy = x - cx, y - cy
+            look_len = math.hypot(look_dx, look_dy)
+            route_dir = _nearest_explore_dir_idx(look_dx, look_dy)
             if self.stuck_count >= 4 and nav.get("revisiting") and self.blocked_until.get(route_dir, 0) > now:
                 bypassed = True
                 nav.pop("atlasGuidance", None)
@@ -4891,7 +4976,10 @@ class ReflexVision:
                     nav["routeBlocked"]=True
                     return None
                 step=self.detour(analysis,now,heading=route_dir)
-                if step and (step[0]-cx)*(x-cx)+(step[1]-cy)*(y-cy)>0:
+                step_dx = (step[0]-cx) if step else 0
+                step_dy = (step[1]-cy) if step else 0
+                step_len = math.hypot(step_dx, step_dy) if step else 0.0
+                if step and step_len > 1e-6 and look_len > 1e-6 and (step_dx*look_dx + step_dy*look_dy) >= 0.55 * step_len * look_len:
                     ri_nav=nav.get("renderInfo") or {}
                     w_roi=ri_nav.get("wallMaskRoi")
                     r_off=ri_nav.get("roiRect",(0,0))[:2]
@@ -4923,7 +5011,7 @@ class ReflexVision:
                         nav["routeBlocked"]=True
                         if now>=self.next_block and not analysis.hazards and not analysis.boxes:
                             if self.atlas.position is not None:
-                                self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now)
+                                self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now,bake=False)
                             self.atlas.replan()
                             self.atlas_next=0.
                             self.record_block(now,None)
@@ -5206,16 +5294,22 @@ class ReflexVision:
                 nav["saveAtlas"]=True
             x,y=atlas.position
             nav["atlasPosition"]=(x,y)
-            nav["destinationActive"]=bool(atlas.goal and atlas.frames>=3)
+            nav["destinationActive"]=bool(atlas.goal and atlas.aligned and atlas.frames>=2)
             nav["temporaryBarrier"]=atlas.temporary_barrier
             nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
-            if atlas.path and atlas.frames>=3:
+            if atlas.path and atlas.frames>=2:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
                 if nav.get("destinationActive"):
                     nav["pathImg"]=nav["atlasPath"]
                     nav["goalImg"]=nav["atlasPath"][-1]
                 nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
+            elif nav.get("destinationActive") and atlas.goal is not None:
+                rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
+                gx_proj = max(rx0, min(rx1 - 1, int(round(atlas.goal[0] - x + ox + x0))))
+                gy_proj = max(ry0, min(ry1 - 1, int(round(atlas.goal[1] - y + oy + y0))))
+                nav["goalImg"] = (gx_proj, gy_proj)
+                nav["pathImg"] = [nav["originImg"], nav["goalImg"]]
             if atlas.aligned and info.get("wallMaskRoi") is not None:
                 local_walls = info["wallMaskRoi"]
                 h_roi, w_roi = local_walls.shape[:2]
@@ -5827,6 +5921,11 @@ def main(*, manual_navigation=False) -> None:
     motion_shots = 0
     motion_cooldown = 0.0
     next_move = last_nav = last_dodge = last_escape = loot_wait = loot_grace_until = danger_until = 0.0
+    move_held = False
+    next_move_start_allowed = 0.0
+    last_move_release_ts = 0.0
+    post_release_ready_ts = 0.0
+    last_click_img_pt: Optional[Tuple[int, int]] = None
     loot_grace_checked = False
     shots_since_orbit = 0
     just_strafed = False
@@ -5840,20 +5939,50 @@ def main(*, manual_navigation=False) -> None:
     volley=IceVolley()
     write_json_safe(STATUS_FILE, stats)
 
+    def release_move_hold(reason_tag: str = "", wait_before_click: bool = False, next_pt: Optional[Tuple[int, int]] = None, span_w: float = 960.0) -> None:
+        nonlocal move_held, next_move_start_allowed, last_move_release_ts, post_release_ready_ts
+        if move_held or stats.get("moveHeld"):
+            try:
+                call_worker("move_release", {})
+            except Exception:
+                pass
+            move_held = False
+            stats["moveHeld"] = False
+            last_move_release_ts = time.time()
+            base_rel_gap = human_delay(POST_MOVE_RELEASE_CLICK_DELAY_MIN, POST_MOVE_RELEASE_CLICK_DELAY_MAX)
+            dist_add = 0.5 * click_distance_extra_delay(last_click_img_pt, next_pt, ref_span=span_w) if next_pt is not None else 0.0
+            rel_gap = max(POST_MOVE_RELEASE_CLICK_DELAY_MIN, min(0.16, base_rel_gap + dist_add))
+            post_release_ready_ts = max(post_release_ready_ts, last_move_release_ts + rel_gap)
+            next_move_start_allowed = max(
+                next_move_start_allowed,
+                post_release_ready_ts,
+                last_move_release_ts + human_delay(MIN_MOVE_START_GAP_MIN, MIN_MOVE_START_GAP_MAX) + dist_add,
+            )
+        elif next_pt is not None and last_move_release_ts > 0 and (time.time() - last_move_release_ts) < 0.25:
+            dist_add = 0.5 * click_distance_extra_delay(last_click_img_pt, next_pt, ref_span=span_w)
+            if dist_add > 0:
+                post_release_ready_ts = min(last_move_release_ts + 0.16, post_release_ready_ts + dist_add)
+        if wait_before_click:
+            rem = post_release_ready_ts - time.time()
+            if rem > 0:
+                time.sleep(rem)
+
     def pause(mode, reason, game_frame=None):
         nonlocal motion_shots, motion_cooldown, next_move, just_strafed, shots_since_orbit
-        nonlocal evaded_pattern, pending_bar, danger_until, loot_wait, loot_grace_until, loot_grace_checked
+        nonlocal evaded_pattern, pending_bar, danger_until, loot_wait, loot_grace_until, loot_grace_checked, last_click_img_pt
         danger_until=0.
         loot_wait = loot_grace_until = 0.0
         loot_grace_checked = False
+        last_click_img_pt = None
         pending_bar = None
         motion.reset()
         stats.pop("bossRequest",None)
         volley.release(mode)
+        release_move_hold(mode)
         if stats.get("channelHeld"):
             call_worker("channel_release", {})
             stats["channelHeld"] = False
-        stats.update(iceHeld=False,iceLocked=False)
+        stats.update(iceHeld=False,iceLocked=False,moveHeld=False)
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
         stats.pop("questAudit",None)
@@ -5902,6 +6031,25 @@ def main(*, manual_navigation=False) -> None:
             cfg = load_tools_state()
             if volley.active and (not status.get("iceHeld") or not cfg["auto_attack"]):
                 volley.release("expired_or_disabled")
+            if "moveHeld" in status:
+                worker_move_held = bool(status.get("moveHeld"))
+                if move_held and not worker_move_held:
+                    move_held = False
+                    last_move_release_ts = time.time()
+                    post_release_ready_ts = max(
+                        post_release_ready_ts,
+                        last_move_release_ts + human_delay(POST_MOVE_RELEASE_CLICK_DELAY_MIN, POST_MOVE_RELEASE_CLICK_DELAY_MAX),
+                    )
+                    next_move_start_allowed = max(
+                        next_move_start_allowed,
+                        post_release_ready_ts,
+                        last_move_release_ts + human_delay(MIN_MOVE_START_GAP_MIN, MIN_MOVE_START_GAP_MAX),
+                    )
+                elif not cfg["auto_move"] and worker_move_held:
+                    release_move_hold("auto_move_disabled")
+                else:
+                    move_held = worker_move_held
+                stats["moveHeld"] = move_held
             stats["tools"] = cfg
             ready, why = check_all_modules_ready(cfg)
             if not ready:
@@ -5925,7 +6073,7 @@ def main(*, manual_navigation=False) -> None:
             if reason:
                 if reason == "LOADING_SAFE_PAUSE" and img is not None:
                     hp, mp = estimate_hp_mp_ratio_bgr(img)
-                    dead_streak = dead_streak + 1 if hp <= 0.02 and mp > 0.10 else 0
+                    dead_streak = dead_streak + 1 if hp <= 0.02 else 0
                     if dead_streak >= 3:
                         h, w = img.shape[:2]
                         banner = img[int(h*0.61):int(h*0.69), int(w*0.4375):int(w*0.5625)]
@@ -5972,6 +6120,8 @@ def main(*, manual_navigation=False) -> None:
                 vision.atlas_pages.clear()
             if goal.get("zoneChanged") or stats.get("currentZone") != zone:
                 volley.release("zone_changed")
+                release_move_hold("zone_changed")
+                last_click_img_pt = None
                 policy.samples.clear()
                 vision.reset()
                 audit.interrupt()
@@ -6068,6 +6218,8 @@ def main(*, manual_navigation=False) -> None:
                             loot_grace_until = 0.0
                     if now < loot_grace_until:
                         move_due = False
+                if not move_due and (now < loot_wait or now < loot_grace_until) and move_held:
+                    release_move_hold("loot_grace")
             skills.scan(img, now)
             skills.load_dodge(BASE_DIR/"dodge_profile.json",now)
             dodge_ready=skills.dodge_ready(now,last_dodge)
@@ -6116,17 +6268,21 @@ def main(*, manual_navigation=False) -> None:
                     else:
                         candidate = vision.explore_point(perception, now)
                     if candidate != nav["moveImg"]:
+                        keep_dest = bool(nav.get("frontierImg") or nav.get("atlasGuidance") or nav.get("destinationActive"))
                         nav.update(
                             moveImg=candidate,
-                            pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []),
-                            goalImg=nav.get("goalImg") if (nav.get("frontierImg") or nav.get("atlasGuidance")) else None,
+                            pathImg=nav["pathImg"] if keep_dest and nav.get("pathImg") else ([nav["originImg"],candidate] if candidate else []),
+                            goalImg=nav.get("goalImg") if keep_dest else None,
                         )
             if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"], allow_exit_hud=bool(nav.get("questExit"))):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
                     alternative = vision.detour(perception, now)
                     if alternative:
-                        nav.update(moveImg=alternative, pathImg=[nav["originImg"], alternative])
+                        nav.update(
+                            moveImg=alternative,
+                            pathImg=nav["pathImg"] if nav.get("destinationActive") and nav.get("pathImg") else [nav["originImg"], alternative],
+                        )
                         stats["detourReady"] = True
             danger = perception.danger
             policy.observe(zone,boss_bar,danger.kind if danger else None,hp,now)
@@ -6194,17 +6350,28 @@ def main(*, manual_navigation=False) -> None:
                 vision.stuck_count = 0
                 if box["kind"] == "hp_bar":
                     motion_shots = 0
-                dist = math.dist(aim, (w*0.5, h*0.47)) / w
+                center_pt = (w*0.5, h*0.47)
+                dist = math.dist(aim, center_pt) / w
+                hp_enemy_dists = [
+                    math.dist((b["aimX"], b["aimY"]), center_pt) / w
+                    for b in boxes
+                    if b.get("kind") == "hp_bar" and not b.get("misses")
+                ]
+                nearest_enemy_ratio = min(hp_enemy_dists, default=1.0)
                 if cfg["auto_move"] and dodge_ready:
                     evade = compute_evade_target_xy(perception.hazards, w, h)
                     target = evade[:2] if evade else nav["moveImg"]
                     urgent = drop >= tuning["dodge_hp_drop"] or (not perception.patterns and detect_danger_telegraph_bgr(img))
                     if urgent and safe_move_point(perception, target):
                         action, point = "Space", target
-                retreat_dist = 0.115 if len(boxes) <= 1 and hp >= 0.80 else tuning["w_escape_dist_ratio"]
-                retreat = (cfg["auto_move"] and not action and can_trigger_escape(
-                    box["kind"], dist, retreat_dist, now, last_escape, tuning["w_cooldown"])
-                    and clear_retreat(perception, aim))
+                melee_cap = 0.095 if len(hp_enemy_dists) <= 1 and hp >= 0.75 else min(0.12, float(tuning["w_escape_dist_ratio"]))
+                retreat = (
+                    cfg["auto_move"]
+                    and not action
+                    and nearest_enemy_ratio <= melee_cap
+                    and can_trigger_escape(box["kind"], min(dist, nearest_enemy_ratio), melee_cap, now, last_escape, tuning["w_cooldown"])
+                    and clear_retreat(perception, aim)
+                )
                 recent=audit.last or {}
                 damaging=recent.get("hit") and recent.get("target")==box["trackId"] and now-recent["sent"]<2
                 limit=burst_limit(boxes,w,h,hp,mp,damaging)
@@ -6241,9 +6408,11 @@ def main(*, manual_navigation=False) -> None:
                         vision.record_block(now, None)
 
             sync_atlas_pending_state(vision, mode, boxes, danger, now, loot_grace_until)
+            if move_held and (mode != "MOVE" or boxes or danger is not None or manual_navigation or stream.get("live", {}).get("guard") or nav.get("questExit") or nav.get("goalKind") in ("label", "gold", "boss_chase")):
+                release_move_hold("state_change")
             if volley.active and (mode!="COMBAT" or action not in (None,"RMB","strafe")):
                 volley.release("skill_or_evade")
-            stats.update(iceHeld=volley.active,iceLocked=volley.locked)
+            stats.update(iceHeld=volley.active,iceLocked=volley.locked,moveHeld=move_held)
             screen_boxes = [img_box_to_screen_box(b, shot) for b in boxes]
             screen_aim = None
             vision.previous_aim = aim
@@ -6276,7 +6445,7 @@ def main(*, manual_navigation=False) -> None:
                 log_event("audit","replan",zone=zone,goal=goal_text,stuck=vision.stuck_count,
                           goalKind=nav["goalKind"], frontier=nav.get("frontierImg"),
                           atlasPath=bool(nav.get("atlasPath")))
-            nav_debug = build_nav_debug_payload(shot, nav, move_point) if mode == "MOVE" else None
+            nav_debug = build_nav_debug_payload(shot, nav, move_point) if (mode == "MOVE" or nav.get("destinationActive")) else None
             pattern_debug = _boss_pattern_payload(danger, shot, point, action)
             stats.update(mode=mode, detectedMonsters=len(boxes),
                          frozenTargets=sum(1 for b in boxes if b.get("frozen")),
@@ -6329,7 +6498,54 @@ def main(*, manual_navigation=False) -> None:
                 skill_key = skills.travel(now)
             skill = skills.slots.get(skill_key)
             role = skills.role(skill_key)
-            reply = send_frame_input(shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key,volley)
+            use_fast_move_hold = bool(
+                action == "move"
+                and not nav.get("questExit")
+                and nav.get("goalKind") not in ("label", "gold", "boss_chase")
+                and perception.danger is None
+                and not boxes
+                and (time.time() - publish_ts) <= 0.18
+            )
+            if use_fast_move_hold and not move_held and time.time() < next_move_start_allowed:
+                next_move = max(next_move, next_move_start_allowed)
+                time.sleep(0.015)
+                continue
+            if move_held and (action != "move" or not use_fast_move_hold):
+                release_move_hold("non_hold_input", wait_before_click=True, next_pt=point, span_w=float(w))
+            elif not move_held:
+                if point is not None and last_move_release_ts > 0 and (time.time() - last_move_release_ts) < 0.25:
+                    dist_add = 0.5 * click_distance_extra_delay(last_click_img_pt, point, ref_span=float(w))
+                    if dist_add > 0:
+                        post_release_ready_ts = min(last_move_release_ts + 0.16, post_release_ready_ts + dist_add)
+                rem_post_rel = post_release_ready_ts - time.time()
+                if rem_post_rel > 0:
+                    time.sleep(rem_post_rel)
+            reply = send_frame_input(
+                shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key, volley,
+                fast_verified_move=use_fast_move_hold,
+                move_hold=use_fast_move_hold,
+                move_already_held=(move_held and use_fast_move_hold),
+            )
+            if use_fast_move_hold:
+                if reply.get("ok") and "moveHeld" in reply:
+                    was_held = move_held
+                    move_held = bool(reply.get("moveHeld"))
+                    stats["moveHeld"] = move_held
+                    if move_held and not was_held:
+                        next_move_start_allowed = time.time() + human_delay(MIN_MOVE_START_GAP_MIN, MIN_MOVE_START_GAP_MAX)
+                elif not reply.get("ok") and move_held:
+                    move_held = False
+                    stats["moveHeld"] = False
+                    last_move_release_ts = time.time()
+                    post_release_ready_ts = max(
+                        post_release_ready_ts,
+                        last_move_release_ts + human_delay(POST_MOVE_RELEASE_CLICK_DELAY_MIN, POST_MOVE_RELEASE_CLICK_DELAY_MAX),
+                    )
+                    next_move_start_allowed = max(
+                        next_move_start_allowed,
+                        post_release_ready_ts,
+                        last_move_release_ts + human_delay(MIN_MOVE_START_GAP_MIN, MIN_MOVE_START_GAP_MAX),
+                    )
             if reply.get("lastSnipe"):
                 stats["lastSnipe"] = reply["lastSnipe"]
             if reply.get("correctedAim"):
@@ -6364,6 +6580,7 @@ def main(*, manual_navigation=False) -> None:
                       atlas=nav.get("atlasPosition"),atlasGuidance=bool(nav.get("atlasGuidance")),
                       revisiting=vision.atlas.revisiting,mapMode=stats["mapMode"],mapAssisted=vision.atlas.assisted,
                       destination=vision.atlas.goal,routeRemaining=len(vision.atlas.path)*4 if vision.atlas.path else None,
+                      moveHeld=move_held, moveHoldAction=reply.get("moveHoldAction"),
                       shift=round(vision.last_shift, 2), elapsedMs=round((time.time()-now)*1000))
             shut, error_streak, error = is_worker_shutdown_signal(reply, error_streak)
             if shut:
@@ -6414,21 +6631,20 @@ def main(*, manual_navigation=False) -> None:
             if action in ("move", "strafe", "Space", "evade_step"):
                 if danger:
                     evaded_pattern = danger
-                interval=human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                interval = human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
                 if action in ("strafe", "evade_step"):
-                    interval*=tuning.get("combat_move_scale", 0.48)
-                if action=="move" and nav["goalKind"] not in ("label","gold","boss_chase") and not danger and not boxes:
-                    next_move=max(sent+.04,now+interval)
-                else:
-                    next_move=sent+interval
+                    interval *= tuning.get("combat_move_scale", 0.48)
+                interval += click_distance_extra_delay(last_click_img_pt, point, ref_span=float(w))
+                next_move = sent + interval
                 if action in ("move", "evade_step"):
                     if action == "move":
                         vision.previous_move = img
                         vision.previous_move_ts = sent
                         vision.previous_move_atlas_pos = vision.atlas.position if vision.atlas.aligned else None
                         if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold","boss_chase"):
-                            cx,cy=nav["originImg"]
-                            vision.atlas.command((point[0]-cx,point[1]-cy),sent)
+                            if vision.atlas.pending is None:
+                                cx,cy=nav["originImg"]
+                                vision.atlas.command((point[0]-cx,point[1]-cy),sent)
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
                     if action == "move" and nav["goalKind"] not in ("label", "gold", "boss_chase"):
                         vision.remember_route(hsv, vision.direction, sent)
@@ -6463,6 +6679,8 @@ def main(*, manual_navigation=False) -> None:
                         motion_shots += 1
                     elif is_special_bar or _is_boss_grade_box(box):
                         motion_shots = 0
+            if point is not None:
+                last_click_img_pt = (int(point[0]), int(point[1]))
             stats["lastAction"] = f"{action} {point}"
             history.append({"t": now, "hp": hp, "action": action, "stuck": bool(vision.stuck_count), "surrounded": bool(group),
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})
@@ -6477,6 +6695,10 @@ def main(*, manual_navigation=False) -> None:
         raise
     finally:
         volley.release("shutdown")
+        try:
+            call_worker("move_release", {})
+        except Exception:
+            pass
         if stats.get("channelHeld"):
             try:
                 call_worker("channel_release", {})

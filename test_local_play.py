@@ -1490,12 +1490,12 @@ def test_continuous_fog_shrinking_atlas_inertia_seamless_arrival_and_fast_move(m
 
     monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
 
-    # 1) Tuning values updated for continuous non-stopping field movement
-    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.14
-    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.24
+    # 1) Tuning values updated for continuous non-stopping field movement (0.10..0.20 human random delay)
+    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.10
+    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.20
     tuning_disk = json.loads((Path(bot.__file__).parent / "reflex_tuning.json").read_text(encoding="utf-8"))
-    assert tuning_disk["move_interval_min"] == 0.14
-    assert tuning_disk["move_interval_max"] == 0.24
+    assert tuning_disk["move_interval_min"] == 0.10
+    assert tuning_disk["move_interval_max"] == 0.20
 
     # 2) TabAtlas heading inertia & fog density prefer pushing dense forward fog, and arrived re-plans in the same tick
     atlas = tab_atlas.TabAtlas()
@@ -2075,6 +2075,204 @@ def test_scroll_of_wisdom_never_picked_up_under_any_hint_and_cached_in_skipped(t
     assert computer.read_drop_text(reader_scroll, frame[40:58, 40:140]) == "scroll"
     reader_orb = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "진화의 오브"}])
     assert "currency" in computer.read_drop_text(reader_orb, frame[40:58, 40:140])
+
+
+def test_v1_1_167_move_hold_random_intervals_goal_pinning_melee_escape_and_zero_mp_death(tmp_path, monkeypatch):
+    import json
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import cv2
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import tab_atlas
+    from play_runtime.state import ASSETS
+
+    # 1) Worker script supports move_start / move_keep / move_release, 50..150ms post-release random delay, and strict PRESS -> KEEP (0 click) -> RELEASE invariant
+    worker_ps1 = (ASSETS / "game_worker.ps1").read_text(encoding="utf-8-sig")
+    assert "'move_start'" in worker_ps1 and "'move_keep'" in worker_ps1 and "'move_release'" in worker_ps1
+    assert "public static bool MoveSteer" in worker_ps1 and "WatchMove" in worker_ps1 and "ReleaseMove" in worker_ps1
+    assert "moveHeld" in worker_ps1
+    assert "moveRng.Next(50, 151)" in worker_ps1 and "EnsurePostReleaseDelay()" in worker_ps1
+    mouse_click_src = worker_ps1.split("public static void MouseClick(int x, int y, bool hasPos, string button, int clicks, int holdMs)", 1)[1].split("private static bool IsExtendedVirtualKey", 1)[0]
+    assert "if (MoveHeld)" in mouse_click_src and "ReleaseMove()" in mouse_click_src and "EnsurePostReleaseDelay()" in mouse_click_src
+
+    # 2) Human random delay tuning (move_interval_min=0.10, max=0.20) + post-release delay (0.05..0.15) + melee-only Escape_Shot tuning
+    assert bot.DEFAULT_TUNING["move_interval_min"] == 0.10
+    assert bot.DEFAULT_TUNING["move_interval_max"] == 0.20
+    assert bot.POST_MOVE_RELEASE_CLICK_DELAY_MIN == 0.05
+    assert bot.POST_MOVE_RELEASE_CLICK_DELAY_MAX == 0.15
+    assert bot.DEFAULT_TUNING["w_escape_dist_ratio"] == 0.115
+    assert bot.DEFAULT_TUNING["w_cooldown"] == 3.2
+    samples = [bot.human_delay(0.10, 0.20) for _ in range(40)]
+    assert all(0.10 <= s <= 0.20 for s in samples)
+    assert len({round(s, 4) for s in samples}) >= 20  # non-uniform human random distribution
+    rel_delays = [bot.human_delay(bot.POST_MOVE_RELEASE_CLICK_DELAY_MIN, bot.POST_MOVE_RELEASE_CLICK_DELAY_MAX) for _ in range(40)]
+    assert all(0.05 <= d <= 0.15 for d in rel_delays)
+    assert len({round(d, 4) for d in rel_delays}) >= 18
+
+    # Fitts's Law distance-proportional extra delay: far click transition adds noticeably longer delay than near steering
+    near_extras = [bot.click_distance_extra_delay((500, 270), (550, 275), ref_span=960.0) for _ in range(30)]
+    far_extras = [bot.click_distance_extra_delay((140, 180), (860, 380), ref_span=960.0) for _ in range(30)]
+    assert (sum(far_extras) / len(far_extras)) > (sum(near_extras) / len(near_extras)) + 0.032
+    assert bot.click_distance_extra_delay(None, (500, 270)) == 0.0
+    assert bot.click_distance_extra_delay((500, 270), (512, 272), ref_span=960.0) == 0.0
+
+    # smooth_move_cursor native curve duration also scales with cursor travel distance
+    dur_near = []
+    dur_far = []
+    for _ in range(25):
+        bot._LAST_CURSOR_XY = (500, 300)
+        bot.smooth_move_cursor(lambda act, p: dur_near.append(p["duration"]) or {"ok": True}, 545, 305, native=True, combat=True)
+        bot._LAST_CURSOR_XY = (150, 180)
+        bot.smooth_move_cursor(lambda act, p: dur_far.append(p["duration"]) or {"ok": True}, 1250, 720, native=True, combat=True)
+    assert (sum(dur_far) / len(dur_far)) > (sum(dur_near) / len(dur_near)) + 15.0
+
+    # 3) Fast verified move_hold skips secondary capture and strictly executes:
+    #    move_start (1 press) -> move_keep -> move_keep (0 click, 0 extra move_start) -> move_release -> new move_start / click
+    monkeypatch.setattr(bot, "STOP_FLAG", tmp_path / "stop.flag")
+    monkeypatch.setattr(bot, "PAUSE_FLAG", tmp_path / "pause.flag")
+    monkeypatch.setattr(bot, "STREAM_STATUS_FILE", tmp_path / "stream.json")
+    monkeypatch.setattr(bot, "DEBUG_BOXES_FILE", tmp_path / "debug.json")
+    monkeypatch.setattr(bot, "game_window_matches", lambda s: True)
+    monkeypatch.setattr(bot, "load_tools_state", lambda: {"auto_move": True, "auto_attack": True, "auto_detect_monsters": True})
+    monkeypatch.setattr(bot, "check_all_modules_ready", lambda t: (True, "ok"))
+    monkeypatch.setattr(bot, "capture_game_frame", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("secondary capture should be skipped")))
+    monkeypatch.setattr(bot, "ground_label_at", lambda f, pt: False)
+
+    ts = time.time()
+    (tmp_path / "stream.json").write_text(json.dumps({"supervisorMode": "local"}), encoding="utf-8")
+    (tmp_path / "debug.json").write_text(json.dumps({"ts": ts, "mode": "MOVE", "boxes": []}), encoding="utf-8")
+
+    worker_state = {"held": False, "fail_keep_unknown": False}
+    worker_log = []
+    def fake_worker(act, params, timeout=0.35):
+        worker_log.append((act, dict(params or {})))
+        if act == "move_start":
+            assert not worker_state["held"], "move_start must NEVER fire while already held without prior move_release"
+            worker_state["held"] = True
+            return {"ok": True, "moveHeld": True}
+        if act == "move_keep":
+            if worker_state["fail_keep_unknown"]:
+                return {"ok": False, "error": "Unknown action: move_keep"}
+            assert worker_state["held"], "move_keep requires active hold"
+            return {"ok": True, "moveHeld": True}
+        if act == "move_release":
+            worker_state["held"] = False
+            return {"ok": True, "moveHeld": False}
+        if act == "click":
+            assert not worker_state["held"], "click must NEVER fire before move_release"
+            return {"ok": True}
+        return {"ok": True}
+    monkeypatch.setattr(bot, "call_worker", fake_worker)
+
+    shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
+    img = np.full((576, 960, 3), 90, np.uint8)
+    zones = SimpleNamespace(forbidden=np.zeros((576, 960), np.uint8), transit_blocked=np.zeros((576, 960), np.uint8), waypoint_mask=None, waypoints=[])
+    analysis = SimpleNamespace(danger=None, patterns=[], navigation={"originImg": (480, 271)}, zones=zones)
+
+    r1 = bot.send_frame_input(shot, img, (780, 271), "move", None, ts, {}, Mock(), analysis, fast_verified_move=True, move_hold=True, move_already_held=False)
+    assert r1.get("ok") is True and r1.get("moveHeld") is True and r1.get("moveHoldAction") == "move_start"
+    r2 = bot.send_frame_input(shot, img, (820, 260), "move", None, ts, {}, Mock(), analysis, fast_verified_move=True, move_hold=True, move_already_held=True)
+    assert r2.get("ok") is True and r2.get("moveHeld") is True and r2.get("moveHoldAction") == "move_keep"
+    r3 = bot.send_frame_input(shot, img, (850, 255), "move", None, ts, {}, Mock(), analysis, fast_verified_move=True, move_hold=True, move_already_held=True)
+    assert r3.get("ok") is True and r3.get("moveHeld") is True and r3.get("moveHoldAction") == "move_keep"
+
+    # Even if move_keep fails with an error (including "Unknown action"), it NEVER falls back to click!
+    worker_state["fail_keep_unknown"] = True
+    r_fail = bot.send_frame_input(shot, img, (860, 255), "move", None, ts, {}, Mock(), analysis, fast_verified_move=True, move_hold=True, move_already_held=True)
+    assert r_fail.get("ok") is False and r_fail.get("moveHeld") is False
+    worker_state["fail_keep_unknown"] = False
+
+    # Explicit release happens before any subsequent click or new move_start
+    rel = bot.call_worker("move_release", {})
+    assert rel.get("ok") is True and worker_state["held"] is False
+    r4 = bot.send_frame_input(shot, img, (790, 270), "move", None, ts, {}, Mock(), analysis, fast_verified_move=True, move_hold=True, move_already_held=False)
+    assert r4.get("ok") is True and r4.get("moveHoldAction") == "move_start"
+    actions_seq = [a for a, _ in worker_log]
+    assert "click" not in actions_seq
+    assert actions_seq == [
+        "mouse_curve", "move_start",
+        "mouse_curve", "move_keep",
+        "mouse_curve", "move_keep",
+        "mouse_curve", "move_keep",
+        "move_release",
+        "mouse_curve", "move_start",
+    ]
+
+    # 4) Escape_Shot melee-only cap: mid-range (0.20) never triggers even if tuning is inflated to 0.26
+    assert bot.can_trigger_escape("hp_bar", 0.20, 0.26, 100.0, 90.0, 1.4) is False
+    assert bot.can_trigger_escape("hp_bar", 0.14, 0.26, 100.0, 90.0, 1.4) is False
+    assert bot.can_trigger_escape("hp_bar", 0.10, 0.115, 100.0, 96.0, 3.2) is True
+
+    # diagnose_and_tune_on_death caps melee tuning at <= 0.13 and >= 2.6s
+    for k_name in ("LESSONS_FILE", "TUNING_FILE", "DEATH_LOG_FILE"):
+        monkeypatch.setattr(bot, k_name, tmp_path / k_name)
+    t_mut = dict(bot.DEFAULT_TUNING, w_escape_dist_ratio=0.125, w_cooldown=2.7)
+    hist = [dict(t=time.time(), surrounded=True, hp=0.2)] * 3
+    bot.diagnose_and_tune_on_death(hist, t_mut, "")
+    assert t_mut["w_escape_dist_ratio"] <= 0.13
+    assert t_mut["w_cooldown"] >= 2.6
+
+    # pack_retreat rejects mid-range group (> 0.18*h = 103.6px)
+    far_group = [(480 - 125, 271), (480, 271 - 125), (480 + 125, 271), (480, 271 + 125)]
+    far_boxes = [dict(x=x-15, y=y-20, w=30, h=40, kind="hp_bar", aimX=x, aimY=y, confirmed=True) for x, y in far_group]
+    a_pack = SimpleNamespace(
+        hsv=np.full((576, 960, 3), 130, np.uint8),
+        navigation=dict(originImg=(480, 271), renderInfo=dict(wallMaskRoi=np.zeros((576, 960), np.uint8), roiRect=(0, 0, 960, 576))),
+        zones=zones, hazards=[], patterns=[], boxes=far_boxes,
+    )
+    skills_ret = SimpleNamespace(ready={"R"}, slots={"R": "Escape_Shot"}, role=lambda k: "retreat", until={})
+    assert bot.pack_retreat(a_pack, far_group, skills_ret, 50.0) is None
+
+    # 5) Goal pinning when TabAtlas goal is active even if path temporarily empties, and no unattempted record_obstruction
+    v = bot.ReflexVision()
+    try:
+        v.atlas.aligned = True
+        v.atlas.frames = 4
+        v.atlas.position = (500, 500)
+        v.atlas.bounds = (400, 400, 700, 700)
+        v.atlas.goal = (580, 520)
+        v.atlas.path = []
+        v.atlas_next = 999.0
+        monkeypatch.setattr(v, "map_frame", lambda *a, **kw: True)
+        monkeypatch.setattr(v.atlas, "plan", lambda *a, **kw: None)
+        walls_roi = np.zeros((300, 500), np.uint8)
+        fog_roi = np.zeros((300, 500), np.uint8)
+        nav_pin = dict(
+            zone="모래에 휩쓸린 습지",
+            originImg=(480, 271),
+            goalImg=(310, 190),  # noisy local frontier
+            pathImg=[(480, 271), (310, 190)],
+            renderInfo=dict(usedTabRidge=True, fogMaskRoi=fog_roi, wallMaskRoi=walls_roi, roiRect=(230, 121, 730, 421)),
+            _atlasCtx=(walls_roi, 250, 150, 230, 121),
+        )
+        v._apply_nav_atlas(nav_pin, {"goalText": ""}, 30.0)
+        assert nav_pin["destinationActive"] is True
+        assert nav_pin["goalImg"] == (560, 291)  # pinned to projected atlas.goal, not (310, 190)
+
+        # Blocked route without stuck>=4+revisiting does NOT bake permanent wall or destroy destination
+        blocked_mask = np.full((576, 960), 255, np.uint8)
+        blocked_zones = SimpleNamespace(forbidden=blocked_mask, transit_blocked=blocked_mask, waypoint_mask=np.zeros((576, 960), np.uint8))
+        nav_blk = dict(
+            originImg=(480, 271), moveImg=None, goalKind="corridor", destinationActive=True, revisiting=False,
+            atlasPath=[(480, 271), (500, 271), (520, 271), (540, 271), (560, 271)],
+            renderInfo=dict(usedTabRidge=True, wallGrid=np.ones((72, 120), np.uint8), movementGrid=np.ones((72, 120), np.uint8), wallMaskRoi=blocked_mask, roiRect=(0, 0, 960, 576)),
+        )
+        a_blk = SimpleNamespace(hsv=np.full((576, 960, 3), 120, np.uint8), zones=blocked_zones, navigation=nav_blk, hazards=[], patterns=[], boxes=[])
+        v.stuck_count = 0
+        v.next_block = 0.0
+        v.atlas.best = 80.0
+        for step_t in (40.0, 41.0, 42.0, 43.0, 65.0):
+            assert v.explore_point(a_blk, step_t) is None
+        assert nav_blk["goalImg"] == (560, 271)
+        assert v.atlas.goal == (580, 520)
+        assert not v.atlas.baked_walls.any()
+        assert len(v.atlas.failed_crossings) == 0
+    finally:
+        v.close()
+
 
 
 

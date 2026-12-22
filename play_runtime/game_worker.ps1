@@ -241,6 +241,7 @@ public static class AgComputerUseNative
                     EmergencyStopped = true;
                 try { WatchIce(); } catch { ReleaseIce(); }
                 try { WatchChannel(); } catch { ReleaseChannel(); }
+                try { WatchMove(); } catch { ReleaseMove(); }
                 Thread.Sleep(15);
             }
         });
@@ -553,6 +554,11 @@ public static class AgComputerUseNative
 
     public static bool IceAttack(int x, int y, long hwnd, uint pid, string dir, bool start)
     {
+        if (start)
+        {
+            if (MoveHeld) ReleaseMove();
+            EnsurePostReleaseDelay();
+        }
         lock (iceLock)
         {
             WatchIce();
@@ -636,6 +642,11 @@ public static class AgComputerUseNative
 
     public static bool ChannelSkill(string keyCombo, int x, int y, bool hasPos, long hwnd, uint pid, string dir, bool start)
     {
+        if (start)
+        {
+            if (MoveHeld) ReleaseMove();
+            EnsurePostReleaseDelay();
+        }
         lock (channelLock)
         {
             WatchChannel();
@@ -688,6 +699,129 @@ public static class AgComputerUseNative
         }
     }
 
+    private static readonly object moveLock = new object();
+    private static long moveWindow;
+    private static uint movePid;
+    private static string moveDir;
+    private static long moveDeadline;
+    private static long lastMoveReleaseTick = 0;
+    private static int requiredReleaseGapMs = 0;
+    private static readonly Random moveRng = new Random();
+
+    public static bool MoveHeld
+    {
+        get { lock (moveLock) return moveWindow != 0; }
+    }
+
+    private static void EnsurePostReleaseDelay()
+    {
+        long tick;
+        int gapMs;
+        lock (moveLock)
+        {
+            tick = lastMoveReleaseTick;
+            gapMs = requiredReleaseGapMs;
+        }
+        if (tick == 0 || gapMs <= 0) return;
+        double elapsedMs = (Stopwatch.GetTimestamp() - tick) * 1000.0 / Stopwatch.Frequency;
+        if (elapsedMs < gapMs)
+        {
+            int rem = (int)Math.Ceiling(gapMs - elapsedMs);
+            if (rem > 0 && rem <= 200) Thread.Sleep(rem);
+        }
+    }
+
+    public static void ReleaseMove()
+    {
+        lock (moveLock)
+        {
+            if (moveWindow == 0) return;
+            SendMouseFlag(MOUSEEVENTF_LEFTUP);
+            lastMoveReleaseTick = Stopwatch.GetTimestamp();
+            lock (moveRng) { requiredReleaseGapMs = moveRng.Next(50, 151); }
+            moveWindow = 0;
+            movePid = 0;
+            moveDir = null;
+            moveDeadline = 0;
+        }
+    }
+
+    private static void WatchMove()
+    {
+        lock (moveLock)
+        {
+            if (moveWindow == 0) return;
+            if (EmergencyStopped
+                || Stopwatch.GetTimestamp() >= moveDeadline
+                || !CanMove(moveWindow, movePid, moveDir)
+                || File.Exists(Path.Combine(moveDir, "panel_hold.flag")))
+            {
+                ReleaseMove();
+            }
+        }
+    }
+
+    public static bool MoveSteer(int x, int y, long hwnd, uint pid, string dir, bool start)
+    {
+        if (IceHeld) ReleaseIce();
+        if (ChannelHeld) ReleaseChannel();
+        if (start) EnsurePostReleaseDelay();
+        lock (moveLock)
+        {
+            WatchMove();
+            if (EmergencyStopped || !CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            {
+                ReleaseMove();
+                return false;
+            }
+            if (x > 0 || y > 0)
+            {
+                SetCursorPos(x, y);
+            }
+            if (start)
+            {
+                if (moveWindow != 0)
+                {
+                    if (moveWindow == hwnd && movePid == pid && (GetAsyncKeyState(0x01) & 0x8000) != 0)
+                    {
+                        moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+                        return true;
+                    }
+                    ReleaseMove();
+                }
+            }
+            else
+            {
+                if (moveWindow != hwnd || movePid != pid || (GetAsyncKeyState(0x01) & 0x8000) == 0)
+                {
+                    ReleaseMove();
+                    return false;
+                }
+                moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+                return true;
+            }
+        }
+        EnsurePostReleaseDelay();
+        lock (moveLock)
+        {
+            if (EmergencyStopped || !CanMove(hwnd, pid, dir) || File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            {
+                ReleaseMove();
+                return false;
+            }
+            if (moveWindow == 0)
+            {
+                if ((GetAsyncKeyState(0x01) & 0x8000) != 0) return false;
+                moveWindow = hwnd;
+                movePid = pid;
+                moveDir = dir;
+                SendMouseFlag(MOUSEEVENTF_LEFTDOWN);
+            }
+            moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+            return true;
+        }
+    }
+
     private static void SendMouseFlag(uint flag, uint data = 0)
     {
         INPUT[] inp = new INPUT[1];
@@ -704,11 +838,15 @@ public static class AgComputerUseNative
 
     public static void MouseClick(int x, int y, bool hasPos, string button, int clicks, int holdMs)
     {
-
+        string b = (button ?? "left").ToLowerInvariant();
+        if (MoveHeld)
+        {
+            ReleaseMove();
+        }
+        EnsurePostReleaseDelay();
         if (hasPos) { SetCursorPos(x, y); Thread.Sleep(2); }
         uint downFlag = MOUSEEVENTF_LEFTDOWN;
         uint upFlag = MOUSEEVENTF_LEFTUP;
-        string b = (button ?? "left").ToLowerInvariant();
         if (b == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
         else if (b == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
         else if (b == "x1" || b == "x2") { downFlag = 0x0080; upFlag = 0x0100; }
@@ -931,6 +1069,8 @@ public static class AgComputerUseNative
 
     public static bool TransferBoots(int x, int y, int targetX, int targetY, long hwnd, uint pid, string dir)
     {
+        if (MoveHeld) ReleaseMove();
+        EnsurePostReleaseDelay();
         if (!BagCursor(x, y, hwnd, pid, dir) || (GetAsyncKeyState(1) & 0x8000) != 0)
             return false;
         SendMouseFlag(MOUSEEVENTF_LEFTDOWN);
@@ -1167,7 +1307,7 @@ function Read-HttpRequest($stream) {
   return @{ method = $method; path = $pathOnly; headers = $headers; body = $bodyStr }
 }
 
-$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+$MUTATING_ACTIONS = @('market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','move_start','move_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   if (-not $Dodge -and $Key -cin @('1','2','Space')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
@@ -1279,11 +1419,18 @@ function Handle-Action([string]$action, $p) {
     [AgComputerUseNative]::ReleaseChannel()
     return @{ok=$true}
   }
+  if ($action -eq 'move_release') {
+    [AgComputerUseNative]::ReleaseMove()
+    return @{ ok = $true; moveHeld = $false }
+  }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
   }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'channel_keep','mouse_move','mouse_curve','channel_start') {
     [AgComputerUseNative]::ReleaseChannel()
+  }
+  if ($action -in $MUTATING_ACTIONS -and $action -notin 'move_start','move_keep','mouse_move','mouse_curve') {
+    [AgComputerUseNative]::ReleaseMove()
   }
   if ($MUTATING_ACTIONS -contains $action -and [AgComputerUseNative]::EmergencyStopped) {
     return @{
@@ -1300,7 +1447,7 @@ function Handle-Action([string]$action, $p) {
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) { throw 'INVALID_KEY' }
     if ($action -eq 'channel_start' -and -not (Test-SkillBinding ([string]$p.keys) $false)) { throw 'INVALID_KEY' }
-    if ($action -in 'transfer_boots','ice_start','ice_step','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor' -or ($action -in 'channel_start','channel_keep' -and $null -ne $p.x -and $null -ne $p.y)) {
+    if ($action -in 'transfer_boots','ice_start','ice_step','move_start','move_keep','click','ctrl_click','mouse_curve','stash_deposit','inspect_bag','open_vendor' -or ($action -in 'channel_start','channel_keep' -and $null -ne $p.x -and $null -ne $p.y)) {
       [int]$left=0; [int]$top=0; [int]$width=0; [int]$height=0
       if (-not [AgComputerUseNative]::GetWindowBounds($GameHwnd, '', [ref]$left,[ref]$top,[ref]$width,[ref]$height)) { throw 'NO_WINDOW' }
       if ([int]$p.x -lt $left+5 -or [int]$p.x -ge $left+$width-5 -or [int]$p.y -lt $top+35 -or [int]$p.y -ge $top+$height-5) { throw 'OUTSIDE_GAME' }
@@ -1327,6 +1474,7 @@ function Handle-Action([string]$action, $p) {
         mouseY           = $sm[5]
         iceHeld          = [bool][AgComputerUseNative]::IceHeld
         channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
+        moveHeld         = [bool][AgComputerUseNative]::MoveHeld
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
@@ -1420,6 +1568,10 @@ function Handle-Action([string]$action, $p) {
       $keys = if ($p.PSObject.Properties.Name -contains 'keys' -and $p.keys) { [string]$p.keys } else { '' }
       $ok = [AgComputerUseNative]::ChannelSkill($keys, $cx, $cy, $hasPos, $GameHwnd, $GamePid, $StateDir, ($action -eq 'channel_start'))
       return @{ ok = $ok; channelHeld = [bool][AgComputerUseNative]::ChannelHeld }
+    }
+    { $_ -in 'move_start','move_keep' } {
+      $ok = [AgComputerUseNative]::MoveSteer([int]$p.x, [int]$p.y, $GameHwnd, $GamePid, $StateDir, ($action -eq 'move_start'))
+      return @{ ok = $ok; moveHeld = [bool][AgComputerUseNative]::MoveHeld }
     }
     'click' {
       $hasPos = ($null -ne $p.x -and $null -ne $p.y)
@@ -1520,6 +1672,7 @@ try {
 } finally {
   [AgComputerUseNative]::ReleaseIce()
   [AgComputerUseNative]::ReleaseChannel()
+  [AgComputerUseNative]::ReleaseMove()
   Complete-WorkerCaptures -Wait
   $capturePool.Dispose()
 
