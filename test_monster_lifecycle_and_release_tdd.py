@@ -532,3 +532,63 @@ def test_ambient_label_motion():
 
     cv2.rectangle(blank, (640, 447), (710, 460), 12, -1)
     assert ambient_label_motion(blank, motion) is False
+
+def test_ground_label_at_edges():
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import ground_label_at
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+
+    invalid_points = [
+        (0, 0),
+        (959, 0),
+        (0, 575),
+        (959, 575),
+        (-2, 100),
+        (10, 230),
+        (450, 10),
+        (960, 576),
+        (930, 240),
+        (200, 560),
+    ]
+    for x, y in invalid_points:
+        assert ground_label_at(frame, (x, y)), f"Expected True for invalid 65x35 patch at ({x}, {y})"
+
+    valid_points = [
+        (32, 17),
+        (927, 558),
+        (500, 300),
+    ]
+    for x, y in valid_points:
+        assert not ground_label_at(frame, (x, y)), f"Expected False for valid 65x35 patch at ({x}, {y})"
+
+def test_rigid_background_match():
+    import cv2
+    import numpy as np
+    from play_runtime.poe2_local_reflex_bot import rigid_background_match
+
+    rng = np.random.default_rng(42)
+    coarse = cv2.resize(
+        rng.integers(0, 256, size=(144, 240, 3), dtype=np.uint8),
+        (960, 576),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    fine = rng.integers(0, 256, size=(576, 960, 3), dtype=np.uint8)
+    before = cv2.addWeighted(coarse, 0.7, fine, 0.3, 0)
+
+    transform = np.array([[1.0, 0.0, 18.0], [0.0, 1.0, -3.0]], dtype=np.float32)
+    current = cv2.warpAffine(before, transform, (960, 576), flags=cv2.INTER_NEAREST)
+
+    box = {"x": 200, "y": 100, "w": 60, "h": 75}
+    exp_dx, exp_dy = 14, -1
+
+    assert rigid_background_match(before, current, box, exp_dx, exp_dy)
+
+    noisy = current.copy()
+    noisy[box["y"]:box["y"] + box["h"], box["x"]:box["x"] + box["w"]] = rng.integers(
+        0, 256, size=(box["h"], box["w"], 3), dtype=np.uint8
+    )
+    assert not rigid_background_match(before, noisy, box, exp_dx, exp_dy)
+
+    blank = np.zeros((576, 960, 3), dtype=np.uint8)
+    assert not rigid_background_match(blank, blank, box, exp_dx, exp_dy)

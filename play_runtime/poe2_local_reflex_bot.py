@@ -4212,6 +4212,67 @@ def _match_motion_template(before, current, box, shift=(0.0, 0.0)):
     return float(score), int(cx0 + dx), int(cy0 + dy), bw, bh
 
 
+def rigid_background_match(before, current, box, exp_dx, exp_dy):
+    if before is None or current is None:
+        return False
+    if before.ndim != 3 or current.ndim != 3:
+        return False
+    if before.shape[2] != 3 or current.shape[2] != 3:
+        return False
+
+    x, y, w, h = map(int, (box["x"],box["y"],box["w"],box["h"]))
+    bh, bw = before.shape[:2]
+    ch, cw = current.shape[:2]
+
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(bw, x + w), min(bh, y + h)
+    w, h = x1 - x0, y1 - y0
+    if w < 16 or h < 20 or w > cw or h > ch:
+        return False
+    if not np.isfinite(exp_dx) or not np.isfinite(exp_dy):
+        return False
+
+    radius = int(ch * 0.08)
+    cx, cy = x0 + exp_dx, y0 + exp_dy
+    sx = max(0, int(np.ceil(cx - radius)))
+    sy = max(0, int(np.ceil(cy - radius)))
+    ex = min(cw - w, int(np.floor(cx + radius)))
+    ey = min(ch - h, int(np.floor(cy + radius)))
+    if sx > ex or sy > ey:
+        return False
+
+    patch = cv2.cvtColor(before[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    if patch.std() <= 5:
+        return False
+
+    search = cv2.cvtColor(
+        current[sy:ey + h, sx:ex + w], cv2.COLOR_BGR2GRAY
+    )
+    scores = cv2.matchTemplate(search, patch, cv2.TM_CCOEFF_NORMED)
+    _, score, _, location = cv2.minMaxLoc(scores)
+    if not np.isfinite(score) or score < 0.84:
+        return False
+
+    mx, my = location
+    matched = search[my:my + h, mx:mx + w]
+    error = cv2.absdiff(patch, matched)
+    if np.median(error) >= 12:
+        return False
+
+    stable = 0
+    for top, bottom in ((0, h // 2), (h // 2, h)):
+        for left, right in ((0, w // 2), (w // 2, w)):
+            a = patch[top:bottom, left:right]
+            b = matched[top:bottom, left:right]
+            if a.std() <= 5 or b.std() <= 5:
+                continue
+            corr = cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0]
+            if corr >= 0.80 and np.median(error[top:bottom, left:right]) < 12:
+                stable += 1
+
+    return stable >= 3
+
+
 def _has_motion_foreground_change(
     before: np.ndarray,
     current: np.ndarray,
@@ -4221,6 +4282,8 @@ def _has_motion_foreground_change(
     bg_mag: float,
 ) -> bool:
     """카메라 이동 보정 후 대상 영역에 실제 전경 변화가 있는지 검사해 정지 사체 오인을 차단합니다."""
+    if bg_mag >= 2.5 and box.get("largeBody") and rigid_background_match(before, current, box, exp_dx, exp_dy):
+        return False
     ch, cw = current.shape[:2]
     bh_img, bw_img = before.shape[:2]
     x0 = max(0, min(bw_img - 1, int(box["x"])))
@@ -4473,10 +4536,25 @@ def boss_reapproach_point(
     return None
 
 
+def ground_label_gray(frame, point):
+    if frame is None or point is None or frame.size == 0:
+        return None
+    if frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+
+    x, y = point
+    x, y = int(x), int(y)
+    height, width = frame.shape[:2]
+
+    if x < 32 or y < 17 or x + 33 > width or y + 18 > height:
+        return None
+
+    return cv2.cvtColor(frame[y-17:y+18, x-32:x+33], cv2.COLOR_BGR2GRAY)
+
+
 def ground_label_at(frame,point):
-    x,y = point
-    value = cv2.cvtColor(frame[y-17:y+18,x-32:x+33],cv2.COLOR_BGR2GRAY)
-    if value.shape!=(35,65):
+    value = ground_label_gray(frame,point)
+    if value is None:
         return True
     for row in range(3,21):
         band=value[row:row+13]
