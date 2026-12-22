@@ -44,6 +44,30 @@ def test_sign_and_pad_from_same_frame(monkeypatch,name):
     assert reply["error"]=="FORBIDDEN_POINT"
 
 
+@pytest.mark.parametrize("match",[(21,42,425,542,3),(24,40,443,512,4),None])
+def test_waypoint_title_fallback(monkeypatch,match):
+    import ui_header_detector
+    from play_runtime import poe2_quest_goal_matcher as matcher
+    frame=np.zeros((576,960,3),dtype=np.uint8)
+    calls=[]
+
+    def recognize(crop,*,upscale):
+        y,x=divmod((crop.ctypes.data-frame.ctypes.data)//3,960)
+        key=(y,y+crop.shape[0],x,x+crop.shape[1],upscale)
+        calls.append(key)
+        return [{"text":"순간이동" if key==match else "순간이등"}]
+
+    monkeypatch.setattr(matcher,"PersistentWinRtOcr",lambda lang:
+                        SimpleNamespace(recognize_bgr=recognize,close=lambda:None))
+    monkeypatch.setattr(panels,"close_point",lambda f,x,y:(x,y)==(612,32))
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",
+                        lambda f:SimpleNamespace(visible_panels={"waypoint"}))
+    assert panels.waypoint_map(frame)==(match is not None)
+    calls.clear()
+    assert not panels.checkpoint_map(frame)
+    assert all(key[:4]==(25,42,415,546) for key in calls)
+
+
 def test_unrelated_panel(monkeypatch):
     import ui_header_detector
     monkeypatch.setattr(panels,"_map_title",lambda frame,title:title=="순간이동")

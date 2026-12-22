@@ -348,8 +348,11 @@ def _map_title(frame,title):
         return False
     ocr=PersistentWinRtOcr("ko")
     try:
-        for scale in (4,5,3):
-            lines=ocr.recognize_bgr(frame[25:42,415:546],upscale=scale)
+        crops=[(25,42,415,546,scale) for scale in (4,5,3)]
+        if title=="순간이동":
+            crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
+        for top,bottom,left,right,scale in crops:
+            lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
             if len(lines)==1 and normalize_ko_text(lines[0]["text"])==title:
                 return True
         return False
