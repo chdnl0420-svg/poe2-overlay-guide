@@ -6998,6 +6998,82 @@ class ReflexVision:
                              frame_id=frame_id, align_ok=align_ok, debug_boxes=debug_boxes, motion_diag=motion_diag)
 
 
+def recovery_step(vision, analysis, frame, now):
+    nav = analysis.navigation
+    if (
+        vision.no_path_streak < 3
+        or analysis.boxes
+        or analysis.danger
+        or nav.get("questExit")
+        or vision.navigation_paused
+    ):
+        return None
+
+    ri = nav.get("renderInfo") or {}
+    if not ri.get("usedTabRidge"):
+        return None
+
+    origin = nav.get("originImg")
+    wall_mask = ri.get("wallMaskRoi")
+    roi_rect = ri.get("roiRect")
+    if origin is None or wall_mask is None or roi_rect is None:
+        return None
+
+    ox, oy = origin
+    height, width = frame.shape[:2]
+
+    def valid_point(pt):
+        if pt is None:
+            return False
+
+        x, y = pt
+        if not (0 <= x < width and 0 <= y < height):
+            return False
+
+        dx, dy = x - ox, y - oy
+        if dx == 0 and dy == 0:
+            return False
+
+        direction = _nearest_explore_dir_idx(dx, dy)
+        if vision.blocked_until.get(direction, 0) > now:
+            return False
+
+        if not safe_move_point(analysis, pt) or ground_label_at(frame, pt):
+            return False
+
+        step = _map_step(nav, origin, pt)
+        return step is not None and _clear_segment(
+            origin, step, wall_mask, roi_rect[:2]
+        )
+
+    pt = vision.detour(analysis, now)
+    if valid_point(pt):
+        return pt
+
+    path = nav.get("pathImg")
+    target = path[1] if path is not None and len(path) > 1 else None
+    if target is None:
+        target = nav.get("goalImg")
+
+    angle = 0.0
+    if target is not None:
+        angle = math.atan2(target[1] - oy, target[0] - ox)
+
+    offsets = sorted(range(-7, 9), key=abs)
+    for fraction in (0.12, 0.08, 0.05):
+        radius = height * fraction
+        for offset in offsets:
+            theta = angle + offset * math.pi / 8
+            pt = (
+                round(ox + radius * math.cos(theta)),
+                round(oy + radius * math.sin(theta)),
+            )
+            if valid_point(pt):
+                return pt
+
+    return None
+
+
 def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]], allow_exit_hud: bool = False) -> bool:
     if point is None:
         return False
@@ -7943,6 +8019,17 @@ def main(*, manual_navigation=False) -> None:
                 elif move_due and not manual_navigation and not stream.get("live", {}).get("guard"):
                     vision.no_path_streak += 1
 
+            if exploring and action is None and vision.no_path_streak >= 3 and not _is_town_or_camp_zone(zone):
+                recovery = recovery_step(vision,perception,img,now)
+                if recovery:
+                    action, point = "move", recovery
+                    vision.no_path_streak = 0
+                    vision.reset_steering()
+                    vision.atlas.replan()
+                    vision.atlas_next = 0.
+                    nav["moveImg"] = recovery
+                    last_hold_steer_pt = recovery
+                    log_event("audit","safe_detour",point=recovery,destination=vision.atlas.destination_id)
             if danger is not None and action is None and cfg["auto_attack"] and not stream.get("live",{}).get("guard"):
                 counter_box, counter_aim = _aim_for_target(eligible_ordered, perception.zones)
                 counter_key = counter_skill(skills, now)

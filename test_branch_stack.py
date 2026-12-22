@@ -429,3 +429,110 @@ def test_nearest_fog_candidates():
         nearest_fog_candidates(valid, fog_band, cost, trail),
         expected,
     )
+
+
+def test_recovery_step(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as b
+
+    frame = np.zeros((600, 800, 3), dtype=np.uint8)
+    origin = (400, 300)
+    detour_pt = (450, 320)
+    now = 100.0
+    wall_mask = np.zeros((600, 800), dtype=np.uint8)
+
+    nav = {
+        "originImg": origin,
+        "pathImg": [origin, (500, 300)],
+        "goalImg": (600, 300),
+        "frontierImg": [(550, 300)],
+        "questExit": None,
+        "renderInfo": {
+            "usedTabRidge": True,
+            "wallMaskRoi": wall_mask,
+            "roiRect": (0, 0, 800, 600),
+        },
+    }
+    analysis = SimpleNamespace(
+        boxes=[],
+        danger=False,
+        navigation=nav,
+    )
+    detour_calls = []
+    segment_calls = []
+
+    def detour(current_analysis, current_time):
+        detour_calls.append((current_analysis, current_time))
+        return detour_pt
+
+    vision = SimpleNamespace(
+        no_path_streak=3,
+        navigation_paused=False,
+        blocked_until={},
+        detour=detour,
+    )
+
+    def clear_segment(start, end, mask, offset):
+        assert start == origin
+        assert mask is wall_mask
+        assert offset == (0, 0)
+        segment_calls.append(end)
+        return True
+
+    monkeypatch.setattr(b, "safe_move_point", lambda a, pt: True)
+    monkeypatch.setattr(b, "ground_label_at", lambda f, pt: False)
+    monkeypatch.setattr(b, "_map_step", lambda n, start, pt: pt)
+    monkeypatch.setattr(b, "_clear_segment", clear_segment)
+    monkeypatch.setattr(b, "_nearest_explore_dir_idx", lambda dx, dy: 0)
+
+    assert b.recovery_step(vision, analysis, frame, now) == detour_pt
+    assert detour_calls == [(analysis, now)]
+    assert segment_calls == [detour_pt]
+
+    monkeypatch.setattr(
+        b, "_clear_segment", lambda start, end, mask, offset: end != detour_pt
+    )
+    assert b.recovery_step(vision, analysis, frame, now) == (472, 300)
+
+    monkeypatch.setattr(b, "_clear_segment", lambda *args: False)
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    monkeypatch.setattr(b, "_clear_segment", clear_segment)
+    monkeypatch.setattr(b, "safe_move_point", lambda a, pt: False)
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    monkeypatch.setattr(b, "safe_move_point", lambda a, pt: True)
+    monkeypatch.setattr(b, "ground_label_at", lambda f, pt: True)
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    monkeypatch.setattr(b, "ground_label_at", lambda f, pt: False)
+    vision.blocked_until[0] = now + 10
+    assert b.recovery_step(vision, analysis, frame, now) is None
+    vision.blocked_until.clear()
+
+    detour_calls.clear()
+    analysis.boxes = [(350, 250, 380, 280)]
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    analysis.boxes = []
+    analysis.danger = True
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    analysis.danger = False
+    vision.no_path_streak = 2
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    vision.no_path_streak = 3
+    vision.navigation_paused = True
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    vision.navigation_paused = False
+    nav["questExit"] = (500, 300)
+    assert b.recovery_step(vision, analysis, frame, now) is None
+
+    nav["questExit"] = None
+    nav["renderInfo"]["usedTabRidge"] = False
+    assert b.recovery_step(vision, analysis, frame, now) is None
+    assert detour_calls == []
