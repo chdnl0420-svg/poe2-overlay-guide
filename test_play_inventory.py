@@ -1815,5 +1815,17 @@ def test_camp_and_town_return_approach_and_fall_back_to_waypoint_without_timeout
     assert town_state["zone"]=="모래에 휩쓸린 습지"
     assert town_app.storage is None and not town_app.cleanup_authorized
 
+    # Case 3: live.Live.local_storage allows waypoint/portal_approach return actions
+    import queue,time
+    from play_runtime import live
+    client=live.Live(tmp_path/"live",threading.Event(),queue.Queue())
+    for act in ("portal_approach","return_waypoint","waypoint_hover","waypoint_travel","waypoint_tab","waypoint_close"):
+        stepped=[]
+        dummy=SimpleNamespace(service_cards={"k1":(act,(10,10))},candidate=None,service_image=None,
+                              manual=False,ready=lambda:True,next_service=time.monotonic()+60.0,
+                              storage_step=lambda k,a=act:stepped.append(a))
+        client.local_storage(dummy)
+        assert stepped==[act],act
+
 
 

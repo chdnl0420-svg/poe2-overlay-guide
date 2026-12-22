@@ -569,6 +569,7 @@ class UserPauseTracker:
             "remainingSec": remaining,
             "reason": self.reason,
             "newUserInput": new_user_input,
+            "enteredPause": bool(not was_paused and self.paused and self.reason == "user_input"),
             "resumedFromPause": bool(was_paused and not self.paused),
             "justExpired": bool(was_paused and user_rem <= 0.0 and fg_wait <= 0.0),
         }
@@ -980,12 +981,11 @@ class Session(threading.Thread):
                     mouse_touch_seq=status.get("userMouseTouchSeq", 0),
                 )
                 if pause_state["newUserInput"]:
-                    was_already = bool(user_pause.paused and pause_state["remainingSec"] > 0 and pause_state["reason"] == "user_input")
                     self.tools(True, False)
                     bot.call_worker("move_release")
                     bot.call_worker("ice_release")
                     log_event("session", "user_input_pause", seq=user_pause.last_seq, seconds=180)
-                    if was_already:
+                    if pause_state.get("enteredPause"):
                         self.notice("사용자 마우스/키보드 입력이 감지되어 3분간 대기합니다. 앱에서 '▶ 즉시 재개'로 바로 이어갈 수 있습니다.")
                 if pause_state["resumedFromPause"]:
                     user_pause.grant_grace(now, 1.5)

@@ -1892,6 +1892,7 @@ def test_user_input_pause_3min_reset_auto_resume_and_immediate_resume_button(tmp
     assert "UserMouseMoveThresholdPx = 75" in ps_script
     assert "UserMouseSustainSec = 5.0" in ps_script
     assert "ShouldDetectUserInput" in ps_script and "CheckSustainedMouseStreak" in ps_script
+    assert "DetectRisingUserKeyEdge" in ps_script and "IsMonitorableUserKey" in ps_script and "SnapshotUserInputState" in ps_script
 
     # Touching/moving mouse briefly (<5s: mouse_touch_seq advances while mouse_sustained_seq stays 0) does NOT enter pause
     brief_tracker = c.UserPauseTracker(duration=180.0)

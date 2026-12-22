@@ -275,6 +275,7 @@ public static class AgComputerUseNative
             {
                 hasRefCursor = false;
             }
+            SyncKeyboardEdgeBaseline();
             userKeySeqValue = 0;
             userMouseSustainedSeqValue = 0;
             userMouseTouchSeqValue = 0;
@@ -302,6 +303,8 @@ public static class AgComputerUseNative
     }
 
     private static readonly object inputLock = new object();
+    private static readonly bool[] prevKeyDown = new bool[256];
+    private static bool prevMouseBtnDown = false;
     private static int botInputDepth = 0;
     private static uint lastKnownInputTick = 0;
     private static bool hasRefCursor = false;
@@ -334,6 +337,28 @@ public static class AgComputerUseNative
         return gapSec <= UserMouseGapResetSec && activeSec >= UserMouseSustainSec;
     }
 
+    private static bool IsMonitorableUserKey(int vk)
+    {
+        if (vk == VK_ESCAPE || vk == 0x79) return false;
+        // Standard keys only; exclude mouse (0x01..0x07), IME/Hangul/Convert (0x15..0x1F),
+        // toggle/reserved/OEM-specific system codes (0x88..0xB9, 0xE0..0xFF).
+        if (vk >= 0x08 && vk <= 0x14) return true; // BS, Tab, Clear, Enter, Shift, Ctrl, Alt, Pause, Caps
+        if (vk >= 0x20 && vk <= 0x5A) return true; // Space..Home..Arrows..0-9..A-Z
+        if (vk >= 0x60 && vk <= 0x87) return true; // Numpad & F1..F24 (F10 excluded above)
+        if (vk >= 0xBA && vk <= 0xDF) return true; // OEM punctuation keys
+        return false;
+    }
+
+    private static void SyncKeyboardEdgeBaseline()
+    {
+        for (int vk = 0x08; vk <= 0xDF; vk++)
+        {
+            if (!IsMonitorableUserKey(vk)) { prevKeyDown[vk] = false; continue; }
+            prevKeyDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+        prevMouseBtnDown = IsPhysicalUserMouseButtonDown();
+    }
+
     private static bool IsPhysicalUserMouseButtonDown()
     {
         if (!MoveHeld && (GetAsyncKeyState(0x01) & 0x8000) != 0) return true;
@@ -343,16 +368,43 @@ public static class AgComputerUseNative
         return false;
     }
 
-    private static bool IsPhysicalUserKeyDown()
+    private static bool DetectRisingUserKeyEdge()
     {
-        for (int vk = 0x08; vk <= 0xFE; vk++)
+        bool anyRising = false;
+        for (int vk = 0x08; vk <= 0xDF; vk++)
         {
-            if (vk == VK_ESCAPE || vk == 0x79 || vk == 0xFF) continue;
-            if ((vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5)) && ChannelHeld) continue;
-            if (ChannelHeld && vk == channelVk) continue;
-            if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+            if (!IsMonitorableUserKey(vk)) continue;
+            if ((vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5)) && ChannelHeld)
+            {
+                prevKeyDown[vk] = false;
+                continue;
+            }
+            if (ChannelHeld && vk == channelVk)
+            {
+                prevKeyDown[vk] = false;
+                continue;
+            }
+            bool nowDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (nowDown && !prevKeyDown[vk]) anyRising = true;
+            prevKeyDown[vk] = nowDown;
         }
-        return false;
+        return anyRising;
+    }
+
+    public static int[] SnapshotUserInputState(out long lastMs)
+    {
+        PollUserInput();
+        lock (inputLock)
+        {
+            lastMs = lastUserInputUnixMsValue;
+            return new int[]
+            {
+                userKeySeqValue + userMouseSustainedSeqValue,
+                userKeySeqValue,
+                userMouseSustainedSeqValue,
+                userMouseTouchSeqValue
+            };
+        }
     }
 
     public static int UserKeySeq
@@ -408,6 +460,7 @@ public static class AgComputerUseNative
                 refCursorX = pt.X;
                 refCursorY = pt.Y;
             }
+            SyncKeyboardEdgeBaseline();
             if (syncCursorFromOS)
             {
                 botCursorMuteUntilTick = nowTs + (Stopwatch.Frequency * 15L / 1000L);
@@ -446,6 +499,7 @@ public static class AgComputerUseNative
             {
                 hasRefCursor = false;
             }
+            SyncKeyboardEdgeBaseline();
             mouseStreakActive = false;
             mouseStreakStartTs = 0;
             mouseLastActiveTs = 0;
@@ -476,6 +530,7 @@ public static class AgComputerUseNative
                     refCursorX = pt.X;
                     refCursorY = pt.Y;
                 }
+                SyncKeyboardEdgeBaseline();
                 return;
             }
             if (botInputDepth > 0 || nowTs < f10IgnoreUntilTick)
@@ -487,6 +542,7 @@ public static class AgComputerUseNative
                     refCursorX = pt.X;
                     refCursorY = pt.Y;
                 }
+                SyncKeyboardEdgeBaseline();
                 return;
             }
 
@@ -515,8 +571,10 @@ public static class AgComputerUseNative
             int dx = (gotPt && hasRefCursor) ? (pt.X - refCursorX) : 0;
             int dy = (gotPt && hasRefCursor) ? (pt.Y - refCursorY) : 0;
             long distSq = (long)dx * dx + (long)dy * dy;
-            bool keyDown = (!tickMuted) && IsPhysicalUserKeyDown();
-            if (keyDown)
+            bool keyEdgeNow = (!tickMuted) && DetectRisingUserKeyEdge();
+            bool keyEdge = tickChanged && keyEdgeNow;
+            if (tickMuted) SyncKeyboardEdgeBaseline();
+            if (keyEdge)
             {
                 userKeySeqValue++;
                 lastUserInputUnixMsValue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -528,13 +586,15 @@ public static class AgComputerUseNative
                 }
             }
 
-            bool mouseClick = (!tickMuted) && IsPhysicalUserMouseButtonDown();
-            bool cursorMovedBig = (!cursorMuted) && (distSq >= (long)UserMouseMoveThresholdPx * UserMouseMoveThresholdPx);
-            bool cursorMovedStep = (!cursorMuted) && (distSq >= (long)UserMouseStepThresholdPx * UserMouseStepThresholdPx);
-            bool mouseTickStep = tickChanged && !keyDown && (!cursorMuted) && (distSq >= 12L * 12L);
-            bool mouseActiveNow = mouseClick || cursorMovedBig || cursorMovedStep || mouseTickStep;
+            bool nowMouseBtn = (!tickMuted) && IsPhysicalUserMouseButtonDown();
+            bool mouseClickEdge = tickChanged && nowMouseBtn && !prevMouseBtnDown;
+            prevMouseBtnDown = nowMouseBtn;
+            bool cursorMovedBig = tickChanged && (!cursorMuted) && (distSq >= (long)UserMouseMoveThresholdPx * UserMouseMoveThresholdPx);
+            bool cursorMovedStep = tickChanged && (!cursorMuted) && (distSq >= (long)UserMouseStepThresholdPx * UserMouseStepThresholdPx);
+            bool mouseTickStep = tickChanged && !keyEdge && (!cursorMuted) && (distSq >= 12L * 12L);
+            bool mouseActiveNow = mouseClickEdge || (mouseStreakActive && nowMouseBtn) || cursorMovedBig || cursorMovedStep || mouseTickStep;
 
-            if (mouseClick || cursorMovedBig)
+            if (mouseClickEdge || cursorMovedBig)
             {
                 userMouseTouchSeqValue++;
             }
@@ -557,7 +617,8 @@ public static class AgComputerUseNative
                 {
                     userMouseSustainedSeqValue++;
                     lastUserInputUnixMsValue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    mouseStreakStartTs = nowTs;
+                    mouseStreakActive = false;
+                    mouseStreakStartTs = 0;
                     triggeredPause = true;
                 }
             }
@@ -1895,17 +1956,21 @@ function Handle-Action([string]$action, $p) {
     }
     'reset_user_input' {
       [AgComputerUseNative]::ResetUserInputTracking()
+      [long]$lastMs = 0
+      $seqSnap = [AgComputerUseNative]::SnapshotUserInputState([ref]$lastMs)
       return @{
         ok = $true
-        userInputSeq = [AgComputerUseNative]::UserInputSeq
-        userKeySeq = [AgComputerUseNative]::UserKeySeq
-        userMouseSustainedSeq = [AgComputerUseNative]::UserMouseSustainedSeq
-        userMouseTouchSeq = [AgComputerUseNative]::UserMouseTouchSeq
+        userInputSeq = $seqSnap[0]
+        userKeySeq = $seqSnap[1]
+        userMouseSustainedSeq = $seqSnap[2]
+        userMouseTouchSeq = $seqSnap[3]
       }
     }
     'status' {
       $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
       $monitors = Get-MonitorsArray
+      [long]$lastMs = 0
+      $seqSnap = [AgComputerUseNative]::SnapshotUserInputState([ref]$lastMs)
       return @{
         ok               = $true
         pid              = $PID
@@ -1923,11 +1988,11 @@ function Handle-Action([string]$action, $p) {
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
-        userInputSeq     = [int][AgComputerUseNative]::UserInputSeq
-        userKeySeq       = [int][AgComputerUseNative]::UserKeySeq
-        userMouseSustainedSeq = [int][AgComputerUseNative]::UserMouseSustainedSeq
-        userMouseTouchSeq = [int][AgComputerUseNative]::UserMouseTouchSeq
-        lastUserInputMs  = [long][AgComputerUseNative]::LastUserInputUnixMs
+        userInputSeq     = [int]$seqSnap[0]
+        userKeySeq       = [int]$seqSnap[1]
+        userMouseSustainedSeq = [int]$seqSnap[2]
+        userMouseTouchSeq = [int]$seqSnap[3]
+        lastUserInputMs  = [long]$lastMs
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }
     }

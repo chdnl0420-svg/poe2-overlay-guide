@@ -277,9 +277,10 @@ class Live(threading.Thread):
                 decision="sell" if item.action=="review" and not any(name and (name in item.name or name in app.candidate[1]) for name in self.protected_names) else "keep"
                 if action!=decision:
                     continue
-            elif action not in ("check_bag","town_portal","enter_portal","camp_approach","vendor_approach","camp_depart",
+            elif action not in ("check_bag","town_portal","enter_portal","camp_approach","vendor_approach","camp_depart","portal_approach",
                                 "identify","leave_identifier","leave_vendor","open_vendor","vendor_trade","close_vendor",
-                                "open_stash","stash_tab","deposit","close_stash","close_bag","return"):
+                                "open_stash","stash_tab","deposit","close_stash","close_bag","return",
+                                "return_waypoint","waypoint_hover","waypoint_travel","waypoint_tab","waypoint_close"):
                 continue
             app.storage_step(key)
             return
