@@ -1,4 +1,4 @@
 {
-  "version": "1.1.165",
-  "release_notes": "TabAtlas 중앙 호수 허공 가짜 브릿지 차단(평행 측면 다리벽 지지 검증 및 도넛 홀 코어 보호), ext_void 내부 광장 역류 방지, 대각선 1px 석조 내벽 4-이웃 누수 봉인 및 전방 벽 차단 보강, detour 벽 투과 클릭 원천 차단 및 Tab 미니맵 선 ground_label 오탐 FORBIDDEN_POINT 해결을 적용했습니다."
+  "version": "1.1.166",
+  "release_notes": "바닥 감정 주문서(Scroll of Wisdom) 루팅을 100% 차단(색상 힌트 무관 즉시 스킵 및 30초 스킵 캐시 등록, 가방 내 기존 감정 주문서의 보관함 정리는 유지)하고, v1.1.165 내비게이션 보강을 포함했습니다."
 }

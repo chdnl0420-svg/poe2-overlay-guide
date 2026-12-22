@@ -2043,6 +2043,41 @@ def test_local_loot_filter_does_not_pause_navigation_on_non_loot_labels(tmp_path
     assert client.loot_kinds.get(key) == "currency"
 
 
+def test_scroll_of_wisdom_never_picked_up_under_any_hint_and_cached_in_skipped(tmp_path):
+    import cv2
+    import numpy as np
+    import queue
+    import threading
+    from types import SimpleNamespace
+    from play_runtime import live, computer
+
+    # 1) live.category rejects 감정 주문서 / Scroll of Wisdom / 주문서 under every hint color (including 노랑 / 주황):
+    for hint in ("흰색", "노랑", "주황", "회색", ""):
+        assert live.category(hint, "감정 주문서") is None
+        assert live.category(hint, "감정주문서") is None
+        assert live.category(hint, "감정 주믄서") is None
+        assert live.category(hint, "Scroll of Wisdom") is None
+    # Real currencies are still picked up normally:
+    assert live.category("흰색", "엑잘티드 오브") == "currency"
+    assert live.category("주황", "연마석") == "currency"
+
+    # 2) live.filter_loot skips 감정 주문서 even on a yellow/orange-tinted label and caches it in computer.skipped (30s):
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    client.reader = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "감정 주문서"}])
+    frame = np.full((120, 220, 3), 25, np.uint8)
+    cv2.rectangle(frame, (40, 40), (140, 58), (0, 210, 240), -1)  # yellow tint
+    kept = client.filter_loot(frame, {"c1": (40, 40, 100, 18)}, 10.0)
+    assert kept == {}
+    assert len(client.local_skipped) == 1 and len(client.computer.skipped) == 1
+
+    # 3) computer.read_drop_text never classifies 감정 주문서 as currency:
+    reader_scroll = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "감정 주문서"}])
+    assert computer.read_drop_text(reader_scroll, frame[40:58, 40:140]) == "scroll"
+    reader_orb = SimpleNamespace(recognize_bgr=lambda patch, upscale=4: [{"text": "진화의 오브"}])
+    assert "currency" in computer.read_drop_text(reader_orb, frame[40:58, 40:140])
+
+
+
 
 
 

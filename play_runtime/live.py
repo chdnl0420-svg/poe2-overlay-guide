@@ -39,15 +39,22 @@ class Decisions:
         return {"approved": False} if choice is None else {"approved": True, "choice": choice}
 
 
+def _is_scroll_drop(text):
+    name=re.sub(r"\s+","",text or "")
+    return bool(name and (re.search(r"감정주[문믄몬]서|scrollofwisdom",name,re.I) or name.endswith("주문서")))
+
+
 def category(hint,text):
     name=re.sub(r"\s+","",text)
     if re.fullmatch(r"(?:[가-힣]+)?(?:주얼|쥬얼|에메랄드|사파이어|루비|다이아몬드)|(?:[a-z]+)*(?:jewel|emerald|sapphire|ruby|diamond)",name,re.I):
         return "jewel"
+    if _is_scroll_drop(name):
+        return None
     if not name or hint.startswith("파랑") or re.search(r"플라스[크그]|플래스크|flask|거점|체크포인트|포털|전이문|보관함|상인|야영지|은신처|골드|퀘스트목표",name,re.I):
         return None
     if "미가공" in name or "스킬젬" in name:
         return "gem"
-    if name.endswith(("오브","주문서","파편","에센스","연마석","숫돌","방어구장인의고철")):
+    if name.endswith(("오브","파편","에센스","연마석","숫돌","방어구장인의고철")):
         return "currency"
     if name=="보급품":
         return "supplies"
@@ -205,7 +212,7 @@ class Live(threading.Thread):
             else:
                 if inner.size:
                     self.local_skipped.append((now+6.0,inner.copy()))
-                    if hint.startswith(("흰색","파랑")):
+                    if hint.startswith(("흰색","파랑")) or _is_scroll_drop(joined):
                         self.computer.skipped.append((now+30,inner.copy()))
         self.local_skipped=self.local_skipped[-16:]
         self.computer.skipped=self.computer.skipped[-12:]

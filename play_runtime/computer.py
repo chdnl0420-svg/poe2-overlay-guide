@@ -100,11 +100,13 @@ def read_drop_text(reader,patch):
         names=[normalize_ko_text(line) for line in lines]
         if any(re.search(r"플라스[크그]|플래스크|flask",n) for n in names):
             return "flask"
+        if any(re.search(r"감정주[문믄몬]서|scrollofwisdom",n,re.I) or n.endswith("주문서") for n in names):
+            return "scroll"
         if any(re.fullmatch(r"\d+[골곰결월글금졸]드",n) for n in names):
             return "gold"
         if any("미가공" in n or "스킬젬" in n for n in names):
             return "글자에서 젬을 확인했습니다. gem으로 집으세요."
-        if any(n.endswith("오브") or n.endswith("주문서") for n in names):
+        if any(n.endswith("오브") for n in names):
             return "글자에서 화폐를 확인했습니다. currency로 집으세요."
     return ""
 
@@ -2400,7 +2402,7 @@ class GameComputer:
                 hint=label_hint(frame[y+2:y+h-2,x+2:x+w-2])
                 if not hint.startswith("파랑"):
                     hint=read_drop_text(reader,patch) or hint
-                if hint in ("gold","flask") or hint.startswith("파랑"):
+                if hint in ("gold","flask","scroll") or hint.startswith("파랑"):
                     self.cards.pop(key,None)
                     continue
                 ok,jpg=cv2.imencode(".jpg",cv2.resize(patch,None,fx=4,fy=4,interpolation=cv2.INTER_CUBIC))
