@@ -26,6 +26,9 @@ APP_ICON_ICO = ASSETS_DIR / "app_icon.ico"
 VERSION_FILE = ROOT / "version.json"
 
 OVERLAY_HIDDEN_IMPORTS: List[str] = [
+    "pythoncom",
+    "win32com.client",
+    "win32com.shell.shell",
     "PySide6",
     "trade_price",
     "build_importer",

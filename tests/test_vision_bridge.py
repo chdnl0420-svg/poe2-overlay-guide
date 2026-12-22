@@ -14,7 +14,7 @@ def test_launch_failure_redacted(tmp_path, monkeypatch):
     def fail(*args):
         error = PermissionError(13, "secret")
         error.winerror = 1314
-        error.stage = "create_token"
+        error.stage = "shell_execute"
         raise error
 
     monkeypatch.setattr(bridge, "_Worker", fail)
@@ -22,7 +22,7 @@ def test_launch_failure_redacted(tmp_path, monkeypatch):
     raw = (tmp_path / "vision-policy/worker_status.json").read_text()
     assert "secret" not in raw + result and "1314" in result
     info = json.loads(raw)
-    assert info["stage"] == "create_token" and info["errno"] == 13
+    assert info["stage"] == "shell_execute" and info["errno"] == 13
     assert info["exception"] == "PermissionError" and info["winerror"] == 1314
 
 
@@ -47,38 +47,48 @@ def test_background_batches_restore_policy(tmp_path):
 
 
 @pytest.mark.parametrize("elevated", [True, False])
-def test_token_fallback_never_uses_admin(tmp_path, monkeypatch, elevated):
+def test_launch_route(tmp_path, monkeypatch, elevated):
     from unittest.mock import Mock
-    api = Mock()
+    desktop, popen = Mock(), Mock()
     monkeypatch.setattr(bridge, "_base", lambda: tmp_path)
-    monkeypatch.setattr(bridge.c, "WinDLL", Mock(return_value=api), raising=False)
-    monkeypatch.setattr(bridge.c, "get_last_error", lambda: 1314, raising=False)
+    monkeypatch.setattr(bridge, "_elevated", lambda: elevated)
+    monkeypatch.setattr(bridge, "_desktop_execute", desktop)
     monkeypatch.setattr(bridge.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(bridge.subprocess, "Popen", Mock(side_effect=AssertionError))
-
-    def query(handle, kind, out, size, used):
-        out._obj.value = {19: 22, 18: 3, 20: int(handle.value != 33 or elevated)}[kind]
-        return True
-
-    def duplicate(handle, rights, attrs, level, kind, out):
-        assert handle.value == 22 and rights == 11 and kind == 1
-        out._obj.value = 33
-        return True
-
-    api.GetTokenInformation.side_effect = query
-    api.DuplicateTokenEx.side_effect = duplicate
-    api.CreateProcessWithTokenW.return_value = False
-    args = ["-B", "train", "script"]
+    monkeypatch.setattr(bridge.subprocess, "Popen", popen)
+    args = ["train", "a b.py"]
+    result = bridge._launch(args, {})
+    exe = str(tmp_path / "detector-lab/.venv/Scripts/pythonw.exe")
     if elevated:
-        with pytest.raises(PermissionError):
+        assert result is None
+        desktop.assert_called_once_with(exe, '-I -B -X utf8 train "a b.py"', str(tmp_path))
+        desktop.side_effect = OSError()
+        with pytest.raises(OSError):
             bridge._launch(args, {})
-        api.CreateProcessWithTokenW.assert_not_called()
-        api.CreateProcessAsUserW.assert_not_called()
+        popen.assert_not_called()
     else:
-        bridge._launch(args, {"Z": "1", "a": "2"})
-        call = api.CreateProcessAsUserW.call_args.args
-        assert call[0].value == 33 and call[6] == 0x08004400
-        assert call[7][:] == "a=2\0Z=1\0\0"
+        desktop.assert_not_called()
+        assert result is popen.return_value
+        assert popen.call_args.args[0] == [exe, "-I", "-B", "-X", "utf8", *args]
+        assert popen.call_args.kwargs["creationflags"] == 0x08004000
+
+
+def test_admin_child_aborts_before_connect(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(bridge, "_elevated", lambda: True)
+    connect = Mock()
+    monkeypatch.setattr(bridge.socket, "create_connection", connect)
+    with pytest.raises(SystemExit):
+        bridge._child_main()
+    connect.assert_not_called()
+
+
+def test_disconnect_stops_training(monkeypatch):
+    from unittest.mock import Mock
+    sock, stop = Mock(), Mock()
+    sock.recv.return_value = b""
+    monkeypatch.setattr(bridge.os, "_exit", stop)
+    bridge._watch_training(sock, threading.Event())
+    stop.assert_called_once_with(1)
 
 
 def test_frozen_requires_both_scripts(tmp_path, monkeypatch):

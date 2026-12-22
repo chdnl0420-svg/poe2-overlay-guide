@@ -20,7 +20,7 @@ def _base():
 
 
 def _python():
-    return _base() / "detector-lab/.venv/Scripts/python.exe"
+    return _base() / "detector-lab/.venv/Scripts/pythonw.exe"
 
 
 def _source():
@@ -111,148 +111,142 @@ def _train_policy(policy, root, stage, torch):
         namespace["_features"] = features
 
 
-# Never retry with the admin token.
-def _launch(args, env):
+def _elevated():
+    # Read-only TokenElevation. Fail closed if the query fails.
     from ctypes import wintypes as w
-
-    class Startup(c.Structure):
-        _fields_ = ([("cb", w.DWORD)] +
-                    [(k, w.LPWSTR) for k in ("reserved", "desktop", "title")] +
-                    [(k, w.DWORD) for k in ("x", "y", "cx", "cy", "cols", "rows", "fill", "flags")] +
-                    [("show", w.WORD), ("reserved2", w.WORD),
-                     ("extra", c.POINTER(c.c_ubyte))] +
-                    [(k, w.HANDLE) for k in ("stdin", "stdout", "stderr")])
-
-    class Info(c.Structure):
-        _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE),
-                    ("pid", w.DWORD), ("tid", w.DWORD)]
-
     api = c.WinDLL("advapi32", use_last_error=True)
-    kernel = c.WinDLL("kernel32", use_last_error=True)
-    H, D, P = w.HANDLE, w.DWORD, c.c_void_p
-    api.OpenProcessToken.argtypes = [H, D, c.POINTER(H)]
-    api.GetTokenInformation.argtypes = [H, D, P, D, c.POINTER(D)]
-    api.DuplicateTokenEx.argtypes = [H, D, P, D, D, c.POINTER(H)]
-    tail = [D, P, w.LPCWSTR, c.POINTER(Startup), c.POINTER(Info)]
-    api.CreateProcessWithTokenW.argtypes = [H, D, w.LPCWSTR, w.LPWSTR, *tail]
-    api.CreateProcessAsUserW.argtypes = [H, w.LPCWSTR, w.LPWSTR, P, P, w.BOOL, *tail]
-    kernel.CloseHandle.argtypes = [H]
-    token, linked, primary, shell, process = H(), H(), H(), H(), H()
-
-    def check(ok):
-        if not ok:
-            raise c.WinError(c.get_last_error())
-
-    def query(handle, kind, value):
-        check(api.GetTokenInformation(handle, kind, c.byref(value), c.sizeof(value),
-                                      c.byref(w.DWORD())))
-        return value.value
-
-    def user_info(handle):
-        size = D()
-        api.GetTokenInformation(handle, 1, None, 0, c.byref(size))
-        if c.get_last_error() != 122 or not size.value:
-            raise c.WinError(c.get_last_error())
-        data = c.create_string_buffer(size.value)
-        check(api.GetTokenInformation(handle, 1, data, len(data), c.byref(size)))
-        return data
-
-    exe = str(_python())
-    flags = subprocess.CREATE_NO_WINDOW | _limits(args[-2])[1]
-    stage = "open_token"
+    token = w.HANDLE()
+    if not api.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token)):
+        raise c.WinError(c.get_last_error())
     try:
-        check(api.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token)))
-        stage = "elevation"
-        if not query(token, 20, w.DWORD()):
-            stage = "launch"
-            return subprocess.Popen([exe, *args], cwd=_base(), env=env,
-                                    creationflags=flags, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        stage = "linked_token"
-        query(token, 19, linked)
-        stage = "duplicate_token"
-        # TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY, SecurityImpersonation, TokenPrimary
-        if not api.DuplicateTokenEx(linked, 0xB, None, 2, 1, c.byref(primary)):
-            code = c.get_last_error()
-            if code not in (5, 1314, 1346):
-                raise c.WinError(code)
-            # Identification-only linked handles cannot become primary tokens.
-            # Require the desktop token to match the linked logon and our SID.
-            stage = "shell_token"
-            user = c.WinDLL("user32", use_last_error=True)
-            user.GetShellWindow.restype = H
-            user.GetWindowThreadProcessId.argtypes = [H, c.POINTER(D)]
-            kernel.OpenProcess.argtypes = [D, w.BOOL, D]
-            kernel.OpenProcess.restype = H
-            api.EqualSid.argtypes = [P, P]
-            pid = D()
-            window = user.GetShellWindow()
-            check(window)
-            check(user.GetWindowThreadProcessId(window, c.byref(pid)))
-            process = H(kernel.OpenProcess(0x1000, False, pid))
-            check(process.value)
-            check(api.OpenProcessToken(process, 0xA, c.byref(shell)))
-            own, desktop = user_info(token), user_info(shell)
-            # TOKEN_STATISTICS starts with TokenId and AuthenticationId (LUIDs).
-            def logon(handle):
-                stats = c.create_string_buffer(56)
-                query(handle, 10, stats)
-                return stats.raw[8:16]
-            if (not api.EqualSid(P.from_buffer(own), P.from_buffer(desktop))
-                    or query(shell, 12, D()) != query(token, 12, D())
-                    or logon(shell) != logon(linked)):
-                raise PermissionError()
-            check(api.DuplicateTokenEx(shell, 0xB, None, 2, 1, c.byref(primary)))
-        stage = "verify_token"
-        if query(primary, 18, D()) != 3 or query(primary, 20, D()):
-            raise PermissionError("일반 권한 토큰 확인 실패")
-        si, pi = Startup(), Info()
-        si.cb, si.flags = c.sizeof(si), 1
-        stage = "environment"
-        line = subprocess.list2cmdline([exe, *args])
-        block = c.create_unicode_buffer("".join(f"{k}={env[k]}\0" for k in sorted(env, key=str.upper)))
-        common = (flags | 0x400, block, str(_base()), c.byref(si), c.byref(pi))
-        stage = "create_token"
-        if not api.CreateProcessWithTokenW(primary, 0, exe, c.create_unicode_buffer(line), *common):
-            code = c.get_last_error()
-            if code not in (5, 1314):
-                raise c.WinError(code)
-            # Same verified restricted primary token, no privilege adjustment or UAC.
-            stage = "create_as_user"
-            try:
-                check(api.CreateProcessAsUserW(primary, exe, c.create_unicode_buffer(line),
-                                               None, None, False, *common))
-            except OSError as error:
-                error.initial_winerror = code
-                raise
-        kernel.CloseHandle(w.HANDLE(pi.thread))
-        return w.HANDLE(pi.process)
-    except Exception as error:
-        error.stage = stage
-        raise
+        value = w.DWORD()
+        if not api.GetTokenInformation(token, 20, c.byref(value), c.sizeof(value),
+                                       c.byref(w.DWORD())):
+            raise c.WinError(c.get_last_error())
+        return bool(value.value or c.windll.shell32.IsUserAnAdmin())
     finally:
-        for handle in (primary, shell, process, linked, token):
-            if handle.value:
-                kernel.CloseHandle(handle)
+        c.windll.kernel32.CloseHandle(token)
+
+
+def _desktop_application(com):
+    from win32com.client import VARIANT, Dispatch
+    from win32com.shell import shell
+    windows = Dispatch("Shell.Application").Windows()
+    hwnd = VARIANT(com.VT_BYREF | com.VT_I4, 0)
+    # CSIDL_DESKTOP, SWC_DESKTOP, SWFO_NEEDDISPATCH
+    # Invoke directly so generated wrappers cannot omit the out HWND.
+    dispatch = windows._oleobj_
+    find = dispatch.GetIDsOfNames("FindWindowSW")
+    desktop = dispatch.Invoke(find, 0, com.DISPATCH_METHOD, True,
+                              VARIANT(com.VT_BYREF | com.VT_VARIANT, 0),
+                              VARIANT(com.VT_BYREF | com.VT_VARIANT, com.Empty),
+                              8, hwnd, 1)
+    if isinstance(desktop, tuple):
+        desktop = desktop[0]
+    if not desktop:
+        raise RuntimeError("Desktop unavailable")
+    desktop = Dispatch(desktop)
+    try:
+        provider = desktop._oleobj_.QueryInterface(com.IID_IServiceProvider)
+        top = com.MakeIID("{4C96BE40-915C-11CF-99D3-00AA004AE837}")
+        browser = provider.QueryService(top, shell.IID_IShellBrowser)
+        view = browser.QueryActiveShellView()
+        background = view.GetItemObject(0, com.IID_IDispatch)  # SVGIO_BACKGROUND
+        return Dispatch(background).Application
+    except (AttributeError, TypeError, com.com_error):
+        # Some pywin32 builds lack the native shell view wrappers.
+        return desktop.Document.Application
+
+
+def _desktop_execute(exe, params, cwd):
+    import pythoncom
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+    try:
+        app = _desktop_application(pythoncom)
+        try:
+            app.ShellExecute(exe, params, cwd, "open", 0)
+        except Exception as error:
+            error.stage = "shell_execute"
+            raise
+        finally:
+            del app
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _launch(args, env):
+    stage = "elevation"
+    try:
+        elevated = _elevated()
+        exe = _python()
+        if not exe.is_absolute():
+            raise ValueError("Absolute worker path required")
+        args = ["-I", "-B", "-X", "utf8", *args]
+        if elevated:
+            stage = "desktop"
+            _desktop_execute(str(exe), subprocess.list2cmdline(args), str(_base()))
+            return None  # Explorer supplies no trusted process handle.
+        stage = "launch"
+        return subprocess.Popen([str(exe), *args], cwd=_base(), env=env,
+                                creationflags=subprocess.CREATE_NO_WINDOW | _limits(args[-2])[1],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except Exception as error:
+        error.stage = getattr(error, "stage", stage)
+        raise
+
+
+def _environment(mode, folder):
+    env = {k: os.environ[k] for k in ("SystemRoot", "TEMP", "TMP", "USERPROFILE",
+                                     "USERNAME", "LOCALAPPDATA", "APPDATA", "ProgramData")
+           if k in os.environ}
+    env.update(PATH=str(Path(env["SystemRoot"]) / "System32"),
+               TORCH_HOME=str(folder / "torch"),
+               TORCHINDUCTOR_CACHE_DIR=str(folder / "torchinductor"))
+    env.update(_limits(mode)[0])
+    return env
+
+
+def _watch_training(sock, commit):
+    # Sole reader until publication. Never interrupt the two-file commit.
+    try:
+        if sock.recv(1) == b"C":
+            commit.set()
+            return
+    except OSError:
+        pass
+    os._exit(1)
 
 
 def _child_main():
     import ctypes, os, sys, socket, json, struct, tempfile, hashlib, shutil
     from pathlib import Path
-    if ctypes.windll.shell32.IsUserAnAdmin():
+    if _elevated() or not sys.flags.isolated:
         sys.exit(2)
     port, nonce, mode, script = sys.argv[1:]
     s = socket.create_connection(('127.0.0.1', int(port)), 5)
-    s.settimeout(None)
     s.sendall(bytes.fromhex(nonce))
+    if s.recv(1) != b"A":
+        sys.exit(2)
+    s.settimeout(None)
     def send(obj):
         data = json.dumps(obj, allow_nan=False).encode()
         s.sendall(struct.pack('!I', len(data)) + data)
-    phase = "imports"
+    phase = "environment"
     if mode == "train":
         def failed(kind, error, tb):
             send({"worker_error": _details(phase, error)})
         sys.excepthook = failed
+        commit = threading.Event()
+        threading.Thread(target=_watch_training, args=(s, commit), daemon=True).start()
+    if Path.cwd() != _base():
+        raise PermissionError("Unexpected desktop profile")
+    folder = _base() / "vision-policy"
+    env = _environment(mode, folder)
+    os.environ.clear()
+    os.environ.update(env)
+    sys.path.insert(0, str(folder / "packages"))
+    phase = "imports"
     # Clear the frozen parent's DLL directory in this interpreter only.
     if not ctypes.windll.kernel32.SetDllDirectoryW(None):
         raise ctypes.WinError()
@@ -266,7 +260,6 @@ def _child_main():
     torch.set_num_threads(1 if mode == 'train' else 4)
     phase = "policy"
     policy = runpy.run_path(script)
-    folder = Path.cwd() / 'vision-policy'
     target = folder / 'candidate.pt'
     if mode == 'train':
         folder.mkdir(exist_ok=True)
@@ -285,8 +278,7 @@ def _child_main():
             m['sha256'] = hashlib.sha256(model.read_bytes()).hexdigest()
             report.write_text(json.dumps(m, allow_nan=False, indent=2), encoding='utf8')
             send(m)
-            s.settimeout(15)
-            if s.recv(1) == b'C':
+            if commit.wait(15):
                 phase = "publish"
                 backup = stage / 'previous'
                 if target.exists():
@@ -346,16 +338,7 @@ class _Worker:
         self.exit_code = None
         if not available():
             raise RuntimeError("로컬 화면 학습 환경이 없습니다")
-        base = _base()
-        folder = base / "vision-policy"
-        env = {k: os.environ[k] for k in ("SystemRoot", "TEMP", "TMP", "USERPROFILE",
-                                         "USERNAME", "LOCALAPPDATA", "APPDATA", "ProgramData")
-               if k in os.environ}
-        env.update(PATH=str(Path(env["SystemRoot"]) / "System32"),
-                   PYTHONPATH=str(folder / "packages"), TORCH_HOME=str(folder / "torch"),
-                   TORCHINDUCTOR_CACHE_DIR=str(folder / "torchinductor"),
-                   PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1", PYTHONUTF8="1")
-        env.update(_limits(mode)[0])
+        env = _environment(mode, _base() / "vision-policy")
         stage = "listener"
         try:
             with socket.socket() as listener:
@@ -363,16 +346,17 @@ class _Worker:
                 listener.listen(1)
                 nonce = secrets.token_bytes(32)
                 script = _source()
-                args = ["-B", "-s", str(script.with_name("vision_bridge.py")),
+                args = [str(script.with_name("vision_bridge.py")),
                         str(listener.getsockname()[1]), nonce.hex(), mode, str(script)]
-                stage = "job"
-                self.job = _job()
                 stage = "launch"
                 self.proc = _launch(args, env)
-                stage = "assign_job"
-                kernel = c.WinDLL("kernel32", use_last_error=True)
-                if not kernel.AssignProcessToJobObject(self.job, self.handle()):
-                    raise c.WinError(c.get_last_error())
+                if self.proc is not None:
+                    stage = "job"
+                    self.job = _job()
+                    stage = "assign_job"
+                    kernel = c.WinDLL("kernel32", use_last_error=True)
+                    if not kernel.AssignProcessToJobObject(self.job, self.handle()):
+                        raise c.WinError(c.get_last_error())
                 stage = "connect"
                 deadline = monotonic() + 15
                 while True:
@@ -385,6 +369,7 @@ class _Worker:
                 stage = "handshake"
                 if not secrets.compare_digest(nonce, self._read(32, deadline)):
                     raise PermissionError("잘못된 학습 연결")
+                self.send(b"A")
         except BaseException as error:
             self.close()
             error.stage = getattr(error, "stage", stage)
@@ -392,8 +377,7 @@ class _Worker:
             raise
 
     def handle(self):
-        return (c.c_void_p(int(self.proc._handle))
-                if isinstance(self.proc, subprocess.Popen) else self.proc)
+        return c.c_void_p(int(self.proc._handle))
 
     def _poll(self, sock, deadline):
         if self.cancel is not None and self.cancel.is_set():
@@ -401,7 +385,8 @@ class _Worker:
         left = deadline - monotonic()
         if left <= 0:
             raise TimeoutError()
-        if sock is not self.conn and not c.windll.kernel32.WaitForSingleObject(self.handle(), 0):
+        if (self.proc is not None and sock is not self.conn
+                and not c.windll.kernel32.WaitForSingleObject(self.handle(), 0)):
             raise RuntimeError("화면 학습 프로세스 시작 실패")
         sock.settimeout(min(.15, left))
 
@@ -442,8 +427,6 @@ class _Worker:
                 code = c.c_uint32()
                 if kernel.GetExitCodeProcess(handle, c.byref(code)):
                     self.exit_code = code.value
-            if not isinstance(self.proc, subprocess.Popen):
-                kernel.CloseHandle(handle)
             self.proc = None
         if self.job is not None:
             kernel.CloseHandle(self.job)
@@ -453,13 +436,11 @@ class _Worker:
 _train_lock = threading.Lock()
 
 _CAUSE = {
-    "shell_token": "데스크톱 사용자 권한 확인",
+    "desktop": "Explorer 데스크톱 연결", "shell_execute": "Explorer 일반 권한 실행",
     "packages": "실행 파일 또는 패키지 누락", "scripts": "설치본 학습 스크립트 누락",
     "listener": "로컬 연결 준비", "job": "작업 객체 생성", "assign_job": "작업 객체 연결",
-    "launch": "파이썬 실행", "open_token": "실행 권한 조회", "elevation": "관리자 권한 확인",
-    "linked_token": "일반 권한 조회", "duplicate_token": "일반 권한 토큰 복제",
-    "verify_token": "일반 권한 검증", "environment": "실행 환경 구성",
-    "create_token": "일반 권한 실행", "create_as_user": "일반 사용자 실행",
+    "launch": "파이썬 실행", "elevation": "관리자 권한 확인",
+    "environment": "실행 환경 구성",
     "connect": "학습 프로세스 연결", "handshake": "연결 인증", "imports": "학습 패키지 로드",
     "policy": "학습 코드 로드", "train": "모델 학습", "report": "검증 결과 확인",
     "publish": "모델 저장", "receive": "학습 결과 수신",
@@ -468,7 +449,7 @@ _CAUSE = {
 
 def _details(stage, error):
     return dict(stage=stage, exception=type(error).__name__,
-                winerror=getattr(error, "winerror", None), errno=getattr(error, "errno", None),
+                winerror=getattr(error, "winerror", getattr(error, "hresult", None)), errno=getattr(error, "errno", None),
                 initial_winerror=getattr(error, "initial_winerror", None))
 
 
