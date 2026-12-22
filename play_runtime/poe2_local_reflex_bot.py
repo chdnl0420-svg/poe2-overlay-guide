@@ -616,6 +616,9 @@ def _has_panel_title(hsv: np.ndarray, x: float, y: float) -> bool:
 def detect_world_or_waypoint_ui_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> bool:
     if img_bgr is None or img_bgr.ndim != 3 or min(img_bgr.shape[:2]) < 120:
         return False
+    from .panels import waypoint_layout
+    if waypoint_layout(img_bgr):
+        return True
     if hsv is None:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     if _has_panel_title(hsv, 0.50, 0.055):

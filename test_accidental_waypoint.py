@@ -95,3 +95,45 @@ def test_exact_close_rechecks_before_click(monkeypatch,case):
     ok=GameComputer.close_accidental_waypoint(app,shot,True,lambda:case!="travel" or not calls)
     assert ok==(case=="ok")
     assert [(p["x"],p["y"]) for n,p in calls if n=="click"]==([(612,32)] if ok else [])
+
+
+@pytest.mark.parametrize("case", ["prior","other","travel","manual","move","expired","inactive","switch","order","menu"])
+def test_initial_waypoint_once(monkeypatch,tmp_path,case):
+    import queue
+    from play_runtime import live
+    monkeypatch.setattr(live,"log_event",lambda *args:None)
+    client=live.Live.__new__(live.Live)
+    client.root=tmp_path
+    client.messages=queue.Queue()
+    client.stop=Event()
+    client.connected=case!="inactive"
+    client.sessions=1
+    client.order=SimpleNamespace(stage=None)
+    client._startup_until=live.time.monotonic()+(-1 if case=="expired" else 30)
+    app=client.computer=SimpleNamespace(manual=case=="manual",stop=client.stop,storage=None,
+        inventory_opened=False,passive_open=False,cards=[],farm_hover=None,ready=lambda:True)
+    agent=dict(mode="MOVE" if case=="move" else "UI_OPEN_SAFE_PAUSE",running=True)
+    info=dict(supervisorMode="local",travel=case=="travel",menu=case=="menu")
+    order=dict(stage="bought" if case=="order" else None)
+    monkeypatch.setattr(live,"read",lambda path:{"reflex_bot_status.json":agent,
+        "continuous_stream_status.json":info,"boot_order.json":order}[path.name])
+    calls=[]
+    def close(shot,frame,eligible):
+        if case=="switch":
+            app.manual=True
+        if eligible():
+            calls.append(shot)
+            return True
+        return False
+    app.close_accidental_waypoint=close
+    monkeypatch.setattr(panels,"waypoint_map",bool)
+    for frame in (case!="other",True):
+        startup=client._startup_allowed(agent,order,None)
+        if startup:
+            client._try_startup_waypoint("shot",frame)
+        app.manual=False
+        agent["mode"]="UI_OPEN_SAFE_PAUSE"
+        info.clear()
+        info.update(supervisorMode="local")
+        order.clear()
+    assert calls==(["shot"] if case=="prior" else [])

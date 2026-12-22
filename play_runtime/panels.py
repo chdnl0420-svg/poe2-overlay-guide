@@ -336,9 +336,34 @@ def checkpoint_map(frame):
     return _map_title(frame,"체크포인트")
 
 
+def waypoint_layout(frame):
+    """Fixed controls only. Panning moves the map behind both control strips."""
+    if getattr(frame, "shape", ()) != (576, 960, 3) or not close_point(frame, 612, 32):
+        return False
+    tabs = cv2.cvtColor(frame[47:59, 420:540], cv2.COLOR_BGR2GRAY)
+    for x in (438, 480, 521):
+        tab = tabs[:, x-420-16:x-420+17]
+        top, bottom = tab[:3].mean(), tab[-3:].mean()
+        if not (30 < top < 85 and bottom < 42 and top-bottom > 10):
+            return False
+        # Bright lettering confined to the middle of each dark beveled tab.
+        if not 9 <= cv2.countNonZero(cv2.inRange(tab[3:10, 10:23], 71, 255)) <= 62:
+            return False
+    # Cyan third icon between warm icons. The background can be land or black.
+    warm = 0
+    for y in (166, 197, 228, 259, 291, 322, 353):
+        b, g, r, _ = cv2.mean(frame[y-5:y+6, 930:941])
+        if y == 228:
+            if not (85 < g < 165 and b-r > 14 and g-r > 10):
+                return False
+        elif 75 < g < 175 and r-b > 8 and g-b > 4:
+            warm += 1
+    return warm >= 5
+
+
 def waypoint_map(frame):
     from ui_header_detector import detect_ui_headers
-    return (_map_title(frame,"순간이동") and
+    return ((waypoint_layout(frame) or _map_title(frame,"순간이동")) and
             not (set(detect_ui_headers(frame).visible_panels)-{"waypoint"}))
 
 

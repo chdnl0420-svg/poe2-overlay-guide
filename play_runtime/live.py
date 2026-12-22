@@ -19,7 +19,11 @@ _DEFAULT_PASSIVE_TOOLTIP = panel_mod.passive_tooltip
 
 def accidental_waypoint(app,agent,info,moved,now):
     return bool(type(moved) in (float,int) and 0<=now-moved<=3
-                and agent.get("uiAutoMoveAt")==moved and agent.get("running")
+                and agent.get("uiAutoMoveAt")==moved and _waypoint_safe(app,agent,info))
+
+
+def _waypoint_safe(app,agent,info):
+    return bool(agent.get("running")
                 and agent.get("mode")=="UI_OPEN_SAFE_PAUSE"
                 and not agent.get("detectedMonsters") and not agent.get("bossPattern")
                 and not app.manual and not app.stop.is_set() and not app.storage
@@ -209,6 +213,8 @@ class Live(threading.Thread):
             return None
         if not image.endswith(b"\xff\xd9"):
             return None
+        if data["mode"]!="UI_OPEN_SAFE_PAUSE":
+            self._startup_until=0
         self.last_frame=data["ts"]
         return base64.b64encode(image).decode("ascii")
 
@@ -620,6 +626,36 @@ class Live(threading.Thread):
     def focus_allowed(self):
         return not self.stop.is_set() and (not self.computer.manual or self.review_requested)
 
+    def _startup_safe(self,agent,order,deadline):
+        if not (self.connected and self.sessions==1 and time.monotonic()<deadline
+                and not self.stop.is_set() and not self.order.stage and self.messages.empty()
+                and order.get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending")):
+            return False
+        info=read(self.root/"continuous_stream_status.json")
+        return (_waypoint_safe(self.computer,agent,info)
+                and not any(source.get(key) for source in (agent,info)
+                            for key in ("menu","menuOpen","interrupted","interruption","storage",
+                                        "travel","waypoint","manual")))
+
+    def _startup_allowed(self,agent,order,message):
+        deadline=getattr(self,"_startup_until",0)
+        if not deadline or message is not None or not self._startup_safe(agent,order,deadline):
+            self._startup_until=0
+            return False
+        return True
+
+    def _try_startup_waypoint(self,shot,frame):
+        deadline=self._startup_until
+        self._startup_until=0
+        def eligible():
+            return self._startup_safe(read(self.root/"reflex_bot_status.json"),
+                                      read(self.root/"boot_order.json"),deadline)
+        if not eligible() or not panel_mod.waypoint_map(frame):
+            return False
+        if self.computer.close_accidental_waypoint(shot,frame,eligible):
+            log_event("session","startup_waypoint_closed")
+        return True
+
     def tick(self,image):
         app=self.computer
         order=read(self.root/"boot_order.json")
@@ -629,6 +665,7 @@ class Live(threading.Thread):
             return
         message=self.messages.get_nowait() if not self.messages.empty() else None
         agent=read(self.root/"reflex_bot_status.json")
+        startup=self._startup_allowed(agent,order,message)
         moved=agent.get("uiAutoMoveAt")
         if moved and moved!=getattr(self,"_seen_move",None):
             self._seen_move=moved
@@ -735,11 +772,14 @@ class Live(threading.Thread):
             if frame is None:
                 return
             if moved and moved==getattr(self,"_pending_move",None):
+                self._startup_until=0
                 self._pending_move=None
                 if eligible() and panel_mod.waypoint_map(frame):
                     if app.close_accidental_waypoint(shot,frame,eligible):
                         log_event("session","accidental_waypoint_closed")
                     return
+            elif startup and self._try_startup_waypoint(shot,frame):
+                return
             if panel_mod.checkpoint_map(frame):
                 if app.close_checkpoint(shot,frame):
                     log_event("session","checkpoint_map_closed")
@@ -795,6 +835,7 @@ class Live(threading.Thread):
     def run_local(self):
         self.connected=True
         self.sessions=1
+        self._startup_until=time.monotonic()+30
         log_event("session","local_started")
         try:
             while not self.stop.wait(.18):
