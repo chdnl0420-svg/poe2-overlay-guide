@@ -24,12 +24,11 @@ _MESSAGES = {
     "target_changed": "게임이 종료되거나 창이 변경되었습니다. 다시 녹화를 시작하세요.",
     "no_game": "POE2를 실행하고 캐릭터로 접속한 뒤 다시 시작하세요.",
     "focus_failed": "게임 전환 실패 · 가이드와 게임의 실행 권한을 맞추고 다시 시작하세요.",
-    "focus_lost": "게임이 전면에서 벗어나 녹화를 중지했습니다.",
+    "focus_lost": "게임 창 복귀를 기다립니다.",
     "bindings": "게임의 이동 방식과 키 설정을 저장한 뒤 다시 시도하세요.",
     "frame_timeout": "게임 화면 수신 지연 · 게임 창을 복원하고 다시 시작하세요.",
     "unsafe_screen": "채팅과 메뉴를 닫고 생명력이 보이는 플레이 화면에서 다시 시작하세요.",
-    "escape": "Esc로 녹화를 중지했습니다.",
-    "menu_or_edit": "메뉴·편집 키를 놓고 다시 시작하세요.",
+    "menu_or_edit": "메뉴·채팅을 닫고 키를 놓으면 자동 재개됩니다.",
     "stop_flag": "중지 요청으로 녹화를 종료했습니다.",
     "stopped": "녹화를 종료했습니다.",
     "save": "녹화 폴더의 쓰기 권한과 남은 공간을 확인하세요.",
@@ -153,9 +152,7 @@ def _down(code):
 
 def _guard():
     # Safety vetoes only. Never include these in the action stream.
-    if _down(27):
-        raise _End("escape")
-    if any(_down(k) for k in (13, 191, 17, 18, 91, 92)):
+    if any(_down(k) for k in (27, 13, 191, 17, 18, 91, 92)):
         raise _End("menu_or_edit")
 
 
@@ -191,6 +188,7 @@ class DemoRecorder:
         if stage == "paused" and running:
             hint = {
                 "focus_lost": "원래 게임 창으로 돌아오세요.",
+                "menu_or_edit": "메뉴·채팅을 닫고 키를 놓으세요.",
                 "frame_timeout": "게임 창을 복원하고 화면 수신을 기다리세요.",
                 "unsafe_screen": "채팅·메뉴를 닫고 로딩이 끝날 때까지 기다리세요.",
             }.get(reason, "게임 화면에서 키와 마우스 버튼을 놓으세요.")
@@ -297,8 +295,6 @@ class DemoRecorder:
             while not self._stop.is_set():
                 if _flags(paths) != baseline:
                     raise _End("stop_flag")
-                if _down(27):
-                    raise _End("escape")
                 if target is None:
                     target = _foreground_game()
                     if target is None:
@@ -336,8 +332,6 @@ class DemoRecorder:
                 if _flags(paths) != baseline:
                     raise _End("stop_flag")
                 if not foreground():
-                    if _down(27):
-                        raise _End("escape")
                     raise _End("focus_lost")
                 _guard()
 
@@ -375,7 +369,7 @@ class DemoRecorder:
             self._record(read_frame, target[0], bot, keys, check, lost)
         except _End as exc:
             reason = str(exc)
-            if reason in ("escape", "stop_flag", "invalid_capture"):
+            if reason in ("stop_flag", "invalid_capture"):
                 self.cancel()
         except Exception as exc:
             error = type(exc).__name__
@@ -407,12 +401,13 @@ class DemoRecorder:
                 check()
                 rect = _client(hwnd)
                 shot, image = read_frame(after)
-                check()
                 if not shot.get("ok") and shot.get("error") == "NO_FRESH_FRAME":
+                    check()
                     raise _End("frame_timeout")
                 if (not shot.get("ok") or shot.get("gameHwnd") != hwnd
                         or shot.get("cropFallback") is not False):
                     raise _End("invalid_capture")
+                check()
                 if rect != _client(hwnd):
                     raise _End("geometry")
                 after = shot["captureStart"]
@@ -420,7 +415,7 @@ class DemoRecorder:
                 self._stage = "screen"
                 _check_screen(bot, frame)
                 check()
-                actions = {name for code, name in keys.items() if _down(code)}
+                actions = {name for code, name in keys.items() if code != 27 and _down(code)}
                 if paused:
                     check()
                     stable = 0 if actions else stable + 1

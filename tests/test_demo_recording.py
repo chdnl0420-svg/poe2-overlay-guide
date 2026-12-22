@@ -32,9 +32,11 @@ class FakeFrames:
         if self.scenario == "timeout" or (self.scenario == "warmup" and self.n == 1):
             return dict(ok=False, error="NO_FRESH_FRAME"), None
         frame = np.full((576, 960, 3), 152, np.uint8)
-        if self.scenario == "chat" or (self.scenario == "resume" and self.n == 3):
+        if self.scenario == "chat" or (self.scenario in ("resume", "esc") and self.n == 3):
             frame[420:440, :390] = 0
-        if self.scenario in ("resume", "fatal"):
+        if self.scenario == "esc":
+            self.focus = self.n < 8
+        elif self.scenario in ("resume", "fatal"):
             self.focus = self.n not in (2, 8)
         elif self.scenario == "focus" or self.n >= (6 if self.scenario == "warmup" else 4):
             self.focus = False
@@ -75,7 +77,7 @@ class RecorderTests(unittest.TestCase):
             publish(stage, reason, *args, **kwargs)
             if stage == "paused" and kwargs.get("running"):
                 self.pauses.append(reason)
-                if scenario in ("resume", "fatal") and source.n < 8:
+                if scenario in ("resume", "fatal", "esc") and source.n < 8:
                     source.focus = True
                 elif reason != "idle" and scenario != "warmup":
                     self.rec._stop.set()
@@ -84,6 +86,10 @@ class RecorderTests(unittest.TestCase):
 
         def down(code):
             if code == 27:
+                if scenario == "resume" and not source.focus:
+                    return True
+                return scenario == "esc" and source.n == 2 and not self.pauses
+            if code != 2:
                 return False
             self.assertTrue(source.focus)
             polled.append(code)
@@ -106,7 +112,7 @@ class RecorderTests(unittest.TestCase):
                 patch.object(demo, "_target", side_effect=lambda bot: (7, 1, 2) if source.focus else None), \
                 patch.object(demo, "_client", return_value=(-100, 20, 960, 576)), \
                 patch.object(demo, "_check_screen", side_effect=screen), \
-                patch.object(demo, "_guard"), patch.object(demo, "_down", side_effect=down):
+                patch.object(demo, "_down", side_effect=down):
             self.rec._run(None, [flag], baseline, {2: "mouse_right"}, (7, 1, 2))
         self.assertFalse(self.rec.status()["running"])
         if source.n:
@@ -171,9 +177,15 @@ class RecorderTests(unittest.TestCase):
         restore.assert_called_once()
         self.assertEqual(restore.call_args.args[2].value, 7)
 
+    def test_escape_pauses_then_records_fresh_frames_after_chat(self):
+        self.assertEqual(self.simulate("esc"), [2] * 5)
+        self.assertEqual(self.pauses, ["menu_or_edit", "unsafe_screen", "idle", "focus_lost"])
+        state = self.rec.status()
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+
     def test_escape_veto(self):
         with patch.object(demo, "_down", side_effect=lambda key: key == 27):
-            with self.assertRaisesRegex(demo._End, "escape"):
+            with self.assertRaisesRegex(demo._End, "menu_or_edit"):
                 demo._guard()
 
     def test_bindings(self):
