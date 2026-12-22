@@ -160,7 +160,25 @@ def load_tools_state() -> Dict[str, Any]:
     return out
 
 
-def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 0.35) -> Dict[str, Any]:
+def _worker_pid_alive(worker_file: Optional[Path] = None) -> bool:
+    wf = WORKER_FILE if worker_file is None else worker_file
+    st = read_json_safe(wf)
+    if not isinstance(st, dict):
+        return False
+    try:
+        pid = int(st.get("pid") or 0)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return False
+
+
+def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 0.60) -> Dict[str, Any]:
     st = read_json_safe(WORKER_FILE)
     if not st or not st.get("port") or not st.get("token"):
         return {"ok": False, "error": "NO_WORKER"}
@@ -189,11 +207,13 @@ def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: f
 def is_worker_shutdown_signal(
     resp: Optional[Dict[str, Any]],
     http_error_streak: int = 0,
+    worker_alive: Optional[bool] = None,
 ) -> Tuple[bool, int, Optional[str]]:
     """워커 응답에서 컴퓨터사용 종료/Esc 긴급정지/연결 끊김 여부를 판별합니다."""
+    limit = 12 if ( _worker_pid_alive() if worker_alive is None else bool(worker_alive) ) else 2
     if not isinstance(resp, dict):
         next_streak = http_error_streak + 1
-        if next_streak >= 2:
+        if next_streak >= limit:
             return True, next_streak, "HTTP_ERROR"
         return False, next_streak, None
 
@@ -204,7 +224,7 @@ def is_worker_shutdown_signal(
         return True, http_error_streak + 1, "NO_WORKER"
     if err == "HTTP_ERROR":
         next_streak = http_error_streak + 1
-        if next_streak >= 2:
+        if next_streak >= limit:
             return True, next_streak, "HTTP_ERROR"
         return False, next_streak, None
     if resp.get("ok"):
@@ -1030,7 +1050,9 @@ def smooth_click(
     if isinstance(moved, dict):
         return moved
     fx, fy = moved
-    actual_hold = int(hold_ms) if hold_ms is not None else (random.randint(12, 26) if combat else 24)
+    if not combat:
+        settle_fn(0.025)
+    actual_hold = int(hold_ms) if hold_ms is not None else (random.randint(12, 26) if combat else 45)
     return worker_fn("click", {"x": fx, "y": fy, "button": button, "holdMs": actual_hold})
 
 
@@ -3664,7 +3686,7 @@ def capture_game_frame(live=False, secondary=False):
     params = {"hwnd": hwnd, "maxWidth": 960, "quality": 90, "inline": False}
     if live:
         params["savePath"] = str(BASE_DIR / "reflex_live_frames" / f"frame_{next(_live_slots)}.jpg")
-    shot = call_worker("capture_secondary", params, timeout=.6) if secondary else call_worker("screenshot", params)
+    shot = call_worker("capture_secondary", params, timeout=1.10) if secondary else call_worker("screenshot", params, timeout=1.10)
     shot["gameHwnd"] = hwnd
     if not shot.get("ok") or not shot.get("path") or not game_window_matches(shot):
         return shot, None, None, "LOADING_SAFE_PAUSE"
@@ -6475,7 +6497,7 @@ def main(*, manual_navigation=False) -> None:
 
     try:
         while not STOP_FLAG.exists():
-            status = call_worker("status", {}, timeout=0.75 if error_streak else 0.45)
+            status = call_worker("status", {}, timeout=1.60 if error_streak else 0.95)
             shut, error_streak, reason = is_worker_shutdown_signal(status, error_streak)
             if shut:
                 shutdown_reason = reason
@@ -7223,7 +7245,7 @@ def main(*, manual_navigation=False) -> None:
                 pass
         audit.interrupt()
         stats["combatAudit"]=audit.summary()
-        if shutdown_reason=="agent_exception" and "--managed" in sys.argv:
+        if "--managed" in sys.argv and shutdown_reason != "EMERGENCY_STOPPED":
             stats["tools"]=dict(auto_detect_monsters=False,auto_attack=False,auto_move=False,move_direction="AUTO")
             write_json_safe(TOOLS_STATE_FILE,stats["tools"])
         else:

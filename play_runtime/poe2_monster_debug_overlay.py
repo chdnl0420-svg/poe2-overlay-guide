@@ -151,7 +151,23 @@ def is_payload_stale(ts: Any, now: Optional[float] = None, max_age_sec: float = 
     return not -0.1 <= cur - t <= max_age_sec
 
 
-def query_worker_status(worker_file: Path = WORKER_FILE, timeout: float = 0.2) -> Dict[str, Any]:
+def _worker_pid_alive(worker_file: Optional[Path] = None) -> bool:
+    wf = WORKER_FILE if worker_file is None else worker_file
+    try:
+        st = json.loads(wf.read_text(encoding="utf-8"))
+        pid = int(st.get("pid") or 0) if isinstance(st, dict) else 0
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return False
+
+
+def query_worker_status(worker_file: Path = WORKER_FILE, timeout: float = 0.9) -> Dict[str, Any]:
     """antigravity-computer-use 워커 status를 가볍게 조회합니다."""
     try:
         st = json.loads(worker_file.read_text(encoding="utf-8"))
@@ -180,13 +196,15 @@ def should_overlay_quit(
     status_resp: Optional[Dict[str, Any]],
     error_streak: int = 0,
     stop_flag: Path = STOP_OVERLAY_FLAG,
+    worker_alive: Optional[bool] = None,
 ) -> Tuple[bool, int]:
     """종료 플래그 또는 워커 emergencyStopped / 미응답 감지 시 True 반환."""
     if stop_flag.exists():
         return True, error_streak
+    limit = 12 if (_worker_pid_alive() if worker_alive is None else bool(worker_alive)) else 2
     if not isinstance(status_resp, dict):
         next_streak = error_streak + 1
-        return next_streak >= 2, next_streak
+        return next_streak >= limit, next_streak
     err = str(status_resp.get("error") or "")
     if err == "EMERGENCY_STOPPED" or bool(status_resp.get("emergencyStopped")):
         return True, 0
@@ -194,7 +212,7 @@ def should_overlay_quit(
         return True, error_streak + 1
     if err == "HTTP_ERROR":
         next_streak = error_streak + 1
-        return next_streak >= 2, next_streak
+        return next_streak >= limit, next_streak
     if status_resp.get("ok"):
         return False, 0
     return False, error_streak
@@ -672,7 +690,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         QtWidgets.QApplication.quit()
 
     def _check_worker_alive(self) -> bool:
-        resp = query_worker_status(timeout=0.80 if self._worker_error_streak else 0.20)
+        resp = query_worker_status(timeout=1.50 if self._worker_error_streak else 0.90)
         quit_now, self._worker_error_streak = should_overlay_quit(
             resp,
             error_streak=self._worker_error_streak,
@@ -681,7 +699,8 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         if quit_now:
             self._quit_overlay()
             return True
-        write_overlay_heartbeat(running=bool(resp and resp.get("ok")), capture_excluded=self._capture_excluded)
+        running_ok = bool((resp and resp.get("ok")) or (self._worker_error_streak > 0 and _worker_pid_alive()))
+        write_overlay_heartbeat(running=running_ok, capture_excluded=self._capture_excluded)
         return False
 
     def set_payload(self, payload: Dict[str, Any]) -> None:

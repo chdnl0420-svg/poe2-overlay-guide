@@ -213,6 +213,7 @@ class GameComputer:
         self.inventory_opened = self.stash_opened = self.in_camp = False
         self.closing_stash = None
         self.close_attempts = 0
+        self.inventory_close_attempts = 0
         self.service_cards = {}
         self.refresh_bag = False
         self.space_needed = (1,1)
@@ -448,11 +449,32 @@ class GameComputer:
                         continue
                     if self.safe_field(current):
                         self.inventory_opened = self.refresh_bag = False
+                        self.inventory_close_attempts = 0
                         return frame
                     if not detect_ui_headers(current).visible_panels and bot.is_active_ingame_hud_bgr(current):
                         self.inventory_opened = False
+                        self.inventory_close_attempts = 0
+                if self.inventory_opened and self.ready() and bot.game_window_matches(shot):
+                    _, retry_cur = self.capture()
+                    if retry_cur is not None and detect_ui_headers(retry_cur).visible_panels == {"inventory"} and same_gear(self.gear_reference, retry_cur):
+                        if bot.call_worker("game_panel", {"panel": "inventory"}).get("ok"):
+                            log_event("session", "panel_control", action="close_panel_key_i", accepted=True)
+                            for _ in range(4):
+                                if self.stop.wait(.09):
+                                    return None
+                                _, current = self.capture()
+                                if current is None:
+                                    continue
+                                if self.safe_field(current):
+                                    self.inventory_opened = self.refresh_bag = False
+                                    self.inventory_close_attempts = 0
+                                    return frame
+                                if not detect_ui_headers(current).visible_panels and bot.is_active_ingame_hud_bgr(current):
+                                    self.inventory_opened = False
+                                    self.inventory_close_attempts = 0
                 if not self.inventory_opened:
                     self.refresh_bag = False
+                    self.inventory_close_attempts = 0
                     return frame
         return None
 
@@ -705,7 +727,7 @@ class GameComputer:
             return {"ok":False}
         if self.panel_action("close_panel",938,51,frame,shot,{"inventory"}).get("state")!="sent":
             return {"ok":False}
-        for _ in range(8):
+        for attempt_idx in range(8):
             if self.stop.wait(.12):
                 break
             _,field=self.capture()
@@ -716,6 +738,8 @@ class GameComputer:
                 self.control("resume")
                 log_event("session","local_bag_recovered")
                 return {"ok":True}
+            if attempt_idx == 3 and field is not None and detect_ui_headers(field).visible_panels == {"inventory"} and same_gear(frame, field) and self.ready() and bot.game_window_matches(shot):
+                bot.call_worker("game_panel", {"panel": "inventory"})
         return {"ok":False}
 
     def block_storage(self, reason):
@@ -1629,6 +1653,12 @@ class GameComputer:
             if not same_gear(self.gear_reference,frame):
                 self.block_storage("장착품 대조에 실패해 소지품을 유지합니다.")
                 return blocked
+            self.inventory_close_attempts += 1
+            if self.inventory_close_attempts >= 3 and self.ready() and bot.game_window_matches(shot):
+                self.inventory_close_attempts = 0
+                ok = bool(bot.call_worker("game_panel", {"panel": "inventory"}).get("ok"))
+                log_event("session", "panel_control", action="close_panel_key_i", accepted=ok)
+                return {"ok": ok}
             return {"ok":self.panel_action("close_panel",938,51,frame,shot,panels).get("state")=="sent"}
         if action in ("waypoint_hover","waypoint_travel","waypoint_tab","waypoint_close"):
             if self.storage not in ("return","return_waypoint") or panels!={"waypoint"} or not close_point(frame,612,32):
@@ -2391,10 +2421,17 @@ class GameComputer:
                 if panels=={"inventory"} and close_point(frame,938,51):
                     shot,frame=self.recheck_gear(shot,frame,panels)
                     if frame is not None:
+                        self.inventory_close_attempts += 1
+                        if self.inventory_close_attempts >= 3 and self.ready() and bot.game_window_matches(shot):
+                            self.inventory_close_attempts = 0
+                            ok = bool(bot.call_worker("game_panel", {"panel": "inventory"}).get("ok"))
+                            log_event("session", "panel_control", action="close_panel_key_i", accepted=ok)
+                            return None
                         self.panel_action("close_panel",938,51,frame,shot,panels)
                         return None
                 if not panels and frame is not None and bot.is_active_ingame_hud_bgr(frame):
                     self.inventory_opened=False
+                    self.inventory_close_attempts=0
                     if self.storage=="check_bag" and self.gear_reference is not None:
                         result=self.complete_bag_check(self.gear_reference,frame,agent.get("currentZone"))
                         log_event("session","bag_checked_after_close",**result)
@@ -2507,9 +2544,16 @@ class GameComputer:
                             self.gear_reference=frame.copy()
                         self.inventory_opened=True
                         shot,checked=self.recheck_gear(shot,frame,open_panels)
-                        if checked is not None and self.panel_action("close_panel",938,51,checked,shot,open_panels).get("state")=="sent":
-                            log_event("session","orphan_inventory_closed")
-                            return None
+                        if checked is not None:
+                            self.inventory_close_attempts += 1
+                            if self.inventory_close_attempts >= 3 and self.ready() and bot.game_window_matches(shot):
+                                self.inventory_close_attempts = 0
+                                if bot.call_worker("game_panel", {"panel": "inventory"}).get("ok"):
+                                    log_event("session", "orphan_inventory_closed", method="key_i")
+                                    return None
+                            elif self.panel_action("close_panel",938,51,checked,shot,open_panels).get("state")=="sent":
+                                log_event("session","orphan_inventory_closed")
+                                return None
                     if self.close_checkpoint(shot,frame):
                         log_event("session","checkpoint_map_closed")
             return None
@@ -2676,6 +2720,7 @@ class GameComputer:
             self.passive_trip=self.applied=self.passive_open=self.selected=self.passive_portaled=False
             self.closing_stash=None
             self.close_attempts=0
+            self.inventory_close_attempts=0
             self.storage = None
             self.reset()
             return {"state":"resuming"}

@@ -340,3 +340,52 @@ def test_6_farming_mode_preserves_story_stage_and_audit_keeps_movement_combat_se
         assert r5["reason"] == "paused" and r5["sameAreaSeconds"] == 0
     finally:
         tracker.close()
+
+
+def test_7_live_jungle_ruins_long_prefix_ocr_variants_canonicalize_to_single_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "log_event", Mock())
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text("[SCENE] Set Source [밀림 유적]\n", encoding="utf8")
+    frame = np.zeros((576, 960, 3), np.uint8)
+    live_variants = [
+        "• 밀림 유적 너머 탐험하여 마틀란 수로 찾기",
+        "• 밀림 유적 너머 탐험하여 마틀란 수로 찾기",
+        "유적 너하 탕험하이 다s란 수로 찾기",
+        "유적 너하 탕험하이 다s란 수로 찾기",
+        "황렁 유적 너여 탕험해이 다젤란 수로 찾기",
+        "황렁 유적 너여 탕험해이 다젤란 수로 찾기",
+        "홀b 유적 너수 탕험해여 다를란 수로 찾기",
+        "홀b 유적 너수 탕험해여 다를란 수로 찾기",
+        "물렁 유책 탕험하이 다젤란 수로 찾기",
+        "물렁 유책 탕험하이 다젤란 수로 찾기",
+        "유적 탕험해여 다란 수로 찾기",
+        "유적 탕험해여 다란 수로 찾기",
+        "홀렁 유 탕험하이 다를란 수로 찾기",
+        "홀렁 유 탕험하이 다를란 수로 찾기",
+        "너이 탕험하여 다를란 수로 찾기",
+        "너이 탕험하여 다를란 수로 찾기",
+        "유테 탕영해이 다를란 수로 찾기",
+        "유테 탕영해이 다를란 수로 찾기",
+    ]
+    seq = iter(live_variants)
+    tracker = QuestGoalTracker(
+        log_path,
+        ocr_fn=lambda crop: [{"text": next(seq, ""), "y": 110}] if crop.shape[1] < 300 else [],
+        ocr_interval_sec=0.4,
+        enable_async_ocr=False,
+    )
+    try:
+        tracker.step(frame, now=1.0, sync_ocr=True)
+        base = tracker.step(frame, now=2.0, sync_ocr=True)
+        base_id = base["stageId"]
+        base_seq = base["stageSeq"]
+        base_changes = base["stageChangeCount"]
+
+        for idx in range(len(live_variants) - 2):
+            cur = tracker.step(frame, now=3.0 + idx, sync_ocr=True)
+            assert cur["stageId"] == base_id
+            assert cur["stageSeq"] == base_seq
+            assert cur["stageChangeCount"] == base_changes
+    finally:
+        tracker.close()
+

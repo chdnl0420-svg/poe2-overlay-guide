@@ -320,3 +320,98 @@ def test_case6_town_exit_pin_guidance_suppresses_fake_player_walls_and_locks_for
         assert vision.atlas.frames == 0
     finally:
         vision.close()
+
+
+def test_case7_alive_worker_transient_http_busy_does_not_kill_overlay_or_write_stop_flags(tmp_path, monkeypatch):
+    import json
+    import os
+    import sys
+    from unittest.mock import Mock
+    from play_runtime import poe2_monster_debug_overlay as dbg
+
+    worker_file = tmp_path / "worker.json"
+    worker_file.write_text(json.dumps({"pid": os.getpid(), "port": 19999, "token": "tok"}), encoding="utf-8")
+    stop_overlay = tmp_path / "debug_overlay_stop.flag"
+    stop_stream = tmp_path / "continuous_stream_stop.flag"
+
+    monkeypatch.setattr(bot, "WORKER_FILE", worker_file)
+    monkeypatch.setattr(dbg, "WORKER_FILE", worker_file)
+
+    shut1, streak1, _ = bot.is_worker_shutdown_signal({"ok": False, "error": "HTTP_ERROR"}, 0)
+    shut2, streak2, _ = bot.is_worker_shutdown_signal({"ok": False, "error": "HTTP_ERROR"}, streak1)
+    shut3, streak3, _ = bot.is_worker_shutdown_signal({"ok": False, "error": "HTTP_ERROR"}, streak2)
+    assert shut1 is False and shut2 is False and shut3 is False
+    assert streak3 == 3
+
+    q1, o_streak1 = dbg.should_overlay_quit({"ok": False, "error": "HTTP_ERROR"}, 0, stop_flag=stop_overlay)
+    q2, o_streak2 = dbg.should_overlay_quit({"ok": False, "error": "HTTP_ERROR"}, o_streak1, stop_flag=stop_overlay)
+    q3, o_streak3 = dbg.should_overlay_quit({"ok": False, "error": "HTTP_ERROR"}, o_streak2, stop_flag=stop_overlay)
+    assert q1 is False and q2 is False and q3 is False
+    assert o_streak3 == 3
+
+    worker_file.write_text(json.dumps({"pid": 99999999, "port": 19999, "token": "tok"}), encoding="utf-8")
+    dead_shut, _, dead_reason = bot.is_worker_shutdown_signal({"ok": False, "error": "HTTP_ERROR"}, 1)
+    dead_quit, _ = dbg.should_overlay_quit({"ok": False, "error": "HTTP_ERROR"}, 1, stop_flag=stop_overlay)
+    assert dead_shut is True and dead_reason == "HTTP_ERROR"
+    assert dead_quit is True
+
+    for name in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "STATUS_FILE", "TOOLS_STATE_FILE", "OVERLAY_STOP_FLAG", "STREAM_STOP_FLAG", "DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot, name, tmp_path / name)
+    monkeypatch.setattr(sys, "argv", ["main", "--managed"])
+    monkeypatch.setattr(bot, "QuestGoalTracker", Mock(return_value=Mock(log_path=None)))
+    monkeypatch.setattr(bot, "load_tuning", lambda: dict(bot.DEFAULT_TUNING))
+    monkeypatch.setattr(bot, "call_worker", Mock(return_value={"ok": False, "error": "NO_WORKER"}))
+    monkeypatch.setattr(bot, "write_debug_boxes", Mock())
+    bot.main()
+    assert not (tmp_path / "OVERLAY_STOP_FLAG").exists()
+    assert not (tmp_path / "STREAM_STOP_FLAG").exists()
+    assert not stop_overlay.exists()
+    assert not stop_stream.exists()
+
+
+def test_case8_inventory_close_falls_back_to_i_toggle_after_repeated_unresponsive_clicks(tmp_path, monkeypatch):
+    import base64
+    import threading
+    from play_runtime import computer
+    import ui_header_detector as ui
+
+    shot_windowed = {
+        "ok": True,
+        "gameHwnd": 19861320,
+        "cropX": 1165,
+        "cropY": 1429,
+        "cropWidth": 2582,
+        "cropHeight": 1550,
+        "imageWidth": 960,
+        "imageHeight": 576,
+    }
+    app = computer.GameComputer(tmp_path, threading.Event())
+    inv_frame = np.full((576, 960, 3), 40, np.uint8)
+    _, buf = cv2.imencode(".jpg", inv_frame)
+    b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+    app.gear_reference = inv_frame.copy()
+    app.inventory_opened = True
+    app.ready = lambda: True
+    app.capture = lambda: (shot_windowed, inv_frame.copy())
+    app.recheck_gear = lambda s, f, p: (s, f)
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda _: ui.UiHeaderState({"inventory"}))
+    monkeypatch.setattr(computer, "close_point", lambda f, x, y: (x, y) == (938, 51))
+    monkeypatch.setattr(computer, "bag_mask", lambda _: np.zeros((5, 12), bool))
+
+    actions = []
+    app.panel_action = lambda act, x, y, f, s, p: actions.append((act, x, y)) or {"state": "sent"}
+    worker_calls = []
+    monkeypatch.setattr(computer.bot, "game_window_matches", lambda s: True)
+    monkeypatch.setattr(computer.bot, "call_worker", lambda act, params=None, **kw: worker_calls.append((act, params)) or {"ok": True})
+    (tmp_path / "reflex_bot_status.json").write_text('{"running":true,"mode":"UI_OPEN_SAFE_PAUSE","detectedMonsters":0,"currentZone":"밀림 유적","lastHpRatio":0.95}', encoding="utf-8")
+
+    app.inspect(b64_img)
+    app.inspect(b64_img)
+    assert actions == [("close_panel", 938, 51), ("close_panel", 938, 51)]
+    assert ("game_panel", {"panel": "inventory"}) not in worker_calls
+
+    app.inspect(b64_img)
+    assert ("game_panel", {"panel": "inventory"}) in worker_calls
+
+
+

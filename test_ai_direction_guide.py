@@ -706,6 +706,9 @@ class TestAiDirectionGuide(unittest.TestCase):
 
         win = Poe2OverlayWindow()
         try:
+            for tname in ("poe_timer", "ai_nav_timer", "log_timer"):
+                if hasattr(win, tname):
+                    getattr(win, tname).stop()
             win.spin_ai_nav_min_conf.setValue(20)
             win.minimap_stitcher.set_predicted_direction("NE", 0.35)
             win.ai_direction_overlay.show()

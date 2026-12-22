@@ -1400,6 +1400,7 @@ def test_combat_timing_halved_and_continuous_orbit_kiting(monkeypatch):
     #    non-native steps/sleep, click holdMs, and aim settle delay.
     native_durations = []
     click_holds = []
+    monkeypatch.setattr(bot, "_LAST_CURSOR_XY", (580, 250))
 
     def fake_worker(act, params):
         if act == "mouse_curve":

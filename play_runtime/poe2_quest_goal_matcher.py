@@ -200,12 +200,17 @@ def _classify_action_kind(raw: str) -> Tuple[str, str]:
     norm = normalize_ko_text(raw)
     if not norm:
         return "unknown", ""
-    for kind, stems in _ACTION_VERB_PATTERNS:
+    best: Optional[Tuple[int, int, str, str]] = None
+    for rank, (kind, stems) in enumerate(_ACTION_VERB_PATTERNS):
         for stem in stems:
-            idx = norm.find(stem)
+            idx = norm.rfind(stem)
             if idx >= 0:
-                target_part = norm[:idx]
-                return kind, target_part or norm
+                end_pos = idx + len(stem)
+                cand = (end_pos, -rank, kind, norm[:idx] or norm)
+                if best is None or cand[:2] > best[:2]:
+                    best = cand
+    if best is not None:
+        return best[2], best[3]
     return "unknown", norm
 
 
@@ -230,6 +235,77 @@ def _is_quest_title_only_line(text: str) -> bool:
     return len(tn) <= 6
 
 
+@lru_cache(maxsize=1)
+def _load_canonical_targets() -> Tuple[str, ...]:
+    seen: Dict[str, None] = {}
+    for entry in _load_zone_catalog().values():
+        candidates: List[str] = [
+            str(entry.get("name_ko") or ""),
+            str(entry.get("default_goal_target") or ""),
+            str(entry.get("next_zone_ko") or ""),
+            *[str(a or "") for a in (entry.get("aliases_ko") or [])],
+            *[str(c or "") for c in (entry.get("connected_zones") or [])],
+        ]
+        for raw_c in candidates:
+            for part in re.split(r"[/·,()]", raw_c):
+                cleaned = re.sub(r"\s*입구$", "", part.strip())
+                nk = normalize_ko_text(cleaned)
+                if len(nk) >= 3 and "정비" not in nk and "보고" not in nk and "보스" not in nk:
+                    seen.setdefault(nk, None)
+    return tuple(sorted(seen.keys(), key=len, reverse=True))
+
+
+def _canonicalize_stage_target(target_ko: str, full_ko: str, current_zone: str = "") -> str:
+    src = target_ko or full_ko
+    if not src:
+        return ""
+    zone_ko = re.sub(r"[^가-힣]", "", str(current_zone or ""))
+    zone_entries = _load_zone_catalog().get(normalize_ko_text(current_zone)) or {}
+    zone_aliases = {zone_ko} if zone_ko else set()
+    if zone_entries:
+        nk = re.sub(r"[^가-힣]", "", str(zone_entries.get("name_ko") or ""))
+        if nk:
+            zone_aliases.add(nk)
+        for al in zone_entries.get("aliases_ko") or []:
+            ak = re.sub(r"[^가-힣]", "", str(al or ""))
+            if ak:
+                zone_aliases.add(ak)
+
+    targets = [t for t in _load_canonical_targets() if t not in zone_aliases]
+    best_end = -1
+    best_exact = ""
+    for t in targets:
+        pos = src.rfind(t)
+        if pos >= 0:
+            end_pos = pos + len(t)
+            if end_pos > best_end or (end_pos == best_end and len(t) > len(best_exact)):
+                best_end = end_pos
+                best_exact = t
+    if best_exact:
+        return best_exact
+
+    best_t = ""
+    best_score = 0.0
+    for t in targets:
+        tlen = len(t)
+        if tlen < 3 or len(src) < max(3, tlen - 1):
+            continue
+        for wlen in {max(3, tlen - 1), tlen, tlen + 1}:
+            if len(src) < wlen:
+                continue
+            start_min = max(0, len(src) - max(wlen + 2, tlen + 3))
+            for i in range(start_min, len(src) - wlen + 1):
+                sub = src[i:i + wlen]
+                tail_bonus = 0.04 if (i + wlen) >= len(src) - 1 else 0.0
+                r = SequenceMatcher(None, sub, t).ratio() + tail_bonus
+                if r > best_score:
+                    best_score = r
+                    best_t = t
+    if best_score >= 0.68 and best_t:
+        return best_t
+    return src
+
+
 def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[str, Any]:
     """원문 OCR 1건의 노이즈 비율·행동 동사·대상 명사를 분석해 유효 단계 후보 여부를 판정합니다."""
     raw = str(raw_text or "").strip()
@@ -239,7 +315,8 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
     clean_chars = re.sub(r"[^가-힣A-Za-z0-9·•:,()/'\-]", "", non_space)
     bad_chars = len(non_space) - len(clean_chars)
     digit_chars = len(re.findall(r"[0-9A-Za-z]", non_space))
-    noise_ratio = (bad_chars + digit_chars * 0.6) / float(max(1, len(non_space)))
+    inline_ascii_glitches = len(re.findall(r"(?:[가-힣][0-9A-Za-z]|[0-9A-Za-z][가-힣])", non_space))
+    noise_ratio = (bad_chars + digit_chars * 0.6 + inline_ascii_glitches * 1.4) / float(max(1, len(non_space)))
 
     action_kind, target_norm = _classify_action_kind(raw)
     title_only = _is_quest_title_only_line(raw)
@@ -252,6 +329,7 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
     farming_line = ("골드" in ko and ("마련" in ko or "/" in raw or bool(re.search(r"\d", raw))))
 
     target_ko = re.sub(r"[^가-힣]", "", target_norm)
+    canonical_target = _canonicalize_stage_target(target_ko, ko, current_zone)
     catalog = _load_zone_catalog()
     catalog_target = any(
         len(tkey) >= 3 and tkey in norm
@@ -266,17 +344,21 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
         and not zone_echo
         and not farming_line
         and len(ko) >= 4
+        and inline_ascii_glitches == 0
         and noise_ratio <= 0.22
         and (has_action_and_target or catalog_target)
     )
-    stage_key = f"{action_kind}:{target_norm}" if (action_kind != "unknown" and target_norm) else norm
+    effective_target = canonical_target or target_ko or target_norm
+    stage_key = f"{action_kind}:{effective_target}" if (action_kind != "unknown" and effective_target) else norm
     return {
         "raw": raw,
         "norm": norm,
         "ko": ko,
         "noise_ratio": noise_ratio,
         "action_kind": action_kind,
-        "target_norm": target_norm,
+        "target_norm": effective_target,
+        "raw_target_norm": target_norm,
+        "target_tail": target_ko[-5:] if len(target_ko) >= 4 else target_ko,
         "stage_key": stage_key,
         "display_goal": raw,
         "is_valid": valid,
@@ -296,7 +378,12 @@ def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     if at == bt:
         return True
     if ak == bk and len(at) >= 4 and len(bt) >= 4:
-        return SequenceMatcher(None, at, bt).ratio() >= 0.78
+        if SequenceMatcher(None, at, bt).ratio() >= 0.78:
+            return True
+        ta = a.get("target_tail") or at[-5:]
+        tb = b.get("target_tail") or bt[-5:]
+        if len(ta) >= 4 and len(tb) >= 4 and SequenceMatcher(None, ta, tb).ratio() >= 0.78:
+            return True
     return False
 
 
