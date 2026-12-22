@@ -17,7 +17,9 @@ def _summary(data):
              "cached": "재사용", "graded": "새 채점", "failed": "채점 중단",
              "cache_error": "캐시 저장 실패",
              "accuracy": "정확도", "baseline": "기준", "reason": "사유",
-             "sufficient": "자료 충분", "promoted": "모델 저장", "status": "상태"}
+             "train_samples": "누적 학습", "validation_samples": "누적 검증",
+             "new_samples": "신규", "checkpoint_saved": "체크포인트 저장",
+             "sufficient": "자료 충분", "promoted": "새 모델 적용", "status": "상태"}
     def format_value(value):
         if isinstance(value, bool):
             return "예" if value else "아니요"
@@ -160,10 +162,13 @@ class LearningPage(QtWidgets.QWidget):
 
         self.record_start = button("녹화 시작", self._start)
         self.record_stop = button("녹화 정지", self._stop)
-        self.train_start = button("학습 시작", self._train)
+        self.train_start = button("누적 학습 시작", self._train)
         self.train_stop = button("학습 중지", self._cancel_training)
         row.addStretch()
-        label("검증 성능이 개선된 경우에만 모델을 저장합니다. 학습 후 자동 진행은 시작되지 않습니다.")
+        label("학습할 때마다 이전 체크포인트가 있으면 자동으로 불러와 새 자료를 추가합니다. "
+              "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.")
+        label("체크포인트 저장이 완료된 자료만 원본 녹화를 직접 삭제할 수 있습니다. "
+              "저장이 끝나지 않았다면 원본을 보관하세요. 자동으로 삭제하지 않습니다.")
         self.result = label("")
         layout.addStretch()
         self.progress.connect(self.operation.setText)
@@ -275,7 +280,8 @@ class LearningPage(QtWidgets.QWidget):
         self._cancel.clear()
         opted_in = self.teacher.isChecked()
         self.teacher.setChecked(False)
-        self.operation.setText("학습 자료 확인 중")
+        self.result.clear()
+        self.operation.setText("이전 체크포인트와 새 학습 자료 확인 중")
 
         def run():
             from .demo_training import train
@@ -311,13 +317,22 @@ class LearningPage(QtWidgets.QWidget):
             self._poll()
             if self._recording:
                 self.timer.start(150)
-        elif result:
-            self.result.setText(_summary(result))
-            self.operation.setText("학습 완료" if result.get("promoted") else "학습 종료 · 기존 모델 유지")
         else:
-            self.operation.setText("학습 종료 · 결과 없음")
-        if job == "train" and self._cancel.is_set():
-            self.operation.setText("학습 중지")
+            data = dict(result or {})
+            saved = data.pop("checkpoint_saved", False)
+            promoted = data.pop("promoted", None)
+            cancelled = self._cancel.is_set()
+            complete = saved is True and not (cancelled or error)
+            self.operation.setText("학습 중지" if cancelled else
+                                   "누적 학습 완료" if complete else "누적 학습 미완료")
+            lines = [_summary(data)] if data else []
+            if promoted is not None:
+                lines.append("새 모델 적용" if promoted else "기존 모델 유지")
+            if complete:
+                lines.append("체크포인트 저장 완료 · 이번에 반영된 원본 녹화만 직접 삭제할 수 있습니다.")
+            else:
+                lines.append("학습과 체크포인트 저장이 모두 완료됐는지 확인할 수 없습니다. 원본 녹화를 보관하세요.")
+            self.result.setText("\n".join(lines))
         if error:
             self.operation.setText(f"작업 실패 · {error}")
         self._sync()

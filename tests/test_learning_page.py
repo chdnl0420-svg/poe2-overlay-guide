@@ -65,6 +65,28 @@ class LearningPageTests(unittest.TestCase):
         self.page.shutdown()
         self.recorder.stop.assert_called_once()
 
+    def test_cumulative_results_and_one_time_api_choice(self):
+        self.assertEqual(self.page.train_start.text(), "누적 학습 시작")
+        stats = dict(train_samples=80, validation_samples=20, new_samples=7,
+                     checkpoint_saved=True, promoted=False)
+        self.page.teacher.setChecked(True)
+        with patch.object(sys.modules["play_runtime.demo_training"], "train", side_effect=[
+                stats, dict(stats, promoted=True), dict(stats, checkpoint_saved=False),
+                RuntimeError("저장 실패")]) as train:
+            for expected in ("기존 모델 유지", "새 모델 적용", "원본 녹화를 보관", "원본 녹화를 보관"):
+                self.page.train_start.click()
+                self.page._worker.join(2)
+                self.app.processEvents()
+                result = self.page.result.text()
+                self.assertIn(expected, result)
+                if train.call_count == 1:
+                    for part in ("누적 학습 80", "누적 검증 20", "신규 7", "체크포인트 저장 완료", "삭제할 수"):
+                        self.assertIn(part, result)
+                if train.call_count >= 3:
+                    self.assertNotIn("삭제할 수", result)
+            self.assertEqual([call.kwargs for call in train.call_args_list],
+                             [{"api_teacher": True}, {}, {}, {}])
+
     def test_cancel_and_show_unpromoted_stats(self):
         self.page.train_start.click()
         self.page.record_start.click()
@@ -75,3 +97,4 @@ class LearningPageTests(unittest.TestCase):
         self.assertIsNot(self.training_thread, threading.current_thread())
         self.assertFalse(self.page.is_training())
         self.assertIn("42", self.page.result.text())
+        self.assertIn("원본 녹화를 보관", self.page.result.text())
