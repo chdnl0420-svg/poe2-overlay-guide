@@ -59,7 +59,8 @@ def test_field_switch(monkeypatch, tmp_path, case):
     app.root = tmp_path
     app.busy.return_value = app.stop.wait.return_value = False
     app.stop.is_set.return_value = case == "stop"
-    app.manual = app.ready.return_value = True
+    app.manual = False
+    app.ready.return_value = True
     app.safe_field.return_value = case != "nonfield"
     app.capture.return_value = ({"gameHwnd": 42}, object())
     bot = Mock()
@@ -72,7 +73,10 @@ def test_field_switch(monkeypatch, tmp_path, case):
         status["updatedAt"] -= 5
     monkeypatch.setattr(settings, "read", lambda path: status)
     app.passive_open = app.death_portal_wait = False
-    app.control.side_effect = lambda action: {"state": "held" if action == "hold" else "sent"}
+    def control(action):
+        app.manual = action == "hold"
+        return {"state": "held" if app.manual else "resuming"}
+    app.control.side_effect = control
     actions = []
     saved = case == "saved"
     monkeypatch.setattr(settings, "click", lambda app, labels, name: actions.append(labels))
@@ -85,3 +89,44 @@ def test_field_switch(monkeypatch, tmp_path, case):
     bot.call_worker.assert_called_once_with("game_panel", {"panel": "options"})
     assert actions == [settings.TAB, settings.SWITCH, settings.SAVE] + ([None] if saved else [])
     assert [c.args[0] for c in app.control.call_args_list] == ["hold"] + (["resume"] if saved else [])
+
+
+def test_no_switch_fallback():
+    import numpy as np
+    assert not settings.layout(np.zeros((576, 960, 3), np.uint8))
+    assert settings.target(settings.SWITCH) is None
+    assert settings.target(settings.TAB) == (250, 72)
+    assert settings.target(settings.SAVE) == (76, 433)
+    assert settings.target(None) == (272, 433)
+    button = dict(text="전환", x=210, y=20, w=30, h=12)
+    assert settings.switch_point([button]) is None
+    label = dict(button, text="키보드 입력 방식", x=10, w=95)
+    assert settings.switch_point([label, button]) == (225, 26)
+    assert settings.switch_point([dict(label, y=60), button]) is None
+
+
+def test_existing_options_preserves_manual_hold(monkeypatch, tmp_path):
+    app = Mock(root=tmp_path, manual=True, storage=None, inventory_opened=False,
+               passive_open=False, death_portal_wait=False, until=0, review_until=0,
+               checkpoint_until=0)
+    app.stop.is_set.return_value = app.stop.wait.return_value = False
+    flag = tmp_path / "panel_hold.flag"
+    flag.touch()
+    agent = dict(mode="UI_OPEN_SAFE_PAUSE", updatedAt=settings.time.time())
+    monkeypatch.setattr(settings, "read", lambda path: agent)
+    bot = Mock()
+    monkeypatch.setattr("play_runtime.poe2_local_reflex_bot", bot, raising=False)
+    captures = []
+    def capture(app, opened):
+        captures.append(opened)
+        return {"gameHwnd": 42}, object()
+    monkeypatch.setattr(settings, "capture", capture)
+    actions = []
+    monkeypatch.setattr(settings, "click", lambda app, labels, name: actions.append(labels))
+    monkeypatch.setattr(settings, "current", lambda: "mouse" if settings.SAVE in actions else "wasd")
+    settings.change(app, agent)
+    assert captures == [True, False]
+    assert actions == [settings.TAB, settings.SWITCH, settings.SAVE, None]
+    bot.call_worker.assert_not_called()
+    app.control.assert_not_called()
+    assert flag.exists()

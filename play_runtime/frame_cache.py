@@ -85,6 +85,23 @@ class FrameCache:
         self._pins = Counter()
         self._latest = None
         self._dirty = True
+        self._paused = False
+
+    def stats(self):
+        with self._lock:
+            return {"cleanup_paused": self._paused, "published": len(self._published)}
+
+    def _pause_cleanup_locked(self):
+        # Only after root validation. Recheck on the cleaner's next 1s tick
+        # even when idle, without scanning the growing training collection.
+        try:
+            info = (self.root.parent / "capture_keep.flag").lstat()
+            self._paused = _plain(info, stat.S_ISREG)
+        except FileNotFoundError:
+            self._paused = False
+        if self._paused:
+            self._dirty = True
+        return self._paused
 
     def _safe_root(self, create=False):
         for directory in (*reversed(self.root.parents), self.root):
@@ -185,6 +202,9 @@ class FrameCache:
     def _clean(self):
         if not self._safe_root():
             return
+        with self._lock:
+            if self._pause_cleanup_locked():
+                return
         files = []
         total = 0
         with os.scandir(self.root) as entries:
@@ -203,7 +223,7 @@ class FrameCache:
             with self._lock:
                 if path == self._latest or path in self._pins:
                     continue
-                if not self._safe_root():
+                if not self._safe_root() or self._pause_cleanup_locked():
                     return
                 info = path.lstat()
                 if not _plain(info, stat.S_ISREG) or info.st_size != size:

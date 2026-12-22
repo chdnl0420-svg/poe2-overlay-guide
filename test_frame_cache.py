@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -59,6 +60,41 @@ class FrameCacheTests(unittest.TestCase):
             cache.start()
             cache.close()
         self.assertEqual(set(self.root.iterdir()), {paths[0], *paths[-2:]})
+
+    def test_keep_then_resume_without_new_frames(self):
+        flag = self.root.parent / "capture_keep.flag"
+        flag.touch()
+        cache = FrameCache(self.root, 0)
+        shots = [{"frameId": i} for i in range(5)]
+        for shot in shots:
+            self.assertTrue(cache.publish(shot, np.zeros((8, 8, 3), np.uint8)))
+        paths = [Path(s["path"]) for s in shots]
+        cache.start()
+        try:
+            deadline = time.monotonic() + 4
+            while not cache.stats()["cleanup_paused"] and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(cache.stats()["cleanup_paused"])
+            self.assertEqual(cache.stats()["published"], 5)
+            self.assertEqual(set(self.root.iterdir()), set(paths))
+            flag.unlink()
+            deadline = time.monotonic() + 4
+            while cache.stats()["published"] != 2 and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertFalse(cache.stats()["cleanup_paused"])
+            self.assertEqual(cache.stats()["published"], 2)
+            self.assertEqual(set(self.root.iterdir()), set(paths[-2:]))
+        finally:
+            cache.close()
+
+    def test_directory_and_other_play_flag_do_not_pause(self):
+        paths = self.seed()
+        (self.root.parent / "capture_keep.flag").mkdir()
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "capture_keep.flag").touch()
+        FrameCache(self.root, 0)._clean()
+        self.assertEqual(set(self.root.iterdir()), set(paths[-2:]))
 
     def test_symlink_ignored(self):
         paths = self.seed()

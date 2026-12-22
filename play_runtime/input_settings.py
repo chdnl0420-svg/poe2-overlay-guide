@@ -46,35 +46,91 @@ def match(lines, labels):
     return hits[0] if hits else None
 
 
+CLOSE = {"닫기", "close"}
+CONTEXT = {"키보드입력방식", "키보드입력방법", "keyboardinputmethod"}
+TOGGLE = {"전환", "변경", "toggle", "switch"}
+
+
+def target(labels):
+    if labels == TAB:
+        return 250, 72
+    if labels == SAVE:
+        return 76, 433
+    if labels is None:
+        return 272, 433
+
+
+def layout(frame):
+    if frame.shape != (576, 960, 3):
+        return False
+    gray = cv2.cvtColor(frame[:460, :343], cv2.COLOR_BGR2GRAY)
+    # Five raised tabs above the inset pane, three separately framed footer buttons.
+    for x in (102, 135, 175, 216, 250):
+        tab = gray[67:78, x-10:x+11]
+        if not 26 < tab.mean() < 165 or tab.std() < 3:
+            return False
+    for x in (76, 174, 272):
+        button = gray[421:445, x-46:x+47]
+        if button[5:18].mean() > 90 or button[6:18, 32:60].max() < 75:
+            return False
+        for edge in (button[:6, 7:-7], button[-6:, 7:-7],
+                     button[3:-3, :8].T, button[3:-3, -8:].T):
+            if (edge.max(axis=0) - edge.min(axis=0)).mean() < 12:
+                return False
+        if x != 76:
+            b, _, r = cv2.split(frame[421:445, x-46:x+47].astype("int16"))
+            if ((r-b > 10) & (r > 45)).sum() < 35:
+                return False
+    return (gray[95:400, 35:302].mean() < 85
+            and all(gray[100:395, x-6:x+6].max(axis=1).mean() > 35 for x in (32, 316)))
+
+
+def switch_point(lines):
+    candidates = []
+    for row in lines:
+        text = "".join(row["text"].lower().split())
+        if text in SWITCH:
+            candidates.append(row)
+        elif text in TOGGLE and any(
+                "".join(label["text"].lower().split()) in CONTEXT
+                and label["x"] + label["w"] <= row["x"]
+                and abs(label["y"] + label["h"]/2 - row["y"] - row["h"]/2) <= 6
+                for label in lines):
+            candidates.append(row)
+    return match(candidates, SWITCH | TOGGLE)
+
+
 def locate(frame, labels):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr
-    h, w = frame.shape[:2]
-    top, bottom = (0, h//3) if labels == TAB else ((2*h//3, h) if labels == SAVE else (h//9, h))
+    if labels == SWITCH:
+        regions = [(34, 91, 310, 405, 3), (37, 92, 308, 404, 5),
+                   (34, 91, 310, 270, 6), (34, 235, 310, 405, 6)]
+    else:
+        x, y = target(labels)
+        dx = 15 if labels == TAB else 43
+        regions = [(x-dx, y-9, x+dx, y+10, scale) for scale in (3, 5)]
     engine = PersistentWinRtOcr("ko")
+    points = []
     try:
-        for scale, margin in ((2, 0), (3, w//8), (4, w//5)):
-            lines = engine.recognize_bgr(frame[top:bottom, margin:w-margin], upscale=scale)
-            point = match(lines, labels)
+        for left, top, right, bottom, scale in regions:
+            crop = frame[top:bottom, left:right]
+            if scale >= 5:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                crop = cv2.cvtColor(cv2.equalizeHist(gray), cv2.COLOR_GRAY2BGR)
+            lines = engine.recognize_bgr(crop, upscale=scale)
+            lines = [r for r in lines if 0 <= r["x"] < r["x"]+r["w"] <= right-left
+                     and 0 <= r["y"] < r["y"]+r["h"] <= bottom-top]
+            point = switch_point(lines) if labels == SWITCH else match(lines, labels or CLOSE)
             if point:
-                return point[0]+margin, point[1]+top
+                pos = int(point[0]+left), int(point[1]+top)
+                if labels != SWITCH:
+                    return pos
+                if points and any(abs(a-b) > 8 for a,b in zip(points[0], pos)):
+                    raise Blocked("전환 버튼 위치가 일치하지 않습니다.")
+                points.append(pos)
     finally:
         engine.close()
-
-
-def close_button(frame):
-    from .panels import close_point
-    h, w = frame.shape[:2]
-    b, g, r = cv2.split(frame[:h//5, w//2:].astype("int16"))
-    mask = ((r-b > 32) & (r-g > 15)).astype("uint8")
-    stats = cv2.connectedComponentsWithStats(mask)[2]
-    points = []
-    for x, y, width, height, area in stats[1:]:
-        point = int(x+width//2+w//2), int(y+height//2)
-        if 8 <= width <= 24 and 8 <= height <= 24 and area >= 40 and close_point(frame, *point):
-            points.append(point)
-    if len(points) != 1:
-        raise Blocked("설정창 상단 닫기 버튼을 확인하지 못했습니다.")
-    return points[0]
+    return points[0] if points else target(labels)
 
 
 def quiet(agent, opened=False):
@@ -90,21 +146,43 @@ def safe(agent, opened=False):
 
 def capture(app, opened):
     shot, frame = app.capture()
-    if (frame is None or not app.manual or not app.ready()
+    if (frame is None or app.stop.is_set() or not app.manual or not app.ready()
             or not safe(read(app.root/"reflex_bot_status.json"), opened)):
         raise Blocked("게임 화면 또는 안전 상태를 확인하지 못했습니다.")
     if opened:
         from ui_header_detector import detect_ui_headers
-        if detect_ui_headers(frame).visible_panels != {"options"}:
+        if detect_ui_headers(frame).visible_panels != {"options"} or not layout(frame):
             raise Blocked("설정창 단독 표시를 확인하지 못했습니다.")
     elif not app.safe_field(frame):
         raise Blocked("안전한 게임 화면이 필요합니다.")
     return shot, frame
 
 
+def input_active(frame):
+    gray = cv2.cvtColor(frame[67:78], cv2.COLOR_BGR2GRAY)
+    return gray[:, 240:261].mean() > max(
+        gray[:, x-10:x+11].mean() for x in (102, 135, 175, 216)) + 5
+
+
 def click(app, labels, description):
     _, before = capture(app, True)
-    point = locate(before, labels) if labels else close_button(before)
+    try:
+        send_click(app, labels, description, before)
+    except Exception:
+        if labels == SWITCH and app.root.is_dir():
+            path = app.root / "input_settings_failed.png"
+            if not path.is_symlink():
+                try:
+                    path.write_bytes(cv2.imencode(".png", before)[1].tobytes())
+                except (OSError, cv2.error):
+                    pass
+        raise
+
+
+def send_click(app, labels, description, before):
+    if labels == SWITCH and not input_active(before):
+        raise Blocked("입력 탭 선택을 확인하지 못했습니다.")
+    point = locate(before, labels)
     if not point:
         raise Blocked(description + " 문구를 확대 인식하지 못했습니다.")
     shot, frame = capture(app, True)
@@ -113,32 +191,47 @@ def click(app, labels, description):
         return image[max(0,y-9):y+10, max(0,x-40):x+41]
     if before.shape != frame.shape or cv2.absdiff(patch(before), patch(frame)).mean() > 3:
         raise Blocked(description + " 위치의 화면이 바뀌었습니다.")
-    if labels == SWITCH and current() != "wasd":
+    if labels == SWITCH and (not input_active(frame) or current() != "wasd"):
         raise Blocked("전환 직전 WASD 상태가 바뀌었습니다.")
-    action = "filter_click" if labels else "close_panel"
-    if app.panel_action(action, x, y, frame, shot, {"options"}).get("state") != "sent":
+    def validate(fresh):
+        return (app.manual and not app.stop.is_set() and layout(fresh)
+                and safe(read(app.root/"reflex_bot_status.json"), True)
+                and (labels != SWITCH or (input_active(fresh) and current() == "wasd"
+                     and cv2.absdiff(patch(frame), patch(fresh)).mean() <= 6)))
+
+    if app.panel_action("filter_click", x, y, frame, shot, {"options"},
+                        validate_click=validate).get("state") != "sent":
         raise Blocked(description + " 입력이 차단됐습니다.")
     app.stop.wait(.5)
 
 
 def change(app, agent):
-    if (app.busy() or (agent and not quiet(agent)) or app.passive_open
+    busy = app.busy()
+    manual = app.manual is True
+    if ((busy and not manual) or (agent and not quiet(agent, True)) or app.passive_open
             or getattr(app, "death_portal_wait", None)):
         return "다른 작업 중이거나 안전한 이동 상태가 아닙니다."
     agent = read(app.root / "reflex_bot_status.json")
-    if not safe(agent):
+    if not safe(agent, True) or app.stop.is_set():
         return "다른 작업 중이거나 안전한 이동 상태가 아닙니다."
     held = opened = False
     try:
-        if app.control("hold").get("state") != "held":
-            raise Blocked("자동 조작 정지 실패")
-        held = True
+        flag = app.root / "panel_hold.flag"
+        if manual:
+            if (app.storage or app.inventory_opened or not flag.is_file()
+                    or max(app.until, app.review_until, getattr(app, "checkpoint_until", 0)) > time.monotonic()):
+                raise Blocked("다른 수동 작업이 진행 중입니다.")
+        else:
+            if flag.exists() or app.control("hold").get("state") != "held":
+                raise Blocked("자동 조작 정지 실패")
+            held = True
         for _ in range(30):
             if app.ready() or app.stop.wait(.05):
                 break
         from . import poe2_local_reflex_bot as bot
         mode = current()
-        shot, _ = capture(app, False)
+        existing = manual or agent.get("mode") == "UI_OPEN_SAFE_PAUSE"
+        shot, _ = capture(app, existing)
         if mode == "mouse":
             return "이미 마우스 이동입니다."
         if mode != "wasd":
@@ -146,9 +239,10 @@ def change(app, agent):
         if not shot or not app.ready() or not bot.game_window_matches(shot) or app.stop.is_set():
             raise Blocked("게임 창 또는 실행 상태가 바뀌었습니다.")
         opened = True
-        if not bot.call_worker("game_panel", {"panel": "options"}).get("ok"):
-            raise Blocked("설정창 열기 요청을 확인하지 못했습니다.")
-        app.stop.wait(.5)
+        if not existing:
+            if not bot.call_worker("game_panel", {"panel": "options"}).get("ok"):
+                raise Blocked("설정창 열기 요청을 확인하지 못했습니다.")
+            app.stop.wait(.5)
         click(app, TAB, "입력 탭")
         click(app, SWITCH, "키보드 입력 방식 전환")
         if current() != "mouse":
@@ -163,7 +257,7 @@ def change(app, agent):
         if current() != "mouse":
             raise Blocked("닫은 뒤 이동 설정이 유지되지 않았습니다.")
         opened = False
-        return "마우스 이동으로 변경했습니다."
+        return "마우스 이동으로 변경했습니다." + (" 기존 수동 정지를 유지합니다." if manual else "")
     except Blocked as exc:
         reason = str(exc)
     except Exception as exc:

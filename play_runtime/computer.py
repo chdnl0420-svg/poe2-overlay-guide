@@ -2795,7 +2795,7 @@ class GameComputer:
         log_event("session","drop_candidates",count=len(evidence),evidence=evidence)
         return parts
 
-    def panel_action(self, action, x, y, frame, shot, panels):
+    def panel_action(self, action, x, y, frame, shot, panels, *, validate_click=None):
         from ui_header_detector import detect_ui_headers
         if type(x) != int or type(y) != int or not (8<x<frame.shape[1]-8 and 24<y<frame.shape[0]-12):
             return {"error":"패널 좌표를 확인하세요."}
@@ -2834,6 +2834,8 @@ class GameComputer:
                 if fresh is None or not bot.game_window_matches(shot):
                     return {"ok":False}
                 current = detect_ui_headers(fresh).visible_panels
+                if validate_click is not None and not validate_click(fresh):
+                    return {"ok":False}
                 if current != panels:
                     if (action!="view_tab" or current!={"inventory"} or not close_point(fresh,327,51)
                             or not same_label(frame,fresh,(35,67,265,12))):
