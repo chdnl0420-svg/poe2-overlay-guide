@@ -868,6 +868,8 @@ class QuestGoalTracker:
         self._epoch = 0
         self._changed = False
         self._instance_changed = False
+        self.portal_worker = None
+        self.portal_observations = []
         self._reference: Optional[np.ndarray] = None
         self._last_ocr_ts = -math.inf
 
@@ -937,6 +939,7 @@ class QuestGoalTracker:
             self._epoch += 1
             self._last_ocr_ts = -math.inf
             self._reference = None
+            self.portal_observations = []
             self.avoid_boxes = []
             self.goal_points = []
             self.matched_goal_text = ""
@@ -1010,6 +1013,10 @@ class QuestGoalTracker:
         h, w = img_bgr.shape[:2]
         if h < 120 or w < 160:
             return
+        from .portal_detail import read_portal_detail
+        detail = []
+        if self.portal_worker is not None and self._ocr_engine:
+            detail = read_portal_detail(img_bgr, self._ocr_engine, self.portal_worker, index=obs_seq or 0)
         local_zone, labels = _match_local_labels(img_bgr) if self._ocr_engine else ("", [])
         q_crop = img_bgr[int(h*0.03):int(h*0.36), int(w*0.72):]
         zone, quest = parse_quest_and_zone_from_ocr_lines(self._ocr_fn(q_crop), q_crop.shape[0])
@@ -1035,7 +1042,8 @@ class QuestGoalTracker:
             self.avoid_boxes = []
             self.goal_points = []
             accepted = []
-            for line in labels:
+            self.portal_observations = []
+            for line in detail + labels:
                 text = str(line.get("text") or "").strip()
                 kind = classify_label_target(text, self.goal_profile)
                 if kind == "neutral":
@@ -1046,6 +1054,8 @@ class QuestGoalTracker:
                 if any(abs(cx-px) < max(12, pw//2) and abs(cy-py) < 10 for px, py, pw in accepted):
                     continue
                 accepted.append((cx, cy, bw))
+                if kind == "goal" and "portalX" in line:
+                    self.portal_observations.append((line["portalX"],line["portalY"],cx,cy,text))
                 if kind == "avoid":
                     self.avoid_boxes.append({"x": x, "y": y, "w": bw, "h": bh, "cx": cx, "cy": cy, "label": text})
                 else:
@@ -1120,6 +1130,8 @@ class QuestGoalTracker:
             inst_changed, self._instance_changed = self._instance_changed, False
             goals = [p for p in self.goal_points if self._same_label(img_bgr, p[0], p[1])]
             avoid = [dict(b) for b in self.avoid_boxes if self._same_label(img_bgr, b["cx"], b["cy"])]
+            from .portal_detail import verified_portal_points
+            portal_points = verified_portal_points(img_bgr, self.portal_observations)
             matched = goals[0][2] if goals else ""
             if self._farming_active:
                 story_id = self._story_snapshot["stage_id"] if self._story_snapshot else self.stage_id
@@ -1142,6 +1154,7 @@ class QuestGoalTracker:
                 "goalProfile": profile_out,
                 "avoidBoxes": avoid,
                 "goalPoints": goals,
+                "portalPoints": portal_points,
                 "matchedGoalText": matched,
                 "goalText": goal_text,
                 "stageId": stage_id_out,

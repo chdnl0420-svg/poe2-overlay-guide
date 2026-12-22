@@ -1922,6 +1922,52 @@ function Save-WorkerScreenshot {
   if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
   [int]$x=0; [int]$y=0; [int]$w=0; [int]$h=0
   if (-not [AgComputerUseNative]::GetWindowBounds($shots.Hwnd, '', [ref]$x, [ref]$y, [ref]$w, [ref]$h)) { throw 'NO_WINDOW' }
+  if ($null -ne $p -and ($p.PSObject.Properties.Name -contains 'portalRoi')) {
+      $roi = $p.portalRoi
+      if ($roi.Count -ne 6) { throw 'INVALID_PORTAL_RECT' }
+      foreach ($value in $roi) {
+          if ($value -isnot [int] -and $value -isnot [long]) { throw 'INVALID_PORTAL_RECT' }
+      }
+      $roiLeft, $roiTop, $roiWidth, $roiHeight, $roiSourceWidth, $roiSourceHeight = [int[]]$roi
+      if ($roiSourceWidth -le 0 -or $roiSourceHeight -le 0 -or $roiWidth -le 0 -or $roiHeight -le 0) {
+          throw 'Invalid portalRoi: dimensions must be positive'
+      }
+      if ($roiLeft -lt 0 -or $roiTop -lt 0 -or (([int64]$roiLeft + [int64]$roiWidth) -gt [int64]$roiSourceWidth) -or (([int64]$roiTop + [int64]$roiHeight) -gt [int64]$roiSourceHeight)) {
+          throw 'Invalid portalRoi: out of source bounds'
+      }
+      if (([int64]$roiWidth * 100) -gt ([int64]$roiSourceWidth * 30) -or ([int64]$roiHeight * 100) -gt ([int64]$roiSourceHeight * 20)) {
+          throw 'Invalid portalRoi: exceeds maximum allowed dimensions (0.30 width, 0.20 height)'
+      }
+      if ($w -le 0 -or $h -le 0) {
+          throw 'Invalid game bounds for portalRoi capture'
+      }
+
+      $projLeft = $x + [int][math]::Floor(([double]$roiLeft * [double]$w) / [double]$roiSourceWidth)
+      $projTop = $y + [int][math]::Floor(([double]$roiTop * [double]$h) / [double]$roiSourceHeight)
+      $projRight = $x + [int][math]::Ceiling(([double]($roiLeft + $roiWidth) * [double]$w) / [double]$roiSourceWidth)
+      $projBottom = $y + [int][math]::Ceiling(([double]($roiTop + $roiHeight) * [double]$h) / [double]$roiSourceHeight)
+
+      $left = [math]::Max($x, [math]::Min($x + $w - 1, $projLeft))
+      $top = [math]::Max($y, [math]::Min($y + $h - 1, $projTop))
+      $right = [math]::Max($left + 1, [math]::Min($x + $w, $projRight))
+      $bottom = [math]::Max($top + 1, [math]::Min($y + $h, $projBottom))
+      $width = $right - $left
+      $height = $bottom - $top
+      if ($width -le 0 -or $height -le 0) {
+          throw 'Invalid portalRoi: projected dimensions must be positive'
+      }
+
+      $outPath = Join-Path $shots.Dir 'portal_detail.png'
+      $capResult = [AgComputerUseNative]::CaptureScreenEx($outPath, $left, $top, $width, $height, -1, 'png', 0, 100)
+      if (($capResult -is [bool] -and -not $capResult) -or -not (Test-Path -LiteralPath $outPath)) {
+          throw 'Failed to capture portalRoi screenshot'
+      }
+      if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) {
+          Remove-Item -LiteralPath $outPath -Force -ErrorAction SilentlyContinue
+          throw 'Target window failed IsGame verification after portalRoi capture'
+      }
+      return @{ ok = $true; path = $outPath; imageWidth = $width; imageHeight = $height; format = 'png' }
+  }
   $cropFallback = $false
   $fmtNorm = 'jpeg'
   $outPath = Join-Path $shots.Dir ('frame_' + ($shots.Slot % 12) + '.jpg')
@@ -1934,7 +1980,10 @@ function Save-WorkerScreenshot {
   }
   if (-not [AgComputerUseNative]::IsGame($shots.Hwnd, $shots.Pid)) { throw 'GAME_NOT_FOREGROUND' }
   $size = (Get-Item -LiteralPath $outPath).Length
+  $cursor = [AgComputerUseNative]::GetVirtualScreenAndMouse()
   return @{
+    cursorX = $cursor[4]
+    cursorY = $cursor[5]
     ok           = $true
     path         = $outPath
     format       = $fmtNorm

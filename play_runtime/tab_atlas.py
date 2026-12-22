@@ -304,6 +304,34 @@ def instance_key(path):
     return None
 
 
+def blocked_run(samples, now, goal, position, delta, remaining):
+    if goal is None or position is None or remaining is None or remaining <= 0:
+        samples.clear()
+        return False
+
+    if samples and (samples[-1][1] != goal or now - samples[-1][0] > 1.8):
+        samples.clear()
+
+    samples.append((now, goal, tuple(position), delta, remaining))
+    samples[:] = [sample for sample in samples[-6:] if now - sample[0] <= 4.0]
+
+    if len(samples) < 4 or now - samples[0][0] < 1.4:
+        return False
+
+    origin = samples[0][2]
+    if math.dist(origin, samples[-1][2]) > 8:
+        return False
+
+    if max(math.dist(origin, sample[2]) for sample in samples) > 11:
+        return False
+
+    if samples[0][4] - min(sample[4] for sample in samples) >= 8:
+        return False
+
+    samples.clear()
+    return True
+
+
 class TabAtlas:
     def __init__(self):
         self.encounter=None
@@ -342,6 +370,7 @@ class TabAtlas:
         self.revisiting=False
         self.pending=None
         self.blocks=[]
+        self.move_samples=[]
         self.review=None
         self.next_review=0
         self.assisted=False

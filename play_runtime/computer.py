@@ -198,6 +198,56 @@ def same_label(before, after, box):
     return cv2.minMaxLoc(score)[1] > .78
 
 
+def priority_drops(app, image, agent, now):
+    if (
+        not getattr(app,"local_only",False)
+        or app.manual
+        or app.inventory_opened
+        or app.stop.is_set()
+        or app.requested_stash
+        or now < app.next_scan
+        or not agent.get("running")
+        or agent.get("mode") != "MOVE"
+        or agent.get("detectedMonsters")
+        or agent.get("bossPattern")
+        or (agent.get("lastHpRatio") or 0) < 0.65
+        or town(agent.get("currentZone"))
+    ):
+        return {}
+
+    storage = app.storage
+    if storage is not None:
+        if storage != "check_bag":
+            return {}
+
+    if app.gear_reference is not None:
+        mask = bag_mask(app.gear_reference)
+        if mask is not None and np.size(mask) and np.all(mask):
+            return {}
+
+    try:
+        frame = cv2.imdecode(
+            np.frombuffer(base64.b64decode(image), np.uint8), 1
+        )
+    except (ValueError, TypeError, cv2.error):
+        return {}
+
+    if frame is None or not app.safe_field(frame):
+        return {}
+
+    cards = app.offer(frame, now)
+    if not isinstance(cards, dict) or not cards:
+        return {}
+
+    if storage is not None:
+        app.storage = None
+        app.cleanup_checked = False
+        app.service_cards.clear()
+
+    app.in_combat = False
+    return cards
+
+
 class GameComputer:
     def __init__(self, root, stop):
         self.root, self.stop = root, stop
@@ -876,7 +926,11 @@ class GameComputer:
                     self.cleanup_checked=False
                     log_event("session","rare_sale_queued",cells=change["newCells"])
                 if not self.pending_gem:
-                    self.begin_storage(needs_equipment_space=blocked)
+                    if getattr(self,"local_only",False) and self.rare_sale_due and not blocked:
+                        self.check_bag_after=time.monotonic()+1.2
+                        self.cleanup_checked=False
+                    else:
+                        self.begin_storage(needs_equipment_space=blocked)
             evidence={}
             if result.get("clicked"):
                 status="label_remains" if result.get("labelGone") is False else "unverified"
@@ -888,7 +942,7 @@ class GameComputer:
                 result["pickupStatus"]=status
                 evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
             if result.get("clicked"):
-                self.next_scan=now+0.8
+                self.next_scan=0.
             log_event("session", "computer_click", target=target_id, category=category, rect=box, evidence=evidence, **result)
             return result
         finally:
@@ -2445,6 +2499,10 @@ class GameComputer:
                     else:
                         self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
             return None
+        if self.pending_gem or not self.cleanup_checked or self.storage=="check_bag" or self.deferred_service:
+            cards = priority_drops(self,image,agent,now)
+            if cards:
+                return cards
         if self.pending_gem and not self.storage and not self.passive_choice:
             point,reference,deadline=self.pending_gem
             if now>deadline:

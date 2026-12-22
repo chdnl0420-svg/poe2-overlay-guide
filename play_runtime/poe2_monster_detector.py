@@ -1649,6 +1649,7 @@ def detect_monster_hp_bars_bgr(
                     "aimX": tx,
                     "aimY": ty,
                     "barPixels": bw,
+                    "barLeft": int(x), "barTop": int(y),
                 },
             ))
 
