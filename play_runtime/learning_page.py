@@ -115,12 +115,16 @@ class LearningPage(QtWidgets.QWidget):
         if self.block_play():
             self.operation.setText("로컬 자동 진행을 먼저 정지하세요.")
             return
+        self.recorder = None
         try:
             from .demo_recording import DemoRecorder
             self.recorder = DemoRecorder(self.root)
             self.recorder.start()
         except Exception as exc:
-            self.operation.setText(f"녹화 시작 실패 · {exc}")
+            detail = str(exc) if self.recorder and isinstance(exc, RuntimeError) else None
+            if not detail:
+                detail = f"녹화 구성 요소 설치를 확인하세요. ({type(exc).__name__})"
+            self.operation.setText(f"녹화 시작 실패 · {detail}")
             return
         self._recording = True
         self.timer.start(400)
@@ -134,7 +138,7 @@ class LearningPage(QtWidgets.QWidget):
         if not self._recording:
             self.timer.stop()
             self._sync()
-        self.operation.setText(state.get("reason") or ("녹화 중" if self._recording else "녹화 종료"))
+        self.operation.setText(state.get("message") or ("녹화 중" if self._recording else "녹화 종료"))
 
     def _stop(self):
         if self._recording and not self._job:

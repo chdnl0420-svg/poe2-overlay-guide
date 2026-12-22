@@ -34,7 +34,7 @@ def mode_of(text):
     selected = fields.get("last_selected_KBM_input_mode")
     if mode == selected == "wasd":
         return "wasd"
-    mouse_modes = ("mouse", "keyboard", "kbm", "click_to_move")
+    mouse_modes = ("mouse", "keyboard", "kbm", "click_to_move", "mouse_and_keyboard")
     if mode in mouse_modes and selected in mouse_modes:
         return "mouse"
 

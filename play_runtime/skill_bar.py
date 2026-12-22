@@ -28,7 +28,7 @@ def movement_bindings(text):
     invalid = ("unsupported", {})
     mode = values.get(("[GENERAL]", "user_input_mode"))
     selected = values.get(("[GENERAL]", "last_selected_KBM_input_mode"))
-    mouse_modes = ("mouse", "keyboard", "kbm", "click_to_move")
+    mouse_modes = ("mouse", "keyboard", "kbm", "click_to_move", "mouse_and_keyboard")
     if mode in mouse_modes and selected in mouse_modes:
         return "mouse", {}
     if mode != "wasd" or selected != "wasd":
