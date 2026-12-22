@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import runpy
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -27,6 +28,8 @@ def _folders(root, name):
         return []
     sessions = []
     for folder in base.iterdir():
+        if name == "vision_feedback" and not folder.name.startswith("api_"):
+            continue
         manifest = folder / "manifest.jsonl"
         if (manifest.resolve() == manifest and manifest.is_file()
                 and manifest.stat().st_nlink == 1):
@@ -34,8 +37,9 @@ def _folders(root, name):
     return [p for _, p in sorted(sessions)]
 
 
-def _split(root, prior=None):
-    ordered = _folders(root, "sessions")
+def _split(root, prior=None, frozen=()):
+    pinned = {p.name.casefold() for p in frozen}
+    ordered = [p for p in _folders(root, "sessions") if p.name.casefold() not in pinned]
     if prior is not None:
         train, val = ([name.casefold() for name in prior[field]]
                       for field in ("train_sessions", "validation_sessions"))
@@ -43,12 +47,16 @@ def _split(root, prior=None):
         if not train or not val or len(known) != len(train + val):
             raise ValueError("Invalid previous split")
         fresh = [p for p in ordered if p.name.casefold() not in known]
-        cut = len(fresh) - (max(1, len(fresh)//5) if len(fresh) >= 2 else 0)
+        need_validation = frozen and not any(p.name.casefold() in val for p in ordered)
+        cut = len(fresh) - (max(1, len(fresh)//5) if len(fresh) >= 2 or
+                            (fresh and need_validation) else 0)
         training = [p for p in ordered if p.name.casefold() in train] + fresh[:cut]
         heldout = [p for p in ordered if p.name.casefold() in val] + fresh[cut:]
-        if not training or not heldout:
+        if not training or not (heldout or frozen):
             raise ValueError("Missing human training or validation data")
-        return training, heldout
+        return training, heldout or frozen
+    if frozen and len(ordered) == 1:
+        return ordered, frozen
     if len(ordered) < 2:
         raise ValueError("Need separate training and validation sessions")
     cut = len(ordered) * 4 // 5
@@ -226,7 +234,7 @@ class VisionPolicy:
                     cursor=probs[-2:].tolist(), confidence=float(torch.maximum(p, 1-p).min()))
 
 
-def _extract(folders, net, device, feedback=False):
+def _extract(folders, net, device, feedback=False, excluded=()):
     sequences = []
     for folder in folders:
         group = []
@@ -248,7 +256,10 @@ def _extract(folders, net, device, feedback=False):
             frames = []
             for path, keys, xy in seq[start:start+8]:
                 try:
-                    frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+                    raw = np.fromfile(path, np.uint8)
+                    if excluded and hashlib.sha256(raw).hexdigest() in excluded:
+                        continue
+                    frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 except (OSError, cv2.error):
                     continue
                 if frame is not None and frame.shape == (576, 960, 3):
@@ -459,11 +470,32 @@ def _regressed(old, new):
                 (new["cursor_error"] is None or new["cursor_error"] > old["cursor_error"])))
 
 
+def _exam_split(root, prior):
+    exam = runpy.run_path(Path(__file__).with_name("vision_exam.py"))
+    snapshot = exam["_snapshot"](root, prior)
+    if snapshot is None:
+        training, heldout = _split(root)
+        snapshot = exam["_snapshot"](root, dict(
+            train_sessions=[p.name for p in training],
+            validation_sessions=[p.name for p in heldout]))
+    index, frozen, history = snapshot
+    if prior and "exam" in prior and (not history.is_file() or not history.stat().st_size):
+        raise ValueError("Missing exam history")
+    training, heldout = _split(root, prior, frozen)
+    hashes = {v for k, v in index["files"].items() if k.lower().endswith(".jpg")}
+    return exam, training, heldout, hashes
+
+
 def train(root: Path, out: Path, device: str):
+    background = (root / "vision_background.flag").is_file()
+    if background:
+        device = "cpu"
+        cv2.setNumThreads(1)
+        torch.set_num_threads(1)
     previous, prior = _prior(root)
-    training, heldout = _split(root, prior)
+    exam, training, heldout, excluded = _exam_split(root, prior)
     torch.manual_seed(42)
-    torch.set_num_threads(4)
+    torch.set_num_threads(1 if background else 4)
     net = previous.net if previous else _encoder(True)
     target = _device(device)
     try:
@@ -471,7 +503,7 @@ def train(root: Path, out: Path, device: str):
     except torch.cuda.OutOfMemoryError:
         target = torch.device("cpu")
         net.cpu()
-    data = _extract(training, net, target)
+    data = _extract(training, net, target, excluded=excluded)
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
     initial = None
@@ -479,11 +511,13 @@ def train(root: Path, out: Path, device: str):
         keys = sorted(set(keys).union(previous.keys))
         initial = _expand(previous.head, previous.keys, keys)
     feedback = _extract(_folders(root, "vision_feedback"), net,
-                        next(net.parameters()).device, feedback=True)
+                        next(net.parameters()).device, feedback=True, excluded=excluded)
     auxiliary = _auxiliary(feedback, keys)
     model = _fit(data, keys, initial, auxiliary)
     baseline = counts.most_common(1)[0][0] if counts else ()
-    validation = _extract(heldout, net, next(net.parameters()).device)
+    independent = heldout[0].parent == root.resolve() / "sessions"
+    validation = _extract(heldout, net, next(net.parameters()).device,
+                          excluded=excluded if independent else ())
     metrics = _evaluate(model, keys, validation, baseline)
     old = _evaluate(previous.head, previous.keys, validation, baseline) if previous else None
     regressed = old is not None and _regressed(old, metrics)
@@ -505,6 +539,18 @@ def train(root: Path, out: Path, device: str):
         for field in ("train_sessions", "validation_sessions"):
             present = {name.casefold() for name in metrics[field]}
             metrics[field].extend(n for n in prior[field] if n.casefold() not in present)
+    if prior and "exam" in prior:
+        metrics["exam"] = prior["exam"]
+    history = root / "vision_exam" / "results.jsonl"
+    offset = history.stat().st_size if history.exists() else 0
+    metrics["exam"] = exam["evaluate"](root, metrics, model, previous, keys, net, globals())
+    if metrics["exam"]["regressed"]:
+        metrics.update(regressed=True, promoted=False)
+    # Only published reports survive the bridge's final acceptance decision.
+    adopted = dict((prior or {}).get("exam_adoptions", {}))
+    if not metrics["regressed"]:
+        adopted[str(offset)] = "검증 통과" if metrics["promoted"] else "예측 전용"
+    metrics["exam_adoptions"] = dict(list(adopted.items())[-5:])
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as tmp:
         candidate = Path(tmp) / "candidate.pt"

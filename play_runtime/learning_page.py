@@ -2,7 +2,7 @@
 from pathlib import Path
 import time
 import json
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -11,6 +11,7 @@ from .demo_speed import BASE_SECONDS, SpeedTimers, speed_points
 
 _PLAYBACK = ("vision_preview", "vision_play")
 _VISION = ("vision_train", *_PLAYBACK)
+_automatic_lock = Lock()
 
 
 class _HistoryModel(QtCore.QAbstractTableModel):
@@ -138,6 +139,7 @@ class _RecorderBadge(QtWidgets.QLabel):
 
 
 class LearningPage(QtWidgets.QWidget):
+    judge_progress = QtCore.Signal(str)
     history_ready = QtCore.Signal(int, object)
     progress = QtCore.Signal(str)
     finished = QtCore.Signal(str, object)
@@ -238,6 +240,20 @@ class LearningPage(QtWidgets.QWidget):
         self.vision_auto.setChecked(self._marker.is_file())
         self.vision_auto.toggled.connect(self._toggle_auto)
         self.auto_status = label("자동 학습 대기 · 30초마다 확인" if self.vision_auto.isChecked() else "자동 학습 꺼짐")
+        self._judge_marker = self.root / "vision_judge.enabled"
+        self._judge_cancel = Event()
+        self._busy_at = self._retry_at = 0
+        self._retry_snapshot = None
+        self._tries = 0
+        self._attempted = False
+        self.vision_judge = QtWidgets.QCheckBox("자동 진행 피드백 · OpenAI API 자동 판정")
+        self.vision_judge.setStyleSheet("color:#cedff3")
+        layout.addWidget(self.vision_judge)
+        label("지속 자동 학습과 함께 켜면 마스킹한 행동 전후 화면을 OpenAI에 보냅니다. 하루 최대 100건이며 요금이 발생할 수 있습니다.")
+        self.vision_judge.setChecked(self._judge_marker.is_file())
+        self.vision_judge.toggled.connect(self._toggle_judge)
+        self.judge_status = label("지속 자동 학습과 함께 작동" if self.vision_judge.isChecked() else "자동 판정 꺼짐")
+        self.judge_progress.connect(self.judge_status.setText)
         self.auto_history = label("")
         self._auto_log()
         self._auto_timer = QtCore.QTimer(self)
@@ -251,6 +267,9 @@ class LearningPage(QtWidgets.QWidget):
         self.vision_stop = button("AI 정지", self._stop_vision)
         row.addStretch()
         self.vision_metrics = label("")
+        self.vision_exam = label("")
+        self.vision_exam.setTextFormat(QtCore.Qt.PlainText)
+        self._refresh_exam()
         self.vision_status = label("대기 중 · 예측과 플레이는 Esc로 정지")
         self._escape_timer = QtCore.QTimer(self)
         self._escape_timer.timeout.connect(self._check_escape)
@@ -349,6 +368,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_exam()
         self._sync_vision()
         self._refresh_history()
 
@@ -464,6 +484,51 @@ class LearningPage(QtWidgets.QWidget):
         else:
             self.operation.setText(message)
 
+    def _refresh_exam(self):
+        history = self.root / "vision_exam" / "results.jsonl"
+        try:
+            report = json.loads((self.root.parent / "vision-policy" / "metrics.json").read_bytes())
+            adopted = report.get("exam_adoptions", {})
+        except (OSError, ValueError, AttributeError):
+            adopted = {}
+        try:
+            with history.open("rb") as stream:
+                start = max(0, stream.seek(0, 2) - 32768)
+                stream.seek(start)
+                if start:
+                    stream.readline(32768)
+                offset = stream.tell()
+                lines = stream.read(32768).splitlines(keepends=True)
+            offset += sum(map(len, lines[:-5]))
+            entries = []
+            for line in lines[-5:]:
+                row = json.loads(line)
+                old = row["previous_score"]
+                score = row["score"]
+                delta = "이전 점수 없음" if old is None else f"이전 {old:.2f} ({score-old:+.2f})"
+                status = adopted.get(str(offset))
+                if row["regressed"]:
+                    status = "성능 하락 · 미채택"
+                elif row["outcome"] == "기준 점수":
+                    status = "기준 점수"
+                elif status:
+                    status = f"채택 · {status}"
+                else:
+                    status = "판정 중" if self._job == "vision_train" and line is lines[-1] else "미채택"
+                stamp = time.strftime("%m/%d %H:%M", time.localtime(row["time"]))
+                entries.append(f"{stamp} · {score:.2f}/100 · {delta} · {status}")
+                offset += len(line)
+            if not entries:
+                raise FileNotFoundError
+            title = f"고정 시험 {row['exam_id'][:8]} · {row['frames']:,}프레임 · 최근 {len(entries)}회"
+            detail = "최근 " + " · ".join(f"{name} {row[key]:.2f}" for key, name in (
+                ("action", "행동"), ("attack", "공격"), ("dodge", "회피"), ("aim", "조준")))
+            self.vision_exam.setText("\n".join([title, detail, *reversed(entries)]))
+        except FileNotFoundError:
+            self.vision_exam.setText("고정 시험 · 평가 대기")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            self.vision_exam.setText("고정 시험 기록을 읽을 수 없습니다.")
+
     def _sync_vision(self):
         self.vision_stop.setEnabled(self.vision_auto.isChecked() or
                                     (self._job in _VISION and not self._cancel.is_set()))
@@ -539,6 +604,10 @@ class LearningPage(QtWidgets.QWidget):
         return getattr(self, job).isEnabled()
 
     def _toggle_auto(self, enabled):
+        if not enabled:
+            self._judge_cancel.set()
+            if self._auto_job:
+                self._cancel.set()
         try:
             if enabled:
                 self.root.mkdir(parents=True, exist_ok=True)
@@ -561,51 +630,147 @@ class LearningPage(QtWidgets.QWidget):
         except (OSError, ValueError):
             self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
 
-    def _auto_tick(self):
-        if self._closing or not self.vision_auto.isChecked():
-            return
-        if self._job or self._recording or self.block_play():
-            self.auto_status.setText("자동 학습 중" if self._auto_job else "자동 학습 대기 · 작업 종료 후 확인")
-            return
-        self._vision("vision_train", automatic=True)
-
-    def _mark_attempt(self, automatic):
+    def _toggle_judge(self, enabled):
+        if not enabled:
+            self._judge_cancel.set()
         try:
-            current = {}
-            for group in ("sessions", "vision_feedback"):
-                for path in (self.root / group).glob("*/manifest.jsonl"):
-                    stat = path.stat()
-                    if stat.st_size and path.is_file():
-                        current[path.relative_to(self.root).as_posix()] = [stat.st_size, stat.st_mtime_ns]
-            try:
-                previous = json.loads(self._attempt.read_text(encoding="utf8"))
-            except (FileNotFoundError, ValueError):
-                previous = {}
-            if not isinstance(previous, dict):
-                previous = {}
-            if automatic and not any(previous.get(k) != v for k, v in current.items()):
-                self.auto_status.setText("자동 학습 대기 · 새 녹화 또는 피드백 없음")
-                return False
-            self.root.mkdir(parents=True, exist_ok=True)
-            tmp = self._attempt.with_suffix(".tmp")
-            tmp.write_text(json.dumps(current), encoding="utf8")
-            tmp.replace(self._attempt)
+            if enabled:
+                self.root.mkdir(parents=True, exist_ok=True)
+                self._judge_marker.touch()
+            else:
+                self._judge_marker.unlink(missing_ok=True)
+            self.judge_status.setText("지속 자동 학습과 함께 작동" if enabled else "자동 판정 꺼짐")
         except OSError:
-            self.auto_status.setText("학습 자료 변경 기록 실패 · 저장 폴더를 확인하세요.")
-            return not automatic
-        return True
+            self.judge_status.setText("API 판정 설정 저장 실패 · 폴더 권한을 확인하세요.")
 
-    def _vision(self, job, *, automatic=False):
+    def _auto_tick(self):
+        if self._closing or not self.vision_auto.isChecked() or not self._marker.is_file():
+            return
+        if self._job or self._recording:
+            return
+        busy = self.block_play()
+        judge = self.vision_judge.isChecked()
+        self._judge_cancel.clear()
+        self._cancel.clear()
+        self._auto_job = True
+        self.auto_status.setText("판정 및 학습 자료 확인 중")
+        self._launch("vision_train", lambda: self._automatic(busy, judge))
+
+    def _automatic(self, busy, judge):
+        if not _automatic_lock.acquire(blocking=False):
+            return "다른 자동 학습 작업 대기"
+        try:
+            return self._check_feedback(busy, judge)
+        finally:
+            _automatic_lock.release()
+
+    def _check_feedback(self, busy, judge):
+        if (judge and self._marker.is_file() and self._judge_marker.is_file()
+                and not self._judge_cancel.is_set()):
+            try:
+                from .vision_judge import judge_pending
+                counts = judge_pending(self.root, self._judge_cancel, self.judge_progress.emit)
+                self.judge_progress.emit(" · ".join(
+                    f"{label} {counts[key]}" for label, key in (
+                        ("판정", "judged"), ("채택", "accepted"), ("불확실", "unknown"),
+                        ("실패", "failed"), ("대기", "pending"))))
+            except Exception:
+                self.judge_progress.emit("API 판정 실패 · 다음 주기에 다시 확인")
+        if self._cancel.is_set() or not self._marker.is_file():
+            return "자동 학습 중지"
+        now = time.monotonic()
+        if now < self._retry_at or (busy and now < self._busy_at):
+            return "자동 학습 대기 · 5분 간격"
+        try:
+            snapshot = self._snapshot(True, busy)
+            if snapshot is None:
+                return "자동 학습 대기 · 새 판정 16건 필요" if busy else "자동 학습 대기 · 새 자료 없음"
+            if snapshot != self._retry_snapshot:
+                self._retry_snapshot = snapshot
+                self._tries = 0
+            if self._tries >= 3:
+                return "자동 학습 3회 실패 · 새 자료 대기 또는 수동 학습 필요"
+            from .vision_bridge import available
+            if not available():
+                self._retry_at = now + 300
+                return "자동 학습 대기 · 실행 환경 확인 필요"
+            if busy:
+                self._busy_at = now + 300
+            self._attempted = True
+            self._tries += 1
+            self.progress.emit("자동 학습 중")
+            return self._train_snapshot(snapshot, busy)
+        except Exception:
+            self._retry_at = time.monotonic() + 300
+            raise
+
+    def _snapshot(self, automatic, busy):
+        try:
+            previous = json.loads(self._attempt.read_text(encoding="utf8"))
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        current = {}
+        added = 0
+        for group in ("sessions", "vision_feedback"):
+            for path in (self.root / group).glob("*/manifest.jsonl"):
+                if self._cancel.is_set():
+                    return None
+                feedback = group == "vision_feedback"
+                if feedback and not path.parent.name.startswith("api_"):
+                    continue
+                stat = path.stat()
+                if (not stat.st_size or not path.is_file() or stat.st_nlink != 1
+                        or path.resolve() != path.absolute()):
+                    continue
+                key = path.relative_to(self.root).as_posix()
+                value = [stat.st_size, stat.st_mtime_ns]
+                current[key] = value
+                old = previous.get(key)
+                if busy and feedback and old != value and added < 16:
+                    with path.open("rb") as stream:
+                        if (isinstance(old, list) and old and isinstance(old[0], int)
+                                and 0 < old[0] < stat.st_size):
+                            stream.seek(old[0])
+                        for line in stream:
+                            if line.strip():
+                                added += 1
+                            if added >= 16:
+                                break
+        if automatic and (busy and added < 16 or not any(
+                previous.get(k) != v for k, v in current.items())):
+            return None
+        return current
+
+    def _train_snapshot(self, snapshot, busy):
+        from .vision_bridge import train_vision
+        if snapshot is None or self._cancel.is_set():
+            return "학습 중지"
+        self.root.mkdir(parents=True, exist_ok=True)
+        flag = self.root / "vision_background.flag"
+        if busy:
+            flag.touch()
+        try:
+            result = train_vision(self.root, self._cancel, self.progress.emit)
+        finally:
+            if busy:
+                flag.unlink(missing_ok=True)
+        # The bridge reports errors as strings as well as exceptions.
+        if not self._cancel.is_set():
+            if "학습 완료" in result or "유지했습니다" in result:
+                tmp = self._attempt.with_suffix(".tmp")
+                tmp.write_text(json.dumps(snapshot), encoding="utf8")
+                tmp.replace(self._attempt)
+                self._retry_at = 0
+                self._tries = 0
+            elif self._auto_job:
+                self._retry_at = time.monotonic() + 300
+        return result
+
+    def _vision(self, job):
         if not self._vision_allowed(job):
-            if automatic:
-                self.auto_status.setText("자동 학습 대기 · 실행 환경 확인 필요")
             return
-        if job == "vision_train" and not self._mark_attempt(automatic):
-            return
-        if automatic:
-            self._auto_job = True
-            self.auto_status.setText("자동 학습 중")
-            self._auto_log("자동 학습 시작")
         if job == "vision_play" and (not self._confirm_vision_play() or not self._vision_allowed(job)):
             return
         self._cancel.clear()
@@ -617,8 +782,7 @@ class LearningPage(QtWidgets.QWidget):
 
         def run():
             if job == "vision_train":
-                from .vision_bridge import train_vision
-                return train_vision(self.root, self._cancel, self.progress.emit)
+                return self._train_snapshot(self._snapshot(False, False), False)
             from .vision_session import run as play
             return play(self.root, self._cancel, self.progress.emit, preview=job == "vision_preview")
 
@@ -812,9 +976,11 @@ class LearningPage(QtWidgets.QWidget):
             try:
                 result = task()
             except Exception as exc:
-                self.finished.emit(str(exc) or type(exc).__name__, None)
+                if not self._closing:
+                    self.finished.emit(str(exc) or type(exc).__name__, None)
             else:
-                self.finished.emit("", result)
+                if not self._closing:
+                    self.finished.emit("", result)
         self._worker = Thread(target=work, name=f"demo-{job}")
         self._worker.start()
 
@@ -825,13 +991,17 @@ class LearningPage(QtWidgets.QWidget):
         job, self._job = self._job, None
         if job in _VISION:
             self._end_escape_watch()
+            if job == "vision_train":
+                self._refresh_exam()
             self.vision_status.setText(f"작업 실패 · {error}" if error else
                                        "시각 AI 정지" if self._cancel.is_set() else str(result))
             if self._auto_job:
                 self._auto_job = False
-                self._auto_log(self.vision_status.text())
+                if self._attempted or error:
+                    self._auto_log(self.vision_status.text())
+                self._attempted = False
                 if self.vision_auto.isChecked():
-                    self.auto_status.setText("자동 학습 대기 · 30초마다 확인")
+                    self.auto_status.setText(self.vision_status.text())
             self._sync()
             return
         if job == "stop":
@@ -864,11 +1034,12 @@ class LearningPage(QtWidgets.QWidget):
     def shutdown(self):
         self._closing = True
         self._auto_timer.stop()
+        self._judge_cancel.set()
         self._end_escape_watch()
         self.timer.stop()
         self._hide_badge()
         self._cancel.set()
-        if self._worker:
+        if self._worker and not self._auto_job:
             self._worker.join()
         if self._recording and self.recorder.status()["running"]:
             self.recorder.shutdown()

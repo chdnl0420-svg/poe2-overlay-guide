@@ -1,8 +1,8 @@
-﻿import json
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -17,44 +17,55 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(executed("press_key", {"keys": "Space"}, {32: "dodge"}), ["dodge"])
         self.assertEqual(executed("mouse_curve", {}, {}), [])
 
-    def test_future_loss_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bot = Mock()
-            bot.estimate_hp_mp_ratio_bgr.side_effect = [(x, 1) for x in (1, .9, .8, .8, .6)]
+    def test_masked_pair_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("play_runtime.demo_recording._check_screen"):
+            root = Path(tmp)
+            for flag in ("vision_auto.enabled", "vision_judge.enabled"):
+                (root / flag).touch()
             frame = np.full((576, 960, 3), 180, np.uint8)
-            writer = Feedback(Path(tmp), bot)
+            writer = Feedback(root, Mock())
             writer.offer(frame, 1, 1.1, ["move_up"], [.4, .3])
-            writer.offer(frame, 1.2)
-            writer.offer(frame, 1.5)
+            writer.offer(frame, 1.3)
+            writer.offer(frame // 2, 1.5)
             writer.offer(frame, 2, 2.1, ["mouse_right"], [.4, .3])
-            writer.offer(frame, 3.2)
             writer.close()
-            manifest, = Path(tmp).glob("vision_feedback/*/manifest.jsonl")
+            manifest, = root.glob("vision_pending/*/manifest.jsonl")
+            self.assertTrue((manifest.parent / "closed.flag").exists())
+            self.assertFalse((root / "vision_feedback").exists())
             row = json.loads(manifest.read_text())
-            self.assertAlmostEqual(row["reward"], -.2)
+            self.assertEqual(set(row), {"frame", "after", "segment", "t", "actions", "cursor"})
+            self.assertEqual(row["t"], 1)
             self.assertEqual(row["actions"], ["move_up"])
-            image = cv2.imdecode(np.frombuffer((manifest.parent / row["frame"]).read_bytes(),
-                                               np.uint8), cv2.IMREAD_COLOR)
-            self.assertFalse(image[300:, :400].any())
-            self.assertEqual(image.shape, frame.shape)
+            for key, value in (("frame", 180), ("after", 90)):
+                data = (manifest.parent / row[key]).read_bytes()
+                image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                self.assertFalse(image[240:, :448].any())
+                self.assertEqual(image[100, 500, 0], value)
+            self.assertTrue((frame == 180).all())
 
-    def test_only_matching_bar_decrease(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bot = Mock()
-            bot.estimate_hp_mp_ratio_bgr.return_value = (1, 1)
-            writer = Feedback(Path(tmp), bot)
+    def test_requires_both_flags(self):
+        for flag in ("vision_auto.enabled", "vision_judge.enabled"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / flag).touch()
+                writer = Feedback(root, Mock())
+                self.assertFalse(writer.enabled)
+                writer.close()
 
-            def screen(width, offset=0):
-                frame = np.zeros((576, 960, 3), np.uint8)
-                frame[35:42, 300:300+width, 2] = 150
-                frame[23:30, 430+offset:510+offset:3] = 255
-                return frame
-
-            for t, width, offset in [(1, 300, 0), (2, 220, 1), (3, 200, 0)]:
-                writer.offer(screen(300), t, t+.1, ["mouse_right"], [.4, .3])
-                writer.offer(screen(width, offset), t+.5)
+    def test_ui_error_and_gap_break_pairs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch(
+                "play_runtime.demo_recording._check_screen",
+                side_effect=[None, ValueError("UI"), None, None]) as check:
+            root = Path(tmp)
+            (root / "vision_auto.enabled").touch()
+            (root / "vision_judge.enabled").touch()
+            frame = np.full((576, 960, 3), 180, np.uint8)
+            writer = Feedback(root, Mock())
+            writer.offer(frame, 1, 1.1, ["move_up"])
+            writer.offer(frame, 1.4)
+            writer.offer(frame, 1.5)
+            writer.offer(frame, 2, 2.1, ["move_up"])
+            writer.offer(frame, 2.7)
             writer.close()
-            manifest, = Path(tmp).glob("vision_feedback/*/manifest.jsonl")
-            row = json.loads(manifest.read_text())
-            self.assertEqual(row["t"], 3)
-            self.assertAlmostEqual(row["reward"], 100/422)
+            self.assertEqual(check.call_count, 3)
+            self.assertFalse(list(root.rglob("*.jpg")))

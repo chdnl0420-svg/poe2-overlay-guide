@@ -7,6 +7,90 @@ import pytest
 from play_runtime import vision_bridge as bridge
 
 
+def test_launch_failure_redacted(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "_base", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "available", lambda: True)
+
+    def fail(*args):
+        error = PermissionError(13, "secret")
+        error.winerror = 1314
+        error.stage = "create_token"
+        raise error
+
+    monkeypatch.setattr(bridge, "_Worker", fail)
+    result = bridge.train_vision(tmp_path / "training", threading.Event(), lambda _: None)
+    raw = (tmp_path / "vision-policy/worker_status.json").read_text()
+    assert "secret" not in raw + result and "1314" in result
+    info = json.loads(raw)
+    assert info["stage"] == "create_token" and info["errno"] == 13
+    assert info["exception"] == "PermissionError" and info["winerror"] == 1314
+
+
+def test_only_training_is_throttled():
+    assert bridge._limits("predict") == ({}, 0)
+    env, flags = bridge._limits("train")
+    assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "1"
+    assert flags == 0x4000
+
+
+def test_background_batches_restore_policy(tmp_path):
+    from unittest.mock import Mock
+    (tmp_path / "vision_background.flag").touch()
+    features = Mock(side_effect=lambda net, frames, device: frames)
+    namespace = {"_features": features}
+    exec("def train(root, stage, device): return _features(None, list(range(5)), device)", namespace)
+    torch = Mock()
+    torch.cat.side_effect = lambda chunks: sum(chunks, [])
+    assert bridge._train_policy(namespace, tmp_path, tmp_path, torch) == list(range(5))
+    assert [len(call.args[1]) for call in features.call_args_list] == [2, 2, 1]
+    assert namespace["_features"] is features
+
+
+@pytest.mark.parametrize("elevated", [True, False])
+def test_token_fallback_never_uses_admin(tmp_path, monkeypatch, elevated):
+    from unittest.mock import Mock
+    api = Mock()
+    monkeypatch.setattr(bridge, "_base", lambda: tmp_path)
+    monkeypatch.setattr(bridge.c, "WinDLL", Mock(return_value=api), raising=False)
+    monkeypatch.setattr(bridge.c, "get_last_error", lambda: 1314, raising=False)
+    monkeypatch.setattr(bridge.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(bridge.subprocess, "Popen", Mock(side_effect=AssertionError))
+
+    def query(handle, kind, out, size, used):
+        out._obj.value = {19: 22, 18: 3, 20: int(handle.value != 33 or elevated)}[kind]
+        return True
+
+    def duplicate(handle, rights, attrs, level, kind, out):
+        assert handle.value == 22 and rights == 11 and kind == 1
+        out._obj.value = 33
+        return True
+
+    api.GetTokenInformation.side_effect = query
+    api.DuplicateTokenEx.side_effect = duplicate
+    api.CreateProcessWithTokenW.return_value = False
+    args = ["-B", "train", "script"]
+    if elevated:
+        with pytest.raises(PermissionError):
+            bridge._launch(args, {})
+        api.CreateProcessWithTokenW.assert_not_called()
+        api.CreateProcessAsUserW.assert_not_called()
+    else:
+        bridge._launch(args, {"Z": "1", "a": "2"})
+        call = api.CreateProcessAsUserW.call_args.args
+        assert call[0].value == 33 and call[6] == 0x08004400
+        assert call[7][:] == "a=2\0Z=1\0\0"
+
+
+def test_frozen_requires_both_scripts(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge.sys, "_MEIPASS", str(tmp_path), raising=False)
+    script = tmp_path / "play_runtime/vision_policy.py"
+    script.parent.mkdir()
+    script.touch()
+    assert not bridge._scripts_ready()
+    script.with_name("vision_bridge.py").touch()
+    assert bridge._scripts_ready()
+
+
 @pytest.fixture
 def report(tmp_path):
     (tmp_path / "candidate.pt").write_bytes(b"candidate")

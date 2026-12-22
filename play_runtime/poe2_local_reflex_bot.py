@@ -205,6 +205,9 @@ def _worker_pid_alive(worker_file: Optional[Path] = None) -> bool:
         return False
 
 
+_legacy_feedback = None
+
+
 def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 0.60) -> Dict[str, Any]:
     st = read_json_safe(WORKER_FILE)
     if not st or not st.get("port") or not st.get("token"):
@@ -228,7 +231,10 @@ def call_worker(action: str, params: Optional[Dict[str, Any]] = None, timeout: f
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            result = json.loads(resp.read().decode("utf-8"))
+            if _legacy_feedback is not None:
+                _legacy_feedback.received(action, params, result)
+            return result
     except Exception as exc:
         return {"ok": False, "error": "HTTP_ERROR", "message": str(exc)}
 
@@ -4151,7 +4157,9 @@ def capture_game_frame(live=False, secondary=False):
     params = {"hwnd": hwnd, "maxWidth": 960, "quality": 90, "inline": False}
     if live:
         params["savePath"] = str(BASE_DIR / "reflex_live_frames" / f"frame_{next(_live_slots)}.jpg")
+    capture_start = time.monotonic()
     shot = call_worker("capture_secondary", params, timeout=1.10) if secondary else call_worker("screenshot", params, timeout=1.10)
+    shot["captureStart"] = capture_start
     shot["scanTime"] = time.monotonic()
     shot["gameHwnd"] = hwnd
     shot["frameId"] = _next_frame_id()
@@ -8604,6 +8612,7 @@ def waypoint_detour(analysis, point, block, now):
 
 
 def main(*, manual_navigation=False) -> None:
+    global _legacy_feedback
     global _LAST_CURSOR_XY
     cv2.setNumThreads(4)
     if os.name == "nt":
@@ -8783,8 +8792,14 @@ def main(*, manual_navigation=False) -> None:
     hybrid = HybridDetector()
     next_ai_probe = 0.
     stats.update(aiHoverAccepted=0, aiHoverRejected=0, aiProbes=0)
+    if not manual_navigation and __package__:
+        from .legacy_feedback import start
+        _legacy_feedback = start(sys.modules[__name__])
+    feedback = _legacy_feedback
     try:
         while not STOP_FLAG.exists():
+            if feedback:
+                feedback.tick()
             record=stats.get("autoMove")
             if record and record.get("uiAt"):
                 ack=read_json_safe(BASE_DIR/"waypoint_closed.json") or {}
@@ -10043,11 +10058,15 @@ def main(*, manual_navigation=False) -> None:
                         volley.last_box, volley.last_seen = dict(box), now
                     vision.last_ice_cast_ts = time.time()
                     stats["lastAction"]="ice_locked" if volley.locked else "ice_aiming"
+                    if feedback and not keep_x and not keep_y:
+                        feedback.observe(shot, img, zone, instance, status, stream)
                     if holding_boss:
                         stats["bossHoldMs"]=round((time.time()-volley.started)*1000)
                         write_json_safe(STATUS_FILE,stats)
                 continue
             if not published or not action:
+                if feedback and published and not move_held and not volley.active:
+                    feedback.observe(shot, img, zone, instance, status, stream)
                 if (
                     published
                     and move_held
@@ -10122,12 +10141,18 @@ def main(*, manual_navigation=False) -> None:
             if ai_probe:
                 next_ai_probe = time.monotonic() + 1.
                 stats["aiProbes"] += 1
+            if feedback and feedback.enabled and not move_held and not volley.active:
+                feedback.sent = time.time()
+                feedback.dispatched = time.monotonic()
+                feedback.armed = True
             reply = send_frame_input(
                 shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key, volley,
                 fast_verified_move=use_fast_move_hold,
                 move_hold=use_fast_move_hold,
                 move_already_held=(move_held and use_fast_move_hold),
             )
+            if feedback and feedback.armed:
+                feedback.observe(shot, img, zone, instance, status, stream, reply)
             recent_move(stats,time.time(),reply=reply,ordinary=ordinary_move,point=point,
                         origin=nav.get("originImg"),zone=zone,instance=instance)
             if ai_probe:
@@ -10450,10 +10475,13 @@ def main(*, manual_navigation=False) -> None:
                   hp=stats.get("lastHpRatio"),targets=stats.get("detectedMonsters"))
         raise
     finally:
+        _legacy_feedback = None
         try:
             volley.release("shutdown")
         finally:
             hybrid.close()
+            if feedback:
+                feedback.close()
         if scanner is not None:
             scanner.close()
         map_targets.memory.close()

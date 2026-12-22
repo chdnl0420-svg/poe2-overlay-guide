@@ -259,6 +259,8 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
     if not preview:
         from .vision_actions import VisionActions, _point, _plan
         from .vision_feedback import Feedback, executed
+        from .legacy_safety import load_veto
+        panel_veto = load_veto()
         actions = VisionActions()
         # Only consume unchanged, empty stop markers from a completed session.
         _require(all(item is None or item[2] == 0 for item in initial))
@@ -364,6 +366,8 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
                 screen, _ = demo._crop(current, pixels, rect)
                 _require(screen.shape == (576, 960, 3) and screen.dtype == "uint8")
                 demo._check_screen(bot, screen)
+                if panel_veto is not None:
+                    _require(not panel_veto(screen))
                 _clear_aim(bot, screen, aim)
                 _verify_attacks(screen, prediction["keys"], slots)
                 _require(_healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid))

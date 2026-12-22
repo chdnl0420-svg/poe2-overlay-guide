@@ -9,6 +9,30 @@ import torch
 from play_runtime import vision_policy as vp
 
 
+def test_exam_retry_and_duplicates(tmp_path):
+    root = tmp_path / "training"
+    for i in range(3):
+        folder = root / "sessions" / str(i)
+        (folder / "frames").mkdir(parents=True)
+        (folder / "frames/a.jpg").write_bytes(bytes([i]))
+        manifest = folder / "manifest.jsonl"
+        manifest.write_text(json.dumps(dict(frame="frames/a.jpg", actions=[], t=0)))
+        os.utime(manifest, (100+i, 100+i))
+    _, train, val, hashes = vp._exam_split(root, None)
+    assert hashes == {hashlib.sha256(bytes([2])).hexdigest()}
+    assert folder not in train
+    with pytest.raises(ValueError, match="No valid"):
+        vp._extract([folder], None, "cpu", excluded=hashes)
+    manifest.write_text(json.dumps(dict(frame="frames/a.jpg", actions=[], t=0, reward=1)))
+    assert not vp._extract([folder], None, "cpu", feedback=True, excluded=hashes)
+    os.utime(manifest, (1, 1))
+    _, train, val, _ = vp._exam_split(root, None)
+    assert folder not in train and all(p.name != "2" for p in val)
+    (root / "vision_exam/sessions/2/frames/a.jpg").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        vp._exam_split(root, None)
+
+
 def test_sessions_and_rows(tmp_path):
     for i in reversed(range(6)):
         folder = tmp_path / "sessions" / str(i)
@@ -168,3 +192,11 @@ def test_regression_each_gate():
     assert not vp._regressed(old, old)
     for key in old:
         assert vp._regressed(old, {**old, key: .2 if key == "cursor_error" else .8})
+
+
+def test_only_judged_feedback(tmp_path):
+    for name in ("raw", "api_batch"):
+        folder = tmp_path / "vision_feedback" / name
+        folder.mkdir(parents=True)
+        (folder / "manifest.jsonl").touch()
+    assert vp._folders(tmp_path, "vision_feedback") == [folder]
