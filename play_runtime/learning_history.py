@@ -27,9 +27,27 @@ def _date(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def format_duration(seconds):
+    hours, rest = divmod(int(seconds), 3600)
+    return f"{hours:02}:{rest // 60:02}:{rest % 60:02}"
+
+
+class RecordingClock:
+    def __init__(self):
+        self.seconds = 0.0
+        self.previous = None
+
+    def append(self, segment, t):
+        if self.previous is not None:
+            last_segment, last = self.previous
+            if segment == last_segment and t >= last:
+                self.seconds += t - last
+        self.previous = segment, t
+
+
 def _segment(folder):
     counts = []
-    low, high = float("inf"), -1
+    clock = RecordingClock()
     partial = False
     for name in ("manifest", "events"):
         count = 0
@@ -38,19 +56,18 @@ def _segment(folder):
                 t = row.get("t")
                 if type(t) in (int, float) and 0 <= t < 1e12:
                     count += 1
-                    low, high = min(low, t), max(high, t)
+                    if name == "manifest":
+                        clock.append(row.get("segment", 0), t)
             counts.append(f"{count:,}")
         except OSError:
             partial = True
             counts.append("—")
-    duration = "—"
-    if high >= low:
-        hours, rest = divmod(int(high - low), 3600)
-        duration = f"{hours:02}:{rest // 60:02}:{rest % 60:02}"
-    return duration, *counts, "일부 누락" if partial else "기록 없음" if high < 0 else "저장 구간"
+    duration = format_duration(clock.seconds) if clock.previous else "—"
+    status = "일부 누락" if partial else "저장 구간" if clock.previous else "기록 없음"
+    return clock.seconds, (duration, *counts, status)
 
 
-def recordings(root, cache=None):
+def recordings(root, cache=None, durations=None):
     rows = []
     if cache is None:
         cache = {}
@@ -68,7 +85,10 @@ def recordings(root, cache=None):
                     signature.append(None)
             if folder not in cache or cache[folder][0] != signature:
                 cache[folder] = signature, _segment(folder)
-            rows.append((stamp, (_date(stamp), *cache[folder][1], folder)))
+            seconds, summary = cache[folder][1]
+            if durations is not None:
+                durations[folder.name] = seconds
+            rows.append((stamp, (_date(stamp), *summary, folder)))
         except (OSError, ValueError, OverflowError):
             continue
     return [row for _, row in sorted(rows, key=lambda pair: pair[0], reverse=True)]

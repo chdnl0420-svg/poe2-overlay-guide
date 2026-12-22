@@ -10,6 +10,18 @@ import unittest
 
 
 class LearningHistoryTests(unittest.TestCase):
+    def test_manifest_time_excludes_pauses_and_events(self):
+        with TemporaryDirectory() as root:
+            folder = Path(root) / "sessions" / "one"
+            folder.mkdir(parents=True)
+            (folder / "manifest.jsonl").write_text("".join(
+                json.dumps(dict(segment=s, t=t)) + "\n"
+                for s, t in [(0, 1), (0, 90001.75), (1, 91000), (1, 91000.5)]))
+            (folder / "events.jsonl").write_text('{"t":999999}\n')
+            durations = {}
+            assert recordings(Path(root), durations=durations)[0][1] == "25:00:01"
+            assert durations == {"one": 90001.25}
+
     def test_segments(self):
         folder_root = TemporaryDirectory()
         self.addCleanup(folder_root.cleanup)

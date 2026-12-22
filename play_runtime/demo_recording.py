@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from .game_frames import GameFrames
+from .learning_history import RecordingClock
 
 
 class _End(Exception):
@@ -224,7 +225,8 @@ class DemoRecorder:
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
-            self._state.update(session=None, frames=0, events=0)
+            self._state.update(session=None, frames=0, events=0, recorded_seconds=0.0,
+                               recording_folders=())
             stage = "imports"
             try:
                 from . import controller
@@ -392,6 +394,8 @@ class DemoRecorder:
         previous = set()
         after = None
         index = segment = stable = 0
+        clock = RecordingClock()
+        recording_folders = ()
         paused = ""
         due = time.monotonic()
         while True:
@@ -461,6 +465,7 @@ class DemoRecorder:
             if folder is None:
                 folder = self.root / "sessions" / uuid.uuid4().hex
                 (folder / "frames").mkdir(parents=True)
+                recording_folders += (folder.name,)
             path = f"frames/frame_{index:08d}.jpg"
             (folder / path).write_bytes(jpg.tobytes())
             row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
@@ -469,10 +474,13 @@ class DemoRecorder:
                     stream.write(json.dumps(edge)+"\n")
             with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
                 stream.write(json.dumps(row)+"\n")
+            clock.append(segment, t)
             previous = actions
             index += 1
             with self._lock:
                 self._state.update(session=folder.name, reason="", frames=index,
+                                   recorded_seconds=clock.seconds,
+                                   recording_folders=recording_folders,
                                    events=self._state["events"] + len(edges))
                 if paused or index == 1 or index % 14 == 0:
                     self._publish("recording", running=True)

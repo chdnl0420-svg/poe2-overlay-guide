@@ -192,7 +192,13 @@ class LearningPage(QtWidgets.QWidget):
         folder.clicked.connect(self._open_folder)
         layout.addWidget(folder)
         self.operation = label("대기 중")
-        self.counts = label("프레임 0  ·  입력 0")
+        self._saved = {}
+        self._saved_seconds = 0.0
+        self._stop_generation = 0
+        self._folders = ()
+        self._seconds = 0.0
+        self._counts = "프레임 0  ·  입력 0"
+        self.counts = label("누적 00:00:00  ·  " + self._counts)
         self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습")
         self.teacher.setStyleSheet("color:#cedff3")
         layout.addWidget(self.teacher)
@@ -310,22 +316,37 @@ class LearningPage(QtWidgets.QWidget):
             return
         self._reading = True
         index = self.history_tabs.currentIndex()
+        generation = self._stop_generation
 
         def read():
+            durations = {}
             try:
-                rows = (learning_history.training(self.root) if index else
-                        learning_history.recordings(self.root, self._segment_cache))
+                rows = learning_history.recordings(self.root, self._segment_cache, durations)
             except OSError:
+                durations = None
                 rows = None
+            if index:
+                try:
+                    rows = learning_history.training(self.root)
+                except OSError:
+                    rows = None
             if not self._closing:
-                self.history_ready.emit(index, rows)
+                self.history_ready.emit(index, (rows, durations, generation))
         Thread(target=read, daemon=True, name="learning-history").start()
 
     @QtCore.Slot(int, object)
-    def _display_history(self, index, rows):
+    def _display_history(self, index, result):
         self._reading = False
         if self._closing:
             return
+        rows, durations, generation = result
+        # A scan started before stop may contain only part of the finished session.
+        if durations is not None and generation == self._stop_generation:
+            self._saved = durations
+            for folder in self._folders:
+                self._saved.pop(folder, None)
+            self._saved_seconds = sum(self._saved.values())
+            self._update_counts()
         view, empty = self._tables[index]
         view.model().replace(rows or [])
         view.setVisible(bool(rows))
@@ -336,6 +357,14 @@ class LearningPage(QtWidgets.QWidget):
         if self._pending:
             self._pending = False
             self._refresh_history()
+
+    def _update_counts(self):
+        total = learning_history.format_duration(self._saved_seconds + self._seconds)
+        counts = f"누적 {total}  ·  {self._counts}"
+        if self._recording:
+            counts += "  ·  이번 " + learning_history.format_duration(self._seconds)
+        self.counts.setText(counts)
+        return counts
 
     def is_recording(self):
         return self._recording
@@ -404,6 +433,8 @@ class LearningPage(QtWidgets.QWidget):
         self.timer.start(150)
         self._sync()
         self._poll()
+        if self._recording:
+            self._refresh_history()
 
     def _poll(self):
         if self._closing or self._job or not self._recording:
@@ -411,14 +442,26 @@ class LearningPage(QtWidgets.QWidget):
         state = self.recorder.status()
         if state.get("target"):
             self._target = state["target"]
-        counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
-        self.counts.setText(counts)
+        self._counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
+        # A pause rotates the folder, but the recorder clock spans the whole run.
+        folders = state.get("recording_folders", (state.get("session"),))
+        if folders != self._folders:
+            self._folders = folders
+            for folder in folders:
+                self._saved_seconds -= self._saved.pop(folder, 0.0)
+        self._seconds = state.get("recorded_seconds", 0.0)
         title, detail = self._tracking.read(state, time.monotonic())
         if state["running"] and state.get("stage") == "waiting":
             title = "녹화 재개 대기"
             detail = "POE2를 전면에 열어 주세요. 녹화 정지로 취소할 수 있습니다."
         color = "#ff6868" if self._tracking.live else "#ffbf47"
         self._recording = state["running"]
+        if not self._recording:
+            self._stop_generation += 1
+            self._saved_seconds += self._seconds
+            self._folders = ()
+            self._seconds = 0.0
+        counts = self._update_counts()
         self._live.setVisible(self._recording)
         if self._recording:
             self._live.setText(f"● {title} · 이번 녹화 합계 · {detail} · {counts}")

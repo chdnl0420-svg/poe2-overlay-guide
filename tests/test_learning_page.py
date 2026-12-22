@@ -38,6 +38,25 @@ class LearningPageTests(unittest.TestCase):
         stop.wait(2)
         return {"promoted": False, "frames": 42}
 
+    def test_live_time_replaces_partial_history_on_hidden_resume(self):
+        state = self.recorder.status.return_value
+        state.update(recorded_seconds=2.75, target=(1, 2, 3),
+                     recording_folders=("first", "demo"))
+        self.page._badge = Mock()
+        with patch.object(self.page, "_refresh_history"):
+            self.page._start(resume=True)
+            self.page._display_history(1, ([], {"old": 90000.5, "first": 1, "demo": 1}, 0))
+            self.page._poll()
+            self.assertIn("누적 25:00:03", self.page.counts.text())
+            self.assertIn("누적 25:00:03", self.page._badge.present.call_args.args[2])
+            state.update(running=False)
+            self.page._poll()
+            self.assertIn("누적 25:00:03", self.page.counts.text())
+            state.update(running=True, session="next", recording_folders=("next",),
+                         recorded_seconds=.75)
+            self.page._start(resume=True)
+            self.assertIn("누적 25:00:04", self.page.counts.text())
+
     def test_active_play_and_failed_capture(self):
         self.busy.return_value = True
         self.page.record_start.click()
