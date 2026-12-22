@@ -985,6 +985,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             sb_lay.addWidget(btn)
             self.nav_buttons.append(btn)
 
+        market = QtWidgets.QPushButton("거래소 검색")
+        market.setProperty("class", "NavBtn")
+        market.clicked.connect(self._market_dialog)
+        sb_lay.addWidget(market)
         sb_lay.addStretch(1)
 
         self.lbl_poe_dot = QtWidgets.QLabel("● POE2 창 대기")
@@ -1030,6 +1034,60 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         body_row.addWidget(self.stack, 1)
 
         root_layout.addLayout(body_row, 1)
+
+    def _market_dialog(self):
+        if hasattr(self, "_market_window"):
+            self._market_window.show()
+            self._market_window.raise_()
+            return
+        dialog = self._market_window = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("거래소 검색")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        field = QtWidgets.QLineEdit()
+        field.setPlaceholderText("아이템 이름 (한글, 영문, 숫자, 공백 64자 이내)")
+        status = QtWidgets.QLabel("검색만 합니다. 구매는 아이템별 승인이 필요합니다.")
+        status.setWordWrap(True)
+        search = QtWidgets.QPushButton("검색")
+        resume = QtWidgets.QPushButton("거래소 닫고 자동 진행 재개")
+        for button in (search, resume):
+            button.setAutoDefault(False)
+        for widget in (field, search, resume, status):
+            layout.addWidget(widget)
+        dialog.resize(380, 190)
+        timer = QtCore.QTimer(dialog)
+
+        def request(query):
+            session = self.play_chat.session
+            if (not session or not session.is_alive() or not session.live.connected
+                    or self.play_chat.recording_active()):
+                status.setText("녹화를 종료하고 로컬 자동 진행을 시작하세요.")
+                return
+            job = session.live.market_search
+            error = job.request(query)
+            if error:
+                status.setText(error)
+                return
+            dialog.pending_session = session
+            status.setText("게임 화면 확인 중…")
+            search.setEnabled(False)
+            resume.setEnabled(False)
+            timer.start(150)
+
+        def poll():
+            session = dialog.pending_session
+            job = session.live.market_search
+            if session.is_alive() and job.pending:
+                return
+            timer.stop()
+            status.setText(job.status if session.is_alive() else "세션이 종료되었습니다.")
+            search.setEnabled(True)
+            resume.setEnabled(True)
+
+        timer.timeout.connect(poll)
+        search.clicked.connect(lambda: request(field.text()))
+        field.returnPressed.connect(search.click)
+        resume.clicked.connect(lambda: request(None))
+        dialog.show()
 
     def switch_page(self, index: int, manual: bool = True) -> None:
         if 0 <= index < self.stack.count():

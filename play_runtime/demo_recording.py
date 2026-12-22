@@ -20,6 +20,7 @@ class _End(Exception):
 
 
 _MESSAGES = {
+    "target_changed": "게임이 종료되거나 창이 변경되었습니다. 다시 녹화를 시작하세요.",
     "no_game": "POE2를 실행하고 캐릭터로 접속한 뒤 다시 시작하세요.",
     "focus_failed": "게임 전환 실패 · 가이드와 게임의 실행 권한을 맞추고 다시 시작하세요.",
     "focus_lost": "게임이 전면에서 벗어나 녹화를 중지했습니다.",
@@ -64,18 +65,24 @@ def _flags(paths):
     return tuple(result)
 
 
-def _target(bot):
+def _verify(target):
     import psutil
+    hwnd, pid, created = target
+    owner = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(owner))
+    try:
+        if owner.value != pid or psutil.Process(pid).create_time() != created:
+            raise _End("target_changed")
+    except psutil.Error:
+        raise _End("target_changed")
+
+
+def _target(target):
     user = ctypes.windll.user32
     hwnd = user.GetForegroundWindow()
-    if not hwnd or user.IsIconic(wintypes.HWND(hwnd)):
-        return None
-    pid = wintypes.DWORD()
-    if not user.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid)):
-        return None
-    process = psutil.Process(pid.value)
-    if process.name().lower() in ("pathofexile_kg.exe", "pathofexile.exe", "pathofexilesteam.exe"):
-        return hwnd, pid.value, process.create_time()
+    if hwnd == target[0] and not user.IsIconic(wintypes.HWND(hwnd)):
+        _verify(target)
+        return target
 
 
 def _client(hwnd):
@@ -165,7 +172,14 @@ class DemoRecorder:
 
     def _publish(self, stage, reason="", error="", running=False):
         message = _MESSAGES.get(reason, _MESSAGES.get(stage, "게임 창과 화면 캡처 권한을 확인하고 다시 시작하세요."))
-        if running:
+        if stage == "paused" and running:
+            hint = {
+                "focus_lost": "원래 게임 창으로 돌아오세요.",
+                "frame_timeout": "게임 창을 복원하고 화면 수신을 기다리세요.",
+                "unsafe_screen": "채팅·메뉴를 닫고 로딩이 끝날 때까지 기다리세요.",
+            }.get(reason, "게임 화면에서 키와 마우스 버튼을 놓으세요.")
+            message = "녹화 일시정지 · " + hint + " 입력이 없으면 자동 재개됩니다."
+        elif running:
             message = "녹화 중" if stage == "recording" else "게임 화면 연결 중"
         if error:
             message += f" ({error})"
@@ -173,7 +187,7 @@ class DemoRecorder:
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             path = self.root / "recorder_status.json"
-            data = {k: self._state[k] for k in ("stage", "reason", "error", "running", "frames", "events")}
+            data = {k: self._state[k] for k in ("stage", "reason", "error", "running", "frames", "events", "message")}
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf8")
             tmp.replace(path)
@@ -230,9 +244,10 @@ class DemoRecorder:
             while not self._stop.is_set():
                 if _flags(paths) != baseline:
                     raise _End("stop_flag")
+                _verify(target)
                 if _down(27):
                     raise _End("escape")
-                if _target(bot) == target:
+                if _target(target) == target:
                     break
                 if time.monotonic() >= deadline:
                     raise _End("focus_failed")
@@ -246,7 +261,7 @@ class DemoRecorder:
                 if self._stop.is_set() or lost.is_set():
                     return 0
                 try:
-                    if _target(bot) == target:
+                    if _target(target) == target:
                         return target[0]
                 except Exception:
                     pass
@@ -256,19 +271,47 @@ class DemoRecorder:
             def check():
                 if self._stop.is_set():
                     raise _End("stopped")
-                if not foreground():
-                    raise _End("focus_lost")
+                _verify(target)
                 if _flags(paths) != baseline:
                     raise _End("stop_flag")
+                if not foreground():
+                    if _down(27):
+                        raise _End("escape")
+                    raise _End("focus_lost")
                 _guard()
 
-            check()
             self._stage = "capture"
             with self._lock:
                 self._publish(self._stage, running=True)
-            source = GameFrames(foreground, itertools.count(1).__next__)
-            source.start()
-            self._record(source, target[0], bot, keys, check)
+            next_id = itertools.count(1).__next__
+            retry_at = 0.0
+            delay = .5
+
+            def read_frame(after):
+                nonlocal source, retry_at, delay
+                if source is None:
+                    while (remaining := retry_at - time.monotonic()) > 0:
+                        self._stop.wait(min(.05, remaining))
+                        check()
+                    check()
+                    source = GameFrames(foreground, next_id)
+                    source.start()
+                shot, image = source.read(timeout=.3, after=after)
+                if shot.get("emergencyStopped"):
+                    raise _End("invalid_capture")
+                if shot.get("nativeFatal"):
+                    # WGC dispatcher creation can stay broken on this owner thread.
+                    source.close()
+                    source = None
+                    retry_at = time.monotonic() + delay
+                    delay = min(4.0, delay * 2)
+                    check()
+                    raise _End("frame_timeout")
+                if shot.get("ok"):
+                    delay = .5
+                return shot, image
+
+            self._record(read_frame, target[0], bot, keys, check, lost)
         except _End as exc:
             reason = str(exc)
         except Exception as exc:
@@ -281,49 +324,83 @@ class DemoRecorder:
                 with self._lock:
                     self._publish(self._stage, reason, error)
 
-    def _record(self, source, hwnd, bot, keys, check):
-        folder = self.root / "sessions" / uuid.uuid4().hex
+    def _record(self, read_frame, hwnd, bot, keys, check, lost):
+        folder = None
         previous = set()
         after = None
-        index = 0
-        retries = 0
+        index = segment = stable = 0
+        paused = ""
         due = time.monotonic()
         while True:
-            self._stage = "capture"
-            check()
-            rect = _client(hwnd)
-            shot, image = source.read(timeout=.3 if index else 1., after=after)
-            check()
-            if (not index and not shot.get("ok") and shot.get("error") == "NO_FRESH_FRAME"
-                    and not shot.get("nativeFatal") and not shot.get("emergencyStopped")):
-                if retries >= 4:
+            try:
+                while time.monotonic() < due:
+                    self._stop.wait(min(.015, max(0, due-time.monotonic())))
+                    check()
+                self._stage = "capture"
+                check()
+                rect = _client(hwnd)
+                shot, image = read_frame(after)
+                check()
+                if not shot.get("ok") and shot.get("error") == "NO_FRESH_FRAME":
                     raise _End("frame_timeout")
-                retries += 1
-                self._stop.wait(.05)
+                if (not shot.get("ok") or shot.get("gameHwnd") != hwnd
+                        or shot.get("cropFallback") is not False):
+                    raise _End("invalid_capture")
+                if rect != _client(hwnd):
+                    raise _End("geometry")
+                after = shot["captureStart"]
+                frame, cursor = _crop(shot, image, rect)
+                self._stage = "screen"
+                _check_screen(bot, frame)
+                check()
+                actions = {name for code, name in keys.items() if _down(code)}
+                if paused:
+                    check()
+                    stable = 0 if actions else stable + 1
+                    if stable < 3:
+                        if paused != "idle":
+                            paused = "idle"
+                            with self._lock:
+                                self._publish("paused", paused, running=True)
+                        due = time.monotonic() + 1/14
+                        continue
+                t = time.monotonic()
+                edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
+                              cursor=cursor) for name in sorted(previous ^ actions)]
+                frame[245:, :435] = 0
+                ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                if not ok:
+                    raise _End("encode_failed")
+                check()
+            except _End as exc:
+                cause = str(exc)
+                if cause == "geometry":
+                    cause = "frame_timeout"
+                if cause not in ("focus_lost", "unsafe_screen", "menu_or_edit", "frame_timeout"):
+                    raise
+                previous.clear()
+                if folder is not None:
+                    segment += 1
+                folder = None
+                stable = 0
+                if paused != cause:
+                    paused = cause
+                    with self._lock:
+                        self._publish("paused", cause, running=True)
+                lost.clear()
+                after = time.monotonic()
+                self._stop.wait(.1)
+                due = time.monotonic()
                 continue
-            if (not shot.get("ok") or shot.get("gameHwnd") != hwnd or shot.get("emergencyStopped")
-                    or shot.get("cropFallback") is not False or rect != _client(hwnd)):
-                raise _End("invalid_capture")
-            after = shot["captureStart"]
-            frame, cursor = _crop(shot, image, rect)
-            self._stage = "screen"
-            _check_screen(bot, frame)
-            check()
-            actions = {name for code, name in keys.items() if _down(code)}
-            t = time.monotonic()
-            edges = [dict(t=t, action=name, event="down" if name in actions else "up",
-                          cursor=cursor) for name in sorted(previous ^ actions)]
-            frame[245:, :435] = 0
-            ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-            if not ok:
-                raise _End("encode_failed")
-            check()
+
             self._stage = "save"
-            if not index:
+            # Training pairs are scoped to one session directory.
+            if folder is None:
+                folder = self.root / "sessions" / uuid.uuid4().hex
                 (folder / "frames").mkdir(parents=True)
             path = f"frames/frame_{index:08d}.jpg"
             (folder / path).write_bytes(jpg.tobytes())
-            row = dict(frame=path, t=t, actions=sorted(actions), cursor=cursor)
+            row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
             with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
                 for edge in edges:
                     stream.write(json.dumps(edge)+"\n")
@@ -334,9 +411,7 @@ class DemoRecorder:
             with self._lock:
                 self._state.update(session=folder.name, reason="", frames=index,
                                    events=self._state["events"] + len(edges))
-                if index == 1 or index % 70 == 0:
+                if paused or index == 1 or index % 14 == 0:
                     self._publish("recording", running=True)
             due = max(due + 1/14, time.monotonic())
-            while time.monotonic() < due:
-                self._stop.wait(min(.015, max(0, due-time.monotonic())))
-                check()
+            paused = ""

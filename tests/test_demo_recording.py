@@ -26,12 +26,17 @@ class FakeFrames:
 
     def read(self, **kwargs):
         self.n += 1
+        if self.scenario == "fatal" and self.n == 3:
+            return dict(ok=False, nativeFatal=True,
+                        error="Failed to create dispatcher queue controller"), None
         if self.scenario == "timeout" or (self.scenario == "warmup" and self.n == 1):
             return dict(ok=False, error="NO_FRESH_FRAME"), None
         frame = np.full((576, 960, 3), 152, np.uint8)
-        if self.scenario == "chat":
+        if self.scenario == "chat" or (self.scenario == "resume" and self.n == 3):
             frame[420:440, :390] = 0
-        if self.scenario == "focus" or self.n >= 4:
+        if self.scenario in ("resume", "fatal"):
+            self.focus = self.n not in (2, 8)
+        elif self.scenario == "focus" or self.n >= (6 if self.scenario == "warmup" else 4):
             self.focus = False
         return dict(ok=True, gameHwnd=7, cropFallback=self.scenario == "fallback",
                     cropX=-100, cropY=20, cropWidth=960, cropHeight=576,
@@ -48,12 +53,39 @@ class RecorderTests(unittest.TestCase):
         self.assertFalse(self.rec.status()["running"])
 
     def simulate(self, scenario):
+        self.rec = demo.DemoRecorder(self.root)
         source = FakeFrames(scenario)
+        owners = []
+
+        def create(*args):
+            nonlocal source
+            if owners:
+                self.assertTrue(source.closed)
+                self.assertTrue(source.focus)
+                source = FakeFrames("resume")
+                source.n = 3
+            owners.append(source)
+            return source
+
         polled = []
+        self.pauses = []
+        publish = self.rec._publish
+
+        def observe(stage, reason="", *args, **kwargs):
+            publish(stage, reason, *args, **kwargs)
+            if stage == "paused" and kwargs.get("running"):
+                self.pauses.append(reason)
+                if scenario in ("resume", "fatal") and source.n < 8:
+                    source.focus = True
+                elif reason != "idle" and scenario != "warmup":
+                    self.rec._stop.set()
+                elif scenario == "warmup" and reason == "focus_lost":
+                    self.rec._stop.set()
 
         def down(code):
             if code == 27:
                 return False
+            self.assertTrue(source.focus)
             polled.append(code)
             return source.n <= 2
 
@@ -68,7 +100,9 @@ class RecorderTests(unittest.TestCase):
             flag.write_text("new")
         if scenario == "stop":
             self.rec.stop()
-        with patch.object(demo, "GameFrames", return_value=source), \
+        with patch.object(self.rec, "_publish", side_effect=observe), \
+                patch.object(demo, "_verify"), \
+                patch.object(demo, "GameFrames", side_effect=create) as factory, \
                 patch.object(demo, "_target", side_effect=lambda bot: (7, 1, 2) if source.focus else None), \
                 patch.object(demo, "_client", return_value=(-100, 20, 960, 576)), \
                 patch.object(demo, "_check_screen", side_effect=screen), \
@@ -76,6 +110,7 @@ class RecorderTests(unittest.TestCase):
             self.rec._run(None, [flag], baseline, {2: "mouse_right"}, (7, 1, 2))
         self.assertFalse(self.rec.status()["running"])
         if source.n:
+            self.assertEqual(factory.call_count, 2 if scenario == "fatal" else 1)
             self.assertTrue(source.closed)
         return polled
 
@@ -85,15 +120,42 @@ class RecorderTests(unittest.TestCase):
                                  ("stop", "stopped")):
             with self.subTest(scenario=scenario):
                 self.assertEqual(self.simulate(scenario), [])
+                if reason in ("focus_lost", "unsafe_screen"):
+                    self.assertEqual(self.pauses, [reason])
+                    reason = "stopped"
                 self.assertEqual(self.rec.status()["reason"], reason)
                 self.assertFalse((self.root / "sessions").exists())
 
     def test_startup_frames(self):
         self.assertEqual(self.simulate("timeout"), [])
         state = json.loads((self.root / "recorder_status.json").read_text())
-        self.assertEqual(state["reason"], "frame_timeout")
+        self.assertEqual(self.pauses, ["frame_timeout"])
+        self.assertEqual(state["reason"], "stopped")
         self.assertNotIn("session", state)
-        self.assertEqual(self.simulate("warmup"), [2, 2])
+        self.assertEqual(self.simulate("warmup"), [2] * 4)
+
+    def test_native_fatal_replaces_owner_then_records_until_stop(self):
+        self.assertEqual(self.simulate("fatal"), [2] * 5)
+        self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "idle", "focus_lost"])
+        state = self.rec.status()
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+
+    def test_other_window_chat_idle_resume_then_guide_stop(self):
+        self.assertEqual(self.simulate("resume"), [2] * 5)
+        self.assertEqual(self.pauses, ["focus_lost", "unsafe_screen", "idle", "focus_lost"])
+        state = self.rec.status()
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+        folders = list((self.root / "sessions").iterdir())
+        self.assertEqual(len(folders), 2)
+        for folder in folders:
+            rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text().splitlines()]
+            events = (folder / "events.jsonl").read_text()
+            if folder.name == state["session"]:
+                self.assertEqual([(r["segment"], r["actions"]) for r in rows], [(1, []), (1, [])])
+                self.assertFalse(events)
+            else:
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(json.loads(events)["event"], "down")
 
     def test_guide_requests_restore_once(self):
         controller, user = Mock(), Mock()
@@ -122,7 +184,7 @@ class RecorderTests(unittest.TestCase):
     def test_hold_release_redaction_and_focus_loss(self):
         self.assertEqual(self.simulate("play"), [2, 2, 2])
         state = self.rec.status()
-        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 2, "focus_lost"))
+        self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 2, "stopped"))
         folder = self.root / "sessions" / state["session"]
 
         def rows(name):

@@ -113,6 +113,8 @@ class Live(threading.Thread):
         self.decisions = Decisions()
         self.computer = GameComputer(root, stop)
         self.computer.local_only=True
+        from .market_search import MarketSearch
+        self.market_search = MarketSearch(self)
         self.computer.loot_filter=self.filter_loot
         self.loot_kinds={}
         self.local_skipped=[]
@@ -130,6 +132,8 @@ class Live(threading.Thread):
         self.reader=None
         from .boot_purchase import Purchase
         self.order=Purchase(root)
+        from .gear_advice import Advice
+        self.advice=Advice(root,events)
         self.order_next=0.
         self.order_failures=0
         self.protected=False
@@ -332,6 +336,20 @@ class Live(threading.Thread):
             return
         cards=dict(app.service_cards)
         for key,(action,point) in cards.items():
+            if self.order.stage=="town" and self.order.owns_portal and action not in ("town_portal","enter_portal","portal_approach"):
+                continue
+            if self.order.stage=="storage_pending" and self.order.item.get("approvalKey"):
+                from .boot_purchase import verify_private_deposit
+                if action=="deposit":
+                    self.order.deposit_verified=verify_private_deposit(self.order,app,key,point)
+                    if not self.order.deposit_verified:
+                        self.order.halt(app,"기존 장화 개인 보관함 입고 미확인")
+                    return
+                if action not in ("open_stash","stash_tab","close_stash","close_bag","balance"):
+                    continue
+                if action=="close_stash" and not self.order.deposit_verified:
+                    self.order.halt(app,"기존 장화 미보관 · 가방 유지")
+                    return
             if action=="classify":
                 tab=app.local_tab(app.service_image,point)
                 if not self.stop.is_set():
@@ -344,7 +362,9 @@ class Live(threading.Thread):
                 if not app.candidate or app.candidate[0]!=point:
                     return
                 item=inventory.classify(app.candidate[1],app.level)
-                decision="sell" if item.action=="review" and not any(name and (name in item.name or name in app.candidate[1]) for name in self.protected_names) else "keep"
+                text=re.sub(r"\s","",str(item.name)+app.candidate[1])
+                protected=any(name and re.sub(r"\s","",name) in text for name in self.protected_names)
+                decision="sell" if item.action=="review" and not protected and not self.order.stage else "keep"
                 if action!=decision:
                     continue
             elif action not in ("check_bag","town_portal","enter_portal","camp_approach","vendor_approach","camp_depart","portal_approach",
@@ -593,6 +613,38 @@ class Live(threading.Thread):
             self.passive_next = now + 0.6
             return
 
+    def order_step(self,app,image):
+        p=self.order
+        now=time.monotonic()
+        if app.manual or self.stop.is_set() or now<self.order_next:
+            return
+        self.order_next=now+.65
+        if time.time()>p.expires:
+            p.halt(app,"장비 승인 만료")
+            return
+        if p.stage in ("results","seller_wait") or p.owns_portal:
+            p.prompt(app,now)
+            if p.owns_portal and app.storage in ("town_portal","enter_portal"):
+                if app.inspect(image) and app.storage in ("town_portal","enter_portal"):
+                    self.local_storage(app)
+            return
+        if p.stage=="town" and app.busy():
+            return
+        if p.stage in ("waypoint","make_space"):
+            p.halt(app,"거래 마을 또는 가방 2×2 빈칸 필요 · 구매 중단")
+            return
+        if p.stage not in ("town","lookup") and not app.ready():
+            return
+        action={"market":"market","seller":"buy","search":p.search_action()}.get(p.stage,p.stage)
+        result=p.step(app,p.token,action)
+        if not result.get("ok"):
+            reason=result.get("reason") or "화면 확인 실패"
+            self.events.put(("notice",f"장화 주문 {action} 차단 · {reason}"))
+            if p.stage and not app.manual and not self.stop.is_set():
+                p.halt(app,reason)
+        else:
+            self.events.put(("notice",f"장화 주문 · {action} 확인"))
+
     def paid_step(self,app):
         from ui_header_detector import detect_ui_headers
         from .boot_purchase import merchant_visible,read_zone
@@ -600,6 +652,9 @@ class Live(threading.Thread):
         if not app.ready() or now<self.order_next or app.manual or self.stop.is_set():
             return
         self.order_next=now+1
+        if time.time()>self.order.expires:
+            self.order.halt(app,"장비 정비 시간 초과 · 기존 장화 보존")
+            return
         _,frame=app.capture()
         if frame is None:
             return
@@ -614,12 +669,20 @@ class Live(threading.Thread):
             else:
                 return
         elif self.order.stage=="equipped":
+            from .boot_purchase import in_hideout,trade_zone
+            if self.order.item.get("approvalKey") and not panels and (in_hideout() or not trade_zone()):
+                if not getattr(self.order,"town_notice",False):
+                    self.order.town_notice=True
+                    self.events.put(("notice","기존 장화는 가방에 보존 중 · 마을 이동 확인 후 개인 보관함에 보관합니다."))
+                return
             if panels and panels!={"inventory"}:
                 return
             action="close" if panels else "stash"
         else:
             return
         result=self.order.step(app,self.order.token,action)
+        if not result.get("ok"):
+            self.events.put(("notice",f"장화 {action} 차단 · "+result.get("reason","화면 확인 실패")))
         log_event("session","local_equipment",action=action,result=result)
         self.order_failures=0 if result.get("ok") else self.order_failures+1
         if self.order_failures>=3 and not app.manual:
@@ -670,6 +733,19 @@ class Live(threading.Thread):
             return
         message=self.messages.get_nowait() if not self.messages.empty() else None
         agent=read(self.root/"reflex_bot_status.json")
+        from .gear_advice import PROTECTED
+        self.protected_names.update(PROTECTED)
+        if message and isinstance(message[1],str) and message[1].startswith("장비 구매 승인"):
+            match=re.fullmatch(r"장비 구매 승인\|([a-f0-9]{32})",message[1])
+            if (not match or message[0] is not None or app.manual or app.storage or app.busy()
+                    or app.passive_choice or self.order.stage or self.stop.is_set()
+                    or (self.root/"continuous_stream_stop.flag").exists()):
+                self.events.put(("notice","장비 승인 차단 · 요청 형식, 중지 또는 다른 작업 진행 상태 확인 필요"))
+                return
+            result=self.order.approve(match[1],app.level)
+            self.events.put(("notice","장화 개별 승인 접수 · 매물 재검증 예정" if result["ok"]
+                             else "장비 승인 차단 · "+result["reason"]))
+            return
         if message == (None, "마우스 이동으로 변경"):
             from .input_settings import change
             if self.order.stage or order.get("stage") in ("buy_sent","bought","swap_sent","equipped","storage_pending"):
@@ -678,6 +754,9 @@ class Live(threading.Thread):
                 result = change(app, agent)
             log_event("session", "input_settings", reason=result)
             self.events.put(("notice", result))
+            return
+        if message and self.order.stage:
+            self.events.put(("notice","장비 주문 처리 중 · 다른 작업 요청을 차단했습니다."))
             return
         startup=self._startup_allowed(agent,order,message)
         moved=agent.get("uiAutoMoveAt")
@@ -691,8 +770,15 @@ class Live(threading.Thread):
                      and 0<=time.time()-moved<=3 and agent.get("mode") in _WAYPOINT_MODES)
         if self.order.stage=="storage_pending":
             self.order.prompt(app,time.monotonic())
+            if self.order.stage and not app.manual and not self.stop.is_set():
+                if app.inspect(image) and app.storage:
+                    self.local_storage(app)
+            return
         elif self.order.stage in ("bought","equipped"):
             self.paid_step(app)
+            return
+        elif self.order.stage:
+            self.order_step(app,image)
             return
         elif order.get("stage") in ("buy_sent","bought","swap_sent","equipped","storage_pending"):
             if not self.protected:
@@ -735,8 +821,20 @@ class Live(threading.Thread):
                     app.cleanup_checked=False
                     self.events.put(("notice","장착품 재확인 완료 · 가방을 닫고 진행을 재개합니다."))
             return
+        if self.advice.result is not None:
+            self.advice.local_review(app.level,agent.get("deaths") or 0)
         if message:
             _,value=message
+            if value.startswith("장비 추천"):
+                from .gear_card import SLOTS
+                if app.level<=1:
+                    from .controller import latest_player_level
+                    from .poe2_quest_goal_matcher import find_poe2_log_path
+                    app.level=latest_player_level(find_poe2_log_path()) or 1
+                slot=value[len("장비 추천"):].strip() or "boots"
+                slot=next((k for k,v in SLOTS.items() if v==slot),slot)
+                self.advice.local_review(app.level,agent.get("deaths") or 0,slot)
+                return
             if match:=re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)",value):
                 target=int(match[1]) if match[1].isdigit() else 0
                 self.set_gold(target)
@@ -860,6 +958,8 @@ class Live(threading.Thread):
         log_event("session","local_started")
         try:
             while not self.stop.wait(.18):
+                if self.market_search.step():
+                    continue
                 image=self.frame()
                 if image:
                     self.frames+=1

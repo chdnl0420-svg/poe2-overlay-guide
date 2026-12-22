@@ -47,6 +47,35 @@ def lines(values):
 
 
 ELEMENTS=("화염","냉기","번개")
+PROTECTED=("과부우박","유황 창","여우 그림자","밤의 방랑자","검은 심장")
+
+
+def approval_error(row,level):
+    if row.get("slot")!="boots":
+        return "추천 전용 · 현재 장화만 구매와 장착을 지원합니다."
+    old=row["current"]["name"]
+    item=row["offer"]
+    if (not isinstance(old,str) or not re.fullmatch("[가-힣a-zA-Z0-9 ]{3,90}",old) or not old.strip()
+            or any(re.sub(r"\s","",n) in re.sub(r"\s","",old) for n in PROTECTED)):
+        return "기존 장화 보호 · 교체할 수 없습니다."
+    if (row.get("confirmed") is not False or type(level)!=int or not 1<level<=100
+            or row["level"]!=level or not 0<=time.time()-row["searched"]<=180):
+        return "확인 종료, 레벨 변경 또는 추천 만료"
+    if (not re.fullmatch("[a-f0-9]{64}",item["listing"]) or old==item["name"]
+            or item.get("currency","exalted")!="exalted" or not row["reason"].strip()
+            or not re.fullmatch("[가-힣a-zA-Z0-9 ]{3,80}",item["name"])
+            or type(item["exalted"])!=int or not 1<=item["exalted"]<=1000
+            or type(item["evasion"])!=int or not 0<item["evasion"]<100000
+            or any(not isinstance(item[k],list) or not item[k] or
+                   not all(isinstance(v,str) and v.strip() for v in item[k])
+                   for k in ("mods","requirements","properties"))):
+        return "매물 정보 불완전"
+    if item.get("resistance") and any(item["resistance"]["lost"]):
+        return "저항 손실로 교체 보류"
+    required=[m[1] for v in item["requirements"] if (m:=re.fullmatch(r"(?:레벨|Level)\s*:?\s*([0-9]{1,3})",v.strip()))]
+    if len(required)!=1 or not 1<=int(required[0])<=level:
+        return "요구 레벨 미확인 또는 미달"
+    return ""
 
 
 def eligible(item,level):
@@ -199,6 +228,45 @@ class Advice:
         self.gear={}
         self.defence={}
         self.next_search=self.expires=0
+        self.local_request=None
+
+    def local_review(self,level,deaths,slot=None):
+        # Only publish cards from a requested search. Selection never places an order.
+        if slot:
+            self.last=None
+        if slot and level<=1:
+            self.events.put(("notice","캐릭터 레벨 미확인 · 조회 보류"))
+            return
+        prior=self.options
+        self.check(level,deaths,lambda _:None)
+        if self.local_request and self.options is not prior:
+            self.local_request=None
+            count=0
+            for key in list(self.options):
+                if count==3:
+                    break
+                candidate=self.options[key]
+                if not self.current.get("name") or not candidate.get("mods") or not candidate.get("name"):
+                    continue
+                if self.slot=="boots":
+                    try:
+                        reason=approval_error(dict(current=self.current,offer=candidate,slot=self.slot,
+                            confirmed=False,level=self.at_level,searched=self.searched,reason="조회"),level)
+                    except (KeyError,TypeError,ValueError,AttributeError):
+                        reason="장화 정보 불완전"
+                    if reason:
+                        self.events.put(("notice",f"{candidate['name']} · {reason}"))
+                        continue
+                if self.choose(key,"가격순 조회 후보 · 착용 조건과 기존 핵심 옵션을 비교하세요." if self.slot=="boots"
+                               else "추천 전용 · 자동 구매와 교체 미지원")["ok"]:
+                    count+=1
+            self.events.put(("notice",f"장비 후보 {count}건 · 개별 승인 전에는 구매하지 않습니다."))
+        if slot:
+            if self.search(slot)["ok"]:
+                self.local_request=slot
+                self.events.put(("notice","장비 후보 조회 중"))
+            else:
+                self.events.put(("notice","장비 조회 보류 · 등록 부위, 레벨 또는 조회 대기 시간을 확인하세요."))
 
     def check(self,level,deaths,prompt):
         if self.result is not None:
@@ -226,8 +294,6 @@ class Advice:
                    for k,v in gear.items() if isinstance(v,dict) and k in ("helmet","body","boots","gloves","ring","belt","amulet","bow","quiver")
                    and "과부우박" not in str(v.get("name"))}
         self.level=level
-        if "boots" in self.gear and "밤의 방랑자" in str(self.gear["boots"].get("name","")):
-            self.gear={"boots":self.gear["boots"]}
         if self.gear:
             prompt(f"레벨 {level}, 이번 실행 사망 {deaths}회. 장화가 1순위입니다. 장화는 먼저 inspect_defence로 확인하고 record_defence 이후 search_gear로 찾아주세요. 장비 교체 적기를 판단하세요. 아래는 등록 장비로 실착은 미확인입니다. 아이템 레벨은 요구 레벨이 아닙니다. 활 빌드 핵심 옵션을 유지하고 부족한 저항과 이동·생존을 우선하세요. 필요하면 search_gear로 비교할 부위를 검색하고 결과를 기다리세요. 구매와 장비 조작 금지. "+json.dumps(self.gear,ensure_ascii=False))
 
@@ -283,10 +349,11 @@ class Advice:
             return {"ok":False}
         row=self.options.pop(key)
         old=pending(self.root)
-        if any(d["offer"]==row for d in old) or sum(d["searched"]==self.searched for d in old)>=3:
+        if any(d["offer"]==row and time.time()-d["searched"]<=180 for d in old) or sum(d["searched"]==self.searched for d in old)>=3:
             return {"ok":False}
         data=dict(id=key,slot=self.slot,current=self.current,level=self.at_level,reason=reason,
                   offer=row,searched=self.searched,confirmed=False)
+        save(self.root/"gear_snapshots"/(key+".json"),data)
         save(self.root/"gear"/(key+".json"),data)
         self.events.put(("gear",data))
         log_event("session","gear_recommended",key=key,slot=self.slot)

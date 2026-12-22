@@ -6,7 +6,8 @@ import json
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from play_runtime.state import ROOT, read
-from play_runtime import gear_advice
+import copy, re, uuid
+from play_runtime import gear_advice, gear_card
 from play_runtime.poe2_monster_debug_overlay import (
     read_debug_overlay_visible,
     toggle_debug_overlay_visible,
@@ -88,6 +89,9 @@ class PlayChat(QtWidgets.QWidget):
     def __init__(self, root=ROOT):
         super().__init__()
         self.root = root
+        self.gear_cards = {}
+        self.gear_sent = set()
+        self.gear_confirmation = None
         self.session = None
         self.recording_active = lambda: False
         self.events = Queue()
@@ -290,37 +294,80 @@ class PlayChat(QtWidgets.QWidget):
                         f'<tr><td style="color:#ecf5ff">{body}</td></tr></table><p></p>')
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
-    def show_gear(self,row):
-        key=row["id"]
-        item=row["offer"]
-        current=row["current"]
-        stamp=time.strftime("%m/%d %H:%M",time.localtime(row["searched"]))
-        lines=["카카오 거래소   ·   "+stamp+" 조회",item["name"],f'{item["exalted"]} 엑잘']
-        lines+=item["properties"]+item["requirements"]+["──────────────"]+item["mods"]
-        lines+=gear_advice.resistance_lines(item.get("resistance"))
-        card=QtWidgets.QLabel()
-        card.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        card.setText("\n".join(lines))
-        card.setWordWrap(True)
-        card.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        card.setStyleSheet("background:#101627;color:#dae5ff;border:1px solid #b6985b;padding:16px;font:16px 'Malgun Gothic';")
-        card.ensurePolished()
-        card.resize(400,max(card.heightForWidth(400)+12,card.fontMetrics().lineSpacing()*len(lines)+50))
-        pix=card.grab()
-        path=self.root/"gear"/(key+".png")
+    def show_gear(self, row):
+        key = row["id"]
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+            return
+        body = gear_card.details(row)
+        doc = QtGui.QTextDocument()
+        doc.setDocumentMargin(16)
+        font = QtGui.QFont("Malgun Gothic")
+        font.setPixelSize(16)
+        doc.setDefaultFont(font)
+        doc.setPlainText(body)
+        doc.setTextWidth(max(240, min(600, self.log.viewport().width()-32)))
+        pix = QtGui.QPixmap(doc.size().toSize() + QtCore.QSize(1, 2))
+        pix.fill(QtGui.QColor("#101627"))
+        painter = QtGui.QPainter(pix)
+        context = QtGui.QAbstractTextDocumentLayout.PaintContext()
+        context.palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("#edf2ff"))
+        doc.documentLayout().draw(painter, context)
+        painter.end()
+        path = self.root/"gear"/(key+".png")
         if not pix.save(str(path)):
-            self.say("진행 도우미","옵션 이미지 저장 실패\n"+"\n".join(lines))
-        source="실착 확인" if current.get("checked") else "등록 장비 · 실착 미확인"
-        self.say("로컬",f'장비 추천 · Lv.{row["level"]} · {current.get("slot_label_ko") or row["slot"]}\n{source} {current.get("name")}\n{row["reason"]}')
-        url=QtCore.QUrl.fromLocalFile(str(path))
-        self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource,url,pix)
-        self.log.append(f'<img width="320" src="{escape(url.toString())}"><br>거래소 옵션 카드 · 조회 당시 매물<br>'
-                        f'<a href="gear:{escape(key)}" style="color:#7ddcff">확인 · 이 추천 반복 종료</a>')
+            self.say("진행 도우미", "이미지 저장 실패 · 아래 카드에서 확인하세요.")
+        token = uuid.uuid4().hex
+        url = QtCore.QUrl("gear-image:"+token)
+        self.log.document().addResource(QtGui.QTextDocument.ResourceType.ImageResource, url, pix.toImage())
+        links = f'<a href="gear:{key}" style="color:#7ddcff">확인 · 추천 닫기 (구매 안 함)</a>'
+        if gear_card.supported(row) and key not in self.gear_sent and not pix.isNull():
+            self.gear_cards[token] = copy.deepcopy(row)
+            links += f'　<a href="buy-gear:{token}" style="color:#ffda89">구매 승인</a>'
+        self.log.append(f'<img src="{url.toString()}"><br>{links}<br>')
         self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
-    def confirm_gear(self,url):
-        if url.scheme()=="gear" and gear_advice.ack(self.root,url.path()):
-            self.say("진행 도우미","이 추천을 확인했습니다. 다음 보고에서 제외합니다. 구매는 진행하지 않습니다.")
+    def confirm_gear(self, url):
+        if url.scheme() == "gear" and gear_advice.ack(self.root, url.path()):
+            self.say("진행 도우미", "추천을 닫았습니다. 구매 요청은 보내지 않았습니다.")
+        if url.scheme() != "buy-gear":
+            return
+        row = self.gear_cards.get(url.path())
+        session = self.session
+        if not row or not self.gear_ready(session, row):
+            return
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("이 장화 매물 한 건만 구매·장착하시겠습니까?")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        view = QtWidgets.QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(gear_card.details(row))
+        layout.addWidget(view)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        approve = buttons.addButton("구매 승인", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        approve.setAutoDefault(False)
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.resize(510, 600)
+        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.accepted.connect(lambda: self.approve_gear(session, row))
+        dialog.show()
+
+    def gear_ready(self, session, row):
+        if (session is self.session and not self.request and row["id"] not in self.gear_sent
+                and gear_card.ready(self.root, session, row)):
+            return True
+        self.say("진행 도우미", "실행 상태 또는 매물이 달라졌거나 이미 처리한 후보입니다. 구매 요청을 보내지 않았습니다.")
+        return False
+
+    def approve_gear(self, session, row):
+        if self.gear_ready(session, row):
+            self.gear_confirmation = (session, row)
+            try:
+                self.send("장비 구매 승인|" + row["id"])
+            finally:
+                self.gear_confirmation = None
 
     def ask(self, data):
         self.request, prompt, items = data
@@ -384,6 +431,18 @@ class PlayChat(QtWidgets.QWidget):
 
     def send(self, message):
         message = message.strip()
+        if message.split("|", 1)[0].strip() in ("장화 구매 장착", "장비 구매 승인"):
+            confirmation = self.gear_confirmation
+            self.gear_confirmation = None
+            if not confirmation or message != gear_card.APPROVE + confirmation[1]["id"]:
+                self.say("진행 도우미", "구매는 해당 후보의 구매 승인 버튼에서만 가능합니다.")
+                return
+            session, row = confirmation
+            if self.gear_ready(session, row):
+                self.gear_sent.add(row["id"])
+                session.live.messages.put((None, message))
+                self.say("나", f'{row["offer"]["name"]} 구매 승인 요청을 보냈습니다.')
+            return
         if not message:
             return
         self.entry.clear()

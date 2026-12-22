@@ -1,5 +1,6 @@
 """Validated equipment changes and recovery for an existing purchase."""
 import json
+import math
 import re
 import time
 import uuid
@@ -8,7 +9,7 @@ import cv2
 import numpy as np
 
 from . import poe2_local_reflex_bot as bot
-from .gear_advice import lines, save, eligible
+from .gear_advice import lines, save, eligible, approval_error
 from .panels import bag_mask, passive_text, same_gear, stash_title
 from .state import read, log_event
 from .skill_bar import CONFIG
@@ -103,8 +104,15 @@ def lookup(item,level):
     stats=[dict(id=sid,value=dict(min=v)) for sid,v,_ in criteria]
     query=dict(type=base,status=dict(option="securable"),stats=[dict(type="and",filters=stats)],filters=filters)
     result=http(api+"/search/poe2/Conquerors%20of%20Wraeclast",dict(query=query,sort=dict(price="asc")),8)
+    strict=item.get("approvalKey")
+    if strict and (len(result["result"])>30 or result.get("total")!=len(result["result"])
+                   or result["result"].count(item["listing"])!=1):
+        return None
+    found=None
     for offset in range(0,min(30,len(result["result"])),10):
         batch=http(api+"/fetch/"+",".join(result["result"][offset:offset+10])+"?query="+result["id"],None,8)
+        if strict and sorted(e["id"] for e in batch["result"])!=sorted(result["result"][offset:offset+10]):
+            return None
         for entry in batch["result"]:
             if not entry:
                 continue
@@ -118,11 +126,24 @@ def lookup(item,level):
             actual=dict(name=i["name"]+" "+i["typeLine"],exalted=price.get("amount"),mods=mods,
                         evasion=(i.get("extended") or {}).get("ev"),requirements=i.get("requirements"))
             if matches(item,actual):
+                if strict:
+                    if (found or entry["id"]!=item["listing"] or lines(i.get("properties"))!=item["properties"]
+                            or type(price["amount"])!=int or i.get("verified") is not True):
+                        return None
+                    found=dict(base=base,listing=entry["id"],price=price["amount"])
+                    continue
                 return dict(base=base,listing=entry["id"],price=price["amount"])
-    return None
+    return found
 
 
-def receipt(root,name,price,previous):
+def receipt(root,name,price,previous,key=None):
+    if key is not None:
+        data=read(root/"gear"/(key+".json"))
+        offer=data["offer"]
+        if (data["id"]==key and data["slot"]=="boots" and data["current"]["name"]==previous
+                and offer["name"]==name and offer["exalted"]==price):
+            return offer
+        return None
     for path in (root/"gear").glob("*.json"):
         data=read(path)
         offer=data.get("offer",{})
@@ -166,6 +187,56 @@ class Purchase:
         self.owns_portal=False
         self.approved_listing=self.display_evasion=None
         self.order_file=root/"boot_order.json"
+        self.deposit_verified=False
+
+    def approve(self,key,level):
+        denied=lambda reason:dict(ok=False,reason=reason)
+        if self.stage or not isinstance(key,str) or not re.fullmatch("[0-9a-f]{32}",key):
+            return denied("주문 진행 중 또는 잘못된 승인 번호")
+        lock=self.root/"gear_approval.lock"
+        try:
+            lock.mkdir()
+        except OSError:
+            return denied("다른 승인 처리 중 또는 잠금 오류")
+        try:
+            prior=read(self.order_file)
+            if self.order_file.exists() and prior.get("stage") not in ("stored","cancelled","unavailable"):
+                return denied("이전 주문 미완료 · 재구매 차단")
+            row=read(self.root/"gear"/(key+".json"))
+            if row!=read(self.root/"gear_snapshots"/(key+".json")):
+                return denied("추천 기록 변경 또는 원본 없음 · 다시 조회하세요.")
+            reason=approval_error(row,level)
+            if reason:
+                return denied(reason)
+            item=row["offer"]
+            previous=row["current"]["name"]
+            if receipt(self.root,item["name"],item["exalted"],previous,key)!=item:
+                return denied("추천 내역 불일치")
+            used=self.root/"gear_used"
+            used.mkdir(exist_ok=True)
+            for value in (key,item["listing"]):
+                (used/value).touch(exist_ok=False)
+            self.item=dict(item,approvalKey=key)
+            self.previous=previous
+            self.approved_listing=item["listing"]
+            self.display_evasion=item["evasion"]
+            self.token=uuid.uuid4().hex[:12]
+            self.expires=row["searched"]+180
+            self.typed=self.submitted=self.deposit_verified=self.travel_sent=False
+            self.town_notice=False
+            self.approved_level=level
+            protected=read(self.root/"gear_changes.json")
+            protected["protected"]=list(dict.fromkeys([*protected.get("protected",[]),previous,item["name"]]))
+            save(self.root/"gear_changes.json",protected)
+            self.mark("lookup")
+            return dict(ok=True)
+        except FileExistsError:
+            return denied("이미 사용한 승인 또는 매물")
+        except (OSError,KeyError,TypeError,ValueError,AttributeError):
+            self.stage=None
+            return denied("추천 정보 누락 또는 승인 기록 실패")
+        finally:
+            lock.rmdir()
 
     def allows(self,name,storage):
         if not self.stage or name in ("game_status","reply"):
@@ -295,10 +366,12 @@ class Purchase:
             self.stage=None
             return {"ok":False,"reason":"동일 매물 미발견 · 대체 구매 금지"}
         if self.approved_listing:
-            if self.approved_listing!=match["listing"]:
+            if (self.approved_listing!=match.get("listing") or self.item.get("approvalKey") and
+                    (match.get("price")!=self.item["exalted"] or level!=self.approved_level)
+                    or not match.get("base") or time.time()>self.expires):
                 self.mark("unavailable")
                 self.stage=None
-                return {"ok":False,"reason":"승인된 매물 ID 불일치"}
+                return {"ok":False,"reason":"승인 매물 ID, 가격, 레벨 또는 유효 기간 불일치"}
             self.item=dict(self.item,listing=self.approved_listing,advertisedEvasion=self.item.get("evasion"),
                            evasion=self.display_evasion)
         self.match=match
@@ -322,6 +395,8 @@ class Purchase:
         return frame is not None and app.safe_field(frame)
 
     def resume_seller(self,frame):
+        if self.item.get("approvalKey") and not getattr(self,"travel_sent",False):
+            return False
         if frame is None or not in_hideout() or not merchant_visible(frame):
             return False
         empty_slot=free_slot(bag_mask(frame))
@@ -424,6 +499,9 @@ class Purchase:
                 self.mark("market")
                 return []
         if self.stage=="storage_pending":
+            if self.item.get("approvalKey") and not self.deposit_verified and not app.keep_cells:
+                self.halt(app,"개인 보관함 입고 증빙 없음")
+                return []
             if app.keep_cells=={} and app.storage not in ("deposit","open_stash") and not app.stash_opened:
                 self.mark("stored")
                 log_event("session","boot_stored",name=self.previous)
@@ -601,6 +679,8 @@ class Purchase:
                 marked=highlighted_boot(frame)
                 if marked:
                     point=marked
+                elif self.item.get("approvalKey"):
+                    return {"ok":False,"reason":"강조된 매물 한 건을 확인할 수 없습니다."}
                 else:
                     options=seller_squares(frame)
                     if point is None or not any(math.dist(point,c)<24 for c in options):
@@ -615,7 +695,7 @@ class Purchase:
         if self.stage=="search":
             point=market_control(action,point)
             if action=="travel":
-                if not self.typed or not market_visible(frame):
+                if not self.typed or not market_visible(frame) or self.item.get("approvalKey") and not self.submitted:
                     return {"ok":False,"reason":"승인 매물 검색부터 수행하세요"}
                 point=result_button(app,shot,frame,self.item)
                 if not point:
@@ -651,6 +731,7 @@ class Purchase:
                 return sent(self.typed,"search")
             if action=="travel":
                 self.departure=time.time()
+                self.travel_sent=True
                 return sent(True,"seller_wait")
             return sent(True,"search")
         if self.stage=="seller" and action=="merchant" and point and not panels and in_hideout():
@@ -665,13 +746,32 @@ class Purchase:
                 return {"ok":False}
             if not hover_match(app,shot,BOOT,{"name":self.previous},False):
                 return {"ok":False,"reason":"old_boot_changed"}
+            if self.item.get("approvalKey"):
+                try:
+                    fresh=lookup(self.item,app.level)
+                except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                    fresh=None
+                key=self.item["approvalKey"]
+                snapshot=read(self.root/"gear_snapshots"/(key+".json"))
+                if (not fresh or fresh!=self.match or not self.travel_sent or app.manual or app.stop.is_set()
+                        or app.level!=self.approved_level or not snapshot
+                        or snapshot!=read(self.root/"gear"/(key+".json"))):
+                    return {"ok":False,"reason":"승인 매물 재검증 실패"}
+                current=settle(app,shot)
+                if (current is None or not same_gear(frame,current) or not merchant_visible(current)
+                        or highlighted_boot(current)!=point or not empty(current,slot)
+                        or not hover_match(app,shot,BOOT,{"name":self.previous},False)):
+                    return {"ok":False,"reason":"장착품, 가방 또는 판매 화면 변경"}
             self.cell=slot
             self.gear=frame.copy()
             if not hover_match(app,shot,point,self.item,True):
                 return {"ok":False,"reason":"tooltip_or_price"}
-            if not app.ready() or app.stop.is_set() or time.time()>self.expires:
+            if self.item.get("approvalKey") and read(self.order_file).get("id")!=self.token:
+                return {"ok":False,"reason":"주문 변경"}
+            if app.manual or not app.ready() or app.stop.is_set() or time.time()>self.expires:
                 return {"ok":False,"reason":"expired"}
             self.mark("buy_sent")
+            self.expires=time.time()+600
             if not transfer(app,shot,point,slot,"buy"):
                 self.halt(app,"구매 입력 확인 필요")
                 return {"ok":False}
@@ -736,6 +836,9 @@ class Purchase:
             log_event("session","boot_equipped",name=self.item["name"],old=self.previous)
             return sent(True,"equipped")
         if self.stage=="equipped" and action=="stash" and not panels and safe_zone(frame):
+            if self.item.get("approvalKey") and (in_hideout() or not trade_zone()):
+                return {"ok":False,"reason":"기존 장화 보존 · 마을 이동 필요"}
+            app.service_cards.clear()
             app.storage="open_stash"
             app.organize_equipment=True
             app.stash_opened=False
@@ -755,6 +858,35 @@ class Purchase:
 
 
 BOOT=(854,220)
+
+
+def verify_private_deposit(order,app,key,point):
+    from .inventory import selected_tab
+    def mask(frame):
+        tiles=frame[82:406,13:337].reshape(12,27,12,27,3)
+        return (tiles[:,3:24,:,3:24].max(axis=4)>26).mean(axis=(1,3))>.11
+    def valid(frame):
+        return (frame is not None and frame.shape[:2]==(576,960) and not app.manual
+                and not app.stop.is_set() and app.ready() and trade_zone() and not in_hideout()
+                and stash_title(frame)=="stash" and selected_tab(frame)
+                and same_gear(app.gear_reference,frame))
+    shot,before=app.capture()
+    if (point!=order.cell or not valid(before) or not occupied(before,point)
+            or not hover_match(app,shot,bag_point(point),{"name":order.previous},False)
+            or app.stop.is_set() or app.manual):
+        return False
+    result=app.storage_step(key)
+    if not result.get("stored") or app.stop.is_set() or app.manual:
+        return False
+    shot,after=app.capture()
+    if not valid(after) or selected_tab(before)!=selected_tab(after) or not empty(after,point):
+        return False
+    added=mask(after)&~mask(before)
+    if added.sum()!=4:
+        return False
+    y,x=map(int,np.argwhere(added)[0])
+    return (added[y:y+2,x:x+2].sum()==4 and
+            hover_match(app,shot,(26+27*x,95+27*y),{"name":order.previous},False))
 
 
 def bag_point(slot):

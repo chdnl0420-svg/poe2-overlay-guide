@@ -1,5 +1,6 @@
 ﻿import os
 from pathlib import Path
+import time
 from threading import Event, Thread
 from typing import Callable
 
@@ -10,6 +11,11 @@ def _summary(data):
     if not isinstance(data, dict):
         return str(data)
     names = {"frames": "프레임", "events": "입력", "samples": "표본", "sessions": "세션",
+             "teacher": "OpenAI", "attempts": "호출 시도", "reserved_usd": "예약액 $",
+             "usage_usd": "확인된 토큰 비용 $", "usage_unknown": "사용량 미확인 건수",
+             "input_tokens": "입력 토큰", "output_tokens": "출력 토큰",
+             "cached": "재사용", "graded": "새 채점", "failed": "채점 중단",
+             "cache_error": "캐시 저장 실패",
              "accuracy": "정확도", "baseline": "기준", "reason": "사유",
              "sufficient": "자료 충분", "promoted": "모델 저장", "status": "상태"}
     def format_value(value):
@@ -19,6 +25,76 @@ def _summary(data):
             return f"{value:.4g}"
         return _summary(value)
     return "  ·  ".join(f"{names.get(k, k)} {format_value(v)}" for k, v in data.items())
+
+
+class _Progress:
+    def __init__(self, now):
+        self.started = self.changed = now
+        self.frames = 0
+        self.live = False
+
+    def read(self, state, now):
+        frames = state["frames"]
+        if frames != self.frames:
+            self.live = frames > self.frames
+            self.frames = frames
+            self.changed = now
+        gap = now - self.changed
+        elapsed = int(now - self.started)
+        detail = f"경과 {elapsed // 60:02}:{elapsed % 60:02}"
+        if gap > 2 and state["running"]:
+            detail += f" · 프레임 증가 없음 {gap:.1f}초"
+        if not state["running"]:
+            title = "녹화 종료"
+        elif state.get("stage") == "paused" or state.get("reason") == "focus_lost":
+            title = "일시 정지"
+        elif gap > 2:
+            title = "진행 멈춤"
+        elif self.live:
+            return "녹화 중", detail
+        else:
+            title = "시작 중"
+        self.live = False
+        return title, detail
+
+
+class _RecorderBadge(QtWidgets.QLabel):
+    def __init__(self, parent):
+        qt = QtCore.Qt
+        super().__init__(parent, qt.Tool | qt.FramelessWindowHint | qt.WindowStaysOnTopHint
+                         | qt.WindowDoesNotAcceptFocus | qt.WindowTransparentForInput)
+        self.setAttribute(qt.WA_ShowWithoutActivating)
+        self.setAttribute(qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(qt.NoFocus)
+        self.setStyleSheet("QLabel {background:#101721;color:white;padding:6px 10px;"
+                           "font-size:14px;font-weight:bold;}")
+
+    def present(self, target, title, counts, color):
+        import ctypes
+        from ctypes import wintypes
+        from .demo_recording import _client, _target
+        if _target(target) != target:
+            self.hide()
+            return
+        x, y, width, height = _client(target[0])
+        self.setText(f'<span style="color:{color}">● {title}</span>　{counts}')
+        self.adjustSize()
+        user = ctypes.windll.user32
+        handle = wintypes.HWND(int(self.winId()))
+        style = user.GetWindowLongW(handle, -20)
+        if not style & 0x08000000:  # WS_EX_NOACTIVATE
+            user.SetWindowLongW(handle, -20, style | 0x08000000)
+        rect = wintypes.RECT()
+        if (not user.GetWindowLongW(handle, -20) & 0x08000000
+                or not user.GetWindowRect(handle, ctypes.byref(rect))
+                or rect.right - rect.left + 24 > width or rect.bottom - rect.top + 24 > height
+                or user.GetForegroundWindow() != target[0]
+                or not user.SetWindowPos(handle, wintypes.HWND(-1), x + 12, y + 12,
+                                         0, 0, 0x0011)):  # NOSIZE | NOACTIVATE
+            self.hide()
+            return
+        if not self.isVisible():
+            self.show()
 
 
 class LearningPage(QtWidgets.QWidget):
@@ -32,6 +108,9 @@ class LearningPage(QtWidgets.QWidget):
         self.block_play = block_play
         self.recorder = None
         self._recording = False
+        self._badge = self._target = None
+        self._closing = False
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.shutdown)
         self._job = None
         self._worker = None
         self._cancel = Event()
@@ -66,6 +145,11 @@ class LearningPage(QtWidgets.QWidget):
         layout.addWidget(folder)
         self.operation = label("대기 중")
         self.counts = label("프레임 0  ·  입력 0")
+        self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습")
+        self.teacher.setStyleSheet("color:#cedff3")
+        layout.addWidget(self.teacher)
+        label("선택 후 학습 시작 시 기존 OPENAI_API_KEY로 OpenAI에 잘라내고 가린 게임 화면과 행동 유형만 전송합니다. "
+              "키 원문·채팅·전체 로그 제외. 한 번에 최대 100개, $1 이내. 모델은 이 PC에서 학습합니다.")
         row = QtWidgets.QHBoxLayout()
         layout.addLayout(row)
         def button(text, slot):
@@ -98,6 +182,7 @@ class LearningPage(QtWidgets.QWidget):
         idle = not self._recording and not self._job
         self.record_start.setEnabled(idle)
         self.train_start.setEnabled(idle)
+        self.teacher.setEnabled(idle)
         self.record_stop.setEnabled(self._recording and not self._job)
         self.train_stop.setEnabled(self.is_training() and not self._cancel.is_set())
 
@@ -127,22 +212,60 @@ class LearningPage(QtWidgets.QWidget):
             self.operation.setText(f"녹화 시작 실패 · {detail}")
             return
         self._recording = True
-        self.timer.start(400)
+        self._tracking = _Progress(time.monotonic())
+        self._target = None
+        if os.name == "nt" and QtGui.QGuiApplication.platformName() == "windows":
+            try:
+                from .controller import game_target
+                import psutil
+                hwnd, pid = game_target()
+                self._target = hwnd, pid, psutil.Process(pid).create_time()
+            except Exception:
+                pass  # Never show over an unverified window.
+        self.timer.start(150)
         self._sync()
         self._poll()
 
     def _poll(self):
+        if self._closing or self._job or not self._recording:
+            return
         state = self.recorder.status()
-        self.counts.setText(f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}")
+        counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
+        self.counts.setText(counts)
+        title, detail = self._tracking.read(state, time.monotonic())
+        color = "#ff6868" if self._tracking.live else "#ffbf47"
         self._recording = state["running"]
         if not self._recording:
             self.timer.stop()
+            self._hide_badge()
+            color = "#cedff3"
             self._sync()
-        self.operation.setText(state.get("message") or ("녹화 중" if self._recording else "녹화 종료"))
+        elif self._target:
+            try:
+                if self._badge is None:
+                    self._badge = _RecorderBadge(self)
+                self._badge.present(self._target, title, counts, color)
+            except Exception:
+                self._hide_badge()
+                detail += " · 상태 표시창 사용 불가"
+        reason = state.get("reason")
+        if not self._recording or reason or state.get("error"):
+            message = ("게임 창 복귀 대기" if self._recording and reason == "focus_lost"
+                       else state.get("message") or reason)
+            detail = " · ".join(filter(None, (detail, message, state.get("error"))))
+        self.operation.setStyleSheet(f"QLabel {{font-size:18px;font-weight:bold;color:{color};}}")
+        self.operation.setText(f"{title} · {detail}")
+
+    def _hide_badge(self):
+        if self._badge is not None:
+            self._badge.hide()
+            self._badge.deleteLater()
+            self._badge = None
 
     def _stop(self):
         if self._recording and not self._job:
             self.timer.stop()
+            self._hide_badge()
             self.operation.setText("녹화 정지 중")
             self._launch("stop", self.recorder.stop)
 
@@ -150,11 +273,14 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording or self._job:
             return
         self._cancel.clear()
+        opted_in = self.teacher.isChecked()
+        self.teacher.setChecked(False)
         self.operation.setText("학습 자료 확인 중")
 
         def run():
             from .demo_training import train
-            return train(self.root, self._cancel, lambda info: self.progress.emit(_summary(info)))
+            return train(self.root, self._cancel, lambda info: self.progress.emit(_summary(info)),
+                         **({"api_teacher": True} if opted_in else {}))
         self._launch("train", run)
 
     def _cancel_training(self):
@@ -178,11 +304,13 @@ class LearningPage(QtWidgets.QWidget):
 
     @QtCore.Slot(str, object)
     def _done(self, error, result):
+        if self._closing:
+            return
         job, self._job = self._job, None
         if job == "stop":
             self._poll()
             if self._recording:
-                self.timer.start(400)
+                self.timer.start(150)
         elif result:
             self.result.setText(_summary(result))
             self.operation.setText("학습 완료" if result.get("promoted") else "학습 종료 · 기존 모델 유지")
@@ -195,7 +323,9 @@ class LearningPage(QtWidgets.QWidget):
         self._sync()
 
     def shutdown(self):
+        self._closing = True
         self.timer.stop()
+        self._hide_badge()
         self._cancel.set()
         if self._worker:
             self._worker.join()

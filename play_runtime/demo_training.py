@@ -51,7 +51,7 @@ def _rows(session, check):
     return sorted(rows.items())
 
 
-def _examples(root, check, status_fn):
+def _examples(root, check, status_fn, timelines=None):
     sessions = root / "sessions"
     if not sessions.is_dir() or sessions.resolve() != sessions:
         return
@@ -64,6 +64,9 @@ def _examples(root, check, status_fn):
         if not rows:
             continue
         split = rows[len(rows) * 4 // 5][0]
+        timeline = []
+        if timelines is not None:
+            timelines.append(timeline)
         for i, (t, (path, label)) in enumerate(rows):
             if i % 100 == 0:
                 status_fn(f"CPU 학습 자료 읽는 중 · {session.name} {i}/{len(rows)}")
@@ -71,7 +74,8 @@ def _examples(root, check, status_fn):
             if split - 5 <= t < split:
                 continue
             try:
-                data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+                raw = path.read_bytes()
+                data = np.frombuffer(raw, dtype=np.uint8)
                 gray = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
                 if gray is None:
                     continue
@@ -82,7 +86,10 @@ def _examples(root, check, status_fn):
             except (OSError, cv2.error):
                 continue
             seen.add(key)
-            yield t >= split, label, small.ravel().astype(np.float32) / 255
+            x = small.ravel().astype(np.float32) / 255
+            if timelines is not None and t < split:
+                timeline.append((t, path, hashlib.sha256(raw).digest(), label, x))
+            yield t >= split, label, x
 
 
 def _save(root, labels, centers, result, check):
@@ -111,7 +118,7 @@ def _save(root, labels, centers, result, check):
             raise
 
 
-def train(root: Path, stop, status_fn) -> dict:
+def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
     """stop is a threading.Event or a zero-argument cancellation predicate."""
     root = Path(root).resolve()
     result = dict(device="cpu", train_samples=0, validation_samples=0,
@@ -127,7 +134,8 @@ def train(root: Path, stop, status_fn) -> dict:
         check()
         status_fn("로컬 CPU 학습 준비 중")
         check()
-        for held_out, label, x in _examples(root, check, status_fn):
+        timelines = [] if api_teacher else None
+        for held_out, label, x in _examples(root, check, status_fn, timelines):
             if held_out:
                 validation.append((label, x))
                 result["validation_samples"] += 1
@@ -143,6 +151,12 @@ def train(root: Path, stop, status_fn) -> dict:
 
         labels = sorted(counts)
         majority = max(labels, key=counts.get)
+        if api_teacher:
+            from .demo_teacher import weights
+            for label, x, weight in weights(root, timelines, result, check, status_fn):
+                sums[label] += (weight - 1) * x
+                counts[label] += weight - 1
+            check()
         centers = np.stack([sums[k] / counts[k] for k in labels])
         correct = baseline = 0
         status_fn("CPU 모델 검증 중")
