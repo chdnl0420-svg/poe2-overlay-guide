@@ -100,7 +100,10 @@ def main() -> int:
         window = Poe2OverlayWindow()
         window.show()
         window.apply_native_icon()
-        if window.play_chat.resume_on_launch():
+        play_resumed = window.play_chat.resume_on_launch()
+        if window.learning_page.resume_on_launch(play_resumed):
+            window.switch_page(window.stack.indexOf(window.learning_page))
+        elif play_resumed:
             window.switch_page(window.stack.indexOf(window.play_chat))
         return app.exec()
     finally:

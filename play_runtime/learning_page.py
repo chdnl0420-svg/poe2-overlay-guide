@@ -122,7 +122,9 @@ class _RecorderBadge(QtWidgets.QLabel):
                 or not user.GetWindowRect(handle, ctypes.byref(rect))
                 or rect.right - rect.left + 24 > width or rect.bottom - rect.top + 24 > height
                 or user.GetForegroundWindow() != target[0]
-                or not user.SetWindowPos(handle, wintypes.HWND(-1), x + 12, y + 12,
+                or not user.SetWindowPos(handle, wintypes.HWND(-1),
+                                         x + (width - (rect.right - rect.left)) // 2,
+                                         y + height - (rect.bottom - rect.top) - 12,
                                          0, 0, 0x0011)):  # NOSIZE | NOACTIVATE
             self.hide()
             return
@@ -357,7 +359,18 @@ class LearningPage(QtWidgets.QWidget):
         except OSError as exc:
             self.operation.setText(str(exc))
 
-    def _start(self):
+    def resume_on_launch(self, play_resumed=False):
+        intent = self.root / "resume_recording.json"
+        if not intent.is_file():
+            return False
+        if play_resumed or self.block_play():
+            intent.unlink(missing_ok=True)
+            self.operation.setText("자동 진행 중이라 녹화 재개를 취소했습니다.")
+            return False
+        self._start(resume=True)
+        return True
+
+    def _start(self, *, resume=False):
         if self._recording or self._job:
             return
         if self.block_play():
@@ -367,7 +380,10 @@ class LearningPage(QtWidgets.QWidget):
         try:
             from .demo_recording import DemoRecorder
             self.recorder = DemoRecorder(self.root)
-            self.recorder.start()
+            if resume:
+                self.recorder.start(resume=True)
+            else:
+                self.recorder.start()
         except Exception as exc:
             detail = str(exc) if self.recorder and isinstance(exc, RuntimeError) else None
             if not detail:
@@ -377,7 +393,7 @@ class LearningPage(QtWidgets.QWidget):
         self._recording = True
         self._tracking = _Progress(time.monotonic())
         self._target = None
-        if os.name == "nt" and QtGui.QGuiApplication.platformName() == "windows":
+        if not resume and os.name == "nt" and QtGui.QGuiApplication.platformName() == "windows":
             try:
                 from .controller import game_target
                 import psutil
@@ -393,9 +409,14 @@ class LearningPage(QtWidgets.QWidget):
         if self._closing or self._job or not self._recording:
             return
         state = self.recorder.status()
+        if state.get("target"):
+            self._target = state["target"]
         counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
         self.counts.setText(counts)
         title, detail = self._tracking.read(state, time.monotonic())
+        if state["running"] and state.get("stage") == "waiting":
+            title = "녹화 재개 대기"
+            detail = "POE2를 전면에 열어 주세요. 녹화 정지로 취소할 수 있습니다."
         color = "#ff6868" if self._tracking.live else "#ffbf47"
         self._recording = state["running"]
         self._live.setVisible(self._recording)
@@ -431,6 +452,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def _stop(self):
         if self._recording and not self._job:
+            self.recorder.cancel()
             self.timer.stop()
             self._hide_badge()
             self.operation.setText("녹화 정지 중")
@@ -520,6 +542,6 @@ class LearningPage(QtWidgets.QWidget):
         if self._worker:
             self._worker.join()
         if self._recording and self.recorder.status()["running"]:
-            self.recorder.stop()
+            self.recorder.shutdown()
         self._recording = False
         self._sync()

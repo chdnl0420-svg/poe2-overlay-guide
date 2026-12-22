@@ -1,4 +1,4 @@
-"""Local human demonstrations. Only call start from an explicit Record click."""
+"""Local human demonstrations. Resume only an explicitly started session."""
 import ctypes
 from ctypes import wintypes
 import itertools
@@ -80,7 +80,7 @@ def _verify(target):
 def _target(target):
     user = ctypes.windll.user32
     hwnd = user.GetForegroundWindow()
-    if hwnd == target[0] and not user.IsIconic(wintypes.HWND(hwnd)):
+    if hwnd == target[0] and user.IsWindowVisible(wintypes.HWND(hwnd)) and not user.IsIconic(wintypes.HWND(hwnd)):
         _verify(target)
         return target
 
@@ -158,9 +158,24 @@ def _guard():
         raise _End("menu_or_edit")
 
 
+def _foreground_game():
+    import psutil
+    from .controller import game_target
+    user = ctypes.windll.user32
+    user.GetForegroundWindow.restype = wintypes.HWND
+    game = game_target()
+    if game:
+        hwnd, pid = game
+        try:
+            return _target((hwnd, pid, psutil.Process(pid).create_time()))
+        except (psutil.Error, _End):
+            return None
+
+
 class DemoRecorder:
     def __init__(self, root: Path):
         self.root = Path(root)
+        self._intent = self.root / 'resume_recording.json'
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
@@ -179,6 +194,8 @@ class DemoRecorder:
                 "unsafe_screen": "채팅·메뉴를 닫고 로딩이 끝날 때까지 기다리세요.",
             }.get(reason, "게임 화면에서 키와 마우스 버튼을 놓으세요.")
             message = "녹화 일시정지 · " + hint + " 입력이 없으면 자동 재개됩니다."
+        elif running and stage == "waiting":
+            message = "녹화 재개 대기 · POE2를 전면에 열어 주세요."
         elif running:
             message = "녹화 중" if stage == "recording" else "게임 화면 연결 중"
         if error:
@@ -194,7 +211,16 @@ class DemoRecorder:
         except OSError:
             pass
 
-    def start(self):
+    def pending(self):
+        return self._intent.is_file()
+
+    def _remember(self, baseline):
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self._intent.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"flags": baseline}), encoding="utf8")
+        tmp.replace(self._intent)
+
+    def start(self, *, resume=False):
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
@@ -207,6 +233,10 @@ class DemoRecorder:
                 stage = "stop_flags"
                 paths = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
                 baseline = _flags(paths)
+                if resume:
+                    saved = json.loads(self._intent.read_text(encoding="utf8"))
+                    if saved != {"flags": json.loads(json.dumps(baseline))}:
+                        raise _End("stop_flag")
                 stage = "bindings"
                 config = CONFIG
                 if not config.is_file():
@@ -215,19 +245,40 @@ class DemoRecorder:
                         config = Path(documents.value).joinpath(*CONFIG.parts[-3:])
                 keys = _bindings(config.read_text(encoding="utf-8-sig", errors="replace"))
                 stage = "focus"
-                target = _activate(controller, ctypes.windll.user32, ctypes.windll.kernel32.GetCurrentThreadId())
+                target = None if resume else _activate(controller, ctypes.windll.user32, ctypes.windll.kernel32.GetCurrentThreadId())
                 self._stop.clear()
+                if resume:
+                    stage = "waiting"
                 self._publish(stage, running=True)
-                self._thread = threading.Thread(target=self._run, daemon=True,
-                                                args=(bot, paths, baseline, keys, target))
+                # Do not publish intent until the worker has started. Hold it
+                # behind the start lock until the atomic write succeeds.
+                def run():
+                    with self._lock:
+                        if self._thread is not threading.current_thread():
+                            return
+                    self._run(bot, paths, baseline, keys, target)
+
+                self._thread = threading.Thread(target=run, daemon=True)
                 self._thread.start()
+                if not resume:
+                    self._remember(baseline)
             except Exception as exc:
                 self._thread = None
+                self._intent.unlink(missing_ok=True)
                 self._publish(stage, str(exc) if isinstance(exc, _End) else "start_failed",
                               "" if isinstance(exc, _End) else type(exc).__name__)
                 raise RuntimeError(self._state["message"]) from exc
 
+    def cancel(self):
+        with self._lock:
+            self._intent.unlink(missing_ok=True)
+            self._stop.set()
+
     def stop(self):
+        self.cancel()
+        self.shutdown()
+
+    def shutdown(self):
         with self._lock:
             self._stop.set()
             thread = self._thread
@@ -244,9 +295,17 @@ class DemoRecorder:
             while not self._stop.is_set():
                 if _flags(paths) != baseline:
                     raise _End("stop_flag")
-                _verify(target)
                 if _down(27):
                     raise _End("escape")
+                if target is None:
+                    target = _foreground_game()
+                    if target is None:
+                        self._stop.wait(.1)
+                        continue
+                    with self._lock:
+                        self._state["target"] = target
+                    break
+                _verify(target)
                 if _target(target) == target:
                     break
                 if time.monotonic() >= deadline:
@@ -314,6 +373,8 @@ class DemoRecorder:
             self._record(read_frame, target[0], bot, keys, check, lost)
         except _End as exc:
             reason = str(exc)
+            if reason in ("escape", "stop_flag", "invalid_capture"):
+                self.cancel()
         except Exception as exc:
             error = type(exc).__name__
         finally:
@@ -322,6 +383,8 @@ class DemoRecorder:
                     source.close()
             finally:
                 with self._lock:
+                    if reason != "stopped" or _flags(paths) != baseline:
+                        self._intent.unlink(missing_ok=True)
                     self._publish(self._stage, reason, error)
 
     def _record(self, read_frame, hwnd, bot, keys, check, lost):

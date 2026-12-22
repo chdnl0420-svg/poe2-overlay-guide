@@ -21,7 +21,7 @@ class LearningPageTests(unittest.TestCase):
         self.recorder = Mock()
         state = dict(running=True, frames=42, events=7, reason="", session="demo")
         self.recorder.status.return_value = state
-        self.recorder.stop.side_effect = lambda: state.update(running=False)
+        self.recorder.cancel.side_effect = lambda: state.update(running=False)
         self.factory = Mock(return_value=self.recorder)
         modules = patch.dict(sys.modules, {
             "play_runtime.demo_recording": SimpleNamespace(DemoRecorder=self.factory),
@@ -56,6 +56,7 @@ class LearningPageTests(unittest.TestCase):
         self.assertFalse(self.page.train_start.isEnabled())
         self.page._worker.join(2)
         self.app.processEvents()
+        self.recorder.cancel.assert_called_once()
         self.assertFalse(self.page.is_recording())
         self.assertTrue(self.page.train_start.isEnabled())
 
@@ -63,7 +64,9 @@ class LearningPageTests(unittest.TestCase):
         self.page.record_start.click()
         self.page.shutdown()
         self.page.shutdown()
-        self.recorder.stop.assert_called_once()
+        self.recorder.shutdown.assert_called_once()
+        self.recorder.stop.assert_not_called()
+        self.recorder.cancel.assert_not_called()
 
     def test_cumulative_results_and_one_time_api_choice(self):
         self.assertEqual(self.page.train_start.text(), "누적 학습 시작")
