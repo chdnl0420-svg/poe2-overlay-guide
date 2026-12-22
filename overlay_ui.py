@@ -2363,7 +2363,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["auto_update_enabled"] = self.auto_update_enabled
         save_user_state(self.user_state)
 
+    def _defer_update_for_learning(self, *, notify: bool) -> bool:
+        page = getattr(self, "learning_page", None)
+        if page is None or not (page.is_recording() or page.is_training()):
+            return False
+        if notify:
+            self.lbl_upd_status.setText("녹화 또는 학습 중이라 업데이트를 보류했습니다. 종료 후 다시 확인합니다.")
+            self.lbl_upd_status.setStyleSheet("color: #8BA1B9;")
+        return True
+
     def _start_update_check(self, silent: bool = False) -> None:
+        if self._defer_update_for_learning(notify=not silent):
+            if not silent:
+                self._mcp_update_requested = False
+            return
         if not silent:
             self.btn_check_update.setEnabled(False)
             self.lbl_upd_status.setText("⏳ GitHub Releases 최신 버전 확인 중...")
@@ -2380,10 +2393,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _on_update_check_ready(self, info: Any, silent: bool) -> None:
         self.btn_check_update.setEnabled(True)
-        self._latest_update_info = info
         requested = self._mcp_update_requested and not silent
         if not silent:
             self._mcp_update_requested = False
+        if self._defer_update_for_learning(notify=not silent):
+            return
+        self._latest_update_info = info
         if getattr(info, "has_update", False):
             self.lbl_upd_status.setText(
                 f"🎉 새 버전 v{info.latest_version} 출시! (현재 v{info.current_version})\n{info.release_notes[:160]}"
@@ -2427,6 +2442,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         info = self._latest_update_info
         if not info or not info.download_url or self._update_downloading:
             return
+        if self._defer_update_for_learning(notify=True):
+            return
         self._update_downloading = True
         self._update_auto_silent = bool(auto_silent)
         self.btn_install_update.setEnabled(False)
@@ -2466,6 +2483,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_upd_status.setText(f"⚠ 다운로드 실패: {err}")
             self.lbl_upd_status.setStyleSheet("color: #F87171;")
             return
+        if self._defer_update_for_learning(notify=True):
+            self.pb_update.setVisible(False)
+            self.btn_install_update.setEnabled(True)
+            self.lbl_dash_update_pill.setText("● 업데이트 보류 중")
+            return
         self.pb_update.setValue(100)
         if self._update_auto_silent:
             self.lbl_upd_status.setText("✔ 다운로드 완료! 자동 무인 설치 후 새 버전으로 재실행합니다...")
@@ -2473,7 +2495,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_upd_status.setText("✔ 다운로드 완료! 설치 마법사를 실행합니다...")
         try:
             self._save_window_geometry()
-            self.learning_page.shutdown()
+            page = getattr(self, "learning_page", None)
+            if page is not None:
+                page.shutdown()
             updater.launch_installer_and_exit(
                 Path(path_str),
                 silent=self._update_auto_silent,

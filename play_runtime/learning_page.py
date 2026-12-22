@@ -5,6 +5,37 @@ from threading import Event, Thread
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from . import learning_history
+
+
+class _HistoryModel(QtCore.QAbstractTableModel):
+    def __init__(self, headers, parent):
+        super().__init__(parent)
+        self.headers = headers
+        self.rows = []
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QtCore.QModelIndex()):
+        return len(self.headers)
+
+    def headerData(self, section, orientation, role):
+        if role == QtCore.Qt.DisplayRole and orientation == QtCore.Qt.Horizontal:
+            return self.headers[section]
+
+    def data(self, index, role):
+        if index.isValid():
+            if role == QtCore.Qt.DisplayRole:
+                return self.rows[index.row()][index.column()]
+            if role == QtCore.Qt.TextAlignmentRole:
+                return QtCore.Qt.AlignCenter
+
+    def replace(self, rows):
+        if rows != self.rows:
+            self.beginResetModel()
+            self.rows = rows
+            self.endResetModel()
 
 
 def _summary(data):
@@ -100,6 +131,7 @@ class _RecorderBadge(QtWidgets.QLabel):
 
 
 class LearningPage(QtWidgets.QWidget):
+    history_ready = QtCore.Signal(int, object)
     progress = QtCore.Signal(str)
     finished = QtCore.Signal(str, object)
 
@@ -127,7 +159,18 @@ class LearningPage(QtWidgets.QWidget):
             #LearningPage QPushButton:disabled {color:#667990; background:#101824;}
             #LearningPage QPushButton#Folder {color:#70dbff; text-align:left; border:none;}
         """)
-        layout = QtWidgets.QVBoxLayout(self)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea, QWidget#LearningBody {background:#0b1018;}")
+        outer.addWidget(scroll)
+        body = QtWidgets.QWidget()
+        body.setObjectName("LearningBody")
+        scroll.setWidget(body)
+        layout = QtWidgets.QVBoxLayout(body)
+        layout.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
         layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(15)
 
@@ -142,6 +185,7 @@ class LearningPage(QtWidgets.QWidget):
         label("자동 진행을 정지하고 직접 플레이하세요. 게임 화면과 게임 조작 입력만 녹화하며 녹화 자료는 이 PC에만 저장됩니다.")
         folder = QtWidgets.QPushButton(str(self.root))
         folder.setObjectName("Folder")
+        folder.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         folder.setToolTip("저장 폴더 열기")
         folder.clicked.connect(self._open_folder)
         layout.addWidget(folder)
@@ -170,12 +214,126 @@ class LearningPage(QtWidgets.QWidget):
         label("체크포인트 저장이 완료된 자료만 원본 녹화를 직접 삭제할 수 있습니다. "
               "저장이 끝나지 않았다면 원본을 보관하세요. 자동으로 삭제하지 않습니다.")
         self.result = label("")
-        layout.addStretch()
+        self._history_ui(layout)
         self.progress.connect(self.operation.setText)
         self.finished.connect(self._done)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
         self._sync()
+
+    def _history_ui(self, layout):
+        self._segment_cache = {}
+        self._reading = self._pending = False
+        self.history_ready.connect(self._display_history)
+        tabs = self.history_tabs = QtWidgets.QTabWidget()
+        layout.addWidget(tabs, 1)
+        tabs.setMinimumHeight(222)
+        tabs.setStyleSheet("""
+            QTabWidget::pane {border:1px solid #293e56;background:#101a28;}
+            QTabBar::tab {background:#121d2c;color:#99afc9;padding:8px 18px;
+                border-bottom:2px solid transparent;}
+            QTabBar::tab:selected {background:#1a3047;color:#87e2ff;border-color:#56cbff;}
+            QTableView {background:#0e1724;alternate-background-color:#132032;
+                color:#e0edff;border:none;selection-background-color:#245477;font-size:13px;}
+            QHeaderView::section {background:#1b2b40;color:#aecce9;border:none;padding:6px;}
+        """)
+        self._tables = []
+        self._fade = QtCore.QPropertyAnimation(self)
+        self._fade.setPropertyName(b"opacity")
+        self._fade.setDuration(115)
+        self._fade.setStartValue(.72)
+        self._fade.setEndValue(1.)
+        for i, (name, headers, hint) in enumerate((
+            ("녹화 기록", ["구간 시각", "길이", "프레임", "입력", "상태"],
+             "폴더별 구간 · 현지 수정 시각 기준(근사) · 행을 두 번 클릭하면 폴더가 열립니다."),
+            ("학습 기록", ["종료 시각", "결과", "신규", "누적 학습", "검증", "정확도", "적용", "저장"],
+             "적용은 새 모델, 저장은 체크포인트 기준입니다. 기존 자료는 파일 수정 시각으로 표시합니다.")
+        )):
+            page = QtWidgets.QWidget()
+            box = QtWidgets.QVBoxLayout(page)
+            if not i:
+                self._live = QtWidgets.QLabel()
+                self._live.setWordWrap(True)
+                self._live.setStyleSheet("color:#74dbff;font-weight:bold")
+                self._live.hide()
+                box.addWidget(self._live)
+            note = QtWidgets.QLabel(hint)
+            note.setWordWrap(True)
+            box.addWidget(note)
+            empty = QtWidgets.QLabel("기록 확인 중…")
+            empty.setAlignment(QtCore.Qt.AlignCenter)
+            box.addWidget(empty, 1)
+            view = QtWidgets.QTableView()
+            view.setModel(_HistoryModel(headers, view))
+            view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+            view.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            view.setAlternatingRowColors(True)
+            view.setShowGrid(False)
+            view.verticalHeader().hide()
+            view.verticalHeader().setDefaultSectionSize(30)
+            view.horizontalHeader().setDefaultSectionSize(84 if i else 105)
+            view.setColumnWidth(0, 164)
+            view.setColumnWidth(1, 100)
+            view.horizontalHeader().setStretchLastSection(True)
+            view.hide()
+            if not i:
+                view.doubleClicked.connect(self._open_segment)
+            box.addWidget(view, 1)
+            page.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(page))
+            page.graphicsEffect().setOpacity(1.)
+            tabs.addTab(page, name)
+            self._tables.append((view, empty))
+        tabs.currentChanged.connect(self._switch_history)
+
+    def _open_segment(self, index):
+        path = index.model().rows[index.row()][-1]
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+            self.operation.setText("녹화 폴더를 열 수 없습니다.")
+
+    def _switch_history(self, index):
+        self._fade.stop()
+        self._fade.setTargetObject(self.history_tabs.widget(index).graphicsEffect())
+        self._fade.start()
+        self._refresh_history()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_history()
+
+    def _refresh_history(self):
+        if self._closing:
+            return
+        if self._reading:
+            self._pending = True
+            return
+        self._reading = True
+        index = self.history_tabs.currentIndex()
+
+        def read():
+            try:
+                rows = (learning_history.training(self.root) if index else
+                        learning_history.recordings(self.root, self._segment_cache))
+            except OSError:
+                rows = None
+            if not self._closing:
+                self.history_ready.emit(index, rows)
+        Thread(target=read, daemon=True, name="learning-history").start()
+
+    @QtCore.Slot(int, object)
+    def _display_history(self, index, rows):
+        self._reading = False
+        if self._closing:
+            return
+        view, empty = self._tables[index]
+        view.model().replace(rows or [])
+        view.setVisible(bool(rows))
+        empty.setVisible(not rows)
+        empty.setText("기록을 읽을 수 없습니다." if rows is None else
+                      "학습을 실행하면 결과가 여기에 표시됩니다." if index else
+                      "녹화 종료 후 구간별 기록이 갱신됩니다.")
+        if self._pending:
+            self._pending = False
+            self._refresh_history()
 
     def is_recording(self):
         return self._recording
@@ -240,7 +398,11 @@ class LearningPage(QtWidgets.QWidget):
         title, detail = self._tracking.read(state, time.monotonic())
         color = "#ff6868" if self._tracking.live else "#ffbf47"
         self._recording = state["running"]
+        self._live.setVisible(self._recording)
+        if self._recording:
+            self._live.setText(f"● {title} · 이번 녹화 합계 · {detail} · {counts}")
         if not self._recording:
+            self._refresh_history()
             self.timer.stop()
             self._hide_badge()
             color = "#cedff3"
@@ -282,11 +444,21 @@ class LearningPage(QtWidgets.QWidget):
         self.teacher.setChecked(False)
         self.result.clear()
         self.operation.setText("이전 체크포인트와 새 학습 자료 확인 중")
+        self._history_error = False
 
         def run():
-            from .demo_training import train
-            return train(self.root, self._cancel, lambda info: self.progress.emit(_summary(info)),
-                         **({"api_teacher": True} if opted_in else {}))
+            result = None
+            try:
+                from .demo_training import train
+                result = train(self.root, self._cancel, lambda info: self.progress.emit(_summary(info)),
+                               **({"api_teacher": True} if opted_in else {}))
+                return result
+            finally:
+                try:
+                    learning_history.save_run(self.root, result, failed=result is None,
+                                              cancelled=self._cancel.is_set())
+                except OSError:
+                    self._history_error = True
         self._launch("train", run)
 
     def _cancel_training(self):
@@ -332,7 +504,10 @@ class LearningPage(QtWidgets.QWidget):
                 lines.append("체크포인트 저장 완료 · 이번에 반영된 원본 녹화만 직접 삭제할 수 있습니다.")
             else:
                 lines.append("학습과 체크포인트 저장이 모두 완료됐는지 확인할 수 없습니다. 원본 녹화를 보관하세요.")
+            if getattr(self, "_history_error", False):
+                lines.append("학습 기록을 저장하지 못했습니다.")
             self.result.setText("\n".join(lines))
+            self._refresh_history()
         if error:
             self.operation.setText(f"작업 실패 · {error}")
         self._sync()
