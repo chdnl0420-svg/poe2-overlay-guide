@@ -6,6 +6,7 @@ from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
+from .demo_speed import BASE_SECONDS, SpeedTimers, speed_points
 
 
 class _HistoryModel(QtCore.QAbstractTableModel):
@@ -221,6 +222,16 @@ class LearningPage(QtWidgets.QWidget):
               "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.")
         label("체크포인트 저장이 완료된 자료만 원본 녹화를 직접 삭제할 수 있습니다. "
               "저장이 끝나지 않았다면 원본을 보관하세요. 자동으로 삭제하지 않습니다.")
+        self.speed = SpeedTimers(self.root)
+        self.speed_rows = {}
+        for kind, title in (("quest", "퀘스트"), ("map", "지도")):
+            row = QtWidgets.QHBoxLayout()
+            layout.addLayout(row)
+            info = QtWidgets.QLabel()
+            row.addWidget(info, 1)
+            start = button("시작", lambda checked=False, k=kind: self._mark_speed(k, False))
+            finish = button("완료", lambda checked=False, k=kind: self._mark_speed(k, True))
+            self.speed_rows[kind] = title, info, start, finish
         self.result = label("")
         self._history_ui(layout)
         self.progress.connect(self.operation.setText)
@@ -372,7 +383,37 @@ class LearningPage(QtWidgets.QWidget):
     def is_training(self):
         return self._job == "train"
 
+    def speed_line(self, line):
+        if self._recording and not self._job:
+            state = self.recorder.status()
+            if state.get("running"):
+                self.speed.live(line, state)
+                self._show_speed(state)
+
+    def _mark_speed(self, kind, finish):
+        if self._recording and not self._job:
+            state = self.recorder.status()
+            if state.get("running"):
+                action = self.speed.finish if finish else self.speed.start
+                action(kind, state)
+                self._show_speed(state)
+
+    def _show_speed(self, state):
+        enabled = self._recording and not self._job and state.get("running", False)
+        for kind, (title, info, start, finish) in self.speed_rows.items():
+            active = kind in self.speed.active
+            seconds = self.speed.elapsed(kind, state)
+            detail = "측정 중" if active else "대기"
+            if kind in self.speed.results:
+                detail = f"완료 {speed_points(kind, seconds):+.2f}점"
+            elif active and kind in self.speed.errors:
+                detail = self.speed.errors[kind]
+            info.setText(f"{title} 기준 {BASE_SECONDS[kind] // 60}분 · 경과 {seconds:.1f}초 · {detail}")
+            start.setEnabled(bool(enabled and not active))
+            finish.setEnabled(bool(enabled and active and seconds > 0 and state.get("last_frame_t") is not None))
+
     def _sync(self):
+        self._show_speed(self.recorder.status() if self._recording else {})
         idle = not self._recording and not self._job
         self.record_start.setEnabled(idle)
         self.train_start.setEnabled(idle)
@@ -419,6 +460,8 @@ class LearningPage(QtWidgets.QWidget):
                 detail = f"녹화 구성 요소 설치를 확인하세요. ({type(exc).__name__})"
             self.operation.setText(f"녹화 시작 실패 · {detail}")
             return
+        from ai_direction_guide import is_town_zone
+        self.speed = SpeedTimers(self.root, is_town_zone)
         self._recording = True
         self._tracking = _Progress(time.monotonic())
         self._target = None
@@ -440,6 +483,7 @@ class LearningPage(QtWidgets.QWidget):
         if self._closing or self._job or not self._recording:
             return
         state = self.recorder.status()
+        self._show_speed(state)
         if state.get("target"):
             self._target = state["target"]
         self._counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"

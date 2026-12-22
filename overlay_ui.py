@@ -1022,6 +1022,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.play_fade.setEndValue(1.)
         self.learning_page = LearningPage(self.play_chat.blocks_recording)
         self.play_chat.recording_active = self.learning_page.is_recording
+        self.watcher.on_live_line = self.learning_page.speed_line
         self.stack.addWidget(self.learning_page)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.learning_page.shutdown)
         effect = QtWidgets.QGraphicsOpacityEffect(self.learning_page)

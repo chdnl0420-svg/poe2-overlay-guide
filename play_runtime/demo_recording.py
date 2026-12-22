@@ -225,7 +225,7 @@ class DemoRecorder:
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
-            self._state.update(session=None, frames=0, events=0, recorded_seconds=0.0,
+            self._state.update(session=None, last_frame_t=None, frames=0, events=0, recorded_seconds=0.0,
                                recording_folders=())
             stage = "imports"
             try:
@@ -479,7 +479,7 @@ class DemoRecorder:
             index += 1
             with self._lock:
                 self._state.update(session=folder.name, reason="", frames=index,
-                                   recorded_seconds=clock.seconds,
+                                   recorded_seconds=clock.seconds, last_frame_t=t,
                                    recording_folders=recording_folders,
                                    events=self._state["events"] + len(edges))
                 if paused or index == 1 or index % 14 == 0:

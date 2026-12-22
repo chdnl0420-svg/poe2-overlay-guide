@@ -200,6 +200,7 @@ class LogTailWatcher:
     ) -> None:
         self.parser = parser
         self.log_path: Optional[Path] = log_path
+        self.on_live_line: Optional[Callable[[str], None]] = None
         self.on_raw_line: Optional[Callable[[str], None]] = on_raw_line
         self.on_quest_progress: Optional[Callable[[str], None]] = on_quest_progress
         self._offset: int = 0
@@ -280,6 +281,11 @@ class LogTailWatcher:
             text = chunk.decode("utf-8", errors="replace")
             events: List[LogEvent] = []
             for line in text.splitlines():
+                if self.on_live_line is not None:
+                    try:
+                        self.on_live_line(line)
+                    except Exception:
+                        pass
                 if self.on_raw_line is not None:
                     try:
                         self.on_raw_line(line)

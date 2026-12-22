@@ -110,6 +110,50 @@ def _rows(session, check):
     return sorted(rows.items())
 
 
+def _speed_events(session, check):
+    path = session / "speed.jsonl"
+    events = {}
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.resolve() != path:
+            return {}
+        from .demo_speed import speed_points
+        with path.open("rb") as stream:
+            for line in stream:
+                check()
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or set(row) != {"kind", "seconds", "t"}:
+                        continue
+                    kind, seconds, t = row["kind"], row["seconds"], row["t"]
+                    if (kind not in ("quest", "map") or
+                            any(type(v) not in (int, float) or not math.isfinite(v)
+                                for v in (seconds, t)) or seconds <= 0 or t < 0):
+                        continue
+                    events.setdefault(t, {}).setdefault(kind, speed_points(kind, seconds))
+                except (ValueError, OverflowError, RecursionError):
+                    continue
+    except OSError:
+        return {}
+    return events
+
+
+def _held_out(t, split):
+    # The sign bit also preserves a prefix ending at -0.0 through JSON.
+    if math.copysign(1, split) < 0:
+        return True if t <= -split else None if t <= -split + 5 else False
+    return True if t >= split else None if t >= split - 5 else False
+
+
+class _Timelines(list):
+    def __init__(self, result, api_teacher):
+        super().__init__()
+        self.result = result
+        self.api_teacher = api_teacher
+        self.points = 0
+        self.applied = {}
+
+
 def _examples(root, check, status_fn, timelines, seen, frames, splits):
     sessions = root / "sessions"
     if not sessions.is_dir() or sessions.resolve() != sessions:
@@ -123,15 +167,31 @@ def _examples(root, check, status_fn, timelines, seen, frames, splits):
             continue
         # Never move the holdout boundary when a recording grows or shrinks.
         sid = _digest(os.fsencode(session.name))
-        split = splits.setdefault(sid, rows[len(rows) * 4 // 5][0])
+        recorded = _speed_events(session, check)
+        if sid not in splits:
+            if any(abs(t - rows[-1][0]) <= 5 for t in recorded):
+                splits[sid] = -abs(rows[(len(rows) - 1) // 5][0])
+            else:
+                splits[sid] = abs(rows[len(rows) * 4 // 5][0])
+        split = splits[sid]
         timeline = []
-        if timelines is not None:
+        tracking = isinstance(timelines, _Timelines)
+        events = {}
+        if tracking:
+            for end, rewards in recorded.items():
+                if _held_out(end, split) is False:
+                    events[end] = sum(rewards.values())
+                else:
+                    timelines.result["speed_skipped_heldout"] += len(rewards)
+        times = sorted(events)
+        if timelines is not None and (not tracking or timelines.api_teacher):
             timelines.append(timeline)
         for i, (t, (path, label, cursor)) in enumerate(rows):
             if i % 100 == 0:
                 status_fn(f"CPU 학습 자료 읽는 중 · {session.name} {i}/{len(rows)}")
             check()
-            if split - 5 <= t < split:
+            held_out = _held_out(t, split)
+            if held_out is None:
                 continue
             identity = _digest(os.fsencode(sid + "/" + path.name))
             if identity in frames:
@@ -152,9 +212,17 @@ def _examples(root, check, status_fn, timelines, seen, frames, splits):
             seen.add(key)
             frames.add(identity)
             x = small.ravel().astype(np.float64) / 255
-            if timelines is not None and t < split:
+            if tracking:
+                j = bisect_left(times, t)
+                timelines.points = 0
+                if not held_out and j < len(times) and times[j] - t <= 30:
+                    end = times[j]
+                    timelines.event = (sid, end)
+                    timelines.reward = events[end]
+                    timelines.points = max(-40, min(40, timelines.reward))
+            if timelines is not None and (not tracking or timelines.api_teacher) and not held_out:
                 timeline.append((t, path, hashlib.sha256(raw).digest(), label, x, cursor))
-            yield t >= split, label, x
+            yield held_out, label, x
 
 
 def _teacher_timelines(timelines):
@@ -240,6 +308,7 @@ def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
     result = dict(device="cpu", train_samples=0, validation_samples=0,
                   classes=0, accuracy=0.0, baseline_accuracy=0.0,
                   new_samples=0, new_train_samples=0, new_validation_samples=0,
+                  speed_samples=0, speed_points=0., speed_skipped_heldout=0,
                   checkpoint_saved=False, legacy_only=False,
                   promoted=False, reason="insufficient")
 
@@ -264,7 +333,8 @@ def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
         result.update(train_samples=sum(counts.values()), validation_samples=len(validation),
                       classes=len(counts))
         previous_frames = len(frames)
-        timelines = [] if api_teacher else None
+        timelines = _Timelines(result, api_teacher)
+        timed = {}
         for held_out, label, x in _examples(root, check, status_fn, timelines, seen, frames, splits):
             result["new_samples"] += 1
             if held_out:
@@ -272,9 +342,19 @@ def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
                 result["validation_samples"] += 1
                 result["new_validation_samples"] += 1
             else:
-                sums[label] = sums.get(label, 0) + x
+                points = timelines.points
+                factor = 1 + points / 100
+                if points:
+                    result["speed_samples"] += 1
+                    # Count each completion once if any weighted frame survives review.
+                    event = timelines.event
+                    reward, count = timelines.applied.get(event, (timelines.reward, 0))
+                    timelines.applied[event] = (reward, count + 1)
+                    if api_teacher:
+                        timed[id(x)] = (points, event)
+                sums[label] = sums.get(label, 0) + factor * x
                 counts[label] = counts.get(label, 0) + 1
-                masses[label] = masses.get(label, 0.) + 1
+                masses[label] = masses.get(label, 0.) + factor
                 result["train_samples"] += 1
                 result["new_train_samples"] += 1
         check()
@@ -282,9 +362,24 @@ def train(root: Path, stop, status_fn, *, api_teacher=False) -> dict:
         if api_teacher and result["new_train_samples"]:
             from .demo_teacher import weights
             for label, x, weight in weights(root, _teacher_timelines(timelines), result, check, status_fn):
-                sums[label] += (weight - 1) * x
-                masses[label] += weight - 1
+                points, event = timed.pop(id(x), (0, None))
+                factor = 1 + points / 100
+                weight = max(.25, weight) if math.isfinite(weight) else 1.
+                # Preserve death and pickup priorities outside the normal teacher range.
+                if points and (weight <= .25 or weight > 1.5 or weight < 1 and points > 0):
+                    result["speed_samples"] -= 1
+                    reward, count = timelines.applied[event]
+                    timelines.applied[event] = (reward, count - 1)
+                    delta = weight - factor
+                else:
+                    combined = min(1.8, factor * weight) if points else weight
+                    delta = combined - factor
+                sums[label] += delta * x
+                masses[label] += delta
             check()
+        result["speed_points"] = round(sum(p for p, n in timelines.applied.values() if n), 2)
+        status_fn(f"완료 시간 반영 {result['speed_samples']}개 · 합계 {result['speed_points']:+.2f}점 · "
+                  f"검증 구간 완료 기록 {result['speed_skipped_heldout']}건 제외")
         if len(frames) > previous_frames:
             try:
                 _checkpoint(path, check, sums, counts, masses, validation, seen, frames, splits)
