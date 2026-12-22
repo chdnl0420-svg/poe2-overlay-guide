@@ -11,6 +11,26 @@ from play_runtime.vision_feedback import Feedback, executed
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_pending_space_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            writer = Feedback(root, Mock())
+            writer.close()
+            writer.base.mkdir()
+            (writer.base / "keep.jpg").write_bytes(b"x"*100)
+            writer.stage.mkdir()
+            path = writer.folder / "frames" / "pair.jpg"
+            path.parent.mkdir(parents=True)
+            with patch("play_runtime.vision_feedback._CAP", 100), patch(
+                    "play_runtime.vision_feedback.shutil.disk_usage") as disk:
+                disk.return_value.free = 10**10
+                path.write_bytes(b"x"*100)
+                self.assertFalse(writer._room(1))
+                path.unlink()
+                self.assertTrue(writer._room(1))
+                disk.return_value.free = 1
+                self.assertFalse(writer._room(1))
+
     def test_worker_labels(self):
         self.assertEqual(executed("walk_pulse", {"direction": "up+left"}, {}),
                          ["move_up", "move_left"])

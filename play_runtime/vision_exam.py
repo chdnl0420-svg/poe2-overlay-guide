@@ -1,5 +1,7 @@
 """Fixed human validation recordings and comparable policy scores."""
 import argparse
+from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -145,17 +147,39 @@ def evaluate(root, report, candidate, previous, keys, net, policy):
     return _attempt(root, report, candidate, previous, keys, net, policy, False)
 
 
+@contextmanager
+def _fixed_inference(net):
+    # Lightweight scoring adapters can supply precomputed features without Torch.
+    if not hasattr(net, "state_dict"):
+        yield lambda model: model
+        return
+    import cv2
+    import torch
+    threads, cv_threads = torch.get_num_threads(), cv2.getNumThreads()
+    try:
+        torch.set_num_threads(1)
+        cv2.setNumThreads(1)
+        with torch.inference_mode(), torch.autocast("cpu", enabled=False):
+            yield lambda model: deepcopy(model).cpu().float().eval()
+    finally:
+        cv2.setNumThreads(cv_threads)
+        torch.set_num_threads(threads)
+
+
 def _attempt(root, report, candidate, previous, keys, net, policy, baseline):
     index, folders, history = _snapshot(root, report)
-    data = policy["_extract"](folders, net, next(net.parameters()).device)
-    if sum(len(x) for x, _, _ in data) != index["frames"]:
-        raise ValueError("Incomplete exam extraction")
+    with _fixed_inference(net) as prepare:
+        encoder = prepare(net)
+        data = policy["_extract"](folders, encoder, next(encoder.parameters()).device)
+        if sum(len(x) for x, _, _ in data) != index["frames"]:
+            raise ValueError("Incomplete exam extraction")
 
-    def grade(head, actions):
-        return _score(policy["_evaluate"](head, actions, data, report.get("baseline_keys", ())))
+        def grade(head, actions):
+            return _score(policy["_evaluate"](prepare(head), actions, data,
+                                              report.get("baseline_keys", ())))
 
-    result = grade(candidate, keys)
-    old = grade(previous.head, previous.keys)["score"] if previous is not None else None
+        result = grade(candidate, keys)
+        old = grade(previous.head, previous.keys)["score"] if previous is not None else None
     dropped = old is not None and result["score"] < old
     result.update(previous_score=old, regressed=dropped, exam_id=index["exam_id"],
                   frames=index["frames"])

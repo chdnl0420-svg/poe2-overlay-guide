@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 from unittest.mock import patch
@@ -37,6 +38,55 @@ def batch(tmp_path):
 
 def run(root):
     return judge.judge_pending(root, threading.Event(), lambda _: None)
+
+
+def test_error_quarantine(batch):
+    root, _, request = batch
+    request.side_effect = TimeoutError
+    # Keep the quarantine day fixed while advancing past the first 30s backoff.
+    today = judge.datetime.date.today()
+    with patch.object(judge, "datetime") as calendar, patch.object(judge, "time") as clock:
+        calendar.date.today.return_value = today
+        clock.time.return_value = 1000
+        assert run(root)["failed"] == 1
+        assert run(root)["pending"] == 6
+        request.assert_called_once()
+        request.side_effect = None
+        request.return_value = ("unknown", 1)
+        clock.time.return_value += 31
+        assert run(root)["pending"] == 1
+    assert request.call_args_list[0] not in request.call_args_list[1:]
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_generated_only_after_commit(batch, extra):
+    from play_runtime.vision_feedback import Feedback
+    root, source, request = batch
+    writer = Feedback(root, None)
+    writer.close()
+    folder = writer.folder
+    (folder / "frames").mkdir(parents=True)
+    row = json.loads((source / "manifest.jsonl").read_text().splitlines()[0])
+    source.rename(root / "human")
+    for key in ("frame", "after"):
+        data = (root / "human" / row[key]).read_bytes()
+        row[key] = f"frames/{key}_00000000.jpg"
+        (folder / row[key]).write_bytes(data)
+        writer.hashes[row[key][7:]] = hashlib.sha256(data).hexdigest()
+    (folder / "manifest.jsonl").write_text(json.dumps(row))
+    writer.count = 1
+    writer._rotate()
+    if extra:
+        (folder / "labels.json").touch()
+    request.return_value = ("success", 3)
+    with patch.object(judge, "_publish", side_effect=OSError):
+        assert run(root)["failed"] == 1
+    assert (folder / row["after"]).exists()
+    run(root)
+    request.assert_called_once()
+    assert (folder / row["after"]).exists() == extra
+    assert (folder / "manifest.jsonl").exists()
+    assert (root / "vision_feedback" / ("api_" + folder.name) / row["frame"]).exists()
 
 
 def test_votes_and_cache(batch):

@@ -70,12 +70,17 @@ class _Progress:
     def __init__(self, now):
         self.started = self.changed = now
         self.frames = 0
+        self.ui_frames = 0
+        self.ui_only = False
         self.live = False
 
     def read(self, state, now):
         frames = state["frames"]
-        if frames != self.frames:
-            self.live = frames > self.frames
+        ui_frames = state.get("ui_frames", 0)
+        if frames != self.frames or ui_frames != self.ui_frames:
+            self.ui_only = ui_frames > self.ui_frames and frames == self.frames
+            self.live = frames > self.frames or self.ui_only
+            self.ui_frames = ui_frames
             self.frames = frames
             self.changed = now
         gap = now - self.changed
@@ -90,6 +95,8 @@ class _Progress:
         elif gap > 2:
             title = "진행 멈춤"
         elif self.live:
+            if self.ui_only:
+                return "UI 녹화 중", detail
             return "녹화 중", detail
         else:
             title = "시작 중"
@@ -219,6 +226,8 @@ class LearningPage(QtWidgets.QWidget):
             row.addWidget(widget)
             return widget
 
+        label("소지품·보관함·상점과 전리품 클릭 전후는 향후 학습용으로 PC에 별도 저장합니다. 현재 학습·시험·API에서는 제외됩니다.")
+        self.ui_count = label("이번 녹화 별도 UI 0장")
         self.record_start = button("녹화 시작", self._start)
         self.record_stop = button("녹화 정지", self._stop)
         self.train_start = button("누적 학습 시작", self._train)
@@ -880,6 +889,8 @@ class LearningPage(QtWidgets.QWidget):
         if state.get("target"):
             self._target = state["target"]
         self._counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
+        if state.get("ui_frames"):
+            self._counts += f"  ·  별도 UI {state['ui_frames']:,}장"
         # A pause rotates the folder, but the recorder clock spans the whole run.
         folders = state.get("recording_folders", (state.get("session"),))
         if folders != self._folders:
@@ -887,6 +898,7 @@ class LearningPage(QtWidgets.QWidget):
             for folder in folders:
                 self._saved_seconds -= self._saved.pop(folder, 0.0)
         self._seconds = state.get("recorded_seconds", 0.0)
+        self.ui_count.setText(f"이번 녹화 별도 UI {state.get('ui_frames', 0):,}장")
         title, detail = self._tracking.read(state, time.monotonic())
         if state["running"] and state.get("stage") == "waiting":
             title = "녹화 재개 대기"

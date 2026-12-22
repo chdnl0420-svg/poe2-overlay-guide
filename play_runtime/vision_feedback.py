@@ -1,6 +1,8 @@
 """Passive feedback from guard-approved live frames. No worker access."""
 from collections import deque
 import json
+import hashlib
+import shutil
 import queue
 import threading
 import time
@@ -8,6 +10,9 @@ import uuid
 
 import cv2
 import numpy as np
+
+_CAP = 256 * 1024**2
+_RESERVE = 512 * 1024**2
 
 
 def executed(action, params, bindings):
@@ -45,11 +50,15 @@ class Feedback:
     def _rotate(self):
         if getattr(self, "count", 0):
 
-            (self.folder / "closed.flag").touch()
+            marker = self.folder / "closed.tmp"
+            with marker.open("x", encoding="ascii") as stream:
+                json.dump(self.hashes, stream)
+            marker.replace(self.folder / "closed.flag")
 
         name = uuid.uuid4().hex
         self.folder = self.stage / ("legacy_" + name) if self.legacy else self.stage / name
         self.count = 0
+        self.hashes = {}
         self.opened = time.monotonic()
 
     def offer(self, frame, t, end=None, actions=(), cursor=None):
@@ -88,14 +97,29 @@ class Feedback:
             raise ValueError("JPEG encoding failed")
         return jpg.tobytes()
 
+    def _room(self, size):
+        try:
+            if shutil.disk_usage(self.stage.parent).free < _RESERVE + size:
+                return False
+            if getattr(self, "_used", _CAP) + size > _CAP:
+                self._used = sum(p.stat().st_size for p in self.stage.glob("*/frames/*.jpg")
+                                 if self._transient(p.parent.parent))
+            return self._used + size <= _CAP
+        except OSError:
+            return False
+
+    @staticmethod
+    def _transient(folder):
+        # Historical closed batches have no ownership hashes and stay archived.
+        marker = folder / "closed.flag"
+        return not marker.exists() or marker.stat().st_size > 0
+
     def _collect(self):
-        roots = (self.base, self.stage, self.stage.parent / ".legacy_pending")
-        used = sum(p.stat().st_size + 4096 for root in roots for p in root.rglob("*"))
         pending = deque(maxlen=8)
         index = segment = length = 0
         last = previous = -1
         generation = started = None
-        while (self.legacy or index < 240) and used < 256 * 1024**2:
+        while True:
             if started is not None:
                 time.sleep(max(.02, 9*(time.monotonic()-started)))
                 started = None
@@ -147,19 +171,32 @@ class Feedback:
                            actions=sorted(keys), cursor=point)
                 line = (json.dumps(row, allow_nan=False) + "\n").encode()
                 pre, post = self._jpeg(pixels), self._jpeg(frame)
-                used += len(pre) + len(post) + len(line) + 24576
-                if used > 256 * 1024**2 or (not self.legacy and index >= 240):
-                    return
+                size = len(pre) + len(post) + len(line) + 24576
+                if not self._room(size):
+                    self.enabled = False
+                    self.epoch += 1
+                    pending.clear()
+                    self._rotate()
+                    while not self.done.wait(2):
+                        if self._room(size):
+                            break
+                    else:
+                        return
+                    break
                 if epoch != self.epoch or not self._allowed():
                     pending.clear()
                     break
                 if not self.count:
                     self.opened = time.monotonic()
-                (self.folder / "frames").mkdir(parents=True, exist_ok=True)
-                (self.folder / path).write_bytes(pre)
-                (self.folder / after).write_bytes(post)
+                if not self.count:
+                    (self.folder / "frames").mkdir(parents=True)
+                for name, data in ((path, pre), (after, post)):
+                    with (self.folder / name).open("xb") as stream:
+                        stream.write(data)
+                    self.hashes[name[7:]] = hashlib.sha256(data).hexdigest()
                 with (self.folder / "manifest.jsonl").open("ab") as stream:
                     stream.write(line)
+                self._used += size
                 index += 1
                 length += 1
                 last = start
@@ -168,5 +205,5 @@ class Feedback:
                     self._rotate()
             if self.legacy and actions:
                 pending.clear()
-            if actions:
+            if actions and self.enabled:
                 pending.append((t, end, frame, actions, cursor))

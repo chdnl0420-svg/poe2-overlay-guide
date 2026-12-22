@@ -136,12 +136,127 @@ def _chat(frame):
                 or ((gray < 26).mean(axis=1) > .93).sum() >= 14)
 
 
+def _human_screen(bot, frame):
+    from .poe2_checkpoint import death_banner
+    from ui_header_detector import detect_ui_headers
+    panels = set(detect_ui_headers(frame).visible_panels)
+    if panels:
+        if (panels - {"inventory", "stash"} or _chat(frame)
+                or death_banner(frame) or not _panel_hud(frame)):
+            raise _End("unsafe_screen")
+        from .inventory import vendor_open
+        try:
+            if vendor_open(frame, panels):
+                panels.add("vendor")
+        except (OSError, RuntimeError, cv2.error):
+            # A failed local title read cannot substantiate a vendor tag.
+            pass
+        return sorted(panels)
+    _check_screen(bot, frame)
+    return []
+
+
 def _check_screen(bot, frame):
     from .poe2_checkpoint import death_banner
-    if (_chat(frame) or bot.detect_any_ui_panel_open_bgr(frame)
-            or not bot.is_active_ingame_hud_bgr(frame) or death_banner(frame)
+    from ui_header_detector import detect_ui_headers
+    if (_chat(frame) or death_banner(frame) or detect_ui_headers(frame).visible_panels
+            or bot.detect_any_ui_panel_open_bgr(frame)
+            or not bot.is_active_ingame_hud_bgr(frame)
             or not bot.estimate_hp_mp_ratio_bgr(frame)[0] > .02):
         raise _End("unsafe_screen")
+
+
+def _panel_hud(frame):
+    # Central pause menu borders, then the bottom HUD strip and one textured globe.
+    menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
+    edges = np.diff(menu, axis=0)
+    lines = np.flatnonzero((np.abs(edges) > 12).mean(axis=1) > .65)
+    if len(lines) >= 10 and (np.diff(lines) > 3).sum() >= 5:
+        return False
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    strip = gray[-20:, 307:652]
+    if (np.ptp(strip.mean(axis=1)) < 32 or strip.mean(axis=1).max() < 64
+            or (np.ptp(strip, axis=0) >= 40).mean() < .65):
+        return False
+    for x, channel in ((0, 2), (835, 0)):
+        core = frame[491:547, x+33:x+91].astype(np.int16)
+        rim = np.diff(gray[457:, x:x+125].astype(np.int16), axis=1)
+        if ((np.abs(rim) > 24).mean() >= .045
+                and (core[:, :, channel] - core[:, :, 2-channel] >= 36).mean() >= .05):
+            return True
+    return False
+
+
+def _near_label(boxes, cursor):
+    if cursor:
+        u, v = cursor
+        for x, y, w, h in boxes:
+            if x-8 <= u*960 <= x+w+8 and y-8 <= v*576 <= y+h+8:
+                return [int(i) for i in (x, y, w, h)]
+
+
+class _FutureUI:
+    """One uninterrupted verified capture interval. No training session metadata."""
+    def __init__(self, root):
+        self.folder = root / "ui_recordings" / uuid.uuid4().hex
+        self.before = None
+        self.after = 0
+        self.left = False
+        self.loot_held = False
+        self.count = 0
+
+    def sample(self, bot, frame, t, cursor, buttons, ctrl, panels, check):
+        left = "mouse_left" in buttons
+        click = left and not self.left
+        self.left = left
+        self.loot_held = self.loot_held and left
+        if not cursor:
+            self.before = None
+            return 0
+        if ctrl and ("inventory" not in panels or cursor[0] < .63):
+            raise _End("menu_or_edit")
+        row = dict(t=t, cursor=cursor, buttons=buttons, ctrl=ctrl)
+        start = self.count
+        if panels:
+            self.before = None
+            self.after = 0
+            self.save(frame, row, panels, check)
+        else:
+            prior = self.before
+            self.before = (frame, row)
+            box = None
+            if click:
+                detect = bot.detect_ground_loot_label_candidates_bgr
+                box = _near_label(detect(frame), cursor)
+                if prior and t - prior[1]["t"] <= .3:
+                    box = box or _near_label(detect(prior[0]), cursor)
+                    if box and not prior[1].get("frame"):
+                        self.save(*prior, ["loot_before"], check)
+            if box:
+                self.loot_held = True
+                row["label_xywh"] = box
+                self.save(frame, row, ["loot_click"], check)
+                self.after = t + .35
+            elif self.loot_held or t < self.after:
+                self.save(frame, row, ["loot_after"], check)
+        return self.count - start
+
+    def save(self, frame, row, context, check):
+        masked = frame.copy()
+        masked[:96] = 0
+        masked[:245, :190] = 0
+        masked[245:, :448] = 0
+        masked[96:230, 800:] = 0
+        ok, jpg = cv2.imencode(".jpg", masked)
+        if not ok:
+            raise _End("encode_failed")
+        check()
+        (self.folder / "frames").mkdir(parents=True, exist_ok=True)
+        row.update(frame=f"frames/{self.count:08d}.jpg", context=context)
+        (self.folder / row["frame"]).write_bytes(jpg.tobytes())
+        with (self.folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        self.count += 1
 
 
 def _down(code):
@@ -150,10 +265,14 @@ def _down(code):
     return bool(state(code) & 0x8000)
 
 
-def _guard():
+def _guard(*, defer_ctrl=False):
     # Safety vetoes only. Never include these in the action stream.
-    if any(_down(k) for k in (27, 13, 191, 17, 18, 91, 92)):
+    if any(_down(k) for k in (27, 13, 191, 18, 91, 92)):
         raise _End("menu_or_edit")
+    ctrl = _down(17)
+    if ctrl and not defer_ctrl:
+        raise _End("menu_or_edit")
+    return ctrl
 
 
 def _load_bindings():
@@ -187,7 +306,7 @@ class DemoRecorder:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
-        self._state = dict(running=False, session=None, frames=0, events=0, reason="")
+        self._state = dict(running=False, session=None, frames=0, ui_frames=0, events=0, reason="")
 
     def status(self):
         with self._lock:
@@ -214,6 +333,7 @@ class DemoRecorder:
             self.root.mkdir(parents=True, exist_ok=True)
             path = self.root / "recorder_status.json"
             data = {k: self._state[k] for k in ("stage", "reason", "error", "running", "frames", "events", "message")}
+            data["ui_frames"] = self._state.get("ui_frames", 0)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf8")
             tmp.replace(path)
@@ -233,7 +353,7 @@ class DemoRecorder:
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
-            self._state.update(session=None, last_frame_t=None, frames=0, events=0, recorded_seconds=0.0,
+            self._state.update(session=None, last_frame_t=None, frames=0, ui_frames=0, events=0, recorded_seconds=0.0,
                                recording_folders=())
             stage = "imports"
             try:
@@ -360,6 +480,8 @@ class DemoRecorder:
                 lost.set()
                 return 0
 
+            self._ctrl_seen = False
+
             def check():
                 if self._stop.is_set():
                     raise _End("stopped")
@@ -368,7 +490,8 @@ class DemoRecorder:
                     raise _End("stop_flag")
                 if not foreground():
                     raise _End("focus_lost")
-                _guard()
+                if _guard(defer_ctrl=True) is True:
+                    self._ctrl_seen = True
 
             self._stage = "capture"
             with self._lock:
@@ -408,6 +531,13 @@ class DemoRecorder:
                 source.close()
 
     def _record(self, read_frame, hwnd, bot, keys, check, lost):
+        def field_check():
+            check()
+            if self._ctrl_seen:
+                raise _End("menu_or_edit")
+
+        self._ctrl_seen = False
+        ui = _FutureUI(self.root)
         folder = None
         previous = set()
         after = None
@@ -440,11 +570,33 @@ class DemoRecorder:
                 after = shot["captureStart"]
                 frame, cursor = _crop(shot, image, rect)
                 self._stage = "screen"
-                _check_screen(bot, frame)
+                panels = _human_screen(bot, frame)
                 check()
+                inventory = "inventory" in panels and cursor and cursor[0] >= .63
+                if self._ctrl_seen and not inventory:
+                    raise _End("menu_or_edit")
+                if panels:
+                    if not cursor:
+                        raise _End("unsafe_screen")
+                    buttons = sorted(name for code, name in keys.items()
+                                     if code in (1, 2, 4, 5, 6) and _down(code))
+                    added = ui.sample(bot, frame, time.monotonic(), cursor, buttons,
+                                      bool(inventory and _down(17)), panels, check if inventory else field_check)
+                    if folder is not None:
+                        segment += 1
+                        folder = None
+                    previous.clear()
+                    paused, stable = "panel", 0
+                    with self._lock:
+                        self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
+                        if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                            self._publish("recording", running=True)
+                    self._ctrl_seen = False
+                    due = time.monotonic() + 1/14
+                    continue
                 actions = {name for code, name in keys.items() if code != 27 and _down(code)}
                 if paused:
-                    check()
+                    field_check()
                     stable = 0 if actions else stable + 1
                     if stable < 3:
                         if paused != "idle":
@@ -453,15 +605,36 @@ class DemoRecorder:
                                 self._publish("paused", paused, running=True)
                         due = time.monotonic() + 1/14
                         continue
+                    ui.left = ui.loot_held = False
+                    paused = ""
                 t = time.monotonic()
                 edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
                               cursor=cursor) for name in sorted(previous ^ actions)]
+                field_check()
+                if bot is not None:
+                    added = ui.sample(bot, frame, t, cursor,
+                                      sorted(a for a in actions if a.startswith("mouse_")),
+                                      False, [], field_check)
+                    if added or ui.loot_held or t < ui.after:
+                        if folder is not None:
+                            segment += 1
+                            folder = None
+                        previous.clear()
+                        with self._lock:
+                            self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
+                            if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                                self._publish("recording", running=True)
+                        due = time.monotonic() + 1/14
+                        continue
+                frame = frame.copy()
                 frame[245:, :435] = 0
                 ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
                 if not ok:
                     raise _End("encode_failed")
-                check()
+                field_check()
             except _End as exc:
+                self._ctrl_seen = False
+                ui = _FutureUI(self.root)
                 cause = str(exc)
                 if cause == "geometry":
                     cause = "frame_timeout"

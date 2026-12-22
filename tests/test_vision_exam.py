@@ -49,6 +49,47 @@ class FrozenExamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exam.ensure(self.root, self.report)
 
+    def test_fixed_cpu_inference_and_restore(self):
+        try:
+            import cv2
+            import torch
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+        net, candidate, old = [torch.nn.Linear(1, 1).half() for _ in range(3)]
+        previous = SimpleNamespace(head=old, keys=["old"])
+        threads = torch.get_num_threads(), cv2.getNumThreads()
+        seen = []
+
+        def check(module):
+            self.assertFalse(module.training)
+            self.assertEqual(module.weight.device.type, "cpu")
+            self.assertEqual(module.weight.dtype, torch.float32)
+            self.assertEqual((torch.get_num_threads(), cv2.getNumThreads()), (1, 1))
+            self.assertEqual(module(torch.ones(1, 1)).dtype, torch.float32)
+
+        def extract(folders, encoder, device):
+            self.assertEqual(device, torch.device("cpu"))
+            check(encoder)
+            return [([1], [[]], None)]
+
+        def grade(head, keys, data, baseline):
+            check(head)
+            seen.extend(keys)
+            return dict(active_accuracy=1., attack_precision=1., attack_recall=1.,
+                        dodge_recall=1., cursor_error=0.)
+
+        policy = dict(_extract=extract, _evaluate=grade)
+        with torch.autocast("cpu"):
+            exam._attempt(self.root, self.report, old, None, previous.keys,
+                          net, policy, True)
+            exam.evaluate(self.root, self.report, candidate, previous, ["new"], net, policy)
+        self.assertEqual(seen, ["old", "new", "old"])
+        for module in (net, candidate, old):
+            self.assertTrue(module.training)
+            self.assertEqual(module.weight.dtype, torch.float16)
+        self.assertEqual((torch.get_num_threads(), cv2.getNumThreads()), threads)
+
     def test_same_features_and_history(self):
         net = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="cpu")]))
         previous = SimpleNamespace(head=1., keys=["old"])

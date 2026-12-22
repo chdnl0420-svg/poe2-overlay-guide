@@ -10,6 +10,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 from typing import Callable
 import urllib.request
 
@@ -188,11 +189,20 @@ def _publish(root, batch, row, before, reward):
     manifest = folder.parent / "manifest.jsonl"
     old = _safe(manifest).read_bytes() if os.path.lexists(manifest) else b""
     name = row["frame"]
-    if any(json.loads(line)["frame"] == name for line in old.splitlines()):
-        return
     record = {k: row[k] for k in ("frame", "t", "segment", "actions", "cursor")}
     record["reward"] = reward
-    _atomic(folder / Path(name).name, _jpeg(before))
+    target = folder / Path(name).name
+    data = _jpeg(before)
+    if os.path.lexists(target) and _safe(target).read_bytes() != data:
+        raise ValueError
+    for line in old.splitlines():
+        existing = json.loads(line)
+        if existing["frame"] == name:
+            if existing != record or not target.exists():
+                raise ValueError
+            return
+    if not target.exists():
+        _atomic(target, data)
     _atomic(manifest, old + json.dumps(record).encode() + b"\n")
 
 
@@ -214,16 +224,54 @@ def _pairs(root):
     for folder in sorted(_safe(base, True).iterdir()):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", folder.name):
             continue
-        _safe(folder, True)
-        if not (folder / "closed.flag").exists():
+        try:
+            _safe(folder, True)
+            _safe(folder / "closed.flag")
+            path = _safe(folder / "manifest.jsonl")
+            if path.stat().st_size > 4_000_000:
+                continue
+            lines = path.read_bytes().splitlines()
+        except (OSError, ValueError):
             continue
-        _safe(folder / "closed.flag")
-        path = _safe(folder / "manifest.jsonl")
-        if path.stat().st_size > 4_000_000:
-            raise ValueError
-        for line in path.read_bytes().splitlines():
+        for line in lines:
             if line.strip():
                 yield folder, line
+
+
+def _retire(folder, lines):
+    if not re.fullmatch(r"(?:legacy_)?[0-9a-f]{32}", folder.name):
+        return
+    try:
+        _safe(folder, True)
+        if {p.name for p in folder.iterdir()} != {"frames", "manifest.jsonl", "closed.flag"}:
+            return
+        frames = _safe(folder / "frames", True)
+        paths = list(frames.iterdir())
+        if not paths:
+            return
+        marker = _safe(folder / "closed.flag")
+        if not 0 < marker.stat().st_size <= 16384:
+            return  # Older batches carry no proof of ownership.
+        hashes = json.loads(marker.read_bytes(), object_pairs_hook=_unique)
+        if _safe(folder / "manifest.jsonl").read_bytes().splitlines() != lines:
+            return
+        names = set()
+        for line in lines:
+            row = json.loads(line, object_pairs_hook=_unique)
+            match = re.fullmatch(r"frames/frame_([0-9]{8})\.jpg", row["frame"])
+            if not match or row["after"] != f"frames/after_{match[1]}.jpg":
+                return
+            names.update((row["frame"][7:], row["after"][7:]))
+        if not isinstance(hashes, dict) or set(hashes) != names or len(names) != 2*len(lines):
+            return
+        for path in paths:
+            if (path.name not in names or _safe(path).stat().st_size > 2_000_000
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != hashes[path.name]):
+                return
+        for path in paths:
+            _safe(path).unlink()
+    except (OSError, ValueError, KeyError, TypeError):
+        return
 
 
 def _process(root, cancel, counts, budget):
@@ -232,18 +280,27 @@ def _process(root, cancel, counts, budget):
     if os.path.lexists(ledger):
         state = json.loads(_safe(ledger).read_bytes(), object_pairs_hook=_unique)
     days, seen, done = state["days"], state["seen"], state["done"]
+    day = datetime.date.today().isoformat()
+    budget["spent"] = days.get(day, 0)
+    errors = state.setdefault("errors", {})
+    votes = state.setdefault("votes", {})
 
     def save():
         _atomic(ledger, json.dumps(state).encode())
 
     queue = []
+    batches = {}
     for folder, line in _pairs(root):
         if cancel.is_set():
             return
         token = hashlib.sha256(folder.name.encode() + b"\0" + line).hexdigest()
+        batches.setdefault(folder, []).append((line, token))
         if token not in done:
             queue.append((folder, line, token))
     counts["pending"] = len(queue)
+    if state.get("day") != day:
+        state.update(day=day, failures=0, retry=0)
+        errors.clear()
     key = None
     for folder, line, token in queue:
         if not _enabled(root, cancel) or budget["requests"] >= 5:
@@ -262,7 +319,10 @@ def _process(root, cancel, counts, budget):
                     not a or not b or a[0] != b[0] or
                     np.count_nonzero(a[1] ^ b[1]) > .05*a[1].sum()):
                 raise ValueError
-        except (KeyError, TypeError, ValueError, OSError, cv2.error):
+        except OSError:
+            counts["failed"] += 1
+            continue
+        except (KeyError, TypeError, ValueError, cv2.error):
             counts["failed"] += 1
             counts["pending"] -= 1
             done[token] = True
@@ -273,7 +333,19 @@ def _process(root, cancel, counts, budget):
             done[token] = True
             counts["pending"] -= 1
             continue
-        day = datetime.date.today().isoformat()
+        if digest in errors:
+            continue
+        if digest in votes:
+            reward = votes[digest]
+            _publish(root, folder.name, row, before, reward)
+            del votes[digest]
+            counts["accepted"] += 1
+            done[token] = seen[digest] = True
+            counts["pending"] -= 1
+            save()
+            continue
+        if state.get("retry", 0) > time.time() or datetime.date.today().isoformat() != day:
+            break
         used = days.get(day, 0)
         if type(used) is not int or not 0 <= used < _DAILY:
             break
@@ -285,29 +357,50 @@ def _process(root, cancel, counts, budget):
         if not _enabled(root, cancel):
             break
         # Reserve before sending, including timeouts and interrupted requests.
-        days[day] = used + 1
+        days[day] = budget["spent"] = used + 1
+        errors[digest] = True
         save()
         if not _enabled(root, cancel):
             break
         budget["requests"] += 1
-        outcome, strength = _request(key, category, images)
-        if (outcome not in ("success", "failure", "unknown")
-                or type(strength) is not int or not 1 <= strength <= 3):
-            raise ValueError
+        try:
+            outcome, strength = _request(key, category, images)
+            if (outcome not in ("success", "failure", "unknown")
+                    or type(strength) is not int or not 1 <= strength <= 3):
+                raise ValueError
+        except Exception:
+            counts["failed"] += 1
+            state["failures"] = min(6, state.get("failures", 0) + 1)
+            state["retry"] = time.time() + 15 * 2**state["failures"]
+            save()
+            break
+        del errors[digest]
+        state.update(failures=0, retry=0)
         counts["judged"] += 1
         if category in ("attack", "skill") and outcome == "success" and a[2] - b[2] < 4:
             outcome = "unknown"
         if outcome == "unknown":
             counts["unknown"] += 1
-        elif _enabled(root, cancel):
+        else:
             reward = strength / 3 if outcome == "success" else -strength / 3
+            votes[digest] = reward
+            save()
+            if not _enabled(root, cancel):
+                break
             _publish(root, folder.name, row, before, reward)
+            del votes[digest]
             counts["accepted"] += 1
         done[token] = seen[digest] = True
         counts["pending"] -= 1
         save()
-    if queue:
+    if queue and counts["pending"] < len(queue):
         save()
+    budget["errors"] = len(errors)
+    for folder, entries in batches.items():
+        if cancel.is_set():
+            break
+        if all(done.get(token) is True for _, token in entries):
+            _retire(folder, [line for line, _ in entries])
 
 
 def judge_pending(root: Path, cancel: threading.Event, status: Callable[[str], None]) -> dict:
@@ -335,6 +428,6 @@ def judge_pending(root: Path, cancel: threading.Event, status: Callable[[str], N
         _LOCK.release()
     attempts = budget["requests"]
     status(f"OpenAI 가림 처리 이미지 쌍 {attempts}건 · 저장 요청 꺼짐 · "
-           f"예산 ${attempts / 100:.2f} · 승인 {counts['accepted']} · "
+           f"오늘 {budget.get('spent', '?')}/{_DAILY}건 · 격리 {budget.get('errors', 0)} · 승인 {counts['accepted']} · "
            f"불확실 {counts['unknown']} · 실패 {counts['failed']} · 대기 {counts['pending']}")
     return counts
