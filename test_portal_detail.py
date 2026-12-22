@@ -348,8 +348,13 @@ def test_blocked_run():
         for i in range(3):
             assert not move(i)
         assert not blocked_run(samples, 1.65, target, position, deltas[0], remaining)
-        assert samples == []
+        if target is None or position is None:
+            assert samples == []
+        else:
+            assert [sample[2] for sample in samples] == positions[:3] + [position]
+            assert not move(4)
 
+    samples.clear()
     for i in range(4):
         assert not move(i, now=i * 0.3)
     assert move(4, now=1.5)
@@ -361,7 +366,8 @@ def test_blocked_run():
     samples.clear()
     for i in range(4):
         assert not move(i, now=i * 1.5)
-    assert len(samples) == 3
+    assert [sample[2] for sample in samples] == positions
+    assert sum(samples[-1][0] - sample[0] <= 4.0 for sample in samples) == 3
 
 
 def test_read_pin_caption():

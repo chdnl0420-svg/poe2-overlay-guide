@@ -9912,6 +9912,8 @@ def main(*, manual_navigation=False) -> None:
             if volley.rmb_state == "WAIT_REL" and action not in (None, "move", "Space", "evade_step"):
                 last_stop_reason = "worker_release_wait"
                 action, point, mode = None, None, "MOVE"
+            if action in ("evade_step", "Space", "strafe") or not vision.atlas.aligned:
+                vision.atlas.move_samples.clear()
             if mode != "MOVE" or boxes or danger is not None:
                 vision.atlas.move_samples.clear()
                 vision.reset_steering()
@@ -10406,7 +10408,7 @@ def main(*, manual_navigation=False) -> None:
                         vision.previous_move = img
                         vision.previous_move_ts = sent
                         vision.previous_move_atlas_pos = vision.atlas.position if vision.atlas.aligned else None
-                        if nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold","boss_chase"):
+                        if vision.atlas.aligned and nav.get("atlasPosition") and not boxes and not danger and nav["goalKind"] not in ("label","gold","boss_chase"):
                             cx,cy=nav["originImg"]
                             delta = point[0]-cx,point[1]-cy
                             atlas = vision.atlas
@@ -10421,6 +10423,8 @@ def main(*, manual_navigation=False) -> None:
                                 log_event("audit","no_net_progress",destination=atlas.destination_id,position=atlas.position,delta=delta)
                             elif atlas.pending is None:
                                 atlas.command(delta,sent)
+                        else:
+                            vision.atlas.move_samples.clear()
                     vision.direction = _nearest_explore_dir_idx(point[0]-w*0.5, point[1]-h*0.47)
                     if action == "move" and nav["goalKind"] not in ("label", "gold", "boss_chase"):
                         vision.remember_route(hsv, vision.direction, sent)

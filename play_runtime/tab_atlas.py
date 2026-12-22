@@ -328,16 +328,53 @@ def instance_key(path):
     return None
 
 
+def _repeated_reversals(samples):
+    if len(samples) < 6 or samples[-1][0] - samples[0][0] < 3.5:
+        return False
+    # Use accepted atlas displacement, independent of steering clicks and BFS.
+    origin = samples[0][2]
+    previous = origin
+    steps = []
+    for _, _, point, _, _ in samples[1:]:
+        length = math.dist(previous, point)
+        if length >= 2:
+            steps.append(((point[0]-previous[0])/length, (point[1]-previous[1])/length))
+            previous = point
+    return (math.dist(origin, samples[-1][2]) <= 6 and
+            sum(x*u + y*v < -.5 for (x,y), (u,v) in zip(steps, steps[1:])) >= 3)
+
+
 def blocked_run(samples, now, goal, position, delta, remaining):
-    if goal is None or position is None or remaining is None or remaining <= 0:
+    if goal is None or position is None or math.hypot(*delta) < 1:
         samples.clear()
         return False
 
-    if samples and (samples[-1][1] != goal or now - samples[-1][0] > 1.8):
+    if samples and (samples[-1][1] != goal or not 0 < now - samples[-1][0] <= 1.8):
         samples.clear()
 
+    samples[:] = [s for s in samples[-31:] if now - s[0] <= 7.0]
+    best = min((s[4] for s in samples if s[4] and s[4] > 0), default=None)
+    if samples and (math.dist(samples[0][2], position) > 11 or
+                    (best is not None and remaining and 0 < remaining <= best - 8)):
+        samples.clear()
     samples.append((now, goal, tuple(position), delta, remaining))
-    samples[:] = [sample for sample in samples[-6:] if now - sample[0] <= 4.0]
+    if _repeated_reversals(samples):
+        samples.clear()
+        return True
+
+    # The original stall check requires consecutive known path lengths.
+    recent = []
+    for sample in reversed(samples[-6:]):
+        if now - sample[0] > 4.0 or not sample[4] or sample[4] <= 0:
+            break
+        recent.append(sample)
+    if _stationary_run(recent[::-1], now):
+        samples.clear()
+        return True
+    return False
+
+
+def _stationary_run(samples, now):
 
     if len(samples) < 4 or now - samples[0][0] < 1.4:
         return False
@@ -352,7 +389,6 @@ def blocked_run(samples, now, goal, position, delta, remaining):
     if samples[0][4] - min(sample[4] for sample in samples) >= 8:
         return False
 
-    samples.clear()
     return True
 
 
