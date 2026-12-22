@@ -5121,10 +5121,22 @@ def waypoint_destination(frame, point):
             if cv2.minMaxLoc(cv2.matchTemplate(gray,feature,cv2.TM_CCOEFF_NORMED))[1]>=.68:
                 return True
     pad=frame[max(0,y-r):y+r+1,max(0,x-r):x+r+1]
-    blue=cv2.inRange(cv2.cvtColor(pad,cv2.COLOR_BGR2HSV),(94,85,110),(130,255,255))
+    hsv=cv2.cvtColor(pad,cv2.COLOR_BGR2HSV)
+    blue=cv2.inRange(hsv,(94,85,110),(130,255,255))
+    center=(x-max(0,x-r),y-max(0,y-r))
+    # Exposure can wash out the disk and leave only disconnected blue arcs.
+    # Require bright pixels around the click itself to spare adjacent routes.
+    bright=cv2.inRange(hsv,(0,0,220),(179,65,255))
+    if cv2.countNonZero(bright)>=300*scale**2:
+        dy,dx=np.ogrid[:pad.shape[0],:pad.shape[1]]
+        dist2=(dx-center[0])**2+(dy-center[1])**2
+        core=dist2<=(18*scale)**2
+        rim=(dist2>=(20*scale)**2)&(dist2<=r*r)
+        if (np.count_nonzero(bright[core])>=300*scale**2 and
+                np.count_nonzero(blue[rim])>=120*scale**2):
+            return True
     if cv2.countNonZero(blue)<420*scale**2:
         return False
-    center=(x-max(0,x-r),y-max(0,y-r))
     return any(cv2.contourArea(c)>=300*scale**2 and
                cv2.pointPolygonTest(c,center,True)>=-10*scale
                for c in cv2.findContours(cv2.morphologyEx(blue,cv2.MORPH_CLOSE,
@@ -8517,6 +8529,43 @@ class BossReviveGate:
         return self.blocked
 
 
+def recent_move(stats, now, *, ui=False, clear=False, reply=None, ordinary=False,
+                point=None, origin=None, zone=None, instance=None):
+    record=stats.get("autoMove")
+    if clear or (record and (not 0 <= now-record["at"] <= 3
+            or (zone and record["zone"] and zone!=record["zone"])
+            or (instance and record["instance"] and instance!=record["instance"]))):
+        record=None
+    if reply and reply.get("ok") and reply.get("moveHoldAction")!="move_keep":
+        record=(dict(at=now,point=list(map(int,point)),origin=list(map(int,origin)),
+                     zone=zone,instance=instance) if ordinary else None)
+    if record and ui:
+        record.setdefault("uiAt",now)
+    stats["autoMove"]=record
+    stats["autoMoveAt"]=record and record["at"]
+    stats["uiAutoMoveAt"]=record["at"] if record and "uiAt" in record else None
+
+
+def waypoint_detour(analysis, point, block, now):
+    if not block or not 0 <= now-block["closed"] <= 8:
+        return point
+    ox,oy=analysis.navigation["originImg"]
+    dx,dy=point[0]-ox,point[1]-oy
+    bx,by=(a-b for a,b in zip(block["point"],block["origin"]))
+    def blocked(x,y):
+        return x*bx+y*by > .90*math.hypot(x,y)*math.hypot(bx,by)
+    if not blocked(dx,dy):
+        return point
+    for angle in (45,-45,75,-75,110,-110,150,-150):
+        a=math.radians(angle)
+        x=round(dx*math.cos(a)-dy*math.sin(a))
+        y=round(dx*math.sin(a)+dy*math.cos(a))
+        candidate=(ox+x,oy+y)
+        if not blocked(x,y) and safe_move_point(analysis,candidate):
+            return candidate
+    return None
+
+
 def main(*, manual_navigation=False) -> None:
     global _LAST_CURSOR_XY
     cv2.setNumThreads(4)
@@ -8588,6 +8637,7 @@ def main(*, manual_navigation=False) -> None:
     motion_cooldown = 0.0
     next_move = last_nav = last_dodge = last_escape = loot_wait = loot_grace_until = danger_until = 0.0
     move_held = False
+    waypoint_block = None
     next_move_start_allowed = 0.0
     last_move_release_ts = 0.0
     post_release_ready_ts = 0.0
@@ -8669,9 +8719,8 @@ def main(*, manual_navigation=False) -> None:
         next_move = motion_cooldown = 0.0
         just_strafed = False
         misbehavior = "UI_OPEN" if mode == "UI_OPEN_SAFE_PAUSE" else None
-        if mode!="UI_OPEN_SAFE_PAUSE" or stats["mode"]!=mode:
-            moved=stats.pop("autoMoveAt",None)
-            stats["uiAutoMoveAt"]=moved if mode=="UI_OPEN_SAFE_PAUSE" else None
+        recent_move(stats,time.time(),ui=mode=="UI_OPEN_SAFE_PAUSE",
+                    clear=manual_navigation or mode in ("TOWN_SAFE_PAUSE","DEAD","DEATH"))
         if stats["mode"] != mode or stats["lastAction"] != reason:
             log_event("agent", "pause", mode=mode, reason=reason)
         stats.update(mode=mode, detectedMonsters=0, frozenTargets=0, markedTargets=0, targetSource="none", lastAction=reason, bossPattern=None,
@@ -8698,6 +8747,13 @@ def main(*, manual_navigation=False) -> None:
     stats.update(aiHoverAccepted=0, aiHoverRejected=0, aiProbes=0)
     try:
         while not STOP_FLAG.exists():
+            record=stats.get("autoMove")
+            if record and record.get("uiAt"):
+                ack=read_json_safe(BASE_DIR/"waypoint_closed.json") or {}
+                if ack.get("at")==record["at"]:
+                    waypoint_block=dict(record,closed=ack["closed"])
+                    recent_move(stats,time.time(),clear=True)
+            recent_move(stats,time.time(),clear=manual_navigation)
             stats.update(hybrid.stats())
             status = call_worker("status", {}, timeout=1.65 if error_streak else 1.15)
             shut, error_streak, reason = is_worker_shutdown_signal(status, error_streak)
@@ -8742,6 +8798,8 @@ def main(*, manual_navigation=False) -> None:
                 pause("MODULES_NOT_READY_PAUSE", why)
                 continue
             stream = read_json_safe(STREAM_STATUS_FILE) or {}
+            if any(stream.get(k) for k in ("manual","travel","waypoint","pendingTownTask","farmDestination")):
+                recent_move(stats,time.time(),clear=True)
             if stream:  # A failed status read cannot establish a new travel intent.
                 departure_grace.observe(stream, time.monotonic())
             if PAUSE_FLAG.exists() or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
@@ -8796,6 +8854,7 @@ def main(*, manual_navigation=False) -> None:
                             stats.update(bossFight=False, deathTravelBlocked=blocked)
                             relock.clear()
                             mark_lock.reset()
+                            recent_move(stats,time.time(),clear=True)
                             stats["deaths"] += 1
                             log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
                             if "live" in stream:
@@ -8832,6 +8891,12 @@ def main(*, manual_navigation=False) -> None:
                 hybrid.reset()
             stats["mapTemplateAccepted"] = 0
             zone = goal.get("currentZone", "")
+            instance=goal.get("instanceKey")
+            recent_move(stats,time.time(),zone=zone,instance=instance)
+            if waypoint_block and (time.time()-waypoint_block["closed"]>8
+                    or zone and zone!=waypoint_block["zone"]
+                    or instance and instance!=waypoint_block["instance"]):
+                waypoint_block=None
             portals.transition(zone, now)
             boss_bar = special_bar(img)
             live_boss = bool(boss_bar and boss_bar[0] == "boss" and boss_bar[1] > 0)
@@ -9833,6 +9898,18 @@ def main(*, manual_navigation=False) -> None:
             if aim and box is not None and (action in skills.ready or volley.active):
                 ax, ay = img_to_screen_xy(*aim, shot)
                 screen_aim = {"x": ax, "y": ay, "kind": box["kind"]}
+            ordinary_move=(action=="move" and mode=="MOVE" and "--managed" in sys.argv
+                           and not manual_navigation and not nav.get("questExit")
+                           and not nav.get("questInteraction") and not departing
+                           and nav.get("goalKind") not in ("label","gold","boss_chase")
+                           and not any(stream.get(k) for k in ("manual","travel","waypoint","farmDestination")))
+            if ordinary_move and waypoint_block:
+                point=waypoint_detour(perception,point,waypoint_block,time.time())
+                if point is None:
+                    release_move_hold("waypoint_blocked")
+                    vision.atlas.replan()
+                    continue
+                last_hold_steer_pt=point
             move_point = point if action == "move" else None
             active_route=(not departing and mode=="MOVE" and not checking_motion and not manual_navigation and not vision.navigation_paused
                           and not stream.get("live",{}).get("guard") and not danger and not boxes
@@ -10009,6 +10086,8 @@ def main(*, manual_navigation=False) -> None:
                 move_hold=use_fast_move_hold,
                 move_already_held=(move_held and use_fast_move_hold),
             )
+            recent_move(stats,time.time(),reply=reply,ordinary=ordinary_move,point=point,
+                        origin=nav.get("originImg"),zone=zone,instance=instance)
             if ai_probe:
                 _hybrid_feedback(hybrid, stats, box, reply)
             aim_reply_ms = round((time.time()-publish_ts)*1000,1) if screen_aim else None
@@ -10316,9 +10395,6 @@ def main(*, manual_navigation=False) -> None:
                         motion_shots = 0
             if point is not None:
                 last_click_img_pt = (int(point[0]), int(point[1]))
-            stats["autoMoveAt"] = (time.time() if action=="move" and "--managed" in sys.argv
-                                   and not manual_navigation and not nav.get("questExit")
-                                   and not nav.get("questInteraction") and reply.get("ok") else None)
             stats["lastAction"] = f"{action} {point}"
             history.append({"t": now, "hp": hp, "action": action, "stuck": bool(vision.stuck_count), "surrounded": bool(group),
                             "minDistRatio": math.dist(point, (w*0.5, h*0.47))/w if box else 1.0})

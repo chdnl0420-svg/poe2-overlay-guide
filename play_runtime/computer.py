@@ -2533,12 +2533,14 @@ class GameComputer:
             log_event("session","camp_ui_exit",panel="passive" if point==(612,32) and detect_ui_headers(frame).visible_panels=={"passive"} else "refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "npc_dialog")
         return bool(ok)
 
-    def close_accidental_waypoint(self,shot,frame,eligible):
-        from .panels import waypoint_map
+    def close_accidental_waypoint(self,shot,frame,eligible,consume=None):
+        from .panels import waypoint_layout, waypoint_map
+        def matches(image):
+            return (consume is None or waypoint_layout(image)) and waypoint_map(image)
         def safe():
             return (not self.stop.is_set() and not self.manual and eligible()
                     and self.ready() and bot.game_window_matches(shot))
-        if not safe() or not waypoint_map(frame):
+        if not safe() or not matches(frame):
             return False
         self.review_until=max(self.review_until,time.monotonic()+3)
         dest=bot.img_to_screen_xy(612,32,shot)
@@ -2547,12 +2549,14 @@ class GameComputer:
                 return {"ok":False}
             if name=="click":
                 fresh,current=self.capture()
-                if (not fresh or not waypoint_map(current) or not safe()
+                if (not fresh or not matches(current) or not safe()
                         or fresh.get("gameHwnd")!=shot.get("gameHwnd")
                         or bot.img_to_screen_xy(612,32,fresh)!=dest
                         or (params.get("x"),params.get("y"))!=dest
                         or params.get("button")!="left"):
                     return {"ok":False}
+                if consume:
+                    consume()
             return bot.call_worker(name,params)
         return bool(bot.smooth_click(guarded,*dest,native=True).get("ok"))
 

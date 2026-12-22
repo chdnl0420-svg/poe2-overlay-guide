@@ -137,3 +137,67 @@ def test_initial_waypoint_once(monkeypatch,tmp_path,case):
         info.update(supervisorMode="local")
         order.clear()
     assert calls==(["shot"] if case=="prior" else [])
+
+
+@pytest.mark.parametrize("event",["move_start",None])
+def test_move_survives_loading_and_ui_flicker(event):
+    stats={}
+    bot.recent_move(stats,10,reply=dict(ok=True,moveHoldAction=event),ordinary=True,
+                    point=(490,302),origin=(480,270),zone="field",instance="a")
+    bot.recent_move(stats,10.1)  # LOADING before first UI pause
+    bot.recent_move(stats,10.2,reply=dict(ok=False))
+    bot.recent_move(stats,10.3,ui=True)
+    bot.recent_move(stats,10.4,reply=dict(ok=True,moveHoldAction="move_keep"))
+    bot.recent_move(stats,10.5)  # MODULES_NOT_READY
+    assert stats["uiAutoMoveAt"]==10
+    bot.recent_move(stats,10.6,ui=True)
+    assert stats["autoMove"]["uiAt"]==10.3
+    for kwargs in (dict(zone="other"),dict(instance="b"),dict(clear=True),dict(reply=dict(ok=True))):
+        copy=stats.copy()
+        bot.recent_move(copy,11,**kwargs)
+        assert copy["uiAutoMoveAt"] is None
+    bot.recent_move(stats,13.01,ui=True)
+    assert stats["autoMove"] is None
+
+
+def test_new_waypoint_after_bag_check(monkeypatch,tmp_path):
+    import queue
+    from play_runtime import live, farm_travel
+    client=live.Live.__new__(live.Live)
+    client.root=tmp_path
+    client.messages=queue.Queue()
+    client.stop=Event()
+    client.order=SimpleNamespace(stage=None)
+    moved=live.time.time()
+    agent=dict(mode="LOADING_SAFE_PAUSE",running=True,uiAutoMoveAt=moved)
+    monkeypatch.setattr(live,"read",lambda path:{"reflex_bot_status.json":agent,
+        "continuous_stream_status.json":dict(supervisorMode="local")}.get(path.name,{}))
+    monkeypatch.setattr(live,"log_event",lambda *args:None)
+    monkeypatch.setattr(farm_travel,"sync_portal",lambda *args:None)
+    monkeypatch.setattr(panels,"waypoint_layout",bool)
+    calls=[]
+    def close(shot,frame,eligible,consume):
+        assert eligible()
+        consume()
+        calls.append(shot)
+        return True
+    app=client.computer=SimpleNamespace(manual=False,stop=client.stop,storage=None,
+        inventory_opened=True,passive_open=False,cards=[],farm_hover=None,ready=lambda:True,
+        capture=lambda:("shot",False),close_accidental_waypoint=close)
+    client.tick(None)
+    app.capture=lambda:("shot",True)
+    agent["mode"]="MODULES_NOT_READY_PAUSE"
+    client.tick(None)
+    assert not calls
+    app.inventory_opened=False
+    client.tick(None)
+    assert calls==["shot"] and client._seen_move==moved
+
+
+def test_detour_only_blocks_recent_direction(monkeypatch):
+    analysis=SimpleNamespace(navigation=dict(originImg=(300,200)))
+    block=dict(closed=10,origin=(100,100),point=(140,100))
+    monkeypatch.setattr(bot,"safe_move_point",lambda a,p:p[1]<200)
+    assert bot.waypoint_detour(analysis,(380,200),block,11)[1]<200
+    assert bot.waypoint_detour(analysis,(300,120),block,11)==(300,120)
+    assert bot.waypoint_detour(analysis,(380,200),block,19)==(380,200)

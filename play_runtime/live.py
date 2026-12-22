@@ -17,9 +17,14 @@ from . import computer, inventory, panels as panel_mod
 _DEFAULT_PASSIVE_TOOLTIP = panel_mod.passive_tooltip
 
 
+_WAYPOINT_MODES=("UI_OPEN_SAFE_PAUSE","LOADING_SAFE_PAUSE","MODULES_NOT_READY_PAUSE")
+
+
 def accidental_waypoint(app,agent,info,moved,now):
-    return bool(type(moved) in (float,int) and 0<=now-moved<=3
-                and agent.get("uiAutoMoveAt")==moved and _waypoint_safe(app,agent,info))
+    return bool(info and type(moved) in (float,int) and 0<=now-moved<=3
+                and agent.get("uiAutoMoveAt")==moved and agent.get("mode") in _WAYPOINT_MODES
+                and not any(agent.get(k) or info.get(k) for k in ("manual","travel","waypoint","menu","menuOpen","interrupted"))
+                and _waypoint_safe(app,dict(agent,mode="UI_OPEN_SAFE_PAUSE"),info))
 
 
 def _waypoint_safe(app,agent,info):
@@ -667,14 +672,14 @@ class Live(threading.Thread):
         agent=read(self.root/"reflex_bot_status.json")
         startup=self._startup_allowed(agent,order,message)
         moved=agent.get("uiAutoMoveAt")
-        if moved and moved!=getattr(self,"_seen_move",None):
-            self._seen_move=moved
-            self._pending_move=moved if (
-                not message and not self.order.stage and accidental_waypoint(
-                    app,agent,read(self.root/"continuous_stream_status.json"),moved,time.time())
-            ) else None
-        if app.manual or message or self.order.stage or app.storage:
-            self._pending_move=None
+        token=agent.get("autoMoveAt") or moved
+        intent=read(self.root/"continuous_stream_status.json") if token else {}
+        if (app.manual or message or self.order.stage or app.storage or app.passive_open
+                or any(intent.get(k) for k in ("manual","travel","waypoint","farmDestination",
+                                               "farmReturning","pendingTownTask","pendingTrade","menu"))):
+            self._seen_move=token or getattr(self,"_seen_move",None)
+        pending=bool(moved and moved!=getattr(self,"_seen_move",None)
+                     and 0<=time.time()-moved<=3 and agent.get("mode") in _WAYPOINT_MODES)
         if self.order.stage=="storage_pending":
             self.order.prompt(app,time.monotonic())
         elif self.order.stage in ("bought","equipped"):
@@ -759,7 +764,7 @@ class Live(threading.Thread):
                         read(self.root/"continuous_stream_status.json"),moved,time.time()))
         from .farm_travel import sync_portal
         sync_portal(app, agent.get("currentZone"), time.monotonic())
-        if (agent.get("mode")=="UI_OPEN_SAFE_PAUSE" and not app.manual
+        if ((pending or agent.get("mode")=="UI_OPEN_SAFE_PAUSE") and not app.manual
                 and not self.stop.is_set() and not agent.get("detectedMonsters")
                 and not agent.get("bossPattern")):
             now=time.monotonic()
@@ -771,17 +776,24 @@ class Live(threading.Thread):
             shot,frame=app.capture()
             if frame is None:
                 return
-            if moved and moved==getattr(self,"_pending_move",None):
+            if pending:
                 self._startup_until=0
-                self._pending_move=None
-                if eligible() and panel_mod.waypoint_map(frame):
-                    if app.close_accidental_waypoint(shot,frame,eligible):
-                        log_event("session","accidental_waypoint_closed")
+                if panel_mod.waypoint_layout(frame):
+                    if eligible():
+                        def consume():
+                            self._seen_move=moved
+                        if app.close_accidental_waypoint(shot,frame,eligible,consume):
+                            computer.bot.write_json_safe(self.root/"waypoint_closed.json",
+                                                         dict(at=moved,closed=time.time()))
+                            log_event("session","accidental_waypoint_closed")
+                    return
+                if agent.get("mode")!="UI_OPEN_SAFE_PAUSE":
                     return
             elif startup and self._try_startup_waypoint(shot,frame):
                 return
             if panel_mod.checkpoint_map(frame):
                 if app.close_checkpoint(shot,frame):
+                    self._seen_move=token
                     log_event("session","checkpoint_map_closed")
                 return
         app.checkpoint_until=0
