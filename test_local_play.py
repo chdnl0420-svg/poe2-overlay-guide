@@ -227,7 +227,7 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         assert abs(hold_box["aimX"] - (orig_x + 24)) <= 4
         assert abs(hold_box["aimY"] - (orig_y - 12)) <= 4
 
-        # send_frame_input accepts boss_hold target while top boss bar remains active.
+        # A boss bar alone cannot validate an inferred torso.
         shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
         aim = (hold_box["aimX"], hold_box["aimY"])
         ts = 11.2
@@ -253,6 +253,16 @@ def test_boss_frozen_keeps_recent_target_and_compensates_camera_shift(tmp_path, 
         monkeypatch.setattr(bot, "call_worker", worker)
         monkeypatch.setattr(bot, "log_event", Mock())
 
+        shot.update(cursorX=aim[0],cursorY=aim[1])
+        reply = bot.send_frame_input(
+            shot, frame2, aim, "RMB", hold_box, ts, goal, Mock(step=lambda f: goal),
+            SimpleNamespace(danger=None, patterns=[]),
+        )
+        assert reply.get("error") == "NO_HOVER_OUTLINE"
+        worker.assert_not_called()
+        hovered=frame2.copy()
+        cv2.ellipse(hovered,aim,(26,36),0,0,360,(0,0,255),2)
+        monkeypatch.setattr(bot, "capture_game_frame", lambda **kw: (shot, hovered, hsv2, None))
         reply = bot.send_frame_input(
             shot, frame2, aim, "RMB", hold_box, ts, goal, Mock(step=lambda f: goal),
             SimpleNamespace(danger=None, patterns=[]),
@@ -1413,7 +1423,7 @@ def test_combat_timing_halved_and_continuous_orbit_kiting(monkeypatch):
 
     fire_waits = []
     bot.aim_and_fire_target(fake_worker, 610, 260, action="rmb", jitter_px=0, settle_fn=fire_waits.append, native=True, combat=True)
-    assert len(fire_waits) == 1 and 0.010 <= fire_waits[0] <= 0.024
+    assert fire_waits == []  # Native combat clicks immediately after the cursor curve.
 
     # 3) burst_limit stays <= 2 so kiting happens every 1-2 shots.
     far_enemy = dict(aimX=720, aimY=271, vx=0, vy=0)

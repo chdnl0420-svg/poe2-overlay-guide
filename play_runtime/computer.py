@@ -248,9 +248,77 @@ def priority_drops(app, image, agent, now):
     return cards
 
 
+def resume_button(frame, reader):
+    if not isinstance(frame, np.ndarray):
+        return None
+    if frame.shape != (576, 960, 3) or frame.dtype != np.uint8:
+        return None
+
+    import unicodedata
+    heading = "게임일시정지중"
+    resume = "게임재개"
+    settings = "설정"
+
+    targets = {
+        heading: (480, 138),
+        resume: (480, 157),
+        settings: (480, 182),
+    }
+    matches = {label: [] for label in targets}
+
+    try:
+        results = reader.recognize_bgr(255-cv2.cvtColor(frame[118:200, 391:569],cv2.COLOR_BGR2GRAY), upscale=3)
+        if not isinstance(results, list):
+            return None
+
+        for item in results:
+            text = "".join(
+                unicodedata.normalize("NFC", item["text"]).split()
+            )
+            if text == "계임재개":
+                text = resume
+            if text not in targets:
+                continue
+
+            x, y, w, h = (
+                float(item[key]) for key in ("x", "y", "w", "h")
+            )
+            if not all(math.isfinite(v) for v in (x, y, w, h)):
+                return None
+            if x < 0 or y < 0 or w <= 0 or h <= 0:
+                return None
+            if x + w > 178 or y + h > 82:
+                return None
+
+            cx = 391 + x + w / 2
+            cy = 118 + y + h / 2
+            tx, ty = targets[text]
+
+            if abs(cx - tx) > 15 or abs(cy - ty) > 7:
+                return None
+
+            matches[text].append((cx, cy))
+
+    except (TypeError, ValueError, KeyError, OverflowError, RuntimeError):
+        return None
+
+    if any(len(points) != 1 for points in matches.values()):
+        return None
+
+    hx, hy = matches[heading][0]
+    rx, ry = matches[resume][0]
+    sx, sy = matches[settings][0]
+
+    if not hy < ry < sy:
+        return None
+
+    return round(rx), round(ry)
+
+
 class GameComputer:
     def __init__(self, root, stop):
         self.root, self.stop = root, stop
+        self.startup_until = time.monotonic()+30
         self.manual = (root / "panel_hold.flag").is_file()
         self.until = self.next_scan = self.review_until = 0.
         self.passive_open = self.selected = False
@@ -312,7 +380,7 @@ class GameComputer:
         self.image = None
 
     def busy(self):
-        deadline = max(self.until,self.review_until)
+        deadline = max(self.until,self.review_until,getattr(self,"checkpoint_until",0))
         return self.manual or self.inventory_opened or bool(self.storage) or (deadline>0 and time.monotonic()<deadline)
 
     def reset(self):
@@ -419,6 +487,15 @@ class GameComputer:
         if not shot.get("ok") or shot.get("emergencyStopped") or not bot.game_window_matches(shot):
             return None, None
         return shot, cv2.imread(shot["path"])
+
+    def safe_pickup(self, frame):
+        from .loot_return import pickup_allowed
+        agent = read(self.root / "reflex_bot_status.json")
+        if not agent.get("detectedMonsters"):
+            return self.safe_field(frame)
+        return (pickup_allowed(agent) and frame is not None and bot.is_active_ingame_hud_bgr(frame)
+                and not bot.detect_any_ui_panel_open_bgr(frame) and not bot.detect_top_boss_bar_bgr(frame)
+                and len(bot.detect_monsters_with_boxes_bgr(frame)[1]) <= 1)
 
     def safe_field(self, frame):
         if frame is None or not bot.is_active_ingame_hud_bgr(frame) or bot.detect_any_ui_panel_open_bgr(frame):
@@ -806,7 +883,7 @@ class GameComputer:
     def send_click(self, before, box):
         self.until = time.monotonic()+8
         baseline = self.gear_reference
-        need_pre_bag = baseline is None
+        need_pre_bag = baseline is None and not read(self.root / "reflex_bot_status.json").get("detectedMonsters")
         if need_pre_bag:
             _, current = self.capture()
             if not self.safe_field(current) or locate_label(before,current,box) is None:
@@ -829,7 +906,7 @@ class GameComputer:
         def verify():
             from ui_header_detector import detect_ui_headers
             shot, frame = self.capture()
-            if not self.safe_field(frame) or not same_label(before, frame, box) or detect_ui_headers(frame).visible_panels:
+            if not self.safe_pickup(frame) or not same_label(before, frame, box) or detect_ui_headers(frame).visible_panels:
                 return None
             zones = bot.build_interaction_zones_bgr(frame)
             if zones.forbidden[point[1],point[0]]:
@@ -853,7 +930,7 @@ class GameComputer:
             if self.stop.wait(.16):
                 break
             _, frame = self.capture()
-            if not self.safe_field(frame):
+            if not self.safe_pickup(frame):
                 break
             gone = locate_label(before,frame,box) is None
             if gone:
@@ -942,7 +1019,7 @@ class GameComputer:
                 result["pickupStatus"]=status
                 evidence=self.save_pickup(category,frame,box,change is not None,self.pick_baseline)
             if result.get("clicked"):
-                self.next_scan=0.
+                self.next_scan=now + .8
             log_event("session", "computer_click", target=target_id, category=category, rect=box, evidence=evidence, **result)
             return result
         finally:
@@ -2411,11 +2488,26 @@ class GameComputer:
         from ui_header_detector import detect_ui_headers
         if self.manual or self.passive_open or self.stop.is_set() or not self.ready():
             return False
+        startup = time.monotonic() < self.startup_until
         def target(f):
             if f is None:
                 return None
-            if close_point(f,612,32) and detect_ui_headers(f).visible_panels=={"passive","passive_refund"}:
-                return 612,32
+            if startup and not detect_ui_headers(f).visible_panels:
+                from .poe2_quest_goal_matcher import PersistentWinRtOcr
+                reader = PersistentWinRtOcr("ko")
+                try:
+                    resume = resume_button(f, reader)
+                finally:
+                    reader.close()
+                if resume:
+                    return resume
+            if close_point(f,612,32):
+                panels = detect_ui_headers(f).visible_panels
+                if panels == {"passive","passive_refund"}:
+                    return 612,32
+                if (panels == {"passive"} and not self.passive_choice and not self.selected
+                        and passive_points(f) == 0 and passive_apply_point(f) is None):
+                    return 612,32
             if inventory.vendor_open(f,detect_ui_headers(f).visible_panels):
                 return inventory.vendor_close(f)
             return inventory.hood_exit(f,zone) or inventory.vendor_exit(f,zone)
@@ -2432,19 +2524,46 @@ class GameComputer:
                 return {"ok":False}
             return bot.call_worker(name,params)
         ok=bot.smooth_click(guarded,*bot.img_to_screen_xy(*point,shot),native=True).get("ok")
+        if ok and startup and math.dist(point,(480,157)) < 18:
+            self.startup_until = 0
+            self.review_until = time.monotonic()+.3
+            log_event("session","game_resumed",point=point)
+            return True
         if ok:
-            log_event("session","camp_ui_exit",panel="refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "npc_dialog")
+            log_event("session","camp_ui_exit",panel="passive" if point==(612,32) and detect_ui_headers(frame).visible_panels=={"passive"} else "refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "npc_dialog")
         return bool(ok)
+
+    def close_accidental_waypoint(self,shot,frame,eligible):
+        from .panels import waypoint_map
+        def safe():
+            return (not self.stop.is_set() and not self.manual and eligible()
+                    and self.ready() and bot.game_window_matches(shot))
+        if not safe() or not waypoint_map(frame):
+            return False
+        self.review_until=max(self.review_until,time.monotonic()+3)
+        dest=bot.img_to_screen_xy(612,32,shot)
+        def guarded(name,params):
+            if not safe():
+                return {"ok":False}
+            if name=="click":
+                fresh,current=self.capture()
+                if (not fresh or not waypoint_map(current) or not safe()
+                        or fresh.get("gameHwnd")!=shot.get("gameHwnd")
+                        or bot.img_to_screen_xy(612,32,fresh)!=dest
+                        or (params.get("x"),params.get("y"))!=dest
+                        or params.get("button")!="left"):
+                    return {"ok":False}
+            return bot.call_worker(name,params)
+        return bool(bot.smooth_click(guarded,*dest,native=True).get("ok"))
 
     def close_checkpoint(self,shot=None,frame=None):
         if shot is None:
             shot,frame=self.capture()
         if self.manual or self.stop.is_set() or not checkpoint_map(frame):
             return False
-        delay=bot.human_delay(.25,1.05)
-        self.review_until=max(self.review_until,time.monotonic()+delay+3)
-        if self.stop.wait(delay) or self.manual or not self.ready() or not bot.game_window_matches(shot):
+        if not self.ready() or not bot.game_window_matches(shot):
             return False
+        self.review_until=max(self.review_until,time.monotonic()+3)
         shot,current=self.capture()
         if not checkpoint_map(current):
             return False
@@ -2462,6 +2581,8 @@ class GameComputer:
         now = time.monotonic()
         agent = read(self.root / "reflex_bot_status.json")
         active_zone = agent.get("currentZone")
+        if agent.get("mode") in ("MOVE","COMBAT","EVADE"):
+            self.startup_until = 0
         if active_zone and self.portal_backoff_zone and active_zone != self.portal_backoff_zone:
             self.portal_retry_at = 0.
             self.portal_backoff_zone = None
@@ -2498,6 +2619,17 @@ class GameComputer:
                         self.block_storage("장착 상태를 확인할 수 없어 소지품을 열어 둡니다.")
                     else:
                         self.block_storage("소지품 창과 장착품 상태를 재확인해야 합니다.")
+            return None
+        if agent.get("detectedMonsters"):
+            from .loot_return import pickup_allowed
+            self.in_combat = True
+            self.reset()
+            if (not pickup_allowed(agent) or town(active_zone) or now < self.next_scan
+                    or self.storage or not getattr(self, "local_only", False)):
+                return None
+            frame = cv2.imdecode(np.frombuffer(base64.b64decode(image), np.uint8), 1)
+            if self.safe_pickup(frame):
+                return self.offer(frame, now) or None
             return None
         if self.pending_gem or not self.cleanup_checked or self.storage=="check_bag" or self.deferred_service:
             cards = priority_drops(self,image,agent,now)

@@ -110,24 +110,23 @@ def previous_combat_zone(zone_name: str, zones_data=None, visited=None) -> str:
     if not target:
         return ""
     zones = zones_data if zones_data is not None else _load_acts_zones()
-    combat_from_json = [
-        str(z.get("name_ko") or "").strip()
-        for z in zones
-        if isinstance(z, dict) and not z.get("is_town") and str(z.get("name_ko") or "").strip()
-    ]
-    if visited and target in visited:
-        known=set(CAMPAIGN_COMBAT_ORDER)|set(combat_from_json)
-        previous=next((v for v in reversed(visited[:visited.index(target)]) if v in known and not _is_town_zone(v)),None)
-        if previous:
-            return previous
-    if target in combat_from_json:
-        idx = combat_from_json.index(target)
-        if idx > 0:
-            return combat_from_json[idx - 1]
-    if target in CAMPAIGN_COMBAT_ORDER:
-        idx = CAMPAIGN_COMBAT_ORDER.index(target)
-        if idx > 0:
-            return CAMPAIGN_COMBAT_ORDER[idx - 1]
+    rows = [z for z in zones if isinstance(z, dict) and z.get("name_ko")]
+    if not any(z["name_ko"] == target for z in rows):
+        rows = [{"name_ko": name} for name in CAMPAIGN_COMBAT_ORDER]
+    seen = set(visited) if visited is not None else None
+    candidates = []
+    for row in rows:
+        name = row["name_ko"]
+        if name == target:
+            act = row.get("act")
+            for prior in reversed(candidates):
+                prior_act = prior.get("act")
+                if not (isinstance(act, int) and isinstance(prior_act, int) and prior_act > act):
+                    return prior["name_ko"]
+            break
+        if (not row.get("is_town") and not _is_town_zone(name)
+                and (seen is None or name in seen)):
+            candidates.append(row)
     return ""
 
 
@@ -190,6 +189,7 @@ class FallbackFarmTracker:
         self.death_window_sec = float(death_window_sec)
         self.map_clear_stall_sec = float(map_clear_stall_sec)
         self._deaths = {}
+        self.cancelled_zone = ""
         self.active = False
         self.origin_zone = ""
         self.fallback_zone = ""
@@ -241,7 +241,20 @@ class FallbackFarmTracker:
         self.reset_reason=""
         self._empty_since = None
 
+    def sync_travel(self, app, zone, now):
+        from .farm_travel import sync_portal
+        cancelled = sync_portal(app, zone, now)
+        if zone and zone != self.cancelled_zone:
+            self.cancelled_zone = ""
+        if cancelled and not self.gold_target and (self.active or self.returning):
+            self.cancelled_zone = cancelled
+            self._deaths.pop(cancelled, None)
+            self.active = self.returning = self.arrived = self.instance_reset_needed = False
+            self._reset_timer()
+
     def record_death(self, zone: str, now: float, zones_data=None,visited=None):
+        if zone == self.cancelled_zone:
+            return None
         if _is_town_zone(zone) or self.active or self.returning:
             return None
         hist = [ts for ts in self._deaths.get(zone, []) if now - ts <= self.death_window_sec]
@@ -353,7 +366,7 @@ class FallbackFarmTracker:
             "farmRemainingSec":max(0,self.INSTANCE_LIMIT-int(self.elapsed)) if self.active and self.arrived else None,
             "resetReason":self.reset_reason,
             "fallbackZone": self.fallback_zone if self.active else "",
-            "originZone": self.origin_zone if self.active else "",
+            "originZone": self.origin_zone if self.active or self.returning else "",
             "zoneDeaths": len(self._deaths.get(current_zone, [])),
             "instanceResets": self.instance_resets,
             "instanceResetNeeded": bool(self.instance_reset_needed),
@@ -726,6 +739,67 @@ class Session(threading.Thread):
                 pass
         return bot.foreground_game_hwnd() == hwnd
 
+    def _recover_checkpoint(self, hwnd, pid, overlay, agent, recap, stream):
+        """Return None when this session must leave the recovery path stopped."""
+        event, worker = self.stop_event, self.worker
+        processes = [overlay, worker, agent]
+        phase = "recover"
+        aborted = False
+
+        def current():
+            if (aborted or self.stop_event is not event or event.is_set()
+                    or self.cancelled.is_set() or self.worker is not worker
+                    or self.children != [overlay, agent]):
+                return False
+            for flag in self.flags:
+                if flag.exists():
+                    try:
+                        if flag.read_text(encoding="utf8", errors="ignore").strip() == "EMERGENCY_STOPPED":
+                            self.stop(reason="emergency_stop")
+                    except OSError:
+                        pass
+                    return False
+            return (all(proc.poll() is None for proc in processes)
+                    and psutil.pid_exists(pid))
+
+        def call(name, **args):
+            nonlocal aborted
+            if not current():
+                aborted = True
+                return {"ok": False}
+            reply = bot.call_worker(name, args)
+            if reply.get("emergencyStopped") or reply.get("error") == "EMERGENCY_STOPPED":
+                aborted = True
+                if self.stop_event is event and self.worker is worker:
+                    self.stop(reason="emergency_stop")
+                return {"ok": False, "emergencyStopped": True}
+            if not reply.get("ok"):
+                return reply
+            owner = read(bot.STREAM_STATUS_FILE)
+            if (not owner.get("running") or owner.get("pid") != os.getpid()
+                    or (name == "status" and reply.get("pid") != worker.pid)
+                    or not current()):
+                aborted = True
+                return {"ok": False}
+            bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
+                stream, live=dict(stream["live"], guard=True, phase=phase)))
+            return reply
+
+        revived = recover(call, hwnd, processes, recap)
+        if not current():
+            return None
+        if revived:
+            phase = "post_revive"
+            for _ in range(4):
+                if event.wait(.25) or not call("status").get("ok"):
+                    return None
+        elif event.wait(.3):
+            return None
+        if not current():
+            return None
+        self.tools(True, False)
+        return revived
+
     def cycle(self, hwnd, pid):
         for f in self.flags:
             f.unlink(missing_ok=True)
@@ -804,6 +878,7 @@ class Session(threading.Thread):
                 elif ev_name == "rest_end":
                     self.notice(f"휴식을 마쳤습니다. 사냥을 재개합니다. (다음 휴식 약 {ev_data['nextPlayMinutes']}분 후)")
             app=self.live.computer
+            self.farm.sync_travel(app, zone.strip() if bot_ok else "", now)
             target=self.live.gold_target
             balance=app.verified_gold
             change=self.farm.gold_update(zone if in_field else "",target,balance,allow_reset=False)
@@ -845,16 +920,20 @@ class Session(threading.Thread):
             rest_info = self.rest.status(now)
             farm_info = self.farm.status(zone)
             farm_info.update(goldTarget=self.live.gold_target,verifiedGold=balance,goldFarming=bool(self.farm.gold_target))
-            bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
+            recovering = bool(data.get("deathFrame") and (data.get("deaths", 0) > handled or awaiting_revive))
+            stream = dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
                 live=dict(state="local" if self.live.connected else "starting",
                           connectionIssue=self.live.connection_issue,
                           protected=self.live.computer.manual,reviewRequested=self.live.review_requested,
-                          guard=self.live.computer.busy() or rest_hold,
+                          guard=recovering or self.live.computer.busy() or rest_hold,
                           sessions=self.live.sessions, frames=self.live.frames),
                 **rest_info,
                 **farm_info,
-            ))
+            )
+            if recovering:
+                stream["live"]["phase"] = "recover"
+            bot.write_json_safe(bot.STREAM_STATUS_FILE, stream)
             if not foreground:
                 self.tools(True, False)
             if self.live.focus_allowed() and self.live.decisions.pending is None and focus.due(now, foreground):
@@ -883,16 +962,17 @@ class Session(threading.Thread):
                         log_event("session", fb_evt[0], **fb_evt[1])
                         self.notice(f"{fb_evt[1]['originZone']} 반복 사망({fb_evt[1]['zoneDeaths']}회) 감지 — 직전 사냥터 '{fb_evt[1]['fallbackZone']}' 반복 파밍으로 전환합니다.")
                 self.tools(False, False)
-                if recover(lambda name, **args: bot.call_worker(name, args), hwnd, [overlay, self.worker, agent],recap):
+                revived = self._recover_checkpoint(hwnd, pid, overlay, agent, recap, stream)
+                if revived is None:
+                    return False
+                if revived:
                     handled = data["deaths"]
                     awaiting_revive = True
-                    retry_revive = time.monotonic() + 3
+                    retry_revive = time.monotonic() + 2
                     self.notice("사망을 확인했습니다. 체크포인트 복귀 후 새 화면을 확인합니다.")
-                    self.stop_event.wait(1)
-                    self.tools(True, False)
-                else:
-                    self.tools(True, False)
-                    self.stop_event.wait(.3)
+                continue
+            if recovering:
+                self.tools(True, False)
                 continue
             if in_field and not self.live.computer.inventory_opened and not data.get("deathFrame") and data.get("mode")!="UI_OPEN_SAFE_PAUSE":
                 tuning = bot.load_tuning()

@@ -1079,6 +1079,22 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(amber, 1))
             p.drawLine(QtCore.QPointF(tx+20, ty), min(polygon, key=lambda pt: pt.y()))
             self._draw_tag(p, tx, ty, warning["kind"].upper(), amber)
+            if warning.get("attackFrom") and warning.get("attackTo"):
+                start = local_point(warning["attackFrom"])
+                end = local_point(warning["attackTo"])
+                line = QtCore.QLineF(start, end)
+                if line.length() > 0:
+                    unit = line.unitVector().p2() - start
+                    head = min(16., line.length() * .45)
+                    base = end - unit * head
+                    side = QtCore.QPointF(-unit.y(), unit.x()) * (head * .55)
+                    red = QtGui.QColor("#FF4E18")
+                    p.save()
+                    p.setPen(QtGui.QPen(red, 3))
+                    p.setBrush(red)
+                    p.drawLine(start, end)
+                    p.drawPolygon(QtGui.QPolygonF([end, base + side, base - side]))
+                    p.restore()
             origin = QtCore.QPointF(w_size[0]*0.5, w_size[1]*0.47)
             if warning.get("escapePoint"):
                 point = local_point(warning["escapePoint"])
@@ -1090,7 +1106,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
                 angle = math.atan2(point.y()-origin.y(), point.x()-origin.x())
                 for turn in (-0.50, 0.50):
                     p.drawLine(point, point-QtCore.QPointF(math.cos(angle+turn)*12, math.sin(angle+turn)*12))
-                self._draw_tag(p, point.x()+6, point.y()-4, warning["state"], color)
+                self._draw_tag(p, point.x()+6, point.y()-4, f"회피 {warning['state']}", color)
 
         aim = payload.get("activeAim")
         if isinstance(aim, dict) and "x" in aim and "y" in aim:

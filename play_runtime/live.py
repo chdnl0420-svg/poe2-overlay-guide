@@ -17,6 +17,30 @@ from . import computer, inventory, panels as panel_mod
 _DEFAULT_PASSIVE_TOOLTIP = panel_mod.passive_tooltip
 
 
+def accidental_waypoint(app,agent,info,moved,now):
+    return bool(type(moved) in (float,int) and 0<=now-moved<=3
+                and agent.get("uiAutoMoveAt")==moved and agent.get("running")
+                and agent.get("mode")=="UI_OPEN_SAFE_PAUSE"
+                and not agent.get("detectedMonsters") and not agent.get("bossPattern")
+                and not app.manual and not app.stop.is_set() and not app.storage
+                and not app.inventory_opened and not app.passive_open and not app.cards
+                and not app.farm_hover and not getattr(app,"death_portal_wait",None)
+                and info and not any(info.get(k) for k in (
+                    "farmDestination","farmReturning","instanceResetNeeded","pendingTownTask",
+                    "pendingTrade","manual","waypoint","travel","resting")))
+
+
+def travel_blocked(app, status):
+    blocked = bool(status.get("bossFight") or status.get("deathTravelBlocked"))
+    if blocked:
+        app.review_until = 0
+    if blocked != getattr(app, "_boss_travel_blocked", False):
+        app._boss_travel_blocked = blocked
+        log_event("session", "death_travel_gate", blocked=blocked,
+                  reason="boss_encounter" if blocked else "encounter_clear")
+    return blocked
+
+
 class Decisions:
     def __init__(self):
         self.pending = None
@@ -165,12 +189,23 @@ class Live(threading.Thread):
         if data["ts"]==self.last_frame:
             return None
         shot = data.get("gameFrame") or {}
-        path = Path(shot.get("path", ""))
-        if path.parent != self.root / "reflex_live_frames" or path.suffix != ".jpg" or not foreground_game_hwnd():
+        if not isinstance(shot, dict) or not isinstance(shot.get("path"), str):
+            return None
+        path = Path(shot["path"])
+        if ".." in path.parts or path.suffix != ".jpg":
+            return None
+        if path.parent == self.root / "live_capture_cache":
+            if not re.fullmatch(r"live_[0-9]+_[0-9]+[.]jpg", path.name):
+                return None
+        elif path.parent != self.root / "reflex_live_frames":
             return None
         try:
-            image = path.read_bytes()
-        except OSError:
+            expected = self.root.resolve(strict=True) / path.parent.name / path.name
+            resolved = path.resolve(strict=True)
+            if resolved != expected or not foreground_game_hwnd():
+                return None
+            image = resolved.read_bytes()
+        except (OSError, RuntimeError, ValueError):
             return None
         if not image.endswith(b"\xff\xd9"):
             return None
@@ -187,6 +222,29 @@ class Live(threading.Thread):
                     return True
         return False
 
+    def _loot_diagnostic(self, now, reason):
+        deadlines = self.__dict__.setdefault("_loot_log_after", {})
+        if now >= deadlines.get(reason, 0):
+            deadlines[reason] = now + 5
+            log_event("session", "loot_ocr", reason=reason)
+
+    def _classify_loot(self, hint, rows, now):
+        text = "".join(row["text"] for row in rows)
+        if _is_flask_drop(text):
+            reason = "flask"
+        elif _is_scroll_drop(text):
+            reason = "scroll"
+        elif not text.strip():
+            reason = "empty"
+        else:
+            kind = category(hint, text)
+            if kind:
+                self._loot_diagnostic(now, kind)
+                return kind
+            reason = "blue" if hint.startswith("파랑") else "unclassified"
+        self._loot_diagnostic(now, reason)
+        return None
+
     def filter_loot(self,frame,candidates,now):
         if self.stop.is_set() or not candidates:
             return {}
@@ -200,13 +258,14 @@ class Live(threading.Thread):
             if self.stop.is_set():
                 return {}
             if self._local_skipped_before(frame,x,y,w,h):
+                self._loot_diagnostic(now, "cached_skip")
                 continue
             inner=frame[y+2:y+h-2,x+2:x+w-2] if h>4 and w>4 else frame[y:y+h,x:x+w]
             hint=label_hint(inner)
             patch=frame[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
             rows=self.reader.recognize_bgr(patch,upscale=4)
             joined="".join(row["text"] for row in rows)
-            kind=None if _is_flask_drop(joined) else category(hint," ".join(row["text"] for row in rows))
+            kind=self._classify_loot(hint,rows,now)
             if kind:
                 kept[key]=(x,y,w,h)
                 self.loot_kinds[key]=kind
@@ -245,13 +304,13 @@ class Live(threading.Thread):
                 hint=label_hint(inner)
                 rows=self.reader.recognize_bgr(patch,upscale=4)
                 joined="".join(row["text"] for row in rows)
+                kind=self._classify_loot(hint,rows,time.monotonic())
                 if _is_flask_drop(joined):
                     if inner.size:
                         now_m=time.monotonic()
                         self.local_skipped.append((now_m+6.0,inner.copy()))
                         app.skipped.append((now_m+30.0,inner.copy()))
                     continue
-                kind=category(hint," ".join(row["text"] for row in rows))
             if kind and not self.stop.is_set() and app.ready():
                 app.pick(key,kind,time.monotonic())
                 return
@@ -569,6 +628,16 @@ class Live(threading.Thread):
         if self.stop.is_set():
             return
         message=self.messages.get_nowait() if not self.messages.empty() else None
+        agent=read(self.root/"reflex_bot_status.json")
+        moved=agent.get("uiAutoMoveAt")
+        if moved and moved!=getattr(self,"_seen_move",None):
+            self._seen_move=moved
+            self._pending_move=moved if (
+                not message and not self.order.stage and accidental_waypoint(
+                    app,agent,read(self.root/"continuous_stream_status.json"),moved,time.time())
+            ) else None
+        if app.manual or message or self.order.stage or app.storage:
+            self._pending_move=None
         if self.order.stage=="storage_pending":
             self.order.prompt(app,time.monotonic())
         elif self.order.stage in ("bought","equipped"):
@@ -647,9 +716,39 @@ class Live(threading.Thread):
                     self.events.put(("notice", f"패시브 ‘{choice}’ 로컬 배분 예약 · 안전 지점에서 확인 후 적용합니다."))
             else:
                 self.events.put(("notice","실행, 정지, 상태, 가방 정리, 골드 목표 숫자, 골드 목표 취소를 지원합니다."))
+        def eligible():
+            return (not self.order.stage and not message and self.messages.empty()
+                    and accidental_waypoint(app,read(self.root/"reflex_bot_status.json"),
+                        read(self.root/"continuous_stream_status.json"),moved,time.time()))
+        from .farm_travel import sync_portal
+        sync_portal(app, agent.get("currentZone"), time.monotonic())
+        if (agent.get("mode")=="UI_OPEN_SAFE_PAUSE" and not app.manual
+                and not self.stop.is_set() and not agent.get("detectedMonsters")
+                and not agent.get("bossPattern")):
+            now=time.monotonic()
+            deadline=getattr(app,"checkpoint_until",0)
+            if not deadline or now>=deadline+1:
+                app.checkpoint_until=now+1.2
+            if not app.ready():
+                return
+            shot,frame=app.capture()
+            if frame is None:
+                return
+            if moved and moved==getattr(self,"_pending_move",None):
+                self._pending_move=None
+                if eligible() and panel_mod.waypoint_map(frame):
+                    if app.close_accidental_waypoint(shot,frame,eligible):
+                        log_event("session","accidental_waypoint_closed")
+                    return
+            if panel_mod.checkpoint_map(frame):
+                if app.close_checkpoint(shot,frame):
+                    log_event("session","checkpoint_map_closed")
+                return
+        app.checkpoint_until=0
         if app.cards:
             status=read(self.root/"reflex_bot_status.json")
-            if status.get("detectedMonsters") or status.get("bossPattern") or status.get("mode")!="MOVE":
+            from .loot_return import pickup_allowed
+            if not pickup_allowed(status):
                 app.reset()
                 return
             if time.monotonic()>=app.until:
@@ -665,6 +764,14 @@ class Live(threading.Thread):
             self.local_storage(app)
             return
         app.gold_check=bool(self.gold_target)
+        if not self.gold_target and not self.order.stage and not app.storage and not app.inventory_opened:
+            from .farm_travel import death_travel_due, local_reset
+            info=read(self.root/"continuous_stream_status.json")
+            if death_travel_due(info,app):
+                if travel_blocked(app, read(self.root/"reflex_bot_status.json")):
+                    return
+                if local_reset(app,info,time.monotonic()):
+                    return
         if self.gold_target and not app.storage and not app.inventory_opened:
             now=time.monotonic()
             if app.verified_gold is None and now>=self.gold_next:
@@ -674,6 +781,8 @@ class Live(threading.Thread):
             if (app.cleanup_checked and info.get("instanceResetNeeded") and info.get("goldFarming")
                     and info.get("farmDestination") and info.get("fallbackZone")==info.get("farmDestination")):
                 from .farm_travel import local_reset
+                if travel_blocked(app, read(self.root/"reflex_bot_status.json")):
+                    return
                 if local_reset(app,info,now):
                     return
         parts=app.inspect(image)

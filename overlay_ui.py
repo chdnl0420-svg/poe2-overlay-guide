@@ -1433,7 +1433,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         layout.addLayout(top_row)
 
         self.in_app_passive_tree = InAppPassiveTreeWidget(
-            on_allocated_changed=self._on_in_app_passive_allocated_changed
+            on_allocated_changed=self._on_in_app_passive_allocated_changed,
+            store=self.store,
         )
         saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
         self.in_app_passive_tree.set_build_state(level=self.current_level, allocated_ids=saved_alloc)
@@ -3650,6 +3651,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     stage = st
                     break
         if stage is None:
+            self.manual_stage_override = None
             stage = self.store.match_passive_stage(self.current_level)
             for i in range(self.cmb_stage.count()):
                 if self.cmb_stage.itemData(i) == stage.get("id"):
@@ -3660,14 +3662,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         if hasattr(self, "in_app_passive_tree"):
             saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
-            effective_level = self.current_level
-            if self.manual_stage_override and isinstance(stage, dict):
-                try:
-                    effective_level = max(1, int(stage.get("min_level") or self.current_level))
-                except Exception:
-                    effective_level = self.current_level
             self.in_app_passive_tree.set_build_state(
-                level=effective_level,
+                level=self.current_level,
+                preview_stage_id=self.manual_stage_override,
                 allocated_ids=saved_alloc,
                 stage_summary=str(stage.get("title", "")),
             )

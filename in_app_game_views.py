@@ -30,6 +30,7 @@ from gem_cutting_overlay import (
     get_recommended_spirit_gems,
     get_skill_links_guide,
 )
+from data_loader import GuideDataStore
 from passive_canvas import compute_unallocated_node_order
 from poe2_full_tree import (
     FRAME_KEYS_BY_KIND,
@@ -154,16 +155,6 @@ def resolve_item_icon_pixmap(item_name: str = "", slot_key: str = "") -> Optiona
     _ITEM_PM_CACHE[cache_key] = pm
     return pm
 
-
-# 단계 순서 (레벨별 추천 패시브 목표 자동 필터용)
-_STAGE_LEVEL_CUTOFFS: List[Tuple[str, int]] = [
-    ("stage1_act1_2_lightning", 1),
-    ("stage2_act3_iceshot_swap", 14),
-    ("stage3_act4_6_freeze_crit", 36),
-    ("stage4_early_mapping_noncrit", 56),
-    ("stage5_endgame_crit_hybrid_swap", 72),
-    ("stage6_highend_onebutton", 85),
-]
 
 # Lv.1~13 초반 번개 화살 전용 노드 7개 + 아래쪽 번개 클러스터 막다른 이동 길목 6개
 # (Lv.14+ 얼음 화살 전환 시 추천 제외, 이미 찍었으면 리스펙 반환 대상)
@@ -480,6 +471,8 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
         self.origin_id: str = "50459"
 
         self.allocated_ids: Set[str] = set()
+        self.forecast_ids: Set[str] = set()
+        self.forecast_remove_ids: Set[str] = set()
         self.target_ids: Set[str] = set()
         self.remove_ids: Set[str] = set()
         self.unallocated_order: Dict[str, int] = {}
@@ -734,6 +727,8 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
 
         # 4) 연결선 (같은 궤도 = QPainterPath.arcTo 곡선 아크, 나머지 = 직선)
         alloc_or_origin = self.allocated_ids | {self.origin_id}
+        planned = alloc_or_origin | self.forecast_ids
+        pen_prior = QtGui.QPen(QtGui.QColor("#79B69B"), max(1.8, 12.0 * z))
         pen_unalloc = QtGui.QPen(QtGui.QColor("#3D3428"), max(1.0, 8.0 * z))
         pen_path = QtGui.QPen(QtGui.QColor(56, 189, 248, 165), max(1.8, 12.0 * z))
         pen_alloc_glow = QtGui.QPen(QtGui.QColor(245, 210, 122, 85), max(4.2, 24.0 * z), QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap)
@@ -753,6 +748,7 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                 continue
 
             is_alloc_edge = u in alloc_or_origin and v in alloc_or_origin
+            route_pen = pen_prior if u in planned and v in planned else pen_path
             is_path_edge = (not is_alloc_edge) and (
                 (u in self.target_ids or u in alloc_or_origin) and (v in self.target_ids or v in alloc_or_origin)
             )
@@ -771,7 +767,7 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                     painter.setPen(pen_alloc)
                     painter.drawPath(path)
                 elif is_path_edge:
-                    painter.setPen(pen_path)
+                    painter.setPen(route_pen)
                     painter.drawPath(path)
                 else:
                     painter.setPen(pen_unalloc)
@@ -787,7 +783,7 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                     painter.setPen(pen_alloc)
                     painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
                 elif is_path_edge:
-                    painter.setPen(pen_path)
+                    painter.setPen(route_pen)
                     painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
                 else:
                     painter.setPen(pen_unalloc)
@@ -809,7 +805,7 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
             kind = str(nd.get("kind", "normal")).lower()
             r_scr = max(2.2, self._node_world_radius(kind) * z)
             is_alloc = nid in self.allocated_ids
-            is_remove = nid in self.remove_ids
+            is_remove = nid in self.remove_ids or nid in self.forecast_remove_ids
             order_num = self.unallocated_order.get(nid)
             is_search = nid in self.search_match_ids
 
@@ -851,8 +847,9 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(QtGui.QColor("#F87171"), 2.6))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 1.28, r_scr * 1.28)
-            elif order_num is not None:
-                painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 2.4))
+            elif order_num is not None or nid in self.forecast_ids:
+                color = "#79B69B" if nid in self.forecast_ids else "#38BDF8"
+                painter.setPen(QtGui.QPen(QtGui.QColor(color), 2.4))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QtCore.QPointF(sx, sy), r_scr * 1.28, r_scr * 1.28)
 
@@ -921,6 +918,10 @@ class _PassiveTreeCanvas(QtWidgets.QWidget):
                 status_txt = "✅ 찍음 (클릭 시 해제)"
             elif self._hovered_id in self.remove_ids:
                 status_txt = "✕ 리스펙 제거 대상"
+            elif self._hovered_id in self.forecast_remove_ids:
+                status_txt = "이전 구간 계획에서 제외·교체"
+            elif self._hovered_id in self.forecast_ids:
+                status_txt = "이전 구간 계획 (클릭 시 찍음 표시)"
             elif self._hovered_id in self.unallocated_order:
                 status_txt = f"추천 순서 #{self.unallocated_order[self._hovered_id]} (클릭 시 찍음 표시)"
             else:
@@ -1066,8 +1067,10 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self,
         on_allocated_changed: Optional[Callable[[Set[str]], None]] = None,
         parent: Optional[QtWidgets.QWidget] = None,
+        store: Optional[GuideDataStore] = None,
     ) -> None:
         super().__init__(parent)
+        self._store = store or GuideDataStore()
         self.setMinimumHeight(460)
         self._on_allocated_changed = on_allocated_changed
         self._level: int = 1
@@ -1174,7 +1177,10 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         )
         legend.setStyleSheet("color: #94A3B8; font-size: 11px;")
         lay.addWidget(legend)
+        self._legend = legend
+        self._default_legend = legend.text()
 
+        self._imported_targets: Optional[Set[str]] = None
         self._load_default_layout()
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
@@ -1215,9 +1221,15 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self.set_build_state(level=1, allocated_ids=set())
 
     def _recompute_order(self) -> None:
+        prior = self.canvas.forecast_ids - self.canvas.allocated_ids
+        self._legend.setText(
+            f"🟡 실제 찍음   <span style='color:#79B69B'>◎ 이전 구간 계획 {len(prior)}개</span>"
+            "   🔵 번호=이번 구간 추천   🔴 ✕=제거·교체   |   좌클릭=찍음/해제 · 드래그=이동 · 휠=확대/축소"
+            if self.canvas.forecast_ids or self.canvas.forecast_remove_ids else self._default_legend
+        )
         self.canvas.unallocated_order = compute_unallocated_node_order(
             target_ids=self.canvas.target_ids,
-            allocated_ids=self.canvas.allocated_ids,
+            allocated_ids=self.canvas.allocated_ids | prior,
             nodes_dict=self.canvas.nodes_dict,
             edges=self.canvas.edges,
             remove_ids=self.canvas.remove_ids,
@@ -1238,10 +1250,15 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         stage_summary: str = "",
         target_ids: Optional[Iterable[str]] = None,
         remove_ids: Optional[Iterable[str]] = None,
+        preview_stage_id: Optional[str] = None,
     ) -> None:
         self._level = max(1, int(level or 1))
-        if stage_summary:
-            self._stage_summary = stage_summary
+        stages = self._store.get_passive_stages()
+        preview = next((s for s in stages if s.get("id") == preview_stage_id), None)
+        selected = preview or self._store.match_passive_stage(self._level)
+        rank = stages.index(selected) + 1 if selected in stages else 1
+        title = stage_summary or selected.get("title", "")
+        self._stage_summary = f"미리보기 · {title}" if preview else title
         if allocated_ids is not None:
             self.canvas.allocated_ids = {str(x) for x in allocated_ids if str(x) in self.canvas.nodes_dict}
         if remove_ids is not None:
@@ -1249,12 +1266,8 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         else:
             base_remove = set()
 
-        if target_ids is not None:
-            tset = {str(x) for x in target_ids if str(x) in self.canvas.nodes_dict}
-        else:
-            allowed_stages = {sid for sid, min_lv in _STAGE_LEVEL_CUTOFFS if self._level >= min_lv}
-            if not allowed_stages:
-                allowed_stages = {"stage1_act1_2_lightning"}
+        def stage_route(rank: int) -> Set[str]:
+            allowed_stages = {s["id"] for s in stages[:rank]}
             tset = {
                 nid
                 for nid, nd in self.canvas.nodes_dict.items()
@@ -1263,24 +1276,34 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             if len(tset) <= 1:
                 tset = set(self.canvas.ranger_build_ids) | {self.canvas.origin_id}
 
-        # Lv.14+ 얼음 화살 기본 빌드 구간: 초반 번개 전용 노드 + 막다른 번개 이동 길목 추천 제외 + 과부우박 얼음 화살 핵심 3종 앞당김
-        if target_ids is None:
-            if self._level >= 14:
+            # 2단계부터 얼음 화살로 전환하고 3단계부터 심층 동결 경로를 연다.
+            if rank >= 2:
                 tset -= _EARLY_LIGHTNING_ONLY_IDS
-                base_remove |= (self.canvas.allocated_ids & _EARLY_LIGHTNING_ONLY_IDS)
                 tset |= {nid for nid in _WIDOWHAIL_ICESHOT_BOOST_IDS if nid in self.canvas.nodes_dict}
                 tset -= _POISON_UNRELATED_IDS
-                if self._level < 41:
+                if rank < 3:
                     tset -= _DEEP_FREEZE_DEFERRED_IDS
 
-            tset = _prune_dead_end_travel_nodes(
+            return _prune_dead_end_travel_nodes(
                 tset,
                 self.canvas.nodes_dict,
                 self.canvas.edges,
                 self.canvas.origin_id,
-                prune_lightning=(self._level >= 14),
+                prune_lightning=(rank >= 2),
             )
 
+        if target_ids is None:
+            target_ids = self._imported_targets
+        if target_ids is not None:
+            tset = {str(x) for x in target_ids if str(x) in self.canvas.nodes_dict}
+        else:
+            tset = stage_route(rank)
+            if rank >= 2:
+                base_remove |= self.canvas.allocated_ids & _EARLY_LIGHTNING_ONLY_IDS
+
+        previous = stage_route(rank - 1) - {self.canvas.origin_id} if target_ids is None and preview and rank > 1 else set()
+        self.canvas.forecast_ids = (previous & tset) - base_remove
+        self.canvas.forecast_remove_ids = previous - tset
         self.canvas.target_ids = tset
         self.canvas.remove_ids = base_remove
         self._refresh_ascendancy_highlight()
@@ -1317,6 +1340,8 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
 
     def reset_allocated(self) -> None:
         self.canvas.allocated_ids.clear()
+        self.canvas.forecast_ids.clear()
+        self.canvas.forecast_remove_ids.clear()
         self._recompute_order()
         if self._on_allocated_changed is not None:
             self._on_allocated_changed(set())
@@ -1356,15 +1381,10 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             new_targets.add(self.canvas.origin_id)
         if new_targets:
             self.canvas.ranger_build_ids = set(new_targets)
-        has_stage_tags = any(
-            bool(str(n.get("stage_id", "") or "").strip())
-            for n in layout_data.get("nodes", [])
-            if isinstance(n, dict)
-        )
-        self.set_build_state(
-            level=self._level if level is None else int(level),
-            target_ids=None if has_stage_tags else (new_targets if new_targets else None),
-        )
+        # 가져온 경로에도 stage_id가 있을 수 있어 기본 프리셋에만 단계별 가지치기를 적용한다.
+        is_default = str(layout_data.get("source", "")).startswith("PathOfBuildingCommunity/PathOfBuilding-PoE2 ")
+        self._imported_targets = None if is_default else new_targets
+        self.set_build_state(level=self._level if level is None else int(level))
         self.fit_to_tree()
 
     def search_nodes(self, query: str) -> None:

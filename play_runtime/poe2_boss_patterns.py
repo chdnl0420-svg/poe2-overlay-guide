@@ -23,6 +23,55 @@ class AttackPattern:
         return self.forecast if self.forecast is not None else self.outline
 
 
+def roll_axis(danger, player):
+    kind = getattr(danger, "learned_kind", danger.kind)
+    straight = kind in ("line", "projectile", "charge") or (
+        kind in ("slam", "windup") and getattr(danger, "escape_mode", None) == "lateral")
+    velocity = getattr(danger, "velocity", None)
+    if straight and velocity is not None and math.hypot(*velocity) > 1e-6:
+        return "lateral", math.atan2(velocity[1], velocity[0]), "velocity"
+    mode = "lateral" if straight else "away"
+    for source, origin in (("origin" if straight else "center", danger.center),
+                           ("boss", getattr(danger, "boss_position", None))):
+        if origin is not None and math.dist(player, origin) >= 1:
+            return mode, math.atan2(player[1]-origin[1], player[0]-origin[0]), source
+    last = getattr(danger, "last_away", None)
+    if not straight and last is not None:
+        return mode, last, "last_away"
+    return mode, None, "unknown" if straight else "outward"
+
+
+def attack_segment(danger):
+    if danger is None or danger.center is None:
+        return None
+    x, y = danger.center
+    # Windups show the enemy-to-player path regardless of the learned escape mode.
+    if danger.kind == "windup":
+        if math.hypot(480 - x, 271 - y) < 1:
+            return None
+        angle = math.atan2(271 - y, 480 - x)
+        source = "origin"
+    else:
+        mode, angle, source = roll_axis(danger, (480, 271))
+        if mode != "lateral" or angle is None:
+            return None
+        if danger.kind in ("charge", "projectile") and source != "velocity":
+            return None
+        if source == "boss":
+            x, y = danger.boss_position
+    if source == "velocity":
+        vx, vy = danger.velocity
+        end = (x + vx * 0.4, y + vy * 0.4)
+    else:
+        end = (480 + 64 * math.cos(angle), 271 + 64 * math.sin(angle))
+    if not all(map(math.isfinite, (x, y, *end))):
+        return None
+    visible, start, stop = cv2.clipLine(
+        (0, 0, 960, 576), (round(x), round(y)), tuple(map(round, end))
+    )
+    return (start, stop) if visible and start != stop else None
+
+
 def detect_attack_cues(hsv, ignore=None):
     h, w = hsv.shape[:2]
     size = (w//2, h//2)
@@ -55,6 +104,9 @@ def detect_attack_cues(hsv, ignore=None):
         cv2.subtract(gas,cv2.resize(ignore,size,interpolation=cv2.INTER_NEAREST),gas)
     cues = []
     if cv2.countNonZero(gas) >= sw*sh*.004:
+        if dim:
+            # Preserve dense clouds but separate foliage before closing gaps.
+            gas = cv2.morphologyEx(gas, cv2.MORPH_OPEN, np.ones((4,4),np.uint8))
         diameter=9 if dim else 5
         mask = cv2.morphologyEx(gas,cv2.MORPH_CLOSE,np.ones((diameter,diameter),np.uint8))
         for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:

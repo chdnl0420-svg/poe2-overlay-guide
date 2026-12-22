@@ -236,6 +236,15 @@ class BossMotion:
         self.point=point
         if self.streak<2:
             return None
+        if self.streak >= 3 and self.name == "local_boss" and not any(
+                math.dist((b["aimX"],b["aimY"]),point) < 40 for b in analysis.boxes):
+            patch=gray[y-32:y+32,x-32:x+32]
+            if patch.shape == self.template.shape and cv2.absdiff(patch,self.template).mean() < 4:
+                self.template=None
+                self.streak=0
+                self.frames.clear()
+                log_event("audit","boss_static_rejected",point=point)
+                return None
         if self.streak==2:
             log_event("audit","boss_tracked",zone=zone,name=self.name,point=point)
         # A matched torso supplies a target even when the overhead bar is hidden.

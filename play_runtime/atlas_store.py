@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -87,6 +88,58 @@ class AtlasStore:
 
         return height, width, l, t, r, b
 
+    def _visited(self, atlas, point):
+        if not self._point(point, *atlas.trail.shape[::-1]) or atlas.frames < 3:
+            return False
+        x, y = point
+        l, t, r, b = atlas.bounds
+        return (type(x) is int and type(y) is int and
+                l+3 <= x < r-3 and t+3 <= y < b-3 and
+                bool(np.all(atlas.trail[y-3:y+4, x-3:x+4] == 255)))
+
+    def _audit_rows(self):
+        # The logger retains three rotations. A malformed newer record makes
+        # the resolution history ambiguous, so let the caller reject it.
+        for suffix in ("", ".1", ".2", ".3"):
+            path = self.root.parent / ("audit.jsonl" + suffix)
+            if not path.exists():
+                break
+            for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+                if "boss" in line or "atlas_" in line:
+                    yield json.loads(line)
+
+    def audit_boss(self, zone, key, atlas, saved):
+        from .tab_atlas import log_event
+
+        def reject(reason):
+            log_event("audit", "boss_recovery_skipped", zone=zone, instance=key, reason=reason)
+
+        try:
+            for row in self._audit_rows():
+                event = row["event"]
+                if event == "atlas_loaded" and (row.get("zone"), row.get("key")) != (zone, key):
+                    return reject("atlas_changed")
+                if event in ("boss_return_result", "boss_return_discarded", "boss_killed",
+                             "atlas_expanded", "atlas_reset", "atlas_page_changed"):
+                    return reject(event)
+                if event == "shot_result" and row.get("bossFocus") and (
+                        row.get("killLikely") or row.get("stage") == "kill_confirmed"):
+                    return reject("kill")
+                if event != "boss_return_saved":
+                    continue
+                if (row.get("zone"), row.get("instance")) != (zone, key):
+                    return reject("instance_changed")
+                stamp = datetime.fromisoformat(row["time"])
+                seen = stamp.timestamp()
+                if not stamp.tzinfo or not 0 <= time.time()-seen <= 3600:
+                    return reject("expired")
+                if not seen - 6 <= saved <= time.time() or not self._visited(atlas, row["point"]):
+                    return reject("unverified_map")
+                log_event("audit", "boss_recovery_pending", zone=zone, instance=key, point=row["point"])
+                return zone, key, seen, tuple(row["point"])
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            return reject("invalid_audit")
+
     def save(self, zone, key, atlas):
         temporary = None
         try:
@@ -99,7 +152,10 @@ class AtlasStore:
                 "shape": list(atlas.walls.shape),
                 "position": list(atlas.position),
                 "frames": atlas.frames,
-                "goal": list(atlas.goal) if atlas.goal is not None else None,
+                "goal": list(atlas.goal) if atlas.goal is not None and not atlas.retrying else None,
+                "boss": (atlas.encounter[2:] if atlas.encounter and
+                         atlas.encounter[:2] == (zone, key) and not atlas.boss_search_until else None),
+                "bossOutcome": "arrived" if atlas.boss_search_until else atlas.boss_outcome,
                 "confirmed_stage_id": atlas.confirmed_stage_id,
                 "branches": list(atlas.branches.stack),
             }
@@ -200,9 +256,19 @@ class AtlasStore:
             atlas.bounds = (l, t, r, b)
             atlas.position = tuple(meta["position"])
             atlas.frames = meta["frames"]
+            if "boss" not in meta:
+                atlas.encounter = self.audit_boss(zone, key, atlas, path.stat().st_mtime)
+            else:
+                atlas.boss_outcome = meta.get("bossOutcome")
+                boss = meta["boss"]
+                if (isinstance(boss, list) and len(boss) == 2 and
+                        type(boss[0]) in (int, float) and 0 <= time.time()-boss[0] <= 3600
+                        and self._visited(atlas, boss[1]) and not atlas.boss_outcome):
+                    atlas.encounter = zone, key, boss[0], tuple(boss[1])
             atlas.confirmed_stage_id = meta["confirmed_stage_id"]
 
-            if meta["goal"] is not None:
+            if meta["goal"] is not None and not (
+                    atlas.encounter and tuple(meta["goal"]) == atlas.encounter[3]):
                 atlas.set_destination(tuple(meta["goal"]), time.time(), "restored")
 
             if len(meta["branches"])>300 or not all(self._point(pt,width,height) for pt in meta["branches"]):

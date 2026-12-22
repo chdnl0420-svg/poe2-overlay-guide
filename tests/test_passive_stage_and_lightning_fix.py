@@ -13,6 +13,63 @@ from PySide6 import QtWidgets
 from in_app_game_views import InAppPassiveTreeWidget
 
 
+def test_stage_combo_previews_and_syncs_at_actual_level_40():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from data_loader import GuideDataStore
+    from overlay_ui import Poe2OverlayWindow
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    store = GuideDataStore()
+    stages = store.get_passive_stages()
+    tree = InAppPassiveTreeWidget(store=store)
+    panel = SimpleNamespace(
+        store=store, current_level=40, cmb_stage=QtWidgets.QComboBox(),
+        in_app_passive_tree=tree, passive_layout=QtWidgets.QVBoxLayout(),
+        passive_canvas=Mock(), user_state={"allocated_passive_ids": ["42065"]},
+    )
+    panel._refresh_passive_panel = lambda: Poe2OverlayWindow._refresh_passive_panel(panel)
+    routes = {}
+    for index, stage in enumerate(stages):
+        panel.cmb_stage.addItem(stage["title"], stage["id"])
+        panel.cmb_stage.setCurrentIndex(index)
+        Poe2OverlayWindow._on_stage_combo_changed(panel, index)
+        assert tree._level == 40
+        assert "Lv.40" in tree.lbl_summary.text()
+        assert "미리보기" in tree.lbl_summary.text()
+        assert stage["title"] in tree.lbl_summary.text()
+        assert tree.canvas.allocated_ids == {"42065"}
+        assert tree.canvas.remove_ids == ({"42065"} if index else set())
+        routes[stage["id"]] = frozenset(tree.canvas.target_ids)
+        if index in (2, 3):
+            previous = routes[stages[index - 1]["id"]]
+            current = routes[stage["id"]]
+            assert tree.canvas.forecast_ids == (previous & current) - {tree.canvas.origin_id, "42065"}
+            assert tree.canvas.forecast_remove_ids == previous - current - {tree.canvas.origin_id}
+            assert current - previous
+            assert current - previous <= set(tree.unallocated_order)
+            assert tree.canvas.forecast_ids.isdisjoint(tree.unallocated_order)
+            if index == 2:
+                stage3_count = len(tree.canvas.forecast_ids)
+                assert stage3_count > 0
+            else:
+                assert len(tree.canvas.forecast_ids) > stage3_count
+        assert any(tree.canvas.nodes_dict[n].get("stage_id") == stage["id"]
+                   for n in tree.canvas.target_ids if n in tree.canvas.nodes_dict)
+    assert len(set(routes.values())) == len(stages) == 6
+    Poe2OverlayWindow._sync_stage_to_level(panel)
+    current = store.match_passive_stage(40)["id"]
+    assert panel.cmb_stage.currentData() == current
+    assert "미리보기" not in tree.lbl_summary.text()
+    assert not tree.canvas.forecast_ids and not tree.canvas.forecast_remove_ids
+    assert tree.unallocated_order
+    assert tree.canvas.target_ids == routes[current]
+    assert tree.canvas.remove_ids == tree.canvas.allocated_ids == {"42065"}
+    tree.set_build_state(level=40, preview_stage_id=stages[3]["id"])
+    tree.reset_allocated()
+    assert not tree.canvas.forecast_ids and not tree.canvas.forecast_remove_ids
+
+
 def test_passive_tree_changes_across_stages_and_excludes_surging_currents():
     _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = InAppPassiveTreeWidget()

@@ -1,0 +1,232 @@
+"""One blocking WGC session at a time, with a single replaceable frame."""
+import ctypes
+from ctypes import wintypes
+from collections import deque
+import threading
+import time
+
+import cv2
+
+# Scanner shutdown has a bounded join. A replacement must not start another
+# controller while the previous blocking start() is still unwinding.
+_controller = threading.Lock()
+
+
+def _capture(hwnd):
+    from windows_capture import WindowsCapture
+    return WindowsCapture(window_hwnd=hwnd, cursor_capture=False,
+                          draw_border=False, minimum_update_interval=16)
+
+
+def _wake(thread):
+    # WM_QUIT wakes a blocked capture loop even when a minimized target is silent.
+    ctypes.windll.user32.PostThreadMessageW(thread.native_id, 0x0012, 0, 0)
+
+
+def _rect(hwnd):
+    user = ctypes.windll.user32
+    handle = wintypes.HWND(hwnd)
+    user.GetAncestor.restype = wintypes.HWND
+    user.GetForegroundWindow.restype = wintypes.HWND
+    rect = wintypes.RECT()
+    if (user.GetForegroundWindow() != hwnd or user.GetAncestor(handle, 2) != hwnd
+            or user.IsIconic(handle) or not user.IsWindowVisible(handle)
+            or not user.GetWindowRect(handle, ctypes.byref(rect))):
+        return None
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def _bounds(hwnd):
+    rect = wintypes.RECT()
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)):
+        raise ValueError("No extended frame bounds")
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def _cursor():
+    point = wintypes.POINT()
+    if not ctypes.windll.user32.GetPhysicalCursorPos(ctypes.byref(point)):
+        raise OSError("Cursor unavailable")
+    return point.x, point.y
+
+
+def _pixels(hwnd, rect, buffer):
+    x, y, width, height = rect
+    if width <= 0 or height <= 0:
+        raise ValueError("Empty window")
+    if buffer.shape[:2] != (height, width):
+        left, top, w, h = _bounds(hwnd)
+        dx, dy = left - x, top - y
+        padding = dy, height - h - dy, dx, width - w - dx
+        if min(padding) < 0 or buffer.shape[:2] != (h, w):
+            raise ValueError("Unverified capture geometry")
+        buffer = cv2.copyMakeBorder(buffer, *padding, cv2.BORDER_CONSTANT)
+    size = 960, max(1, round(height * 960 / width))
+    return cv2.cvtColor(cv2.resize(buffer, size, interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGRA2BGR)
+
+
+class GameFrames:
+    def __init__(self, foreground, next_id):
+        self.foreground = foreground
+        self.next_id = next_id
+        self._changed = threading.Condition()
+        self._stop = threading.Event()
+        self._thread = self._latest = self._session = self._target = None
+        self._times = deque()
+        self._count = 0
+        self._interval = self._cost = 0.
+        self._error = None
+        self._fatal = None
+
+    def start(self):
+        with self._changed:
+            if self._thread is None and not self._stop.is_set():
+                self._thread = threading.Thread(target=self._run, daemon=True,
+                                                name="GameFrames")
+                self._thread.start()
+        return self
+
+    def _active(self, hwnd):
+        if hwnd and not self._stop.is_set() and self.foreground() == hwnd:
+            return _rect(hwnd)
+
+    def _clear(self, error=None):
+        with self._changed:
+            self._latest = None
+            self._error = error
+            self._changed.notify_all()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                hwnd = self.foreground()
+                if self._active(hwnd) and _controller.acquire(timeout=.1):
+                    try:
+                        if self._active(hwnd):
+                            self._stream(hwnd)
+                    finally:
+                        _controller.release()
+            except Exception as exc:
+                message = str(exc)
+                if ("InnerNativeWindowsCapture::start" in message
+                        or "Failed to create dispatcher queue controller" in message):
+                    # Never retry a failed dispatcher on the same owner thread.
+                    with self._changed:
+                        self._fatal = message
+                        self._clear(message)
+                    return
+                self._clear(message)
+            self._stop.wait(.05)
+
+    def _stream(self, hwnd):
+        capture = _capture(hwnd)
+        last = None
+        session = object()
+
+        @capture.event
+        def on_frame_arrived(frame, control):
+            nonlocal last
+            try:
+                start, wall = time.monotonic(), time.time()
+                rect = self._active(hwnd)
+                if not rect or self._session is not session:
+                    control.stop()
+                    self._clear()
+                    return
+                if last is not None and frame.timespan <= last:
+                    return
+                last = frame.timespan
+                cx, cy = _cursor()
+                image = _pixels(hwnd, rect, frame.frame_buffer)
+                if self._active(hwnd) != rect:
+                    control.stop()
+                    self._clear()
+                    return
+                done = time.monotonic()
+                with self._changed:
+                    if self._session is not session or self._stop.is_set():
+                        control.stop()
+                        return
+                    ident = int(self.next_id())
+                    self._interval = (done - self._times[-1]) * 1000 if self._times else 0.
+                    self._cost = (done - start) * 1000
+                    self._times.append(done)
+                    self._count += 1
+                    self._error = None
+                    x, y, w, h = rect
+                    shot = dict(self.metrics(), ok=True, gameHwnd=hwnd, frameId=ident,
+                                scanTime=done, captureStart=start, capturedAt=wall,
+                                cropX=x, cropY=y, cropWidth=w, cropHeight=h,
+                                imageWidth=image.shape[1], imageHeight=image.shape[0],
+                                cropFallback=False, cursorX=cx, cursorY=cy)
+                    self._latest = shot, image, rect
+                    self._changed.notify_all()
+            except Exception as exc:
+                self._clear(str(exc))
+                control.stop()
+
+        @capture.event
+        def on_closed():
+            with self._changed:
+                if self._session is session:
+                    self._session = None
+                    self._target = None
+                    self._clear(self._error)
+
+        with self._changed:
+            if self._stop.is_set():
+                return
+            self._session = session
+            self._target = hwnd
+            self._times.clear()
+        try:
+            capture.start()
+        finally:
+            on_closed()
+
+    def metrics(self):
+        with self._changed:
+            times = self._times
+            cutoff = time.monotonic() - 1
+            while times and times[0] < cutoff:
+                times.popleft()
+            span = times[-1] - times[0] if times else 0
+            return dict(captureCount=self._count, captureMs=self._cost,
+                        captureIntervalMs=self._interval,
+                        captureFps=(len(times) - 1) / span if span else 0.)
+
+    def read(self, timeout=.3, after=None):
+        """Return the latest fresh sample. Pass a monotonic barrier for a new capture."""
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while not self._stop.is_set() and not self._fatal:
+                if self._target and not self._active(self._target):
+                    self._latest = None
+                    _wake(self._thread)
+                    break
+                if self._latest:
+                    shot, image, rect = self._latest
+                    if self._active(shot["gameHwnd"]) != rect:
+                        self._latest = None
+                        break
+                    start = shot["captureStart"]
+                    if time.monotonic() - start <= .16 and (after is None or start > after):
+                        return shot.copy(), image
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._changed.wait(remaining)
+            return dict(self.metrics(), ok=False, nativeFatal=bool(self._fatal),
+                        error=self._fatal or self._error or "NO_FRESH_FRAME"), None
+
+    def close(self):
+        with self._changed:
+            self._stop.set()
+            self._clear()
+            thread = self._thread
+            if self._session:
+                _wake(thread)
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=1)

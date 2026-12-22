@@ -78,6 +78,15 @@ def recap_close(frame):
     from .poe2_quest_goal_matcher import normalize_ko_text
     if frame is None or bot.estimate_hp_mp_ratio_bgr(frame)[0]>.02:
         return None
+    if (frame.shape[:2]==(576,960) and revive_point(frame,recap=True)
+            and close_point(frame,643,206,recap=True)):
+        gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        panel = gray[231:401,310:646]
+        heading = gray[199:213,454:504]
+        damage = gray[254:399,314:470]
+        if ((panel < 60).mean() > .84 and 50 <= (heading > 90).sum() <= 145
+                and 450 <= (damage > 75).sum() <= 3200):
+            return 643,206
     lines=passive_text(frame[20:134,40:921])
     titles=[r for r in lines if normalize_ko_text(r["text"]) in
             ("사망통계","사망정보","사망원인","사망요약","죽음통계","죽음요약","사망분석","deathrecap")]
@@ -124,6 +133,17 @@ class DeathRecap:
             self.started=now
         if self.clicked is None:
             if now-self.started>=.65 and revive_point(frame,recap=True) and not revive_point(frame):
+                opened=recap_close(frame)
+                if opened:
+                    self.before=frame.copy()
+                    self.clicked=now-.65
+                    photo=detail() if detail else None
+                    self.root.mkdir(parents=True,exist_ok=True)
+                    path=self.root/f"death_stats_{int(self.clicked*1000)}.png"
+                    if cv2.imwrite(str(path),photo if photo is not None else frame):
+                        self.saved=path
+                        log_event("session","death_stats_saved",image=str(path),recovered=True)
+                    return False
                 for path in sorted((self.root.parent/"screenshots").glob("screen_*.jpg"),reverse=True)[:12]:
                     before=cv2.imread(str(path))
                     if before is None:

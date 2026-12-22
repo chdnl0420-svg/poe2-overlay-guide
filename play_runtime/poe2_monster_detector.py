@@ -1309,6 +1309,163 @@ def _is_bar_blocked_by_hud(bar_nx: float, bar_ny: float, bw: int, bh: int, w: in
     return False
 
 
+def low_bar_mask(short, rg, green, w):
+    track = ((rg >= 4) & (rg <= 28) &
+             (green >= 10) & (green <= 44)).astype(np.float32)
+
+    score = cv2.boxFilter(
+        track,
+        cv2.CV_32F,
+        (max(5, round(w * .0315) - 4), 1),
+        anchor=(0, 0),
+        normalize=True,
+        borderType=cv2.BORDER_CONSTANT,
+    )
+
+    valid = score >= .84
+    mask = np.zeros_like(short, dtype=np.uint8)
+    mask[:, :-1] = valid[:, 1:]
+    mask[:, :-2] |= valid[:, 2:]
+    mask *= 255
+
+    return short & mask
+
+
+def layered_shield_mask(blue, green, r, w):
+    h, width = green.shape
+    mask = np.zeros((h, width), dtype=np.uint8)
+    if h < 6 or width == 0:
+        return mask
+
+    g = green
+    rg = cv2.subtract(r, green)
+    bright = cv2.inRange(g,108,255) & cv2.inRange(rg,12,68) & cv2.inRange(cv2.absdiff(blue,g),0,26)
+    pink = cv2.inRange(g,68,145) & cv2.inRange(rg,16,80)
+    dark = cv2.inRange(g, 0, 55)
+
+    candidates = np.zeros_like(mask)
+    candidates[2:-3] = (
+        bright[2:-3]
+        & pink[3:-2]
+        & pink[4:-1]
+        & dark[:-5]
+        & dark[5:]
+    )
+
+    min_width = max(1, int(np.ceil(0.024 * w)))
+    max_width = int(np.floor(0.034 * w))
+    if max_width < min_width or width < min_width:
+        return mask
+
+    closed = cv2.morphologyEx(
+        candidates,
+        cv2.MORPH_CLOSE,
+        np.ones((1, 5), dtype=np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+    )
+    opened = cv2.morphologyEx(
+        closed,
+        cv2.MORPH_OPEN,
+        np.ones((1, min_width | 1), dtype=np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+    )
+
+    for contour in cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,bw,bh = cv2.boundingRect(contour)
+        if bh != 1 or not min_width <= bw <= max_width:
+            continue
+        peak = g[y,x:x+bw]
+        if (peak.std() < 18 and np.median(peak) >= np.median(g[y+1,x:x+bw]) + 15
+                and rg[y+2,x:x+bw].mean() >= 20):
+            mask[y:y+3,x:x+bw] = 255
+    return mask
+
+
+def full_shield_mask(blue, green, r, w):
+    h, width = blue.shape
+    mask = np.zeros_like(blue, dtype=np.uint8)
+    min_w = max(3, int(np.ceil(w * 0.023)))
+    max_w = int(w * 0.034)
+    if max_w < min_w or h < 4:
+        return mask
+
+    cyan = cv2.inRange(blue, 87, 255)
+    cyan &= cv2.inRange(green, 82, 255)
+    cyan &= cv2.inRange(cv2.subtract(blue, r), 5, 255)
+    cyan &= cv2.inRange(cv2.subtract(green, r), 2, 255)
+    cyan &= cv2.inRange(cv2.absdiff(blue, green), 0, 36)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (min_w, 2))
+    opened = cv2.morphologyEx(
+        cyan, cv2.MORPH_OPEN, kernel,
+        anchor=((min_w - 1) // 2, 0),
+        borderType=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    dx = int(min_w % 2 == 0)
+    contours, _ = cv2.findContours(
+        opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    for contour in contours:
+        x, y, cw, ch = cv2.boundingRect(contour)
+        x += dx
+        y += 1
+        if not (min_w <= cw <= max_w and 2 <= ch <= 4):
+            continue
+
+        x2, y2 = x + cw, y + ch
+        if x < 1 or y < 1 or x2 >= width or y2 >= h:
+            continue
+
+        stripe = cyan[y:y2, x:x2]
+        counts = np.count_nonzero(stripe, axis=1)
+        if counts.min() < cw * 0.90:
+            continue
+        if np.max(np.count_nonzero(stripe[:-1] & stripe[1:], axis=1)) < cw * 0.96:
+            continue
+
+        left, right = max(0, x - 2), min(width, x2 + 2)
+        top, bottom = max(0, y - 2), min(h, y2 + 2)
+        roi = np.s_[top:bottom, left:right]
+        lum = cv2.addWeighted(green[roi], 0.65, blue[roi], 0.35, 0)
+        a, b = y - top, x - left
+        c, d = a + ch, b + cw
+        core = lum[a:c, b:d]
+        bright = float(core.mean())
+        if bright < 94 or core.std() > 30:
+            continue
+
+        dark = min(105, bright - 35)
+        upper = lum[:a, b:d]
+        lower = lum[c:, b:d]
+        if np.max(np.count_nonzero(upper <= dark, axis=1)) < cw * 0.90:
+            continue
+        if np.max(np.count_nonzero(lower <= dark, axis=1)) < cw * 0.90:
+            continue
+
+        if not np.any(np.all(lum[a:c, :b] <= dark, axis=0)):
+            continue
+        if not np.any(np.all(lum[a:c, d:] <= dark, axis=0)):
+            continue
+
+        mask[y:y2, x:x2] = 255
+
+    return mask
+
+
+def distinct_bar_row(existing, x, y, bw, bh):
+    top = existing.get('barTop')
+    left = existing.get('barLeft')
+    if top is None or left is None:
+        return False
+    width = existing.get('barPixels', bw)
+    return (
+        abs(top - y) >= max(6, bh + 2)
+        and left < x + bw
+        and x < left + width
+    )
+
+
 def detect_monster_hp_bars_bgr(
     img_bgr: np.ndarray,
     ignore_mask: Optional[np.ndarray] = None,
@@ -1373,12 +1530,14 @@ def detect_monster_hp_bars_bgr(
         (red_bridged, max(5, int(w * 0.008)), "red_bridged"),
         (orange, max(12, int(w * 0.021)), "orange"),
         (short, max(3, round(w * 0.003)), "tiny"),
+        (low_bar_mask(short, rg, green, w), 1, "sliver"),
+        (full_shield_mask(blue, green, r, w) | layered_shield_mask(blue, green, r, w), max(8, int(w * .023)), "full_es"),
         (pale, max(15, round(w * 0.022)), "shielded"),
         (es_red_tip, max(4, round(w * 0.004)), "es_composite"),
     )
 
     for raw_mask, min_width, mode in mask_specs:
-        tiny = mode == "tiny"
+        tiny = mode in ("tiny", "sliver")
         shielded = mode == "shielded"
         is_orange = mode == "orange"
         es_comp = mode == "es_composite"
@@ -1403,6 +1562,8 @@ def detect_monster_hp_bars_bgr(
             x, y, bw, bh = cv2.boundingRect(c)
             if tiny:
                 y -= 1
+                if mode == "sliver" and (bw > 2 or x < 2 or short[y:y+bh,x-1].any()):
+                    continue
                 if y < 5 or bw > w * 0.010 or bh > 5 or y + bh + 5 >= tiny_field_bottom:
                     continue
             if es_comp:
@@ -1431,7 +1592,10 @@ def detect_monster_hp_bars_bgr(
             top, bottom = cv2.mean(r[above])[0], cv2.mean(r[below])[0]
             full_width = bw
 
-            if shielded:
+            if mode == "full_es":
+                if bh > 4 or bw > w*.034 or cv2.countNonZero(raw_mask[band]) < bw*bh*.88:
+                    continue
+            elif shielded:
                 if not (0.024 * w <= bw <= 0.042 * w) or bh > 4 or cv2.countNonZero(mask[band]) < bw * bh * 0.85:
                     continue
                 outside = max(cv2.mean(green[above])[0], cv2.mean(green[below])[0])
@@ -1635,7 +1799,7 @@ def detect_monster_hp_bars_bgr(
                     ty = min_north_ty
             if ty >= h or _is_in_hud_mask(tx / float(w), ty / float(h)):
                 continue
-            if any(abs(tx - t[0]) <= 16 and abs(ty - t[1]) <= 16 for t, _ in paired):
+            if any(abs(tx - t[0]) <= 16 and abs(ty - t[1]) <= 16 and not distinct_bar_row(old, x, y, bw, bh) for t, old in paired):
                 continue
             dist = math.hypot(tx - w * 0.50, ty - h * 0.47)
             paired.append((

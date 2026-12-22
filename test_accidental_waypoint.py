@@ -1,0 +1,73 @@
+from threading import Event
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from play_runtime import panels, poe2_local_reflex_bot as bot
+from play_runtime.computer import GameComputer
+from play_runtime.live import accidental_waypoint
+
+
+def test_recent_auto_move_only():
+    app=SimpleNamespace(manual=False,stop=Event(),storage=None,inventory_opened=False,
+                        passive_open=False,cards=[],farm_hover=None)
+    agent=dict(mode="UI_OPEN_SAFE_PAUSE",running=True,uiAutoMoveAt=10)
+    info=dict(supervisorMode="local")
+    assert accidental_waypoint(app,agent,info,10,11)
+    assert not accidental_waypoint(app,agent,info,10,14)
+    assert not accidental_waypoint(app,agent,info,None,11)
+    for key in ("farmDestination","pendingTownTask","travel","waypoint"):
+        assert not accidental_waypoint(app,agent,{**info,key:True},10,11)
+    for key in ("storage","manual","farm_hover"):
+        setattr(app,key,True)
+        assert not accidental_waypoint(app,agent,info,10,11)
+        setattr(app,key,False)
+    app.stop.set()
+    assert not accidental_waypoint(app,agent,info,10,11)
+
+
+@pytest.mark.parametrize("name",["waypoint","checkpoint"])
+def test_sign_and_pad_from_same_frame(monkeypatch,name):
+    feature=np.random.default_rng(3).integers(0,255,(12,24),dtype=np.uint8)
+    monkeypatch.setattr(bot,"_label_features",lambda:{name:feature})
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[160:172,300:324]=feature[:,:,None]
+    assert bot.waypoint_destination(frame,(312,166))
+    assert bot.waypoint_destination(frame,(312,246))
+    assert not bot.waypoint_destination(frame,(650,246))
+    frame[230:260,635:665]=(255,90,0)
+    assert bot.waypoint_destination(frame,(650,246))
+    monkeypatch.setattr(bot,"call_worker",lambda *args:pytest.fail("unexpected worker input"))
+    reply=bot.send_frame_input({},frame,(650,246),"move",None,0,{},None,
+                               SimpleNamespace(navigation={}),fast_verified_move=True,move_hold=True)
+    assert reply["error"]=="FORBIDDEN_POINT"
+
+
+def test_unrelated_panel(monkeypatch):
+    import ui_header_detector
+    monkeypatch.setattr(panels,"_map_title",lambda frame,title:title=="순간이동")
+    monkeypatch.setattr(ui_header_detector,"detect_ui_headers",
+                        lambda frame:SimpleNamespace(visible_panels={"inventory"}))
+    assert not panels.waypoint_map(object())
+
+
+@pytest.mark.parametrize("case",["ok","changed","stop","not_ready","travel"])
+def test_exact_close_rechecks_before_click(monkeypatch,case):
+    app=SimpleNamespace(stop=Event(),manual=False,review_until=0,ready=lambda:True)
+    shot=dict(gameHwnd=1,imageWidth=960,imageHeight=576,cropWidth=960,cropHeight=576)
+    calls=[]
+    def capture():
+        if case=="stop":
+            app.stop.set()
+        if case=="not_ready":
+            app.ready=lambda:False
+        return shot,case!="changed"
+    app.capture=capture
+    monkeypatch.setattr(panels,"waypoint_map",bool)
+    monkeypatch.setattr(bot,"game_window_matches",lambda shot:True)
+    monkeypatch.setattr(bot,"_LAST_CURSOR_XY",None)
+    monkeypatch.setattr(bot,"call_worker",lambda name,args:calls.append((name,args)) or {"ok":True})
+    ok=GameComputer.close_accidental_waypoint(app,shot,True,lambda:case!="travel" or not calls)
+    assert ok==(case=="ok")
+    assert [(p["x"],p["y"]) for n,p in calls if n=="click"]==([(612,32)] if ok else [])

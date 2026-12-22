@@ -3,9 +3,9 @@ import cv2
 import numpy as np
 
 
-def close_point(frame, x, y):
+def close_point(frame, x, y, *, recap=False):
     h,w = frame.shape[:2]
-    if not (8 < x < w-8 and (24 < y < h*.20 or ((h,w)==(576,960) and (x,y)==(475,120)))):
+    if not (8 < x < w-8 and (24 < y < h*.20 or ((h,w)==(576,960) and ((x,y)==(475,120) or (recap and (x,y)==(643,206)))))):
         return False
     b,g,r = cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))
     if (r-b > 32).sum() < 40 or (r-g > 15).sum() < 40:
@@ -267,11 +267,46 @@ def portal_boxes(frame):
 
 
 def read_portal(frame, action, origin, engine):
-    from .poe2_quest_goal_matcher import normalize_ko_text
+    from .poe2_quest_goal_matcher import _load_zone_catalog, normalize_ko_text
     for x,y in portal_boxes(frame):
-        radius = 43 if action=="return" else 29
         if not 68<x<915 or not 78<y<410:
             continue
+        if action=="enter_portal":
+            # Fit the full destination above the ring, including OCR padding.
+            radius = 52
+            caption = frame[y-8:y+9,x-radius:x+radius]
+            readings = {}
+            for scale in (4,5,3):
+                rows = engine.recognize_bgr(caption,upscale=scale)
+                if len(rows)!=1:
+                    continue
+                name = normalize_ko_text(rows[0]["text"])
+                catalog = _load_zone_catalog()
+                zone = catalog.get(name, {})
+                if (zone.get("is_town") is True and name==normalize_ko_text(zone["name_ko"])
+                        and name!=normalize_ko_text(origin)):
+                    return x,y
+                if not zone and len(name)>=5 and all("가"<=c<="힣" for c in name):
+                    readings.setdefault(name, set()).add(scale)
+
+            # Only after exact checks, swap one ㄷ/ㅌ initial, preserving vowel and final.
+            for name, scales in readings.items():
+                if len(scales)<2 or name==normalize_ko_text(origin):
+                    continue
+                matches = set()
+                for i, syllable in enumerate(name):
+                    initial, remainder = divmod(ord(syllable)-ord("가"), 21*28)
+                    alternate = {3:16, 16:3}.get(initial)
+                    if alternate is None:
+                        continue
+                    replacement = chr(ord("가")+alternate*21*28+remainder)
+                    candidate = name[:i]+replacement+name[i+1:]
+                    zone = catalog.get(candidate, {})
+                    if zone.get("is_town") is True and candidate==normalize_ko_text(zone["name_ko"]):
+                        matches.add(candidate)
+                if len(matches)==1 and normalize_ko_text(origin) not in matches:
+                    return x,y
+        radius = 43 if action=="return" else 29
         crop = frame[max(0,y-8):min(576,y+9),max(0,x-radius):min(960,x+radius)]
         for scale in (4,5,3):
             names = [normalize_ko_text(row["text"]) for row in engine.recognize_bgr(crop,upscale=scale)]
@@ -298,6 +333,16 @@ def changed_stacks(before,after):
 
 
 def checkpoint_map(frame):
+    return _map_title(frame,"체크포인트")
+
+
+def waypoint_map(frame):
+    from ui_header_detector import detect_ui_headers
+    return (_map_title(frame,"순간이동") and
+            not (set(detect_ui_headers(frame).visible_panels)-{"waypoint"}))
+
+
+def _map_title(frame,title):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr,normalize_ko_text
     if frame is None or frame.shape[:2]!=(576,960) or not close_point(frame,612,32):
         return False
@@ -305,7 +350,7 @@ def checkpoint_map(frame):
     try:
         for scale in (4,5,3):
             lines=ocr.recognize_bgr(frame[25:42,415:546],upscale=scale)
-            if len(lines)==1 and normalize_ko_text(lines[0]["text"])=="체크포인트":
+            if len(lines)==1 and normalize_ko_text(lines[0]["text"])==title:
                 return True
         return False
     finally:

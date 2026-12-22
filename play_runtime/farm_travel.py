@@ -83,10 +83,15 @@ def prompt(app,info,now):
     return [{"text":f"{msg}. 목적지는 {target}만 허용됩니다. 새 인스턴스 필요={reset}. computer_farm으로 화면을 확인하고 한 단계씩 실행하세요. 필드에서는 귀환 포털 생성(portal), 마을 포털 입장(enter), 거점 열기(waypoint) 순서입니다. 순간이동 창에서 필요한 장을 선택(act1~act3)한 뒤 파란 거점에 hover로 이름을 확인하고 정확히 일치할 때 travel하세요. 새 인스턴스일 때만 new를 선택하세요. 확인 불가 시 close하세요. 좌표는 960×576입니다."}]
 
 
-def step(app,action,x=None,y=None,*,trade_target=None):
+def step(app,action,x=None,y=None,*,trade_target=None,death_info=None):
     denied={"ok":False,"reason":"travel_unverified"}
     info=read(bot.STREAM_STATUS_FILE)
     target=trade_target or info.get("farmDestination")
+    def still_due(current):
+        return death_travel_due(current,app) and all(current.get(k)==death_info.get(k)
+            for k in ("farmDestination","farmReturning","instanceResetNeeded"))
+    if death_info and not still_due(info):
+        return denied
     if trade_target:
         if app.storage!="purchase" or action not in ("waypoint","act1","act2","act3","hover","travel","close"):
             return denied
@@ -103,12 +108,23 @@ def step(app,action,x=None,y=None,*,trade_target=None):
         return denied
     agent=read(app.root/"reflex_bot_status.json")
     zone=agent.get("currentZone") or ""
+    reservation=getattr(app,"death_portal_wait",None) if death_info else None
     from .computer import town
     def map_open(v):
         return v is not None and detect_ui_headers(v).visible_panels=={"waypoint"} and close_point(v,612,32)
     def field(v):
         return app.safe_field(v) and not detect_ui_headers(v).visible_panels
     def valid():
+        if death_info:
+            latest=read(app.root/"reflex_bot_status.json")
+            if reservation and (reservation is not getattr(app,"death_portal_wait",None)
+                    or zone!=reservation[1] or latest.get("currentZone")!=zone
+                    or time.monotonic()>=reservation[3]):
+                return False
+            if (not still_due(read(bot.STREAM_STATUS_FILE)) or (latest.get("lastHpRatio") or 0)<.8
+                    or latest.get("mode") in ("COMBAT","EVADE") or latest.get("detectedMonsters")
+                    or latest.get("bossPattern")):
+                return False
         return (not app.manual and not app.stop.is_set() and app.ready() and bot.game_window_matches(shot)
                 and (app.storage=="purchase" if trade_target else read(bot.STREAM_STATUS_FILE).get("farmDestination")==target))
     if agent.get("mode") in ("COMBAT","EVADE") or agent.get("detectedMonsters") or agent.get("bossPattern"):
@@ -212,27 +228,169 @@ def new_instance_point(rows,target):
         return points[0]
 
 
+def death_travel_due(info, app):
+    destination = info.get("farmDestination")
+
+    return bool(
+        (info.get("farmingFallback") or info.get("farmReturning"))
+        and isinstance(destination, str)
+        and destination.strip()
+        and not info.get("goldFarming")
+        and not getattr(app, "death_cancelled", None)
+        and destination == info.get("originZone" if info.get("farmReturning") else "fallbackZone", destination)
+        and not info.get("resting")
+        and not info.get("tradeActive")
+        and not (info.get("farmReturning") and info.get("instanceResetNeeded"))
+        and not getattr(app, "passive_open", False)
+        and not getattr(app, "storage", False)
+        and not getattr(app, "inventory_opened", False)
+        and not getattr(app, "manual", False)
+    )
+
+
+def destination_tab(target):
+    from .controller import _load_acts_zones
+    rows=[z for z in _load_acts_zones() if isinstance(z,dict) and z.get("name_ko")==target]
+    if len(rows)==1 and rows[0].get("is_town") is False:
+        act=rows[0].get("act")
+        if type(act) is int and act in (1,2,3):
+            return f"act{act}"
+
+
+def _travel_danger(state):
+    return bool(state.get("detectedMonsters") or state.get("bossPattern")
+                or state.get("mode") in ("COMBAT","EVADE"))
+
+
+def cancel_portal(app, source):
+    app.death_cancelled = source
+    app.death_portal_wait = app.death_ack = app.death_tab = app.farm_hover = None
+    app.travel_failures = app.farm_next = app.review_until = 0
+    return False
+
+
+def sync_portal(app, zone, now):
+    zone = (zone or "").strip()
+    cancelled = getattr(app, "death_cancelled", None)
+    if cancelled and zone and zone != cancelled:
+        app.death_cancelled = cancelled = None
+    wait = getattr(app, "death_portal_wait", None)
+    if wait:
+        _, source, _, deadline = wait
+        if zone and zone != source:
+            app.death_portal_wait = app.death_tab = app.farm_hover = None
+            app.farm_next = app.review_until = 0
+        elif now >= deadline:
+            cancel_portal(app, source)
+            cancelled = source
+    return cancelled
+
+
 def local_reset(app,info,now):
-    if info.get("resting") or app.manual or app.passive_open or app.stop.is_set():
-        return False
+    death=not info.get("goldFarming") and (info.get("farmingFallback") or info.get("farmReturning"))
+    target=info.get("farmDestination")
+    key=(target,bool(info.get("farmReturning")),bool(info.get("instanceResetNeeded")))
     state=read(app.root/"reflex_bot_status.json")
-    if state.get("detectedMonsters") or state.get("bossPattern") or state.get("mode") in ("COMBAT","EVADE"):
-        app.review_until=0
+    zone=(state.get("currentZone") or "").strip()
+    if death and sync_portal(app,zone,now):
         return False
-    app.review_until=now+4
+    wait=getattr(app,"death_portal_wait",None) if death else None
+    if wait and wait[0]!=key:
+        return cancel_portal(app,wait[1])
+
+    def defer(reason,hold=False):
+        if death:
+            if getattr(app,"death_deferred",None)!=(key,reason):
+                app.death_deferred=(key,reason)
+                log_event("session","local_reset_deferred",destination=target,reason=reason,
+                          next_in=max(0,app.farm_next-now))
+            if not hold:
+                app.death_ack=None
+                app.review_until=0
+        return hold
+
+    if info.get("resting") or app.manual or app.passive_open or app.stop.is_set():
+        return defer("travel_paused")
+    if _travel_danger(state):
+        app.review_until=0
+        return defer("danger")
+    if death and (not death_travel_due(info,app) or (state.get("lastHpRatio") or 0)<.8):
+        app.review_until=0
+        return defer("unsafe_transition")
+    if death and (wait and not zone or zone==target and not info.get("instanceResetNeeded")):
+        return defer("loading_or_arrived")
+    if wait:
+        _,source,phase,deadline=wait
+        if now<deadline:
+            app.review_until=deadline
+            if phase=="zone_change":
+                return defer("await_zone_change",True)
+            if now<app.farm_next:
+                return defer("next_timer",True)
+            app.farm_next=now+.25
+            if not zone or not app.ready():
+                return defer("unsafe_transition",True)
+            _,frame=app.capture()
+            if frame is None or not service_label(frame,"enter_portal",zone):
+                return defer("await_portal_label",True)
+            # step captures again and verifies the label immediately before clicking.
+            try:
+                result=step(app,"enter",death_info=info)
+            except Exception:
+                return cancel_portal(app,source)
+            if wait is not getattr(app,"death_portal_wait",None):
+                app.review_until=0
+                return False
+            app.review_until=deadline
+            if not result or not result.get("ok"):
+                app.farm_next=now+.25
+                latest=read(app.root/"reflex_bot_status.json")
+                if _travel_danger(latest):
+                    return defer("danger")
+                if (latest.get("lastHpRatio") or 0)<.8 or app.stop.is_set() or not death_travel_due(info,app):
+                    return defer("unsafe_transition")
+                return defer((result or {}).get("reason") or "unsafe_transition",True)
+            _portal_wait(app,key,zone,"zone_change",now)
+            return True
     if now<app.farm_next:
-        return True
-    if not app.ready():
-        return True
+        if not death:
+            app.review_until=now+4
+        return defer("next_timer",not death or now<getattr(app,"review_until",0))
+    if death:
+        ack=getattr(app,"death_ack",None)
+        if not ack or ack[0]!=key:
+            app.death_ack=ack=(key,now+1.2)
+        if now>=ack[1]:
+            if not zone:
+                app.farm_next=now+2
+                return defer("ack_timeout")
+            return cancel_portal(app,zone)
+        app.review_until=ack[1]
+        if not app.ready():
+            return defer("not_ready",True)
+        app.death_ack=app.death_deferred=None
+        app.review_until=now+4
+    else:
+        app.review_until=now+4
+        if not app.ready():
+            return True
     _,frame=app.capture()
     if frame is None:
-        return True
-    target=info["farmDestination"]
+        return defer("frame_missing",not death)
+    if death and not zone:
+        return defer("loading")
     app.farm_next=now+1
+    tab=destination_tab(target) if death else None
+    if death and detect_ui_headers(frame).visible_panels!={"waypoint"}:
+        app.death_tab=None
     if point:=new_instance_point(passive_text(frame[30:512,95:865]),target):
         action,args="new",point
     elif detect_ui_headers(frame).visible_panels=={"waypoint"}:
-        if app.farm_hover and app.farm_hover[0]==target and now-app.farm_hover[2]<20:
+        if tab and getattr(app,"death_tab",None)!=(target,tab):
+            app.marker_index=0
+            app.farm_hover=None
+            action,args=tab,()
+        elif app.farm_hover and app.farm_hover[0]==target and now-app.farm_hover[2]<20:
             action,args="travel",()
         else:
             mask=cv2.inRange(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV),(85,65,142),(132,255,255))
@@ -242,21 +400,49 @@ def local_reset(app,info,now):
             index=getattr(app,"marker_index",0)
             if not points or index>=len(points):
                 app.marker_index=0
+                if death:
+                    return cancel_portal(app,zone)
                 app.block_storage("목적지 거점 이름을 확인하지 못해 반복 사냥 이동을 중단했습니다.")
                 return True
             app.marker_index=index+1
             action,args="hover",points[index]
+    elif death and service_label(frame,"enter_portal",zone):
+        action,args="enter",()
     elif waypoint_name(frame):
         app.marker_index=0
         action,args="waypoint",()
-    elif service_label(frame,"enter_portal",state.get("currentZone","")):
+    elif not death and service_label(frame,"enter_portal",state.get("currentZone","")):
         action,args="enter",()
     else:
         action,args="portal",()
         app.farm_next=now+5
-    result=step(app,action,*args)
+    if death and action in ("portal","enter"):
+        # Reserve before dispatch. A missing worker reply cannot prove B was lost.
+        _portal_wait(app,key,zone,"portal" if action=="portal" else "zone_change",now)
+        reservation=app.death_portal_wait
+        try:
+            result=step(app,action,*args,death_info=info)
+        except Exception:
+            result=None
+        if reservation is not app.death_portal_wait:
+            app.review_until=0
+            return False
+        if not result or not result.get("ok"):
+            return cancel_portal(app,zone)
+        app.review_until=now+5
+        app.farm_next=now+.25 if action=="portal" else now+5
+        return True
+    result=step(app,action,*args,death_info=info) if death else step(app,action,*args)
+    if death and not result.get("ok"):
+        if _travel_danger(read(app.root/"reflex_bot_status.json")):
+            return defer("danger")
+        defer(result.get("reason") or "unsafe_transition",True)
+    if tab and action==tab and result.get("ok"):
+        app.death_tab=(target,tab)
     app.travel_failures=0 if result.get("ok") or action=="hover" else getattr(app,"travel_failures",0)+1
     if app.travel_failures>=3:
+        if death:
+            return cancel_portal(app,zone)
         app.travel_failures=0
         app.farm_next=now+20
         app.review_until=0
@@ -266,3 +452,10 @@ def local_reset(app,info,now):
             log_event("session","local_reset_deferred",destination=target,reason="field_travel_retry")
     log_event("session","local_reset_step",action=action,destination=target,ok=result.get("ok"))
     return True
+
+
+def _portal_wait(app,key,zone,phase,now):
+    deadline=now+5
+    app.death_portal_wait=(key,zone,phase,deadline)
+    app.review_until=deadline
+    app.farm_next=now+.25 if phase=="portal" else deadline

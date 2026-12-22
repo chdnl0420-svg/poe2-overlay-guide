@@ -984,7 +984,7 @@ public static class AgComputerUseNative
         double distance = Math.Sqrt(dx * dx + dy * dy);
         double bend = Math.Min(0.14, 80 / Math.Max(1, distance)) * ((Environment.TickCount & 1) == 1 ? 1 : -1);
         int steps = Math.Max(1, Math.Min(12, (int)Math.Ceiling(distance / 48) + 1));
-        duration = Math.Max(30, Math.Min(125, duration));
+        duration = Math.Max(12, Math.Min(125, duration));
         var timer = Stopwatch.StartNew();
         for (int i = 1; i <= steps; i++)
         {
@@ -1118,7 +1118,7 @@ public static class AgComputerUseNative
         if (start)
         {
             if (MoveHeld) ReleaseMove();
-            EnsurePostReleaseDelay();
+            EnsurePostReleaseDelay(true);
         }
         lock (iceLock)
         {
@@ -1290,14 +1290,31 @@ public static class AgComputerUseNative
         get { lock (moveLock) return moveWindow != 0; }
     }
 
-    private static void EnsurePostReleaseDelay()
+    public static long LastRightDownMs { get; private set; }
+
+    private static void RecordRightDown(uint flag, uint sent)
+    {
+        if (flag == MOUSEEVENTF_RIGHTDOWN)
+        {
+            LastRightDownMs = sent == 1
+                ? DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond - 62135596800000L
+                : 0L;
+        }
+    }
+
+    private static int ReleaseGapForAttack(int gapMs, bool attack)
+    {
+        return attack ? Math.Min(gapMs, 12) : gapMs;
+    }
+
+    private static void EnsurePostReleaseDelay(bool attack = false)
     {
         long tick;
         int gapMs;
         lock (moveLock)
         {
             tick = lastMoveReleaseTick;
-            gapMs = requiredReleaseGapMs;
+            gapMs = ReleaseGapForAttack(requiredReleaseGapMs, attack);
         }
         if (tick == 0 || gapMs <= 0) return;
         double elapsedMs = (Stopwatch.GetTimestamp() - tick) * 1000.0 / Stopwatch.Frequency;
@@ -1406,8 +1423,40 @@ public static class AgComputerUseNative
         inp[0].U.mi.dwFlags = flag | MOUSEEVENTF_VIRTUALDESK;
         inp[0].U.mi.mouseData = data;
         BeginBotInput();
-        try { SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))); }
+        try { RecordRightDown(flag, SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)))); }
         finally { EndBotInput(false); }
+    }
+
+    public static bool ClickAimed(int x, int y, int holdMs, long hwnd, uint pid, string dir)
+    {
+        if (MoveHeld)
+            return false;
+
+        EnsurePostReleaseDelay(true);
+
+        if (MoveHeld || !CanMove(hwnd, pid, dir))
+            return false;
+
+        if (File.Exists(Path.Combine(dir, "panel_hold.flag")))
+            return false;
+
+        POINT cursor;
+        if (!GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y)
+            return false;
+
+        if ((GetAsyncKeyState(0x02) & 0x8000) != 0)
+            return false;
+
+        SendMouseFlag(MOUSEEVENTF_RIGHTDOWN);
+        try
+        {
+            Thread.Sleep(Math.Max(5, Math.Min(26, holdMs)));
+            return LastRightDownMs > 0;
+        }
+        finally
+        {
+            SendMouseFlag(MOUSEEVENTF_RIGHTUP);
+        }
     }
 
     public static void MouseClick(int x, int y, bool hasPos, string button, int clicks)
@@ -1958,6 +2007,9 @@ function Save-WorkerScreenshot {
       }
 
       $outPath = Join-Path $shots.Dir 'portal_detail.png'
+      if (($p.PSObject.Properties.Name -contains 'barDetail') -and $p.barDetail) {
+          $outPath = Join-Path $shots.Dir 'bar_detail.png'
+      }
       $capResult = [AgComputerUseNative]::CaptureScreenEx($outPath, $left, $top, $width, $height, -1, 'png', 0, 100)
       if (($capResult -is [bool] -and -not $capResult) -or -not (Test-Path -LiteralPath $outPath)) {
           throw 'Failed to capture portalRoi screenshot'
@@ -2080,7 +2132,8 @@ function Handle-Action([string]$action, $p) {
     $snap['ok'] = (-not $snap.moveHeld)
     return $snap
   }
-  if ($action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
+  $keepIceFlask = ($action -eq 'press_key' -and $p.keys -in '1','2' -and [AgComputerUseNative]::IceHeld)
+  if (-not $keepIceFlask -and $action -in $MUTATING_ACTIONS -and $action -notin 'ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
   }
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'channel_keep','mouse_move','mouse_curve','channel_start') {
@@ -2247,6 +2300,7 @@ function Handle-Action([string]$action, $p) {
       }
       $snap = Get-HoldStateSnapshot
       $snap['ok'] = [bool]$ok
+      if ($action -eq 'ice_start' -and $ok) { $snap['rightDownMs'] = [AgComputerUseNative]::LastRightDownMs }
       if (-not $ok -and $expEpoch -gt 0 -and $expEpoch -ne $snap.iceEpoch) {
         $snap['staleEpoch'] = $true
       }
@@ -2274,15 +2328,22 @@ function Handle-Action([string]$action, $p) {
       $clicks = 1
       $holdMs = if ($null -ne $p.holdMs) { [int]$p.holdMs } else { 10 }
       if ($holdMs -lt 5) { $holdMs = 5 } elseif ($holdMs -gt 200) { $holdMs = 200 }
+      if ($btn -eq 'right' -and $hasPos -and ($p.PSObject.Properties.Name -contains 'aimed') -and $p.aimed) {
+        $ok = [AgComputerUseNative]::ClickAimed($x,$y,$holdMs,$GameHwnd,$GamePid,$StateDir)
+        if (-not $ok) { return @{ ok = $false; error = 'AIM_CHANGED' } }
+        return @{ ok = $true; rightDownMs = [AgComputerUseNative]::LastRightDownMs }
+      }
       [AgComputerUseNative]::MouseClick($x, $y, $hasPos, $btn, $clicks, $holdMs)
+      if ($btn -eq 'right') { return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs; rightDownMs = [AgComputerUseNative]::LastRightDownMs } }
       return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs }
     }
     'press_key' {
       $keys = [string]$p.keys
       $hold = [Math]::Max(0, [Math]::Min(1500, [int]$p.holdMs))
-      $ok = [AgComputerUseNative]::PressKeys($keys, $hold, $GameHwnd, $GamePid, $StateDir)
-      if (-not $ok) { return @{ ok = $false; error = "지원하지 않는 키 조합입니다: $keys" } }
-      return @{ ok = $true; keys = $keys }
+      if (-not [AgComputerUseNative]::PressKeys($keys,$hold,$GameHwnd,$GamePid,$StateDir)) {
+          return @{ok=$false}
+      }
+      return @{ok=$true;keys=$keys;holdMs=$hold}
     }
     default {
       return @{ ok = $false; error = "Unknown action: $action" }
@@ -2348,13 +2409,15 @@ try {
           $client = $null
           continue
         }
-        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve')) { Complete-WorkerCaptures -Wait }
+        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
         if ($act -eq 'shutdown') {
 
           Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }
           break
         }
+        $receivedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $res = Handle-Action $act $params
+        if ($act -in "click","ice_start") { $res["receivedMs"] = $receivedMs }
         Write-HttpJson $stream 200 $res
         continue
       }

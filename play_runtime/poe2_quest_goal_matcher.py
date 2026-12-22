@@ -69,11 +69,11 @@ _KNOWN_QUEST_TITLES_NORM: Tuple[str, ...] = (
 )
 
 _ACTION_VERB_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("deliver", ("반납하기", "반납", "전달하기", "전달", "건네기", "돌려주기", "보고하기", "대화하기", "대화")),
+    ("deliver", ("반납하기", "반납", "전달하기", "전달", "건네기", "돌려주기", "보고하기", "보고", "대화하기", "대화", "말걸기")),
     ("kill", ("처치하기", "처치", "쓰러뜨리기", "쓰러뜨리", "물리치기", "물리치")),
-    ("collect", ("회수하기", "회수", "수집하기", "수집", "모으기", "얻기")),
+    ("collect", ("줍기", "집기", "획득하기", "챙기기", "회수하기", "회수", "수집하기", "수집", "모으기", "얻기")),
     ("find", ("들어가기", "들어가서", "진입하기", "진입", "이동하기", "이동", "찾아가기", "찾기", "가기", "건너기")),
-    ("interact", ("해방하기", "해방", "활성화", "사용하기", "열기")),
+    ("interact", ("조사하기", "조사", "상호작용하기", "상호작용", "살펴보기", "해방하기", "해방", "활성화", "사용하기", "열기")),
 )
 
 
@@ -348,7 +348,8 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
         and noise_ratio <= 0.22
         and (has_action_and_target or catalog_target)
     )
-    effective_target = canonical_target or target_ko or target_norm
+    interaction = field_interaction_target(raw, current_zone)
+    effective_target = interaction or canonical_target or target_ko or target_norm
     stage_key = f"{action_kind}:{effective_target}" if (action_kind != "unknown" and effective_target) else norm
     return {
         "raw": raw,
@@ -361,6 +362,7 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
         "target_tail": target_ko[-5:] if len(target_ko) >= 4 else target_ko,
         "stage_key": stage_key,
         "display_goal": raw,
+        "interaction": interaction,
         "is_valid": valid,
     }
 
@@ -369,6 +371,8 @@ def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """서로 다른 행동 동사('처치' vs '반납' 등)를 문자열 유사도로 합치지 않도록 단계 동일성을 판정합니다."""
     ak, bk = a.get("action_kind", "unknown"), b.get("action_kind", "unknown")
     if ak != "unknown" and bk != "unknown" and ak != bk:
+        return False
+    if a.get("interaction") != b.get("interaction"):
         return False
     if a.get("stage_key") and a.get("stage_key") == b.get("stage_key"):
         return True
@@ -494,6 +498,35 @@ def object_mission(entry, objective, action_kind):
     return (target, zones)
 
 
+def field_interaction_target(obj, zone):
+    text = normalize_ko_text(obj)
+    current = normalize_ko_text(zone)
+    if not current or re.search(r"마을|귀환|돌아가|복귀|보상|선택", text):
+        return ""
+    if "에서" in text:
+        location, _, text = text.partition("에서")
+        if location != current:
+            return ""
+    match = re.fullmatch(
+        r"([가-힣a-z0-9]{2,}?)"
+        r"(?:(?:에게|와|과|에게서)?(?:대화(?:하기)?|말걸기|보고(?:하기)?)"
+        r"|(?:와|과|을|를)?(?:상호작용(?:하기)?|조사(?:하기)?|살펴보기|열기|줍기|집기|챙기기|획득하기|회수(?:하기)?))",
+        text)
+    if not match:
+        return ""
+    name = match[1]
+    if (name == current or is_waypoint_label(name)
+            or re.search(r"포탈|포털|차원문|관문|보관함|상인|상점|거래|판매|구매|portal|stash|vendor|hud|에서|에게|찾아|이동해", name)):
+        return ""
+    return name
+
+
+def field_talk_target(obj, zone):
+    if re.search(r"(?:대화|말걸기|보고)(?:하기)?$", normalize_ko_text(obj)):
+        return field_interaction_target(obj, zone)
+    return ""
+
+
 def build_goal_profile(
     current_zone: str,
     quest_objective: str = "",
@@ -552,7 +585,8 @@ def build_goal_profile(
                 goal_keywords.append(dft)
             goal_summary = dft or nxt
 
-    if obj:
+    interaction = field_interaction_target(obj, zone)
+    if obj and not interaction:
         obs = _extract_quest_observation(obj, zone)
         if obs["is_valid"]:
             m = _MOVE_OBJECTIVE_RE.search(obj)
@@ -582,6 +616,13 @@ def build_goal_profile(
         goal_keywords=[target]
         goal_summary=target
         avoid_keywords.extend(connected)
+    talk = field_talk_target(obj, zone)
+    if interaction:
+        # Keep object names out of the portal keyword list.
+        goal_keywords = [k for k in goal_keywords if normalize_ko_text(k) != interaction]
+        if talk:
+            goal_keywords.insert(0, talk)
+        goal_summary = obj
     if visited_zones:
         for vz in visited_zones:
             vzs = str(vz or "").strip()
@@ -595,6 +636,8 @@ def build_goal_profile(
 
     return {
         "currentZone": zone,
+        "fieldTalk": talk,
+        "questInteraction": interaction,
         "questObjective": obj,
         "goalKeywords": goal_keywords,
         "avoidKeywords": avoid_keywords,
@@ -634,7 +677,9 @@ def classify_label_target(text: str, goal_profile: Dict[str, Any]) -> str:
     if not tn or len(tn) < 2:
         return "neutral"
 
-    if is_interaction_label(tn):
+    if tn == (goal_profile.get("questInteraction") or goal_profile.get("fieldTalk")) and not is_waypoint_label(tn):
+        return "goal"
+    if is_interaction_label(tn) or re.search(r"포탈|포털|차원문|상인|상점|vendor|portal", tn):
         return "avoid"
 
     current_zone_norm = normalize_ko_text(str(goal_profile.get("currentZone") or ""))
@@ -660,6 +705,8 @@ def classify_label_target(text: str, goal_profile: Dict[str, Any]) -> str:
 
     for gkw in goal_profile.get("goalKeywords") or []:
         gn = normalize_ko_text(gkw)
+        if gn == goal_profile.get("fieldTalk"):
+            continue
         if not gn:
             continue
         if tn == gn:
@@ -1129,8 +1176,9 @@ class QuestGoalTracker:
             return
         from .portal_detail import read_portal_detail
         detail = []
-        if self.portal_worker is not None and self._ocr_engine:
-            detail = read_portal_detail(img_bgr, self._ocr_engine, self.portal_worker, index=obs_seq or 0)
+        worker = self.portal_worker
+        if worker is not None and self._ocr_engine:
+            detail = read_portal_detail(img_bgr, self._ocr_engine, worker, index=obs_seq or 0)
         local_zone, labels = _match_local_labels(img_bgr) if self._ocr_engine else ("", [])
         q_crop = img_bgr[int(h*0.03):int(h*0.36), int(w*0.72):]
         zone, quest = parse_quest_and_zone_from_ocr_lines(self._ocr_fn(q_crop), q_crop.shape[0])
@@ -1163,6 +1211,8 @@ class QuestGoalTracker:
                     text = canonical_exit(text,self.goal_profile)
                     if not text:
                         continue
+                if "portalX" in line and normalize_ko_text(text) == self.goal_profile.get("questInteraction"):
+                    continue
                 kind = classify_label_target(text, self.goal_profile)
                 if kind == "neutral":
                     continue

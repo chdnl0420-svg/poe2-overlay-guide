@@ -358,11 +358,18 @@ def blocked_run(samples, now, goal, position, delta, remaining):
 
 class TabAtlas:
     def __init__(self):
+        from .loot_return import LootReturn
+        self.loot_return = LootReturn()
         self.encounter=None
+        self.boss_missing = None
+        self.boss_search_until = 0
+        self.boss_outcome = None
+        self.boss_shot = None
         self.retrying=self.relocating=False
         self.walls=np.zeros((2048,2048),np.uint8)
         self.baked_walls=np.zeros_like(self.walls)
         self.trail=np.zeros_like(self.walls)
+        self._trail_logs={}
         self.fog=np.zeros_like(self.walls)
         self.position=None
         self.bounds=None
@@ -407,9 +414,57 @@ class TabAtlas:
         self.last_valid_path=[]
         self.last_goal_set_ts=0.0
 
-    def note_boss(self,zone,instance,now):
-        if self.aligned and self.frames>=3 and self.position and zone and instance:
-            self.encounter=(zone,instance,now,self.position)
+    def finish_boss(self, now, reason):
+        self.encounter = self.boss_missing = None
+        self.boss_search_until = 0
+        self.boss_outcome = reason
+        if self.retrying:
+            self.set_destination(None, now, reason)
+        else:
+            log_event("audit", "boss_return_result", reason=reason)
+
+    def note_boss(self, zone, instance, now, nearby=None):
+        self.boss_missing = None
+        self.boss_search_until = 0
+        if self.retrying:
+            self.set_destination(None, now, "reacquired")
+        if self.encounter and self.encounter[:2] != (zone, instance):
+            self.finish_boss(now, "instance_changed")
+        if self.aligned and self.frames >= 3 and self.position and zone and instance:
+            if nearby is None:
+                nearby = self.encounter is None
+            if nearby or self.encounter:
+                point = self.position if nearby else self.encounter[3]
+                self.encounter = (zone, instance, now, point)
+                self.boss_outcome = None
+
+    def boss_loss(self, zone, instance, now, safe):
+        if not self.encounter:
+            return
+        area, key, seen, point = self.encounter
+        if (zone, instance) != (area, key):
+            return self.finish_boss(now, "instance_changed")
+        if not 0 <= now - seen <= 3600:
+            return self.finish_boss(now, "expired")
+        if self.boss_search_until and now >= self.boss_search_until:
+            return self.finish_boss(now, "search_exhausted")
+        if not safe or not self.aligned or self.relocating or not self.position:
+            # The caller owns combat and avoidance. Only restart the initial debounce.
+            self.boss_missing = None
+            return
+        if self.retrying or self.boss_search_until:
+            return
+        if math.dist(self.position, point) < 48:
+            self.boss_missing = None
+            return
+        if self.boss_missing is None or not 0 <= now - self.boss_missing[2] <= 2:
+            self.boss_missing = (now, 1, now)
+            return
+        start, count, _ = self.boss_missing
+        self.boss_missing = (start, count + 1, now)
+        if count >= 2 and now - start >= 1.5:
+            self.review = self.pending = self.boss_missing = None
+            self.set_destination(point, now, "boss_return")
 
     def arm_retry(self,zone,instance,now):
         self.relocating=False
@@ -417,10 +472,13 @@ class TabAtlas:
         if not self.encounter:
             return False
         area,key,seen,point=self.encounter
-        self.encounter=None
         if not instance or (zone,instance)!=(area,key) or not 0<=now-seen<=6:
+            if (zone,instance)!=(area,key):
+                self.finish_boss(now,"instance_changed")
             return False
         self.retry_key=instance
+        self.boss_missing = None
+        self.boss_search_until = 0
         self.retry_point=point
         self.relocating=True
         self.proposal=None
@@ -450,7 +508,23 @@ class TabAtlas:
             return None
         return pos
 
+    def _trail_event(self,reason,now,**data):
+        if now-self._trail_logs.get(reason,-float("inf"))>=5:
+            self._trail_logs[reason]=now
+            log_event("audit","atlas_trail_"+reason,**data)
+
+    def _reconcile_trail(self,roi,now=None):
+        solid=self.walls[roi]>=180
+        trail=self.trail[roi]
+        conflict=solid&(trail>0)
+        if conflict.any():
+            trail[conflict]=0
+            if now is not None:
+                self._trail_event("conflict",now,pixels=int(conflict.sum()))
+        return solid
+
     def observe(self,mask,origin,shift,now,fog=None):
+        continuous=self.aligned and not self.relocating and shift is not None
         self.aligned=False
         h,w=mask.shape
         ox,oy=origin
@@ -485,6 +559,7 @@ class TabAtlas:
                 return score,left+u,top+v
             score,x,y=locate(x-12,y-12,x+w+12,y+h+12)
             if score<.36:
+                continuous=False
                 if now<self.retry:
                     return False
                 self.retry=now+1
@@ -524,27 +599,53 @@ class TabAtlas:
             self.review=None
         rect=np.s_[y:y+h,x:x+w]
         tile=self.walls[rect]
+        new=x+ox,y+oy
+        trusted=False
+        if self.position is not None:
+            px,py=self.position
+            trusted=(continuous and math.dist(new,self.position)<32 and
+                     math.dist(new,(px-shift[0],py-shift[1]))<=5)
+            if not trusted:
+                self._trail_event("jump",now,previous=self.position,position=new,shift=shift)
+            else:
+                left,top=min(px,new[0])-6,min(py,new[1])-6
+                segment=np.s_[top:max(py,new[1])+7,left:max(px,new[0])+7]
+                stroke=np.zeros_like(self.walls[segment])
+                cv2.line(stroke,(px-left,py-top),(new[0]-left,new[1]-top),255,3)
+                prior=self._reconcile_trail(segment,now)
+        # The player marker filter must not punch holes in established walls.
+        center=np.s_[max(0,oy-7):oy+8,max(0,ox-7):ox+8]
+        established=self._reconcile_trail(rect,now)[center]
         cv2.addWeighted(tile,.82,mask,.18,0,tile)
         cv2.max(tile,cv2.min(mask,58),tile)
-        mask_origin_artifact(tile,origin)
+        blended=tile[center].copy()
+        if mask_origin_artifact(tile,origin):
+            tile[center][established]=blended[established]
         if fog is not None:
             self.fog[rect]=fog
-        if self.baked_walls.any():
+        if trusted:
+            if ((stroke>0)&(prior|(self.walls[segment]>=180))).any():
+                trusted=False
+                self._trail_event("conflict",now,previous=self.position,position=new)
+        if trusted:
             b_roi=self.baked_walls[rect]
             cv2.subtract(b_roi,2,b_roi)
         l,t,r,b=self.bounds or (x,y,x+w,y+h)
         self.bounds=min(l,x),min(t,y),max(r,x+w),max(b,y+h)
-        new=x+ox,y+oy
-        if self.position and math.dist(new,self.position)<32:
+        if trusted:
             cv2.line(self.trail,self.position,new,255,9)
-        cv2.circle(self.trail,new,5,255,-1)
+            self.trail[segment][prior]=0
+            self._reconcile_trail(segment,now)
+        elif self.position is None:
+            cv2.circle(self.trail,new,5,255,-1)
+        self._reconcile_trail(rect,now)
         if self.anchor is None or math.dist(self.anchor,new)>36:
             self.anchor=new
             self.arrival=now
         if self.position is not None:
             step_dx,step_dy=new[0]-self.position[0],new[1]-self.position[1]
             step_len=math.hypot(step_dx,step_dy)
-            if 3.0<=step_len<32.0:
+            if trusted and 3.0<=step_len<32.0:
                 cv2.line(self.baked_walls,self.position,new,0,3)
             if 2.0<=step_len<48.0:
                 ux,uy=step_dx/step_len,step_dy/step_len
@@ -729,12 +830,30 @@ class TabAtlas:
             self.temporary_barrier=False
 
     def set_destination(self,goal,now,reason,assisted=False,code_path="TabAtlas.set_destination"):
+        # finish_boss clears the encounter before releasing the destination.
+        # While it is live, incidental replans must leave execution intact.
+        if self.retrying and self.encounter:
+            if reason == "boss_return" and goal == self.goal:
+                return
+            if reason not in ("arrived", "reacquired", "boss_return", "death_travel",
+                              "objective_changed", "unreachable", "blocked_crossing", "stalled",
+                              "verified_kill", "instance_changed", "expired", "search_exhausted"):
+                return
+        if reason in ("objective_changed", "death_travel") and self.encounter:
+            self.encounter = self.boss_missing = None
+            self.boss_search_until = 0
+            self.boss_outcome = reason
         self.execution=None
         self.goal_stall=None
         previous=self.goal
         previous_id=self.destination_id
         if self.retrying:
             log_event("audit","boss_return_result",point=previous,reason=reason)
+            if reason == "arrived" and self.encounter:
+                self.boss_search_until = now + 4
+            elif reason not in ("reacquired", "boss_return"):
+                self.encounter = None
+                self.boss_outcome = reason
         self.retrying=reason=="boss_return"
         if reason=="objective_changed":
             self.failed_branches.clear()
@@ -834,6 +953,10 @@ class TabAtlas:
         self.last_valid_path=list(self.path)
 
     def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None,_retrying_unseal=False,*,objective_seq=None,stage_id=None):
+        if self.boss_search_until:
+            if now < self.boss_search_until:
+                return
+            self.finish_boss(now, "search_exhausted")
         if not self.aligned:
             return
         l,t,r,b=self.bounds
@@ -861,7 +984,11 @@ class TabAtlas:
         baked=np.where(sup_bridge,baked_raw,baked_closed).astype(np.uint8)
         if 0<=sy<baked.shape[0] and 0<=sx<baked.shape[1]:
             baked[sy,sx]=baked_raw[sy,sx]
+        solid=self._reconcile_trail(np.s_[t:b,l:r],now)
+        solid_grid=cv2.resize(solid.astype(np.uint8)*255,size,interpolation=cv2.INTER_AREA)>0
+        wall_only_barrier[solid_grid]=1
         trail=grid(self.trail)
+        trail[solid_grid]=0
         fog=grid(self.fog)
         barrier=np.maximum(wall_only_barrier,baked)
         # Detect enclosed interior donut-hole voids (cliffs/forests trapped inside corridor loops)
@@ -1070,6 +1197,7 @@ class TabAtlas:
             trail_core=cv2.erode(self.trail[t:b,l:r],np.ones((5,5),np.uint8))
             grid_core=cv2.resize(trail_core,size,interpolation=cv2.INTER_AREA)
             thin_wall_only[grid_core>160]=0
+            thin_wall_only[solid_grid]=1
             thin_barrier=np.maximum(thin_wall_only,baked)
             thin_clear=cv2.distanceTransform(1-thin_barrier,cv2.DIST_L2,3)
             thin_free=build_free(thin_barrier)
@@ -1198,6 +1326,8 @@ class TabAtlas:
                 follow_free=free.copy()
                 follow_free[saved_br_all]=1
             self.follow(follow_free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
+            if self.boss_search_until:
+                return
             if self.goal and (not self.path or self.temporary_barrier or self.frames in self.failed_frames):
                 gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
                 goal_blocked_by_confirmed=(
@@ -1576,10 +1706,11 @@ class TabAtlas:
         l,t,r,b=self.bounds
         roi=np.s_[t:b,l:r]
         img=np.full((b-t,r-l,3),(24,19,15),np.uint8)
-        img[self.walls[roi]>50]=(215,165,90)
+        self._reconcile_trail(roi)
         img[self.fog[roi]>0]=(30,178,235)
         img[self.trail[roi]>0]=(100,177,49)
         img[self.baked_walls[roi]>0]=(45,75,245)
+        img[self.walls[roi]>50]=(215,165,90)
         for (x,y),_,confirmed in self.blocks:
             if confirmed:
                 cv2.circle(img,(x-l,y-t),6,(55,55,235),2)
