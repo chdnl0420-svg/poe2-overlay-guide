@@ -208,7 +208,7 @@ class SkillBar:
         elif role in ("primary", "area", "channel"):
             self.follow_up = 0.
 
-    def choose(self, now, distance, enemies, hp, mp, established, can_retreat, frozen=False, marked=False):
+    def choose(self, now, distance, enemies, hp, mp, established, can_retreat, frozen=False, marked=False, allow_mark=True):
         available = {}
         for key, name in self.slots.items():
             if key in self.ready and now >= self.until.get(name, 0):
@@ -221,24 +221,24 @@ class SkillBar:
         if frozen and not can_retreat and hp >= .38 and mp >= .18:
             if self.follow_up > now and "channel" in available:
                 return available["channel"]
-            roles = ("buff", "channel") if marked else ("mark", "buff", "channel")
+            roles = ("buff", "channel") if (marked or not allow_mark) else ("mark", "buff", "channel")
             for role in roles:
                 if role in available:
                     return available[role]
-            fallback_keys = ("W", "E") if marked else ("Q", "W", "E")
+            fallback_keys = ("W", "E") if (marked or not allow_mark) else ("Q", "W", "E")
             for key in fallback_keys:
                 name = self.slots.get(key)
                 if name and key in self.ready and now >= self.until.get(name, 0):
                     role = self.meta.get(name, (None, None))[1]
                     if role in INTERVAL and role not in ("retreat", "travel", "primary"):
-                        if marked and role == "mark":
+                        if (marked or not allow_mark) and role == "mark":
                             continue
                         return key
             return direct
         if not can_retreat and hp >= .40 and mp >= .18:
             if self.follow_up > now and "channel" in available:
                 return available["channel"]
-            if not marked and "mark" in available:
+            if allow_mark and not marked and "mark" in available:
                 return available["mark"]
             duel = enemies == 1 and distance >= .13 and hp >= .76 and mp >= .4
             if "deploy" in available and established and hp >= .55 and mp >= .27 and (distance >= .22 or duel):

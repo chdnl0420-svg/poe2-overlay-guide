@@ -15,6 +15,7 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -22,22 +23,110 @@ from .state import ROOT as BASE_DIR
 DEBUG_BOXES_FILE = BASE_DIR / "reflex_debug_boxes.json"
 NAV_DEBUG_VIEW_FILE = BASE_DIR / "reflex_nav_debug_view.jpg"
 OVERLAY_HEARTBEAT_FILE = BASE_DIR / "overlay_heartbeat.json"
+DEBUG_OVERLAY_VISIBLE_FILE = BASE_DIR / "debug_overlay_visible.json"
 STOP_OVERLAY_FLAG = BASE_DIR / "debug_overlay_stop.flag"
 WORKER_FILE = BASE_DIR / "worker.json"
 POE2_WINDOW_TITLE = "Path of Exile 2"
 STALE_MAX_AGE_SEC = 1.5
+VK_F10 = 0x79
 PATTERN_NAMES = {"windup":"학습된 공격 동작", "surrounded": "근접 포위 탈출", "cone": "부채꼴 공격", "line": "직선 공격", "circle": "원형 장판", "expanding": "확장 장판",
                  "poison": "독 구름", "ground": "바닥 장판", "projectile": "투사체", "charge": "돌진"}
 
 
-def write_overlay_heartbeat(running: bool = True, heartbeat_file: Path = OVERLAY_HEARTBEAT_FILE, capture_excluded: bool = False) -> None:
-    """로컬 봇 일괄 인터록용 오버레이 생존 하트비트를 원자적으로 기록합니다."""
-    payload = {"running": bool(running), "pid": os.getpid(), "ts": time.time(), "captureExcluded": capture_excluded}
-    tmp = heartbeat_file.with_suffix(".tmp.json")
+def read_debug_overlay_visible(visible_file: Path = DEBUG_OVERLAY_VISIBLE_FILE) -> bool:
+    """디버그 오버레이 화면 표시 여부(기본값 True)를 읽습니다."""
     try:
-        heartbeat_file.parent.mkdir(parents=True, exist_ok=True)
+        if not visible_file.is_file():
+            return True
+        raw = json.loads(visible_file.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict) and "visible" in raw:
+            return bool(raw["visible"])
+    except Exception:
+        pass
+    return True
+
+
+def write_debug_overlay_visible(
+    visible: bool,
+    visible_file: Path = DEBUG_OVERLAY_VISIBLE_FILE,
+    now: Optional[float] = None,
+) -> bool:
+    """디버그 오버레이 표시 여부를 원자적으로 기록합니다 (하트비트·자동 사냥은 중단하지 않음)."""
+    cur_ts = time.time() if now is None else float(now)
+    payload = {"visible": bool(visible), "updatedAt": cur_ts}
+    tmp = visible_file.with_suffix(".tmp.json")
+    try:
+        visible_file.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, heartbeat_file)
+        os.replace(tmp, visible_file)
+    except Exception:
+        pass
+    return bool(visible)
+
+
+def toggle_debug_overlay_visible(
+    visible_file: Path = DEBUG_OVERLAY_VISIBLE_FILE,
+    debounce_sec: float = 0.0,
+    now: Optional[float] = None,
+) -> bool:
+    """디버그 오버레이 표시 상태를 반전(ON <-> OFF)하여 저장하고 새 상태를 반환합니다."""
+    cur_ts = time.time() if now is None else float(now)
+    cur_vis = True
+    prev_ts = 0.0
+    try:
+        if visible_file.is_file():
+            raw = json.loads(visible_file.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                cur_vis = bool(raw.get("visible", True))
+                prev_ts = float(raw.get("updatedAt", 0.0) or 0.0)
+    except Exception:
+        pass
+    if debounce_sec > 0.0 and 0.0 <= (cur_ts - prev_ts) < float(debounce_sec):
+        return cur_vis
+    return write_debug_overlay_visible(not cur_vis, visible_file=visible_file, now=cur_ts)
+
+
+class F10TogglePoller:
+    """키보드 후킹 없이 GetAsyncKeyState(VK_F10) 엣지 감지로 디버그 화면 표시 ON/OFF를 감지합니다."""
+
+    def __init__(self, key_state_fn: Optional[Callable[[int], int]] = None, vk_code: int = VK_F10) -> None:
+        self._vk = int(vk_code)
+        if key_state_fn is not None:
+            self._key_state_fn: Optional[Callable[[int], int]] = key_state_fn
+        elif sys.platform == "win32":
+            self._key_state_fn = ctypes.windll.user32.GetAsyncKeyState
+        else:
+            self._key_state_fn = None
+        self._prev_down = self._is_down()
+
+    def _is_down(self) -> bool:
+        if self._key_state_fn is None:
+            return False
+        try:
+            return bool(int(self._key_state_fn(self._vk)) & 0x8000)
+        except Exception:
+            return False
+
+    def poll_pressed(self) -> bool:
+        down = self._is_down()
+        pressed = down and not self._prev_down
+        self._prev_down = down
+        return pressed
+
+
+def write_overlay_heartbeat(
+    running: bool = True,
+    heartbeat_file: Optional[Path] = None,
+    capture_excluded: bool = False,
+) -> None:
+    """로컬 봇 일괄 인터록용 오버레이 생존 하트비트를 원자적으로 기록합니다."""
+    target_file = OVERLAY_HEARTBEAT_FILE if heartbeat_file is None else heartbeat_file
+    payload = {"running": bool(running), "pid": os.getpid(), "ts": time.time(), "captureExcluded": capture_excluded}
+    tmp = target_file.with_suffix(".tmp.json")
+    try:
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target_file)
     except Exception:
         pass
 
@@ -341,7 +430,7 @@ class ModeLegendWindow(QtWidgets.QWidget):
         p.setPen(mode_color)
         header = (
             f"MODE: {mode} | HP:{counts['hp_bar']} MOV:{counts['motion']} "
-            f"AOE:{counts['aoe']} PROJ:{counts['proj']} PRED:{counts['predicted']} MY:{counts['my_atk']}"
+            f"AOE:{counts['aoe']} PROJ:{counts['proj']} PRED:{counts['predicted']} MY:{counts['my_atk']}  [F10 숨김]"
         )
         p.drawText(QtCore.QRectF(12.0, 6.0, self.width() - 24.0, 20.0), QtCore.Qt.AlignmentFlag.AlignVCenter, header)
 
@@ -492,6 +581,8 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         boxes_file: Path = DEBUG_BOXES_FILE,
         legend_window: Optional[ModeLegendWindow] = None,
         nav_window: Optional[NavVisionDebugWindow] = None,
+        visible_file: Path = DEBUG_OVERLAY_VISIBLE_FILE,
+        hotkey_poller: Optional[F10TogglePoller] = None,
     ) -> None:
         super().__init__(
             None,
@@ -507,6 +598,9 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self._boxes_file = boxes_file
         self._legend_window = legend_window
         self._nav_window = nav_window
+        self._visible_file = visible_file
+        self._f10_poller = hotkey_poller if hotkey_poller is not None else F10TogglePoller()
+        self._debug_visible: bool = read_debug_overlay_visible(self._visible_file)
         self._win_rect_phys: Tuple[int, int, int, int] = (0, 0, 1280, 720)
         self._payload: Dict[str, Any] = {}
         self._last_rect = None
@@ -521,13 +615,39 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self._worker_timer.setInterval(220)
         self._worker_timer.timeout.connect(self._check_worker_alive)
 
+    @property
+    def debug_visible(self) -> bool:
+        return self._debug_visible
+
+    def set_debug_visible(self, visible: bool) -> None:
+        """디버그 화면 표시만 즉시 켜거나 끄며, 생존 하트비트(_worker_timer)는 그대로 유지합니다."""
+        new_vis = bool(visible)
+        self._debug_visible = new_vis
+        if not new_vis:
+            self.hide()
+            if self._legend_window is not None:
+                self._legend_window.hide()
+            if self._nav_window is not None:
+                self._nav_window._reload_timer.stop()
+                self._nav_window.hide()
+        else:
+            self._last_rect = None
+            self._sync_window_geometry(force=True)
+            self.update()
+
     def start(self) -> None:
-        self.show()
+        self._debug_visible = read_debug_overlay_visible(self._visible_file)
+        if self._debug_visible:
+            self.show()
         if sys.platform == "win32" and QtWidgets.QApplication.platformName() == "windows":
             _apply_win32_click_through(int(self.winId()))
             self._capture_excluded = bool(ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.wintypes.HWND(int(self.winId())), 0x11))
-            self.windowHandle().screenChanged.connect(self._on_screen_changed)
-        self._sync_window_geometry(force=True)
+            if self.windowHandle() is not None:
+                self.windowHandle().screenChanged.connect(self._on_screen_changed)
+        if self._debug_visible:
+            self._sync_window_geometry(force=True)
+        else:
+            self.set_debug_visible(False)
         if self._check_worker_alive():
             return
         self._timer.start()
@@ -578,6 +698,14 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         QtCore.QTimer.singleShot(0, self._sync_window_geometry)
 
     def _sync_window_geometry(self, force: bool = False) -> None:
+        if not self._debug_visible:
+            if self.isVisible():
+                self.hide()
+            if self._legend_window is not None and self._legend_window.isVisible():
+                self._legend_window.hide()
+            if self._nav_window is not None and self._nav_window.isVisible():
+                self._nav_window.hide()
+            return
         rect = find_window_rect_phys(POE2_WINDOW_TITLE)
         if force or rect != self._last_rect:
             self._last_rect = rect
@@ -605,6 +733,13 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
     def _on_tick(self) -> None:
         if STOP_OVERLAY_FLAG.exists():
             self._quit_overlay()
+            return
+        if self._f10_poller.poll_pressed():
+            toggle_debug_overlay_visible(self._visible_file, debounce_sec=0.30)
+        cur_vis = read_debug_overlay_visible(self._visible_file)
+        if cur_vis != self._debug_visible:
+            self.set_debug_visible(cur_vis)
+        if not self._debug_visible:
             return
         self._sync_window_geometry()
         try:
@@ -638,6 +773,8 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self._draw_tag(p, tx, ty, text, color)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        if not self._debug_visible:
+            return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
 
@@ -649,13 +786,13 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         p.save()
         p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),3))
         p.drawRoundedRect(QtCore.QRectF(3,3,w_size[0]-6,w_size[1]-6),9,9)
-        badge=QtCore.QRectF(w_size[0]/2-167,4,334,29)
+        badge=QtCore.QRectF(w_size[0]/2-204,4,408,29)
         p.setBrush(QtGui.QColor(12,24,41,235))
         p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),1))
         p.drawRoundedRect(badge,7,7)
         p.setFont(QtGui.QFont("Malgun Gothic",10,600))
         p.setPen(QtGui.QColor("#ecfbff"))
-        p.drawText(badge,QtCore.Qt.AlignmentFlag.AlignCenter,"● 로컬 자동 진행    Esc  컴퓨터 사용·자동 진행 종료")
+        p.drawText(badge,QtCore.Qt.AlignmentFlag.AlignCenter,"● 로컬 자동 진행   F10 디버그 숨김   Esc 자동 진행 종료")
         p.restore()
         payload = self._payload
         warning = payload.get("bossPattern")

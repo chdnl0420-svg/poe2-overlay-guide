@@ -23,13 +23,16 @@ def test_sale_excludes_protected_and_unidentified_gear():
     from play_runtime.inventory import classify
     assert classify(item()).action=="review"
     assert classify(item(slot="창",mods="힘 +10")).action=="review"
-    for raw in (item(kind="고유"),item(slot="화폐"),item(slot="스킬 젬"),
+    assert classify(item(slot="플라스크")).action=="review"
+    assert classify(item(kind="고유",slot="플라스크")).action=="review"
+    assert classify(item(slot="부적")).action=="review"
+    for raw in (item(slot="화폐"),item(slot="스킬 젬"),
+                item(kind="고유"),
                 item(name="여우 그림자"),item(name="유황 창"),item(name="과부우박"),
                 item(slot="주얼"),item(slot="Jewels"),
-                item(slot="플라스크"),item(slot="부적"),item(mods="미확인"),item(mods="미식별"),
+                item(mods="미확인"),item(mods="미식별"),
                 item(kind="일반",slot="주얼"),item(kind="마법",slot="주얼"),
                 item(slot="심연 주얼"),
-                item(kind="고유"),
                 item(slot="지도"),item(slot="미지원"),item(kind="Unknown")):
         assert classify(raw).action=="stash",raw
     for raw in ("", "상점 열기", item(slot="퀘스트 아이템")):
@@ -194,8 +197,8 @@ def test_Gemini_sale_guard_checks_cell_merchant_gear_and_text(tmp_path,monkeypat
     c.bot.call_worker.return_value={"ok":True,"item":item(name="다른 아이템")}
     assert not app.sell_cell(frame,(0,0))["ok"]
     assert all(call.args[0]=="inspect_bag" for call in c.bot.call_worker.call_args_list)
-    app.candidate=((0,0),item(kind="고유"))
-    c.bot.call_worker.return_value={"ok":True,"item":item(kind="고유")}
+    app.candidate=((0,0),item(slot="주얼"))
+    c.bot.call_worker.return_value={"ok":True,"item":item(slot="주얼")}
     assert not app.sell_cell(frame,(0,0))["ok"]
     assert all(call.args[0]=="inspect_bag" for call in c.bot.call_worker.call_args_list)
 
@@ -247,7 +250,7 @@ def test_verified_vendor_offers_only_loaded_bag_item_and_only_once(tmp_path,monk
     app.next_service=app.failures=0
     app.ready=lambda:True
     app.capture=lambda:({},frame)
-    app.read_cell=Mock(side_effect=[item(kind="고유"),item()])
+    app.read_cell=Mock(side_effect=[item(slot="주얼"),item()])
     monkeypatch.setattr(c,"log_event",Mock())
     monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState({"inventory"}))
     monkeypatch.setattr(c,"read_latest_zone_from_log",lambda p:"모래에 휩쓸린 습지")
@@ -999,7 +1002,7 @@ def test_vendor_ignores_scores_and_keeps_protected_items():
     from play_runtime.inventory import classify
     for name in ("마나 플라스크","생명력 플라스크"):
         assert classify(item(kind="마법",slot="플라스크",name=name,mods="회복량 51% 증가")).action=="review"
-    assert classify(item(kind="고유",slot="플라스크",name="고유 플라스크")).action=="stash"
+    assert classify(item(kind="고유",slot="플라스크",name="고유 플라스크")).action=="review"
     assert classify(item(kind="일반",slot="양손 검",name="원호 칼날",mods="")).action=="review"
     assert classify(item(slot="마법봉",name="진노의 노래",mods="주문 피해 36% 증가\n시전 속도 16% 증가")).action=="review"
     assert classify(item(slot="장갑",mods="공격 시 냉기 피해 10~17 추가\n힘 +17")).action=="review"
@@ -1664,6 +1667,153 @@ def test_camp_identify_missing_offers_extra_camp_approach_once_then_continues(tm
     # reset() clears identify_approached
     app.reset()
     assert not app.identify_approached
+
+
+def test_camp_and_town_return_approach_and_fall_back_to_waypoint_without_timeout(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from play_runtime import farm_travel
+    import ui_header_detector as ui
+
+    log=Mock()
+    monkeypatch.setattr(c,"log_event",log)
+    clock=[10.0]
+    monkeypatch.setattr(c.time,"monotonic",lambda:clock[0])
+
+    # Case 1: Marsh camp return when portal is not visible and stash anchor is outside (314..435)
+    app=c.GameComputer(tmp_path/"camp",threading.Event())
+    shot={"imageWidth":960,"imageHeight":576,"cropWidth":960,"cropHeight":576}
+    field=np.full((576,960,3),65,np.uint8)
+    wp_map=np.zeros((576,960,3),np.uint8)
+    cv2.circle(wp_map,(210,180),12,(240,150,70),-1)
+    cv2.circle(wp_map,(612,32),6,(40,40,190),-1)
+
+    state={"panels":set(),"frame":field,"zone":"모래에 휩쓸린 습지","in_camp_safe":True}
+    app.origin="모래에 휩쓸린 습지"
+    app.in_camp=True
+    app.cleanup_authorized=True
+    app.storage="return"
+    app.next_service=0
+    app.failures=0
+    app.ready=lambda:True
+    app.safe_field=lambda f:True
+    app.capture=lambda:(shot,state["frame"])
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState(state["panels"]))
+    monkeypatch.setattr(c,"camp_safe",lambda f,z:state["in_camp_safe"])
+    monkeypatch.setattr(c,"marsh_camp",lambda f,z:state["in_camp_safe"])
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda p:state["zone"])
+    monkeypatch.setattr(c,"find_poe2_log_path",lambda:None)
+    monkeypatch.setattr(panels,"service_label",lambda f,act,z:(164,126) if act=="open_stash" else None)
+    monkeypatch.setattr(panels,"close_point",lambda f,x,y:(x,y)==(612,32) and state["panels"]=={"waypoint"})
+    monkeypatch.setattr(farm_travel,"waypoint_name",lambda f,verified=None:(260,310))
+    monkeypatch.setattr(farm_travel,"destination_visible",lambda f,name,pt,trade=False:pt==(210,180) and name=="모래에 휩쓸린 습지")
+    monkeypatch.setattr(c.bot,"game_window_matches",lambda s:True)
+    monkeypatch.setattr(c.bot,"ground_label_at",lambda *a:False)
+    monkeypatch.setattr(c.bot,"build_interaction_zones_bgr",lambda f:SimpleNamespace(forbidden=np.zeros((576,960),bool)))
+    monkeypatch.setattr(c.bot,"img_to_screen_xy",lambda x,y,s:(x,y))
+    monkeypatch.setattr(c.bot,"smooth_move_cursor",lambda fn,x,y,**kw:(x,y))
+
+    clicks=[]
+    def worker(name,params):
+        clicks.append((name,params))
+        if name=="click" and params["x"]==260 and params["y"]==310:
+            state["panels"]={"waypoint"}
+            state["frame"]=wp_map
+        elif name=="click" and params["x"]==210 and params["y"]==180:
+            state["panels"]=set()
+            state["frame"]=field
+            state["in_camp_safe"]=False
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"smooth_click",lambda fn,x,y,**kw:fn("click",{"x":x,"y":y}))
+    monkeypatch.setattr(c.bot,"call_worker",worker)
+
+    # Step 1: portal missing -> walks safely via portal_approach first
+    assert app.service_prompt(state["frame"],clock[0],state["zone"])
+    assert list(app.service_cards.values())[0][0]=="portal_approach"
+    assert app.continue_cleanup()
+    assert app.portal_approached and app.storage=="return"
+
+    # Step 2: portal still missing -> switches to return_waypoint and opens waypoint
+    clock[0]=20.0
+    app.next_service=0
+    assert app.service_prompt(state["frame"],clock[0],state["zone"])
+    assert list(app.service_cards.values())==[("return_waypoint",(260,310))]
+    assert app.storage=="return_waypoint"
+    assert app.continue_cleanup()
+    assert state["panels"]=={"waypoint"}
+
+    # Step 3: waypoint panel open -> auto-hovers blue marker and travels to origin
+    clock[0]=30.0
+    app.next_service=0
+    assert app.service_prompt(state["frame"],clock[0],state["zone"])
+    assert list(app.service_cards.values())==[("waypoint_hover",(210,180))]
+    assert app.continue_cleanup()
+
+    clock[0]=40.0
+    app.next_service=0
+    assert app.service_prompt(state["frame"],clock[0],state["zone"])
+    assert list(app.service_cards.values())==[("waypoint_travel",(210,180))]
+    assert app.continue_cleanup()
+    assert app.storage=="returning"
+
+    # Step 4: outside camp in origin -> resumes hunting without bag_check_deferred
+    clock[0]=50.0
+    app.next_service=0
+    assert app.service_prompt(state["frame"],clock[0],state["zone"]) is None
+    assert app.storage is None and not app.cleanup_authorized
+    assert not any(call.args[:2]==("session","bag_check_deferred") for call in log.call_args_list)
+
+    # Case 2: In Town ("지구라트 야영지"), even if failures >= 5, never aborts with bag_check_deferred;
+    # uses portal_approach -> waypoint -> act tab switch -> hover -> travel -> resume.
+    town_app=c.GameComputer(tmp_path/"town",threading.Event())
+    town_state={"panels":set(),"frame":field,"zone":"지구라트 야영지","act":"act1"}
+    town_app.origin="모래에 휩쓸린 습지"
+    town_app.in_camp=False
+    town_app.cleanup_authorized=True
+    town_app.storage="return"
+    town_app.failures=5
+    town_app.next_service=0
+    town_app.ready=lambda:True
+    town_app.safe_field=lambda f:True
+    town_app.capture=lambda:(shot,town_state["frame"])
+    monkeypatch.setattr(ui,"detect_ui_headers",lambda f:ui.UiHeaderState(town_state["panels"]))
+    monkeypatch.setattr(c,"read_latest_zone_from_log",lambda p:town_state["zone"])
+    monkeypatch.setattr(panels,"close_point",lambda f,x,y:(x,y)==(612,32) and town_state["panels"]=={"waypoint"})
+    monkeypatch.setattr(farm_travel,"destination_visible",lambda f,name,pt,trade=False:town_state["act"]=="act2" and pt==(210,180) and name=="모래에 휩쓸린 습지")
+    def town_worker(name,params):
+        if name=="click" and params["x"]==260 and params["y"]==310:
+            town_state["panels"]={"waypoint"}
+            town_state["frame"]=wp_map
+        elif name=="click" and (params["x"],params["y"]) in ((438,53),(480,53),(522,53)):
+            town_state["act"]="act2" if params["x"]==480 else "other"
+        elif name=="click" and params["x"]==210 and params["y"]==180 and town_state["act"]=="act2":
+            town_state["panels"]=set()
+            town_state["frame"]=field
+            town_state["zone"]="모래에 휩쓸린 습지"
+        return {"ok":True}
+    monkeypatch.setattr(c.bot,"call_worker",town_worker)
+
+    # failures=5 in town must NOT defer to None; transitions smoothly to return_waypoint
+    clock[0]=10.0
+    assert town_app.service_prompt(town_state["frame"],clock[0],town_state["zone"]) is None
+    assert town_app.storage=="return_waypoint"
+    clock[0]=15.0
+    town_app.next_service=0
+    assert town_app.service_prompt(town_state["frame"],clock[0],town_state["zone"])
+    assert list(town_app.service_cards.values())==[("return_waypoint",(260,310))]
+    assert town_app.continue_cleanup()
+    assert town_state["panels"]=={"waypoint"}
+
+    # Walk through hover miss on act1 -> switch act1 -> switch act2 -> hover hit -> travel
+    for t in range(20,90,5):
+        clock[0]=float(t)
+        town_app.next_service=0
+        town_app.service_prompt(town_state["frame"],clock[0],town_state["zone"])
+        if town_app.service_cards:
+            town_app.continue_cleanup()
+        if town_app.storage is None:
+            break
+    assert town_state["zone"]=="모래에 휩쓸린 습지"
+    assert town_app.storage is None and not town_app.cleanup_authorized
 
 
 

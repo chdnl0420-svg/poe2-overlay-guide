@@ -2409,6 +2409,222 @@ def test_v165_no_cross_wall_move_no_false_deadend_lake_bridge_diagonal_wall_seal
     assert not bot.ground_label_at(minimap_frame, (100, 60))
 
 
+def test_tab_atlas_unseals_self_trapped_pocket_when_baked_walls_sever_visited_trail(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas, poe2_local_reflex_bot as bot
+
+    events = []
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: events.append((a, k)))
+
+    atlas = tab_atlas.TabAtlas()
+    atlas.bounds = (0, 0, 440, 380)
+    atlas.aligned = True
+    atlas.frames = 30
+    # Outer plaza + small cove at (140..190, 96..140) where West/North/East walls are closed and South neck is sealed by baked_walls:
+    cv2.rectangle(atlas.walls, (24, 24), (416, 356), 255, 5)
+    cv2.rectangle(atlas.walls, (24, 72), (144, 144), 255, -1)
+    cv2.rectangle(atlas.walls, (132, 62), (260, 100), 255, -1)
+    cv2.rectangle(atlas.walls, (186, 72), (260, 144), 255, -1)
+    # Active orange fog frontier far in the SE plaza (>220px away so disconnected-island bridging cannot jump directly):
+    cv2.line(atlas.fog, (388, 290), (388, 330), 255, 5)
+    # Long visited green trail across the main corridor AND inside the cove:
+    cv2.line(atlas.trail, (330, 290), (165, 165), 255, 26)
+    cv2.rectangle(atlas.trail, (150, 108), (180, 136), 255, -1)
+    atlas.position = (164, 118)
+
+    # Simulate false baked_walls across the cove mouth + confirmed blocks that completely seal the player inside:
+    cv2.rectangle(atlas.baked_walls, (138, 134), (192, 150), 255, -1)
+    atlas.blocks.append(((154, 140), 100.0, True))
+    atlas.blocks.append(((174, 140), 100.0, True))
+
+    # Frame 30: first isolated frame records isolation without prematurely breaking intentional blocks on a 1-frame transient
+    atlas.plan(10.0, bot._trace_grid_path)
+    assert atlas.goal is None and len(atlas.isolated_frames) == 1
+
+    # Frame 31: second isolated frame automatically unseals the self-trapped neck and routes back out to the distant fog frontier!
+    atlas.frames += 1
+    atlas.plan(11.0, bot._trace_grid_path)
+    assert atlas.goal is not None and len(atlas.path) > 10
+    assert atlas.goal[0] > 340 and atlas.goal[1] > 260
+    assert any(ev[0][1] == "pocket_unsealed" for ev in events)
+
+
+def test_forward_cone_steering_prevents_backward_flips_and_sticky_goal_holds_across_transient_drop(monkeypatch):
+    import cv2
+    import math
+    from types import SimpleNamespace
+    from pathlib import Path
+    from play_runtime import tab_atlas, poe2_local_reflex_bot as bot
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) Forward-cone steering (stabilize_steer & detour): when cruising toward NW goal [419, 169] (stuck < 2),
+    #    a noisy backward candidate [399, 428] (South, ~140° flip!) MUST be clamped into the NW forward cone (±72°)
+    #    with outer lead distance >= 0.25*h, yielding 0 backward (>=90°) flips across noisy frames!
+    vision = bot.ReflexVision()
+    try:
+        mask_z = np.zeros((576, 960), np.uint8)
+        info = dict(usedTabRidge=True, wallGrid=mask_z.copy(), movementGrid=mask_z.copy(), wallMaskRoi=mask_z.copy(), roiRect=(0, 0, 960, 576))
+        nav = dict(
+            originImg=(480, 245),
+            goalImg=(419, 169),
+            moveImg=(419, 169),
+            goalKind="corridor",
+            destinationActive=True,
+            zone="모래에 휩쓸린 습지",
+            renderInfo=info,
+        )
+        zones = SimpleNamespace(forbidden=mask_z.copy(), transit_blocked=mask_z.copy(), waypoint_mask=mask_z.copy())
+        hsv = np.full((576, 960, 3), (30, 55, 95), np.uint8)
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        analysis = SimpleNamespace(hsv=hsv, zones=zones, navigation=nav, hazards=[], patterns=[], boxes=[])
+
+        first_pt = vision.stabilize_steer(analysis, (419, 169), 10.0, move_held=True, frame=frame)
+        assert first_pt is not None and math.dist((480, 245), first_pt) >= 576 * 0.24
+        # Inject wild backward/perpendicular noisy candidates ([399, 428] South, [892, 245] East, [522, 395] SE):
+        prev_pt = first_pt
+        for idx, noisy in enumerate(((399, 428), (892, 245), (522, 395), (380, 410), (430, 160)), start=1):
+            steered = vision.stabilize_steer(analysis, noisy, 10.0 + idx * 0.18, move_held=True, frame=frame)
+            assert steered is not None
+            dx_p, dy_p = prev_pt[0] - 480, prev_pt[1] - 245
+            dx_c, dy_c = steered[0] - 480, steered[1] - 245
+            cos_step = (dx_p * dx_c + dy_p * dy_c) / (math.hypot(dx_p, dy_p) * math.hypot(dx_c, dy_c))
+            # Turn per frame while MoveHold is active must never flip >= 90° (cos_step > 0, in fact <= ~42°)!
+            assert cos_step > 0.65
+            # And must never point South behind the NW goal (y < 245 or within NW cone):
+            cos_goal = (dx_c * (419 - 480) + dy_c * (169 - 245)) / (math.hypot(dx_c, dy_c) * math.hypot(419 - 480, 169 - 245))
+            assert cos_goal >= math.cos(math.radians(74.0))
+            prev_pt = steered
+
+        # Also verify detour(heading=None) while stuck_count < 2 never picks 90°–180° perpendicular/backward rays:
+        vision.direction = 0  # North
+        vision.stuck_count = 1
+        d_pt = vision.detour(analysis, 12.0)
+        assert d_pt is not None and d_pt[1] < 245  # Strictly Northward hemisphere
+
+        # 2) Sticky TabAtlas goal + dead-reckoned alignment hold:
+        #    - 3–5 rapid follow failures within < 3.5s keep the active goal & last_valid_path instead of dropping in 0.5s.
+        #    - A momentary 1–2s TabAtlas alignment miss preserves destinationActive & steady goalImg via dead reckoning.
+        atlas = vision.atlas
+        w_img = np.zeros((240, 320), np.uint8)
+        cv2.rectangle(w_img, (16, 16), (304, 224), 255, 2)
+        assert atlas.observe(w_img, (120, 120), None, 20.0)
+        atlas.frames = 5
+        gx_t, gy_t = atlas.position[0] + 120, atlas.position[1] - 40
+        atlas.set_destination((gx_t, gy_t), 20.0, "frontier")
+        atlas.plan(20.1, bot._trace_grid_path)
+        assert atlas.goal == (gx_t, gy_t) and len(atlas.path) >= 10
+        saved_path = list(atlas.path)
+
+        # Transient 4-frame trace hiccup within 1.2s (< 3.5s & < 7 frames) MUST keep goal and inertial path!
+        for k in range(1, 5):
+            atlas.frames += 1
+            atlas.plan(20.1 + k * 0.25, lambda *a: [])
+            assert atlas.goal == (gx_t, gy_t)
+            assert len(atlas.path) >= 3
+
+        # Restore normal trace -> clears failed_frames cleanly:
+        atlas.frames += 1
+        atlas.plan(21.5, bot._trace_grid_path)
+        assert atlas.goal == (gx_t, gy_t) and not atlas.failed_frames and len(atlas.path) == len(saved_path)
+
+        # Momentary map_frame miss in _apply_nav_atlas keeps steady dead-reckoned goalImg instead of flipping to local corridor:
+        vision.latched_atlas_pos = (float(atlas.position[0]), float(atlas.position[1]))
+        vision.latched_atlas_ts = 21.5
+        vision.tab_history.shift = (4, -2)
+        monkeypatch.setattr(vision, "map_frame", lambda *a, **kw: False)
+        nav_drop = dict(
+            zone="모래에 휩쓸린 습지",
+            originImg=(480, 245),
+            goalImg=(880, 420),  # Wildly different SE local corridor candidate
+            goalKind="corridor",
+            renderInfo=dict(usedTabRidge=True, fogMaskRoi=np.zeros((200, 300), np.uint8), wallMaskRoi=np.zeros((200, 300), np.uint8), roiRect=(100, 80, 860, 500)),
+        )
+        nav_drop["_atlasCtx"] = (np.zeros((200, 300), np.uint8), 150, 100, 100, 80)
+        vision._apply_nav_atlas(nav_drop, {"goalText": "지구라트 찾기"}, 22.0)
+        assert nav_drop["destinationActive"] is True
+        assert nav_drop["goalImg"] != (880, 420)
+        assert nav_drop["goalImg"][0] > 250 and nav_drop["goalImg"][1] < 200
+    finally:
+        vision.close()
+
+    # 3) Verify game_worker.ps1 MoveSteer WatchMove deadline is >= 1.50s so MoveHold never drops LMB between heartbeats:
+    ps1_text = (Path(__file__).resolve().parent / "play_runtime" / "game_worker.ps1").read_text(encoding="utf-8")
+    assert "Stopwatch.Frequency * 1.55" in ps1_text and "Stopwatch.Frequency * 0.90" not in ps1_text
+
+
+def test_unvisited_fogless_interior_plaza_beats_distant_backtrack_and_seals_island_scattered_lake(monkeypatch):
+    import cv2
+    from play_runtime import tab_atlas, poe2_local_reflex_bot as bot
+
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # Build topology matching live_atlas_1055 / 1125:
+    # - Huge unvisited NW pillared plaza (zero remaining orange fog!) connected via a narrow NW bridge neck
+    #   with oscillation confirmed-blocks / baked plug at the throat,
+    # - Unenclosed central lake filled with small scattered cliff islands (<28 cells) between NW and SE,
+    # - Distant SE branch >200 cells away around the southern marsh loop.
+    atlas = tab_atlas.TabAtlas()
+    atlas.bounds = (0, 0, 880, 560)
+    atlas.aligned = True
+    atlas.frames = 60
+
+    # NW Ziggurat plaza (x=40..360, y=30..210) with small scattered pillars inside:
+    cv2.rectangle(atlas.walls, (40, 30), (360, 210), 58, 3)
+    cv2.line(atlas.walls, (120, 30), (170, 30), 0, 6)  # Mapped NW plaza rim opening (<=17 grid cells)
+    for px_p, py_p in ((110, 90), (180, 80), (250, 95), (150, 150), (230, 145), (300, 110)):
+        cv2.circle(atlas.walls, (px_p, py_p), 9, 58, 2)
+
+    # Narrow NW bridge throat connecting (340, 210) <-> (380, 270) with oscillation block plug:
+    cv2.line(atlas.walls, (324, 210), (364, 270), 58, 3)
+    cv2.line(atlas.walls, (356, 210), (396, 270), 58, 3)
+    cv2.line(atlas.walls, (328, 210), (352, 210), 0, 6)
+    cv2.line(atlas.walls, (368, 270), (392, 270), 0, 6)
+    cv2.line(atlas.baked_walls, (342, 238), (374, 238), 255, 3)  # Oscillation plug across sole throat
+
+    # Visited south corridor loop (x=360..780, y=270..500) wrapping around the central lake (x=430..700, y=210..430),
+    # with an unmapped cliff gap (x=540..630) on the north shore + scattered swamp rocks inside the lake:
+    cv2.rectangle(atlas.walls, (360, 270), (430, 490), 58, 3)
+    cv2.rectangle(atlas.walls, (360, 430), (780, 500), 58, 3)
+    cv2.rectangle(atlas.walls, (700, 250), (820, 500), 58, 3)
+    cv2.line(atlas.walls, (368, 270), (392, 270), 0, 6)
+    cv2.line(atlas.walls, (360, 435), (430, 435), 0, 8)
+    cv2.line(atlas.walls, (430, 440), (430, 486), 0, 6)
+    cv2.line(atlas.walls, (700, 440), (700, 486), 0, 6)
+    # Scattered small swamp rocks inside the central lake (x=475..665, y=245..395) (<28 grid cells each):
+    for lx_i in range(475, 665, 52):
+        for ly_i in range(245, 395, 52):
+            cv2.circle(atlas.walls, (lx_i, ly_i), 6, 58, 2)
+
+    # Mark south corridor as already visited green trail; NW plaza & far East tip remain unvisited:
+    cv2.rectangle(atlas.trail, (370, 280), (420, 480), 255, -1)
+    cv2.rectangle(atlas.trail, (370, 440), (715, 490), 255, -1)
+    atlas.position = (385, 282)
+
+    atlas.plan(30.0, bot._trace_grid_path)
+    assert atlas.goal is not None and atlas.path
+    # Must pierce the NW bridge throat and target the nearby giant NW unvisited Ziggurat plaza (x < 360, y < 210),
+    # NOT backtrack 200+ cells around the South loop to the East corridor, and NEVER cross the central lake (460..670, 210..380)!
+    assert atlas.goal[0] < 360 and atlas.goal[1] < 210
+    assert not any(460 <= px <= 670 and 210 <= py <= 380 for px, py in atlas.path)
+
+    # Also verify quest_exit detects a dark-box '지구라트 야영지' label near the top edge (y ~ 0.024*h = 14px on 576p):
+    from play_runtime.poe2_quest_goal_matcher import build_goal_profile
+    exit_frame = np.full((576, 960, 3), 65, np.uint8)
+    cv2.rectangle(exit_frame, (410, 8), (530, 24), (10, 10, 10), -1)
+    cv2.putText(exit_frame, "ZIGGURAT", (422, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1)
+    goal_dict = {
+        "currentZone": "모래에 휩쓸린 습지",
+        "goalProfile": build_goal_profile("모래에 휩쓸린 습지", "지구라트 찾기"),
+        "goalPoints": [(470, 16, "지구라트 야영지")],
+    }
+    hit_exit = bot.quest_exit(exit_frame, cv2.cvtColor(exit_frame, cv2.COLOR_BGR2HSV), goal_dict)
+    assert hit_exit == (470, 16, "지구라트 야영지")
+
+
+
+
+
 
 
 

@@ -18,9 +18,12 @@ def test_looted_rare_sale_except_jewels(tmp_path):
     for slot in ("주얼","심연 주얼","Jewels","스킬 젬","퀘스트 아이템"):
         assert classify(item(slot)).action!="review"
     assert classify(item("장갑","미확인")).action!="review"
-    assert classify(item("장갑",rarity="고유")).action!="review"
-    for rarity in ("일반","마법","Magic","Normal"):
+    assert classify(item("장갑",rarity="고유")).action=="stash"
+    for rarity in ("일반","마법","희귀","Normal","Magic","Rare"):
         assert classify(item("장갑",rarity=rarity)).action=="review"
+        assert classify(item("주얼",rarity=rarity)).action=="stash"
+    for rarity in ("고유","Unique"):
+        assert classify(item("장갑",rarity=rarity)).action=="stash"
         assert classify(item("주얼",rarity=rarity)).action=="stash"
     assert classify(item("주얼")).action=="stash"
 
@@ -618,3 +621,91 @@ def test_vendor_sale_hold_recovers_only_with_matching_reason_and_gear(tmp_path,m
     )
     assert app.vendor_sale_hold() is False
     assert flag.exists()
+
+
+def test_sell_all_identified_gear_and_flasks_and_never_loot_flasks(tmp_path, monkeypatch):
+    import queue
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import cv2
+    import numpy as np
+    from play_runtime import computer as c, flask_upgrade, live
+    import ui_header_detector as ui
+
+    def make_item(slot, rarity="희귀", name="이름", mods="최대 생명력 +30"):
+        return f"아이템 종류: {slot}\n희귀도: {rarity}\n{name}\n--------\n아이템 레벨: 35\n--------\n{mods}"
+
+    # 1) Normal/magic/rare equipment & ALL grades of flasks sell ("review"); unique equipment is kept ("stash").
+    for rarity in ("일반", "마법", "희귀", "Normal", "Magic", "Rare"):
+        for slot in ("장갑", "갑옷", "투구", "활", "화살통", "반지", "목걸이", "허리띠", "부적", "호신부", "Charms", "버클러", "집중구", "셉터"):
+            assert classify(make_item(slot, rarity=rarity)).action == "review", (slot, rarity)
+    for rarity in ("고유", "Unique"):
+        for slot in ("장갑", "갑옷", "활", "반지", "목걸이", "부적"):
+            assert classify(make_item(slot, rarity=rarity)).action == "stash", (slot, rarity)
+    for rarity in ("일반", "마법", "희귀", "고유", "Normal", "Magic", "Rare", "Unique"):
+        for fslot in ("플라스크", "생명력 플라스크", "마나 플라스크", "Life Flasks", "Mana Flask"):
+            assert classify(make_item(fslot, rarity=rarity, name="생명력 플라스크")).action == "review", (fslot, rarity)
+
+    # 2) Jewels, currency, gems, maps, protected gear, unidentified, and quest items stay protected.
+    for safe_slot in ("주얼", "심연 주얼", "Jewels", "화폐", "스킬 젬", "보조 젬", "지도", "경유석", "서판"):
+        assert classify(make_item(safe_slot, rarity="희귀")).action == "stash", safe_slot
+    for unid in ("미확인", "미식별", "식별되지 않은 아이템", "미감정", "Unidentified"):
+        assert classify(make_item("장갑", rarity="고유", mods=unid)).action == "stash", unid
+    for pname in ("승리자의 얼굴", "과부우박", "유황 창", "여우 그림자", "고통의 밑창", "마엘스트롬 손아귀", "으스스한 관절"):
+        assert classify(make_item("장갑", rarity="고유", name=pname)).action == "stash", pname
+    assert classify(make_item("퀘스트 아이템", rarity="일반")).action == "leave"
+
+    # 3) local_tab keeps sellable gear/flasks out of stash (None), while stashing unique equipment and jewels.
+    app = c.GameComputer(tmp_path, threading.Event())
+    app.storage = "deposit"
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[322:345, 625:645] = 150
+    app.gear_reference = frame.copy()
+    app.capture = lambda: ({"gameHwnd": 5}, frame)
+    app.ready = lambda: True
+    app.stop.wait = lambda t: False
+    monkeypatch.setattr(ui, "detect_ui_headers", lambda f: ui.UiHeaderState({"inventory", "stash"}))
+    monkeypatch.setattr(c, "stash_title", lambda f: "stash")
+    monkeypatch.setattr(c.bot, "game_window_matches", lambda s: True)
+    monkeypatch.setattr(c.bot, "smooth_move_cursor", lambda fn, x, y, **kw: (x, y))
+    monkeypatch.setattr(c.bot, "call_worker", Mock(return_value={"ok": True, "item": make_item("생명력 플라스크", rarity="고유", name="고유 플라스크")}))
+    assert app.local_tab(frame, (0, 0)) is None
+    monkeypatch.setattr(c.bot, "call_worker", Mock(return_value={"ok": True, "item": make_item("갑옷", rarity="희귀", name="희귀 갑옷")}))
+    assert app.local_tab(frame, (0, 0)) is None
+    monkeypatch.setattr(c.bot, "call_worker", Mock(return_value={"ok": True, "item": make_item("갑옷", rarity="고유", name="고유 갑옷")}))
+    assert app.local_tab(frame, (0, 0)) == "창고"
+    monkeypatch.setattr(c.bot, "call_worker", Mock(return_value={"ok": True, "item": make_item("주얼", rarity="희귀", name="희귀 주얼")}))
+    assert app.local_tab(frame, (0, 0)) == "창고"
+
+    # 4) Ground flask drops of ALL grades are completely blocked in filter_loot & local_loot (inspect_drop NEVER called).
+    inspect_spy = Mock(side_effect=AssertionError("flask_upgrade.inspect_drop must never be called"))
+    monkeypatch.setattr(flask_upgrade, "inspect_drop", inspect_spy)
+    client = live.Live(tmp_path, threading.Event(), queue.Queue())
+    drop_img = np.full((140, 260, 3), 25, np.uint8)
+    cv2.rectangle(drop_img, (40, 40), (160, 58), (0, 210, 240), -1)  # yellow/unique-tinted label
+    for label_txt in ("생명력 플라스크", "마나 플라스크", "고급 생명력 플라스 크", "Ultimate Life Flask"):
+        assert live.category("노랑 희귀 장비", label_txt) is None
+        assert live.category("주황 고유 장비 후보", label_txt) is None
+        client.local_skipped.clear()
+        client.computer.skipped.clear()
+        client.reader = SimpleNamespace(recognize_bgr=lambda patch, upscale=4, t=label_txt: [{"text": t}])
+        kept = client.filter_loot(drop_img, {"f1": (40, 40, 120, 18)}, 10.0)
+        assert kept == {}
+        assert len(client.local_skipped) == 1 and len(client.computer.skipped) == 1
+
+    # Even if a flask card reaches local_loot directly, it is skipped without calling inspect_drop or pick().
+    loot_app = SimpleNamespace(
+        cards={"f1": (40, 40, 120, 18), "c2": (40, 80, 120, 18)},
+        image=drop_img,
+        skipped=[],
+        ready=lambda: True,
+        pick=Mock(),
+        skip=Mock(),
+    )
+    client.loot_kinds = {"f1": "flask", "c2": "currency"}
+    client.local_skipped.clear()
+    client.local_loot(loot_app)
+    inspect_spy.assert_not_called()
+    loot_app.pick.assert_called_once()
+    assert loot_app.pick.call_args.args[:2] == ("c2", "currency")

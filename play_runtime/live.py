@@ -44,13 +44,18 @@ def _is_scroll_drop(text):
     return bool(name and (re.search(r"감정주[문믄몬]서|scrollofwisdom",name,re.I) or name.endswith("주문서")))
 
 
+def _is_flask_drop(text):
+    name=re.sub(r"\s+","",text or "")
+    return bool(name and re.search(r"플라스[크그]|플래스크|flask",name,re.I))
+
+
 def category(hint,text):
     name=re.sub(r"\s+","",text)
     if re.fullmatch(r"(?:[가-힣]+)?(?:주얼|쥬얼|에메랄드|사파이어|루비|다이아몬드)|(?:[a-z]+)*(?:jewel|emerald|sapphire|ruby|diamond)",name,re.I):
         return "jewel"
-    if _is_scroll_drop(name):
+    if _is_scroll_drop(name) or _is_flask_drop(name):
         return None
-    if not name or hint.startswith("파랑") or re.search(r"플라스[크그]|플래스크|flask|거점|체크포인트|포털|전이문|보관함|상인|야영지|은신처|골드|퀘스트목표",name,re.I):
+    if not name or hint.startswith("파랑") or re.search(r"거점|체크포인트|포털|전이문|보관함|상인|야영지|은신처|골드|퀘스트목표",name,re.I):
         return None
     if "미가공" in name or "스킬젬" in name:
         return "gem"
@@ -201,18 +206,14 @@ class Live(threading.Thread):
             patch=frame[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
             rows=self.reader.recognize_bgr(patch,upscale=4)
             joined="".join(row["text"] for row in rows)
-            if re.search(r"플라스[크그]|플래스크|flask",joined,re.I):
-                kept[key]=(x,y,w,h)
-                self.loot_kinds[key]="flask"
-                continue
-            kind=category(hint," ".join(row["text"] for row in rows))
+            kind=None if _is_flask_drop(joined) else category(hint," ".join(row["text"] for row in rows))
             if kind:
                 kept[key]=(x,y,w,h)
                 self.loot_kinds[key]=kind
             else:
                 if inner.size:
                     self.local_skipped.append((now+6.0,inner.copy()))
-                    if hint.startswith(("흰색","파랑")) or _is_scroll_drop(joined):
+                    if hint.startswith(("흰색","파랑")) or _is_scroll_drop(joined) or _is_flask_drop(joined):
                         self.computer.skipped.append((now+30,inner.copy()))
         self.local_skipped=self.local_skipped[-16:]
         self.computer.skipped=self.computer.skipped[-12:]
@@ -232,20 +233,24 @@ class Live(threading.Thread):
             cards.sort(key=priority)
         for key,(x,y,w,h) in cards:
             kind=self.loot_kinds.pop(key,None)
+            inner=app.image[y+2:y+h-2,x+2:x+w-2] if h>4 and w>4 else app.image[y:y+h,x:x+w]
             if kind=="flask":
-                from .flask_upgrade import inspect_drop
-                inspect_drop(app,self.reader,(x,y,w,h))
-                app.skip(time.monotonic())
-                return
+                if inner.size:
+                    now_m=time.monotonic()
+                    self.local_skipped.append((now_m+6.0,inner.copy()))
+                    app.skipped.append((now_m+30.0,inner.copy()))
+                continue
             if kind is None:
                 patch=app.image[max(0,y-4):y+h+4,max(0,x-5):x+w+5]
-                hint=label_hint(app.image[y+2:y+h-2,x+2:x+w-2])
+                hint=label_hint(inner)
                 rows=self.reader.recognize_bgr(patch,upscale=4)
-                if re.search(r"플라스[크그]|플래스크|flask","".join(row["text"] for row in rows),re.I):
-                    from .flask_upgrade import inspect_drop
-                    inspect_drop(app,self.reader,(x,y,w,h))
-                    app.skip(time.monotonic())
-                    return
+                joined="".join(row["text"] for row in rows)
+                if _is_flask_drop(joined):
+                    if inner.size:
+                        now_m=time.monotonic()
+                        self.local_skipped.append((now_m+6.0,inner.copy()))
+                        app.skipped.append((now_m+30.0,inner.copy()))
+                    continue
                 kind=category(hint," ".join(row["text"] for row in rows))
             if kind and not self.stop.is_set() and app.ready():
                 app.pick(key,kind,time.monotonic())

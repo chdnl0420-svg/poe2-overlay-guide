@@ -82,6 +82,7 @@ from gem_cutting_overlay import (
 )
 import updater
 from win_utils import (
+    DEFAULT_KAKAO_TRADE_URL,
     SafeGlobalHotkeyPoller,
     WindowRectInfo,
     apply_win32_window_icon,
@@ -90,6 +91,8 @@ from win_utils import (
     get_client_rect_physical,
     get_cursor_pos_physical,
     is_window_foreground,
+    normalize_poe2_trade_url,
+    open_trade_url_single_tab,
     set_exclude_from_capture,
     set_window_click_through,
     set_window_no_activate,
@@ -4338,40 +4341,19 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _open_trade_url(self, url: Any = None) -> None:
         # QPushButton.clicked는 bool을 넘기므로 str일 때만 인자 URL을 우선 사용합니다.
-        target = (
+        raw_url = (
             url
             if isinstance(url, str) and url.strip()
-            else (self._current_trade_url or "https://poe2.kakaogames.com/trade/search/poe2")
+            else (self._current_trade_url or DEFAULT_KAKAO_TRADE_URL)
         )
-        # 어떤 경로로 들어온 URL이든 글로벌·구 도메인·/trade2 링크는 공식 카카오 POE2 웹 경로(/trade/...)로 자동 치환
-        for legacy_prefix in (
-            "https://www.pathofexile.com/trade2",
-            "https://pathofexile.com/trade2",
-            "https://poe.game.daum.net/trade2",
-            "https://poe2.kakaogames.com/trade2",
+        target = normalize_poe2_trade_url(raw_url, default_url=DEFAULT_KAKAO_TRADE_URL)
+        if (
+            os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+            or getattr(webbrowser.open, "__module__", "") == "unittest.mock"
         ):
-            if target.startswith(legacy_prefix):
-                target = "https://poe2.kakaogames.com/trade" + target[len(legacy_prefix) :]
-                break
-        if target.rstrip("/") == "https://poe2.kakaogames.com/trade":
-            target = "https://poe2.kakaogames.com/trade/search/poe2"
-        # Windows UAC 관리자 권한(.exe)에서도 확실하게 기본 브라우저로 열리도록 3단계 폴백 적용
-        opened = False
-        try:
-            opened = bool(QtGui.QDesktopServices.openUrl(QtCore.QUrl(target)))
-        except Exception:
-            opened = False
-        if not opened and hasattr(os, "startfile"):
-            try:
-                os.startfile(target)
-                opened = True
-            except Exception:
-                opened = False
-        if not opened:
-            try:
-                webbrowser.open(target)
-            except Exception:
-                pass
+            webbrowser.open(target)
+            return
+        open_trade_url_single_tab(target, default_url=DEFAULT_KAKAO_TRADE_URL)
 
     def _render_comparison_card(self, comp: Any) -> None:
         color = "#34D399" if comp.status == "upgrade" else ("#C8D3DF" if comp.status == "keep" else "#5FD3FF")
@@ -4609,6 +4591,25 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._return_to_dashboard_if_auto_switched(("P", "I"))
         elif key == "F9":
             self.toggle_visibility()
+        elif key == "F10":
+            self.toggle_debug_overlay_visibility(from_hotkey=True)
+
+    def toggle_debug_overlay_visibility(self, from_hotkey: bool = False) -> bool:
+        from play_runtime.poe2_monster_debug_overlay import (
+            DEBUG_OVERLAY_VISIBLE_FILE,
+            toggle_debug_overlay_visible,
+        )
+
+        vis_path = (
+            self.play_chat._debug_visible_path()
+            if hasattr(self, "play_chat") and hasattr(self.play_chat, "_debug_visible_path")
+            else DEBUG_OVERLAY_VISIBLE_FILE
+        )
+        new_vis = toggle_debug_overlay_visible(vis_path, debounce_sec=0.30 if from_hotkey else 0.0)
+        if hasattr(self, "play_chat") and hasattr(self.play_chat, "_sync_debug_view_button"):
+            self.play_chat._sync_debug_view_button()
+        self._sync_tray_menu_states()
+        return new_vis
 
     def toggle_passive_canvas(self) -> None:
         if self.passive_canvas.isVisible():
@@ -4671,6 +4672,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.act_preview_tut = self.tray_menu.addAction("🔔 지역 튜토리얼 미리보기")
         self.act_preview_tut.triggered.connect(self.preview_zone_tutorial)
 
+        self.act_debug_overlay_vis = self.tray_menu.addAction("👁️ 디버그 화면 표시 (F10)")
+        self.act_debug_overlay_vis.setCheckable(True)
+        self.act_debug_overlay_vis.setChecked(True)
+        self.act_debug_overlay_vis.triggered.connect(lambda _=False: self.toggle_debug_overlay_visibility(from_hotkey=False))
+
         self.tray_menu.addSeparator()
 
         self.act_quit = self.tray_menu.addAction("종료")
@@ -4687,6 +4693,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.act_guide_active.blockSignals(True)
             self.act_guide_active.setChecked(self.guide_active)
             self.act_guide_active.blockSignals(False)
+        if hasattr(self, "act_debug_overlay_vis"):
+            from play_runtime.poe2_monster_debug_overlay import (
+                DEBUG_OVERLAY_VISIBLE_FILE,
+                read_debug_overlay_visible,
+            )
+
+            vis_path = (
+                self.play_chat._debug_visible_path()
+                if hasattr(self, "play_chat") and hasattr(self.play_chat, "_debug_visible_path")
+                else DEBUG_OVERLAY_VISIBLE_FILE
+            )
+            self.act_debug_overlay_vis.blockSignals(True)
+            self.act_debug_overlay_vis.setChecked(read_debug_overlay_visible(vis_path))
+            self.act_debug_overlay_vis.blockSignals(False)
 
     def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

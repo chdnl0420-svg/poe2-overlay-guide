@@ -94,7 +94,28 @@ public static class AgComputerUseNative
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
     [DllImport("user32.dll")]
     private static extern short VkKeyScanW(char ch);
@@ -153,6 +174,13 @@ public static class AgComputerUseNative
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MONITORINFO
@@ -232,6 +260,14 @@ public static class AgComputerUseNative
     public static void Init()
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
+        lock (inputLock)
+        {
+            uint tick = GetLastInputTick();
+            if (tick != 0) lastKnownInputTick = tick;
+            hasBotCursor = false;
+            userInputSeqValue = 0;
+            lastUserInputUnixMsValue = 0;
+        }
         watching = true;
         var thread = new Thread(() =>
         {
@@ -239,6 +275,7 @@ public static class AgComputerUseNative
             {
                 if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
                     EmergencyStopped = true;
+                try { PollUserInput(); } catch { }
                 try { WatchIce(); } catch { ReleaseIce(); }
                 try { WatchChannel(); } catch { ReleaseChannel(); }
                 try { WatchMove(); } catch { ReleaseMove(); }
@@ -249,9 +286,154 @@ public static class AgComputerUseNative
         thread.Start();
     }
 
+    private static readonly object inputLock = new object();
+    private static int botInputDepth = 0;
+    private static uint lastKnownInputTick = 0;
+    private static bool hasBotCursor = false;
+    private static int botCursorX = 0;
+    private static int botCursorY = 0;
+    private static long botInputMuteUntilTick = 0;
+    private static long f10IgnoreUntilTick = 0;
+    private static int userInputSeqValue = 0;
+    private static long lastUserInputUnixMsValue = 0;
+
+    public static int UserInputSeq
+    {
+        get { PollUserInput(); lock (inputLock) return userInputSeqValue; }
+    }
+
+    public static long LastUserInputUnixMs
+    {
+        get { PollUserInput(); lock (inputLock) return lastUserInputUnixMsValue; }
+    }
+
+    private static uint GetLastInputTick()
+    {
+        LASTINPUTINFO lii = new LASTINPUTINFO();
+        lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref lii)) return 0;
+        return lii.dwTime;
+    }
+
+    private static void BeginBotInput()
+    {
+        lock (inputLock) { botInputDepth++; }
+    }
+
+    private static void EndBotInput(bool syncCursorFromOS)
+    {
+        uint tick = GetLastInputTick();
+        POINT pt = new POINT();
+        bool gotPt = syncCursorFromOS && GetCursorPos(out pt);
+        lock (inputLock)
+        {
+            if (tick != 0) lastKnownInputTick = tick;
+            if (syncCursorFromOS && gotPt)
+            {
+                hasBotCursor = true;
+                botCursorX = pt.X;
+                botCursorY = pt.Y;
+            }
+            botInputMuteUntilTick = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 75L / 1000L);
+            if (botInputDepth > 0) botInputDepth--;
+        }
+    }
+
+    private static bool BotSetCursorPos(int x, int y)
+    {
+        BeginBotInput();
+        try { return SetCursorPos(x, y); }
+        finally { EndBotInput(true); }
+    }
+
+    public static void ResetUserInputTracking()
+    {
+        uint tick = GetLastInputTick();
+        lock (inputLock)
+        {
+            if (tick != 0) lastKnownInputTick = tick;
+            hasBotCursor = false;
+            botInputMuteUntilTick = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 120L / 1000L);
+        }
+    }
+
+    public static void PollUserInput()
+    {
+        if (EmergencyStopped) return;
+        bool detected = false;
+        uint curTick = GetLastInputTick();
+        POINT pt;
+        bool gotPt = GetCursorPos(out pt);
+        bool f10Down = (GetAsyncKeyState(0x79) & 0x8000) != 0;
+        long nowTs = Stopwatch.GetTimestamp();
+
+        lock (inputLock)
+        {
+            if (f10Down)
+            {
+                f10IgnoreUntilTick = nowTs + (Stopwatch.Frequency * 350L / 1000L);
+                if (curTick != 0) lastKnownInputTick = curTick;
+                return;
+            }
+            if (botInputDepth > 0 || nowTs < botInputMuteUntilTick || nowTs < f10IgnoreUntilTick)
+            {
+                if (curTick != 0) lastKnownInputTick = curTick;
+                if (gotPt && botInputDepth > 0)
+                {
+                    botCursorX = pt.X;
+                    botCursorY = pt.Y;
+                }
+                return;
+            }
+            if (curTick != 0)
+            {
+                if (lastKnownInputTick == 0)
+                {
+                    lastKnownInputTick = curTick;
+                }
+                else if (curTick != lastKnownInputTick)
+                {
+                    lastKnownInputTick = curTick;
+                    detected = true;
+                }
+            }
+            if (gotPt && hasBotCursor)
+            {
+                int dx = pt.X - botCursorX;
+                int dy = pt.Y - botCursorY;
+                if (dx * dx + dy * dy >= 22 * 22)
+                {
+                    detected = true;
+                }
+            }
+            if (detected)
+            {
+                hasBotCursor = false;
+                userInputSeqValue++;
+                lastUserInputUnixMsValue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+        }
+
+        if (detected)
+        {
+            ReleaseMove();
+            ReleaseIce();
+            ReleaseChannel();
+        }
+    }
+
     public static void StopMonitor()
     {
         watching = false;
+    }
+
+    private static bool IsExcludedWindowClass(string cls)
+    {
+        if (string.IsNullOrEmpty(cls)) return false;
+        string c = cls.ToLowerInvariant();
+        return c == "chrome_widgetwin_1" || c == "chrome_widgetwin_0" || c == "mozillawindowclass"
+            || c == "cabinetwclass" || c == "explorewclass" || c == "applicationframewindow"
+            || c == "consolewindowclass" || c == "cascadia_hosting_window_class";
     }
 
     public static bool IsTarget(long hwnd, uint pid)
@@ -259,9 +441,15 @@ public static class AgComputerUseNative
         var window = new IntPtr(hwnd);
         uint owner;
         GetWindowThreadProcessId(window, out owner);
+        if (owner != pid) return false;
+        var cls = new StringBuilder(128);
+        GetClassName(window, cls, cls.Capacity);
+        string clsName = cls.ToString();
+        if (IsExcludedWindowClass(clsName)) return false;
+        if (string.Equals(clsName, "POEWindowClass", StringComparison.OrdinalIgnoreCase)) return true;
         var name = new StringBuilder(128);
         GetWindowText(window, name, name.Capacity);
-        return owner == pid && name.ToString() == "Path of Exile 2";
+        return name.ToString() == "Path of Exile 2";
     }
 
     public static bool IsGame(long hwnd, uint pid)
@@ -270,12 +458,94 @@ public static class AgComputerUseNative
         return IsTarget(hwnd, pid) && GetForegroundWindow() == window && !IsIconic(window);
     }
 
+    private static void SendAltKey(bool down)
+    {
+        var inp = new INPUT[1];
+        inp[0] = new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            U = new InputUnion
+            {
+                ki = new KEYBDINPUT
+                {
+                    wVk = 0x12,
+                    wScan = 0,
+                    dwFlags = down ? KEYEVENTF_EXTENDEDKEY : (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                    time = 0,
+                    dwExtraInfo = IntPtr.Zero
+                }
+            }
+        };
+        BeginBotInput();
+        try { SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))); }
+        finally { EndBotInput(false); }
+    }
+
     public static bool ActivateGame(long hwnd, uint pid)
     {
         if (EmergencyStopped || !IsTarget(hwnd, pid)) return false;
         var window = new IntPtr(hwnd);
-        if (IsIconic(window)) ShowWindow(window, 9);
-        return SetForegroundWindow(window);
+        if (IsIconic(window))
+        {
+            ShowWindow(window, 9);
+            Thread.Sleep(35);
+        }
+        if (GetForegroundWindow() == window && !IsIconic(window)) return true;
+
+        AllowSetForegroundWindow(-1);
+        AllowSetForegroundWindow((int)pid);
+        BringWindowToTop(window);
+        SetForegroundWindow(window);
+        if (GetForegroundWindow() == window && !IsIconic(window)) return true;
+
+        IntPtr fg = GetForegroundWindow();
+        uint curTid = GetCurrentThreadId();
+        uint unusedPid;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out unusedPid) : 0;
+        uint targetTid = GetWindowThreadProcessId(window, out unusedPid);
+        bool attachedFg = fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true);
+        bool attachedTarget = targetTid != 0 && targetTid != curTid && targetTid != fgTid && AttachThreadInput(curTid, targetTid, true);
+        try
+        {
+            ShowWindow(window, IsIconic(window) ? 9 : 5);
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+            if (GetForegroundWindow() != window && (GetAsyncKeyState(0x12) & 0x8000) == 0)
+            {
+                SendAltKey(true);
+                try
+                {
+                    BringWindowToTop(window);
+                    SetForegroundWindow(window);
+                }
+                finally
+                {
+                    SendAltKey(false);
+                }
+            }
+        }
+        finally
+        {
+            if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+            if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (GetForegroundWindow() == window && !IsIconic(window)) return true;
+            Thread.Sleep(25);
+        }
+
+        SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
+        SetWindowPos(window, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
+        BringWindowToTop(window);
+        SetForegroundWindow(window);
+        for (int i = 0; i < 3; i++)
+        {
+            if (GetForegroundWindow() == window && !IsIconic(window)) return true;
+            Thread.Sleep(20);
+        }
+        return GetForegroundWindow() == window && !IsIconic(window);
     }
 
     private static Rectangle GetLiveVirtualScreenRect()
@@ -457,8 +727,7 @@ public static class AgComputerUseNative
 
     public static void MouseMove(int x, int y)
     {
-
-        SetCursorPos(x, y);
+        BotSetCursorPos(x, y);
     }
 
     private static bool CanMove(long hwnd, uint pid, string dir)
@@ -489,7 +758,7 @@ public static class AgComputerUseNative
             double offset = 2 * (1 - u) * u * bend;
             int px = start.X + (int)Math.Round(dx * u - dy * offset);
             int py = start.Y + (int)Math.Round(dy * u + dx * offset);
-            if (!SetCursorPos(px, py)) return false;
+            if (!BotSetCursorPos(px, py)) return false;
             int remaining = duration * i / steps - (int)timer.ElapsedMilliseconds;
             if (i < steps && remaining > 0) Thread.Sleep(remaining);
         }
@@ -671,7 +940,7 @@ public static class AgComputerUseNative
                     keys.Add(vk);
                 }
                 if (keys.Count == 0) return false;
-                if (hasPos) SetCursorPos(x, y);
+                if (hasPos) BotSetCursorPos(x, y);
                 channelWindow = hwnd;
                 channelPid = pid;
                 channelDir = dir;
@@ -692,7 +961,7 @@ public static class AgComputerUseNative
                     ReleaseChannel();
                     return false;
                 }
-                if (hasPos) SetCursorPos(x, y);
+                if (hasPos) BotSetCursorPos(x, y);
             }
             channelDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.5);
             return true;
@@ -776,7 +1045,7 @@ public static class AgComputerUseNative
             }
             if (x > 0 || y > 0)
             {
-                SetCursorPos(x, y);
+                BotSetCursorPos(x, y);
             }
             if (start)
             {
@@ -784,7 +1053,7 @@ public static class AgComputerUseNative
                 {
                     if (moveWindow == hwnd && movePid == pid && (GetAsyncKeyState(0x01) & 0x8000) != 0)
                     {
-                        moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+                        moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.55);
                         return true;
                     }
                     ReleaseMove();
@@ -797,7 +1066,7 @@ public static class AgComputerUseNative
                     ReleaseMove();
                     return false;
                 }
-                moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+                moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.55);
                 return true;
             }
         }
@@ -817,7 +1086,7 @@ public static class AgComputerUseNative
                 moveDir = dir;
                 SendMouseFlag(MOUSEEVENTF_LEFTDOWN);
             }
-            moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.90);
+            moveDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.55);
             return true;
         }
     }
@@ -828,7 +1097,9 @@ public static class AgComputerUseNative
         inp[0].type = INPUT_MOUSE;
         inp[0].U.mi.dwFlags = flag | MOUSEEVENTF_VIRTUALDESK;
         inp[0].U.mi.mouseData = data;
-        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        BeginBotInput();
+        try { SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))); }
+        finally { EndBotInput(false); }
     }
 
     public static void MouseClick(int x, int y, bool hasPos, string button, int clicks)
@@ -844,7 +1115,7 @@ public static class AgComputerUseNative
             ReleaseMove();
         }
         EnsurePostReleaseDelay();
-        if (hasPos) { SetCursorPos(x, y); Thread.Sleep(2); }
+        if (hasPos) { BotSetCursorPos(x, y); Thread.Sleep(2); }
         uint downFlag = MOUSEEVENTF_LEFTDOWN;
         uint upFlag = MOUSEEVENTF_LEFTUP;
         if (b == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
@@ -895,7 +1166,9 @@ public static class AgComputerUseNative
         INPUT[] inp = new INPUT[1];
         inp[0].type = INPUT_KEYBOARD;
         inp[0].U.ki = BuildKeyInput(vk, keyUp);
-        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        BeginBotInput();
+        try { SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))); }
+        finally { EndBotInput(false); }
     }
 
     private static ushort ResolveKey(string token)
@@ -1100,7 +1373,11 @@ public static class AgComputerUseNative
                 pair[i].U.ki.wScan = value;
                 pair[i].U.ki.dwFlags = KEYEVENTF_UNICODE | (i == 1 ? KEYEVENTF_KEYUP : 0u);
             }
-            if (SendInput(2, pair, Marshal.SizeOf(typeof(INPUT))) != 2) return false;
+            BeginBotInput();
+            bool sentOk;
+            try { sentOk = SendInput(2, pair, Marshal.SizeOf(typeof(INPUT))) == 2; }
+            finally { EndBotInput(false); }
+            if (!sentOk) return false;
         }
         return true;
     }
@@ -1458,6 +1735,10 @@ function Handle-Action([string]$action, $p) {
     'focus_window' {
       return @{ ok = [AgComputerUseNative]::ActivateGame($GameHwnd, $GamePid) }
     }
+    'reset_user_input' {
+      [AgComputerUseNative]::ResetUserInputTracking()
+      return @{ ok = $true; userInputSeq = [AgComputerUseNative]::UserInputSeq }
+    }
     'status' {
       $sm = [AgComputerUseNative]::GetVirtualScreenAndMouse()
       $monitors = Get-MonitorsArray
@@ -1478,6 +1759,8 @@ function Handle-Action([string]$action, $p) {
         overlayActive    = [bool][AgComputerUseNative]::OverlayActive
         cursorActive     = [bool][AgComputerUseNative]::CursorApplied
         emergencyStopped = [bool][AgComputerUseNative]::EmergencyStopped
+        userInputSeq     = [int][AgComputerUseNative]::UserInputSeq
+        lastUserInputMs  = [long][AgComputerUseNative]::LastUserInputUnixMs
         uptimeMs         = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartedAt)
       }
     }

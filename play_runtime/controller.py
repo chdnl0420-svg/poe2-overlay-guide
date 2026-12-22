@@ -1,6 +1,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -363,15 +364,24 @@ class FallbackFarmTracker:
 def game_target():
     user = ctypes.windll.user32
     user.FindWindowW.restype = wt.HWND
-    hwnd = user.FindWindowW(None, "Path of Exile 2")
+    hwnd = user.FindWindowW("POEWindowClass", "Path of Exile 2") or user.FindWindowW(None, "Path of Exile 2")
     pid = wt.DWORD()
     if hwnd:
         user.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
         try:
             if psutil.Process(pid.value).name().lower() in ("pathofexile_kg.exe", "pathofexile.exe", "pathofexilesteam.exe"):
-                return hwnd, pid.value
+                return int(hwnd), int(pid.value)
         except psutil.Error:
             pass
+    try:
+        from win_utils import find_poe2_window
+        info = find_poe2_window()
+        if info and info.hwnd:
+            user.GetWindowThreadProcessId(wt.HWND(info.hwnd), ctypes.byref(pid))
+            if psutil.Process(pid.value).name().lower() in ("pathofexile_kg.exe", "pathofexile.exe", "pathofexilesteam.exe"):
+                return int(info.hwnd), int(pid.value)
+    except Exception:
+        pass
     return None
 
 
@@ -400,16 +410,52 @@ class Heartbeats:
 class FocusRecovery:
     @staticmethod
     def restore(user,current,window):
+        win_id = getattr(window, "value", window)
+        try:
+            if user.IsIconic(window):
+                user.ShowWindowAsync(window, 9)
+        except Exception:
+            pass
+        try:
+            user.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
         foreground=user.GetForegroundWindow()
-        if not foreground:
-            return False
-        thread=user.GetWindowThreadProcessId(wt.HWND(foreground),None)
-        if not thread or thread==current or not user.AttachThreadInput(current,thread,True):
+        fg_id = getattr(foreground, "value", foreground)
+        if fg_id and fg_id == win_id:
+            return True
+        thread=user.GetWindowThreadProcessId(wt.HWND(foreground),None) if foreground else 0
+        target_thread=user.GetWindowThreadProcessId(window,None)
+        attached_fg=bool(thread and thread!=current and user.AttachThreadInput(current,thread,True))
+        attached_target=bool(target_thread and target_thread!=current and target_thread!=thread and user.AttachThreadInput(current,target_thread,True))
+        if foreground and not attached_fg and thread!=current:
             return False
         try:
-            return bool(user.SetForegroundWindow(window))
+            try:
+                user.BringWindowToTop(window)
+            except Exception:
+                pass
+            ok=bool(user.SetForegroundWindow(window))
+            now_fg=getattr(user.GetForegroundWindow(),"value",user.GetForegroundWindow())
+            if now_fg==win_id:
+                return True
+            if hasattr(user,"keybd_event"):
+                user.keybd_event(0x12,0,1,0)
+                try:
+                    try:
+                        user.BringWindowToTop(window)
+                    except Exception:
+                        pass
+                    ok=bool(user.SetForegroundWindow(window)) or ok
+                finally:
+                    user.keybd_event(0x12,0,3,0)
+            now_fg=getattr(user.GetForegroundWindow(),"value",user.GetForegroundWindow())
+            return bool(ok and now_fg==win_id)
         finally:
-            user.AttachThreadInput(current,thread,False)
+            if attached_target:
+                user.AttachThreadInput(current,target_thread,False)
+            if attached_fg:
+                user.AttachThreadInput(current,thread,False)
 
     def __init__(self):
         self.next_try = 0
@@ -440,6 +486,73 @@ class FocusRecovery:
         return True
 
 
+class UserPauseTracker:
+    """사용자 물리 마우스·키보드 입력 및 비활성 창 전환 시 3분(180초) 자동 대기를 추적합니다."""
+
+    def __init__(self, duration: float = 180.0):
+        self.duration = float(duration)
+        self.pause_until = 0.0
+        self.reason = ""
+        self.last_seq = 0
+        self.paused = False
+
+    def reset(self, seq: int = 0):
+        self.pause_until = 0.0
+        self.reason = ""
+        self.paused = False
+        self.last_seq = max(self.last_seq, int(seq or 0))
+
+    def update(self, now: float, *, foreground: bool, idle_sec, worker_seq: int = 0, resume_requested: bool = False):
+        seq = int(worker_seq or 0)
+        if resume_requested:
+            self.reset(seq)
+            return {
+                "remainingSec": 0.0,
+                "reason": "",
+                "newUserInput": False,
+                "resumedFromPause": False,
+                "justExpired": False,
+            }
+
+        new_user_input = seq > self.last_seq
+        if new_user_input:
+            self.last_seq = seq
+            self.pause_until = now + self.duration
+            self.reason = "user_input"
+
+        was_paused = self.paused
+        fg_wait = 0.0
+        if not foreground:
+            if idle_sec is None:
+                fg_wait = self.duration
+            elif float(idle_sec) < self.duration:
+                fg_wait = max(0.0, self.duration - float(idle_sec))
+
+        user_rem = max(0.0, self.pause_until - now) if self.pause_until > 0 else 0.0
+        if user_rem <= 0.0 and self.pause_until > 0.0 and foreground:
+            self.pause_until = 0.0
+            if self.reason == "user_input":
+                self.reason = ""
+
+        remaining = max(user_rem, fg_wait)
+        if remaining > 0.0:
+            reason = "user_input" if user_rem >= fg_wait and self.reason == "user_input" else ("user_input" if user_rem > 0 else "game_not_foreground")
+            self.reason = reason
+            self.paused = True
+        else:
+            self.reason = ""
+            self.paused = False
+            self.pause_until = 0.0
+
+        return {
+            "remainingSec": remaining,
+            "reason": self.reason,
+            "newUserInput": new_user_input,
+            "resumedFromPause": bool(was_paused and not self.paused),
+            "justExpired": bool(was_paused and user_rem <= 0.0 and fg_wait <= 0.0),
+        }
+
+
 def pending_gem_review(log):
     try:
         with log.open("rb") as stream:
@@ -466,12 +579,14 @@ class Session(threading.Thread):
         self.stop_event = threading.Event()
         self.live = Live(ROOT, self.stop_event, events)
         self._stale_panel_hold = (bool(self.live.computer.manual) and read(ROOT/"boot_order.json").get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending"))
+        self.resume_now_flag = ROOT / "resume_now.flag"
         self.rest = RestScheduler()
         self.farm = FallbackFarmTracker()
         self.children = []
         self.worker = None
         self.last_fault = None
         self.exit_reason=None
+        self._activate_on_start = not resuming
         self.flags = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
 
     def _clear_stale_panel_hold(self, reason):
@@ -496,6 +611,7 @@ class Session(threading.Thread):
             self.keep_resume = closing
         self.cancelled.set()
         self.stop_event.set()
+        self.resume_now_flag.unlink(missing_ok=True)
         if not closing:
             self.keep_resume = False
             self.resume_file.unlink(missing_ok=True)
@@ -658,8 +774,35 @@ class Session(threading.Thread):
             if self.cancelled.is_set():
                 self.notice("자동 진행을 종료했습니다.")
 
+    def request_immediate_resume(self):
+        try:
+            self.resume_now_flag.parent.mkdir(parents=True, exist_ok=True)
+            self.resume_now_flag.touch()
+        except OSError:
+            pass
+
+    def _activate_game_window(self, hwnd, pid):
+        if self.stop_event.is_set() or any(f.exists() for f in self.flags):
+            return False
+        if game_target() != (hwnd, pid):
+            return False
+        user = ctypes.windll.user32
+        window = wt.HWND(hwnd)
+        if user.IsIconic(window):
+            user.ShowWindowAsync(window, 9)
+        FocusRecovery.restore(user, ctypes.windll.kernel32.GetCurrentThreadId(), window)
+        if bot.foreground_game_hwnd() != hwnd and not self.stop_event.is_set():
+            bot.call_worker("focus_window")
+        if bot.foreground_game_hwnd() != hwnd and not self.stop_event.is_set():
+            try:
+                from win_utils import activate_hwnd
+                activate_hwnd(hwnd)
+            except Exception:
+                pass
+        return bot.foreground_game_hwnd() == hwnd
+
     def cycle(self, hwnd, pid):
-        for f in self.flags:
+        for f in (*self.flags, self.resume_now_flag):
             f.unlink(missing_ok=True)
         self.tools(True, False)
         for role in ("overlay", "bot"):
@@ -668,6 +811,7 @@ class Session(threading.Thread):
         started = time.monotonic()
         watch = Heartbeats(started)
         focus = FocusRecovery()
+        user_pause = UserPauseTracker(duration=180.0)
         handled = recorded = 0
         recap=None
         awaiting_revive = False
@@ -756,13 +900,57 @@ class Session(threading.Thread):
                 if reset:
                     log_event("session",reset[0],**reset[1])
                     self.notice("새 인스턴스를 확인했습니다. 반복 사냥을 다시 시작합니다.")
+            foreground = bot.foreground_game_hwnd() == hwnd
+            resume_now = self.resume_now_flag.exists()
+            if resume_now:
+                self.resume_now_flag.unlink(missing_ok=True)
+                focus.attempts = 0
+                focus.next_try = 0
+                if self.live.focus_allowed() and self.live.decisions.pending is None and not foreground:
+                    self._activate_game_window(hwnd, pid)
+                reset_info = bot.call_worker("reset_user_input")
+                user_pause.reset(reset_info.get("userInputSeq", status.get("userInputSeq", 0)))
+                foreground = bot.foreground_game_hwnd() == hwnd
+                log_event("session", "user_pause_resumed", manual=True, foreground=foreground)
+                self.notice("대기를 해제하고 자동 진행을 즉시 재개합니다.")
+                pause_state = {"remainingSec": 0.0, "reason": "", "newUserInput": False, "resumedFromPause": False, "justExpired": False}
+            else:
+                if not foreground and self._activate_on_start:
+                    self._activate_on_start = False
+                    if self.live.focus_allowed() and self.live.decisions.pending is None:
+                        restored = self._activate_game_window(hwnd, pid)
+                        reset_info = bot.call_worker("reset_user_input")
+                        user_pause.reset(reset_info.get("userInputSeq", status.get("userInputSeq", 0)))
+                        log_event("session", "focus_start", restored=restored)
+                        foreground = bot.foreground_game_hwnd() == hwnd
+                idle_sec = 0.0 if foreground else focus.idle_seconds()
+                pause_state = user_pause.update(
+                    now,
+                    foreground=foreground,
+                    idle_sec=idle_sec,
+                    worker_seq=status.get("userInputSeq", 0),
+                )
+                if pause_state["newUserInput"]:
+                    was_already = bool(user_pause.paused and pause_state["remainingSec"] > 0 and pause_state["reason"] == "user_input")
+                    self.tools(True, False)
+                    bot.call_worker("move_release")
+                    bot.call_worker("ice_release")
+                    log_event("session", "user_input_pause", seq=user_pause.last_seq, seconds=180)
+                    if was_already:
+                        self.notice("사용자 마우스/키보드 입력이 감지되어 3분간 대기합니다. 앱에서 '▶ 즉시 재개'로 바로 이어갈 수 있습니다.")
+                if pause_state["resumedFromPause"]:
+                    log_event("session", "user_pause_resumed", manual=False, foreground=foreground)
+                    self.notice("3분 대기가 끝나 자동 진행을 재개합니다.")
+
+            user_pause_rem = float(pause_state["remainingSec"])
+            user_pause_reason = str(pause_state["reason"])
             farm_evt = self.farm.update_progress(
                 zone,
                 now,
                 mode=str(data.get("mode") or ""),
                 detected_monsters=int(data.get("detectedMonsters") or 0),
                 has_frontier=bool(data.get("hasFrontier",True) or data.get("bossPattern")),
-                paused=rest_hold or self.live.computer.busy() or not (bot_ok and overlay_ok) or bot.foreground_game_hwnd()!=hwnd,
+                paused=rest_hold or user_pause_rem > 0 or self.live.computer.busy() or not (bot_ok and overlay_ok) or not foreground,
                 level=self.live.computer.level,
             )
             if farm_evt:
@@ -777,36 +965,33 @@ class Session(threading.Thread):
             farm_info.update(goldTarget=self.live.gold_target,verifiedGold=balance,goldFarming=bool(self.farm.gold_target))
             bot.write_json_safe(bot.STREAM_STATUS_FILE, dict(
                 running=True, pid=os.getpid(), supervisorMode="local",
+                userPauseRemainingSec=int(math.ceil(user_pause_rem)) if user_pause_rem > 0 else 0,
+                userPauseReason=user_pause_reason if user_pause_rem > 0 else "",
                 live=dict(state="local" if self.live.connected else "starting",
                           connectionIssue=self.live.connection_issue,
                           protected=self.live.computer.manual,reviewRequested=self.live.review_requested,
-                          guard=self.live.computer.busy() or rest_hold,
+                          guard=self.live.computer.busy() or rest_hold or (user_pause_rem > 0),
                           sessions=self.live.sessions, frames=self.live.frames),
                 **rest_info,
                 **farm_info,
             ))
-            foreground = bot.foreground_game_hwnd() == hwnd
             if not foreground:
                 self.tools(True, False)
             if self.live.focus_allowed() and self.live.decisions.pending is None and focus.due(now, foreground, 0 if foreground else focus.idle_seconds()):
                 if self.stop_event.is_set() or any(f.exists() for f in self.flags):
                     return False
                 if game_target() == (hwnd, pid) and (focus.idle_seconds() or 0)>=180:
-                    user = ctypes.windll.user32
-                    window = wt.HWND(hwnd)
-                    if user.IsIconic(window):
-                        user.ShowWindowAsync(window, 9)
-                    user.SetForegroundWindow(window)
-                    if bot.foreground_game_hwnd() != hwnd and not self.stop_event.is_set():
-                        bot.call_worker("focus_window")
-                    if (focus.attempts>=3 and bot.foreground_game_hwnd()!=hwnd
-                            and not self.stop_event.is_set() and not any(f.exists() for f in self.flags)
-                            and game_target()==(hwnd,pid) and (focus.idle_seconds() or 0)>=180):
-                        focus.restore(user,ctypes.windll.kernel32.GetCurrentThreadId(),window)
-                        log_event("session","focus_retry",restored=bot.foreground_game_hwnd()==hwnd)
-                if focus.attempts == 3 and bot.foreground_game_hwnd() != hwnd:
+                    restored = self._activate_game_window(hwnd, pid)
+                    reset_info = bot.call_worker("reset_user_input")
+                    user_pause.last_seq = max(user_pause.last_seq, int(reset_info.get("userInputSeq", 0) or 0))
+                    log_event("session","focus_retry",restored=restored,attempt=focus.attempts)
+                    foreground = bot.foreground_game_hwnd() == hwnd
+                if focus.attempts == 3 and not foreground:
                     self.notice("게임 창 활성화를 기다리고 있습니다. 입력을 멈추고 10초마다 다시 시도합니다.")
             if not foreground:
+                continue
+            if user_pause_rem > 0:
+                self.tools(True, False)
                 continue
             if not (overlay_ok and bot_ok and hb.get("captureExcluded")):
                 self.tools(True, False)

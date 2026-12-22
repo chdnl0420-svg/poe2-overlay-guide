@@ -24,7 +24,13 @@ import numpy as np
 
 from .inventory import _has_dark_label_band
 from .poe2_boss_patterns import AttackPattern, charge_cues, detect_attack_cues, predict_attacks
-from .poe2_monster_detector import _get_hanning, _is_in_hud_mask, detect_monsters_residual_flow_bgr
+from .poe2_monster_detector import (
+    MultiFrameMotionDetector,
+    _get_hanning,
+    _is_in_hud_mask,
+    detect_monster_hp_bars_bgr,
+    detect_monsters_residual_flow_bgr,
+)
 from .poe2_quest_goal_matcher import QuestGoalTracker, build_goal_profile, classify_label_target, extract_dark_label_boxes_bgr, is_interaction_label, match_portal_label
 from .poe2_quest_goal_matcher import _label_features, stash_pair
 
@@ -498,169 +504,16 @@ def detect_monsters_with_boxes_bgr(
     *,
     hsv: Optional[np.ndarray] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
-    h, w = img_bgr.shape[:2]
-    if hsv is None:
-        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    field_bottom = int(h*0.73)
-    field = hsv[:field_bottom]
-    red = cv2.bitwise_or(cv2.inRange(field, (0, 100, 32), (11, 255, 255)),
-                         cv2.inRange(field, (166, 100, 32), (180, 255, 255)))
-    orange = cv2.inRange(field, (11, 165, 130), (26, 255, 255))
-    blue, green, r = [cv2.extractChannel(img_bgr[:field_bottom], i) for i in range(3)]
-    rg = cv2.subtract(r, green)
-    cv2.bitwise_and(red, cv2.inRange(rg, 24, 255), red)
-    cv2.bitwise_and(orange, cv2.inRange(cv2.subtract(green, blue), 35, 255), orange)
-    has_boss_bar = detect_top_boss_bar_bgr(img_bgr)
-    paired = []
-    short = cv2.bitwise_and(red, cv2.inRange(rg, 31, 255))
-    pale = cv2.inRange(rg,28,64) & cv2.inRange(green,74,158) & cv2.inRange(cv2.absdiff(blue,green),0,18)
-    for mask, min_width, is_orange in ((red, max(5, int(w * 0.008)), False), (orange, max(12, int(w * 0.021)), True),
-                                       (short, max(3, round(w*.003)), False), (pale, max(15,round(w*.022)), False)):
-        tiny, shielded = mask is short, mask is pale
-        if ignore_mask is not None and ignore_mask.shape == (h, w):
-            cv2.subtract(mask, ignore_mask[:field_bottom], mask)
-        if tiny:
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2,min_width),np.uint8))
-        else:
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, min_width | 1), np.uint8))
-        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-            x, y, bw, bh = cv2.boundingRect(c)
-            if tiny:
-                y -= 1
-                if bw>w*.010 or bh>5 or y+bh+5>=field_bottom:
-                    continue
-            if not min_width <= bw <= w * 0.06 or not 2 <= bh <= max(7, h * 0.014):
-                continue
-            if (not tiny and bw < bh * (4.5 if is_orange else 2.0)) or _is_in_hud_mask((x + bw * 0.5) / w, (y + bh * 0.5) / h):
-                continue
-            if not tiny and cv2.countNonZero(mask[y:y + bh, x:x + bw]) < bw * bh * 0.55:
-                continue
-            band = np.s_[y:y + bh, x:x + bw]
-            above = np.s_[y - 4:y - 1, x:x + bw]
-            below = np.s_[y + bh + 1:y + bh + 4, x:x + bw]
-            bar_r = cv2.mean(r[band])[0]
-            top, bottom = cv2.mean(r[above])[0], cv2.mean(r[below])[0]
-            full_width = bw
-            if shielded:
-                if not .024*w<=bw<=.035*w or bh>4 or cv2.countNonZero(mask[band])<bw*bh*.87:
-                    continue
-                outside=max(cv2.mean(green[above])[0],cv2.mean(green[below])[0])
-                if green[band].std()>26 or cv2.mean(green[band])[0]-outside<40:
-                    continue
-            elif tiny:
-                full_width = round(w*.0315)
-                end = x+full_width-1
-                if end>w or rg[band].max()<44:
-                    continue
-                tail = green[y:y+bh,x+bw:end]
-                tint = rg[y:y+bh,x+bw:end]
-                shade = ((tint>=5)&(tint<=27)&(tail<43)).mean(axis=1)
-                if np.count_nonzero(shade>=.82)<2 or not 12<tail.mean()<29 or tail.std()>=11:
-                    continue
-                outside = max(rg[y-5:y-2,x:end].mean(),rg[y+bh+2:y+bh+5,x:end].mean())
-                if rg[y:y+bh,x:end].mean()-outside<11:
-                    continue
-            elif is_orange:
-                if bar_r - max(top, bottom) < 55:
-                    continue
-            else:
-                jump = cv2.mean(rg[band])[0] - max(cv2.mean(rg[above])[0], cv2.mean(rg[below])[0])
-                saturation = cv2.mean(hsv[band])[1]
-                core=False
-                if has_boss_bar and .016*w<=bw<=.035*w and jump>=24 and saturation>=135:
-                    bright=(rg[band]>=50)&(green[band]<62)&(cv2.absdiff(green[band],blue[band])<25)
-                    stripe=cv2.morphologyEx(bright.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((1,3),np.uint8))
-                    core=bool(np.any((stripe[1:] & stripe[:-1]).sum(axis=1)>=max(.015*w,bw*.57)))
-                if jump < 8 or saturation < 121 or (not core and abs(cv2.mean(green[band])[0]-cv2.mean(blue[band])[0]) > 11):
-                    continue
-                dip = min(cv2.mean(green[above])[0], cv2.mean(green[below])[0]) - cv2.mean(green[band])[0]
-                if jump < 14 and dip < 24:
-                    continue
-                solid = core or (jump >= 14 and bw >= w * 0.017 and (dip >= 22 or bar_r - max(top, bottom) >= 22))
-                nominal = int(round(w * 0.0315))
-                if bw < nominal - 2:
-                    end = min(w, x + nominal)
-                    tail = green[y:y + bh, x + bw:end]
-                    if tail.size:
-                        side = min(cv2.mean(green[y-4:y-1, x+bw:end])[0], cv2.mean(green[y+bh+1:y+bh+4, x+bw:end])[0])
-                        tinted = rg[y:y+bh,x+bw:end]
-                        strong=(rg[band]>66).sum(axis=1)
-                        twin_rows=np.count_nonzero(strong>=bw*.65)>=2
-                        dark_tail = (jump>=26 and bw>=w*.010 and end-x==nominal and cv2.mean(tail)[0]<38
-                                     and (has_boss_bar or (twin_rows and side-cv2.mean(tail)[0]>=5))
-                                     and cv2.countNonZero(cv2.inRange(tinted,6,26))>=.80*tail.size)
-                        if dark_tail or (side - cv2.mean(tail)[0] >= 17 and cv2.countNonZero(cv2.inRange(tail, 0, 49)) >= tail.size*0.55):
-                            full_width = nominal
-                left = x+bw-nominal
-                shield = False
-                if full_width==bw and bw<w*.022 and left>=0 and jump>=25:
-                    strip = np.s_[y:y+bh,left:x]
-                    bright = (green[strip]>=80)&(r[strip]>=100)&(cv2.absdiff(blue[strip],green[strip])<22)
-                    outside = max(green[y-4:y-1,left:x].mean(),green[y+bh+1:y+bh+4,left:x].mean())
-                    if np.count_nonzero(bright.mean(axis=1)>=.8)>=2 and green[strip].mean()>outside+35:
-                        shield = True
-                        full_width = nominal
-                if full_width < 0.022*w or (not solid and full_width == bw):
-                    continue
-                if bw < nominal*0.5 and bh < h*0.0052 and bar_r < 70:
-                    continue
-                span = max(3, nominal//6) | 1
-                stripe = cv2.blur(rg[band], (span, 1), borderType=cv2.BORDER_ISOLATED | cv2.BORDER_REPLICATE)
-                peak = stripe[:, span//2:bw-span//2].max()
-                if peak < 50 or cv2.mean(rg[band])[0] < 30:
-                    continue
-                if full_width > bw and peak < 70 and green[y:y+bh, x:x+full_width].mean(axis=1).min() > 42:
-                    continue
-                sides = rg[max(0, y-10):y+bh+10, max(0, x-4):x+bw+4]
-                tall = cv2.morphologyEx(cv2.inRange(sides, 31, 255), cv2.MORPH_OPEN,
-                                        np.ones((bh+5, 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
-                if not core and cv2.countNonZero(tall) >= (bh+5)*2:
-                    continue
-                if shield:
-                    x = left
-            tag = hsv[y-9:y+1, max(0, x-14):x+2]
-            if cv2.countNonZero(cv2.inRange(tag, (21, 130, 170), (36, 255, 255))) >= 6:
-                continue
-            tx = min(w - 1, x + full_width // 2)
-            box_w = max(int(w * 0.055), int(round(full_width * 1.5)))
-            box_h = max(36, int(h * 0.19))
-            bx = max(0, min(w - box_w, tx - box_w // 2))
-            by = y + bh + max(2, int(h * 0.008))
-            box_h=body_extent(img_bgr,tx,by,box_w,box_h)
-            ty = by + int(box_h * 0.55)
-            if _is_in_hud_mask(tx / w, ty / h):
-                continue
-            if any(abs(tx - t[0]) <= 16 and abs(ty - t[1]) <= 16 for t, _ in paired):
-                continue
-            dist = math.hypot(tx - w * 0.50, ty - h * 0.47)
-            paired.append(((tx, ty, dist, has_boss_bar), {
-                "x": bx, "y": by, "w": box_w, "h": box_h, "kind": "hp_bar", "aimX": tx, "aimY": ty, "barPixels": bw,
-            }))
-    special=special_bar(img_bgr)
-    if special and special[0]=="rare" and 15<=special[1]<=45:
-        def stripe_fraction(mask,width):
-            return cv2.boxFilter(mask.astype(np.float32),-1,(width,2),anchor=(0,0))
-        head=stripe_fraction((rg>43)&(green<70),5)
-        tail=stripe_fraction((rg>3)&(rg<36)&(green<45),16)
-        possible=((head[:,:-11]>.79)&(tail[:,11:]>.76)).astype(np.uint8)
-        for contour in cv2.findContours(possible,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
-            x,y,span,rows=cv2.boundingRect(contour)
-            tx,ty=x+15,y+67
-            if not (3<=span<=11 and 2<=rows<=4 and 87<y<field_bottom-30 and 35<x<w-55):
-                continue
-            if _is_in_hud_mask(tx/w,y/h) or _is_in_hud_mask(tx/w,ty/h):
-                continue
-            if ignore_mask is not None and cv2.countNonZero(ignore_mask[y:y+4,x:x+30]):
-                continue
-            if abs(span+3-special[1]*.30)>4 or np.count_nonzero(rg[y+6:y+90,x-25:x+55]>49)<24:
-                continue
-            if any(abs(tx-t[0])<=16 and abs(ty-t[1])<=16 for t,_ in paired):
-                continue
-            paired.append(((tx,ty,math.hypot(tx-w*.50,ty-h*.47),has_boss_bar),
-                           dict(x=tx-26,y=y+7,w=52,h=109,kind="hp_bar",aimX=tx,aimY=ty,barPixels=span+3)))
-    paired.sort(key=lambda item: item[0][2])
-    return [t for t, _ in paired], [box for _, box in paired]
+    if img_bgr is None or getattr(img_bgr, "ndim", 0) != 3:
+        return [], []
+    return detect_monster_hp_bars_bgr(
+        img_bgr,
+        ignore_mask=ignore_mask,
+        hsv=hsv,
+        has_boss_bar=detect_top_boss_bar_bgr(img_bgr),
+        special=special_bar(img_bgr),
+        body_extent_fn=body_extent,
+    )
 
 
 def detect_monsters_bgr(img_bgr: np.ndarray) -> List[Tuple[int, int, float, bool]]:
@@ -785,16 +638,48 @@ def estimate_background_shift_vec(
         f1 -= float(np.mean(f1))
         win = _get_hanning(f0.shape[1], f0.shape[0])
         (dx, dy), response = cv2.phaseCorrelate(f0, f1, win)
-        if response >= 0.08 and math.isfinite(dx+dy):
+        if response >= 0.18 and math.isfinite(dx+dy):
             dxs.append(float(dx)*scale)
             dys.append(float(dy)*scale)
 
-    if len(dxs) < 3:
-        region = np.s_[int(h*0.14):int(h*0.765), int(w*0.20):int(w*0.80)]
-        a, b = prev_g[region].astype(np.float32), cur_g[region].astype(np.float32)
-        (dx, dy), response = cv2.phaseCorrelate(a, b, _get_hanning(a.shape[1], a.shape[0]))
-        if response >= 0.10 and math.isfinite(dx+dy):
-            return dx*scale, dy*scale, math.hypot(dx, dy)*scale
+    if len(dxs) >= 2:
+        med_dx = float(np.median(dxs))
+        med_dy = float(np.median(dys))
+        return med_dx, med_dy, math.hypot(med_dx, med_dy)
+
+    track_mask = np.zeros((h, w), dtype=np.uint8)
+    track_mask[int(h * 0.12):int(h * 0.76), int(w * 0.06):int(w * 0.85)] = 255
+    cv2.ellipse(
+        track_mask,
+        (int(w * 0.50), int(h * 0.44)),
+        (max(8, int(w * 0.12)), max(10, int(h * 0.15))),
+        0, 0, 360, 0, -1,
+    )
+    pts0 = cv2.goodFeaturesToTrack(
+        prev_g, maxCorners=160, qualityLevel=0.02, minDistance=8, mask=track_mask,
+    )
+    if pts0 is not None and len(pts0) >= 10:
+        pts1, st, _ = cv2.calcOpticalFlowPyrLK(
+            prev_g, cur_g, pts0, None, winSize=(19, 19), maxLevel=4,
+        )
+        ok = st.ravel() == 1 if st is not None else np.zeros(len(pts0), dtype=bool)
+        p0 = pts0[ok].reshape(-1, 2)
+        p1 = pts1[ok].reshape(-1, 2)
+        if len(p0) >= 8:
+            _, inl = cv2.findHomography(p0, p1, cv2.RANSAC, 2.0)
+            if inl is not None and int(np.count_nonzero(inl)) >= 6:
+                shifts = p1[inl.ravel().astype(bool)] - p0[inl.ravel().astype(bool)]
+                med_dx = float(np.median(shifts[:, 0])) * scale
+                med_dy = float(np.median(shifts[:, 1])) * scale
+                return med_dx, med_dy, math.hypot(med_dx, med_dy)
+
+    region = np.s_[int(h*0.14):int(h*0.765), int(w*0.20):int(w*0.80)]
+    a, b = prev_g[region].astype(np.float32), cur_g[region].astype(np.float32)
+    a -= float(np.mean(a))
+    b -= float(np.mean(b))
+    (dx, dy), response = cv2.phaseCorrelate(a, b, _get_hanning(a.shape[1], a.shape[0]))
+    if response >= 0.22 and math.isfinite(dx+dy):
+        return dx*scale, dy*scale, math.hypot(dx, dy)*scale
     if not dxs:
         return 0.0, 0.0, 0.0
     med_dx = float(np.median(dxs))
@@ -933,8 +818,9 @@ def detect_moving_monsters_with_boxes_bgr(
     boss_active: Optional[bool] = None,
     max_shift: Optional[float] = None,
     micro_out: Optional[List[Dict[str, Any]]] = None,
+    multi_detector: Optional[MultiFrameMotionDetector] = None,
 ) -> Tuple[List[Tuple[int, int, float, bool]], List[Dict[str, Any]]]:
-    """배경 카메라 이동을 상쇄한 잔여 광학 흐름(poe2_monster_detector)으로 살아 움직이는 풀피 몬스터를 탐지."""
+    """배경 카메라 이동을 상쇄한 잔여 광학 흐름(t-1 + 다중 프레임 t-3/t-5)으로 살아 움직이는 풀피·저속 몬스터를 탐지."""
     if prev_img is None or cur_img is None or prev_img.shape[:2] != cur_img.shape[:2]:
         return [], []
     h, w = cur_img.shape[:2]
@@ -944,9 +830,11 @@ def detect_moving_monsters_with_boxes_bgr(
     if boss_active is None:
         sb = special_bar(cur_img)
         boss_active = bool(detect_top_boss_bar_bgr(cur_img) or (sb and sb[0] in ("boss", "rare")))
-    eff_max_shift = float(max_shift) if max_shift is not None else (38.0 if boss_active else 9.5)
+    eff_max_shift = float(max_shift) if max_shift is not None else (88.0 if boss_active else 84.0)
     mag = estimate_background_shift_px(prev_img, cur_img) if bg_shift is None else bg_shift
     if mag >= eff_max_shift:
+        if multi_detector is not None:
+            multi_detector.reset()
         return [], []
 
     if mag < 1.0 and w >= 900:
@@ -964,8 +852,8 @@ def detect_moving_monsters_with_boxes_bgr(
             p["coherence"] >= 0.96 and (w*.5-p["aimX"])*p["flowX"] + (h*.47-p["aimY"])*p["flowY"] > 0)]
     elif mag >= 2.5:
         flow_boxes = detect_monsters_residual_flow_bgr(prev_img, cur_img, ignore_mask=ignore_mask,
-                                                       base_mag_threshold=1.60 if boss_active else 1.85,
-                                                       min_coherence=0.76,
+                                                       base_mag_threshold=1.60 if boss_active else 1.75,
+                                                       min_coherence=0.72,
                                                        boss_active=bool(boss_active))
     else:
         base_thr = 0.95 if (boss_active and micro_out is not None) else 1.60
@@ -980,6 +868,14 @@ def detect_moving_monsters_with_boxes_bgr(
                     if not _is_in_hud_mask(mx / float(w), my / float(h)):
                         micro_out.append(dict(p))
             flow_boxes = [p for p in flow_boxes if p["flowMag"] >= 1.60 or p.get("largeBody")]
+    if multi_detector is not None:
+        flow_boxes = multi_detector.update_and_detect(
+            cur_img,
+            prev_bgr=prev_img,
+            ignore_mask=ignore_mask,
+            boss_active=bool(boss_active),
+            primary_boxes=flow_boxes,
+        )
     cx, cy = w * 0.50, h * 0.47
     targets: List[Tuple[int, int, float, bool]] = []
     out_boxes: List[Dict[str, Any]] = []
@@ -2959,19 +2855,23 @@ class MonsterTracker:
                 d = math.hypot(dcx - px, dcy - py)
                 if det.get("kind") == "motion":
                     track = self._tracks[ti]
-                    if track.get("kind") != "motion" or track["misses"]:
+                    if track.get("kind") != "motion" or int(track.get("misses", 0)) > self.max_miss_frames:
                         continue
                     vx, vy = dcx - track["cx"] - bg_dx, dcy - track["cy"] - bg_dy
+                    step_dist = math.hypot(vx, vy)
                     is_large_motion = bool(det.get("largeBody") or track.get("largeBody"))
-                    max_step = max(24.0, match_r) if is_large_motion else max(18.0, min(match_r, track["w"] * 1.2))
-                    if math.hypot(vx, vy) > max_step:
+                    max_step = max(36.0, match_r) if is_large_motion else max(28.0, min(match_r, max(track["w"], track["h"]) * 1.5))
+                    if step_dist > max_step:
                         continue
-                    if "flowX" in det and not is_large_motion:
+                    if "flowX" in det and not is_large_motion and step_dist >= 5.0:
                         fx, fy = float(det["flowX"]), float(det["flowY"])
-                        if vx * fx + vy * fy < 0.35 * math.hypot(vx, vy) * math.hypot(fx, fy):
+                        fmag = math.hypot(fx, fy)
+                        if fmag >= 1.5 and (vx * fx + vy * fy < 0.0):
                             continue
-                        if vx * track["vx"] + vy * track["vy"] < 0 or math.hypot(vx, vy) < 1.0:
-                            continue
+                        t_speed = math.hypot(float(track["vx"]), float(track["vy"]))
+                        if t_speed >= 3.0 and int(track.get("misses", 0)) == 0:
+                            if vx * track["vx"] + vy * track["vy"] < -0.5 * step_dist * t_speed:
+                                continue
                 if d <= match_r:
                     pairs.append((d, ti, di))
         pairs.sort(key=lambda item: item[0])
@@ -3033,7 +2933,8 @@ class MonsterTracker:
                 })
             else:
                 misses = int(t["misses"]) + 1
-                if not t["confirmed"]:
+                unconfirmed_tol = (t.get("kind") == "motion" and int(t.get("hits", 0)) >= 2 and misses <= 1)
+                if not t["confirmed"] and not unconfirmed_tol:
                     continue
                 if misses > self.max_miss_frames:
                     continue
@@ -3063,7 +2964,7 @@ class MonsterTracker:
                     "flowMag": float(t.get("flowMag", 0.0)),
                     "hits": int(t["hits"]),
                     "misses": misses,
-                    "confirmed": True,
+                    "confirmed": bool(t["confirmed"]),
                     "created_at": float(t.get("created_at", cur_now)),
                     "ai_shots": int(t.get("ai_shots", 0)),
                     "aimX": int(round(px)),
@@ -3816,6 +3717,69 @@ def reacquire_bar(box,hits,shift):
     return None
 
 
+def _match_motion_template(before, current, box, shift=(0.0, 0.0)):
+    ch, cw = current.shape[:2]
+    bh_img, bw_img = before.shape[:2]
+    x0 = max(0, min(bw_img - 1, int(box["x"])))
+    y0 = max(0, min(bh_img - 1, int(box["y"])))
+    bw = max(8, min(bw_img - x0, int(box["w"])))
+    bh = max(8, min(bh_img - y0, int(box["h"])))
+    if bw < 8 or bh < 8:
+        return None
+    before_g = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY) if before.ndim == 3 else before
+    current_g = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY) if current.ndim == 3 else current
+    template = before_g[y0:y0 + bh, x0:x0 + bw]
+    if template.size == 0 or float(np.std(template)) < 2.0:
+        return None
+    vx = max(-18.0, min(18.0, float(box.get("vx", 0.0))))
+    vy = max(-18.0, min(18.0, float(box.get("vy", 0.0))))
+    exp_dx = float(shift[0]) + vx
+    exp_dy = float(shift[1]) + vy
+    pad = max(24, min(68, int(round(max(bw, bh) * 0.65 + math.hypot(exp_dx, exp_dy) * 0.5))))
+    cx0 = max(0, int(round(x0 + exp_dx)) - pad)
+    cy0 = max(0, int(round(y0 + exp_dy)) - pad)
+    cx1 = min(cw, int(round(x0 + exp_dx)) + bw + pad)
+    cy1 = min(ch, int(round(y0 + exp_dy)) + bh + pad)
+    if cx1 - cx0 < bw or cy1 - cy0 < bh:
+        return None
+    area = current_g[cy0:cy1, cx0:cx1]
+    _, score, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
+    return float(score), int(cx0 + dx), int(cy0 + dy), bw, bh
+
+
+def reacquire_motion(before, current, hsv, zones, box, shift):
+    if box.get("kind") != "motion" or box.get("bossHold") or "bossTitle" in box:
+        return None
+    ch, cw = current.shape[:2]
+    exp_x = float(box.get("aimX", box["x"] + box["w"] * 0.5)) + float(shift[0])
+    exp_y = float(box.get("aimY", box["y"] + box["h"] * 0.5)) + float(shift[1])
+    _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
+    hp_radius = max(34.0, min(78.0, max(float(box["w"]), float(box["h"])) * 1.1))
+    hp_near = [
+        b for b in hits
+        if b.get("kind") == "hp_bar" and math.dist((exp_x, exp_y), (b["aimX"], b["aimY"])) <= hp_radius
+    ]
+    if hp_near:
+        hp_near.sort(key=lambda b: math.dist((exp_x, exp_y), (b["aimX"], b["aimY"])))
+        return hp_near[0]
+    matched = _match_motion_template(before, current, box, shift=shift)
+    if matched is None:
+        return None
+    score, bx, by, bw, bh = matched
+    bg_mag = math.hypot(float(shift[0]), float(shift[1]))
+    min_score = 0.45 if (box.get("largeBody") or bg_mag >= 6.0) else 0.52
+    if score < min_score:
+        return None
+    ax = max(0, min(cw - 1, bx + bw // 2))
+    ay = max(0, min(ch - 1, by + bh // 2))
+    if _is_in_hud_mask(ax / float(cw), ay / float(ch)):
+        return None
+    return {
+        "x": bx, "y": by, "w": bw, "h": bh,
+        "kind": "motion", "aimX": ax, "aimY": ay,
+    }
+
+
 def _current_target_present(before, current, hsv, zones, box, aim):
     x, y = aim
     if box["kind"] == "boss_hold":
@@ -3831,12 +3795,26 @@ def _current_target_present(before, current, hsv, zones, box, aim):
         return any(b["x"]-8 <= x <= b["x"]+b["w"]+8 and b["y"]-10 <= y <= b["y"]+b["h"]+10 for b in hits)
     if "bossTitle" in box and not same_title(special_bar(current),box["bossTitle"]):
         return False
-    x0, y0 = box["x"], box["y"]
-    template = before[y0:y0+box["h"], x0:x0+box["w"]]
-    area = current[max(0, y0-12):y0+box["h"]+12, max(0, x0-12):x0+box["w"]+12]
-    _, score, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
-    bx, by = max(0, x0-12)+dx, max(0, y0-12)+dy
-    return score >= 0.72 and bx < x < bx+box["w"] and by < y < by+box["h"]
+    _, hits = detect_monsters_with_boxes_bgr(current, zones.waypoint_mask, hsv=hsv)
+    if any(b["x"] - 10 <= x <= b["x"] + b["w"] + 10 and b["y"] - 12 <= y <= b["y"] + b["h"] + 12 for b in hits):
+        return True
+    shift = estimate_background_shift_vec(before, current)[:2]
+    matched = _match_motion_template(before, current, box, shift=shift)
+    if matched is None:
+        return False
+    score, bx, by, bw, bh = matched
+    bg_mag = math.hypot(float(shift[0]), float(shift[1]))
+    min_score = 0.48 if (box.get("largeBody") or bg_mag >= 6.0) else 0.56
+    if score >= min_score and bx - 4 <= x <= bx + bw + 4 and by - 4 <= y <= by + bh + 4:
+        return True
+    if bg_mag < 3.0 and score >= 0.42 and bx - 4 <= x <= bx + bw + 4 and by - 4 <= y <= by + bh + 4:
+        roi_b = before[max(0, box["y"]):box["y"] + box["h"], max(0, box["x"]):box["x"] + box["w"]]
+        roi_c = current[max(0, box["y"]):box["y"] + box["h"], max(0, box["x"]):box["x"] + box["w"]]
+        if roi_b.shape == roi_c.shape and roi_b.size > 0:
+            diff_ratio = float(np.mean(cv2.absdiff(roi_b, roi_c) >= 18))
+            if diff_ratio >= 0.08:
+                return True
+    return False
 
 
 def _surrounding_enemies(boxes, w, h):
@@ -4062,11 +4040,11 @@ def extend_move(frame,analysis,point):
 def _is_quest_exit_hud_blocked(nx: float, ny: float) -> bool:
     return (
         ny > 0.80
-        or ny < 0.03
+        or ny < 0.018
         or (nx < 0.22 and ny > 0.71)
         or (nx > 0.82 and ny > 0.71)
-        or (nx > 0.72 and ny < 0.42)
-        or (nx < 0.08 and 0.14 <= ny <= 0.50)
+        or (nx > 0.72 and ny < 0.36)
+        or (nx < 0.06 and 0.14 <= ny <= 0.50)
     )
 
 
@@ -4079,7 +4057,7 @@ def quest_exit(frame,hsv,goal):
         return None
     labels=[(x,y,text) for x,y,text in goal.get("goalPoints",[])
             if classify_label_target(text,profile)=="goal" and not is_interaction_label(text)
-            and not (x>0.72*w and y<0.42*h)]
+            and not (x>0.72*w and y<0.36*h)]
     if not labels:
         return None
     markers=detect_zone_portal_exits_bgr(frame,hsv)
@@ -4088,7 +4066,7 @@ def quest_exit(frame,hsv,goal):
         if any(math.hypot(x-u,y-v)<=w*.055 for u,v in markers):
             return x,y,text
         nx,ny=x/float(w),y/float(h)
-        if 0.03*w<=x<=0.95*w and 0.03*h<=y<=0.80*h and not _is_quest_exit_hud_blocked(nx,ny):
+        if 0.018*w<=x<=0.97*w and 0.018*h<=y<=0.80*h and not _is_quest_exit_hud_blocked(nx,ny):
             if dark_boxes is None:
                 dark_boxes=extract_dark_label_boxes_bgr(frame)
             for bx,by,bw,bh in dark_boxes:
@@ -4101,14 +4079,20 @@ def quest_exit(frame,hsv,goal):
     return None
 
 
-def clear_move_target(frame, analysis, point):
+def clear_move_target(frame, analysis, point, prefer_vec: Optional[Tuple[float, float]] = None):
     if not ground_label_at(frame,point):
         return point
     if analysis.navigation.get("temporaryBarrier"):
         return None
     cx,cy=analysis.navigation["originImg"]
     dx,dy=point[0]-cx,point[1]-cy
-    for turn in (-20,20,-35,35,-50,50):
+    turns=[-20,20,-35,35,-50,50]
+    if prefer_vec is not None and math.hypot(prefer_vec[0],prefer_vec[1])>1e-6:
+        px_v,py_v=prefer_vec
+        cross=dx*py_v-dy*px_v
+        if cross>0:
+            turns=[20,-20,35,-35,50,-50]
+    for turn in turns:
         a=math.radians(turn)
         aim=round(cx+dx*math.cos(a)-dy*math.sin(a)),round(cy+dx*math.sin(a)+dy*math.cos(a))
         if safe_move_point(analysis,aim) and not ground_label_at(frame,aim):
@@ -4526,10 +4510,14 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 if pack and _pack_exit_score(pack,(w*.5,h*.47),retreat_landing(aim,w,h),h)<=.08:
                     return {"ok":False,"error":"UNSAFE_RETREAT"}
             if not _current_target_present(img, frame, hsv, zones, box, aim):
-                if correction is None and box.get("kind")=="hp_bar" and time.time()-ts<.65:
-                    hits=detect_monsters_with_boxes_bgr(frame,zones.waypoint_mask,hsv=hsv)[1]
+                if correction is None and time.time()-ts<.65:
                     shift=estimate_background_shift_vec(img,frame)[:2]
-                    moved=reacquire_bar(box,hits,shift)
+                    moved=None
+                    if box.get("kind")=="hp_bar":
+                        hits=detect_monsters_with_boxes_bgr(frame,zones.waypoint_mask,hsv=hsv)[1]
+                        moved=reacquire_bar(box,hits,shift)
+                    elif box.get("kind")=="motion":
+                        moved=reacquire_motion(img,frame,hsv,zones,box,shift)
                     if moved:
                         correction=moved,frame,check,zones
                 return {"ok": False, "error": "TARGET_LOST"}
@@ -4617,7 +4605,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         x,y=aim
         sx,sy=img_to_screen_xy(x,y,shot)
         payload["boxes"][payload["boxes"].index(old)]=img_box_to_screen_box(box,shot)
-        payload["activeAim"]=dict(x=sx,y=sy,kind="hp_bar")
+        payload["activeAim"]=dict(x=sx,y=sy,kind=box["kind"])
         if not write_json_safe(DEBUG_BOXES_FILE,payload):
             return reply
         result=fire()
@@ -4731,6 +4719,7 @@ def frontier_route(nav):
 class ReflexVision:
     def __init__(self):
         self.tracker = MonsterTracker()
+        self.multi_motion = MultiFrameMotionDetector()
         self.mark_tracker = MarkTracker()
         self.visited_grid = np.zeros((72, 120), np.uint8)
         self.blocked_until = {}
@@ -4751,6 +4740,7 @@ class ReflexVision:
 
     def reset(self, keep_route=False):
         self.tracker.reset()
+        self.multi_motion.reset()
         self.boss_hold = None
         self.previous = None
         self.previous_move = None
@@ -4768,8 +4758,16 @@ class ReflexVision:
         self.last_bg_dx = 0.0
         self.last_bg_dy = 0.0
         self.prev_tracks_snapshot = []
+        self.steer_vec: Optional[Tuple[float, float]] = None
+        self.steer_ts: float = 0.0
+        self.steer_goal: Optional[Tuple[int, int]] = None
+        self.no_path_streak: int = 0
         if keep_route:
             return
+        self.latched_local_offset: Optional[Tuple[float, float]] = None
+        self.latched_local_ts: float = 0.0
+        self.latched_atlas_pos: Optional[Tuple[float, float]] = None
+        self.latched_atlas_ts: float = 0.0
         self.last_boss_seen_vec = None
         self.last_boss_seen_ts = -math.inf
         self.mark_tracker.clear()
@@ -4861,6 +4859,137 @@ class ReflexVision:
     def close(self):
         self.pool.shutdown(wait=True)
 
+    def reset_steering(self):
+        self.steer_vec = None
+        self.steer_ts = 0.0
+        self.steer_goal = None
+
+    def stabilize_steer(self, analysis, point, now, move_held=False, frame=None):
+        """Restrict normal MoveHold cruising (stuck < 2) to a forward cone (±72°) with angular inertia & outer lead distance."""
+        if point is None:
+            return None
+        nav = analysis.navigation
+        if nav.get("questExit") or nav.get("goalKind") in ("label", "gold", "boss_chase") or analysis.patterns:
+            return point
+        h, w = analysis.hsv.shape[:2]
+        cx, cy = nav["originImg"]
+        dx, dy = float(point[0] - cx), float(point[1] - cy)
+        dist = math.hypot(dx, dy)
+        if dist < 1.0:
+            return None
+        ux, uy = dx / dist, dy / dist
+        cur_goal = self.atlas.goal if nav.get("destinationActive") and self.atlas.goal else nav.get("goalImg")
+        if cur_goal is not None and self.steer_goal is not None:
+            if math.dist(cur_goal, self.steer_goal) > 64.0:
+                gx_d, gy_d = cur_goal[0] - cx, cur_goal[1] - cy
+                if self.steer_vec is not None and (gx_d * self.steer_vec[0] + gy_d * self.steer_vec[1]) < 0.0:
+                    self.steer_vec = None
+        self.steer_goal = tuple(cur_goal) if isinstance(cur_goal, (list, tuple)) and len(cur_goal) == 2 else self.steer_goal
+
+        # Anchor reference forward direction: active route lookahead / goalImg vector, plus previous held steer_vec for per-step turn rate
+        goal_vec = None
+        route_pts = nav.get("atlasPath") or nav.get("pathImg")
+        if route_pts and len(route_pts) >= 2:
+            gx_r, gy_r = route_pts[min(10, len(route_pts) - 1)]
+            for r_pt in route_pts[1:min(14, len(route_pts))]:
+                if math.hypot(r_pt[0] - cx, r_pt[1] - cy) >= 16.0:
+                    gx_r, gy_r = r_pt
+                    break
+            rdx, rdy = float(gx_r - cx), float(gy_r - cy)
+            rlen = math.hypot(rdx, rdy)
+            if rlen >= 8.0:
+                goal_vec = (rdx / rlen, rdy / rlen)
+        if goal_vec is None and nav.get("goalImg") is not None:
+            gdx = float(nav["goalImg"][0] - cx)
+            gdy = float(nav["goalImg"][1] - cy)
+            glen = math.hypot(gdx, gdy)
+            if glen >= 12.0:
+                goal_vec = (gdx / glen, gdy / glen)
+
+        prev_vec = self.steer_vec if (self.steer_vec is not None and (now - self.steer_ts) <= 1.35) else None
+        ref_vec = prev_vec or goal_vec
+
+        if self.stuck_count < 2 and (ref_vec is not None or goal_vec is not None):
+            max_cone_deg = 72.0
+            cos_cone = math.cos(math.radians(max_cone_deg))
+            # 1) First clamp candidate into ±72° cone around goal_vec (if present) so cumulative drift can NEVER exceed ±72° from forward goal!
+            if goal_vec is not None:
+                gx_u, gy_u = goal_vec
+                dot_g = max(-1.0, min(1.0, ux * gx_u + uy * gy_u))
+                if dot_g < cos_cone:
+                    cross_g = gx_u * uy - gy_u * ux
+                    sign_g = 1.0 if cross_g >= 0.0 else -1.0
+                    ang_g = math.atan2(gy_u, gx_u) + math.radians(sign_g * max_cone_deg)
+                    ux, uy = math.cos(ang_g), math.sin(ang_g)
+                    point = (int(round(cx + ux * max(dist, h * 0.28))), int(round(cy + uy * max(dist, h * 0.28))))
+                    dx, dy = float(point[0] - cx), float(point[1] - cy)
+                    dist = math.hypot(dx, dy)
+                    if dist >= 1.0:
+                        ux, uy = dx / dist, dy / dist
+
+            # 2) Then enforce smooth per-step turn-rate limit (<=38° while MoveHold active) relative to prev_vec AND keep inside goal_vec cone:
+            anchor_u = prev_vec or goal_vec
+            rx_u, ry_u = anchor_u
+            dot = max(-1.0, min(1.0, ux * rx_u + uy * ry_u))
+            ang_diff = math.degrees(math.acos(dot))
+            max_step_deg = 38.0 if (move_held and prev_vec is not None and (now - self.steer_ts) <= 1.2) else max_cone_deg
+            need_project = (ang_diff > max_step_deg) or not (w * 0.06 <= point[0] < w * 0.94 and h * 0.13 < point[1] < h * 0.77) or not safe_move_point(analysis, point)
+            if need_project:
+                cross = rx_u * uy - ry_u * ux
+                sign = 1.0 if cross >= 0.0 else -1.0
+                base_ang = math.atan2(ry_u, rx_u)
+                clamp_deg = min(ang_diff, max_step_deg)
+                cand_degs = [sign * clamp_deg, sign * max(0.0, clamp_deg - 16.0), 0.0, -sign * 20.0, sign * min(max_cone_deg, clamp_deg + 14.0), -sign * 42.0, sign * max_cone_deg, -sign * max_cone_deg]
+                lead_r = max(dist, h * 0.30)
+                picked = None
+                for d_deg in cand_degs:
+                    if abs(d_deg) > max_cone_deg + 0.5:
+                        continue
+                    a_c = base_ang + math.radians(d_deg)
+                    c_ux, c_uy = math.cos(a_c), math.sin(a_c)
+                    if goal_vec is not None and (c_ux * goal_vec[0] + c_uy * goal_vec[1]) < cos_cone - 0.01:
+                        continue
+                    for r_try in (lead_r, h * 0.34, h * 0.26, h * 0.19):
+                        px_t = int(round(cx + c_ux * r_try))
+                        py_t = int(round(cy + c_uy * r_try))
+                        if not (w * 0.06 <= px_t < w * 0.94 and h * 0.13 < py_t < h * 0.77):
+                            continue
+                        if safe_move_point(analysis, (px_t, py_t)) and (frame is None or not ground_label_at(frame, (px_t, py_t))):
+                            picked = (px_t, py_t)
+                            break
+                    if picked is not None:
+                        break
+                if picked is None:
+                    return None
+                point = picked
+                dx, dy = float(point[0] - cx), float(point[1] - cy)
+                dist = math.hypot(dx, dy)
+                if dist < 1.0:
+                    return None
+                ux, uy = dx / dist, dy / dist
+
+        # Maintain consistent outer-screen lead distance (>= 0.25*h) so near-feet clicks never amplify origin jitter into angle flips
+        min_lead = h * 0.25
+        if dist < min_lead and not analysis.boxes and not analysis.hazards:
+            target_lead = min(w * 0.42, h * 0.32)
+            for r_out in (target_lead, min_lead, h * 0.20):
+                if r_out <= dist + 4.0:
+                    break
+                px_o = int(round(cx + ux * r_out))
+                py_o = int(round(cy + uy * r_out))
+                if (w * 0.06 <= px_o < w * 0.94 and h * 0.13 < py_o < h * 0.77
+                        and safe_move_point(analysis, (px_o, py_o))
+                        and (frame is None or not ground_label_at(frame, (px_o, py_o)))):
+                    point = (px_o, py_o)
+                    dx, dy = float(point[0] - cx), float(point[1] - cy)
+                    dist = math.hypot(dx, dy)
+                    ux, uy = dx / dist, dy / dist
+                    break
+
+        self.steer_vec = (ux, uy)
+        self.steer_ts = float(now)
+        return point
+
     def explore_point(self, analysis, now):
         nav = analysis.navigation
         point = nav["moveImg"]
@@ -4876,14 +5005,19 @@ class ReflexVision:
             ri_head=nav.get("renderInfo") or {}
             w_roi_head=ri_head.get("wallMaskRoi")
             r_off_head=ri_head.get("roiRect",(0,0))[:2]
-            x,y=route[min(4,len(route)-1)]
-            for idx_lk in range(1, min(11, len(route))):
+            x,y=route[min(8,len(route)-1)]
+            picked_chord=False
+            for idx_lk in range(1, min(14, len(route))):
                 lx, ly = route[idx_lk]
                 if w_roi_head is not None and not _clear_segment((cx, cy), (lx, ly), w_roi_head, r_off_head):
-                    if idx_lk == 1:
+                    if idx_lk == 1 and not picked_chord:
                         x, y = lx, ly
                     break
-                x, y = lx, ly
+                if math.hypot(lx - cx, ly - cy) >= 12.0 or idx_lk == len(route) - 1:
+                    x, y = lx, ly
+                    picked_chord = True
+                elif not picked_chord:
+                    x, y = lx, ly
             look_dx, look_dy = x - cx, y - cy
             look_len = math.hypot(look_dx, look_dy)
             route_dir = _nearest_explore_dir_idx(look_dx, look_dy)
@@ -5062,7 +5196,8 @@ class ReflexVision:
                 x,y=60+round(dx*6),37+round(dy*6)
                 seen.append(cv2.countNonZero(self.visited_grid[y-3:y+4,x-3:x+4]))
             if max(seen)>=12:
-                options=[(heading+i)%8 for i in (0,1,-1,2,-2,3,-3,4)]
+                turn_steps=(0,1,-1,2,-2) if self.stuck_count<2 else (0,1,-1,2,-2,3,-3,4)
+                options=[(heading+i)%8 for i in turn_steps]
                 options=[i for i in options if self.blocked_until.get(i,0)<=now]
                 if options:
                     best=min(options,key=lambda i:seen[i]+2*min((i-heading)%8,(heading-i)%8))
@@ -5115,10 +5250,17 @@ class ReflexVision:
             angles = [base+math.radians(i) for step in range(0, 31, 5) for i in ((step, -step) if step else (0,))]
             minimum = max(h*.09, math.dist((cx, cy), (mx, my))*1.25)
         else:
-            base = math.radians(self.direction*45-90)
-            angles = [base+math.radians(turn+delta) for turn in (90, -90, 135, -135, 180, 45, -45, 0)
-                      for delta in (0, 15, -15)]
-            minimum = 0
+            if self.steer_vec is not None and (now - self.steer_ts) <= 1.35 and self.stuck_count < 2:
+                base = math.atan2(self.steer_vec[1], self.steer_vec[0])
+            else:
+                base = math.radians(self.direction*45-90)
+            if self.stuck_count < 2:
+                angles = [base+math.radians(turn) for turn in (0, 25, -25, 45, -45, 65, -65)]
+                minimum = h*.12
+            else:
+                angles = [base+math.radians(turn+delta) for turn in (90, -90, 135, -135, 180, 45, -45, 0)
+                          for delta in (0, 15, -15)]
+                minimum = 0
         for radius in (.68, .56, .45, .36, .28, .21, .16, .12, .095, .06):
             if h*radius < minimum:
                 break
@@ -5226,6 +5368,9 @@ class ReflexVision:
             self.atlas=TabAtlas()
             self.atlas_next=0.
             self.atlas_view=None
+            self.latched_local_offset=None
+            self.latched_atlas_pos=None
+            self.reset_steering()
         info=nav["renderInfo"]
         ox,oy=nav["originImg"][0]-x0,nav["originImg"][1]-y0
         vx,vy=round(ox*120/(x1-x0)),round(oy*72/(y1-y0))
@@ -5293,23 +5438,33 @@ class ReflexVision:
                 self.atlas_view=atlas.preview()
                 nav["saveAtlas"]=True
             x,y=atlas.position
+            self.latched_atlas_pos=(float(x),float(y))
+            self.latched_atlas_ts=float(now)
             nav["atlasPosition"]=(x,y)
             nav["destinationActive"]=bool(atlas.goal and atlas.aligned and atlas.frames>=2)
             nav["temporaryBarrier"]=atlas.temporary_barrier
             nav["revisiting"]=atlas.revisiting or self.stuck_count>=2
+            rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
+            if atlas.goal is not None and atlas.frames>=2:
+                gx_proj = max(rx0, min(rx1 - 1, int(round(atlas.goal[0] - x + ox + x0))))
+                gy_proj = max(ry0, min(ry1 - 1, int(round(atlas.goal[1] - y + oy + y0))))
+                steady_goal_img = (gx_proj, gy_proj)
+            else:
+                steady_goal_img = None
             if atlas.path and atlas.frames>=2:
                 route=[(cx-x+ox+x0,cy-y+oy+y0) for cx,cy in atlas.path]
                 nav["atlasPath"]=[nav["originImg"]]+route
                 if nav.get("destinationActive"):
                     nav["pathImg"]=nav["atlasPath"]
-                    nav["goalImg"]=nav["atlasPath"][-1]
+                    nav["goalImg"]=steady_goal_img or nav["atlasPath"][-1]
+                    self.latched_local_offset=(float(atlas.goal[0]-x),float(atlas.goal[1]-y))
+                    self.latched_local_ts=float(now)
                 nav["revisiting"]=atlas.assisted or atlas.revisiting or self.stuck_count>=2 or now-atlas.progress>4
-            elif nav.get("destinationActive") and atlas.goal is not None:
-                rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
-                gx_proj = max(rx0, min(rx1 - 1, int(round(atlas.goal[0] - x + ox + x0))))
-                gy_proj = max(ry0, min(ry1 - 1, int(round(atlas.goal[1] - y + oy + y0))))
-                nav["goalImg"] = (gx_proj, gy_proj)
+            elif nav.get("destinationActive") and steady_goal_img is not None:
+                nav["goalImg"] = steady_goal_img
                 nav["pathImg"] = [nav["originImg"], nav["goalImg"]]
+                self.latched_local_offset=(float(atlas.goal[0]-x),float(atlas.goal[1]-y))
+                self.latched_local_ts=float(now)
             if atlas.aligned and info.get("wallMaskRoi") is not None:
                 local_walls = info["wallMaskRoi"]
                 h_roi, w_roi = local_walls.shape[:2]
@@ -5332,6 +5487,43 @@ class ReflexVision:
                             info["wallGrid"] = info["wallGrid"] | baked_grid
                             if info.get("movementGrid") is not None:
                                 info["movementGrid"] = info["movementGrid"] | baked_grid
+        else:
+            # Atlas alignment dropped momentarily (1-4s) or local corridor fallback active:
+            # hold dead-reckoned world goal offset so GOAL marker & heading do not jump every 0.5s!
+            rx0, ry0, rx1, ry1 = info.get("roiRect", (x0, y0, x0 + walls_roi.shape[1], y0 + walls_roi.shape[0]))
+            sh_dx, sh_dy = self.tab_history.shift or (0, 0)
+            if self.atlas.goal is not None and self.latched_atlas_pos is not None and (now - self.latched_atlas_ts) <= 3.5:
+                est_x = self.latched_atlas_pos[0] - sh_dx
+                est_y = self.latched_atlas_pos[1] - sh_dy
+                self.latched_atlas_pos = (est_x, est_y)
+                gx_p = max(rx0, min(rx1 - 1, int(round(self.atlas.goal[0] - est_x + ox + x0))))
+                gy_p = max(ry0, min(ry1 - 1, int(round(self.atlas.goal[1] - est_y + oy + y0))))
+                nav["atlasPosition"] = (int(round(est_x)), int(round(est_y)))
+                nav["destinationActive"] = True
+                nav["goalImg"] = (gx_p, gy_p)
+                if self.atlas.last_valid_path:
+                    est_route = [(int(round(cx_p - est_x + ox + x0)), int(round(cy_p - est_y + oy + y0))) for cx_p, cy_p in self.atlas.last_valid_path]
+                    nav["atlasPath"] = [nav["originImg"]] + est_route
+                    nav["pathImg"] = nav["atlasPath"]
+                else:
+                    nav["pathImg"] = [nav["originImg"], nav["goalImg"]]
+            elif nav.get("goalKind") not in ("label", "gold") and "originImg" in nav:
+                cur_g = nav.get("goalImg")
+                orig_x, orig_y = nav["originImg"]
+                if self.latched_local_offset is not None and (now - self.latched_local_ts) <= 4.0 and self.stuck_count < 3:
+                    lx_off = self.latched_local_offset[0] + sh_dx
+                    ly_off = self.latched_local_offset[1] + sh_dy
+                    if math.hypot(lx_off, ly_off) >= 24.0:
+                        self.latched_local_offset = (lx_off, ly_off)
+                        gx_l = max(rx0, min(rx1 - 1, int(round(orig_x + lx_off))))
+                        gy_l = max(ry0, min(ry1 - 1, int(round(orig_y + ly_off))))
+                        nav["goalImg"] = (gx_l, gy_l)
+                    elif cur_g is not None:
+                        self.latched_local_offset = (float(cur_g[0] - orig_x), float(cur_g[1] - orig_y))
+                        self.latched_local_ts = float(now)
+                elif cur_g is not None:
+                    self.latched_local_offset = (float(cur_g[0] - orig_x), float(cur_g[1] - orig_y))
+                    self.latched_local_ts = float(now)
         nav["atlasView"]=self.atlas_view if nav.get("atlasPosition") else None
 
     def observe_boss_target(
@@ -5523,12 +5715,14 @@ class ReflexVision:
         boss_active = bool(boss_bar_ratio > 0.0 or (sb and sb[0] in ("boss", "rare")))
         motion_job = None
         micro_motions: Optional[List[Dict[str, Any]]] = [] if boss_active else None
-        motion_max_shift = 38.0 if boss_active else 9.5
+        motion_max_shift = 88.0 if boss_active else 84.0
         if allow_motion and self.previous is not None and shift < motion_max_shift:
             motion_job = self.pool.submit(
                 detect_moving_monsters_with_boxes_bgr,
-                self.previous, img, ignore, shift, boss_active, motion_max_shift, micro_motions,
+                self.previous, img, ignore, shift, boss_active, motion_max_shift, micro_motions, self.multi_motion,
             )
+        elif not allow_motion or shift >= motion_max_shift:
+            self.multi_motion.reset()
         cues_job = self.pool.submit(detect_attack_cues, hsv, ignore)
         effects_job = self.pool.submit(detect_my_attack_effects_bgr, img, ignore, hsv)
         hazard_job = self.pool.submit(detect_danger_hazards_bgr, img, self.projectiles, None, ignore, hsv)
@@ -5845,6 +6039,12 @@ def resolve_combat_action(
         or box.get("kind") == "boss_hold"
         or (box.get("kind") == "hp_bar" and box.get("hits", 0) >= 2)
     )
+    allow_mark = bool(
+        box.get("kind") != "motion"
+        or box.get("frozen")
+        or "bossTitle" in box
+        or box.get("largeBody")
+    )
     choice = skills.choose(
         now,
         dist,
@@ -5855,6 +6055,7 @@ def resolve_combat_action(
         retreat,
         frozen=bool(box.get("frozen")),
         marked=bool(box.get("marked")),
+        allow_mark=allow_mark,
     )
     if not action and skills.role(choice) == "retreat":
         action, point = choice, aim
@@ -5925,6 +6126,8 @@ def main(*, manual_navigation=False) -> None:
     next_move_start_allowed = 0.0
     last_move_release_ts = 0.0
     post_release_ready_ts = 0.0
+    last_move_keep_ts = 0.0
+    last_hold_steer_pt: Optional[Tuple[int, int]] = None
     last_click_img_pt: Optional[Tuple[int, int]] = None
     loot_grace_checked = False
     shots_since_orbit = 0
@@ -6268,7 +6471,7 @@ def main(*, manual_navigation=False) -> None:
                     else:
                         candidate = vision.explore_point(perception, now)
                     if candidate != nav["moveImg"]:
-                        keep_dest = bool(nav.get("frontierImg") or nav.get("atlasGuidance") or nav.get("destinationActive"))
+                        keep_dest = bool(nav.get("frontierImg") or nav.get("atlasGuidance") or nav.get("destinationActive") or nav.get("goalImg"))
                         nav.update(
                             moveImg=candidate,
                             pathImg=nav["pathImg"] if keep_dest and nav.get("pathImg") else ([nav["originImg"],candidate] if candidate else []),
@@ -6276,7 +6479,8 @@ def main(*, manual_navigation=False) -> None:
                         )
             if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"], allow_exit_hud=bool(nav.get("questExit"))):
                 vision.record_block(now, None)
-                if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
+                allow_detour = (vision.stuck_count >= 3) if nav.get("destinationActive") else (vision.stuck_count >= 2)
+                if allow_detour and "live" in stream and not nav.get("frontierImg"):
                     alternative = vision.detour(perception, now)
                     if alternative:
                         nav.update(
@@ -6399,14 +6603,28 @@ def main(*, manual_navigation=False) -> None:
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
                 if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"], allow_exit_hud=bool(nav.get("questExit"))):
-                    point = nav["moveImg"] if (nav.get("questExit") or nav.get("goalKind") == "boss_chase") else clear_move_target(img, perception, nav["moveImg"])
+                    point = nav["moveImg"] if (nav.get("questExit") or nav.get("goalKind") == "boss_chase") else clear_move_target(img, perception, nav["moveImg"], prefer_vec=vision.steer_vec)
                     if point:
                         if nav.get("goalKind") != "boss_chase" and not nav.get("questExit"):
-                            point=extend_move(img,perception,point)
-                        action = "move"
+                            point = extend_move(img, perception, point)
+                            point = vision.stabilize_steer(perception, point, now, move_held=move_held, frame=img)
+                        if point:
+                            action = "move"
+                            vision.no_path_streak = 0
+                            last_hold_steer_pt = point
+                        else:
+                            vision.no_path_streak += 1
+                            vision.record_block(now, None)
                     else:
+                        vision.no_path_streak += 1
                         vision.record_block(now, None)
+                elif move_due and not manual_navigation and not stream.get("live", {}).get("guard"):
+                    vision.no_path_streak += 1
 
+            if mode != "MOVE" or boxes or danger is not None:
+                vision.reset_steering()
+                vision.no_path_streak = 0
+                last_hold_steer_pt = None
             sync_atlas_pending_state(vision, mode, boxes, danger, now, loot_grace_until)
             if move_held and (mode != "MOVE" or boxes or danger is not None or manual_navigation or stream.get("live", {}).get("guard") or nav.get("questExit") or nav.get("goalKind") in ("label", "gold", "boss_chase")):
                 release_move_hold("state_change")
@@ -6485,6 +6703,31 @@ def main(*, manual_navigation=False) -> None:
                     stats["lastAction"]="ice_locked" if volley.locked else "ice_aiming"
                 continue
             if not published or not action:
+                if (
+                    published
+                    and move_held
+                    and mode == "MOVE"
+                    and cfg["auto_move"]
+                    and not manual_navigation
+                    and not stream.get("live", {}).get("guard")
+                    and not boxes
+                    and danger is None
+                    and not nav.get("questExit")
+                    and nav.get("goalKind") not in ("label", "gold", "boss_chase")
+                    and last_hold_steer_pt is not None
+                    and (not move_due or vision.no_path_streak <= 2)
+                ):
+                    now_hb = time.time()
+                    if (now_hb - last_move_keep_ts) >= 0.40 and game_window_matches(shot) and safe_move_point(perception, last_hold_steer_pt):
+                        sx_hb, sy_hb = img_to_screen_xy(*last_hold_steer_pt, shot)
+                        hb_rep = call_worker("move_keep", {"x": sx_hb, "y": sy_hb})
+                        if hb_rep.get("ok") and hb_rep.get("moveHeld"):
+                            last_move_keep_ts = now_hb
+                        elif not hb_rep.get("ok"):
+                            move_held = False
+                            stats["moveHeld"] = False
+                elif move_held and move_due and vision.no_path_streak >= 3:
+                    release_move_hold("sustained_no_path")
                 if now-last_sample >= 1 or not published:
                     reason = ("debug_unavailable" if not published else "dodge_cooldown" if group and not dodge_ready
                               else "no_escape" if danger else "tracking" if box else "moving" if not move_due else "no_path")
@@ -6531,6 +6774,8 @@ def main(*, manual_navigation=False) -> None:
                     was_held = move_held
                     move_held = bool(reply.get("moveHeld"))
                     stats["moveHeld"] = move_held
+                    if move_held:
+                        last_move_keep_ts = time.time()
                     if move_held and not was_held:
                         next_move_start_allowed = time.time() + human_delay(MIN_MOVE_START_GAP_MIN, MIN_MOVE_START_GAP_MAX)
                 elif not reply.get("ok") and move_held:
@@ -6631,10 +6876,13 @@ def main(*, manual_navigation=False) -> None:
             if action in ("move", "strafe", "Space", "evade_step"):
                 if danger:
                     evaded_pattern = danger
-                interval = human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
-                if action in ("strafe", "evade_step"):
-                    interval *= tuning.get("combat_move_scale", 0.48)
-                interval += click_distance_extra_delay(last_click_img_pt, point, ref_span=float(w))
+                if action == "move" and use_fast_move_hold and move_held:
+                    interval = human_delay(0.16, 0.25)
+                else:
+                    interval = human_delay(tuning["move_interval_min"], tuning["move_interval_max"])
+                    if action in ("strafe", "evade_step"):
+                        interval *= tuning.get("combat_move_scale", 0.48)
+                    interval += click_distance_extra_delay(last_click_img_pt, point, ref_span=float(w))
                 next_move = sent + interval
                 if action in ("move", "evade_step"):
                     if action == "move":

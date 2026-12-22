@@ -236,3 +236,177 @@ class TestQuestTrackerAndSync(unittest.TestCase):
     def test_no_cloud_quest_endpoint(self):
         import quest_tracker_ocr as tracker
         self.assertFalse(hasattr(tracker,"build_gemini_quest_endpoint"))
+
+    def test_single_tab_trade_url_reuse_and_non_trade_protection(self) -> None:
+        """시세 검색/거래소 열기는 기존 거래소 탭 1개만 재사용해 새 탭 증식을 막고 일반 웹탭은 절대 덮어쓰지 않아야 함."""
+        import win_utils
+        from in_app_game_views import InAppBuildRoadmapWidget, InAppEquipmentPaperdollWidget
+
+        # 1) 거래소 탭 제목 및 Omnibox URL 판별 정확도 (일반 탭 오탐 0건)
+        self.assertTrue(win_utils.is_poe2_trade_tab_title("등록된 아이템 검색 - Conquerors of Wraeclast - Path of Exile 2 - Chrome"))
+        self.assertTrue(win_utils.is_poe2_trade_tab_title("등록된 아이템 검색 - 거래 - Path of Exile 2"))
+        self.assertTrue(win_utils.is_poe2_trade_tab_title("Trade - Path of Exile 2 - Google Chrome"))
+        self.assertFalse(win_utils.is_poe2_trade_tab_title("YouTube - Chrome"))
+        self.assertFalse(win_utils.is_poe2_trade_tab_title("로드나인_asia_tech - Slack"))
+        self.assertFalse(win_utils.is_poe2_trade_tab_title("Path of Exile 2 Wiki"))
+
+        self.assertTrue(win_utils.is_poe2_trade_omnibox_url("poe2.kakaogames.com/trade/search/poe2/Conquerors%20of%20Wraeclast/H4sI123"))
+        self.assertTrue(win_utils.is_poe2_trade_omnibox_url("https://www.pathofexile.com/trade2/search/poe2/Standard/abc"))
+        self.assertTrue(win_utils.is_poe2_trade_omnibox_url("https://poe.game.daum.net/trade2/search/poe2/Standard/xyz"))
+        self.assertFalse(win_utils.is_poe2_trade_omnibox_url("https://www.youtube.com/watch?v=abc"))
+        self.assertFalse(win_utils.is_poe2_trade_omnibox_url("https://poe2db.tw/kr/"))
+
+        # 2) 최초 1회만 탭을 열고 이후 연속 검색은 기존 단일 탭만 주소 갱신 (새 탭 추가 생성 0회)
+        win_utils._LAST_OPENED_TRADE_URL = ("", 0.0)
+        tab_open_state = {"has_tab": False}
+        reused_navigations = []
+        spawned_new_tabs = []
+
+        def fake_reuse(target_url: str) -> bool:
+            if not tab_open_state["has_tab"]:
+                return False
+            reused_navigations.append(target_url)
+            return True
+
+        def fake_fallback_open(target_url: str) -> bool:
+            tab_open_state["has_tab"] = True
+            spawned_new_tabs.append(target_url)
+            return True
+
+        urls = [
+            "https://www.pathofexile.com/trade2/search/poe2/Standard/item1",
+            "https://poe.game.daum.net/trade2/search/poe2/Standard/item2",
+            "https://poe2.kakaogames.com/trade/search/poe2/Standard/item3",
+            "https://pathofexile.com/trade2/search/poe2/Standard/item4",
+        ]
+        for u in urls:
+            win_utils.open_trade_url_single_tab(
+                u,
+                reuse_fn=fake_reuse,
+                fallback_open_fn=fake_fallback_open,
+                dedup_window_sec=0.0,
+            )
+
+        self.assertEqual(len(spawned_new_tabs), 1, "최초 1회만 탭이 열려야 하며 추가 탭 증식 금지")
+        self.assertEqual(spawned_new_tabs[0], "https://poe2.kakaogames.com/trade/search/poe2/Standard/item1")
+        self.assertEqual(
+            reused_navigations,
+            [
+                "https://poe2.kakaogames.com/trade/search/poe2/Standard/item2",
+                "https://poe2.kakaogames.com/trade/search/poe2/Standard/item3",
+                "https://poe2.kakaogames.com/trade/search/poe2/Standard/item4",
+            ],
+        )
+
+        # 동일 URL 즉시 중복 클릭 시 중복 실행 방지
+        win_utils._LAST_OPENED_TRADE_URL = ("", 0.0)
+        dup_calls = []
+        win_utils.open_trade_url_single_tab(
+            "https://poe2.kakaogames.com/trade/search/poe2/Standard/dup1",
+            reuse_fn=lambda u: dup_calls.append(u) or True,
+            dedup_window_sec=0.8,
+        )
+        win_utils.open_trade_url_single_tab(
+            "https://poe2.kakaogames.com/trade/search/poe2/Standard/dup1",
+            reuse_fn=lambda u: dup_calls.append(u) or True,
+            dedup_window_sec=0.8,
+        )
+        self.assertEqual(len(dup_calls), 1)
+
+        # 3) 인앱 위젯(종이인형 장비 추천 / 빌드 로드맵) 기본 핸들러도 open_trade_url_single_tab을 경유해야 함
+        paperdoll = InAppEquipmentPaperdollWidget()
+        roadmap = InAppBuildRoadmapWidget(level=25, exalted=2, divine=0)
+        try:
+            with patch("in_app_game_views.open_trade_url_single_tab") as mock_single:
+                paperdoll._on_open_trade_url("https://www.pathofexile.com/trade2/search/poe2/Standard/pd1")
+                roadmap._on_open_trade_url("https://www.pathofexile.com/trade2/search/poe2/Standard/rm1")
+                self.assertEqual(mock_single.call_count, 2)
+        finally:
+            paperdoll.close()
+            roadmap.close()
+
+    def test_f10_debug_overlay_visibility_toggle_preserves_heartbeat(self) -> None:
+        """F10 토글 시 디버그 화면 표시만 ON/OFF 전환되고 overlay_heartbeat.json(running=True)은 절대 중단되지 않아야 함."""
+        import tempfile
+        import time
+        from local_play import PlayChat
+        from play_runtime import poe2_monster_debug_overlay as dbg
+        from win_utils import SafeGlobalHotkeyPoller, VK_F10
+
+        self.assertEqual(VK_F10, 0x79)
+        poller = SafeGlobalHotkeyPoller()
+        self.assertIn("F10", poller.vk_codes)
+        self.assertEqual(poller.vk_codes["F10"], 0x79)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            vis_file = tmp_root / "debug_overlay_visible.json"
+            hb_file = tmp_root / "overlay_heartbeat.json"
+            boxes_file = tmp_root / "reflex_debug_boxes.json"
+            boxes_file.write_text(json.dumps({"ts": time.time(), "mode": "MOVE", "boxes": []}), encoding="utf-8")
+
+            # 기본값 visible == True 및 디바운스(이중 토글 방지) 검증
+            self.assertTrue(dbg.read_debug_overlay_visible(vis_file))
+            self.assertFalse(dbg.toggle_debug_overlay_visible(vis_file, debounce_sec=0.30, now=100.0))
+            self.assertFalse(dbg.read_debug_overlay_visible(vis_file))
+            # 0.05초 뒤 다른 폴러가 중복 호출해도 디바운스로 False 유지
+            self.assertFalse(dbg.toggle_debug_overlay_visible(vis_file, debounce_sec=0.30, now=100.05))
+            # 0.35초 뒤 다시 F10 입력 시 True 복구
+            self.assertTrue(dbg.toggle_debug_overlay_visible(vis_file, debounce_sec=0.30, now=100.40))
+
+            # MonsterDebugOverlay 실시간 F10 엣지 감지 + 숨김 상태에서 하트비트 정상 기록 검증
+            key_down = {"state": 0}
+            f10_poller = dbg.F10TogglePoller(key_state_fn=lambda vk: key_down["state"] if vk == 0x79 else 0)
+            legend = dbg.ModeLegendWindow()
+            nav_win = dbg.NavVisionDebugWindow(view_file=tmp_root / "nav.jpg")
+            overlay = dbg.MonsterDebugOverlay(
+                boxes_file=boxes_file,
+                legend_window=legend,
+                nav_window=nav_win,
+                visible_file=vis_file,
+                hotkey_poller=f10_poller,
+            )
+            chat = PlayChat(root=tmp_root)
+            try:
+                self.assertTrue(overlay.debug_visible)
+                self.assertIn("ON (F10)", chat.debug_view_button.text())
+
+                # F10 누름 -> False 전환 (숨김)
+                key_down["state"] = 0x8000
+                overlay._on_tick()
+                self.assertFalse(overlay.debug_visible)
+                self.assertFalse(dbg.read_debug_overlay_visible(vis_file))
+                self.assertFalse(overlay.isVisible())
+                self.assertFalse(legend.isVisible())
+                self.assertFalse(nav_win.isVisible())
+
+                # F10 계속 누르고 있어도(홀드) 재토글되지 않음
+                overlay._on_tick()
+                self.assertFalse(overlay.debug_visible)
+
+                # 숨김 상태에서도 워커 생존 체크 시 overlay_heartbeat.json이 running=True로 정상 기록됨!
+                with patch.object(dbg, "OVERLAY_HEARTBEAT_FILE", hb_file), patch.object(
+                    dbg, "STOP_OVERLAY_FLAG", tmp_root / "stop.flag"
+                ), patch.object(dbg, "query_worker_status", return_value={"ok": True}):
+                    quit_called = overlay._check_worker_alive()
+                    self.assertFalse(quit_called)
+                hb_data = json.loads(hb_file.read_text(encoding="utf-8"))
+                self.assertTrue(hb_data["running"])
+                self.assertAlmostEqual(hb_data["ts"], time.time(), delta=2.0)
+
+                # PlayChat UI 버튼 동기화 및 버튼 클릭으로 다시 ON 전환
+                chat._sync_debug_view_button()
+                self.assertIn("OFF (F10)", chat.debug_view_button.text())
+                self.assertTrue(chat.toggle_debug_view())
+                self.assertIn("ON (F10)", chat.debug_view_button.text())
+
+                key_down["state"] = 0
+                overlay._on_tick()
+                self.assertTrue(overlay.debug_visible)
+            finally:
+                chat.timer.stop()
+                chat.close()
+                nav_win.stop()
+                legend.close()
+                overlay.close()
+                self._app.processEvents()

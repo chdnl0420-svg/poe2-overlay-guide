@@ -364,10 +364,10 @@ def extract_dark_label_boxes_bgr(img_bgr: np.ndarray) -> List[Tuple[int, int, in
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     dark = (gray <= 45).astype(np.uint8) * 255
-    dark[:int(h * 0.03), :] = 0
+    dark[:int(h * 0.015), :] = 0
     dark[int(h * 0.80):, :] = 0
-    dark[:, :int(w * 0.02)] = 0
-    dark[:, int(w * 0.96):] = 0
+    dark[:, :int(w * 0.015)] = 0
+    dark[:, int(w * 0.97):] = 0
 
     closed = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 7), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -632,15 +632,15 @@ class QuestGoalTracker:
         local_zone, labels = _match_local_labels(img_bgr) if self._ocr_engine else ("", [])
         q_crop = img_bgr[int(h*0.03):int(h*0.36), int(w*0.72):]
         zone, quest = parse_quest_and_zone_from_ocr_lines(self._ocr_fn(q_crop), q_crop.shape[0])
-        mx0, my0 = int(w*0.04), int(h*0.05)
-        mid_crop = img_bgr[my0:int(h*0.80), mx0:int(w*0.94)]
+        mx0, my0 = int(w*0.02), int(h*0.02)
+        mid_crop = img_bgr[my0:int(h*0.80), mx0:int(w*0.96)]
         for line in self._ocr_fn(mid_crop) or []:
             lx, ly = mx0+int(line.get("x", 0)), my0+int(line.get("y", 0))
-            if lx > int(w * 0.72) and ly < int(h * 0.42):
+            if lx > int(w * 0.72) and ly < int(h * 0.38):
                 continue
             labels.append(dict(line, x=lx, y=ly))
         if self._ocr_engine:
-            for x, y, bw, bh in [b for b in extract_dark_label_boxes_bgr(img_bgr) if not (b[0] > int(w * 0.72) and b[1] < int(h * 0.42))][:8]:
+            for x, y, bw, bh in [b for b in extract_dark_label_boxes_bgr(img_bgr) if not (b[0] > int(w * 0.72) and b[1] < int(h * 0.38))][:8]:
                 if any(abs(l["x"] - x) < 16 and abs(l["y"] - y) < 10 for l in labels):
                     continue
                 crop = img_bgr[max(0, y-6):y+bh+6, max(0, x-6):x+bw+6]

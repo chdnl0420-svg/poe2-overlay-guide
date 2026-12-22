@@ -21,6 +21,7 @@ import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from trade_price import DEFAULT_LEAGUE as _TRADE_DEFAULT_LEAGUE, TRADE_BASE as _KAKAO_TRADE_BASE
+from win_utils import open_trade_url_single_tab
 
 from gem_cutting_overlay import (
     BOW_GEM_GRID,
@@ -2326,7 +2327,7 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self._trade_url_resolved.connect(self._on_trade_url_resolved)
         self._level: int = 1
         self._league: str = ""
-        self._on_open_trade_url: Callable[[str], None] = on_open_trade_url or (lambda u: webbrowser.open(u))
+        self._on_open_trade_url: Callable[[str], None] = on_open_trade_url or (lambda u: open_trade_url_single_tab(u))
         self._custom_profile: Optional[Dict[str, Any]] = None
         self._equipped_items: Dict[str, Any] = {}
         self.slot_widgets: Dict[str, QtWidgets.QToolButton] = {}
@@ -5302,7 +5303,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self._league = (league or "").strip()
         self._on_state_changed = on_state_changed
         self._on_scan_stash_requested = on_scan_stash_requested
-        self._on_open_trade_url = on_open_trade_url or (lambda u: webbrowser.open(u))
+        self._on_open_trade_url = on_open_trade_url or (lambda u: open_trade_url_single_tab(u))
         self._selected_stage_idx: Optional[int] = None
         self._rec: Dict[str, Any] = {}
         self._hero_upgrade: Optional[Dict[str, Any]] = None
@@ -5688,7 +5689,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             self._on_open_trade_url(url)
         except Exception:
             try:
-                QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+                open_trade_url_single_tab(url)
             except Exception:
                 pass
 

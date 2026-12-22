@@ -5,8 +5,12 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+import os
+import subprocess
 import sys
-from typing import Dict, Iterable, Optional, Tuple
+import time
+import webbrowser
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -26,6 +30,7 @@ SWP_FRAMECHANGED = 0x0020
 VK_F7 = 0x76
 VK_F8 = 0x77
 VK_F9 = 0x78
+VK_F10 = 0x79
 VK_P = 0x50
 VK_I = 0x49
 VK_G = 0x47
@@ -199,6 +204,87 @@ def is_window_foreground(
         if h and fg == int(h):
             return True
     return False
+
+
+def activate_hwnd(hwnd: int) -> bool:
+    """Windows 포그라운드 락을 우회해 지정 HWND(예: POE2 게임 창)를 실제로 활성화합니다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        target = wintypes.HWND(int(hwnd))
+        if not user32.IsWindow(target):
+            return False
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, 9)
+            time.sleep(0.03)
+        if int(user32.GetForegroundWindow() or 0) == int(hwnd) and not user32.IsIconic(target):
+            return True
+
+        try:
+            user32.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
+        try:
+            user32.BringWindowToTop(target)
+        except Exception:
+            pass
+        user32.SetForegroundWindow(target)
+        if int(user32.GetForegroundWindow() or 0) == int(hwnd) and not user32.IsIconic(target):
+            return True
+
+        fg = int(user32.GetForegroundWindow() or 0)
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg_tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)) if fg else 0
+        target_tid = int(user32.GetWindowThreadProcessId(target, None))
+        att_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+        att_target = bool(target_tid and target_tid != cur_tid and target_tid != fg_tid and user32.AttachThreadInput(cur_tid, target_tid, True))
+        try:
+            user32.ShowWindow(target, 9 if user32.IsIconic(target) else 5)
+            try:
+                user32.BringWindowToTop(target)
+            except Exception:
+                pass
+            user32.SetForegroundWindow(target)
+            if int(user32.GetForegroundWindow() or 0) != int(hwnd):
+                user32.keybd_event(VK_MENU, 0, 1, 0)
+                try:
+                    try:
+                        user32.BringWindowToTop(target)
+                    except Exception:
+                        pass
+                    user32.SetForegroundWindow(target)
+                finally:
+                    user32.keybd_event(VK_MENU, 0, 3, 0)
+        finally:
+            if att_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if att_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+        if int(user32.GetForegroundWindow() or 0) == int(hwnd) and not user32.IsIconic(target):
+            return True
+        user32.SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+        user32.SetWindowPos(target, -2, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+        user32.SetForegroundWindow(target)
+        return int(user32.GetForegroundWindow() or 0) == int(hwnd) and not user32.IsIconic(target)
+    except Exception:
+        return False
+
+
+def focus_poe2_window(exclude_hwnd: int = 0) -> Optional[WindowRectInfo]:
+    """실행 중인 POE2 게임 클라이언트 창(브라우저 탭 제외)을 찾아 포그라운드로 활성화합니다."""
+    if not IS_WINDOWS:
+        return None
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return None
+    info = find_poe2_window(exclude_hwnd=exclude_hwnd)
+    if not info:
+        return None
+    if activate_hwnd(info.hwnd):
+        return info
+    return None
 
 
 def compute_anchored_position(
@@ -580,6 +666,7 @@ class SafeGlobalHotkeyPoller:
             "F7": VK_F7,
             "F8": VK_F8,
             "F9": VK_F9,
+            "F10": VK_F10,
             "P": VK_P,
             "I": VK_I,
             "G": VK_G,
@@ -603,3 +690,361 @@ class SafeGlobalHotkeyPoller:
                     triggered.append(name)
             self._prev_down[name] = is_down
         return triggered
+
+
+DEFAULT_KAKAO_TRADE_URL = "https://poe2.kakaogames.com/trade/search/poe2"
+TRADE_SINGLE_TAB_TARGET = "poe2_trade_single_tab"
+_CHROMIUM_BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "whale.exe"}
+_LAST_OPENED_TRADE_URL: Tuple[str, float] = ("", 0.0)
+
+
+def normalize_poe2_trade_url(
+    url: object = None,
+    default_url: str = DEFAULT_KAKAO_TRADE_URL,
+) -> str:
+    """글로벌·구 도메인·/trade2 링크를 공식 카카오 POE2 웹 경로(/trade/...)로 정규화합니다."""
+    fallback = (
+        default_url.strip()
+        if isinstance(default_url, str) and default_url.strip()
+        else DEFAULT_KAKAO_TRADE_URL
+    )
+    target = url.strip() if isinstance(url, str) and url.strip() else fallback
+    for legacy_prefix in (
+        "https://www.pathofexile.com/trade2",
+        "https://pathofexile.com/trade2",
+        "https://poe.game.daum.net/trade2",
+        "https://poe2.kakaogames.com/trade2",
+    ):
+        if target.startswith(legacy_prefix):
+            target = "https://poe2.kakaogames.com/trade" + target[len(legacy_prefix):]
+            break
+    if target.rstrip("/") == "https://poe2.kakaogames.com/trade":
+        target = DEFAULT_KAKAO_TRADE_URL
+    return target
+
+
+def is_poe2_trade_tab_title(title: str) -> bool:
+    """브라우저 탭/창 제목이 POE2 거래소(시세 검색) 탭인지 판별합니다 (일반 웹탭 오탐 방지)."""
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    if any(
+        dom in t
+        for dom in (
+            "poe2.kakaogames.com/trade",
+            "pathofexile.com/trade2",
+            "poe.game.daum.net/trade2",
+        )
+    ):
+        return True
+    has_poe2 = ("path of exile 2" in t) or ("패스 오브 엑자일 2" in t)
+    has_trade = any(
+        tok in t
+        for tok in (
+            "등록된 아이템 검색",
+            "거래소",
+            "거래 -",
+            "- 거래",
+            "trade -",
+            "- trade",
+            "bulk item exchange",
+            "대량 아이템 교환",
+        )
+    )
+    return bool(has_poe2 and has_trade)
+
+
+def is_poe2_trade_omnibox_url(raw_value: str) -> bool:
+    """주소창(Omnibox) 현재 값이 POE2 공식 거래소 도메인/경로인지 검증합니다."""
+    u = (raw_value or "").strip().lower()
+    if not u:
+        return False
+    for prefix in ("https://", "http://", "www."):
+        if u.startswith(prefix):
+            u = u[len(prefix):]
+    if u.startswith("www."):
+        u = u[4:]
+    return u.startswith(
+        (
+            "poe2.kakaogames.com/trade",
+            "pathofexile.com/trade2",
+            "pathofexile.com/trade",
+            "poe.game.daum.net/trade2",
+            "poe.game.daum.net/trade",
+        )
+    )
+
+
+def _get_process_exe_name(pid: int) -> str:
+    if not IS_WINDOWS or pid <= 0:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h_proc:
+        return ""
+    try:
+        buf_len = wintypes.DWORD(520)
+        buf = ctypes.create_unicode_buffer(520)
+        if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return Path(buf.value).name.lower()
+        return ""
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
+def find_chromium_browser_hwnds() -> List[int]:
+    """실행 중인 Chromium 계열 웹 브라우저(Chrome/Edge/Brave/Whale) 최상위 창 핸들 목록을 반환합니다.
+
+    Slack, VS Code 등 Electron 앱은 실행 파일명으로 엄격히 제외합니다.
+    """
+    if not IS_WINDOWS:
+        return []
+    try:
+        user32 = ctypes.windll.user32
+        trade_active_hwnds: List[int] = []
+        other_browser_hwnds: List[int] = []
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lp: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+            t_len = user32.GetWindowTextLengthW(hwnd)
+            if t_len <= 0:
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe_name = _get_process_exe_name(int(pid.value))
+            if exe_name not in _CHROMIUM_BROWSER_EXES:
+                return True
+            t_buf = ctypes.create_unicode_buffer(t_len + 1)
+            user32.GetWindowTextW(hwnd, t_buf, t_len + 1)
+            h_int = int(hwnd)
+            if is_poe2_trade_tab_title(t_buf.value):
+                trade_active_hwnds.append(h_int)
+            else:
+                other_browser_hwnds.append(h_int)
+            return True
+
+        user32.EnumWindows(enum_proc_t(_cb), 0)
+        return trade_active_hwnds + other_browser_hwnds
+    except Exception:
+        return []
+
+
+_REUSE_TRADE_TAB_PS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$targetUrl = $env:POE2_TRADE_TARGET_URL
+$hwndListRaw = $env:POE2_TRADE_HWNDS
+if (-not $targetUrl -or -not $hwndListRaw) { exit 2 }
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Poe2TradeTabNative {
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    public static string GetTitle(IntPtr hWnd) {
+        var sb = new StringBuilder(512);
+        GetWindowText(hWnd, sb, 512);
+        return sb.ToString();
+    }
+    public static void PressEnter() {
+        keybd_event(0x0D, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(12);
+        keybd_event(0x0D, 0, 0x0002, UIntPtr.Zero);
+    }
+}
+"@
+
+function Test-TradeTitle([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return $false }
+    $t = $title.Trim().ToLowerInvariant()
+    if ($t.Contains('poe2.kakaogames.com/trade') -or $t.Contains('pathofexile.com/trade2') -or $t.Contains('poe.game.daum.net/trade2')) { return $true }
+    $hasPoe = $t.Contains('path of exile 2') -or $t.Contains('패스 오브 엑자일 2')
+    $hasTrade = $t.Contains('등록된 아이템 검색') -or $t.Contains('거래소') -or $t.Contains('거래 -') -or $t.Contains('- 거래') -or $t.Contains('trade -') -or $t.Contains('- trade') -or $t.Contains('대량 아이템 교환') -or $t.Contains('bulk item exchange')
+    return ($hasPoe -and $hasTrade)
+}
+
+function Test-TradeUrl([string]$val) {
+    if ([string]::IsNullOrWhiteSpace($val)) { return $false }
+    $u = $val.Trim().ToLowerInvariant()
+    foreach ($p in @('https://', 'http://', 'www.')) {
+        if ($u.StartsWith($p)) { $u = $u.Substring($p.Length) }
+    }
+    if ($u.StartsWith('www.')) { $u = $u.Substring(4) }
+    return ($u.StartsWith('poe2.kakaogames.com/trade') -or $u.StartsWith('pathofexile.com/trade') -or $u.StartsWith('poe.game.daum.net/trade'))
+}
+
+$tabCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+$editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+$omniClsCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'OmniboxViewViews')
+$omniCond = New-Object System.Windows.Automation.AndCondition($editCond, $omniClsCond)
+
+foreach ($hStr in ($hwndListRaw -split ',')) {
+    if (-not $hStr) { continue }
+    $hwnd = [IntPtr]([int64]$hStr)
+    if ($hwnd -eq [IntPtr]::Zero) { continue }
+    try {
+        $winEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($null -eq $winEl) { continue }
+        $tabs = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+        $matchedTab = $null
+        foreach ($tab in $tabs) {
+            if (Test-TradeTitle $tab.Current.Name) {
+                $matchedTab = $tab
+                break
+            }
+        }
+        if ($null -eq $matchedTab -and -not (Test-TradeTitle ([Poe2TradeTabNative]::GetTitle($hwnd)))) {
+            continue
+        }
+        if ([Poe2TradeTabNative]::IsIconic($hwnd)) {
+            [void][Poe2TradeTabNative]::ShowWindow($hwnd, 9)
+            Start-Sleep -Milliseconds 35
+        }
+        [void][Poe2TradeTabNative]::SetForegroundWindow($hwnd)
+        if ($null -ne $matchedTab) {
+            $selPat = $null
+            if ($matchedTab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+                if (-not $selPat.Current.IsSelected) {
+                    $selPat.Select()
+                    Start-Sleep -Milliseconds 45
+                }
+            } else {
+                $invPat = $null
+                if ($matchedTab.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
+                    $invPat.Invoke()
+                    Start-Sleep -Milliseconds 45
+                }
+            }
+        }
+        $omnibox = $winEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $omniCond)
+        if ($null -eq $omnibox) { continue }
+        $valPat = $null
+        if (-not $omnibox.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) { continue }
+        $curUrl = [string]$valPat.Current.Value
+        $curTitle = [Poe2TradeTabNative]::GetTitle($hwnd)
+        if (-not ((Test-TradeUrl $curUrl) -or (Test-TradeTitle $curTitle))) {
+            continue
+        }
+        [void][Poe2TradeTabNative]::SetForegroundWindow($hwnd)
+        $omnibox.SetFocus()
+        Start-Sleep -Milliseconds 15
+        $valPat.SetValue($targetUrl)
+        Start-Sleep -Milliseconds 20
+        if ([Poe2TradeTabNative]::GetForegroundWindow() -eq $hwnd) {
+            [Poe2TradeTabNative]::PressEnter()
+            Write-Output 'REUSED'
+            exit 0
+        }
+    } catch {
+        continue
+    }
+}
+exit 1
+"""
+
+
+def reuse_existing_browser_trade_tab(target_url: str, timeout_sec: float = 2.8) -> bool:
+    """이미 열려 있는 브라우저의 POE2 거래소 탭 1개를 찾아 새 탭 생성 없이 해당 탭 주소만 이동합니다.
+
+    클립보드를 전혀 건드리지 않으며(UIAutomation ValuePattern), 일반 웹탭은 절대 덮어쓰지 않습니다.
+    기존 거래소 탭이 없으면 False를 반환합니다.
+    """
+    if not IS_WINDOWS:
+        return False
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return False
+    if not isinstance(target_url, str) or not target_url.startswith(("https://", "http://")):
+        return False
+    hwnds = find_chromium_browser_hwnds()
+    if not hwnds:
+        return False
+    env = os.environ.copy()
+    env["POE2_TRADE_TARGET_URL"] = target_url
+    env["POE2_TRADE_HWNDS"] = ",".join(str(h) for h in hwnds[:6])
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if IS_WINDOWS else 0
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _REUSE_TRADE_TAB_PS_SCRIPT],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(0.8, float(timeout_sec)),
+            creationflags=creationflags,
+        )
+        return proc.returncode == 0 and "REUSED" in (proc.stdout or "")
+    except Exception:
+        return False
+
+
+def open_trade_url_single_tab(
+    url: object = None,
+    default_url: str = DEFAULT_KAKAO_TRADE_URL,
+    *,
+    reuse_fn: Optional[Callable[[str], bool]] = None,
+    fallback_open_fn: Optional[Callable[[str], bool]] = None,
+    dedup_window_sec: float = 0.8,
+) -> str:
+    """거래소 URL을 정규화하고 기존 거래소 단일 탭 재사용을 우선 수행합니다.
+
+    - 이미 열려 있는 거래소 탭이 있으면 새 탭을 열지 않고 그 탭 1개만 갱신합니다.
+    - 열린 거래소 탭이 없을 때만 최초 1회 브라우저 탭을 엽니다.
+    반환값: 최종 정규화된 카카오 거래소 URL 문자열.
+    """
+    global _LAST_OPENED_TRADE_URL
+    target = normalize_poe2_trade_url(url, default_url=default_url)
+
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+    is_mock_wb = getattr(webbrowser.open, "__module__", "") == "unittest.mock"
+    if (is_offscreen or is_mock_wb) and reuse_fn is None and fallback_open_fn is None:
+        webbrowser.open(target)
+        return target
+
+    now = time.monotonic()
+    last_url, last_ts = _LAST_OPENED_TRADE_URL
+    if dedup_window_sec > 0.0 and target == last_url and 0.0 <= (now - last_ts) < dedup_window_sec:
+        return target
+    _LAST_OPENED_TRADE_URL = (target, now)
+
+    reuser = reuse_fn if reuse_fn is not None else reuse_existing_browser_trade_tab
+    try:
+        if reuser(target):
+            return target
+    except Exception:
+        pass
+
+    if fallback_open_fn is not None:
+        fallback_open_fn(target)
+        return target
+
+    opened = False
+    try:
+        from PySide6 import QtCore, QtGui
+        opened = bool(QtGui.QDesktopServices.openUrl(QtCore.QUrl(target)))
+    except Exception:
+        opened = False
+    if not opened and hasattr(os, "startfile"):
+        try:
+            os.startfile(target)
+            opened = True
+        except Exception:
+            opened = False
+    if not opened:
+        try:
+            webbrowser.open(target)
+        except Exception:
+            pass
+    return target

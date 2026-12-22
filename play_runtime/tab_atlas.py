@@ -340,6 +340,9 @@ class TabAtlas:
         self.next_review=0
         self.assisted=False
         self.bridge_corridors=np.zeros_like(self.walls)
+        self.isolated_frames=set()
+        self.last_valid_path=[]
+        self.last_goal_set_ts=0.0
 
     def note_boss(self,zone,instance,now):
         if self.aligned and self.frames>=3 and self.position and zone and instance:
@@ -439,6 +442,7 @@ class TabAtlas:
             self.failed_branches=[((u+512,v+512),stamp) for (u,v),stamp in self.failed_branches]
             self.avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.avoid]
             self.arrived_avoid=[((u+512,v+512),expiry) for (u,v),expiry in self.arrived_avoid]
+            self.last_valid_path=[(u+512,v+512) for u,v in self.last_valid_path]
             if self.goal:
                 self.goal=tuple(v+512 for v in self.goal)
             self.review=None
@@ -667,6 +671,10 @@ class TabAtlas:
             self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
         self.goal=goal
+        self.last_valid_path=[]
+        if goal is not None:
+            self.last_goal_set_ts=float(now)
+            self.isolated_frames.clear()
         if goal is None or reason in ("unreachable","blocked_crossing","stalled","objective_changed"):
             self.bridge_corridors.fill(0)
         self.assisted=assisted
@@ -714,8 +722,14 @@ class TabAtlas:
                         break
             if not path:
                 self.failed_frames.add(self.frames)
-                if len(self.failed_frames)>=3:
+                fail_span=(now-self.last_goal_set_ts) if self.last_goal_set_ts>0 else 999.0
+                if len(self.failed_frames)>=7 or (len(self.failed_frames)>=3 and fail_span>=3.5):
                     self.set_destination(None,now,"unreachable")
+                elif self.last_valid_path and self.position is not None:
+                    px_now,py_now=self.position
+                    best_idx=min(range(len(self.last_valid_path)),key=lambda k:math.dist((px_now,py_now),self.last_valid_path[k]))
+                    if math.dist((px_now,py_now),self.last_valid_path[best_idx])<=24 and len(self.last_valid_path)-best_idx>=3:
+                        self.path=list(self.last_valid_path[best_idx:])
                 return
         self.failed_frames.clear()
         remaining=len(path)*4
@@ -725,8 +739,9 @@ class TabAtlas:
         if remaining<self.best:
             self.best,self.progress=remaining,now
         self.path=[(l+u*4+2,t+v*4+2) for u,v in path]
+        self.last_valid_path=list(self.path)
 
-    def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None):
+    def plan(self,now,trace,mode="local",zone="",objective="",tab_frame=None,_retrying_unseal=False):
         if not self.aligned:
             return
         l,t,r,b=self.bounds
@@ -766,6 +781,21 @@ class TabAtlas:
         w_out=cv2.copyMakeBorder(w_known,1,1,1,1,cv2.BORDER_CONSTANT)
         cv2.floodFill(w_out,None,(0,0),2)
         w_in=w_out[1:-1,1:-1]
+        n_cb,cb_lbl=cv2.connectedComponents((barrier>0).astype(np.uint8),connectivity=8)
+        if n_cb>1:
+            cb_sizes=np.bincount(cb_lbl.ravel())
+            cb_sizes[0]=0
+            major_barrier=(cb_sizes[cb_lbl]>=28).astype(np.uint8)
+            if major_barrier.any() and not np.array_equal(major_barrier,(barrier>0).astype(np.uint8)):
+                wm_pad=cv2.copyMakeBorder(major_barrier,9,9,9,9,cv2.BORDER_CONSTANT,value=0)
+                wm_known=cv2.morphologyEx(wm_pad,cv2.MORPH_CLOSE,np.ones((17,17),np.uint8))[9:-9,9:-9]
+                wm_out=cv2.copyMakeBorder(wm_known,1,1,1,1,cv2.BORDER_CONSTANT)
+                cv2.floodFill(wm_out,None,(0,0),2)
+                wm_in=wm_out[1:-1,1:-1]
+            else:
+                wm_out,wm_in=w_out,w_in
+        else:
+            wm_out,wm_in=w_out,w_in
         if (fog>10).any():
             f_bin=(fog>10).astype(np.uint8)
             n_fg,fg_lbl=cv2.connectedComponents(f_bin,connectivity=8)
@@ -776,23 +806,26 @@ class TabAtlas:
                 fm=(fg_lbl==fid)
                 if float(dt_fg[fm].max())>=2.25 and np.count_nonzero(fm&(w_in==2))>=max(1,int(np.count_nonzero(fm)*0.25)):
                     fog[fm]=0
-        n_wpk,wpk_lbl=cv2.connectedComponents((w_in==0).astype(np.uint8),connectivity=4)
-        if n_wpk>1:
-            dt_wout=cv2.distanceTransform((w_out!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
-            for pid in range(1,n_wpk):
-                m=(wpk_lbl==pid)
-                if int(np.count_nonzero(m))<65 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]):
-                    continue
-                if float(dt_wout[m].min())<5.0:
-                    continue
-                dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
-                pk_max=float(dt_pk.max())
-                core_thr=max(4.0,min(7.5,pk_max*0.60))
-                core_trail=int(np.count_nonzero((trail>60)&m&(dt_pk>=core_thr)))
-                if float(dt_wout[m].min())<6.5 and not (int(np.count_nonzero(m))>=700 and pk_max>=11.0 and not ((fog>10)&m).any() and core_trail<=2):
-                    continue
-                if pk_max>=5.5 and core_trail<=2:
-                    donut[m]=1
+        for cur_win,cur_wout in (((w_in,w_out),(wm_in,wm_out)) if wm_in is not w_in else ((w_in,w_out),)):
+            n_wpk,wpk_lbl=cv2.connectedComponents((cur_win==0).astype(np.uint8),connectivity=4)
+            if n_wpk>1:
+                dt_wout=cv2.distanceTransform((cur_wout!=2).astype(np.uint8),cv2.DIST_L2,5)[1:-1,1:-1]
+                for pid in range(1,n_wpk):
+                    m=(wpk_lbl==pid)
+                    if int(np.count_nonzero(m))<65 or (0<=sy<m.shape[0] and 0<=sx<m.shape[1] and m[sy,sx]):
+                        continue
+                    if cur_win is not w_in and ((fog>10)&m).any():
+                        continue
+                    if float(dt_wout[m].min())<5.0:
+                        continue
+                    dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
+                    pk_max=float(dt_pk.max())
+                    core_thr=max(4.0,min(7.5,pk_max*0.60))
+                    core_trail=int(np.count_nonzero((trail>60)&m&(dt_pk>=core_thr)))
+                    if float(dt_wout[m].min())<6.5 and not (int(np.count_nonzero(m))>=700 and pk_max>=11.0 and not ((fog>10)&m).any() and core_trail<=2):
+                        continue
+                    if pk_max>=5.5 and core_trail<=2:
+                        donut[m]=1
         sup7=None
         ext_void=np.zeros(barrier.shape,bool)
         if donut.any():
@@ -818,7 +851,11 @@ class TabAtlas:
             kc9=cv2.morphologyEx(sp9,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))[5:-5,5:-5]
             vs9=cv2.copyMakeBorder(kc9,1,1,1,1,cv2.BORDER_CONSTANT)
             cv2.floodFill(vs9,None,(0,0),2)
-            ext_void=(vs9[1:-1,1:-1]==2)&(w_in==2)&(trail<=40)&(fog<=10)&(~sup_bridge)
+            ext_void=(vs9[1:-1,1:-1]==2)&((w_in==2)|(wm_in==2))&(trail<=40)&(fog<=10)&(~sup_bridge)
+            if wm_in is not w_in:
+                # Keep enclosed pillared interiors intact: only suppress wide open exterior bays where major_barrier lacks corridor support (radius 9)
+                sup_major9=_corridor_support(major_barrier,9)>0
+                ext_void=(vs9[1:-1,1:-1]==2)&(trail<=40)&(fog<=10)&(~sup_bridge)&((w_in==2)|((wm_in==2)&(~sup_major9)))
         excl_mask=((donut>0)|ext_void).astype(np.uint8)
         def build_free(b_mask):
             seal=((b_mask>0)|(fog>10)).astype(np.uint8)
@@ -956,67 +993,99 @@ class TabAtlas:
                 if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
                     cur_grid[sy,sx]=1
                 cur_reached=_flood_reached(cur_grid,start)
-            # Sole-bridge narrow archway recovery: if a large unvisited continent (>=120 cells or with exit fog)
-            # is still completely unreachable due to a stale handrail baked_wall across its only narrow walled throat,
-            # allow piercing a short (<=3 baked cells thick) plug strictly inside a tight 2-walled corridor throat (radius<=6).
-            rem_after=target_all&(cur_reached!=2)
-            if rem_after.any() and baked.any():
-                sup_throat=_corridor_support(raw_wall_barrier,6)>0
-                baked_throat_only=(baked>0)&sup_throat
-                n_bc,bc_lbl=cv2.connectedComponents((baked>0).astype(np.uint8),connectivity=8)
-                has_valid_throat_plug=any(
-                    0<int(np.count_nonzero(bc_lbl==bid))<=24 and int(np.count_nonzero((bc_lbl==bid)&sup_throat))>=2
-                    for bid in (set(np.unique(bc_lbl[baked_throat_only]).tolist())-{0})
-                )
-                major_rem=((base_areas>=120)&(cur_reached!=2)) if has_valid_throat_plug else np.zeros_like(rem_after,bool)
-                if not major_rem.any() and has_valid_throat_plug and (unreached_fog&(cur_reached!=2)).any():
-                    _,u_lbl=cv2.connectedComponents(((base_grid==1)&(cur_reached!=2)&(baked==0)).astype(np.uint8),connectivity=4)
-                    f_near=cv2.dilate((unreached_fog&(cur_reached!=2)).astype(np.uint8),np.ones((3,3),np.uint8))>0
-                    f_ids=[cid for cid in (set(np.unique(u_lbl[f_near]).tolist())-{0}) if int(np.count_nonzero(u_lbl==cid))>=35]
-                    if f_ids:
-                        major_rem=np.isin(u_lbl,f_ids)
-                if major_rem.any():
-                    raw_unvis=_unvisited_continents(
-                        build_free(raw_wall_barrier),base_reached,trail,np.zeros_like(baked),avoid_mask,
-                        min_area=20,min_unvis=16,
+                # Sole-bridge narrow archway recovery: if a large unvisited continent (>=120 cells or with exit fog)
+                # is still completely unreachable due to a stale handrail/oscillation baked_wall or confirmed block across its only narrow walled throat,
+                # allow piercing a short plug strictly inside a tight 2-walled corridor throat (radius<=7).
+                rem_after=target_all&(cur_reached!=2)
+                if rem_after.any() and (baked.any() or confirmed):
+                    sup_throat=_corridor_support(raw_wall_barrier,7)>0
+                    baked_or_conf=baked.copy()
+                    for bx,by in confirmed:
+                        ug,vg=(bx-l)//4,(by-t)//4
+                        if 0<=vg<baked_or_conf.shape[0] and 0<=ug<baked_or_conf.shape[1]:
+                            cv2.circle(baked_or_conf,(ug,vg),2,1,-1)
+                    baked_throat_only=(baked_or_conf>0)&sup_throat
+                    n_bc,bc_lbl=cv2.connectedComponents((baked_or_conf>0).astype(np.uint8),connectivity=8)
+                    has_valid_throat_plug=any(
+                        0<int(np.count_nonzero(bc_lbl==bid))<=44 and int(np.count_nonzero((bc_lbl==bid)&sup_throat))>=2
+                        for bid in (set(np.unique(bc_lbl[baked_throat_only]).tolist())-{0})
                     )
-                    throat_targets=(rem_after|raw_unvis)&(~excl_mask.astype(bool))
-                    for _ in range(6):
-                        if not (major_rem&(cur_reached!=2)).any():
-                            break
-                        rem_t=throat_targets&(cur_reached!=2)
-                        if not rem_t.any():
-                            break
-                        bridged_t=bridge_disconnected_fog(cur_grid,cur_reached,raw_wall_barrier,baked,fog,confirmed,l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_t,excluded=excl_mask,pierce_throat_baked=True)
-                        if bridged_t is None:
-                            bridged_t=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_t,excluded=excl_mask)
-                        if bridged_t is None:
-                            break
-                        cur_grid=bridged_t
-                        if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
-                            cur_grid[sy,sx]=1
-                        cur_reached=_flood_reached(cur_grid,start)
-                    # Continue normal baked-respecting multi-hop chaining beyond the reopened throat
-                    for _ in range(16):
-                        rem_n=target_all&(cur_reached!=2)
-                        if not rem_n.any():
-                            break
-                        bridged_n=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_n,excluded=excl_mask)
-                        if bridged_n is None:
-                            break
-                        cur_grid=bridged_n
-                        if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
-                            cur_grid[sy,sx]=1
-                        cur_reached=_flood_reached(cur_grid,start)
+                    raw_free_nb=build_free(raw_wall_barrier)
+                    raw_unvis,raw_areas=_unvisited_continents(
+                        raw_free_nb,base_reached,trail,np.zeros_like(baked),avoid_mask,
+                        min_area=20,min_unvis=16,return_areas=True,
+                    )
+                    major_rem=(((base_areas>=120)|(raw_areas>=120))&(cur_reached!=2)) if has_valid_throat_plug else np.zeros_like(rem_after,bool)
+                    if not major_rem.any() and has_valid_throat_plug and (unreached_fog&(cur_reached!=2)).any():
+                        _,u_lbl=cv2.connectedComponents(((raw_free_nb==1)&(cur_reached!=2)).astype(np.uint8),connectivity=4)
+                        f_near=cv2.dilate((unreached_fog&(cur_reached!=2)).astype(np.uint8),np.ones((3,3),np.uint8))>0
+                        f_ids=[cid for cid in (set(np.unique(u_lbl[f_near]).tolist())-{0}) if int(np.count_nonzero(u_lbl==cid))>=35]
+                        if f_ids:
+                            major_rem=np.isin(u_lbl,f_ids)
+                    if major_rem.any():
+                        throat_targets=(rem_after|raw_unvis)&(~excl_mask.astype(bool))
+                        if extra_goal is not None and 0<=extra_goal[1]<throat_targets.shape[0] and 0<=extra_goal[0]<throat_targets.shape[1]:
+                            throat_targets=throat_targets.copy()
+                            throat_targets[extra_goal[1],extra_goal[0]]=True
+                            major_rem=major_rem.copy()
+                            major_rem[extra_goal[1],extra_goal[0]]=True
+                        # Also unlock raw_free_nb cells inside sup_throat that were only blocked by confirmed/baked oscillation circles:
+                        cur_grid_t=cur_grid.copy()
+                        cur_grid_t[(raw_free_nb==1)&sup_throat]=1
+                        cur_reached_t=_flood_reached(cur_grid_t,start)
+                        if int(np.count_nonzero(major_rem&(cur_reached_t==2)))>int(np.count_nonzero(major_rem&(cur_reached==2))):
+                            cur_grid,cur_reached=cur_grid_t,cur_reached_t
+                        for _ in range(6):
+                            if not (major_rem&(cur_reached!=2)).any():
+                                break
+                            rem_t=throat_targets&(cur_reached!=2)
+                            if not rem_t.any():
+                                break
+                            bridged_t=bridge_disconnected_fog(cur_grid,cur_reached,raw_wall_barrier,baked,fog,[],l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_t,excluded=excl_mask,pierce_throat_baked=True)
+                            if bridged_t is None:
+                                bridged_t=bridge_disconnected_fog(cur_grid,cur_reached,base_barrier,baked,fog,confirmed,l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_t,excluded=excl_mask)
+                            if bridged_t is None:
+                                break
+                            cur_grid=bridged_t
+                            if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
+                                cur_grid[sy,sx]=1
+                            cur_reached=_flood_reached(cur_grid,start)
+                        # Continue normal baked-respecting multi-hop chaining beyond the reopened throat
+                        for _ in range(16):
+                            rem_n=throat_targets&(cur_reached!=2)
+                            if not rem_n.any():
+                                break
+                            bridged_n=bridge_disconnected_fog(cur_grid,cur_reached,raw_wall_barrier,baked,fog,confirmed,l,t,avoid=avoid_mask,allow_open_gap=False,target_mask=rem_n,excluded=excl_mask)
+                            if bridged_n is None:
+                                break
+                            cur_grid=bridged_n
+                            if 0<=sy<cur_grid.shape[0] and 0<=sx<cur_grid.shape[1]:
+                                cur_grid[sy,sx]=1
+                            cur_reached=_flood_reached(cur_grid,start)
             return cur_grid,cur_reached,target_all
         def _remember_bridges(base_g,cur_g):
-            added=((cur_g>0)&(base_g==0)).astype(np.uint8)*255
+            added=((cur_g>0)&(base_g==0)&(raw_wall_only_all==0 if raw_wall_only_all is not None else True)).astype(np.uint8)*255
             if added.any():
                 up=cv2.resize(added,(r-l,b-t),interpolation=cv2.INTER_NEAREST)
                 cv2.max(self.bridge_corridors[t:b,l:r],up,self.bridge_corridors[t:b,l:r])
+        raw_wall_only_all=None
+        saved_br_all=(grid(self.bridge_corridors)>32)&(baked==0)&(~excl_mask.astype(bool))
+        if saved_br_all.any():
+            sup_throat_saved=_corridor_support(wall_only_barrier,7)>0
+            for bx,by in confirmed:
+                ug,vg=(bx-l)//4,(by-t)//4
+                if 0<=vg<saved_br_all.shape[0] and 0<=ug<saved_br_all.shape[1] and not sup_throat_saved[vg,ug]:
+                    y0_c,y1_c=max(0,vg-2),min(saved_br_all.shape[0],vg+3)
+                    x0_c,x1_c=max(0,ug-2),min(saved_br_all.shape[1],ug+3)
+                    saved_br_all[y0_c:y1_c,x0_c:x1_c]=False
         if self.goal:
-            self.follow(free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
-            if self.goal and (not self.path or self.temporary_barrier):
+            prev_goal_saved=self.goal
+            follow_free=free
+            if saved_br_all.any():
+                follow_free=free.copy()
+                follow_free[saved_br_all]=1
+            self.follow(follow_free,start,l,t,trace,now,terrain,len(confirmed)>=2,unblocked)
+            if self.goal and (not self.path or self.temporary_barrier or self.frames in self.failed_frames):
                 gx,gy=(self.goal[0]-l)//4,(self.goal[1]-t)//4
                 goal_blocked_by_confirmed=(
                     self.temporary_barrier
@@ -1026,21 +1095,30 @@ class TabAtlas:
                     and unblocked[gy,gx]
                     and _flood_reached(unblocked,start)[gy,gx]==2
                 )
-                if not goal_blocked_by_confirmed and 0<=gy<free.shape[0] and 0<=gx<free.shape[1] and not baked[gy,gx]:
+                if not goal_blocked_by_confirmed and 0<=gy<free.shape[0] and 0<=gx<free.shape[1]:
                     tf=get_thin_free()
-                    saved_br=(grid(self.bridge_corridors)>32)&(baked==0)&(~excl_mask.astype(bool))
-                    for bx,by in confirmed:
-                        ug,vg=(bx-l)//4,(by-t)//4
-                        if 0<=vg<saved_br.shape[0] and 0<=ug<saved_br.shape[1]:
-                            y0_c,y1_c=max(0,vg-2),min(saved_br.shape[0],vg+3)
-                            x0_c,x1_c=max(0,ug-2),min(saved_br.shape[1],ug+3)
-                            saved_br[y0_c:y1_c,x0_c:x1_c]=False
                     tf_saved=tf.copy()
-                    if saved_br.any():
-                        tf_saved[saved_br]=1
-                    if tf_saved[gy,gx] and _flood_reached(tf_saved,start)[gy,gx]==2:
+                    if saved_br_all.any():
+                        tf_saved[saved_br_all]=1
+                    if not baked[gy,gx] and tf_saved[gy,gx] and _flood_reached(tf_saved,start)[gy,gx]==2:
                         self.failed_frames.discard(self.frames)
                         self.follow(tf_saved,start,l,t,trace,now)
+                    elif not tf_saved[gy,gx]:
+                        reached_tfs=_flood_reached(tf_saved,start)
+                        best_tfs=None
+                        for dy_n in range(-3,4):
+                            for dx_n in range(-3,4):
+                                nx_,ny_=gx+dx_n,gy+dy_n
+                                if 0<=ny_<reached_tfs.shape[0] and 0<=nx_<reached_tfs.shape[1] and reached_tfs[ny_,nx_]==2 and not baked[ny_,nx_]:
+                                    dn=dx_n*dx_n+dy_n*dy_n
+                                    if best_tfs is None or dn<best_tfs[0]:
+                                        best_tfs=(dn,nx_,ny_)
+                        if best_tfs is not None:
+                            _,nx_,ny_=best_tfs
+                            self.goal=(l+nx_*4+2,t+ny_*4+2)
+                            gx,gy=nx_,ny_
+                            self.failed_frames.discard(self.frames)
+                            self.follow(tf_saved,start,l,t,trace,now)
                     if self.goal and not self.path:
                         reached_tf=_flood_reached(tf_saved,start)
                         yy_g,xx_g=np.indices(free.shape,dtype=np.float32)
@@ -1048,7 +1126,7 @@ class TabAtlas:
                         clear_g=cv2.distanceTransform(1-barrier,cv2.DIST_L2,3)
                         allow_open=not frontier_candidates(reached,trail,clear_g,d_g,fog).any()
                         for base_grid,base_reached,base_barrier,raw_b in (
-                            (free,reached,barrier,wall_only_barrier),
+                            (follow_free,_flood_reached(follow_free,start),barrier,wall_only_barrier),
                             (tf_saved,reached_tf,thin_barrier,thin_wall_only),
                         ):
                             cur_grid,cur_reached,_=_bridge_continents_grid(base_grid,base_reached,base_barrier,raw_b,allow_open,extra_goal=(gx,gy))
@@ -1058,11 +1136,11 @@ class TabAtlas:
                                 self.follow(cur_grid,start,l,t,trace,now)
                                 if self.path:
                                     break
-                        # If exact (gx, gy) fell onto a newly-smoothed wall pixel by 1-2 cells, snap within radius 3
-                        if self.goal and not self.path and not cur_grid[gy,gx]:
+                        # If exact (gx, gy) fell onto a newly-smoothed wall or minor baked pixel within 4 cells, snap to nearest reachable neighbor
+                        if self.goal and (self.goal or prev_goal_saved) and not self.path and not cur_grid[gy,gx]:
                             best_nb=None
-                            for dy_n in range(-3,4):
-                                for dx_n in range(-3,4):
+                            for dy_n in range(-4,5):
+                                for dx_n in range(-4,5):
                                     nx_,ny_=gx+dx_n,gy+dy_n
                                     if 0<=ny_<cur_reached.shape[0] and 0<=nx_<cur_reached.shape[1] and cur_reached[ny_,nx_]==2 and not baked[ny_,nx_]:
                                         dn=dx_n*dx_n+dy_n*dy_n
@@ -1075,6 +1153,42 @@ class TabAtlas:
                                 self.follow(cur_grid,start,l,t,trace,now)
             if self.goal and not (self.review and answer.get("id")==self.review["id"]):
                 return
+        def _unseal_self_trapped_pocket():
+            if self.position is None:
+                return False
+            # Only trigger when the player is severed from >=50% (and >=40 cells) of their own visited trail
+            # OR trapped inside a tiny sealed pocket (<=55 reachable cells) while baked_walls/blocks exist nearby.
+            visited_cells=(trail>60)
+            total_vis=int(np.count_nonzero(visited_cells))
+            reach_vis=int(np.count_nonzero(visited_cells&(reached==2)))
+            reach_area=int(np.count_nonzero(reached==2))
+            if not ((total_vis>=40 and reach_vis*2<total_vis) or (reach_area<=55 and total_vis>=20)):
+                return False
+            cx_p,cy_p=self.position
+            unsealed=False
+            for radius in (36,68,108):
+                near_blocks=[e for e in self.blocks if math.dist((cx_p,cy_p),e[0])<=radius]
+                x0_u,y0_u=max(0,cx_p-radius),max(0,cy_p-radius)
+                x1_u,y1_u=min(self.baked_walls.shape[1],cx_p+radius+1),min(self.baked_walls.shape[0],cy_p+radius+1)
+                sub_b=self.baked_walls[y0_u:y1_u,x0_u:x1_u]
+                if not near_blocks and not cv2.countNonZero(sub_b):
+                    continue
+                if cv2.countNonZero(sub_b):
+                    # Clear baked_walls within the recovery radius so MORPH_CLOSE(5,5) cannot re-seal the pocket neck.
+                    mask_c=np.zeros_like(sub_b)
+                    cv2.circle(mask_c,(cx_p-x0_u,cy_p-y0_u),radius,255,-1)
+                    sub_b[mask_c>0]=0
+                    unsealed=True
+                if near_blocks:
+                    self.blocks=[e for e in self.blocks if math.dist((cx_p,cy_p),e[0])>radius]
+                    unsealed=True
+                if unsealed:
+                    self.failed_crossings=[e for e in self.failed_crossings if math.dist((cx_p,cy_p),e[0])>radius]
+                    self.avoid=[e for e in self.avoid if math.dist((cx_p,cy_p),e[0])>max(72,radius)]
+                    log_event("audit","pocket_unsealed",position=self.position,radius=radius,
+                              reachedArea=reach_area,reachedVisited=reach_vis,totalVisited=total_vis)
+                    break
+            return unsealed
         if not self.goal or self.review:
             yy,xx=np.indices(free.shape,dtype=np.float32)
             d=cv2.magnitude(xx-sx,yy-sy)
@@ -1216,6 +1330,19 @@ class TabAtlas:
                     nav_grid=tf
                     if unblocked is None:
                         unblocked=tf
+            if 0<int(np.count_nonzero(valid&fog_band))<40:
+                unvis_cand=((reached==2)&(trail<=40)&(clear>=1.8)).astype(np.uint8)
+                if int(np.count_nonzero(unvis_cand))>=240:
+                    n_uc,uc_lbl=cv2.connectedComponents(unvis_cand,connectivity=4)
+                    big_unvis=np.zeros(free.shape,bool)
+                    for ucid in range(1,n_uc):
+                        ucm=(uc_lbl==ucid)
+                        if int(np.count_nonzero(ucm))>=240 and not (ucm&fog_band).any():
+                            big_unvis|=ucm
+                    if big_unvis.any():
+                        broad_unvis=frontier_candidates(reached,trail,clear,d,np.zeros_like(fog),avoid)&big_unvis
+                        if broad_unvis.any():
+                            valid=valid|broad_unvis
             selected=self.select_review(answer,valid,l,t,now)
             if self.review and answer.get("id")==self.review["id"] and not selected:
                 log_event("audit","map_discarded",id=self.review["id"],reason="candidate_no_longer_valid")
@@ -1230,39 +1357,65 @@ class TabAtlas:
                 return
             self.assisted=False
             if not valid.any():
+                self.isolated_frames.add(self.frames)
+                if len(self.isolated_frames)>=2 and not _retrying_unseal and _unseal_self_trapped_pocket():
+                    self.isolated_frames.clear()
+                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True)
                 return
+            cost=walking_distance(nav_grid,start,valid.astype(np.uint8))
+            reachable_valid=valid&np.isfinite(cost)
+            if not reachable_valid.any():
+                self.isolated_frames.add(self.frames)
+                if len(self.isolated_frames)>=2 and not _retrying_unseal and _unseal_self_trapped_pocket():
+                    self.isolated_frames.clear()
+                    self.plan(now,trace,mode,zone,objective,tab_frame,_retrying_unseal=True)
+                return
+            self.isolated_frames.clear()
+            valid=reachable_valid
             edge=cv2.dilate(fog,np.ones((9,9),np.uint8))>10
             fog_density=cv2.blur((fog>10).astype(np.float32),(13,13))
             heading_bonus=np.zeros(free.shape,dtype=np.float32)
             if self.heading is not None:
                 hx,hy=self.heading
                 heading_bonus=(((xx-sx)*hx+(yy-sy)*hy)>0).astype(np.float32)*6.0
-            cost=walking_distance(nav_grid,start,valid.astype(np.uint8))
-            reachable_valid=valid&np.isfinite(cost)
-            if not reachable_valid.any():
-                return
-            valid=reachable_valid
             plaza_bonus=np.zeros(free.shape,dtype=np.float32)
-            unvis_open=((reached==2)&(trail<=40)&(clear>=2.4)).astype(np.uint8)
-            if int(np.count_nonzero(unvis_open))>=180:
-                n_ub,ub_lbl=cv2.connectedComponents(unvis_open,connectivity=4)
+            unvis_region=((reached==2)&(trail<=40)&(clear>=1.8)).astype(np.uint8)
+            if int(np.count_nonzero(unvis_region))>=160:
+                n_ub,ub_lbl=cv2.connectedComponents(unvis_region,connectivity=4)
+                active_fog_front=bool((valid&fog_band).any())
                 for uid in range(1,n_ub):
                     um=(ub_lbl==uid)
                     ucnt=int(np.count_nonzero(um))
-                    if ucnt<180:
+                    if ucnt<160:
                         continue
                     dt_ub=cv2.distanceTransform(um.astype(np.uint8),cv2.DIST_L2,5)
                     max_r=float(dt_ub.max())
-                    if max_r<6.5:
+                    if max_r<4.5:
                         continue
-                    # Reward large wide-open unvisited plazas (e.g. Ziggurat entrance square & distant staircase tips)
-                    # over narrow residual side corridors, without suppressing active orange fog exit frontiers.
-                    base_pb=min(28.0,12.0+(ucnt-180.0)*0.010+max(0.0,max_r-6.5)*0.9)
+                    # Reward large unvisited mapped territories (e.g. Ziggurat entrance square & distant staircase tips)
+                    # especially when Tab fog has faded, matching bridged-continent priority for giant unvisited interiors.
+                    if not active_fog_front and ucnt>=600:
+                        base_pb=min(56.0,36.0+(ucnt-600.0)*0.015+max(0.0,max_r-6.0)*0.8)
+                    elif not active_fog_front and ucnt>=240:
+                        base_pb=min(40.0,22.0+(ucnt-240.0)*0.035+max(0.0,max_r-5.0)*0.8)
+                    else:
+                        base_pb=min(28.0,12.0+(ucnt-160.0)*0.010+max(0.0,max_r-6.0)*0.9)
                     um_expand=cv2.dilate(um.astype(np.uint8),np.ones((9,9),np.uint8))>0
-                    tip_boost=np.minimum(18.0,np.maximum(0.0,cost-35.0)*0.22)
-                    plaza_bonus[um_expand]=np.maximum(plaza_bonus[um_expand],base_pb+tip_boost[um_expand])
-            high_priority=(continent_bonus>=42.0)|(plaza_bonus>=22.0)
-            score=np.minimum(unseen,22)+np.minimum(clear,5)*1.5+edge*24+fog_density*16.0+continent_bonus+plaza_bonus+heading_bonus-np.minimum(cost*.18,np.where(high_priority,32.0,1e6))
+                    tip_boost=np.minimum(22.0,np.maximum(0.0,cost-28.0)*0.24)
+                    # Outer architectural rim / staircase tip bonus inside fogless unvisited territory:
+                    ys_u,xs_u=np.nonzero(um)
+                    if len(xs_u)>=40 and not active_fog_front:
+                        cx_u,cy_u=float(np.mean(xs_u)),float(np.mean(ys_u))
+                        rad_u=np.hypot(xx-cx_u,yy-cy_u)
+                        max_rad=max(12.0,float(np.percentile(rad_u[um],95)))
+                        rim_boost=np.clip((rad_u/max_rad-0.45)*18.0,0.0,12.0).astype(np.float32)
+                    else:
+                        rim_boost=0.0
+                    tot_pb=base_pb+tip_boost+rim_boost
+                    plaza_bonus[um_expand]=np.maximum(plaza_bonus[um_expand],tot_pb[um_expand])
+            territory_bonus=np.maximum(continent_bonus,plaza_bonus)
+            high_priority=(territory_bonus>=38.0)
+            score=np.minimum(unseen,22)+np.minimum(clear,5)*1.5+edge*24+fog_density*16.0+territory_bonus+heading_bonus-np.minimum(cost*.18,np.where(high_priority,32.0+np.maximum(0.0,cost-120.0)*0.14,1e6))
             # Keep failed branches available when no better alternative exists.
             self.failed_branches=[entry for entry in self.failed_branches if now-entry[1]<600]
             for (bx,by),stamp in self.failed_branches:

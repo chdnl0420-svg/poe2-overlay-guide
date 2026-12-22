@@ -222,6 +222,26 @@ def same_bag_item(before,after):
                 cv2.matchTemplate(current,first,cv2.TM_CCOEFF_NORMED)[0,0]>.93)
 
 
+def _portal_origin_matches(ocr_name, origin, normalize_fn):
+    target=normalize_fn(origin)
+    if not ocr_name or not target:
+        return False
+    if ocr_name in ("마을포털","마을포탈","보관함","길드보관함","거점"):
+        return False
+    if ocr_name==target or (len(target)>=3 and target in ocr_name):
+        return True
+    if origin=="모래에 휩쓸린 습지" and "모래" in ocr_name and "습지" in ocr_name:
+        return True
+    ko_target=re.sub(r"[^가-힣]","",target)
+    ko_name=re.sub(r"[^가-힣]","",ocr_name)
+    if len(ko_target)>=4 and len(ko_name)>=max(3,len(ko_target)-2):
+        if any(tok in ko_name for tok in ("마을","포탈","포털","보관함","거점","상인")):
+            return False
+        from difflib import SequenceMatcher
+        return SequenceMatcher(None,ko_target,ko_name).ratio()>=0.65
+    return False
+
+
 def portal_boxes(frame):
     if frame.shape[:2]!=(576,960):
         return
@@ -231,16 +251,18 @@ def portal_boxes(frame):
     ring=cv2.morphologyEx(ring,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
     for r in cv2.findContours(ring,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
         x,y,w,h=cv2.boundingRect(r)
-        if not 68<=w<=150 or not 76<=h<=155 or y<80 or y>410:
+        if not 56<=w<=185 or not 64<=h<=185 or y<60 or y>425:
             continue
         l=max(4,x-12)
-        crop=gray[y-26:y+3,l:x+w+34]
+        top=max(0,y-26)
+        right=min(960,x+w+34)
+        crop=gray[top:y+3,l:right]
         text=cv2.inRange(crop,78,255)
         text=cv2.morphologyEx(text,cv2.MORPH_CLOSE,np.ones((2,6),np.uint8))
         for b in cv2.findContours(text,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0]:
             u,v,bw,bh=cv2.boundingRect(b)
             if 30<=bw<=93 and 5<=bh<=19:
-                yield l+u+bw//2-1,y-26+v+bh//2-1
+                yield l+u+bw//2-1,top+v+bh//2-1
         yield x+w//2,y-6
 
 
@@ -250,14 +272,14 @@ def read_portal(frame, action, origin, engine):
         radius = 43 if action=="return" else 29
         if not 68<x<915 or not 78<y<410:
             continue
-        crop = frame[y-8:y+9,x-radius:x+radius]
+        crop = frame[max(0,y-8):min(576,y+9),max(0,x-radius):min(960,x+radius)]
         for scale in (4,5,3):
             names = [normalize_ko_text(row["text"]) for row in engine.recognize_bgr(crop,upscale=scale)]
             if action=="enter_portal" and any(n in ("마을포털","마을포탈") for n in names):
                 return x,y
             if action=="return":
                 for name in names:
-                    if name==normalize_ko_text(origin) or (origin=="모래에 휩쓸린 습지" and name.startswith("모래") and name.endswith("습지")):
+                    if _portal_origin_matches(name,origin,normalize_ko_text):
                         return x,y
     return None
 

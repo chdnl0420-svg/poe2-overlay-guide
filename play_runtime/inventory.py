@@ -32,11 +32,13 @@ def classify(text,level=1):
     if re.search(r"퀘스트|임무 아이템|quest",text,re.I):
         return BagItem("leave",name,kind,grade)
     protected=r"승리자의 얼굴|과부우박|유황 창|여우 그림자|밤의 방랑자|피의 손가락|굴착자|고통의 밑창|마엘스트롬 손아귀|으스스한 관절|솔 구원|마음의 올가미|룬 문자 고삐|검은 심장|구울의 유지|주얼|쥬얼|jewels?\b|미확인|미식별|식별되지|미감정|unidentified"
-    equipment=r"장화|장갑|갑옷|갑옷 방어구|투구|장화 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|활|화살통|반지|목걸이|허리띠|버클러|집중구|셉터|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|quarterstaves|crossbows?|daggers?|(?:one hand |two hand )?(?:swords?|axes?|maces?)|bows?|quivers?|rings?|amulets?|belts?|bucklers?|foci|sceptres?"
-    ordinary=grade in ("일반","마법","normal","magic")
-    flask=ordinary and re.fullmatch(r"(?:생명력 |마나 )?플라스크|(?:life |mana )?flasks?",kind,re.I)
+    equipment=r"장화|장갑|갑옷|갑옷 방어구|갑주|투구|투구 방어구|장갑 방어구|장화 방어구|방패 방어구|한손 철퇴|양손 철퇴|창|단검|철퇴|지팡이|마법봉|방패|검|도검|양손 ?검|한손 ?검|도끼|한손 도끼|양손 도끼|석궁|육척봉|철퇴류|활|화살통|반지|목걸이|허리띠|버클러|집중구|셉터|부적|호신부|갈퀴|손톱|boots|gloves|body armours?|helmets?|spears?|shields?|wands?|staves|staff|quarterstaves|quarterstaff|crossbows?|daggers?|claws?|charms?|(?:one hand |two hand )?(?:swords?|axes?|maces?)|bows?|quivers?|rings?|amulets?|belts?|bucklers?|foci|focus|sceptres?"
+    ordinary_or_rare=grade in ("일반","마법","희귀","normal","magic","rare")
+    all_grades=ordinary_or_rare or grade in ("고유","unique")
+    flask=all_grades and re.fullmatch(r"(?:(?:생명력|마나|유틸리티|혼합)\s+)?플라스크|(?:(?:life|mana|utility|hybrid)\s+)?flasks?",kind,re.I)
+    gear=ordinary_or_rare and re.fullmatch(equipment,kind,re.I)
     sell=(name and parser.ILVL_RE.search(text) and not re.search(protected,text,re.I)
-          and (flask or (ordinary or grade in ("희귀","rare")) and re.fullmatch(equipment,kind,re.I)))
+          and (flask or gear))
     return BagItem("review" if sell else "stash",name,kind,grade)
 
 

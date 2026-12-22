@@ -548,6 +548,20 @@ def test_portal_requires_a_ring_and_matching_destination():
     ocr.recognize_bgr.return_value=[{"text":"거점"}]
     assert not read_portal(frame,"enter_portal","모래에 휩쓸린 습지",ocr)
 
+
+def test_read_portal_handles_ocr_garbled_marsh_name_and_ignores_non_portal_labels():
+    from play_runtime.panels import read_portal
+    from unittest.mock import Mock
+    ocr=Mock()
+    frame=np.zeros((576,960,3),np.uint8)
+    cv2.ellipse(frame,(470,220),(48,52),0,0,360,(240,165,103),12)
+    for garbled in ("4 모래에 71열린 습지","모래에 71鶯<.| 습지","모래에 휩쓸린 습지"):
+        ocr.recognize_bgr.return_value=[{"text":garbled}]
+        assert read_portal(frame,"return","모래에 휩쓸린 습지",ocr),garbled
+    for non_portal in ("거점","보관함","길드 보관함","마을 포털"):
+        ocr.recognize_bgr.return_value=[{"text":non_portal}]
+        assert not read_portal(frame,"return","모래에 휩쓸린 습지",ocr),non_portal
+
 def test_unfinished_pick_needs_a_contiguous_space_and_keeps_click_and_pick_separate(tmp_path,monkeypatch):
     from play_runtime import state
     monkeypatch.setattr(state,"ROOT",tmp_path)

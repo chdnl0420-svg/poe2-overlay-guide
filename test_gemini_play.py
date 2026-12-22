@@ -1691,6 +1691,197 @@ def test_other_window_waits_for_three_idle_minutes():
     assert f.attempts==0
     assert not f.due(461,False,None)
 
+
+def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_manual_start(tmp_path, monkeypatch):
+    import queue
+    from unittest.mock import Mock
+    from play_runtime import controller as c
+    import win_utils
+
+    # 1) Chrome trade tab is strictly excluded while POEWindowClass client matches
+    assert not win_utils.is_poe2_window_match("등록된 아이템 검색 - 거래 - Path of Exile 2 - Chrome", "Chrome_WidgetWin_1")
+    assert not win_utils.is_poe2_window_match("Path of Exile 2 - Google Chrome", "Chrome_WidgetWin_1")
+    assert win_utils.is_poe2_window_match("Path of Exile 2", "POEWindowClass")
+
+    # 2) FocusRecovery.restore uses ShowWindowAsync (when iconic), AllowSetForegroundWindow,
+    #    AttachThreadInput (both fg & target), BringWindowToTop, Alt fallback, and verifies GetForegroundWindow
+    user = Mock()
+    state = {"fg": 12, "iconic": True, "calls": 0}
+    user.IsIconic.side_effect = lambda w: state["iconic"]
+    user.ShowWindowAsync.side_effect = lambda w, cmd: state.__setitem__("iconic", False)
+    user.GetForegroundWindow.side_effect = lambda: state["fg"]
+    user.GetWindowThreadProcessId.side_effect = lambda w, p: 44 if getattr(w, "value", w) == 12 else 55
+    def set_fg(w):
+        state["calls"] += 1
+        # Simulate first SetForegroundWindow blocked by lock until Alt unlock runs
+        if state["calls"] >= 2:
+            state["fg"] = 99
+            return True
+        return False
+    user.SetForegroundWindow.side_effect = set_fg
+    assert c.FocusRecovery.restore(user, 7, 99) is True
+    user.ShowWindowAsync.assert_called_once_with(99, 9)
+    user.AllowSetForegroundWindow.assert_called_with(-1)
+    assert [call.args for call in user.AttachThreadInput.call_args_list] == [
+        (7, 44, True), (7, 55, True), (7, 55, False), (7, 44, False)
+    ]
+    assert [call.args[:3] for call in user.keybd_event.call_args_list] == [(0x12, 0, 1), (0x12, 0, 3)]
+
+    # 3) Manual start (resuming=False) activates game window right away without waiting 180s idle,
+    #    while resuming=True keeps the 180s idle guard and activates immediately when idle >= 180.
+    monkeypatch.setattr(c, "log_event", Mock())
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "game_target", lambda: (7, 3))
+    monkeypatch.setattr(c.psutil, "pid_exists", lambda pid: True)
+    monkeypatch.setattr(c.bot, "write_json_safe", lambda *a: True)
+    monkeypatch.setattr(c.bot, "load_tuning", lambda: c.bot.DEFAULT_TUNING)
+    monkeypatch.setattr(c.bot, "call_worker", lambda *a, **k: {"ok": True})
+
+    manual_sess = c.Session(queue.Queue(), resuming=False)
+    manual_sess.flags = [tmp_path / "stop"]
+    manual_sess.worker = Mock(poll=lambda: None)
+    manual_sess.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
+    manual_sess.tools = Mock()
+    manual_sess.stop_event.wait = Mock(side_effect=[False, True])
+    monkeypatch.setattr(c, "read", lambda path: (
+        dict(pid=2, running=True, updatedAt=time.time(), currentZone="습지", mode="MOVE")
+        if path == c.bot.STATUS_FILE else dict(pid=1, running=True, captureExcluded=True, ts=time.time())
+    ))
+    fg_state = {"hwnd": 0}
+    monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda: fg_state["hwnd"])
+    monkeypatch.setattr(c.FocusRecovery, "idle_seconds", staticmethod(lambda: 0.0))
+    act_calls = []
+    def fake_activate(hwnd, pid):
+        act_calls.append((hwnd, pid))
+        fg_state["hwnd"] = hwnd
+        return True
+    monkeypatch.setattr(manual_sess, "_activate_game_window", fake_activate)
+    assert manual_sess.cycle(7, 3) is False
+    assert act_calls == [(7, 3)]
+
+    # Resuming session with idle=10s does NOT steal focus; once idle=180s it activates on attempt 1
+    resume_sess = c.Session(queue.Queue(), resuming=True)
+    assert resume_sess._activate_on_start is False
+
+    # 4) PlayChat.start_session triggers focus_fn only on manual start
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    tab = PlayChat(tmp_path)
+    monkeypatch.setattr(c.Session, "start", lambda self: None)
+    monkeypatch.setattr(c.Session, "is_alive", lambda self: False)
+    seen = []
+    tab.start_session(resuming=True, focus_fn=lambda: seen.append("resume"))
+    assert seen == []
+    tab.start_session(resuming=False, focus_fn=lambda: seen.append("manual"))
+    assert seen == ["manual"]
+
+
+def test_user_input_pause_3min_reset_auto_resume_and_immediate_resume_button(tmp_path, monkeypatch):
+    import json
+    import queue
+    from unittest.mock import Mock
+    from play_runtime import controller as c
+
+    # 1) UserPauseTracker unit rules: bot inputs (seq unchanged) never pause; user seq pauses 180s,
+    #    resets on new user input, and auto-resumes after 180s.
+    tracker = c.UserPauseTracker(duration=180.0)
+    st = tracker.update(100.0, foreground=True, idle_sec=0.0, worker_seq=0)
+    assert st["remainingSec"] == 0.0 and st["reason"] == ""
+    st = tracker.update(110.0, foreground=True, idle_sec=0.0, worker_seq=1)
+    assert st["remainingSec"] == 180.0 and st["reason"] == "user_input" and st["newUserInput"]
+    st = tracker.update(160.0, foreground=True, idle_sec=0.0, worker_seq=2)
+    assert st["remainingSec"] == 180.0 and st["newUserInput"]
+    st = tracker.update(340.0, foreground=True, idle_sec=0.0, worker_seq=2)
+    assert st["remainingSec"] == 0.0 and st["resumedFromPause"] and st["justExpired"]
+
+    # Other window non-foreground exposes remaining 180 - idle_sec
+    st = tracker.update(400.0, foreground=False, idle_sec=20.0, worker_seq=2)
+    assert st["remainingSec"] == 160.0 and st["reason"] == "game_not_foreground"
+
+    # 2) Session.cycle pauses immediately on user input even while game window IS foreground,
+    #    releases MoveHold/IceAttack, disables auto tools, exposes userPauseRemainingSec,
+    #    and resumes immediately when resume_now.flag is set.
+    monkeypatch.setattr(c, "log_event", Mock())
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(c, "game_target", lambda: (7, 3))
+    monkeypatch.setattr(c.psutil, "pid_exists", lambda pid: True)
+    written_streams = []
+    monkeypatch.setattr(c.bot, "write_json_safe", lambda path, payload: (written_streams.append(dict(payload)) if path == c.bot.STREAM_STATUS_FILE else None) or True)
+    monkeypatch.setattr(c.bot, "load_tuning", lambda: c.bot.DEFAULT_TUNING)
+    monkeypatch.setattr(c.bot, "foreground_game_hwnd", lambda: 7)
+    monkeypatch.setattr(c, "read", lambda path: (
+        dict(pid=2, running=True, updatedAt=time.time(), currentZone="습지", mode="MOVE")
+        if path == c.bot.STATUS_FILE else dict(pid=1, running=True, captureExcluded=True, ts=time.time())
+    ))
+
+    seq_iter = iter([0, 1, 1, 1])
+    worker_calls = []
+    def fake_worker(action, params=None, timeout=1.0):
+        worker_calls.append(action)
+        if action == "status":
+            cur_seq = next(seq_iter, 1)
+            return {"ok": True, "userInputSeq": cur_seq}
+        if action == "reset_user_input":
+            return {"ok": True, "userInputSeq": 1}
+        return {"ok": True}
+    monkeypatch.setattr(c.bot, "call_worker", fake_worker)
+
+    sess = c.Session(queue.Queue(), resuming=True)
+    sess.flags = [tmp_path / "stop"]
+    sess.worker = Mock(poll=lambda: None)
+    sess.spawn = Mock(side_effect=[Mock(pid=1, poll=lambda: None), Mock(pid=2, poll=lambda: None)])
+    sess.live.connected = True
+    sess.tools = Mock()
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(c.time, "monotonic", Mock(side_effect=[0.0, 10.0, 10.2, 10.4, 10.6]))
+    sess.stop_event.wait = Mock(side_effect=[False, False, False, False, True])
+
+    # Trigger resume_now.flag before 4th loop step
+    orig_wait = sess.stop_event.wait
+    step = {"i": 0}
+    def wait_step(dt):
+        step["i"] += 1
+        if step["i"] == 3:
+            sess.request_immediate_resume()
+        return orig_wait(dt)
+    sess.stop_event.wait = wait_step
+
+    assert sess.cycle(7, 3) is False
+    monkeypatch.setattr(c.time, "monotonic", real_monotonic)
+    assert "move_release" in worker_calls and "ice_release" in worker_calls and "reset_user_input" in worker_calls
+    # Tick 1 (seq=0): arms tools(True, True); Tick 2 (seq=1): user pause sets tools(True, False); Tick 3 (resume_now): re-arms tools(True, True)
+    assert (True, True) in [call.args for call in sess.tools.call_args_list]
+    assert (True, False) in [call.args for call in sess.tools.call_args_list]
+    assert any(s.get("userPauseRemainingSec") == 180 and s.get("userPauseReason") == "user_input" for s in written_streams)
+    assert written_streams[-1].get("userPauseRemainingSec") == 0
+
+    # 3) UI button '▶ 즉시 재개 (남은 M분 SS초)' shows only during user pause and triggers resume_now + focus
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    ui_dir = tmp_path / "ui"
+    ui_dir.mkdir()
+    running(ui_dir)
+    (ui_dir / "continuous_stream_status.json").write_text(
+        json.dumps({"running": True, "userPauseRemainingSec": 165, "userPauseReason": "user_input", "live": {"state": "local"}}),
+        encoding="utf8",
+    )
+    tab = PlayChat(ui_dir)
+    tab.refresh()
+    assert not tab.resume_wait_button.isHidden()
+    assert "즉시 재개" in tab.resume_wait_button.text() and "2분 45초" in tab.resume_wait_button.text()
+
+    focused = []
+    tab.resume_wait_now(focus_fn=lambda: focused.append("focused"))
+    assert focused == ["focused"]
+    assert (ui_dir / "resume_now.flag").exists()
+    assert tab.resume_wait_button.isHidden()
+
+    # Clear userPauseRemainingSec -> stays hidden
+    (ui_dir / "continuous_stream_status.json").write_text(
+        json.dumps({"running": True, "userPauseRemainingSec": 0, "userPauseReason": "", "live": {"state": "local"}}),
+        encoding="utf8",
+    )
+    tab.refresh()
+    assert tab.resume_wait_button.isHidden()
+
 def test_lost_target_preserves_other_monsters():
     from play_runtime.poe2_local_reflex_bot import MonsterTracker
     tracker=MonsterTracker()

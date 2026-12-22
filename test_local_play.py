@@ -1892,7 +1892,7 @@ def test_boss_kiting_high_shift_detects_large_body_and_beats_summoned_hp_bars():
     mobs = [(310, 360), (380, 385)]
     f0 = make_kiting_scene((0, 0), (590, 240), mobs)
     f1 = make_kiting_scene((24, -8), (628, 232), mobs)  # ~25px strafe shift + 14px boss move
-    assert bot.detect_moving_monsters_with_boxes_bgr(f0, f1, boss_active=False)[1] == []
+    assert not any(b.get("largeBody") for b in bot.detect_moving_monsters_with_boxes_bgr(f0, f1, boss_active=False)[1])
     _, high_shift_boxes = bot.detect_moving_monsters_with_boxes_bgr(f0, f1, boss_active=True)
     assert any(b.get("largeBody") for b in high_shift_boxes), high_shift_boxes
 
@@ -2272,6 +2272,129 @@ def test_v1_1_167_move_hold_random_intervals_goal_pinning_melee_escape_and_zero_
         assert len(v.atlas.failed_crossings) == 0
     finally:
         v.close()
+
+
+def test_v11168_motion_detection_high_shift_tracker_and_reacquire(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime.skill_bar import SkillBar
+
+    # 1) High-shift normal monster detection (shift ~38px) + minimap overlay & player shadow suppression.
+    rng = np.random.default_rng(2026)
+    bg = cv2.GaussianBlur(rng.integers(45, 115, (576, 960, 3), np.uint8), (5, 5), 1.0)
+    mob = cv2.GaussianBlur(rng.integers(90, 170, (68, 52, 3), np.uint8), (3, 3), 0.7)
+    mob[12:56, 10:42] = cv2.GaussianBlur(rng.integers(30, 80, (44, 32, 3), np.uint8), (3, 3), 0.6)
+
+    def make_field(sx, sy, mx, my):
+        frame = np.roll(np.roll(bg, sy, axis=0), sx, axis=1).copy()
+        # Simulate faint static minimap overlay lines across upper quadrants + center player & cast shadow
+        cv2.polylines(frame, [np.array([[110, 100], [320, 130], [660, 115], [790, 210]])], False, (195, 185, 205), 1)
+        frame[230:290, 455:505] = (40, 85, 155)
+        frame[205:245, 515:575] = np.clip(frame[205:245, 515:575].astype(np.int16) - 35, 0, 255).astype(np.uint8)
+        frame[my - 34:my + 34, mx - 26:mx + 26] = mob
+        return frame
+
+    f0 = make_field(0, 0, 250, 240)
+    f1 = make_field(38, -6, 298, 234)  # ~38.5px camera shift + 10px monster motion
+    est_dx, est_dy, est_mag = bot.estimate_background_shift_vec(f0, f1)
+    assert abs(est_dx - 38.0) <= 3.0 and abs(est_dy - (-6.0)) <= 3.0, (est_dx, est_dy, est_mag)
+
+    _, m_boxes = bot.detect_moving_monsters_with_boxes_bgr(f0, f1, bg_shift=est_mag, boss_active=False)
+    assert any(abs(b["aimX"] - 298) <= 22 and abs(b["aimY"] - 234) <= 24 for b in m_boxes), m_boxes
+    # Player cast shadow around (545, 225) must not create false monster detections
+    assert not any(505 <= b["aimX"] <= 595 and 190 <= b["aimY"] <= 265 for b in m_boxes), m_boxes
+
+    # 2) MonsterTracker: tolerates stationary-attacking mobs (<1px/frame) and 1 miss frame on confirmed/2-hit tracks.
+    tr = bot.MonsterTracker(confirm_hits=3, max_miss_frames=3)
+    det_stat = {"x": 274, "y": 200, "w": 52, "h": 68, "aimX": 300, "aimY": 234,
+                "kind": "motion", "flowMag": 2.8, "flowX": 2.0, "flowY": -1.0, "coherence": 0.92}
+    assert tr.update([det_stat], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576) == []
+    assert tr.update([det_stat], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576) == []
+    # Single miss at hits=2 must not wipe the track; next hit confirms immediately.
+    assert tr.update([], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576) == []
+    conf = tr.update([det_stat], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576)
+    assert len(conf) == 1 and conf[0]["kind"] == "motion"
+    tid = conf[0]["trackId"]
+    # Confirmed track misses 1 frame then re-matches on the next frame with the same trackId.
+    miss_out = tr.update([], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576)
+    assert len(miss_out) == 1 and miss_out[0]["misses"] == 1 and miss_out[0]["trackId"] == tid
+    re_conf = tr.update([det_stat], bg_dx=0.0, bg_dy=0.0, img_w=960, img_h=576)
+    assert len(re_conf) == 1 and re_conf[0]["trackId"] == tid and re_conf[0]["misses"] == 0
+
+    # 3) _current_target_present + send_frame_input reacquire_motion under camera & monster shift.
+    for key in ("STOP_FLAG", "PAUSE_FLAG", "STREAM_STATUS_FILE", "DEBUG_BOXES_FILE"):
+        monkeypatch.setattr(bot, key, tmp_path / key)
+    zones = SimpleNamespace(
+        forbidden=np.zeros((576, 960), np.uint8),
+        waypoint_mask=np.zeros((576, 960), np.uint8),
+        waypoints=[],
+    )
+    box_orig = {"x": 224, "y": 206, "w": 52, "h": 68, "kind": "motion", "aimX": 250, "aimY": 240, "trackId": 77}
+    # Small shift within box keeps _current_target_present True
+    f_small = make_field(8, -2, 260, 238)
+    assert bot._current_target_present(f0, f_small, cv2.cvtColor(f_small, cv2.COLOR_BGR2HSV), zones, box_orig, (250, 240)) is True
+    # Larger shift moves mob outside old box -> reacquire_motion finds new position & send_frame_input succeeds
+    f_big = make_field(26, -4, 286, 236)
+    hsv_big = cv2.cvtColor(f_big, cv2.COLOR_BGR2HSV)
+    assert bot._current_target_present(f0, f_big, hsv_big, zones, box_orig, (250, 240)) is False
+    moved = bot.reacquire_motion(f0, f_big, hsv_big, zones, box_orig, (26.0, -4.0))
+    assert moved is not None and abs(moved["aimX"] - 286) <= 6 and abs(moved["aimY"] - 236) <= 6, moved
+
+    shot = dict(ok=True, imageWidth=960, imageHeight=576, cropWidth=960, cropHeight=576)
+    ts = 100.0
+    bot.write_json_safe(
+        bot.DEBUG_BOXES_FILE,
+        dict(ts=ts, mode="COMBAT", boxes=[bot.img_box_to_screen_box(box_orig, shot)],
+             activeAim=dict(x=250, y=240, kind="motion")),
+    )
+    monkeypatch.setattr(bot.time, "time", lambda: ts + 0.1)
+    monkeypatch.setattr(bot, "game_window_matches", lambda *a: True)
+    monkeypatch.setattr(bot, "load_tools_state", lambda: dict(auto_attack=True))
+    monkeypatch.setattr(bot, "check_all_modules_ready", lambda *a: (True, ""))
+    monkeypatch.setattr(bot, "capture_game_frame", lambda **kw: (shot, f_big, hsv_big, None))
+    monkeypatch.setattr(bot, "_zones_for_frame", lambda *a: zones)
+    monkeypatch.setattr(bot, "detect_attack_cues", lambda *a: [])
+    monkeypatch.setattr(bot, "predict_attacks", lambda *a: None)
+    monkeypatch.setattr(bot, "aim_and_fire_target", lambda fn, x, y, **kw: fn("click", dict(x=x, y=y)))
+    worker = Mock(return_value=dict(ok=True))
+    monkeypatch.setattr(bot, "call_worker", worker)
+    monkeypatch.setattr(bot, "log_event", Mock())
+    skills = SkillBar()
+    skills.slots = {"RMB": "Ice_Shot", "Q": "Snipers_Mark"}
+    skills.ready = {"RMB", "Q"}
+    monkeypatch.setattr(skills, "confirm", lambda *a: True)
+    reply = bot.send_frame_input(
+        shot, f0, (250, 240), "RMB", box_orig, ts, {"currentZone": "모래에 휩쓸린 습지"},
+        Mock(step=lambda f: {"currentZone": "모래에 휩쓸린 습지"}),
+        SimpleNamespace(danger=None, patterns=[]), skills=skills, skill_key="RMB",
+    )
+    assert reply.get("ok") is True and reply.get("correctedAim") is not None
+    assert abs(reply["correctedAim"][0] - 286) <= 26 and abs(reply["correctedAim"][1] - 236) <= 34
+
+    # 4) Unestablished normal motion target suppresses Q (Snipers_Mark) and shoots RMB directly.
+    perception = SimpleNamespace(
+        boxes=[box_orig], zones=zones, navigation={"originImg": (480, 271)},
+        hazards=[], patterns=[], danger=None,
+    )
+    volley = bot.IceVolley()
+    act_motion, _ = bot.resolve_combat_action(
+        box_orig, (250, 240), [box_orig], perception, skills, volley,
+        now=10.0, dist=0.25, hp=0.95, mp=0.95, retreat=False,
+        action=None, point=None, move_due=False, just_strafed=False,
+        shots_since_orbit=0, limit=3, previous_side=None,
+    )
+    assert act_motion == "RMB"
+    hp_box = dict(box_orig, kind="hp_bar", hits=1)
+    act_hp, _ = bot.resolve_combat_action(
+        hp_box, (250, 240), [hp_box], perception, skills, volley,
+        now=10.0, dist=0.25, hp=0.95, mp=0.95, retreat=False,
+        action=None, point=None, move_due=False, just_strafed=False,
+        shots_since_orbit=0, limit=3, previous_side=None,
+    )
+    assert act_hp == "Q"
 
 
 
