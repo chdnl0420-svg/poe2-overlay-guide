@@ -1,12 +1,16 @@
 ﻿import os
 from pathlib import Path
 import time
+import json
 from threading import Event, Thread
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
 from .demo_speed import BASE_SECONDS, SpeedTimers, speed_points
+
+_PLAYBACK = ("vision_preview", "vision_play")
+_VISION = ("vision_train", *_PLAYBACK)
 
 
 class _HistoryModel(QtCore.QAbstractTableModel):
@@ -222,6 +226,21 @@ class LearningPage(QtWidgets.QWidget):
               "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.")
         label("체크포인트 저장이 완료된 자료만 원본 녹화를 직접 삭제할 수 있습니다. "
               "저장이 끝나지 않았다면 원본을 보관하세요. 자동으로 삭제하지 않습니다.")
+        label("신경망 시각 AI · PC에 저장한 녹화만 사용 · API 채점 설정과 무관하게 API 비용 없음").setStyleSheet(
+            "color:#74dbff;font-weight:bold;border-top:1px solid #30435c;padding-top:8px")
+        label("신경망은 재학습할 때 현재 보관 중인 모든 녹화를 사용합니다. 원본 녹화를 삭제하지 마세요. "
+              "기존 CPU 체크포인트에서 이어 학습하지 않습니다. AI 플레이에서는 좌클릭이 차단됩니다.")
+        row = QtWidgets.QHBoxLayout()
+        layout.addLayout(row)
+        self.vision_train = button("시각 AI 학습", lambda: self._vision("vision_train"))
+        self.vision_preview = button("입력 없이 예측", lambda: self._vision("vision_preview"))
+        self.vision_play = button("AI 플레이", lambda: self._vision("vision_play"))
+        self.vision_stop = button("AI 정지", self._stop_vision)
+        row.addStretch()
+        self.vision_metrics = label("")
+        self.vision_status = label("대기 중 · 예측과 플레이는 Esc로 정지")
+        self._escape_timer = QtCore.QTimer(self)
+        self._escape_timer.timeout.connect(self._check_escape)
         self.speed = SpeedTimers(self.root)
         self.speed_rows = {}
         for kind, title in (("quest", "퀘스트"), ("map", "지도")):
@@ -234,7 +253,7 @@ class LearningPage(QtWidgets.QWidget):
             self.speed_rows[kind] = title, info, start, finish
         self.result = label("")
         self._history_ui(layout)
-        self.progress.connect(self.operation.setText)
+        self.progress.connect(self._progress)
         self.finished.connect(self._done)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -317,6 +336,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_vision()
         self._refresh_history()
 
     def _refresh_history(self):
@@ -378,10 +398,11 @@ class LearningPage(QtWidgets.QWidget):
         return counts
 
     def is_recording(self):
-        return self._recording
+        # Shared exclusion callback for automation and updates.
+        return self._recording or self._job in _VISION
 
     def is_training(self):
-        return self._job == "train"
+        return self._job in ("train", "vision_train")
 
     def speed_line(self, line):
         if self._recording and not self._job:
@@ -419,7 +440,126 @@ class LearningPage(QtWidgets.QWidget):
         self.train_start.setEnabled(idle)
         self.teacher.setEnabled(idle)
         self.record_stop.setEnabled(self._recording and not self._job)
-        self.train_stop.setEnabled(self.is_training() and not self._cancel.is_set())
+        self.train_stop.setEnabled(self._job == "train" and not self._cancel.is_set())
+        self._sync_vision()
+
+    @QtCore.Slot(str)
+    def _progress(self, message):
+        if self._job in _VISION:
+            if not self._cancel.is_set():
+                self.vision_status.setText(message)
+        else:
+            self.operation.setText(message)
+
+    def _sync_vision(self):
+        self.vision_stop.setEnabled(self._job in _VISION and not self._cancel.is_set())
+        available = candidate = ready = False
+        if not (self._closing or self._job or self._recording):
+            folder = self.root.parent / "vision-policy"
+            try:
+                from .vision_bridge import available as installed, model_ready
+                available = installed()
+                candidate = available and (folder / "candidate.pt").is_file()
+                ready = candidate and model_ready(folder)
+            except Exception:
+                available = candidate = ready = False
+            parts = ["구성 요소 확인 필요" if not available else
+                     "학습 필요" if not candidate else
+                     "검증 통과 · 플레이 가능" if ready else "검증 미통과 · 예측만 가능"]
+            try:
+                metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                metrics = None
+            if isinstance(metrics, dict):
+                for key, title, fmt in (
+                    ("active_accuracy", "행동 조합 정확도", ".1%"), ("baseline", "기준", ".1%"),
+                    ("attack_precision", "공격 정밀도", ".1%"), ("attack_recall", "공격 재현율", ".1%"),
+                    ("attacks", "공격 수", ","), ("dodge_recall", "회피 재현율", ".1%"),
+                    ("dodges", "회피 수", ","), ("cursor_error", "조준 오차", ".3g"),
+                ):
+                    value = metrics.get(key)
+                    if type(value) in (int, float):
+                        parts.append(f"{title} {value:{fmt}}")
+            self.vision_metrics.setText(" · ".join(parts))
+        self.vision_train.setEnabled(bool(available))
+        self.vision_preview.setEnabled(bool(candidate))
+        self.vision_play.setEnabled(bool(ready))
+
+    def _confirm_vision_play(self):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("AI 플레이 시작 확인")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel(
+            "신경망 AI가 실제 게임에 입력을 보냅니다.\n"
+            "WASD 이동과 우클릭 전투만 허용합니다.\n"
+            "좌클릭, 드래그, 장비 조작, 종료 명령은 차단됩니다.\n"
+            "Esc를 누르면 AI 플레이가 정지합니다."))
+        start = QtWidgets.QPushButton("AI 플레이 시작")
+        start.setAutoDefault(False)
+        start.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        start.clicked.connect(dialog.accept)
+        layout.addWidget(start)
+        cancel = QtWidgets.QPushButton("취소")
+        cancel.setDefault(True)
+        cancel.clicked.connect(dialog.reject)
+        layout.addWidget(cancel)
+        cancel.setFocus()
+        try:
+            return dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        finally:
+            dialog.deleteLater()
+
+    def _vision_allowed(self, job):
+        if self._closing or self._job or self._recording or job not in _VISION:
+            return False
+        if self.block_play():
+            self.vision_status.setText("자동 진행을 먼저 정지하세요.")
+            return False
+        self._sync_vision()
+        return getattr(self, job).isEnabled()
+
+    def _vision(self, job):
+        if not self._vision_allowed(job):
+            return
+        if job == "vision_play" and (not self._confirm_vision_play() or not self._vision_allowed(job)):
+            return
+        self._cancel.clear()
+        self.vision_status.setText(getattr(self, job).text() + " 준비 중")
+        if job in _PLAYBACK:
+            QtWidgets.QApplication.instance().installEventFilter(self)
+            if os.name == "nt":
+                self._escape_timer.start(30)
+
+        def run():
+            if job == "vision_train":
+                from .vision_bridge import train_vision
+                return train_vision(self.root, self._cancel, self.progress.emit)
+            from .vision_session import run as play
+            return play(self.root, self._cancel, self.progress.emit, preview=job == "vision_preview")
+
+        self._launch(job, run)
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
+                and self._job in _PLAYBACK):
+            self._stop_vision()
+        return super().eventFilter(obj, event)
+
+    def _check_escape(self):
+        import ctypes
+        if self._job in _PLAYBACK and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+            self._stop_vision()
+
+    def _end_escape_watch(self):
+        self._escape_timer.stop()
+        QtWidgets.QApplication.instance().removeEventFilter(self)
+
+    def _stop_vision(self):
+        if self._job in _VISION:
+            self._cancel.set()
+            self._end_escape_watch()
+            self.vision_status.setText("시각 AI 정지 중")
+            self._sync_vision()
 
     def _open_folder(self):
         try:
@@ -594,6 +734,12 @@ class LearningPage(QtWidgets.QWidget):
         if self._closing:
             return
         job, self._job = self._job, None
+        if job in _VISION:
+            self._end_escape_watch()
+            self.vision_status.setText(f"작업 실패 · {error}" if error else
+                                       "시각 AI 정지" if self._cancel.is_set() else str(result))
+            self._sync()
+            return
         if job == "stop":
             self._poll()
             if self._recording:
@@ -623,6 +769,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def shutdown(self):
         self._closing = True
+        self._end_escape_watch()
         self.timer.stop()
         self._hide_badge()
         self._cancel.set()
