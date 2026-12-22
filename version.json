@@ -1,4 +1,4 @@
 {
-  "version": "1.1.164",
-  "release_notes": "TabAtlas 다단 브릿지 통로 영속화(bridge_corridors) 및 목표 셀 인접 스냅과 대형 미방문 광장(plaza_bonus) 우선 탐색 보강, cleanup_deferred 및 UI_OPEN_SAFE_PAUSE 시 열린 소지품 창 우상단 X 자동 닫기 복구, 열린 UI 패널 감지 시 TabAtlas 벽 오염 차단을 적용했습니다."
+  "version": "1.1.165",
+  "release_notes": "TabAtlas 중앙 호수 허공 가짜 브릿지 차단(평행 측면 다리벽 지지 검증 및 도넛 홀 코어 보호), ext_void 내부 광장 역류 방지, 대각선 1px 석조 내벽 4-이웃 누수 봉인 및 전방 벽 차단 보강, detour 벽 투과 클릭 원천 차단 및 Tab 미니맵 선 ground_label 오탐 FORBIDDEN_POINT 해결을 적용했습니다."
 }

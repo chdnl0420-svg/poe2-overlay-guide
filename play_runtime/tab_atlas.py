@@ -172,22 +172,30 @@ def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avo
             bm=(bt_lbl==bid)
             if int(np.count_nonzero(bm))>24:
                 large_baked|=bm
+        throat_excl=None if excluded is None else (excluded&(~sup_tight)).astype(np.uint8)
+        gap_blocked_t=np.zeros_like(passable_gap)
+        if throat_excl is not None:
+            gap_blocked_t[throat_excl>0]=1
+        for bx,by in confirmed:
+            gx,gy=(bx-l)//4,(by-t)//4
+            if 0<=gy<gap_blocked_t.shape[0] and 0<=gx<gap_blocked_t.shape[1]:
+                cv2.circle(gap_blocked_t,(gx,gy),5,1,-1)
         if large_baked.any():
-            gap_blocked|=cv2.dilate(large_baked.astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(7,7)))
-        throat_gap=((gap_blocked==0)&(~large_baked)&((nav_grid==1)|sup_tight)).astype(np.uint8)
-        modes=[(throat_gap,10,9.5)]
+            gap_blocked_t|=cv2.dilate(large_baked.astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(7,7)))
+        throat_gap=((gap_blocked_t==0)&(~large_baked)&((nav_grid==1)|sup_tight)).astype(np.uint8)
+        modes=[(throat_gap,10,9.5,True)]
     else:
         sup=_corridor_support(barrier,13)
         pinch_gap=((eff_baked==0)&(gap_blocked==0)&((nav_grid==1)|(sup>0))).astype(np.uint8)
         modes=[
-            (passable_gap&((nav_grid==1)|(sup>0)),min(max_steps,34),min(max_euclid,24.0)),
-            (pinch_gap,14,12.5),
+            (passable_gap&((nav_grid==1)|(sup>0)),min(max_steps,34),min(max_euclid,24.0),False),
+            (pinch_gap,14,12.5,True),
         ]
         if allow_open_gap:
-            modes.append((passable_gap,max_steps,max_euclid))
+            modes.append((passable_gap,max_steps,max_euclid,False))
     kernel=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
     h,w=nav_grid.shape
-    for allowed_gap,step_cap,euclid_cap in modes:
+    for allowed_gap,step_cap,euclid_cap,is_pinch in modes:
         frontier=(reached==2).astype(np.uint8)
         visited=frontier.copy()
         layers=[frontier.copy()]
@@ -219,8 +227,56 @@ def bridge_disconnected_fog(nav_grid,reached,barrier,baked,fog,confirmed,l,t,avo
             bridge_pts.append((cx,cy))
         if not ok:
             continue
-        if math.hypot(bridge_pts[-1][0]-bridge_pts[0][0],bridge_pts[-1][1]-bridge_pts[0][1])>euclid_cap:
+        dx_b=bridge_pts[0][0]-bridge_pts[-1][0]
+        dy_b=bridge_pts[0][1]-bridge_pts[-1][1]
+        dist_b=math.hypot(dx_b,dy_b)
+        if dist_b>euclid_cap:
             continue
+        if is_pinch:
+            wall_crossed=sum(1 for px_,py_ in bridge_pts if barrier[py_,px_]>0)
+            void_crossed=sum(1 for px_,py_ in bridge_pts if nav_grid[py_,px_]==0 and barrier[py_,px_]==0)
+            if wall_crossed>8 or (wall_crossed>0 and void_crossed>5):
+                continue
+            if wall_crossed>0 and dist_b>=0.5:
+                nx_b,ny_b=-dy_b/dist_b,dx_b/dist_b
+                mid_pts=bridge_pts[max(0,len(bridge_pts)//2-2):min(len(bridge_pts),len(bridge_pts)//2+3)]
+                lateral_ok=False
+                for mx_,my_ in mid_pts:
+                    pos_side=any(
+                        0<=int(round(my_+ny_b*r_))<h and 0<=int(round(mx_+nx_b*r_))<w
+                        and barrier[int(round(my_+ny_b*r_)),int(round(mx_+nx_b*r_))]>0
+                        and (
+                            barrier[my_,mx_]>0
+                            or not (
+                                0<=int(round(my_+ny_b*r_+dy_b/dist_b*2))<h and 0<=int(round(mx_+nx_b*r_+dx_b/dist_b*2))<w
+                                and 0<=int(round(my_+ny_b*r_-dy_b/dist_b*2))<h and 0<=int(round(mx_+nx_b*r_-dx_b/dist_b*2))<w
+                                and barrier[int(round(my_+ny_b*r_+dy_b/dist_b*2)),int(round(mx_+nx_b*r_+dx_b/dist_b*2))]==0
+                                and barrier[int(round(my_+ny_b*r_-dy_b/dist_b*2)),int(round(mx_+nx_b*r_-dx_b/dist_b*2))]==0
+                            )
+                        )
+                        for r_ in range(1,12)
+                    )
+                    if not pos_side:
+                        continue
+                    neg_side=any(
+                        0<=int(round(my_-ny_b*r_))<h and 0<=int(round(mx_-nx_b*r_))<w
+                        and barrier[int(round(my_-ny_b*r_)),int(round(mx_-nx_b*r_))]>0
+                        and (
+                            barrier[my_,mx_]>0
+                            or not (
+                                0<=int(round(my_-ny_b*r_+dy_b/dist_b*2))<h and 0<=int(round(mx_-nx_b*r_+dx_b/dist_b*2))<w
+                                and 0<=int(round(my_-ny_b*r_-dy_b/dist_b*2))<h and 0<=int(round(mx_-nx_b*r_-dx_b/dist_b*2))<w
+                                and barrier[int(round(my_-ny_b*r_+dy_b/dist_b*2)),int(round(mx_-nx_b*r_+dx_b/dist_b*2))]==0
+                                and barrier[int(round(my_-ny_b*r_-dy_b/dist_b*2)),int(round(mx_-nx_b*r_-dx_b/dist_b*2))]==0
+                            )
+                        )
+                        for r_ in range(1,12)
+                    )
+                    if pos_side and neg_side:
+                        lateral_ok=True
+                        break
+                if not lateral_ok:
+                    continue
         corridor=np.zeros_like(nav_grid)
         for px_,py_ in bridge_pts:
             corridor[py_,px_]=1
@@ -463,9 +519,25 @@ class TabAtlas:
         ux,uy=direction
         px,py=-uy,ux
         half_span=4 if _narrow_throat_at(self.walls,hit,direction,20) else 6
-        p1=(round(hit[0]-px*half_span),round(hit[1]-py*half_span))
-        p2=(round(hit[0]+px*half_span),round(hit[1]+py*half_span))
+        cx_p,cy_p=hit[0],hit[1]
         h,w=self.baked_walls.shape
+        if 3<=int(round(cy_p))<h-3 and 3<=int(round(cx_p))<w-3:
+            wall_d=None
+            for d_w in range(0,15):
+                wx_,wy_=int(round(hit[0]+ux*d_w)),int(round(hit[1]+uy*d_w))
+                if 2<=wy_<h-2 and 2<=wx_<w-2 and np.any(self.walls[wy_-2:wy_+3,wx_-2:wx_+3]>=45):
+                    wall_d=d_w
+                    break
+            if wall_d is not None:
+                cx_p,cy_p=hit[0]+ux*max(2,wall_d),hit[1]+uy*max(2,wall_d)
+            elif np.all(self.trail[int(round(cy_p))-2:int(round(cy_p))+3,int(round(cx_p))-2:int(round(cx_p))+3]>180):
+                for d_t in range(2,14):
+                    tx_,ty_=int(round(hit[0]+ux*d_t)),int(round(hit[1]+uy*d_t))
+                    if 2<=ty_<h-2 and 2<=tx_<w-2 and np.count_nonzero(self.trail[ty_-2:ty_+3,tx_-2:tx_+3]<=180)>=10:
+                        cx_p,cy_p=hit[0]+ux*d_t,hit[1]+uy*d_t
+                        break
+        p1=(round(cx_p-px*half_span),round(cy_p-py*half_span))
+        p2=(round(cx_p+px*half_span),round(cy_p+py*half_span))
         x0=max(0,min(p1[0],p2[0],hit[0])-8)
         y0=max(0,min(p1[1],p2[1],hit[1])-8)
         x1=min(w,max(p1[0],p2[0],hit[0])+9)
@@ -482,7 +554,8 @@ class TabAtlas:
         tx1,ty1=min(w,x1+2),min(h,y1+2)
         trail_eroded=cv2.erode(self.trail[ty0:ty1,tx0:tx1],np.ones((5,5),np.uint8))
         trail_core=trail_eroded[(y0-ty0):(y1-ty0),(x0-tx0):(x1-tx0)]>180
-        patch[trail_core]=0
+        near_mapped_wall=cv2.dilate((self.walls[y0:y1,x0:x1]>=45).astype(np.uint8),np.ones((5,5),np.uint8))>0
+        patch[trail_core&(~near_mapped_wall)]=0
         cv2.max(self.baked_walls[y0:y1,x0:x1],patch,self.baked_walls[y0:y1,x0:x1])
 
     def record_obstruction(self,origin,delta,now):
@@ -498,6 +571,8 @@ class TabAtlas:
         self.blocks.append((hit,now+(60 if confirmed else 20),confirmed))
 
         if confirmed:
+            cv2.circle(self.bridge_corridors,hit,52,0,-1)
+            cv2.circle(self.bridge_corridors,(round(x),round(y)),36,0,-1)
             if not _narrow_throat_at(self.walls,hit,(ux,uy),20) or prior_hits>=2:
                 self.paint_blocked_wall(hit,(ux,uy))
             self.replan()
@@ -591,7 +666,7 @@ class TabAtlas:
             self.arrived_avoid.append((previous,now+45))
         self.failed_crossings.clear()
         self.goal=goal
-        if goal is None:
+        if goal is None or reason in ("unreachable","blocked_crossing","stalled","objective_changed"):
             self.bridge_corridors.fill(0)
         self.assisted=assisted
         self.failed_frames.clear()
@@ -710,9 +785,12 @@ class TabAtlas:
                 if float(dt_wout[m].min())<5.0:
                     continue
                 dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
-                if float(dt_wout[m].min())<6.5 and not (int(np.count_nonzero(m))>=700 and dt_pk.max()>=11.0 and not ((fog>10)&m).any() and not ((trail>40)&m).any()):
+                pk_max=float(dt_pk.max())
+                core_thr=max(4.0,min(7.5,pk_max*0.60))
+                core_trail=int(np.count_nonzero((trail>60)&m&(dt_pk>=core_thr)))
+                if float(dt_wout[m].min())<6.5 and not (int(np.count_nonzero(m))>=700 and pk_max>=11.0 and not ((fog>10)&m).any() and core_trail<=2):
                     continue
-                if dt_pk.max()>=5.5 and not ((trail>60)&m&(dt_pk>=4.0)).any():
+                if pk_max>=5.5 and core_trail<=2:
                     donut[m]=1
         sup7=None
         ext_void=np.zeros(barrier.shape,bool)
@@ -739,7 +817,7 @@ class TabAtlas:
             kc9=cv2.morphologyEx(sp9,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))[5:-5,5:-5]
             vs9=cv2.copyMakeBorder(kc9,1,1,1,1,cv2.BORDER_CONSTANT)
             cv2.floodFill(vs9,None,(0,0),2)
-            ext_void=(vs9[1:-1,1:-1]==2)&(trail<=40)&(fog<=10)&(~sup_bridge)
+            ext_void=(vs9[1:-1,1:-1]==2)&(w_in==2)&(trail<=40)&(fog<=10)&(~sup_bridge)
         excl_mask=((donut>0)|ext_void).astype(np.uint8)
         def build_free(b_mask):
             seal=((b_mask>0)|(fog>10)).astype(np.uint8)
@@ -752,11 +830,7 @@ class TabAtlas:
             # and wide open exterior bays (>8 cells open to exterior void).
             if donut.any():
                 out_inner[donut>0]=2
-                seal_c=cv2.copyMakeBorder(seal,5,5,5,5,cv2.BORDER_CONSTANT,value=0)
-                known_c=cv2.morphologyEx(seal_c,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))[5:-5,5:-5]
-                void_seed=cv2.copyMakeBorder(known_c,1,1,1,1,cv2.BORDER_CONSTANT)
-                cv2.floodFill(void_seed,None,(0,0),2)
-                out_inner[(void_seed[1:-1,1:-1]==2)&(trail<=40)&(fog<=10)&(~sup_bridge)]=2
+                out_inner[ext_void]=2
             pockets=(out_inner==0).astype(np.uint8)
             n_pk,pk_lbl=cv2.connectedComponents(pockets,connectivity=4)
             if n_pk>1:
@@ -768,7 +842,9 @@ class TabAtlas:
                     if float(dt_out[m].min())<8.5:
                         continue
                     dt_pk=cv2.distanceTransform(m.astype(np.uint8),cv2.DIST_L2,5)
-                    if dt_pk.max()>=9.0 and not ((trail>60)&m&(dt_pk>=4.0)).any():
+                    pk_max=float(dt_pk.max())
+                    core_thr=max(4.5,min(7.5,pk_max*0.60))
+                    if pk_max>=9.0 and int(np.count_nonzero((trail>60)&m&(dt_pk>=core_thr)))<=2:
                         out_inner[m]=2
             g=((out_inner!=2)&(b_mask==0)).astype(np.uint8)
             g[(trail>120)&(b_mask==0)]=1
@@ -831,7 +907,15 @@ class TabAtlas:
             else:
                 raw_wall=cv2.resize(roi_w,size,interpolation=cv2.INTER_AREA)
             thin_wall_only=(raw_wall>=min(55,10+self.frames*6)).astype(np.uint8)
-            thin_wall_only[fog>35]=0
+            if thin_wall_only.shape[0]>=2 and thin_wall_only.shape[1]>=2:
+                sup_pinch=_corridor_support(thin_wall_only,4)>0
+                diag_tl_br=(thin_wall_only[:-1,:-1]>0)&(thin_wall_only[1:,1:]>0)&(thin_wall_only[:-1,1:]==0)&(thin_wall_only[1:,:-1]==0)&(~sup_pinch[:-1,1:])
+                diag_tr_bl=(thin_wall_only[:-1,1:]>0)&(thin_wall_only[1:,:-1]>0)&(thin_wall_only[:-1,:-1]==0)&(thin_wall_only[1:,1:]==0)&(~sup_pinch[:-1,:-1])
+                if diag_tl_br.any():
+                    thin_wall_only[:-1,1:][diag_tl_br]=1
+                if diag_tr_bl.any():
+                    thin_wall_only[:-1,:-1][diag_tr_bl]=1
+            thin_wall_only[(fog>35)&(donut==0)&(~ext_void)]=0
             trail_core=cv2.erode(self.trail[t:b,l:r],np.ones((5,5),np.uint8))
             grid_core=cv2.resize(trail_core,size,interpolation=cv2.INTER_AREA)
             thin_wall_only[grid_core>160]=0
@@ -1174,7 +1258,7 @@ class TabAtlas:
                     # over narrow residual side corridors, without suppressing active orange fog exit frontiers.
                     base_pb=min(28.0,12.0+(ucnt-180.0)*0.010+max(0.0,max_r-6.5)*0.9)
                     um_expand=cv2.dilate(um.astype(np.uint8),np.ones((9,9),np.uint8))>0
-                    tip_boost=np.minimum(10.0,np.maximum(0.0,cost-45.0)*0.05)
+                    tip_boost=np.minimum(18.0,np.maximum(0.0,cost-35.0)*0.22)
                     plaza_bonus[um_expand]=np.maximum(plaza_bonus[um_expand],base_pb+tip_boost[um_expand])
             high_priority=(continent_bonus>=42.0)|(plaza_bonus>=22.0)
             score=np.minimum(unseen,22)+np.minimum(clear,5)*1.5+edge*24+fog_density*16.0+continent_bonus+plaza_bonus+heading_bonus-np.minimum(cost*.18,np.where(high_priority,32.0,1e6))

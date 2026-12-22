@@ -202,11 +202,17 @@ def is_worker_shutdown_signal(
 
 def shutdown_all_linked_tools(
     reason: str = "computer_use_stopped",
-    tools_state_file: Path = TOOLS_STATE_FILE,
-    stream_stop_flag: Path = STREAM_STOP_FLAG,
-    overlay_stop_flag: Path = OVERLAY_STOP_FLAG,
+    tools_state_file: Optional[Path] = None,
+    stream_stop_flag: Optional[Path] = None,
+    overlay_stop_flag: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """컴퓨터사용 종료/긴급정지 시 3개 도구 OFF + 감시 데몬·오버레이 종료 플래그를 일괄 생성합니다."""
+    if tools_state_file is None:
+        tools_state_file = TOOLS_STATE_FILE
+    if stream_stop_flag is None:
+        stream_stop_flag = STREAM_STOP_FLAG
+    if overlay_stop_flag is None:
+        overlay_stop_flag = OVERLAY_STOP_FLAG
     raw = read_json_safe(tools_state_file)
     move_dir = "AUTO"
     if isinstance(raw, dict):
@@ -3970,9 +3976,14 @@ def ground_label_at(frame,point):
         for col in (2,17,32):
             patch=band[:,col:col+31]
             lit=patch[2:11]>75
-            if ((patch[[0,1,-2,-1]]<61).mean()>.92 and .08<lit.mean()<.72 and
-                    np.count_nonzero(lit[:,1:]!=lit[:,:-1])>=31):
-                return True
+            if (patch[[0,1,-2,-1]]<61).mean()>.92 and .08<lit.mean()<.72:
+                tr=int(np.count_nonzero(lit[:,1:]!=lit[:,:-1]))
+                if tr>=54:
+                    return True
+                if tr>=31:
+                    bg=patch[2:11][~lit]
+                    if bg.size and float(np.median(bg))<=16.0:
+                        return True
     return False
 
 
@@ -4015,6 +4026,17 @@ def extend_move(frame,analysis,point):
     return best
 
 
+def _is_quest_exit_hud_blocked(nx: float, ny: float) -> bool:
+    return (
+        ny > 0.80
+        or ny < 0.03
+        or (nx < 0.22 and ny > 0.71)
+        or (nx > 0.82 and ny > 0.71)
+        or (nx > 0.72 and ny < 0.42)
+        or (nx < 0.08 and 0.14 <= ny <= 0.50)
+    )
+
+
 def quest_exit(frame,hsv,goal):
     if frame is None or frame.ndim!=3:
         return None
@@ -4033,8 +4055,7 @@ def quest_exit(frame,hsv,goal):
         if any(math.hypot(x-u,y-v)<=w*.055 for u,v in markers):
             return x,y,text
         nx,ny=x/float(w),y/float(h)
-        in_exit_hud=(ny>0.80 or ny<0.03 or (nx<0.22 and ny>0.71) or (nx>0.82 and ny>0.71) or (nx>0.72 and ny<0.42) or (nx<0.08 and 0.14<=ny<=0.50))
-        if 0.03*w<=x<=0.95*w and 0.03*h<=y<=0.80*h and not in_exit_hud:
+        if 0.03*w<=x<=0.95*w and 0.03*h<=y<=0.80*h and not _is_quest_exit_hud_blocked(nx,ny):
             if dark_boxes is None:
                 dark_boxes=extract_dark_label_boxes_bgr(frame)
             for bx,by,bw,bh in dark_boxes:
@@ -4407,14 +4428,17 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if latest.get("zoneChanged") or latest.get("currentZone") != goal.get("currentZone"):
             return {"ok": False, "pause": "LOADING_SAFE_PAUSE"}
         zones = _zones_for_frame(frame, hsv, latest)
-        if _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
+        exit_target=analysis.navigation.get("questExit") if action=="move" else None
+        if exit_target:
+            if _is_quest_exit_hud_blocked(x/frame.shape[1], y/frame.shape[0]):
+                return {"ok": False, "error": "FORBIDDEN_POINT"}
+        elif _is_in_hud_mask(x/frame.shape[1], y/frame.shape[0]):
             return {"ok": False, "error": "FORBIDDEN_POINT"}
         is_evade_input = action == "Space" or (analysis.danger is not None and event == "press_key")
         is_left_click = event == "click" and params.get("button", "right" if action == "RMB" else "left") == "left"
         is_attack_non_left = attack and not is_left_click
         if zones.forbidden[y, x] and not is_evade_input and not is_attack_non_left:
             return {"ok": False, "error": "FORBIDDEN_POINT"}
-        exit_target=analysis.navigation.get("questExit") if action=="move" else None
         if exit_target:
             if aim!=exit_target[:2] or quest_exit(frame,hsv,latest)!=exit_target:
                 return {"ok":False,"error":"EXIT_CHANGED"}
@@ -4784,6 +4808,7 @@ class ReflexVision:
                 nav.pop("directRoute", None)
                 if self.atlas.position is not None:
                     self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
+                self.atlas.replan()
                 self.atlas_next = 0.
             else:
                 nav["atlasGuidance"]=True
@@ -4840,6 +4865,25 @@ class ReflexVision:
                             prev_px,prev_py=px,py
                         if distance>=scale*w_img*.46:
                             break
+                    if not ahead and not nav.get("temporaryBarrier") and getattr(analysis,"zones",None) is not None:
+                        for px,py in route[1:min(len(route),6)]:
+                            dx,dy=px-cx,py-cy
+                            distance=math.hypot(dx,dy)
+                            if distance<1.5:
+                                continue
+                            if w_roi is not None and not _clear_segment((cx,cy),(px,py),w_roi,r_off):
+                                break
+                            direction=_nearest_explore_dir_idx(dx,dy)
+                            if not nav.get("destinationActive") and self.blocked_until.get(direction,0)>now:
+                                continue
+                            for mult in (0.68,0.46,0.30):
+                                factor=min(mult/scale,(h_img*.28)/distance)
+                                aim=round(cx+dx*factor),round(cy+dy*factor)
+                                if math.hypot(aim[0]-cx,aim[1]-cy)>=h_img*.05 and safe_move_point(analysis,aim):
+                                    ahead.append(aim)
+                                    break
+                            if ahead:
+                                break
                     if ahead:
                         nav.update(pathImg=route,goalImg=route[-1],directRoute=True)
                         return ahead[-1]
@@ -4854,18 +4898,17 @@ class ReflexVision:
                     step_map=_map_step(nav,(cx,cy),step)
                     on_corridor=(
                         w_roi is None
-                        or any(
-                            math.hypot(step_map[0]-rx,step_map[1]-ry)<=14 and _clear_segment(step_map,(rx,ry),w_roi,r_off)
-                            for rx,ry in route[1:min(len(route),16)]
+                        or (
+                            _clear_segment((cx,cy),step_map,w_roi,r_off)
+                            and any(
+                                math.hypot(step_map[0]-rx,step_map[1]-ry)<=14 and _clear_segment(step_map,(rx,ry),w_roi,r_off)
+                                for rx,ry in route[1:min(len(route),16)]
+                            )
                         )
                     )
                     if on_corridor:
                         nav.update(pathImg=route,goalImg=route[-1])
                         return step
-                if nav.get("destinationActive"):
-                    nav.update(pathImg=route,goalImg=route[-1])
-                else:
-                    nav.pop("atlasGuidance",None)
                 if nav.get("destinationActive"):
                     if self.stuck_count >= 4 and nav.get("revisiting"):
                         bypassed = True
@@ -4873,15 +4916,20 @@ class ReflexVision:
                         nav.pop("directRoute", None)
                         if self.atlas.position is not None:
                             self.atlas.record_obstruction(self.atlas.position, (x-cx, y-cy), now)
+                        self.atlas.replan()
                         self.atlas_next = 0.
                     else:
+                        nav.update(pathImg=route,goalImg=route[-1])
                         nav["routeBlocked"]=True
                         if now>=self.next_block and not analysis.hazards and not analysis.boxes:
                             if self.atlas.position is not None:
                                 self.atlas.record_obstruction(self.atlas.position,(x-cx,y-cy),now)
+                            self.atlas.replan()
                             self.atlas_next=0.
                             self.record_block(now,None)
                         return None
+                else:
+                    nav.pop("atlasGuidance",None)
         if nav.get("zone")=="모래에 휩쓸린 습지":
             if not nav.get("frontierImg") and nav["renderInfo"]["usedTabRidge"]:
                 nav["mapScale"]=.125
@@ -4965,6 +5013,7 @@ class ReflexVision:
             return None
         x0, y0, x1, y1 = ri["roiRect"]
         grid = ri["wallGrid"]
+        w_roi = ri.get("wallMaskRoi")
         cx, cy = nav["originImg"]
         h, w = analysis.hsv.shape[:2]
         if heading is not None:
@@ -4998,6 +5047,8 @@ class ReflexVision:
                 if not (x0 <= gx < x1 and y0 <= gy < y1):
                     continue
                 if grid[(gy-y0)*grid.shape[0]//(y1-y0), (gx-x0)*grid.shape[1]//(x1-x0)]:
+                    continue
+                if w_roi is not None and not _clear_segment((cx, cy), (gx, gy), w_roi, (x0, y0)):
                     continue
                 if not safe_move_point(analysis, point):
                     continue
@@ -5171,10 +5222,15 @@ class ReflexVision:
                 ax, ay = x - ox, y - oy
                 if 0 <= ax and 0 <= ay and ay + h_roi <= atlas.baked_walls.shape[0] and ax + w_roi <= atlas.baked_walls.shape[1]:
                     baked_roi = atlas.baked_walls[ay:ay+h_roi, ax:ax+w_roi]
-                    if cv2.countNonZero(baked_roi) > 0:
+                    atlas_wall_roi = ((atlas.walls[ay:ay+h_roi, ax:ax+w_roi] >= 55).astype(np.uint8) * 255) if atlas.frames >= 4 else None
+                    merged_extra = baked_roi
+                    if atlas_wall_roi is not None and cv2.countNonZero(atlas_wall_roi) > 0:
+                        merged_extra = np.maximum(baked_roi, atlas_wall_roi)
+                    if cv2.countNonZero(merged_extra) > 0:
                         local_walls = local_walls.copy()
-                        cv2.max(local_walls, baked_roi, local_walls)
+                        cv2.max(local_walls, merged_extra, local_walls)
                         info["wallMaskRoi"] = local_walls
+                    if cv2.countNonZero(baked_roi) > 0:
                         info["bakedMaskRoi"] = baked_roi.copy()
                         if info.get("wallGrid") is not None:
                             gw, gh = info["gridW"], info["gridH"]
@@ -5453,12 +5509,13 @@ class ReflexVision:
         return FrameAnalysis(boxes, hazards, effects, zones, nav, boss, patterns, danger, hsv)
 
 
-def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]]) -> bool:
+def safe_move_point(analysis: FrameAnalysis, point: Optional[Tuple[int, int]], allow_exit_hud: bool = False) -> bool:
     if point is None:
         return False
     x, y = point
     h, w = analysis.zones.forbidden.shape
-    if not 0 <= x < w or not 0 <= y < h or _is_in_hud_mask(x/w, y/h):
+    hud_blocked = _is_quest_exit_hud_blocked(x/w, y/h) if allow_exit_hud else _is_in_hud_mask(x/w, y/h)
+    if not 0 <= x < w or not 0 <= y < h or hud_blocked:
         return False
     if analysis.zones.forbidden[y, x] or _point_hits_hazard(x, y, analysis.hazards):
         return False
@@ -6053,7 +6110,7 @@ def main(*, manual_navigation=False) -> None:
                     if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
                         nav["mapScale"] = .125
                     destination=quest_exit(img,perception.hsv,goal)
-                    if destination and safe_move_point(perception,destination[:2]):
+                    if destination and safe_move_point(perception,destination[:2],allow_exit_hud=True):
                         candidate=destination[:2]
                         nav.update(questExit=destination,goalKind="label",matchedGoalText=destination[2])
                     else:
@@ -6064,7 +6121,7 @@ def main(*, manual_navigation=False) -> None:
                             pathImg=nav["pathImg"] if (nav.get("frontierImg") or nav.get("atlasGuidance")) and nav["pathImg"] else ([nav["originImg"],candidate] if candidate else []),
                             goalImg=nav.get("goalImg") if (nav.get("frontierImg") or nav.get("atlasGuidance")) else None,
                         )
-            if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"]):
+            if exploring and not nav.get("routeBlocked") and not (vision.frontier and not vision.confirmed) and not safe_move_point(perception, nav["moveImg"], allow_exit_hud=bool(nav.get("questExit"))):
                 vision.record_block(now, None)
                 if vision.stuck_count >= 2 and "live" in stream and not nav.get("frontierImg"):
                     alternative = vision.detour(perception, now)
@@ -6174,10 +6231,10 @@ def main(*, manual_navigation=False) -> None:
             else:
                 shots_since_orbit = motion_shots = 0
                 just_strafed = False
-                if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"]):
+                if not manual_navigation and not stream.get("live", {}).get("guard") and move_due and safe_move_point(perception, nav["moveImg"], allow_exit_hud=bool(nav.get("questExit"))):
                     point = nav["moveImg"] if (nav.get("questExit") or nav.get("goalKind") == "boss_chase") else clear_move_target(img, perception, nav["moveImg"])
                     if point:
-                        if nav.get("goalKind") != "boss_chase":
+                        if nav.get("goalKind") != "boss_chase" and not nav.get("questExit"):
                             point=extend_move(img,perception,point)
                         action = "move"
                     else:

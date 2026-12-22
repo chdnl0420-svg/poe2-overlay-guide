@@ -2293,6 +2293,123 @@ def test_persisted_bridge_corridors_cleanup_deferred_orphan_inventory_close_and_
         vis.close()
 
 
+def test_v165_no_cross_wall_move_no_false_deadend_lake_bridge_diagonal_wall_seal_and_ground_label_minimap_immunity(monkeypatch):
+    import cv2
+    from types import SimpleNamespace
+    from play_runtime import tab_atlas, poe2_local_reflex_bot as bot
+    monkeypatch.setattr(tab_atlas, "log_event", lambda *a, **k: None)
+
+    # 1) detour() & explore_point() never click across a blue wall in wallMaskRoi even if endpoint grid cell is empty!
+    vis = bot.ReflexVision()
+    try:
+        walls = np.zeros((576, 960), np.uint8)
+        # Narrow North hallway centered at x=480 with solid left/right walls at x=470 and x=490, closed at South y=340:
+        cv2.line(walls, (470, 120), (470, 340), 255, 3)
+        cv2.line(walls, (490, 120), (490, 340), 255, 3)
+        cv2.line(walls, (468, 340), (492, 340), 255, 3)
+        grid = np.zeros((144, 240), np.uint8)  # intentionally empty coarse grid across the wall
+        route = [(480, 288), (480, 280), (480, 272), (480, 264), (480, 256)]
+        zero = np.zeros((576, 960), np.uint8)
+        zones = SimpleNamespace(forbidden=zero.copy(), waypoint_mask=zero.copy(), transit_blocked=zero.copy(), forest_checkpoint=None)
+        nav = dict(
+            originImg=(480, 288),
+            moveImg=(320, 180),  # stale cross-wall NW moveImg
+            goalKind="corridor",
+            atlasPath=route,
+            destinationActive=True,
+            revisiting=False,
+            renderInfo=dict(usedTabRidge=True, roiRect=(0, 0, 960, 576), wallMaskRoi=walls, wallGrid=grid, movementGrid=grid),
+        )
+        analysis = SimpleNamespace(hsv=np.full((576, 960, 3), 120, np.uint8), zones=zones, navigation=nav, hazards=[], patterns=[], boxes=[])
+        pt = vis.explore_point(analysis, 10.0)
+        assert pt is not None
+        step_map = bot._map_step(nav, (480, 288), pt)
+        assert 471 < step_map[0] < 489 and pt[1] < 288
+        # Even when stuck_count >= 4 + revisiting + North blocked triggers bypass detour(), detour() MUST NOT click across x=470 or x=490 walls!
+        vis.stuck_count = 5
+        vis.blocked_until[0] = 100.0
+        nav["revisiting"] = True
+        bpt = vis.explore_point(analysis, 10.0)
+        if bpt is not None:
+            b_map = bot._map_step(nav, (480, 288), bpt)
+            assert 471 < b_map[0] < 489 and b_map[1] < 340
+    finally:
+        vis.close()
+
+    # 2) bridge_disconnected_fog refuses to punch straight through two facing closed horizontal room walls across an open void
+    #    (no lateral bridge walls), while bridging a real laterally-walled pinched archway, and clears bridge_corridors on stall/block!
+    nav_g = np.zeros((60, 60), np.uint8)
+    nav_g[34:50, 20:40] = 1  # South dead-end cove
+    nav_g[12:26, 20:40] = 1  # Separate North room across a 6-cell lake gap
+    bar = np.zeros((60, 60), np.uint8)
+    bar[33, 20:40] = 1  # Closed horizontal wall of South cove
+    bar[26, 20:40] = 1  # Closed horizontal wall of North room
+    bar[33:50, 20] = 1
+    bar[33:50, 39] = 1
+    bar[12:27, 20] = 1
+    bar[12:27, 39] = 1
+    rch = tab_atlas._flood_reached(nav_g, (30, 42))
+    target_north = np.zeros((60, 60), bool)
+    target_north[14:25, 22:38] = True
+    false_bridge = tab_atlas.bridge_disconnected_fog(
+        nav_g, rch, bar, np.zeros_like(bar), np.zeros_like(bar), [], 0, 0,
+        allow_open_gap=False, target_mask=target_north,
+    )
+    assert false_bridge is None
+
+    # Now add a real laterally-walled pinched archway on the West (x=10..14, y=25..34) with left/right bridge walls and a 2-cell pinch:
+    nav_g2 = nav_g.copy()
+    bar2 = bar.copy()
+    nav_g2[35:45, 11:21] = 1
+    nav_g2[16:25, 11:21] = 1
+    bar2[35:45, 20] = 0
+    bar2[16:25, 20] = 0
+    bar2[24:36, 10] = 1  # West bridge handrail
+    bar2[24:36, 14] = 1  # East bridge handrail
+    nav_g2[25:29, 11:14] = 1
+    nav_g2[31:35, 11:14] = 1
+    bar2[29:31, 11:14] = 1  # 2-cell pinched arch shadow flanked by left/right bridge walls
+    rch2 = tab_atlas._flood_reached(nav_g2, (30, 42))
+    true_bridge = tab_atlas.bridge_disconnected_fog(
+        nav_g2, rch2, bar2, np.zeros_like(bar2), np.zeros_like(bar2), [], 0, 0,
+        allow_open_gap=False, target_mask=target_north,
+    )
+    assert true_bridge is not None and tab_atlas._flood_reached(true_bridge, (30, 42))[18, 30] == 2
+
+    # 3) Diagonal 1px castle wall does not 4-neighbor leak in get_thin_free, paint_blocked_wall seals walls even on top of trail,
+    #    and bridge_corridors clears on confirmed obstruction / stalled destination!
+    atlas = tab_atlas.TabAtlas()
+    atlas.bounds = (0, 0, 320, 320)
+    atlas.position = (160, 160)
+    atlas.aligned = True
+    atlas.frames = 20
+    cv2.rectangle(atlas.walls, (24, 24), (296, 296), 255, 3)
+    # 1px diagonal wall separating SE from NW, open only at NE end (x > 236):
+    cv2.line(atlas.walls, (26, 210), (232, 72), 255, 1)
+    cv2.circle(atlas.fog, (68, 68), 8, 255, -1)
+    cv2.circle(atlas.trail, (160, 160), 22, 255, -1)
+    atlas.bridge_corridors[150:170, 150:170] = 255
+    atlas.plan(10.0, bot._trace_grid_path)
+    assert atlas.path
+    # Path must route around NE end (x > 224) rather than leaking diagonally straight NW through the 1px wall!
+    assert max(px for px, _ in atlas.path) >= 224
+    # Obstruction recorded while standing on dense trail still paints baked_walls onto the forward wall and clears bridge_corridors:
+    atlas.position = (150, 142)
+    cv2.circle(atlas.trail, (150, 142), 24, 255, -1)
+    atlas.bridge_corridors[130:160, 130:160] = 255
+    atlas.record_obstruction((150, 142), (-20, -30), 11.0)
+    atlas.record_obstruction((150, 142), (-20, -30), 12.0)
+    assert cv2.countNonZero(atlas.baked_walls[110:145, 120:155]) > 0
+    assert cv2.countNonZero(atlas.bridge_corridors[135:150, 135:150]) == 0
+
+    # 4) ground_label_at ignores faint blue Tab minimap tree rings over dark grass while detecting real dark-box loot labels:
+    minimap_frame = np.full((120, 200, 3), (26, 36, 24), np.uint8)
+    cv2.circle(minimap_frame, (88, 56), 7, (148, 132, 110), 1)
+    cv2.circle(minimap_frame, (112, 60), 6, (148, 132, 110), 1)
+    assert not bot.ground_label_at(minimap_frame, (100, 60))
+
+
+
 
 
 
