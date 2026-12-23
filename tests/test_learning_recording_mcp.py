@@ -89,7 +89,10 @@ class LearningRecordingMcpTests(unittest.TestCase):
             events=19,
             ui_frames=4,
             observation_frames=2,
+            activity_frames=152,
+            activity_ui_frames=11,
             recorded_seconds=12.5,
+            active_seconds=21.75,
             reason="",
             error="",
             session="demo-1",
@@ -272,16 +275,45 @@ class LearningRecordingMcpTests(unittest.TestCase):
         self.assertFalse(is_err3, text3)
         self.assertFalse(is_err4, text4)
         rdata = json.loads(text3)
-        for key in ("running", "stage", "frames", "events", "ui_frames", "resume_pending", "error", "last_stop_result"):
+        for key in (
+            "running",
+            "stage",
+            "frames",
+            "events",
+            "ui_frames",
+            "observation_frames",
+            "activity_frames",
+            "activity_ui_frames",
+            "recorded_seconds",
+            "active_seconds",
+            "resume_pending",
+            "auto_paused_for_update",
+            "reason",
+            "error",
+            "last_stop_result",
+        ):
             self.assertIn(key, rdata)
         self.assertTrue(rdata["running"])
+        self.assertEqual(rdata["stage"], "recording")
         self.assertEqual(rdata["frames"], 128)
+        self.assertEqual(rdata["activity_frames"], 152)
+        self.assertEqual(rdata["activity_ui_frames"], 11)
+        self.assertEqual(rdata["recorded_seconds"], 12.5)
+        self.assertEqual(rdata["active_seconds"], 21.75)
         self.assertTrue(rdata["resume_pending"])
         for forbidden in ("c:\\users", "documents", "secret\\file.txt"):
             self.assertNotIn(forbidden, text3.lower())
         self.rec_state["error"] = ""
         self.page._stop()
         self._finish_worker()
+        is_err5, text5 = self._call_mcp_ipc("get_recording_status")
+        self.assertFalse(is_err5, text5)
+        stopped_rdata = json.loads(text5)
+        self.assertFalse(stopped_rdata["running"])
+        self.assertEqual(stopped_rdata["stage"], "idle")
+        self.assertEqual(stopped_rdata["activity_frames"], 152)
+        self.assertEqual(stopped_rdata["activity_ui_frames"], 11)
+        self.assertEqual(stopped_rdata["active_seconds"], 21.75)
 
     def test_stop_learning_cancels_manual_and_auto_and_persists_suppression_across_launch(self):
         sample = self.root / "sessions" / "s1" / "manifest.jsonl"

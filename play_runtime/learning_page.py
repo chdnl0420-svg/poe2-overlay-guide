@@ -3,6 +3,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -90,33 +91,87 @@ class _HistoryModel(QtCore.QAbstractTableModel):
             self.endResetModel()
 
 
+_RECORDING_STATUS_TOOLTIP = (
+    "60초 동안 입력이나 활동이 없으면 유휴 일시 정지됩니다. "
+    "창 이탈, 채팅, 메뉴, 화면 지연은 즉시 보호 대기합니다.\n"
+    "마우스 UI와 패널 활동은 필드 프레임, 활동, 활동 UI, 별도 UI로 각각 따로 표시합니다(중복 가능, 합산 안 함).\n"
+    "이번 활성은 이번 녹화의 순 활동 시간이며, 필드 누적은 기존 필드 기록 합계입니다."
+)
+_PAUSE_REASON_MESSAGES = {
+    "idle": "60초 무활동 대기 (입력 시 자동 재개)",
+    "unsafe_screen": "보호 화면 감지, 플레이 화면 복귀 대기",
+    "menu_or_edit": "메뉴 및 채팅 보호 대기",
+    "frame_timeout": "화면 수신 지연 대기",
+}
+
+
+def _nonneg_int(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _nonneg_seconds(value):
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return round(float(value), 3)
+    return 0.0
+
+
 class _Progress:
     def __init__(self, now):
         self.started = self.changed = now
         self.frames = 0
         self.ui_frames = 0
+        self.activity_frames = 0
+        self.activity_ui_frames = 0
+        self.observation_frames = 0
         self.ui_only = False
         self.live = False
 
     def read(self, state, now):
-        frames = state["frames"]
-        ui_frames = state.get("ui_frames", 0)
-        if frames != self.frames or ui_frames != self.ui_frames:
-            self.ui_only = ui_frames > self.ui_frames and frames == self.frames
-            self.live = frames > self.frames or self.ui_only
-            self.ui_frames = ui_frames
+        frames = _nonneg_int(state.get("frames", 0))
+        ui_frames = _nonneg_int(state.get("ui_frames", 0))
+        activity_frames = _nonneg_int(state.get("activity_frames", 0))
+        activity_ui_frames = _nonneg_int(state.get("activity_ui_frames", 0))
+        observation_frames = _nonneg_int(state.get("observation_frames", 0))
+        frames_inc = frames > self.frames
+        ui_inc = ui_frames > self.ui_frames
+        activity_inc = activity_frames > self.activity_frames
+        activity_ui_inc = activity_ui_frames > self.activity_ui_frames
+        obs_inc = observation_frames > self.observation_frames
+        any_inc = frames_inc or ui_inc or activity_inc or activity_ui_inc or obs_inc
+        if (
+            frames != self.frames
+            or ui_frames != self.ui_frames
+            or activity_frames != self.activity_frames
+            or activity_ui_frames != self.activity_ui_frames
+            or observation_frames != self.observation_frames
+        ):
+            self.ui_only = (ui_inc or activity_ui_inc) and not frames_inc
+            self.live = any_inc
             self.frames = frames
-            self.changed = now
-        gap = now - self.changed
-        elapsed = int(now - self.started)
+            self.ui_frames = ui_frames
+            self.activity_frames = activity_frames
+            self.activity_ui_frames = activity_ui_frames
+            self.observation_frames = observation_frames
+            if any_inc:
+                self.changed = now
+        elapsed = max(0, int(now - self.started))
         detail = f"경과 {elapsed // 60:02}:{elapsed % 60:02}"
-        if gap > 2 and state["running"]:
-            detail += f", 프레임 변화 없음 {gap:.1f}초"
-        if not state["running"]:
+        running = bool(state.get("running"))
+        stage = state.get("stage")
+        reason = state.get("reason")
+        paused = stage == "paused" or reason == "focus_lost"
+        waiting = stage == "waiting"
+        gap = now - self.changed
+        if not running:
             title = "녹화 종료"
-        elif state.get("stage") == "paused" or state.get("reason") == "focus_lost":
-            title = "일시 정지"
+        elif paused:
+            self.changed = now
+            title = "게임 화면 전환 확인 중" if reason == "rearming" else "일시 정지"
+        elif waiting:
+            self.changed = now
+            title = "녹화 재개 대기"
         elif gap > 2:
+            detail += f", 프레임 변화 없음 {gap:.1f}초"
             title = "진행 멈춤"
         elif self.live:
             if self.ui_only:
@@ -319,10 +374,16 @@ class LearningPage(QtWidgets.QWidget):
         self._stop_generation = 0
         self._folders = ()
         self._seconds = 0.0
+        self._last_recorded_seconds = 0.0
+        self._active_seconds = 0.0
         self._frames = 0
         self._events = 0
         self._ui_frames = 0
-        self._counts = "프레임 0, 입력 0"
+        self._observation_frames = 0
+        self._activity_frames = 0
+        self._activity_ui_frames = 0
+        self._has_recording_state = False
+        self._counts = self._format_counts()
         self._marker = self.root / "vision_auto.enabled"
         self._attempt = self.root / "vision_attempt.json"
         self._stopped_file = self.root / "vision_stopped.json"
@@ -826,6 +887,7 @@ class LearningPage(QtWidgets.QWidget):
         head.addWidget(self._plain_label("녹화", "CardTitle", wrap=False))
         self._rec_pill = self._plain_label("대기", wrap=False)
         self._rec_pill.setStyleSheet(_pill_qss("idle"))
+        self._rec_pill.setToolTip(_RECORDING_STATUS_TOOLTIP)
         head.addWidget(self._rec_pill)
         head.addStretch()
         head.addWidget(self._plain_label("시각 AI", "CardTitleCyan", wrap=False))
@@ -862,7 +924,8 @@ class LearningPage(QtWidgets.QWidget):
         btn_row.addStretch()
         box.addLayout(btn_row)
 
-        self.counts = self._plain_label("누적 00:00:00, " + self._counts, "CountsStrip")
+        self.counts = self._plain_label("필드 누적 00:00:00, " + self._counts, "CountsStrip")
+        self.counts.setToolTip(_RECORDING_STATUS_TOOLTIP)
         box.addWidget(self.counts)
 
         self.operation = self._plain_label("", "OperationText")
@@ -942,7 +1005,7 @@ class LearningPage(QtWidgets.QWidget):
         self._hidden_controls = QtWidgets.QWidget(self)
         self._hidden_controls.hide()
 
-        self.ui_count = self._plain_label("이번 녹화 별도 UI 0장")
+        self.ui_count = self._plain_label("이번 녹화 별도 UI 0장, 활동 UI 0장")
         self.ui_count.setParent(self._hidden_controls)
         self.ui_count.hide()
 
@@ -1361,11 +1424,37 @@ class LearningPage(QtWidgets.QWidget):
             self._pending = False
             self._refresh_history()
 
+    def _format_counts(self):
+        parts = [
+            f"필드 프레임 {self._frames:,}",
+            f"입력 {self._events:,}",
+            f"활동 {self._activity_frames:,}장",
+            f"활동 UI {self._activity_ui_frames:,}장",
+        ]
+        if self._ui_frames:
+            parts.append(f"별도 UI {self._ui_frames:,}장")
+        return ", ".join(parts)
+
+    def _reset_recording_metrics(self):
+        self._frames = 0
+        self._events = 0
+        self._ui_frames = 0
+        self._observation_frames = 0
+        self._activity_frames = 0
+        self._activity_ui_frames = 0
+        self._seconds = 0.0
+        self._last_recorded_seconds = 0.0
+        self._active_seconds = 0.0
+        self._counts = self._format_counts()
+        self._has_recording_state = True
+
     def _update_counts(self):
         total = learning_history.format_duration(self._saved_seconds + self._seconds)
-        counts = f"누적 {total}, {self._counts}"
-        if self._recording:
-            counts += ", 이번 " + learning_history.format_duration(self._seconds)
+        parts = [f"필드 누적 {total}"]
+        if self._recording or self._active_seconds > 0:
+            parts.append("이번 활성 " + learning_history.format_duration(self._active_seconds))
+        parts.append(self._counts)
+        counts = ", ".join(parts)
         self.counts.setText(counts)
         return counts
 
@@ -2722,6 +2811,7 @@ class LearningPage(QtWidgets.QWidget):
     def recording_status(self):
         rec_state = {}
         read_error = ""
+        from_disk = False
         if self.recorder is not None:
             try:
                 raw = self.recorder.status()
@@ -2729,17 +2819,49 @@ class LearningPage(QtWidgets.QWidget):
                     rec_state = raw
             except Exception as exc:
                 read_error = self._sanitize_status_text(str(exc) or type(exc).__name__)
-        rec_running = bool(rec_state.get("running")) if rec_state else False
+        elif not self._has_recording_state:
+            disk = self._read_report(self.root / "recorder_status.json")
+            if disk:
+                rec_state = disk
+                from_disk = True
+        rec_running = (bool(rec_state.get("running")) if rec_state else False) and not from_disk
         stopping = self._job == "stop"
         running = bool(self._recording or stopping or rec_running)
+        disk_error = rec_state.get("error") if (not from_disk or rec_state.get("running") is False) else ""
         error_text = self._sanitize_status_text(
-            self._last_recording_error or rec_state.get("error") or read_error
+            self._last_recording_error or disk_error or read_error
         )
-        frames = self._safe_int(rec_state.get("frames", self._frames))
-        events = self._safe_int(rec_state.get("events", self._events))
-        ui_frames = self._safe_int(rec_state.get("ui_frames", self._ui_frames))
-        observation_frames = self._safe_int(rec_state.get("observation_frames", 0))
-        has_recorded_frames = (frames + ui_frames + observation_frames) > 0
+        frames = self._safe_int(rec_state["frames"] if "frames" in rec_state else self._frames)
+        events = self._safe_int(rec_state["events"] if "events" in rec_state else self._events)
+        ui_frames = self._safe_int(rec_state["ui_frames"] if "ui_frames" in rec_state else self._ui_frames)
+        observation_frames = self._safe_int(
+            rec_state["observation_frames"] if "observation_frames" in rec_state else self._observation_frames
+        )
+        activity_frames = self._safe_int(
+            rec_state["activity_frames"] if "activity_frames" in rec_state else self._activity_frames
+        )
+        activity_ui_frames = self._safe_int(
+            rec_state["activity_ui_frames"] if "activity_ui_frames" in rec_state else self._activity_ui_frames
+        )
+        recorded_seconds = self._safe_seconds(
+            rec_state["recorded_seconds"] if "recorded_seconds" in rec_state else self._last_recorded_seconds
+        )
+        active_seconds = self._safe_seconds(
+            rec_state["active_seconds"] if "active_seconds" in rec_state else self._active_seconds
+        )
+        if not from_disk and rec_state:
+            self._frames = frames
+            self._events = events
+            self._ui_frames = ui_frames
+            self._observation_frames = observation_frames
+            self._activity_frames = activity_frames
+            self._activity_ui_frames = activity_ui_frames
+            self._last_recorded_seconds = recorded_seconds
+            self._active_seconds = active_seconds
+        has_recorded_frames = any(
+            count > 0
+            for count in (frames, ui_frames, observation_frames, activity_frames, activity_ui_frames)
+        )
         raw_stage = self._sanitize_diag_token(rec_state.get("stage"), default="")
         if stopping:
             stage = "stopping"
@@ -2756,12 +2878,6 @@ class LearningPage(QtWidgets.QWidget):
             stage = "error"
         else:
             stage = "idle"
-        raw_seconds = rec_state.get("recorded_seconds", self._seconds)
-        recorded_seconds = (
-            round(float(raw_seconds), 3)
-            if isinstance(raw_seconds, (int, float)) and not isinstance(raw_seconds, bool) and raw_seconds >= 0
-            else 0.0
-        )
         return {
             "running": running,
             "stage": stage,
@@ -2769,7 +2885,10 @@ class LearningPage(QtWidgets.QWidget):
             "events": events,
             "ui_frames": ui_frames,
             "observation_frames": observation_frames,
+            "activity_frames": activity_frames,
+            "activity_ui_frames": activity_ui_frames,
             "recorded_seconds": recorded_seconds,
+            "active_seconds": active_seconds,
             "resume_pending": self._recording_resume_pending(),
             "auto_paused_for_update": self.is_auto_paused_for_update(),
             "reason": self._sanitize_diag_token(rec_state.get("reason"), default=""),
@@ -3014,7 +3133,11 @@ class LearningPage(QtWidgets.QWidget):
 
     @staticmethod
     def _safe_int(value):
-        return value if type(value) is int and value >= 0 else 0
+        return _nonneg_int(value)
+
+    @staticmethod
+    def _safe_seconds(value):
+        return _nonneg_seconds(value)
 
     @classmethod
     def _safe_int_map(cls, mapping):
@@ -3370,6 +3493,7 @@ class LearningPage(QtWidgets.QWidget):
             self._set_operation("로컬 자동 진행을 먼저 정지하세요.")
             return
         self.recorder = None
+        self._reset_recording_metrics()
         try:
             from .demo_recording import DemoRecorder
             self.recorder = DemoRecorder(self.root)
@@ -3389,9 +3513,6 @@ class LearningPage(QtWidgets.QWidget):
         self.speed = SpeedTimers(self.root, is_town_zone)
         self._last_recording_error = ""
         self._recording = True
-        self._frames = 0
-        self._events = 0
-        self._ui_frames = 0
         self._tracking = _Progress(time.monotonic())
         self._target = None
         if not resume and os.name == "nt" and QtGui.QGuiApplication.platformName() == "windows":
@@ -3414,20 +3535,34 @@ class LearningPage(QtWidgets.QWidget):
         state = self.recorder.status()
         if state.get("target"):
             self._target = state["target"]
-        self._frames = state["frames"]
-        self._events = state["events"]
-        self._ui_frames = state.get("ui_frames", 0)
-        self._counts = f"프레임 {self._frames:,}, 입력 {self._events:,}"
-        if self._ui_frames:
-            self._counts += f", 별도 UI {self._ui_frames:,}장"
+        if "frames" in state:
+            self._frames = self._safe_int(state["frames"])
+        if "events" in state:
+            self._events = self._safe_int(state["events"])
+        if "ui_frames" in state:
+            self._ui_frames = self._safe_int(state["ui_frames"])
+        if "observation_frames" in state:
+            self._observation_frames = self._safe_int(state["observation_frames"])
+        if "activity_frames" in state:
+            self._activity_frames = self._safe_int(state["activity_frames"])
+        if "activity_ui_frames" in state:
+            self._activity_ui_frames = self._safe_int(state["activity_ui_frames"])
+        self._counts = self._format_counts()
         # A pause rotates the folder, but the recorder clock spans the whole run.
         folders = state.get("recording_folders", (state.get("session"),))
         if folders != self._folders:
             self._folders = folders
             for folder in folders:
                 self._saved_seconds -= self._saved.pop(folder, 0.0)
-        self._seconds = state.get("recorded_seconds", 0.0)
-        self.ui_count.setText(f"이번 녹화 별도 UI {self._ui_frames:,}장")
+        if "recorded_seconds" in state:
+            recorded_seconds = self._safe_seconds(state["recorded_seconds"])
+            self._seconds = recorded_seconds
+            self._last_recorded_seconds = recorded_seconds
+        if "active_seconds" in state:
+            self._active_seconds = self._safe_seconds(state["active_seconds"])
+        self.ui_count.setText(
+            f"이번 녹화 별도 UI {self._ui_frames:,}장, 활동 UI {self._activity_ui_frames:,}장"
+        )
         title, detail = self._tracking.read(state, time.monotonic())
         if state["running"] and state.get("stage") == "waiting":
             title = "녹화 재개 대기"
@@ -3462,8 +3597,14 @@ class LearningPage(QtWidgets.QWidget):
                 detail += ", 상태 표시창 사용 불가"
         reason = state.get("reason")
         if not self._recording or reason or state.get("error"):
-            message = ("게임 창 복귀 대기" if self._recording and reason == "focus_lost"
-                       else state.get("message") or reason)
+            if self._recording and reason == "focus_lost":
+                message = "게임 창 복귀 대기"
+            elif self._recording and reason == "rearming":
+                message = state.get("message") or ""
+            elif self._recording and reason in _PAUSE_REASON_MESSAGES:
+                message = state.get("message") or _PAUSE_REASON_MESSAGES[reason]
+            else:
+                message = state.get("message") or reason
             detail = ", ".join(filter(None, (detail, message, state.get("error"))))
         self._set_rec_state(title, tone, op_color=color)
         self._set_operation(f"{title}: {detail}" if detail else title)
@@ -3476,6 +3617,27 @@ class LearningPage(QtWidgets.QWidget):
 
     def _stop(self):
         if self._recording and not self._job:
+            try:
+                raw = self.recorder.status()
+                if isinstance(raw, dict):
+                    if "frames" in raw:
+                        self._frames = self._safe_int(raw["frames"])
+                    if "events" in raw:
+                        self._events = self._safe_int(raw["events"])
+                    if "ui_frames" in raw:
+                        self._ui_frames = self._safe_int(raw["ui_frames"])
+                    if "observation_frames" in raw:
+                        self._observation_frames = self._safe_int(raw["observation_frames"])
+                    if "activity_frames" in raw:
+                        self._activity_frames = self._safe_int(raw["activity_frames"])
+                    if "activity_ui_frames" in raw:
+                        self._activity_ui_frames = self._safe_int(raw["activity_ui_frames"])
+                    if "recorded_seconds" in raw:
+                        self._last_recorded_seconds = self._safe_seconds(raw["recorded_seconds"])
+                    if "active_seconds" in raw:
+                        self._active_seconds = self._safe_seconds(raw["active_seconds"])
+            except Exception:
+                pass
             self.recorder.cancel()
             self.timer.stop()
             self._hide_badge()

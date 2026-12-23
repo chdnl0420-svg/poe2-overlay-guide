@@ -115,18 +115,17 @@ def test_town_move_records_contract_dedupes_and_sanitizes(tmp_path, monkeypatch)
             "quest_target": None,
         }
 
-        # Exact duplicate frame + same action + same cursor is de-duplicated
         rec.observe(f1, 1.4, "town", ["move_up"], [0.5, 0.4], utc_ms=base_ms + 400)
-
-        # Visual change with same action IS recorded
-        rec.observe(_frame(2), 1.6, "town", ["move_up"], [0.5, 0.4], utc_ms=base_ms + 600)
+        rec.observe(f1, 61.3, "town", ["move_up"], [0.5, 0.4], utc_ms=base_ms + 60_300)
+        rec.observe(_frame(2), 61.5, "town", ["move_up"], [0.5, 0.4], utc_ms=base_ms + 60_500)
 
         sessions = _read_manifests(tmp_path)
         assert len(sessions) == 1
         session_dir, rows = sessions[0]
         assert len(session_dir.name) == 32
         int(session_dir.name, 16)
-        assert len(rows) == 2
+        assert len(rows) == 3
+        assert [r["t"] for r in rows] == [1.2, 1.4, 61.5]
 
         row0 = rows[0]
         assert row0["version"] == 1

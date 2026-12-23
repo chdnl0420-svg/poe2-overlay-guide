@@ -162,16 +162,17 @@ _UNVERIFIED_META_TOKENS = frozenset({
 })
 
 _ACTIVITY_ORDER = ("action", "cursor", "scene", "context")
-_THUMB_SIZE = (64, 36)
+IDLE_SUPPRESS_SECONDS = 60.0
+_PLAYFIELD_Y0 = 96
+_PLAYFIELD_Y1 = 450
+_PLAYFIELD_X0 = 192
+_PLAYFIELD_X1 = 960
+_THUMB_SIZE = (64, 30)
 _JPEG_QUALITY = 82
-_CURSOR_MOVE_THRESHOLD = 0.015
-_HELD_ACTION_INTERVAL_SEC = 0.12
+_CURSOR_MOVE_THRESHOLD = 1e-4
 _MICRO_DUPLICATE_SEC = 0.04
 _BEFORE_CONTEXT_MAX_AGE_SEC = 0.50
 _BEFORE_CONTEXT_MIN_GAP_SEC = 0.08
-_AFTER_CONTEXT_WINDOW_SEC = 0.35
-_AFTER_CONTEXT_MIN_GAP_SEC = 0.05
-_AFTER_CONTEXT_MAX_FRAMES = 1
 _SCENE_MEAN_DIFF = 4.0
 _SCENE_CHANGED_FRAC = 0.015
 _SCENE_PEAK_DIFF = 35
@@ -394,6 +395,25 @@ def _town_accepts_waypoint_verified(recorder) -> bool:
     )
 
 
+def _town_accepts_active_tick(recorder) -> bool:
+    if getattr(recorder, "accepts_active_tick", False) is True:
+        return True
+    observe_fn = getattr(recorder, "observe", None)
+    if not callable(observe_fn):
+        return False
+    try:
+        sig = inspect.signature(observe_fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get("active_tick")
+    if param is None:
+        return False
+    return param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def apply_privacy_mask(
     frame: np.ndarray,
     kind: str,
@@ -433,7 +453,9 @@ def apply_privacy_mask(
 
 
 def _make_thumb(masked: np.ndarray) -> np.ndarray:
-    small = cv2.resize(masked, _THUMB_SIZE, interpolation=cv2.INTER_AREA)
+    playfield = masked[_PLAYFIELD_Y0:_PLAYFIELD_Y1, _PLAYFIELD_X0:_PLAYFIELD_X1].copy()
+    playfield[: 240 - _PLAYFIELD_Y0, 768 - _PLAYFIELD_X0 :] = 0
+    small = cv2.resize(playfield, _THUMB_SIZE, interpolation=cv2.INTER_AREA)
     return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
 
@@ -482,13 +504,15 @@ class ActivityRecorder:
         self._before_candidate: _BufferedCandidate | None = None
         self._prev_actions: frozenset[str] = frozenset()
         self._last_saved_thumb: np.ndarray | None = None
+        self._last_active_thumb: np.ndarray | None = None
         self._last_saved_cursor: list[float] | None = None
+        self._last_active_cursor: list[float] | None = None
         self._last_saved_kind: str | None = None
         self._last_saved_t: float | None = None
+        self._last_activity_t: float | None = None
         self._last_t: float | None = None
         self._last_meta: tuple[str | None, str | None, str | None] = (None, None, None)
-        self._after_remaining = 0
-        self._after_until = 0.0
+        self._idle_suppressed = False
 
     def __enter__(self) -> ActivityRecorder:
         return self
@@ -521,6 +545,7 @@ class ActivityRecorder:
         recorder=None,
         waypoint_verified: bool | None = None,
         waypoint_evidence=None,
+        active_tick: bool = False,
     ) -> tuple[bool, bool, tuple[str | None, str | None, str | None]]:
         if recorder is None:
             recorder = self._get_town_recorder()
@@ -531,6 +556,8 @@ class ActivityRecorder:
             kwargs["waypoint_evidence"] = waypoint_evidence
         if waypoint_verified is not None:
             kwargs["waypoint_verified"] = bool(waypoint_verified)
+        if _town_accepts_active_tick(recorder):
+            kwargs["active_tick"] = bool(active_tick)
         try:
             result = recorder.observe(
                 masked.copy(),
@@ -549,13 +576,15 @@ class ActivityRecorder:
         self._before_candidate = None
         self._prev_actions = frozenset()
         self._last_saved_thumb = None
+        self._last_active_thumb = None
         self._last_saved_cursor = None
+        self._last_active_cursor = None
         self._last_saved_kind = None
         self._last_saved_t = None
+        self._last_activity_t = None
         self._last_t = None
         self._last_meta = (None, None, None)
-        self._after_remaining = 0
-        self._after_until = 0.0
+        self._idle_suppressed = False
 
     def reset(self) -> None:
         self._reset_continuity()
@@ -593,6 +622,8 @@ class ActivityRecorder:
         meta: tuple[str | None, str | None, str | None],
         reasons: list[str],
         thumb: np.ndarray,
+        *,
+        update_meta: bool = True,
     ) -> dict | None:
         ok, encoded = cv2.imencode(
             ".jpg",
@@ -634,34 +665,43 @@ class ActivityRecorder:
         self._last_saved_cursor = list(cursor) if cursor is not None else None
         self._last_saved_kind = kind
         self._last_saved_t = t
-        self._last_meta = meta
+        if update_meta:
+            self._last_meta = meta
         return row
 
     def _cursor_moved(self, kind: str, cursor: list[float] | None, is_first: bool) -> bool:
-        prev = self._last_saved_cursor
+        prev = self._last_active_cursor if self._last_active_cursor is not None else self._last_saved_cursor
         if cursor is None:
             return False
         if prev is None:
             return (not is_first) and (kind in _UI_KINDS)
-        return math.hypot(cursor[0] - prev[0], cursor[1] - prev[1]) >= _CURSOR_MOVE_THRESHOLD
+        return max(abs(cursor[0] - prev[0]), abs(cursor[1] - prev[1])) >= _CURSOR_MOVE_THRESHOLD
 
     def _scene_diff(self, thumb: np.ndarray) -> tuple[bool, bool, bool]:
-        """Return (exact_same, scene_changed, held_visual_changed) on masked thumbnails."""
-        prev = self._last_saved_thumb
-        if prev is None:
+        prev_saved = self._last_saved_thumb
+        prev_active = self._last_active_thumb if self._last_active_thumb is not None else prev_saved
+        if prev_saved is None or prev_active is None:
             return False, True, True
-        diff = np.abs(thumb.astype(np.int16) - prev.astype(np.int16))
-        peak = int(diff.max())
-        if peak == 0:
-            return True, False, False
-        mean_diff = float(diff.mean())
-        changed_frac = float((diff >= 18).mean())
-        scene_changed = (
-            mean_diff >= _SCENE_MEAN_DIFF
-            or changed_frac >= _SCENE_CHANGED_FRAC
-            or (peak >= _SCENE_PEAK_DIFF and changed_frac >= _SCENE_LOCAL_FRAC)
+        diff_active = np.abs(thumb.astype(np.int16) - prev_active.astype(np.int16))
+        peak_active = int(diff_active.max())
+        if peak_active == 0:
+            scene_changed = False
+        else:
+            mean_diff = float(diff_active.mean())
+            changed_frac = float((diff_active >= 18).mean())
+            scene_changed = (
+                mean_diff >= _SCENE_MEAN_DIFF
+                or changed_frac >= _SCENE_CHANGED_FRAC
+                or (peak_active >= _SCENE_PEAK_DIFF and changed_frac >= _SCENE_LOCAL_FRAC)
+            )
+        diff_saved = np.abs(thumb.astype(np.int16) - prev_saved.astype(np.int16))
+        peak_saved = int(diff_saved.max())
+        if peak_saved == 0:
+            return True, scene_changed, False
+        held_visual_changed = (
+            float((diff_saved >= 18).mean()) >= _HELD_VISUAL_FRAC
+            or float(diff_saved.mean()) >= 1.5
         )
-        held_visual_changed = changed_frac >= _HELD_VISUAL_FRAC or mean_diff >= 1.5
         return False, scene_changed, held_visual_changed
 
     def observe(
@@ -673,8 +713,13 @@ class ActivityRecorder:
         cursor,
         *,
         utc_ms=None,
+        active_tick=False,
     ) -> dict | None:
         if self._closed:
+            return None
+
+        if type(active_tick) is not bool:
+            self.reset()
             return None
 
         if not _is_valid_frame(frame):
@@ -730,6 +775,7 @@ class ActivityRecorder:
             recorder=town_recorder,
             waypoint_verified=waypoint_verified,
             waypoint_evidence=waypoint_evidence,
+            active_tick=active_tick,
         )
         if not town_allowed:
             self.reset()
@@ -744,94 +790,126 @@ class ActivityRecorder:
         exact_same, scene_changed, held_visual_changed = self._scene_diff(thumb)
         cursor_moved = self._cursor_moved(kind, cursor_norm, is_first)
         kind_changed = self._last_saved_kind is not None and kind != self._last_saved_kind
-        meta_changed = (not is_first) and town_meta_ok and (meta != self._last_meta)
+        meta_active = (
+            (not is_first)
+            and town_meta_ok
+            and (
+                (meta[0] is not None and meta[0] != self._last_meta[0])
+                or (meta[1] is not None and meta[1] != self._last_meta[1])
+                or (meta[2] is not None and meta[2] != self._last_meta[2])
+            )
+        )
 
-        reason_set: set[str] = set()
-        if action_changed:
-            reason_set.add("action")
-        elif has_held_action:
-            if is_first:
-                reason_set.add("action")
-            elif not exact_same and (
-                held_visual_changed or (dt_saved is not None and dt_saved >= _MICRO_DUPLICATE_SEC)
-            ):
-                reason_set.add("action")
-            elif dt_saved is not None and dt_saved >= _HELD_ACTION_INTERVAL_SEC:
-                reason_set.add("action")
-
-        if cursor_moved:
-            reason_set.add("cursor")
-
-        if is_first or kind_changed or scene_changed or meta_changed:
-            reason_set.add("scene")
-
-        primary_event = (not is_first) and bool(reason_set)
         if (
-            not reason_set
-            and self._after_remaining > 0
-            and t_val <= self._after_until
-            and (dt_saved is None or dt_saved >= _AFTER_CONTEXT_MIN_GAP_SEC)
+            has_held_action
+            and not is_first
+            and not action_changed
+            and not active_tick
+            and not cursor_moved
+            and not kind_changed
+            and not scene_changed
+            and not meta_active
+            and exact_same
+            and not held_visual_changed
+            and dt_saved is not None
+            and dt_saved < _MICRO_DUPLICATE_SEC
         ):
-            reason_set.add("context")
-            self._after_remaining -= 1
-
-        if not reason_set:
-            if self._last_saved_t is None or t_val > self._last_saved_t:
-                self._before_candidate = _BufferedCandidate(
-                    masked=masked,
-                    t=t_val,
-                    utc_ms=utc_val,
-                    kind=kind,
-                    actions=actions_list,
-                    cursor=cursor_norm,
-                    meta=meta,
-                    thumb=thumb,
-                )
+            self._last_activity_t = t_val
             self._prev_actions = action_set
             self._last_t = t_val
             return None
 
-        if primary_event:
-            cand = self._before_candidate
-            self._before_candidate = None
-            if cand is not None and 0.0 < (t_val - cand.t) <= _BEFORE_CONTEXT_MAX_AGE_SEC:
-                should_flush = (
-                    self._last_saved_t is None
-                    or (cand.t - self._last_saved_t) >= _BEFORE_CONTEXT_MIN_GAP_SEC
-                    or (
-                        self._last_saved_thumb is not None
-                        and not np.array_equal(cand.thumb, self._last_saved_thumb)
-                    )
-                )
-                if should_flush:
-                    self._write_record(
-                        cand.masked,
-                        cand.t,
-                        cand.utc_ms,
-                        cand.kind,
-                        cand.actions,
-                        cand.cursor,
-                        cand.meta,
-                        ["context"],
-                        cand.thumb,
-                    )
-            self._after_remaining = _AFTER_CONTEXT_MAX_FRAMES
-            self._after_until = t_val + _AFTER_CONTEXT_WINDOW_SEC
-        else:
-            self._before_candidate = None
+        reason_set: set[str] = set()
+        if active_tick or action_changed or has_held_action:
+            reason_set.add("action")
+        if cursor_moved:
+            reason_set.add("cursor")
+        if is_first or kind_changed or scene_changed or meta_active:
+            reason_set.add("scene")
 
-        ordered_reasons = [r for r in _ACTIVITY_ORDER if r in reason_set]
-        row = self._write_record(
-            masked,
-            t_val,
-            utc_val,
-            kind,
-            actions_list,
-            cursor_norm,
-            meta,
-            ordered_reasons,
-            thumb,
-        )
+        meaningful_activity = bool(reason_set)
+        if meaningful_activity:
+            if (not is_first) and self._idle_suppressed:
+                cand = self._before_candidate
+                self._before_candidate = None
+                if cand is not None and 0.0 < (t_val - cand.t) <= _BEFORE_CONTEXT_MAX_AGE_SEC:
+                    should_flush = (
+                        self._last_saved_t is None
+                        or (cand.t - self._last_saved_t) >= _BEFORE_CONTEXT_MIN_GAP_SEC
+                        or (
+                            self._last_saved_thumb is not None
+                            and not np.array_equal(cand.thumb, self._last_saved_thumb)
+                        )
+                    )
+                    if should_flush:
+                        self._write_record(
+                            cand.masked,
+                            cand.t,
+                            cand.utc_ms,
+                            cand.kind,
+                            cand.actions,
+                            cand.cursor,
+                            cand.meta,
+                            ["context"],
+                            cand.thumb,
+                            update_meta=False,
+                        )
+            else:
+                self._before_candidate = None
+
+            ordered_reasons = [r for r in _ACTIVITY_ORDER if r in reason_set]
+            row = self._write_record(
+                masked,
+                t_val,
+                utc_val,
+                kind,
+                actions_list,
+                cursor_norm,
+                meta,
+                ordered_reasons,
+                thumb,
+                update_meta=town_meta_ok or is_first,
+            )
+            self._idle_suppressed = False
+            self._last_activity_t = t_val
+            self._last_active_thumb = thumb
+            self._last_active_cursor = list(cursor_norm) if cursor_norm is not None else None
+            self._prev_actions = action_set
+            self._last_t = t_val
+            return row
+
+        idle_elapsed = 0.0 if self._last_activity_t is None else (t_val - self._last_activity_t)
+        if idle_elapsed < IDLE_SUPPRESS_SECONDS:
+            self._before_candidate = None
+            self._idle_suppressed = False
+            row = self._write_record(
+                masked,
+                t_val,
+                utc_val,
+                kind,
+                actions_list,
+                cursor_norm,
+                meta,
+                ["context"],
+                thumb,
+                update_meta=town_meta_ok,
+            )
+            self._prev_actions = action_set
+            self._last_t = t_val
+            return row
+
+        self._idle_suppressed = True
+        if self._last_saved_t is None or t_val > self._last_saved_t:
+            self._before_candidate = _BufferedCandidate(
+                masked=masked,
+                t=t_val,
+                utc_ms=utc_val,
+                kind=kind,
+                actions=actions_list,
+                cursor=cursor_norm,
+                meta=meta,
+                thumb=thumb,
+            )
         self._prev_actions = action_set
         self._last_t = t_val
-        return row
+        return None

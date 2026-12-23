@@ -576,12 +576,9 @@ class DemoActivityHookTests(unittest.TestCase):
         rec, stub, _, _ = self._run_script(steps, human_screen_fn=screen, down_fn=down)
         state = rec.status()
 
-        # Sidecar sees ALL 41 verified frames (its own dedup handles sidecar side).
         self.assertEqual(len(stub.observed), 41)
 
-        # Main recording MUST exclude the long idle duplicate run, so far fewer than 41 frames saved!
-        self.assertLess(state["frames"], 28)
-        self.assertGreaterEqual(state["frames"], 12)
+        self.assertEqual(state["frames"], 41)
 
         folder = self.root / "sessions" / state["session"]
         rows = [json.loads(line) for line in (folder / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]

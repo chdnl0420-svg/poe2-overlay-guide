@@ -517,15 +517,14 @@ class VisionActivityRecorderTests(unittest.TestCase):
         with self._clean_headers():
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
-            for i in range(10):
+            rec.observe(base, 1.0, "field", [], [0.5, 0.5], utc_ms=1000)
+            for i in range(1, 10):
                 frame = base.copy()
-                # Mutate ONLY inside masked privacy regions (top strip + bottom-left chat area without border)
                 frame[:40, 20:180] = (i * 20) % 255
                 frame[300:340, 30:150] = (i * 25) % 255
-                rec.observe(frame, 1.0 + i * 0.1, "field", [], [0.5, 0.5], utc_ms=1000 + i * 100)
+                rec.observe(frame, 61.0 + i * 0.5, "field", [], [0.5, 0.5], utc_ms=61000 + i * 500)
 
         rows = _read_manifest(rec)
-        # Only the initial scene baseline is saved; all 9 idle / masked-only frames are deduplicated
         self.assertEqual(len(rows), 1)
         self.assertIn("scene", rows[0]["activity"])
 
@@ -534,45 +533,37 @@ class VisionActivityRecorderTests(unittest.TestCase):
         with self._clean_headers():
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
-            # Initial frame at 1.0, then idle until 2.0
             rec.observe(idle_frame, 1.0, "field", [], [0.5, 0.5], utc_ms=1000)
             rec.observe(idle_frame, 1.5, "field", [], [0.5, 0.5], utc_ms=1500)
-            rec.observe(idle_frame, 1.9, "field", [], [0.5, 0.5], utc_ms=1900)  # before-context candidate
-            # Stationary held shot / charging with identical frame
+            rec.observe(idle_frame, 1.9, "field", [], [0.5, 0.5], utc_ms=1900)
             rec.observe(idle_frame, 2.0, "field", ["mouse_right"], [0.5, 0.5], utc_ms=2000)
             rec.observe(idle_frame, 2.2, "field", ["mouse_right"], [0.5, 0.5], utc_ms=2200)
             rec.observe(idle_frame, 2.4, "field", ["mouse_right"], [0.5, 0.5], utc_ms=2400)
-            # Weapon release (no keys now!)
             rec.observe(idle_frame, 2.5, "field", [], [0.5, 0.5], utc_ms=2500)
-            # Small after-context frame with no keys
             rec.observe(idle_frame, 2.6, "field", [], [0.5, 0.5], utc_ms=2600)
-            # Sustained inactivity afterwards -> deduplicated
-            rec.observe(idle_frame, 2.9, "field", [], [0.5, 0.5], utc_ms=2900)
-            rec.observe(idle_frame, 3.2, "field", [], [0.5, 0.5], utc_ms=3200)
-            rec.observe(idle_frame, 3.5, "field", [], [0.5, 0.5], utc_ms=3500)
+            rec.observe(idle_frame, 62.4, "field", [], [0.5, 0.5], utc_ms=62400)
+            rec.observe(idle_frame, 62.5, "field", [], [0.5, 0.5], utc_ms=62500)
+            rec.observe(idle_frame, 63.0, "field", [], [0.5, 0.5], utc_ms=63000)
 
         rows = _read_manifest(rec)
         times = [r["t"] for r in rows]
         self.assertIn(1.0, times)
-        # Immediate before-context flushed before action at 2.0
         self.assertIn(1.9, times)
         before_row = next(r for r in rows if r["t"] == 1.9)
         self.assertEqual(before_row["actions"], [])
         self.assertIn("context", before_row["activity"])
-        # Stationary held shots preserved
         for held_t in (2.0, 2.2, 2.4):
             self.assertIn(held_t, times)
             held_row = next(r for r in rows if r["t"] == held_t)
             self.assertEqual(held_row["actions"], ["mouse_right"])
             self.assertIn("action", held_row["activity"])
-        # Weapon release preserved with no synthetic keys
         release_row = next(r for r in rows if r["t"] == 2.5)
         self.assertEqual(release_row["actions"], [])
         self.assertIn("action", release_row["activity"])
-        # Small after-context preserved, later idle frames dropped
         self.assertIn(2.6, times)
-        self.assertNotIn(3.2, times)
-        self.assertNotIn(3.5, times)
+        self.assertIn(62.4, times)
+        self.assertNotIn(62.5, times)
+        self.assertNotIn(63.0, times)
 
     def test_preserves_evasions_aiming_cursor_ui_cursor_scene_change_and_death(self):
         frame_a = _make_safe_frame(70)
@@ -747,16 +738,16 @@ class VisionActivityRecorderTests(unittest.TestCase):
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
             rec.observe(field_frame, 1.0, "field", [], None, utc_ms=1000)
-            rec.observe(field_frame, 2.0, "field", [], None, utc_ms=2000)
-            rec.observe(field_frame, 2.9, "field", [], None, utc_ms=2900)  # before death context
-            rec.observe(death_frame, 3.0, "death", [], None, utc_ms=3000)  # death with no keys
-            rec.observe(death_frame, 3.1, "death", [], None, utc_ms=3100)  # after death context
-            rec.observe(death_frame, 3.5, "death", [], None, utc_ms=3500)  # duplicate death -> dropped
-            rec.observe(death_frame, 4.0, "death", [], None, utc_ms=4000)  # duplicate death -> dropped
+            rec.observe(field_frame, 62.0, "field", [], None, utc_ms=62000)
+            rec.observe(field_frame, 62.9, "field", [], None, utc_ms=62900)
+            rec.observe(death_frame, 63.0, "death", [], None, utc_ms=63000)
+            rec.observe(death_frame, 63.1, "death", [], None, utc_ms=63100)
+            rec.observe(death_frame, 123.5, "death", [], None, utc_ms=123500)
+            rec.observe(death_frame, 124.0, "death", [], None, utc_ms=124000)
 
         rows = _read_manifest(rec)
         times = [r["t"] for r in rows]
-        self.assertEqual(times, [1.0, 2.9, 3.0, 3.1])
+        self.assertEqual(times, [1.0, 62.9, 63.0, 63.1])
         self.assertEqual(rows[1]["kind"], "field")
         self.assertEqual(rows[1]["activity"], ["context"])
         self.assertEqual(rows[2]["kind"], "death")
@@ -771,16 +762,13 @@ class VisionActivityRecorderTests(unittest.TestCase):
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
             self.assertIsNotNone(rec.observe(frame, 1.0, "field", [], [0.5, 0.5], utc_ms=1000))
-            self.assertIsNone(rec.observe(frame, 1.5, "field", [], [0.5, 0.5], utc_ms=1500))  # buffered
-            # Unsafe screen must clear buffered candidate
-            self.assertIsNone(rec.observe(chat_frame, 1.6, "field", [], [0.5, 0.5], utc_ms=1600))
-            # Safe action resumes cleanly without flushing 1.5
-            self.assertIsNotNone(rec.observe(frame, 1.7, "field", ["skill_1"], [0.5, 0.5], utc_ms=1700))
-            # Backward monotonic timestamp rejected
-            self.assertIsNone(rec.observe(frame, 1.2, "field", ["skill_1"], [0.5, 0.5], utc_ms=1200))
+            self.assertIsNone(rec.observe(frame, 61.5, "field", [], [0.5, 0.5], utc_ms=61500))
+            self.assertIsNone(rec.observe(chat_frame, 61.6, "field", [], [0.5, 0.5], utc_ms=61600))
+            self.assertIsNotNone(rec.observe(frame, 61.7, "field", ["skill_1"], [0.5, 0.5], utc_ms=61700))
+            self.assertIsNone(rec.observe(frame, 61.2, "field", ["skill_1"], [0.5, 0.5], utc_ms=61200))
 
         rows = _read_manifest(rec)
-        self.assertEqual([r["t"] for r in rows], [1.0, 1.7])
+        self.assertEqual([r["t"] for r in rows], [1.0, 61.7])
 
     def test_micro_duplicate_held_action_and_transient_town_error_deduplicated(self):
         calls = {"n": 0}
@@ -800,14 +788,10 @@ class VisionActivityRecorderTests(unittest.TestCase):
             rec = ActivityRecorder(self.root)
             self.addCleanup(rec.close)
             r1 = rec.observe(frame, 1.0, "town", ["move_up"], [0.5, 0.5], utc_ms=1000)
-            # Identical frame 10ms later with same held action -> micro-duplicate dropped
             r_dup = rec.observe(frame, 1.01, "town", ["move_up"], [0.5, 0.5], utc_ms=1010)
-            # Release at 1.1 saved with safe None metadata despite flaky town recorder
             r_rel = rec.observe(frame, 1.1, "town", [], [0.5, 0.5], utc_ms=1100)
-            # After-context at 1.2
             r_after = rec.observe(frame, 1.2, "town", [], [0.5, 0.5], utc_ms=1200)
-            # Idle at 1.6 with flaky town error must NOT spuriously trigger meta_changed save
-            r_idle = rec.observe(frame, 1.6, "town", [], [0.5, 0.5], utc_ms=1600)
+            r_idle = rec.observe(frame, 61.6, "town", [], [0.5, 0.5], utc_ms=61600)
 
         self.assertIsNotNone(r1)
         self.assertEqual(r1["zone"], "Ogham")
@@ -824,14 +808,14 @@ class VisionActivityRecorderTests(unittest.TestCase):
             self.addCleanup(rec.close)
             start = time.perf_counter()
             for i in range(60):
-                actions = ["mouse_right"] if i in (10, 11, 40) else []
-                rec.observe(frame, 1.0 + i * 0.1, "field", actions, [0.55, 0.50], utc_ms=1000 + i * 100)
+                actions = ["mouse_right"] if i in (1, 2, 40) else []
+                t_val = 1.0 + i * 5.0
+                rec.observe(frame, t_val, "field", actions, [0.55, 0.50], utc_ms=int(t_val * 1000))
             elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 2.0)
         rows = _read_manifest(rec)
-        # Bounded: far fewer saved frames than 60 because idle spans are deduplicated
         self.assertGreaterEqual(len(rows), 5)
-        self.assertLess(len(rows), 20)
+        self.assertLess(len(rows), 45)
 
 
 if __name__ == "__main__":

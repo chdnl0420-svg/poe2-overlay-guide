@@ -79,7 +79,7 @@ class RecorderTests(unittest.TestCase):
                 self.pauses.append(reason)
                 if scenario in ("resume", "fatal", "esc") and source.n < 8:
                     source.focus = True
-                elif reason != "idle" and scenario != "warmup":
+                elif reason != "rearming" and scenario != "warmup":
                     self.rec._stop.set()
                 elif scenario == "warmup" and reason == "focus_lost":
                     self.rec._stop.set()
@@ -177,7 +177,7 @@ class RecorderTests(unittest.TestCase):
 
     def test_native_fatal_replaces_owner_then_records_until_stop(self):
         self.assertEqual(self.simulate("fatal"), [2] * 5)
-        self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "idle", "focus_lost"])
+        self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "rearming", "focus_lost"])
         state = self.rec.status()
         self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
 
@@ -202,7 +202,7 @@ class RecorderTests(unittest.TestCase):
 
     def test_other_window_chat_idle_resume_then_guide_stop(self):
         self.assertEqual(self.simulate("resume"), [2] * 5)
-        self.assertEqual(self.pauses, ["focus_lost", "unsafe_screen", "idle", "focus_lost"])
+        self.assertEqual(self.pauses, ["focus_lost", "unsafe_screen", "rearming", "focus_lost"])
         state = self.rec.status()
         self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
         folders = list((self.root / "sessions").iterdir())
@@ -233,7 +233,7 @@ class RecorderTests(unittest.TestCase):
 
     def test_escape_pauses_then_records_fresh_frames_after_chat(self):
         self.assertEqual(self.simulate("esc"), [2] * 5)
-        self.assertEqual(self.pauses, ["menu_or_edit", "unsafe_screen", "idle", "focus_lost"])
+        self.assertEqual(self.pauses, ["menu_or_edit", "unsafe_screen", "rearming", "focus_lost"])
         state = self.rec.status()
         self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
 

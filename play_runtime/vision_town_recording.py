@@ -39,9 +39,14 @@ LOG_TS_PAST_TOLERANCE_MS = 2_000
 LOG_TS_FUTURE_TOLERANCE_MS = 5_000
 OCR_INLINE_WAIT_SECONDS = 0.015
 JPEG_QUALITY = 82
+IDLE_SUPPRESS_SECONDS = 60.0
 DEDUP_FRAME_MAD_THRESHOLD = 1.0
 DEDUP_FRAME_MAX_DIFF_THRESHOLD = 8
-DEDUP_CURSOR_DELTA = 0.01
+DEDUP_CURSOR_DELTA = 1e-4
+_PLAYFIELD_Y0 = 96
+_PLAYFIELD_Y1 = 450
+_PLAYFIELD_X0 = 192
+_PLAYFIELD_X1 = 960
 LOG_DISCOVERY_RETRY_SECONDS = 2.0
 LOG_INITIAL_TAIL_MAX_BYTES = 1024 * 1024
 LOG_CHUNK_BYTES = 65536
@@ -198,8 +203,11 @@ def _cursor_to_map_point(cursor: Optional[list[float]]) -> Optional[tuple[int, i
 
 
 def _frame_signature(frame: np.ndarray) -> np.ndarray:
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return cv2.resize(gray, (32, 18), interpolation=cv2.INTER_AREA)
+    crop = frame[_PLAYFIELD_Y0:_PLAYFIELD_Y1, _PLAYFIELD_X0:_PLAYFIELD_X1].copy()
+    crop[240 - _PLAYFIELD_Y0 :, : 448 - _PLAYFIELD_X0] = 0
+    crop[: 240 - _PLAYFIELD_Y0, 768 - _PLAYFIELD_X0 :] = 0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (32, 15), interpolation=cv2.INTER_AREA)
 
 
 def _parse_observed_at_seconds(raw: Any) -> Optional[float]:
@@ -546,6 +554,7 @@ class TownRecorder:
     """Offline human demo recorder for town/hideout/waypoint navigation."""
 
     accepts_waypoint_evidence = True
+    accepts_active_tick = True
 
     def __init__(self, root: Path, *, log_path: Optional[Path] = None) -> None:
         self.root = Path(root)
@@ -564,6 +573,8 @@ class TownRecorder:
         self._last_town_sig: Optional[np.ndarray] = None
         self._last_town_actions: Optional[list[str]] = None
         self._last_town_cursor: Optional[list[float]] = None
+        self._last_town_activity_t: Optional[float] = None
+        self._last_town_zone: Optional[str] = None
 
         self._pending_open: Optional[_WaypointOpenSnapshot] = None
         self._pending_ocr: Optional[_PendingOcrTask] = None
@@ -581,6 +592,8 @@ class TownRecorder:
         self._last_town_sig = None
         self._last_town_actions = None
         self._last_town_cursor = None
+        self._last_town_activity_t = None
+        self._last_town_zone = None
         if end_session:
             self._session_id = None
             self._frame_seq = 0
@@ -880,10 +893,14 @@ class TownRecorder:
         *,
         utc_ms: Any = None,
         waypoint_evidence: Any = None,
+        active_tick: Any = False,
     ) -> dict[str, Any]:
         """Observe one safe, masked game frame and return verified zone/goal metadata or {}."""
         with self._lock:
             if self._closed:
+                return {}
+            if type(active_tick) is not bool:
+                self._drop_pending_locked(end_session=True)
                 return {}
             if not _is_valid_frame(frame) or not _is_valid_number(t) or float(t) < 0.0:
                 self._drop_pending_locked(end_session=True)
@@ -920,17 +937,14 @@ class TownRecorder:
                 self._drop_pending_locked(end_session=True)
                 return {}
 
-            # Non-blocking harvest of any completed background OCR verification.
             self._harvest_pending_ocr_locked(wait_sec=0.0)
 
             current_zone = self._log.current_zone
 
-            # World map ("map") is not the waypoint travel UI -> never positive training.
             if norm_kind == "map":
                 self._drop_pending_locked(end_session=True)
                 return {}
 
-            # Loading/transition screen: keep pending transition alive, do not write yet.
             if norm_kind == "transition":
                 if self._pending_transition is not None:
                     status, _ = self._check_log_transition_locked(
@@ -952,9 +966,11 @@ class TownRecorder:
                     utc_ms=now_utc_ms,
                     caller_kind=norm_kind,
                     actions=clean_actions,
+                    prev_actions=prev_actions,
                     cursor=clean_cursor,
                     visible=visible,
                     current_zone=current_zone,
+                    active_tick=active_tick,
                 )
 
             if norm_kind == "waypoint":
@@ -968,9 +984,9 @@ class TownRecorder:
                     visible=visible,
                     current_zone=current_zone,
                     waypoint_evidence=waypoint_evidence,
+                    active_tick=active_tick,
                 )
 
-            # norm_kind == "field"
             return self._handle_field_locked(
                 frame=frame,
                 t=t_val,
@@ -988,11 +1004,12 @@ class TownRecorder:
         utc_ms: int,
         caller_kind: str,
         actions: list[str],
+        prev_actions: set[str],
         cursor: Optional[list[float]],
         visible: set[str],
         current_zone: Optional[str],
+        active_tick: bool = False,
     ) -> dict[str, Any]:
-        # Any open UI panel or waypoint menu disqualifies town_move.
         if visible or self._waypoint_layout_safe(frame):
             self._drop_pending_locked(end_session=True)
             return {}
@@ -1003,10 +1020,8 @@ class TownRecorder:
             self._drop_pending_locked(end_session=True)
             return {}
 
-        # Leaving waypoint menu back to town drops unverified menu navigation.
         self._pending_open = None
         if actions:
-            # Active movement/clicking in town cancels any pending travel transition.
             if self._pending_ocr is not None or self._pending_transition is not None:
                 self._generation += 1
                 self._pending_ocr = None
@@ -1015,13 +1030,24 @@ class TownRecorder:
         quest_target = self._read_verified_quest_target_locked(current_zone, utc_ms)
         meta = {"zone": current_zone, "target": None, "quest_target": quest_target}
 
-        # Never record idle town frames with no permitted input.
         if not actions:
+            if active_tick:
+                self._last_town_activity_t = t
             return meta
 
         sig = _frame_signature(frame)
-        if self._is_duplicate_town_frame_locked(sig, actions, cursor):
-            return meta
+        action_changed = set(actions) != prev_actions
+        zone_changed = self._last_town_zone != current_zone
+        is_duplicate = (
+            not action_changed
+            and not zone_changed
+            and not active_tick
+            and self._is_duplicate_town_frame_locked(sig, actions, cursor)
+        )
+        if is_duplicate:
+            idle_elapsed = 0.0 if self._last_town_activity_t is None else (t - self._last_town_activity_t)
+            if idle_elapsed >= IDLE_SUPPRESS_SECONDS:
+                return meta
 
         try:
             self._write_row_locked(
@@ -1035,9 +1061,12 @@ class TownRecorder:
                 target=None,
                 quest_target=quest_target,
             )
-            self._last_town_sig = sig
-            self._last_town_actions = list(actions)
-            self._last_town_cursor = list(cursor) if cursor is not None else None
+            if not is_duplicate:
+                self._last_town_sig = sig
+                self._last_town_actions = list(actions)
+                self._last_town_cursor = list(cursor) if cursor is not None else None
+                self._last_town_zone = current_zone
+                self._last_town_activity_t = t
         except OSError:
             pass
         return meta
@@ -1054,12 +1083,12 @@ class TownRecorder:
         visible: set[str],
         current_zone: Optional[str],
         waypoint_evidence: Any = None,
+        active_tick: bool = False,
     ) -> dict[str, Any]:
         ev_ok, ev_canvas = self._validate_waypoint_evidence_locked(waypoint_evidence)
         if not ev_ok:
             self._drop_pending_locked(end_session=True)
             return {}
-        # Reject wrong tabs or extra UI panels (e.g. world map, inventory, stash, options).
         if visible - {"waypoint"}:
             self._drop_pending_locked(end_session=True)
             return {}
@@ -1070,9 +1099,11 @@ class TownRecorder:
             self._drop_pending_locked(end_session=True)
             return {}
 
+        if active_tick:
+            self._last_town_activity_t = t
+
         quest_target = self._read_verified_quest_target_locked(current_zone, utc_ms)
 
-        # Reset buffered open if origin changed or open snapshot became stale.
         if self._pending_open is not None:
             if (
                 self._pending_open.zone != current_zone
@@ -1083,7 +1114,6 @@ class TownRecorder:
         left_now = "mouse_left" in actions
         fresh_left_click = left_now and ("mouse_left" not in prev_actions)
 
-        # Buffer real waypoint_open frame (no OCR, no positive disk write until selection verifies).
         if self._pending_open is None:
             if not left_now:
                 self._pending_open = _WaypointOpenSnapshot(
@@ -1097,8 +1127,12 @@ class TownRecorder:
                 )
             return {"zone": current_zone, "target": None, "quest_target": quest_target}
 
-        # Trigger isolated OCR ONLY on a fresh left click over the map canvas after waypoint_open.
-        if fresh_left_click and t > self._pending_open.t:
+        if (
+            fresh_left_click
+            and t > self._pending_open.t
+            and not self._pending_open.committed
+            and self._pending_transition is None
+        ):
             point = _cursor_to_map_point(cursor)
             if point is not None and cursor is not None and self._pending_ocr is None:
                 snap = self._pending_open

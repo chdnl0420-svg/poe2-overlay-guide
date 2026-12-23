@@ -2,6 +2,7 @@
 from collections import deque
 import ctypes
 from ctypes import wintypes
+import inspect
 import itertools
 import json
 import math
@@ -47,6 +48,9 @@ _MAP_HEADERS = frozenset({"world", "map"})
 _SIDECAR_HEADER_WHITELIST = frozenset({
     "inventory", "stash", "vendor", "waypoint", "quest",
 }) | _PASSIVE_HEADERS | _SKILL_HEADERS | _MAP_HEADERS
+_SIDECAR_UI_ACTIVITY_KINDS = frozenset({"waypoint", "passive", "skill", "quest", "map"})
+_IDLE_TIMEOUT_SEC = 60.0
+_IDLE_TIME_EPS = 1e-9
 
 
 class _End(Exception):
@@ -65,6 +69,7 @@ _MESSAGES = {
     "frame_timeout": "게임 화면 수신이 지연됩니다. 게임 창을 복원하고 다시 시작하세요.",
     "unsafe_screen": "채팅과 메뉴를 닫고 생명력이 보이는 플레이 화면에서 다시 시작하세요.",
     "menu_or_edit": "메뉴와 채팅을 닫으면 자동 재개됩니다.",
+    "idle": "60초 동안 이동이나 입력이 없어 일시 정지했습니다. 조작하면 바로 재개됩니다.",
     "stop_flag": "중지 요청으로 녹화를 종료했습니다.",
     "stopped": "녹화를 종료했습니다.",
     "save": "녹화 폴더의 쓰기 권한과 남은 공간을 확인하세요.",
@@ -610,6 +615,21 @@ class _FutureUI:
         return row["frame"], jpg_bytes, dict(row)
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _last_input_tick():
+    try:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return int(info.dwTime)
+    except Exception:
+        pass
+    return None
+
+
 def _down(code):
     state = ctypes.windll.user32.GetAsyncKeyState
     state.restype = ctypes.c_short
@@ -682,24 +702,53 @@ def _open_activity_recorder(root):
         return None
 
 
-def _observe_activity(activity, frame, t, kind, actions, cursor, utc_ms):
-    if activity is None or kind not in _ACTIVITY_KINDS:
+def _supports_active_tick(activity):
+    observe_fn = getattr(activity, "observe", None)
+    if not callable(observe_fn):
         return False
+    try:
+        sig = inspect.signature(observe_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    param = sig.parameters.get("active_tick")
+    if param is None:
+        return False
+    return param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _observe_activity(activity, frame, t, kind, actions, cursor, utc_ms, *, active_tick=False):
+    if activity is None or kind not in _ACTIVITY_KINDS:
+        return 0
     if (not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3)
             or frame.dtype != np.uint8):
-        return False
+        return 0
     if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
-        return False
+        return 0
     clean_actions = sorted(
         a for a in (actions or ())
         if isinstance(a, str) and _ALLOWED_ACTION_RE.fullmatch(a)
     )
     clean_cursor = _clean_cursor(cursor)
+    kwargs = {"utc_ms": int(utc_ms)}
+    if active_tick and _supports_active_tick(activity):
+        kwargs["active_tick"] = True
+    before_count = getattr(activity, "count", None)
+    has_int_count = type(before_count) is int
     try:
-        activity.observe(frame, float(t), kind, clean_actions, clean_cursor, utc_ms=int(utc_ms))
-        return True
+        result = activity.observe(frame, float(t), kind, clean_actions, clean_cursor, **kwargs)
     except Exception:
-        return False
+        return 0
+    if has_int_count:
+        after_count = getattr(activity, "count", None)
+        if type(after_count) is int:
+            return max(0, after_count - before_count)
+    return 1 if isinstance(result, dict) else 0
 
 
 def _reset_activity(activity):
@@ -843,7 +892,7 @@ def _classify_sidecar_blocked_screen(bot, frame, exc, zone_ctx, capture_t, had_v
             or frame.dtype != np.uint8):
         return None
     risk = getattr(exc, "risk_code", "") or ""
-    if risk in ("chat", "pause_menu", "panel_hud", "panel_cursor", "checkpoint_button"):
+    if risk in ("chat", "pause_menu", "panel_hud", "panel_cursor", "panel_unverified", "checkpoint_button"):
         return None
     if _chat(frame) or _pause_menu(frame):
         return None
@@ -886,62 +935,116 @@ def _classify_sidecar_blocked_screen(bot, frame, exc, zone_ctx, capture_t, had_v
 
 
 class _MainIdleFilter:
-    def __init__(self, *, keep_after=6, pre_context=2, cursor_eps=0.004):
-        self._keep_after = max(1, int(keep_after))
-        self._pre_context = max(1, int(pre_context))
-        self._cursor_eps = float(cursor_eps)
-        self._anchor = None
+    def __init__(self, *, timeout=_IDLE_TIMEOUT_SEC):
+        self._timeout = float(timeout)
+        self._last_active_t = None
+        self._paused = False
+        self._world_anchor = None
         self._last_cursor = None
-        self._idle_run = 0
-        self._suppressed = False
-        self._pending = deque(maxlen=self._pre_context)
+        self._cursor_initialized = False
+        self._last_hw_tick = None
+        self._last_actions = frozenset()
+
+    @property
+    def paused(self):
+        return self._paused
 
     def reset(self):
-        self._anchor = None
+        self._last_active_t = None
+        self._paused = False
+        self._world_anchor = None
         self._last_cursor = None
-        self._idle_run = 0
-        self._suppressed = False
-        self._pending.clear()
+        self._cursor_initialized = False
+        self._last_hw_tick = None
+        self._last_actions = frozenset()
 
-    def _thumb(self, frame):
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        return cv2.resize(gray, (96, 58), interpolation=cv2.INTER_AREA)
-
-    def _cursor_changed(self, cursor):
-        prev = self._last_cursor
-        if prev is None and cursor is None:
+    def poll_hardware_input(self):
+        tick = _last_input_tick()
+        if tick is None:
             return False
-        if prev is None or cursor is None:
-            return True
-        return (abs(float(cursor[0]) - float(prev[0])) >= self._cursor_eps
-                or abs(float(cursor[1]) - float(prev[1])) >= self._cursor_eps)
+        if self._last_hw_tick is None:
+            self._last_hw_tick = tick
+            return False
+        changed = tick != self._last_hw_tick
+        self._last_hw_tick = tick
+        return changed
 
-    def _visual_changed(self, thumb):
-        if self._anchor is None:
-            return True
-        diff = cv2.absdiff(thumb, self._anchor)
-        return float(diff.mean()) > 1.5 or float((diff > 12).mean()) > 0.005
+    def _world_vector(self, frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        upper = cv2.resize(gray[96:245, 192:768], (58, 15), interpolation=cv2.INTER_AREA)
+        lower = cv2.resize(gray[245:450, 435:768], (34, 20), interpolation=cv2.INTER_AREA)
+        return np.concatenate((upper.ravel(), lower.ravel()))
 
-    def decide(self, frame, jpg_bytes, t, actions, edges, cursor):
-        thumb = self._thumb(frame)
-        active = bool(actions) or bool(edges) or self._cursor_changed(cursor) or self._visual_changed(thumb)
+    def _cursor_moved(self, cursor):
+        cur = (float(cursor[0]), float(cursor[1])) if cursor is not None else None
+        if not self._cursor_initialized:
+            self._last_cursor = cur
+            self._cursor_initialized = True
+            return False
+        prev = self._last_cursor
+        self._last_cursor = cur
+        if cur is None:
+            return False
+        if prev is None:
+            return True
+        return cur[0] != prev[0] or cur[1] != prev[1]
+
+    def _world_moved(self, vec):
+        if self._world_anchor is None:
+            self._world_anchor = vec
+            return False
+        diff = cv2.absdiff(vec, self._world_anchor)
+        return float(diff.mean()) > 2.0 or float((diff > 14).mean()) > 0.035
+
+    def update(
+        self,
+        t,
+        *,
+        frame=None,
+        cursor=None,
+        actions=(),
+        edges=(),
+        extra_input=False,
+        hw_active=False,
+        check_world=False,
+        force_active=False,
+    ):
+        now_t = float(t)
+        cur_actions = frozenset(actions or ())
+        action_edge = cur_actions != self._last_actions
+        self._last_actions = cur_actions
+        cursor_moved = self._cursor_moved(cursor)
+        world_vec = self._world_vector(frame) if (check_world and frame is not None) else None
+        world_moved = self._world_moved(world_vec) if world_vec is not None else False
+        active = bool(
+            force_active
+            or cur_actions
+            or action_edge
+            or edges
+            or extra_input
+            or hw_active
+            or cursor_moved
+            or world_moved
+        )
+        if self._last_active_t is None:
+            self._last_active_t = now_t
+            self._paused = False
+            if world_vec is not None:
+                self._world_anchor = world_vec
+            return True, False, False
         if active:
-            resumed = self._suppressed
-            pre = list(self._pending) if resumed else []
-            self._pending.clear()
-            self._anchor = thumb
-            self._last_cursor = list(cursor) if cursor is not None else None
-            self._idle_run = 0
-            self._suppressed = False
-            return True, resumed, pre
-        self._idle_run += 1
-        if self._idle_run <= self._keep_after:
-            self._anchor = thumb
-            self._last_cursor = list(cursor) if cursor is not None else None
-            return True, False, []
-        self._suppressed = True
-        self._pending.append((frame, jpg_bytes, t, list(cursor) if cursor is not None else None))
-        return False, False, []
+            resumed = self._paused
+            self._paused = False
+            self._last_active_t = now_t
+            if world_vec is not None:
+                self._world_anchor = world_vec
+            return True, False, resumed
+        elapsed = max(0.0, now_t - self._last_active_t)
+        if elapsed + _IDLE_TIME_EPS >= self._timeout:
+            newly_paused = not self._paused
+            self._paused = True
+            return False, newly_paused, False
+        return True, False, False
 
 
 def _foreground_game():
@@ -965,7 +1068,19 @@ class DemoRecorder:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
-        self._state = dict(running=False, session=None, frames=0, ui_frames=0, observation_frames=0, events=0, reason="")
+        self._state = dict(
+            running=False,
+            session=None,
+            frames=0,
+            ui_frames=0,
+            observation_frames=0,
+            activity_frames=0,
+            activity_ui_frames=0,
+            events=0,
+            recorded_seconds=0.0,
+            active_seconds=0.0,
+            reason="",
+        )
 
     def status(self):
         with self._lock:
@@ -980,6 +1095,8 @@ class DemoRecorder:
                 "menu_or_edit": "메뉴와 채팅을 닫으세요.",
                 "frame_timeout": "화면 수신 지연. 게임 창을 복원하세요.",
                 "unsafe_screen": "채팅과 메뉴를 닫고 로딩 완료를 기다리세요.",
+                "rearming": "게임 화면 전환 확인 중",
+                "idle": "60초 동안 이동이나 입력이 없어 일시 정지했습니다. 조작하면 바로 재개됩니다.",
             }.get(reason, "게임 화면 확인 중")
             message = "녹화 대기 " + hint
         elif running and stage == "waiting":
@@ -998,6 +1115,10 @@ class DemoRecorder:
             data["ui_frames"] = self._state.get("ui_frames", 0)
             data["risk_code"] = risk_code
             data["observation_frames"] = self._state.get("observation_frames", 0)
+            data["activity_frames"] = self._state.get("activity_frames", 0)
+            data["activity_ui_frames"] = self._state.get("activity_ui_frames", 0)
+            data["recorded_seconds"] = self._state.get("recorded_seconds", 0.0)
+            data["active_seconds"] = self._state.get("active_seconds", 0.0)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf8")
             tmp.replace(path)
@@ -1017,8 +1138,19 @@ class DemoRecorder:
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
-            self._state.update(session=None, last_frame_t=None, frames=0, ui_frames=0, observation_frames=0, events=0, recorded_seconds=0.0,
-                               recording_folders=())
+            self._state.update(
+                session=None,
+                last_frame_t=None,
+                frames=0,
+                ui_frames=0,
+                observation_frames=0,
+                activity_frames=0,
+                activity_ui_frames=0,
+                events=0,
+                recorded_seconds=0.0,
+                active_seconds=0.0,
+                recording_folders=(),
+            )
             stage = "imports"
             try:
                 from . import controller
@@ -1218,11 +1350,58 @@ class DemoRecorder:
         stable = 0
         index = self._state["frames"]
         elapsed = self._state.get("recorded_seconds", 0.0)
+        active_elapsed = float(self._state.get("active_seconds", 0.0))
         recording_folders = self._state.get("recording_folders", ())
         segment = len(recording_folders)
         clock = RecordingClock()
+        active_clock = RecordingClock()
+        active_segment = 0
+        sidecar_ui_active = False
         paused = ""
         due = time.monotonic()
+        last_raw_capture_t = None
+        last_wall_mono = None
+        last_frame_mono_t = None
+
+        def mark_active(now_t):
+            active_clock.append(active_segment, float(now_t))
+            return active_elapsed + active_clock.seconds
+
+        def break_active():
+            nonlocal active_segment
+            if active_clock.previous is not None:
+                active_segment += 1
+
+        def next_frame_t(shot):
+            nonlocal last_raw_capture_t, last_wall_mono, last_frame_mono_t
+            raw_t = _capture_monotonic(shot)
+            now_mono = float(time.monotonic())
+            if (last_raw_capture_t is not None and raw_t == last_raw_capture_t
+                    and last_wall_mono is not None and now_mono > last_wall_mono):
+                frame_t = last_frame_mono_t + (now_mono - last_wall_mono)
+            else:
+                frame_t = raw_t
+            last_raw_capture_t = raw_t
+            last_wall_mono = now_mono
+            last_frame_mono_t = frame_t
+            return frame_t
+
+        def enter_idle_pause():
+            nonlocal folder, segment, ui, paused, stable, sidecar_ui_active
+            if folder is not None:
+                segment += 1
+                folder = None
+            previous.clear()
+            ui = _FutureUI(self.root)
+            evidence.reset_continuity()
+            _reset_activity(activity)
+            sidecar_ui_active = False
+            break_active()
+            paused = ""
+            stable = 0
+            with self._lock:
+                self._publish("paused", "idle", running=True)
+
         try:
             while True:
                 verified_frame = None
@@ -1250,7 +1429,7 @@ class DemoRecorder:
                     frame, cursor = _crop(shot, image, rect, native=True)
                     verified_frame = frame
                     verified_cursor = cursor
-                    verified_t = _capture_monotonic(shot)
+                    verified_t = next_frame_t(shot)
                     verified_utc_ms = _capture_utc_ms(shot)
                     self._stage = "screen"
                     panels = _human_screen(bot, frame)
@@ -1259,67 +1438,196 @@ class DemoRecorder:
                     if self._ctrl_seen and not inventory:
                         raise _End("menu_or_edit")
                     if panels:
+                        sidecar_ui_active = False
                         if panels == ["observation"]:
+                            field_check()
+                            hw_active = idle_filter.poll_hardware_input()
+                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
+                                verified_t,
+                                frame=verified_frame,
+                                cursor=verified_cursor,
+                                hw_active=hw_active,
+                                check_world=True,
+                            )
+                            if not keep_active:
+                                if newly_idle_paused:
+                                    enter_idle_pause()
+                                self._ctrl_seen = False
+                                due = time.monotonic() + 1/14
+                                continue
                             observations.save(frame, {}, "observation", field_check)
                             ui = _FutureUI(self.root)
                             counter, added = "observation_frames", 1
-                            _observe_activity(activity, verified_frame, verified_t,
-                                              "observation", (), verified_cursor, verified_utc_ms)
+                            activity_saved = _observe_activity(
+                                activity,
+                                verified_frame,
+                                verified_t,
+                                "observation",
+                                (),
+                                verified_cursor,
+                                verified_utc_ms,
+                                active_tick=hw_active,
+                            )
                             had_verified_screen = True
                         else:
                             if not cursor:
                                 raise _End("unsafe_screen", "커서 위치 확인 실패", "panel_cursor")
+                            panel_kind = _sidecar_kind_for_human_panels(verified_frame, panels)
+                            if panel_kind is None:
+                                raise _End("unsafe_screen", "미확인 UI 패널", "panel_unverified")
                             buttons = sorted(name for code, name in keys.items()
                                              if code in _MOUSE_ACTION_CODES and _down(code))
+                            ctrl_held = bool(inventory and _down(17))
+                            panel_check = check if inventory else field_check
+                            panel_check()
+                            hw_active = idle_filter.poll_hardware_input()
+                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
+                                verified_t,
+                                frame=verified_frame,
+                                cursor=verified_cursor,
+                                actions=buttons,
+                                extra_input=ctrl_held,
+                                hw_active=hw_active,
+                                check_world=False,
+                            )
+                            if not keep_active:
+                                if newly_idle_paused:
+                                    enter_idle_pause()
+                                self._ctrl_seen = False
+                                due = time.monotonic() + 1/14
+                                continue
                             counter = "ui_frames"
-                            panel_t = time.monotonic()
-                            added = ui.sample(bot, frame, panel_t, cursor, buttons,
-                                              bool(inventory and _down(17)), panels, check if inventory else field_check)
+                            panel_t = verified_t
+                            added = ui.sample(
+                                bot,
+                                frame,
+                                panel_t,
+                                cursor,
+                                buttons,
+                                ctrl_held,
+                                panels,
+                                panel_check,
+                            )
                             evidence.observe_panel(frame, panel_t, panels, action_meta=ui.last_saved_action)
-                            panel_kind = _sidecar_kind_for_human_panels(verified_frame, panels)
-                            if panel_kind is not None:
-                                panel_mouse = [b for b in buttons if b in _MOUSE_ACTION_NAMES]
-                                _observe_activity(activity, verified_frame, verified_t,
-                                                  panel_kind, panel_mouse, verified_cursor, verified_utc_ms)
-                                had_verified_screen = True
-                            else:
-                                _reset_activity(activity)
-                        idle_filter.reset()
+                            panel_mouse = [b for b in buttons if b in _MOUSE_ACTION_NAMES]
+                            activity_saved = _observe_activity(
+                                activity,
+                                verified_frame,
+                                verified_t,
+                                panel_kind,
+                                panel_mouse,
+                                verified_cursor,
+                                verified_utc_ms,
+                                active_tick=hw_active,
+                            )
+                            had_verified_screen = True
                         if folder is not None:
                             segment += 1
                             folder = None
                         previous.clear()
                         paused, stable = "panel", 0
+                        active_sec = mark_active(verified_t) if (added > 0 or activity_saved > 0) else None
                         with self._lock:
                             self._state[counter] = self._state.get(counter, 0) + added
-                            if (counter == "observation_frames" or self._state["stage"] != "recording"
+                            if activity_saved > 0:
+                                self._state["activity_frames"] = self._state.get("activity_frames", 0) + activity_saved
+                            if active_sec is not None:
+                                self._state["active_seconds"] = active_sec
+                            if (resumed_from_idle or counter == "observation_frames"
+                                    or self._state["stage"] != "recording"
+                                    or self._state.get("reason")
                                     or ui.count % 14 == 0):
                                 self._publish("recording", running=True)
                         self._ctrl_seen = False
                         due = time.monotonic() + 1/14
                         continue
                     actions = {name for code, name in keys.items() if code != 27 and _down(code)}
+                    idle_checked = False
+                    hw_active = False
+                    keep_active = True
+                    newly_idle_paused = False
+                    resumed_from_idle = False
                     if paused:
                         field_check()
-                        stable = _rearm_count(stable, actions)
-                        if stable < 3:
-                            if paused != "idle":
-                                paused = "idle"
-                                with self._lock:
-                                    self._publish("paused", paused, running=True)
-                            due = time.monotonic() + 1/14
-                            continue
-                        ui.reset_input()
-                        paused = ""
-                    t = time.monotonic()
+                        if paused in ("panel", "panel_rearming"):
+                            hw_active = idle_filter.poll_hardware_input()
+                            keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
+                                verified_t,
+                                frame=verified_frame,
+                                cursor=verified_cursor,
+                                actions=actions,
+                                hw_active=hw_active,
+                                check_world=True,
+                            )
+                            idle_checked = True
+                            if not keep_active:
+                                if newly_idle_paused:
+                                    enter_idle_pause()
+                                due = time.monotonic() + 1/14
+                                continue
+                            stable = _rearm_count(stable, actions)
+                            if stable < 3:
+                                if paused != "panel_rearming":
+                                    paused = "panel_rearming"
+                                    sidecar_ui_active = False
+                                    break_active()
+                                    with self._lock:
+                                        self._publish("paused", "rearming", running=True)
+                                due = time.monotonic() + 1/14
+                                continue
+                            ui.reset_input()
+                            paused = ""
+                        else:
+                            stable = _rearm_count(stable, actions)
+                            if stable < 3:
+                                if paused != "rearming":
+                                    paused = "rearming"
+                                    sidecar_ui_active = False
+                                    break_active()
+                                    with self._lock:
+                                        self._publish("paused", paused, running=True)
+                                due = time.monotonic() + 1/14
+                                continue
+                            ui.reset_input()
+                            paused = ""
+                    t = verified_t
                     edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
                                   cursor=cursor) for name in sorted(previous ^ actions)]
                     field_check()
+                    if not idle_checked:
+                        hw_active = idle_filter.poll_hardware_input()
+                        keep_active, newly_idle_paused, resumed_from_idle = idle_filter.update(
+                            t,
+                            frame=verified_frame,
+                            cursor=verified_cursor,
+                            actions=actions,
+                            edges=edges,
+                            hw_active=hw_active,
+                            check_world=True,
+                        )
+                    if not keep_active:
+                        if newly_idle_paused:
+                            enter_idle_pause()
+                        previous = actions
+                        due = max(due + 1/14, time.monotonic())
+                        continue
+                    sidecar_ui_active = False
                     zone_kind = zone_ctx.gameplay_kind(verified_t)
                     zone_ctx.clear_transition()
                     activity_actions = sorted(a for a in actions if a in allowed_actions)
-                    _observe_activity(activity, verified_frame, verified_t,
-                                      zone_kind, activity_actions, verified_cursor, verified_utc_ms)
+                    activity_saved = _observe_activity(
+                        activity,
+                        verified_frame,
+                        verified_t,
+                        zone_kind,
+                        activity_actions,
+                        verified_cursor,
+                        verified_utc_ms,
+                        active_tick=hw_active,
+                    )
+                    if activity_saved > 0:
+                        with self._lock:
+                            self._state["activity_frames"] = self._state.get("activity_frames", 0) + activity_saved
                     had_verified_screen = True
                     if bot is not None:
                         added = ui.sample(bot, frame, t, cursor,
@@ -1328,14 +1636,18 @@ class DemoRecorder:
                         if ui.last_loot_box is not None:
                             evidence.observe_loot(frame, t, ui.last_loot_box, action_meta=ui.last_saved_action)
                         if added or ui.loot_held or t < ui.after:
-                            idle_filter.reset()
                             if folder is not None:
                                 segment += 1
                                 folder = None
                             previous.clear()
+                            active_sec = mark_active(t) if (added > 0 or activity_saved > 0) else None
                             with self._lock:
                                 self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
-                                if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                                if active_sec is not None:
+                                    self._state["active_seconds"] = active_sec
+                                if (resumed_from_idle or self._state["stage"] != "recording"
+                                        or self._state.get("reason")
+                                        or ui.count % 14 == 0):
                                     self._publish("recording", running=True)
                             due = time.monotonic() + 1/14
                             continue
@@ -1349,6 +1661,9 @@ class DemoRecorder:
                 except _End as exc:
                     cause = str(exc)
                     sidecar_observed = False
+                    sidecar_idle_paused = False
+                    sidecar_kind = None
+                    sidecar_saved = 0
                     if cause == "unsafe_screen" and verified_frame is not None and not self._ctrl_seen:
                         try:
                             field_check()
@@ -1358,6 +1673,14 @@ class DemoRecorder:
                             if sidecar_kind is not None:
                                 if sidecar_kind == "transition":
                                     sidecar_actions = []
+                                    sidecar_hw_active = False
+                                    keep_sidecar, newly_idle_paused, _ = idle_filter.update(
+                                        verified_t,
+                                        frame=verified_frame,
+                                        cursor=verified_cursor,
+                                        check_world=False,
+                                        force_active=True,
+                                    )
                                 else:
                                     sidecar_actions = sorted(
                                         name for code, name in keys.items()
@@ -1366,19 +1689,79 @@ class DemoRecorder:
                                         and _down(code)
                                     )
                                     field_check()
-                                _observe_activity(activity, verified_frame, verified_t,
-                                                  sidecar_kind, sidecar_actions,
-                                                  verified_cursor, verified_utc_ms)
-                                sidecar_observed = True
-                                if sidecar_kind != "transition":
-                                    had_verified_screen = True
+                                    sidecar_hw_active = idle_filter.poll_hardware_input()
+                                    keep_sidecar, newly_idle_paused, _ = idle_filter.update(
+                                        verified_t,
+                                        frame=verified_frame,
+                                        cursor=verified_cursor,
+                                        actions=sidecar_actions,
+                                        hw_active=sidecar_hw_active,
+                                        check_world=False,
+                                    )
+                                if keep_sidecar:
+                                    sidecar_saved = _observe_activity(
+                                        activity,
+                                        verified_frame,
+                                        verified_t,
+                                        sidecar_kind,
+                                        sidecar_actions,
+                                        verified_cursor,
+                                        verified_utc_ms,
+                                        active_tick=sidecar_hw_active,
+                                    )
+                                    sidecar_observed = True
+                                    if sidecar_kind != "transition":
+                                        had_verified_screen = True
+                                else:
+                                    sidecar_idle_paused = True
+                                    if newly_idle_paused:
+                                        enter_idle_pause()
                         except _End:
                             sidecar_observed = False
+                            sidecar_idle_paused = False
+                            sidecar_kind = None
+                            sidecar_saved = 0
                     self._ctrl_seen = False
+                    if sidecar_idle_paused:
+                        sidecar_ui_active = False
+                        lost.clear()
+                        after = time.monotonic()
+                        self._stop.wait(.1)
+                        due = time.monotonic()
+                        continue
                     ui = _FutureUI(self.root)
                     evidence.reset_continuity()
-                    idle_filter.reset()
+                    if (sidecar_observed
+                            and sidecar_kind in _SIDECAR_UI_ACTIVITY_KINDS
+                            and (sidecar_saved > 0 or sidecar_ui_active)):
+                        if sidecar_saved > 0:
+                            sidecar_ui_active = True
+                        if folder is not None:
+                            segment += 1
+                            folder = None
+                        previous.clear()
+                        paused, stable = "panel", 0
+                        active_sec = mark_active(verified_t) if sidecar_saved > 0 else None
+                        with self._lock:
+                            if sidecar_saved > 0:
+                                self._state["activity_frames"] = self._state.get("activity_frames", 0) + sidecar_saved
+                                self._state["activity_ui_frames"] = self._state.get("activity_ui_frames", 0) + sidecar_saved
+                                self._state["active_seconds"] = active_sec
+                            if (sidecar_saved > 0 or self._state["stage"] != "recording"
+                                    or self._state.get("reason")):
+                                self._publish("recording", running=True)
+                        lost.clear()
+                        after = time.monotonic()
+                        self._stop.wait(.1)
+                        due = time.monotonic()
+                        continue
+                    sidecar_ui_active = False
+                    break_active()
+                    if sidecar_saved > 0:
+                        with self._lock:
+                            self._state["activity_frames"] = self._state.get("activity_frames", 0) + sidecar_saved
                     if not sidecar_observed:
+                        idle_filter.reset()
                         _reset_activity(activity)
                         zone_ctx.clear_transition()
                         had_verified_screen = False
@@ -1402,37 +1785,12 @@ class DemoRecorder:
                     due = time.monotonic()
                     continue
 
-                keep_main, resumed_idle, pre_frames = idle_filter.decide(
-                    frame, jpg_bytes, t, actions, edges, cursor
-                )
-                if not keep_main:
-                    previous = actions
-                    due = max(due + 1/14, time.monotonic())
-                    paused = ""
-                    continue
-
                 self._stage = "save"
-                if resumed_idle and folder is not None:
-                    segment += 1
-                    for edge in edges:
-                        edge["segment"] = segment
                 if folder is None:
                     evasion = EvasionDemo(getattr(keys, "slots", {}))
                     folder = self.root / "sessions" / uuid.uuid4().hex
                     (folder / "frames").mkdir(parents=True)
                     recording_folders += (folder.name,)
-                for pre_frame, pre_jpg, pre_t, pre_cursor in pre_frames:
-                    if not 0.0 <= t - pre_t <= 1.0:
-                        continue
-                    pre_path = f"frames/frame_{index:08d}.jpg"
-                    (folder / pre_path).write_bytes(pre_jpg)
-                    pre_row = dict(segment=segment, frame=pre_path, t=pre_t,
-                                   actions=[], cursor=pre_cursor)
-                    evasion.observe(pre_frame, pre_t, set(), set())
-                    with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
-                        stream.write(json.dumps(pre_row)+"\n")
-                    clock.append(segment, pre_t)
-                    index += 1
                 path = f"frames/frame_{index:08d}.jpg"
                 (folder / path).write_bytes(jpg_bytes)
                 row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
@@ -1445,14 +1803,18 @@ class DemoRecorder:
                 with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
                     stream.write(json.dumps(row)+"\n")
                 clock.append(segment, t)
+                active_sec = mark_active(t)
                 previous = actions
                 index += 1
                 with self._lock:
                     self._state.update(session=folder.name, reason="", frames=index,
-                                       recorded_seconds=elapsed + clock.seconds, last_frame_t=t,
+                                       recorded_seconds=elapsed + clock.seconds,
+                                       active_seconds=active_sec,
+                                       last_frame_t=t,
                                        recording_folders=recording_folders,
                                        events=self._state["events"] + len(edges))
-                    if paused or self._state["stage"] != "recording" or index % 14 == 0:
+                    if (resumed_from_idle or paused or self._state["stage"] != "recording"
+                            or self._state.get("reason") or index % 14 == 0):
                         self._publish("recording", running=True)
                 due = max(due + 1/14, time.monotonic())
                 paused = ""
