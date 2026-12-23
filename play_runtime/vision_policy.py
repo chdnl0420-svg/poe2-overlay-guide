@@ -1005,46 +1005,111 @@ def _select_tuning_sessions(training, prior=None, excluded=()):
     valid_indices = [i for i, s in enumerate(stats) if s["frames"] > 0]
     if len(valid_indices) < 2:
         return training, []
+    if sum(stats[i]["active"] > 0 for i in valid_indices) < 2:
+        return training, []
+    totals = {
+        k: sum(stats[i][k] for i in valid_indices)
+        for k in ("frames", "active", "attack", "dodge", "mouse")
+    }
     seen = {name.casefold() for name in (prior or {}).get("train_sessions", ())}
-    target = min(len(valid_indices) - 1, max(1, len(training) // 5))
+    two_comparable = (
+        len(valid_indices) == 2
+        and min(stats[i]["frames"] for i in valid_indices) * 2
+        >= max(stats[i]["frames"] for i in valid_indices)
+    )
+    max_tune_frames = totals["frames"] // 2 if two_comparable else totals["frames"] // 3
+    max_tune_active = totals["active"] // 2
+    if max_tune_frames < 1 or max_tune_active < 1:
+        return training, []
+    tiny_two_resumed = two_comparable and bool(seen) and totals["frames"] <= 32
+    max_tune_sig = {}
+    for k in ("attack", "dodge", "mouse"):
+        if totals[k] == 0:
+            max_tune_sig[k] = 0
+        elif tiny_two_resumed:
+            max_tune_sig[k] = totals[k]
+        elif totals[k] == 5:
+            max_tune_sig[k] = 3
+        else:
+            max_tune_sig[k] = totals[k] // 2
+    target_frames = min(float(max_tune_frames), max(totals["frames"] * 0.20, 12.0))
+    sig_limit = target_frames / totals["frames"] + 0.05
     chosen = set()
     covered = set()
-    for _ in range(target):
-        remaining = [i for i in valid_indices if i not in chosen]
-        if len(remaining) < 2:
+    cur = dict(frames=0, active=0, attack=0, dodge=0, mouse=0)
+
+    def feasible(i):
+        s = stats[i]
+        if s["active"] <= 0:
+            return False
+        if len(valid_indices) - len(chosen) - 1 < 1:
+            return False
+        if cur["frames"] + s["frames"] > max_tune_frames:
+            return False
+        if cur["active"] + s["active"] > max_tune_active:
+            return False
+        for k in ("attack", "dodge", "mouse"):
+            if totals[k] > 0 and cur[k] + s[k] > max_tune_sig[k]:
+                return False
+        return True
+
+    while True:
+        remaining = [i for i in valid_indices if i not in chosen and feasible(i)]
+        if not remaining:
             break
-        remaining_active = sum(stats[i]["active"] > 0 for i in remaining)
-        candidates = [
-            i for i in remaining
-            if remaining_active < 2 or remaining_active - int(stats[i]["active"] > 0) >= 1
-        ]
-        if not candidates:
-            break
+        if chosen:
+            cur_err = abs(cur["frames"] - target_frames)
+            remaining = [
+                i for i in remaining
+                if any(stats[i][k] > 0 and k not in covered for k in ("attack", "dodge", "mouse"))
+                or abs(cur["frames"] + stats[i]["frames"] - target_frames) < cur_err
+            ]
+            if not remaining:
+                break
 
         def rank(i):
             s = stats[i]
             sigs = {k for k in ("attack", "dodge", "mouse") if s[k] > 0}
             new_sigs = len(sigs - covered)
             unseen = training[i].name.casefold() not in seen
+            nxt_f = cur["frames"] + s["frames"]
+            frame_over = max(0.0, nxt_f - target_frames) / totals["frames"]
+            sig_over = sum(
+                max(0.0, (cur[k] + s[k]) / totals[k] - sig_limit)
+                for k in ("active", "attack", "dodge", "mouse")
+                if totals[k] > 0
+            )
+            frame_dist = abs(nxt_f - target_frames) / totals["frames"]
+            added_rare = sum(
+                s[k] / totals[k]
+                for k in ("attack", "dodge", "mouse")
+                if totals[k] > 0 and k in covered
+            )
             return (
-                s["active"] > 0,
-                bool(new_sigs or sigs),
+                bool(new_sigs) if chosen else bool(sigs),
                 unseen,
+                frame_over == 0.0,
                 new_sigs,
-                len(sigs),
-                s["dodge"] > 0,
-                s["attack"] > 0,
-                s["mouse"] > 0,
-                s["dodge"] + s["attack"] + s["mouse"],
-                s["active"],
-                s["frames"],
-                i,
+                sig_over == 0.0,
+                -round(frame_over, 6),
+                -round(frame_dist, 6),
+                -round(sig_over, 6),
+                -round(added_rare, 6),
+                s["dodge"] > 0 and "dodge" not in covered,
+                s["attack"] > 0 and "attack" not in covered,
+                s["mouse"] > 0 and "mouse" not in covered,
                 training[i].name.casefold(),
+                i,
             )
 
-        pick = max(candidates, key=rank)
+        pick = max(remaining, key=rank)
         chosen.add(pick)
+        for k in cur:
+            cur[k] += stats[pick][k]
         covered.update(k for k in ("attack", "dodge", "mouse") if stats[pick][k] > 0)
+
+    if not chosen:
+        return training, []
     fit = [p for i, p in enumerate(training) if i not in chosen]
     tuning = [p for i, p in enumerate(training) if i in chosen]
     return fit, tuning
