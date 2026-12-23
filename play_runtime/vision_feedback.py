@@ -1,9 +1,11 @@
 """Passive feedback from guard-approved live frames. No worker access."""
 from collections import Counter, deque
-import json
 import hashlib
-import shutil
+import json
+import math
 import queue
+import re
+import shutil
 import threading
 import time
 import uuid
@@ -13,6 +15,8 @@ import numpy as np
 
 _CAP = 256 * 1024**2
 _RESERVE = 512 * 1024**2
+_OPPORTUNITIES = ("idle_attack", "idle_evade", "idle_move")
+_ACTION = re.compile(r"move|attack|dodge|move_(up|down|left|right)|mouse_(left|middle|right|x1|x2)|skill_[0-9]{1,2}")
 
 
 def right_slot():
@@ -39,6 +43,8 @@ def executed(action, params, bindings):
 class Feedback:
     legacy = False
     limit = 32
+    opportunity_budget = 16
+    opportunity_cooldown = 2.0
 
     def __init__(self, root, bot):
         self.base = root / "vision_feedback"
@@ -53,6 +59,9 @@ class Feedback:
         self.epoch = 0
         self.continuity = 0
         self.stats = Counter()
+        self._opp_lock = threading.Lock()
+        self._opp_used = 0
+        self._opp_last = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -77,11 +86,41 @@ class Feedback:
         # demo._crop allocates an independent resized frame on each capture.
         if self.enabled and not self.done.is_set():
             try:
-                self.events.put_nowait((self.epoch, self.continuity, frame, t, end, actions, cursor, boundary))
+                self.events.put_nowait((self.epoch, self.continuity, frame, t, end, actions, cursor, boundary, None))
                 self.stats["offered"] += 1
             except queue.Full:
                 self.stats["queue_full"] += 1
                 self.epoch += 1
+
+    def offer_opportunity(self, frame, t, kind):
+        if self.legacy or not self.enabled or self.done.is_set() or not self._allowed():
+            return False
+        if (type(kind) is not str or kind not in _OPPORTUNITIES
+                or type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                or not isinstance(frame, np.ndarray)
+                or frame.shape != (576, 960, 3) or frame.dtype != np.uint8):
+            self.stats["opportunity_rejected"] += 1
+            return False
+        with self._opp_lock:
+            if self._opp_used >= self.opportunity_budget:
+                self.stats["opportunity_budget"] += 1
+                return False
+            if self._opp_last is not None and not (t - self._opp_last >= self.opportunity_cooldown):
+                self.stats["opportunity_throttled"] += 1
+                return False
+            if self.events.qsize() >= max(1, self.events.maxsize - 2):
+                self.stats["opportunity_queue_full"] += 1
+                return False
+            try:
+                self.events.put_nowait((self.epoch, self.continuity, frame.copy(), t, None, (), None, False, kind))
+            except queue.Full:
+                self.stats["opportunity_queue_full"] += 1
+                return False
+            self._opp_used += 1
+            self._opp_last = t
+            self.stats["offered"] += 1
+            self.stats["opportunity_offered"] += 1
+            return True
 
     def close(self):
         self.done.set()
@@ -145,7 +184,7 @@ class Feedback:
                 pending.clear()
                 segment += 1
             try:
-                epoch, continuity, frame, t, end, actions, cursor, boundary = self.events.get(timeout=.025)
+                epoch, continuity, frame, t, end, actions, cursor, boundary, opportunity = self.events.get(timeout=.025)
             except queue.Empty:
                 if self.done.is_set() and self.events.empty():
                     return
@@ -153,11 +192,15 @@ class Feedback:
             if not enabled or epoch != self.epoch or not self._allowed():
                 pending.clear()
                 continue
-            if (epoch, continuity) != generation or not 0 < t - previous <= (1.45 if self.legacy else .6):
+            gap = t - previous
+            max_gap = 1.45 if self.legacy else .6
+            continuous = ((epoch, continuity) == generation and
+                          ((0 <= gap <= max_gap) if opportunity is not None else (0 < gap <= max_gap)))
+            if not continuous:
                 pending.clear()
                 segment += 1
             generation, previous = (epoch, continuity), t
-            if not pending and not actions:
+            if not pending and not actions and opportunity is None:
                 continue
             try:
                 if self.legacy:
@@ -165,8 +208,15 @@ class Feedback:
                 frame, actions, cursor = self.prepare(frame, actions, cursor)
                 if frame.shape != (576, 960, 3) or frame.dtype != np.uint8:
                     raise ValueError
-                if actions and (end is None or not 0 <= end - t <= .45):
-                    raise ValueError
+                if opportunity is not None:
+                    if (type(opportunity) is not str or opportunity not in _OPPORTUNITIES
+                            or actions or cursor is not None or end is not None):
+                        raise ValueError
+                elif actions:
+                    if (end is None or not 0 <= end - t <= .45
+                            or not isinstance(actions, (list, tuple))
+                            or not all(isinstance(k, str) and _ACTION.fullmatch(k) for k in actions)):
+                        raise ValueError
             except Exception as exc:
                 reason = str(exc) if str(exc) in ("unsafe_screen", "geometry", "bindings", "unverified") else type(exc).__name__
                 self.stats["prepare_" + reason] += 1
@@ -176,7 +226,7 @@ class Feedback:
             # Use capture time for the manifest and acknowledgement for delay.
             delay = .08 if self.legacy and boundary and not actions else .25
             while pending and t - pending[0][1] >= delay:
-                start, sent, pixels, keys, point, slot = pending.popleft()
+                start, sent, pixels, keys, point, slot, opp = pending.popleft()
                 if t - sent > 1:
                     continue
                 if not 0 < start - last <= .5 or length >= 12:
@@ -184,10 +234,14 @@ class Feedback:
                     length = 0
                 path = f"frames/frame_{index:08d}.jpg"
                 after = f"frames/after_{index:08d}.jpg"
-                row = dict(frame=path, after=after, segment=segment, t=start,
-                           actions=sorted(keys), cursor=point)
-                if "mouse_right" in keys:
-                    row["right_slot"] = slot
+                if opp is not None:
+                    row = dict(frame=path, after=after, segment=segment, t=start,
+                               actions=[], cursor=None, opportunity=opp)
+                else:
+                    row = dict(frame=path, after=after, segment=segment, t=start,
+                               actions=sorted(keys), cursor=point)
+                    if "mouse_right" in keys:
+                        row["right_slot"] = slot
                 line = (json.dumps(row, allow_nan=False) + "\n").encode()
                 pre, post = self._jpeg(pixels), self._jpeg(frame)
                 size = len(pre) + len(post) + len(line) + 24576
@@ -222,10 +276,17 @@ class Feedback:
                 last = start
                 self.count += 1
                 self.stats["pairs"] += 1
+                if opp is not None:
+                    self.stats["opportunity_pairs"] += 1
                 if self.count >= self.limit:
                     self._rotate()
             if self.legacy and actions:
                 pending.clear()
             if actions and self.enabled:
+                if pending:
+                    pending = deque((item for item in pending if item[6] is None), maxlen=8)
                 slot = right_slot() if "mouse_right" in actions else None
-                pending.append((t, end, frame, actions, cursor, slot))
+                pending.append((t, end, frame, actions, cursor, slot, None))
+            elif opportunity is not None and self.enabled:
+                if not any(item[6] is None for item in pending):
+                    pending.append((t, t, frame, (), None, None, opportunity))

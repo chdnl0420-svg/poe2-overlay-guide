@@ -151,22 +151,17 @@ def test_teacher_reaches_late_pickup_with_combat_context(tmp_path, monkeypatch):
         if category == "attack":
             run.last["enemy"] = "same_bar_lower"
         elif category == "left click":
-            run.last.update(event="probable_pickup", kind="currency", ground="Exalted Orb",
-                            clicked="Exalted Orb", received=None)
+            run.last.update(event="objective")
         return demo_teacher._weight(demo_teacher.score(run.last))
 
-    monkeypatch.setattr("trade_price.TradePriceClient", object)
     monkeypatch.setattr(demo_teacher, "api_key", lambda: "mock")
     monkeypatch.setattr(demo_teacher.Run, "judge", judge)
     monkeypatch.setattr(demo_teacher, "_crop", lambda root, s: str(s[1]).encode())
-    monkeypatch.setattr(demo_teacher, "_bonus", lambda client, item: 150)
     report = {}
     values = {label: w for label, _, w in real_weights(
         tmp_path, captured, report, lambda: None, str)}
-    assert values["mouse_right"] == pytest.approx(1.4)
-    assert values["mouse_left"] == pytest.approx(2.2)
-    assert report["teacher"]["probable_pickups"] == 1
-    assert not report["teacher"].get("pickups")
+    assert values["mouse_right"] == pytest.approx(1.1)
+    assert values["mouse_left"] == pytest.approx(1.5)
 
 
 def test_teacher_mass_resumes_once(tmp_path, monkeypatch):

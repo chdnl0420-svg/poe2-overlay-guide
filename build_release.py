@@ -57,6 +57,7 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "in_app_game_views",
     "poe2_full_tree",
     "currency_stash_scanner",
+    "play_runtime.vision_reward_guard",
 ]
 
 
@@ -94,7 +95,8 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
                  "panels.py", "poe2_quest_goal_matcher.py", "vision_policy.py", "vision_exam.py",
                  "vision_exam_v2.py", "vision_bridge.py", "vision_companions.py",
-                 "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py"):
+                 "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
+                 "vision_reward_guard.py"):
         target = ROOT / "play_runtime" / name
         if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):
             raise ValueError(f"Unsafe bundle path: {target}")

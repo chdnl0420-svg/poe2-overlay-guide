@@ -786,10 +786,10 @@ def _archive_prior_status(status_path, history_dir):
 
 
 class _HistoryWriter:
-    def __init__(self, history_dir, history_path, status_path, snapshot_fn):
+    def __init__(self, history_dir, history_path, write_status_fn, snapshot_fn):
         self._history_dir = history_dir
         self._history_path = history_path
-        self._status_path = status_path
+        self._write_status_fn = write_status_fn
         self._snapshot_fn = snapshot_fn
         self._cond = threading.Condition()
         self._queue = deque(maxlen=_HISTORY_MAX_QUEUE_ITEMS)
@@ -908,9 +908,10 @@ class _HistoryWriter:
                         self._thread = None
                         return
                     self._cond.wait(timeout=min(remaining_idle, 0.1))
+            snapshot_seq = 0
             if snapshot_history is None and not closing_now:
                 try:
-                    snapshot_history, status_candidate = self._snapshot_fn()
+                    snapshot_seq, snapshot_history, status_candidate = self._snapshot_fn()
                     if want_status:
                         snapshot_status = status_candidate
                 except Exception:
@@ -918,7 +919,7 @@ class _HistoryWriter:
                     snapshot_status = None
             if snapshot_status is not None:
                 try:
-                    _atomic_write_json(self._status_path, snapshot_status)
+                    self._write_status_fn(snapshot_seq, snapshot_status)
                 except OSError:
                     pass
             if snapshot_history is not None:
@@ -989,15 +990,26 @@ class _SessionDiag:
         self._started_mono = time.monotonic()
         self.finalized = False
         self._last_flush = 0.0
+        self._state_seq = 0
+        self._written_status_seq = -1
         self._lock = threading.Lock()
+        self._status_io_lock = threading.Lock()
         _archive_prior_status(self.path, self._history_dir)
         self._writer = _HistoryWriter(
             self._history_dir,
             self._history_path,
-            self.path,
+            self._write_status_if_newer,
             self._build_snapshots,
         )
         self.stage("preflight", "사전 점검")
+
+    def _write_status_if_newer(self, seq, payload):
+        with self._status_io_lock:
+            if seq <= self._written_status_seq:
+                return
+            if _atomic_write_json(self.path, payload):
+                self._written_status_seq = seq
+                self._last_flush = time.monotonic()
 
     def _elapsed_ms_locked(self):
         return max(0, int(round((time.monotonic() - self._started_mono) * 1000.0)))
@@ -1031,7 +1043,10 @@ class _SessionDiag:
             else:
                 entry.update(label=label, status="started", at=now, detail=detail)
             self.updated_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
+        self._write_status_if_newer(seq, status_payload)
         self._writer.submit("stage", urgent=True)
 
     def stage_ok(self, name, detail=""):
@@ -1044,13 +1059,17 @@ class _SessionDiag:
                 if detail:
                     entry["detail"] = detail
             self.updated_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
+        self._write_status_if_newer(seq, status_payload)
         self._writer.submit("stage_ok", urgent=True)
 
     def record_frame(self):
         with self._lock:
             self.inputs["frames"] += 1
             self.updated_at = _now_iso()
+            self._state_seq += 1
         self._writer.submit("frame", status_dirty=True)
 
     def _update_per_key_locked(self, key, value):
@@ -1119,6 +1138,7 @@ class _SessionDiag:
                     for key in keys_raw:
                         self._update_per_key_locked(key, conf)
             self.updated_at = _now_iso()
+            self._state_seq += 1
         self._writer.submit("prediction", status_dirty=True)
 
     def _record_action_event_locked(self, event_name, kind, at_ms, dur_ms):
@@ -1161,6 +1181,7 @@ class _SessionDiag:
                 for event_name in named_events:
                     self._record_action_event_locked(event_name, safe_kind, at_ms, dur_ms)
             self.updated_at = _now_iso()
+            self._state_seq += 1
         self._writer.submit("input", is_input=True, status_dirty=True)
 
     def record_drop(self, reason):
@@ -1171,6 +1192,7 @@ class _SessionDiag:
                 cleaned = "other"
             drops[cleaned] = drops.get(cleaned, 0) + 1
             self.updated_at = _now_iso()
+            self._state_seq += 1
         self._writer.submit("drop", status_dirty=True)
 
     def record_veto(self, code, reason, detail=""):
@@ -1182,6 +1204,7 @@ class _SessionDiag:
             if detail:
                 self.detail = detail
             self.updated_at = _now_iso()
+            self._state_seq += 1
         self._writer.submit("veto", status_dirty=True)
 
     def record_recovery(self, code, reason, *, category="guard", detail="", waiting=False):
@@ -1215,8 +1238,11 @@ class _SessionDiag:
                 entry["at"] = now
                 entry["detail"] = detail or code
             self.updated_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
             retries = self.retries
+        self._write_status_if_newer(seq, status_payload)
         self._writer.submit("recovery", urgent=True)
         return retries
 
@@ -1229,11 +1255,16 @@ class _SessionDiag:
                 entry["status"] = "started"
                 entry["at"] = now
             self.updated_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
+        self._write_status_if_newer(seq, status_payload)
         self._writer.submit("running", urgent=True)
 
     def fail(self, code, reason, *, category="guard", detail="", cancel_reason=""):
         history_payload = None
+        status_payload = None
+        seq = 0
         with self._lock:
             if self.finalized:
                 return
@@ -1261,12 +1292,17 @@ class _SessionDiag:
                     entry["detail"] = detail
             self.updated_at = now
             self.ended_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
             history_payload = self._build_history_payload_locked()
+        self._write_status_if_newer(seq, status_payload)
         self._writer.flush_and_close(history_payload)
 
     def finish(self, code, reason, *, detail="", cancel_reason=""):
         history_payload = None
+        status_payload = None
+        seq = 0
         with self._lock:
             if self.finalized:
                 return
@@ -1293,8 +1329,11 @@ class _SessionDiag:
                 entry["at"] = now
             self.updated_at = now
             self.ended_at = now
-            self._write_locked(force=True)
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked()
             history_payload = self._build_history_payload_locked()
+        self._write_status_if_newer(seq, status_payload)
         self._writer.flush_and_close(history_payload)
 
     def close(self):
@@ -1304,7 +1343,11 @@ class _SessionDiag:
 
     def _build_snapshots(self):
         with self._lock:
-            return self._build_history_payload_locked(), self._build_status_payload_locked()
+            return (
+                self._state_seq,
+                self._build_history_payload_locked(),
+                self._build_status_payload_locked(),
+            )
 
     def _build_prediction_stats_locked(self):
         pred_total = self._pred_empty + self._pred_non_empty
@@ -1423,11 +1466,6 @@ class _SessionDiag:
             "action_events_dropped": self._action_events_dropped,
             "action_timing": action_timing,
         }
-
-    def _write_locked(self, *, force):
-        payload = self._build_status_payload_locked()
-        if _atomic_write_json(self.path, payload):
-            self._last_flush = time.monotonic()
 
 
 def _bridge():
@@ -1613,6 +1651,89 @@ def _is_cooldown_result(result):
     skipped = str(result.get("skipped") or "").strip().lower()
     err = str(result.get("error") or "").strip().lower()
     return skipped == "cooldown" or err == "cooldown"
+
+
+def _is_valid_idle_prediction(prediction):
+    if not isinstance(prediction, dict):
+        return False
+    keys = prediction.get("keys")
+    if not isinstance(keys, list) or len(keys) != 0:
+        return False
+    conf = prediction.get("confidence")
+    if type(conf) not in (int, float) or not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
+        return False
+    cursor = prediction.get("cursor")
+    if not isinstance(cursor, (list, tuple)) or len(cursor) != 2:
+        return False
+    u, v = cursor
+    if type(u) not in (int, float) or type(v) not in (int, float):
+        return False
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return False
+    return 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0
+
+
+def _actions_in_cooldown(actions, now):
+    ready = getattr(actions, "_ready", None)
+    if not isinstance(ready, dict):
+        return False
+    for until in ready.values():
+        if type(until) in (int, float) and math.isfinite(until) and now < until:
+            return True
+    return False
+
+
+def _feedback_opportunity_ready(feedback):
+    if feedback is None:
+        return False
+    if not callable(getattr(feedback, "offer_opportunity", None)):
+        return False
+    if getattr(feedback, "enabled", True) is False:
+        return False
+    if getattr(feedback, "legacy", False) is True:
+        return False
+    done = getattr(feedback, "done", None)
+    if done is not None and callable(getattr(done, "is_set", None)) and done.is_set() is True:
+        return False
+    used = getattr(feedback, "_opp_used", None)
+    budget = getattr(feedback, "opportunity_budget", None)
+    if type(used) is int and type(budget) is int and used >= budget:
+        return False
+    return True
+
+
+def _tracker_float(tracker, attr, default, *, low, high):
+    val = getattr(tracker, attr, None)
+    if type(val) in (int, float) and math.isfinite(val):
+        return min(high, max(low, float(val)))
+    return default
+
+
+def _tracker_has_evidence(tracker):
+    for attr in ("_evade_start", "_attack_start", "_move_start"):
+        val = getattr(tracker, attr, None)
+        if type(val) in (int, float) and math.isfinite(val):
+            return True
+    return False
+
+
+def _build_opportunity_tracker(panel_veto):
+    try:
+        from . import vision_opportunity as _vision_opportunity
+    except Exception:
+        return None
+    tracker_cls = getattr(_vision_opportunity, "OpportunityTracker", None)
+    if not callable(tracker_cls):
+        return None
+    try:
+        return tracker_cls(panel_veto=panel_veto)
+    except TypeError:
+        try:
+            return tracker_cls()
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 
 def _backoff_delay(streak, *, cap=2.0):
@@ -2533,9 +2654,106 @@ def _play(
         actions = VisionActions()
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
+        opportunity_tracker = _build_opportunity_tracker(panel_veto)
+        opp_last_obs_t = None
+        opp_emitted = False
+        opp_no_evidence_streak = 0
+        opp_slow_interval = 0.0
+        opp_last_hwnd = None
+        opp_last_worker_pid = None
+        worker_cooldown_until = 0.0
         stack.callback(live_trainer.finish)
         stack.callback(feedback.close)
         stack.callback(_finish_health, bot, read)
+
+        def reset_opportunity():
+            nonlocal opp_last_obs_t, opp_emitted, opp_no_evidence_streak, opp_slow_interval
+            opp_last_obs_t = None
+            opp_emitted = False
+            opp_no_evidence_streak = 0
+            opp_slow_interval = 0.0
+            if opportunity_tracker is not None:
+                reset_fn = getattr(opportunity_tracker, "reset", None)
+                if callable(reset_fn):
+                    try:
+                        reset_fn()
+                    except Exception:
+                        pass
+
+        def observe_idle_opportunity(obs_frame, obs_t, obs_hwnd, obs_rect, obs_guard):
+            nonlocal opp_last_obs_t, opp_emitted, opp_no_evidence_streak, opp_slow_interval
+            nonlocal opp_last_hwnd, opp_last_worker_pid
+            if opportunity_tracker is None:
+                return
+            if not _feedback_opportunity_ready(feedback):
+                reset_opportunity()
+                return
+            obs_guard()
+            if obs_rect != demo._client(obs_hwnd):
+                raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
+            now_mono = time.monotonic()
+            if not (0.0 <= now_mono - obs_t < 0.4):
+                reset_opportunity()
+                return
+            if _actions_in_cooldown(actions, now_mono) or now_mono < worker_cooldown_until:
+                reset_opportunity()
+                return
+            if overlay is None or not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid):
+                reset_opportunity()
+                return
+            if panel_veto is not None:
+                try:
+                    vetoed = panel_veto(obs_frame) is not False
+                except Exception:
+                    vetoed = True
+                if vetoed:
+                    reset_opportunity()
+                    return
+            cur_worker_pid = session.worker.pid if (session is not None and session.worker is not None) else None
+            if (opp_last_hwnd is not None and opp_last_hwnd != obs_hwnd) or (
+                opp_last_worker_pid is not None and opp_last_worker_pid != cur_worker_pid
+            ):
+                reset_opportunity()
+            opp_last_hwnd = obs_hwnd
+            opp_last_worker_pid = cur_worker_pid
+            if opp_emitted or getattr(opportunity_tracker, "_episode_emitted", False) is True:
+                opp_emitted = True
+                return
+            if opp_last_obs_t is not None:
+                if obs_t < opp_last_obs_t:
+                    reset_opportunity()
+                    return
+                if obs_t == opp_last_obs_t:
+                    return
+                gap = obs_t - opp_last_obs_t
+                max_gap = _tracker_float(opportunity_tracker, "_max_sample_gap", 3.5, low=1.5, high=30.0)
+                if gap > max_gap:
+                    reset_opportunity()
+                else:
+                    base_interval = _tracker_float(opportunity_tracker, "_min_sample_interval", 0.35, low=0.05, high=2.0)
+                    backoff = base_interval * (2 ** min(2, max(0, opp_no_evidence_streak - 1)))
+                    interval = max(opp_slow_interval, min(backoff, min(1.5, max_gap * 0.5)))
+                    if gap < interval:
+                        return
+            observe_fn = getattr(opportunity_tracker, "observe", None)
+            if not callable(observe_fn):
+                return
+            t0_real = time.perf_counter()
+            try:
+                emitted = observe_fn(obs_frame, obs_t, bot=bot, feedback=feedback, eligible=True)
+            except Exception:
+                reset_opportunity()
+                return
+            elapsed_real = max(0.0, time.perf_counter() - t0_real)
+            opp_slow_interval = min(1.5, elapsed_real * 6.0) if elapsed_real >= 0.05 else 0.0
+            opp_last_obs_t = obs_t
+            if emitted is not None or getattr(opportunity_tracker, "_episode_emitted", False) is True:
+                opp_emitted = True
+                opp_no_evidence_streak = 0
+            elif _tracker_has_evidence(opportunity_tracker):
+                opp_no_evidence_streak = 0
+            else:
+                opp_no_evidence_streak = min(opp_no_evidence_streak + 1, 4)
 
         def release_inputs():
             if actions is not None:
@@ -2546,6 +2764,7 @@ def _play(
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
             nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
+            reset_opportunity()
             if release:
                 release_inputs()
             if close_source and source is not None:
@@ -2839,6 +3058,7 @@ def _play(
                     predictor.reset()
                     clicks.reset_pair()
                     ranged_gate.reset()
+                    reset_opportunity()
                     if isinstance(getattr(feedback, "epoch", None), int):
                         feedback.epoch += 1
                     had_recovery = False
@@ -2894,12 +3114,14 @@ def _play(
                     if rect != demo._client(hwnd):
                         raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
                     if not (0 <= time.monotonic() - after < .4):
+                        reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
                     status(f"{mode_label}  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
                     consecutive_recoveries = 0
                     guard()
                     if not (0 <= time.monotonic() - after < .4):
+                        reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
                     _write_json_retry(
@@ -2928,14 +3150,17 @@ def _play(
                     if ranged.primed:
                         clicks.reset_pair()
                         clicks.accept("mouse_right", ranged.aim)
+                        reset_opportunity()
                         diag.record_drop("click_gate")
                         continue
                     if ranged.veto:
                         clicks.reset_pair()
+                        reset_opportunity()
                         diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
                         continue
                     if ranged.reason and ranged.reason.startswith(("right_", "focus_", "panel_veto")):
                         clicks.reset_pair()
+                        reset_opportunity()
                         diag.record_drop(ranged.reason)
                         continue
                     if ranged.permit is not None:
@@ -2948,12 +3173,31 @@ def _play(
                         if target_pixel and keys == []:
                             clicks.accept(None, None)
                             diag.record_drop(drop or "empty_keys")
+                            if (
+                                _is_valid_idle_prediction(prediction)
+                                and ranged.permit is None
+                                and ranged.reason in ("", "empty_keys")
+                                and drop in ("", "empty_keys")
+                            ):
+                                observe_idle_opportunity(frame, after, hwnd, rect, guard)
+                            else:
+                                reset_opportunity()
                             continue
                         plan = _plan(keys, bindings, target_pixel) if target_pixel else None
                         if not target_pixel or not plan or drop:
                             clicks.reset_pair()
                             diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
+                            if (
+                                _is_valid_idle_prediction(prediction)
+                                and ranged.permit is None
+                                and ranged.reason in ("", "empty_keys")
+                                and drop in ("", "empty_keys")
+                            ):
+                                observe_idle_opportunity(frame, after, hwnd, rect, guard)
+                            else:
+                                reset_opportunity()
                             continue
+                        reset_opportunity()
                         left, top, width, height = rect
                         aim = (
                             round((target_pixel["x"] - left) * 960 / width),
@@ -3079,7 +3323,7 @@ def _play(
                                 raise
 
                         def worker(action, params):
-                            nonlocal before, completed, veto_hit, cooldown_hit
+                            nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until
                             try:
                                 if not aim_checked and action != "walk_pulse":
                                     _require(
@@ -3113,6 +3357,7 @@ def _play(
                                 raise
                             if _is_cooldown_result(result):
                                 cooldown_hit = True
+                                worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
                                 diag.record_drop("cooldown")
                                 return result
                             try:
@@ -3159,6 +3404,7 @@ def _play(
             except (_Stop, demo._End) as exc:
                 ranged_gate.reset()
                 clicks.reset_pair()
+                reset_opportunity()
                 if isinstance(exc, _Stop):
                     code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
                 else:

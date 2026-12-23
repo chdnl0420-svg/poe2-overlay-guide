@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 import threading
 from typing import Callable
 
-from . import demo_teacher
+from . import demo_teacher, exalted_rewards
 from .vision_exam import _child
 
 
@@ -304,6 +304,10 @@ def grade(root: Path, cancel: threading.Event, status: Callable[[str], None]) ->
             temp.replace(target)
         finally:
             temp.unlink(missing_ok=True)
+        check()
+        economy = exalted_rewards.evaluate_evidence(root)
+        result["teacher"]["economy_points"] = economy["total_points"]
+        result["teacher"]["economy_digests"] = len(economy["points_by_digest"])
     except _Stopped:
         result["teacher"]["cancelled"] = True
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, OverflowError):

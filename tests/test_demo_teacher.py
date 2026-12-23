@@ -9,71 +9,86 @@ from play_runtime.demo_training import train
 
 
 class TeacherTests(unittest.TestCase):
-    def test_probable_requires_visible_click_and_matching_name(self):
-        row = dict(event="probable_pickup", kind="currency", ground="Divine Orb",
-                   clicked="Divine Orb", received=None)
-        def marker(cursor, label="mouse_left"):
-            return teacher._marker((0, None, None, label, None, cursor))
+    def test_no_market_price_or_pickup_bonus(self):
+        self.assertFalse(hasattr(teacher, "_bonus"))
+        self.assertFalse(hasattr(teacher, "_pickup"))
+        self.assertEqual(teacher.FIELDS["event"]["enum"], ["unknown", "death", "objective"])
+        for legacy_event in ("drop", "pickup", "probable_pickup"):
+            row = dict(enemy="unknown", event=legacy_event, hp_before=None,
+                       hp_current=None, hp_after=None, kind="currency",
+                       ground="Divine Orb", clicked="Divine Orb", received="Divine Orb")
+            self.assertEqual(teacher.score(row), 0)
 
-        for cursor in (None, [True, .5], [.5, float("nan")], [.5, .12],
-                       [.2, .5], [.9, .5], [.5, .9], [.5]):
-            self.assertIsNone(marker(cursor))
-        self.assertIsNone(marker([.5, .5], "move_up"))
-        point = marker([.5, .5])
-        self.assertEqual(point, (384, 232))
-        self.assertIsNone(teacher._pickup(row, "mouse_left"))
-        self.assertIsNone(teacher._pickup(row, "mouse_left+move_up", point))
-        self.assertIsNone(teacher._pickup(dict(row, clicked="Chaos Orb"), "mouse_left", point))
+    def test_separate_safety_and_combat_scoring_never_reduces_lethal_penalty(self):
+        base = dict(enemy="unknown", event="unknown", hp_before=None,
+                    hp_current=None, hp_after=None)
+        self.assertEqual(teacher.score(base), 0)
+        self.assertEqual(teacher.safety_score(dict(base, hp_before=100, hp_current=50, hp_after=100)), -25)
+        self.assertEqual(teacher.score(dict(base, hp_before=100, hp_current=50, hp_after=100)), -25)
+        self.assertEqual(teacher.score(dict(base, hp_before=100, hp_current=60, hp_after=80)), -30)
+        self.assertEqual(teacher.score(dict(base, hp_before=50, hp_current=None, hp_after=100)), 0)
+        self.assertEqual(teacher.score(dict(base, hp_before=100, hp_current=None, hp_after=50)), -50)
 
-    @patch("trade_price.TradePriceClient")
+        self.assertEqual(teacher.combat_state_score(dict(base, event="objective")), 50)
+        self.assertEqual(teacher.combat_state_score(dict(base, enemy="same_bar_lower")), 10)
+        self.assertEqual(teacher.score(dict(base, hp_before=100, hp_current=50, hp_after=100,
+                                            enemy="same_bar_lower")), -15)
+
+        lethal_event_with_obj = dict(base, event="death", enemy="same_bar_lower",
+                                     hp_before=100, hp_current=50, hp_after=100)
+        self.assertEqual(teacher.safety_score(lethal_event_with_obj), -10000)
+        self.assertEqual(teacher.combat_state_score(lethal_event_with_obj), 0)
+        self.assertEqual(teacher.score(lethal_event_with_obj), -10000)
+
+        hp_zero_after = dict(base, event="objective", enemy="same_bar_lower",
+                             hp_before=100, hp_current=40, hp_after=0)
+        self.assertEqual(teacher.safety_score(hp_zero_after), -10000)
+        self.assertEqual(teacher.combat_state_score(hp_zero_after), 0)
+        self.assertEqual(teacher.score(hp_zero_after), -10000)
+
+        hp_zero_current = dict(base, event="objective", hp_before=100, hp_current=0, hp_after=100)
+        self.assertEqual(teacher.score(hp_zero_current), -10000)
+
+        ambiguous_respawn = dict(base, event="objective", hp_before=0, hp_current=None, hp_after=100)
+        self.assertEqual(teacher.combat_state_score(ambiguous_respawn), 0)
+        self.assertEqual(teacher.score(ambiguous_respawn), 0)
+
+        with self.assertRaises(ValueError):
+            teacher.score(dict(base, hits=9))
+        with self.assertRaises(ValueError):
+            teacher.score(dict(base, hp_before=True))
+
     @patch.object(teacher, "_crop", side_effect=lambda root, s: str(s[0]).encode())
     @patch.object(teacher, "api_key", return_value="mock")
     @patch.object(teacher, "_request")
-    def test_pickup_weights(self, request, key, crop, client):
-        market = client.return_value
-        market.get_current_league_info.return_value = ("League", 50)
-        name = "Divine Orb"
-        pickup = dict(enemy="unknown", event="pickup", hp_before=None,
-                      hp_current=None, hp_after=None, kind="currency",
-                      ground=name, clicked=name, received=name)
-        combat = dict(enemy="same_bar_lower", event="unknown", hp_before=None,
-                      hp_current=None, hp_after=None)
-
+    def test_overlapping_action_frames_prevent_duplicate_objective_combat_damage_heal_and_death(self, request, key, crop):
         def response(row):
             return dict(status="completed", usage=dict(input_tokens=20, output_tokens=40),
                         output=[dict(type="message", status="completed", role="assistant",
                                      content=[dict(type="output_text", text=json.dumps(row))])])
 
-        def collect(row, label="mouse_left"):
-            request.side_effect = [response(combat), response(row), response(row)]
-            timeline = [(t, None, None, action, None) for t, action in zip(
-                (0, .25, .5, .75, 1.125), ("", "mouse_right", label, label, ""))]
+        def collect(rows, times=(0, .25, .5, .75, 1.125), actions=("", "mouse_right", "mouse_left", "mouse_left", "")):
+            request.side_effect = [response(r) for r in rows]
+            timeline = [(t, None, None, action, None) for t, action in zip(times, actions)]
             with TemporaryDirectory() as folder:
-                def run():
-                    return [w for _, _, w in teacher.weights(
-                        Path(folder), [timeline], {}, lambda: None, str)]
-                values = run()
-                self.assertEqual(run(), values)
-                return values
+                return [w for _, _, w in teacher.weights(
+                    Path(folder), [timeline], {}, lambda: None, str)]
 
-        for price, expected in [(1, 2.5), (15, 4)]:
-            market._get_currency_table.return_value = [dict(Text=name, CurrentPrice=price)]
-            values = collect(pickup)
-            self.assertEqual(values[1:], [expected, 1])
-            self.assertAlmostEqual(values[0], 1.1 + (expected - 1) / 4)
-        self.assertEqual(collect(pickup, "move_up"), [1.1, 1, 1])
-        for field in ("ground", "clicked", "received"):
-            self.assertEqual(collect(dict(pickup, **{field: None})), [1.1, 1, 1])
-        self.assertEqual(collect(dict(pickup, event="drop")), [1.1, 1, 1])
-        self.assertEqual(collect(dict(pickup, event="death")), [1.1, .25, .25])
-        market._get_currency_table.return_value = [dict(Text=name+"s", CurrentPrice=15)]
-        self.assertEqual(collect(pickup), [1.1, 1, 1])
-        market._search_unique.return_value = dict(Name="Headhunter", CurrentPrice=3)
-        unique = dict(pickup, kind="unique", ground="헤드헌터", clicked="헤드헌터",
-                      received="헤드헌터")
-        self.assertEqual(collect(unique)[1:], [3, 1])
-        market._search_unique.return_value["Name"] += " Replica"
-        self.assertEqual(collect(unique), [1.1, 1, 1])
+        obj = dict(enemy="unknown", event="objective", hp_before=None, hp_current=None, hp_after=None)
+        self.assertEqual(collect([obj, obj, obj]), [1.5, 1.0, 1.0])
+
+        hit = dict(enemy="same_bar_lower", event="unknown", hp_before=None, hp_current=None, hp_after=None)
+        self.assertEqual(collect([hit, hit, hit]), [1.1, 1.0, 1.0])
+
+        dmg_heal = dict(enemy="unknown", event="unknown", hp_before=100, hp_current=50, hp_after=100)
+        self.assertEqual(collect([dmg_heal, dmg_heal, dmg_heal]), [0.75, 1.0, 1.0])
+
+        death = dict(enemy="unknown", event="death", hp_before=100, hp_current=0, hp_after=0)
+        self.assertEqual(collect([hit, death, death]), [1.1, 0.25, 1.0])
+
+        non_overlap_times = (0.0, 0.4, 0.8, 2.0, 2.4, 2.8)
+        non_overlap_actions = ("", "mouse_right", "", "", "mouse_right", "")
+        self.assertEqual(collect([obj, obj], times=non_overlap_times, actions=non_overlap_actions), [1.5, 1.5])
 
     @patch.object(teacher, "_request")
     @patch.object(teacher, "api_key", return_value="")
@@ -106,17 +121,6 @@ class TeacherTests(unittest.TestCase):
                 collect([[(t, None, None, action, None) for t in (0, .25, .75)]])
             self.assertEqual([call.args[1] for call in request.call_args_list],
                              ["skill", "move", "left click"])
-
-    def test_outcome(self):
-        row = dict(enemy="unknown", event="unknown", hp_before=None,
-                   hp_current=None, hp_after=None)
-        self.assertEqual(teacher.score(row), 0)
-        self.assertEqual(teacher.score(dict(row, hp_before=100, hp_current=60,
-                                            hp_after=80)), -30)
-        with self.assertRaises(ValueError):
-            teacher.score(dict(row, hits=9))
-        with self.assertRaises(ValueError):
-            teacher.score(dict(row, hp_before=True))
 
     @patch.object(teacher, "_request", side_effect=TimeoutError)
     def test_failed_attempt(self, request):

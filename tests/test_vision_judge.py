@@ -26,7 +26,7 @@ def batch(tmp_path):
         path = f"frames/frame_{i:08d}.jpg"
         (folder / path).write_bytes(cv2.imencode(".jpg", frame)[1].tobytes())
         if i:
-            rows.append(json.dumps(dict(frame=prev, after=path, t=i, segment=1,
+            rows.append(json.dumps(dict(frame=prev, after=path, t=i * 5, segment=1,
                                         actions=["move_up"], cursor=None)))
         prev = path
     (folder / "manifest.jsonl").write_text("\n".join(rows))
@@ -56,9 +56,12 @@ def test_evasion_votes(batch):
         assert [c.args[1] for c in identify.call_args_list] == [6, 7]
     saved = root / "vision_feedback/api_sample/manifest.jsonl"
     records = list(map(json.loads, saved.read_text().splitlines()))
-    assert [r["actions"] for r in records] == actions[:3]
+    assert [r["actions"] for r in records] == [["move_left"], ["dodge"], ["skill_6"]]
+    assert "attack" not in records[0]["actions"]
     assert [r["evasion"] for r in records] == ["walk", "roll", "escape_shot"]
+    assert records[0]["reward"] == pytest.approx(2 / 3)
     assert records[1]["reward"] == -1
+    assert records[2]["reward"] == 1
 
 
 def test_error_quarantine(batch):
@@ -73,7 +76,7 @@ def test_error_quarantine(batch):
         assert run(root)["pending"] == 6
         request.assert_called_once()
         request.side_effect = None
-        request.return_value = ("unknown", 1)
+        request.return_value = ("unknown", 1, "none")
         clock.time.return_value += 31
         assert run(root)["pending"] == 1
     assert request.call_args_list[0] not in request.call_args_list[1:]
@@ -99,7 +102,7 @@ def test_generated_only_after_commit(batch, extra):
     writer._rotate()
     if extra:
         (folder / "labels.json").touch()
-    request.return_value = ("success", 3)
+    request.return_value = ("success", 3, "walk")
     with patch.object(judge, "_publish", side_effect=OSError):
         assert run(root)["failed"] == 1
     assert (folder / row["after"]).exists()
@@ -112,7 +115,7 @@ def test_generated_only_after_commit(batch, extra):
 
 def test_votes_and_cache(batch):
     root, _, request = batch
-    request.side_effect = [("success", 3), ("failure", 2)] + [("unknown", 1)] * 4
+    request.side_effect = [("success", 3, "walk"), ("failure", 2, "walk")] + [("unknown", 1, "none")] * 4
     assert run(root) == dict(judged=5, accepted=2, unknown=3, failed=0, pending=1)
     assert run(root)["unknown"] == 1
     assert run(root)["judged"] == 0
@@ -140,7 +143,7 @@ def test_closed_consent_and_errors(batch):
 def test_daily_limit(batch, monkeypatch):
     root, _, request = batch
     monkeypatch.setattr(judge, "_DAILY", 2)
-    request.return_value = ("unknown", 1)
+    request.return_value = ("unknown", 1, "none")
     assert run(root)["pending"] == run(root)["pending"] == 4
     assert request.call_count == 2
 
@@ -150,7 +153,7 @@ def test_no_key_or_invalid_response(batch):
     with patch.object(judge.boss_review, "api_key", return_value=""):
         assert run(root)["pending"] == 6
     request.assert_not_called()
-    request.return_value = ("success", True)
+    request.return_value = ("success", True, "walk")
     assert run(root)["failed"] == 1
     request.assert_called_once()
     assert not (root / "vision_feedback").exists()
@@ -172,3 +175,51 @@ def test_unmasked_and_traversal(batch):
     manifest.write_text(json.dumps(row) + "\n" + json.dumps(dict(row, frame="../a.jpg")))
     run(root)
     request.assert_not_called()
+
+
+def test_old_unverified_evasion_produces_no_reward(batch):
+    root, folder, request = batch
+    path = folder / "manifest.jsonl"
+    actions = [["move_left", "attack"], ["dodge"], ["move_up"], ["dodge"]]
+    rows = [dict(json.loads(line), actions=keys)
+            for line, keys in zip(path.read_text().splitlines(), actions)]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    request.side_effect = [
+        ("success", 3, "none"),
+        ("failure", 2, "walk"),
+        ("success", 3),
+        ("failure", 2),
+    ]
+    res = run(root)
+    assert res["accepted"] == 0
+    assert res["unknown"] >= 2
+    assert not (root / "vision_feedback").exists()
+
+
+def test_cooldown_spam_produces_no_reward(batch):
+    root, folder, request = batch
+    path = folder / "manifest.jsonl"
+    specs = [
+        (1.0, ["move_up"]),
+        (2.0, ["dodge"]),
+        (3.0, ["move_left", "attack"]),
+        (3.5, ["dodge"]),
+        (4.5, ["move_right"]),
+    ]
+    rows = [dict(json.loads(line), t=t, actions=keys)
+            for line, (t, keys) in zip(path.read_text().splitlines(), specs)]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    request.side_effect = [
+        ("success", 3, "walk"),
+        ("success", 3, "roll"),
+        ("success", 3, "walk"),
+        ("failure", 2, "roll"),
+        ("failure", 3, "walk"),
+    ]
+    res = run(root)
+    assert res == dict(judged=5, accepted=2, unknown=3, failed=0, pending=0)
+    saved = root / "vision_feedback/api_sample/manifest.jsonl"
+    records = list(map(json.loads, saved.read_text().splitlines()))
+    assert [r["t"] for r in records] == [1.0, 3.5]
+    assert [r["actions"] for r in records] == [["move_up"], ["dodge"]]
+    assert [r["reward"] for r in records] == [1, -2 / 3]

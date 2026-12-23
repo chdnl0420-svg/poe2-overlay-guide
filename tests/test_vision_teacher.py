@@ -261,8 +261,96 @@ def test_cancel_and_missing_key(tmp_path):
     stop = threading.Event()
     with patch.object(vt.demo_teacher, "api_key", return_value="") as key, \
             patch.object(vt.demo_teacher, "_request") as request:
-        assert vt.grade(tmp_path, stop, print)["attempts"] == 0
+        report = vt.grade(tmp_path, stop, print)
+        assert report["attempts"] == 0
+        sidecar = json.loads((tmp_path / "vision_economy_weights.json").read_bytes())
+        assert sidecar == {
+            "version": 1,
+            "points_per_exalted": 1000,
+            "points_by_digest": {},
+            "total_points": 0,
+        }
         stop.set()
         vt.grade(tmp_path, stop, print)
         key.assert_called_once()
         request.assert_not_called()
+
+
+def test_manual_grade_evaluates_economy_evidence_without_api_key_and_without_clamping_to_6(tmp_path):
+    digest_gain = hashlib.sha256(b"real-exalted-gain").hexdigest()
+    digest_spend = hashlib.sha256(b"real-exalted-spend").hexdigest()
+    events = [
+        {
+            "schema_version": 1, "event_id": "e1", "transaction_id": "tx1",
+            "timestamp": 1.0, "league": "Dawn", "account_id": "acct1", "character_id": "char1",
+            "event_type": "baseline_snapshot",
+            "evidence": {"ocr_confidence": 0.99, "ocr_ambiguous": False, "source_kind": "ocr_stash_all_tabs"},
+            "snapshot": {"all_tabs_confirmed": True, "stash_tabs": {"currency": 100}, "stash_total_exalted": 100, "inventory_exalted": 0},
+        },
+        {
+            "schema_version": 1, "event_id": "e2", "transaction_id": "tx2",
+            "timestamp": 2.0, "league": "Dawn", "account_id": "acct1", "character_id": "char1",
+            "event_type": "exalted_spend",
+            "currency_name": "Exalted Orb", "quantity": 3, "spend_reason": "crafting",
+            "spend_evidence": {"finalized": True}, "frame_digest": digest_spend,
+            "evidence": {"ocr_confidence": 0.99, "ocr_ambiguous": False, "source_kind": "ocr_stash_all_tabs"},
+            "snapshot": {"all_tabs_confirmed": True, "stash_tabs": {"currency": 97}, "stash_total_exalted": 97, "inventory_exalted": 0},
+        },
+        {
+            "schema_version": 1, "event_id": "e3", "transaction_id": "tx3",
+            "timestamp": 3.0, "league": "Dawn", "account_id": "acct1", "character_id": "char1",
+            "event_type": "exalted_receipt",
+            "provenance_id": "prov-gain-9", "source_type": "monster_drop",
+            "currency_name": "엑잘티드 오브", "quantity": 9, "frame_digest": digest_gain,
+            "receipt_evidence": {"pickup_confirmed": True, "inventory_before": 0, "inventory_after": 9},
+            "evidence": {"ocr_confidence": 0.99, "ocr_ambiguous": False, "source_kind": "ocr_receipt_and_inventory"},
+        },
+        {
+            "schema_version": 1, "event_id": "e4", "transaction_id": "tx4",
+            "timestamp": 4.0, "league": "Dawn", "account_id": "acct1", "character_id": "char1",
+            "event_type": "stash_confirmed",
+            "evidence": {"ocr_confidence": 0.99, "ocr_ambiguous": False, "source_kind": "ocr_stash_all_tabs"},
+            "snapshot": {"all_tabs_confirmed": True, "stash_tabs": {"currency": 106}, "stash_total_exalted": 106, "inventory_exalted": 0},
+        },
+    ]
+    with (tmp_path / "economy_evidence.jsonl").open("w", encoding="utf-8") as stream:
+        for row in events:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    with patch.object(vt.demo_teacher, "api_key", return_value=""), \
+            patch.object(vt.demo_teacher, "_request") as request:
+        report = vt.grade(tmp_path, threading.Event(), lambda msg: None)
+    request.assert_not_called()
+    assert not report.get("failed")
+    sidecar = json.loads((tmp_path / "vision_economy_weights.json").read_bytes())
+    assert sidecar == {
+        "version": 1,
+        "points_per_exalted": 1000,
+        "points_by_digest": {digest_spend: -3000, digest_gain: 9000},
+        "total_points": 6000,
+    }
+    assert json.loads((tmp_path / "vision_teacher_weights.json").read_bytes()) == {}
+
+
+def test_overlapping_three_frame_windows_across_same_session_do_not_duplicate_objective(tmp_path):
+    folder = tmp_path / "sessions" / "0"
+    (folder / "frames").mkdir(parents=True)
+    with (folder / "manifest.jsonl").open("w") as stream:
+        for i, t in enumerate([0.0, 0.3, 0.6, 0.9, 1.2]):
+            name = f"frames/frame_{i:08d}.jpg"
+            (folder / name).write_bytes(bytes([9, i]))
+            row = dict(frame=name, t=t, cursor=[.55, .5],
+                       actions=["mouse_left"] if i in (1, 2) else [])
+            stream.write(json.dumps(row) + "\n")
+    os.utime(folder / "manifest.jsonl", (100, 100))
+    recording(tmp_path, 1)
+    with patch.object(vt.demo_teacher, "api_key", return_value="mock"), \
+            patch.object(vt.demo_teacher, "_crop", side_effect=lambda r, s: s[2]), \
+            patch.object(vt.demo_teacher, "_request", return_value=_mock_reply()):
+        report = vt.grade(tmp_path, threading.Event(), lambda msg: None)
+    assert report["graded"] == 2
+    saved = json.loads((tmp_path / "vision_teacher_weights.json").read_bytes())
+    d1 = hashlib.sha256(bytes([9, 1])).hexdigest()
+    d2 = hashlib.sha256(bytes([9, 2])).hexdigest()
+    assert saved[d1] == 1.5
+    assert saved[d2] == 1.0

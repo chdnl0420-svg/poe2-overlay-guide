@@ -12,6 +12,7 @@ import uuid
 import cv2
 import numpy as np
 
+from .economy_evidence import EconomyEvidenceCollector
 from .game_frames import GameFrames
 from .learning_history import RecordingClock
 
@@ -274,9 +275,11 @@ class _FutureUI:
         self.after = 0
         self.left = False
         self.loot_held = False
+        self.last_loot_box = None
         self.count = 0
 
     def sample(self, bot, frame, t, cursor, buttons, ctrl, panels, check):
+        self.last_loot_box = None
         left = "mouse_left" in buttons
         click = left and not self.left
         self.left = left
@@ -305,6 +308,7 @@ class _FutureUI:
                         self.save(*prior, ["loot_before"], check)
             if box:
                 self.loot_held = True
+                self.last_loot_box = tuple(box)
                 row["label_xywh"] = box
                 self.save(frame, row, ["loot_click"], check)
                 self.after = t + .35
@@ -618,6 +622,7 @@ class DemoRecorder:
         self._ctrl_seen = False
         ui = _FutureUI(self.root)
         observations = _FutureUI(self.root)
+        evidence = EconomyEvidenceCollector(self.root)
         folder = None
         previous = set()
         after = None
@@ -629,148 +634,154 @@ class DemoRecorder:
         clock = RecordingClock()
         paused = ""
         due = time.monotonic()
-        while True:
-            try:
-                while time.monotonic() < due:
-                    self._stop.wait(min(.015, max(0, due-time.monotonic())))
+        try:
+            while True:
+                try:
+                    while time.monotonic() < due:
+                        self._stop.wait(min(.015, max(0, due-time.monotonic())))
+                        check()
+                    self._stage = "capture"
                     check()
-                self._stage = "capture"
-                check()
-                rect = _client(hwnd)
-                shot, image = read_frame(after)
-                if not shot.get("ok") and shot.get("error") == "NO_FRESH_FRAME":
+                    rect = _client(hwnd)
+                    shot, image = read_frame(after)
+                    if not shot.get("ok") and shot.get("error") == "NO_FRESH_FRAME":
+                        check()
+                        raise _End("frame_timeout")
+                    if (not shot.get("ok") or shot.get("gameHwnd") != hwnd
+                            or shot.get("cropFallback") is not False):
+                        raise _End("invalid_capture")
                     check()
-                    raise _End("frame_timeout")
-                if (not shot.get("ok") or shot.get("gameHwnd") != hwnd
-                        or shot.get("cropFallback") is not False):
-                    raise _End("invalid_capture")
-                check()
-                if rect != _client(hwnd):
-                    raise _End("geometry")
-                after = shot["captureStart"]
-                frame, cursor = _crop(shot, image, rect, native=True)
-                self._stage = "screen"
-                panels = _human_screen(bot, frame)
-                check()
-                inventory = "inventory" in panels and cursor and cursor[0] >= .63
-                if self._ctrl_seen and not inventory:
-                    raise _End("menu_or_edit")
-                if panels:
-                    if panels == ["observation"]:
-                        observations.save(frame, {}, "observation", field_check)
-                        ui = _FutureUI(self.root)
-                        counter, added = "observation_frames", 1
-                    else:
-                        if not cursor:
-                            raise _End("unsafe_screen", "커서 위치 확인 실패", "panel_cursor")
-                        buttons = sorted(name for code, name in keys.items()
-                                         if code in (1, 2, 4, 5, 6) and _down(code))
-                        counter = "ui_frames"
-                        added = ui.sample(bot, frame, time.monotonic(), cursor, buttons,
-                                          bool(inventory and _down(17)), panels, check if inventory else field_check)
-                    if folder is not None:
-                        segment += 1
-                        folder = None
-                    previous.clear()
-                    paused, stable = "panel", 0
-                    with self._lock:
-                        self._state[counter] = self._state.get(counter, 0) + added
-                        if (counter == "observation_frames" or self._state["stage"] != "recording"
-                                or ui.count % 14 == 0):
-                            self._publish("recording", running=True)
-                    self._ctrl_seen = False
-                    due = time.monotonic() + 1/14
-                    continue
-                actions = {name for code, name in keys.items() if code != 27 and _down(code)}
-                if paused:
-                    field_check()
-                    stable = _rearm_count(stable, actions)
-                    # Only strong HUD frames reach here after foreground verification.
-                    if stable < 3:
-                        if paused != "idle":
-                            paused = "idle"
-                            with self._lock:
-                                self._publish("paused", paused, running=True)
-                        due = time.monotonic() + 1/14
-                        continue
-                    ui.left = ui.loot_held = False
-                    paused = ""
-                t = time.monotonic()
-                edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
-                              cursor=cursor) for name in sorted(previous ^ actions)]
-                field_check()
-                if bot is not None:
-                    added = ui.sample(bot, frame, t, cursor,
-                                      sorted(a for a in actions if a.startswith("mouse_")),
-                                      False, [], field_check)
-                    if added or ui.loot_held or t < ui.after:
+                    if rect != _client(hwnd):
+                        raise _End("geometry")
+                    after = shot["captureStart"]
+                    frame, cursor = _crop(shot, image, rect, native=True)
+                    self._stage = "screen"
+                    panels = _human_screen(bot, frame)
+                    check()
+                    inventory = "inventory" in panels and cursor and cursor[0] >= .63
+                    if self._ctrl_seen and not inventory:
+                        raise _End("menu_or_edit")
+                    if panels:
+                        if panels == ["observation"]:
+                            observations.save(frame, {}, "observation", field_check)
+                            ui = _FutureUI(self.root)
+                            counter, added = "observation_frames", 1
+                        else:
+                            if not cursor:
+                                raise _End("unsafe_screen", "커서 위치 확인 실패", "panel_cursor")
+                            buttons = sorted(name for code, name in keys.items()
+                                             if code in (1, 2, 4, 5, 6) and _down(code))
+                            counter = "ui_frames"
+                            panel_t = time.monotonic()
+                            added = ui.sample(bot, frame, panel_t, cursor, buttons,
+                                              bool(inventory and _down(17)), panels, check if inventory else field_check)
+                            evidence.observe_panel(frame, panel_t, panels)
                         if folder is not None:
                             segment += 1
                             folder = None
                         previous.clear()
+                        paused, stable = "panel", 0
                         with self._lock:
-                            self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
-                            if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                            self._state[counter] = self._state.get(counter, 0) + added
+                            if (counter == "observation_frames" or self._state["stage"] != "recording"
+                                    or ui.count % 14 == 0):
                                 self._publish("recording", running=True)
+                        self._ctrl_seen = False
                         due = time.monotonic() + 1/14
                         continue
-                frame = frame.copy()
-                frame[245:, :435] = 0
-                ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-                if not ok:
-                    raise _End("encode_failed")
-                field_check()
-            except _End as exc:
-                self._ctrl_seen = False
-                ui = _FutureUI(self.root)
-                cause = str(exc)
-                if cause == "geometry":
-                    cause = "frame_timeout"
-                if cause not in ("focus_lost", "unsafe_screen", "menu_or_edit", "frame_timeout"):
-                    raise
-                previous.clear()
-                if folder is not None:
-                    segment += 1
-                folder = None
-                stable = 0
-                if paused != cause or self._state.get("error", "") != exc.detail:
-                    paused = cause
-                    with self._lock:
-                        self._publish("paused", cause, error=exc.detail, running=True,
-                                      risk_code=exc.risk_code)
-                lost.clear()
-                after = time.monotonic()
-                self._stop.wait(.1)
-                due = time.monotonic()
-                continue
+                    actions = {name for code, name in keys.items() if code != 27 and _down(code)}
+                    if paused:
+                        field_check()
+                        stable = _rearm_count(stable, actions)
+                        if stable < 3:
+                            if paused != "idle":
+                                paused = "idle"
+                                with self._lock:
+                                    self._publish("paused", paused, running=True)
+                            due = time.monotonic() + 1/14
+                            continue
+                        ui.left = ui.loot_held = False
+                        paused = ""
+                    t = time.monotonic()
+                    edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
+                                  cursor=cursor) for name in sorted(previous ^ actions)]
+                    field_check()
+                    if bot is not None:
+                        added = ui.sample(bot, frame, t, cursor,
+                                          sorted(a for a in actions if a.startswith("mouse_")),
+                                          False, [], field_check)
+                        if ui.last_loot_box is not None:
+                            evidence.observe_loot(frame, t, ui.last_loot_box)
+                        if added or ui.loot_held or t < ui.after:
+                            if folder is not None:
+                                segment += 1
+                                folder = None
+                            previous.clear()
+                            with self._lock:
+                                self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
+                                if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                                    self._publish("recording", running=True)
+                            due = time.monotonic() + 1/14
+                            continue
+                    frame = frame.copy()
+                    frame[245:, :435] = 0
+                    ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                    if not ok:
+                        raise _End("encode_failed")
+                    field_check()
+                except _End as exc:
+                    self._ctrl_seen = False
+                    ui = _FutureUI(self.root)
+                    evidence.reset_continuity()
+                    cause = str(exc)
+                    if cause == "geometry":
+                        cause = "frame_timeout"
+                    if cause not in ("focus_lost", "unsafe_screen", "menu_or_edit", "frame_timeout"):
+                        raise
+                    previous.clear()
+                    if folder is not None:
+                        segment += 1
+                    folder = None
+                    stable = 0
+                    if paused != cause or self._state.get("error", "") != exc.detail:
+                        paused = cause
+                        with self._lock:
+                            self._publish("paused", cause, error=exc.detail, running=True,
+                                          risk_code=exc.risk_code)
+                    lost.clear()
+                    after = time.monotonic()
+                    self._stop.wait(.1)
+                    due = time.monotonic()
+                    continue
 
-            self._stage = "save"
-            # Training pairs are scoped to one session directory.
-            if folder is None:
-                evasion = EvasionDemo(getattr(keys, "slots", {}))
-                folder = self.root / "sessions" / uuid.uuid4().hex
-                (folder / "frames").mkdir(parents=True)
-                recording_folders += (folder.name,)
-            path = f"frames/frame_{index:08d}.jpg"
-            (folder / path).write_bytes(jpg.tobytes())
-            row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
-            attempt = evasion.observe(frame, t, actions, previous)
-            if attempt:
-                row["evasion"] = attempt
-            with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
-                for edge in edges:
-                    stream.write(json.dumps(edge)+"\n")
-            with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
-                stream.write(json.dumps(row)+"\n")
-            clock.append(segment, t)
-            previous = actions
-            index += 1
-            with self._lock:
-                self._state.update(session=folder.name, reason="", frames=index,
-                                   recorded_seconds=elapsed + clock.seconds, last_frame_t=t,
-                                   recording_folders=recording_folders,
-                                   events=self._state["events"] + len(edges))
-                if paused or self._state["stage"] != "recording" or index % 14 == 0:
-                    self._publish("recording", running=True)
-            due = max(due + 1/14, time.monotonic())
-            paused = ""
+                self._stage = "save"
+                if folder is None:
+                    evasion = EvasionDemo(getattr(keys, "slots", {}))
+                    folder = self.root / "sessions" / uuid.uuid4().hex
+                    (folder / "frames").mkdir(parents=True)
+                    recording_folders += (folder.name,)
+                path = f"frames/frame_{index:08d}.jpg"
+                (folder / path).write_bytes(jpg.tobytes())
+                row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
+                attempt = evasion.observe(frame, t, actions, previous)
+                if attempt:
+                    row["evasion"] = attempt
+                with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
+                    for edge in edges:
+                        stream.write(json.dumps(edge)+"\n")
+                with (folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
+                    stream.write(json.dumps(row)+"\n")
+                clock.append(segment, t)
+                previous = actions
+                index += 1
+                with self._lock:
+                    self._state.update(session=folder.name, reason="", frames=index,
+                                       recorded_seconds=elapsed + clock.seconds, last_frame_t=t,
+                                       recording_folders=recording_folders,
+                                       events=self._state["events"] + len(edges))
+                    if paused or self._state["stage"] != "recording" or index % 14 == 0:
+                        self._publish("recording", running=True)
+                due = max(due + 1/14, time.monotonic())
+                paused = ""
+        finally:
+            evidence.close()

@@ -30,6 +30,20 @@ _OUTCOME_MIN_TOTAL = 20
 _OUTCOME_MAX_WEIGHT = 0.6
 _OUTCOME_WEIGHT_SCALE = 80.0
 _QUARANTINE_FILE = "vision_quarantine.json"
+_OPPORTUNITY_GROUPS = {
+    "idle_attack": ("mouse_right",),
+    "idle_evade": ("dodge",),
+    "idle_move": ("move_up", "move_down", "move_left", "move_right"),
+}
+_ECONOMY_FILE = "vision_economy_weights.json"
+_ECONOMY_POINTS_PER_EXALTED = 1000
+_ECONOMY_MAX_ABS_POINTS = 100_000
+_ECONOMY_MAX_ABS_TOTAL = 1_000_000
+_ECONOMY_MAX_ENTRIES = 16384
+_ECONOMY_MAX_FILE_BYTES = 4 * 1024 * 1024
+_ECONOMY_WEIGHT_MAX = 32.0
+_ECONOMY_WEIGHT_SCALE = 1.5
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _folders(root, name):
@@ -83,14 +97,24 @@ def _rows(folder, feedback=False):
                 row = json.loads(line)
                 t, keys = float(row["t"]), row["actions"]
                 if not math.isfinite(t) or not isinstance(keys, list) or not all(
-                        isinstance(k, str) and ACTION.fullmatch(k) for k in keys):
+                        isinstance(k, str) for k in keys):
                     continue
-                if feedback:
-                    reward = row.get("reward")
-                    if type(reward) not in (int, float) or not -1 <= reward <= 1:
+                is_opportunity = len(keys) == 1 and keys[0] in _OPPORTUNITY_GROUPS
+                if is_opportunity:
+                    if not feedback or row.get("cursor") is not None:
                         continue
-                elif "reward" in row:
-                    continue
+                    reward = row.get("reward")
+                    if type(reward) not in (int, float) or not -1 <= reward < 0:
+                        continue
+                else:
+                    if not all(ACTION.fullmatch(k) for k in keys):
+                        continue
+                    if feedback:
+                        reward = row.get("reward")
+                        if type(reward) not in (int, float) or not -1 <= reward <= 1:
+                            continue
+                    elif "reward" in row:
+                        continue
                 rel = Path(row["frame"])
                 path = folder / rel
                 if (rel.anchor or ":" in str(rel) or rel.parent != Path("frames")
@@ -276,7 +300,29 @@ class _Labels(list):
         super().__init__()
         self.timestamps = []
         self.weights = []
+        self.economy = []
+        self.digests = []
         self.batch = None
+
+
+class _AuxiliaryBatch(tuple):
+    def __new__(cls, x, chosen, rewards, opportunity):
+        obj = super().__new__(cls, (x, chosen, rewards))
+        obj.opportunity = opportunity
+        return obj
+
+
+def _unique_json_pairs(pairs):
+    result = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError("Duplicate key")
+        result[k] = v
+    return result
+
+
+def _reject_json_constant(token):
+    raise ValueError("Invalid JSON constant")
 
 
 def _teacher_weights(root):
@@ -292,6 +338,64 @@ def _teacher_weights(root):
     except (OSError, ValueError, RuntimeError):
         pass
     return {}
+
+
+def _economy_weights(root):
+    path = root.resolve() / _ECONOMY_FILE
+    try:
+        if not os.path.lexists(path) or _is_reparse_or_link(path):
+            return {}
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size <= 0 or info.st_size > _ECONOMY_MAX_FILE_BYTES
+                or path.resolve(strict=True) != path):
+            return {}
+        saved = json.loads(
+            path.read_bytes().decode("utf8"),
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if (not isinstance(saved, dict)
+                or set(saved) != {"version", "points_per_exalted", "points_by_digest", "total_points"}):
+            return {}
+        if (type(saved["version"]) is not int or saved["version"] != 1
+                or type(saved["points_per_exalted"]) is not int
+                or saved["points_per_exalted"] != _ECONOMY_POINTS_PER_EXALTED):
+            return {}
+        raw_points = saved["points_by_digest"]
+        total_points = saved["total_points"]
+        if (not isinstance(raw_points, dict) or len(raw_points) > _ECONOMY_MAX_ENTRIES
+                or type(total_points) is not int or abs(total_points) > _ECONOMY_MAX_ABS_TOTAL):
+            return {}
+        parsed = {}
+        running = 0
+        for digest, value in raw_points.items():
+            if (not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)
+                    or type(value) is not int or value == 0
+                    or value % _ECONOMY_POINTS_PER_EXALTED != 0
+                    or abs(value) > _ECONOMY_MAX_ABS_POINTS):
+                return {}
+            parsed[digest] = value
+            running += value
+        if running != total_points:
+            return {}
+        return parsed
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeDecodeError):
+        return {}
+
+
+def _economy_weight(points):
+    if isinstance(points, torch.Tensor):
+        exalted = points.abs().to(torch.float32) / float(_ECONOMY_POINTS_PER_EXALTED)
+        return torch.where(
+            points.ne(0),
+            _ECONOMY_WEIGHT_MAX * exalted / (exalted + _ECONOMY_WEIGHT_SCALE),
+            torch.zeros_like(exalted),
+        )
+    if not points:
+        return 0.0
+    exalted = abs(float(points)) / float(_ECONOMY_POINTS_PER_EXALTED)
+    return _ECONOMY_WEIGHT_MAX * exalted / (exalted + _ECONOMY_WEIGHT_SCALE)
 
 
 _FEATURE_CACHE_DIRNAME = "feature_cache"
@@ -784,9 +888,11 @@ def _extract_chunk_features(net, frames, frame_digests, device, store, namespace
 
 
 def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, *,
-             weights=None, seen=None, deduplicate=False, cache_dir=None):
+             weights=None, seen=None, deduplicate=False, cache_dir=None,
+             economy_weights=None, economy_scored=None, economy_stats=None):
     if feedback:
         weights = None
+        economy_weights = None
     sequences = []
     for folder in folders:
         group = []
@@ -809,7 +915,8 @@ def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, 
     )
     result = []
     used = set()
-    need_digest = bool(excluded or weights or seen is not None or deduplicate or store is not None)
+    scored_econ = economy_scored if economy_scored is not None else set()
+    need_digest = bool(excluded or weights or economy_weights or seen is not None or deduplicate or store is not None)
     try:
         for batch_name, seq in sequences:
             previous = None
@@ -839,8 +946,24 @@ def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, 
                         flows.append(flow)
                         labels.append(keys)
                         labels.timestamps.append(t)
+                        if digest is not None:
+                            labels.digests.append(digest)
                         if weights:
                             labels.weights.append(weights.get(digest, 1.))
+                        if economy_weights:
+                            pts = economy_weights.get(digest, 0)
+                            if pts != 0:
+                                if not keys:
+                                    pts = 0
+                                elif digest in scored_econ:
+                                    pts = 0
+                                    if economy_stats is not None:
+                                        economy_stats["duplicate_skipped"] += 1
+                                else:
+                                    scored_econ.add(digest)
+                                    if economy_stats is not None:
+                                        economy_stats["applied"][digest] = pts
+                            labels.economy.append(pts)
                         cursors.append(xy)
                 if frames:
                     chunk, net, device, namespace_key = _extract_chunk_features(
@@ -903,9 +1026,10 @@ def _targets(keys, labels):
     return torch.tensor([[k in row for k in keys] for row in labels], dtype=torch.float32)
 
 
-def _chunks(data, keys, *, weighted=False):
+def _chunks(data, keys, *, weighted=False, economy=False):
     size = 32
     batches = []
+    seen_econ = set()
     for features, labels, xy in data:
         n = len(features)
         pad = (-n) % size
@@ -919,6 +1043,22 @@ def _chunks(data, keys, *, weighted=False):
             values = getattr(labels, "weights", None)
             scale = torch.tensor(values, dtype=torch.float32) if values else torch.ones(n)
             batch += (blocks(scale.reshape(n, 1)).squeeze(-1),)
+        if economy:
+            econ_vals = getattr(labels, "economy", None)
+            digests = getattr(labels, "digests", None)
+            econ = torch.zeros(n, dtype=torch.float32)
+            if econ_vals:
+                for i in range(min(n, len(econ_vals))):
+                    val = float(econ_vals[i])
+                    if val == 0.0 or not math.isfinite(val) or not labels[i]:
+                        continue
+                    digest = digests[i] if digests and i < len(digests) else None
+                    if digest is not None:
+                        if digest in seen_econ:
+                            continue
+                        seen_econ.add(digest)
+                    econ[i] = val
+            batch += (blocks(econ.reshape(n, 1)).squeeze(-1),)
         batches.append(batch)
     return tuple(torch.cat(column) for column in zip(*batches))
 
@@ -936,11 +1076,52 @@ def _expand(old, previous, keys):
     return model
 
 
-def _reward_loss(logits, chosen, rewards):
-    # Bernoulli likelihood only for keys actually pressed.
+def _feedback_row_targets(row, reward, known):
+    if not row or not math.isfinite(reward) or reward == 0.0:
+        return None, False
+    if len(row) == 1 and row[0] in _OPPORTUNITY_GROUPS:
+        if reward >= 0.0:
+            return None, False
+        group = [k for k in _OPPORTUNITY_GROUPS[row[0]] if k in known]
+        return (group, True) if group else (None, False)
+    if not known.issuperset(row):
+        return None, False
+    return list(row), False
+
+
+def _opportunity_loss(logits, mask):
+    m = mask.bool()
+    has = m.any(-1)
+    safe_m = torch.where(has.unsqueeze(-1), m, torch.ones_like(m))
+    s = (nn.functional.softplus(logits) * safe_m.to(logits.dtype)).sum(-1)
+    s_hi = s.clamp_min(1e-4)
+    neg_log_hi = torch.where(
+        s_hi > 0.6931471805599453,
+        -torch.log1p(-torch.exp(-s_hi)),
+        -torch.log((-torch.expm1(-s_hi)).clamp_min(1e-12)),
+    )
+    shifted = torch.where(safe_m, logits, torch.full_like(logits, float("-inf")))
+    lse = torch.logsumexp(shifted, dim=-1)
+    loss = torch.where(s >= 1e-4, neg_log_hi, -lse)
+    return torch.where(has, loss, torch.zeros_like(loss))
+
+
+def _reward_loss(logits, chosen, rewards, opportunity=None):
     penalty = nn.functional.softplus(-logits * rewards.sign().unsqueeze(-1))
-    per_frame = (penalty * chosen).sum(-1) / chosen.sum(-1).clamp_min(1)
-    return (per_frame * rewards.abs()).sum() / rewards.ne(0).sum().clamp_min(1)
+    reg_frame = (penalty * chosen).sum(-1) / chosen.sum(-1).clamp_min(1)
+    if opportunity is None:
+        return (reg_frame * rewards.abs()).sum() / rewards.ne(0).sum().clamp_min(1)
+    opp_flag = opportunity.bool()
+    opp = opp_flag & rewards.lt(0) & chosen.gt(0).any(-1)
+    reg = rewards.ne(0) & ~opp_flag
+    opp_frame = _opportunity_loss(logits, chosen > 0)
+    active = reg | opp
+    per_frame = torch.where(
+        opp,
+        opp_frame,
+        torch.where(reg, reg_frame, torch.zeros_like(reg_frame)),
+    )
+    return (per_frame * rewards.abs() * active).sum() / active.sum().clamp_min(1)
 
 
 def _auxiliary(data, keys):
@@ -948,16 +1129,27 @@ def _auxiliary(data, keys):
     known = set(keys)
     for features, labels, values in data:
         values = values.clone()
+        mapped = _Labels()
         for i, row in enumerate(labels):
-            if not row or not known.issuperset(row):
-                values[i, 0] = 0
-        sequences.append((features, labels, values))
+            reward = float(values[i, 0].item())
+            target, is_opp = _feedback_row_targets(row, reward, known)
+            if target is None:
+                values[i, 0] = 0.0
+                values[i, 1] = 0.0
+                mapped.append([])
+            else:
+                values[i, 1] = 1.0 if is_opp else 0.0
+                mapped.append(target)
+        sequences.append((features, mapped, values))
     if not sequences:
         return None
     x, chosen, values, valid = _chunks(sequences, keys)
     rewards = values[..., 0] * valid
+    opp = (values[..., 1] > 0.5) & valid & rewards.lt(0)
     keep = rewards.ne(0).any(1)
-    return (x[keep], chosen[keep], rewards[keep]) if keep.any() else None
+    if not keep.any():
+        return None
+    return _AuxiliaryBatch(x[keep], chosen[keep], rewards[keep], opp[keep])
 
 
 def _forward(model, features, state=None):
@@ -1150,15 +1342,16 @@ def _composite(metrics):
     )
 
 
-def _feedback_batch_digests(folder, known, excluded):
-    pos, neg, seen = set(), set(), set()
+def _feedback_batch_parts(folder, known, excluded):
+    pos, neg, opp, seen = set(), set(), set(), set()
     try:
         rows = _rows(folder, feedback=True)
     except OSError:
-        return pos, neg
+        return pos, neg, opp
     for _, path, row_keys, xy, _ in rows:
         reward = xy[0]
-        if not row_keys or not known.issuperset(row_keys) or not math.isfinite(reward) or reward == 0:
+        target, is_opp = _feedback_row_targets(row_keys, reward, known)
+        if target is None:
             continue
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1167,10 +1360,17 @@ def _feedback_batch_digests(folder, known, excluded):
         if digest in excluded or digest in seen:
             continue
         seen.add(digest)
-        if reward > 0:
+        if is_opp:
+            opp.add(digest)
+        elif reward > 0:
             pos.add(digest)
         else:
             neg.add(digest)
+    return pos, neg, opp
+
+
+def _feedback_batch_digests(folder, known, excluded):
+    pos, neg, _ = _feedback_batch_parts(folder, known, excluded)
     return pos, neg
 
 
@@ -1215,18 +1415,20 @@ def _split_feedback_batches(folders, keys, prior=None, excluded=(), *, require_f
     blocked = set(excluded)
     for folder in pinned_train:
         blocked.update(_feedback_all_digests(folder))
-    stats = {f: _feedback_batch_digests(f, known, blocked) for f in pinned_eval + fresh}
+    parts = {f: _feedback_batch_parts(f, known, blocked) for f in pinned_eval + fresh}
+    stats = {f: (parts[f][0], parts[f][1]) for f in parts}
     pinned_train_usable = (not require_fresh_train) and any(
-        any(_feedback_batch_digests(f, known, excluded))
+        any(_feedback_batch_parts(f, known, excluded))
         for f in pinned_train
     )
     chosen = list(pinned_eval)
-    eval_pos, eval_neg = set(), set()
+    eval_pos, eval_neg, eval_opp = set(), set(), set()
     contributing = 0
     for folder in sorted(pinned_eval, key=lambda p: p.name.casefold()):
         seen_eval = eval_pos | eval_neg
         new_p = stats[folder][0] - seen_eval
         new_n = stats[folder][1] - seen_eval
+        eval_opp |= parts[folder][2]
         if new_p or new_n:
             contributing += 1
             eval_pos |= new_p
@@ -1241,14 +1443,14 @@ def _split_feedback_batches(folders, keys, prior=None, excluded=(), *, require_f
     def has_train_sample(pool, eval_digests):
         if pinned_train_usable:
             return True
-        return any((stats[f][0] | stats[f][1]) - eval_digests for f in pool)
+        return any((parts[f][0] | parts[f][1] | parts[f][2]) - eval_digests for f in pool)
 
-    def can_finish(pool, batches, pos_set, neg_set):
-        seen_eval = pos_set | neg_set
+    def can_finish(pool, batches, pos_set, neg_set, opp_set):
+        seen_eval = pos_set | neg_set | opp_set
         if is_sufficient(batches, pos_set, neg_set):
             return has_train_sample(pool, seen_eval)
         train_options = [None] if pinned_train_usable else [
-            f for f in pool if (stats[f][0] | stats[f][1]) - seen_eval
+            f for f in pool if (parts[f][0] | parts[f][1] | parts[f][2]) - seen_eval
         ]
         for reserved in train_options:
             avail = [f for f in pool if f != reserved]
@@ -1284,11 +1486,12 @@ def _split_feedback_batches(folders, keys, prior=None, excluded=(), *, require_f
                 continue
             next_pos = eval_pos | new_p
             next_neg = eval_neg | new_n
+            next_opp = eval_opp | parts[candidate][2]
             next_pool = [f for f in remaining if f != candidate]
             if currently_sufficient:
-                ok = has_train_sample(next_pool, next_pos | next_neg)
+                ok = has_train_sample(next_pool, next_pos | next_neg | next_opp)
             else:
-                ok = can_finish(next_pool, contributing + 1, next_pos, next_neg)
+                ok = can_finish(next_pool, contributing + 1, next_pos, next_neg, next_opp)
             if ok:
                 feasible.append((candidate, new_p, new_n))
         if not feasible:
@@ -1313,9 +1516,10 @@ def _split_feedback_batches(folders, keys, prior=None, excluded=(), *, require_f
         remaining.remove(pick)
         eval_pos |= new_p
         eval_neg |= new_n
+        eval_opp |= parts[pick][2]
         contributing += 1
 
-    eval_digests = eval_pos | eval_neg
+    eval_digests = eval_pos | eval_neg | eval_opp
     chosen_set = set(chosen)
     if not (is_sufficient(contributing, eval_pos, eval_neg)
             and has_train_sample(remaining, eval_digests)):
@@ -1338,14 +1542,16 @@ def _filter_outcome_data(data, keys):
         batch_used = False
         for i, row in enumerate(labels):
             reward = float(cleaned[i, 0].item())
-            if not row or not known.issuperset(row) or not math.isfinite(reward) or reward == 0.0:
+            target, is_opp = _feedback_row_targets(row, reward, known)
+            if target is None:
                 cleaned[i, 0] = 0.0
                 continue
             batch_used = True
-            if reward > 0.0:
-                pos_count += 1
-            else:
-                neg_count += 1
+            if not is_opp:
+                if reward > 0.0:
+                    pos_count += 1
+                else:
+                    neg_count += 1
         if batch_used:
             batch_name = getattr(labels, "batch", None)
             if batch_name:
@@ -1357,10 +1563,10 @@ def _filter_outcome_data(data, keys):
 @torch.no_grad()
 def _evaluate_outcome(model, keys, data):
     key_index = {k: i for i, k in enumerate(keys)}
-    pos_count = neg_count = 0
-    pos_weight = neg_weight = 0.0
-    pos_align_sum = neg_align_sum = 0.0
-    pos_hit_sum = neg_hit_sum = 0.0
+    pos_count = neg_count = opp_count = 0
+    pos_weight = neg_weight = opp_weight = 0.0
+    pos_align_sum = neg_align_sum = opp_align_sum = 0.0
+    pos_hit_sum = neg_hit_sum = opp_hit_sum = 0.0
     for features, labels, values in data:
         state = None
         outputs = []
@@ -1373,6 +1579,41 @@ def _evaluate_outcome(model, keys, data):
         for i, (row, reward_vec) in enumerate(zip(labels, values)):
             reward = float(reward_vec[0].item())
             if not row or not math.isfinite(reward) or reward == 0.0:
+                continue
+            if len(row) == 1 and row[0] in _OPPORTUNITY_GROUPS:
+                if reward >= 0.0:
+                    continue
+                group = [k for k in _OPPORTUNITY_GROUPS[row[0]] if k in key_index]
+                if not group:
+                    continue
+                no_resp = 1.0
+                for k in group:
+                    no_resp *= 1.0 - float(probs[i, key_index[k]].item())
+                resp_p = 1.0 - no_resp
+                group_set = set(group)
+                unrelated = [k for k in keys if k not in group_set]
+                if unrelated:
+                    mean_u = sum(float(probs[i, key_index[k]].item()) for k in unrelated) / len(unrelated)
+                    non_spam = 1.0 - mean_u
+                    unrelated_hit = sum(1.0 if bool(pred[i, key_index[k]].item()) else 0.0 for k in unrelated) / len(unrelated)
+                else:
+                    non_spam = 1.0
+                    unrelated_hit = 0.0
+                conflict = 0.0
+                if row[0] == "idle_move":
+                    for a, b in (("move_left", "move_right"), ("move_up", "move_down")):
+                        if a in group_set and b in group_set:
+                            pair_p = float(probs[i, key_index[a]].item()) * float(probs[i, key_index[b]].item())
+                            if pair_p > conflict:
+                                conflict = pair_p
+                opp_align = resp_p * non_spam * (1.0 - conflict)
+                hit_g = 1.0 if any(bool(pred[i, key_index[k]].item()) for k in group) else 0.0
+                opp_hit = hit_g * (1.0 - unrelated_hit)
+                weight = abs(reward)
+                opp_count += 1
+                opp_weight += weight
+                opp_align_sum += weight * opp_align
+                opp_hit_sum += weight * opp_hit
                 continue
             chosen_probs = [
                 float(probs[i, key_index[k]].item()) if k in key_index else 0.0
@@ -1402,25 +1643,36 @@ def _evaluate_outcome(model, keys, data):
             raw=None,
             positive_score=None,
             negative_score=None,
+            opportunity_score=None,
             balanced_accuracy=None,
             positive_samples=pos_count,
             negative_samples=neg_count,
-            total_samples=pos_count + neg_count,
+            opportunity_samples=opp_count,
+            total_samples=pos_count + neg_count + opp_count,
         )
     pos_align = pos_align_sum / pos_weight
     neg_align = neg_align_sum / neg_weight
-    raw = 0.5 * (pos_align + neg_align)
-    bal_acc = 0.5 * (pos_hit_sum / pos_weight + neg_hit_sum / neg_weight)
+    if opp_count > 0 and opp_weight > 0.0:
+        opp_align_mean = opp_align_sum / opp_weight
+        raw = (pos_align + neg_align + opp_align_mean) / 3.0
+        bal_acc = (pos_hit_sum / pos_weight + neg_hit_sum / neg_weight + opp_hit_sum / opp_weight) / 3.0
+        opp_score = round(opp_align_mean * 100, 2)
+    else:
+        raw = 0.5 * (pos_align + neg_align)
+        bal_acc = 0.5 * (pos_hit_sum / pos_weight + neg_hit_sum / neg_weight)
+        opp_score = None
     return dict(
         ready=True,
         score=round(raw * 100, 2),
         raw=raw,
         positive_score=round(pos_align * 100, 2),
         negative_score=round(neg_align * 100, 2),
+        opportunity_score=opp_score,
         balanced_accuracy=round(bal_acc * 100, 2),
         positive_samples=pos_count,
         negative_samples=neg_count,
-        total_samples=pos_count + neg_count,
+        opportunity_samples=opp_count,
+        total_samples=pos_count + neg_count + opp_count,
     )
 
 
@@ -1449,14 +1701,19 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
     batch_size = 8
     use_outcome = bool(outcome_eval)
     feedback_only = not data
+    opp = getattr(auxiliary, "opportunity", None) if auxiliary is not None else None
     if feedback_only:
         if auxiliary is None:
             raise ValueError("No training data")
         ax, chosen, rewards = auxiliary
         weight = 1.0
     else:
-        features, actions, coords, valid, scale = _chunks(data, keys, weighted=True)
-        importance = torch.where(actions.any(-1), 1., .2) * valid
+        features, actions, coords, valid, scale, econ_points = _chunks(data, keys, weighted=True, economy=True)
+        econ_active = econ_points.ne(0) & valid & actions.any(-1)
+        econ_points = torch.where(econ_active, econ_points, torch.zeros_like(econ_points))
+        neg_econ = econ_points.lt(0)
+        bc_valid = valid & ~neg_econ
+        importance = torch.where(actions.any(-1), 1., .2) * bc_valid
         positives = (actions * importance[..., None]).sum((0, 1))
         negatives = importance.sum() - positives
         ratio = (negatives / positives.clamp_min(1)).clamp(.25, 100)
@@ -1466,7 +1723,7 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         classify = nn.BCEWithLogitsLoss(pos_weight=ratio, reduction="none")
         batches = math.ceil(len(features) / batch_size)
         mass = (negatives + ratio * positives).clamp_min(1) / batches
-        aim_valid = valid & torch.isfinite(coords).all(-1)
+        aim_valid = bc_valid & torch.isfinite(coords).all(-1)
         mouse = _mouse(keys, actions.flatten(0, 1)).reshape_as(valid)
         aim_weight = importance * aim_valid * (1 + 5 * mouse.float())
         aim_mass = aim_weight.sum().clamp_min(1) / batches
@@ -1485,7 +1742,8 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         if feedback_only:
             for idx in torch.randperm(len(ax)).split(batch_size):
                 logits, _ = _forward(model, ax[idx])
-                loss = _reward_loss(logits[..., :-2], chosen[idx], rewards[idx])
+                loss = _reward_loss(logits[..., :-2], chosen[idx], rewards[idx],
+                                    opp[idx] if opp is not None else None)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.)
@@ -1499,10 +1757,18 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
                 if mask.any():
                     delta = output[..., -2:][mask].sigmoid() - coords[idx][mask]
                     loss = loss + 2 * (aim_weight[idx][mask] * delta.norm(dim=-1)).sum() / aim_mass
+                ep = econ_points[idx]
+                em = ep.ne(0)
+                if em.any():
+                    ew = _economy_weight(ep)
+                    epen = nn.functional.softplus(-output[..., :-2] * ep.sign().unsqueeze(-1))
+                    eframe = (epen * actions[idx]).sum(-1) / actions[idx].sum(-1).clamp_min(1)
+                    loss = loss + (eframe * ew * em).sum() / valid[idx].sum().clamp_min(1)
                 if auxiliary is not None:
                     sample = torch.randint(len(ax), (len(idx),))
                     logits, _ = _forward(model, ax[sample])
-                    aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample])
+                    aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample],
+                                       opp[sample] if opp is not None else None)
                     loss = (1 - weight) * loss + weight * aux
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -2026,8 +2292,24 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
     active_human = plan["active_human"]
     active_fb = plan["active_fb"]
     options = {"weights": _teacher_weights(root)} if teacher is True else {}
+    raw_econ = _economy_weights(root) if teacher is True else {}
+    prior_econ = (prior or {}).get("economy")
+    prior_scored = {
+        d for d in (prior_econ.get("scored_digests", []) if isinstance(prior_econ, dict) else [])
+        if isinstance(d, str) and _SHA256_RE.fullmatch(d)
+    }
+    stale_econ = {d for d in raw_econ if d in prior_scored}
+    active_econ = {d: v for d, v in raw_econ.items() if d not in prior_scored}
+    econ_scored = set(prior_scored)
+    econ_stats = dict(applied={}, duplicate_skipped=0)
     fit_hashes = set()
-    fit_options = dict(options, seen=fit_hashes) if (active_fb or plan["pinned_fb_eval"]) else options
+    fit_options = dict(options, seen=fit_hashes) if (active_fb or plan["pinned_fb_eval"]) else dict(options)
+    if active_econ:
+        fit_options.update(
+            economy_weights=active_econ,
+            economy_scored=econ_scored,
+            economy_stats=econ_stats,
+        )
     fit_sessions, tuning_sessions = _select_tuning_sessions(active_human, prior, excluded)
     data = []
     tuning_data = []
@@ -2038,6 +2320,10 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
                                 on_frames=frames("학습", 2, 34), **fit_options)
             except ValueError:
                 fit_hashes.clear()
+                econ_scored.clear()
+                econ_scored.update(prior_scored)
+                econ_stats["applied"].clear()
+                econ_stats["duplicate_skipped"] = 0
                 fit_sessions, tuning_sessions = list(active_human), []
                 try:
                     data = _extract(fit_sessions, net, target, excluded=excluded,
@@ -2081,7 +2367,7 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
     for folder in prior_fb_train_present:
         prior_fb_blocked.update(_feedback_all_digests(folder))
     prior_fb_train_usable = any(
-        any(_feedback_batch_digests(f, set(keys), excluded))
+        any(_feedback_batch_parts(f, set(keys), excluded))
         for f in prior_fb_train_present
     )
     outcome_eval = None
@@ -2178,9 +2464,11 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
             score=outcome_new["score"],
             positive_score=outcome_new["positive_score"],
             negative_score=outcome_new["negative_score"],
+            opportunity_score=outcome_new.get("opportunity_score"),
             balanced_accuracy=outcome_new["balanced_accuracy"],
             positive_samples=outcome_new["positive_samples"],
             negative_samples=outcome_new["negative_samples"],
+            opportunity_samples=outcome_new.get("opportunity_samples", 0),
             total_samples=outcome_new["total_samples"],
             batches=list(eval_batches),
             previous_score=outcome_old["score"] if outcome_old is not None else None,
@@ -2195,14 +2483,36 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
             score=None,
             positive_score=None,
             negative_score=None,
+            opportunity_score=None,
             balanced_accuracy=None,
             positive_samples=0,
             negative_samples=0,
+            opportunity_samples=0,
             total_samples=0,
             batches=[],
             previous_score=None,
             regressed=False,
         )
+    applied_econ = econ_stats["applied"]
+    applied_points = list(applied_econ.values())
+    net_points = sum(applied_points)
+    gross_pos = sum(v for v in applied_points if v > 0)
+    gross_neg = sum(v for v in applied_points if v < 0)
+    economy_summary = dict(
+        points_per_exalted=_ECONOMY_POINTS_PER_EXALTED,
+        applied_events=len(applied_points),
+        positive_events=sum(1 for v in applied_points if v > 0),
+        negative_events=sum(1 for v in applied_points if v < 0),
+        net_points=net_points,
+        gross_positive_points=gross_pos,
+        gross_negative_points=gross_neg,
+        max_abs_points=max((abs(v) for v in applied_points), default=0),
+        net_exalted=net_points / float(_ECONOMY_POINTS_PER_EXALTED),
+        rejected_stale=len(stale_econ),
+        rejected_unseen=len(set(active_econ) - set(applied_econ)),
+        duplicate_skipped=econ_stats["duplicate_skipped"],
+        scored_digests=sorted(prior_scored | set(applied_econ)),
+    )
     feedback_count = int(auxiliary[2].ne(0).sum()) if auxiliary is not None else 0
     new_fb_eval = (
         [p for p in fb_eval_folders if p.name.casefold() not in accepted_fb_eval_cf]
@@ -2235,6 +2545,7 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
                    feedback_train_sessions=merged_fb_train,
                    feedback_eval_sessions=merged_fb_eval,
                    outcome_validation=outcome_validation,
+                   economy=economy_summary,
                    validation_mode="reward_prediction" if outcome_reliable else "human_imitation")
     dodge_frames, dodge_events = _train_dodge_counts(data)
     metrics.update(train_dodge_frames=dodge_frames, train_dodge_events=dodge_events,
