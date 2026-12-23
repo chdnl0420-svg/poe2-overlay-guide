@@ -2294,6 +2294,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     on_confirmed_start=self._focus_self_for_vision_practice,
                 )
             return page.stop_vision_practice_mcp()
+        if action in ("get_learning_status", "stop_learning", "get_recording_status", "stop_recording"):
+            page = getattr(self, "learning_page", None)
+            if page is None:
+                return {"error": "학습 화면이 준비되지 않았습니다."}
+            if action == "get_learning_status":
+                return page.learning_status()
+            if action == "stop_learning":
+                return page.stop_learning_mcp(args)
+            if action == "get_recording_status":
+                return page.recording_status()
+            return page.stop_recording_mcp(args)
         session = self.play_chat.session
         active = bool(session and session.is_alive())
         if action=="send_local_task":
@@ -2328,6 +2339,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if action == "update_guide":
             if self._update_downloading:
                 return {"state": "downloading"}
+            page = getattr(self, "learning_page", None)
+            if page is not None and (page.is_recording() or page.is_training()):
+                return {"state": "deferred"}
+            if (page is not None
+                    and callable(getattr(page, "is_auto_paused_for_update", None))
+                    and page.is_auto_paused_for_update() is True
+                    and callable(getattr(page, "pause_auto_training_for_update", None))):
+                page.pause_auto_training_for_update()
             self._mcp_update_requested = True
             if self.btn_check_update.isEnabled():
                 self._start_update_check(silent=False)
@@ -2335,7 +2354,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         return {"error": "지원하지 않는 명령입니다."}
 
     def _poll_mcp_commands(self) -> None:
-        guide_control.dispatch(self._mcp_cmd_path.parent, self._handle_play_command)
+        if getattr(self, "_mcp_dispatching", False):
+            return
+        self._mcp_dispatching = True
+        try:
+            guide_control.dispatch(self._mcp_cmd_path.parent, self._handle_play_command)
+        finally:
+            self._mcp_dispatching = False
         session=self.play_chat.session
         if (self.auto_update_enabled and session and session.is_alive() and not session.stop_event.is_set()
                 and session.live.policy_update.is_set() and not self._quitting and not self._update_downloading
@@ -2373,6 +2398,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["auto_update_enabled"] = self.auto_update_enabled
         save_user_state(self.user_state)
 
+    def _release_learning_update_pause(self) -> None:
+        page = getattr(self, "learning_page", None)
+        release = getattr(page, "release_update_pause", None)
+        if callable(release):
+            release()
+
     def _defer_update_for_learning(self, *, notify: bool) -> bool:
         page = getattr(self, "learning_page", None)
         if page is None or not (page.is_recording() or page.is_training()):
@@ -2407,6 +2438,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if not silent:
             self._mcp_update_requested = False
         if self._defer_update_for_learning(notify=not silent):
+            if not silent:
+                self._release_learning_update_pause()
             return
         self._latest_update_info = info
         if getattr(info, "has_update", False):
@@ -2447,13 +2480,24 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_upd_status.setStyleSheet("color: #8BA1B9;")
             self.btn_install_update.setEnabled(False)
             self.lbl_dash_update_pill.setText(f"● 자동 업데이트 v{ver} 최신")
+        if not silent:
+            self._release_learning_update_pause()
 
     def _start_update_download(self, auto_silent: bool = False) -> None:
         info = self._latest_update_info
         if not info or not info.download_url or self._update_downloading:
+            if not self._update_downloading:
+                self._release_learning_update_pause()
             return
         if self._defer_update_for_learning(notify=True):
+            self._release_learning_update_pause()
             return
+        page = getattr(self, "learning_page", None)
+        if (page is not None
+                and callable(getattr(page, "is_auto_paused_for_update", None))
+                and page.is_auto_paused_for_update() is True
+                and callable(getattr(page, "pause_auto_training_for_update", None))):
+            page.pause_auto_training_for_update()
         self._update_downloading = True
         self._update_auto_silent = bool(auto_silent)
         self.btn_install_update.setEnabled(False)
@@ -2492,11 +2536,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.btn_install_update.setEnabled(True)
             self.lbl_upd_status.setText(f"⚠ 다운로드 실패: {err}")
             self.lbl_upd_status.setStyleSheet("color: #F87171;")
+            self._release_learning_update_pause()
             return
         if self._defer_update_for_learning(notify=True):
             self.pb_update.setVisible(False)
             self.btn_install_update.setEnabled(True)
             self.lbl_dash_update_pill.setText("● 업데이트 보류 중")
+            self._release_learning_update_pause()
             return
         self.pb_update.setValue(100)
         if self._update_auto_silent:
@@ -2517,6 +2563,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         except Exception as exc:
             self.btn_install_update.setEnabled(True)
             self.lbl_upd_status.setText(f"⚠ 설치 파일 실행 오류: {exc}")
+            self._release_learning_update_pause()
 
     # ── 가이드 실행/중지 및 튜토리얼 제어 ──────────────────────────
     def _populate_sim_zones(self) -> None:

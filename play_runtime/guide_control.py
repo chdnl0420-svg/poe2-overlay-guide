@@ -8,7 +8,9 @@ from .state import read
 PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "enter_portal", "open_stash",
                  "close_panel", "passive_hover", "passive_select", "passive_apply", "options", "filter_click", "bag_status", "tree_zoom", "bag_hover", "camp_approach", "camp_depart", "stash_tab", "store_cell", "close_stash", "view_tab", "ctrl_click")
 ACTIONS = ("start_local_play", "stop_local_play", "update_guide", "game_panel", "send_local_task",
-           "get_vision_practice_status", "start_vision_practice", "stop_vision_practice")
+           "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
+           "get_learning_status", "stop_learning", "get_recording_status", "stop_recording")
+ARGS_ACTIONS = ("game_panel", "send_local_task", "start_vision_practice", "stop_learning", "stop_recording")
 
 
 def _write(path, data):
@@ -30,7 +32,7 @@ def request(root, action, timeout=4.0, args=None):
         while time.monotonic() < deadline:
             result = read(reply)
             if result:
-                if "error" in result:
+                if "error" in result and (set(result) == {"error"} or result.get("ok") is False):
                     raise RuntimeError(result["error"])
                 return result
             time.sleep(.05)
@@ -55,7 +57,7 @@ def dispatch(root, handle):
                 or not 0 < expires-time.time() <= 4):
             continue
         try:
-            result = handle(data["action"], data.get("args")) if data["action"] in ("game_panel", "send_local_task", "start_vision_practice") else handle(data["action"])
+            result = handle(data["action"], data.get("args")) if data["action"] in ARGS_ACTIONS else handle(data["action"])
         except Exception as exc:
             result = {"error": type(exc).__name__}
         if time.time() < expires:

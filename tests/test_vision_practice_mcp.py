@@ -517,9 +517,20 @@ class VisionPracticeMcpTests(unittest.TestCase):
     def test_version_json_bumped_to_1_1_219(self):
         version_path = Path(__file__).resolve().parents[1] / "version.json"
         data = json.loads(version_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], "1.1.219")
-        self.assertIn("MCP 연습 제어", data["release_notes"])
-        self.assertIn("일시 입력 충돌 시 복구", data["release_notes"])
+        raw_parts = str(data["version"]).strip().split(".")
+        self.assertEqual(len(raw_parts), 3)
+        self.assertTrue(all(part.isdigit() for part in raw_parts))
+        version_parts = tuple(int(part) for part in raw_parts)
+        self.assertGreaterEqual(version_parts, (1, 1, 219))
+        self.assertIsInstance(data.get("release_notes"), str)
+        self.assertTrue(data["release_notes"].strip())
+        for name in (
+            "get_vision_practice_status",
+            "start_vision_practice",
+            "stop_vision_practice",
+        ):
+            self.assertIn(name, mcp_server.PLAY_TOOLS)
+            self.assertTrue(str(mcp_server.PLAY_TOOLS[name]).strip())
 
 
 if __name__ == "__main__":

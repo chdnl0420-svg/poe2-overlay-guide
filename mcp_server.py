@@ -138,6 +138,10 @@ PLAY_TOOLS = {
     "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계 및 카운터를 조회합니다.",
     "start_vision_practice": "명시적 확인(confirmed=true)과 get_vision_practice_status로 조회한 현재 후보 model_sha256을 검증해 실행 중인 PoE2Guide의 시각 AI 연습 플레이를 시작합니다.",
     "stop_vision_practice": "실행 중인 PoE2Guide의 시각 AI 연습 플레이만 명시적으로 중지합니다.",
+    "get_learning_status": "실행 중인 PoE2Guide의 시각 AI 학습 상태, 단계, 진행률, 자동 학습 보류 여부, 오류 및 마지막 중지 결과를 조회합니다.",
+    "stop_learning": "실행 중인 PoE2Guide의 수동 또는 자동 시각 AI 학습을 중지하고 종료를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
+    "get_recording_status": "실행 중인 PoE2Guide의 데모 녹화 상태, 단계, 프레임·입력 수, 재개 예약 여부, 오류 및 마지막 중지 결과를 조회합니다.",
+    "stop_recording": "실행 중인 PoE2Guide의 데모 녹화를 중지·저장하고 종료 및 재개 예약 해제를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
@@ -156,6 +160,8 @@ for name, description in PLAY_TOOLS.items():
             "model_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
         }
         required = ["confirmed", "model_sha256"]
+    if name in ("stop_learning", "stop_recording"):
+        properties = {"for_update": {"type": "boolean"}}
     schema = dict(type="object", properties=properties, additionalProperties=False)
     if required:
         schema["required"] = required
@@ -256,6 +262,13 @@ class Poe2GuideMCPServer:
                 "request_id": uuid.uuid4().hex,
                 "issued_at": time.time(),
             }
+            return guide_control.request(self.base_dir, name, args=payload)
+        if name in ("stop_learning", "stop_recording"):
+            if not isinstance(args, dict) or set(args) - {"for_update"}:
+                raise ValueError("지원하지 않는 인자입니다.")
+            if "for_update" in args and type(args["for_update"]) is not bool:
+                raise ValueError("for_update는 불리언 값이어야 합니다.")
+            payload = {"for_update": bool(args.get("for_update", False))}
             return guide_control.request(self.base_dir, name, args=payload)
         if not isinstance(args, dict) or set(args) - ({"source", "limit"} if name == "get_play_log" else set()):
             raise ValueError("지원하지 않는 인자입니다.")

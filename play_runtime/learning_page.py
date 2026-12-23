@@ -321,6 +321,7 @@ class LearningPage(QtWidgets.QWidget):
         self._counts = "프레임 0, 입력 0"
         self._marker = self.root / "vision_auto.enabled"
         self._attempt = self.root / "vision_attempt.json"
+        self._stopped_file = self.root / "vision_stopped.json"
         self._auto_job = False
         self._teacher_marker = self.root / "demo_teacher.enabled"
         self._judge_marker = self.root / "vision_judge.enabled"
@@ -330,12 +331,20 @@ class LearningPage(QtWidgets.QWidget):
         self._active_snapshot = None
         self._stopped_snapshot = None
         self._stopped_pending = None
+        self._last_learning_error = ""
+        self._last_recording_error = ""
+        self._last_learning_stop_result = None
+        self._last_recording_stop_result = None
+        self._update_pause_active = False
+        self._update_pause_until = 0.0
+        self._update_pause_ttl = self._UPDATE_PAUSE_TTL_SEC
         self._tries = 0
         self._attempted = False
         self._exam_bars = {}
         self._exam_bar_anims = []
         self.speed = SpeedTimers(self.root)
         self._ensure_enabled_markers()
+        self._load_stopped_state()
 
         self.setObjectName("LearningPage")
         self.setStyleSheet("""
@@ -1841,12 +1850,16 @@ class LearningPage(QtWidgets.QWidget):
     def _auto_tick(self):
         if self._closing or not self.vision_auto.isChecked() or not self._marker.is_file():
             return
+        if self.is_auto_paused_for_update():
+            self._set_auto_status("업데이트 대기 (자동 학습 보류)")
+            return
         if self._job or self._recording:
             return
         busy = self.block_play()
         pending = self._pending_flags()
         if pending and pending != self._stopped_pending:
             self._stopped_pending = None
+            self._save_stopped_state()
         judge = (self.vision_judge.isChecked() and self._judge_marker.is_file()
                  and bool(pending) and pending != self._stopped_pending)
         snapshot = None
@@ -1861,12 +1874,15 @@ class LearningPage(QtWidgets.QWidget):
                         or (snapshot == self._retry_snapshot and self._tries >= 3)):
                     self._set_auto_status("새 자료 대기")
                     return
-                self._stopped_snapshot = None
+                if self._stopped_snapshot is not None:
+                    self._stopped_snapshot = None
+                    self._save_stopped_state()
             except OSError:
                 self._set_auto_status("자료 확인 실패")
                 return
         self._judge_cancel.clear()
         self._reset_cancel()
+        self._last_learning_error = ""
         self._active_snapshot = snapshot
         self._auto_job = True
         self._set_auto_status("자료 확인 중")
@@ -1885,6 +1901,8 @@ class LearningPage(QtWidgets.QWidget):
     def _check_feedback(self, busy, judge):
         if self._cancel.is_set() or not self._marker.is_file():
             return "자동 학습 중지"
+        if self.is_auto_paused_for_update():
+            return "업데이트 대기 (자동 학습 보류)"
         if (judge and self._marker.is_file() and self._judge_marker.is_file()
                 and not self._judge_cancel.is_set()):
             try:
@@ -1916,7 +1934,9 @@ class LearningPage(QtWidgets.QWidget):
                 return "자동 학습 대기 (새 판정 16건 필요)" if busy else "자동 학습 대기 (새 자료 없음)"
             if snapshot == self._stopped_snapshot:
                 return "자동 학습 대기 (중지된 자료)"
-            self._stopped_snapshot = None
+            if self._stopped_snapshot is not None:
+                self._stopped_snapshot = None
+                self._save_stopped_state()
             self._active_snapshot = snapshot
             if snapshot != self._retry_snapshot:
                 self._retry_snapshot = snapshot
@@ -2093,6 +2113,448 @@ class LearningPage(QtWidgets.QWidget):
         "wasd_action_keys",
     )
     _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+    _MCP_STOP_WAIT_SEC = 1.5
+    _UPDATE_PAUSE_TTL_SEC = 120.0
+    _PATH_RE = re.compile(
+        r"(?:file://[^\s,;\"']+|(?:[A-Za-z]:)[\\/][^\s,;\"']*|\\\\[^\s,;\"']+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)"
+    )
+    _SECRET_PREFIX_RE = re.compile(r"(?<![a-z0-9])sk[-_]", re.IGNORECASE)
+    _SUBSTR_SECRET_MARKERS = tuple(m for m in _SECRET_MARKERS if m not in ("sk-", "sk_"))
+
+    @classmethod
+    def _contains_secret(cls, text):
+        lowered = text.lower()
+        return bool(
+            cls._SECRET_PREFIX_RE.search(text)
+            or any(marker in lowered for marker in cls._SUBSTR_SECRET_MARKERS)
+        )
+
+    @classmethod
+    def _sanitize_status_text(cls, value, *, default=""):
+        if not isinstance(value, str):
+            return default
+        raw = _clean_visible(value).strip()
+        if not raw:
+            return default
+        if cls._contains_secret(raw):
+            return "redacted"
+        scrubbed = cls._PATH_RE.sub("[path]", raw)
+        scrubbed = re.sub(r"\s+", " ", scrubbed).strip()[:160]
+        if not scrubbed:
+            return default
+        if cls._contains_secret(scrubbed):
+            return "redacted"
+        return scrubbed
+
+    def _load_stopped_state(self):
+        try:
+            data = json.loads(self._stopped_file.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        snapshot = data.get("snapshot")
+        if isinstance(snapshot, dict):
+            self._stopped_snapshot = snapshot
+        pending = data.get("pending")
+        if isinstance(pending, list) and all(isinstance(x, str) for x in pending):
+            self._stopped_pending = tuple(pending)
+
+    def _save_stopped_state(self):
+        try:
+            if self._stopped_snapshot is None and self._stopped_pending is None:
+                self._stopped_file.unlink(missing_ok=True)
+                return
+            self.root.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "snapshot": self._stopped_snapshot if isinstance(self._stopped_snapshot, dict) else None,
+                "pending": list(self._stopped_pending) if isinstance(self._stopped_pending, tuple) else None,
+            }
+            tmp = self._stopped_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf8")
+            tmp.replace(self._stopped_file)
+        except OSError:
+            return
+
+    def _record_stopped_snapshot(self):
+        stopped = self._active_snapshot
+        if stopped is None:
+            try:
+                stopped = self._snapshot(False, False, check_cancel=False)
+            except OSError:
+                stopped = None
+        self._stopped_snapshot = stopped
+        self._stopped_pending = self._pending_flags()
+        self._save_stopped_state()
+
+    def pause_auto_training_for_update(self, ttl=None):
+        duration = self._update_pause_ttl if ttl is None else max(0.0, float(ttl))
+        self._update_pause_active = True
+        self._update_pause_until = time.monotonic() + duration
+
+    def is_auto_paused_for_update(self):
+        if not self._update_pause_active:
+            return False
+        if time.monotonic() >= self._update_pause_until:
+            self._update_pause_active = False
+            self._update_pause_until = 0.0
+            return False
+        return True
+
+    def release_update_pause(self):
+        self._update_pause_active = False
+        self._update_pause_until = 0.0
+
+    @staticmethod
+    def _validate_stop_args(args):
+        if args is None:
+            return False, None
+        if not isinstance(args, dict) or set(args) - {"for_update"}:
+            return None, "유효하지 않은 인자입니다."
+        if "for_update" in args and type(args["for_update"]) is not bool:
+            return None, "for_update는 불리언 값이어야 합니다."
+        return bool(args.get("for_update", False)), None
+
+    def _wait_for_job_finish(self, expected_job, timeout):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            if self._job != expected_job:
+                return True
+            worker = self._worker
+            if worker is not None and worker.is_alive():
+                worker.join(min(0.02, max(0.0, deadline - time.monotonic())))
+            else:
+                QtCore.QCoreApplication.processEvents(
+                    QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                )
+                if self._job != expected_job:
+                    return True
+                if worker is None:
+                    break
+                time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
+        if self._worker is None or not self._worker.is_alive():
+            QtCore.QCoreApplication.processEvents(
+                QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+            )
+        return self._job != expected_job
+
+    def _recording_resume_pending(self):
+        if (self.root / "resume_recording.json").is_file():
+            return True
+        recorder = self.recorder
+        if recorder is not None:
+            pending_fn = getattr(recorder, "pending", None)
+            if callable(pending_fn):
+                try:
+                    if pending_fn() is True:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def learning_status(self):
+        running = bool(self.is_training())
+        auto_paused = self.is_auto_paused_for_update()
+        if running:
+            stage = "stopping" if self._cancel.is_set() else "training"
+            mode = "auto" if self._auto_job else "manual"
+        elif auto_paused:
+            stage = "paused_for_update"
+            mode = "idle"
+        elif self._last_learning_error:
+            stage = "error"
+            mode = "idle"
+        else:
+            stage = "idle"
+            mode = "idle"
+        percent = self.vision_progress.value() if self._vision_progress_seen else None
+        detail = (
+            self._sanitize_status_text(self.vision_progress_detail.text())
+            if self._vision_progress_seen
+            else self._sanitize_status_text(self.vision_status.text())
+        )
+        return {
+            "running": running,
+            "stage": stage,
+            "mode": mode,
+            "auto_enabled": bool(self.vision_auto.isChecked() and self._marker.is_file()),
+            "auto_paused_for_update": auto_paused,
+            "progress": {
+                "percent": percent,
+                "detail": detail,
+            },
+            "status_text": self._sanitize_status_text(self.vision_status.text()),
+            "error": self._last_learning_error,
+            "last_stop_result": dict(self._last_learning_stop_result) if self._last_learning_stop_result is not None else None,
+        }
+
+    def stop_learning_mcp(self, args=None):
+        for_update, arg_error = self._validate_stop_args(args)
+        if arg_error:
+            return {"error": arg_error}
+        if self._closing:
+            return {"error": "가이드를 종료하는 중입니다."}
+        if for_update:
+            self.pause_auto_training_for_update()
+        if not self.is_training():
+            stop_info = {
+                "status": "already_stopped",
+                "for_update": for_update,
+                "auto_paused_for_update": self.is_auto_paused_for_update(),
+                "error": "",
+            }
+            self._last_learning_stop_result = stop_info
+            status = self.learning_status()
+            status.update(
+                result="already_stopped",
+                stopped=True,
+                pending=False,
+                already_stopped=True,
+                for_update=for_update,
+            )
+            return status
+        self._cancel_vision()
+        self._record_stopped_snapshot()
+        finished = self._wait_for_job_finish("vision_train", self._MCP_STOP_WAIT_SEC)
+        if not finished or self.is_training():
+            stop_info = {
+                "status": "pending",
+                "for_update": for_update,
+                "auto_paused_for_update": self.is_auto_paused_for_update(),
+                "error": "",
+            }
+            self._last_learning_stop_result = stop_info
+            status = self.learning_status()
+            status.update(
+                result="pending",
+                stopped=False,
+                pending=True,
+                already_stopped=False,
+                for_update=for_update,
+            )
+            return status
+        err = self._last_learning_error
+        outcome = "error" if err else "stopped"
+        stop_info = {
+            "status": outcome,
+            "for_update": for_update,
+            "auto_paused_for_update": self.is_auto_paused_for_update(),
+            "error": err,
+        }
+        self._last_learning_stop_result = stop_info
+        status = self.learning_status()
+        status.update(
+            result=outcome,
+            stopped=not bool(err),
+            pending=False,
+            already_stopped=False,
+            for_update=for_update,
+        )
+        return status
+
+    def recording_status(self):
+        rec_state = {}
+        read_error = ""
+        if self.recorder is not None:
+            try:
+                raw = self.recorder.status()
+                if isinstance(raw, dict):
+                    rec_state = raw
+            except Exception as exc:
+                read_error = self._sanitize_status_text(str(exc) or type(exc).__name__)
+        rec_running = bool(rec_state.get("running")) if rec_state else False
+        stopping = self._job == "stop"
+        running = bool(self._recording or stopping or rec_running)
+        error_text = self._sanitize_status_text(
+            self._last_recording_error or rec_state.get("error") or read_error
+        )
+        if stopping:
+            stage = "stopping"
+        elif running:
+            stage = self._sanitize_diag_token(rec_state.get("stage"), default="recording")
+        elif error_text:
+            stage = "error"
+        else:
+            stage = "idle"
+        raw_seconds = rec_state.get("recorded_seconds", self._seconds)
+        recorded_seconds = (
+            round(float(raw_seconds), 3)
+            if isinstance(raw_seconds, (int, float)) and not isinstance(raw_seconds, bool) and raw_seconds >= 0
+            else 0.0
+        )
+        return {
+            "running": running,
+            "stage": stage,
+            "frames": self._safe_int(rec_state.get("frames", self._frames)),
+            "events": self._safe_int(rec_state.get("events", self._events)),
+            "ui_frames": self._safe_int(rec_state.get("ui_frames", self._ui_frames)),
+            "observation_frames": self._safe_int(rec_state.get("observation_frames", 0)),
+            "recorded_seconds": recorded_seconds,
+            "resume_pending": self._recording_resume_pending(),
+            "auto_paused_for_update": self.is_auto_paused_for_update(),
+            "reason": self._sanitize_diag_token(rec_state.get("reason"), default=""),
+            "error": error_text,
+            "last_stop_result": dict(self._last_recording_stop_result) if self._last_recording_stop_result is not None else None,
+        }
+
+    def stop_recording_mcp(self, args=None):
+        for_update, arg_error = self._validate_stop_args(args)
+        if arg_error:
+            return {"error": arg_error}
+        if self._closing:
+            return {"error": "가이드를 종료하는 중입니다."}
+        if for_update:
+            self.pause_auto_training_for_update()
+        stopping = self._job == "stop"
+        if not self._recording and not stopping:
+            unlink_error = ""
+            try:
+                (self.root / "resume_recording.json").unlink(missing_ok=True)
+            except OSError as exc:
+                unlink_error = self._sanitize_status_text(str(exc) or type(exc).__name__)
+            resume_pending = self._recording_resume_pending()
+            err = unlink_error or ("resume_intent_remaining" if resume_pending else "")
+            if err:
+                self._last_recording_error = err
+                stop_info = {
+                    "status": "error",
+                    "for_update": for_update,
+                    "auto_paused_for_update": self.is_auto_paused_for_update(),
+                    "resume_pending": resume_pending,
+                    "error": err,
+                }
+                self._last_recording_stop_result = stop_info
+                status = self.recording_status()
+                status.update(
+                    result="error",
+                    stopped=False,
+                    pending=False,
+                    already_stopped=False,
+                    for_update=for_update,
+                )
+                return status
+            stop_info = {
+                "status": "already_stopped",
+                "for_update": for_update,
+                "auto_paused_for_update": self.is_auto_paused_for_update(),
+                "resume_pending": False,
+                "error": "",
+            }
+            self._last_recording_stop_result = stop_info
+            status = self.recording_status()
+            status.update(
+                result="already_stopped",
+                stopped=True,
+                pending=False,
+                already_stopped=True,
+                for_update=for_update,
+            )
+            return status
+        if not stopping:
+            self._last_recording_error = ""
+            try:
+                self._stop()
+            except Exception as exc:
+                err = self._sanitize_status_text(str(exc) or type(exc).__name__)
+                self._last_recording_error = err
+                stop_info = {
+                    "status": "error",
+                    "for_update": for_update,
+                    "auto_paused_for_update": self.is_auto_paused_for_update(),
+                    "resume_pending": self._recording_resume_pending(),
+                    "error": err,
+                }
+                self._last_recording_stop_result = stop_info
+                status = self.recording_status()
+                status.update(
+                    result="error",
+                    stopped=False,
+                    pending=False,
+                    already_stopped=False,
+                    for_update=for_update,
+                )
+                return status
+        finished = self._wait_for_job_finish("stop", self._MCP_STOP_WAIT_SEC)
+        if not finished or self._job == "stop":
+            stop_info = {
+                "status": "pending",
+                "for_update": for_update,
+                "auto_paused_for_update": self.is_auto_paused_for_update(),
+                "resume_pending": self._recording_resume_pending(),
+                "error": "",
+            }
+            self._last_recording_stop_result = stop_info
+            status = self.recording_status()
+            status.update(
+                result="pending",
+                stopped=False,
+                pending=True,
+                already_stopped=False,
+                for_update=for_update,
+            )
+            return status
+        rec_state = {}
+        read_error = ""
+        if self.recorder is not None:
+            try:
+                raw = self.recorder.status()
+                if isinstance(raw, dict):
+                    rec_state = raw
+            except Exception as exc:
+                read_error = self._sanitize_status_text(str(exc) or type(exc).__name__)
+        unlink_error = ""
+        try:
+            (self.root / "resume_recording.json").unlink(missing_ok=True)
+        except OSError as exc:
+            unlink_error = self._sanitize_status_text(str(exc) or type(exc).__name__)
+        resume_pending = self._recording_resume_pending()
+        still_running = bool(self._recording or rec_state.get("running"))
+        err = self._sanitize_status_text(
+            self._last_recording_error
+            or rec_state.get("error")
+            or read_error
+            or unlink_error
+        )
+        if not err and still_running:
+            err = "recorder_still_running"
+        if not err and resume_pending:
+            err = "resume_intent_remaining"
+        if err:
+            self._last_recording_error = err
+            stop_info = {
+                "status": "error",
+                "for_update": for_update,
+                "auto_paused_for_update": self.is_auto_paused_for_update(),
+                "resume_pending": resume_pending,
+                "error": err,
+            }
+            self._last_recording_stop_result = stop_info
+            status = self.recording_status()
+            status.update(
+                result="error",
+                stopped=False,
+                pending=False,
+                already_stopped=False,
+                for_update=for_update,
+            )
+            return status
+        stop_info = {
+            "status": "stopped",
+            "for_update": for_update,
+            "auto_paused_for_update": self.is_auto_paused_for_update(),
+            "resume_pending": False,
+            "error": "",
+        }
+        self._last_recording_stop_result = stop_info
+        status = self.recording_status()
+        status.update(
+            result="stopped",
+            stopped=True,
+            pending=False,
+            already_stopped=False,
+            for_update=for_update,
+        )
+        return status
 
     @classmethod
     def _sanitize_diag_token(cls, value, *, default=""):
@@ -2376,6 +2838,7 @@ class LearningPage(QtWidgets.QWidget):
             return
         self._reset_cancel()
         self._judge_cancel.clear()
+        self._last_learning_error = ""
         self._active_snapshot = None
         self._set_vision_status(getattr(self, job).text() + " 준비 중")
         teacher = job == "vision_train" and self.teacher.isChecked()
@@ -2461,6 +2924,7 @@ class LearningPage(QtWidgets.QWidget):
             return
         from ai_direction_guide import is_town_zone
         self.speed = SpeedTimers(self.root, is_town_zone)
+        self._last_recording_error = ""
         self._recording = True
         self._frames = 0
         self._events = 0
@@ -2585,23 +3049,18 @@ class LearningPage(QtWidgets.QWidget):
             status_text = ("시각 AI 정지" if cancelled else
                            f"작업 실패: {error}" if error else str(result))
             if job == "vision_train":
+                self._last_learning_error = self._sanitize_status_text(error) if error else ""
                 self._refresh_exam()
                 idle_auto_check = (self._auto_job and not self._attempted
                                    and not self._vision_progress_seen)
                 completed = (not error and not cancelled
                              and self._is_settled_train_result(status_text))
                 if cancelled:
-                    stopped = self._active_snapshot
-                    if stopped is None:
-                        try:
-                            stopped = self._snapshot(False, False, check_cancel=False)
-                        except OSError:
-                            stopped = None
-                    self._stopped_snapshot = stopped
-                    self._stopped_pending = self._pending_flags()
+                    self._record_stopped_snapshot()
                 elif completed:
                     self._stopped_snapshot = None
                     self._stopped_pending = None
+                    self._save_stopped_state()
                 self._active_snapshot = None
                 if error or cancelled or (not idle_auto_check and not completed):
                     self._reset_vision_progress()
@@ -2617,6 +3076,7 @@ class LearningPage(QtWidgets.QWidget):
             self._sync()
             return
         if job == "stop":
+            self._last_recording_error = self._sanitize_status_text(error) if error else ""
             self._poll()
             if self._recording:
                 self.timer.start(150)

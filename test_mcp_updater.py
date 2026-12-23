@@ -82,6 +82,7 @@ class TestMCPServer(unittest.TestCase):
                 "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_local_task",
                 "start_local_play", "stop_local_play",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
+                "get_learning_status", "stop_learning", "get_recording_status", "stop_recording",
                 "check_update", "update_guide",
             },
         )
