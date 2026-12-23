@@ -28,7 +28,7 @@ from clipboard_eval import ItemClipboardEvaluator
 from log_watcher import PoeLogParser, find_poe2_log_file, match_zone
 from trade_price import TradePriceClient
 from updater import get_app_base_dir, load_version_config, check_for_update
-from play_runtime import state, guide_control
+from play_runtime import state, guide_control, economy_confirm_control
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "poe2-guide"
@@ -142,6 +142,8 @@ PLAY_TOOLS = {
     "stop_learning": "실행 중인 PoE2Guide의 수동 또는 자동 시각 AI 학습을 중지하고 종료를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
     "get_recording_status": "실행 중인 PoE2Guide의 데모 녹화 상태, 단계, 프레임·입력 수, 재개 예약 여부, 오류 및 마지막 중지 결과를 조회합니다.",
     "stop_recording": "실행 중인 PoE2Guide의 데모 녹화를 중지·저장하고 종료 및 재개 예약 해제를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
+    "get_pending_exalted_observations": "확정 대기 중인 최근 개인 화폐 탭 엑잘티드 잔액 전후 사실, 발생 시각, 행동 종류·맥락, 발급된 관측·행동 ID 및 필요한 추가 확인 항목만 읽기 전용으로 조회합니다.",
+    "confirm_exalted_change": "사전 조회로 제시된 관측·행동 ID와 사용자의 명시적 동의·권한·출처·소유권·비출금·최종 확정 사실을 디스크와 대조 검증한 뒤에만 엑잘티드 변동을 기록하고 보상을 재평가합니다.",
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
@@ -162,9 +164,14 @@ for name, description in PLAY_TOOLS.items():
         required = ["confirmed", "model_sha256"]
     if name in ("stop_learning", "stop_recording"):
         properties = {"for_update": {"type": "boolean"}}
-    schema = dict(type="object", properties=properties, additionalProperties=False)
-    if required:
-        schema["required"] = required
+    if name == "get_pending_exalted_observations":
+        schema = economy_confirm_control.pending_observations_input_schema()
+    elif name == "confirm_exalted_change":
+        schema = economy_confirm_control.confirm_exalted_change_input_schema()
+    else:
+        schema = dict(type="object", properties=properties, additionalProperties=False)
+        if required:
+            schema["required"] = required
     TOOL_DEFINITIONS.append(dict(name=name, description=description, inputSchema=schema))
 
 
@@ -269,6 +276,12 @@ class Poe2GuideMCPServer:
             if "for_update" in args and type(args["for_update"]) is not bool:
                 raise ValueError("for_update는 불리언 값이어야 합니다.")
             payload = {"for_update": bool(args.get("for_update", False))}
+            return guide_control.request(self.base_dir, name, args=payload)
+        if name == "get_pending_exalted_observations":
+            payload = economy_confirm_control.validate_pending_query_args(args)
+            return guide_control.request(self.base_dir, name, args=payload)
+        if name == "confirm_exalted_change":
+            payload = economy_confirm_control.validate_confirm_args(args)
             return guide_control.request(self.base_dir, name, args=payload)
         if not isinstance(args, dict) or set(args) - ({"source", "limit"} if name == "get_play_log" else set()):
             raise ValueError("지원하지 않는 인자입니다.")

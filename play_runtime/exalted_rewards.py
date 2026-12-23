@@ -13,6 +13,7 @@ EXALTED_POINTS = 1000
 SCHEMA_VERSION = 1
 EVIDENCE_FILENAME = "economy_evidence.jsonl"
 ECONOMY_WEIGHTS_FILENAME = "vision_economy_weights.json"
+UI_ECONOMY_WEIGHTS_FILENAME = "vision_ui_economy_weights.json"
 LEDGER_FILENAME = "vision_economy_ledger.json"
 MIN_OCR_CONFIDENCE = 0.95
 
@@ -902,21 +903,37 @@ def _process_event(ledger: dict, event: dict, *, baseline_load=None, current_lea
     return committed
 
 
-def _build_sidecar(ledger: dict) -> dict:
+def _build_weights_sidecar(points_map: dict[str, int]) -> dict:
     points_by_digest = {}
     running_total = 0
-    for digest, pts in sorted(ledger["points_by_digest"].items()):
+    for digest, pts in sorted(points_map.items()):
         if not is_valid_digest(digest) or not _is_int(pts) or pts == 0 or pts % EXALTED_POINTS != 0:
             raise ValueError("Invalid economy sidecar entry")
         points_by_digest[digest] = pts
         running_total += pts
-    ledger["total_points"] = running_total
     return {
         "version": SCHEMA_VERSION,
         "points_per_exalted": EXALTED_POINTS,
         "points_by_digest": points_by_digest,
         "total_points": running_total,
     }
+
+
+def _build_sidecar(ledger: dict, *, extra_points: dict[str, int] | None = None) -> dict:
+    base_sidecar = _build_weights_sidecar(ledger["points_by_digest"])
+    ledger["total_points"] = base_sidecar["total_points"]
+    if not extra_points:
+        return base_sidecar
+    combined = dict(base_sidecar["points_by_digest"])
+    for digest, pts in extra_points.items():
+        if not is_valid_digest(digest) or not _is_int(pts) or pts == 0 or pts % EXALTED_POINTS != 0:
+            raise ValueError("Invalid economy sidecar entry")
+        updated = combined.get(digest, 0) + pts
+        if updated == 0:
+            combined.pop(digest, None)
+        else:
+            combined[digest] = updated
+    return _build_weights_sidecar(combined)
 
 
 def evaluate_evidence(root: Path, *, current_league: str | None = None) -> dict:
@@ -926,6 +943,9 @@ def evaluate_evidence(root: Path, *, current_league: str | None = None) -> dict:
     evidence_path = _child(root, EVIDENCE_FILENAME)
     ledger_path = _child(root, LEDGER_FILENAME)
     output_path = _child(root, ECONOMY_WEIGHTS_FILENAME)
+    ui_output_path = _child(root, UI_ECONOMY_WEIGHTS_FILENAME)
+    if ui_output_path.exists() and not ui_output_path.is_file():
+        raise ValueError("Invalid UI economy weights file")
 
     ledger = _load_ledger(ledger_path)
     baseline_load = load_user_baseline(root=root)
@@ -954,12 +974,16 @@ def evaluate_evidence(root: Path, *, current_league: str | None = None) -> dict:
     if finalize_baseline_state(ledger, baseline_load=baseline_load, current_league=current_league):
         mutated = True
 
-    from .exalted_confirmations import apply_user_confirmations
+    from .exalted_confirmations import apply_user_confirmations, resolve_verified_action_credits
     if apply_user_confirmations(root, ledger, current_league=current_league):
         mutated = True
 
-    sidecar = _build_sidecar(ledger)
+    session_action_points, ui_action_points = resolve_verified_action_credits(root, ledger)
+    sidecar = _build_sidecar(ledger, extra_points=session_action_points)
+    ui_sidecar = _build_weights_sidecar(ui_action_points)
     if mutated or not ledger_path.exists():
         _atomic_write_json(root, ledger_path, ledger)
     _atomic_write_json(root, output_path, sidecar)
+    if ui_sidecar["points_by_digest"] or ui_output_path.exists():
+        _atomic_write_json(root, ui_output_path, ui_sidecar)
     return sidecar

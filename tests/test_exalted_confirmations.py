@@ -322,11 +322,8 @@ def test_personal_tab_spend_3_then_unrelated_earned_gain_2_yields_minus_1000_rea
     assert result == {
         "version": 1,
         "points_per_exalted": 1000,
-        "points_by_digest": {
-            obs2["frame_digest"]: -3000,
-            obs3["frame_digest"]: 2000,
-        },
-        "total_points": -1000,
+        "points_by_digest": {},
+        "total_points": 0,
     }
 
     assert baseline_path.read_text(encoding="utf-8") == baseline_before
@@ -336,6 +333,9 @@ def test_personal_tab_spend_3_then_unrelated_earned_gain_2_yields_minus_1000_rea
     ledger = _read_ledger(tmp_path)
     scope_acct = ledger["accounts"].get("dawn::acct1")
     assert scope_acct is None or scope_acct["initialized"] is False
+    scope = ledger[ec.LEDGER_SECTION_KEY]["scopes"]["dawn::acct1"]
+    assert scope["current_balance"] == 99
+    assert scope["net_points"] == -1000
 
     rerun = er.evaluate_evidence(tmp_path)
     assert rerun == result
@@ -818,13 +818,13 @@ def test_prevents_withdrawal_redeposit_purchased_resale_cross_char_exchange_loop
     assert result == {
         "version": 1,
         "points_per_exalted": 1000,
-        "points_by_digest": {
-            obs35["frame_digest"]: -5000,
-            obs32["frame_digest"]: -3000,
-            obs34["frame_digest"]: 2000,
-        },
-        "total_points": -6000,
+        "points_by_digest": {},
+        "total_points": 0,
     }
+    ledger = _read_ledger(tmp_path)
+    scope = ledger[ec.LEDGER_SECTION_KEY]["scopes"]["dawn::acct1"]
+    assert scope["current_balance"] == 34
+    assert scope["net_points"] == -6000
 
 
 def test_trusted_user_receipt_mode_requires_full_details_and_never_uses_initial_number_alone(tmp_path):
@@ -1018,11 +1018,8 @@ def test_trusted_user_receipt_mode_requires_full_details_and_never_uses_initial_
     assert result == {
         "version": 1,
         "points_per_exalted": 1000,
-        "points_by_digest": {
-            nav_spend["frame_digest"]: -3000,
-            nav_gain["frame_digest"]: 2000,
-        },
-        "total_points": -1000,
+        "points_by_digest": {},
+        "total_points": 0,
     }
     ledger = _read_ledger(tmp_path)
     scope = ledger[ec.LEDGER_SECTION_KEY]["scopes"]["dawn::acct1"]
@@ -1149,10 +1146,13 @@ def test_interoperates_with_existing_ledger_baseline_and_prevents_cross_path_dou
         "points_per_exalted": 1000,
         "points_by_digest": {
             d_prior_spend: -3000,
-            obs99["frame_digest"]: 2000,
         },
-        "total_points": -1000,
+        "total_points": -3000,
     }
+    ledger = _read_ledger(tmp_path)
+    scope = ledger[ec.LEDGER_SECTION_KEY]["scopes"]["dawn::acct1"]
+    assert scope["current_balance"] == 99
+    assert scope["net_points"] == 2000
 
     _write_jsonl(
         tmp_path / er.EVIDENCE_FILENAME,

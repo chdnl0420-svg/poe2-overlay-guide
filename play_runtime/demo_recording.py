@@ -12,6 +12,7 @@ import uuid
 import cv2
 import numpy as np
 
+from .economy_action_link import CLICK_BUTTONS, make_action_meta
 from .economy_evidence import EconomyEvidenceCollector
 from .game_frames import GameFrames
 from .learning_history import RecordingClock
@@ -276,10 +277,20 @@ class _FutureUI:
         self.left = False
         self.loot_held = False
         self.last_loot_box = None
+        self.last_saved_action = None
+        self._prev_buttons = set()
         self.count = 0
+
+    def reset_input(self):
+        self.left = False
+        self.loot_held = False
+        self._prev_buttons.clear()
 
     def sample(self, bot, frame, t, cursor, buttons, ctrl, panels, check):
         self.last_loot_box = None
+        self.last_saved_action = None
+        prev_buttons = self._prev_buttons
+        self._prev_buttons = set(buttons)
         left = "mouse_left" in buttons
         click = left and not self.left
         self.left = left
@@ -294,7 +305,19 @@ class _FutureUI:
         if panels:
             self.before = None
             self.after = 0
-            self.save(frame, row, panels, check)
+            frame_rel, jpg_bytes, saved_row = self.save(frame, row, panels, check)
+            fresh_click = bool(({b for b in buttons if b in CLICK_BUTTONS}) - prev_buttons)
+            if fresh_click and ({"stash", "vendor"} & set(panels)):
+                self.last_saved_action = make_action_meta(
+                    dataset="ui_recordings",
+                    folder=self.folder.name,
+                    frame=frame_rel,
+                    jpg_bytes=jpg_bytes,
+                    manifest_row=saved_row,
+                    action_kind="panel_click",
+                    context=panels,
+                    recording_t=t,
+                )
         else:
             prior = self.before
             self.before = (frame, row)
@@ -310,7 +333,17 @@ class _FutureUI:
                 self.loot_held = True
                 self.last_loot_box = tuple(box)
                 row["label_xywh"] = box
-                self.save(frame, row, ["loot_click"], check)
+                frame_rel, jpg_bytes, saved_row = self.save(frame, row, ["loot_click"], check)
+                self.last_saved_action = make_action_meta(
+                    dataset="ui_recordings",
+                    folder=self.folder.name,
+                    frame=frame_rel,
+                    jpg_bytes=jpg_bytes,
+                    manifest_row=saved_row,
+                    action_kind="loot_click",
+                    context=["loot_click"],
+                    recording_t=t,
+                )
                 self.after = t + .35
             elif self.loot_held or t < self.after:
                 self.save(frame, row, ["loot_after"], check)
@@ -328,10 +361,12 @@ class _FutureUI:
         check()
         (self.folder / "frames").mkdir(parents=True, exist_ok=True)
         row.update(frame=f"frames/{self.count:08d}.jpg", context=context)
-        (self.folder / row["frame"]).write_bytes(jpg.tobytes())
+        jpg_bytes = jpg.tobytes()
+        (self.folder / row["frame"]).write_bytes(jpg_bytes)
         with (self.folder / "manifest.jsonl").open("a", encoding="utf8") as stream:
             stream.write(json.dumps(row) + "\n")
         self.count += 1
+        return row["frame"], jpg_bytes, dict(row)
 
 
 def _down(code):
@@ -675,7 +710,7 @@ class DemoRecorder:
                             panel_t = time.monotonic()
                             added = ui.sample(bot, frame, panel_t, cursor, buttons,
                                               bool(inventory and _down(17)), panels, check if inventory else field_check)
-                            evidence.observe_panel(frame, panel_t, panels)
+                            evidence.observe_panel(frame, panel_t, panels, action_meta=ui.last_saved_action)
                         if folder is not None:
                             segment += 1
                             folder = None
@@ -700,7 +735,7 @@ class DemoRecorder:
                                     self._publish("paused", paused, running=True)
                             due = time.monotonic() + 1/14
                             continue
-                        ui.left = ui.loot_held = False
+                        ui.reset_input()
                         paused = ""
                     t = time.monotonic()
                     edges = [dict(segment=segment, t=t, action=name, event="down" if name in actions else "up",
@@ -711,7 +746,7 @@ class DemoRecorder:
                                           sorted(a for a in actions if a.startswith("mouse_")),
                                           False, [], field_check)
                         if ui.last_loot_box is not None:
-                            evidence.observe_loot(frame, t, ui.last_loot_box)
+                            evidence.observe_loot(frame, t, ui.last_loot_box, action_meta=ui.last_saved_action)
                         if added or ui.loot_held or t < ui.after:
                             if folder is not None:
                                 segment += 1

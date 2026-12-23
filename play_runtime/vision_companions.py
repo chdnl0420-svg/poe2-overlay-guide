@@ -6,6 +6,7 @@ import logging
 import math
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import secrets
 import socket
 import stat
@@ -28,6 +29,13 @@ _GPU_MUTEX_NAME = "Local\\Poe2GuideCompanionGpuJob"
 _STATE_FILE = "companion_state.json"
 _STATE_SCHEMA = 2
 _RUN_LOCK = threading.Lock()
+_UI_ECONOMY_FILE = "vision_ui_economy_weights.json"
+_UI_ECONOMY_POINTS_PER_EXALTED = 1000
+_UI_ECONOMY_MAX_ABS_POINTS = 100_000
+_UI_ECONOMY_MAX_ABS_TOTAL = 1_000_000
+_UI_ECONOMY_MAX_ENTRIES = 16384
+_UI_ECONOMY_MAX_FILE_BYTES = 4 * 1024 * 1024
+_SHA256_LOWER_RE = re.compile(r"[0-9a-f]{64}")
 
 COMPANION_TASKS = (
     dict(
@@ -941,6 +949,108 @@ def _task_input_root(root: Path, task_key: str) -> Path:
     return root
 
 
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError("Duplicate JSON key")
+        result[k] = v
+    return result
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _ui_economy_sidecar_path(root: Path) -> Path | None:
+    try:
+        base = root.parent if root.name.casefold() == "ui_recordings" else root
+        return _safe_child(base, _UI_ECONOMY_FILE)
+    except ValueError:
+        return None
+
+
+def _read_ui_economy_sidecar(root: Path) -> tuple[str, dict[str, int]]:
+    path = _ui_economy_sidecar_path(root)
+    if path is None:
+        return "", {}
+    try:
+        if not os.path.lexists(path):
+            return "", {}
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 1024
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size <= 0
+            or info.st_size > _UI_ECONOMY_MAX_FILE_BYTES
+            or path.resolve(strict=True) != path.resolve(strict=False)
+        ):
+            return "", {}
+        text = path.read_bytes().decode("utf-8")
+        if not text.strip():
+            return "", {}
+        saved = json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if (
+            not isinstance(saved, dict)
+            or set(saved) != {"version", "points_per_exalted", "points_by_digest", "total_points"}
+        ):
+            return "", {}
+        if (
+            type(saved["version"]) is not int
+            or saved["version"] != 1
+            or type(saved["points_per_exalted"]) is not int
+            or saved["points_per_exalted"] != _UI_ECONOMY_POINTS_PER_EXALTED
+        ):
+            return "", {}
+        raw_points = saved["points_by_digest"]
+        total_points = saved["total_points"]
+        if (
+            not isinstance(raw_points, dict)
+            or len(raw_points) > _UI_ECONOMY_MAX_ENTRIES
+            or type(total_points) is not int
+            or abs(total_points) > _UI_ECONOMY_MAX_ABS_TOTAL
+            or total_points % _UI_ECONOMY_POINTS_PER_EXALTED != 0
+        ):
+            return "", {}
+        parsed: dict[str, int] = {}
+        running = 0
+        for digest, value in raw_points.items():
+            if (
+                not isinstance(digest, str)
+                or not _SHA256_LOWER_RE.fullmatch(digest)
+                or type(value) is not int
+                or value == 0
+                or value % _UI_ECONOMY_POINTS_PER_EXALTED != 0
+                or abs(value) > _UI_ECONOMY_MAX_ABS_POINTS
+            ):
+                return "", {}
+            parsed[digest] = value
+            running += value
+        if running != total_points or not parsed:
+            return "", {}
+        canonical = json.dumps(
+            {
+                "version": 1,
+                "points_per_exalted": _UI_ECONOMY_POINTS_PER_EXALTED,
+                "points_by_digest": dict(sorted(parsed.items())),
+                "total_points": running,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest(), parsed
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeDecodeError):
+        return "", {}
+
+
 def _list_safe_manifests(parent: Path) -> list[tuple[str, Path, os.stat_result]]:
     if not parent.is_dir():
         return []
@@ -1007,6 +1117,8 @@ def _recording_fingerprint(root: Path, task_key: str, script_path: Path) -> str:
         if ui_root is not None:
             for name, _, info in _list_safe_manifests(ui_root):
                 items.append([f"{name}/manifest.jsonl", info.st_size, info.st_mtime_ns])
+        sidecar_fp, _ = _read_ui_economy_sidecar(root)
+        items.append(["__ui_economy__", _UI_ECONOMY_FILE, sidecar_fp])
     elif task_key == "navigation":
         patterns = (
             "sessions/*/manifest.jsonl",
@@ -1182,6 +1294,11 @@ def _can_adopt_existing_report(
             if info.st_mtime_ns > artifact_mtime_ns:
                 return None
             if not _path_mtime_le(mf_path.parent / "frames", artifact_mtime_ns):
+                return None
+        sidecar_fp, sidecar_points = _read_ui_economy_sidecar(root)
+        if sidecar_points:
+            economy = report.get("economy")
+            if not isinstance(economy, dict) or economy.get("sidecar_sha256") != sidecar_fp:
                 return None
         return model_sha
 

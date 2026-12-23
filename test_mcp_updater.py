@@ -83,6 +83,7 @@ class TestMCPServer(unittest.TestCase):
                 "start_local_play", "stop_local_play",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
                 "get_learning_status", "stop_learning", "get_recording_status", "stop_recording",
+                "get_pending_exalted_observations", "confirm_exalted_change",
                 "check_update", "update_guide",
             },
         )

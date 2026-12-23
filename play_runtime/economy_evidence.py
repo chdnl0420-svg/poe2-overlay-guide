@@ -15,6 +15,13 @@ import uuid
 import cv2
 import numpy as np
 
+from .economy_action_link import (
+    ALLOWED_PANEL_ACTION_EVENTS,
+    DISQUALIFYING_ACTION_OBS_INSUFFICIENCIES,
+    append_action_ref,
+    build_action_ref,
+)
+
 
 SCHEMA_VERSION = 1
 EVIDENCE_FILENAME = "economy_evidence.jsonl"
@@ -1098,6 +1105,10 @@ class EconomyEvidenceCollector:
         self.dropped_count = 0
         self.error_count = 0
 
+    @property
+    def session_hash(self) -> str:
+        return self._router.session_hash
+
     def _ensure_worker(self) -> None:
         with self._lock:
             if self._stop.is_set():
@@ -1129,7 +1140,7 @@ class EconomyEvidenceCollector:
         except queue.Full:
             self.dropped_count += 1
 
-    def observe_panel(self, frame: np.ndarray | None, t: float, panels) -> bool:
+    def observe_panel(self, frame: np.ndarray | None, t: float, panels, *, action_meta: dict | None = None) -> bool:
         if self._stop.is_set():
             return False
         if not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3) or frame.dtype != np.uint8:
@@ -1137,28 +1148,28 @@ class EconomyEvidenceCollector:
         clean_panels = sorted({p for p in (panels or ()) if p in ALLOWED_PANELS})
         if not clean_panels or not ({"stash", "vendor"} & set(clean_panels)):
             return False
-        if (t - self._last_panel_submit) < self._panel_interval:
+        if action_meta is None and (t - self._last_panel_submit) < self._panel_interval:
             return False
         if self._queue.full():
             self.dropped_count += 1
             return False
         self._last_panel_submit = float(t)
-        return self._enqueue(("panel", float(t), frame.copy(), clean_panels, None))
+        return self._enqueue(("panel", float(t), frame.copy(), clean_panels, None, action_meta))
 
-    def observe_loot(self, frame: np.ndarray | None, t: float, box) -> bool:
+    def observe_loot(self, frame: np.ndarray | None, t: float, box, *, action_meta: dict | None = None) -> bool:
         if self._stop.is_set():
             return False
         if not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3) or frame.dtype != np.uint8:
             return False
         if not box or len(box) != 4:
             return False
-        if (t - self._last_loot_submit) < self._loot_interval:
+        if action_meta is None and (t - self._last_loot_submit) < self._loot_interval:
             return False
         if self._queue.full():
             self.dropped_count += 1
             return False
         self._last_loot_submit = float(t)
-        return self._enqueue(("loot", float(t), frame.copy(), [], tuple(int(v) for v in box)))
+        return self._enqueue(("loot", float(t), frame.copy(), [], tuple(int(v) for v in box), action_meta))
 
     def close(self, timeout: float = 0.5) -> None:
         self._stop.set()
@@ -1200,13 +1211,64 @@ class EconomyEvidenceCollector:
             for rec in records:
                 stream.write(json.dumps(sanitize_record(rec), ensure_ascii=False) + "\n")
 
+    def _select_action_evidence_row(self, action_kind: str, rows: list[dict]) -> dict | None:
+        if not rows:
+            return None
+        if action_kind == "loot_click":
+            for row in rows:
+                if row.get("event") == "loot_label_observation" and row.get("currency") == "exalted":
+                    return row
+            return None
+        if action_kind != "panel_click":
+            return None
+        eligible = [
+            row
+            for row in rows
+            if row.get("event") in ALLOWED_PANEL_ACTION_EVENTS
+            and row.get("stash_kind") == "personal_stash"
+            and row.get("gear_unchanged") is True
+            and not any(code in DISQUALIFYING_ACTION_OBS_INSUFFICIENCIES for code in (row.get("insufficiency") or ()))
+        ]
+        for target_event in ("currency_observation", "conversion_observation", "stash_deposit_observation"):
+            for row in eligible:
+                if row.get("event") == target_event:
+                    return row
+        return None
+
+    def _record_action_ref(self, action_meta: dict | None, rows: list[dict]) -> None:
+        if not isinstance(action_meta, dict):
+            return
+        action_kind = action_meta.get("action_kind")
+        if not isinstance(action_kind, str):
+            return
+        linked = self._select_action_evidence_row(action_kind, rows)
+        if linked is None:
+            return
+        try:
+            ref = build_action_ref(
+                recording_session_hash=linked["session_hash"],
+                action_frame_digest=action_meta["action_frame_digest"],
+                recording_t=linked["recording_t"],
+                captured_at=linked["time"],
+                dataset=action_meta["dataset"],
+                folder=action_meta["folder"],
+                frame=action_meta["frame"],
+                manifest_row_digest=action_meta["manifest_row_digest"],
+                action_kind=action_kind,
+                context=action_meta["context"],
+                observation_id=linked["observation_id"],
+            )
+        except (KeyError, TypeError, ValueError):
+            return
+        append_action_ref(self.root, ref)
+
     def _process_item(self, item: tuple) -> None:
         tag = item[0]
         if tag == "reset":
             self._prev_panel_frame = None
             self._router.reset_continuity()
             return
-        _, t, frame, panels, box = item
+        _, t, frame, panels, box, action_meta = item
         fhash = frame_fingerprint(frame)
         if tag == "loot":
             analysis = self._analyzer("loot", frame, None, [], box) or {}
@@ -1224,6 +1286,7 @@ class EconomyEvidenceCollector:
                 evidence_crop_hash=crop_hash,
             )
             self._append_records(rows)
+            self._record_action_ref(action_meta, rows)
             return
 
         analysis = self._analyzer("panel", frame, self._prev_panel_frame, panels, None) or {}
@@ -1257,6 +1320,7 @@ class EconomyEvidenceCollector:
             evidence_crop_hash=crop_hash,
         )
         self._append_records(rows)
+        self._record_action_ref(action_meta, rows)
 
     def _worker_loop(self) -> None:
         try:

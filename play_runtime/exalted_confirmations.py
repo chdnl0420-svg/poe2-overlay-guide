@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import importlib
 import json
 from pathlib import Path
 import re
@@ -16,7 +17,6 @@ from .exalted_rewards import (
     EXALTED_POINTS,
     SCHEMA_VERSION,
     VALID_SPEND_REASONS,
-    _add_points,
     _clean_text,
     _empty_account,
     _is_finite_number,
@@ -36,8 +36,33 @@ CONFIRMATIONS_FILENAME = "exalted_user_confirmations.jsonl"
 LEDGER_SECTION_KEY = "personal_tab_confirmations"
 MAX_CONFIRMATION_STALENESS_SEC = 86400.0
 MAX_RECORDING_SPAN_SEC = 86400.0
+ACTION_TIME_TOLERANCE_SEC = 0.005
 
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+
+ALLOWED_ACTION_DATASETS = frozenset({
+    "ui_recordings",
+    "sessions",
+})
+
+ALLOWED_ACTION_KINDS = frozenset({
+    "loot_click",
+    "panel_click",
+})
+
+ACTION_REF_INPUT_KEYS = (
+    "confirmed_action",
+    "action_observation_id",
+    "recording_session_hash",
+    "action_frame_digest",
+)
+
+FORBIDDEN_ACTION_OBS_INSUFFICIENCIES = frozenset({
+    "guild_stash_excluded",
+    "stash_title_unverified",
+    "gear_changed_or_unverified",
+})
 
 ALLOWED_CONFIRMATION_SOURCES = frozenset({
     "direct_user_confirmation",
@@ -128,6 +153,7 @@ DISQUALIFYING_OBS_INSUFFICIENCIES = frozenset({
 })
 
 FORBIDDEN_TRUE_FLAGS = (
+    "auto_confirmed",
     "auto_scored",
     "from_ocr_only",
     "estimated",
@@ -156,6 +182,10 @@ FORBIDDEN_TRUE_FLAGS = (
 
 def _is_hex16(value) -> bool:
     return isinstance(value, str) and bool(_HEX16_RE.fullmatch(value))
+
+
+def _is_hex32(value) -> bool:
+    return isinstance(value, str) and bool(_HEX32_RE.fullmatch(value))
 
 
 def _parse_aware_iso(value) -> datetime | None:
@@ -206,10 +236,38 @@ def _empty_scope(league: str, account_id: str, initial_balance: int, baseline_ep
         "seen_receipt_ids": [],
         "seen_after_observation_ids": [],
         "seen_observation_pairs": [],
+        "seen_action_observation_ids": [],
+        "seen_action_frame_digests": [],
+        "seen_action_ref_observation_ids": [],
+        "action_attributions": [],
         "purchased_lot_ids": [],
         "exchange_lot_ids": [],
         "consumed_lot_ids": [],
     }
+
+
+def _validate_action_attribution_entry(entry) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid personal tab action attribution")
+    if not (_clean_text(entry.get("event_id"))
+            and _clean_text(entry.get("transaction_id"))
+            and _is_hex32(entry.get("action_observation_id"))
+            and _is_hex16(entry.get("recording_session_hash"))
+            and is_valid_digest(entry.get("action_frame_digest"))
+            and entry.get("dataset") in ALLOWED_ACTION_DATASETS
+            and entry.get("action_kind") in ALLOWED_ACTION_KINDS
+            and _is_finite_number(entry.get("recording_t"))
+            and float(entry["recording_t"]) >= 0
+            and _parse_aware_iso(entry.get("captured_at")) is not None):
+        raise ValueError("Invalid personal tab action attribution fields")
+    obs_id = entry.get("observation_id")
+    if obs_id is not None and not _is_hex16(obs_id):
+        raise ValueError("Invalid personal tab action attribution observation_id")
+    signed_points = entry.get("signed_points")
+    if not _is_int(signed_points) or signed_points == 0 or signed_points % EXALTED_POINTS != 0:
+        raise ValueError("Invalid personal tab action attribution points")
+    if not isinstance(entry.get("confirmation"), dict):
+        raise ValueError("Invalid personal tab action attribution confirmation")
 
 
 def _validate_section(raw) -> dict:
@@ -267,6 +325,18 @@ def _validate_section(raw) -> dict:
             raise ValueError("Invalid personal tab confirmation balances")
         if any(not isinstance(scope[k], list) for k in list_keys):
             raise ValueError("Invalid personal tab confirmation list")
+        for opt_key in (
+            "seen_action_observation_ids",
+            "seen_action_frame_digests",
+            "seen_action_ref_observation_ids",
+            "action_attributions",
+        ):
+            if opt_key not in scope:
+                scope[opt_key] = []
+            elif not isinstance(scope[opt_key], list):
+                raise ValueError("Invalid personal tab confirmation action list")
+        for attr in scope["action_attributions"]:
+            _validate_action_attribution_entry(attr)
     return raw
 
 
@@ -402,6 +472,29 @@ def _load_observations_index(evidence_path: Path) -> tuple[bool, dict[str, dict 
     return True, obs_by_id, max_er_ts_by_scope
 
 
+def _collect_evidence_pixel_digests(evidence_path: Path) -> set[str]:
+    digests: set[str] = set()
+    if not evidence_path.exists() or not evidence_path.is_file():
+        return digests
+    try:
+        with evidence_path.open("rb") as stream:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line, object_pairs_hook=_unique_pairs)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict) and row.get("event_type") == "unverified_observation":
+                    pixel_digest = row.get("frame_digest")
+                    if is_valid_digest(pixel_digest):
+                        digests.add(pixel_digest)
+    except OSError:
+        return digests
+    return digests
+
+
 def _read_confirmation_rows(confirmations_path: Path) -> tuple[bool, list[dict], set[tuple[str, str]]]:
     rows: list[dict] = []
     seen_canon: dict[tuple[str, str], str] = {}
@@ -463,6 +556,12 @@ def _extract_conflict_keys(item: dict) -> list[tuple[str, str]]:
     linked_id = item.get("linked_observation_id")
     if _is_hex16(linked_id):
         keys.append(("linked_observation_id", f"{scope}:{linked_id}"))
+    action_obs_id = item.get("action_observation_id")
+    if _is_hex32(action_obs_id):
+        keys.append(("action_observation_id", action_obs_id))
+    action_frame_digest = item.get("action_frame_digest")
+    if is_valid_digest(action_frame_digest):
+        keys.append(("action_frame_digest", action_frame_digest))
     return keys
 
 
@@ -478,6 +577,14 @@ def _resolve_scope_baseline(
 ) -> tuple[dict | None, bool]:
     existing = section["scopes"].get(scope_key)
     if existing is not None:
+        if baseline_load.exists:
+            if not baseline_load.valid or baseline_load.baseline is None:
+                return None, False
+            bl = baseline_load.baseline
+            if bl.account is not None and bl.account.casefold() != account_id.casefold():
+                return None, False
+            if bl.league is not None and bl.league.casefold() != league.casefold():
+                return None, False
         return existing, False
 
     account = ledger["accounts"].get(scope_key)
@@ -812,17 +919,19 @@ def _validate_receipt_mode(
 
     req_digest = item.get("frame_digest")
     linked_obs_id = item.get("linked_observation_id")
-    effective_digest = None
     used_linked_id = None
+    linked_session_hash = None
     if req_digest is not None or linked_obs_id is not None:
-        if not (_is_hex16(linked_obs_id) and is_valid_digest(req_digest)):
+        if not _is_hex16(linked_obs_id):
+            return None
+        if req_digest is not None and not is_valid_digest(req_digest):
             return None
         if linked_obs_id in scope["seen_after_observation_ids"]:
             return None
         linked_obs = obs_by_id.get(linked_obs_id)
         if linked_obs is None or not _is_valid_receipt_linked_obs(linked_obs):
             return None
-        if linked_obs["frame_digest"] != req_digest:
+        if req_digest is not None and linked_obs["frame_digest"] != req_digest:
             return None
         linked_dt = _parse_aware_iso(linked_obs["time"])
         if linked_dt is None:
@@ -834,13 +943,13 @@ def _validate_receipt_mode(
             return None
         if scope["last_committed_epoch"] is not None and linked_epoch < scope["last_committed_epoch"]:
             return None
-        effective_digest = req_digest
         used_linked_id = linked_obs_id
+        linked_session_hash = linked_obs["session_hash"]
 
     return {
-        "frame_digest": effective_digest,
+        "frame_digest": None,
         "committed_epoch": max(confirmed_epoch, rcpt_epoch),
-        "session_hash": scope["last_session_hash"],
+        "session_hash": linked_session_hash if linked_session_hash is not None else scope["last_session_hash"],
         "tab_hash": scope["last_tab_hash"],
         "after_seq": scope["last_after_seq"],
         "before_obs_id": None,
@@ -848,6 +957,192 @@ def _validate_receipt_mode(
         "receipt_id": rcpt_id,
         "trusted_tab_id": tab_id,
     }
+
+
+def _lookup_verified_action_ref(
+    root: Path,
+    confirmation: dict,
+    observations: dict[str, dict],
+) -> dict | None:
+    try:
+        mod = importlib.import_module(".economy_action_link", __package__)
+    except ImportError:
+        return None
+    resolver = getattr(mod, "verified_action_ref", None)
+    if not callable(resolver):
+        return None
+    try:
+        ref = resolver(root, confirmation, observations)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    return ref if isinstance(ref, dict) else None
+
+
+def _classify_action_request(item: dict) -> str:
+    present = [key for key in ACTION_REF_INPUT_KEYS if key in item]
+    if not present:
+        return "none"
+    if "confirmed_action" in item and type(item["confirmed_action"]) is not bool:
+        return "invalid"
+    has_ref_fields = any(
+        key in item and item[key] is not None
+        for key in ("action_observation_id", "recording_session_hash", "action_frame_digest")
+    )
+    if item.get("confirmed_action") is False and not has_ref_fields:
+        return "none"
+    if item.get("confirmed_action") is not True:
+        return "invalid"
+    if not (_is_hex32(item.get("action_observation_id"))
+            and _is_hex16(item.get("recording_session_hash"))
+            and is_valid_digest(item.get("action_frame_digest"))):
+        return "invalid"
+    return "action"
+
+
+def _validate_action_ref_record(
+    *,
+    ref: dict | None,
+    item: dict,
+    account_id: str,
+    league: str,
+    character_id: str,
+    evidence_mode: str,
+    baseline_epoch: float,
+    confirmed_epoch: float,
+    fe_epoch: float | None,
+    valid_observations: dict[str, dict],
+    evidence_pixel_digests: set[str],
+) -> dict | None:
+    if not isinstance(ref, dict) or _has_forbidden_flag(ref):
+        return None
+    if type(ref.get("version")) is not int or ref["version"] != SCHEMA_VERSION:
+        return None
+    action_obs_id = ref.get("action_observation_id")
+    rec_session_hash = ref.get("recording_session_hash")
+    action_digest = ref.get("action_frame_digest")
+    if not (_is_hex32(action_obs_id)
+            and _is_hex16(rec_session_hash)
+            and is_valid_digest(action_digest)):
+        return None
+    if (action_obs_id != item.get("action_observation_id")
+            or rec_session_hash != item.get("recording_session_hash")
+            or action_digest != item.get("action_frame_digest")):
+        return None
+    if action_digest in evidence_pixel_digests:
+        return None
+    dataset = ref.get("dataset")
+    action_kind = ref.get("action_kind")
+    if dataset not in ALLOWED_ACTION_DATASETS or action_kind not in ALLOWED_ACTION_KINDS:
+        return None
+    rec_t = ref.get("recording_t")
+    if not _is_finite_number(rec_t) or float(rec_t) < 0:
+        return None
+    captured_at = ref.get("captured_at")
+    captured_dt = _parse_aware_iso(captured_at)
+    if captured_dt is None:
+        return None
+    captured_epoch = captured_dt.timestamp()
+    if captured_epoch < baseline_epoch:
+        return None
+    if confirmed_epoch < captured_epoch or (confirmed_epoch - captured_epoch) > MAX_CONFIRMATION_STALENESS_SEC:
+        return None
+    if fe_epoch is not None and abs(fe_epoch - captured_epoch) > MAX_CONFIRMATION_STALENESS_SEC:
+        return None
+
+    ref_acct = _clean_text(ref.get("account_id")) if "account_id" in ref and ref["account_id"] is not None else None
+    if "account_id" in ref and ref["account_id"] is not None and (ref_acct is None or ref_acct.casefold() != account_id.casefold()):
+        return None
+    ref_league = _clean_text(ref.get("league")) if "league" in ref and ref["league"] is not None else None
+    if "league" in ref and ref["league"] is not None and (ref_league is None or ref_league.casefold() != league.casefold()):
+        return None
+    ref_char = _clean_text(ref.get("character_id")) if "character_id" in ref and ref["character_id"] is not None else None
+    if "character_id" in ref and ref["character_id"] is not None and (ref_char is None or ref_char.casefold() != character_id.casefold()):
+        return None
+    if "user_confirmed" in ref and ref["user_confirmed"] is not True:
+        return None
+
+    ref_obs_id = ref.get("observation_id")
+    if ref_obs_id is not None:
+        if not _is_hex16(ref_obs_id):
+            return None
+        ref_obs = valid_observations.get(ref_obs_id)
+        if ref_obs is None:
+            return None
+        if ref_obs.get("session_hash") != rec_session_hash:
+            return None
+        if ref_obs.get("stash_kind") in ("guild_stash", "unverified_stash"):
+            return None
+        if ref_obs.get("gear_unchanged") is False:
+            return None
+        insuff = ref_obs.get("insufficiency")
+        if isinstance(insuff, list) and any(code in FORBIDDEN_ACTION_OBS_INSUFFICIENCIES for code in insuff):
+            return None
+        ref_obs_dt = _parse_aware_iso(ref_obs.get("time"))
+        if ref_obs_dt is None:
+            return None
+        ref_obs_epoch = ref_obs_dt.timestamp()
+        if ref_obs_epoch < baseline_epoch:
+            return None
+        if abs(ref_obs_epoch - captured_epoch) > MAX_RECORDING_SPAN_SEC:
+            return None
+
+    if evidence_mode == "personal_tab_observations":
+        after_id = item.get("after_observation_id")
+        before_id = item.get("before_observation_id")
+        before_obs = valid_observations.get(before_id) if _is_hex16(before_id) else None
+        after_obs = valid_observations.get(after_id) if _is_hex16(after_id) else None
+        if before_obs is None or after_obs is None:
+            return None
+        if not (_is_valid_personal_currency_obs(before_obs) and _is_valid_personal_currency_obs(after_obs)):
+            return None
+        if rec_session_hash != after_obs["session_hash"]:
+            return None
+        after_dt = _parse_aware_iso(after_obs["time"])
+        if after_dt is None:
+            return None
+        after_epoch = after_dt.timestamp()
+        if captured_epoch > after_epoch + ACTION_TIME_TOLERANCE_SEC or (after_epoch - captured_epoch) > MAX_RECORDING_SPAN_SEC:
+            return None
+        if float(rec_t) > float(after_obs["recording_t"]) + ACTION_TIME_TOLERANCE_SEC:
+            return None
+    else:
+        linked_id = item.get("linked_observation_id")
+        if linked_id is not None:
+            linked_obs = valid_observations.get(linked_id) if _is_hex16(linked_id) else None
+            if linked_obs is None or not _is_valid_receipt_linked_obs(linked_obs):
+                return None
+            if rec_session_hash != linked_obs["session_hash"]:
+                return None
+            linked_dt = _parse_aware_iso(linked_obs["time"])
+            if linked_dt is None:
+                return None
+            if abs(linked_dt.timestamp() - captured_epoch) > MAX_RECORDING_SPAN_SEC:
+                return None
+
+    return {
+        "action_observation_id": action_obs_id,
+        "recording_session_hash": rec_session_hash,
+        "action_frame_digest": action_digest,
+        "dataset": dataset,
+        "action_kind": action_kind,
+        "recording_t": float(rec_t),
+        "captured_at": captured_at.strip(),
+        "observation_id": ref_obs_id,
+    }
+
+
+def _action_id_used_in_section(section: dict, action_obs_id: str) -> bool:
+    for scope in section["scopes"].values():
+        if action_obs_id in scope["seen_action_observation_ids"]:
+            return True
+    return False
+
+
+def _action_digest_used_in_section(section: dict, action_frame_digest: str) -> bool:
+    for scope in section["scopes"].values():
+        if action_frame_digest in scope["seen_action_frame_digests"]:
+            return True
+    return False
 
 
 def apply_user_confirmations(
@@ -872,6 +1167,8 @@ def apply_user_confirmations(
     ok_obs, obs_by_id, max_er_ts_by_scope = _load_observations_index(evidence_path)
     if not ok_obs:
         return False
+    evidence_pixel_digests = _collect_evidence_pixel_digests(evidence_path)
+    valid_observations = {oid: row for oid, row in obs_by_id.items() if isinstance(row, dict)}
 
     baseline_load = load_user_baseline(root=root)
     mutated = False
@@ -999,13 +1296,42 @@ def apply_user_confirmations(
         if mode_result is None:
             continue
 
+        action_req_kind = _classify_action_request(item)
+        if action_req_kind == "invalid":
+            continue
+        verified_action = None
+        if action_req_kind == "action":
+            action_obs_id = item["action_observation_id"]
+            action_frame_digest = item["action_frame_digest"]
+            if _action_id_used_in_section(section, action_obs_id):
+                continue
+            if _action_digest_used_in_section(section, action_frame_digest):
+                continue
+            raw_ref = _lookup_verified_action_ref(root, item, valid_observations)
+            verified_action = _validate_action_ref_record(
+                ref=raw_ref,
+                item=item,
+                account_id=account_id,
+                league=league,
+                character_id=character_id,
+                evidence_mode=evidence_mode,
+                baseline_epoch=scope["baseline_epoch"],
+                confirmed_epoch=confirmed_epoch,
+                fe_epoch=fe_epoch,
+                valid_observations=valid_observations,
+                evidence_pixel_digests=evidence_pixel_digests,
+            )
+            if verified_action is None:
+                continue
+            ref_obs_id = verified_action["observation_id"]
+            if ref_obs_id is not None and ref_obs_id in scope["seen_action_ref_observation_ids"]:
+                continue
+
         signed_delta = verified_amount if direction == "gain" else -verified_amount
         if account is not None and account.get("initialized") is True:
             if (account["committed_stash_total"] + signed_delta < 0
                     or account["committed_combined_total"] + signed_delta < 0):
                 continue
-
-        _add_points(ledger, mode_result["frame_digest"], signed_delta * EXALTED_POINTS)
 
         if is_new_scope:
             section["scopes"][scope_key] = scope
@@ -1032,6 +1358,25 @@ def apply_user_confirmations(
                 scope["seen_observation_pairs"].append(
                     [mode_result["before_obs_id"], mode_result["after_obs_id"]]
                 )
+        if verified_action is not None:
+            scope["seen_action_observation_ids"].append(verified_action["action_observation_id"])
+            scope["seen_action_frame_digests"].append(verified_action["action_frame_digest"])
+            if verified_action["observation_id"] is not None:
+                scope["seen_action_ref_observation_ids"].append(verified_action["observation_id"])
+            scope["action_attributions"].append({
+                "event_id": event_id,
+                "transaction_id": tx_id,
+                "action_observation_id": verified_action["action_observation_id"],
+                "recording_session_hash": verified_action["recording_session_hash"],
+                "action_frame_digest": verified_action["action_frame_digest"],
+                "dataset": verified_action["dataset"],
+                "action_kind": verified_action["action_kind"],
+                "recording_t": verified_action["recording_t"],
+                "captured_at": verified_action["captured_at"],
+                "observation_id": verified_action["observation_id"],
+                "signed_points": signed_delta * EXALTED_POINTS,
+                "confirmation": json.loads(json.dumps(item, ensure_ascii=False)),
+            })
         if src_info["purchased_lot"] is not None:
             scope["purchased_lot_ids"].append(src_info["purchased_lot"]["provenance_id"].strip())
         if src_info["exchange_lot_id"] is not None:
@@ -1056,3 +1401,93 @@ def apply_user_confirmations(
         mutated = True
 
     return mutated
+
+
+def resolve_verified_action_credits(root: Path, ledger: dict) -> tuple[dict[str, int], dict[str, int]]:
+    raw_section = ledger.get(LEDGER_SECTION_KEY)
+    if raw_section is None:
+        return {}, {}
+    section = _validate_section(raw_section)
+    has_any = any(scope["action_attributions"] for scope in section["scopes"].values())
+    if not has_any:
+        return {}, {}
+
+    root = Path(root).absolute()
+    evidence_path = _child(root, EVIDENCE_FILENAME)
+    ok_obs, obs_by_id, _ = _load_observations_index(evidence_path)
+    if not ok_obs:
+        return {}, {}
+    evidence_pixel_digests = _collect_evidence_pixel_digests(evidence_path)
+    valid_observations = {oid: row for oid, row in obs_by_id.items() if isinstance(row, dict)}
+
+    baseline_load = load_user_baseline(root=root)
+    if baseline_load.exists and (not baseline_load.valid or baseline_load.baseline is None):
+        return {}, {}
+
+    session_points: dict[str, int] = {}
+    ui_points: dict[str, int] = {}
+    used_action_ids: set[str] = set()
+    used_action_digests: set[str] = set()
+
+    for scope in section["scopes"].values():
+        if baseline_load.exists and baseline_load.baseline is not None:
+            bl = baseline_load.baseline
+            if bl.account is not None and bl.account.casefold() != scope["account_id"].casefold():
+                continue
+            if bl.league is not None and bl.league.casefold() != scope["league"].casefold():
+                continue
+        for attr in scope["action_attributions"]:
+            action_obs_id = attr["action_observation_id"]
+            action_digest = attr["action_frame_digest"]
+            if action_obs_id in used_action_ids or action_digest in used_action_digests:
+                continue
+            conf = attr["confirmation"]
+            if _classify_action_request(conf) != "action":
+                continue
+            confirmed_dt = _parse_aware_iso(conf.get("confirmed_at"))
+            if confirmed_dt is None:
+                continue
+            fe = conf.get("final_evidence")
+            fe_dt = _parse_aware_iso(fe.get("confirmed_at")) if isinstance(fe, dict) else None
+            if fe_dt is None:
+                continue
+            evidence_mode = _clean_text(conf.get("evidence_mode"))
+            character_id = _clean_text(conf.get("character_id"))
+            if evidence_mode not in ALLOWED_EVIDENCE_MODES or not character_id:
+                continue
+            raw_ref = _lookup_verified_action_ref(root, conf, valid_observations)
+            verified = _validate_action_ref_record(
+                ref=raw_ref,
+                item=conf,
+                account_id=scope["account_id"],
+                league=scope["league"],
+                character_id=character_id,
+                evidence_mode=evidence_mode,
+                baseline_epoch=scope["baseline_epoch"],
+                confirmed_epoch=confirmed_dt.timestamp(),
+                fe_epoch=fe_dt.timestamp(),
+                valid_observations=valid_observations,
+                evidence_pixel_digests=evidence_pixel_digests,
+            )
+            if verified is None:
+                continue
+            if (verified["action_observation_id"] != attr["action_observation_id"]
+                    or verified["recording_session_hash"] != attr["recording_session_hash"]
+                    or verified["action_frame_digest"] != attr["action_frame_digest"]
+                    or verified["dataset"] != attr["dataset"]
+                    or verified["action_kind"] != attr["action_kind"]
+                    or abs(verified["recording_t"] - float(attr["recording_t"])) > 1e-6
+                    or verified["captured_at"] != attr["captured_at"]
+                    or verified["observation_id"] != attr["observation_id"]):
+                continue
+            used_action_ids.add(action_obs_id)
+            used_action_digests.add(action_digest)
+            target = session_points if verified["dataset"] == "sessions" else ui_points
+            digest = verified["action_frame_digest"]
+            updated = target.get(digest, 0) + attr["signed_points"]
+            if updated == 0:
+                target.pop(digest, None)
+            else:
+                target[digest] = updated
+
+    return session_points, ui_points

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import stat
 import tempfile
 import time
@@ -34,6 +35,17 @@ KNOWN_CONTEXTS = (
     "loot_click",
     "observation",
 )
+_UI_ECONOMY_FILE = "vision_ui_economy_weights.json"
+_ECONOMY_POINTS_PER_EXALTED = 1000
+_ECONOMY_MAX_ABS_POINTS = 100_000
+_ECONOMY_MAX_ABS_TOTAL = 1_000_000
+_ECONOMY_MAX_ENTRIES = 16384
+_ECONOMY_MAX_FILE_BYTES = 4 * 1024 * 1024
+_ECONOMY_WEIGHT_MAX = 32.0
+_ECONOMY_WEIGHT_SCALE = 1.5
+_ECONOMY_NEG_LOSS_CAP = 8.0
+_NON_CLICK_CONTEXTS = frozenset({"observation", "loot_before", "loot_after"})
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass
@@ -52,6 +64,7 @@ class FrameRecord:
     ctrl: bool
     label_xywh: tuple[float, float, float, float] | None
     reset_diff: bool = False
+    is_synthetic: bool = False
 
 
 def _safe_child(parent: Path, name: str) -> Path:
@@ -90,6 +103,212 @@ def _canonical_json_bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError("Duplicate JSON key")
+        result[k] = v
+    return result
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return bool(stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 1024))
+
+
+def _canonical_economy_sha256(points_by_digest: dict[str, int]) -> str:
+    payload = {
+        "version": 1,
+        "points_per_exalted": _ECONOMY_POINTS_PER_EXALTED,
+        "points_by_digest": dict(sorted(points_by_digest.items())),
+        "total_points": sum(points_by_digest.values()),
+    }
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _economy_weights_path(root: Path, rec_root: Path) -> Path:
+    resolved_root = Path(root).resolve(strict=True)
+    if rec_root != resolved_root:
+        base = resolved_root
+    elif rec_root.name.casefold() == "ui_recordings":
+        base = rec_root.parent
+    else:
+        base = rec_root
+    return _safe_child(base, _UI_ECONOMY_FILE)
+
+
+def _load_ui_economy_weights(
+    root: Path,
+    rec_root: Path,
+) -> tuple[dict[str, int], str, str | None]:
+    try:
+        path = _economy_weights_path(root, rec_root)
+    except (OSError, ValueError):
+        return {}, "invalid", None
+    try:
+        if not os.path.lexists(path):
+            return {}, "missing", None
+        if _is_reparse_or_link(path):
+            return {}, "invalid", None
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or path.resolve(strict=True) != path
+        ):
+            return {}, "invalid", None
+        if info.st_size == 0:
+            return {}, "empty", None
+        if info.st_size > _ECONOMY_MAX_FILE_BYTES:
+            return {}, "invalid", None
+        text = path.read_bytes().decode("utf-8")
+        if not text.strip():
+            return {}, "empty", None
+        saved = json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_json_constant,
+        )
+        if (
+            not isinstance(saved, dict)
+            or set(saved) != {"version", "points_per_exalted", "points_by_digest", "total_points"}
+        ):
+            return {}, "invalid", None
+        if (
+            type(saved["version"]) is not int
+            or saved["version"] != 1
+            or type(saved["points_per_exalted"]) is not int
+            or saved["points_per_exalted"] != _ECONOMY_POINTS_PER_EXALTED
+        ):
+            return {}, "invalid", None
+        raw_points = saved["points_by_digest"]
+        total_points = saved["total_points"]
+        if (
+            not isinstance(raw_points, dict)
+            or len(raw_points) > _ECONOMY_MAX_ENTRIES
+            or type(total_points) is not int
+            or abs(total_points) > _ECONOMY_MAX_ABS_TOTAL
+            or total_points % _ECONOMY_POINTS_PER_EXALTED != 0
+        ):
+            return {}, "invalid", None
+        parsed: dict[str, int] = {}
+        running = 0
+        for digest, value in raw_points.items():
+            if (
+                not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+                or type(value) is not int
+                or value == 0
+                or value % _ECONOMY_POINTS_PER_EXALTED != 0
+                or abs(value) > _ECONOMY_MAX_ABS_POINTS
+            ):
+                return {}, "invalid", None
+            parsed[digest] = value
+            running += value
+        if running != total_points:
+            return {}, "invalid", None
+        if not parsed:
+            return {}, "empty", None
+        return parsed, "valid", _canonical_economy_sha256(parsed)
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeDecodeError):
+        return {}, "invalid", None
+
+
+def _economy_weight(points: Any) -> Any:
+    if isinstance(points, torch.Tensor):
+        exalted = points.abs().to(torch.float32) / float(_ECONOMY_POINTS_PER_EXALTED)
+        return torch.where(
+            points.ne(0),
+            _ECONOMY_WEIGHT_MAX * exalted / (exalted + _ECONOMY_WEIGHT_SCALE),
+            torch.zeros_like(exalted),
+        )
+    if not points:
+        return 0.0
+    exalted = abs(float(points)) / float(_ECONOMY_POINTS_PER_EXALTED)
+    return _ECONOMY_WEIGHT_MAX * exalted / (exalted + _ECONOMY_WEIGHT_SCALE)
+
+
+def _click_economy_loss(
+    click_logits: torch.Tensor,
+    chosen_btn: torch.Tensor,
+    econ_points: torch.Tensor,
+    *,
+    denom: float | torch.Tensor,
+) -> torch.Tensor:
+    mask = econ_points.ne(0) & chosen_btn.gt(0)
+    if not mask.any():
+        return click_logits.sum() * 0.0
+    logits = click_logits[mask]
+    targets = chosen_btn[mask]
+    pts = econ_points[mask]
+    chosen_logit = logits.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    other_mask = torch.ones_like(logits, dtype=torch.bool)
+    other_mask.scatter_(-1, targets.unsqueeze(-1), False)
+    other_logits = logits.masked_select(other_mask).reshape(logits.shape[0], logits.shape[1] - 1)
+    other_lse = torch.logsumexp(other_logits, dim=-1)
+    delta = chosen_logit - other_lse
+    pos_loss = nn.functional.softplus(-delta)
+    neg_loss = _ECONOMY_NEG_LOSS_CAP * torch.tanh(
+        nn.functional.softplus(delta) / _ECONOMY_NEG_LOSS_CAP
+    )
+    per_frame = torch.where(pts.gt(0), pos_loss, neg_loss)
+    weights = _economy_weight(pts).to(logits.dtype)
+    return (per_frame * weights).sum() / denom
+
+
+def _load_prior_scored_digests(out_dir: Path, exam_id: str) -> set[str]:
+    scored: set[str] = set()
+
+    def _collect(block: Any) -> None:
+        if not isinstance(block, dict):
+            return
+        for key in ("scored_digests", "applied_digests"):
+            items = block.get(key)
+            if isinstance(items, list):
+                for digest in items:
+                    if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                        scored.add(digest)
+
+    try:
+        summary_path = _safe_child(out_dir, "summary.json")
+        if summary_path.is_file() and not _is_reparse_or_link(summary_path):
+            summary_data = json.loads(summary_path.read_bytes().decode("utf-8"))
+            if isinstance(summary_data, dict):
+                _collect(summary_data.get("economy"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
+
+    try:
+        frozen_dir = _safe_child(out_dir, "frozen_exam")
+        history_path = _safe_child(frozen_dir, "results.jsonl")
+        if history_path.is_file() and not _is_reparse_or_link(history_path):
+            for line in history_path.read_bytes().splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line.decode("utf-8"))
+                if isinstance(entry, dict) and entry.get("exam_id") == exam_id:
+                    _collect(entry.get("economy"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
+
+    return scored
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -120,18 +339,35 @@ def _resolve_recordings_root(root: Path) -> Path:
     resolved = Path(root).resolve(strict=True)
     if not resolved.is_dir():
         raise ValueError(f"Recordings root is not a directory: {resolved}")
+    if resolved.name.casefold() != "ui_recordings":
+        nested = resolved / "ui_recordings"
+        if nested.is_dir() and not (nested / "manifest.jsonl").is_file():
+            nested_resolved = nested.resolve(strict=True)
+            if nested_resolved == nested:
+                return nested_resolved
     direct = [
         p for p in resolved.iterdir()
         if p.is_dir() and (p / "manifest.jsonl").is_file()
     ]
     if direct:
         return resolved
-    nested = resolved / "ui_recordings"
-    if nested.is_dir():
-        nested_resolved = nested.resolve(strict=True)
-        if nested_resolved == nested:
-            return nested_resolved
     return resolved
+
+
+def _is_synthetic_row(folder_name: str, row: dict[str, Any], context: str) -> bool:
+    if "synthetic" in folder_name.casefold() or "synthetic" in context.casefold():
+        return True
+    if row.get("synthetic") is True or row.get("is_synthetic") is True:
+        return True
+    for key in ("source", "origin", "kind", "data_source"):
+        val = row.get(key)
+        if isinstance(val, str) and "synthetic" in val.casefold():
+            return True
+    return False
+
+
+def _is_blank_rgb(rgb: np.ndarray) -> bool:
+    return bool(int((rgb.max(axis=(0, 1)) - rgb.min(axis=(0, 1))).max()) <= 1)
 
 
 def _normalize_context(raw: Any) -> str:
@@ -214,6 +450,7 @@ def _load_recording(folder: Path) -> list[FrameRecord]:
         cursor_xy = (float(raw_cursor[0]), float(raw_cursor[1])) if has_cursor else (math.nan, math.nan)
         ctrl = bool(row.get("ctrl")) if "ctrl" in row else False
         label_xywh = _parse_label_xywh(row.get("label_xywh"))
+        is_synthetic = _is_synthetic_row(folder.name, row, context)
         records.append(
             FrameRecord(
                 recording=folder.name,
@@ -229,6 +466,7 @@ def _load_recording(folder: Path) -> list[FrameRecord]:
                 cursor_xy=cursor_xy,
                 ctrl=ctrl,
                 label_xywh=label_xywh,
+                is_synthetic=is_synthetic,
             )
         )
     if records and all(r.t is not None for r in records):
@@ -460,6 +698,7 @@ def _filter_split_records(
                     ctrl=rec.ctrl,
                     label_xywh=rec.label_xywh,
                     reset_diff=gap,
+                    is_synthetic=rec.is_synthetic,
                 )
             )
             gap = False
@@ -488,10 +727,15 @@ def _decode_rgb(path: Path) -> np.ndarray:
 def _encode_sequence_tensors(
     sequences: list[list[FrameRecord]],
     context_to_id: dict[str, int],
+    *,
+    economy_weights: dict[str, int] | None = None,
+    economy_stats: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     encoded: list[dict[str, Any]] = []
+    seen_applied: set[str] = set()
     for seq in sequences:
-        frames_rgb = np.stack([_decode_rgb(r.image_path) for r in seq], axis=0).astype(np.float32) / 255.0
+        decoded_rgb = [_decode_rgb(r.image_path) for r in seq]
+        frames_rgb = np.stack(decoded_rgb, axis=0).astype(np.float32) / 255.0
         diffs = np.zeros_like(frames_rgb)
         for i in range(1, len(seq)):
             if not seq[i].reset_diff:
@@ -509,6 +753,32 @@ def _encode_sequence_tensors(
             dtype=torch.float32,
         )
         click_mask = inter_mask & (btn_ids > 0)
+        econ_vals = [0.0] * len(seq)
+        if economy_weights:
+            for idx, (rec, rgb) in enumerate(zip(seq, decoded_rgb)):
+                pts = economy_weights.get(rec.sha256, 0)
+                if pts == 0:
+                    continue
+                if rec.sha256 in seen_applied:
+                    if economy_stats is not None:
+                        economy_stats["duplicate_skipped"] += 1
+                    continue
+                if rec.is_synthetic:
+                    if economy_stats is not None:
+                        economy_stats["synthetic"].add(rec.sha256)
+                    continue
+                if _is_blank_rgb(rgb):
+                    if economy_stats is not None:
+                        economy_stats["blank"].add(rec.sha256)
+                    continue
+                if not (rec.has_interaction and rec.button_index > 0 and rec.context not in _NON_CLICK_CONTEXTS):
+                    if economy_stats is not None:
+                        economy_stats["non_click"].add(rec.sha256)
+                    continue
+                seen_applied.add(rec.sha256)
+                econ_vals[idx] = float(pts)
+                if economy_stats is not None:
+                    economy_stats["applied"][rec.sha256] = int(pts)
         encoded.append(
             {
                 "recording": seq[0].recording,
@@ -520,6 +790,7 @@ def _encode_sequence_tensors(
                 "cursor_mask": cursor_mask,
                 "cursor_xy": cursor_xy,
                 "click_mask": click_mask,
+                "econ_points": torch.tensor(econ_vals, dtype=torch.float32),
             }
         )
     return encoded
@@ -604,11 +875,20 @@ class UIVisionSequenceNet(nn.Module):
         return ctx_logits, click_logits, pred_xy, soft_xy_seq, next_state
 
 
-def _build_windows(encoded: list[dict[str, Any]], window_size: int = WINDOW_SIZE) -> dict[str, torch.Tensor]:
-    xs, ctxs, btns, inters, cursors, xys, clicks, valids = [], [], [], [], [], [], [], []
-    for item in encoded:
+def _build_windows(
+    encoded: list[dict[str, Any]],
+    window_size: int = WINDOW_SIZE,
+    stride: int | None = None,
+) -> dict[str, torch.Tensor]:
+    step = window_size if stride is None else max(1, int(stride))
+    xs, ctxs, btns, inters, cursors, xys, clicks, valids, econs = [], [], [], [], [], [], [], [], []
+    credited_digests: set[str] = set()
+    credited_positions: set[tuple[int, int]] = set()
+    for item_idx, item in enumerate(encoded):
         n = item["x"].shape[0]
-        for start in range(0, n, window_size):
+        item_econ = item.get("econ_points")
+        item_records = item.get("records")
+        for start in range(0, n, step):
             end = min(n, start + window_size)
             length = end - start
             pad = window_size - length
@@ -620,6 +900,29 @@ def _build_windows(encoded: list[dict[str, Any]], window_size: int = WINDOW_SIZE
             wxy = item["cursor_xy"][start:end]
             wclk = item["click_mask"][start:end]
             wval = torch.ones(length, dtype=torch.bool)
+            wecon = torch.zeros(length, dtype=torch.float32)
+            if item_econ is not None:
+                for offset in range(length):
+                    frame_idx = start + offset
+                    pts = float(item_econ[frame_idx].item())
+                    if pts == 0.0 or not math.isfinite(pts):
+                        continue
+                    if not bool(wclk[offset].item()):
+                        continue
+                    pos_key = (item_idx, frame_idx)
+                    if pos_key in credited_positions:
+                        continue
+                    digest = (
+                        item_records[frame_idx].sha256
+                        if item_records and frame_idx < len(item_records)
+                        else None
+                    )
+                    if digest is not None:
+                        if digest in credited_digests:
+                            continue
+                        credited_digests.add(digest)
+                    credited_positions.add(pos_key)
+                    wecon[offset] = pts
             if pad > 0:
                 wx = nn.functional.pad(wx, (0, 0, 0, 0, 0, 0, 0, pad))
                 wctx = nn.functional.pad(wctx, (0, pad))
@@ -629,6 +932,7 @@ def _build_windows(encoded: list[dict[str, Any]], window_size: int = WINDOW_SIZE
                 wxy = nn.functional.pad(wxy, (0, 0, 0, pad), value=0.5)
                 wclk = nn.functional.pad(wclk, (0, pad))
                 wval = nn.functional.pad(wval, (0, pad))
+                wecon = nn.functional.pad(wecon, (0, pad))
             xs.append(wx)
             ctxs.append(wctx)
             btns.append(wbtn)
@@ -637,6 +941,9 @@ def _build_windows(encoded: list[dict[str, Any]], window_size: int = WINDOW_SIZE
             xys.append(wxy)
             clicks.append(wclk)
             valids.append(wval)
+            econs.append(wecon)
+            if end >= n:
+                break
     return {
         "x": torch.stack(xs, dim=0),
         "ctx": torch.stack(ctxs, dim=0),
@@ -646,6 +953,7 @@ def _build_windows(encoded: list[dict[str, Any]], window_size: int = WINDOW_SIZE
         "cursor_xy": torch.stack(xys, dim=0),
         "click_mask": torch.stack(clicks, dim=0),
         "valid": torch.stack(valids, dim=0),
+        "econ_points": torch.stack(econs, dim=0),
     }
 
 
@@ -1073,6 +1381,7 @@ def _train_model(
             bxy = windows["cursor_xy"][idx].to(device)
             bclk = windows["click_mask"][idx].to(device)
             bval = windows["valid"][idx].to(device)
+            becon = windows["econ_points"][idx].to(device)
 
             optimizer.zero_grad(set_to_none=True)
             ctx_logits, click_logits, pred_xy, soft_xy, _ = model(bx)
@@ -1084,12 +1393,24 @@ def _train_model(
             )
             inter_valid = bval & binter
             if inter_valid.any():
-                click_loss = nn.functional.cross_entropy(
-                    click_logits[inter_valid],
-                    bbtn[inter_valid],
-                    weight=btn_weights,
-                )
-                loss = loss + 0.85 * click_loss
+                econ_click = bval & bclk & becon.ne(0)
+                neg_econ = econ_click & becon.lt(0)
+                inter_bc = inter_valid & ~neg_econ
+                if inter_bc.any():
+                    click_loss = nn.functional.cross_entropy(
+                        click_logits[inter_bc],
+                        bbtn[inter_bc],
+                        weight=btn_weights,
+                    )
+                    loss = loss + 0.85 * click_loss
+                if econ_click.any():
+                    econ_loss = _click_economy_loss(
+                        click_logits,
+                        bbtn,
+                        torch.where(econ_click, becon, torch.zeros_like(becon)),
+                        denom=inter_valid.sum().clamp_min(1).to(click_logits.dtype),
+                    )
+                    loss = loss + econ_loss
             cur_valid = bval & bcur
             if cur_valid.any():
                 per_frame = nn.functional.smooth_l1_loss(
@@ -1244,9 +1565,71 @@ def run(root: Path, out: Path, device: str = "cpu") -> dict[str, Any]:
     )
     context_to_id = {name: i for i, name in enumerate(present_contexts)}
 
-    fit_encoded = _encode_sequence_tensors(fit_sequences, context_to_id)
+    raw_econ, sidecar_status, sidecar_sha256 = _load_ui_economy_weights(Path(root), rec_root)
+    prior_scored = _load_prior_scored_digests(out_dir, exam_index["exam_id"])
+    stale_econ = {d for d in raw_econ if d in prior_scored}
+    remaining_econ = {d: v for d, v in raw_econ.items() if d not in prior_scored}
+    tuning_all_hashes = {rec.sha256 for recs in tuning_map.values() for rec in recs}
+    eval_hashes = exam_blocked_hashes | exam_kept_hashes | tuning_all_hashes
+    heldout_econ = {d for d in remaining_econ if d in eval_hashes}
+    candidate_econ = {d: v for d, v in remaining_econ.items() if d not in eval_hashes}
+    fit_digest_counts = Counter(rec.sha256 for recs in fit_map.values() for rec in recs)
+    econ_stats: dict[str, Any] = {
+        "applied": {},
+        "synthetic": set(),
+        "blank": set(),
+        "non_click": set(),
+        "duplicate_skipped": 0,
+    }
+
+    fit_encoded = _encode_sequence_tensors(
+        fit_sequences,
+        context_to_id,
+        economy_weights=candidate_econ if candidate_econ else None,
+        economy_stats=econ_stats if candidate_econ else None,
+    )
     tuning_encoded = _encode_sequence_tensors(tuning_sequences, context_to_id)
     exam_encoded = _encode_sequence_tensors(exam_sequences, context_to_id)
+
+    applied_econ: dict[str, int] = econ_stats["applied"]
+    for digest in applied_econ:
+        extra_dups = max(0, fit_digest_counts.get(digest, 1) - 1)
+        econ_stats["duplicate_skipped"] += extra_dups
+    accounted_candidates = (
+        set(applied_econ)
+        | econ_stats["synthetic"]
+        | econ_stats["blank"]
+        | econ_stats["non_click"]
+    )
+    unseen_econ = set(candidate_econ) - accounted_candidates
+    applied_points = list(applied_econ.values())
+    net_points = sum(applied_points)
+    gross_pos = sum(v for v in applied_points if v > 0)
+    gross_neg = sum(v for v in applied_points if v < 0)
+    scored_digests = sorted(prior_scored | set(applied_econ))
+    economy_summary: dict[str, Any] = {
+        "sidecar_file": _UI_ECONOMY_FILE,
+        "sidecar_status": sidecar_status,
+        "sidecar_sha256": sidecar_sha256,
+        "points_per_exalted": _ECONOMY_POINTS_PER_EXALTED,
+        "applied_events": len(applied_points),
+        "positive_events": sum(1 for v in applied_points if v > 0),
+        "negative_events": sum(1 for v in applied_points if v < 0),
+        "net_points": net_points,
+        "gross_positive_points": gross_pos,
+        "gross_negative_points": gross_neg,
+        "max_abs_points": max((abs(v) for v in applied_points), default=0),
+        "net_exalted": net_points / float(_ECONOMY_POINTS_PER_EXALTED),
+        "rejected_stale": len(stale_econ),
+        "rejected_heldout": len(heldout_econ),
+        "rejected_non_click": len(econ_stats["non_click"]),
+        "rejected_synthetic": len(econ_stats["synthetic"]),
+        "rejected_blank": len(econ_stats["blank"]),
+        "rejected_unseen": len(unseen_econ),
+        "duplicate_skipped": econ_stats["duplicate_skipped"],
+        "applied_digests": sorted(applied_econ),
+        "scored_digests": scored_digests,
+    }
 
     train_for_baseline = fit_encoded + tuning_encoded
     baselines = _compute_train_baselines(train_for_baseline, present_contexts)
@@ -1334,6 +1717,7 @@ def run(root: Path, out: Path, device: str = "cpu") -> dict[str, Any]:
             "exact_overlap_after_cleanup": exact_overlap,
         },
         "training": train_info,
+        "economy": economy_summary,
         "tasks": tasks,
         "unsupported_tasks": unsupported_tasks,
         "elapsed_seconds": round(time.time() - started, 3),
@@ -1347,6 +1731,13 @@ def run(root: Path, out: Path, device: str = "cpu") -> dict[str, Any]:
         "train_recordings": summary["splits"]["train_recording_count"],
         "train_frames": summary["deduplication"]["train_kept_frames"],
         "exam_frames": summary["deduplication"]["exam_kept_frames"],
+        "economy": {
+            "sidecar_sha256": sidecar_sha256,
+            "applied_events": economy_summary["applied_events"],
+            "net_points": economy_summary["net_points"],
+            "applied_digests": economy_summary["applied_digests"],
+            "scored_digests": scored_digests,
+        },
         "tasks": tasks,
     }
     _atomic_append_jsonl(out_dir / "frozen_exam" / "results.jsonl", history_entry)

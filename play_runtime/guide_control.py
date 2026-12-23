@@ -9,8 +9,10 @@ PANEL_ACTIONS = ("hold", "resume", "town_portal", "inventory", "passives", "ente
                  "close_panel", "passive_hover", "passive_select", "passive_apply", "options", "filter_click", "bag_status", "tree_zoom", "bag_hover", "camp_approach", "camp_depart", "stash_tab", "store_cell", "close_stash", "view_tab", "ctrl_click")
 ACTIONS = ("start_local_play", "stop_local_play", "update_guide", "game_panel", "send_local_task",
            "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
-           "get_learning_status", "stop_learning", "get_recording_status", "stop_recording")
-ARGS_ACTIONS = ("game_panel", "send_local_task", "start_vision_practice", "stop_learning", "stop_recording")
+           "get_learning_status", "stop_learning", "get_recording_status", "stop_recording",
+           "get_pending_exalted_observations", "confirm_exalted_change")
+ARGS_ACTIONS = ("game_panel", "send_local_task", "start_vision_practice", "stop_learning", "stop_recording",
+                "get_pending_exalted_observations", "confirm_exalted_change")
 
 
 def _write(path, data):

@@ -2305,6 +2305,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if action == "get_recording_status":
                 return page.recording_status()
             return page.stop_recording_mcp(args)
+        if action in ("get_pending_exalted_observations", "confirm_exalted_change"):
+            page = getattr(self, "learning_page", None)
+            if page is None:
+                return {"error": "학습 화면이 준비되지 않았습니다."}
+            from play_runtime.economy_confirm_control import handle_economy_confirm_command
+            return handle_economy_confirm_command(self, page, action, args)
         session = self.play_chat.session
         active = bool(session and session.is_alive())
         if action=="send_local_task":
