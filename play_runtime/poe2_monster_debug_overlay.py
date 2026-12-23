@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import datetime
 import json
 import math
 import os
@@ -14,8 +15,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from typing import Callable
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -26,9 +26,29 @@ OVERLAY_HEARTBEAT_FILE = BASE_DIR / "overlay_heartbeat.json"
 DEBUG_OVERLAY_VISIBLE_FILE = BASE_DIR / "debug_overlay_visible.json"
 STOP_OVERLAY_FLAG = BASE_DIR / "debug_overlay_stop.flag"
 WORKER_FILE = BASE_DIR / "worker.json"
+VISION_SESSION_STATUS_FILE = BASE_DIR / "vision_session_status.json"
+BOT_STATUS_FILE = BASE_DIR / "reflex_bot_status.json"
+STREAM_STATUS_FILE = BASE_DIR / "continuous_stream_status.json"
+RECORDING_INTENT_FILE = BASE_DIR / "resume_recording.json"
+STOP_FLAG_NAMES = (
+    "debug_overlay_stop.flag",
+    "reflex_stop.flag",
+    "continuous_stream_stop.flag",
+    "reflex_pause.flag",
+)
 POE2_WINDOW_TITLE = "Path of Exile 2"
+POE2_PROCESS_NAMES = frozenset({"pathofexile_kg.exe", "pathofexile.exe", "pathofexilesteam.exe"})
 STALE_MAX_AGE_SEC = 1.5
+ACTIVE_STATUS_MAX_AGE_SEC = 2.5
+VISION_STATUS_MAX_AGE_SEC = 6.0
+WORKER_HEALTH_MAX_AGE_SEC = 5.0
 VK_F10 = 0x79
+ACTIVITY_LABELS: Dict[str, str] = {
+    "practice": "● 앱 컴퓨터 제어 중 (AI 연습)  ·  Esc 즉시 중지",
+    "regular": "● 앱 컴퓨터 제어 중 (AI 플레이)  ·  Esc 즉시 중지",
+    "vision": "● 앱 컴퓨터 제어 중 (AI)  ·  Esc 즉시 중지",
+    "local": "● 앱 컴퓨터 제어 중 (로컬 자동)  ·  Esc 즉시 중지",
+}
 PATTERN_NAMES = {"windup":"학습된 공격 동작", "surrounded": "근접 포위 탈출", "cone": "부채꼴 공격", "line": "직선 공격", "circle": "원형 장판", "expanding": "확장 장판",
                  "poison": "독 구름", "ground": "바닥 장판", "projectile": "투사체", "charge": "돌진"}
 
@@ -441,6 +461,228 @@ def _position_panel(widget: QtWidgets.QWidget, rect, offset_y: int) -> bool:
     return True
 
 
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_iso_timestamp(raw: Any) -> Optional[float]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(text)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _is_fresh_ts(ts: Any, now: float, max_age_sec: float, future_slack: float = 1.0) -> bool:
+    try:
+        t = float(ts)
+    except Exception:
+        return False
+    if not math.isfinite(t) or t <= 0.0:
+        return False
+    return -float(future_slack) <= (float(now) - t) <= float(max_age_sec)
+
+
+def _is_pid_alive(pid: Any, pid_exists_fn: Optional[Callable[[int], bool]] = None) -> bool:
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid_int = int(pid)
+    except Exception:
+        return False
+    if pid_int <= 0:
+        return False
+    if pid_exists_fn is not None:
+        try:
+            return bool(pid_exists_fn(pid_int))
+        except Exception:
+            return False
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid_int))
+    except Exception:
+        return False
+
+
+def resolve_active_input_session(
+    *,
+    base_dir: Path = BASE_DIR,
+    worker_ok: bool,
+    worker_status: Optional[Dict[str, Any]] = None,
+    now: Optional[float] = None,
+    pid_exists_fn: Optional[Callable[[int], bool]] = None,
+    status_max_age_sec: float = ACTIVE_STATUS_MAX_AGE_SEC,
+    vision_status_max_age_sec: float = VISION_STATUS_MAX_AGE_SEC,
+) -> Optional[Dict[str, str]]:
+    """실제 입력을 보낼 수 있는 확인된 AI/로컬 자동 플레이 세션일 때만 표시 메타데이터를 반환합니다.
+
+    녹화(resume_recording.json), 미리보기(mode='preview'), 정지/대기/복구/만료/긴급중지 상태에서는
+    반드시 None을 반환해 거짓 표시를 차단합니다.
+    """
+    if not worker_ok:
+        return None
+    if isinstance(worker_status, dict):
+        if worker_status.get("emergencyStopped") or str(worker_status.get("error") or "") == "EMERGENCY_STOPPED":
+            return None
+
+    root = Path(base_dir)
+    for flag_name in STOP_FLAG_NAMES:
+        if (root / flag_name).exists():
+            return None
+    if (root / RECORDING_INTENT_FILE.name).exists():
+        return None
+
+    cur_now = time.time() if now is None else float(now)
+
+    vision_status = _read_json_dict(root / VISION_SESSION_STATUS_FILE.name)
+    bot_status = _read_json_dict(root / BOT_STATUS_FILE.name)
+    stream_path = root / STREAM_STATUS_FILE.name
+    stream_status = _read_json_dict(stream_path)
+
+    bot_mode_low = str(bot_status.get("mode") or "").strip().lower()
+    stream_mode_low = str(stream_status.get("mode") or "").strip().lower()
+
+    bot_pid_ok = ("pid" not in bot_status) or _is_pid_alive(bot_status.get("pid"), pid_exists_fn)
+    stream_pid_ok = ("pid" not in stream_status) or _is_pid_alive(stream_status.get("pid"), pid_exists_fn)
+
+    bot_vision_fresh = bool(
+        bot_status.get("running") is True
+        and bot_mode_low == "vision"
+        and bot_pid_ok
+        and _is_fresh_ts(bot_status.get("updatedAt"), cur_now, status_max_age_sec)
+    )
+    stream_vision_fresh = bool(
+        stream_status.get("running") is True
+        and stream_mode_low == "vision"
+        and stream_pid_ok
+        and _is_fresh_ts(stream_status.get("ts"), cur_now, status_max_age_sec)
+    )
+
+    if vision_status:
+        v_running = vision_status.get("running") is True
+        v_mode = str(vision_status.get("mode") or "").strip().lower()
+        v_state = str(vision_status.get("state") or "").strip().lower()
+        if v_running and v_mode == "preview":
+            return None
+        if v_running and v_mode in ("practice", "regular"):
+            if v_state != "running":
+                return None
+            v_ts = _parse_iso_timestamp(vision_status.get("updated_at"))
+            v_started_ts = _parse_iso_timestamp(vision_status.get("started_at"))
+            if bot_mode_low == "vision":
+                bot_ts_raw = bot_status.get("updatedAt")
+                bot_ts_val = float(bot_ts_raw) if isinstance(bot_ts_raw, (int, float)) else None
+                belongs_to_current = (
+                    v_started_ts is None
+                    or bot_ts_val is None
+                    or bot_ts_val >= v_started_ts - 1.0
+                )
+                if bot_status.get("running") is False:
+                    if v_ts is None or (bot_ts_val is not None and bot_ts_val >= v_ts - 0.5):
+                        return None
+                elif bot_status.get("running") is True and belongs_to_current and not bot_vision_fresh:
+                    return None
+            if stream_mode_low == "vision" and stream_status.get("running") is True and not stream_vision_fresh:
+                stream_ts_raw = stream_status.get("ts")
+                stream_ts_val = float(stream_ts_raw) if isinstance(stream_ts_raw, (int, float)) else None
+                if v_started_ts is None or stream_ts_val is None or stream_ts_val >= v_started_ts - 1.0:
+                    return None
+            diag_fresh = _is_fresh_ts(v_ts, cur_now, vision_status_max_age_sec)
+            if bot_vision_fresh or stream_vision_fresh or diag_fresh:
+                return {
+                    "kind": f"vision_{v_mode}",
+                    "mode": v_mode,
+                    "label": ACTIVITY_LABELS[v_mode],
+                }
+            return None
+    elif bot_vision_fresh and stream_vision_fresh:
+        return {
+            "kind": "vision_active",
+            "mode": "vision",
+            "label": ACTIVITY_LABELS["vision"],
+        }
+
+    bot_is_local = (
+        bot_status.get("running") is True
+        and bot_mode_low not in ("", "vision", "stopped")
+        and bot_pid_ok
+        and _is_fresh_ts(bot_status.get("updatedAt"), cur_now, status_max_age_sec)
+    )
+    stream_ts = stream_status.get("ts")
+    if stream_ts is None and stream_status:
+        try:
+            stream_ts = stream_path.stat().st_mtime
+        except OSError:
+            stream_ts = None
+    stream_is_local = (
+        stream_status.get("running") is True
+        and stream_mode_low != "vision"
+        and stream_pid_ok
+        and _is_fresh_ts(stream_ts, cur_now, status_max_age_sec)
+    )
+    if bot_is_local and stream_is_local:
+        return {
+            "kind": "local_auto",
+            "mode": "local",
+            "label": ACTIVITY_LABELS["local"],
+        }
+    return None
+
+
+def find_foreground_game_rect_phys(title_substr: str = POE2_WINDOW_TITLE) -> Optional[Tuple[int, int, int, int]]:
+    """POE2 창이 실제로 전면(foreground)이고 최소화/숨김이 아닐 때만 물리 좌표를 반환합니다."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.wintypes.HWND
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        hwnd = user32.FindWindowW("POEWindowClass", title_substr) or user32.FindWindowW(None, title_substr)
+        if not hwnd:
+            return None
+        fg_hwnd = user32.GetForegroundWindow()
+        if not fg_hwnd or int(fg_hwnd) != int(hwnd):
+            return None
+        hwnd_arg = ctypes.wintypes.HWND(int(hwnd))
+        if user32.IsIconic(hwnd_arg):
+            return None
+        if hasattr(user32, "IsWindowVisible") and not user32.IsWindowVisible(hwnd_arg):
+            return None
+        pid = ctypes.wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(hwnd_arg, ctypes.byref(pid)) or not pid.value:
+            return None
+        try:
+            import psutil
+            proc_name = str(psutil.Process(int(pid.value)).name() or "").lower()
+            if proc_name not in POE2_PROCESS_NAMES:
+                return None
+        except Exception:
+            return None
+        rect = ctypes.wintypes.RECT()
+        if not user32.GetWindowRect(hwnd_arg, ctypes.byref(rect)):
+            return None
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 100 or h < 100:
+            return None
+        return int(rect.left), int(rect.top), int(w), int(h)
+    except Exception:
+        return None
+
+
 def find_window_rect_phys(title_substr: str = POE2_WINDOW_TITLE) -> Optional[Tuple[int, int, int, int]]:
     """Windows API로 POE2 창 물리 가상 좌표 (left, top, width, height) 조회 (멀티모니터 지원)."""
     if sys.platform != "win32":
@@ -750,8 +992,156 @@ class NavVisionDebugWindow(QtWidgets.QWidget):
             x += p.fontMetrics().horizontalAdvance(text) + 19
 
 
+class ActivityBorderOverlay(QtWidgets.QWidget):
+    """F10 디버그 표시와 완전히 분리된 필수 활동 테두리 + Esc 중지 안내 오버레이.
+
+    확인된 활성 AI/로컬 자동 입력 세션 + 전면 POE2 게임 창일 때만 표시되며,
+    포커스 탈취·입력 가로채기 없이 게임 창 물리 영역에 1:1 밀착되고 WGC 캡처에서 제외됩니다.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            | QtCore.Qt.WindowType.Tool
+            | QtCore.Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+
+        self._active_session: Optional[Dict[str, str]] = None
+        self._win_rect_phys: Tuple[int, int, int, int] = (0, 0, 1280, 720)
+        self._last_rect: Optional[Tuple[int, int, int, int]] = None
+        self._capture_excluded: bool = False
+        self._win32_configured: bool = False
+        self._screen_signal_connected: bool = False
+
+    @property
+    def capture_excluded(self) -> bool:
+        return self._capture_excluded
+
+    @property
+    def active_session(self) -> Optional[Dict[str, str]]:
+        return dict(self._active_session) if self._active_session is not None else None
+
+    @property
+    def banner_text(self) -> str:
+        if not self._active_session:
+            return ""
+        return str(self._active_session.get("label") or ACTIVITY_LABELS["vision"])
+
+    def configure_native(self) -> None:
+        if sys.platform != "win32" or QtWidgets.QApplication.platformName() != "windows":
+            return
+        hwnd = int(self.winId())
+        _apply_win32_click_through(hwnd)
+        self._capture_excluded = bool(
+            ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.wintypes.HWND(hwnd), 0x11)
+        )
+        if not self._screen_signal_connected and self.windowHandle() is not None:
+            self.windowHandle().screenChanged.connect(self._on_screen_changed)
+            self._screen_signal_connected = True
+        self._win32_configured = True
+
+    def _on_screen_changed(self, _screen) -> None:
+        QtCore.QTimer.singleShot(0, self._resync_current_geometry)
+
+    def _resync_current_geometry(self) -> None:
+        if self._active_session is not None and self._last_rect is not None:
+            self.sync_active_window(self._last_rect, self._active_session, force=True)
+
+    def sync_active_window(
+        self,
+        rect_phys: Optional[Tuple[int, int, int, int]],
+        session: Optional[Dict[str, str]],
+        force: bool = False,
+    ) -> bool:
+        if rect_phys is None or not session:
+            self._active_session = None
+            self._last_rect = None
+            if self.isVisible():
+                self.hide()
+            return False
+
+        prev_label = self.banner_text
+        self._active_session = dict(session)
+        left, top = int(rect_phys[0]), int(rect_phys[1])
+        width, height = max(1, int(rect_phys[2])), max(1, int(rect_phys[3]))
+        rect = (left, top, width, height)
+        label_changed = self.banner_text != prev_label
+        rect_changed = rect != self._last_rect
+
+        if sys.platform == "win32" and QtWidgets.QApplication.platformName() == "windows":
+            if not self._win32_configured or not self._capture_excluded:
+                self.configure_native()
+            if not self._capture_excluded:
+                if self.isVisible():
+                    self.hide()
+                return False
+            if not self.isVisible():
+                self.show()
+                force = True
+            hwnd = int(self.winId())
+            cur_phys = _get_hwnd_rect_phys(hwnd)
+            needs_sync = force or (rect != self._win_rect_phys) or (cur_phys != rect)
+            self._win_rect_phys = rect
+            self._last_rect = rect
+            if needs_sync:
+                _set_win32_window_pos_phys(hwnd, left, top, width, height)
+                after_phys = _get_hwnd_rect_phys(hwnd)
+                if after_phys != rect:
+                    _set_win32_window_pos_phys(hwnd, left, top, width, height)
+        else:
+            self._win_rect_phys = rect
+            self._last_rect = rect
+            if (self.x(), self.y(), self.width(), self.height()) != rect:
+                self.setGeometry(left, top, width, height)
+            if not self.isVisible():
+                self.show()
+
+        if force or label_changed or rect_changed:
+            self.update()
+        return True
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        if not self._active_session:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        win_rect = self._win_rect_phys
+        w_size = (float(max(1, self.width())), float(max(1, self.height())))
+        if QtWidgets.QApplication.platformName() == "windows":
+            scale = max(0.25, float(self.devicePixelRatioF() or 1.0))
+            w_size = (win_rect[2] / scale, win_rect[3] / scale)
+
+        cyan = QtGui.QColor("#50ddff")
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(cyan, 3.0))
+        border_rect = QtCore.QRectF(1.5, 1.5, max(1.0, w_size[0] - 3.0), max(1.0, w_size[1] - 3.0))
+        p.drawRoundedRect(border_rect, 4.0, 4.0)
+
+        label = self.banner_text
+        font = QtGui.QFont("Malgun Gothic", 10, QtGui.QFont.Weight.DemiBold)
+        p.setFont(font)
+        fm = QtGui.QFontMetrics(font)
+        text_w = float(fm.horizontalAdvance(label))
+        pill_w = min(max(240.0, text_w + 32.0), max(120.0, w_size[0] - 20.0))
+        pill_h = 28.0
+        pill_x = max(6.0, (w_size[0] - pill_w) * 0.5)
+        badge = QtCore.QRectF(pill_x, 4.0, pill_w, pill_h)
+        p.setBrush(QtGui.QColor(10, 20, 34, 232))
+        p.setPen(QtGui.QPen(cyan, 1.2))
+        p.drawRoundedRect(badge, 7.0, 7.0)
+        p.setPen(QtGui.QColor("#ecfbff"))
+        p.drawText(badge, QtCore.Qt.AlignmentFlag.AlignCenter, label)
+
+
 class MonsterDebugOverlay(QtWidgets.QWidget):
-    """POE2 창 위에 1:1 정렬되어 순수 사각형 박스·조준선만 그리는 투명 클릭통과 오버레이."""
+    """POE2 창 위에 1:1 정렬되어 순수 사각형 박스·조준선만 그리는 투명 클릭통과 디버그 오버레이."""
 
     def __init__(
         self,
@@ -760,6 +1150,12 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         nav_window: Optional[NavVisionDebugWindow] = None,
         visible_file: Path = DEBUG_OVERLAY_VISIBLE_FILE,
         hotkey_poller: Optional[F10TogglePoller] = None,
+        border_overlay: Optional[ActivityBorderOverlay] = None,
+        base_dir: Optional[Path] = None,
+        foreground_rect_fn: Optional[Callable[[], Optional[Tuple[int, int, int, int]]]] = None,
+        worker_status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+        pid_exists_fn: Optional[Callable[[int], bool]] = None,
+        now_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         super().__init__(
             None,
@@ -771,17 +1167,28 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
 
         self._boxes_file = boxes_file
         self._legend_window = legend_window
         self._nav_window = nav_window
         self._visible_file = visible_file
+        self._base_dir = Path(base_dir) if base_dir is not None else Path(visible_file).parent
+        self._owns_border_overlay = border_overlay is None
+        self._border_overlay = border_overlay if border_overlay is not None else ActivityBorderOverlay()
+        self._foreground_rect_fn = foreground_rect_fn
+        self._worker_status_fn = worker_status_fn
+        self._pid_exists_fn = pid_exists_fn
+        self._now_fn = now_fn
         self._f10_poller = hotkey_poller if hotkey_poller is not None else F10TogglePoller()
         self._debug_visible: bool = read_debug_overlay_visible(self._visible_file)
         self._win_rect_phys: Tuple[int, int, int, int] = (0, 0, 1280, 720)
         self._payload: Dict[str, Any] = {}
         self._last_rect = None
         self._worker_error_streak: int = 0
+        self._last_worker_resp: Optional[Dict[str, Any]] = None
+        self._last_worker_ok: bool = False
+        self._last_worker_check_ts: float = 0.0
         self._capture_excluded = False
 
         self._timer = QtCore.QTimer(self)
@@ -796,8 +1203,37 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
     def debug_visible(self) -> bool:
         return self._debug_visible
 
+    @property
+    def border_overlay(self) -> ActivityBorderOverlay:
+        return self._border_overlay
+
+    def _now(self) -> float:
+        return time.time() if self._now_fn is None else float(self._now_fn())
+
+    def _get_foreground_game_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        if self._foreground_rect_fn is not None:
+            return self._foreground_rect_fn()
+        return find_foreground_game_rect_phys(POE2_WINDOW_TITLE)
+
+    def _sync_activity_border(self, force: bool = False) -> bool:
+        now = self._now()
+        worker_fresh = (
+            self._last_worker_ok
+            and self._last_worker_check_ts > 0.0
+            and -1.0 <= (now - self._last_worker_check_ts) <= WORKER_HEALTH_MAX_AGE_SEC
+        )
+        session = resolve_active_input_session(
+            base_dir=self._base_dir,
+            worker_ok=worker_fresh,
+            worker_status=self._last_worker_resp,
+            now=now,
+            pid_exists_fn=self._pid_exists_fn,
+        )
+        rect = self._get_foreground_game_rect() if session is not None else None
+        return self._border_overlay.sync_active_window(rect, session, force=force)
+
     def set_debug_visible(self, visible: bool) -> None:
-        """디버그 화면 표시만 즉시 켜거나 끄며, 생존 하트비트(_worker_timer)는 그대로 유지합니다."""
+        """디버그 화면 표시(박스·범례·지도)만 즉시 켜거나 끄며, 활동 테두리·생존 하트비트는 유지합니다."""
         new_vis = bool(visible)
         self._debug_visible = new_vis
         if not new_vis:
@@ -811,6 +1247,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
             self._last_rect = None
             self._sync_window_geometry(force=True)
             self.update()
+            self._sync_activity_border(force=True)
 
     def start(self) -> None:
         self._debug_visible = read_debug_overlay_visible(self._visible_file)
@@ -818,9 +1255,12 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
             self.show()
         if sys.platform == "win32" and QtWidgets.QApplication.platformName() == "windows":
             _apply_win32_click_through(int(self.winId()))
-            self._capture_excluded = bool(ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.wintypes.HWND(int(self.winId())), 0x11))
+            self._capture_excluded = bool(
+                ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.wintypes.HWND(int(self.winId())), 0x11)
+            )
             if self.windowHandle() is not None:
                 self.windowHandle().screenChanged.connect(self._on_screen_changed)
+            self._border_overlay.configure_native()
         if self._debug_visible:
             self._sync_window_geometry(force=True)
         else:
@@ -833,7 +1273,11 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
     def _quit_overlay(self) -> None:
         self._timer.stop()
         self._worker_timer.stop()
+        self._last_worker_ok = False
         write_overlay_heartbeat(running=False)
+        if self._border_overlay is not None:
+            self._border_overlay.hide()
+            self._border_overlay.close()
         if self._nav_window is not None:
             self._nav_window.stop()
         if self._legend_window is not None:
@@ -841,18 +1285,38 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         self.close()
         QtWidgets.QApplication.quit()
 
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._owns_border_overlay and self._border_overlay is not None:
+            self._border_overlay.hide()
+            self._border_overlay.close()
+        super().closeEvent(event)
+
+    def _resolve_stop_flag(self) -> Path:
+        default_flag = BASE_DIR / "debug_overlay_stop.flag"
+        if STOP_OVERLAY_FLAG != default_flag:
+            return STOP_OVERLAY_FLAG
+        return self._base_dir / "debug_overlay_stop.flag"
+
     def _check_worker_alive(self) -> bool:
-        resp = query_worker_status(timeout=0.55)
+        resp = self._worker_status_fn() if self._worker_status_fn is not None else query_worker_status(timeout=0.55)
+        self._last_worker_resp = resp if isinstance(resp, dict) else None
         quit_now, self._worker_error_streak = should_overlay_quit(
             resp,
             error_streak=self._worker_error_streak,
-            stop_flag=STOP_OVERLAY_FLAG,
+            stop_flag=self._resolve_stop_flag(),
         )
         if quit_now:
             self._quit_overlay()
             return True
+        if isinstance(resp, dict) and resp.get("ok") and not resp.get("emergencyStopped"):
+            self._last_worker_ok = True
+            self._last_worker_check_ts = self._now()
+        elif not (self._worker_error_streak > 0 and _worker_pid_alive()):
+            self._last_worker_ok = False
         running_ok = bool((resp and resp.get("ok")) or (self._worker_error_streak > 0 and _worker_pid_alive()))
-        write_overlay_heartbeat(running=running_ok, capture_excluded=self._capture_excluded)
+        combined_excluded = bool(self._capture_excluded and self._border_overlay.capture_excluded)
+        write_overlay_heartbeat(running=running_ok, capture_excluded=combined_excluded)
+        self._sync_activity_border()
         return False
 
     def set_payload(self, payload: Dict[str, Any]) -> None:
@@ -891,13 +1355,20 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
                 self._legend_window.show()
             if self._nav_window is not None and self._nav_window.position_outside_poe2(rect):
                 self._nav_window.start()
-        if rect is None or QtWidgets.QApplication.platformName() != "windows":
+        if rect is None:
             self.hide()
+            return
+        left, top, width, height = rect
+        if QtWidgets.QApplication.platformName() != "windows":
+            self._win_rect_phys = rect
+            if (self.x(), self.y(), self.width(), self.height()) != rect:
+                self.setGeometry(left, top, width, height)
+            if not self.isVisible():
+                self.show()
             return
         if not self.isVisible():
             self.show()
             force = True
-        left, top, width, height = rect
         hwnd = int(self.winId())
         cur_phys = _get_hwnd_rect_phys(hwnd)
         needs_sync = force or (rect != self._win_rect_phys) or (cur_phys != rect)
@@ -909,7 +1380,7 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
                 _set_win32_window_pos_phys(hwnd, left, top, width, height)
 
     def _on_tick(self) -> None:
-        if STOP_OVERLAY_FLAG.exists():
+        if self._resolve_stop_flag().exists():
             self._quit_overlay()
             return
         if self._f10_poller.poll_pressed():
@@ -918,8 +1389,10 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         if cur_vis != self._debug_visible:
             self.set_debug_visible(cur_vis)
         if not self._debug_visible:
+            self._sync_activity_border()
             return
         self._sync_window_geometry()
+        self._sync_activity_border()
         try:
             raw = json.loads(self._boxes_file.read_text(encoding="utf-8"))
         except Exception:
@@ -959,19 +1432,8 @@ class MonsterDebugOverlay(QtWidgets.QWidget):
         win_rect = self._win_rect_phys
         w_size = (max(1, self.width()), max(1, self.height()))
         if QtWidgets.QApplication.platformName() == "windows":
-            scale = self.devicePixelRatioF()
+            scale = max(0.25, float(self.devicePixelRatioF() or 1.0))
             w_size = (win_rect[2] / scale, win_rect[3] / scale)
-        p.save()
-        p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),3))
-        p.drawRoundedRect(QtCore.QRectF(3,3,w_size[0]-6,w_size[1]-6),9,9)
-        badge=QtCore.QRectF(w_size[0]/2-204,4,408,29)
-        p.setBrush(QtGui.QColor(12,24,41,235))
-        p.setPen(QtGui.QPen(QtGui.QColor("#50ddff"),1))
-        p.drawRoundedRect(badge,7,7)
-        p.setFont(QtGui.QFont("Malgun Gothic",10,600))
-        p.setPen(QtGui.QColor("#ecfbff"))
-        p.drawText(badge,QtCore.Qt.AlignmentFlag.AlignCenter,"● 로컬 자동 진행   F10 디버그 숨김   Esc 자동 진행 종료")
-        p.restore()
         payload = self._payload
         rmb_txt, stop_reason = _format_rmb_badge(payload)
         show_combat_strip = any(k in payload for k in ("rmbState", "iceState", "iceHeld", "workerConfirmed", "stopReason", "alignOk", "frameId"))
@@ -1188,9 +1650,15 @@ def main() -> None:
         except Exception:
             pass
     app = QtWidgets.QApplication(sys.argv)
+    border = ActivityBorderOverlay()
     legend = ModeLegendWindow()
     nav_win = NavVisionDebugWindow()
-    overlay = MonsterDebugOverlay(legend_window=legend, nav_window=nav_win)
+    overlay = MonsterDebugOverlay(
+        legend_window=legend,
+        nav_window=nav_win,
+        border_overlay=border,
+        base_dir=BASE_DIR,
+    )
     QtCore.QTimer.singleShot(0, overlay.start)
     sys.exit(app.exec())
 

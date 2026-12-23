@@ -214,6 +214,21 @@ _MAX_DIAG_KEYS = 12
 _MAX_GATE_REASONS = 16
 _STATUS_MAX_RECENT_ACTIONS = 8
 _STATIC_FRAME_DIFF_THRESHOLD = 2.0
+_LEFT_PROGRESS_PIXEL_DIFF = 12
+_LEFT_PROGRESS_MEAN_DIFF = 4.0
+_LEFT_PROGRESS_CHANGED_RATIO = 0.12
+_LEFT_PROGRESS_SUSTAINED_FRAMES = 2
+_LEFT_PROGRESS_ACTION_COUNT = 2
+_STATUS_REPEAT_INTERVAL_SEC = 1.0
+_STATUS_IDLE_CHANGE_INTERVAL_SEC = 0.6
+_ZONE_LOG_INITIAL_TAIL_BYTES = 131_072
+_ZONE_LOG_MAX_READ_BYTES = 131_072
+_ZONE_LOG_MAX_CARRY_BYTES = 8192
+_ZONE_LOG_HEAD_BYTES = 256
+_ZONE_LOG_POLL_INTERVAL_SEC = 0.5
+_ZONE_LOG_REDISCOVER_INTERVAL_SEC = 5.0
+_ZONE_CREATE_TIME_TOLERANCE_SEC = 5.0
+_ZONE_MAX_FUTURE_SKEW_SEC = 300.0
 _NO_CLICK_RELEASE_FRAMES = 2
 _MAX_STATIC_LEFT_CLICKS = 1
 _MAX_STATIC_RIGHT_CLICKS = 4
@@ -221,30 +236,461 @@ _SHORT_NO_FRAME_MAX_STREAK = 3
 _SHORT_NO_FRAME_MAX_SEC = 1.2
 _SHORT_NO_FRAME_RETRY_DELAY = 0.03
 _MOVE_KEYS = frozenset({"move_up", "move_down", "move_left", "move_right"})
+_POE2_TOWN_ZONES = (
+    "클리어펠 야영지",
+    "clearfell encampment",
+    "아르듀라 카라반",
+    "아르듀라 대상",
+    "아르두라 카라반",
+    "아르두라 대상",
+    "ardura caravan",
+    "the ardura caravan",
+    "지구라트 야영지",
+    "ziggurat encampment",
+    "킹스마치",
+    "kingsmarch",
+    "지구라트 피난처",
+    "ziggurat refuge",
+    "the ziggurat refuge",
+)
+_ZONE_NON_AREA_RE = re.compile(
+    r"^(?:\(null\)|null|none|\d+장|act\s*\d+|world|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인)$",
+    re.IGNORECASE,
+)
+_ZONE_HUB_CODE_RE = re.compile(
+    r"(?:^|_)(?:town|encampment|caravan|refuge|kingsmarch|hub)(?:$|_|\d)|town$",
+    re.IGNORECASE,
+)
+_ZONE_LOG_HEADER_RE = re.compile(
+    r"^(?P<ts>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+"
+    r"(?:\S+\s+){0,3}"
+    r"\[(?P<level>CRIT|ERROR|WARN|INFO|DEBUG)\s+(?:KakaoClient|Client)\s+(?P<pid>\d+)\]\s+"
+    r"(?P<body>[^\r\n]{1,512})$"
+)
+_ZONE_AREA_GEN_RE = re.compile(
+    r'^Generating\s+level\s+\d+\s+area\s+"([^"\r\n]{1,96})"\s+with\s+seed\s+\d+',
+    re.IGNORECASE,
+)
+_ZONE_SCENE_RE = re.compile(r"^\[SCENE\]\s+Set Source\s+\[([^\]\r\n]{1,96})\]\s*$", re.IGNORECASE)
+_ZONE_LOADING_RE = re.compile(r"^\[LOADING SCREEN\]\s+\(([^)\r\n]{1,96})\)\s+Duration\s*=", re.IGNORECASE)
+_ZONE_ENTER_KO_RE = re.compile(
+    r"^:\s*([^:@#%$<>\r\n]{1,96}?)(?:에|으로)\s*(?:진입했습니다|들어왔습니다|입장했습니다)\.?\s*$"
+)
+_ZONE_ENTER_EN_RE = re.compile(
+    r"^:\s*You have entered\s+([^:@#%$<>\r\n]{1,96}?)\.?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _frame_visual_sig(frame):
     if not hasattr(frame, "shape") or frame.shape != (576, 960, 3):
         return None
     try:
-        right = frame[40:440:16, 440:920:16].reshape(-1).copy()
-        top_left = frame[40:240:16, 80:440:16].reshape(-1).copy()
+        right = frame[40:440:16, 440:920:16].reshape(-1, 3).copy()
+        top_left = frame[40:240:16, 80:440:16].reshape(-1, 3).copy()
         return (right, top_left)
     except Exception:
         return None
 
 
-def _frame_sig_diff(sig_a, sig_b):
+def _frame_sig_metrics(sig_a, sig_b):
     if sig_a is None or sig_b is None:
-        return None
+        return None, None
     try:
         import numpy as np
         d0 = np.abs(sig_a[0].astype(np.int16) - sig_b[0].astype(np.int16))
         d1 = np.abs(sig_a[1].astype(np.int16) - sig_b[1].astype(np.int16))
         count = int(d0.size + d1.size)
-        return float(d0.sum() + d1.sum()) / count if count else 0.0
+        if not count:
+            return 0.0, 0.0
+        mean_diff = float(d0.sum() + d1.sum()) / count
+        p0 = d0.max(axis=-1)
+        p1 = d1.max(axis=-1)
+        total_px = int(p0.size + p1.size)
+        changed_px = int((p0 >= _LEFT_PROGRESS_PIXEL_DIFF).sum() + (p1 >= _LEFT_PROGRESS_PIXEL_DIFF).sum())
+        changed_ratio = float(changed_px) / total_px if total_px else 0.0
+        return mean_diff, changed_ratio
     except Exception:
+        return None, None
+
+
+def _frame_sig_diff(sig_a, sig_b):
+    mean_diff, _ = _frame_sig_metrics(sig_a, sig_b)
+    return mean_diff
+
+
+def _classify_zone(raw_zone):
+    if not isinstance(raw_zone, str):
+        return "unknown", ""
+    cleaned = " ".join(raw_zone.strip().strip("\"'").rstrip(".").split())
+    if not cleaned or len(cleaned) > 96:
+        return "unknown", ""
+    if any(ch in cleaned for ch in ("\r", "\n", "\t", "\\", "/")):
+        return "unknown", ""
+    low = cleaned.lower()
+    if _ZONE_NON_AREA_RE.fullmatch(low):
+        return "unknown", ""
+    if "hideout" in low or "은신처" in low:
+        return "hideout", low
+    if any(town in low for town in _POE2_TOWN_ZONES) or _ZONE_HUB_CODE_RE.search(low):
+        return "town", low
+    return "combat", low
+
+
+def _hub_wait_text(mode_label, zone_kind):
+    if zone_kind == "hideout":
+        return f"{mode_label} · 은신처: 목적지 없음, 이동 대기"
+    if zone_kind == "town":
+        return f"{mode_label} · 마을: 목적지 없음, 이동 대기"
+    return ""
+
+
+def _summarize_direction_ko(keys):
+    key_set = set(keys)
+    up = "move_up" in key_set
+    down = "move_down" in key_set
+    left = "move_left" in key_set
+    right = "move_right" in key_set
+    if up and left:
+        return "왼쪽 위"
+    if up and right:
+        return "오른쪽 위"
+    if down and left:
+        return "왼쪽 아래"
+    if down and right:
+        return "오른쪽 아래"
+    if up:
+        return "위쪽"
+    if down:
+        return "아래쪽"
+    if left:
+        return "왼쪽"
+    if right:
+        return "오른쪽"
+    return ""
+
+
+def _summarize_action_ko(keys):
+    if not isinstance(keys, (list, tuple)) or not keys:
+        return "화면 감시 중: 행동 대기"
+    key_set = {k for k in keys if isinstance(k, str)}
+    has_move = any(k in _MOVE_KEYS for k in key_set)
+    has_dodge = "dodge" in key_set
+    has_right = "mouse_right" in key_set
+    has_left = "mouse_left" in key_set
+    has_skill = any(k.startswith("skill_") for k in key_set)
+    if has_dodge:
+        return "회피 이동" if has_move else "회피 구르기"
+    if has_right:
+        return "이동 공격" if has_move else "원거리 공격"
+    if has_skill:
+        return "이동 스킬 사용" if has_move else "스킬 사용"
+    if has_move:
+        direction = _summarize_direction_ko(key_set)
+        return f"{direction} 이동" if direction else "이동 중"
+    if has_left:
+        return "지점 이동 클릭"
+    return "화면 감시 중: 행동 대기"
+
+
+class _StatusEmitter:
+    def __init__(self, callback):
+        self._callback = callback
+        self._last_msg = ""
+        self._last_kind = ""
+        self._last_mono = None
+
+    def emit(self, msg, *, kind="idle", force=False):
+        if not isinstance(msg, str) or not msg:
+            return False
+        now = time.monotonic()
+        if not force:
+            if msg == self._last_msg:
+                if self._last_mono is not None and (now - self._last_mono) < _STATUS_REPEAT_INTERVAL_SEC:
+                    return False
+            elif kind == "idle" and self._last_kind in ("idle", "hub_idle"):
+                if self._last_mono is not None and (now - self._last_mono) < _STATUS_IDLE_CHANGE_INTERVAL_SEC:
+                    return False
+        self._callback(msg)
+        self._last_msg = msg
+        self._last_kind = kind
+        self._last_mono = now
+        return True
+
+
+def _parse_zone_log_epoch(ts_text):
+    try:
+        return datetime.strptime(ts_text, "%Y/%m/%d %H:%M:%S").timestamp()
+    except (ValueError, OSError, OverflowError):
         return None
+
+
+def _extract_verified_area_transition(body):
+    if not body or body[0] in ("#", "$", "@", "%", "&", "<"):
+        return None
+    m = _ZONE_AREA_GEN_RE.match(body)
+    if m is not None:
+        return m.group(1)
+    m = _ZONE_SCENE_RE.match(body)
+    if m is not None:
+        return m.group(1)
+    m = _ZONE_LOADING_RE.match(body)
+    if m is not None:
+        return m.group(1)
+    if body.startswith(":"):
+        if "님이 " in body or "has joined the area" in body.lower():
+            return None
+        m = _ZONE_ENTER_KO_RE.match(body)
+        if m is not None:
+            return m.group(1)
+        m = _ZONE_ENTER_EN_RE.match(body)
+        if m is not None:
+            return m.group(1)
+    return None
+
+
+class _ZoneTracker:
+    def __init__(self, *, root=None, controller=None, log_path=None):
+        self._root = Path(root) if root is not None else None
+        self._controller = controller
+        self._explicit_log_path = Path(log_path) if log_path is not None else None
+        self._resolved_log_path = self._explicit_log_path
+        self._last_resolve_mono = None
+        self._last_poll_mono = None
+        self._target_pid = None
+        self._process_create_time = None
+        self._initialized = False
+        self._offset = 0
+        self._carry = b""
+        self._file_id = None
+        self._head_digest = b""
+        self._log_zone_kind = "unknown"
+        self._log_zone_key = ""
+        self._last_kind = "unknown"
+        self._last_key = ""
+
+    @property
+    def zone_kind(self):
+        return self._last_kind
+
+    def bind_target(self, pid, process_create_time=None):
+        if pid == self._target_pid and process_create_time == self._process_create_time:
+            return
+        self._target_pid = pid
+        self._process_create_time = process_create_time
+        self._initialized = False
+        self._offset = 0
+        self._carry = b""
+        self._file_id = None
+        self._head_digest = b""
+        self._last_poll_mono = None
+        self._log_zone_kind = "unknown"
+        self._log_zone_key = ""
+
+    def _read_controller_zone(self):
+        ctrl = self._controller
+        if ctrl is None:
+            return "unknown", ""
+        raw = None
+        for attr in ("get_current_zone", "current_zone", "current_zone_name"):
+            val = getattr(ctrl, attr, None)
+            if callable(val):
+                try:
+                    raw = val()
+                except Exception:
+                    raw = None
+            elif isinstance(val, str):
+                raw = val
+            if isinstance(raw, str) and raw.strip():
+                return _classify_zone(raw)
+        return "unknown", ""
+
+    def _read_fresh_user_state_zone(self):
+        candidates = []
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "Poe2Guide" / "user_state.json")
+        ctrl_root = getattr(self._controller, "ROOT", None) if self._controller is not None else None
+        if ctrl_root is not None:
+            candidates.append(Path(ctrl_root).parent / "user_state.json")
+        if self._root is not None:
+            candidates.append(self._root.parent / "user_state.json")
+        seen = set()
+        for path in candidates:
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size <= 0 or st.st_size > 262_144:
+                continue
+            if (
+                self._process_create_time is not None
+                and st.st_mtime < (self._process_create_time - _ZONE_CREATE_TIME_TOLERANCE_SEC)
+            ):
+                continue
+            data = _read_bounded_json_dict(path, 262_144)
+            if not isinstance(data, dict):
+                continue
+            state_pid = data.get("current_zone_pid")
+            if state_pid is not None and self._target_pid is not None and state_pid != self._target_pid:
+                continue
+            raw = data.get("current_zone") or data.get("currentZone")
+            if isinstance(raw, str) and raw.strip():
+                return _classify_zone(raw)
+        return "unknown", ""
+
+    def _resolve_log_path(self, mono_now):
+        if self._explicit_log_path is not None:
+            return self._explicit_log_path
+        if (
+            self._last_resolve_mono is not None
+            and (mono_now - self._last_resolve_mono) < _ZONE_LOG_REDISCOVER_INTERVAL_SEC
+        ):
+            return self._resolved_log_path
+        self._last_resolve_mono = mono_now
+        self._resolved_log_path = _resolve_client_log_path(root=self._root, controller=self._controller)
+        return self._resolved_log_path
+
+    def _consume_log_chunk(self, chunk):
+        if not chunk:
+            return
+        combined = self._carry + chunk
+        parts = combined.split(b"\n")
+        trailing = parts.pop()
+        if len(trailing) > _ZONE_LOG_MAX_CARRY_BYTES:
+            trailing = trailing[-_ZONE_LOG_MAX_CARRY_BYTES:]
+        self._carry = trailing
+        wall_now = float(time.time())
+        for raw_line in parts:
+            if not raw_line or b"]" not in raw_line:
+                continue
+            text = raw_line.decode("utf-8", errors="ignore").strip()
+            match = _ZONE_LOG_HEADER_RE.match(text)
+            if match is None:
+                continue
+            line_pid = int(match.group("pid"))
+            if self._target_pid is not None and line_pid != self._target_pid:
+                continue
+            event_epoch = _parse_zone_log_epoch(match.group("ts"))
+            if event_epoch is None:
+                continue
+            if (
+                self._process_create_time is not None
+                and event_epoch < (self._process_create_time - _ZONE_CREATE_TIME_TOLERANCE_SEC)
+            ):
+                continue
+            if event_epoch > (wall_now + _ZONE_MAX_FUTURE_SKEW_SEC):
+                continue
+            extracted = _extract_verified_area_transition(match.group("body"))
+            if extracted is None:
+                continue
+            kind, norm_key = _classify_zone(extracted)
+            self._log_zone_kind = kind
+            self._log_zone_key = norm_key
+
+    def _poll_log(self, mono_now):
+        if self._target_pid is None or self._target_pid <= 0:
+            return
+        path = self._resolve_log_path(mono_now)
+        if path is None:
+            return
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return
+        file_id = (int(st.st_dev), int(st.st_ino))
+        file_size = int(st.st_size)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(0)
+                head_digest = hashlib.blake2b(fh.read(_ZONE_LOG_HEAD_BYTES), digest_size=16).digest()
+                if not self._initialized:
+                    self._initialized = True
+                    self._file_id = file_id
+                    self._head_digest = head_digest
+                    self._carry = b""
+                    start = max(0, file_size - _ZONE_LOG_INITIAL_TAIL_BYTES)
+                    fh.seek(start)
+                    chunk = fh.read(_ZONE_LOG_INITIAL_TAIL_BYTES)
+                    self._offset = start + len(chunk)
+                    if start > 0:
+                        nl = chunk.find(b"\n")
+                        chunk = chunk[nl + 1 :] if nl != -1 else b""
+                    self._consume_log_chunk(chunk)
+                else:
+                    rolled = (
+                        file_id != self._file_id
+                        or file_size < self._offset
+                        or (
+                            file_size >= _ZONE_LOG_HEAD_BYTES
+                            and self._head_digest
+                            and head_digest != self._head_digest
+                        )
+                    )
+                    if rolled:
+                        self._file_id = file_id
+                        self._head_digest = head_digest
+                        self._carry = b""
+                        start = max(0, file_size - _ZONE_LOG_INITIAL_TAIL_BYTES)
+                        fh.seek(start)
+                        chunk = fh.read(_ZONE_LOG_INITIAL_TAIL_BYTES)
+                        self._offset = start + len(chunk)
+                        if start > 0:
+                            nl = chunk.find(b"\n")
+                            chunk = chunk[nl + 1 :] if nl != -1 else b""
+                        self._consume_log_chunk(chunk)
+                    elif file_size > self._offset:
+                        pending = file_size - self._offset
+                        if pending > _ZONE_LOG_MAX_READ_BYTES:
+                            start = file_size - _ZONE_LOG_MAX_READ_BYTES
+                            self._carry = b""
+                            fh.seek(start)
+                            chunk = fh.read(_ZONE_LOG_MAX_READ_BYTES)
+                            self._offset = start + len(chunk)
+                            nl = chunk.find(b"\n")
+                            chunk = chunk[nl + 1 :] if nl != -1 else b""
+                        else:
+                            fh.seek(self._offset)
+                            chunk = fh.read(pending)
+                            self._offset += len(chunk)
+                        self._consume_log_chunk(chunk)
+                    self._head_digest = head_digest
+        except OSError:
+            return
+
+    def poll(self, *, force=False):
+        mono_now = time.monotonic()
+        if (
+            not force
+            and self._last_poll_mono is not None
+            and (mono_now - self._last_poll_mono) < _ZONE_LOG_POLL_INTERVAL_SEC
+        ):
+            return self._last_kind, False
+        self._last_poll_mono = mono_now
+        kind, key = self._read_controller_zone()
+        if kind == "unknown":
+            self._poll_log(mono_now)
+            kind, key = self._log_zone_kind, self._log_zone_key
+        if kind == "unknown":
+            kind, key = self._read_fresh_user_state_zone()
+        changed = False
+        if kind != "unknown" and (kind != self._last_kind or (key and key != self._last_key)):
+            changed = bool(self._last_key or self._last_kind != "unknown")
+        self._last_kind = kind
+        self._last_key = key
+        return kind, changed
+
+
+def _build_zone_tracker(*, root=None, controller=None, log_path=None):
+    return _ZoneTracker(root=root, controller=controller, log_path=log_path)
 
 
 def _is_short_no_frame(shot):
@@ -2381,7 +2827,17 @@ class _ClickGate:
         self.left_held = False
         self.no_click_streak = 0
         self.last_click = None
+        self._left_anchor_sig = None
+        self._left_locked = False
+        self._left_progress_streak = 0
+        self._left_action_progress = 0
+        self._left_opportunity_confirmed = False
+        self._last_left_rollback = None
         self.reset_pair()
+
+    @property
+    def has_confirmed_opportunity(self):
+        return self._left_opportunity_confirmed
 
     def reset_pair(self):
         self.previous = None
@@ -2389,6 +2845,78 @@ class _ClickGate:
 
     def reset_no_click_streak(self):
         self.no_click_streak = 0
+
+    def on_zone_change(self):
+        self._left_anchor_sig = None
+        self._left_locked = False
+        self._left_progress_streak = 0
+        self._left_action_progress = 0
+        self._left_opportunity_confirmed = False
+        self._last_left_rollback = None
+        self.last_click = None
+
+    def note_confirmed_opportunity(self):
+        self._left_opportunity_confirmed = True
+        if self._left_locked:
+            self._left_locked = False
+            self._left_anchor_sig = None
+            self._left_progress_streak = 0
+            self._left_action_progress = 0
+
+    def observe_frame(self, frame_sig):
+        if not self._left_locked or self._left_anchor_sig is None or frame_sig is None:
+            return False
+        mean_diff, changed_ratio = _frame_sig_metrics(self._left_anchor_sig, frame_sig)
+        if (
+            mean_diff is not None
+            and changed_ratio is not None
+            and mean_diff >= _LEFT_PROGRESS_MEAN_DIFF
+            and changed_ratio >= _LEFT_PROGRESS_CHANGED_RATIO
+        ):
+            self._left_progress_streak += 1
+            if self._left_progress_streak >= _LEFT_PROGRESS_SUSTAINED_FRAMES:
+                self._left_locked = False
+                self._left_anchor_sig = None
+                self._left_progress_streak = 0
+                self._left_action_progress = 0
+                return True
+        else:
+            self._left_progress_streak = 0
+        return False
+
+    def observe_dispatched_action(self, labels):
+        if not isinstance(labels, (list, tuple)) or not labels:
+            return False
+        if not any(isinstance(label, str) and label != "mouse_left" for label in labels):
+            return False
+        if not self._left_locked:
+            return False
+        self._left_action_progress += 1
+        if self._left_action_progress >= _LEFT_PROGRESS_ACTION_COUNT:
+            self._left_locked = False
+            self._left_anchor_sig = None
+            self._left_progress_streak = 0
+            self._left_action_progress = 0
+            return True
+        return False
+
+    def rollback_undispatched_left(self):
+        snap = self._last_left_rollback
+        self._last_left_rollback = None
+        if snap is None:
+            return
+        prev_held, prev_last_click, prev_anchor, prev_locked, prev_opp = snap
+        if not prev_locked:
+            self.left_held = prev_held
+            self.last_click = prev_last_click
+            self._left_anchor_sig = prev_anchor
+            self._left_locked = False
+            self._left_progress_streak = 0
+            self._left_action_progress = 0
+            self._left_opportunity_confirmed = prev_opp
+
+    def clear_left_rollback(self):
+        self._last_left_rollback = None
 
     def observe_no_click(self, *, fresh=True, release_frames=_NO_CLICK_RELEASE_FRAMES):
         self.previous = None
@@ -2403,6 +2931,7 @@ class _ClickGate:
         return False
 
     def evaluate(self, button, aim, *, frame_sig=None, record_click=True):
+        self._last_left_rollback = None
         previous = self.previous
         self.previous = (button, aim) if button else None
         if button != "mouse_left":
@@ -2418,6 +2947,26 @@ class _ClickGate:
             return False, "click_unconfirmed_aim_shift"
         if self.left_held:
             return False, "click_left_held"
+        if button == "mouse_left":
+            if frame_sig is not None and self._left_locked:
+                return False, "click_static_repeat"
+            if record_click:
+                self._last_left_rollback = (
+                    self.left_held,
+                    self.last_click,
+                    self._left_anchor_sig,
+                    self._left_locked,
+                    self._left_opportunity_confirmed,
+                )
+                self.left_held = True
+                if frame_sig is not None:
+                    self._left_anchor_sig = frame_sig
+                    self._left_locked = True
+                    self._left_progress_streak = 0
+                    self._left_action_progress = 0
+                    self._left_opportunity_confirmed = False
+                    self.last_click = (button, aim, frame_sig, 1)
+            return True, ""
         if frame_sig is not None and self.last_click is not None:
             last_btn, last_aim, last_sig, static_count = self.last_click
             diff = _frame_sig_diff(last_sig, frame_sig)
@@ -2427,8 +2976,7 @@ class _ClickGate:
                 and diff is not None
                 and diff <= _STATIC_FRAME_DIFF_THRESHOLD
             ):
-                cap = _MAX_STATIC_LEFT_CLICKS if button == "mouse_left" else _MAX_STATIC_RIGHT_CLICKS
-                if static_count >= cap:
+                if static_count >= _MAX_STATIC_RIGHT_CLICKS:
                     return False, "click_static_repeat"
                 if record_click:
                     self.last_click = (button, aim, last_sig, static_count + 1)
@@ -2436,8 +2984,6 @@ class _ClickGate:
                 self.last_click = (button, aim, frame_sig, 1)
         elif frame_sig is not None and record_click:
             self.last_click = (button, aim, frame_sig, 1)
-        if record_click:
-            self.left_held = button == "mouse_left"
         return True, ""
 
     def accept(self, button, aim):
@@ -2499,6 +3045,8 @@ def _play(
     from .vision_liveness import LivenessState
     frame_id_gen = itertools.count(1).__next__
     liveness = _build_liveness(root=root_path, controller=controller)
+    emitter = _StatusEmitter(status)
+    zone_tracker = _build_zone_tracker(root=root_path, controller=controller)
     session = None
     escape_thread = None
     overlay = None
@@ -2765,6 +3313,7 @@ def _play(
                 if actual_created is not None and actual_created == created:
                     target = (new_hwnd, new_pid, created)
                     liveness.bind_target(new_hwnd, new_pid, created)
+                    zone_tracker.bind_target(new_pid, created)
                     raise _Stop(
                         "게임 창이 변경되어 새 창으로 다시 연결합니다.",
                         code="window_replaced",
@@ -2931,7 +3480,7 @@ def _play(
 
             stack.callback(close_preview_source)
             diag.stage("focus", "미리보기 게임 창 전환 대기")
-            status("미리보기 중입니다. 게임 창으로 전환하세요.")
+            emitter.emit("미리보기 중입니다. 게임 창으로 전환하세요.", kind="system", force=True)
             preview_recoveries = 0
             preview_had_recovery = False
             preview_focus_ok = False
@@ -2964,6 +3513,8 @@ def _play(
                         diag.stage_ok("focus")
                         preview_focus_ok = True
                     hwnd, pid, created = target
+                    zone_tracker.bind_target(pid, created)
+                    zone_tracker.poll(force=True)
 
                     def preview_fg():
                         if not cancel.is_set() and not lost.is_set():
@@ -3030,7 +3581,7 @@ def _play(
                                 and live_snap.reason_code in ("frame_timeout", "no_frame")
                             ):
                                 preview_was_recovering = True
-                                status("미리보기 복구 확인 중 (Esc로 정지)")
+                                emitter.emit("미리보기 복구 확인 중 (Esc로 정지)", kind="system", force=True)
                                 continue
                             raise_liveness_block(live_snap)
                         if preview_was_recovering:
@@ -3048,7 +3599,21 @@ def _play(
                             diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                             continue
                         preview_recoveries = 0
-                        status(f"미리보기  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
+                        zone_kind, _ = zone_tracker.poll()
+                        pred_keys = prediction.get("keys") if isinstance(prediction, dict) else None
+                        pred_conf = prediction.get("confidence") if isinstance(prediction, dict) else None
+                        valid_conf = type(pred_conf) in (int, float) and math.isfinite(pred_conf) and pred_conf >= 0.70
+                        if zone_kind in ("hideout", "town") and (
+                            not isinstance(pred_keys, list)
+                            or len(pred_keys) == 0
+                            or not valid_conf
+                            or pred_keys == ["mouse_left"]
+                        ):
+                            emitter.emit(_hub_wait_text("미리보기", zone_kind), kind="hub_idle")
+                        elif not isinstance(pred_keys, list) or len(pred_keys) == 0 or not valid_conf:
+                            emitter.emit("미리보기 · 화면 감시 중: 행동 대기", kind="idle")
+                        else:
+                            emitter.emit(f"미리보기 · {_summarize_action_ko(pred_keys)} 예정", kind="action")
                 except (_Stop, demo._End) as exc:
                     if isinstance(exc, _Stop):
                         code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
@@ -3085,7 +3650,7 @@ def _play(
                         preview_recoveries,
                         cap=4.0 if code in ("capture_no_frame", "game_hung", "frozen_screen") else 2.0,
                     )
-                    status(f"미리보기 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)")
+                    emitter.emit(f"미리보기 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)", kind="system", force=True)
                     wait_cancellable(delay)
             if cancel.is_set():
                 code, cancel_reason, category, msg = _cancel_meta(cancel, stop_label, mode_label)
@@ -3111,6 +3676,7 @@ def _play(
 
         panel_veto = load_veto()
         actions = VisionActions()
+        clicks = _ClickGate()
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         opportunity_tracker = _build_opportunity_tracker(panel_veto)
@@ -3212,6 +3778,8 @@ def _play(
             if emitted is not None or getattr(opportunity_tracker, "_episode_emitted", False) is True:
                 opp_emitted = True
                 opp_no_evidence_streak = 0
+                if emitted is not None:
+                    clicks.note_confirmed_opportunity()
             elif _tracker_has_evidence(opportunity_tracker):
                 opp_no_evidence_streak = 0
             else:
@@ -3354,7 +3922,7 @@ def _play(
             target = found
             hwnd, pid, created = found
             if not check_target_foreground(found) or _mouse_down():
-                status(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.")
+                emitter.emit(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.", kind="system", force=True)
             post_restore_done = False
             deadline = time.monotonic() + 10
             while True:
@@ -3487,7 +4055,6 @@ def _play(
         consecutive_recoveries = 0
         had_recovery = False
         liveness_was_recovering = False
-        clicks = _ClickGate()
         ranged_gate = vision_ranged.RightAttackGate()
 
         while not cancel.is_set():
@@ -3500,6 +4067,8 @@ def _play(
                     wait_for_focus_passive()
 
                 hwnd, pid, created = target
+                zone_tracker.bind_target(pid, created)
+                zone_tracker.poll(force=True)
 
                 def foreground():
                     if not cancel.is_set() and not lost.is_set():
@@ -3597,9 +4166,11 @@ def _play(
                             and live_snap.reason_code in ("frame_timeout", "no_frame")
                         ):
                             liveness_was_recovering = True
-                            status(
+                            emitter.emit(
                                 f"{mode_label} 복구 확인 중 ({live_snap.evidence.get('recovery_moving_streak', 0)}/"
-                                f"{live_snap.evidence.get('recovery_moving_required', 0)}, Esc로 정지)"
+                                f"{live_snap.evidence.get('recovery_moving_required', 0)}, Esc로 정지)",
+                                kind="system",
+                                force=True,
                             )
                             continue
                         raise_liveness_block(live_snap)
@@ -3621,6 +4192,8 @@ def _play(
                     diag.record_frame()
                     frame_sig = _frame_visual_sig(frame)
                     diag.record_frame_progress(frame_sig)
+                    if clicks.observe_frame(frame_sig):
+                        diag.record_gate("left_progress_unlocked")
                     sample = dict(pid=os.getpid(), running=True, mode="vision", frameId=shot["frameId"])
                     verify_worker_and_read_seq(require_unchanged=True)
                     if 0 <= time.monotonic() - after <= .16:
@@ -3646,8 +4219,28 @@ def _play(
                         reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
-                    status(f"{mode_label}  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
                     consecutive_recoveries = 0
+                    zone_kind, zone_changed = zone_tracker.poll()
+                    if zone_changed:
+                        clicks.on_zone_change()
+
+                    def emit_idle_reason(reason_key):
+                        if zone_kind in ("hideout", "town") and not clicks.has_confirmed_opportunity:
+                            emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
+                            return
+                        if reason_key in ("click_static_repeat", "click_left_held"):
+                            emitter.emit(f"{mode_label} · 제자리 유지: 진행 없음, 반복 클릭 대기", kind="idle")
+                        elif reason_key in ("click_unconfirmed_first", "click_unconfirmed_aim_shift", "ranged_primed"):
+                            emitter.emit(f"{mode_label} · 조준 확인 대기", kind="idle")
+                        elif reason_key in ("veto", "ranged_veto", "ranged_blocked"):
+                            emitter.emit(f"{mode_label} · 안전 구역 보호: 입력 보류", kind="idle")
+                        elif reason_key in ("cooldown", "rate_limit"):
+                            emitter.emit(f"{mode_label} · 입력 간격 대기", kind="idle")
+                        elif reason_key == "no_frame_gap":
+                            emitter.emit(f"{mode_label} · 화면 동기화 대기", kind="idle")
+                        else:
+                            emitter.emit(f"{mode_label} · 화면 감시 중: 행동 대기", kind="idle")
+
                     guard()
                     if not (0 <= time.monotonic() - after < .4):
                         clicks.reset_pair()
@@ -3683,18 +4276,21 @@ def _play(
                         reset_opportunity()
                         diag.record_drop("click_gate")
                         diag.record_gate("ranged_primed")
+                        emit_idle_reason("ranged_primed")
                         continue
                     if ranged.veto:
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
                         diag.record_gate("ranged_veto")
+                        emit_idle_reason("ranged_veto")
                         continue
                     if ranged.reason and ranged.reason.startswith(("right_", "focus_", "panel_veto")):
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_drop(ranged.reason)
                         diag.record_gate("ranged_blocked")
+                        emit_idle_reason("ranged_blocked")
                         continue
                     if ranged.permit is not None:
                         vision_ranged.attach_permit(shot, ranged.permit)
@@ -3744,6 +4340,7 @@ def _play(
                                 observe_idle_opportunity(frame, after, hwnd, rect, guard)
                             else:
                                 reset_opportunity()
+                            emit_idle_reason("empty")
                             continue
 
                         plan = _plan(keys, bindings, target_pixel) if target_pixel else None
@@ -3783,10 +4380,23 @@ def _play(
                                     clicks.reset_pair()
                                 diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
                                 reset_opportunity()
+                                emit_idle_reason(drop or "idle")
                                 continue
                             reset_opportunity()
                             eff_prediction, eff_target_pixel, eff_plan = effective
                         else:
+                            if (
+                                zone_kind in ("hideout", "town")
+                                and has_left
+                                and not has_move
+                                and not clicks.has_confirmed_opportunity
+                            ):
+                                clicks.reset_pair()
+                                reset_opportunity()
+                                diag.record_drop("hub_no_objective")
+                                diag.record_gate("hub_idle_wait")
+                                emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
+                                continue
                             reset_opportunity()
                             left, top, width, height = rect
                             aim = (
@@ -3816,6 +4426,7 @@ def _play(
                                 effective = separate_walk(click_reason)
                                 if effective is None:
                                     diag.record_gate(click_reason)
+                                    emit_idle_reason(click_reason)
                                     continue
                                 eff_prediction, eff_target_pixel, eff_plan = effective
                             elif skip_click_for_cd:
@@ -4049,9 +4660,25 @@ def _play(
                         if veto_hit and ranged.permit is not None:
                             ranged_gate.reset()
                             clicks.reset_pair()
+                        step_reason = ""
                         if not success and not cooldown_hit and not veto_hit and not no_frame_gap_hit:
                             step_reason = getattr(actions, "last_drop_reason", "")
                             diag.record_drop(step_reason if isinstance(step_reason, str) and step_reason else "cooldown")
+                        if sent:
+                            clicks.clear_left_rollback()
+                            if clicks.observe_dispatched_action(sent):
+                                diag.record_gate("left_action_unlocked")
+                            emitter.emit(f"{mode_label} · {_summarize_action_ko(sent)}", kind="action")
+                        else:
+                            clicks.rollback_undispatched_left()
+                            if veto_hit:
+                                emit_idle_reason("veto")
+                            elif cooldown_hit:
+                                emit_idle_reason("cooldown")
+                            elif no_frame_gap_hit:
+                                emit_idle_reason("no_frame_gap")
+                            else:
+                                emit_idle_reason(step_reason if isinstance(step_reason, str) else "idle")
                         if success and sent and before is not None:
                             cursor = [(eff_target_pixel["x"] - left) / width, (eff_target_pixel["y"] - top) / height]
                             feedback.offer(*before, completed, sent, cursor)
@@ -4104,9 +4731,13 @@ def _play(
                     cap=4.0 if (needs_restart or code in ("capture_no_frame", "game_hung", "frozen_screen")) else 2.0,
                 )
                 if waiting:
-                    status(f"{mode_label} 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)")
+                    emitter.emit(f"{mode_label} 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)", kind="system", force=True)
                 else:
-                    status(f"{mode_label} 복구 중 ({msg}, {delay:.1f}초 후 재시도 {retries}회, Esc로 정지)")
+                    emitter.emit(
+                        f"{mode_label} 복구 중 ({msg}, {delay:.1f}초 후 재시도 {retries}회, Esc로 정지)",
+                        kind="system",
+                        force=True,
+                    )
                 wait_cancellable(delay)
 
         if cancel.is_set():
