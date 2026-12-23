@@ -37,9 +37,17 @@ def test_manual_cache_and_split(tmp_path):
             patch.object(vt.demo_teacher, "_request", return_value=reply) as request:
         assert vt.grade(tmp_path, threading.Event(), messages.append)["graded"] == 1
         assert crop.call_args_list[1].args[1][5] == [.55, .5]
+        first_count = len(messages)
         assert vt.grade(tmp_path, threading.Event(), messages.append)["cached"] == 1
         request.assert_called_once()
-    assert messages == ["API 채점 1/100"]
+    first_messages = messages[:first_count]
+    cached_messages = messages[first_count:]
+    assert messages.count("API 채점 1/100 (상한)") == 1
+    assert [m for m in messages if "1/100" in m] == ["API 채점 1/100 (상한)"]
+    assert [m for m in first_messages if m.startswith("API 채점 ") and "/" in m] == ["API 채점 1/100 (상한)"]
+    assert [m for m in cached_messages if m.startswith("API 채점 ") and "/" in m] == ["API 채점 0/100 (상한) 캐시 1"]
+    assert not any("2/100" in m for m in messages)
+    assert all("%" not in m for m in messages)
     saved = json.loads((tmp_path / "vision_teacher_weights.json").read_bytes())
     assert saved == {hashlib.sha256(bytes([0, 1])).hexdigest(): 1.5}
 

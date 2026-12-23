@@ -1,6 +1,7 @@
 """Manual opt-in grading for neural training. No model or classifier imports."""
 from bisect import bisect_left
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import runpy
 from tempfile import NamedTemporaryFile
 import threading
+import time
 from typing import Callable
 
 from . import demo_teacher, exalted_rewards
@@ -16,6 +18,7 @@ from .vision_exam import _child
 
 _ACTION = re.compile(r"move_(up|down|left|right)|mouse_(left|right|middle|x1|x2)|dodge|skill_[0-9]{1,2}")
 _QUARANTINE_FILE = "vision_quarantine.json"
+_PROGRESS_INTERVAL = 0.25
 
 
 class _Stopped(Exception):
@@ -254,26 +257,89 @@ def _timelines(root, check, report, weights, v2_excluded=()):
             candidates = [c for i, c in enumerate(candidates) if i not in indices]
 
 
-def grade(root: Path, cancel: threading.Event, status: Callable[[str], None]) -> dict:
+def _call_prepare(prepare_fn, root, on_status, check):
+    try:
+        params = inspect.signature(prepare_fn).parameters
+    except (TypeError, ValueError):
+        return prepare_fn(root)
+    kwargs = {}
+    if "on_status" in params:
+        kwargs["on_status"] = on_status
+    if "check" in params:
+        kwargs["check"] = check
+    if kwargs:
+        return prepare_fn(root, **kwargs)
+    return prepare_fn(root)
+
+
+def _format_api_status(graded, cached, failed_count):
+    text = f"API 채점 {graded}/100 (상한)"
+    if cached > 0:
+        text = f"{text} 캐시 {cached}"
+    if failed_count > 0:
+        text = f"{text} 실패 {failed_count}"
+    return text
+
+
+def grade(root: Path, cancel: threading.Event | None = None,
+          status: Callable[[str], None] | None = None) -> dict:
     """Called only by the explicitly enabled manual training action."""
     result = {"teacher": demo_teacher.Run(None).report}
     weights = {}
+    last_message = None
+    in_api_stage = False
+    last_api_state = (0, 0, 0)
+    last_cache_emit_at = 0.0
+
+    def emit(text):
+        nonlocal last_message
+        if status is None or not text or text == last_message:
+            return
+        last_message = text
+        status(text)
+
+    def sync_api_progress(force=False):
+        nonlocal last_api_state, last_cache_emit_at
+        if not in_api_stage:
+            return
+        report = result.get("teacher")
+        if not isinstance(report, dict):
+            return
+        graded = int(report.get("graded", 0) or 0)
+        cached = int(report.get("cached", 0) or 0)
+        failed = bool(report.get("failed"))
+        attempts = int(report.get("attempts", 0) or 0)
+        failed_count = max(1, attempts - graded) if failed else 0
+        state = (graded, cached, failed_count)
+        if state == last_api_state:
+            return
+        if graded == 0 and cached == 0 and failed_count == 0:
+            return
+        changed_primary = (graded != last_api_state[0]) or (failed_count != last_api_state[2])
+        now = time.monotonic()
+        if not force and not changed_primary and now - last_cache_emit_at < _PROGRESS_INTERVAL:
+            return
+        last_api_state = state
+        last_cache_emit_at = now
+        emit(_format_api_status(graded, cached, failed_count))
 
     def check():
-        if cancel.is_set():
+        if cancel is not None and cancel.is_set():
             raise _Stopped
+        sync_api_progress()
 
-    def progress(message):
-        status("API 채점 " + message.split()[-1])
+    def progress(_message):
+        sync_api_progress()
 
     def timelines():
         yield from _timelines(root, check, result["teacher"], weights, v2_excluded)
 
     try:
         check()
-        root = root.absolute()
+        root = Path(root).absolute()
         if root.resolve(strict=True) != root:
             raise ValueError
+        emit("학습 자료 확인 중")
         target = _child(root, "vision_teacher_weights.json")
         _child(root, "demo_teacher_v1.json")
         if target.exists():
@@ -285,16 +351,30 @@ def grade(root: Path, cancel: threading.Event, status: Callable[[str], None]) ->
                 weights.update((k, float(v)) for k, v in saved.items()
                                if re.fullmatch("[0-9a-f]{64}", k)
                                and type(v) in (int, float) and .25 <= v <= 6)
+        check()
+        emit("시험 분리 준비 중")
         exam_v2 = runpy.run_path(Path(__file__).with_name("vision_exam_v2.py"),
                                  run_name="play_runtime.vision_exam_v2")
-        v2_excluded = exam_v2["prepare"](root)
+        v2_excluded = _call_prepare(exam_v2["prepare"], root, emit, check)
         for digest in v2_excluded:
             weights.pop(digest, None)
         check()
-        for _, digest, weight in demo_teacher.weights(root, timelines(), result, check, progress):
-            if not result["teacher"].get("failed") and math.isfinite(weight):
-                weights[digest] = max(.25, min(6., float(weight)))
+        emit("API 채점 준비 중")
+        in_api_stage = True
+        last_cache_emit_at = time.monotonic()
+        try:
+            for _, digest, weight in demo_teacher.weights(root, timelines(), result, check, progress):
+                sync_api_progress()
+                if not result["teacher"].get("failed") and math.isfinite(weight):
+                    weights[digest] = max(.25, min(6., float(weight)))
+            sync_api_progress(force=True)
+        finally:
+            in_api_stage = False
+        if (not result["teacher"].get("failed")
+                and "API 키" in str(result["teacher"].get("status", ""))):
+            emit("API 키 없음 로컬 학습만 진행")
         check()
+        emit("채점 가중치 저장 중")
         tmp = NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="ascii")
         temp = Path(tmp.name)
         try:
@@ -305,6 +385,7 @@ def grade(root: Path, cancel: threading.Event, status: Callable[[str], None]) ->
         finally:
             temp.unlink(missing_ok=True)
         check()
+        emit("경제 보상 반영 중")
         economy = exalted_rewards.evaluate_evidence(root)
         result["teacher"]["economy_points"] = economy["total_points"]
         result["teacher"]["economy_digests"] = len(economy["points_by_digest"])

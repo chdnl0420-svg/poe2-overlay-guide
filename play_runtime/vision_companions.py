@@ -664,6 +664,338 @@ def _is_cuda_failure(exc: BaseException) -> bool:
     return any(marker in msg for marker in _CUDA_ERROR_MARKERS)
 
 
+_WORKER_DIAG_FILE = "worker_diag.json"
+_WORKER_DIAG_MAX_EVENTS = 8
+_WORKER_DIAG_MAX_BYTES = 64 * 1024
+_MAX_STAGE_FRAMES = 32
+_CONSERVATIVE_CPU_MODE = "conservative_cpu"
+_STAGE_ORDER = {
+    "launch": 0,
+    "handshake": 1,
+    "env_setup": 2,
+    "isolated": 3,
+    "import_media": 4,
+    "import_torch": 5,
+    "device_select": 6,
+    "module_start": 7,
+    "module_done": 8,
+}
+_PRE_WORK_STAGES = frozenset((
+    "launch",
+    "handshake",
+    "env_setup",
+    "isolated",
+    "import_media",
+    "import_torch",
+    "device_select",
+))
+_STAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DISCONNECT_WINERRORS = frozenset((10053, 10054))
+_DISCONNECT_ERRNOS = frozenset((32, 104, 10053, 10054))
+
+
+class _NullTextStream(io.TextIOBase):
+    encoding = "utf-8"
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, s: str) -> int:
+        return len(str(s))
+
+    def flush(self) -> None:
+        return None
+
+
+def _init_worker_stdio() -> None:
+    out_stream = _NullTextStream()
+    err_stream = _NullTextStream()
+    sys.stdout = out_stream
+    sys.stderr = err_stream
+    if sys.stdin is None:
+        sys.stdin = io.StringIO("")
+    if getattr(sys, "__stdout__", None) is None:
+        sys.__stdout__ = out_stream
+    if getattr(sys, "__stderr__", None) is None:
+        sys.__stderr__ = err_stream
+
+
+def _worker_environment(
+    folder: Path,
+    *,
+    device: str = "cpu",
+    conservative_cpu: bool = False,
+) -> dict[str, str]:
+    env = _environment(folder)
+    env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+    env["OMP_WAIT_POLICY"] = "PASSIVE"
+    req_device = str(device or "cpu").strip().lower()
+    if conservative_cpu or req_device == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["POE2_COMPANION_DEVICE"] = "cpu"
+    if conservative_cpu:
+        env.update(
+            OMP_NUM_THREADS="1",
+            MKL_NUM_THREADS="1",
+            OPENBLAS_NUM_THREADS="1",
+            NUMEXPR_NUM_THREADS="1",
+            TORCH_DISABLE_ADDR2LINE="1",
+        )
+    return env
+
+
+def _attempt_id_from_nonce(nonce_bytes: bytes) -> str:
+    return hashlib.sha256(nonce_bytes).hexdigest()[:16]
+
+
+def _sanitize_stage(stage: object) -> str:
+    if isinstance(stage, str) and _STAGE_NAME_RE.fullmatch(stage):
+        return stage
+    return "unknown"
+
+
+def _sanitize_device_label(device: object) -> str:
+    raw = str(device or "cpu").strip().lower()
+    if raw in ("cpu", "auto", "cuda"):
+        return raw
+    if raw.startswith("cuda:") and raw[5:].isdigit():
+        return raw
+    return "cpu"
+
+
+def _format_exit_code(code: int | None) -> str | None:
+    if code is None or isinstance(code, bool):
+        return None
+    val = int(code) & 0xFFFFFFFF
+    if val >= 0x80000000:
+        return f"0x{val:08x}"
+    return str(val)
+
+
+def _is_safe_dir_path(path: Path) -> bool:
+    try:
+        current = Path(path)
+        while True:
+            if os.path.lexists(current):
+                info = current.lstat()
+                if (
+                    stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 1024
+                    or not stat.S_ISDIR(info.st_mode)
+                    or current.resolve(strict=True) != current.resolve(strict=False)
+                ):
+                    return False
+                break
+            parent = current.parent
+            if parent == current:
+                return False
+            current = parent
+        return True
+    except OSError:
+        return False
+
+
+def _read_worker_diag(task_out: Path) -> dict | None:
+    if not _is_safe_dir_path(task_out) or not task_out.is_dir():
+        return None
+    try:
+        path = _safe_child(task_out, _WORKER_DIAG_FILE)
+    except ValueError:
+        return None
+    return _read_json_safe(path, max_bytes=_WORKER_DIAG_MAX_BYTES)
+
+
+def _write_worker_stage_marker(
+    task_out: Path,
+    attempt_id: str,
+    stage: str,
+    *,
+    mode: str,
+    device: str,
+) -> None:
+    if not _is_safe_dir_path(task_out):
+        return
+    clean_stage = _sanitize_stage(stage)
+    clean_mode = _CONSERVATIVE_CPU_MODE if mode == _CONSERVATIVE_CPU_MODE else "normal"
+    clean_device = _sanitize_device_label(device)
+    try:
+        prev = _read_worker_diag(task_out)
+        events = []
+        if isinstance(prev, dict) and isinstance(prev.get("events"), list):
+            events = [e for e in prev["events"] if isinstance(e, dict)][-_WORKER_DIAG_MAX_EVENTS:]
+        payload = {
+            "schema": 1,
+            "last_attempt_id": str(attempt_id)[:32],
+            "stage": clean_stage,
+            "work_started": clean_stage not in _PRE_WORK_STAGES,
+            "mode": clean_mode,
+            "device": clean_device,
+            "updated_at": time(),
+            "events": events,
+        }
+        _write_json_atomic(_safe_child(task_out, _WORKER_DIAG_FILE), payload)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def _append_worker_diag_event(task_out: Path, event: dict) -> None:
+    if not _is_safe_dir_path(task_out):
+        return
+    try:
+        prev = _read_worker_diag(task_out)
+        events = []
+        if isinstance(prev, dict) and isinstance(prev.get("events"), list):
+            events = [e for e in prev["events"] if isinstance(e, dict)]
+        events.append(dict(event))
+        events = events[-_WORKER_DIAG_MAX_EVENTS:]
+        stage = _sanitize_stage(event.get("stage"))
+        payload = {
+            "schema": 1,
+            "last_attempt_id": str(event.get("attempt_id", ""))[:32],
+            "stage": stage,
+            "work_started": bool(event.get("work_started", stage not in _PRE_WORK_STAGES)),
+            "mode": _CONSERVATIVE_CPU_MODE if event.get("mode") == _CONSERVATIVE_CPU_MODE else "normal",
+            "device": _sanitize_device_label(event.get("device")),
+            "updated_at": time(),
+            "events": events,
+        }
+        _write_json_atomic(_safe_child(task_out, _WORKER_DIAG_FILE), payload)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def _is_transport_disconnect(exc: BaseException) -> bool:
+    if isinstance(exc, (InterruptedError, TimeoutError)):
+        return False
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError)):
+        return True
+    if isinstance(exc, OSError):
+        winerr = getattr(exc, "winerror", None)
+        if winerr in _DISCONNECT_WINERRORS:
+            return True
+        if exc.errno in _DISCONNECT_ERRNOS:
+            return True
+    return False
+
+
+class _WorkerCrashError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str,
+        work_started: bool,
+        error_kind: str,
+        winerror: int | None = None,
+        exit_code: int | None = None,
+        retryable: bool = False,
+        attempt_id: str | None = None,
+    ):
+        super().__init__(message)
+        self.stage = _sanitize_stage(stage)
+        self.work_started = bool(work_started)
+        self.error_kind = str(error_kind or "RuntimeError")
+        self.winerror = winerror
+        self.exit_code = exit_code
+        self.retryable = bool(retryable)
+        self.attempt_id = attempt_id
+
+
+def _format_failure_detail(error_kind: str, winerror: int | None, exit_code: int | None) -> str:
+    parts = []
+    if winerror is not None:
+        parts.append(f"winerror={int(winerror)}")
+    else:
+        parts.append(str(error_kind or "disconnect"))
+    formatted_code = _format_exit_code(exit_code)
+    if formatted_code is not None:
+        parts.append(f"exit={formatted_code}")
+    return ", ".join(parts)
+
+
+def _format_worker_failure(
+    stage: str,
+    error_kind: str,
+    winerror: int | None,
+    exit_code: int | None,
+    *,
+    initial: dict | None = None,
+) -> str:
+    detail = _format_failure_detail(error_kind, winerror, exit_code)
+    if initial is None:
+        return f"companion worker failed at stage={stage} ({detail})"
+    init_detail = _format_failure_detail(
+        str(initial.get("error_kind") or "disconnect"),
+        initial.get("winerror"),
+        initial.get("raw_exit_code"),
+    )
+    return (
+        f"companion worker failed at stage={stage} ({detail}) "
+        f"after conservative CPU retry (initial stage={initial['stage']}, {init_detail})"
+    )
+
+
+def _merge_sidecar_stage(
+    task_out: Path,
+    attempt_id: str | None,
+    stage: str,
+    work_started: bool,
+) -> tuple[str, bool]:
+    eff_stage = _sanitize_stage(stage)
+    eff_started = bool(work_started) or (eff_stage not in _PRE_WORK_STAGES)
+    if attempt_id:
+        diag = _read_worker_diag(task_out)
+        if isinstance(diag, dict) and diag.get("last_attempt_id") == attempt_id:
+            sidecar_stage = _sanitize_stage(diag.get("stage"))
+            if diag.get("work_started") is True or sidecar_stage not in _PRE_WORK_STAGES:
+                eff_stage = sidecar_stage if sidecar_stage != "unknown" else "module_start"
+                eff_started = True
+            elif _STAGE_ORDER.get(sidecar_stage, -1) > _STAGE_ORDER.get(eff_stage, -1):
+                eff_stage = sidecar_stage
+    return eff_stage, eff_started
+
+
+def _import_preload_module(name: str):
+    try:
+        return __import__(name)
+    except ModuleNotFoundError:
+        return None
+    except AttributeError:
+        if not hasattr(sys.flags, "ignore_environment"):
+            return None
+        raise
+
+
+def _preload_worker_libraries(
+    conservative_cpu: bool,
+    emit_stage: Callable[[str], None],
+):
+    emit_stage("import_media")
+    cv2_mod = _import_preload_module("cv2")
+    if cv2_mod is not None and conservative_cpu:
+        set_cv_threads = getattr(cv2_mod, "setNumThreads", None)
+        if callable(set_cv_threads):
+            try:
+                set_cv_threads(1)
+            except Exception:
+                pass
+    _import_preload_module("numpy")
+
+    emit_stage("import_torch")
+    torch_mod = _import_preload_module("torch")
+    if torch_mod is not None:
+        set_threads = getattr(torch_mod, "set_num_threads", None)
+        if callable(set_threads):
+            try:
+                set_threads(1 if conservative_cpu else _cpu_thread_limit())
+            except Exception:
+                pass
+    return torch_mod
+
+
 class _Worker:
     def __init__(
         self,
@@ -672,19 +1004,32 @@ class _Worker:
         task_out: Path,
         device: str = "cpu",
         cancel: threading.Event | None = None,
+        *,
+        conservative_cpu: bool = False,
     ):
         self.proc = self.conn = self.job = None
         self.cancel = cancel
         self.exit_code = None
+        self.stage = "launch"
+        self.work_started = False
+        self.task_out = Path(task_out)
+        self.conservative_cpu = bool(conservative_cpu)
+        self.attempt_id = ""
         runner = _script_dir() / "vision_companions.py"
         if not runner.is_file() or not target_script.is_file():
             raise FileNotFoundError("Companion script missing")
-        env = _environment(_base() / "vision-policy")
+        effective_device = "cpu" if self.conservative_cpu else device
+        env = _worker_environment(
+            _base() / "vision-policy",
+            device=effective_device,
+            conservative_cpu=self.conservative_cpu,
+        )
         try:
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 listener.listen(1)
                 nonce = secrets.token_bytes(32)
+                self.attempt_id = _attempt_id_from_nonce(nonce)
                 args = [
                     str(runner),
                     str(listener.getsockname()[1]),
@@ -692,14 +1037,17 @@ class _Worker:
                     str(target_script),
                     str(training_root),
                     str(task_out),
-                    device,
+                    effective_device,
                 ]
+                if self.conservative_cpu:
+                    args.append(_CONSERVATIVE_CPU_MODE)
                 self.proc = _launch(args, env)
                 if self.proc is not None:
                     self.job = _job()
                     kernel = c.WinDLL("kernel32", use_last_error=True)
                     if not kernel.AssignProcessToJobObject(self.job, self.handle()):
                         raise c.WinError(c.get_last_error())
+                self.stage = "handshake"
                 deadline = monotonic() + 20
                 while True:
                     self._poll(listener, deadline)
@@ -708,16 +1056,44 @@ class _Worker:
                         break
                     except socket.timeout:
                         continue
+                try:
+                    self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (AttributeError, OSError):
+                    pass
                 if not secrets.compare_digest(nonce, self._read(32, deadline)):
                     raise PermissionError("Invalid companion handshake")
                 self.conn.settimeout(1)
                 self.conn.sendall(b"A")
-        except BaseException:
+        except (InterruptedError, TimeoutError, PermissionError, FileNotFoundError):
             self.close()
+            raise
+        except BaseException as exc:
+            self.close()
+            if self.cancel is not None and self.cancel.is_set():
+                raise InterruptedError() from exc
+            if _is_transport_disconnect(exc) or (
+                isinstance(exc, RuntimeError) and str(exc) == "Companion process exited early"
+            ):
+                raise _WorkerCrashError(
+                    str(exc) or type(exc).__name__,
+                    stage=self.stage,
+                    work_started=False,
+                    error_kind=type(exc).__name__,
+                    winerror=getattr(exc, "winerror", None),
+                    exit_code=self.exit_code,
+                    retryable=True,
+                    attempt_id=self.attempt_id,
+                ) from exc
             raise
 
     def handle(self):
         return c.c_void_p(int(self.proc._handle))
+
+    def _record_stage(self, raw_stage: str) -> None:
+        clean = _sanitize_stage(raw_stage)
+        self.stage = clean
+        if clean not in _PRE_WORK_STAGES:
+            self.work_started = True
 
     def _poll(self, sock, deadline: float) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -748,10 +1124,39 @@ class _Worker:
 
     def receive(self, timeout: float):
         deadline = monotonic() + timeout
-        size, = struct.unpack("!I", self._read(4, deadline))
-        if size > 1048576:
-            raise ValueError("Companion response too large")
-        return json.loads(self._read(size, deadline))
+        stage_frames = 0
+        while True:
+            try:
+                size, = struct.unpack("!I", self._read(4, deadline))
+                if size > 1048576:
+                    raise ValueError("Companion response too large")
+                payload = json.loads(self._read(size, deadline))
+            except (InterruptedError, TimeoutError):
+                raise
+            except BaseException as exc:
+                if _is_transport_disconnect(exc):
+                    if self.cancel is not None and self.cancel.is_set():
+                        raise InterruptedError() from exc
+                    raise _WorkerCrashError(
+                        str(exc) or type(exc).__name__,
+                        stage=self.stage,
+                        work_started=self.work_started,
+                        error_kind=type(exc).__name__,
+                        winerror=getattr(exc, "winerror", None),
+                        exit_code=self.exit_code,
+                        retryable=not self.work_started,
+                        attempt_id=self.attempt_id,
+                    ) from exc
+                raise
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid companion payload")
+            if "ok" not in payload and isinstance(payload.get("stage"), str):
+                stage_frames += 1
+                if stage_frames > _MAX_STAGE_FRAMES:
+                    raise ValueError("Too many companion stage frames")
+                self._record_stage(payload["stage"])
+                continue
+            return payload
 
     def close(self) -> None:
         if self.conn is not None:
@@ -789,14 +1194,173 @@ def _run_worker(
     device: str = "cpu",
     timeout: float = _DEFAULT_WORKER_TIMEOUT,
 ) -> dict:
-    worker = _Worker(script, root, task_out, device=device, cancel=cancel)
-    try:
-        result = worker.receive(timeout)
-        if not isinstance(result, dict):
-            raise ValueError("Invalid companion payload")
-        return result
-    finally:
-        worker.close()
+    if cancel.is_set():
+        raise InterruptedError()
+    initial_failure: dict | None = None
+    for attempt in (0, 1):
+        if cancel.is_set():
+            raise InterruptedError()
+        conservative_cpu = attempt == 1
+        attempt_device = "cpu" if conservative_cpu else device
+        mode_name = _CONSERVATIVE_CPU_MODE if conservative_cpu else "normal"
+        worker = None
+        try:
+            worker = _Worker(
+                script,
+                root,
+                task_out,
+                device=attempt_device,
+                cancel=cancel,
+                conservative_cpu=conservative_cpu,
+            )
+            try:
+                result = worker.receive(timeout)
+            finally:
+                worker.close()
+            if not isinstance(result, dict):
+                raise ValueError("Invalid companion payload")
+            if (
+                attempt == 0
+                and result.get("ok") is False
+                and result.get("pre_work_import_failure") is True
+                and not cancel.is_set()
+            ):
+                eff_stage, eff_started = _merge_sidecar_stage(
+                    task_out,
+                    getattr(worker, "attempt_id", None),
+                    str(result.get("stage") or getattr(worker, "stage", "import_torch")),
+                    bool(getattr(worker, "work_started", False)),
+                )
+                if not eff_started and eff_stage in _PRE_WORK_STAGES:
+                    err_kind = str(result.get("exception") or "ImportError")
+                    event = {
+                        "attempt_id": getattr(worker, "attempt_id", ""),
+                        "attempt": attempt,
+                        "mode": mode_name,
+                        "device": _sanitize_device_label(attempt_device),
+                        "stage": eff_stage,
+                        "work_started": False,
+                        "outcome": "retry_scheduled",
+                        "error_kind": err_kind,
+                        "winerror": None,
+                        "exit_code": _format_exit_code(getattr(worker, "exit_code", None)),
+                        "timestamp": time(),
+                    }
+                    _append_worker_diag_event(task_out, event)
+                    _logger.warning(
+                        "Companion worker pre-work import failure at stage=%s (%s); retrying once with conservative CPU",
+                        eff_stage,
+                        err_kind,
+                    )
+                    initial_failure = {
+                        "stage": eff_stage,
+                        "error_kind": err_kind,
+                        "winerror": None,
+                        "raw_exit_code": getattr(worker, "exit_code", None),
+                    }
+                    continue
+            if attempt == 1:
+                retry_stage = _sanitize_stage(
+                    result.get("stage") or getattr(worker, "stage", "module_done")
+                )
+                retry_err = None if result.get("ok") is True else str(result.get("exception") or "error")
+                _append_worker_diag_event(
+                    task_out,
+                    {
+                        "attempt_id": getattr(worker, "attempt_id", ""),
+                        "attempt": attempt,
+                        "mode": mode_name,
+                        "device": "cpu",
+                        "stage": retry_stage,
+                        "work_started": bool(getattr(worker, "work_started", True)),
+                        "outcome": (
+                            "recovered_conservative_cpu"
+                            if result.get("ok") is True
+                            else "retry_error_result"
+                        ),
+                        "error_kind": retry_err,
+                        "winerror": None,
+                        "exit_code": _format_exit_code(getattr(worker, "exit_code", None)),
+                        "timestamp": time(),
+                    },
+                )
+                if (
+                    result.get("ok") is False
+                    and result.get("insufficient") is not True
+                    and result.get("stage")
+                ):
+                    enriched = dict(result)
+                    enriched["exception"] = _format_worker_failure(
+                        retry_stage,
+                        retry_err or "error",
+                        None,
+                        getattr(worker, "exit_code", None),
+                        initial=initial_failure,
+                    )
+                    return enriched
+            return result
+        except InterruptedError:
+            raise
+        except _WorkerCrashError as err:
+            if cancel.is_set():
+                raise InterruptedError() from err
+            exit_code = err.exit_code
+            if exit_code is None and worker is not None:
+                exit_code = getattr(worker, "exit_code", None)
+            attempt_id = (
+                err.attempt_id
+                if err.attempt_id
+                else (getattr(worker, "attempt_id", None) if worker is not None else None)
+            )
+            eff_stage, eff_started = _merge_sidecar_stage(
+                task_out,
+                attempt_id,
+                err.stage,
+                err.work_started,
+            )
+            can_retry = (
+                attempt == 0
+                and err.retryable
+                and not eff_started
+                and eff_stage in _PRE_WORK_STAGES
+                and not cancel.is_set()
+            )
+            event = {
+                "attempt_id": attempt_id or "",
+                "attempt": attempt,
+                "mode": mode_name,
+                "device": _sanitize_device_label(attempt_device),
+                "stage": eff_stage,
+                "work_started": eff_started,
+                "outcome": "retry_scheduled" if can_retry else "failed",
+                "error_kind": err.error_kind,
+                "winerror": err.winerror,
+                "exit_code": _format_exit_code(exit_code),
+                "timestamp": time(),
+            }
+            _append_worker_diag_event(task_out, event)
+            if can_retry:
+                _logger.warning(
+                    "Companion worker disconnected at stage=%s (%s); retrying once with conservative CPU",
+                    eff_stage,
+                    _format_failure_detail(err.error_kind, err.winerror, exit_code),
+                )
+                initial_failure = {
+                    "stage": eff_stage,
+                    "error_kind": err.error_kind,
+                    "winerror": err.winerror,
+                    "raw_exit_code": exit_code,
+                }
+                continue
+            raise RuntimeError(
+                _format_worker_failure(
+                    eff_stage,
+                    err.error_kind,
+                    err.winerror,
+                    exit_code,
+                    initial=initial_failure,
+                )
+            ) from err
 
 
 def _child_main() -> None:
@@ -805,8 +1369,19 @@ def _child_main() -> None:
     if _elevated() or not sys.flags.isolated:
         sys.exit(2)
     port, nonce, script_str, root_str, out_str, device = sys.argv[1:7]
+    mode = sys.argv[7] if len(sys.argv) > 7 else "normal"
+    conservative_cpu = mode == _CONSERVATIVE_CPU_MODE
+    effective_device = "cpu" if conservative_cpu else device
+    nonce_bytes = bytes.fromhex(nonce)
+    attempt_id = _attempt_id_from_nonce(nonce_bytes)
+    task_out_path = Path(out_str)
+
     sock = socket.create_connection(("127.0.0.1", int(port)), 5)
-    sock.sendall(bytes.fromhex(nonce))
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (AttributeError, OSError):
+        pass
+    sock.sendall(nonce_bytes)
     if sock.recv(1) != b"A":
         sys.exit(2)
     sock.settimeout(None)
@@ -815,14 +1390,35 @@ def _child_main() -> None:
         data = json.dumps(obj, allow_nan=False).encode("utf-8")
         sock.sendall(struct.pack("!I", len(data)) + data)
 
+    current_stage = "handshake"
+
+    def emit_stage(stage_name: str, *, active_device: str | None = None) -> None:
+        nonlocal current_stage
+        clean = _sanitize_stage(stage_name)
+        current_stage = clean
+        _write_worker_stage_marker(
+            task_out_path,
+            attempt_id,
+            clean,
+            mode=mode,
+            device=active_device or effective_device,
+        )
+        send({"stage": clean})
+
     threading.Thread(target=_watch_cancel, args=(sock,), daemon=True).start()
+    _init_worker_stdio()
 
     gpu_lock = None
     try:
         if Path.cwd().resolve(strict=False) != _base().resolve(strict=False):
             raise PermissionError("Unexpected desktop profile")
+        emit_stage("env_setup")
         folder = _base() / "vision-policy"
-        env = _environment(folder)
+        env = _worker_environment(
+            folder,
+            device=effective_device,
+            conservative_cpu=conservative_cpu,
+        )
         os.environ.clear()
         os.environ.update(env)
 
@@ -841,25 +1437,28 @@ def _child_main() -> None:
         import urllib.request
 
         urllib.request.urlopen = offline
+        emit_stage("isolated")
 
-        torch_mod = None
         try:
-            import torch as _torch
+            torch_mod = _preload_worker_libraries(conservative_cpu, emit_stage)
+        except Exception as exc:
+            send(
+                {
+                    "ok": False,
+                    "exception": type(exc).__name__,
+                    "insufficient": False,
+                    "stage": current_stage,
+                    "pre_work_import_failure": not conservative_cpu,
+                }
+            )
+            return
 
-            torch_mod = _torch
-            torch_mod.set_num_threads(_cpu_thread_limit())
-            try:
-                torch_mod.set_num_interop_threads(1)
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-        selected_device, gpu_lock = _select_worker_device(device, script_path.stem, torch_mod)
+        emit_stage("device_select")
+        if conservative_cpu:
+            selected_device, gpu_lock = "cpu", None
+        else:
+            selected_device, gpu_lock = _select_worker_device(device, script_path.stem, torch_mod)
         used_fallback = False
-
-        sys.stdout = io.StringIO()
-        sys.stderr = io.StringIO()
 
         def _invoke(target_device: str) -> None:
             sys.argv = [
@@ -877,6 +1476,7 @@ def _child_main() -> None:
                 alter_sys=True,
             )
 
+        emit_stage("module_start", active_device=selected_device)
         try:
             try:
                 _invoke(selected_device)
@@ -900,6 +1500,13 @@ def _child_main() -> None:
                 send({"ok": False, "exception": "SystemExit", "code": str(code)})
                 return
 
+        _write_worker_stage_marker(
+            task_out_path,
+            attempt_id,
+            "module_done",
+            mode=mode,
+            device=selected_device,
+        )
         if used_fallback:
             send({"ok": True, "device": "cpu", "fallback": True})
         elif selected_device != "cpu":
@@ -1423,6 +2030,10 @@ def run_companions(
     out_root: Path | None = None,
     device: str = "auto",
 ) -> dict[str, dict]:
+    def _emit(message: str) -> None:
+        if status is not None and not cancel.is_set():
+            status(message)
+
     if cancel.is_set():
         return {}
     if out_root is None and not is_default_training_root(root):
@@ -1430,6 +2041,7 @@ def run_companions(
     if not available():
         if log is not None:
             log("보조 시험 건너뜀 (로컬 실행 환경 없음)")
+        _emit("보조 시험 건너뜀")
         return {}
 
     with _RUN_LOCK:
@@ -1451,19 +2063,28 @@ def run_companions(
                     _logger.warning("%s", msg)
                     if log is not None:
                         log(msg)
+                    _emit(f"{label} 보조 시험 건너뜀")
                     results[key] = {"status": "skipped"}
                     continue
+                _emit(f"{label} 보조 시험 시작")
                 task_out = _safe_child(base_out, task["subdir"])
                 input_root = _task_input_root(root, key)
                 fingerprint = _recording_fingerprint(root, key, script_path)
+                if cancel.is_set():
+                    results[key] = {"status": "cancelled"}
+                    break
                 prev_state = _read_task_state(task_out)
                 existing_report = _read_task_report(task_out, task["reports"])
                 if _state_reusable(prev_state, fingerprint, task_out, existing_report):
                     results[key] = {"status": "reused", "out": str(task_out)}
+                    _emit(f"{label} 보조 시험 건너뜀")
                     continue
 
                 if prev_state is None or prev_state.get("schema") != _STATE_SCHEMA:
                     adopted_sha = _can_adopt_existing_report(root, input_root, task, task_out, script_path)
+                    if cancel.is_set():
+                        results[key] = {"status": "cancelled"}
+                        break
                     if adopted_sha is not None:
                         _write_json_atomic(
                             _safe_child(task_out, _STATE_FILE),
@@ -1478,9 +2099,13 @@ def run_companions(
                             },
                         )
                         results[key] = {"status": "reused", "out": str(task_out)}
+                        _emit(f"{label} 보조 시험 건너뜀")
                         continue
 
                 if not _has_task_data(root, input_root, key):
+                    if cancel.is_set():
+                        results[key] = {"status": "cancelled"}
+                        break
                     _write_json_atomic(
                         _safe_child(task_out, _STATE_FILE),
                         {
@@ -1492,10 +2117,10 @@ def run_companions(
                         },
                     )
                     results[key] = {"status": "insufficient", "out": str(task_out)}
+                    _emit(f"{label} 보조 시험 건너뜀")
                     continue
 
-                if status is not None and not cancel.is_set():
-                    status(f"보조 시험 실행 중 ({label})")
+                _emit(f"보조 시험 실행 중 ({label})")
                 task_device = _task_device(key, device)
                 timeout = float(task.get("timeout", _DEFAULT_WORKER_TIMEOUT))
                 outcome = _run_worker(
@@ -1515,17 +2140,19 @@ def run_companions(
                     if report is None:
                         raise RuntimeError("report missing")
                     model_sha = _file_sha256(_safe_child(task_out, "model.pt"))
+                    is_insufficient = report.get("status") == "insufficient"
                     state_payload = {
                         "schema": _STATE_SCHEMA,
                         "fingerprint": fingerprint,
                         "ok": True,
-                        "insufficient": report.get("status") == "insufficient",
+                        "insufficient": is_insufficient,
                         "timestamp": time(),
                     }
                     if model_sha is not None:
                         state_payload["model_sha256"] = model_sha
                     _write_json_atomic(_safe_child(task_out, _STATE_FILE), state_payload)
                     results[key] = {"status": "ran", "out": str(task_out)}
+                    _emit(f"{label} 보조 시험 건너뜀" if is_insufficient else f"{label} 보조 시험 완료")
                 elif outcome.get("insufficient") is True:
                     _write_json_atomic(
                         _safe_child(task_out, _STATE_FILE),
@@ -1538,6 +2165,7 @@ def run_companions(
                         },
                     )
                     results[key] = {"status": "insufficient", "out": str(task_out)}
+                    _emit(f"{label} 보조 시험 건너뜀")
                 else:
                     reason = str(outcome.get("exception") or "worker_error")
                     raise RuntimeError(reason)
@@ -1554,6 +2182,7 @@ def run_companions(
                 if log is not None:
                     log(msg)
                 results[key] = {"status": "error", "error": reason}
+                _emit(f"{label} 보조 시험 오류")
 
         return results
 

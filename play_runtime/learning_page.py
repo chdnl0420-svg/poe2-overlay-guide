@@ -292,6 +292,8 @@ class LearningPage(QtWidgets.QWidget):
     history_ready = QtCore.Signal(int, object)
     progress = QtCore.Signal(str)
     finished = QtCore.Signal(str, object)
+    _run_progress = QtCore.Signal(int, str)
+    _run_finished = QtCore.Signal(int, str, object)
 
     def __init__(self, block_play: Callable[[], bool], root=None):
         super().__init__()
@@ -305,6 +307,8 @@ class LearningPage(QtWidgets.QWidget):
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.shutdown)
         self._job = None
         self._worker = None
+        self._run_id = 0
+        self._active_run_id = 0
         self._cancel = Event()
         self._play_mode = None
         self._play_practice = False
@@ -777,6 +781,8 @@ class LearningPage(QtWidgets.QWidget):
 
         self.progress.connect(self._progress)
         self.finished.connect(self._done)
+        self._run_progress.connect(self._on_run_progress)
+        self._run_finished.connect(self._on_run_finished)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
         self._sync()
@@ -877,6 +883,10 @@ class LearningPage(QtWidgets.QWidget):
         box.addWidget(self.vision_status)
 
         self._vision_progress_seen = False
+        self._vision_progress_active = False
+        self._vision_progress_indeterminate = False
+        self._vision_progress_percent_val = None
+        self._vision_progress_stage = ""
         self._vision_progress_box = QtWidgets.QFrame()
         self._vision_progress_box.setObjectName("VisionProgressBox")
         self._vision_progress_box.setStyleSheet(
@@ -1141,20 +1151,39 @@ class LearningPage(QtWidgets.QWidget):
         self.operation.setVisible(bool(cleaned) and cleaned not in ("대기", "대기 중"))
 
     @staticmethod
-    def _vision_progress_bar_qss(complete):
-        chunk = ("qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #18b88e, stop:1 #5ef0c6)"
-                 if complete else
-                 "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2ea9e8, stop:1 #74e0ff)")
+    def _vision_progress_bar_qss(tone):
+        if tone is True or tone == "complete":
+            chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #18b88e, stop:1 #5ef0c6)"
+        elif tone == "warn":
+            chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #c98c24, stop:1 #ffd778)"
+        elif tone == "neutral":
+            chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #456280, stop:1 #7b9bb8)"
+        else:
+            chunk = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2ea9e8, stop:1 #74e0ff)"
         return (
             "QProgressBar#VisionProgressBar {background:#0a131f; border:1px solid #233b57;"
             "border-radius:5px; min-height:10px; max-height:10px;}"
             f"QProgressBar#VisionProgressBar::chunk {{background:{chunk}; border-radius:4px;}}"
         )
 
+    @staticmethod
+    def _vision_progress_badge_color(tone):
+        if tone is True or tone == "complete":
+            return "#7af7d3"
+        if tone == "warn":
+            return "#ffd778"
+        if tone == "neutral":
+            return "#bfd3e9"
+        return "#91e6ff"
+
     def _reset_vision_progress(self):
+        self._vision_progress_active = False
+        self._vision_progress_indeterminate = False
+        self._vision_progress_percent_val = None
+        self._vision_progress_stage = ""
         self.vision_progress.setRange(0, 100)
         self.vision_progress.setValue(0)
-        self.vision_progress.setStyleSheet(self._vision_progress_bar_qss(False))
+        self.vision_progress.setStyleSheet(self._vision_progress_bar_qss("active"))
         self.vision_progress.setAccessibleDescription("시각 AI 학습 진행 상태")
         self.vision_progress_detail.setText("")
         self._vision_progress_percent.setText("")
@@ -1166,28 +1195,90 @@ class LearningPage(QtWidgets.QWidget):
         self._vision_progress_percent.hide()
         self._vision_progress_box.hide()
 
-    def _set_vision_progress(self, percent, detail):
-        complete = percent == 100
-        stage = _clean_visible(detail).strip() or ("학습 완료" if complete else "학습 진행 중")
-        self.vision_progress.setRange(0, 100)
-        self.vision_progress.setValue(percent)
-        self.vision_progress.setStyleSheet(self._vision_progress_bar_qss(complete))
-        self.vision_progress.setAccessibleDescription(f"{percent}%, {stage}")
-        self.vision_progress_detail.setText(stage)
-        self._vision_progress_percent.setText(f"{percent}%")
-        color = "#7af7d3" if complete else "#91e6ff"
+    def _set_vision_progress_state(
+        self,
+        *,
+        detail,
+        stage,
+        badge,
+        indeterminate=False,
+        value=0,
+        maximum=100,
+        percent=None,
+        tone="active",
+    ):
+        detail_clean = _clean_visible(detail).strip() or "학습 진행 중"
+        stage_clean = _clean_visible(stage).strip()
+        badge_clean = _clean_visible(badge).strip()
+        if indeterminate:
+            self.vision_progress.setRange(0, 0)
+            self._vision_progress_indeterminate = True
+            self._vision_progress_percent_val = None
+        else:
+            upper = max(1, int(maximum))
+            clamped = max(0, min(int(value), upper))
+            self.vision_progress.setRange(0, upper)
+            self.vision_progress.setValue(clamped)
+            self._vision_progress_indeterminate = False
+            self._vision_progress_percent_val = percent
+        self.vision_progress.setStyleSheet(self._vision_progress_bar_qss(tone))
+        acc = f"{badge_clean}, {detail_clean}" if badge_clean else detail_clean
+        self.vision_progress.setAccessibleDescription(acc)
+        self.vision_progress_detail.setText(detail_clean)
+        self._vision_progress_percent.setText(badge_clean)
+        color = self._vision_progress_badge_color(tone)
         self._vision_progress_percent.setStyleSheet(
             f"QLabel {{background:transparent; color:{color}; font-size:13px; font-weight:700;}}"
         )
+        self._vision_progress_active = True
+        self._vision_progress_stage = stage_clean
         self.vision_progress_detail.show()
-        self._vision_progress_percent.show()
+        self._vision_progress_percent.setVisible(bool(badge_clean))
         self.vision_progress.show()
         self._vision_progress_box.show()
 
+    def _set_vision_progress(self, percent, detail):
+        complete = percent == 100
+        stage = _clean_visible(detail).strip() or ("학습 완료" if complete else "학습 진행 중")
+        self._set_vision_progress_state(
+            detail=stage,
+            stage="완료" if complete else "모델 학습",
+            badge=f"{percent}%",
+            indeterminate=False,
+            value=percent,
+            maximum=100,
+            percent=percent,
+            tone="complete" if complete else "active",
+        )
+
+    def _finish_vision_progress(self, status_text):
+        cleaned = _clean_visible(status_text).strip() or "학습 완료"
+        if self._is_skipped_train_result(cleaned):
+            stage = badge = "건너뜀"
+            tone = "neutral"
+        elif "유지했습니다" in cleaned:
+            stage = badge = "기존 유지"
+            tone = "warn"
+        elif "기준 미달" in cleaned or "성능 하락" in cleaned or "미리보기" in cleaned:
+            stage = badge = "검증 미달"
+            tone = "warn"
+        else:
+            stage = badge = "완료"
+            tone = "complete"
+        self._set_vision_progress_state(
+            detail=cleaned,
+            stage=stage,
+            badge=badge,
+            indeterminate=False,
+            value=100,
+            maximum=100,
+            percent=100,
+            tone=tone,
+        )
+
     def _set_vision_status(self, text):
         cleaned = _clean_visible(text).strip()
-        if (cleaned == "AI 학습 준비 중"
-                or (cleaned == "시각 AI 정지 중" and self._job == "vision_train")):
+        if cleaned == "시각 AI 정지 중" and self._job == "vision_train":
             self._vision_progress_seen = False
             self._reset_vision_progress()
         self.vision_status.setText(cleaned)
@@ -1301,6 +1392,10 @@ class LearningPage(QtWidgets.QWidget):
         self._sync_vision()
 
     _VISION_PROGRESS_RE = re.compile(r"^학습 진행 (\d{1,3})%(?:[ \t]+(.*))?$")
+    _API_CAP_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+    _STAGE_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*(세션|건|프레임)")
+    _COMPANION_PREFIX_RE = re.compile(r"^(UI|이동|퀘스트)\s*보조\s*시험\b")
+    _COMPANION_PAREN_RE = re.compile(r"보조\s*시험.*\((UI|이동|퀘스트)\)")
 
     @classmethod
     def _parse_vision_progress(cls, message):
@@ -1314,40 +1409,244 @@ class LearningPage(QtWidgets.QWidget):
             return None
         return percent, (match.group(2) or "").strip()
 
+    def _apply_vision_train_progress(self, message):
+        raw = _clean_visible(message).strip()
+        if not raw:
+            return
+        self._vision_progress_seen = True
+        parsed = self._parse_vision_progress(raw)
+        if parsed is not None:
+            percent, detail = parsed
+            if percent == 100:
+                if not self._auto_job:
+                    stage_detail = (
+                        f"기본 모델 단계 완료 ({detail}), 보조 시험 대기"
+                        if detail
+                        else "기본 모델 단계 완료, 보조 시험 대기"
+                    )
+                    self._set_vision_progress_state(
+                        detail=stage_detail,
+                        stage="기본 모델 완료",
+                        badge="기본 100%",
+                        indeterminate=True,
+                        tone="active",
+                    )
+                else:
+                    self._set_vision_progress_state(
+                        detail=detail or "모델 학습 완료",
+                        stage="모델 학습 완료",
+                        badge="100%",
+                        indeterminate=False,
+                        value=100,
+                        maximum=100,
+                        percent=100,
+                        tone="active",
+                    )
+            else:
+                stage_detail = detail or "학습 진행 중"
+                if "채택" in stage_detail:
+                    stage_name = "채택 검토"
+                elif "검증" in stage_detail:
+                    stage_name = "검증"
+                elif "준비" in stage_detail:
+                    stage_name = "학습 준비"
+                else:
+                    stage_name = "모델 학습"
+                self._set_vision_progress_state(
+                    detail=stage_detail,
+                    stage=stage_name,
+                    badge=f"{percent}%",
+                    indeterminate=False,
+                    value=percent,
+                    maximum=100,
+                    percent=percent,
+                    tone="active",
+                )
+            self._set_vision_status("자동 학습 중" if self._auto_job else "시각 AI 학습 중")
+            if self._auto_job and self.vision_auto.isChecked():
+                self._set_auto_status(f"학습 진행 {percent}%")
+            return
+
+        if raw.startswith("API 채점"):
+            cap_match = self._API_CAP_RE.search(raw)
+            if "로컬 학습" in raw:
+                self._set_vision_progress_state(
+                    detail=raw,
+                    stage="API 채점",
+                    badge="로컬 전환",
+                    indeterminate=True,
+                    tone="warn",
+                )
+            elif cap_match:
+                done_n, cap_n = int(cap_match.group(1)), int(cap_match.group(2))
+                detail_text = raw if "상한" in raw else f"API 채점 {done_n}/{cap_n} (상한)"
+                badge_text = f"{done_n}/{cap_n} 상한"
+                self._set_vision_progress_state(
+                    detail=detail_text,
+                    stage="API 채점",
+                    badge=badge_text,
+                    indeterminate=True,
+                    tone="warn" if "실패" in raw else "active",
+                )
+            else:
+                self._set_vision_progress_state(
+                    detail=raw,
+                    stage="API 채점",
+                    badge="채점 오류" if "실패" in raw else "준비 중" if "준비" in raw else "진행 중",
+                    indeterminate=True,
+                    tone="warn" if "실패" in raw else "active",
+                )
+        elif "보조 시험" in raw or self._COMPANION_PREFIX_RE.match(raw):
+            comp_match = self._COMPANION_PREFIX_RE.match(raw) or self._COMPANION_PAREN_RE.search(raw)
+            comp_name = comp_match.group(1) if comp_match else ""
+            stage_name = f"{comp_name} 보조 시험" if comp_name else "보조 시험"
+            frac_match = self._STAGE_FRACTION_RE.search(raw)
+            if frac_match:
+                done_n, total_n, unit = int(frac_match.group(1)), int(frac_match.group(2)), frac_match.group(3)
+                badge_text = f"{done_n}/{total_n}{unit}"
+                if total_n > 0 and done_n <= total_n:
+                    self._set_vision_progress_state(
+                        detail=raw,
+                        stage=stage_name,
+                        badge=badge_text,
+                        indeterminate=False,
+                        value=done_n,
+                        maximum=total_n,
+                        percent=None,
+                        tone="active",
+                    )
+                else:
+                    self._set_vision_progress_state(
+                        detail=raw,
+                        stage=stage_name,
+                        badge=badge_text,
+                        indeterminate=True,
+                        tone="active",
+                    )
+            else:
+                prefix = comp_name or "보조"
+                if "오류" in raw or "실패" in raw:
+                    badge_text, tone = f"{prefix} 오류", "warn"
+                elif "건너뜀" in raw:
+                    badge_text, tone = f"{prefix} 건너뜀", "neutral"
+                elif "완료" in raw:
+                    badge_text, tone = f"{prefix} 완료", "active"
+                elif "준비" in raw:
+                    badge_text, tone = f"{prefix} 준비 중", "active"
+                else:
+                    badge_text, tone = f"{prefix} 진행 중", "active"
+                self._set_vision_progress_state(
+                    detail=raw,
+                    stage=stage_name,
+                    badge=badge_text,
+                    indeterminate=True,
+                    tone=tone,
+                )
+        else:
+            frac_match = self._STAGE_FRACTION_RE.search(raw)
+            if frac_match:
+                done_n, total_n, unit = int(frac_match.group(1)), int(frac_match.group(2)), frac_match.group(3)
+                if "시험 분리" in raw:
+                    stage_name = "시험 분리"
+                elif "자료" in raw:
+                    stage_name = "자료 확인"
+                else:
+                    stage_name = "학습 진행"
+                badge_text = f"{done_n}/{total_n}{unit}"
+                if total_n > 0 and done_n <= total_n:
+                    self._set_vision_progress_state(
+                        detail=raw,
+                        stage=stage_name,
+                        badge=badge_text,
+                        indeterminate=False,
+                        value=done_n,
+                        maximum=total_n,
+                        percent=None,
+                        tone="active",
+                    )
+                else:
+                    self._set_vision_progress_state(
+                        detail=raw,
+                        stage=stage_name,
+                        badge=badge_text,
+                        indeterminate=True,
+                        tone="active",
+                    )
+            else:
+                if "시험 분리" in raw:
+                    stage_name = "시험 분리"
+                elif "자료" in raw:
+                    stage_name = "자료 확인"
+                elif "채택" in raw:
+                    stage_name = "채택 검토"
+                elif "검증" in raw:
+                    stage_name = "검증"
+                elif "자동 학습" in raw:
+                    stage_name = "자동 학습"
+                elif "준비" in raw:
+                    stage_name = "준비"
+                else:
+                    stage_name = "학습 진행"
+                self._set_vision_progress_state(
+                    detail=raw,
+                    stage=stage_name,
+                    badge="준비 중" if "준비" in raw else "진행 중",
+                    indeterminate=True,
+                    tone="active",
+                )
+
+        self._set_vision_status(raw)
+        if self._auto_job and self.vision_auto.isChecked():
+            self._set_auto_status("자동 학습 중")
+
+    def _next_run_id(self):
+        self._run_id += 1
+        return self._run_id
+
+    def _make_progress_emitter(self, run_id, cancel_event):
+        def emit(message):
+            if self._closing or run_id != self._active_run_id or cancel_event.is_set():
+                return
+            self._run_progress.emit(run_id, str(message))
+        return emit
+
+    @QtCore.Slot(int, str)
+    def _on_run_progress(self, run_id, message):
+        if self._closing or run_id != self._active_run_id or self._job is None:
+            return
+        self._progress(message)
+
+    @QtCore.Slot(int, str, object)
+    def _on_run_finished(self, run_id, error, result):
+        if self._closing or run_id != self._active_run_id:
+            return
+        self._active_run_id = 0
+        self._done(error, result)
+
     @QtCore.Slot(str)
     def _progress(self, message):
         if self._closing:
             return
         if self._job in _VISION:
             if not self._cancel.is_set():
-                parsed = self._parse_vision_progress(message) if self._job == "vision_train" else None
-                if parsed is not None:
-                    percent, detail = parsed
-                    self._vision_progress_seen = True
-                    self._set_vision_progress(percent, detail)
-                    self._set_vision_status("자동 학습 중" if self._auto_job else "시각 AI 학습 중")
-                    if self._auto_job and self.vision_auto.isChecked():
-                        self._set_auto_status(f"학습 진행 {percent}%")
-                else:
-                    if self._job == "vision_train" and not self._vision_progress_seen:
-                        self._reset_vision_progress()
-                    self._set_vision_status(message)
-                    if self._job == "vision_play":
-                        if "복구 중" in message:
-                            self._vision_state_pill.setText("복구 중")
-                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
-                        elif "대기 중" in message or "기다립니다" in message:
-                            self._vision_state_pill.setText("대기 중")
-                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
-                        elif self._play_practice:
-                            self._vision_state_pill.setText("연습 중")
-                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
-                        else:
-                            self._vision_state_pill.setText("플레이 중")
-                            self._vision_state_pill.setStyleSheet(_pill_qss("mint"))
-                    if self._job == "vision_train" and self._auto_job and self.vision_auto.isChecked():
-                        self._set_auto_status("자동 학습 중")
-        else:
+                if self._job == "vision_train":
+                    self._apply_vision_train_progress(message)
+                    return
+                self._set_vision_status(message)
+                if self._job == "vision_play":
+                    if "복구 중" in message:
+                        self._vision_state_pill.setText("복구 중")
+                        self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                    elif "대기 중" in message or "기다립니다" in message:
+                        self._vision_state_pill.setText("대기 중")
+                        self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                    elif self._play_practice:
+                        self._vision_state_pill.setText("연습 중")
+                        self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                    else:
+                        self._vision_state_pill.setText("플레이 중")
+                        self._vision_state_pill.setStyleSheet(_pill_qss("mint"))
+        elif self._job:
             self._set_operation(message)
 
     def _animate_exam_bar(self, bar, anim, target):
@@ -1880,26 +2179,36 @@ class LearningPage(QtWidgets.QWidget):
             except OSError:
                 self._set_auto_status("자료 확인 실패")
                 return
-        self._judge_cancel.clear()
+        self._judge_cancel = Event()
         self._reset_cancel()
         self._last_learning_error = ""
         self._active_snapshot = snapshot
         self._auto_job = True
         self._set_auto_status("자료 확인 중")
-        self._launch("vision_train", lambda: self._automatic(busy, judge))
+        run_id = self._next_run_id()
+        cancel_ev = self._cancel
+        emit = self._make_progress_emitter(run_id, cancel_ev)
+        self._launch(
+            "vision_train",
+            lambda: self._automatic(busy, judge, emit=emit, cancel=cancel_ev),
+            run_id=run_id,
+        )
 
-    def _automatic(self, busy, judge):
-        if self._cancel.is_set():
+    def _automatic(self, busy, judge, *, emit=None, cancel=None):
+        cancel_ev = self._cancel if cancel is None else cancel
+        if cancel_ev.is_set():
             return "자동 학습 중지"
         if not _automatic_lock.acquire(blocking=False):
             return "다른 자동 학습 작업 대기"
         try:
-            return self._check_feedback(busy, judge)
+            return self._check_feedback(busy, judge, emit=emit, cancel=cancel_ev)
         finally:
             _automatic_lock.release()
 
-    def _check_feedback(self, busy, judge):
-        if self._cancel.is_set() or not self._marker.is_file():
+    def _check_feedback(self, busy, judge, *, emit=None, cancel=None):
+        cancel_ev = self._cancel if cancel is None else cancel
+        progress_emit = self.progress.emit if emit is None else emit
+        if cancel_ev.is_set() or not self._marker.is_file():
             return "자동 학습 중지"
         if self.is_auto_paused_for_update():
             return "업데이트 대기 (자동 학습 보류)"
@@ -1916,19 +2225,19 @@ class LearningPage(QtWidgets.QWidget):
                             ("판정", "judged"), ("채택", "accepted"), ("불확실", "unknown"),
                             ("실패", "failed"), ("대기", "pending"))))
             except Exception as exc:
-                if self._cancel.is_set():
+                if cancel_ev.is_set():
                     return "자동 학습 중지"
                 reason = str(exc).strip() or type(exc).__name__
                 self._log_api_fallback("API 판정", reason)
                 self.judge_progress.emit("API 판정 실패 (다음 주기에 재시도)")
-        if self._cancel.is_set() or not self._marker.is_file():
+        if cancel_ev.is_set() or not self._marker.is_file():
             return "자동 학습 중지"
         now = time.monotonic()
         if now < self._retry_at or (busy and now < self._busy_at):
             return "자동 학습 대기 (5분 간격)"
         try:
-            snapshot = self._snapshot(True, busy)
-            if self._cancel.is_set():
+            snapshot = self._snapshot(True, busy, cancel=cancel_ev)
+            if cancel_ev.is_set():
                 return "자동 학습 중지"
             if snapshot is None:
                 return "자동 학습 대기 (새 판정 16건 필요)" if busy else "자동 학습 대기 (새 자료 없음)"
@@ -1947,40 +2256,49 @@ class LearningPage(QtWidgets.QWidget):
             if not available():
                 self._retry_at = now + 300
                 return "자동 학습 대기 (실행 환경 확인 필요)"
-            if self._cancel.is_set():
+            if cancel_ev.is_set():
                 return "자동 학습 중지"
             if busy:
                 self._busy_at = now + 300
             self._attempted = True
             self._tries += 1
-            self.progress.emit("자동 학습 중")
-            return self._train_snapshot(snapshot, busy)
+            progress_emit("자동 학습 중")
+            return self._train_snapshot(snapshot, busy, emit=progress_emit, cancel=cancel_ev)
         except Exception:
-            if self._cancel.is_set():
+            if cancel_ev.is_set():
                 return "자동 학습 중지"
             self._retry_at = time.monotonic() + 300
             raise
 
-    def _snapshot(self, automatic, busy, *, check_cancel=True):
+    def _snapshot(self, automatic, busy, *, check_cancel=True, emit=None, cancel=None):
+        cancel_ev = self._cancel if cancel is None else cancel
         try:
             previous = json.loads(self._attempt.read_text(encoding="utf8"))
         except (FileNotFoundError, ValueError):
             previous = {}
         if not isinstance(previous, dict):
             previous = {}
-        current = {}
-        added = 0
+        candidates = []
         for group in ("sessions", "vision_feedback"):
             for path in (self.root / group).glob("*/manifest.jsonl"):
-                if check_cancel and self._cancel.is_set():
+                if check_cancel and cancel_ev.is_set():
                     return None
-                feedback = group == "vision_feedback"
-                if feedback and not path.parent.name.startswith("api_"):
+                if group == "vision_feedback" and not path.parent.name.startswith("api_"):
                     continue
-                stat = path.stat()
-                if (not stat.st_size or not path.is_file() or stat.st_nlink != 1
-                        or path.resolve() != path.absolute()):
-                    continue
+                candidates.append((group, path))
+        total = len(candidates)
+        if emit is not None:
+            emit(f"학습 자료 확인 0/{total}건")
+        current = {}
+        added = 0
+        step = 1 if total <= 25 else max(1, total // 25)
+        for idx, (group, path) in enumerate(candidates, 1):
+            if check_cancel and cancel_ev.is_set():
+                return None
+            feedback = group == "vision_feedback"
+            stat = path.stat()
+            if (stat.st_size and path.is_file() and stat.st_nlink == 1
+                    and path.resolve() == path.absolute()):
                 key = path.relative_to(self.root).as_posix()
                 value = [stat.st_size, stat.st_mtime_ns]
                 current[key] = value
@@ -1995,28 +2313,52 @@ class LearningPage(QtWidgets.QWidget):
                                 added += 1
                             if added >= 16:
                                 break
+            if emit is not None and (idx == 1 or idx == total or idx % step == 0):
+                emit(f"학습 자료 확인 {idx}/{total}건")
         if automatic and (busy and added < 16 or not any(
                 previous.get(k) != v for k, v in current.items())):
             return None
         return current
 
-    def _run_companions(self):
-        if self._cancel.is_set():
+    def _run_companions(self, *, emit=None, cancel=None):
+        cancel_ev = self._cancel if cancel is None else cancel
+        progress_emit = self.progress.emit if emit is None else emit
+        if cancel_ev.is_set():
             return
+        progress_emit("보조 시험 준비 중")
         try:
             vision_companions.run_companions(
                 self.root,
-                self._cancel,
-                self.progress.emit,
+                cancel_ev,
+                progress_emit,
                 log=self._append_log,
             )
         except Exception as exc:
-            if self._cancel.is_set():
+            if cancel_ev.is_set():
                 return
             reason = str(exc).strip() or type(exc).__name__
             detail = f"보조 시험 실행 오류 ({_clean_visible(reason)}), 건너뛰고 계속 진행"
             _logger.warning("%s", detail)
             self._append_log(detail)
+            progress_emit(detail)
+
+    @staticmethod
+    def _is_failed_train_result(result):
+        text = _clean_visible(result).strip()
+        if not text:
+            return False
+        if text.startswith(("학습 중지", "화면 학습 중지", "자동 학습 중지", "시각 AI 정지")):
+            return False
+        return "실패" in text or "오류" in text
+
+    @staticmethod
+    def _is_skipped_train_result(result):
+        text = str(result or "")
+        return (
+            "새 자료 없음" in text
+            or "새 학습 자료가 없" in text
+            or "새 프레임이 없" in text
+        )
 
     @staticmethod
     def _is_settled_train_result(result):
@@ -2026,14 +2368,14 @@ class LearningPage(QtWidgets.QWidget):
         return (
             "학습 완료" in text
             or "유지했습니다" in text
-            or "새 자료 없음" in text
-            or "새 학습 자료가 없" in text
-            or "새 프레임이 없" in text
+            or LearningPage._is_skipped_train_result(text)
         )
 
-    def _train_snapshot(self, snapshot, busy, *, teacher=False, manual=False):
+    def _train_snapshot(self, snapshot, busy, *, teacher=False, manual=False, emit=None, cancel=None):
         from .vision_bridge import train_vision
-        if snapshot is None or self._cancel.is_set():
+        cancel_ev = self._cancel if cancel is None else cancel
+        progress_emit = self.progress.emit if emit is None else emit
+        if snapshot is None or cancel_ev.is_set():
             return "학습 중지"
         self.root.mkdir(parents=True, exist_ok=True)
         flag = self.root / "vision_background.flag"
@@ -2041,17 +2383,18 @@ class LearningPage(QtWidgets.QWidget):
             flag.touch()
         try:
             use_teacher = bool(teacher)
+            fallback_reason = None
             if use_teacher:
-                fallback_reason = None
+                progress_emit("API 채점 준비 중")
                 try:
                     from .vision_teacher import grade
-                    report = grade(self.root, self._cancel, self.progress.emit)
+                    report = grade(self.root, cancel_ev, progress_emit)
                 except Exception as exc:
-                    if self._cancel.is_set():
+                    if cancel_ev.is_set():
                         return "학습 중지"
                     fallback_reason = str(exc).strip() or type(exc).__name__
                 else:
-                    if self._cancel.is_set() or (isinstance(report, dict) and report.get("cancelled")):
+                    if cancel_ev.is_set() or (isinstance(report, dict) and report.get("cancelled")):
                         return "학습 중지"
                     if isinstance(report, dict):
                         status = str(report.get("status", ""))
@@ -2062,19 +2405,21 @@ class LearningPage(QtWidgets.QWidget):
                 if fallback_reason is not None:
                     use_teacher = False
                     self._log_api_fallback("API 채점", fallback_reason)
-                    self.progress.emit(f"API 채점 실패 ({fallback_reason}), 로컬 학습 진행")
-            if self._cancel.is_set():
+                    progress_emit(f"API 채점 실패 ({fallback_reason}), 로컬 학습 진행")
+            if cancel_ev.is_set():
                 return "학습 중지"
+            if manual and fallback_reason is None:
+                progress_emit("모델 학습 준비 중")
             train_kwargs = {}
             if use_teacher:
                 train_kwargs["teacher"] = True
             if not manual:
                 train_kwargs["manual"] = False
-            result = train_vision(self.root, self._cancel, self.progress.emit, **train_kwargs)
+            result = train_vision(self.root, cancel_ev, progress_emit, **train_kwargs)
         finally:
             if busy:
                 flag.unlink(missing_ok=True)
-        if not self._cancel.is_set():
+        if not cancel_ev.is_set():
             if self._is_settled_train_result(result):
                 tmp = self._attempt.with_suffix(".tmp")
                 tmp.write_text(json.dumps(snapshot), encoding="utf8")
@@ -2083,9 +2428,9 @@ class LearningPage(QtWidgets.QWidget):
                 self._tries = 0
             elif self._auto_job:
                 self._retry_at = time.monotonic() + 300
-        if manual and not self._cancel.is_set():
-            self._run_companions()
-            if self._cancel.is_set():
+        if manual and not cancel_ev.is_set() and not self._is_failed_train_result(result):
+            self._run_companions(emit=progress_emit, cancel=cancel_ev)
+            if cancel_ev.is_set():
                 return "학습 중지"
         return result
 
@@ -2267,12 +2612,18 @@ class LearningPage(QtWidgets.QWidget):
         else:
             stage = "idle"
             mode = "idle"
-        percent = self.vision_progress.value() if self._vision_progress_seen else None
-        detail = (
-            self._sanitize_status_text(self.vision_progress_detail.text())
-            if self._vision_progress_seen
-            else self._sanitize_status_text(self.vision_status.text())
-        )
+        if self._vision_progress_active:
+            percent = self._vision_progress_percent_val
+            indeterminate = bool(self._vision_progress_indeterminate)
+            stage_label = self._sanitize_status_text(self._vision_progress_stage)
+            detail = self._sanitize_status_text(self.vision_progress_detail.text())
+            label = self._sanitize_status_text(self._vision_progress_percent.text())
+        else:
+            percent = None
+            indeterminate = False
+            stage_label = ""
+            detail = self._sanitize_status_text(self.vision_status.text())
+            label = ""
         return {
             "running": running,
             "stage": stage,
@@ -2281,7 +2632,10 @@ class LearningPage(QtWidgets.QWidget):
             "auto_paused_for_update": auto_paused,
             "progress": {
                 "percent": percent,
+                "indeterminate": indeterminate,
+                "stage": stage_label,
                 "detail": detail,
+                "label": label,
             },
             "status_text": self._sanitize_status_text(self.vision_status.text()),
             "error": self._last_learning_error,
@@ -2693,9 +3047,7 @@ class LearningPage(QtWidgets.QWidget):
         }
 
     def _reset_cancel(self):
-        if hasattr(self._cancel, "_vision_cancel_reason"):
-            delattr(self._cancel, "_vision_cancel_reason")
-        self._cancel.clear()
+        self._cancel = Event()
 
     def _consume_mcp_request(self, request_id):
         if request_id in self._consumed_mcp_request_set:
@@ -2862,7 +3214,7 @@ class LearningPage(QtWidgets.QWidget):
     def _start_vision_play_job(self, *, practice, expected_snapshot):
         self._play_practice = bool(practice)
         self._reset_cancel()
-        self._judge_cancel.clear()
+        self._judge_cancel = Event()
         self._active_snapshot = None
         if self._play_practice:
             self._set_vision_status("연습 플레이 준비 중")
@@ -2871,13 +3223,16 @@ class LearningPage(QtWidgets.QWidget):
         QtWidgets.QApplication.instance().installEventFilter(self)
         if os.name == "nt":
             self._escape_timer.start(30)
+        run_id = self._next_run_id()
+        cancel_ev = self._cancel
+        emit = self._make_progress_emitter(run_id, cancel_ev)
 
         def run():
             if self._vision_model_snapshot() != expected_snapshot:
                 return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
             if practice:
-                return play(self.root, self._cancel, self.progress.emit,
+                return play(self.root, cancel_ev, emit,
                             preview=False, practice=True, expected_files=expected_snapshot)
             target_fn = getattr(play, "side_effect", None)
             sig_target = target_fn if callable(target_fn) else play
@@ -2889,11 +3244,11 @@ class LearningPage(QtWidgets.QWidget):
             except (TypeError, ValueError):
                 accepts_expected = False
             if accepts_expected:
-                return play(self.root, self._cancel, self.progress.emit,
+                return play(self.root, cancel_ev, emit,
                             preview=False, expected_files=expected_snapshot)
-            return play(self.root, self._cancel, self.progress.emit, preview=False)
+            return play(self.root, cancel_ev, emit, preview=False)
 
-        self._launch("vision_play", run)
+        self._launch("vision_play", run, run_id=run_id)
 
     def _toggle_training(self):
         if self.is_training():
@@ -2924,18 +3279,38 @@ class LearningPage(QtWidgets.QWidget):
             self._start_vision_play_job(practice=practice, expected_snapshot=play_snapshot)
             return
         self._reset_cancel()
-        self._judge_cancel.clear()
+        self._judge_cancel = Event()
         self._last_learning_error = ""
         self._active_snapshot = None
-        self._set_vision_status(getattr(self, job).text() + " 준비 중")
+        prep_text = getattr(self, job).text() + " 준비 중"
+        self._reset_vision_progress()
+        self._set_vision_status(prep_text)
+        self._vision_progress_seen = True
+        self._set_vision_progress_state(
+            detail=prep_text,
+            stage="준비",
+            badge="준비 중",
+            indeterminate=True,
+            tone="active",
+        )
         teacher = job == "vision_train" and self.teacher.isChecked()
+        run_id = self._next_run_id()
+        cancel_ev = self._cancel
+        emit = self._make_progress_emitter(run_id, cancel_ev)
 
         def run():
-            snapshot = self._snapshot(False, False)
+            snapshot = self._snapshot(False, False, emit=emit, cancel=cancel_ev)
             self._active_snapshot = snapshot
-            return self._train_snapshot(snapshot, False, teacher=teacher, manual=True)
+            return self._train_snapshot(
+                snapshot,
+                False,
+                teacher=teacher,
+                manual=True,
+                emit=emit,
+                cancel=cancel_ev,
+            )
 
-        self._launch(job, run)
+        self._launch(job, run, run_id=run_id)
 
     def eventFilter(self, obj, event):
         if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
@@ -3108,7 +3483,10 @@ class LearningPage(QtWidgets.QWidget):
             self._set_operation("녹화 정지 중")
             self._launch("stop", self.recorder.stop)
 
-    def _launch(self, job, task):
+    def _launch(self, job, task, *, run_id=None):
+        if run_id is None:
+            run_id = self._next_run_id()
+        self._active_run_id = run_id
         self._job = job
         self._sync()
 
@@ -3116,11 +3494,11 @@ class LearningPage(QtWidgets.QWidget):
             try:
                 result = task()
             except Exception as exc:
-                if not self._closing:
-                    self.finished.emit(str(exc) or type(exc).__name__, None)
+                if not self._closing and run_id == self._active_run_id:
+                    self._run_finished.emit(run_id, str(exc) or type(exc).__name__, None)
             else:
-                if not self._closing:
-                    self.finished.emit("", result)
+                if not self._closing and run_id == self._active_run_id:
+                    self._run_finished.emit(run_id, "", result)
         self._worker = Thread(target=work, name=f"demo-{job}")
         self._worker.start()
 
@@ -3128,6 +3506,7 @@ class LearningPage(QtWidgets.QWidget):
     def _done(self, error, result):
         if self._closing:
             return
+        self._active_run_id = 0
         job, self._job = self._job, None
         if job in _VISION:
             self._end_escape_watch()
@@ -3137,12 +3516,21 @@ class LearningPage(QtWidgets.QWidget):
             status_text = ("시각 AI 정지" if cancelled else
                            f"작업 실패: {error}" if error else str(result))
             if job == "vision_train":
-                self._last_learning_error = self._sanitize_status_text(error) if error else ""
+                failed_result = (not error and not cancelled
+                                 and self._is_failed_train_result(status_text))
+                self._last_learning_error = (
+                    self._sanitize_status_text(error)
+                    if error
+                    else self._sanitize_status_text(status_text)
+                    if failed_result
+                    else ""
+                )
                 self._refresh_exam()
                 idle_auto_check = (self._auto_job and not self._attempted
                                    and not self._vision_progress_seen)
-                completed = (not error and not cancelled
+                completed = (not error and not cancelled and not failed_result
                              and self._is_settled_train_result(status_text))
+                skipped = self._is_skipped_train_result(status_text)
                 if cancelled:
                     self._record_stopped_snapshot()
                 elif completed:
@@ -3150,8 +3538,13 @@ class LearningPage(QtWidgets.QWidget):
                     self._stopped_pending = None
                     self._save_stopped_state()
                 self._active_snapshot = None
-                if error or cancelled or (not idle_auto_check and not completed):
+                if error or cancelled or failed_result or (not idle_auto_check and not completed):
                     self._reset_vision_progress()
+                elif completed:
+                    if self._auto_job and skipped:
+                        self._reset_vision_progress()
+                    else:
+                        self._finish_vision_progress(status_text)
                 self._vision_progress_seen = False
             self._set_vision_status(status_text)
             if self._auto_job:
