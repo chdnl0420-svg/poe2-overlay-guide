@@ -17,19 +17,31 @@ def acknowledged(event, params, reply, bindings):
     if not valid(reply):
         return []
     keys = reply.get("keys", "")
-    if event == "walk_pulse" and keys and not reply.get("iceHeld"):
+    if event == "walk_pulse" and keys:
         labels = [bindings.get(ord(k)) if len(k) == 1 else None for k in keys.split("+")]
         direction = params.get("direction", "")
         if direction in ("up", "down", "left", "right", "up+left", "up+right",
                          "down+left", "down+right") and labels == [
                              "move_"+d for d in direction.split("+")]:
+            if reply.get("iceHeld") or "iceEpoch" in params:
+                epoch = params.get("iceEpoch")
+                if (reply.get("iceHeld") is not True or type(epoch) is not int
+                        or epoch <= 0 or reply.get("iceEpoch") != epoch):
+                    return []
+                labels.append("mouse_right")
             return labels
     if event == "press_key" and keys and keys == params.get("keys"):
-        label = bindings.get(32 if keys == "Space" else ord(keys) if len(keys) == 1 else -1)
+        code = 32 if keys == "Space" else ord(keys) if len(keys) == 1 else -1
+        if keys in {f"F{i}" for i in range(1, 13)}:
+            code = 111 + int(keys[1:])
+        label = bindings.get(code)
         if label and (label == "dodge" if params.get("dodge") else label.startswith("skill_")):
             return [label]
     if reply.get("rightDownMs", 0) > 0 and (
-            event == "click" and params.get("button") == "right" and params.get("aimed")
+            event == "click" and params.get("button") == "right"
+            and reply.get("button", "right") == "right"
+            and (params.get("aimed") or (reply.get("button") == "right"
+                 and "x" in params and "y" in params))
             or event == "ice_start" and reply.get("iceHeld") is True and reply.get("iceEpoch", 0) > 0):
         return ["mouse_right"]
     return []
@@ -155,7 +167,12 @@ class Legacy(Feedback):
             reason = "hold"
             end = None
             if status["iceHeld"]:
-                if self.held != status["iceEpoch"] or reply is not None:
+                if self.held is None or self.held != status["iceEpoch"]:
+                    raise ValueError
+                if reply is not None and (not self.receipt or self.receipt[0] != "walk_pulse"
+                        or self.receipt[1].get("iceEpoch") != self.held
+                        or self.receipt[2].get("iceHeld") is not True
+                        or self.receipt[2].get("iceEpoch") != self.held):
                     raise ValueError
             elif self.held is not None:
                 raise ValueError

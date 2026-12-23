@@ -15,6 +15,16 @@ _CAP = 256 * 1024**2
 _RESERVE = 512 * 1024**2
 
 
+def right_slot():
+    from . import skill_bar
+    try:
+        text = skill_bar.CONFIG.read_text(encoding="utf-8-sig")
+        slots = [n for n, key in skill_bar.bindings(text).items() if key == "RMB"]
+        return slots[0] if len(slots) == 1 else None
+    except (OSError, ValueError):
+        return None
+
+
 def executed(action, params, bindings):
     if action == "walk_pulse":
         return ["move_" + d for d in params["direction"].split("+")]
@@ -166,7 +176,7 @@ class Feedback:
             # Use capture time for the manifest and acknowledgement for delay.
             delay = .08 if self.legacy and boundary and not actions else .25
             while pending and t - pending[0][1] >= delay:
-                start, sent, pixels, keys, point = pending.popleft()
+                start, sent, pixels, keys, point, slot = pending.popleft()
                 if t - sent > 1:
                     continue
                 if not 0 < start - last <= .5 or length >= 12:
@@ -176,6 +186,8 @@ class Feedback:
                 after = f"frames/after_{index:08d}.jpg"
                 row = dict(frame=path, after=after, segment=segment, t=start,
                            actions=sorted(keys), cursor=point)
+                if "mouse_right" in keys:
+                    row["right_slot"] = slot
                 line = (json.dumps(row, allow_nan=False) + "\n").encode()
                 pre, post = self._jpeg(pixels), self._jpeg(frame)
                 size = len(pre) + len(post) + len(line) + 24576
@@ -215,4 +227,5 @@ class Feedback:
             if self.legacy and actions:
                 pending.clear()
             if actions and self.enabled:
-                pending.append((t, end, frame, actions, cursor))
+                slot = right_slot() if "mouse_right" in actions else None
+                pending.append((t, end, frame, actions, cursor, slot))

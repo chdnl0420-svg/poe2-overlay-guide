@@ -1564,12 +1564,23 @@ class LearningPage(QtWidgets.QWidget):
         self._exam_status_badge.setStyleSheet(_pill_qss("mint" if ready else "idle"))
         meta = [f"회피 {row.get('expected', 0)}/{row.get('required', 20)}회"]
         if "train_dodge_events" in latest:
-            meta.append(f"학습 회피 {latest['train_dodge_events']}회")
+            meta.append(f"학습 회피 {latest['train_dodge_events']}회 (구르기)")
+        methods = row.get("methods")
+        if methods is None and "expected" in row:
+            methods = {"roll": row}
+        if isinstance(methods, dict):
+            parts = []
+            for key, name in (("roll", "구르기"), ("walk", "이동"), ("escape_shot", "탈출 사격")):
+                counts = methods.get(key, {})
+                total = counts.get("expected", 0)
+                value = f"{counts.get('matched', 0)}/{total}" if ready else f"{total}회"
+                parts.append(f"{name} {value}")
+            meta.append(("일치/시연 " if ready else "시연 ") + " · ".join(parts))
+            meta.append("회피 시도 타이밍 모방 (±0.25초) · 실제 성공 여부 미확인")
         if ready:
-            meta.append(f"일치 {row['matched']}회, 예측 {row['predicted']}회")
-            meta.append(f"정밀도 {row['precision']:.1f}%, 재현율 {row['recall']:.1f}%")
+            meta.append(f"일치 {row['matched']}회 · 재현율 {row['recall']:.1f}%")
         self._exam_meta.setText("\n".join(meta))
-        self._exam_meta.setToolTip(row.get("exam_id", ""))
+        self._exam_meta.setToolTip("시연과 같은 방향이나 스킬의 입력 시작 시점을 비교합니다.")
         self._exam_meta.show()
         for key, (bar, label, anim) in self._exam_bars.items():
             insufficient = key == "dodge" and not ready

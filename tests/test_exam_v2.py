@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -61,6 +62,44 @@ print(len(module['prepare'](Path(sys.argv[2]))))
         path = folder / "frames" / "1.jpg"
         self.assertEqual(exam._rows(folder), [(1., path, [], [0, 1], "a"),
                                               (2., path, ["dodge"], [0, 1], "a")])
+
+    def test_annotated_tail_keeps_actions_and_holdout(self):
+        exam.prepare(self.root)
+        hashes = self.record("mixed", (2, 10, 20))
+        path = self.root / "sessions/mixed/manifest.jsonl"
+        rows = list(map(json.loads, path.read_bytes().splitlines()))
+        for i in (35, 36):
+            rows[i].update(actions=["skill_6"], evasion=dict(kind="escape_shot", action="skill_6"))
+        path.write_text("\n".join(map(json.dumps, rows)))
+        self.assertEqual(exam.prepare(self.root), set(hashes[25:]))
+        status = json.loads((self.base / "status.json").read_bytes())
+        self.assertEqual(status["expected"], 1)
+        self.assertEqual(status["methods"]["escape_shot"]["expected"], 1)
+        frozen = list(map(json.loads, next(self.base.glob("*/manifest.jsonl")).read_bytes().splitlines()))
+        self.assertEqual(frozen[5]["actions"], ["skill_6"])
+        self.assertEqual(frozen[5]["evasion"], rows[35]["evasion"])
+        self.assertNotIn("evasion", frozen[6])
+        path.write_text("")
+        self.assertEqual(exam.prepare(self.root), set(hashes[25:]))
+
+        class Encoder:
+            device = "cpu"
+
+            def parameters(self):
+                yield self
+
+        def grade(*args, predictions):
+            predictions.extend([["move_left"]] * 6 + [["skill_6"]] * 4)
+            return dict(active_accuracy=1, attack_precision=1, attack_recall=1,
+                        cursor_error=0, dodge_events=dict(expected=0, matched=0, predicted=0))
+
+        policy = dict(_extract=lambda *_: [(range(10), [], [])], _evaluate=grade)
+        with patch.object(exam, "REQUIRED", 1):
+            result = exam.evaluate(self.root, None, [], Encoder(), policy)
+        self.assertEqual(result["methods"]["escape_shot"]["matched"], 1)
+        self.assertEqual(result["methods"]["roll"]["expected"], 0)
+        self.assertEqual(result["predicted"], 1)
+        self.assertEqual(result["score"], 100)
 
     def test_future_only(self):
         self.assertEqual(exam.excluded(self.root), set())

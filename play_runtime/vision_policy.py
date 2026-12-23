@@ -517,7 +517,7 @@ def _dodge_events(data, predictions):
 
 
 @torch.no_grad()
-def _evaluate(model, keys, data, baseline):
+def _evaluate(model, keys, data, baseline, *, predictions=None):
     labels = [row for _, rows, _ in data for row in rows]
     # Validation-only actions are always missed. They cannot change the trained head.
     extra = sorted({k for row in labels for k in row} - set(keys))
@@ -536,6 +536,9 @@ def _evaluate(model, keys, data, baseline):
                        out[:, -2:].sigmoid(), baseline)
     flags = pred[:, actions.index("dodge")].tolist() if "dodge" in actions else [False] * len(labels)
     metrics["dodge_events"] = _dodge_events(data, flags)
+    if predictions is not None:
+        predictions.extend([key for key, down in zip(actions, row) if down]
+                           for row in pred.tolist())
     return metrics
 
 

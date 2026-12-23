@@ -18,6 +18,7 @@ _score = _exam["_score"]
 _ACTION = re.compile(r"move_(up|down|left|right)|mouse_(left|right|middle|x1|x2)|dodge|skill_[0-9]{1,2}")
 
 REQUIRED = 20
+METHODS = ("roll", "walk", "escape_shot")
 
 
 def _encode(value):
@@ -65,7 +66,14 @@ def excluded(root):
 def _status(state):
     parts = state["parts"]
     n = sum(p["events"] for p in parts)
-    return dict(ready=n >= REQUIRED, expected=n, required=REQUIRED,
+    methods = {k: dict(expected=0, matched=0) for k in METHODS}
+    for part in parts:
+        counts = part.get("methods", {"roll": part["events"]})
+        if sum(counts.values()) != part["events"]:
+            raise ValueError("Invalid method counts")
+        for k, count in counts.items():
+            methods[k]["expected"] += count
+    return dict(ready=n >= REQUIRED, expected=n, required=REQUIRED, methods=methods,
                 score=None, action=0., attack=0., aim=0., dodge=0.,
                 matched=0, predicted=0, precision=0., recall=0.,
                 exam_id=_digest(_encode(parts)))
@@ -73,13 +81,24 @@ def _status(state):
 
 def display(status):
     return dict(title="새 시험" if status["ready"] else "새 시험 준비 중",
-                progress=f"회피 {status['expected']}/20회",
+                progress=f"회피 {status['expected']}/{status.get('required', REQUIRED)}회",
                 dodge="표본 부족" if not status["ready"] else
                 ("평가 대기" if status["score"] is None else f"{status['dodge']:.2f}"),
                 history="기존 시험", collapsed=True, history_path="vision_exam/results.jsonl")
 
 
-def _rows(folder):
+def _annotation(value, actions, previous):
+    if not isinstance(value, dict):
+        return None
+    kind, key = value.get("kind"), value.get("action")
+    if not isinstance(key, str) or key not in actions or key in previous:
+        return None
+    if ((kind == "walk" and key.startswith("move_")) or
+            (kind == "escape_shot" and key.startswith("skill_"))) and _ACTION.fullmatch(key):
+        return dict(kind=kind, action=key)
+
+
+def _rows(folder, *, annotated=False):
     """Mirror policy human rows, including idle frames, without loading ML dependencies."""
     rows = []
     with _child(folder, "manifest.jsonl").open("rb") as stream:
@@ -103,10 +122,18 @@ def _rows(folder):
                 if not (isinstance(xy, list) and len(xy) == 2 and all(
                         type(x) in (int, float) and 0 <= x <= 1 for x in xy)):
                     xy = [math.nan, math.nan]
-                rows.append((t, path, sorted(set(keys)), xy, row.get("segment")))
+                item = (t, path, sorted(set(keys)), xy, row.get("segment"))
+                rows.append(item + (row.get("evasion"),) if annotated else item)
             except (KeyError, TypeError, ValueError, OverflowError, OSError, RuntimeError):
                 continue
-    return sorted(rows, key=lambda row: row[0])
+    rows.sort(key=lambda row: row[0])
+    if annotated:
+        for offset, span in _spans(rows):
+            previous = ()
+            for i, row in enumerate(span, offset):
+                rows[i] = row[:5] + (_annotation(row[5], row[2], previous),)
+                previous = row[2]
+    return rows
 
 
 def _spans(rows):
@@ -120,13 +147,15 @@ def _spans(rows):
 
 def _reserve(base, folder, offset, rows, hashes, prior):
     flags = ["dodge" in row[2] for row in rows]
-    edges = [i for i, down in enumerate(flags) if down and (not i or not flags[i-1])]
+    rolls = [i for i, down in enumerate(flags) if down and (not i or not flags[i-1])]
+    attempts = {i: row[5] for i, row in enumerate(rows) if row[5]}
+    edges = sorted(rolls + list(attempts))
     limit = len(edges) // 4
     if not limit:
         return
     # Start on a neutral frame. Keep five preceding frames out of motion context.
     start = max(len(rows) - len(rows)//4, edges[-limit-1] + 6)
-    while start < len(rows) and flags[start]:
+    while start < len(rows) and (flags[start] or start in attempts):
         start += 1
     count = sum(i >= start for i in edges)
     if not count:
@@ -141,13 +170,15 @@ def _reserve(base, folder, offset, rows, hashes, prior):
         (target / "frames").mkdir(parents=True)
         with (target / "manifest.jsonl").open("wb") as stream:
             for i in range(start, len(rows)):
-                t, path, actions, xy, _ = rows[i]
+                t, path, actions, xy, _, annotation = rows[i]
                 raw = path.read_bytes()
                 if _digest(raw) != hashes[i]:
                     raise ValueError("Recording changed")
                 frame = f"frames/{i}.jpg"
                 (target / frame).write_bytes(raw)
                 row = dict(t=t, frame=frame, actions=actions)
+                if annotation:
+                    row["evasion"] = annotation
                 if all(0 <= x <= 1 for x in xy):
                     row["cursor"] = xy
                 stream.write(_encode(row) + b"\n")
@@ -158,8 +189,16 @@ def _reserve(base, folder, offset, rows, hashes, prior):
                 raise ValueError("Conflicting snapshot")
         else:
             target.rename(dest)
-    return dict(name=name, index=index, events=count, excluded=sorted(held),
+    part = dict(name=name, index=index, events=count, excluded=sorted(held),
                 session=folder.name, offset=offset+start)
+    counts = dict.fromkeys(METHODS, 0)
+    counts["roll"] = sum(i >= start for i in rolls)
+    for i, annotation in attempts.items():
+        if i >= start:
+            counts[annotation["kind"]] += 1
+    if counts["roll"] != count:
+        part["methods"] = counts
+    return part
 
 
 def prepare(root: Path) -> set:
@@ -185,7 +224,7 @@ def prepare(root: Path) -> set:
         manifest = _child(_child(sessions, folder.name), "manifest.jsonl")
         if not manifest.is_file():
             continue
-        rows = _rows(folder)
+        rows = _rows(folder, annotated=True)
         for offset, span in _spans(rows):
             hashes = [_digest(row[1].read_bytes()) for row in span]
             if not first and not _status(state)["ready"]:
@@ -198,9 +237,49 @@ def prepare(root: Path) -> set:
         _write(base / "selection.json", dict(state=state, sha256=_digest(_encode(state))))
     status = _status(state)
     path = _child(base, "status.json")
-    if not path.exists() or json.loads(path.read_bytes())["exam_id"] != status["exam_id"]:
+    old = json.loads(path.read_bytes()) if path.exists() else {}
+    if old.get("exam_id") != status["exam_id"]:
         _write(path, status)
+    elif "methods" not in old:
+        status["methods"]["roll"]["matched"] = old.get("matched", 0)
+        _write(path, dict(old, methods=status["methods"]))
     return _held(state)
+
+
+def _matches(events, times, predictions):
+    from collections import deque
+    pending = {}
+    for t, kind, key in events:
+        pending.setdefault(key, deque()).append((t, kind))
+    hits = dict(walk=0, escape_shot=0)
+    previous = set()
+    for t, actions in zip(times, predictions):
+        current = set(actions)
+        for key in current - previous:
+            queue = pending.get(key)
+            while queue and queue[0][0] < t - .25:
+                queue.popleft()
+            if queue and queue[0][0] <= t + .25:
+                hits[queue.popleft()[1]] += 1
+        previous = current
+    return hits
+
+
+def _grade_attempts(folders, predictions, methods):
+    offset = 0
+    counts = dict(walk=0, escape_shot=0)
+    for folder in folders:
+        for _, rows in _spans(_rows(folder, annotated=True)):
+            events = [(r[0], r[5]["kind"], r[5]["action"]) for r in rows if r[5]]
+            for _, kind, _ in events:
+                counts[kind] += 1
+            end = offset + len(rows)
+            hits = _matches(events, [r[0] for r in rows], predictions[offset:end])
+            for kind, count in hits.items():
+                methods[kind]["matched"] += count
+            offset = end
+    if offset != len(predictions) or any(counts[k] != methods[k]["expected"] for k in counts):
+        raise ValueError("Invalid evasion sample")
 
 
 def evaluate(root, model, keys, net, policy):
@@ -218,11 +297,21 @@ def evaluate(root, model, keys, net, policy):
         data = policy["_extract"](folders, encoder, next(encoder.parameters()).device)
         if sum(len(x) for x, _, _ in data) != sum(p["index"]["frames"] for p in state["parts"]):
             raise ValueError("Incomplete exam extraction")
-        metrics = policy["_evaluate"](isolate(model), keys, data, ())
+        methods = status["methods"]
+        mixed = methods["roll"]["expected"] != status["expected"]
+        predictions = []
+        options = dict(predictions=predictions) if mixed else {}
+        metrics = policy["_evaluate"](isolate(model), keys, data, (), **options)
     events = metrics["dodge_events"]
     n, m, p = (events[k] for k in ("expected", "matched", "predicted"))
-    if n != status["expected"] or not 0 <= m <= min(n, p):
+    if n != methods["roll"]["expected"] or not 0 <= m <= min(n, p):
         raise ValueError("Invalid event counts")
+    methods["roll"]["matched"] = m
+    if mixed:
+        _grade_attempts(folders, predictions, methods)
+        # Only rolls have identifiable false positives outside demonstrated attempts.
+        extra = methods["walk"]["matched"] + methods["escape_shot"]["matched"]
+        n, m, p = status["expected"], m + extra, p + extra
     status.update(_score(dict(metrics, dodge_recall=2*m/(n+p))),
                   matched=m, predicted=p, precision=100*m/max(1, p), recall=100*m/n)
     history = _child(base, "results.jsonl")

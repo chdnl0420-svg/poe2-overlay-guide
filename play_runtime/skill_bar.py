@@ -10,6 +10,9 @@ import numpy as np
 CONFIG = Path.home() / "Documents/My Games/Path of Exile 2/poe2_production_Config.ini"
 MOUSE = {"LMB": "left", "MMB": "middle", "RMB": "right", "X1": "x1", "X2": "x2"}
 CENTERS = ((770, 518), (796, 518), (823, 518), (717, 552), (743, 552), (769, 552), (796, 552), (823, 552))
+# Recorder HUD geometry in the same 960 x 576 reference coordinates.
+RECORDER_CENTERS = ((771, 520), (798, 520), (825, 520),
+                    (717, 555), (744, 555), (771, 555), (798, 555), (825, 555))
 INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 0.9, "deploy": 3., "primary": .06, "channel": 2., "travel": 3.}
 
 
@@ -113,7 +116,8 @@ def catalog():
 
 def identify(frame, slot):
     h, w = frame.shape[:2]
-    bx, by = CENTERS[slot-1 if slot < 9 else slot-6]
+    position = slot-1 if slot < 9 else slot-6
+    bx, by = CENTERS[position]
     scale = h/576
     x, y = round(w-(960-bx)*scale), round(by*scale)
     size = round(22*scale)
@@ -129,8 +133,25 @@ def identify(frame, slot):
             for dx in (-1, 0, 1):
                 crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
     names, _, templates, means = catalog()
-    dist, idx = cv2.batchDistance(fingerprints(crops), templates, cv2.CV_32S,
-                                  normType=cv2.NORM_HAMMING, K=2)
+
+    def distances(patches):
+        return cv2.batchDistance(fingerprints(patches), templates, cv2.CV_32S,
+                                 normType=cv2.NORM_HAMMING, K=2)
+
+    dist, idx = distances(crops)
+    if dist[:, 0].min() > 148:
+        bx, by = RECORDER_CENTERS[position]
+        cx, cy = round(w-(960-bx)*scale), round(by*scale)
+        margin = min(cx, cy, w-cx, h-cy)
+        radii = sorted({round(r*scale) for r in range(9, 14)})
+        extra = [frame[cy-r:cy+r, cx-r:cx+r] for r in radii if r <= margin]
+        if not extra:
+            return None
+        extra_dist, extra_idx = distances(extra)
+        # Keep competing matches from both searches for the ambiguity check.
+        dist = np.vstack((dist, extra_dist))
+        idx = np.vstack((idx, extra_idx))
+        crops.extend(extra)
     i = int(dist[:, 0].argmin())
     best = int(idx[i, 0])
     if dist[i, 0] > 148 or dist[idx != best].min()-dist[i, 0] < 18:

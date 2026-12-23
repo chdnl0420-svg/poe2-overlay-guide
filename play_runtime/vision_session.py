@@ -215,7 +215,8 @@ def _verify_attacks(frame, keys, slots):
     for action in keys:
         if action in slots:
             name = skill_bar.identify(frame, slots[action])
-            _require(name and skill_bar.catalog()[1][name][1] in ("primary", "area", "channel"))
+            _require(name == "Escape_Shot" or
+                     name and skill_bar.catalog()[1][name][1] in ("primary", "area", "channel"))
 
 
 def _play(stack, root, cancel, status, preview, bridge, files, baseline):

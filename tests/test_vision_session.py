@@ -7,6 +7,14 @@ import pytest
 from play_runtime import vision_session as session
 
 
+def test_escape_shot_allowed_only_by_icon(monkeypatch):
+    from play_runtime import skill_bar
+    identify = Mock(return_value="Escape_Shot")
+    monkeypatch.setattr(skill_bar, "identify", identify)
+    session._verify_attacks(None, ["move_left", "mouse_right"], {"mouse_right": 6})
+    identify.assert_called_once_with(None, 6)
+
+
 def test_unpromoted_never_starts(tmp_path, monkeypatch):
     folder = tmp_path / "vision-policy"
     folder.mkdir()

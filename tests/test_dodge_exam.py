@@ -29,3 +29,15 @@ def test_sessions_and_gaps_reset_held_keys():
     assert result["dodge_events"]["matched"] == 2
     assert result["dodge_events"]["misses"] == 1
     assert result["dodge_events"]["false_positives"] == 1
+
+
+def test_v2_prediction_capture_preserves_roll_metrics():
+    data = [_sequence([0, .1], [0, 0], [1, 1])]
+    data[0][1][:] = [["skill_6"], ["skill_6"]]
+    args = (lambda x, state: (x, state), ["skill_6"], data, ())
+    predictions = []
+    metrics = vp._evaluate(*args, predictions=predictions)
+    assert predictions == [["skill_6"], ["skill_6"]]
+    assert metrics["dodge_events"] == vp._evaluate(*args)["dodge_events"]
+    assert metrics["dodge_events"]["expected"] == metrics["dodge_events"]["predicted"] == 0
+    assert vp._train_dodge_counts(data) == (0, 0)

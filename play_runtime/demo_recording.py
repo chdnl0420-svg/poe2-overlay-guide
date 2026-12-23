@@ -114,18 +114,23 @@ def _crop(shot, image, rect, *, native=False):
     return cv2.resize(region, (960, 576)), cursor
 
 
+class _RecordingKeys(dict):
+    """Keep slot bindings alongside the unchanged physical action map."""
+
+
 def _bindings(text):
     from . import skill_bar
     mode, moves = skill_bar.movement_bindings(text)
     if mode == "unsupported":
         raise _End("bindings")
-    keys = {ord(key): "move_"+direction for direction, key in moves.items()}
+    keys = _RecordingKeys({ord(key): "move_"+direction for direction, key in moves.items()})
     keys.update({1: "mouse_left", 2: "mouse_right", 4: "mouse_middle",
                  5: "mouse_x1", 6: "mouse_x2"})
     dodge = skill_bar.dodge_binding(text)
     if dodge:
         keys.setdefault(32 if dodge == "Space" else ord(dodge), "dodge")
-    for slot, key in skill_bar.bindings(text).items():
+    keys.slots = skill_bar.bindings(text)
+    for slot, key in keys.slots.items():
         if len(key) == 1:
             keys.setdefault(ord(key), f"skill_{slot}")
         elif key.startswith("F") and key[1:].isdigit():
@@ -603,6 +608,8 @@ class DemoRecorder:
                 source.close()
 
     def _record(self, read_frame, hwnd, bot, keys, check, lost):
+        from .evasion_demo import EvasionDemo
+
         def field_check():
             check()
             if self._ctrl_seen:
@@ -740,12 +747,16 @@ class DemoRecorder:
             self._stage = "save"
             # Training pairs are scoped to one session directory.
             if folder is None:
+                evasion = EvasionDemo(getattr(keys, "slots", {}))
                 folder = self.root / "sessions" / uuid.uuid4().hex
                 (folder / "frames").mkdir(parents=True)
                 recording_folders += (folder.name,)
             path = f"frames/frame_{index:08d}.jpg"
             (folder / path).write_bytes(jpg.tobytes())
             row = dict(segment=segment, frame=path, t=t, actions=sorted(actions), cursor=cursor)
+            attempt = evasion.observe(frame, t, actions, previous)
+            if attempt:
+                row["evasion"] = attempt
             with (folder / "events.jsonl").open("a", encoding="utf8") as stream:
                 for edge in edges:
                     stream.write(json.dumps(edge)+"\n")

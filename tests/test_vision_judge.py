@@ -40,6 +40,27 @@ def run(root):
     return judge.judge_pending(root, threading.Event(), lambda _: None)
 
 
+def test_evasion_votes(batch):
+    root, folder, request = batch
+    path = folder / "manifest.jsonl"
+    actions = [["move_left", "attack"], ["dodge"], ["skill_6"], ["mouse_right"],
+               ["move_right"]]
+    rows = [dict(json.loads(line), actions=keys, right_slot=7)
+            for line, keys in zip(path.read_text().splitlines(), actions)]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    request.side_effect = [("success", 2, "walk"), ("failure", 3, "roll"),
+                           ("success", 3, "escape_shot"), ("unknown", 1, "none"),
+                           ("success", 1, "none")]
+    with patch("play_runtime.skill_bar.identify", return_value="Escape_Shot") as identify:
+        assert run(root)["accepted"] == 3
+        assert [c.args[1] for c in identify.call_args_list] == [6, 7]
+    saved = root / "vision_feedback/api_sample/manifest.jsonl"
+    records = list(map(json.loads, saved.read_text().splitlines()))
+    assert [r["actions"] for r in records] == actions[:3]
+    assert [r["evasion"] for r in records] == ["walk", "roll", "escape_shot"]
+    assert records[1]["reward"] == -1
+
+
 def test_error_quarantine(batch):
     root, _, request = batch
     request.side_effect = TimeoutError
