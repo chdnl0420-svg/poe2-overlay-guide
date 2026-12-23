@@ -51,7 +51,7 @@ import gem_guide
 from korean_dubbing import KoreanDubbingEngine
 from log_watcher import LogTailWatcher, PoeLogParser, find_poe2_log_file, match_zone
 import mcp_server
-from play_runtime import guide_control
+from play_runtime import guide_control, vision_town_goal
 from minimap_stitcher import (
     MinimapStitcher,
     default_stitched_map_dir,
@@ -967,6 +967,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     ai_direction_result_ready = QtCore.Signal(object)
     ai_direction_status_changed = QtCore.Signal(str)
     active_quests_changed = QtCore.Signal(list)
+    quest_observation_ready = QtCore.Signal(int, int, str, str, object, float, object)
     currency_scan_ready = QtCore.Signal(int, int, str, object)
 
     def __init__(self, data_store: Optional[GuideDataStore] = None) -> None:
@@ -1083,6 +1084,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             allow_tab_assist=True,
         )
         self.quest_tracker_watcher = QuestTrackerWatcher()
+        self._quest_scene_token: int = 0
+        self._zone_is_simulated: bool = True
+        self._verified_town_goal: Optional[Dict[str, Any]] = None
+        self._town_goal_wait_reason: str = "실제 게임 로그 및 퀘스트 확인 대기"
+        self._last_verified_log_stat: Optional[Tuple[str, int, int]] = None
+        self._poe_was_active_for_quest: bool = False
+        self._last_quest_hwnd: int = 0
+        self._quest_guide_base_summary: str = ""
         self._stash_scan_guard = CurrencyStashTriggerGuard(cooldown_sec=10.0)
         self._stash_scan_busy: bool = False
         self._active_quests: List[Dict[str, str]] = []
@@ -1108,6 +1117,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_direction_result_ready.connect(self._on_ai_direction_result)
         self.ai_direction_status_changed.connect(self._on_ai_direction_status_changed)
         self.active_quests_changed.connect(self._on_active_quests_changed)
+        self.quest_observation_ready.connect(self._on_quest_observation_ready)
         self.currency_scan_ready.connect(self._on_currency_scan_ready)
 
         self._setup_window_flags()
@@ -1127,7 +1137,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         zones = self.store.get_zones()
         # 실제 로그에서 현재 구역명을 전혀 못 읽었을 때만 기본 안내용 구역으로 초기화 (미등록 구역을 강둑으로 덮어쓰지 않음!)
         if zones and not self.current_zone_name and not self.current_zone_data:
-            self._apply_zone_info(zones[0]["name_ko"], zones[0])
+            self._apply_zone_info(zones[0]["name_ko"], zones[0], simulated=True)
         self._refresh_passive_panel()
 
     def install_no_wheel_filters(self) -> int:
@@ -2031,9 +2041,12 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             completed_steps=self.user_state.get("completed_quest_steps", []),
             visited_zones=self.user_state.get("visited_zones", []),
         )
+        if hasattr(self.in_app_quest_guide, "lbl_route_summary"):
+            self._quest_guide_base_summary = self.in_app_quest_guide.lbl_route_summary.text()
+        self._sync_town_goal_display()
 
     def _on_quest_guide_refresh_requested(self) -> None:
-        self.quest_tracker_watcher.reset()
+        self._invalidate_town_goal("퀘스트 다시 읽기 대기", bump_scene=True, reset_watcher=True)
         self._refresh_quest_guide_view()
 
     def _on_reward_quest_toggled(self, reward_id: str, checked: bool) -> None:
@@ -2854,6 +2867,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.tutorial_banner.hide()
             self.toast_banner.hide()
             self.status_pill.hide()
+            if not self._is_town_goal_tracking_active():
+                self._invalidate_town_goal("가이드 및 자동 진행 비활성", bump_scene=True, reset_watcher=True)
         else:
             self._sync_status_pill()
 
@@ -3248,7 +3263,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _on_quest_progress(self, event_text: str) -> None:
         """퀘스트 완료·보스 처치·영구 보상 로그 감지 시 현재 구역을 완료 기록하고 상단 배너를 즉시 갱신합니다."""
-        self.quest_tracker_watcher.reset()
+        self._invalidate_town_goal("퀘스트 상태 변경 — 재확인 대기", bump_scene=True, reset_watcher=True)
         zone_ko = (
             str(self.current_zone_data.get("name_ko", self.current_zone_name))
             if self.current_zone_data
@@ -3668,31 +3683,287 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._stitched_map_dialog.raise_()
         self._stitched_map_dialog.activateWindow()
 
-    def _poll_quest_tracker(self) -> None:
-        """4초 주기 및 구역 이동 직후 POE2 우측 퀘스트 추적창 변화를 감지해 실제 퀘스트를 동기화합니다."""
+    def _town_goal_root(self) -> Optional[Path]:
+        page = getattr(self, "learning_page", None)
+        root = getattr(page, "root", None)
+        return Path(root) if root is not None else None
+
+    def _current_verified_log_path(self) -> Optional[Path]:
+        raw = getattr(self.watcher, "log_path", None)
+        return Path(raw) if raw else None
+
+    def _is_town_goal_tracking_active(self) -> bool:
+        if self.guide_active:
+            return True
+        page = getattr(self, "learning_page", None)
+        if page is not None:
+            is_play = bool(page.is_playing()) if callable(getattr(page, "is_playing", None)) else False
+            is_rec = bool(page.is_recording()) if callable(getattr(page, "is_recording", None)) else False
+            is_train = bool(page.is_training()) if callable(getattr(page, "is_training", None)) else False
+            if is_play or (is_rec and not is_train):
+                return True
+        session = getattr(getattr(self, "play_chat", None), "session", None)
+        return bool(session is not None and callable(getattr(session, "is_alive", None)) and session.is_alive())
+
+    def _stat_log_file(self, log_path: Optional[Path]) -> Optional[Tuple[str, int, int]]:
+        if log_path is None:
+            return None
+        try:
+            st = os.lstat(log_path)
+        except OSError:
+            return None
+        return (str(log_path), int(st.st_mtime_ns), int(st.st_size))
+
+    def _format_town_goal_status_line(self) -> str:
+        if isinstance(self._verified_town_goal, dict):
+            target = str(self._verified_town_goal.get("target") or "").strip()
+            quest_target = str(self._verified_town_goal.get("quest_target") or "").strip()
+            if target:
+                if quest_target and quest_target != target:
+                    return f"검증된 다음 구역: {target} (퀘스트 목표: {quest_target})"
+                return f"검증된 다음 구역: {target}"
+        if self._town_goal_wait_reason:
+            return f"이동 목표 대기: {self._town_goal_wait_reason}"
+        return ""
+
+    def _sync_town_goal_display(self) -> None:
+        if not hasattr(self, "in_app_quest_guide") or not hasattr(self.in_app_quest_guide, "lbl_route_summary"):
+            return
+        base = self._quest_guide_base_summary
+        line = self._format_town_goal_status_line()
+        text = f"{base}\n{line}" if (base and line) else (line or base)
+        self.in_app_quest_guide.lbl_route_summary.setText(text)
+
+    def _invalidate_town_goal(
+        self,
+        reason: str = "",
+        *,
+        bump_scene: bool = False,
+        reset_watcher: bool = False,
+    ) -> None:
+        if bump_scene:
+            self._quest_scene_token += 1
+        if reset_watcher:
+            self.quest_tracker_watcher.reset()
+        root = self._town_goal_root()
+        had_goal = self._verified_town_goal is not None
+        self._verified_town_goal = None
+        self._last_verified_log_stat = None
+        if reason:
+            self._town_goal_wait_reason = reason
+        if root is not None:
+            should_clear = had_goal
+            if not should_clear:
+                try:
+                    should_clear = (root / vision_town_goal.TOWN_GOAL_FILENAME).exists()
+                except OSError:
+                    should_clear = True
+            if should_clear:
+                vision_town_goal.publish_goal(root, None)
+        self._sync_town_goal_display()
+
+    def _handle_poe2_quest_inactive(self, reason: str) -> None:
+        was_active = self._poe_was_active_for_quest
+        self._poe_was_active_for_quest = False
+        self._last_quest_hwnd = 0
+        if was_active or self._verified_town_goal is not None:
+            self._invalidate_town_goal(reason, bump_scene=True, reset_watcher=True)
+        elif self._town_goal_wait_reason != reason:
+            self._town_goal_wait_reason = reason
+            self._sync_town_goal_display()
+
+    def _town_goal_wait_reason_for_miss(
+        self,
+        quests: List[Dict[str, str]],
+        log_path: Optional[Path],
+        log_zone: Optional[str],
+        zones: List[Dict[str, Any]],
+    ) -> str:
+        if self._zone_is_simulated:
+            return "시뮬레이터 모드 (실제 로그 대기)"
+        if log_path is None:
+            return "실제 게임 로그 미연결"
+        if not log_zone:
+            return "게임 로그 구역 확인 대기"
+        matched = match_zone(self.current_zone_name, zones)
+        app_canon = str(matched.get("name_ko") or "").strip() if isinstance(matched, dict) else ""
+        if not app_canon or app_canon != log_zone:
+            return "앱 구역과 게임 로그 불일치"
+        if not quests:
+            return "퀘스트 목표 미감지"
+        return "확정 가능한 다음 구역 없음"
+
+    def _validate_existing_town_goal_freshness(self) -> None:
+        goal = self._verified_town_goal
+        if goal is None:
+            return
+        now = time.time()
+        obs = float(goal.get("observed_at") or 0.0)
+        if now < obs or (now - obs) > vision_town_goal.MAX_FRESHNESS_SECONDS:
+            self._invalidate_town_goal("퀘스트 관측 만료", bump_scene=False, reset_watcher=True)
+            return
+        log_path = self._current_verified_log_path()
+        if log_path is None:
+            self._invalidate_town_goal("실제 게임 로그 미연결", bump_scene=True, reset_watcher=True)
+            return
+        cur_stat = self._stat_log_file(log_path)
+        if cur_stat is None:
+            self._invalidate_town_goal("게임 로그 구역 확인 대기", bump_scene=True, reset_watcher=True)
+            return
+        if cur_stat != self._last_verified_log_stat:
+            zones = list(self.store.get_zones())
+            log_zone = vision_town_goal.latest_zone(log_path, zones)
+            self._last_verified_log_stat = cur_stat
+            if not log_zone or log_zone != goal.get("zone"):
+                reason = "앱 구역과 게임 로그 불일치" if log_zone else "게임 로그 구역 확인 대기"
+                self._invalidate_town_goal(reason, bump_scene=True, reset_watcher=True)
+
+    def _on_quest_observation_ready(
+        self,
+        scene_token: int,
+        expected_hwnd: int,
+        expected_zone: str,
+        expected_log_path: str,
+        quests_obj: object,
+        observed_at: float,
+        log_zone_obj: object,
+    ) -> None:
+        if scene_token != self._quest_scene_token:
+            return
+        if not self._is_town_goal_tracking_active():
+            self._invalidate_town_goal("가이드 및 자동 진행 비활성", bump_scene=True, reset_watcher=True)
+            return
+        if self._zone_is_simulated:
+            self._invalidate_town_goal("시뮬레이터 모드 (실제 로그 대기)", bump_scene=True, reset_watcher=True)
+            return
         info = self._last_poe_rect
         if (
-            not self.guide_active
-            or info is None
+            info is None
             or info.is_minimized
+            or int(info.hwnd) != int(expected_hwnd)
             or not self._is_poe2_active_foreground()
-            or self.passive_canvas.isVisible()
+        ):
+            self._invalidate_town_goal("POE2 창 비활성", bump_scene=True, reset_watcher=True)
+            return
+        if (
+            self.passive_canvas.isVisible()
             or self.gem_cutting_overlay.isVisible()
             or self.skill_links_overlay.isVisible()
         ):
+            self._invalidate_town_goal("오버레이 패널 열림", bump_scene=True, reset_watcher=True)
             return
-        crect = get_client_rect_physical(int(info.hwnd)) or (info.left, info.top, info.right, info.bottom)
+        cur_zone = (self.current_zone_name or "").strip()
+        if cur_zone != expected_zone:
+            self._invalidate_town_goal("구역 이동 — 퀘스트 재확인 대기", bump_scene=True, reset_watcher=True)
+            return
+        cur_log_path = self._current_verified_log_path()
+        cur_log_path_str = str(cur_log_path) if cur_log_path is not None else ""
+        if cur_log_path_str != expected_log_path:
+            self._invalidate_town_goal("게임 로그 변경 — 퀘스트 재확인 대기", bump_scene=True, reset_watcher=True)
+            return
+
+        quests = list(quests_obj) if isinstance(quests_obj, list) else []
+        log_zone = log_zone_obj if isinstance(log_zone_obj, str) else ""
+        zones = list(self.store.get_zones())
+        goal = vision_town_goal.resolve_goal(
+            cur_zone,
+            quests,
+            zones,
+            log_zone=log_zone,
+            observed_at=observed_at,
+            now=time.time(),
+        )
+        root = self._town_goal_root()
+        if goal is None:
+            reason = self._town_goal_wait_reason_for_miss(quests, cur_log_path, log_zone or None, zones)
+            self._invalidate_town_goal(reason, bump_scene=False, reset_watcher=False)
+            return
+        published = vision_town_goal.publish_goal(root, goal) if root is not None else None
+        if published is None:
+            self._invalidate_town_goal("목표 저장 실패", bump_scene=False, reset_watcher=False)
+            return
+        self._verified_town_goal = published
+        self._town_goal_wait_reason = ""
+        self._last_verified_log_stat = self._stat_log_file(cur_log_path)
+        self._sync_town_goal_display()
+
+    def _poll_quest_tracker(self) -> None:
+        if not self._is_town_goal_tracking_active():
+            self._invalidate_town_goal("가이드 및 자동 진행 비활성", bump_scene=True, reset_watcher=True)
+            return
+        info = self._last_poe_rect
+        if (
+            info is None
+            or info.is_minimized
+            or not self._is_poe2_active_foreground()
+        ):
+            self._poe_was_active_for_quest = False
+            self._last_quest_hwnd = 0
+            self._invalidate_town_goal("POE2 창 비활성", bump_scene=True, reset_watcher=True)
+            return
+        if (
+            self.passive_canvas.isVisible()
+            or self.gem_cutting_overlay.isVisible()
+            or self.skill_links_overlay.isVisible()
+        ):
+            self._invalidate_town_goal("오버레이 패널 열림", bump_scene=True, reset_watcher=True)
+            return
+
+        cur_hwnd = int(info.hwnd)
+        if self._last_quest_hwnd and self._last_quest_hwnd != cur_hwnd:
+            self._invalidate_town_goal("POE2 창 변경", bump_scene=True, reset_watcher=True)
+        self._poe_was_active_for_quest = True
+        self._last_quest_hwnd = cur_hwnd
+
+        if self._zone_is_simulated:
+            self._invalidate_town_goal("시뮬레이터 모드 (실제 로그 대기)", bump_scene=False, reset_watcher=False)
+            if not self.guide_active:
+                return
+        else:
+            self._validate_existing_town_goal_freshness()
+
+        crect = get_client_rect_physical(cur_hwnd) or (info.left, info.top, info.right, info.bottom)
         cw = crect[2] - crect[0]
         ch = crect[3] - crect[1]
         if cw < 300 or ch < 250:
+            self._invalidate_town_goal("게임 창 크기 확인 불가", bump_scene=False, reset_watcher=False)
             return
         bgr = capture_rect_physical_bgr(crect[0], crect[1], cw, ch, max_width=1024)
-        if bgr is not None:
-            self.quest_tracker_watcher.process_frame(
-                bgr,
-                "",
-                self.active_quests_changed.emit,
-            )
+        if bgr is None:
+            return
+
+        on_observed = None
+        if not self._zone_is_simulated:
+            scene_token = self._quest_scene_token
+            expected_zone = (self.current_zone_name or "").strip()
+            log_path = self._current_verified_log_path()
+            expected_log_path = str(log_path) if log_path is not None else ""
+            zones_snapshot = list(self.store.get_zones())
+
+            def _emit_observed(quests: List[Dict[str, str]], observed_at: float) -> None:
+                log_zone = (
+                    vision_town_goal.latest_zone(log_path, zones_snapshot)
+                    if log_path is not None
+                    else None
+                )
+                self.quest_observation_ready.emit(
+                    scene_token,
+                    cur_hwnd,
+                    expected_zone,
+                    expected_log_path,
+                    quests,
+                    observed_at,
+                    log_zone,
+                )
+
+            on_observed = _emit_observed
+
+        self.quest_tracker_watcher.process_frame(
+            bgr,
+            "",
+            self.active_quests_changed.emit,
+            on_quests_observed=on_observed,
+        )
 
     def _on_active_quests_changed(self, quests: List[Dict[str, str]]) -> None:
         """우측 게임 퀘스트 추적창에서 실제 퀘스트가 추출/변경되면 상단 배너와 할 일 목록을 즉시 갱신합니다."""
@@ -3859,11 +4130,14 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._attach_log_file(Path(path_str), emit_tutorial=False)
 
     def _attach_log_file(self, path: Path, emit_tutorial: bool = False) -> None:
+        self._invalidate_town_goal("게임 로그 변경 — 퀘스트 재확인 대기", bump_scene=True, reset_watcher=True)
         events = self.watcher.set_path(path)
         self.user_state["log_path"] = str(path)
         save_user_state(self.user_state)
         self._set_log_pill(True, "● 카카오 로그 연결됨")
         self.lbl_log_path.setText(f"로그 파일: {path}")
+        if not any(ev.kind == "zone" for ev in events):
+            self._zone_is_simulated = True
         self._process_log_events(events, emit_tutorial=emit_tutorial)
 
     def _poll_log(self) -> None:
@@ -3900,7 +4174,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if last_zone is not None:
             matched = match_zone(last_zone, self.store.get_zones())
             changed_zone = last_zone != self.current_zone_name
-            self._apply_zone_info(last_zone, matched, instance_key=active_inst_key)
+            self._apply_zone_info(last_zone, matched, instance_key=active_inst_key, simulated=False)
             if emit_tutorial and changed_zone and self.guide_active and self.show_zone_tutorial:
                 self._show_zone_tutorial_banner(last_zone, matched)
         elif last_instance_key and not is_town_zone(self.current_zone_name):
@@ -3931,7 +4205,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         raw_name: str,
         zone_data: Optional[Dict[str, Any]],
         instance_key: str = "",
+        *,
+        simulated: Optional[bool] = None,
     ) -> None:
+        if simulated is not None:
+            self._zone_is_simulated = bool(simulated)
         zone_changed = (raw_name or "").strip() != (self.current_zone_name or "").strip()
         clean_z = (raw_name or "").strip()
         if clean_z:
@@ -3963,7 +4241,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         elif zone_changed:
             self.minimap_stitcher.reset(raw_name)
             self._refresh_stitched_map_preview()
-        self.quest_tracker_watcher.reset()
+        self._invalidate_town_goal(
+            "시뮬레이터 모드 (실제 로그 대기)" if self._zone_is_simulated else "구역 이동 — 퀘스트 재확인 대기",
+            bump_scene=True,
+            reset_watcher=True,
+        )
         if is_town_zone(raw_name) and self.ai_direction_overlay.isVisible():
             self.ai_direction_overlay.hide()
         self._update_build_headline()
@@ -4023,7 +4305,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
     def _on_sim_zone_changed(self, idx: int) -> None:
         z = self.cmb_sim_zone.itemData(idx)
         if isinstance(z, dict):
-            self._apply_zone_info(z.get("name_ko", ""), z)
+            self._apply_zone_info(z.get("name_ko", ""), z, simulated=True)
 
     def _on_sim_level_changed(self, lv: int) -> None:
         self.manual_stage_override = None
@@ -4031,6 +4313,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _apply_sim_preset(self, zone_index: int, level: int) -> None:
         self.manual_stage_override = None
+        self._zone_is_simulated = True
+        self._invalidate_town_goal("시뮬레이터 모드 (실제 로그 대기)", bump_scene=True, reset_watcher=True)
         self._set_level(level)
         if 0 <= zone_index < self.cmb_sim_zone.count():
             self.cmb_sim_zone.setCurrentIndex(zone_index)
@@ -4062,7 +4346,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._populate_sim_zones()
         self._populate_passive_stages()
         matched = match_zone(self.current_zone_name, self.store.get_zones())
-        self._apply_zone_info(self.current_zone_name, matched)
+        self._apply_zone_info(self.current_zone_name, matched, simulated=self._zone_is_simulated)
         self._sync_in_app_build_views()
         self._refresh_passive_panel()
 
@@ -5128,18 +5412,27 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_poe_dot.setText("● POE2 창 대기")
             self.lbl_poe_dot.setStyleSheet("color: #8BA1B9; font-size: 11px; padding: 6px 14px;")
             self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
+            self._handle_poe2_quest_inactive("POE2 창 대기")
             return
         if info.is_minimized:
             self.lbl_poe_dot.setText("● POE2 최소화")
             self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
             self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
+            self._handle_poe2_quest_inactive("POE2 창 최소화")
             return
 
         if not self._is_poe2_active_foreground():
             self.lbl_poe_dot.setText("● POE2 비활성")
             self.lbl_poe_dot.setStyleSheet("color: #E0B05C; font-size: 11px; padding: 6px 14px;")
             self._hide_all_ingame_overlays(keep_manual_preview=in_preview)
+            self._handle_poe2_quest_inactive("POE2 창 비활성")
             return
+
+        cur_hwnd = int(info.hwnd)
+        if self._last_quest_hwnd and self._last_quest_hwnd != cur_hwnd:
+            self._invalidate_town_goal("POE2 창 변경", bump_scene=True, reset_watcher=True)
+        self._poe_was_active_for_quest = True
+        self._last_quest_hwnd = cur_hwnd
 
         self.lbl_poe_dot.setText("● POE2 활성")
         self.lbl_poe_dot.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; padding: 6px 14px;")
@@ -5444,6 +5737,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             event.ignore()
             self.hide_to_tray()
             return
+        self._invalidate_town_goal("앱 종료", bump_scene=True, reset_watcher=False)
         self.learning_page.shutdown()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()

@@ -64,6 +64,57 @@ COMPANION_TASKS = (
     ),
 )
 
+OPTIONAL_COMPANION_TASKS = (
+    dict(
+        key="town",
+        label="마을",
+        script="vision_town_exam.py",
+        subdir="town",
+        reports=("evaluation.json",),
+        artifact="inference.json",
+        timeout=180.0,
+        optional=True,
+    ),
+    dict(
+        key="activity",
+        label="활동",
+        script="vision_activity_exam.py",
+        subdir="activity",
+        reports=("evaluation.json",),
+        artifact="model.pt",
+        timeout=240.0,
+        optional=True,
+    ),
+)
+
+ALL_COMPANION_TASKS = COMPANION_TASKS + OPTIONAL_COMPANION_TASKS
+
+_ACTIVITY_SOURCE_GROUPS = (
+    "sessions",
+    "ui_recordings",
+    "activity_recordings",
+    "town_recordings",
+)
+_JPEG_SOF_MARKERS = frozenset((
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+))
+_JPEG_STANDALONE_MARKERS = frozenset((0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8))
+_MAX_JPEG_CHECK_BYTES = 64 * 1024 * 1024
+_MAX_MANIFEST_SCAN_LINES = 512
+_MAX_MANIFEST_SCAN_BYTES = 16 * 1024 * 1024
+_ACTIVITY_MAX_WORKER_TIMEOUT = 3600.0
+_ACTIVITY_EST_BYTES_PER_FRAME = 150.0
+_ACTIVITY_SECONDS_PER_FRAME = 0.015
+_ACTIVITY_MIN_FRAMES_FOR_SCALING = 1000.0
+_ACTIVITY_STAGE_LABELS = {
+    "import_media": "활동 보조 시험 준비 중 (영상 모듈 불러오기)",
+    "import_torch": "활동 보조 시험 준비 중 (학습 엔진 불러오기)",
+    "module_start": "활동 보조 시험 실행 중 (자료 분석 및 학습 대기)",
+}
+
 _INSUFFICIENT_MARKERS = (
     "need at least",
     "insufficient",
@@ -1122,7 +1173,7 @@ class _Worker:
             data.extend(chunk)
         return bytes(data)
 
-    def receive(self, timeout: float):
+    def receive(self, timeout: float, *, on_stage: Callable[[str], None] | None = None):
         deadline = monotonic() + timeout
         stage_frames = 0
         while True:
@@ -1155,6 +1206,8 @@ class _Worker:
                 if stage_frames > _MAX_STAGE_FRAMES:
                     raise ValueError("Too many companion stage frames")
                 self._record_stage(payload["stage"])
+                if on_stage is not None:
+                    on_stage(self.stage)
                 continue
             return payload
 
@@ -1193,6 +1246,7 @@ def _run_worker(
     *,
     device: str = "cpu",
     timeout: float = _DEFAULT_WORKER_TIMEOUT,
+    on_stage: Callable[[str], None] | None = None,
 ) -> dict:
     if cancel.is_set():
         raise InterruptedError()
@@ -1214,7 +1268,10 @@ def _run_worker(
                 conservative_cpu=conservative_cpu,
             )
             try:
-                result = worker.receive(timeout)
+                if on_stage is not None:
+                    result = worker.receive(timeout, on_stage=on_stage)
+                else:
+                    result = worker.receive(timeout)
             finally:
                 worker.close()
             if not isinstance(result, dict):
@@ -1361,6 +1418,9 @@ def _run_worker(
                     initial=initial_failure,
                 )
             ) from err
+
+
+_DEFAULT_RUN_WORKER = _run_worker
 
 
 def _child_main() -> None:
@@ -1689,6 +1749,159 @@ def _list_safe_manifests(parent: Path) -> list[tuple[str, Path, os.stat_result]]
     return found
 
 
+def _task_artifact_name(task: dict) -> str:
+    return str(task.get("artifact") or "model.pt")
+
+
+def _is_valid_jpeg_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 1024
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size < 32
+            or info.st_size > _MAX_JPEG_CHECK_BYTES
+        ):
+            return False
+        if path.resolve(strict=True) != path.resolve(strict=False):
+            return False
+        data = path.read_bytes()
+    except OSError:
+        return False
+    size = len(data)
+    if size < 32 or data[0] != 0xFF or data[1] != 0xD8:
+        return False
+    pos = 2
+    saw_sof = False
+    while pos < size:
+        if data[pos] != 0xFF:
+            return False
+        while pos < size and data[pos] == 0xFF:
+            pos += 1
+        if pos >= size:
+            return False
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:
+            return False
+        if marker in _JPEG_STANDALONE_MARKERS:
+            continue
+        if pos + 2 > size:
+            return False
+        seg_len = (data[pos] << 8) | data[pos + 1]
+        if seg_len < 2 or pos + seg_len > size:
+            return False
+        if marker in _JPEG_SOF_MARKERS:
+            if seg_len < 7:
+                return False
+            height, width = struct.unpack_from(">HH", data, pos + 3)
+            if height <= 0 or width <= 0:
+                return False
+            saw_sof = True
+        if marker == 0xDA:
+            if not saw_sof:
+                return False
+            return data.find(b"\xff\xd9", pos + seg_len) != -1
+        pos += seg_len
+    return False
+
+
+def _safe_relative_frame_path(folder: Path, raw_frame: object) -> Path | None:
+    if not isinstance(raw_frame, str) or not raw_frame.strip():
+        return None
+    normalized = raw_frame.replace("\\", "/")
+    if normalized.startswith("/"):
+        return None
+    parts = [p for p in normalized.split("/") if p != ""]
+    if not parts or len(parts) > 3:
+        return None
+    if not parts[-1].lower().endswith((".jpg", ".jpeg")):
+        return None
+    try:
+        folder_resolved = folder.resolve(strict=True)
+        cur = folder
+        for part in parts:
+            cur = _safe_child(cur, part)
+        if not cur.is_file():
+            return None
+        resolved = cur.resolve(strict=True)
+        if resolved != cur.resolve(strict=False) or not resolved.is_relative_to(folder_resolved):
+            return None
+        return cur
+    except (OSError, ValueError):
+        return None
+
+
+def _manifest_has_valid_jpeg(folder: Path, manifest_path: Path) -> bool:
+    try:
+        info = manifest_path.lstat()
+        if info.st_size <= 0 or info.st_size > _MAX_MANIFEST_SCAN_BYTES:
+            return False
+        with manifest_path.open("rb") as stream:
+            scanned = 0
+            while scanned < _MAX_MANIFEST_SCAN_LINES:
+                raw_line = stream.readline(65536)
+                if not raw_line:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                scanned += 1
+                try:
+                    row = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                img_path = _safe_relative_frame_path(folder, row.get("frame"))
+                if img_path is not None and _is_valid_jpeg_file(img_path):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _group_has_valid_jpeg_recording(parent: Path) -> bool:
+    for _, manifest_path, _ in _list_safe_manifests(parent):
+        if _manifest_has_valid_jpeg(manifest_path.parent, manifest_path):
+            return True
+    return False
+
+
+def _estimate_activity_workload(root: Path) -> tuple[int, int]:
+    total_bytes = 0
+    manifest_count = 0
+    for group in _ACTIVITY_SOURCE_GROUPS:
+        try:
+            group_dir = _safe_child(root, group)
+        except ValueError:
+            continue
+        for _, _, info in _list_safe_manifests(group_dir):
+            manifest_count += 1
+            total_bytes += min(int(info.st_size), _MAX_MANIFEST_SCAN_BYTES)
+    return manifest_count, total_bytes
+
+
+def _task_worker_timeout(root: Path, task: dict) -> float:
+    base = float(task.get("timeout", _DEFAULT_WORKER_TIMEOUT))
+    if task.get("key") != "activity":
+        return base
+    _, total_bytes = _estimate_activity_workload(root)
+    est_frames = total_bytes / _ACTIVITY_EST_BYTES_PER_FRAME
+    if est_frames <= _ACTIVITY_MIN_FRAMES_FOR_SCALING:
+        return base
+    scaled = base + (est_frames - _ACTIVITY_MIN_FRAMES_FOR_SCALING) * _ACTIVITY_SECONDS_PER_FRAME
+    return min(_ACTIVITY_MAX_WORKER_TIMEOUT, max(base, round(scaled, 1)))
+
+
+def _task_running_status(key: str, label: str) -> str:
+    if key == "activity":
+        return _ACTIVITY_STAGE_LABELS["module_start"]
+    return f"보조 시험 실행 중 ({label})"
+
+
 def _has_task_data(root: Path, input_root: Path, task_key: str) -> bool:
     if task_key == "ui":
         return bool(_list_safe_manifests(input_root))
@@ -1698,6 +1911,21 @@ def _has_task_data(root: Path, input_root: Path, task_key: str) -> bool:
         except ValueError:
             return False
         return bool(_list_safe_manifests(sess_dir))
+    if task_key == "town":
+        try:
+            town_dir = _safe_child(root, "town_recordings")
+        except ValueError:
+            return False
+        return _group_has_valid_jpeg_recording(town_dir)
+    if task_key == "activity":
+        for group in _ACTIVITY_SOURCE_GROUPS:
+            try:
+                group_dir = _safe_child(root, group)
+            except ValueError:
+                continue
+            if _group_has_valid_jpeg_recording(group_dir):
+                return True
+        return False
     return True
 
 
@@ -1711,6 +1939,22 @@ def _quest_guide_files(script_path: Path) -> list[tuple[str, Path]]:
         if path.is_file():
             existing.append((label, path))
     return existing
+
+
+def _safe_dir_mtime_ns(path: Path) -> int | None:
+    try:
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 1024
+            or not stat.S_ISDIR(info.st_mode)
+        ):
+            return None
+        if path.resolve(strict=True) != path.resolve(strict=False):
+            return None
+        return info.st_mtime_ns
+    except OSError:
+        return None
 
 
 def _recording_fingerprint(root: Path, task_key: str, script_path: Path) -> str:
@@ -1740,6 +1984,50 @@ def _recording_fingerprint(root: Path, task_key: str, script_path: Path) -> str:
     elif task_key == "quest":
         for label, path in _quest_guide_files(script_path):
             items.append(["__guide__", label, _file_sha256(path) or ""])
+    elif task_key == "town":
+        try:
+            town_dir = _safe_child(root, "town_recordings")
+        except ValueError:
+            town_dir = None
+        if town_dir is not None:
+            for name, mf_path, info in _list_safe_manifests(town_dir):
+                items.append([
+                    f"town_recordings/{name}/manifest.jsonl",
+                    info.st_size,
+                    info.st_mtime_ns,
+                    _safe_dir_mtime_ns(mf_path.parent / "frames"),
+                ])
+        for rel in (("vision_exam", "index.json"), ("vision_exam_v2", "selection.json")):
+            try:
+                sub = _safe_child(root, rel[0])
+                if sub.is_dir():
+                    entry = _stat_entry(root, _safe_child(sub, rel[1]))
+                    if entry is not None:
+                        items.append(entry)
+            except ValueError:
+                continue
+    elif task_key == "activity":
+        for group in _ACTIVITY_SOURCE_GROUPS:
+            try:
+                group_dir = _safe_child(root, group)
+            except ValueError:
+                continue
+            for name, mf_path, info in _list_safe_manifests(group_dir):
+                items.append([
+                    f"{group}/{name}/manifest.jsonl",
+                    info.st_size,
+                    info.st_mtime_ns,
+                    _safe_dir_mtime_ns(mf_path.parent / "frames"),
+                ])
+        for rel in (("vision_exam", "index.json"), ("vision_exam_v2", "selection.json")):
+            try:
+                sub = _safe_child(root, rel[0])
+                if sub.is_dir():
+                    entry = _stat_entry(root, _safe_child(sub, rel[1]))
+                    if entry is not None:
+                        items.append(entry)
+            except ValueError:
+                continue
 
     payload = json.dumps(items, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -1841,14 +2129,14 @@ def _can_adopt_existing_report(
     report_path, report = _read_task_report_with_path(task_out, task["reports"])
     if report_path is None or report is None:
         return None
-    if report.get("status") == "insufficient":
+    if report.get("status") in ("insufficient", "insufficient_data", "waiting"):
         return None
     key = task["key"]
     formatted = _FORMATTERS[key](report, None)
-    if not formatted or "표본 부족" in formatted:
+    if not formatted or "표본 부족" in formatted or "대기" in formatted:
         return None
     try:
-        model_path = _safe_child(task_out, "model.pt")
+        model_path = _safe_child(task_out, _task_artifact_name(task))
         model_sha = _file_sha256(model_path)
         if not model_sha:
             return None
@@ -1861,7 +2149,7 @@ def _can_adopt_existing_report(
         return None
 
     reported_sha = report.get("model_sha256")
-    if key in ("ui", "navigation"):
+    if key in ("ui", "navigation", "town", "activity"):
         if not _is_valid_sha256(reported_sha) or reported_sha.lower() != model_sha.lower():
             return None
     elif reported_sha is not None:
@@ -1988,6 +2276,102 @@ def _can_adopt_existing_report(
                 return None
         return model_sha
 
+    if key == "town":
+        if report.get("status") != "ready" or report.get("allow_actions") is not True:
+            return None
+        try:
+            town_exam_dir = _safe_child(task_out, "town_exam")
+            town_idx = _read_json_safe(_safe_child(town_exam_dir, "index.json"), max_bytes=8 * 1024 * 1024)
+        except ValueError:
+            return None
+        if not isinstance(town_idx, dict) or town_idx.get("exam_id") != exam_id:
+            return None
+        splits = report.get("splits")
+        if not isinstance(splits, dict):
+            return None
+        train_sess = _string_list(splits.get("train_sessions"))
+        exam_sess = _string_list(splits.get("exam_sessions"))
+        if not train_sess or not exam_sess:
+            return None
+        try:
+            town_root = _safe_child(root, "town_recordings")
+        except ValueError:
+            return None
+        manifests = _list_safe_manifests(town_root)
+        if not manifests:
+            return None
+        current_names = {name.casefold() for name, _, _ in manifests}
+        if not {n.casefold() for n in train_sess}.issubset(current_names):
+            return None
+        for _, mf_path, info in manifests:
+            if info.st_mtime_ns > artifact_mtime_ns:
+                return None
+            if not _path_mtime_le(mf_path.parent / "frames", artifact_mtime_ns):
+                return None
+        for rel in (("vision_exam", "index.json"), ("vision_exam_v2", "selection.json")):
+            try:
+                sub = _safe_child(root, rel[0])
+                if sub.is_dir():
+                    target = _safe_child(sub, rel[1])
+                    if target.exists() and not _path_mtime_le(target, artifact_mtime_ns):
+                        return None
+            except ValueError:
+                return None
+        return model_sha
+
+    if key == "activity":
+        if report.get("status") not in ("evaluated", "skipped_unchanged", "kept_previous_model"):
+            return None
+        if report.get("ready") is not True:
+            return None
+        try:
+            act_exam_dir = _safe_child(task_out, "activity_exam")
+            act_idx = _read_json_safe(_safe_child(act_exam_dir, "index.json"), max_bytes=8 * 1024 * 1024)
+        except ValueError:
+            return None
+        if not isinstance(act_idx, dict) or act_idx.get("exam_id") != exam_id:
+            return None
+        splits = report.get("splits")
+        if not isinstance(splits, dict):
+            return None
+        train_sess = _string_list(splits.get("train_sessions"))
+        exam_sess = _string_list(splits.get("exam_sessions"))
+        tuning_raw = splits.get("tuning_sessions", [])
+        tuning_sess = _string_list(tuning_raw) if tuning_raw is not None else []
+        if not train_sess or not exam_sess or tuning_sess is None:
+            return None
+        current_keys: set[str] = set()
+        found_any = False
+        for group in _ACTIVITY_SOURCE_GROUPS:
+            try:
+                group_dir = _safe_child(root, group)
+            except ValueError:
+                continue
+            manifests = _list_safe_manifests(group_dir)
+            if manifests:
+                found_any = True
+            for name, mf_path, info in manifests:
+                current_keys.add(f"{group}/{name}".casefold())
+                if info.st_mtime_ns > artifact_mtime_ns:
+                    return None
+                if not _path_mtime_le(mf_path.parent / "frames", artifact_mtime_ns):
+                    return None
+        if not found_any:
+            return None
+        required_keys = {n.casefold() for n in train_sess} | {n.casefold() for n in tuning_sess}
+        if not required_keys.issubset(current_keys):
+            return None
+        for rel in (("vision_exam", "index.json"), ("vision_exam_v2", "selection.json")):
+            try:
+                sub = _safe_child(root, rel[0])
+                if sub.is_dir():
+                    target = _safe_child(sub, rel[1])
+                    if target.exists() and not _path_mtime_le(target, artifact_mtime_ns):
+                        return None
+            except ValueError:
+                return None
+        return model_sha
+
     return None
 
 
@@ -1996,6 +2380,8 @@ def _state_reusable(
     fingerprint: str,
     task_out: Path,
     existing_report: dict | None,
+    *,
+    artifact_name: str = "model.pt",
 ) -> bool:
     if (
         prev_state is None
@@ -2013,7 +2399,7 @@ def _state_reusable(
         if not _is_valid_sha256(recorded_sha):
             return False
         try:
-            actual_sha = _file_sha256(_safe_child(task_out, "model.pt"))
+            actual_sha = _file_sha256(_safe_child(task_out, artifact_name))
         except ValueError:
             return False
         if actual_sha is None or actual_sha.lower() != recorded_sha.lower():
@@ -2051,14 +2437,17 @@ def run_companions(
         results: dict[str, dict] = {}
         scripts_dir = _script_dir()
 
-        for task in COMPANION_TASKS:
+        for task in ALL_COMPANION_TASKS:
             if cancel.is_set():
                 break
             key = task["key"]
             label = task["label"]
+            artifact_name = _task_artifact_name(task)
             try:
                 script_path = _safe_child(scripts_dir, task["script"])
                 if not script_path.is_file():
+                    if task.get("optional"):
+                        continue
                     msg = f"보조 시험 건너뜀 ({label}: 스크립트 없음)"
                     _logger.warning("%s", msg)
                     if log is not None:
@@ -2075,7 +2464,13 @@ def run_companions(
                     break
                 prev_state = _read_task_state(task_out)
                 existing_report = _read_task_report(task_out, task["reports"])
-                if _state_reusable(prev_state, fingerprint, task_out, existing_report):
+                if _state_reusable(
+                    prev_state,
+                    fingerprint,
+                    task_out,
+                    existing_report,
+                    artifact_name=artifact_name,
+                ):
                     results[key] = {"status": "reused", "out": str(task_out)}
                     _emit(f"{label} 보조 시험 건너뜀")
                     continue
@@ -2120,17 +2515,37 @@ def run_companions(
                     _emit(f"{label} 보조 시험 건너뜀")
                     continue
 
-                _emit(f"보조 시험 실행 중 ({label})")
+                running_msg = _task_running_status(key, label)
+                _emit(running_msg)
                 task_device = _task_device(key, device)
-                timeout = float(task.get("timeout", _DEFAULT_WORKER_TIMEOUT))
-                outcome = _run_worker(
-                    script_path,
-                    input_root,
-                    task_out,
-                    cancel,
-                    device=task_device,
-                    timeout=timeout,
-                )
+                timeout = _task_worker_timeout(root, task)
+                if key == "activity" and _run_worker is _DEFAULT_RUN_WORKER:
+                    last_stage_msg = [running_msg]
+
+                    def _on_activity_stage(stage_name: str) -> None:
+                        mapped = _ACTIVITY_STAGE_LABELS.get(stage_name)
+                        if mapped and mapped != last_stage_msg[0]:
+                            last_stage_msg[0] = mapped
+                            _emit(mapped)
+
+                    outcome = _run_worker(
+                        script_path,
+                        input_root,
+                        task_out,
+                        cancel,
+                        device=task_device,
+                        timeout=timeout,
+                        on_stage=_on_activity_stage,
+                    )
+                else:
+                    outcome = _run_worker(
+                        script_path,
+                        input_root,
+                        task_out,
+                        cancel,
+                        device=task_device,
+                        timeout=timeout,
+                    )
                 if cancel.is_set():
                     results[key] = {"status": "cancelled"}
                     break
@@ -2139,8 +2554,8 @@ def run_companions(
                     report = _read_task_report(task_out, task["reports"])
                     if report is None:
                         raise RuntimeError("report missing")
-                    model_sha = _file_sha256(_safe_child(task_out, "model.pt"))
-                    is_insufficient = report.get("status") == "insufficient"
+                    model_sha = _file_sha256(_safe_child(task_out, artifact_name))
+                    is_insufficient = report.get("status") in ("insufficient", "insufficient_data")
                     state_payload = {
                         "schema": _STATE_SCHEMA,
                         "fingerprint": fingerprint,
@@ -2290,10 +2705,91 @@ def _format_quest(report: dict | None, state: dict | None) -> str | None:
     return f"퀘스트 시험: 합성 {', '.join(parts)} (실제 라벨 없음)"
 
 
+def _format_town(report: dict | None, state: dict | None) -> str | None:
+    if report is None:
+        if state is not None and state.get("insufficient") is True:
+            return "마을 시험: 대기 (독립 증명된 전환 없음)"
+        return None
+    status = report.get("status")
+    allow_actions = report.get("allow_actions") is True
+    train_tr = report.get("train_transitions")
+    exam_tr = report.get("exam_transitions")
+    has_proven = (
+        isinstance(train_tr, int)
+        and not isinstance(train_tr, bool)
+        and train_tr > 0
+        and isinstance(exam_tr, int)
+        and not isinstance(exam_tr, bool)
+        and exam_tr > 0
+    )
+    if status in ("waiting", "insufficient", "insufficient_data") or not allow_actions or not has_proven:
+        if report.get("reason") == "no_approved_route_or_kind":
+            return "마을 시험: 대기 (승인된 경로 없음)"
+        return "마을 시험: 대기 (독립 증명된 전환 없음)"
+    if status != "ready":
+        return None
+    metrics = report.get("metrics_by_kind")
+    if not isinstance(metrics, dict):
+        return "마을 시험: 대기 (승인된 경로 없음)"
+    parts = []
+    move_m = metrics.get("town_move")
+    if isinstance(move_m, dict) and move_m.get("approved") is True and _is_finite_number(move_m.get("action_accuracy")):
+        parts.append(f"이동 {move_m['action_accuracy'] * 100:.1f}%")
+    open_m = metrics.get("waypoint_open")
+    if isinstance(open_m, dict) and open_m.get("approved") is True:
+        val = open_m.get("click_coord_accuracy")
+        if not _is_finite_number(val):
+            val = open_m.get("action_accuracy")
+        if _is_finite_number(val):
+            parts.append(f"열기 {val * 100:.1f}%")
+    select_m = metrics.get("waypoint_select")
+    if isinstance(select_m, dict) and select_m.get("approved") is True:
+        val = select_m.get("click_coord_accuracy")
+        if not _is_finite_number(val):
+            val = select_m.get("action_accuracy")
+        if _is_finite_number(val):
+            parts.append(f"선택 {val * 100:.1f}%")
+    if not parts:
+        return "마을 시험: 대기 (승인된 경로 없음)"
+    return f"마을 시험: {', '.join(parts)} (오프라인)"
+
+
+def _format_activity(report: dict | None, state: dict | None) -> str | None:
+    if report is None:
+        if state is not None and state.get("insufficient") is True:
+            return "활동 시험: 표본 부족"
+        return None
+    status = report.get("status")
+    if status in ("insufficient", "insufficient_data") or report.get("ready") is False:
+        return "활동 시험: 표본 부족"
+    if status not in ("evaluated", "skipped_unchanged", "kept_previous_model"):
+        return None
+    heldout = report.get("heldout")
+    if not isinstance(heldout, dict):
+        return "활동 시험: 표본 부족"
+    parts = []
+    ctx = heldout.get("context_accuracy")
+    if _is_finite_number(ctx):
+        parts.append(f"상황 {ctx * 100:.1f}%")
+    act = heldout.get("action_micro_f1")
+    if _is_finite_number(act):
+        parts.append(f"행동 F1 {act * 100:.1f}%")
+    if not parts:
+        comp = heldout.get("composite_score")
+        if _is_finite_number(comp):
+            parts.append(f"종합 {comp * 100:.1f}%")
+    if not parts:
+        return "활동 시험: 표본 부족"
+    suffix = "(오프라인 모방, 기존 모델 유지)" if status == "kept_previous_model" else "(오프라인 모방)"
+    return f"활동 시험: {', '.join(parts)} {suffix}"
+
+
 _FORMATTERS = {
     "ui": _format_ui,
     "navigation": _format_navigation,
     "quest": _format_quest,
+    "town": _format_town,
+    "activity": _format_activity,
 }
 
 
@@ -2305,7 +2801,7 @@ def format_companion_lines(root: Path, out_root: Path | None = None) -> list[str
     if not base_out.is_dir():
         return []
     lines = []
-    for task in COMPANION_TASKS:
+    for task in ALL_COMPANION_TASKS:
         try:
             task_out = _safe_child(base_out, task["subdir"])
         except ValueError:

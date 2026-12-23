@@ -1,6 +1,7 @@
 """Translate a single policy prediction into bounded, synchronous worker calls."""
 
 from collections import deque
+from dataclasses import dataclass
 import math
 from time import monotonic
 
@@ -16,6 +17,152 @@ _ALLOWED_MIXED_KEYS = frozenset(_MOUSE_BUTTONS | {"dodge"} | _MOVE_KEYS | _SKILL
 _SAFE_WALK_CURSOR = (.50, .35)
 _MAX_COMMANDS_PER_SECOND = 20
 _RATE_WINDOW_SECONDS = 1.0
+_TOWN_PERMIT_KEY = "_vision_town_click_permit"
+_TOWN_PERMIT_TOKEN = object()
+_TOWN_WAYPOINT_CLOSE_POINT = (612, 32)
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+@dataclass(frozen=True)
+class _TownClickPermit:
+    frame_id: int
+    client: tuple[int, int, int, int]
+    cursor: tuple[float, float]
+    point: tuple[int, int]
+    decision_id: str
+    kind: str
+    game_hwnd: int | None
+    _token: object
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_CHARS for ch in value)
+
+
+def clear_town_permit(shot):
+    if isinstance(shot, dict):
+        shot.pop(_TOWN_PERMIT_KEY, None)
+
+
+def attach_town_permit(shot, decision):
+    clear_town_permit(shot)
+    if not isinstance(shot, dict):
+        return None
+    if (
+        shot.get("ok") is not True
+        or shot.get("cropFallback") is not False
+        or shot.get("emergencyStopped")
+        or shot.get("nativeFatal")
+    ):
+        return None
+    frame_id = shot.get("frameId")
+    if type(frame_id) is not int:
+        return None
+    rect = shot.get("client")
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+        return None
+    if any(type(n) is not int or abs(n) > 65535 for n in rect):
+        return None
+    x, y, w, h = rect
+    if w < 320 or h < 200:
+        return None
+    if getattr(decision, "allow", None) is not True:
+        return None
+    kind = getattr(decision, "kind", None)
+    if kind not in ("waypoint_open", "waypoint_select"):
+        return None
+    if getattr(decision, "actions", None) != ("mouse_left",):
+        return None
+    decision_id = getattr(decision, "decision_id", None)
+    if not isinstance(decision_id, str) or not decision_id:
+        return None
+    if not _is_hex64(getattr(decision, "model_sha256", None)):
+        return None
+    if not _is_hex64(getattr(decision, "exam_id", None)):
+        return None
+    if getattr(decision, "frame_id", None) != frame_id:
+        return None
+    cursor = getattr(decision, "cursor", None)
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return None
+    u, v = cursor
+    if any(type(n) not in (int, float) for n in cursor):
+        return None
+    uf, vf = float(u), float(v)
+    if not (math.isfinite(uf) and math.isfinite(vf) and 0.0 <= uf <= 1.0 and 0.0 <= vf <= 1.0):
+        return None
+    expected_px = (
+        max(0, min(959, int(round(uf * 960)))),
+        max(0, min(575, int(round(vf * 576)))),
+    )
+    target_px = getattr(decision, "target_px", None)
+    verified_px = getattr(decision, "verified_px", None)
+    if (
+        not isinstance(target_px, (tuple, list))
+        or len(target_px) != 2
+        or tuple(target_px) != expected_px
+        or not isinstance(verified_px, (tuple, list))
+        or len(verified_px) != 2
+        or any(type(n) is not int for n in verified_px)
+    ):
+        return None
+    px, py = expected_px
+    if kind == "waypoint_open":
+        if not (65 < px < 895 and 95 < py < 444):
+            return None
+    else:
+        if not (45 < px < 908 and 76 < py < 469):
+            return None
+        if math.hypot(px - _TOWN_WAYPOINT_CLOSE_POINT[0], py - _TOWN_WAYPOINT_CLOSE_POINT[1]) <= 28.0:
+            return None
+    dx, dy = round(uf * w), round(vf * h)
+    point = (x + dx, y + dy)
+    shot[_TOWN_PERMIT_KEY] = _TownClickPermit(
+        frame_id=frame_id,
+        client=(x, y, w, h),
+        cursor=(uf, vf),
+        point=point,
+        decision_id=decision_id,
+        kind=kind,
+        game_hwnd=shot.get("gameHwnd"),
+        _token=_TOWN_PERMIT_TOKEN,
+    )
+    return {"x": point[0], "y": point[1]}
+
+
+def _validate_town_permit(shot, prediction, frame):
+    if not isinstance(shot, dict):
+        return None
+    permit = shot.get(_TOWN_PERMIT_KEY)
+    if not isinstance(permit, _TownClickPermit) or permit._token is not _TOWN_PERMIT_TOKEN:
+        return None
+    if (
+        not hasattr(frame, "shape")
+        or not hasattr(frame, "dtype")
+        or frame.shape != (576, 960, 3)
+        or frame.dtype != "uint8"
+    ):
+        return None
+    if not isinstance(prediction, dict) or prediction.get("keys") != ["mouse_left"]:
+        return None
+    confidence = prediction.get("confidence")
+    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
+        return None
+    cursor = prediction.get("cursor")
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return None
+    if any(type(n) not in (int, float) for n in cursor):
+        return None
+    if (float(cursor[0]), float(cursor[1])) != permit.cursor:
+        return None
+    if shot.get("frameId") != permit.frame_id:
+        return None
+    rect = shot.get("client")
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4 or tuple(rect) != permit.client:
+        return None
+    if shot.get("gameHwnd") != permit.game_hwnd:
+        return None
+    return {"x": permit.point[0], "y": permit.point[1]}
 
 
 def _safe_walk_point(x, y, w, h):
@@ -66,6 +213,10 @@ def _resolve_point(prediction, shot, frame):
     x, y, w, h = rect
     if w < 320 or h < 200:
         return None, "invalid_client", False
+    if prediction.get("keys") == ["mouse_left"]:
+        town_point = _validate_town_permit(shot, prediction, frame)
+        if town_point is not None:
+            return town_point, "", False
     walk_only = isinstance(prediction.get("keys"), list) and is_walk_only(prediction["keys"])
     if .10 <= u < .62 and .12 <= v <= .80:
         dx, dy = round(u*w), round(v*h)

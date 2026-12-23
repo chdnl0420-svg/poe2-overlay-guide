@@ -473,6 +473,14 @@ class _ZoneTracker:
     def zone_kind(self):
         return self._last_kind
 
+    @property
+    def log_zone_kind(self):
+        return self._log_zone_kind
+
+    @property
+    def resolved_log_path(self):
+        return self._resolved_log_path
+
     def bind_target(self, pid, process_create_time=None):
         if pid == self._target_pid and process_create_time == self._process_create_time:
             return
@@ -691,6 +699,241 @@ class _ZoneTracker:
 
 def _build_zone_tracker(*, root=None, controller=None, log_path=None):
     return _ZoneTracker(root=root, controller=controller, log_path=log_path)
+
+
+_TOWN_PASSTHROUGH_IDLE_REASONS = frozenset({
+    "zone_log_missing",
+    "zone_log_stale",
+    "zone_log_unreadable",
+    "zone_log_future",
+    "not_in_town",
+    "invalid_frame",
+    "invalid_frame_meta",
+    "frame_stale",
+    "frame_future",
+})
+_TOWN_UI_BLOCK_REASONS = frozenset({
+    "prohibited_ui_open",
+    "prohibited_ui_overlap",
+    "checkpoint_forbidden",
+    "ui_check_failed",
+    "waypoint_map_not_open",
+})
+_TOWN_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in _TOWN_HEX_CHARS for ch in value)
+
+
+def _build_town_gate(*, root=None, controller=None, log_path=None):
+    try:
+        from . import vision_town_control as _vtc
+        gate_cls = getattr(_vtc, "TownDecisionGate", None)
+        if not callable(gate_cls):
+            return None
+        return gate_cls(root=root, log_path=log_path)
+    except Exception:
+        return None
+
+
+def _capture_wall_times(capture_start_mono):
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    age = now_mono - float(capture_start_mono)
+    return now_wall - age, now_wall
+
+
+def _town_state_name(value):
+    if value is None:
+        return ""
+    raw = getattr(value, "value", value)
+    return str(raw).strip().lower()
+
+
+def _town_decision_valid_for_dispatch(decision, *, gate, expected_frame_id):
+    if decision is None or getattr(decision, "allow", None) is not True:
+        return False
+    if getattr(gate, "last_decision", None) is not decision:
+        return False
+    kind = getattr(decision, "kind", None)
+    if kind not in ("town_move", "waypoint_open", "waypoint_select"):
+        return False
+    decision_id = getattr(decision, "decision_id", None)
+    if not isinstance(decision_id, str) or not decision_id:
+        return False
+    if not _is_hex64(getattr(decision, "model_sha256", None)):
+        return False
+    if not _is_hex64(getattr(decision, "exam_id", None)):
+        return False
+    if getattr(decision, "frame_id", None) != expected_frame_id:
+        return False
+    conf = getattr(decision, "confidence", None)
+    if type(conf) not in (int, float) or not math.isfinite(conf) or not (0.70 <= float(conf) <= 1.0):
+        return False
+    actions = getattr(decision, "actions", None)
+    if kind == "town_move":
+        if not isinstance(actions, tuple) or not actions:
+            return False
+        aset = set(actions)
+        if len(aset) != len(actions) or not (aset <= _MOVE_KEYS):
+            return False
+        if {"move_up", "move_down"} <= aset or {"move_left", "move_right"} <= aset:
+            return False
+        return getattr(decision, "cursor", None) is None
+    if actions != ("mouse_left",):
+        return False
+    cursor = getattr(decision, "cursor", None)
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return False
+    if any(type(n) not in (int, float) or not math.isfinite(float(n)) or not (0.0 <= float(n) <= 1.0) for n in cursor):
+        return False
+    target_px = getattr(decision, "target_px", None)
+    verified_px = getattr(decision, "verified_px", None)
+    if (
+        not isinstance(target_px, (tuple, list))
+        or len(target_px) != 2
+        or any(type(n) is not int for n in target_px)
+        or not isinstance(verified_px, (tuple, list))
+        or len(verified_px) != 2
+        or any(type(n) is not int for n in verified_px)
+    ):
+        return False
+    return True
+
+
+def _town_revalidation_matches(decision, reval, *, gate, expected_frame_id):
+    if reval is None or getattr(reval, "allow", None) is not True:
+        return False
+    if getattr(gate, "last_decision", None) is not reval:
+        return False
+    if getattr(reval, "decision_id", None) != getattr(decision, "decision_id", None):
+        return False
+    if getattr(reval, "kind", None) != getattr(decision, "kind", None):
+        return False
+    if getattr(reval, "actions", None) != getattr(decision, "actions", None):
+        return False
+    if getattr(reval, "current_zone", None) != getattr(decision, "current_zone", None):
+        return False
+    if getattr(reval, "target_zone", None) != getattr(decision, "target_zone", None):
+        return False
+    if (
+        getattr(reval, "model_sha256", None) != getattr(decision, "model_sha256", None)
+        or not _is_hex64(getattr(reval, "model_sha256", None))
+    ):
+        return False
+    if (
+        getattr(reval, "exam_id", None) != getattr(decision, "exam_id", None)
+        or not _is_hex64(getattr(reval, "exam_id", None))
+    ):
+        return False
+    if getattr(reval, "frame_id", None) != expected_frame_id:
+        return False
+    if getattr(decision, "kind", None) in ("waypoint_open", "waypoint_select"):
+        if getattr(reval, "cursor", None) != getattr(decision, "cursor", None):
+            return False
+        if getattr(reval, "target_px", None) != getattr(decision, "target_px", None):
+            return False
+        vpx = getattr(reval, "verified_px", None)
+        if not isinstance(vpx, (tuple, list)) or len(vpx) != 2 or any(type(n) is not int for n in vpx):
+            return False
+    return True
+
+
+def _town_exact_waypoint_panel_verified(decision):
+    if decision is None:
+        return False
+    if _town_state_name(getattr(decision, "state", "")) != "waypoint_select":
+        return False
+    if str(getattr(decision, "reason", "") or "") in _TOWN_UI_BLOCK_REASONS:
+        return False
+    return _is_hex64(getattr(decision, "model_sha256", None)) and _is_hex64(getattr(decision, "exam_id", None))
+
+
+def _town_status_ko(mode_label, decision, zone_kind, *, dispatched_labels=None):
+    kind = str(getattr(decision, "kind", "") or "")
+    state = _town_state_name(getattr(decision, "state", ""))
+    reason = str(getattr(decision, "reason", "") or "")
+    target_zone = str(getattr(decision, "target_zone", "") or "").strip()
+    current_zone = str(getattr(decision, "current_zone", "") or "").strip()
+    if dispatched_labels:
+        if kind == "town_move":
+            return f"{mode_label} · 마을 이동: {_summarize_action_ko(dispatched_labels)}"
+        if kind == "waypoint_open":
+            return f"{mode_label} · 마을 거점 열기"
+        if kind == "waypoint_select":
+            return f"{mode_label} · {target_zone} 거점 선택" if target_zone else f"{mode_label} · 목적지 거점 선택"
+    if state == "transition_confirmed" or reason == "area_transition_confirmed":
+        return f"{mode_label} · {target_zone} 진입 확인, 필드 전환" if target_zone else f"{mode_label} · 목적지 진입 확인"
+    if state == "hold_unexpected_zone" or reason == "unexpected_zone":
+        return f"{mode_label} · 예상 외 구역 진입({current_zone}), 이동 대기" if current_zone else f"{mode_label} · 예상 외 구역 감지, 이동 대기"
+    if state == "awaiting_transition" or reason == "awaiting_area_transition":
+        return f"{mode_label} · {target_zone} 구역 전환 로그 대기" if target_zone else f"{mode_label} · 구역 전환 로그 대기"
+    if state == "awaiting_waypoint_map" or reason == "awaiting_waypoint_map":
+        return f"{mode_label} · 마을 순간이동 창 대기"
+    if reason == "click_lockout":
+        return f"{mode_label} · 마을 이동 입력 간격 대기"
+    if reason == "awaiting_second_frame" or getattr(decision, "primed", False) is True:
+        return f"{mode_label} · 마을 동작 재확인 대기"
+    if reason in ("goal_missing", "already_at_target"):
+        return _hub_wait_text(mode_label, zone_kind if zone_kind in ("hideout", "town") else "town")
+    if reason in (
+        "goal_stale",
+        "goal_future",
+        "goal_ambiguous",
+        "goal_invalid",
+        "goal_zone_mismatch",
+        "goal_unknown_target",
+        "goal_read_failed",
+        "goal_module_unavailable",
+    ):
+        return f"{mode_label} · 마을 목표 미확정, 이동 대기"
+    if reason in (
+        "artifact_dir_missing",
+        "artifact_dir_invalid",
+        "eval_missing",
+        "eval_corrupt",
+        "eval_unverified",
+        "model_hash_missing",
+        "model_missing",
+        "model_path_outside_artifact",
+        "model_unreadable",
+        "model_hash_mismatch",
+        "infer_module_unavailable",
+        "infer_failed",
+        "infer_model_mismatch",
+    ):
+        return f"{mode_label} · 마을 모델 미준비, 이동 대기"
+    if reason in (
+        "prohibited_ui_open",
+        "prohibited_ui_overlap",
+        "checkpoint_forbidden",
+        "ui_check_failed",
+        "waypoint_map_not_open",
+        "waypoint_map_open",
+    ):
+        return f"{mode_label} · 보호 화면 감지, 이동 대기"
+    if reason in (
+        "waypoint_not_confirmed",
+        "waypoint_location_mismatch",
+        "waypoint_check_failed",
+        "waypoint_target_ocr_unverified",
+        "waypoint_target_ocr_failed",
+        "waypoint_target_ocr_ambiguous",
+        "cursor_out_of_bounds",
+    ):
+        return f"{mode_label} · 거점 확인 대기"
+    if state == "hold_timeout" or reason in (
+        "town_move_timeout",
+        "town_move_limit_exceeded",
+        "waypoint_open_timeout",
+        "waypoint_select_timeout",
+        "transition_timeout",
+    ):
+        return f"{mode_label} · 마을 이동 시간 초과, 대기"
+    if state == "stopped" or reason == "user_stopped":
+        return f"{mode_label} · 마을 이동 중지"
+    return f"{mode_label} · 마을 이동 판단 대기"
 
 
 def _is_short_no_frame(shot):
@@ -3056,6 +3299,7 @@ def _play(
     panel_veto = None
     feedback = None
     live_trainer = None
+    town_gate = None
     target = None
     startup_activate_done = False
     our_teardown_flags = False
@@ -3143,6 +3387,11 @@ def _play(
     def record_sticky(message, code, category, detail=""):
         if sticky_stop[0] is None:
             sticky_stop[0] = (message, code, category, detail)
+        if town_gate is not None:
+            try:
+                town_gate.stop(code or "sticky_stop")
+            except Exception:
+                pass
         record_lost(message, code, category, detail)
 
     def clear_transient_lost():
@@ -3425,6 +3674,11 @@ def _play(
                     tag = _cancel_reason_tag(cancel)
                     if tag == "escape":
                         record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
+                    elif town_gate is not None:
+                        try:
+                            town_gate.stop("cancel" if tag == "unknown" else tag)
+                        except Exception:
+                            pass
                     if session is not None and not session.cancelled.is_set():
                         session.stop(reason="cancel" if tag == "unknown" else tag)
                     return
@@ -3670,6 +3924,8 @@ def _play(
         _is_walk_only = getattr(_vision_actions, "is_walk_only", None)
         _drop_reason = getattr(_vision_actions, "drop_reason", None)
         _extract_safe_walk = getattr(_vision_actions, "extract_safe_walk_prediction", None)
+        _attach_town_permit = getattr(_vision_actions, "attach_town_permit", None)
+        _clear_town_permit = getattr(_vision_actions, "clear_town_permit", None)
         from .vision_feedback import Feedback, executed
         from .legacy_safety import load_veto
         from .vision_live_training import LiveTrainer
@@ -3679,6 +3935,7 @@ def _play(
         clicks = _ClickGate()
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
+        town_gate = _build_town_gate(root=root_path, controller=controller)
         opportunity_tracker = _build_opportunity_tracker(panel_veto)
         opp_last_obs_t = None
         opp_emitted = False
@@ -3820,6 +4077,11 @@ def _play(
                     esc_thread.join(timeout=0.5)
 
         def final_cleanup():
+            if town_gate is not None:
+                try:
+                    town_gate.stop("session_end")
+                except Exception:
+                    pass
             teardown_runtime(close_session=True, close_source=True, release=True)
 
         stack.callback(final_cleanup)
@@ -4181,7 +4443,26 @@ def _play(
                         reset_opportunity()
                         diag.mark_running()
                         liveness_was_recovering = False
-                    demo._check_screen(bot, frame)
+                    screen_check_exc = None
+                    try:
+                        demo._check_screen(bot, frame)
+                    except demo._End as exc:
+                        if (
+                            str(exc) == "unsafe_screen"
+                            and town_gate is not None
+                            and not getattr(town_gate, "is_stopped", False)
+                            and getattr(exc, "detail", "") not in ("채팅 입력창", "사망 화면")
+                        ):
+                            cur_town_state = _town_state_name(getattr(town_gate, "state", ""))
+                            if (
+                                cur_town_state != "idle"
+                                or zone_tracker.log_zone_kind in ("town", "hideout")
+                            ):
+                                screen_check_exc = exc
+                            else:
+                                raise
+                        else:
+                            raise
                     guard()
                     _require(
                         rect == demo._client(hwnd),
@@ -4196,7 +4477,7 @@ def _play(
                         diag.record_gate("left_progress_unlocked")
                     sample = dict(pid=os.getpid(), running=True, mode="vision", frameId=shot["frameId"])
                     verify_worker_and_read_seq(require_unchanged=True)
-                    if 0 <= time.monotonic() - after <= .16:
+                    if screen_check_exc is None and 0 <= time.monotonic() - after <= .16:
                         feedback.offer(frame, after)
                     _write_json_retry(
                         bot,
@@ -4209,8 +4490,11 @@ def _play(
                         stop_label=stop_label,
                         mode_label=mode_label,
                     )
-                    prediction = _predict(predictor, frame)
-                    diag.record_prediction(prediction)
+                    if screen_check_exc is None:
+                        prediction = _predict(predictor, frame)
+                        diag.record_prediction(prediction)
+                    else:
+                        prediction = None
                     guard()
                     if rect != demo._client(hwnd):
                         raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
@@ -4220,9 +4504,532 @@ def _play(
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
                     consecutive_recoveries = 0
-                    zone_kind, zone_changed = zone_tracker.poll()
+                    town_state_before = (
+                        _town_state_name(getattr(town_gate, "state", ""))
+                        if town_gate is not None
+                        else ""
+                    )
+                    zone_kind, zone_changed = zone_tracker.poll(
+                        force=(town_state_before == "awaiting_transition")
+                    )
                     if zone_changed:
                         clicks.on_zone_change()
+
+                    if town_gate is not None and (
+                        zone_tracker.log_zone_kind in ("town", "hideout")
+                        or town_state_before not in ("", "idle")
+                    ):
+                        town_log_path = zone_tracker.resolved_log_path
+                        cap_wall, now_wall = _capture_wall_times(after)
+                        town_stopped = bool(
+                            cancel.is_set() or sticky_stop[0] is not None or demo._down(27)
+                        )
+                        try:
+                            town_decision = town_gate.decide(
+                                frame_bgr=frame,
+                                frame_id=shot["frameId"],
+                                captured_at=cap_wall,
+                                now=now_wall,
+                                log_path=town_log_path,
+                                root=root_path,
+                                stopped=town_stopped,
+                            )
+                        except Exception:
+                            if screen_check_exc is not None:
+                                raise screen_check_exc
+                            clicks.reset_pair()
+                            reset_opportunity()
+                            diag.record_drop("town_gate_error")
+                            diag.record_gate("town_gate_error")
+                            emitter.emit(f"{mode_label} · 마을 이동 판단 대기", kind="idle")
+                            continue
+
+                        town_reason = str(getattr(town_decision, "reason", "") or "")
+                        town_state_after = _town_state_name(getattr(town_decision, "state", ""))
+
+                        if screen_check_exc is not None:
+                            allow_screen_bypass = (
+                                town_state_before == "awaiting_transition"
+                                or _town_exact_waypoint_panel_verified(town_decision)
+                            )
+                            if not allow_screen_bypass:
+                                if getattr(town_decision, "allow", False) is True:
+                                    try:
+                                        town_gate.acknowledge(
+                                            town_decision,
+                                            dispatched=False,
+                                            now=time.time(),
+                                            error="unsafe_screen",
+                                            log_path=town_log_path,
+                                        )
+                                    except Exception:
+                                        pass
+                                raise screen_check_exc
+
+                        passthrough_idle = (
+                            screen_check_exc is None
+                            and getattr(town_decision, "allow", False) is not True
+                            and town_state_before in ("", "idle")
+                            and town_state_after in ("", "idle")
+                            and town_reason in _TOWN_PASSTHROUGH_IDLE_REASONS
+                        )
+                        if not passthrough_idle:
+                            clicks.reset_pair()
+                            ranged_gate.reset()
+                            reset_opportunity()
+
+                            if (
+                                getattr(town_decision, "completed", False) is True
+                                or town_state_after == "transition_confirmed"
+                            ):
+                                diag.record_gate("town_transition_confirmed")
+                                emitter.emit(
+                                    _town_status_ko(mode_label, town_decision, zone_kind),
+                                    kind="action",
+                                    force=True,
+                                )
+                                clicks.on_zone_change()
+                                ranged_gate.reset()
+                                predictor.reset()
+                                try:
+                                    town_gate.reset(clear_stop=False)
+                                except Exception:
+                                    pass
+                                zone_tracker.poll(force=True)
+                                continue
+
+                            if getattr(town_decision, "allow", False) is not True:
+                                if town_reason in ("goal_missing", "already_at_target"):
+                                    diag.record_drop("hub_no_objective")
+                                    diag.record_gate("hub_idle_wait")
+                                    emitter.emit(
+                                        _town_status_ko(mode_label, town_decision, zone_kind),
+                                        kind="hub_idle",
+                                    )
+                                else:
+                                    tag = f"town_{town_reason or town_state_after or 'hold'}"
+                                    if not getattr(town_decision, "primed", False):
+                                        diag.record_drop(tag)
+                                    diag.record_gate(tag)
+                                    emitter.emit(
+                                        _town_status_ko(mode_label, town_decision, zone_kind),
+                                        kind="idle",
+                                    )
+                                continue
+
+                            if not _town_decision_valid_for_dispatch(
+                                town_decision,
+                                gate=town_gate,
+                                expected_frame_id=shot["frameId"],
+                            ):
+                                try:
+                                    town_gate.acknowledge(
+                                        town_decision,
+                                        dispatched=False,
+                                        now=time.time(),
+                                        error="invalid_decision",
+                                        log_path=town_log_path,
+                                    )
+                                except Exception:
+                                    pass
+                                diag.record_drop("town_invalid_decision")
+                                diag.record_gate("town_invalid_decision")
+                                emitter.emit(f"{mode_label} · 마을 이동 판단 대기", kind="idle")
+                                continue
+
+                            guard()
+                            if not (0 <= time.monotonic() - after < .4):
+                                try:
+                                    town_gate.acknowledge(
+                                        town_decision,
+                                        dispatched=False,
+                                        now=time.time(),
+                                        error="prediction_stale",
+                                        log_path=town_log_path,
+                                    )
+                                except Exception:
+                                    pass
+                                diag.record_veto("prediction_stale", "예측 지연으로 마을 동작을 건너뜁니다.")
+                                emitter.emit(f"{mode_label} · 마을 이동 판단 대기", kind="idle")
+                                continue
+
+                            _write_json_retry(
+                                bot,
+                                bot.STATUS_FILE,
+                                sample,
+                                cancel,
+                                code="status_write_failed",
+                                message="상태 파일 갱신에 실패해 복구합니다.",
+                                category="worker",
+                                stop_label=stop_label,
+                                mode_label=mode_label,
+                            )
+                            shot["client"] = rect
+                            vision_ranged.clear_permit(shot)
+                            if callable(_clear_town_permit):
+                                _clear_town_permit(shot)
+
+                            is_click_kind = town_decision.kind in ("waypoint_open", "waypoint_select")
+                            is_waypoint_select = town_decision.kind == "waypoint_select"
+                            if is_click_kind:
+                                town_pt = (
+                                    _attach_town_permit(shot, town_decision)
+                                    if callable(_attach_town_permit)
+                                    else None
+                                )
+                                if town_pt is None:
+                                    try:
+                                        town_gate.acknowledge(
+                                            town_decision,
+                                            dispatched=False,
+                                            now=time.time(),
+                                            error="invalid_town_permit",
+                                            log_path=town_log_path,
+                                        )
+                                    except Exception:
+                                        pass
+                                    diag.record_drop("town_invalid_permit")
+                                    diag.record_gate("town_invalid_permit")
+                                    emitter.emit(f"{mode_label} · 마을 이동 판단 대기", kind="idle")
+                                    continue
+                                town_pred = {
+                                    "keys": ["mouse_left"],
+                                    "cursor": [
+                                        float(town_decision.cursor[0]),
+                                        float(town_decision.cursor[1]),
+                                    ],
+                                    "confidence": float(town_decision.confidence),
+                                }
+                            else:
+                                town_pred = {
+                                    "keys": list(town_decision.actions),
+                                    "cursor": [0.5, 0.35],
+                                    "confidence": float(town_decision.confidence),
+                                }
+
+                            town_latest = after
+                            town_last_reval_fid = shot["frameId"]
+                            town_revalidated_for_cmd = False
+                            town_sent = []
+                            town_cooldown_hit = False
+                            town_no_frame_gap_hit = False
+                            town_abort_reason = ""
+                            town_acknowledged = False
+
+                            def town_allow():
+                                nonlocal town_latest, town_last_reval_fid, town_revalidated_for_cmd
+                                nonlocal no_frame_streak, no_frame_started
+                                nonlocal town_no_frame_gap_hit, town_abort_reason
+                                try:
+                                    guard()
+                                    town_latest = max(town_latest, time.monotonic())
+                                    current, pixels = source.read(timeout=.12, after=town_latest)
+                                    if _is_short_no_frame(current):
+                                        guard()
+                                        _require(
+                                            rect == demo._client(hwnd),
+                                            "게임 창 크기가 변경되어 입력을 보류합니다.",
+                                            code="client_rect_changed",
+                                            category="focus",
+                                        )
+                                        verify_worker_and_read_seq(require_unchanged=True)
+                                        now_gap = time.monotonic()
+                                        if no_frame_started is None:
+                                            no_frame_started = now_gap
+                                        no_frame_streak += 1
+                                        if (
+                                            no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
+                                            and (now_gap - no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
+                                        ):
+                                            town_no_frame_gap_hit = True
+                                            town_abort_reason = "capture_no_frame"
+                                            diag.record_gate("allow_no_frame_gap")
+                                            diag.record_short_frame_gap()
+                                            diag.record_drop("capture_no_frame")
+                                            return False
+                                    handle_no_frame_liveness(current)
+                                    _capture_ok(current, hwnd, town_latest)
+                                    no_frame_streak = 0
+                                    no_frame_started = None
+                                    cur_fid = current.get("frameId")
+                                    if type(cur_fid) is not int or cur_fid <= town_last_reval_fid:
+                                        town_abort_reason = "revalidation_frame_not_fresh"
+                                        diag.record_veto("action_stale", "새 프레임이 확인되지 않아 마을 입력을 보류했습니다.")
+                                        return False
+                                    town_latest = current["captureStart"]
+                                    screen, _ = demo._crop(current, pixels, rect)
+                                    _require(
+                                        screen.shape == (576, 960, 3) and screen.dtype == "uint8",
+                                        "최신 프레임 형식이 올바르지 않습니다.",
+                                        code="invalid_frame_shape",
+                                        category="guard",
+                                    )
+                                    allow_snap = liveness.observe(screen, cur_fid, town_latest)
+                                    diag.record_liveness(allow_snap)
+                                    if not allow_snap.allow_play:
+                                        raise_liveness_block(allow_snap)
+                                    if is_waypoint_select:
+                                        try:
+                                            demo._check_screen(bot, screen)
+                                        except demo._End as exc:
+                                            if (
+                                                str(exc) != "unsafe_screen"
+                                                or getattr(exc, "detail", "") in ("채팅 입력창", "사망 화면")
+                                            ):
+                                                raise
+                                    else:
+                                        demo._check_screen(bot, screen)
+                                        if panel_veto is not None:
+                                            _require(
+                                                not panel_veto(screen),
+                                                "안전 패널 감지로 대기합니다.",
+                                                code="panel_veto",
+                                                category="guard",
+                                            )
+                                    reval_cap, reval_now = _capture_wall_times(town_latest)
+                                    reval = town_gate.validate(
+                                        town_decision,
+                                        frame_bgr=screen,
+                                        frame_id=cur_fid,
+                                        captured_at=reval_cap,
+                                        now=reval_now,
+                                        log_path=town_log_path,
+                                        root=root_path,
+                                        stopped=bool(
+                                            cancel.is_set()
+                                            or sticky_stop[0] is not None
+                                            or demo._down(27)
+                                        ),
+                                    )
+                                    if not _town_revalidation_matches(
+                                        town_decision,
+                                        reval,
+                                        gate=town_gate,
+                                        expected_frame_id=cur_fid,
+                                    ):
+                                        town_abort_reason = (
+                                            str(getattr(reval, "reason", "") or "validate_rejected")
+                                        )
+                                        diag.record_veto(
+                                            f"town_{town_abort_reason}"[:32],
+                                            "마을 동작 실행 직전 재검증에서 차단되었습니다.",
+                                        )
+                                        return False
+                                    _require(
+                                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                        "오버레이 하트비트가 끊겨 복구합니다.",
+                                        code="overlay_unhealthy",
+                                        category="overlay",
+                                    )
+                                    for path, stamp, err_code in (
+                                        (bot.STATUS_FILE, "updatedAt", "status_unhealthy"),
+                                        (bot.STREAM_STATUS_FILE, "ts", "stream_status_unhealthy"),
+                                    ):
+                                        _require(
+                                            _healthy(read, path, os.getpid(), stamp),
+                                            "세션 상태 하트비트를 확인할 수 없어 복구합니다.",
+                                            code=err_code,
+                                            category="worker",
+                                        )
+                                        _require(
+                                            read(path).get("frameId") == shot["frameId"],
+                                            "세션 프레임 동기화가 어긋나 복구합니다.",
+                                            code="status_frame_mismatch",
+                                            category="worker",
+                                        )
+                                    guard()
+                                    verify_worker_and_read_seq(require_unchanged=True)
+                                    _capture_ok(current, hwnd, None)
+                                    _require(
+                                        rect == demo._client(hwnd),
+                                        "게임 창 크기가 변경되어 입력을 보류합니다.",
+                                        code="client_rect_changed",
+                                        category="focus",
+                                    )
+                                    _require(
+                                        0 <= time.monotonic() - after < .4,
+                                        "입력 직전 프레임이 지연되어 입력을 보류합니다.",
+                                        code="action_stale",
+                                        category="guard",
+                                    )
+                                    town_last_reval_fid = cur_fid
+                                    town_revalidated_for_cmd = True
+                                    return True
+                                except _Stop as exc:
+                                    if exc.code in _PER_ACTION_VETO_CODES:
+                                        town_abort_reason = exc.code
+                                        diag.record_veto(exc.code, str(exc), exc.detail)
+                                        return False
+                                    if exc.code in _STICKY_STOP_CODES:
+                                        record_sticky(str(exc), exc.code, exc.category, exc.detail)
+                                    else:
+                                        record_lost(str(exc), exc.code, exc.category, exc.detail)
+                                    raise
+                                except demo._End as exc:
+                                    code, category, detail_msg = _end_message_and_category(exc)
+                                    record_lost(detail_msg, code, category, getattr(exc, "detail", ""))
+                                    raise
+                                except Exception as exc:
+                                    record_lost(
+                                        f"입력 검증 오류로 복구합니다 ({type(exc).__name__})",
+                                        "guard_error",
+                                        "guard",
+                                    )
+                                    raise
+
+                            def town_worker(action, params):
+                                nonlocal town_revalidated_for_cmd, town_cooldown_hit
+                                nonlocal town_abort_reason, worker_cooldown_until
+                                try:
+                                    _require(
+                                        town_revalidated_for_cmd is True,
+                                        "마을 동작 실행 직전 재검증이 누락되어 차단했습니다.",
+                                        code="action_stale",
+                                        category="guard",
+                                    )
+                                    town_revalidated_for_cmd = False
+                                    if is_click_kind:
+                                        _require(
+                                            action == "mouse_curve"
+                                            or (action == "click" and params.get("button") == "left"),
+                                            "허용되지 않은 마을 클릭 명령이 차단되었습니다.",
+                                            code="dispatch_invalid_action",
+                                            category="guard",
+                                        )
+                                    else:
+                                        _require(
+                                            action == "walk_pulse",
+                                            "허용되지 않은 마을 이동 명령이 차단되었습니다.",
+                                            code="dispatch_invalid_action",
+                                            category="guard",
+                                        )
+                                    if action == "click":
+                                        _require(
+                                            rect == demo._client(hwnd),
+                                            "게임 창 크기가 변경되어 클릭을 취소합니다.",
+                                            code="client_rect_changed",
+                                            category="focus",
+                                        )
+                                        guard()
+                                    work_snap = liveness.preflight()
+                                    diag.record_liveness(work_snap)
+                                    if not work_snap.allow_play:
+                                        raise_liveness_block(work_snap)
+                                    dispatch_start = time.monotonic()
+                                    result = _dispatch(bot.call_worker, lost, action, params)
+                                    dispatch_ms = max(0.0, (time.monotonic() - dispatch_start) * 1000.0)
+                                except _Stop as exc:
+                                    if exc.code in _PER_ACTION_VETO_CODES:
+                                        town_abort_reason = exc.code
+                                        clear_transient_lost()
+                                        diag.record_veto(exc.code, str(exc), exc.detail)
+                                        return {"ok": False, "vetoed": exc.code}
+                                    if exc.code in _STICKY_STOP_CODES:
+                                        record_sticky(str(exc), exc.code, exc.category, exc.detail)
+                                    else:
+                                        record_lost(str(exc), exc.code, exc.category, exc.detail)
+                                    raise
+                                if _is_cooldown_result(result):
+                                    town_cooldown_hit = True
+                                    town_abort_reason = "cooldown"
+                                    worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
+                                    diag.record_drop("cooldown")
+                                    return result
+                                try:
+                                    labels = (
+                                        ["mouse_left"]
+                                        if action == "click" and params["button"] == "left"
+                                        else executed(action, params, bindings)
+                                    )
+                                except Exception:
+                                    diag.record_input(action, duration_ms=dispatch_ms)
+                                    raise
+                                diag.record_input(action, labels=labels, duration_ms=dispatch_ms)
+                                if labels:
+                                    town_sent.extend(labels)
+                                return result
+
+                            town_success = False
+                            try:
+                                town_success = actions.step(
+                                    town_pred,
+                                    shot=shot,
+                                    frame=frame,
+                                    bindings=bindings,
+                                    allow=town_allow,
+                                    worker=town_worker,
+                                )
+                                guard()
+                            finally:
+                                if callable(_clear_town_permit):
+                                    _clear_town_permit(shot)
+                                actual_dispatched = (
+                                    ("mouse_left" in town_sent)
+                                    if is_click_kind
+                                    else any(lbl in _MOVE_KEYS for lbl in town_sent)
+                                )
+                                if not town_acknowledged:
+                                    town_acknowledged = True
+                                    if cancel.is_set() or sticky_stop[0] is not None or demo._down(27):
+                                        try:
+                                            town_gate.stop(
+                                                "escape" if demo._down(27) else "user_stopped"
+                                            )
+                                        except Exception:
+                                            pass
+                                    else:
+                                        ack_err = (
+                                            ""
+                                            if actual_dispatched
+                                            else (
+                                                town_abort_reason
+                                                or ("cooldown" if town_cooldown_hit else "")
+                                                or str(getattr(actions, "last_drop_reason", "") or "aborted")
+                                            )
+                                        )
+                                        try:
+                                            town_gate.acknowledge(
+                                                town_decision,
+                                                dispatched=actual_dispatched,
+                                                now=time.time(),
+                                                error=ack_err,
+                                                log_path=town_log_path,
+                                            )
+                                        except Exception:
+                                            pass
+
+                            if actual_dispatched:
+                                diag.record_gate(f"town_{town_decision.kind}")
+                                emitter.emit(
+                                    _town_status_ko(
+                                        mode_label,
+                                        town_decision,
+                                        zone_kind,
+                                        dispatched_labels=town_sent,
+                                    ),
+                                    kind="action",
+                                )
+                            else:
+                                step_reason = (
+                                    town_abort_reason
+                                    or ("cooldown" if town_cooldown_hit else "")
+                                    or str(getattr(actions, "last_drop_reason", "") or "aborted")
+                                )
+                                if not town_success and not town_cooldown_hit and not town_no_frame_gap_hit:
+                                    diag.record_drop(f"town_{step_reason}")
+                                diag.record_gate(f"town_abort_{step_reason}")
+                                if town_cooldown_hit or step_reason in ("cooldown", "rate_limit"):
+                                    emitter.emit(f"{mode_label} · 마을 이동 입력 간격 대기", kind="idle")
+                                elif town_no_frame_gap_hit:
+                                    emitter.emit(f"{mode_label} · 화면 동기화 대기", kind="idle")
+                                else:
+                                    emitter.emit(f"{mode_label} · 마을 동작 보류, 대기", kind="idle")
+                            if not town_no_frame_gap_hit:
+                                after = town_latest
+                            continue
+
+                    if screen_check_exc is not None:
+                        raise screen_check_exc
 
                     def emit_idle_reason(reason_key):
                         if zone_kind in ("hideout", "town") and not clicks.has_confirmed_opportunity:

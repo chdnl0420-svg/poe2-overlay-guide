@@ -60,6 +60,11 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "poe2_full_tree",
     "currency_stash_scanner",
     "play_runtime.vision_reward_guard",
+    "play_runtime.vision_town_recording",
+    "play_runtime.vision_activity_recorder",
+    "play_runtime.vision_town_goal",
+    "play_runtime.vision_town_control",
+    "play_runtime.vision_town_exam",
 ]
 
 OPTIONAL_DUBBING_MODULES: Tuple[str, ...] = (
@@ -217,6 +222,7 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "--exclude-module", "play_runtime.vision_ui_exam",
         "--exclude-module", "play_runtime.vision_nav_exam",
         "--exclude-module", "play_runtime.vision_quest_exam",
+        "--exclude-module", "play_runtime.vision_activity_exam",
         "--name",
         "Poe2GuideOverlay",
         "--add-data",
@@ -227,7 +233,7 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
                  "panels.py", "poe2_quest_goal_matcher.py", "vision_policy.py", "vision_exam.py",
                  "vision_exam_v2.py", "vision_bridge.py", "vision_companions.py",
                  "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
-                 "vision_reward_guard.py"):
+                 "vision_reward_guard.py", "vision_activity_exam.py", "vision_town_exam.py"):
         target = ROOT / "play_runtime" / name
         if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):
             raise ValueError(f"Unsafe bundle path: {target}")

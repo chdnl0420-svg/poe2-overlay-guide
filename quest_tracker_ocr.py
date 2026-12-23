@@ -94,9 +94,11 @@ class QuestTrackerWatcher:
         self._last_success_ts: float = 0.0
         self._last_quests: List[Dict[str, str]] = []
         self._busy: bool = False
+        self._generation: int = 0
 
     def reset(self) -> None:
         with self._lock:
+            self._generation += 1
             self._last_sig = None
             self._last_success_ts = 0.0
 
@@ -108,8 +110,8 @@ class QuestTrackerWatcher:
         already_cropped: bool = False,
         force: bool = False,
         blocking: bool = False,
+        on_quests_observed: Optional[Callable[[List[Dict[str, str]], float], None]] = None,
     ) -> bool:
-        """현재 프레임의 우측 퀘스트 추적창을 확인해 변경되었거나 주기(max_stale_sec) 경과 시 비동기 추출합니다."""
         if bgr is None:
             return False
 
@@ -134,22 +136,39 @@ class QuestTrackerWatcher:
             if not force and not is_stale and sig == self._last_sig:
                 return False
             self._busy = True
+            gen = self._generation
+        observed_at = time.time()
 
         def _worker() -> None:
             try:
                 quests = self._extractor(crop, legacy_key)
                 if not quests:
-                    # 실패/빈 응답 시에는 _last_sig를 고정하지 않아 다음 폴링에서 즉시 재시도 허용
+                    with self._lock:
+                        stale = gen != self._generation
+                        if not stale:
+                            self._last_sig = None
+                            self._last_success_ts = 0.0
+                    if not stale and on_quests_observed is not None:
+                        on_quests_observed([], observed_at)
                     return
+                snapshot = [dict(q) if isinstance(q, dict) else q for q in quests]
                 changed = False
+                stale = False
                 with self._lock:
-                    self._last_sig = sig
-                    self._last_success_ts = time.monotonic()
-                    if quests != self._last_quests:
-                        self._last_quests = quests
-                        changed = True
+                    if gen != self._generation:
+                        stale = True
+                    else:
+                        self._last_sig = sig
+                        self._last_success_ts = time.monotonic()
+                        if snapshot != self._last_quests:
+                            self._last_quests = list(snapshot)
+                            changed = True
+                if stale:
+                    return
                 if changed:
-                    on_quests_changed(quests)
+                    on_quests_changed(list(snapshot))
+                if on_quests_observed is not None:
+                    on_quests_observed(list(snapshot), observed_at)
             finally:
                 with self._lock:
                     self._busy = False

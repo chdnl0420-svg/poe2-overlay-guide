@@ -1000,11 +1000,17 @@ def test_build_release_bundles_companion_scripts_and_version_minimum():
     assert ("--add-data", f"{build_release.ROOT / 'quest_tracker_ocr.py'}{sep}.") in pairs
     assert (build_release.ROOT / "data" / "acts_zones.json").is_file()
     assert ("--add-data", f"{build_release.ROOT / 'data' / 'acts_zones.json'}{sep}data") in pairs
-    for task in companions.COMPANION_TASKS:
+    for task in getattr(companions, "ALL_COMPANION_TASKS", companions.COMPANION_TASKS):
         script_path = build_release.ROOT / "play_runtime" / task["script"]
         assert script_path.is_file()
         assert ("--add-data", f"{script_path}{sep}play_runtime") in pairs
-        assert ("--exclude-module", f"play_runtime.{script_path.stem}") in pairs
+        mod_name = f"play_runtime.{script_path.stem}"
+        if script_path.stem == "vision_town_exam":
+            assert ("--exclude-module", mod_name) not in pairs
+            assert ("--hidden-import", mod_name) in pairs
+        else:
+            assert ("--exclude-module", mod_name) in pairs
+            assert ("--hidden-import", mod_name) not in pairs
 
     version_data = json.loads((build_release.ROOT / "version.json").read_text(encoding="utf-8"))
     version_parts = tuple(int(part) for part in str(version_data["version"]).split("."))
