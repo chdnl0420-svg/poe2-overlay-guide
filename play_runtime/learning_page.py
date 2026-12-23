@@ -672,7 +672,7 @@ class LearningPage(QtWidgets.QWidget):
                 background:#42e3b8;
                 border:1px solid #76f7d3;
             }
-            #LearningPage QCheckBox::indicator:disabled {
+            #LearningPage QCheckBox::indicator:disabled:unchecked {
                 background:#141f2e;
                 border-color:#384f6b;
             }

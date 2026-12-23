@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QApplication, QPushButton, QStyle, QStyleOptionButton
 
 from play_runtime.learning_page import LearningPage
 
@@ -105,3 +106,43 @@ class SingleAiTests(unittest.TestCase):
         p._refresh_exam()
         self.assertEqual(p._exam_score_value.text(), "83.50")
         self.assertEqual(p._exam_bars["dodge"][1].text(), "65.00")
+
+    def _indicator_color(self, checkbox):
+        self.app.processEvents()
+        option = QStyleOptionButton()
+        checkbox.initStyleOption(option)
+        rect = checkbox.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator, option, checkbox)
+        image = checkbox.grab().toImage()
+        return image.pixelColor(rect.center())
+
+    def test_teacher_checkbox_keeps_mint_indicator_while_training(self):
+        p = self.page
+        p.resize(800, 600)
+        p.show()
+        self.addCleanup(p.close)
+        self.api.bridge.train_vision.side_effect = (
+            lambda root, cancel, emit, **kwargs: (
+                cancel.wait(2) and "학습 중지" or "학습 완료"
+            )
+        )
+
+        self.assertEqual(self._indicator_color(p.teacher), QColor("#0b1523"))
+        p.vision_train.click()
+        self.assertFalse(p.teacher.isEnabled())
+        self.assertFalse(p.teacher.isChecked())
+        self.assertEqual(self._indicator_color(p.teacher), QColor("#141f2e"))
+        p.vision_train.click()
+        self.finish()
+
+        p.teacher.click()
+        self.assertTrue(p.teacher.isChecked())
+        self.assertEqual(self._indicator_color(p.teacher), QColor("#42e3b8"))
+        p.vision_train.click()
+        self.assertFalse(p.teacher.isEnabled())
+        self.assertTrue(p.teacher.isChecked())
+        self.assertEqual(self._indicator_color(p.teacher), QColor("#42e3b8"))
+        p.vision_train.click()
+        self.finish()
+        self.assertTrue(p.teacher.isEnabled())
+        self.assertEqual(self._indicator_color(p.teacher), QColor("#42e3b8"))
