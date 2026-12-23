@@ -190,8 +190,138 @@ _WAIT_CODES = frozenset({
     "menu_or_edit",
     "unsafe_screen",
     "panel_veto",
+    "game_hung",
+    "frozen_screen",
+    "liveness_recovering",
 })
+_ALLOWED_LIVENESS_STATES = frozenset({
+    "healthy",
+    "healthy_idle",
+    "recovering",
+    "frozen_screen",
+    "game_hung",
+    "no_frame",
+})
+_CLIENT_LOG_CANDIDATES = (
+    r"C:\Kakaogames\Path of Exile2\logs\KakaoClient.txt",
+    r"C:\Kakaogames\Path of Exile2\logs\LatestClient.txt",
+    r"C:\Daum Games\Path of Exile 2\logs\KakaoClient.txt",
+    r"C:\DaumGames\Path of Exile 2\logs\KakaoClient.txt",
+    r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
+    r"C:\Program Files (x86)\Steam\steamapps\common\Path of Exile 2\logs\Client.txt",
+)
 _MAX_DIAG_KEYS = 12
+_MAX_GATE_REASONS = 16
+_STATUS_MAX_RECENT_ACTIONS = 8
+_STATIC_FRAME_DIFF_THRESHOLD = 2.0
+_NO_CLICK_RELEASE_FRAMES = 2
+_MAX_STATIC_LEFT_CLICKS = 1
+_MAX_STATIC_RIGHT_CLICKS = 4
+_SHORT_NO_FRAME_MAX_STREAK = 3
+_SHORT_NO_FRAME_MAX_SEC = 1.2
+_SHORT_NO_FRAME_RETRY_DELAY = 0.03
+_MOVE_KEYS = frozenset({"move_up", "move_down", "move_left", "move_right"})
+
+
+def _frame_visual_sig(frame):
+    if not hasattr(frame, "shape") or frame.shape != (576, 960, 3):
+        return None
+    try:
+        right = frame[40:440:16, 440:920:16].reshape(-1).copy()
+        top_left = frame[40:240:16, 80:440:16].reshape(-1).copy()
+        return (right, top_left)
+    except Exception:
+        return None
+
+
+def _frame_sig_diff(sig_a, sig_b):
+    if sig_a is None or sig_b is None:
+        return None
+    try:
+        import numpy as np
+        d0 = np.abs(sig_a[0].astype(np.int16) - sig_b[0].astype(np.int16))
+        d1 = np.abs(sig_a[1].astype(np.int16) - sig_b[1].astype(np.int16))
+        count = int(d0.size + d1.size)
+        return float(d0.sum() + d1.sum()) / count if count else 0.0
+    except Exception:
+        return None
+
+
+def _is_short_no_frame(shot):
+    return (
+        isinstance(shot, dict)
+        and shot.get("ok") is not True
+        and not shot.get("emergencyStopped")
+        and not shot.get("nativeFatal")
+        and str(shot.get("error") or "") == "NO_FRESH_FRAME"
+    )
+
+
+def _is_regular_file(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _resolve_client_log_path(root=None, controller=None):
+    state_files = []
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        state_files.append(Path(appdata) / "Poe2Guide" / "user_state.json")
+    ctrl_root = getattr(controller, "ROOT", None) if controller is not None else None
+    if ctrl_root is not None:
+        state_files.append(Path(ctrl_root).parent / "user_state.json")
+    if root is not None:
+        state_files.append(Path(root).parent / "user_state.json")
+    seen = set()
+    for st_file in state_files:
+        key = str(st_file)
+        if key in seen:
+            continue
+        seen.add(key)
+        data = _read_bounded_json_dict(st_file, 262_144)
+        if isinstance(data, dict):
+            raw_lp = data.get("log_path")
+            if isinstance(raw_lp, str) and raw_lp.strip():
+                candidate = Path(raw_lp.strip())
+                if _is_regular_file(candidate):
+                    return candidate
+    try:
+        from . import poe2_quest_goal_matcher as matcher
+        found = matcher.find_poe2_log_path()
+        if found is not None:
+            candidate = Path(found)
+            if _is_regular_file(candidate):
+                return candidate
+    except Exception:
+        pass
+    for raw_cand in _CLIENT_LOG_CANDIDATES:
+        candidate = Path(raw_cand)
+        if _is_regular_file(candidate):
+            return candidate
+    return None
+
+
+def _default_liveness_probe():
+    from .vision_liveness import DefaultWin32Probe
+    return DefaultWin32Probe(create_time_fn=_process_create_time)
+
+
+def _build_liveness(*, root=None, controller=None, config=None, log_path=None, win32_probe=None):
+    from .vision_liveness import VisionLiveness
+    resolved = Path(log_path) if log_path is not None else _resolve_client_log_path(root=root, controller=controller)
+    probe = win32_probe if win32_probe is not None else _default_liveness_probe()
+    return VisionLiveness(
+        config=config,
+        log_path=resolved,
+        log_path_resolver=(lambda: _resolve_client_log_path(root=root, controller=controller)) if log_path is None else None,
+        mono_clock=lambda: time.monotonic(),
+        wall_clock=lambda: time.time(),
+        win32_probe=probe,
+        process_create_time_fn=_process_create_time,
+    )
 
 
 class _Stop(Exception):
@@ -971,6 +1101,7 @@ class _SessionDiag:
         self.retries = 0
         self.vetoes = {}
         self.recoveries = {}
+        self.gate_reasons = {}
         self.inputs = {"total": 0, "frames": 0, "predictions": 0, "actions": {}, "drops": {}}
         self._pred_empty = 0
         self._pred_non_empty = 0
@@ -984,6 +1115,26 @@ class _SessionDiag:
         self._action_events_dropped = 0
         self._action_timing = {}
         self._recovery_events = deque(maxlen=_HISTORY_MAX_RECOVERY_EVENTS)
+        self._motion_frames = 0
+        self._static_frames = 0
+        self._static_streak = 0
+        self._max_static_streak = 0
+        self._visual_delta_n = 0
+        self._visual_delta_sum = 0.0
+        self._last_motion_at_ms = 0
+        self._last_move_at_ms = 0
+        self._last_input_at_ms = 0
+        self._short_frame_gaps = 0
+        self._last_frame_sig = None
+        self._liveness_state = ""
+        self._liveness_reason = ""
+        self._liveness_allow_play = False
+        self._liveness_safe_window = False
+        self._liveness_deadlock_active = False
+        self._liveness_states = {}
+        self._liveness_recoveries_completed = 0
+        self._liveness_deadlock_events = 0
+        self._liveness_os_hung_hits = 0
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -1007,7 +1158,22 @@ class _SessionDiag:
         with self._status_io_lock:
             if seq <= self._written_status_seq:
                 return
-            if _atomic_write_json(self.path, payload):
+            bounded = payload
+            try:
+                encoded = json.dumps(bounded, ensure_ascii=False, indent=2).encode("utf-8")
+                if len(encoded) >= 4000 and isinstance(bounded.get("inputs"), dict):
+                    trimmed = dict(bounded)
+                    trimmed_inputs = dict(bounded["inputs"])
+                    recent = list(trimmed_inputs.get("recent_actions") or [])
+                    while recent and len(encoded) >= 4000:
+                        recent.pop(0)
+                        trimmed_inputs["recent_actions"] = recent
+                        trimmed["inputs"] = trimmed_inputs
+                        encoded = json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")
+                    bounded = trimmed
+            except (TypeError, ValueError):
+                bounded = payload
+            if _atomic_write_json(self.path, bounded):
                 self._written_status_seq = seq
                 self._last_flush = time.monotonic()
 
@@ -1178,11 +1344,87 @@ class _SessionDiag:
             actions[action] = actions.get(action, 0) + 1
             if safe_kind:
                 at_ms = self._elapsed_ms_locked()
+                self._last_input_at_ms = at_ms
+                if safe_kind == "walk_pulse" or any(ev in _MOVE_KEYS for ev in named_events):
+                    self._last_move_at_ms = at_ms
                 for event_name in named_events:
                     self._record_action_event_locked(event_name, safe_kind, at_ms, dur_ms)
             self.updated_at = _now_iso()
             self._state_seq += 1
         self._writer.submit("input", is_input=True, status_dirty=True)
+
+    def record_gate(self, reason):
+        cleaned = _sanitize_drop_reason(reason)
+        with self._lock:
+            if cleaned not in self.gate_reasons and len(self.gate_reasons) >= _MAX_GATE_REASONS - 1:
+                cleaned = "other"
+            self.gate_reasons[cleaned] = self.gate_reasons.get(cleaned, 0) + 1
+            self.updated_at = _now_iso()
+            self._state_seq += 1
+        self._writer.submit("gate", status_dirty=True)
+
+    def record_frame_progress(self, frame_sig):
+        if frame_sig is None:
+            return
+        with self._lock:
+            prev = self._last_frame_sig
+            self._last_frame_sig = frame_sig
+            diff = _frame_sig_diff(prev, frame_sig)
+            if diff is not None and math.isfinite(diff):
+                self._visual_delta_n += 1
+                self._visual_delta_sum += diff
+                if diff > _STATIC_FRAME_DIFF_THRESHOLD:
+                    self._motion_frames += 1
+                    self._static_streak = 0
+                    self._last_motion_at_ms = self._elapsed_ms_locked()
+                else:
+                    self._static_frames += 1
+                    self._static_streak += 1
+                    if self._static_streak > self._max_static_streak:
+                        self._max_static_streak = self._static_streak
+            self._state_seq += 1
+        self._writer.submit("progress", status_dirty=True)
+
+    def record_short_frame_gap(self):
+        with self._lock:
+            self._short_frame_gaps += 1
+            self.updated_at = _now_iso()
+            self._state_seq += 1
+        self._writer.submit("gap", status_dirty=True)
+
+    def record_liveness(self, snap):
+        if snap is None:
+            return
+        raw_state = str(getattr(snap, "state", "") or "")
+        state = raw_state if raw_state in _ALLOWED_LIVENESS_STATES else ""
+        reason = _sanitize_history_token(getattr(snap, "reason_code", ""), default="", redact_blocked=True)
+        evidence = getattr(snap, "evidence", None)
+        counters = getattr(snap, "counters", None)
+        deadlock_active = bool(evidence.get("deadlock_log_active")) if isinstance(evidence, dict) else False
+        rec_done = _sanitize_nonneg_int(counters.get("recoveries_completed")) if isinstance(counters, dict) else 0
+        dl_events = _sanitize_nonneg_int(counters.get("deadlock_events")) if isinstance(counters, dict) else 0
+        os_hung = _sanitize_nonneg_int(counters.get("os_hung_hits")) if isinstance(counters, dict) else 0
+        changed = False
+        with self._lock:
+            if state:
+                if state != self._liveness_state or state not in self._liveness_states:
+                    self._liveness_states[state] = self._liveness_states.get(state, 0) + 1
+                    changed = True
+                self._liveness_state = state
+            self._liveness_reason = reason
+            self._liveness_allow_play = bool(getattr(snap, "allow_play", False))
+            self._liveness_safe_window = bool(getattr(snap, "safe_for_window_calls", False))
+            self._liveness_deadlock_active = deadlock_active
+            self._liveness_recoveries_completed = max(self._liveness_recoveries_completed, rec_done)
+            self._liveness_deadlock_events = max(self._liveness_deadlock_events, dl_events)
+            self._liveness_os_hung_hits = max(self._liveness_os_hung_hits, os_hung)
+            self.updated_at = _now_iso()
+            self._state_seq += 1
+            seq = self._state_seq
+            status_payload = self._build_status_payload_locked() if changed else None
+        if status_payload is not None:
+            self._write_status_if_newer(seq, status_payload)
+        self._writer.submit("liveness", urgent=changed, status_dirty=True)
 
     def record_drop(self, reason):
         cleaned = _sanitize_drop_reason(reason)
@@ -1369,8 +1611,51 @@ class _SessionDiag:
             "per_key": per_key_payload,
         }
 
+    def _build_progress_locked(self):
+        return {
+            "motion_frames": self._motion_frames,
+            "static_frames": self._static_frames,
+            "static_streak": self._static_streak,
+            "max_static_streak": self._max_static_streak,
+            "last_motion_at_ms": self._last_motion_at_ms,
+            "last_move_at_ms": self._last_move_at_ms,
+            "last_input_at_ms": self._last_input_at_ms,
+            "mean_visual_delta": round(self._visual_delta_sum / self._visual_delta_n, 3) if self._visual_delta_n else 0.0,
+            "short_frame_gaps": self._short_frame_gaps,
+        }
+
+    def _build_liveness_status_locked(self):
+        return {
+            "state": self._liveness_state,
+            "reason_code": self._liveness_reason,
+            "allow_play": self._liveness_allow_play,
+            "safe_for_window_calls": self._liveness_safe_window,
+            "deadlock_log_active": self._liveness_deadlock_active,
+            "states": dict(self._liveness_states),
+            "recoveries_completed": self._liveness_recoveries_completed,
+            "deadlock_events": self._liveness_deadlock_events,
+        }
+
+    def _build_liveness_history_locked(self):
+        return {
+            "state": self._liveness_state,
+            "reason_code": self._liveness_reason,
+            "states": {
+                k: _sanitize_nonneg_int(v)
+                for k, v in self._liveness_states.items()
+                if k in _ALLOWED_LIVENESS_STATES
+            },
+            "recoveries_completed": _sanitize_nonneg_int(self._liveness_recoveries_completed),
+            "deadlock_events": _sanitize_nonneg_int(self._liveness_deadlock_events),
+            "os_hung_hits": _sanitize_nonneg_int(self._liveness_os_hung_hits),
+        }
+
     def _build_status_payload_locked(self):
         prediction_stats = self._build_prediction_stats_locked()
+        recent_actions = [
+            {"at_ms": ev["at_ms"], "event": ev["event"], "kind": ev["kind"]}
+            for ev in list(self._action_events)[-_STATUS_MAX_RECENT_ACTIONS:]
+        ]
         return {
             "session_id": self.session_id,
             "mode": self.mode,
@@ -1391,12 +1676,16 @@ class _SessionDiag:
             "retries": self.retries,
             "vetoes": dict(self.vetoes),
             "recoveries": dict(self.recoveries),
+            "liveness": self._build_liveness_status_locked(),
             "inputs": {
                 "total": self.inputs["total"],
                 "frames": self.inputs["frames"],
                 "predictions": self.inputs["predictions"],
                 "actions": dict(self.inputs["actions"]),
                 "drops": dict(self.inputs["drops"]),
+                "gate_reasons": dict(self.gate_reasons),
+                "recent_actions": recent_actions,
+                "progress": self._build_progress_locked(),
                 "prediction_stats": prediction_stats,
             },
             "started_at": self.started_at,
@@ -1457,6 +1746,9 @@ class _SessionDiag:
                 "actions": _sanitize_action_counts(self.inputs["actions"]),
                 "vetoes": _sanitize_code_counts(self.vetoes),
                 "drops_total": sum(drops.values()),
+                "gate_reasons": _sanitize_drops_map(self.gate_reasons),
+                "progress": self._build_progress_locked(),
+                "liveness": self._build_liveness_history_locked(),
             },
             "recoveries": _sanitize_code_counts(self.recoveries),
             "recovery_events": list(self._recovery_events),
@@ -2087,24 +2379,70 @@ def _confirmed(previous, point):
 class _ClickGate:
     def __init__(self):
         self.left_held = False
+        self.no_click_streak = 0
+        self.last_click = None
         self.reset_pair()
 
     def reset_pair(self):
         self.previous = None
+        self.no_click_streak = 0
 
-    def accept(self, button, aim):
+    def reset_no_click_streak(self):
+        self.no_click_streak = 0
+
+    def observe_no_click(self, *, fresh=True, release_frames=_NO_CLICK_RELEASE_FRAMES):
+        self.previous = None
+        if not fresh:
+            self.no_click_streak = 0
+            return False
+        self.no_click_streak += 1
+        if self.left_held and self.no_click_streak >= release_frames:
+            self.left_held = False
+            self.no_click_streak = 0
+            return True
+        return False
+
+    def evaluate(self, button, aim, *, frame_sig=None, record_click=True):
         previous = self.previous
         self.previous = (button, aim) if button else None
         if button != "mouse_left":
             self.left_held = False
+            self.no_click_streak = 0
+        else:
+            self.no_click_streak = 0
         if not button:
-            return True
-        if not previous or previous[0] != button or not _confirmed(previous[1], aim):
-            return False
+            return True, ""
+        if not previous or previous[0] != button:
+            return False, "click_unconfirmed_first"
+        if not _confirmed(previous[1], aim):
+            return False, "click_unconfirmed_aim_shift"
         if self.left_held:
-            return False
-        self.left_held = button == "mouse_left"
-        return True
+            return False, "click_left_held"
+        if frame_sig is not None and self.last_click is not None:
+            last_btn, last_aim, last_sig, static_count = self.last_click
+            diff = _frame_sig_diff(last_sig, frame_sig)
+            if (
+                last_btn == button
+                and _confirmed(last_aim, aim)
+                and diff is not None
+                and diff <= _STATIC_FRAME_DIFF_THRESHOLD
+            ):
+                cap = _MAX_STATIC_LEFT_CLICKS if button == "mouse_left" else _MAX_STATIC_RIGHT_CLICKS
+                if static_count >= cap:
+                    return False, "click_static_repeat"
+                if record_click:
+                    self.last_click = (button, aim, last_sig, static_count + 1)
+            elif record_click:
+                self.last_click = (button, aim, frame_sig, 1)
+        elif frame_sig is not None and record_click:
+            self.last_click = (button, aim, frame_sig, 1)
+        if record_click:
+            self.left_held = button == "mouse_left"
+        return True, ""
+
+    def accept(self, button, aim):
+        ok, _ = self.evaluate(button, aim)
+        return ok
 
 
 def _verify_attacks(frame, keys, slots):
@@ -2158,6 +2496,9 @@ def _play(
         diag.set_model_id(expected_snapshot[0][3])
 
     read = controller.read
+    from .vision_liveness import LivenessState
+    frame_id_gen = itertools.count(1).__next__
+    liveness = _build_liveness(root=root_path, controller=controller)
     session = None
     escape_thread = None
     overlay = None
@@ -2170,6 +2511,75 @@ def _play(
     target = None
     startup_activate_done = False
     our_teardown_flags = False
+
+    def raise_liveness_block(snap, *, for_window_call=False):
+        diag.record_liveness(snap)
+        if snap.state == LivenessState.GAME_HUNG:
+            raise _Stop(
+                "게임이 응답하지 않아 대기합니다.",
+                code="game_hung",
+                category="guard",
+                detail=snap.reason_code,
+            )
+        if snap.state == LivenessState.FROZEN_SCREEN:
+            raise _Stop(
+                "게임 화면이 멈춰 복구를 기다립니다.",
+                code="frozen_screen",
+                category="guard",
+                detail=snap.reason_code,
+            )
+        if snap.reason_code in ("target_pid_mismatch", "target_pid_reused"):
+            raise _Stop(
+                "게임 창 대상이 변경되어 중지했습니다.",
+                code="target_changed",
+                category="focus",
+                detail=snap.reason_code,
+            )
+        if snap.reason_code in ("window_invalid", "invalid_target", "target_unbound"):
+            raise _Stop(
+                "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
+                code="game_unavailable",
+                category="focus",
+                detail=snap.reason_code,
+            )
+        if for_window_call and not snap.safe_for_window_calls:
+            raise _Stop(
+                "게임 응답 상태를 확인할 수 없어 대기합니다.",
+                code="game_hung",
+                category="guard",
+                detail=snap.reason_code,
+            )
+        if snap.state == LivenessState.NO_FRAME:
+            raise _Stop(
+                "게임 화면 수신이 중단되어 복구합니다.",
+                code="capture_no_frame",
+                category="guard",
+                detail=snap.reason_code,
+            )
+        raise _Stop(
+            "게임 화면 복구를 확인하고 있습니다.",
+            code="liveness_recovering",
+            category="guard",
+            detail=snap.reason_code,
+        )
+
+    def preflight_window_safe(cand_hwnd, cand_pid, cand_created=None):
+        snap = liveness.preflight(cand_hwnd, cand_pid, cand_created)
+        diag.record_liveness(snap)
+        if snap.state == LivenessState.GAME_HUNG or not snap.safe_for_window_calls:
+            raise_liveness_block(snap, for_window_call=True)
+        return snap
+
+    def handle_no_frame_liveness(shot_info):
+        if not _is_short_no_frame(shot_info):
+            return
+        pre = liveness.preflight()
+        diag.record_liveness(pre)
+        if pre.state == LivenessState.GAME_HUNG or not pre.safe_for_window_calls:
+            raise_liveness_block(pre, for_window_call=True)
+        if pre.state in (LivenessState.FROZEN_SCREEN, LivenessState.RECOVERING):
+            nf = liveness.observe(None, None, None)
+            diag.record_liveness(nf)
 
     lost = threading.Event()
     lost_info = [None]
@@ -2354,6 +2764,7 @@ def _play(
                 actual_created = _process_create_time(new_pid)
                 if actual_created is not None and actual_created == created:
                     target = (new_hwnd, new_pid, created)
+                    liveness.bind_target(new_hwnd, new_pid, created)
                     raise _Stop(
                         "게임 창이 변경되어 새 창으로 다시 연결합니다.",
                         code="window_replaced",
@@ -2512,6 +2923,7 @@ def _play(
                 nonlocal source
                 if source is not None:
                     src, source = source, None
+                    liveness.reset_capture_stream()
                     try:
                         src.close()
                     except Exception:
@@ -2523,6 +2935,7 @@ def _play(
             preview_recoveries = 0
             preview_had_recovery = False
             preview_focus_ok = False
+            preview_was_recovering = False
             while not cancel.is_set():
                 try:
                     clear_transient_lost()
@@ -2535,9 +2948,11 @@ def _play(
                                 code="focus_waiting_unrelated",
                                 category="focus",
                             )
+                        preflight_window_safe(found[0], found[1], found[2])
                         target = found
                     else:
                         reconcile_game_target(allow_initial_no_game=False)
+                        preflight_window_safe(target[0], target[1], target[2])
                         if not check_target_foreground(target):
                             raise _Stop(
                                 "게임 창 포커스 복귀를 기다립니다.",
@@ -2548,7 +2963,7 @@ def _play(
                     if not preview_focus_ok:
                         diag.stage_ok("focus")
                         preview_focus_ok = True
-                    hwnd, pid, _ = target
+                    hwnd, pid, created = target
 
                     def preview_fg():
                         if not cancel.is_set() and not lost.is_set():
@@ -2571,19 +2986,57 @@ def _play(
                         predictor.reset()
                         preview_had_recovery = False
                     if source is None:
-                        source = demo.GameFrames(preview_fg, itertools.count(1).__next__)
+                        source = demo.GameFrames(preview_fg, frame_id_gen)
                         source.start()
                     diag.stage("running", "플레이 실행")
                     diag.mark_running()
                     after = None
+                    preview_no_frame_streak = 0
+                    preview_no_frame_started = None
                     while not cancel.is_set():
                         preview_guard()
+                        if not liveness.snapshot().safe_for_window_calls:
+                            preflight_window_safe(hwnd, pid, created)
                         rect = demo._client(hwnd)
                         shot, image = source.read(timeout=.3, after=after)
+                        if after is not None and _is_short_no_frame(shot):
+                            preview_guard()
+                            _require(rect == demo._client(hwnd), "게임 창 크기가 변경되었습니다.", code="client_rect_changed", category="focus")
+                            now_gap = time.monotonic()
+                            if preview_no_frame_started is None:
+                                preview_no_frame_started = now_gap
+                            preview_no_frame_streak += 1
+                            if (
+                                preview_no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
+                                and (now_gap - preview_no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
+                            ):
+                                diag.record_gate("capture_no_frame_gap")
+                                diag.record_short_frame_gap()
+                                wait_cancellable(_SHORT_NO_FRAME_RETRY_DELAY)
+                                continue
+                        handle_no_frame_liveness(shot)
                         _capture_ok(shot, hwnd, after)
+                        preview_no_frame_streak = 0
+                        preview_no_frame_started = None
                         after = shot["captureStart"]
                         frame, _ = demo._crop(shot, image, rect)
                         _require(frame.shape == (576, 960, 3) and frame.dtype == "uint8", "화면 프레임 형식이 올바르지 않습니다.", code="invalid_frame_shape", category="guard")
+                        live_snap = liveness.observe(frame, shot.get("frameId"), after)
+                        diag.record_liveness(live_snap)
+                        if not live_snap.allow_play:
+                            if live_snap.state == LivenessState.RECOVERING or (
+                                live_snap.state == LivenessState.NO_FRAME
+                                and live_snap.safe_for_window_calls
+                                and live_snap.reason_code in ("frame_timeout", "no_frame")
+                            ):
+                                preview_was_recovering = True
+                                status("미리보기 복구 확인 중 (Esc로 정지)")
+                                continue
+                            raise_liveness_block(live_snap)
+                        if preview_was_recovering:
+                            predictor.reset()
+                            diag.mark_running()
+                            preview_was_recovering = False
                         demo._check_screen(bot, frame)
                         preview_guard()
                         _require(rect == demo._client(hwnd), "게임 창 크기가 변경되었습니다.", code="client_rect_changed", category="focus")
@@ -2607,6 +3060,8 @@ def _play(
                             s_msg, s_code, s_cat, s_det = sticky_stop[0]
                             raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
                         raise
+                    if code in ("focus_lost", "focus_failed", "focus_waiting_unrelated"):
+                        liveness.on_focus_change(False)
                     preview_had_recovery = True
                     preview_recoveries += 1
                     if code in (
@@ -2626,7 +3081,10 @@ def _play(
                         raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
                     waiting = code in _WAIT_CODES
                     retries = diag.record_recovery(code, msg, category=category, detail=detail, waiting=waiting)
-                    delay = _backoff_delay(preview_recoveries, cap=2.0)
+                    delay = _backoff_delay(
+                        preview_recoveries,
+                        cap=4.0 if code in ("capture_no_frame", "game_hung", "frozen_screen") else 2.0,
+                    )
                     status(f"미리보기 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)")
                     wait_cancellable(delay)
             if cancel.is_set():
@@ -2646,6 +3104,7 @@ def _play(
         _plan = _vision_actions._plan
         _is_walk_only = getattr(_vision_actions, "is_walk_only", None)
         _drop_reason = getattr(_vision_actions, "drop_reason", None)
+        _extract_safe_walk = getattr(_vision_actions, "extract_safe_walk_prediction", None)
         from .vision_feedback import Feedback, executed
         from .legacy_safety import load_veto
         from .vision_live_training import LiveTrainer
@@ -2684,6 +3143,9 @@ def _play(
             nonlocal opp_last_obs_t, opp_emitted, opp_no_evidence_streak, opp_slow_interval
             nonlocal opp_last_hwnd, opp_last_worker_pid
             if opportunity_tracker is None:
+                return
+            if not liveness.snapshot().allow_play:
+                reset_opportunity()
                 return
             if not _feedback_opportunity_ready(feedback):
                 reset_opportunity()
@@ -2769,6 +3231,7 @@ def _play(
                 release_inputs()
             if close_source and source is not None:
                 src, source = source, None
+                liveness.reset_capture_stream()
                 try:
                     src.close()
                 except Exception:
@@ -2857,6 +3320,8 @@ def _play(
             was_iconic = False
             if found is None:
                 game = reconcile_game_target(allow_initial_no_game=True)
+                g_created = _process_create_time(game[1])
+                preflight_window_safe(game[0], game[1], g_created)
                 was_iconic = _is_window_iconic(game[0])
                 check(allow_mouse_release=True)
                 startup_activate_done = True
@@ -2884,9 +3349,10 @@ def _play(
                         )
                     raise
             else:
+                preflight_window_safe(found[0], found[1], found[2])
                 startup_activate_done = True
             target = found
-            hwnd, pid, _ = found
+            hwnd, pid, created = found
             if not check_target_foreground(found) or _mouse_down():
                 status(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.")
             post_restore_done = False
@@ -2903,6 +3369,7 @@ def _play(
                     and not is_fg
                     and _app_owns_foreground()
                 ):
+                    preflight_window_safe(hwnd, pid, created)
                     post_restore_done = True
                     _restore_after_unminimize(controller, hwnd)
                     is_fg = check_target_foreground(found)
@@ -2927,12 +3394,14 @@ def _play(
             nonlocal target
             reconcile_game_target(allow_initial_no_game=False)
             if target is not None:
+                preflight_window_safe(target[0], target[1], target[2])
                 if not check_target_foreground(target):
                     raise _Stop("게임 창 포커스 복귀를 기다립니다.", code="focus_lost", category="focus")
             else:
                 fg = demo._foreground_game()
                 if fg is None:
                     raise _Stop("POE2 게임 창 전환을 기다립니다.", code="focus_waiting_unrelated", category="focus")
+                preflight_window_safe(fg[0], fg[1], fg[2])
                 target = fg
             if _mouse_down() or _modifier_down():
                 raise _Stop("사용자 입력이 해제되기를 기다립니다.", code="hands_off", category="guard")
@@ -3017,6 +3486,7 @@ def _play(
 
         consecutive_recoveries = 0
         had_recovery = False
+        liveness_was_recovering = False
         clicks = _ClickGate()
         ranged_gate = vision_ranged.RightAttackGate()
 
@@ -3029,7 +3499,7 @@ def _play(
                 else:
                     wait_for_focus_passive()
 
-                hwnd, pid, _ = target
+                hwnd, pid, created = target
 
                 def foreground():
                     if not cancel.is_set() and not lost.is_set():
@@ -3063,19 +3533,50 @@ def _play(
                         feedback.epoch += 1
                     had_recovery = False
 
+                preflight_window_safe(hwnd, pid, created)
                 if source is None:
-                    source = demo.GameFrames(foreground, itertools.count(1).__next__)
+                    source = demo.GameFrames(foreground, frame_id_gen)
                     source.start()
 
                 diag.stage("running", "플레이 실행")
                 diag.mark_running()
                 after = None
+                no_frame_streak = 0
+                no_frame_started = None
 
                 while not cancel.is_set():
                     guard()
+                    if not liveness.snapshot().safe_for_window_calls:
+                        preflight_window_safe(hwnd, pid, created)
                     rect = demo._client(hwnd)
                     shot, image = source.read(timeout=.3, after=after)
+                    if after is not None and _is_short_no_frame(shot):
+                        guard()
+                        _require(
+                            rect == demo._client(hwnd),
+                            "게임 창 크기가 변경되어 다시 확인합니다.",
+                            code="client_rect_changed",
+                            category="focus",
+                        )
+                        verify_worker_and_read_seq(require_unchanged=True)
+                        now_gap = time.monotonic()
+                        if no_frame_started is None:
+                            no_frame_started = now_gap
+                        no_frame_streak += 1
+                        if (
+                            no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
+                            and (now_gap - no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
+                        ):
+                            clicks.reset_pair()
+                            ranged_gate.reset()
+                            diag.record_gate("capture_no_frame_gap")
+                            diag.record_short_frame_gap()
+                            wait_cancellable(_SHORT_NO_FRAME_RETRY_DELAY)
+                            continue
+                    handle_no_frame_liveness(shot)
                     _capture_ok(shot, hwnd, after)
+                    no_frame_streak = 0
+                    no_frame_started = None
                     after = shot["captureStart"]
                     frame, _ = demo._crop(shot, image, rect)
                     _require(
@@ -3084,6 +3585,31 @@ def _play(
                         code="invalid_frame_shape",
                         category="guard",
                     )
+                    live_snap = liveness.observe(frame, shot.get("frameId"), after)
+                    diag.record_liveness(live_snap)
+                    if not live_snap.allow_play:
+                        clicks.reset_pair()
+                        ranged_gate.reset()
+                        reset_opportunity()
+                        if live_snap.state == LivenessState.RECOVERING or (
+                            live_snap.state == LivenessState.NO_FRAME
+                            and live_snap.safe_for_window_calls
+                            and live_snap.reason_code in ("frame_timeout", "no_frame")
+                        ):
+                            liveness_was_recovering = True
+                            status(
+                                f"{mode_label} 복구 확인 중 ({live_snap.evidence.get('recovery_moving_streak', 0)}/"
+                                f"{live_snap.evidence.get('recovery_moving_required', 0)}, Esc로 정지)"
+                            )
+                            continue
+                        raise_liveness_block(live_snap)
+                    if liveness_was_recovering:
+                        predictor.reset()
+                        clicks.reset_pair()
+                        ranged_gate.reset()
+                        reset_opportunity()
+                        diag.mark_running()
+                        liveness_was_recovering = False
                     demo._check_screen(bot, frame)
                     guard()
                     _require(
@@ -3093,6 +3619,8 @@ def _play(
                         category="focus",
                     )
                     diag.record_frame()
+                    frame_sig = _frame_visual_sig(frame)
+                    diag.record_frame_progress(frame_sig)
                     sample = dict(pid=os.getpid(), running=True, mode="vision", frameId=shot["frameId"])
                     verify_worker_and_read_seq(require_unchanged=True)
                     if 0 <= time.monotonic() - after <= .16:
@@ -3114,6 +3642,7 @@ def _play(
                     if rect != demo._client(hwnd):
                         raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
                     if not (0 <= time.monotonic() - after < .4):
+                        clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
@@ -3121,6 +3650,7 @@ def _play(
                     consecutive_recoveries = 0
                     guard()
                     if not (0 <= time.monotonic() - after < .4):
+                        clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
@@ -3152,16 +3682,19 @@ def _play(
                         clicks.accept("mouse_right", ranged.aim)
                         reset_opportunity()
                         diag.record_drop("click_gate")
+                        diag.record_gate("ranged_primed")
                         continue
                     if ranged.veto:
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
+                        diag.record_gate("ranged_veto")
                         continue
                     if ranged.reason and ranged.reason.startswith(("right_", "focus_", "panel_veto")):
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_drop(ranged.reason)
+                        diag.record_gate("ranged_blocked")
                         continue
                     if ranged.permit is not None:
                         vision_ranged.attach_permit(shot, ranged.permit)
@@ -3170,8 +3703,37 @@ def _play(
                         keys = prediction["keys"]
                         raw_drop = _drop_reason(prediction, shot, frame, bindings) if callable(_drop_reason) else ""
                         drop = raw_drop if isinstance(raw_drop, str) else ""
-                        if target_pixel and keys == []:
-                            clicks.accept(None, None)
+                        has_left = isinstance(keys, list) and "mouse_left" in keys
+                        has_right = isinstance(keys, list) and "mouse_right" in keys
+                        has_click = has_left or has_right
+                        has_move = isinstance(keys, list) and any(k in _MOVE_KEYS for k in keys)
+
+                        def separate_walk(reason_code):
+                            if not (has_click and has_move and callable(_extract_safe_walk)):
+                                return None
+                            walk_pred = _extract_safe_walk(prediction, shot, frame, bindings)
+                            if walk_pred is None:
+                                return None
+                            vision_ranged.clear_permit(shot)
+                            walk_pt = _point(walk_pred, shot, frame)
+                            walk_pl = _plan(walk_pred["keys"], bindings, walk_pt) if walk_pt else None
+                            if not walk_pt or not walk_pl:
+                                return None
+                            if isinstance(walk_pl, (list, tuple)) and any(
+                                not (isinstance(item, (list, tuple)) and item and item[0] == "walk_pulse")
+                                for item in walk_pl
+                            ):
+                                return None
+                            diag.record_gate(reason_code)
+                            diag.record_gate("wasd_separated")
+                            return walk_pred, walk_pt, walk_pl
+
+                        if isinstance(keys, list) and len(keys) == 0:
+                            if _is_valid_idle_prediction(prediction):
+                                if clicks.observe_no_click(fresh=True):
+                                    diag.record_gate("left_latch_released")
+                            else:
+                                clicks.reset_pair()
                             diag.record_drop(drop or "empty_keys")
                             if (
                                 _is_valid_idle_prediction(prediction)
@@ -3183,35 +3745,95 @@ def _play(
                             else:
                                 reset_opportunity()
                             continue
+
                         plan = _plan(keys, bindings, target_pixel) if target_pixel else None
+                        eff_prediction = prediction
+                        eff_target_pixel = target_pixel
+                        eff_plan = plan
                         if not target_pixel or not plan or drop:
-                            clicks.reset_pair()
-                            diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
-                            if (
-                                _is_valid_idle_prediction(prediction)
+                            effective = None
+                            if has_left and has_move and drop in ("unsafe_keys", "cursor_bounds", "cursor_masked", ""):
+                                clicks.reset_pair()
+                                effective = separate_walk("unsafe_mixed_left")
+                                if effective is not None:
+                                    diag.record_drop("unsafe_mixed_left")
+                            elif (
+                                has_right
+                                and has_move
+                                and not has_left
+                                and drop in ("cursor_bounds", "cursor_masked")
                                 and ranged.permit is None
-                                and ranged.reason in ("", "empty_keys")
-                                and drop in ("", "empty_keys")
                             ):
-                                observe_idle_opportunity(frame, after, hwnd, rect, guard)
-                            else:
+                                clicks.reset_pair()
+                                effective = separate_walk("click_cursor_blocked")
+                                if effective is not None:
+                                    diag.record_drop(drop)
+                            if effective is None:
+                                conf_val = prediction.get("confidence") if isinstance(prediction, dict) else None
+                                if (
+                                    not has_left
+                                    and isinstance(keys, list)
+                                    and type(conf_val) in (int, float)
+                                    and math.isfinite(conf_val)
+                                    and conf_val >= 0.70
+                                ):
+                                    if clicks.observe_no_click(fresh=True):
+                                        diag.record_gate("left_latch_released")
+                                else:
+                                    clicks.reset_pair()
+                                diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
                                 reset_opportunity()
-                            continue
-                        reset_opportunity()
+                                continue
+                            reset_opportunity()
+                            eff_prediction, eff_target_pixel, eff_plan = effective
+                        else:
+                            reset_opportunity()
+                            left, top, width, height = rect
+                            aim = (
+                                round((target_pixel["x"] - left) * 960 / width),
+                                round((target_pixel["y"] - top) * 576 / height),
+                            )
+                            button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
+                            now_check = time.monotonic()
+                            is_cd = (
+                                button is not None
+                                and callable(getattr(actions, "is_click_on_cooldown", None))
+                                and actions.is_click_on_cooldown(now_check)
+                            )
+                            has_other_ready = (
+                                callable(getattr(actions, "has_ready_non_move", None))
+                                and actions.has_ready_non_move(keys, now_check)
+                            )
+                            skip_click_for_cd = bool(button is not None and has_move and is_cd and not has_other_ready)
+                            click_ok, click_reason = clicks.evaluate(
+                                button,
+                                aim,
+                                frame_sig=frame_sig,
+                                record_click=not skip_click_for_cd,
+                            )
+                            if not click_ok:
+                                diag.record_drop("click_gate")
+                                effective = separate_walk(click_reason)
+                                if effective is None:
+                                    diag.record_gate(click_reason)
+                                    continue
+                                eff_prediction, eff_target_pixel, eff_plan = effective
+                            elif skip_click_for_cd:
+                                effective = separate_walk("click_cooldown")
+                                if effective is not None:
+                                    diag.record_drop("cooldown")
+                                    eff_prediction, eff_target_pixel, eff_plan = effective
+
                         left, top, width, height = rect
                         aim = (
-                            round((target_pixel["x"] - left) * 960 / width),
-                            round((target_pixel["y"] - top) * 576 / height),
+                            round((eff_target_pixel["x"] - left) * 960 / width),
+                            round((eff_target_pixel["y"] - top) * 576 / height),
                         )
-                        button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
-                        if not clicks.accept(button, aim):
-                            diag.record_drop("click_gate")
-                            continue
-
-                        walk_only = callable(_is_walk_only) and (_is_walk_only(keys) is True)
+                        eff_keys = eff_prediction["keys"]
+                        walk_only = callable(_is_walk_only) and (_is_walk_only(eff_keys) is True)
                         plan_walk_only = (
-                            not isinstance(plan, (list, tuple))
-                            or all(isinstance(item, (list, tuple)) and item and item[0] == "walk_pulse" for item in plan)
+                            not isinstance(eff_plan, (list, tuple))
+                            or all(isinstance(item, (list, tuple)) and item and item[0] == "walk_pulse" for item in eff_plan)
                         )
                         skip_aim = walk_only and plan_walk_only
 
@@ -3224,14 +3846,43 @@ def _play(
                         aim_checked = False
                         veto_hit = False
                         cooldown_hit = False
+                        no_frame_gap_hit = False
 
                         def allow():
                             nonlocal latest, last_screen, aim_checked, veto_hit
+                            nonlocal no_frame_streak, no_frame_started, no_frame_gap_hit
                             try:
                                 guard()
                                 latest = max(latest, time.monotonic())
                                 current, pixels = source.read(timeout=.12, after=latest)
+                                if _is_short_no_frame(current):
+                                    guard()
+                                    _require(
+                                        rect == demo._client(hwnd),
+                                        "게임 창 크기가 변경되어 입력을 보류합니다.",
+                                        code="client_rect_changed",
+                                        category="focus",
+                                    )
+                                    verify_worker_and_read_seq(require_unchanged=True)
+                                    now_gap = time.monotonic()
+                                    if no_frame_started is None:
+                                        no_frame_started = now_gap
+                                    no_frame_streak += 1
+                                    if (
+                                        no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
+                                        and (now_gap - no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
+                                    ):
+                                        no_frame_gap_hit = True
+                                        clicks.reset_pair()
+                                        ranged_gate.reset()
+                                        diag.record_gate("allow_no_frame_gap")
+                                        diag.record_short_frame_gap()
+                                        diag.record_drop("capture_no_frame")
+                                        return False
+                                handle_no_frame_liveness(current)
                                 _capture_ok(current, hwnd, latest)
+                                no_frame_streak = 0
+                                no_frame_started = None
                                 latest = current["captureStart"]
                                 screen, _ = demo._crop(current, pixels, rect)
                                 _require(
@@ -3240,6 +3891,10 @@ def _play(
                                     code="invalid_frame_shape",
                                     category="guard",
                                 )
+                                allow_snap = liveness.observe(screen, current.get("frameId"), latest)
+                                diag.record_liveness(allow_snap)
+                                if not allow_snap.allow_play:
+                                    raise_liveness_block(allow_snap)
                                 demo._check_screen(bot, screen)
                                 if panel_veto is not None:
                                     _require(
@@ -3264,7 +3919,7 @@ def _play(
                                             detail=exec_reason,
                                         )
                                     aim_checked = True
-                                _verify_attacks(screen, prediction["keys"], slots)
+                                _verify_attacks(screen, eff_keys, slots)
                                 _require(
                                     _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
                                     "오버레이 하트비트가 끊겨 복구합니다.",
@@ -3341,6 +3996,10 @@ def _play(
                                         category="focus",
                                     )
                                     guard()
+                                work_snap = liveness.preflight()
+                                diag.record_liveness(work_snap)
+                                if not work_snap.allow_play:
+                                    raise_liveness_block(work_snap)
                                 dispatch_start = time.monotonic()
                                 result = _dispatch(bot.call_worker, lost, action, params)
                                 dispatch_ms = max(0.0, (time.monotonic() - dispatch_start) * 1000.0)
@@ -3379,7 +4038,7 @@ def _play(
                             return result
 
                         success = actions.step(
-                            prediction,
+                            eff_prediction,
                             shot=shot,
                             frame=frame,
                             bindings=bindings,
@@ -3390,15 +4049,16 @@ def _play(
                         if veto_hit and ranged.permit is not None:
                             ranged_gate.reset()
                             clicks.reset_pair()
-                        if not success and not cooldown_hit and not veto_hit:
+                        if not success and not cooldown_hit and not veto_hit and not no_frame_gap_hit:
                             step_reason = getattr(actions, "last_drop_reason", "")
                             diag.record_drop(step_reason if isinstance(step_reason, str) and step_reason else "cooldown")
                         if success and sent and before is not None:
-                            cursor = [(target_pixel["x"] - left) / width, (target_pixel["y"] - top) / height]
+                            cursor = [(eff_target_pixel["x"] - left) / width, (eff_target_pixel["y"] - top) / height]
                             feedback.offer(*before, completed, sent, cursor)
                             for observation in followups:
                                 feedback.offer(*observation)
-                        after = latest
+                        if not no_frame_gap_hit:
+                            after = latest
                     finally:
                         vision_ranged.clear_permit(shot)
             except (_Stop, demo._End) as exc:
@@ -3417,6 +4077,8 @@ def _play(
                         raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
                     raise
 
+                if code in ("focus_lost", "focus_failed", "focus_waiting_unrelated"):
+                    liveness.on_focus_change(False)
                 had_recovery = True
                 consecutive_recoveries += 1
                 needs_restart = code in _RESTART_SESSION_CODES
@@ -3437,7 +4099,10 @@ def _play(
 
                 waiting = code in _WAIT_CODES
                 retries = diag.record_recovery(code, msg, category=category, detail=detail, waiting=waiting)
-                delay = _backoff_delay(consecutive_recoveries, cap=4.0 if needs_restart else 2.0)
+                delay = _backoff_delay(
+                    consecutive_recoveries,
+                    cap=4.0 if (needs_restart or code in ("capture_no_frame", "game_hung", "frozen_screen")) else 2.0,
+                )
                 if waiting:
                     status(f"{mode_label} 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)")
                 else:

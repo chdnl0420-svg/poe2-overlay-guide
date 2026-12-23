@@ -1133,9 +1133,20 @@ class EconomyConfirmMcpTests(unittest.TestCase):
     def test_version_json_bumped_to_1_1_223(self):
         version_path = Path(__file__).resolve().parents[1] / "version.json"
         data = json.loads(version_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], "1.1.223")
+        self.assertIsInstance(data.get("version"), str)
+        raw_parts = data["version"].strip().split(".")
+        self.assertEqual(len(raw_parts), 3)
+        self.assertTrue(all(part.isascii() and part.isdigit() for part in raw_parts))
+        version_parts = tuple(int(part) for part in raw_parts)
+        self.assertGreaterEqual(version_parts, (1, 1, 223))
         self.assertIsInstance(data.get("release_notes"), str)
         self.assertTrue(data["release_notes"].strip())
+        for name in (
+            "get_pending_exalted_observations",
+            "confirm_exalted_change",
+        ):
+            self.assertIn(name, mcp_server.PLAY_TOOLS)
+            self.assertTrue(str(mcp_server.PLAY_TOOLS[name]).strip())
 
 
 if __name__ == "__main__":

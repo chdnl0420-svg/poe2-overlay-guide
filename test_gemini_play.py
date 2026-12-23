@@ -1670,15 +1670,20 @@ def test_gemini_gear_card_from_verified_offer_only(monkeypatch):
     assert "private" not in str(rows)
     assert request.call_args_list[0].args[1]["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"]==37
 
-def test_focus_retry_releases_thread_link_on_failure():
+def test_focus_restore_fails_closed_without_thread_attach_or_synthetic_keys():
     from play_runtime.controller import FocusRecovery
     from unittest.mock import Mock
     user=Mock()
+    user.IsHungAppWindow.return_value=False
+    user.IsIconic.return_value=False
     user.GetForegroundWindow.return_value=12
-    user.GetWindowThreadProcessId.return_value=4
     user.SetForegroundWindow.return_value=False
-    assert not FocusRecovery.restore(user,7,99)
-    assert [c.args for c in user.AttachThreadInput.call_args_list]==[(7,4,True),(7,4,False)]
+    assert FocusRecovery.restore(user,7,99) is False
+    user.SetForegroundWindow.assert_called_once_with(99)
+    user.ShowWindowAsync.assert_not_called()
+    for api in ("AttachThreadInput","GetWindowThreadProcessId","AllowSetForegroundWindow",
+                "BringWindowToTop","keybd_event","SendInput","ShowWindow","SetWindowPos"):
+        getattr(user,api).assert_not_called()
 
 def test_other_window_retries_focus_immediately():
     from play_runtime.controller import FocusRecovery
@@ -1689,40 +1694,45 @@ def test_other_window_retries_focus_immediately():
     assert focus.due(2.1,False)
 
 
-def test_game_window_activation_bypasses_lock_excludes_chrome_and_activates_on_manual_start(tmp_path, monkeypatch):
+def test_game_window_activation_safe_restore_excludes_chrome_and_activates_on_manual_start(tmp_path, monkeypatch):
     import queue
     from unittest.mock import Mock
     from play_runtime import controller as c
     import win_utils
 
-    # 1) Chrome trade tab is strictly excluded while POEWindowClass client matches
     assert not win_utils.is_poe2_window_match("등록된 아이템 검색 - 거래 - Path of Exile 2 - Chrome", "Chrome_WidgetWin_1")
     assert not win_utils.is_poe2_window_match("Path of Exile 2 - Google Chrome", "Chrome_WidgetWin_1")
     assert win_utils.is_poe2_window_match("Path of Exile 2", "POEWindowClass")
 
-    # 2) FocusRecovery.restore uses ShowWindowAsync (when iconic), AllowSetForegroundWindow,
-    #    AttachThreadInput (both fg & target), BringWindowToTop, Alt fallback, and verifies GetForegroundWindow
     user = Mock()
-    state = {"fg": 12, "iconic": True, "calls": 0}
+    state = {"fg": 12, "iconic": True}
+    user.IsHungAppWindow.return_value = False
     user.IsIconic.side_effect = lambda w: state["iconic"]
     user.ShowWindowAsync.side_effect = lambda w, cmd: state.__setitem__("iconic", False)
     user.GetForegroundWindow.side_effect = lambda: state["fg"]
-    user.GetWindowThreadProcessId.side_effect = lambda w, p: 44 if getattr(w, "value", w) == 12 else 55
+
     def set_fg(w):
-        state["calls"] += 1
-        # Simulate first SetForegroundWindow blocked by lock until Alt unlock runs
-        if state["calls"] >= 2:
-            state["fg"] = 99
-            return True
-        return False
+        state["fg"] = 99
+        return True
+
     user.SetForegroundWindow.side_effect = set_fg
     assert c.FocusRecovery.restore(user, 7, 99) is True
     user.ShowWindowAsync.assert_called_once_with(99, 9)
-    user.AllowSetForegroundWindow.assert_called_with(-1)
-    assert [call.args for call in user.AttachThreadInput.call_args_list] == [
-        (7, 44, True), (7, 55, True), (7, 55, False), (7, 44, False)
-    ]
-    assert [call.args[:3] for call in user.keybd_event.call_args_list] == [(0x12, 0, 1), (0x12, 0, 3)]
+    user.SetForegroundWindow.assert_called_once_with(99)
+    for api in ("AllowSetForegroundWindow", "AttachThreadInput", "GetWindowThreadProcessId",
+                "BringWindowToTop", "keybd_event", "SendInput", "ShowWindow", "SetWindowPos"):
+        getattr(user, api).assert_not_called()
+
+    refused = Mock()
+    refused.IsHungAppWindow.return_value = False
+    refused.IsIconic.return_value = False
+    refused.GetForegroundWindow.return_value = 12
+    refused.SetForegroundWindow.return_value = False
+    assert c.FocusRecovery.restore(refused, 7, 99) is False
+    refused.SetForegroundWindow.assert_called_once_with(99)
+    for api in ("AllowSetForegroundWindow", "AttachThreadInput", "GetWindowThreadProcessId",
+                "BringWindowToTop", "keybd_event", "SendInput", "ShowWindow", "SetWindowPos"):
+        getattr(refused, api).assert_not_called()
 
     monkeypatch.setattr(c, "log_event", Mock())
     monkeypatch.setattr(c, "ROOT", tmp_path)

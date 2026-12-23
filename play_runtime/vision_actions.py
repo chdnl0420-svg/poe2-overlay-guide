@@ -10,7 +10,9 @@ from . import vision_ranged
 _DIRECTIONS = ("up", "down", "left", "right")
 _MOVES = dict(zip(_DIRECTIONS, "WSAD"))
 _MOVE_KEYS = {f"move_{d}" for d in _DIRECTIONS}
+_MOUSE_BUTTONS = frozenset({"mouse_left", "mouse_right"})
 _SKILLS = {f"skill_{i}" for i in range(1, 9)}
+_ALLOWED_MIXED_KEYS = frozenset(_MOUSE_BUTTONS | {"dodge"} | _MOVE_KEYS | _SKILLS)
 _SAFE_WALK_CURSOR = (.50, .35)
 _MAX_COMMANDS_PER_SECOND = 20
 _RATE_WINDOW_SECONDS = 1.0
@@ -173,6 +175,51 @@ def drop_reason(prediction, shot, frame, bindings):
         return "invalid_input"
 
 
+def extract_safe_walk_prediction(prediction, shot, frame, bindings):
+    if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
+            or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
+        return None
+    if not isinstance(prediction, dict):
+        return None
+    confidence = prediction.get("confidence")
+    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
+        return None
+    cursor = prediction.get("cursor")
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return None
+    u, v = cursor
+    if any(type(n) not in (int, float) for n in cursor) or not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    if not isinstance(shot, dict) or "client" not in shot:
+        return None
+    rect = shot["client"]
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+        return None
+    if any(type(n) is not int or abs(n) > 65535 for n in rect):
+        return None
+    x, y, w, h = rect
+    if w < 320 or h < 200:
+        return None
+    keys = prediction.get("keys")
+    if not isinstance(keys, list) or not keys or any(type(k) is not str for k in keys):
+        return None
+    actions = set(keys)
+    if len(actions) != len(keys):
+        return None
+    if not (actions & _MOUSE_BUTTONS) or not (actions <= _ALLOWED_MIXED_KEYS):
+        return None
+    moves = [f"move_{d}" for d in _DIRECTIONS if f"move_{d}" in actions]
+    if not moves or not is_walk_only(moves):
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    safe_point = _safe_walk_point(x, y, w, h)
+    plan, reason = _plan_or_reason(moves, bindings, safe_point)
+    if reason or not plan or any(item[0] != "walk_pulse" for item in plan):
+        return None
+    return dict(prediction, keys=moves)
+
+
 class VisionActions:
     def __init__(self, max_commands=_MAX_COMMANDS_PER_SECOND, window_seconds=_RATE_WINDOW_SECONDS):
         if type(max_commands) is not int or max_commands < 1:
@@ -183,6 +230,25 @@ class VisionActions:
         self._max_commands = max_commands
         self._window_seconds = float(window_seconds)
         self._dispatches = deque()
+        self.last_drop_reason = ""
+
+    def is_click_on_cooldown(self, now=None):
+        t = monotonic() if now is None else now
+        until = self._ready.get("click", 0)
+        return type(until) in (int, float) and math.isfinite(until) and t < until
+
+    def has_ready_non_move(self, keys, now=None):
+        if not isinstance(keys, (list, tuple)):
+            return False
+        t = monotonic() if now is None else now
+        for name in keys:
+            if name in _MOVE_KEYS:
+                continue
+            group = "click" if name in _MOUSE_BUTTONS else name
+            until = self._ready.get(group, 0)
+            if not (type(until) in (int, float) and math.isfinite(until) and t < until):
+                return True
+        return False
 
     def _prune(self, now):
         while self._dispatches and now - self._dispatches[0] >= self._window_seconds:
@@ -205,35 +271,43 @@ class VisionActions:
         return True
 
     def step(self, prediction, *, shot, frame, bindings, allow, worker):
+        self.last_drop_reason = ""
         try:
-            point, _, used_ranged = _resolve_point(prediction, shot, frame)
+            point, point_reason, used_ranged = _resolve_point(prediction, shot, frame)
             if point is None:
+                self.last_drop_reason = point_reason or "invalid_point"
                 return False
-            plan = _plan(prediction["keys"], bindings, point)
+            plan, plan_reason = _plan_or_reason(prediction["keys"], bindings, point)
             if not plan:
+                self.last_drop_reason = plan_reason or "invalid_plan"
                 return False
             now = monotonic()
             pending = [item for item in plan if now >= self._ready.get(item[2], 0)]
             if not pending:
+                self.last_drop_reason = "cooldown"
                 return False
             if used_ranged and not any(a == "click" and p.get("button") == "right" for a, p, _, _ in pending):
+                self.last_drop_reason = "cooldown"
                 return False
             if not is_walk_only(prediction["keys"]):
                 pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))
             if not self._has_budget(now, len(pending)):
+                self.last_drop_reason = "rate_limit"
                 return False
             for action, params, group, delay in pending:
                 if allow() is not True:
+                    self.last_drop_reason = "allow_veto"
                     return False
                 attempt_at = monotonic()
                 if not self._consume_slot(attempt_at):
+                    self.last_drop_reason = "rate_limit"
                     return False
                 if group:
-                    # A timeout may still have delivered the input.
                     self._ready[group] = attempt_at + delay
                 if worker(action, params).get("ok") is not True:
+                    self.last_drop_reason = "worker_error"
                     return False
             return True
         except Exception:
-            # Invalid input, guard exceptions and transport errors all stop dispatch.
+            self.last_drop_reason = "invalid_input"
             return False

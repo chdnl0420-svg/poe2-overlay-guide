@@ -64,6 +64,31 @@ _ALLOWED_TOP_KEYS = {
 }
 
 
+_WORLD_REGIONS = (
+    (72, 128, 312, 704),
+    (128, 240, 80, 704),
+    (256, 400, 448, 880),
+    (400, 432, 448, 744),
+)
+
+
+def _make_world_frame_factory():
+    rng = np.random.default_rng(20261223)
+    base = rng.integers(24, 210, size=(80, 152, 3), dtype=np.uint8)
+    atlas = np.repeat(np.repeat(base, 8, axis=0), 8, axis=1)
+
+    def render(seq):
+        frame = np.zeros((576, 960, 3), dtype=np.uint8)
+        dx = (seq * 17) % 256
+        dy = (seq * 7) % 64
+        tint = np.uint8((seq * 29) % 211)
+        for y0, y1, x0, x1 in _WORLD_REGIONS:
+            frame[y0:y1, x0:x1] = atlas[y0 + dy : y1 + dy, x0 + dx : x1 + dx] + tint
+        return frame
+
+    return render
+
+
 def _make_run_env(
     tmp_path,
     monkeypatch,
@@ -74,6 +99,7 @@ def _make_run_env(
     panel_veto_on_frame=None,
     forbidden_on_frame=None,
     candidate_bytes=b"candidate-model-payload-v221",
+    max_frames=None,
 ):
     import play_runtime
     from play_runtime import skill_bar
@@ -95,10 +121,12 @@ def _make_run_env(
     cancel = threading.Event()
     statuses = []
     dispatched = []
-    fake_frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    render_world_frame = _make_world_frame_factory()
     frame_seq = [0]
     pred_seq = [0]
     pred_list = list(predictions)
+    frame_limit = max_frames if max_frames is not None else max(64, len(pred_list) * 6)
+    frame_limit_hit = [False]
     closed_flags = {"predictor": 0, "frames": 0, "feedback": 0, "live_trainer": 0, "session_stop": 0, "children": 0}
 
     def fast_wait(delay=0.0):
@@ -119,11 +147,22 @@ def _make_run_env(
                 cancel._vision_cancel_reason = cancel_reason
                 cancel.set()
                 raise session._Stop("연습 AI를 중지했습니다.", code=cancel_reason, category="", cancel_reason=cancel_reason)
+            if frame_seq[0] >= frame_limit:
+                frame_limit_hit[0] = True
+                cancel._vision_cancel_reason = "unknown"
+                cancel.set()
+                raise session._Stop(
+                    "합성 프레임 상한 초과로 중지했습니다.",
+                    code="cancelled",
+                    category="guard",
+                    cancel_reason="unknown",
+                )
             frame_seq[0] += 1
             t = clock[0]
             if after is not None and t <= after:
                 t = after + 0.005
                 clock[0] = t + 0.005
+            frame = render_world_frame(frame_seq[0])
             return (
                 dict(
                     ok=True,
@@ -132,7 +171,7 @@ def _make_run_env(
                     captureStart=t,
                     frameId=frame_seq[0],
                 ),
-                fake_frame,
+                frame,
             )
 
         def close(self):
@@ -292,7 +331,7 @@ def _make_run_env(
     monkeypatch.setattr(session.demo, "_foreground_game", lambda: (77, 123, 1.0))
     monkeypatch.setattr(session.demo, "_target", lambda target: target)
     monkeypatch.setattr(session.demo, "_client", lambda hwnd: (0, 0, 960, 576))
-    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (fake_frame, None))
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (img, None))
     monkeypatch.setattr(session.demo, "_check_screen", Mock())
     monkeypatch.setattr(session.demo, "GameFrames", FakeFrames)
 
@@ -325,6 +364,9 @@ def _make_run_env(
         candidate_sha=candidate_sha,
         closed_flags=closed_flags,
         clock=clock,
+        frame_count=frame_seq,
+        frame_limit=frame_limit,
+        frame_limit_hit=frame_limit_hit,
     )
 
 
@@ -829,6 +871,7 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
         predictions=predictions,
         clock_step=0.05,
         panel_veto_on_frame={121, 361},
+        max_frames=2400,
     )
 
     before_threads = set(threading.enumerate())
@@ -836,6 +879,8 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
     after_threads = set(threading.enumerate())
 
     assert after_threads == before_threads
+    assert not env.frame_limit_hit[0]
+    assert env.frame_count[0] <= env.frame_limit
     assert env.closed_flags["predictor"] == 1
     assert env.closed_flags["frames"] >= 1
     assert env.closed_flags["feedback"] == 1
@@ -851,6 +896,8 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
     raw = files[0].read_text(encoding="utf-8")
     assert len(raw.encode("utf-8")) <= session._HISTORY_MAX_RECORD_BYTES
     rec = json.loads(raw)
+    assert rec["reason_code"] == "manual_stop"
+    assert rec["recoveries"].get("frozen_screen", 0) == 0
     assert rec["duration_ms"] >= 29000
     assert rec["summary"]["frames"] >= 600
     assert rec["summary"]["predictions"] >= 600
@@ -862,6 +909,60 @@ def test_30s_bounded_session_regression_no_thread_or_worker_leaks(tmp_path, monk
     assert rec["recoveries"].get("panel_veto", 0) == 2
     assert rec["app_version"] == "1.1.220"
     assert rec["model_id"] == env.candidate_sha[:16]
+
+
+def test_world_frame_factory_satisfies_strict_liveness_and_frame_bound_stops_deterministically(tmp_path, monkeypatch):
+    from play_runtime.vision_liveness import LivenessConfig, LivenessState, VisionLiveness, Win32ProbeResult
+
+    render = _make_world_frame_factory()
+    liveness = VisionLiveness(
+        hwnd=77,
+        pid=123,
+        config=LivenessConfig(),
+        mono_clock=lambda: 0.0,
+        win32_probe=lambda h, p, ct=None: Win32ProbeResult(True, True, False, ""),
+    )
+    t = 100.0
+    for seq in range(1, 121):
+        frame = render(seq)
+        assert int(frame[:68, :].max()) == 0
+        assert int(frame[440:, :].max()) == 0
+        assert int(frame[:, :76].max()) == 0
+        assert int(frame[:, 884:].max()) == 0
+        assert int(frame[:125, :306].max()) == 0
+        assert int(frame[:252, 712:].max()) == 0
+        assert int(frame[244:, :440].max()) == 0
+        assert int(frame[404:, 750:].max()) == 0
+        snap = liveness.observe(frame, seq, t, now=t)
+        assert snap.allow_play is True
+        if seq > 1:
+            assert snap.state == LivenessState.HEALTHY
+        t += 0.1
+    assert snap.counters["transitions_frozen_screen"] == 0
+
+    predictions = [
+        {"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.91, "key_confidences": {"move_up": 0.91}}
+        for _ in range(100)
+    ]
+    env = _make_run_env(
+        tmp_path,
+        monkeypatch,
+        predictions=predictions,
+        clock_step=0.05,
+        max_frames=12,
+    )
+
+    before_threads = set(threading.enumerate())
+    session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
+    after_threads = set(threading.enumerate())
+
+    assert after_threads == before_threads
+    assert env.frame_limit_hit[0] is True
+    assert env.frame_count[0] == 12
+    files = list(env.history_dir.glob("session_*.json"))
+    assert len(files) == 1
+    rec = json.loads(files[0].read_text(encoding="utf-8"))
+    assert rec["reason_code"] == "cancelled"
 
 
 def test_installed_version_handles_missing_and_corrupt_files(tmp_path):

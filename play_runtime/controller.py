@@ -437,53 +437,57 @@ class Heartbeats:
 
 class FocusRecovery:
     @staticmethod
-    def restore(user,current,window):
+    def restore(user, current, window):
         win_id = getattr(window, "value", window)
+        if user is None or not win_id:
+            return False
+        is_hung = getattr(user, "IsHungAppWindow", None)
+        if callable(is_hung):
+            try:
+                hung = is_hung(window)
+            except Exception:
+                return False
+            hung_val = getattr(hung, "value", hung)
+            if isinstance(hung_val, int) and hung_val:
+                return False
         try:
-            if user.IsIconic(window):
-                user.ShowWindowAsync(window, 9)
+            foreground = user.GetForegroundWindow()
         except Exception:
-            pass
-        try:
-            user.AllowSetForegroundWindow(-1)
-        except Exception:
-            pass
-        foreground=user.GetForegroundWindow()
+            return False
         fg_id = getattr(foreground, "value", foreground)
         if fg_id and fg_id == win_id:
             return True
-        thread=user.GetWindowThreadProcessId(wt.HWND(foreground),None) if foreground else 0
-        target_thread=user.GetWindowThreadProcessId(window,None)
-        attached_fg=bool(thread and thread!=current and user.AttachThreadInput(current,thread,True))
-        attached_target=bool(target_thread and target_thread!=current and target_thread!=thread and user.AttachThreadInput(current,target_thread,True))
-        if foreground and not attached_fg and thread!=current:
+        is_iconic = getattr(user, "IsIconic", None)
+        if callable(is_iconic):
+            try:
+                raw_iconic = is_iconic(window)
+            except Exception:
+                return False
+            iconic_val = getattr(raw_iconic, "value", raw_iconic)
+            if isinstance(iconic_val, int) and iconic_val:
+                show_async = getattr(user, "ShowWindowAsync", None)
+                if not callable(show_async):
+                    return False
+                try:
+                    raw_show = show_async(window, 9)
+                except Exception:
+                    return False
+                show_val = getattr(raw_show, "value", raw_show)
+                if isinstance(show_val, int) and not show_val:
+                    return False
+        try:
+            requested = user.SetForegroundWindow(window)
+        except Exception:
+            return False
+        req_val = getattr(requested, "value", requested)
+        if not req_val:
             return False
         try:
-            try:
-                user.BringWindowToTop(window)
-            except Exception:
-                pass
-            ok=bool(user.SetForegroundWindow(window))
-            now_fg=getattr(user.GetForegroundWindow(),"value",user.GetForegroundWindow())
-            if now_fg==win_id:
-                return True
-            if hasattr(user,"keybd_event"):
-                user.keybd_event(0x12,0,1,0)
-                try:
-                    try:
-                        user.BringWindowToTop(window)
-                    except Exception:
-                        pass
-                    ok=bool(user.SetForegroundWindow(window)) or ok
-                finally:
-                    user.keybd_event(0x12,0,3,0)
-            now_fg=getattr(user.GetForegroundWindow(),"value",user.GetForegroundWindow())
-            return bool(ok and now_fg==win_id)
-        finally:
-            if attached_target:
-                user.AttachThreadInput(current,target_thread,False)
-            if attached_fg:
-                user.AttachThreadInput(current,thread,False)
+            now_fg = user.GetForegroundWindow()
+        except Exception:
+            return False
+        now_id = getattr(now_fg, "value", now_fg)
+        return bool(now_id and now_id == win_id)
 
     def __init__(self):
         self.next_try = 0
