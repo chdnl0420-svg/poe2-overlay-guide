@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -8,11 +9,13 @@ from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
-from .demo_speed import BASE_SECONDS, SpeedTimers, speed_points
+from .demo_speed import SpeedTimers
 
-_PLAYBACK = ("vision_preview", "vision_play")
+_PLAYBACK = ("vision_play",)
 _VISION = ("vision_train", *_PLAYBACK)
 _automatic_lock = Lock()
+_log_lock = Lock()
+_logger = logging.getLogger(__name__)
 _MIDDLE_DOT_RE = re.compile(r"\s*[·•ㆍ・∙⋅]\s*")
 
 
@@ -311,14 +314,20 @@ class LearningPage(QtWidgets.QWidget):
         self._marker = self.root / "vision_auto.enabled"
         self._attempt = self.root / "vision_attempt.json"
         self._auto_job = False
+        self._teacher_marker = self.root / "demo_teacher.enabled"
         self._judge_marker = self.root / "vision_judge.enabled"
         self._judge_cancel = Event()
         self._busy_at = self._retry_at = 0
         self._retry_snapshot = None
+        self._active_snapshot = None
+        self._stopped_snapshot = None
+        self._stopped_pending = None
         self._tries = 0
         self._attempted = False
         self._exam_bars = {}
         self._exam_bar_anims = []
+        self.speed = SpeedTimers(self.root)
+        self._ensure_enabled_markers()
 
         self.setObjectName("LearningPage")
         self.setStyleSheet("""
@@ -736,9 +745,8 @@ class LearningPage(QtWidgets.QWidget):
         layout.setSpacing(8)
 
         self._build_header(layout)
-        self._build_recording_card(layout)
-        self._build_vision_card(layout)
-        self._build_speed_section(layout)
+        self._build_controls_card(layout)
+        self._build_hidden_controls()
         self._history_ui(layout)
 
         self._auto_log()
@@ -764,212 +772,79 @@ class LearningPage(QtWidgets.QWidget):
             widget.setObjectName(object_name)
         return widget
 
+    def _ensure_enabled_markers(self):
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        for marker in (self._teacher_marker, self._marker, self._judge_marker):
+            try:
+                if not marker.exists():
+                    marker.touch()
+            except OSError:
+                pass
+
     def _build_header(self, layout):
         top = QtWidgets.QHBoxLayout()
-        top.setSpacing(12)
-        title_col = QtWidgets.QVBoxLayout()
-        title_col.setSpacing(2)
-
-        title_row = QtWidgets.QHBoxLayout()
-        title_row.setSpacing(10)
-        title_row.addWidget(self._plain_label("학습", "Title", wrap=False))
-        local_pill = self._plain_label("로컬 저장", wrap=False)
-        local_pill.setStyleSheet(_pill_qss("mint"))
-        local_pill.setToolTip("녹화 자료는 이 PC에만 저장됩니다.")
-        title_row.addWidget(local_pill)
-        title_row.addStretch()
-        title_col.addLayout(title_row)
-
-        title_col.addWidget(self._plain_label(
-            "직접 플레이 화면과 조작만 PC에 저장합니다.",
-            "Subtitle",
-        ))
-        top.addLayout(title_col, 1)
-
-        folder = QtWidgets.QPushButton("저장 폴더")
-        folder.setObjectName("Folder")
-        folder.setCursor(QtCore.Qt.PointingHandCursor)
-        folder.setToolTip(f"{self.root}\n원본 녹화는 자동 삭제되지 않습니다.")
-        folder.clicked.connect(self._open_folder)
-        top.addWidget(folder, 0, QtCore.Qt.AlignTop)
+        top.setSpacing(10)
+        top.addWidget(self._plain_label("학습", "Title", wrap=False))
+        top.addStretch()
         layout.addLayout(top)
 
-    def _build_recording_card(self, layout):
+    def _build_controls_card(self, layout):
         card = QtWidgets.QFrame()
         card.setObjectName("DashCard")
         box = QtWidgets.QVBoxLayout(card)
-        box.setContentsMargins(14, 9, 14, 9)
-        box.setSpacing(7)
-
-        top = QtWidgets.QHBoxLayout()
-        top.setSpacing(10)
-        status_col = QtWidgets.QVBoxLayout()
-        status_col.setSpacing(2)
-        head_line = QtWidgets.QHBoxLayout()
-        head_line.setSpacing(8)
-        head_line.addWidget(self._plain_label("녹화", "CardTitle", wrap=False))
-        self._rec_pill = self._plain_label("대기", wrap=False)
-        self._rec_pill.setStyleSheet(_pill_qss("idle"))
-        head_line.addWidget(self._rec_pill)
-        head_line.addStretch()
-        status_col.addLayout(head_line)
-
-        self.operation = self._plain_label("", "OperationText")
-        self.operation.hide()
-        status_col.addWidget(self.operation)
-        top.addLayout(status_col, 1)
-
-        btn_row = QtWidgets.QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.record_start = QtWidgets.QPushButton("녹화 시작")
-        self.record_start.setObjectName("PrimaryBtn")
-        self.record_start.setCursor(QtCore.Qt.PointingHandCursor)
-        self.record_start.clicked.connect(self._start)
-        btn_row.addWidget(self.record_start)
-
-        self.record_stop = QtWidgets.QPushButton("녹화 정지")
-        self.record_stop.setObjectName("DangerBtn")
-        self.record_stop.setCursor(QtCore.Qt.PointingHandCursor)
-        self.record_stop.clicked.connect(self._stop)
-        btn_row.addWidget(self.record_stop)
-        top.addLayout(btn_row)
-        box.addLayout(top)
-
-        kpi_grid = QtWidgets.QGridLayout()
-        kpi_grid.setSpacing(8)
-
-        def make_tile(title, value, sub="", hero=False, val_name="KpiValue"):
-            tile = QtWidgets.QFrame()
-            tile.setObjectName("MetricTileHero" if hero else "MetricTile")
-            tbox = QtWidgets.QVBoxLayout(tile)
-            tbox.setContentsMargins(10, 6, 10, 6)
-            tbox.setSpacing(1)
-            tbox.addWidget(self._plain_label(title, "KpiLabel", wrap=False))
-            val_lbl = self._plain_label(value, "KpiHeroValue" if hero else val_name, wrap=False)
-            tbox.addWidget(val_lbl)
-            sub_lbl = self._plain_label(sub, "KpiSub", wrap=False)
-            sub_lbl.setVisible(bool(sub))
-            tbox.addWidget(sub_lbl)
-            return tile, val_lbl, sub_lbl
-
-        dur_tile, self._kpi_total_duration, self._kpi_session_duration = make_tile(
-            "누적 녹화", "00:00:00", "", hero=True)
-        frm_tile, self._kpi_frames, _ = make_tile("프레임", "0")
-        evt_tile, self._kpi_events, _ = make_tile("입력", "0", val_name="KpiValueMint")
-        ui_tile, self._kpi_ui_frames, self.ui_count = make_tile("별도 UI", "0장")
-        ui_tile.setToolTip(
-            "소지품, 보관함, 상점 화면은 PC에 별도 저장되며 현재 학습과 API에서 제외됩니다."
-        )
-        self.ui_count.setText("이번 녹화 별도 UI 0장")
-        self.ui_count.hide()
-
-        kpi_grid.addWidget(dur_tile, 0, 0)
-        kpi_grid.addWidget(frm_tile, 0, 1)
-        kpi_grid.addWidget(evt_tile, 0, 2)
-        kpi_grid.addWidget(ui_tile, 0, 3)
-        for col, stretch in ((0, 3), (1, 2), (2, 2), (3, 2)):
-            kpi_grid.setColumnStretch(col, stretch)
-        box.addLayout(kpi_grid)
-
-        self.counts = self._plain_label("누적 00:00:00, " + self._counts, "CountsStrip")
-        self.counts.setParent(card)
-        self.counts.hide()
-
-        layout.addWidget(card)
-
-    def _build_vision_card(self, layout):
-        card = QtWidgets.QFrame()
-        card.setObjectName("DashCard")
-        box = QtWidgets.QVBoxLayout(card)
-        box.setContentsMargins(14, 9, 14, 9)
-        box.setSpacing(7)
+        box.setContentsMargins(14, 10, 14, 10)
+        box.setSpacing(8)
 
         head = QtWidgets.QHBoxLayout()
         head.setSpacing(8)
-        head.addWidget(self._plain_label("시각 AI", "CardTitleCyan", wrap=False))
+        head.addWidget(self._plain_label("녹화", "CardTitle", wrap=False))
+        self._rec_pill = self._plain_label("대기", wrap=False)
+        self._rec_pill.setStyleSheet(_pill_qss("idle"))
+        head.addWidget(self._rec_pill)
         head.addStretch()
+        head.addWidget(self._plain_label("시각 AI", "CardTitleCyan", wrap=False))
         self._vision_state_pill = self._plain_label("확인 중", wrap=False)
         self._vision_state_pill.setStyleSheet(_pill_qss("idle"))
         head.addWidget(self._vision_state_pill)
         box.addLayout(head)
 
-        exam_panel = self._exam_panel = QtWidgets.QFrame()
-        exam_panel.setObjectName("SubPanel")
-        ebox = QtWidgets.QVBoxLayout(exam_panel)
-        ebox.setContentsMargins(12, 8, 12, 8)
-        ebox.setSpacing(6)
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.record_start = QtWidgets.QPushButton("녹화")
+        self.record_start.setObjectName("PrimaryBtn")
+        self.record_start.setCursor(QtCore.Qt.PointingHandCursor)
+        self.record_start.clicked.connect(self._start)
+        btn_row.addWidget(self.record_start)
 
-        exam_top = QtWidgets.QHBoxLayout()
-        exam_top.setSpacing(14)
+        self.record_stop = QtWidgets.QPushButton("녹화 중지")
+        self.record_stop.setObjectName("DangerBtn")
+        self.record_stop.setCursor(QtCore.Qt.PointingHandCursor)
+        self.record_stop.clicked.connect(self._stop)
+        btn_row.addWidget(self.record_stop)
 
-        score_col = QtWidgets.QVBoxLayout()
-        score_col.setSpacing(3)
-        score_col.addWidget(self._plain_label("최근 시험", "SectionEyebrow", wrap=False))
-        num_row = QtWidgets.QHBoxLayout()
-        num_row.setSpacing(4)
-        self._exam_score_value = self._plain_label("—", "ExamScoreHero", wrap=False)
-        num_row.addWidget(self._exam_score_value)
-        num_row.addWidget(self._plain_label("/ 100", "ExamScoreUnit", wrap=False), 0, QtCore.Qt.AlignBottom)
-        num_row.addStretch()
-        score_col.addLayout(num_row)
+        self.vision_train = QtWidgets.QPushButton("AI 학습")
+        self.vision_train.setObjectName("PrimaryBtn")
+        self.vision_train.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_train.clicked.connect(self._toggle_training)
+        btn_row.addWidget(self.vision_train)
 
-        badge_row = QtWidgets.QHBoxLayout()
-        badge_row.setSpacing(6)
-        self._exam_status_badge = self._plain_label("기록 없음", wrap=False)
-        self._exam_status_badge.setStyleSheet(_pill_qss("idle"))
-        badge_row.addWidget(self._exam_status_badge)
-        badge_row.addStretch()
-        score_col.addLayout(badge_row)
+        self.vision_play = QtWidgets.QPushButton("AI 플레이")
+        self.vision_play.setObjectName("MintBtn")
+        self.vision_play.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_play.clicked.connect(self._toggle_play)
+        btn_row.addWidget(self.vision_play)
+        btn_row.addStretch()
+        box.addLayout(btn_row)
 
-        self._exam_meta = self._plain_label("", "MutedNote")
-        self._exam_meta.hide()
-        score_col.addWidget(self._exam_meta)
-        score_col.addStretch()
-        exam_top.addLayout(score_col, 4)
+        self.counts = self._plain_label("누적 00:00:00, " + self._counts, "CountsStrip")
+        box.addWidget(self.counts)
 
-        bars_col = QtWidgets.QGridLayout()
-        bars_col.setHorizontalSpacing(10)
-        bars_col.setVerticalSpacing(4)
-        for row_idx, (key, title, weight, obj_name, _color) in enumerate(_EXAM_COMPONENTS):
-            name_lbl = self._plain_label(title, "ExamBarName", wrap=False)
-            weight_lbl = self._plain_label(weight, "ExamBarWeight", wrap=False)
-            bar = QtWidgets.QProgressBar()
-            bar.setObjectName(obj_name)
-            bar.setRange(0, 1000)
-            bar.setValue(0)
-            bar.setTextVisible(False)
-            val_lbl = self._plain_label("—", "ExamBarVal", wrap=False)
-            val_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-            val_lbl.setMinimumWidth(44)
-            anim = QtCore.QPropertyAnimation(bar, b"value", self)
-            anim.setDuration(240)
-            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
-            self._exam_bars[key] = (bar, val_lbl, anim)
-            self._exam_bar_anims.append(anim)
-            bars_col.addWidget(name_lbl, row_idx, 0)
-            bars_col.addWidget(weight_lbl, row_idx, 1)
-            bars_col.addWidget(bar, row_idx, 2)
-            bars_col.addWidget(val_lbl, row_idx, 3)
-        bars_col.setColumnStretch(2, 1)
-        exam_top.addLayout(bars_col, 6)
-        ebox.addLayout(exam_top)
-
-        self.vision_exam = self._plain_label("", "ExamLogBox")
-        self.vision_exam.setParent(exam_panel)
-        self.vision_exam.hide()
-
-        self._exam_history_section = _CollapsibleSection(
-            "기존 시험",
-            "",
-            parent=exam_panel,
-            expanded=False,
-            compact=True,
-        )
-        self._exam_history_detail = self._plain_label("", "ExamHistoryDetail")
-        self._exam_history_section.content_layout.addWidget(self._exam_history_detail)
-        self._exam_history_section.hide()
-        ebox.addWidget(self._exam_history_section)
-        box.addWidget(exam_panel)
+        self.operation = self._plain_label("", "OperationText")
+        self.operation.hide()
+        box.addWidget(self.operation)
 
         self._vision_lock_box = QtWidgets.QFrame()
         self._vision_lock_box.setObjectName("VisionLockBox")
@@ -980,52 +855,10 @@ class LearningPage(QtWidgets.QWidget):
         self._vision_lock_box.setStyleSheet(_banner_qss("idle"))
         box.addWidget(self._vision_lock_box)
 
-        action_row = QtWidgets.QHBoxLayout()
-        action_row.setSpacing(8)
-        self.vision_train = QtWidgets.QPushButton("AI 학습")
-        self.vision_train.setObjectName("PrimaryBtn")
-        self.vision_train.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_train.clicked.connect(self._toggle_training)
-        action_row.addWidget(self.vision_train)
-        self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습")
-        self._teacher_marker = self.root / "demo_teacher.enabled"
-        self.teacher.setChecked(self._teacher_marker.is_file())
-        self.teacher.toggled.connect(self._toggle_teacher)
-        action_row.addWidget(self.teacher)
-        action_row.addStretch()
-        box.addLayout(action_row)
-        self.teacher_error = self._plain_label("", "InlineStatus")
-        self.teacher_error.hide()
-        box.addWidget(self.teacher_error)
-        box.addWidget(self._plain_label(
-            "수동 채점은 마스킹한 게임 화면과 행동을 OpenAI에 보냅니다. 회당 최대 100건, $1 이내입니다. 선택은 유지됩니다.",
-            "MutedNote",
-        ))
-
-        self._play_section = _CollapsibleSection("플레이", parent=card)
-        action_row = QtWidgets.QHBoxLayout()
-
-        self.vision_preview = QtWidgets.QPushButton("입력 없이 예측")
-        self.vision_preview.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_preview.clicked.connect(lambda: self._vision("vision_preview"))
-        action_row.addWidget(self.vision_preview)
-
-        self.vision_play = QtWidgets.QPushButton("AI 플레이")
-        self.vision_play.setObjectName("MintBtn")
-        self.vision_play.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_play.clicked.connect(lambda: self._vision("vision_play"))
-        action_row.addWidget(self.vision_play)
-
-        self.vision_stop = QtWidgets.QPushButton("AI 정지")
-        self.vision_stop.setObjectName("DangerBtn")
-        self.vision_stop.setCursor(QtCore.Qt.PointingHandCursor)
-        self.vision_stop.clicked.connect(self._stop_vision)
-        action_row.addWidget(self.vision_stop)
-        self._play_section.content_layout.addLayout(action_row)
-
         self.vision_status = self._plain_label("", "VisionStatusText")
         self.vision_status.hide()
         box.addWidget(self.vision_status)
+
         self._vision_progress_seen = False
         self._vision_progress_box = QtWidgets.QFrame()
         self._vision_progress_box.setObjectName("VisionProgressBox")
@@ -1060,104 +893,97 @@ class LearningPage(QtWidgets.QWidget):
         pbox.addWidget(self.vision_progress)
         self._reset_vision_progress()
         box.addWidget(self._vision_progress_box)
-        self.vision_metrics = self._plain_label("", "MetricsStrip")
-        self.vision_metrics.setParent(card)
-        self.vision_metrics.hide()
-
-        box.addWidget(self._play_section)
-        settings_panel = QtWidgets.QFrame()
-        settings_panel.setObjectName("SubPanel")
-        sbox = QtWidgets.QVBoxLayout(settings_panel)
-        sbox.setContentsMargins(14, 11, 14, 11)
-        sbox.setSpacing(9)
-        sbox.addWidget(self._plain_label("자동 학습", "SectionEyebrow", wrap=False))
-
-        auto_row = QtWidgets.QHBoxLayout()
-        auto_row.setSpacing(10)
-        self.vision_auto = QtWidgets.QCheckBox("시각 AI 자동 학습")
-        self.vision_auto.setToolTip(
-            "30초마다 새 녹화를 확인해 PC에서 이어 학습합니다. 기본 학습은 API 비용이 없으며 AI 정지 시 해제됩니다."
-        )
-        self.vision_auto.setChecked(self._marker.is_file())
-        self.vision_auto.toggled.connect(self._toggle_auto)
-        auto_row.addWidget(self.vision_auto)
-        auto_row.addStretch()
-        self.auto_status = self._plain_label("", "InlineStatus", wrap=False)
-        self._set_auto_status("대기 (30초 주기)" if self.vision_auto.isChecked() else "")
-        auto_row.addWidget(self.auto_status)
-        sbox.addLayout(auto_row)
-
-        judge_row = QtWidgets.QHBoxLayout()
-        judge_row.setSpacing(10)
-        self.vision_judge = QtWidgets.QCheckBox("OpenAI API 자동 판정")
-        self.vision_judge.setChecked(self._judge_marker.is_file())
-        self.vision_judge.toggled.connect(self._toggle_judge)
-        judge_row.addWidget(self.vision_judge)
-        judge_row.addStretch()
-        self.judge_status = self._plain_label("", "InlineStatus", wrap=False)
-        self._set_judge_status("자동 학습과 함께 동작" if self.vision_judge.isChecked() else "")
-        self.judge_progress.connect(self._set_judge_status)
-        judge_row.addWidget(self.judge_status)
-        sbox.addLayout(judge_row)
 
         api_box = QtWidgets.QFrame()
         api_box.setObjectName("ApiCostNotice")
         abox = QtWidgets.QVBoxLayout(api_box)
-        abox.setContentsMargins(11, 8, 11, 8)
-        abox.addWidget(self._plain_label(
-            "OpenAI API 판정 선택 시 마스킹된 행동 전후 화면만 전송됩니다(키, 채팅, 로그 제외). 하루 최대 100건이며 요금이 발생할 수 있습니다.",
+        abox.setContentsMargins(10, 6, 10, 6)
+        self.api_cost_notice = self._plain_label(
+            "OpenAI API: 마스킹 화면만 전송, 수동 회당·자동 일일 최대 100건($1 이내), 요금 발생 가능",
             "MutedNote",
-        ))
-        sbox.addWidget(api_box)
-
-        self.auto_history = self._plain_label("", "AutoHistoryBox")
-        self.auto_history.hide()
-        sbox.addWidget(self.auto_history)
-        self._settings_section = _CollapsibleSection("설정", parent=card)
-        self._settings_section.content_layout.addWidget(settings_panel)
-        box.addWidget(self._settings_section)
+        )
+        abox.addWidget(self.api_cost_notice)
+        box.addWidget(api_box)
 
         layout.addWidget(card)
 
-    def _build_speed_section(self, layout):
-        self._speed_section = _CollapsibleSection(
-            "속도 측정",
+    def _build_hidden_controls(self):
+        self._hidden_controls = QtWidgets.QWidget(self)
+        self._hidden_controls.hide()
+
+        self.ui_count = self._plain_label("이번 녹화 별도 UI 0장")
+        self.ui_count.setParent(self._hidden_controls)
+        self.ui_count.hide()
+
+        self.vision_metrics = self._plain_label("", "MetricsStrip")
+        self.vision_metrics.setParent(self._hidden_controls)
+        self.vision_metrics.hide()
+
+        self._exam_panel = QtWidgets.QFrame(self._hidden_controls)
+        self._exam_panel.setObjectName("SubPanel")
+        self._exam_panel.hide()
+        self._exam_score_value = self._plain_label("—", "ExamScoreHero", wrap=False)
+        self._exam_score_value.setParent(self._exam_panel)
+        self._exam_status_badge = self._plain_label("기록 없음", wrap=False)
+        self._exam_status_badge.setParent(self._exam_panel)
+        self._exam_meta = self._plain_label("", "MutedNote")
+        self._exam_meta.setParent(self._exam_panel)
+        for key, _title, _weight, obj_name, _color in _EXAM_COMPONENTS:
+            bar = QtWidgets.QProgressBar(self._exam_panel)
+            bar.setObjectName(obj_name)
+            bar.setRange(0, 1000)
+            bar.setValue(0)
+            val_lbl = self._plain_label("—", "ExamBarVal", wrap=False)
+            val_lbl.setParent(self._exam_panel)
+            anim = QtCore.QPropertyAnimation(bar, b"value", self)
+            anim.setDuration(240)
+            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+            self._exam_bars[key] = (bar, val_lbl, anim)
+            self._exam_bar_anims.append(anim)
+        self.vision_exam = self._plain_label("", "ExamLogBox")
+        self.vision_exam.setParent(self._exam_panel)
+        self.vision_exam.hide()
+        self._exam_history_section = _CollapsibleSection(
+            "기존 시험",
             "",
-            parent=self,
+            parent=self._exam_panel,
             expanded=False,
+            compact=True,
         )
-        sec = self._speed_section.content_layout
+        self._exam_history_detail = self._plain_label("", "ExamHistoryDetail")
+        self._exam_history_section.content_layout.addWidget(self._exam_history_detail)
+        self._exam_history_section.hide()
 
+        self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습", self._hidden_controls)
+        self.teacher.setChecked(True)
+        self.teacher.toggled.connect(self._toggle_teacher)
+        self.teacher.hide()
+        self.teacher_error = self._plain_label("", "InlineStatus")
+        self.teacher_error.setParent(self._hidden_controls)
+        self.teacher_error.hide()
 
-        speed_box = QtWidgets.QFrame()
-        speed_box.setObjectName("SubPanel")
-        spbox = QtWidgets.QVBoxLayout(speed_box)
-        spbox.setContentsMargins(14, 12, 14, 12)
-        spbox.setSpacing(8)
-        spbox.addWidget(self._plain_label("구간 속도 측정", "SectionEyebrow", wrap=False))
+        self.vision_auto = QtWidgets.QCheckBox("시각 AI 자동 학습", self._hidden_controls)
+        self.vision_auto.setChecked(True)
+        self.vision_auto.toggled.connect(self._toggle_auto)
+        self.vision_auto.hide()
+        self.auto_status = self._plain_label("", "InlineStatus", wrap=False)
+        self.auto_status.setParent(self._hidden_controls)
+        self.auto_status.hide()
+        self._set_auto_status("대기 (30초 주기)")
 
-        self.speed = SpeedTimers(self.root)
-        self.speed_rows = {}
-        for kind, title in (("quest", "퀘스트"), ("map", "지도")):
-            row = QtWidgets.QHBoxLayout()
-            row.setSpacing(8)
-            info = self._plain_label("")
-            row.addWidget(info, 1)
-            start = QtWidgets.QPushButton("시작")
-            start.setObjectName("CompactBtn")
-            start.setCursor(QtCore.Qt.PointingHandCursor)
-            start.clicked.connect(lambda checked=False, k=kind: self._mark_speed(k, False))
-            row.addWidget(start)
-            finish = QtWidgets.QPushButton("완료")
-            finish.setObjectName("CompactBtn")
-            finish.setCursor(QtCore.Qt.PointingHandCursor)
-            finish.clicked.connect(lambda checked=False, k=kind: self._mark_speed(k, True))
-            row.addWidget(finish)
-            spbox.addLayout(row)
-            self.speed_rows[kind] = title, info, start, finish
-        sec.addWidget(speed_box)
+        self.vision_judge = QtWidgets.QCheckBox("OpenAI API 자동 판정", self._hidden_controls)
+        self.vision_judge.setChecked(True)
+        self.vision_judge.toggled.connect(self._toggle_judge)
+        self.vision_judge.hide()
+        self.judge_status = self._plain_label("", "InlineStatus", wrap=False)
+        self.judge_status.setParent(self._hidden_controls)
+        self.judge_status.hide()
+        self._set_judge_status("자동 학습과 함께 동작")
+        self.judge_progress.connect(self._set_judge_status)
 
-        layout.addWidget(self._speed_section)
+        self.auto_history = self._plain_label("", "AutoHistoryBox")
+        self.auto_history.setParent(self._hidden_controls)
+        self.auto_history.hide()
 
     def _history_ui(self, layout):
         self._segment_cache = {}
@@ -1339,7 +1165,7 @@ class LearningPage(QtWidgets.QWidget):
 
     def _set_vision_status(self, text):
         cleaned = _clean_visible(text).strip()
-        if (cleaned == self.vision_train.text() + " 준비 중"
+        if (cleaned == "AI 학습 준비 중"
                 or (cleaned == "시각 AI 정지 중" and self._job == "vision_train")):
             self._vision_progress_seen = False
             self._reset_vision_progress()
@@ -1349,31 +1175,10 @@ class LearningPage(QtWidgets.QWidget):
     def _set_auto_status(self, text):
         cleaned = _clean_visible(text).strip()
         self.auto_status.setText(cleaned)
-        self.auto_status.setVisible(bool(cleaned))
 
     def _set_judge_status(self, text):
         cleaned = _clean_visible(text).strip()
         self.judge_status.setText(cleaned)
-        self.judge_status.setVisible(bool(cleaned))
-
-    def _update_recording_kpis(self):
-        total = learning_history.format_duration(self._saved_seconds + self._seconds)
-        self._kpi_total_duration.setText(total)
-        if self._recording:
-            self._kpi_session_duration.setText("이번 " + learning_history.format_duration(self._seconds))
-            self._kpi_session_duration.show()
-        else:
-            self._kpi_session_duration.setText("")
-            self._kpi_session_duration.hide()
-        self._kpi_frames.setText(f"{self._frames:,}")
-        self._kpi_events.setText(f"{self._events:,}")
-        self._kpi_ui_frames.setText(f"{self._ui_frames:,}장")
-
-    def _update_speed_badge(self):
-        if self.speed.active:
-            self._speed_section.set_badge(f"속도 측정 {len(self.speed.active)}건", "mint")
-        else:
-            self._speed_section.set_badge("")
 
     def _open_segment(self, index):
         path = index.model().rows[index.row()][-1]
@@ -1450,56 +1255,29 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording:
             counts += ", 이번 " + learning_history.format_duration(self._seconds)
         self.counts.setText(counts)
-        self._update_recording_kpis()
         return counts
 
     def is_recording(self):
-        # Shared exclusion callback for automation and updates.
         return self._recording or self._job in _VISION
 
     def is_training(self):
         return self._job == "vision_train"
+
+    def is_playing(self):
+        return self._job == "vision_play"
 
     def speed_line(self, line):
         if self._recording and not self._job:
             state = self.recorder.status()
             if state.get("running"):
                 self.speed.live(line, state)
-                self._show_speed(state)
-
-    def _mark_speed(self, kind, finish):
-        if self._recording and not self._job:
-            state = self.recorder.status()
-            if state.get("running"):
-                action = self.speed.finish if finish else self.speed.start
-                action(kind, state)
-                self._show_speed(state)
-
-    def _show_speed(self, state):
-        enabled = self._recording and not self._job and state.get("running", False)
-        for kind, (title, info, start, finish) in self.speed_rows.items():
-            active = kind in self.speed.active
-            seconds = self.speed.elapsed(kind, state)
-            base_text = f"{title} (기준 {BASE_SECONDS[kind] // 60}분)"
-            if kind in self.speed.results:
-                info.setText(f"{base_text}  {seconds:.1f}초  완료 {speed_points(kind, seconds):+.2f}점")
-            elif active:
-                detail = self.speed.errors[kind] if kind in self.speed.errors else "측정 중"
-                info.setText(f"{base_text}  {seconds:.1f}초  {_clean_visible(detail)}")
-            else:
-                info.setText(base_text)
-            start.setEnabled(bool(enabled and not active))
-            finish.setEnabled(bool(enabled and active and seconds > 0 and state.get("last_frame_t") is not None))
-        self._update_speed_badge()
 
     def _sync(self):
-        self._show_speed(self.recorder.status() if self._recording else {})
         idle = not self._recording and not self._job
         self.record_start.setEnabled(idle)
         self.teacher.setEnabled(idle)
         self.record_stop.setEnabled(self._recording and not self._job)
         self._sync_vision()
-        self._update_speed_badge()
 
     _VISION_PROGRESS_RE = re.compile(r"^학습 진행 (\d{1,3})%(?:[ \t]+(.*))?$")
 
@@ -1659,41 +1437,40 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording:
             pill, tone = "녹화 중", "warn"
             msg = "녹화 중에는 시각 AI를 사용할 수 없습니다."
-            tip = "녹화 정지 후 사용 가능"
+            tip = "녹화 중지 후 사용 가능"
             self.vision_train.setToolTip(tip)
-            self.vision_preview.setToolTip(tip)
             self.vision_play.setToolTip(tip)
+        elif self.is_playing():
+            pill, tone = "플레이 중", "mint"
+            msg = "AI 플레이 중입니다. 플레이 중지 버튼 또는 Esc로 정지합니다."
+            self.vision_train.setToolTip("현재 작업 완료 후 사용 가능")
+            self.vision_play.setToolTip("플레이 중지 (Esc)")
         elif self._job:
             pill, tone = "작업 중", "cyan"
             msg = "현재 작업이 끝난 뒤 사용할 수 있습니다."
             tip = "현재 작업 완료 후 사용 가능"
             self.vision_train.setToolTip(tip)
-            self.vision_preview.setToolTip(tip)
             self.vision_play.setToolTip(tip)
         elif not available:
             pill, tone = "실행 환경 없음", "error"
             msg = "시각 AI 실행 환경을 찾을 수 없습니다."
             tip = "시각 AI 구성 요소 설치 필요"
             self.vision_train.setToolTip(tip)
-            self.vision_preview.setToolTip(tip)
             self.vision_play.setToolTip(tip)
         elif not candidate:
             pill, tone = "학습 필요", "warn"
             msg = "학습된 모델이 없습니다. 먼저 학습을 실행하세요."
             self.vision_train.setToolTip("PC 녹화로 시각 AI를 학습합니다. 다음 학습은 기존 모델에서 이어갑니다.")
-            self.vision_preview.setToolTip("모델 학습 후 사용 가능")
             self.vision_play.setToolTip("학습 및 검증 통과 후 사용 가능")
         elif not ready:
             pill, tone = "플레이 잠김", "warn"
-            msg = "검증 기준 미달. 입력 없이 예측만 가능합니다."
+            msg = "검증 기준 미달. 추가 학습이 필요합니다."
             self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
-            self.vision_preview.setToolTip("입력 없이 예측만 확인 (Esc 정지)")
             self.vision_play.setToolTip("검증 통과 후 사용 가능")
         else:
             pill, tone = "플레이 가능", "mint"
             msg = "검증 통과. 확인하면 시작합니다. Esc로 정지합니다."
             self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
-            self.vision_preview.setToolTip("입력 없이 예측만 확인 (Esc 정지)")
             self.vision_play.setToolTip("확인 후 게임 입력으로 플레이 (Esc 정지)")
 
         self._vision_state_pill.setText(pill)
@@ -1702,8 +1479,6 @@ class LearningPage(QtWidgets.QWidget):
         self._vision_lock_box.setStyleSheet(_banner_qss(tone))
 
     def _sync_vision(self):
-        self.vision_stop.setEnabled(not self.is_training() and (
-            self.vision_auto.isChecked() or (self._job in _PLAYBACK and not self._cancel.is_set())))
         available = candidate = ready = False
         if not (self._closing or self._job or self._recording):
             folder = self.root.parent / "vision-policy"
@@ -1716,7 +1491,7 @@ class LearningPage(QtWidgets.QWidget):
                 available = candidate = ready = False
             parts = ["실행 환경 없음" if not available else
                      "학습 필요" if not candidate else
-                     "검증 통과, 플레이 가능" if ready else "검증 기준 미달, 예측만 가능"]
+                     "검증 통과, 플레이 가능" if ready else "검증 기준 미달, 학습 필요"]
             try:
                 metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -1742,14 +1517,17 @@ class LearningPage(QtWidgets.QWidget):
             self._exam_panel.setToolTip(detail_tip)
             self._vision_lock_box.setToolTip(detail_tip)
         training = self.is_training()
+        playing = self.is_playing()
         self.vision_train.setText("학습 중지" if training else "AI 학습")
         self.vision_train.setEnabled(not self._cancel.is_set() if training else bool(available))
-        self.vision_preview.setEnabled(bool(candidate))
-        self.vision_play.setEnabled(bool(ready))
+        self.vision_play.setText("플레이 중지" if playing else "AI 플레이")
+        self.vision_play.setEnabled(not self._cancel.is_set() if playing else bool(ready))
         self._update_vision_lock_notice(available, candidate, ready)
         self._vision_lock_box.setVisible(not training)
         if training:
             self.vision_train.setToolTip("학습 중지")
+        if playing:
+            self.vision_play.setToolTip("플레이 중지 (Esc)")
 
     def _confirm_vision_play(self):
         dialog = QtWidgets.QDialog(self)
@@ -1832,18 +1610,36 @@ class LearningPage(QtWidgets.QWidget):
             self._set_auto_status("자동 학습 설정 저장 실패 (폴더 권한 확인)")
         self._sync_vision()
 
+    def _append_log(self, message):
+        path = self.root / "vision_auto.log"
+        entry = time.strftime("%m/%d %H:%M ") + _clean_visible(message)
+        with _log_lock:
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                rows = path.read_text(encoding="utf8").splitlines() if path.is_file() else []
+                rows.append(entry)
+                path.write_text("\n".join(rows[-100:]), encoding="utf8")
+            except (OSError, ValueError):
+                return
+
+    def _log_api_fallback(self, source, reason):
+        detail = f"{source} 실패 ({_clean_visible(reason)}), 로컬 학습 진행"
+        _logger.warning("%s", detail)
+        self._append_log(detail)
+
     def _auto_log(self, message=None):
         path = self.root / "vision_auto.log"
-        try:
-            rows = path.read_text(encoding="utf8").splitlines() if path.is_file() else []
-            if message:
-                rows.append(time.strftime("%m/%d %H:%M ") + _clean_visible(message))
-                path.write_text("\n".join(rows[-100:]), encoding="utf8")
-            cleaned_rows = [_clean_visible(row) for row in rows[-3:]]
-            self.auto_history.setText("자동 학습 기록\n" + "\n".join(cleaned_rows) if cleaned_rows else "")
-        except (OSError, ValueError):
-            self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
-        self.auto_history.setVisible(bool(self.auto_history.text()))
+        with _log_lock:
+            try:
+                rows = path.read_text(encoding="utf8").splitlines() if path.is_file() else []
+                if message:
+                    self.root.mkdir(parents=True, exist_ok=True)
+                    rows.append(time.strftime("%m/%d %H:%M ") + _clean_visible(message))
+                    path.write_text("\n".join(rows[-100:]), encoding="utf8")
+                cleaned_rows = [_clean_visible(row) for row in rows[-3:]]
+                self.auto_history.setText("자동 학습 기록\n" + "\n".join(cleaned_rows) if cleaned_rows else "")
+            except (OSError, ValueError):
+                self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
 
     def _toggle_judge(self, enabled):
         if not enabled:
@@ -1858,33 +1654,49 @@ class LearningPage(QtWidgets.QWidget):
         except OSError:
             self._set_judge_status("API 판정 설정 저장 실패 (폴더 권한 확인)")
 
+    def _pending_flags(self):
+        base = self.root / "vision_pending"
+        if not base.is_dir():
+            return ()
+        return tuple(sorted(p.parent.name for p in base.glob("*/closed.flag")))
+
     def _auto_tick(self):
         if self._closing or not self.vision_auto.isChecked() or not self._marker.is_file():
             return
         if self._job or self._recording:
             return
         busy = self.block_play()
+        pending = self._pending_flags()
+        if pending and pending != self._stopped_pending:
+            self._stopped_pending = None
         judge = (self.vision_judge.isChecked() and self._judge_marker.is_file()
-                 and any((self.root / "vision_pending").glob("*/closed.flag")))
-        self._judge_cancel.clear()
-        self._cancel.clear()
+                 and bool(pending) and pending != self._stopped_pending)
+        snapshot = None
         if not judge:
             now = time.monotonic()
             if now < self._retry_at or (busy and now < self._busy_at):
                 return
             try:
-                snapshot = self._snapshot(True, busy)
-                if snapshot is None or (snapshot == self._retry_snapshot and self._tries >= 3):
+                snapshot = self._snapshot(True, busy, check_cancel=False)
+                if (snapshot is None
+                        or snapshot == self._stopped_snapshot
+                        or (snapshot == self._retry_snapshot and self._tries >= 3)):
                     self._set_auto_status("새 자료 대기")
                     return
+                self._stopped_snapshot = None
             except OSError:
                 self._set_auto_status("자료 확인 실패")
                 return
+        self._judge_cancel.clear()
+        self._cancel.clear()
+        self._active_snapshot = snapshot
         self._auto_job = True
         self._set_auto_status("자료 확인 중")
         self._launch("vision_train", lambda: self._automatic(busy, judge))
 
     def _automatic(self, busy, judge):
+        if self._cancel.is_set():
+            return "자동 학습 중지"
         if not _automatic_lock.acquire(blocking=False):
             return "다른 자동 학습 작업 대기"
         try:
@@ -1893,16 +1705,25 @@ class LearningPage(QtWidgets.QWidget):
             _automatic_lock.release()
 
     def _check_feedback(self, busy, judge):
+        if self._cancel.is_set() or not self._marker.is_file():
+            return "자동 학습 중지"
         if (judge and self._marker.is_file() and self._judge_marker.is_file()
                 and not self._judge_cancel.is_set()):
             try:
                 from .vision_judge import judge_pending
                 counts = judge_pending(self.root, self._judge_cancel, self.judge_progress.emit)
-                self.judge_progress.emit(", ".join(
-                    f"{label} {counts[key]}" for label, key in (
-                        ("판정", "judged"), ("채택", "accepted"), ("불확실", "unknown"),
-                        ("실패", "failed"), ("대기", "pending"))))
-            except Exception:
+                if isinstance(counts, dict):
+                    if counts.get("failed"):
+                        self._log_api_fallback("API 판정", f"실패 {counts['failed']}건")
+                    self.judge_progress.emit(", ".join(
+                        f"{label} {counts[key]}" for label, key in (
+                            ("판정", "judged"), ("채택", "accepted"), ("불확실", "unknown"),
+                            ("실패", "failed"), ("대기", "pending"))))
+            except Exception as exc:
+                if self._cancel.is_set():
+                    return "자동 학습 중지"
+                reason = str(exc).strip() or type(exc).__name__
+                self._log_api_fallback("API 판정", reason)
                 self.judge_progress.emit("API 판정 실패 (다음 주기에 재시도)")
         if self._cancel.is_set() or not self._marker.is_file():
             return "자동 학습 중지"
@@ -1911,8 +1732,14 @@ class LearningPage(QtWidgets.QWidget):
             return "자동 학습 대기 (5분 간격)"
         try:
             snapshot = self._snapshot(True, busy)
+            if self._cancel.is_set():
+                return "자동 학습 중지"
             if snapshot is None:
                 return "자동 학습 대기 (새 판정 16건 필요)" if busy else "자동 학습 대기 (새 자료 없음)"
+            if snapshot == self._stopped_snapshot:
+                return "자동 학습 대기 (중지된 자료)"
+            self._stopped_snapshot = None
+            self._active_snapshot = snapshot
             if snapshot != self._retry_snapshot:
                 self._retry_snapshot = snapshot
                 self._tries = 0
@@ -1922,6 +1749,8 @@ class LearningPage(QtWidgets.QWidget):
             if not available():
                 self._retry_at = now + 300
                 return "자동 학습 대기 (실행 환경 확인 필요)"
+            if self._cancel.is_set():
+                return "자동 학습 중지"
             if busy:
                 self._busy_at = now + 300
             self._attempted = True
@@ -1929,10 +1758,12 @@ class LearningPage(QtWidgets.QWidget):
             self.progress.emit("자동 학습 중")
             return self._train_snapshot(snapshot, busy)
         except Exception:
+            if self._cancel.is_set():
+                return "자동 학습 중지"
             self._retry_at = time.monotonic() + 300
             raise
 
-    def _snapshot(self, automatic, busy):
+    def _snapshot(self, automatic, busy, *, check_cancel=True):
         try:
             previous = json.loads(self._attempt.read_text(encoding="utf8"))
         except (FileNotFoundError, ValueError):
@@ -1943,7 +1774,7 @@ class LearningPage(QtWidgets.QWidget):
         added = 0
         for group in ("sessions", "vision_feedback"):
             for path in (self.root / group).glob("*/manifest.jsonl"):
-                if self._cancel.is_set():
+                if check_cancel and self._cancel.is_set():
                     return None
                 feedback = group == "vision_feedback"
                 if feedback and not path.parent.name.startswith("api_"):
@@ -1980,17 +1811,36 @@ class LearningPage(QtWidgets.QWidget):
         if busy:
             flag.touch()
         try:
-            if teacher:
-                from .vision_teacher import grade
-                grade(self.root, self._cancel, self.progress.emit)
-                if self._cancel.is_set():
-                    return "학습 중지"
+            use_teacher = bool(teacher)
+            if use_teacher:
+                fallback_reason = None
+                try:
+                    from .vision_teacher import grade
+                    report = grade(self.root, self._cancel, self.progress.emit)
+                except Exception as exc:
+                    if self._cancel.is_set():
+                        return "학습 중지"
+                    fallback_reason = str(exc).strip() or type(exc).__name__
+                else:
+                    if self._cancel.is_set() or (isinstance(report, dict) and report.get("cancelled")):
+                        return "학습 중지"
+                    if isinstance(report, dict):
+                        status = str(report.get("status", ""))
+                        if report.get("failed") or report.get("error"):
+                            fallback_reason = str(report.get("error") or status or "API 채점 실패")
+                        elif "API 키" in status or "로컬 학습만" in status:
+                            fallback_reason = status or "API 키 없음"
+                if fallback_reason is not None:
+                    use_teacher = False
+                    self._log_api_fallback("API 채점", fallback_reason)
+                    self.progress.emit(f"API 채점 실패 ({fallback_reason}), 로컬 학습 진행")
+            if self._cancel.is_set():
+                return "학습 중지"
             result = train_vision(self.root, self._cancel, self.progress.emit,
-                                  **({"teacher": True} if teacher else {}))
+                                  **({"teacher": True} if use_teacher else {}))
         finally:
             if busy:
                 flag.unlink(missing_ok=True)
-        # The bridge reports errors as strings as well as exceptions.
         if not self._cancel.is_set():
             if "학습 완료" in result or "유지했습니다" in result:
                 tmp = self._attempt.with_suffix(".tmp")
@@ -2004,11 +1854,15 @@ class LearningPage(QtWidgets.QWidget):
 
     def _toggle_training(self):
         if self.is_training():
-            if self._auto_job:
-                self.vision_auto.setChecked(False)
             self._cancel_vision()
         else:
             self._vision("vision_train")
+
+    def _toggle_play(self):
+        if self.is_playing():
+            self._cancel_vision()
+        else:
+            self._vision("vision_play")
 
     def _vision(self, job):
         if not self._vision_allowed(job):
@@ -2016,6 +1870,8 @@ class LearningPage(QtWidgets.QWidget):
         if job == "vision_play" and (not self._confirm_vision_play() or not self._vision_allowed(job)):
             return
         self._cancel.clear()
+        self._judge_cancel.clear()
+        self._active_snapshot = None
         self._set_vision_status(getattr(self, job).text() + " 준비 중")
         if job in _PLAYBACK:
             QtWidgets.QApplication.instance().installEventFilter(self)
@@ -2025,9 +1881,11 @@ class LearningPage(QtWidgets.QWidget):
         teacher = job == "vision_train" and self.teacher.isChecked()
         def run():
             if job == "vision_train":
-                return self._train_snapshot(self._snapshot(False, False), False, teacher=teacher)
+                snapshot = self._snapshot(False, False)
+                self._active_snapshot = snapshot
+                return self._train_snapshot(snapshot, False, teacher=teacher)
             from .vision_session import run as play
-            return play(self.root, self._cancel, self.progress.emit, preview=job == "vision_preview")
+            return play(self.root, self._cancel, self.progress.emit, preview=False)
 
         self._launch(job, run)
 
@@ -2047,12 +1905,12 @@ class LearningPage(QtWidgets.QWidget):
         QtWidgets.QApplication.instance().removeEventFilter(self)
 
     def _stop_vision(self):
-        self.vision_auto.setChecked(False)
         self._cancel_vision()
 
     def _cancel_vision(self):
         if self._job in _VISION:
             self._cancel.set()
+            self._judge_cancel.set()
             self._end_escape_watch()
             self._set_vision_status("시각 AI 정지 중")
             self._sync_vision()
@@ -2127,7 +1985,6 @@ class LearningPage(QtWidgets.QWidget):
         if self._closing or self._job or not self._recording:
             return
         state = self.recorder.status()
-        self._show_speed(state)
         if state.get("target"):
             self._target = state["target"]
         self._frames = state["frames"]
@@ -2222,15 +2079,29 @@ class LearningPage(QtWidgets.QWidget):
         job, self._job = self._job, None
         if job in _VISION:
             self._end_escape_watch()
-            status_text = (f"작업 실패: {error}" if error else
-                           "시각 AI 정지" if self._cancel.is_set() else str(result))
+            cancelled = self._cancel.is_set()
+            status_text = ("시각 AI 정지" if cancelled else
+                           f"작업 실패: {error}" if error else str(result))
             if job == "vision_train":
                 self._refresh_exam()
                 idle_auto_check = (self._auto_job and not self._attempted
                                    and not self._vision_progress_seen)
-                completed = (not error and not self._cancel.is_set()
+                completed = (not error and not cancelled
                              and ("학습 완료" in status_text or "유지했습니다" in status_text))
-                if error or self._cancel.is_set() or (not idle_auto_check and not completed):
+                if cancelled:
+                    stopped = self._active_snapshot
+                    if stopped is None:
+                        try:
+                            stopped = self._snapshot(False, False, check_cancel=False)
+                        except OSError:
+                            stopped = None
+                    self._stopped_snapshot = stopped
+                    self._stopped_pending = self._pending_flags()
+                elif completed:
+                    self._stopped_snapshot = None
+                    self._stopped_pending = None
+                self._active_snapshot = None
+                if error or cancelled or (not idle_auto_check and not completed):
                     self._reset_vision_progress()
                 self._vision_progress_seen = False
             self._set_vision_status(status_text)
@@ -2260,9 +2131,6 @@ class LearningPage(QtWidgets.QWidget):
         self.timer.stop()
         self._fade.stop()
         self._exam_history_section.stop_animation()
-        self._play_section.stop_animation()
-        self._settings_section.stop_animation()
-        self._speed_section.stop_animation()
         for anim in self._exam_bar_anims:
             anim.stop()
         self._hide_badge()

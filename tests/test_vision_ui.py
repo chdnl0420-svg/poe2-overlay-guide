@@ -1,6 +1,7 @@
 ﻿import sys
 import json
 import tempfile
+from threading import Event
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -29,8 +30,11 @@ class VisionUiTests(unittest.TestCase):
         self.bridge.train_vision.return_value = "학습 완료"
         self.session = Mock()
         self.session.run.return_value = "종료"
+        self.teacher = Mock()
+        self.teacher.grade.return_value = {"graded": 1, "attempts": 1}
         modules = patch.dict(sys.modules, {"play_runtime.vision_bridge": self.bridge,
-                                           "play_runtime.vision_session": self.session})
+                                           "play_runtime.vision_session": self.session,
+                                           "play_runtime.vision_teacher": self.teacher})
         modules.start()
         self.addCleanup(modules.stop)
         self.page = LearningPage(Mock(return_value=False), base / "training")
@@ -78,10 +82,8 @@ class VisionUiTests(unittest.TestCase):
         page.block_play.return_value = True
         judge = Mock()
         judge.judge_pending.return_value = dict(judged=16, accepted=16, unknown=0, failed=0, pending=0)
-        page.vision_judge.click()
-        page._auto_tick()
-        self.assertIsNone(page._worker)
-        page.vision_auto.click()
+        self.assertTrue(page.vision_judge.isChecked())
+        self.assertTrue(page.vision_auto.isChecked())
         page._auto_tick()
         self.assertIsNone(page._job)
         pending = page.root / "vision_pending/one"
@@ -101,7 +103,6 @@ class VisionUiTests(unittest.TestCase):
 
     def test_retry_after_failure(self):
         page = self.page
-        page.vision_auto.click()
         path = page.root / "sessions/one/manifest.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text("{}")
@@ -114,11 +115,13 @@ class VisionUiTests(unittest.TestCase):
 
     def test_auto_restart_and_busy(self):
         page = self.page
-        page.vision_auto.click()
+        self.bridge.model_ready.return_value = True
+        page._sync()
         path = page.root / "sessions" / "one" / "manifest.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text("{}\n")
-        page.vision_preview.click()
+        self.confirm.return_value = True
+        page.vision_play.click()
         page._auto_tick()
         self.bridge.train_vision.assert_not_called()
         self.finish()
@@ -133,10 +136,9 @@ class VisionUiTests(unittest.TestCase):
         reopened._auto_tick()
         self.bridge.train_vision.assert_called_once()
 
-    def test_auto_once_per_change(self):
+    def test_auto_once_per_change_and_explicit_stop_suppression(self):
         page = self.page
-        self.assertFalse(page.vision_auto.isChecked())
-        page.vision_auto.click()
+        self.assertTrue(page.vision_auto.isChecked())
         for group in ("sessions", "vision_feedback"):
             path = page.root / group / ("api_one" if group == "vision_feedback" else "one") / "manifest.jsonl"
             path.parent.mkdir(parents=True)
@@ -159,29 +161,72 @@ class VisionUiTests(unittest.TestCase):
         self.finish()
         self.assertEqual(self.bridge.train_vision.call_count, 2)
         self.session.run.assert_not_called()
-        page.vision_stop.click()
-        self.assertFalse((page.root / "vision_auto.enabled").exists())
 
-    def test_candidate_preview_and_explicit_play(self):
+        path.write_text("{}\n{}\n{}\n")
+        entered = Event()
+
+        def slow_train(root, cancel, emit, **kw):
+            entered.set()
+            return "학습 중지" if cancel.wait(2) else "학습 완료"
+
+        self.bridge.train_vision.side_effect = slow_train
+        page._auto_tick()
+        self.assertEqual(page.vision_train.text(), "학습 중지")
+        self.assertTrue(entered.wait(2))
+        page.vision_train.click()
+        self.finish()
+        self.assertEqual(self.bridge.train_vision.call_count, 3)
+        self.assertTrue(page.vision_auto.isChecked())
+        self.assertTrue((page.root / "vision_auto.enabled").is_file())
+        self.assertTrue((page.root / "vision_judge.enabled").is_file())
+
+        self.bridge.train_vision.side_effect = None
+        self.bridge.train_vision.return_value = "학습 완료"
+        page._auto_tick()
+        self.assertIsNone(page._job)
+        self.assertEqual(self.bridge.train_vision.call_count, 3)
+
+        entered.clear()
+        self.bridge.train_vision.side_effect = slow_train
+        page.vision_train.click()
+        self.assertTrue(entered.wait(2))
+        page.vision_train.click()
+        self.finish()
+        self.assertEqual(self.bridge.train_vision.call_count, 4)
+
+        self.bridge.train_vision.side_effect = None
+        self.bridge.train_vision.return_value = "학습 완료"
+        page._auto_tick()
+        self.assertIsNone(page._job)
+        self.assertEqual(self.bridge.train_vision.call_count, 4)
+
+        path.write_text("{}\n{}\n{}\n{}\n")
+        page._auto_tick()
+        self.finish()
+        self.assertEqual(self.bridge.train_vision.call_count, 5)
+
+    def test_explicit_play_and_stop_toggle(self):
         page = self.page
         self.assertIn("75", page.vision_metrics.text())
         self.assertFalse(page.vision_play.isEnabled())
-        page.vision_preview.click()
-        self.assertTrue(page.is_recording())
-        self.assertFalse(page.record_start.isEnabled())
-        self.finish()
-        self.assertTrue(self.session.run.call_args.kwargs["preview"])
         self.bridge.model_ready.return_value = True
         page._sync()
-        self.session.run.assert_called_once()
+        self.assertTrue(page.vision_play.isEnabled())
         self.confirm.assert_not_called()
         self.confirm.return_value = True
+        self.session.run.side_effect = lambda root, cancel, emit, preview=False: (
+            cancel.wait(2) and "정지" or "종료")
         page.vision_play.click()
         self.confirm.assert_called_once()
-        page.vision_stop.click()
+        self.assertTrue(page.is_recording())
+        self.assertFalse(page.record_start.isEnabled())
+        self.assertEqual(page.vision_play.text(), "플레이 중지")
+        page.vision_play.click()
         self.assertTrue(page._cancel.is_set())
         self.finish()
+        self.assertEqual(page.vision_play.text(), "AI 플레이")
         self.assertFalse(self.session.run.call_args.kwargs["preview"])
+        self.assertTrue((page.root / "vision_auto.enabled").is_file())
 
     def test_accidental_play_and_changed_conditions(self):
         page = self.page
@@ -212,13 +257,14 @@ class VisionUiTests(unittest.TestCase):
         self.assertIsNone(page._job)
         self.session.run.assert_not_called()
 
-    def test_local_only_and_automation_guard(self):
+    def test_manual_fallback_and_automation_guard(self):
         page = self.page
-        self.assertFalse(page.teacher.isChecked())
+        self.assertTrue(page.teacher.isChecked())
         page.block_play.return_value = True
         page.vision_train.click()
         self.assertIsNone(page._job)
         page.block_play.return_value = False
+        self.teacher.grade.return_value = {"status": "API 키 없음 로컬 학습만 진행", "attempts": 0}
         page.vision_train.click()
         self.finish()
         self.assertEqual(self.bridge.train_vision.call_args.args[:2], (page.root, page._cancel))
