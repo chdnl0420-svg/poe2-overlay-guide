@@ -1,8 +1,9 @@
 """One explicit screen-policy session. Never start the legacy play loop."""
+from collections import deque
 import configparser
 import ctypes
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import itertools
 import json
@@ -11,7 +12,9 @@ import os
 from pathlib import Path
 import queue
 import re
+import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -23,7 +26,77 @@ _current_diag = threading.local()
 _MOUSE_KEYS = (1, 2, 4, 5, 6)
 _MODIFIER_KEYS = (16, 17, 18, 91, 92, *range(160, 166))
 _DIAG_FILENAME = "vision_session_status.json"
+_HISTORY_DIRNAME = "vision_session_history"
+_HISTORY_SCHEMA_VERSION = 1
+_HISTORY_MAX_FILES = 50
+_HISTORY_MAX_TOTAL_BYTES = 1024 * 1024
+_HISTORY_MAX_RECORD_BYTES = 32 * 1024
+_HISTORY_LEGACY_MAX_READ_BYTES = 256 * 1024
+_HISTORY_VERSION_MAX_READ_BYTES = 8 * 1024
+_HISTORY_MAX_ACTION_EVENTS = 64
+_HISTORY_MAX_ACTION_TYPES = 16
+_HISTORY_MAX_RECOVERY_EVENTS = 24
+_HISTORY_MAX_DROP_REASONS = 16
+_HISTORY_MAX_QUEUE_ITEMS = 128
+_HISTORY_FLUSH_INTERVAL_SEC = 1.0
+_HISTORY_INPUT_QUIET_SEC = 0.25
+_HISTORY_MAX_DIRTY_SEC = 5.0
+_HISTORY_IDLE_EXIT_SEC = 0.5
+_SESSION_SEQ = itertools.count(1)
+_SESSION_ID_RE = re.compile(r"^session_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}$")
+_OWNED_HISTORY_FILE_RE = re.compile(
+    r"^(?:session_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}|legacy_[0-9a-f]{16})\.json$"
+)
+_ISO_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z._-]{1,16})?$")
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{8,64}$")
+_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DISPATCH_ACTIONS = frozenset({"mouse_curve", "press_key", "walk_pulse", "click"})
+_ALLOWED_MODES = frozenset({"practice", "regular", "preview"})
+_ALLOWED_STATES = frozenset(
+    {"starting", "running", "waiting", "recovering", "stopped", "failed", "interrupted"}
+)
+_ALLOWED_STAGES = frozenset(
+    {"preflight", "bindings", "flags", "model", "focus", "worker", "overlay", "running"}
+)
+_ALLOWED_STAGE_STATUSES = frozenset(
+    {"started", "ok", "waiting", "recovering", "failed", "cancelled"}
+)
+_ALLOWED_CANCEL_VALUES = frozenset({"", "escape", "manual_stop", "app_close", "unknown"})
+_BLOCKED_SECRET_SUBSTRINGS = (
+    "aiza",
+    "bearer",
+    "token",
+    "data_image",
+    "data:image",
+    "base64",
+    "password",
+    "passwd",
+    "secret",
+    "cookie",
+    "api_key",
+    "apikey",
+    "wasd_action_keys",
+    "authorization",
+    "sk-",
+    "sk_",
+    "ghp_",
+    "github_pat",
+)
+_LEGACY_STATUS_MARKERS = (
+    "mode",
+    "state",
+    "stage",
+    "started_at",
+    "ended_at",
+    "updated_at",
+    "inputs",
+    "reason_code",
+)
 _FAILURE_CATEGORIES = ("focus", "bindings", "worker", "overlay", "guard")
+_ALLOWED_FAILURE_CATEGORIES = frozenset(_FAILURE_CATEGORIES)
 _END_META = {
     "no_game": ("focus", "POE2를 실행하고 캐릭터로 접속한 뒤 다시 시작하세요."),
     "game_unavailable": ("focus", "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다."),
@@ -196,11 +269,689 @@ def _now_iso():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _new_session_id():
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    seq = next(_SESSION_SEQ) % 1_000_000
+    rand = os.urandom(3).hex()
+    return f"session_{stamp}_{seq:06d}_{rand}"
+
+
+def _version_file_path():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "version.json"
+    return Path(__file__).resolve().parents[1] / "version.json"
+
+
+def _contains_blocked_content(raw):
+    if not isinstance(raw, str):
+        return True
+    if not raw.isascii():
+        return True
+    if any(ch in raw for ch in ("\\", "/", ":", "=", "\r", "\n", "\t")):
+        return True
+    low = raw.lower()
+    return any(blocked in low for blocked in _BLOCKED_SECRET_SUBSTRINGS)
+
+
+def _read_installed_version(path=None):
+    target = Path(path) if path is not None else _version_file_path()
+    try:
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _HISTORY_VERSION_MAX_READ_BYTES:
+            return ""
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    ver = raw.get("version")
+    if not isinstance(ver, str):
+        return ""
+    cleaned = ver.strip()
+    if not _VERSION_RE.fullmatch(cleaned) or _contains_blocked_content(cleaned):
+        return ""
+    return cleaned
+
+
+def _sanitize_history_token(value, *, max_len=32, default="", redact_blocked=True):
+    if not isinstance(value, str):
+        return default
+    stripped = value.strip()
+    if not stripped:
+        return default
+    if _contains_blocked_content(stripped) or any(ch.isspace() for ch in stripped):
+        return "redacted" if redact_blocked else default
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", stripped.lower()).strip("_")[:max_len]
+    if not cleaned:
+        return default
+    if any(blocked in cleaned for blocked in _BLOCKED_SECRET_SUBSTRINGS) or not _TOKEN_RE.fullmatch(cleaned):
+        return "redacted" if redact_blocked else default
+    return cleaned
+
+
+def _sanitize_drop_reason(reason):
+    if not isinstance(reason, str):
+        return "unknown"
+    stripped = reason.strip()
+    if not stripped:
+        return "unknown"
+    if _contains_blocked_content(stripped) or any(ch.isspace() for ch in stripped):
+        return "redacted"
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", stripped.lower()).strip("_")[:32]
+    if not cleaned:
+        return "unknown"
+    if any(blocked in cleaned for blocked in _BLOCKED_SECRET_SUBSTRINGS) or not _TOKEN_RE.fullmatch(cleaned):
+        return "redacted"
+    return cleaned
+
+
+def _sanitize_iso(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    return cleaned if _ISO_TS_RE.fullmatch(cleaned) else ""
+
+
+def _sanitize_nonneg_int(value, *, cap=10_000_000):
+    if type(value) is int and value >= 0:
+        return min(value, cap)
+    return 0
+
+
+def _sanitize_nonneg_float(value, *, cap=3_600_000.0):
+    if type(value) in (int, float):
+        val = float(value)
+        if math.isfinite(val) and val >= 0.0:
+            return round(min(val, cap), 3)
+    return 0.0
+
+
+def _sanitize_unit_float(value):
+    if type(value) in (int, float):
+        val = float(value)
+        if math.isfinite(val) and 0.0 <= val <= 1.0:
+            return round(val, 4)
+    return 0.0
+
+
+def _sanitize_model_id(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().lower()
+    if not _HEX_DIGEST_RE.fullmatch(cleaned):
+        return ""
+    return cleaned[:16]
+
+
+def _is_allowed_action_event(name):
+    return isinstance(name, str) and (name in _DISPATCH_ACTIONS or bool(_ACTION_KEY_RE.fullmatch(name)))
+
+
+def _sanitize_stages_list(raw_stages):
+    result = []
+    if not isinstance(raw_stages, list):
+        return result
+    for item in raw_stages[-12:]:
+        if not isinstance(item, dict):
+            continue
+        stage = item.get("stage")
+        status = item.get("status")
+        if stage not in _ALLOWED_STAGES or status not in _ALLOWED_STAGE_STATUSES:
+            continue
+        result.append(
+            {
+                "stage": stage,
+                "status": status,
+                "at": _sanitize_iso(item.get("at")),
+            }
+        )
+    return result
+
+
+def _sanitize_confidence_map(raw_stats):
+    per_key = {}
+    if isinstance(raw_stats, dict) and isinstance(raw_stats.get("per_key"), dict):
+        for key, entry in raw_stats["per_key"].items():
+            if len(per_key) >= _MAX_PER_KEY_STATS:
+                break
+            if not isinstance(key, str) or not _ACTION_KEY_RE.fullmatch(key):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            per_key[key] = {
+                "n": _sanitize_nonneg_int(entry.get("n")),
+                "mean": _sanitize_unit_float(entry.get("mean")),
+                "max": _sanitize_unit_float(entry.get("max")),
+            }
+    if not isinstance(raw_stats, dict):
+        raw_stats = {}
+    empty = _sanitize_nonneg_int(raw_stats.get("empty"))
+    non_empty = _sanitize_nonneg_int(raw_stats.get("non_empty"))
+    total = empty + non_empty
+    empty_rate = (
+        _sanitize_unit_float(raw_stats.get("empty_rate"))
+        if "empty_rate" in raw_stats
+        else (round(empty / total, 4) if total else 0.0)
+    )
+    return {
+        "empty": empty,
+        "non_empty": non_empty,
+        "empty_rate": empty_rate,
+        "mean_conf": _sanitize_unit_float(raw_stats.get("mean_conf")),
+        "min_conf": _sanitize_unit_float(raw_stats.get("min_conf")),
+        "max_conf": _sanitize_unit_float(raw_stats.get("max_conf")),
+        "empty_max_conf": _sanitize_unit_float(raw_stats.get("empty_max_conf")),
+        "per_key": per_key,
+    }
+
+
+def _sanitize_drops_map(raw_drops):
+    drops = {}
+    if not isinstance(raw_drops, dict):
+        return drops
+    for raw_key, raw_count in raw_drops.items():
+        count = _sanitize_nonneg_int(raw_count)
+        if count <= 0:
+            continue
+        key = _sanitize_drop_reason(raw_key)
+        if key not in drops and len(drops) >= _HISTORY_MAX_DROP_REASONS - 1:
+            key = "other"
+        drops[key] = drops.get(key, 0) + count
+    return drops
+
+
+def _sanitize_code_counts(raw_map, *, max_keys=_MAX_DIAG_KEYS):
+    counts = {}
+    if not isinstance(raw_map, dict):
+        return counts
+    for raw_key, raw_count in raw_map.items():
+        count = _sanitize_nonneg_int(raw_count)
+        if count <= 0:
+            continue
+        key = _sanitize_history_token(raw_key, default="", redact_blocked=False)
+        if not key:
+            continue
+        if key not in counts and len(counts) >= max_keys:
+            continue
+        counts[key] = counts.get(key, 0) + count
+    return counts
+
+
+def _sanitize_action_counts(raw_actions):
+    counts = {}
+    if not isinstance(raw_actions, dict):
+        return counts
+    for raw_key, raw_count in raw_actions.items():
+        count = _sanitize_nonneg_int(raw_count)
+        if count <= 0 or not _is_allowed_action_event(raw_key):
+            continue
+        if raw_key not in counts and len(counts) >= _HISTORY_MAX_ACTION_TYPES:
+            continue
+        counts[raw_key] = counts.get(raw_key, 0) + count
+    return counts
+
+
+def _duration_ms_from_iso(started_at, ended_at, updated_at):
+    end_raw = ended_at or updated_at
+    if not started_at or not end_raw:
+        return 0
+    try:
+        start_dt = datetime.fromisoformat(started_at)
+        end_dt = datetime.fromisoformat(end_raw)
+        return max(0, int(round((end_dt - start_dt).total_seconds() * 1000.0)))
+    except ValueError:
+        return 0
+
+
+def _sanitize_legacy_snapshot(raw, *, interrupted=False, session_id=None, origin="legacy_snapshot"):
+    mode = raw.get("mode") if raw.get("mode") in _ALLOWED_MODES else "unknown"
+    raw_state = raw.get("state")
+    state = "interrupted" if interrupted else (raw_state if raw_state in _ALLOWED_STATES else "unknown")
+    raw_stage = raw.get("stage")
+    stage = raw_stage if raw_stage in _ALLOWED_STAGES else "unknown"
+    started_at = _sanitize_iso(raw.get("started_at"))
+    updated_at = _sanitize_iso(raw.get("updated_at"))
+    ended_at = _sanitize_iso(raw.get("ended_at"))
+    reason_code = _sanitize_history_token(raw.get("reason_code"), default="", redact_blocked=True)
+    last_reason_code = _sanitize_history_token(raw.get("last_reason_code"), default="", redact_blocked=True)
+    if interrupted and not reason_code:
+        reason_code = "abrupt_restart"
+    cancel_reason = raw.get("cancel_reason") if raw.get("cancel_reason") in _ALLOWED_CANCEL_VALUES else ""
+    failure_category = (
+        raw.get("failure_category") if raw.get("failure_category") in _ALLOWED_FAILURE_CATEGORIES else ""
+    )
+    raw_failures = raw.get("failures") if isinstance(raw.get("failures"), dict) else {}
+    failures = {cat: _sanitize_nonneg_int(raw_failures.get(cat)) for cat in _FAILURE_CATEGORIES}
+    raw_inputs = raw.get("inputs") if isinstance(raw.get("inputs"), dict) else {}
+    drops = _sanitize_drops_map(raw_inputs.get("drops"))
+    vetoes = _sanitize_code_counts(raw.get("vetoes"))
+    recoveries = _sanitize_code_counts(raw.get("recoveries"))
+    app_ver = ""
+    raw_ver = raw.get("app_version")
+    if isinstance(raw_ver, str) and _VERSION_RE.fullmatch(raw_ver.strip()) and not _contains_blocked_content(raw_ver):
+        app_ver = raw_ver.strip()
+    record = {
+        "schema_version": _HISTORY_SCHEMA_VERSION,
+        "session_id": "",
+        "origin": origin,
+        "mode": mode,
+        "app_version": app_ver,
+        "model_id": _sanitize_model_id(raw.get("model_id")),
+        "running": False,
+        "interrupted": bool(interrupted),
+        "state": state,
+        "stage": stage,
+        "stages": _sanitize_stages_list(raw.get("stages")),
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "ended_at": ended_at,
+        "duration_ms": _duration_ms_from_iso(started_at, ended_at, updated_at),
+        "reason_code": reason_code,
+        "last_reason_code": last_reason_code or reason_code,
+        "cancel_reason": cancel_reason,
+        "failure_category": failure_category,
+        "failures": failures,
+        "retries": _sanitize_nonneg_int(raw.get("retries")),
+        "summary": {
+            "frames": _sanitize_nonneg_int(raw_inputs.get("frames")),
+            "predictions": _sanitize_nonneg_int(raw_inputs.get("predictions")),
+            "inputs": _sanitize_nonneg_int(raw_inputs.get("total")),
+            "actions": _sanitize_action_counts(raw_inputs.get("actions")),
+            "vetoes": vetoes,
+            "drops_total": sum(drops.values()),
+        },
+        "recoveries": recoveries,
+        "recovery_events": [],
+        "drops": drops,
+        "confidence": _sanitize_confidence_map(raw_inputs.get("prediction_stats")),
+        "action_events": [],
+        "action_events_dropped": 0,
+        "action_timing": {},
+    }
+    if session_id and _SESSION_ID_RE.fullmatch(session_id):
+        record["session_id"] = session_id
+    else:
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        digest = hashlib.sha256(canonical).hexdigest()[:16]
+        record["session_id"] = f"legacy_{digest}"
+    return record
+
+
+def _is_safe_history_dir(history_dir):
+    try:
+        st = os.lstat(history_dir)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _serialize_history_record(payload):
+    text = json.dumps(payload, ensure_ascii=True, indent=2)
+    if len(text.encode("utf-8")) <= _HISTORY_MAX_RECORD_BYTES:
+        return text
+    trimmed = dict(payload)
+    trimmed["action_events"] = list(payload.get("action_events") or [])
+    trimmed["recovery_events"] = list(payload.get("recovery_events") or [])
+    text = json.dumps(trimmed, ensure_ascii=True, separators=(",", ":"))
+    while len(text.encode("utf-8")) > _HISTORY_MAX_RECORD_BYTES and trimmed["action_events"]:
+        trimmed["action_events"] = trimmed["action_events"][len(trimmed["action_events"]) // 2 + 1 :]
+        text = json.dumps(trimmed, ensure_ascii=True, separators=(",", ":"))
+    while len(text.encode("utf-8")) > _HISTORY_MAX_RECORD_BYTES and trimmed["recovery_events"]:
+        trimmed["recovery_events"] = trimmed["recovery_events"][len(trimmed["recovery_events"]) // 2 + 1 :]
+        text = json.dumps(trimmed, ensure_ascii=True, separators=(",", ":"))
+    return text
+
+
+def _atomic_write_json(path, payload):
+    try:
+        if path.is_symlink():
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except (OSError, UnboundLocalError):
+            pass
+        return False
+
+
+def _atomic_write_history(history_dir, path, payload):
+    tmp = None
+    try:
+        if not _is_safe_history_dir(history_dir):
+            return False
+        history_dir.mkdir(parents=True, exist_ok=True)
+        if not _is_safe_history_dir(history_dir) or path.is_symlink():
+            return False
+        text = _serialize_history_record(payload)
+        tmp = history_dir / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _prune_history_dir(history_dir, *, keep_name="", max_files=None, max_total_bytes=None):
+    cap_files = _HISTORY_MAX_FILES if max_files is None else max(1, int(max_files))
+    cap_bytes = _HISTORY_MAX_TOTAL_BYTES if max_total_bytes is None else max(1, int(max_total_bytes))
+    try:
+        if not _is_safe_history_dir(history_dir) or not history_dir.exists():
+            return
+        owned = []
+        with os.scandir(history_dir) as entries:
+            for entry in entries:
+                if not _OWNED_HISTORY_FILE_RE.fullmatch(entry.name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                owned.append(
+                    (
+                        st.st_mtime_ns,
+                        0 if entry.name.startswith("legacy_") else 1,
+                        entry.name,
+                        st.st_size,
+                        Path(entry.path),
+                    )
+                )
+        owned.sort()
+        total_count = len(owned)
+        total_bytes = sum(item[3] for item in owned)
+        for _, _, name, size, path in owned:
+            if total_count <= cap_files and total_bytes <= cap_bytes:
+                break
+            if name == keep_name:
+                continue
+            try:
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                os.unlink(path)
+                total_count -= 1
+                total_bytes -= size
+            except OSError:
+                continue
+    except OSError:
+        return
+
+
+def _read_bounded_json_dict(path, max_bytes):
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _reconcile_interrupted_record(existing, fallback):
+    merged = dict(existing)
+    merged["running"] = False
+    merged["interrupted"] = bool(fallback["interrupted"])
+    merged["state"] = fallback["state"]
+    if fallback["stage"] != "unknown":
+        merged["stage"] = fallback["stage"]
+    if fallback["updated_at"] and (not merged.get("updated_at") or fallback["updated_at"] >= merged["updated_at"]):
+        merged["updated_at"] = fallback["updated_at"]
+    if fallback["ended_at"] and not merged.get("ended_at"):
+        merged["ended_at"] = fallback["ended_at"]
+    merged["duration_ms"] = max(
+        _sanitize_nonneg_int(merged.get("duration_ms")),
+        fallback["duration_ms"],
+    )
+    if not merged.get("reason_code"):
+        merged["reason_code"] = fallback["reason_code"] or "abrupt_restart"
+    if not merged.get("last_reason_code"):
+        merged["last_reason_code"] = fallback["last_reason_code"] or merged["reason_code"]
+    if isinstance(merged.get("summary"), dict):
+        merged_summary = dict(merged["summary"])
+        fb_summary = fallback["summary"]
+        for field in ("frames", "predictions", "inputs", "drops_total"):
+            merged_summary[field] = max(
+                _sanitize_nonneg_int(merged_summary.get(field)),
+                fb_summary[field],
+            )
+        merged["summary"] = merged_summary
+    merged["retries"] = max(_sanitize_nonneg_int(merged.get("retries")), fallback["retries"])
+    return merged
+
+
+def _archive_prior_status(status_path, history_dir):
+    try:
+        if not _is_safe_history_dir(history_dir):
+            return
+        raw = _read_bounded_json_dict(status_path, _HISTORY_LEGACY_MAX_READ_BYTES)
+        if raw is None:
+            return
+        prev_sid = raw.get("session_id")
+        if isinstance(prev_sid, str) and _SESSION_ID_RE.fullmatch(prev_sid):
+            target = history_dir / f"{prev_sid}.json"
+            is_final = (
+                raw.get("running") is False
+                or raw.get("state") in ("stopped", "failed")
+                or bool(_sanitize_iso(raw.get("ended_at")))
+            )
+            fallback = _sanitize_legacy_snapshot(
+                raw,
+                interrupted=not is_final,
+                session_id=prev_sid,
+                origin="session",
+            )
+            existing = _read_bounded_json_dict(target, _HISTORY_LEGACY_MAX_READ_BYTES)
+            if existing is not None:
+                if existing.get("running") is False:
+                    return
+                reconciled = _reconcile_interrupted_record(existing, fallback)
+                if _atomic_write_history(history_dir, target, reconciled):
+                    _prune_history_dir(history_dir, keep_name=target.name)
+                return
+            if not target.is_symlink():
+                if _atomic_write_history(history_dir, target, fallback):
+                    _prune_history_dir(history_dir, keep_name=target.name)
+            return
+        if not any(key in raw for key in _LEGACY_STATUS_MARKERS):
+            return
+        is_final = (
+            raw.get("running") is False
+            or raw.get("state") in ("stopped", "failed")
+            or bool(_sanitize_iso(raw.get("ended_at")))
+        )
+        record = _sanitize_legacy_snapshot(raw, interrupted=not is_final)
+        target = history_dir / f"{record['session_id']}.json"
+        if target.exists() or target.is_symlink():
+            return
+        if _atomic_write_history(history_dir, target, record):
+            _prune_history_dir(history_dir, keep_name=target.name)
+    except Exception:
+        return
+
+
+class _HistoryWriter:
+    def __init__(self, history_dir, history_path, status_path, snapshot_fn):
+        self._history_dir = history_dir
+        self._history_path = history_path
+        self._status_path = status_path
+        self._snapshot_fn = snapshot_fn
+        self._cond = threading.Condition()
+        self._queue = deque(maxlen=_HISTORY_MAX_QUEUE_ITEMS)
+        self._dirty = False
+        self._urgent = False
+        self._status_dirty = False
+        self._closing = False
+        self._closed = False
+        self._final_history = None
+        self._thread = None
+        self._pruned_once = False
+        self._last_input_real = 0.0
+        self._last_flush_real = 0.0
+        self._first_dirty_real = 0.0
+        self._last_activity_real = time.perf_counter()
+
+    def submit(self, kind, *, is_input=False, urgent=False, status_dirty=False):
+        now_real = time.perf_counter()
+        with self._cond:
+            if self._closed or self._closing:
+                return
+            self._queue.append((kind, now_real))
+            self._dirty = True
+            if status_dirty:
+                self._status_dirty = True
+            if urgent:
+                self._urgent = True
+            if is_input:
+                self._last_input_real = now_real
+            if self._first_dirty_real == 0.0:
+                self._first_dirty_real = now_real
+            self._last_activity_real = now_real
+            if self._thread is None:
+                thread = threading.Thread(target=self._run, name="vision-session-history", daemon=True)
+                self._thread = thread
+                thread.start()
+            self._cond.notify()
+
+    def flush_and_close(self, final_history):
+        thread = None
+        write_inline = False
+        with self._cond:
+            if self._closed:
+                return
+            self._closing = True
+            self._final_history = final_history
+            self._dirty = False
+            self._status_dirty = False
+            self._queue.clear()
+            thread = self._thread
+            if thread is None:
+                self._closed = True
+                write_inline = final_history is not None
+            else:
+                self._cond.notify()
+        if thread is not None:
+            thread.join(timeout=2.0)
+            with self._cond:
+                self._closed = True
+                if not thread.is_alive():
+                    self._thread = None
+        elif write_inline:
+            try:
+                if _atomic_write_history(self._history_dir, self._history_path, final_history):
+                    _prune_history_dir(self._history_dir, keep_name=self._history_path.name)
+            except OSError:
+                pass
+
+    def _flush_wait_seconds_locked(self, now_real):
+        stale_elapsed = (now_real - self._first_dirty_real) if self._first_dirty_real else 0.0
+        quiet_rem = 0.0
+        if self._last_input_real > 0.0 and stale_elapsed < _HISTORY_MAX_DIRTY_SEC:
+            quiet_rem = max(0.0, _HISTORY_INPUT_QUIET_SEC - (now_real - self._last_input_real))
+        rate_rem = 0.0
+        if not self._urgent and self._last_flush_real > 0.0:
+            rate_rem = max(0.0, _HISTORY_FLUSH_INTERVAL_SEC - (now_real - self._last_flush_real))
+        return max(quiet_rem, rate_rem)
+
+    def _run(self):
+        while True:
+            snapshot_history = None
+            snapshot_status = None
+            want_status = False
+            should_prune = False
+            closing_now = False
+            with self._cond:
+                while True:
+                    if self._closing:
+                        closing_now = True
+                        self._queue.clear()
+                        self._dirty = False
+                        self._status_dirty = False
+                        snapshot_history = self._final_history
+                        self._final_history = None
+                        should_prune = snapshot_history is not None
+                        break
+                    if self._dirty:
+                        now_real = time.perf_counter()
+                        wait_sec = self._flush_wait_seconds_locked(now_real)
+                        if wait_sec <= 0.0:
+                            self._queue.clear()
+                            self._dirty = False
+                            self._urgent = False
+                            want_status = self._status_dirty
+                            self._status_dirty = False
+                            self._first_dirty_real = 0.0
+                            self._last_flush_real = now_real
+                            self._last_activity_real = now_real
+                            should_prune = not self._pruned_once
+                            break
+                        self._cond.wait(timeout=min(wait_sec, 0.1))
+                        continue
+                    idle_elapsed = time.perf_counter() - self._last_activity_real
+                    remaining_idle = _HISTORY_IDLE_EXIT_SEC - idle_elapsed
+                    if remaining_idle <= 0.0:
+                        self._thread = None
+                        return
+                    self._cond.wait(timeout=min(remaining_idle, 0.1))
+            if snapshot_history is None and not closing_now:
+                try:
+                    snapshot_history, status_candidate = self._snapshot_fn()
+                    if want_status:
+                        snapshot_status = status_candidate
+                except Exception:
+                    snapshot_history = None
+                    snapshot_status = None
+            if snapshot_status is not None:
+                try:
+                    _atomic_write_json(self._status_path, snapshot_status)
+                except OSError:
+                    pass
+            if snapshot_history is not None:
+                wrote = False
+                try:
+                    wrote = _atomic_write_history(self._history_dir, self._history_path, snapshot_history)
+                except OSError:
+                    wrote = False
+                if wrote and should_prune:
+                    try:
+                        _prune_history_dir(self._history_dir, keep_name=self._history_path.name)
+                    except OSError:
+                        pass
+                    with self._cond:
+                        self._pruned_once = True
+            if closing_now:
+                with self._cond:
+                    if self._final_history is not None:
+                        continue
+                    self._thread = None
+                return
+
+
 class _SessionDiag:
-    _MAX_DROP_REASONS = 16
+    _MAX_DROP_REASONS = _HISTORY_MAX_DROP_REASONS
 
     def __init__(self, root: Path, *, preview: bool, practice: bool):
         self.path = Path(root) / _DIAG_FILENAME
+        self._history_dir = Path(root) / _HISTORY_DIRNAME
+        self.session_id = _new_session_id()
+        self._history_path = self._history_dir / f"{self.session_id}.json"
+        self.app_version = _read_installed_version()
+        self.model_id = ""
         self.mode = "preview" if preview else ("practice" if practice else "regular")
         self.mode_label = "미리보기" if preview else ("연습 AI" if practice else "가이드 AI")
         self.running = True
@@ -224,16 +975,40 @@ class _SessionDiag:
         self._pred_non_empty = 0
         self._pred_conf_n = 0
         self._pred_conf_sum = 0.0
+        self._pred_conf_min = 1.0
         self._pred_conf_max = 0.0
         self._pred_empty_max_conf = 0.0
         self._per_key_stats = {}
+        self._action_events = deque(maxlen=_HISTORY_MAX_ACTION_EVENTS)
+        self._action_events_dropped = 0
+        self._action_timing = {}
+        self._recovery_events = deque(maxlen=_HISTORY_MAX_RECOVERY_EVENTS)
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
+        self._started_mono = time.monotonic()
         self.finalized = False
         self._last_flush = 0.0
         self._lock = threading.Lock()
+        _archive_prior_status(self.path, self._history_dir)
+        self._writer = _HistoryWriter(
+            self._history_dir,
+            self._history_path,
+            self.path,
+            self._build_snapshots,
+        )
         self.stage("preflight", "사전 점검")
+
+    def _elapsed_ms_locked(self):
+        return max(0, int(round((time.monotonic() - self._started_mono) * 1000.0)))
+
+    def set_model_id(self, raw_hash):
+        model_id = _sanitize_model_id(raw_hash)
+        if not model_id:
+            return
+        with self._lock:
+            self.model_id = model_id
+        self._writer.submit("model", urgent=True)
 
     def _find_stage(self, name):
         for item in self.stages:
@@ -257,6 +1032,7 @@ class _SessionDiag:
                 entry.update(label=label, status="started", at=now, detail=detail)
             self.updated_at = now
             self._write_locked(force=True)
+        self._writer.submit("stage", urgent=True)
 
     def stage_ok(self, name, detail=""):
         with self._lock:
@@ -269,11 +1045,13 @@ class _SessionDiag:
                     entry["detail"] = detail
             self.updated_at = now
             self._write_locked(force=True)
+        self._writer.submit("stage_ok", urgent=True)
 
     def record_frame(self):
         with self._lock:
             self.inputs["frames"] += 1
-            self._maybe_flush_locked()
+            self.updated_at = _now_iso()
+        self._writer.submit("frame", status_dirty=True)
 
     def _update_per_key_locked(self, key, value):
         if not isinstance(key, str) or not _ACTION_KEY_RE.fullmatch(key):
@@ -321,6 +1099,8 @@ class _SessionDiag:
                     else:
                         self._pred_conf_n += 1
                         self._pred_conf_sum += conf
+                        if conf < self._pred_conf_min:
+                            self._pred_conf_min = conf
                 key_map = None
                 for field in ("key_confidences", "key_probs", "probs"):
                     candidate_map = prediction.get(field)
@@ -338,32 +1118,60 @@ class _SessionDiag:
                 elif has_keys_list and conf is not None:
                     for key in keys_raw:
                         self._update_per_key_locked(key, conf)
-            self._maybe_flush_locked()
+            self.updated_at = _now_iso()
+        self._writer.submit("prediction", status_dirty=True)
 
-    def record_input(self, action):
+    def _record_action_event_locked(self, event_name, kind, at_ms, dur_ms):
+        if len(self._action_events) == self._action_events.maxlen:
+            self._action_events_dropped += 1
+        self._action_events.append(
+            {
+                "at_ms": at_ms,
+                "event": event_name,
+                "kind": kind,
+                "duration_ms": dur_ms,
+            }
+        )
+        stat_entry = self._action_timing.get(event_name)
+        if stat_entry is None:
+            if len(self._action_timing) < _HISTORY_MAX_ACTION_TYPES:
+                self._action_timing[event_name] = [1, dur_ms, dur_ms]
+        else:
+            stat_entry[0] += 1
+            stat_entry[1] += dur_ms
+            if dur_ms > stat_entry[2]:
+                stat_entry[2] = dur_ms
+
+    def record_input(self, action, *, labels=None, duration_ms=None):
+        safe_kind = action if action in _DISPATCH_ACTIONS else ""
+        dur_ms = _sanitize_nonneg_float(duration_ms)
+        named_events = []
+        if isinstance(labels, (list, tuple)):
+            for label in labels:
+                if _is_allowed_action_event(label):
+                    named_events.append(label)
+        if not named_events and safe_kind:
+            named_events.append(safe_kind)
         with self._lock:
             self.inputs["total"] += 1
             actions = self.inputs["actions"]
             actions[action] = actions.get(action, 0) + 1
-            self._maybe_flush_locked()
+            if safe_kind:
+                at_ms = self._elapsed_ms_locked()
+                for event_name in named_events:
+                    self._record_action_event_locked(event_name, safe_kind, at_ms, dur_ms)
+            self.updated_at = _now_iso()
+        self._writer.submit("input", is_input=True, status_dirty=True)
 
     def record_drop(self, reason):
-        cleaned = ""
-        if isinstance(reason, str):
-            cleaned = re.sub(r"[^a-z0-9_]+", "_", reason.strip().lower()).strip("_")[:32]
-        if not cleaned:
-            cleaned = "unknown"
-        elif any(
-            blocked in cleaned
-            for blocked in ("aiza", "bearer", "token", "data_image", "base64", "password", "wasd_action_keys")
-        ):
-            cleaned = "redacted"
+        cleaned = _sanitize_drop_reason(reason)
         with self._lock:
             drops = self.inputs["drops"]
             if cleaned not in drops and len(drops) >= self._MAX_DROP_REASONS - 1:
                 cleaned = "other"
             drops[cleaned] = drops.get(cleaned, 0) + 1
-            self._maybe_flush_locked()
+            self.updated_at = _now_iso()
+        self._writer.submit("drop", status_dirty=True)
 
     def record_veto(self, code, reason, detail=""):
         with self._lock:
@@ -373,7 +1181,8 @@ class _SessionDiag:
             self.last_reason = reason
             if detail:
                 self.detail = detail
-            self._maybe_flush_locked()
+            self.updated_at = _now_iso()
+        self._writer.submit("veto", status_dirty=True)
 
     def record_recovery(self, code, reason, *, category="guard", detail="", waiting=False):
         with self._lock:
@@ -387,6 +1196,18 @@ class _SessionDiag:
             if category in self.failures:
                 self.failures[category] += 1
                 self.failure_category = category
+            safe_code = _sanitize_history_token(code, default="unknown", redact_blocked=True)
+            safe_cat = category if category in _ALLOWED_FAILURE_CATEGORIES else "guard"
+            safe_stage = self.current_stage if self.current_stage in _ALLOWED_STAGES else "unknown"
+            self._recovery_events.append(
+                {
+                    "at_ms": self._elapsed_ms_locked(),
+                    "code": safe_code,
+                    "category": safe_cat,
+                    "stage": safe_stage,
+                    "waiting": bool(waiting),
+                }
+            )
             now = _now_iso()
             entry = self._find_stage(self.current_stage)
             if entry is not None and entry["status"] in ("started", "waiting", "recovering"):
@@ -395,7 +1216,9 @@ class _SessionDiag:
                 entry["detail"] = detail or code
             self.updated_at = now
             self._write_locked(force=True)
-            return self.retries
+            retries = self.retries
+        self._writer.submit("recovery", urgent=True)
+        return retries
 
     def mark_running(self):
         with self._lock:
@@ -407,8 +1230,10 @@ class _SessionDiag:
                 entry["at"] = now
             self.updated_at = now
             self._write_locked(force=True)
+        self._writer.submit("running", urgent=True)
 
     def fail(self, code, reason, *, category="guard", detail="", cancel_reason=""):
+        history_payload = None
         with self._lock:
             if self.finalized:
                 return
@@ -437,8 +1262,11 @@ class _SessionDiag:
             self.updated_at = now
             self.ended_at = now
             self._write_locked(force=True)
+            history_payload = self._build_history_payload_locked()
+        self._writer.flush_and_close(history_payload)
 
     def finish(self, code, reason, *, detail="", cancel_reason=""):
+        history_payload = None
         with self._lock:
             if self.finalized:
                 return
@@ -466,14 +1294,19 @@ class _SessionDiag:
             self.updated_at = now
             self.ended_at = now
             self._write_locked(force=True)
+            history_payload = self._build_history_payload_locked()
+        self._writer.flush_and_close(history_payload)
 
-    def _maybe_flush_locked(self):
-        now_mono = time.monotonic()
-        if now_mono - self._last_flush >= 1.0:
-            self.updated_at = _now_iso()
-            self._write_locked(force=False)
+    def close(self):
+        with self._lock:
+            payload = None if self.finalized else self._build_history_payload_locked()
+        self._writer.flush_and_close(payload)
 
-    def _write_locked(self, *, force):
+    def _build_snapshots(self):
+        with self._lock:
+            return self._build_history_payload_locked(), self._build_status_payload_locked()
+
+    def _build_prediction_stats_locked(self):
         pred_total = self._pred_empty + self._pred_non_empty
         per_key_payload = {
             key: {
@@ -483,7 +1316,7 @@ class _SessionDiag:
             }
             for key, entry in self._per_key_stats.items()
         }
-        prediction_stats = {
+        return {
             "empty": self._pred_empty,
             "non_empty": self._pred_non_empty,
             "empty_rate": round(self._pred_empty / pred_total, 4) if pred_total else 0.0,
@@ -492,7 +1325,11 @@ class _SessionDiag:
             "empty_max_conf": round(self._pred_empty_max_conf, 4),
             "per_key": per_key_payload,
         }
-        payload = {
+
+    def _build_status_payload_locked(self):
+        prediction_stats = self._build_prediction_stats_locked()
+        return {
+            "session_id": self.session_id,
             "mode": self.mode,
             "mode_label": self.mode_label,
             "running": self.running,
@@ -523,17 +1360,74 @@ class _SessionDiag:
             "updated_at": self.updated_at,
             "ended_at": self.ended_at,
         }
-        tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+
+    def _build_history_payload_locked(self):
+        pred_stats = self._build_prediction_stats_locked()
+        confidence = {
+            "empty": pred_stats["empty"],
+            "non_empty": pred_stats["non_empty"],
+            "empty_rate": pred_stats["empty_rate"],
+            "mean_conf": pred_stats["mean_conf"],
+            "min_conf": round(self._pred_conf_min, 4) if self._pred_conf_n else 0.0,
+            "max_conf": pred_stats["max_conf"],
+            "empty_max_conf": pred_stats["empty_max_conf"],
+            "per_key": pred_stats["per_key"],
+        }
+        drops = _sanitize_drops_map(self.inputs["drops"])
+        action_timing = {
+            name: {
+                "n": entry[0],
+                "mean_ms": round(entry[1] / entry[0], 3),
+                "max_ms": round(entry[2], 3),
+            }
+            for name, entry in self._action_timing.items()
+            if _is_allowed_action_event(name)
+        }
+        return {
+            "schema_version": _HISTORY_SCHEMA_VERSION,
+            "session_id": self.session_id,
+            "origin": "session",
+            "mode": self.mode if self.mode in _ALLOWED_MODES else "unknown",
+            "app_version": self.app_version,
+            "model_id": self.model_id,
+            "running": bool(self.running),
+            "interrupted": False,
+            "state": self.state if self.state in _ALLOWED_STATES else "unknown",
+            "stage": self.current_stage if self.current_stage in _ALLOWED_STAGES else "unknown",
+            "stages": _sanitize_stages_list(self.stages),
+            "started_at": _sanitize_iso(self.started_at),
+            "updated_at": _sanitize_iso(self.updated_at),
+            "ended_at": _sanitize_iso(self.ended_at),
+            "duration_ms": self._elapsed_ms_locked(),
+            "reason_code": _sanitize_history_token(self.reason_code, default="", redact_blocked=True),
+            "last_reason_code": _sanitize_history_token(self.last_reason_code, default="", redact_blocked=True),
+            "cancel_reason": self.cancel_reason if self.cancel_reason in _ALLOWED_CANCEL_VALUES else "",
+            "failure_category": (
+                self.failure_category if self.failure_category in _ALLOWED_FAILURE_CATEGORIES else ""
+            ),
+            "failures": {cat: _sanitize_nonneg_int(self.failures.get(cat)) for cat in _FAILURE_CATEGORIES},
+            "retries": _sanitize_nonneg_int(self.retries),
+            "summary": {
+                "frames": _sanitize_nonneg_int(self.inputs["frames"]),
+                "predictions": _sanitize_nonneg_int(self.inputs["predictions"]),
+                "inputs": _sanitize_nonneg_int(self.inputs["total"]),
+                "actions": _sanitize_action_counts(self.inputs["actions"]),
+                "vetoes": _sanitize_code_counts(self.vetoes),
+                "drops_total": sum(drops.values()),
+            },
+            "recoveries": _sanitize_code_counts(self.recoveries),
+            "recovery_events": list(self._recovery_events),
+            "drops": drops,
+            "confidence": confidence,
+            "action_events": list(self._action_events),
+            "action_events_dropped": self._action_events_dropped,
+            "action_timing": action_timing,
+        }
+
+    def _write_locked(self, *, force):
+        payload = self._build_status_payload_locked()
+        if _atomic_write_json(self.path, payload):
             self._last_flush = time.monotonic()
-        except OSError:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _bridge():
@@ -783,6 +1677,8 @@ def run(
             msg = "모델 파일을 읽을 수 없어 시작할 수 없습니다."
             diag.fail("model_corrupt", msg, category="guard")
             return msg
+        if isinstance(snapshot, tuple) and snapshot and isinstance(snapshot[0], tuple) and len(snapshot[0]) >= 4:
+            diag.set_model_id(snapshot[0][3])
         if expected_files is not None and snapshot != expected_files:
             msg = "모델 파일이 변경되어 시작할 수 없습니다."
             diag.fail("model_changed", msg, category="guard")
@@ -862,6 +1758,8 @@ def run(
             diag.fail("exception", msg, category="guard", detail=type(exc).__name__)
         return msg
     finally:
+        if diag is not None:
+            diag.close()
         _lock.release()
 
 
@@ -1126,12 +2024,21 @@ def _play(
     diag = getattr(_current_diag, "value", None)
     if diag is None:
         diag = _SessionDiag(root_path, preview=preview, practice=practice)
+        stack.callback(diag.close)
         diag.stage_ok("preflight")
     if expected_snapshot is None:
         expected_snapshot = _file_snapshot(files)
+    if (
+        isinstance(expected_snapshot, tuple)
+        and expected_snapshot
+        and isinstance(expected_snapshot[0], tuple)
+        and len(expected_snapshot[0]) >= 4
+    ):
+        diag.set_model_id(expected_snapshot[0][3])
 
     read = controller.read
     session = None
+    escape_thread = None
     overlay = None
     source = None
     user_seq = None
@@ -1430,7 +2337,6 @@ def _play(
         diag.stage_ok("flags")
 
         finished = threading.Event()
-        stack.callback(finished.set)
 
         def watch_keys():
             while not finished.wait(.025):
@@ -1456,7 +2362,14 @@ def _play(
                         return
                     record_lost("메뉴, 채팅 또는 보호 키 입력이 감지되어 대기합니다.", "menu_or_edit", "guard")
 
-        threading.Thread(target=watch_keys, daemon=True).start()
+        watch_thread = threading.Thread(target=watch_keys, daemon=True)
+        watch_thread.start()
+
+        def stop_watch():
+            finished.set()
+            watch_thread.join(timeout=1.0)
+
+        stack.callback(stop_watch)
 
         diag.stage("model", "모델 초기화")
         try:
@@ -1632,7 +2545,7 @@ def _play(
                     pass
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
-            nonlocal session, overlay, source, user_seq, our_teardown_flags
+            nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
             if release:
                 release_inputs()
             if close_source and source is not None:
@@ -1646,12 +2559,15 @@ def _play(
                     code = "escape" if session.exit_reason == "escape" else "emergency_stop"
                     record_sticky("긴급 중지가 감지되어 중지했습니다.", code, "guard")
                 sess, session, overlay = session, None, None
+                esc_thread, escape_thread = escape_thread, None
                 user_seq = None
                 our_teardown_flags = True
                 try:
                     _shutdown(sess, bot, read)
                 except Exception:
                     pass
+                if esc_thread is not None:
+                    esc_thread.join(timeout=0.5)
 
         def final_cleanup():
             teardown_runtime(close_session=True, close_source=True, release=True)
@@ -1809,7 +2725,7 @@ def _play(
                 raise _Stop("메뉴 또는 보호 키가 해제되기를 기다립니다.", code="menu_or_edit", category="guard")
 
         def ensure_session_and_overlay(hwnd, pid, guard_fn):
-            nonlocal session, overlay, user_seq
+            nonlocal session, escape_thread, overlay, user_seq
             if session is not None:
                 if overlay is None:
                     teardown_runtime(close_session=True, close_source=False, release=False)
@@ -1828,7 +2744,8 @@ def _play(
             guard_fn()
             diag.stage("worker", "입력 워커 시작")
             session = controller.Session(queue.Queue())
-            threading.Thread(target=session.watch_escape, daemon=True).start()
+            escape_thread = threading.Thread(target=session.watch_escape, daemon=True)
+            escape_thread.start()
             _require(
                 session.start_worker(hwnd, pid),
                 "입력 워커를 시작하지 못해 복구합니다.",
@@ -2180,7 +3097,9 @@ def _play(
                                         category="focus",
                                     )
                                     guard()
+                                dispatch_start = time.monotonic()
                                 result = _dispatch(bot.call_worker, lost, action, params)
+                                dispatch_ms = max(0.0, (time.monotonic() - dispatch_start) * 1000.0)
                             except _Stop as exc:
                                 if exc.code in _PER_ACTION_VETO_CODES:
                                     veto_hit = True
@@ -2196,11 +3115,15 @@ def _play(
                                 cooldown_hit = True
                                 diag.record_drop("cooldown")
                                 return result
-                            diag.record_input(action)
-                            labels = (
-                                ["mouse_left"] if action == "click" and params["button"] == "left"
-                                else executed(action, params, bindings)
-                            )
+                            try:
+                                labels = (
+                                    ["mouse_left"] if action == "click" and params["button"] == "left"
+                                    else executed(action, params, bindings)
+                                )
+                            except Exception:
+                                diag.record_input(action, duration_ms=dispatch_ms)
+                                raise
+                            diag.record_input(action, labels=labels, duration_ms=dispatch_ms)
                             if labels:
                                 completed = time.monotonic()
                                 if before is None:
