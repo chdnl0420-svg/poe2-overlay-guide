@@ -17,7 +17,8 @@ from .learning_history import RecordingClock
 
 
 class _End(Exception):
-    def __init__(self, reason, detail=""):
+    def __init__(self, reason, detail="", risk_code=None):
+        self.risk_code = risk_code or reason
         super().__init__(reason)
         self.detail = detail
 
@@ -151,12 +152,18 @@ def _human_screen(bot, frame):
     from ui_header_detector import detect_ui_headers
     panels = set(detect_ui_headers(frame).visible_panels)
     if _chat(frame):
-        raise _End("unsafe_screen", "채팅 입력창")
+        raise _End("unsafe_screen", "채팅 입력창", "chat")
     if death_banner(frame):
-        raise _End("unsafe_screen", "사망 화면")
+        raise _End("unsafe_screen", "사망 화면", "death")
+    if _pause_menu(frame):
+        raise _End("unsafe_screen", "일시정지 메뉴 또는 대화창", "pause_menu")
     if panels:
-        if panels - {"inventory", "stash"} or not _panel_hud(frame):
-            raise _End("unsafe_screen", "패널 또는 HUD 확인 실패")
+        unsupported = panels - {"inventory", "stash"}
+        if unsupported:
+            names = ",".join(sorted(unsupported))
+            raise _End("unsafe_screen", "패널 " + names, "panel_" + names)
+        if not _panel_hud(frame):
+            raise _End("unsafe_screen", "패널 HUD 확인 실패", "panel_hud")
         from .inventory import vendor_open
         try:
             if vendor_open(frame, panels):
@@ -165,15 +172,15 @@ def _human_screen(bot, frame):
             # A failed local title read cannot substantiate a vendor tag.
             pass
         return sorted(panels)
-    if bot.detect_any_ui_panel_open_bgr(frame) or _pause_menu(frame):
-        raise _End("unsafe_screen", "메뉴 또는 패널")
+    if bot.detect_any_ui_panel_open_bgr(frame):
+        raise _End("unsafe_screen", "UI 패널 감지", "ui_panel")
     # A checkpoint button alone blocks recording without proving death.
     from .poe2_checkpoint import _button
     button = _button()
     if button is not None:
         row = cv2.cvtColor(frame[415:445, 342:650], cv2.COLOR_BGR2GRAY)
         if cv2.matchTemplate(row, button[:, 26:-26], cv2.TM_CCOEFF_NORMED).max() > .82:
-            raise _End("unsafe_screen", "메뉴 또는 패널")
+            raise _End("unsafe_screen", "체크포인트 버튼", "checkpoint_button")
     hp = bot.estimate_hp_mp_ratio_bgr(frame)[0]
     if bot.is_active_ingame_hud_bgr(frame) and .02 < hp <= 1:
         return []
@@ -182,7 +189,7 @@ def _human_screen(bot, frame):
         for bar in (gray[503:561, 706:830], gray[503:561, 130:254]):
             if (cv2.absdiff(bar[1:], bar[:-1]) > 24).mean() >= .06:
                 return ["observation"]
-    raise _End("unsafe_screen", "HUD 미감지")
+    raise _End("unsafe_screen", "HUD 미감지", "hud_missing")
 
 
 def _check_screen(bot, frame):
@@ -203,13 +210,31 @@ def _check_screen(bot, frame):
 def _pause_menu(frame):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     edges = np.diff(menu, axis=0)
-    lines = np.flatnonzero((np.abs(edges) > 12).mean(axis=1) > .65)
-    return len(lines) >= 10 and (np.diff(lines) > 3).sum() >= 5
+    # Opposite transitions on textured ground must never add up to a line.
+    up = (edges > 12).mean(axis=1) > .65
+    down = (edges < -12).mean(axis=1) > .65
+    level = np.median(menu, axis=1)
+    flat = (level < 100) & ((np.abs(menu - level[:, None]) <= 12).mean(axis=1) >= .7)
+    lines = np.flatnonzero(up | down)
+    # A dialog can have just two bright rims enclosing a dark body.
+    for top in np.flatnonzero(down):
+        for bottom in np.flatnonzero(up[top+38:]) + top + 38:
+            if flat[top+1:bottom+1].mean() >= .65:
+                return True
+    # Count distinct button borders, collapsing bevels into one border.
+    borders = []
+    for y in lines:
+        if flat[max(0, y-2):y+4].any() and (not borders or y - borders[-1] > 3):
+            borders.append(y)
+    return len(borders) >= 6 and up.sum() >= 3 and down.sum() >= 3 and flat.mean() >= .35
+
+
+def _rearm_count(stable, actions):
+    # A held left click can carry over from a UI interaction.
+    return 0 if "mouse_left" in actions else stable + 1
 
 
 def _panel_hud(frame):
-    if _pause_menu(frame):
-        return False
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     strip = gray[-20:, 307:652]
     if (np.ptp(strip.mean(axis=1)) < 32 or strip.mean(axis=1).max() < 64
@@ -353,7 +378,8 @@ class DemoRecorder:
         with self._lock:
             return self._state.copy()
 
-    def _publish(self, stage, reason="", error="", running=False):
+    def _publish(self, stage, reason="", error="", running=False, risk_code=""):
+        self._state["risk_code"] = risk_code
         message = _MESSAGES.get(reason, _MESSAGES.get(stage, "게임 창과 화면 캡처 권한을 확인하고 다시 시작하세요."))
         if stage == "paused" and running:
             hint = {
@@ -377,6 +403,7 @@ class DemoRecorder:
             path = self.root / "recorder_status.json"
             data = {k: self._state[k] for k in ("stage", "reason", "error", "running", "frames", "events", "message")}
             data["ui_frames"] = self._state.get("ui_frames", 0)
+            data["risk_code"] = risk_code
             data["observation_frames"] = self._state.get("observation_frames", 0)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf8")
@@ -628,7 +655,7 @@ class DemoRecorder:
                         counter, added = "observation_frames", 1
                     else:
                         if not cursor:
-                            raise _End("unsafe_screen")
+                            raise _End("unsafe_screen", "커서 위치 확인 실패", "panel_cursor")
                         buttons = sorted(name for code, name in keys.items()
                                          if code in (1, 2, 4, 5, 6) and _down(code))
                         counter = "ui_frames"
@@ -650,7 +677,8 @@ class DemoRecorder:
                 actions = {name for code, name in keys.items() if code != 27 and _down(code)}
                 if paused:
                     field_check()
-                    stable += 1
+                    stable = _rearm_count(stable, actions)
+                    # Only strong HUD frames reach here after foreground verification.
                     if stable < 3:
                         if paused != "idle":
                             paused = "idle"
@@ -701,7 +729,8 @@ class DemoRecorder:
                 if paused != cause or self._state.get("error", "") != exc.detail:
                     paused = cause
                     with self._lock:
-                        self._publish("paused", cause, error=exc.detail, running=True)
+                        self._publish("paused", cause, error=exc.detail, running=True,
+                                      risk_code=exc.risk_code)
                 lost.clear()
                 after = time.monotonic()
                 self._stop.wait(.1)

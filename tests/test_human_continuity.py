@@ -35,7 +35,12 @@ class HumanContinuity(unittest.TestCase):
         with self.assertRaises(demo._End) as stopped:
             demo._human_screen(self.bot, self.frame)
         self.assertEqual(str(stopped.exception), "unsafe_screen")
-        self.assertEqual(stopped.exception.detail, "메뉴 또는 패널")
+        self.assertEqual(stopped.exception.risk_code, "checkpoint_button")
+
+    def test_rearm_requires_release_and_fresh_field(self):
+        self.assertEqual(demo._rearm_count(1, {"mouse_left"}), 0)
+        self.assertEqual(demo._rearm_count(0, set()), 1)
+        self.assertEqual(demo._rearm_count(1, set()), 2)
 
     @patch.object(cp.bot, "estimate_hp_mp_ratio_bgr", return_value=(0., .6))
     @patch.object(cp, "_life_lines", return_value=["생명력 0/911"])

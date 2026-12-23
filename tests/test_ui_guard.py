@@ -16,6 +16,7 @@ class UIGuardTests(unittest.TestCase):
         bot.detect_any_ui_panel_open_bgr.return_value = False
         bot.estimate_hp_mp_ratio_bgr.return_value = (1, 1)
         with patch.object(demo, "_chat", return_value=False), \
+                patch.object(demo, "_pause_menu", return_value=False), \
                 patch("play_runtime.poe2_checkpoint.death_banner", return_value=False), \
                 patch("ui_header_detector.detect_ui_headers") as headers, \
                 patch.object(demo, "_panel_hud", return_value=True), \
