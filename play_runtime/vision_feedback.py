@@ -66,7 +66,7 @@ class Feedback:
         self.thread.start()
 
     def _allowed(self):
-        return self.marker.is_file() and self.consent.is_file()
+        return self.marker.is_file()
 
     def _rotate(self):
         if getattr(self, "count", 0):

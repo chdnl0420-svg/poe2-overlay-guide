@@ -16,6 +16,11 @@ def _judge():
     return vision_judge
 
 
+def _local_judge():
+    from . import vision_local_judge
+    return vision_local_judge
+
+
 def _safe_file(path: Path) -> bool:
     try:
         info = path.lstat()
@@ -74,7 +79,7 @@ def _training_snapshot(root: Path, min_samples: int, cancel):
             if cancel.is_set():
                 return None
             feedback = group == "vision_feedback"
-            if feedback and not path.parent.name.startswith("api_"):
+            if feedback and not path.parent.name.startswith(("api_", "local_")):
                 continue
             try:
                 st = path.stat()
@@ -230,12 +235,19 @@ class LiveTrainer:
         judge_marker = self.root / "vision_judge.enabled"
         if not _safe_file(auto_marker):
             return
-        if _safe_file(judge_marker) and _has_closed_pending(self.root) and not self._stopped():
-            self.stats["judge_calls"] += 1
-            try:
-                _judge().judge_pending(self.root, self._judge_cancel, self._record_status)
-            except Exception:
-                self.stats["judge_errors"] += 1
+        if _has_closed_pending(self.root) and not self._stopped():
+            if _safe_file(judge_marker):
+                self.stats["judge_calls"] += 1
+                try:
+                    _judge().judge_pending(self.root, self._judge_cancel, self._record_status)
+                except Exception:
+                    self.stats["judge_errors"] += 1
+            else:
+                self.stats["local_judge_calls"] += 1
+                try:
+                    _local_judge().judge_pending_local(self.root, self._judge_cancel, self._record_status)
+                except Exception:
+                    self.stats["local_judge_errors"] += 1
         if self._stopped() or not _safe_file(auto_marker):
             return
         now = time.monotonic()

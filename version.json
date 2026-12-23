@@ -1,4 +1,4 @@
 {
-  "version": "1.1.231",
-  "release_notes": "누적 학습 시 신규 키(mouse_x1 등) 안전 초기화 및 양성 가중치 상한 완화, 증분 학습 보수적 학습률·경량 가중치 보호, 튜닝 분할 과점 방지·희소 구르기 재정규화, 그리고 채택·탈락 비교 보고서(vision_attempt_report.json) 원자적 보존 기능을 추가했습니다."
+  "version": "1.1.232",
+  "release_notes": "외부 유료 API 없이 100% 로컬 화면 분석만으로 실전 AI 플레이 결과를 자동 채점하는 vision_local_judge를 추가하고, AI 플레이 중 자동 피드백 수집 및 보수적 강화학습(feedback_only 저학습률·에폭 제한·L2-SP 보호) 루프를 연결했습니다."
 }

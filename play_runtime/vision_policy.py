@@ -1715,18 +1715,23 @@ def _feedback_weight(rewards, demo_frames, *, outcome_reliable=False):
 
 _POS_WEIGHT_MAX = 10.0
 _INCREMENTAL_LR = 0.001
+_FEEDBACK_ONLY_LR = 0.0003
+_FEEDBACK_ONLY_MAX_EPOCHS = 5
 _L2_SP_WEIGHT = 0.02
 _TUNING_MIN_DODGES = 5
 
 
 def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
          tuning=None, baseline=(), selection=None, outcome_eval=None,
-         new_key_indices=(), l2_sp_weight=_L2_SP_WEIGHT, incremental_lr=_INCREMENTAL_LR):
+         new_key_indices=(), l2_sp_weight=_L2_SP_WEIGHT, incremental_lr=_INCREMENTAL_LR,
+         feedback_only_lr=_FEEDBACK_ONLY_LR, feedback_only_max_epochs=_FEEDBACK_ONLY_MAX_EPOCHS):
     is_incremental = model is not None
     if model is None:
         model = _MotionHead(keys)
     model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=incremental_lr if is_incremental else .002)
+    feedback_only = not data
+    lr = (feedback_only_lr if feedback_only else incremental_lr) if is_incremental else .002
+    opt = torch.optim.AdamW(model.parameters(), lr=lr)
     anchor_params = []
     anchor_count = 0.0
     if is_incremental and l2_sp_weight > 0:
@@ -1744,7 +1749,6 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
             anchor_params.append((param, param.detach().clone(), mask))
     batch_size = 8
     use_outcome = bool(outcome_eval)
-    feedback_only = not data
     opp = getattr(auxiliary, "opportunity", None) if auxiliary is not None else None
     if feedback_only:
         if auxiliary is None:
@@ -1775,19 +1779,26 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         if auxiliary is not None:
             ax, chosen, rewards = auxiliary
             weight = _feedback_weight(rewards, int(valid.sum()), outcome_reliable=use_outcome)
+    max_epochs = min(20, max(1, int(feedback_only_max_epochs))) if (feedback_only and not use_outcome) else 20
     best_state = None
     best_rank = None
-    best_epoch = 20
+    best_epoch = max_epochs
     best_score = None
     epoch_scores = []
     criterion = "reward_prediction_validation" if use_outcome else ("human_tuning" if tuning else "last_epoch_fallback")
-    for epoch in range(1, 21):
+    for epoch in range(1, max_epochs + 1):
         model.train()
         if feedback_only:
             for idx in torch.randperm(len(ax)).split(batch_size):
                 logits, _ = _forward(model, ax[idx])
                 loss = _reward_loss(logits[..., :-2], chosen[idx], rewards[idx],
                                     opp[idx] if opp is not None else None)
+                if anchor_params and anchor_count > 0:
+                    l2_sp = sum(
+                        ((p - a).pow(2) * m).sum() if m is not None else (p - a).pow(2).sum()
+                        for p, a, m in anchor_params
+                    ) / anchor_count
+                    loss = loss + l2_sp_weight * l2_sp
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.)
