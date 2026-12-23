@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import importlib.util
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import List
+from typing import List, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent
 DIST_DIR = ROOT / "dist"
@@ -59,6 +61,135 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "currency_stash_scanner",
     "play_runtime.vision_reward_guard",
 ]
+
+OPTIONAL_DUBBING_MODULES: Tuple[str, ...] = (
+    "gemini_free_tier",
+    "gemini_dubbing",
+)
+
+DUBBING_STDLIB_IMPORTS: Tuple[str, ...] = (
+    "ssl",
+    "http.client",
+    "urllib.request",
+    "urllib.error",
+    "wave",
+)
+
+DUBBING_OPTIONAL_DEP_ALLOWLIST: Tuple[str, ...] = (
+    "certifi",
+    "requests",
+    "httpx",
+    "urllib3",
+)
+
+PAYLOAD_EXCLUDED_DIR_NAMES = frozenset({
+    "dub_cache",
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+})
+
+PAYLOAD_EXCLUDED_FILE_NAMES = frozenset({
+    "user_state.json",
+    "settings.json",
+    "mcp_commands.json",
+    ".env",
+})
+
+PAYLOAD_EXCLUDED_SUFFIXES = frozenset({
+    ".wav",
+    ".key",
+    ".pem",
+    ".env",
+    ".pyc",
+})
+
+PAYLOAD_EXCLUDED_NAME_TOKENS: Tuple[str, ...] = (
+    "secret",
+    "api_key",
+    "apikey",
+    "credential",
+    "token",
+    "user_state",
+    "dub_cache",
+    "free_tier_cache",
+)
+
+
+def _validate_bundle_path(target: Path) -> Path:
+    if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):
+        raise ValueError(f"Unsafe bundle path: {target}")
+    return target
+
+
+def _collect_ast_top_imports(source_path: Path) -> Set[str]:
+    names: Set[str] = set()
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name:
+                    names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.level == 0:
+                names.add(node.module.split(".", 1)[0])
+    return names
+
+
+def _optional_dubbing_packaging_flags() -> Tuple[List[str], List[str]]:
+    hidden_imports: List[str] = []
+    collect_data: List[str] = []
+    imported_names: Set[str] = set()
+
+    for mod in OPTIONAL_DUBBING_MODULES:
+        target = ROOT / f"{mod}.py"
+        if target.is_symlink():
+            raise ValueError(f"Unsafe bundle path: {target}")
+        if target.is_file():
+            _validate_bundle_path(target)
+            hidden_imports.append(mod)
+            imported_names.update(_collect_ast_top_imports(target))
+
+    if not hidden_imports:
+        return hidden_imports, collect_data
+
+    for mod in DUBBING_STDLIB_IMPORTS:
+        if importlib.util.find_spec(mod) is not None and mod not in hidden_imports:
+            hidden_imports.append(mod)
+
+    requested_deps = ["certifi"] + [dep for dep in DUBBING_OPTIONAL_DEP_ALLOWLIST if dep in imported_names]
+    for dep in requested_deps:
+        if importlib.util.find_spec(dep) is not None:
+            if dep not in hidden_imports:
+                hidden_imports.append(dep)
+            if dep == "certifi" and dep not in collect_data:
+                collect_data.append(dep)
+
+    return hidden_imports, collect_data
+
+
+def _is_safe_payload_data_file(fp: Path) -> bool:
+    if fp.is_symlink():
+        return False
+    try:
+        rel_path = fp.resolve(strict=False).relative_to(ROOT.resolve())
+    except ValueError:
+        return False
+    lower_parts = [part.lower() for part in rel_path.parts]
+    if any(part in PAYLOAD_EXCLUDED_DIR_NAMES for part in lower_parts[:-1]):
+        return False
+    name_low = fp.name.lower()
+    if name_low in PAYLOAD_EXCLUDED_FILE_NAMES or name_low.startswith(".env"):
+        return False
+    if fp.suffix.lower() in PAYLOAD_EXCLUDED_SUFFIXES:
+        return False
+    rel_low = rel_path.as_posix().lower()
+    if any(token in rel_low for token in PAYLOAD_EXCLUDED_NAME_TOKENS):
+        return False
+    return True
 
 
 def _run(cmd: List[str], dry_run: bool = False) -> None:
@@ -113,6 +244,12 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         cmd.extend(["--add-data", f"{stash_banner}{sep}assets"])
     for mod in OVERLAY_HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
+    opt_hidden, opt_collect_data = _optional_dubbing_packaging_flags()
+    for mod in opt_hidden:
+        if mod not in OVERLAY_HIDDEN_IMPORTS:
+            cmd.extend(["--hidden-import", mod])
+    for pkg in opt_collect_data:
+        cmd.extend(["--collect-data", pkg])
     cmd.extend(["--collect-binaries", "cv2"])
     cmd.append(str(ROOT / "main.py"))
     _run(cmd, dry_run=dry_run)
@@ -172,7 +309,7 @@ def create_payload_zip(
 
         if DATA_DIR.exists():
             for fp in sorted(DATA_DIR.rglob("*")):
-                if fp.is_file():
+                if fp.is_file() and _is_safe_payload_data_file(fp):
                     rel = fp.relative_to(ROOT).as_posix()
                     zf.write(fp, arcname=rel)
 

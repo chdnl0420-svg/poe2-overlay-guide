@@ -732,6 +732,229 @@ class MapSyncAlertBanner(QtWidgets.QWidget):
         self._place_top_center(poe_rect)
 
 
+DUBBING_REASON_LABELS: Dict[str, str] = {
+    "": "",
+    "none": "",
+    "ok": "",
+    "ready": "",
+    "idle": "",
+    "waiting": "",
+    "active": "",
+    "playing": "",
+    "speaking": "",
+    "gemini_free": "",
+    "gemini_ready": "",
+    "verified": "",
+    "verified_free": "",
+    "cache_hit": "",
+    "cached": "",
+    "disabled": "더빙 꺼짐",
+    "off": "더빙 꺼짐",
+    "stopped": "더빙 중지됨",
+    "test_speak": "테스트는 Windows 음성 사용",
+    "test_only": "테스트는 Windows 음성 사용",
+    "test_windows_only": "테스트는 Windows 음성 사용",
+    "windows_test": "테스트는 Windows 음성 사용",
+    "freeform_test": "테스트는 Windows 음성 사용",
+    "manual_test": "테스트는 Windows 음성 사용",
+    "non_dialogue": "게임 대사만 무료 Gemini 사용",
+    "not_game_dialogue": "게임 대사만 무료 Gemini 사용",
+    "no_key": "API 키 없음",
+    "missing_key": "API 키 없음",
+    "no_api_key": "API 키 없음",
+    "missing_api_key": "API 키 없음",
+    "unconfigured": "API 키 없음",
+    "no_credentials": "API 키 없음",
+    "invalid_key": "인증 확인 실패",
+    "bad_key": "인증 확인 실패",
+    "auth_error": "인증 확인 실패",
+    "auth_failed": "인증 확인 실패",
+    "unauthorized": "인증 확인 실패",
+    "forbidden": "인증 확인 실패",
+    "permission_denied": "인증 확인 실패",
+    "unverified": "무료 확인 전",
+    "unverified_free": "무료 확인 전",
+    "not_verified": "무료 확인 전",
+    "free_tier_unverified": "무료 확인 전",
+    "free_unverified": "무료 확인 전",
+    "unknown_tier": "무료 확인 전",
+    "tier_unknown": "무료 확인 전",
+    "free_tier_unknown": "무료 확인 전",
+    "not_checked": "무료 확인 전",
+    "verification_failed": "무료 확인 실패",
+    "verify_failed": "무료 확인 실패",
+    "verifier_unavailable": "무료 확인 불가",
+    "no_verifier": "무료 확인 불가",
+    "paid_tier": "유료 결제 감지됨",
+    "paid_account": "유료 결제 감지됨",
+    "billing_enabled": "유료 결제 감지됨",
+    "billing_active": "유료 결제 감지됨",
+    "not_free": "유료 결제 감지됨",
+    "paid_project": "유료 결제 감지됨",
+    "non_free_tier": "유료 결제 감지됨",
+    "rate_limit": "무료 한도 초과",
+    "rate_limited": "무료 한도 초과",
+    "quota": "무료 한도 초과",
+    "quota_exceeded": "무료 한도 초과",
+    "resource_exhausted": "무료 한도 초과",
+    "http_429": "무료 한도 초과",
+    "429": "무료 한도 초과",
+    "cooldown": "재시도 대기 중",
+    "throttled": "무료 한도 초과",
+    "daily_limit": "일일 무료 한도 초과",
+    "rpm_limit": "분당 무료 한도 초과",
+    "rpd_limit": "일일 무료 한도 초과",
+    "network_error": "네트워크 연결 실패",
+    "network": "네트워크 연결 실패",
+    "offline": "네트워크 연결 실패",
+    "connection_error": "네트워크 연결 실패",
+    "dns_error": "네트워크 연결 실패",
+    "ssl_error": "보안 연결 실패",
+    "timeout": "응답 시간 초과",
+    "timed_out": "응답 시간 초과",
+    "request_timeout": "응답 시간 초과",
+    "server_error": "Gemini 응답 오류",
+    "service_unavailable": "Gemini 일시 중단",
+    "http_500": "Gemini 응답 오류",
+    "http_503": "Gemini 일시 중단",
+    "503": "Gemini 일시 중단",
+    "upstream_error": "Gemini 응답 오류",
+    "unavailable": "Gemini 사용 불가",
+    "api_error": "Gemini 응답 오류",
+    "gemini_error": "Gemini 음성 생성 실패",
+    "gemini_failed": "Gemini 음성 생성 실패",
+    "tts_error": "Gemini 음성 생성 실패",
+    "tts_failed": "Gemini 음성 생성 실패",
+    "synth_failed": "Gemini 음성 생성 실패",
+    "synthesis_failed": "Gemini 음성 생성 실패",
+    "empty_audio": "Gemini 음성 생성 실패",
+    "invalid_audio": "Gemini 음성 생성 실패",
+    "decode_error": "Gemini 음성 생성 실패",
+    "bad_response": "Gemini 응답 오류",
+    "module_missing": "Gemini 모듈 없음",
+    "gemini_unavailable": "Gemini 사용 불가",
+    "backend_unavailable": "Gemini 사용 불가",
+    "not_installed": "Gemini 모듈 없음",
+    "import_error": "Gemini 모듈 없음",
+    "windows_fallback": "Windows 음성으로 전환",
+    "fallback_windows": "Windows 음성으로 전환",
+    "fallback": "Windows 음성으로 전환",
+    "windows_error": "Windows 음성 생성 실패",
+    "windows_failed": "Windows 음성 생성 실패",
+    "windows_unavailable": "Windows 음성 사용 불가",
+    "sapi_error": "Windows 음성 생성 실패",
+    "sapi_failed": "Windows 음성 생성 실패",
+    "sapi_unavailable": "Windows 음성 사용 불가",
+    "audio_error": "오디오 재생 실패",
+    "playback_error": "오디오 재생 실패",
+}
+
+_DUBBING_NON_WARNING_REASONS = frozenset({
+    "",
+    "더빙 꺼짐",
+    "더빙 중지됨",
+    "테스트는 Windows 음성 사용",
+})
+
+
+def map_dubbing_reason(reason: Any, provider: str = "idle") -> str:
+    if isinstance(reason, str):
+        code = reason.strip().lower()
+        if code in DUBBING_REASON_LABELS:
+            return DUBBING_REASON_LABELS[code]
+    return "Windows 음성으로 전환" if provider == "windows" else "상태 확인 필요"
+
+
+def _parse_dubbing_cooldown_seconds(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        secs = int(math.ceil(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return secs if secs > 0 else 0
+
+
+def format_dubbing_status(
+    status: Any,
+    enabled: bool = False,
+    signal_message: str = "",
+    override_note: str = "",
+    force_warning: bool = False,
+) -> tuple[str, str]:
+    data = status if isinstance(status, dict) else {}
+    raw_provider = data.get("provider")
+    provider = raw_provider.strip().lower() if isinstance(raw_provider, str) else "idle"
+    if provider not in ("gemini_free", "windows", "idle"):
+        provider = "idle"
+
+    verified_free = data.get("verified_free") is True
+    cached = data.get("cached") is True
+    cooldown_sec = _parse_dubbing_cooldown_seconds(data.get("cooldown_seconds", 0))
+    raw_reason = data.get("reason", "")
+
+    if provider == "gemini_free" and verified_free:
+        backend_label = "Gemini 무료"
+    elif provider == "windows":
+        backend_label = "Windows 음성"
+    else:
+        backend_label = "대기" if enabled else "꺼짐"
+
+    free_label = "무료 확인됨" if verified_free else "무료 미확인"
+
+    reason_label = ""
+    if isinstance(raw_reason, str):
+        if raw_reason.strip():
+            reason_label = map_dubbing_reason(raw_reason, provider=provider)
+    elif raw_reason is not None:
+        reason_label = map_dubbing_reason(raw_reason, provider=provider)
+
+    signal_is_warning = False
+    clean_signal = signal_message.strip() if isinstance(signal_message, str) else ""
+    if not reason_label and clean_signal:
+        low_signal = clean_signal.lower()
+        if low_signal in DUBBING_REASON_LABELS:
+            reason_label = DUBBING_REASON_LABELS[low_signal]
+        elif (
+            clean_signal.startswith("⚠")
+            or "확인할 수 없" in clean_signal
+            or "오류" in clean_signal
+            or "실패" in clean_signal
+        ):
+            signal_is_warning = True
+            reason_label = "Windows 음성으로 전환" if provider == "windows" else "음성 처리 오류"
+
+    if provider == "gemini_free" and not verified_free and not reason_label:
+        reason_label = "무료 확인 전"
+
+    if cooldown_sec > 0 and reason_label == "재시도 대기 중":
+        reason_label = ""
+
+    details: List[str] = [free_label]
+    if reason_label:
+        details.append(reason_label)
+    if cooldown_sec > 0:
+        details.append(f"{cooldown_sec}초 대기")
+    if cached:
+        details.append("캐시 사용")
+    if override_note:
+        details.append(override_note)
+
+    text = f"음성: {backend_label} ({', '.join(details)})"
+    if (
+        force_warning
+        or signal_is_warning
+        or cooldown_sec > 0
+        or (reason_label and reason_label not in _DUBBING_NON_WARNING_REASONS)
+    ):
+        level = "warning"
+    elif provider == "gemini_free" and verified_free:
+        level = "active"
+    else:
+        level = "muted"
+    return text, level
+
+
 class Poe2OverlayWindow(QtWidgets.QWidget):
     """시안 기반 POE2 가이드 컨트롤러 v1.0 (일반 데스크톱 창 + 게임 위 상황별 튜토리얼)."""
 
@@ -1286,33 +1509,34 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         c2.addLayout(sim_row)
         lay.addWidget(card2)
 
-        # 카드 2-B: 🎙️ 한국어 더빙 (Windows 내장 음성)
         card_dub = QtWidgets.QFrame()
         card_dub.setProperty("class", "Card")
         cdub = QtWidgets.QVBoxLayout(card_dub)
         cdub.setContentsMargins(16, 12, 16, 12)
         cdub.setSpacing(8)
 
-        lbl_dub = QtWidgets.QLabel("🎙️ 한국어 더빙 (Windows 내장 음성)")
+        lbl_dub = QtWidgets.QLabel("🎙️ 한국어 더빙")
         lbl_dub.setProperty("class", "SectionTitle")
         cdub.addWidget(lbl_dub)
 
-        self.chk_dubbing = QtWidgets.QCheckBox("실시간 NPC·보스 한국어 AI 더빙 켜기 (게임 대화 음량 0% 권장)")
+        self.chk_dubbing = QtWidgets.QCheckBox("실시간 NPC와 보스 한국어 더빙 켜기")
         self.chk_dubbing.setChecked(self.dubbing_enabled)
         self.chk_dubbing.toggled.connect(self._on_dubbing_config_changed)
         cdub.addWidget(self.chk_dubbing)
 
         dub_row = QtWidgets.QHBoxLayout()
         dub_row.setSpacing(8)
-        self.btn_dub_test = QtWidgets.QPushButton("🔊 더빙 테스트")
+        self.btn_dub_test = QtWidgets.QPushButton("🔊 Windows 음성 테스트")
         self.btn_dub_test.setFixedHeight(32)
         self.btn_dub_test.clicked.connect(self._on_dubbing_test_clicked)
         dub_row.addWidget(self.btn_dub_test)
         cdub.addLayout(dub_row)
 
-        self.lbl_dub_status = QtWidgets.QLabel("한 번 재생한 대사는 로컬 캐시(dub_cache)에 저장되어 무료·즉시 재생됩니다.")
+        self.lbl_dub_status = QtWidgets.QLabel()
         self.lbl_dub_status.setProperty("class", "Muted")
+        self.lbl_dub_status.setWordWrap(True)
         cdub.addWidget(self.lbl_dub_status)
+        self._refresh_dubbing_status()
         lay.addWidget(card_dub)
 
         # 카드 2-C: 🧭 로컬 8방향 가이드 (OpenCV · BFS)
@@ -2279,6 +2503,11 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.raise_()
         self.activateWindow()
 
+    def _focus_self_for_recording(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
     def _handle_play_command(self, action, args=None):
         if self._quitting:
             return {"error": "가이드를 종료하는 중입니다."}
@@ -2294,7 +2523,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                     on_confirmed_start=self._focus_self_for_vision_practice,
                 )
             return page.stop_vision_practice_mcp()
-        if action in ("get_learning_status", "stop_learning", "get_recording_status", "stop_recording"):
+        if action in ("get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording"):
             page = getattr(self, "learning_page", None)
             if page is None:
                 return {"error": "학습 화면이 준비되지 않았습니다."}
@@ -2304,6 +2533,32 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return page.stop_learning_mcp(args)
             if action == "get_recording_status":
                 return page.recording_status()
+            if action == "start_recording":
+                btn_check = getattr(self, "btn_check_update", None)
+                play_chat = getattr(self, "play_chat", None)
+                def _is_update_busy():
+                    return bool(
+                        getattr(self, "_update_downloading", False)
+                        or getattr(self, "_mcp_update_requested", False)
+                        or (
+                            btn_check is not None
+                            and callable(getattr(btn_check, "isEnabled", None))
+                            and btn_check.isEnabled() is False
+                        )
+                    )
+                def _is_play_busy():
+                    session = getattr(play_chat, "session", None)
+                    return bool(
+                        session is not None
+                        and callable(getattr(session, "is_alive", None))
+                        and session.is_alive() is True
+                    )
+                return page.start_recording_mcp(
+                    args,
+                    on_confirmed_start=self._focus_self_for_recording,
+                    is_update_busy=_is_update_busy,
+                    is_play_busy=_is_play_busy,
+                )
             return page.stop_recording_mcp(args)
         if action in ("get_pending_exalted_observations", "confirm_exalted_change"):
             page = getattr(self, "learning_page", None)
@@ -3065,14 +3320,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.user_state["dubbing_enabled"] = self.dubbing_enabled
         save_user_state(self.user_state)
         self.dubbing_engine.set_config(self.dubbing_enabled, "")
-        self.ai_direction_engine.set_config(
-            self.ai_nav_enabled,
-            self.ai_nav_interval_sec,
-            min_confidence_pct=self.ai_nav_min_confidence_pct,
-            provider_mode=self.ai_nav_provider,
-            arrival_recall_sec=self.ai_nav_arrival_delay_sec,
-        )
-        self.ai_direction_overlay.set_min_confidence_pct(self.ai_nav_min_confidence_pct)
+        self._refresh_dubbing_status()
 
     def _on_ai_nav_config_changed(self) -> None:
         self.ai_nav_enabled = self.chk_ai_nav.isChecked()
@@ -3528,24 +3776,62 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._last_poe_rect = info
         self._poll_ai_direction(force=True)
 
-    def _on_dubbing_status_changed(self, message: str) -> None:
-        """백그라운드 더빙 워커의 실시간 상태(생성 중/재생 중/오류 사유)를 UI 라벨에 반영합니다."""
+    def _read_dubbing_status(self) -> Dict[str, Any]:
+        getter = getattr(self.dubbing_engine, "dubbing_status", None)
+        if callable(getter):
+            try:
+                raw = getter()
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+        return {
+            "provider": "idle",
+            "reason": "",
+            "cached": False,
+            "cooldown_seconds": 0,
+            "verified_free": False,
+            "model": "",
+        }
+
+    def _refresh_dubbing_status(
+        self,
+        signal_message: str = "",
+        override_note: str = "",
+        force_warning: bool = False,
+    ) -> None:
         if not hasattr(self, "lbl_dub_status"):
             return
-        self.lbl_dub_status.setText(message)
-        if message.startswith("⚠"):
+        status = self._read_dubbing_status()
+        text, level = format_dubbing_status(
+            status,
+            enabled=self.dubbing_enabled,
+            signal_message=signal_message,
+            override_note=override_note,
+            force_warning=force_warning,
+        )
+        self.lbl_dub_status.setText(text)
+        if level == "warning":
             self.lbl_dub_status.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: bold;")
-        elif message.startswith("🔊"):
+        elif level == "active":
             self.lbl_dub_status.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: bold;")
         else:
             self.lbl_dub_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
+    def _on_dubbing_status_changed(self, message: str) -> None:
+        self._refresh_dubbing_status(signal_message=message if isinstance(message, str) else "")
+
     def _on_dubbing_test_clicked(self) -> None:
         self._on_dubbing_config_changed()
-        self._on_dubbing_status_changed("⏳ 음성 생성 중...")
         ok = self.dubbing_engine.test_speak("유배자여, 클리어펠 야영지에 온 것을 환영하오.")
-        if not ok:
-            self._on_dubbing_status_changed("⚠ 더빙 테스트 요청에 실패했습니다. Windows 음성 설정을 확인해 주세요.")
+        if ok:
+            status = self._read_dubbing_status()
+            raw_provider = status.get("provider")
+            provider = raw_provider.strip().lower() if isinstance(raw_provider, str) else ""
+            note = "" if provider == "windows" else "Windows 테스트 요청"
+            self._refresh_dubbing_status(override_note=note)
+        else:
+            self._refresh_dubbing_status(override_note="Windows 테스트 실패", force_warning=True)
 
     # ── 로그 처리 ──────────────────────────────────────────────────
     def _set_log_pill(self, connected: bool, label: str) -> None:

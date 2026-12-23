@@ -141,6 +141,7 @@ PLAY_TOOLS = {
     "get_learning_status": "실행 중인 PoE2Guide의 시각 AI 학습 상태, 단계, 진행률, 자동 학습 보류 여부, 오류 및 마지막 중지 결과를 조회합니다.",
     "stop_learning": "실행 중인 PoE2Guide의 수동 또는 자동 시각 AI 학습을 중지하고 종료를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
     "get_recording_status": "실행 중인 PoE2Guide의 데모 녹화 상태, 단계, 프레임·입력 수, 재개 예약 여부, 오류 및 마지막 중지 결과를 조회합니다.",
+    "start_recording": "명시적 확인(confirmed=true)을 검증해 실행 중인 PoE2Guide의 데모 녹화를 시작합니다.",
     "stop_recording": "실행 중인 PoE2Guide의 데모 녹화를 중지·저장하고 종료 및 재개 예약 해제를 확인합니다. for_update=true면 업데이트 실행 전까지 자동 학습을 일시 보류합니다.",
     "get_pending_exalted_observations": "확정 대기 중인 최근 개인 화폐 탭 엑잘티드 잔액 전후 사실, 발생 시각, 행동 종류·맥락, 발급된 관측·행동 ID 및 필요한 추가 확인 항목만 읽기 전용으로 조회합니다.",
     "confirm_exalted_change": "사전 조회로 제시된 관측·행동 ID와 사용자의 명시적 동의·권한·출처·소유권·비출금·최종 확정 사실을 디스크와 대조 검증한 뒤에만 엑잘티드 변동을 기록하고 보상을 재평가합니다.",
@@ -162,6 +163,9 @@ for name, description in PLAY_TOOLS.items():
             "model_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
         }
         required = ["confirmed", "model_sha256"]
+    if name == "start_recording":
+        properties = {"confirmed": {"type": "boolean"}}
+        required = ["confirmed"]
     if name in ("stop_learning", "stop_recording"):
         properties = {"for_update": {"type": "boolean"}}
     if name == "get_pending_exalted_observations":
@@ -266,6 +270,17 @@ class Poe2GuideMCPServer:
             payload = {
                 "confirmed": True,
                 "model_sha256": sha,
+                "request_id": uuid.uuid4().hex,
+                "issued_at": time.time(),
+            }
+            return guide_control.request(self.base_dir, name, args=payload)
+        if name == "start_recording":
+            if not isinstance(args, dict) or set(args) != {"confirmed"}:
+                raise ValueError("녹화 시작에는 confirmed=true만 전달해야 합니다.")
+            if args.get("confirmed") is not True:
+                raise ValueError("녹화 시작에는 confirmed=true가 필요합니다.")
+            payload = {
+                "confirmed": True,
                 "request_id": uuid.uuid4().hex,
                 "issued_at": time.time(),
             }

@@ -2352,6 +2352,19 @@ class LearningPage(QtWidgets.QWidget):
         )
         return status
 
+    _RECORDING_STARTING_STAGES = frozenset(
+        {"", "starting", "imports", "stop_flags", "bindings", "focus", "capture", "screen"}
+    )
+
+    def _recorder_is_running(self):
+        if self.recorder is None:
+            return False
+        try:
+            raw = self.recorder.status()
+            return bool(isinstance(raw, dict) and raw.get("running"))
+        except Exception:
+            return False
+
     def recording_status(self):
         rec_state = {}
         read_error = ""
@@ -2368,10 +2381,23 @@ class LearningPage(QtWidgets.QWidget):
         error_text = self._sanitize_status_text(
             self._last_recording_error or rec_state.get("error") or read_error
         )
+        frames = self._safe_int(rec_state.get("frames", self._frames))
+        events = self._safe_int(rec_state.get("events", self._events))
+        ui_frames = self._safe_int(rec_state.get("ui_frames", self._ui_frames))
+        observation_frames = self._safe_int(rec_state.get("observation_frames", 0))
+        has_recorded_frames = (frames + ui_frames + observation_frames) > 0
+        raw_stage = self._sanitize_diag_token(rec_state.get("stage"), default="")
         if stopping:
             stage = "stopping"
         elif running:
-            stage = self._sanitize_diag_token(rec_state.get("stage"), default="recording")
+            if raw_stage in ("paused", "waiting"):
+                stage = raw_stage
+            elif raw_stage in self._RECORDING_STARTING_STAGES:
+                stage = "starting"
+            elif raw_stage == "recording":
+                stage = "recording" if has_recorded_frames else "starting"
+            else:
+                stage = raw_stage
         elif error_text:
             stage = "error"
         else:
@@ -2385,10 +2411,10 @@ class LearningPage(QtWidgets.QWidget):
         return {
             "running": running,
             "stage": stage,
-            "frames": self._safe_int(rec_state.get("frames", self._frames)),
-            "events": self._safe_int(rec_state.get("events", self._events)),
-            "ui_frames": self._safe_int(rec_state.get("ui_frames", self._ui_frames)),
-            "observation_frames": self._safe_int(rec_state.get("observation_frames", 0)),
+            "frames": frames,
+            "events": events,
+            "ui_frames": ui_frames,
+            "observation_frames": observation_frames,
             "recorded_seconds": recorded_seconds,
             "resume_pending": self._recording_resume_pending(),
             "auto_paused_for_update": self.is_auto_paused_for_update(),
@@ -2396,6 +2422,67 @@ class LearningPage(QtWidgets.QWidget):
             "error": error_text,
             "last_stop_result": dict(self._last_recording_stop_result) if self._last_recording_stop_result is not None else None,
         }
+
+    def start_recording_mcp(
+        self,
+        args,
+        *,
+        on_confirmed_start=None,
+        is_update_busy=None,
+        is_play_busy=None,
+    ):
+        if not isinstance(args, dict) or set(args) != {"confirmed", "request_id", "issued_at"}:
+            return {"error": "유효한 녹화 시작 요청이 필요합니다."}
+        request_id = args.get("request_id")
+        issued_at = args.get("issued_at")
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
+            return {"error": "유효한 요청 식별자가 필요합니다."}
+        if type(issued_at) not in (int, float) or not -0.5 <= time.time() - issued_at <= 4.0:
+            return {"error": "만료되었거나 유효하지 않은 시작 요청입니다."}
+        if not self._consume_mcp_request(request_id):
+            return {"error": "이미 처리된 시작 요청입니다."}
+        if args.get("confirmed") is not True:
+            return {"error": "녹화 시작에는 confirmed=true가 필요합니다."}
+        if self._closing:
+            return {"error": "가이드를 종료하는 중입니다."}
+        if self._job == "stop":
+            return {"error": "녹화를 정지하는 중입니다."}
+        if self._recording or self._recorder_is_running():
+            return {"error": "이미 녹화 중입니다."}
+        if self.is_training():
+            return {"error": "시각 AI 학습 중에는 녹화를 시작할 수 없습니다."}
+        if self.is_playing():
+            return {"error": "시각 AI 플레이 중에는 녹화를 시작할 수 없습니다."}
+        if self._job:
+            return {"error": "다른 작업이 실행 중에는 녹화를 시작할 수 없습니다."}
+        if self.block_play() or (callable(is_play_busy) and is_play_busy()):
+            return {"error": "로컬 자동 진행 중에는 녹화를 시작할 수 없습니다."}
+        if callable(is_update_busy) and is_update_busy():
+            return {"error": "업데이트 진행 중에는 녹화를 시작할 수 없습니다."}
+        if self.is_auto_paused_for_update():
+            return {"error": "업데이트 대기 중에는 녹화를 시작할 수 없습니다."}
+        self._sync()
+        if not self.record_start.isEnabled():
+            return {"error": "녹화를 시작할 수 없는 상태입니다."}
+        if callable(on_confirmed_start):
+            on_confirmed_start()
+        if (
+            self._closing
+            or self._recording
+            or self._recorder_is_running()
+            or self._job
+            or self.block_play()
+            or (callable(is_play_busy) and is_play_busy())
+            or (callable(is_update_busy) and is_update_busy())
+            or self.is_auto_paused_for_update()
+        ):
+            return {"error": "상태가 변경되어 녹화 시작을 취소했습니다."}
+        self._start()
+        status = self.recording_status()
+        if not self._recording or not status.get("running"):
+            detail = status.get("error") or self._sanitize_status_text(self.operation.text())
+            return {"error": detail or "녹화를 시작하지 못했습니다."}
+        return status
 
     def stop_recording_mcp(self, args=None):
         for_update, arg_error = self._validate_stop_args(args)
@@ -2919,6 +3006,7 @@ class LearningPage(QtWidgets.QWidget):
             detail = str(exc) if self.recorder and isinstance(exc, RuntimeError) else None
             if not detail:
                 detail = f"녹화 구성 요소 설치를 확인하세요 ({type(exc).__name__})."
+            self._last_recording_error = self._sanitize_status_text(detail)
             self._set_rec_state("시작 실패", "error")
             self._set_operation(f"녹화 시작 실패: {detail}")
             return

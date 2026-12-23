@@ -4,16 +4,18 @@ from __future__ import annotations
 import difflib
 import hashlib
 import io
+import math
 import os
 import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import winsound
@@ -21,6 +23,14 @@ except ImportError:  # pragma: no cover - non-Windows fallback
     winsound = None  # type: ignore[assignment]
 
 from data_loader import BASE_DIR
+from gemini_dubbing import (
+    GEMINI_FREE_TTS_MODEL,
+    build_gemini_cache_path,
+    check_dialogue_eligibility,
+    is_valid_wav_file,
+    request_gemini_free_tts_wav,
+    write_wav_atomically,
+)
 
 DEFAULT_SAMPLE_RATE = 24000
 DEFAULT_CHANNELS = 1
@@ -280,17 +290,14 @@ def synthesize_windows_sapi_wav(
     out_path: Path,
     timeout_sec: float = 12.0,
 ) -> Optional[Path]:
-    """Windows 내장 한국어 TTS(System.Speech / SAPI)로 .wav 폴백 음성을 생성합니다.
-
-    대사와 경로는 PowerShell 인자 인젝션을 막기 위해 환경 변수로 전달합니다.
-    """
     if sys.platform != "win32":
         return None
     clean_text = (text or "").strip()
     if not clean_text:
         return None
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = Path(out_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     ps_script = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
@@ -300,11 +307,19 @@ def synthesize_windows_sapi_wav(
         "$s.Speak($env:POE2_SAPI_TEXT); "
         "$s.Dispose();"
     )
-    env = os.environ.copy()
-    env["POE2_SAPI_TEXT"] = clean_text
-    env["POE2_SAPI_OUT"] = str(out_path.resolve())
+    tmp_path: Optional[Path] = None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent,
+            prefix=f".{target_path.stem}.",
+            suffix=".tmp.wav",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+        env = os.environ.copy()
+        env["POE2_SAPI_TEXT"] = clean_text
+        env["POE2_SAPI_OUT"] = str(tmp_path.resolve())
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
             env=env,
@@ -312,11 +327,27 @@ def synthesize_windows_sapi_wav(
             timeout=timeout_sec,
             creationflags=creationflags,
         )
-        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 44:
-            return out_path
+        if proc.returncode == 0 and is_valid_wav_file(tmp_path):
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            return target_path
     except Exception:
         pass
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return None
+
+
+class _InFlightGeminiRequest:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.cache_path: Optional[Path] = None
+        self.reason: str = "request_failed"
+        self.verified_free: bool = False
 
 
 class KoreanDubbingEngine:
@@ -335,9 +366,13 @@ class KoreanDubbingEngine:
         sapi_fallback: bool = True,
         dedup_window_sec: float = DEFAULT_DEDUP_WINDOW_SEC,
         same_speaker_window_sec: float = DEFAULT_SAME_SPEAKER_WINDOW_SEC,
+        http_opener_factory: Optional[Callable[[], Any]] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._play_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
         self._enabled = bool(enabled)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_DUB_CACHE_DIR
         self._max_queue_size = max(1, int(max_queue_size))
@@ -347,18 +382,65 @@ class KoreanDubbingEngine:
         self._sapi_fallback = bool(sapi_fallback)
         self._dedup_window_sec = max(0.0, float(dedup_window_sec))
         self._same_speaker_window_sec = max(0.0, float(same_speaker_window_sec))
+        self._http_opener_factory = http_opener_factory
+        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+
+        self._status_provider: str = "idle"
+        self._status_reason: str = "idle"
+        self._status_cached: bool = False
+        self._status_verified_free: bool = False
+        self._cooldown_until: float = 0.0
+        self._inflight: Dict[Tuple[str, str, str], _InFlightGeminiRequest] = {}
 
         # (monotonic_ts, norm_speaker, norm_text, source)
         self._recent_utterances: List[Tuple[float, str, str, str]] = []
         self._active_speaker: str = ""
         self._queued_speakers: List[str] = []
 
-        self._queue: queue.Queue[Optional[Tuple[str, str]]] = queue.Queue(
+        self._queue: queue.Queue[Optional[Tuple[str, str, str]]] = queue.Queue(
             maxsize=self._max_queue_size
         )
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._start_worker()
+
+    def _remaining_cooldown_locked(self) -> int:
+        remaining = self._cooldown_until - self._clock()
+        if remaining <= 0.0:
+            return 0
+        return int(math.ceil(remaining))
+
+    def _set_cooldown(self, seconds: int) -> None:
+        if seconds <= 0:
+            return
+        with self._status_lock:
+            target = self._clock() + float(seconds)
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+
+    def _update_status(
+        self,
+        provider: str,
+        reason: str,
+        cached: bool,
+        verified_free: bool,
+    ) -> None:
+        with self._status_lock:
+            self._status_provider = provider
+            self._status_reason = reason
+            self._status_cached = bool(cached)
+            self._status_verified_free = bool(verified_free)
+
+    def dubbing_status(self) -> Dict[str, Any]:
+        with self._status_lock:
+            return {
+                "provider": self._status_provider,
+                "reason": self._status_reason,
+                "cached": self._status_cached,
+                "verified_free": self._status_verified_free,
+                "cooldown_seconds": self._remaining_cooldown_locked(),
+                "model": GEMINI_FREE_TTS_MODEL,
+            }
 
     def _start_worker(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -379,12 +461,49 @@ class KoreanDubbingEngine:
             except Exception:
                 pass
 
+    def _is_active_for_remote(self) -> bool:
+        if self._stop_event.is_set():
+            return False
+        with self._lock:
+            return self._enabled
+
+    def _inactive_reason(self) -> str:
+        return "stopped" if self._stop_event.is_set() else "disabled"
+
+    def _discard_queued_non_test_items(self) -> None:
+        drained: List[Optional[Tuple[str, str, str]]] = []
+        preserved: List[Optional[Tuple[str, str, str]]] = []
+        discarded_speakers: List[str] = []
+        while True:
+            try:
+                queued = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            drained.append(queued)
+            if queued is None or queued[2] == "test":
+                preserved.append(queued)
+            else:
+                discarded_speakers.append(_normalize_dub_text(queued[0]))
+        for item in preserved:
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                break
+        for _ in drained:
+            self._queue.task_done()
+        if discarded_speakers:
+            with self._lock:
+                for spk in discarded_speakers:
+                    if spk in self._queued_speakers:
+                        self._queued_speakers.remove(spk)
+
     def set_config(self, enabled: bool, api_key: str='') -> None:
-        """더빙 활성화 여부를 갱신합니다."""
         with self._lock:
             self._enabled = bool(enabled)
         if self._enabled:
             self._start_worker()
+        else:
+            self._discard_queued_non_test_items()
 
     def _is_duplicate_locked(
         self,
@@ -452,7 +571,7 @@ class KoreanDubbingEngine:
             self._queued_speakers.append(norm_speaker)
 
         self._start_worker()
-        item = (clean_speaker, clean_dialogue)
+        item = (clean_speaker, clean_dialogue, source)
         try:
             self._queue.put_nowait(item)
             return True
@@ -506,17 +625,174 @@ class KoreanDubbingEngine:
             return False
         return self._enqueue((speaker or "NPC").strip() or "NPC", clean_text, source=source)
 
-    def synthesize_to_cache(self, text: str, speaker: str = "") -> Optional[Path]:
-        clean_text=(text or "").strip()
+    def _fallback_to_windows_sapi(
+        self,
+        clean_text: str,
+        reason: str,
+        verified_free: bool,
+        emit_fallback_warning: bool = False,
+    ) -> Optional[Path]:
+        path = build_cache_path(self.cache_dir, "windows-ko", clean_text)
+        if is_valid_wav_file(path):
+            self._update_status("windows", reason, cached=True, verified_free=verified_free)
+            if emit_fallback_warning:
+                self._emit_status("⚠ Gemini 무료 더빙 불가 → Windows 기본 음성으로 재생합니다.")
+            else:
+                self._emit_status("🔊 캐시 즉시 재생 (Windows 음성)")
+            return path
+        if not self._sapi_fallback:
+            self._update_status("idle", reason, cached=False, verified_free=verified_free)
+            return None
+        result = synthesize_windows_sapi_wav(clean_text, path)
+        if result:
+            self._update_status("windows", reason, cached=False, verified_free=verified_free)
+            if emit_fallback_warning:
+                self._emit_status("⚠ Gemini 무료 더빙 불가 → Windows 기본 음성으로 재생합니다.")
+            else:
+                self._emit_status("🔊 재생 중 (Windows 음성)")
+            return result
+        self._update_status("idle", "sapi_failed", cached=False, verified_free=verified_free)
+        self._emit_status("Windows 음성 생성을 확인할 수 없습니다.")
+        return None
+
+    def synthesize_to_cache(
+        self,
+        text: str,
+        speaker: str = "",
+        source: str = "",
+    ) -> Optional[Path]:
+        clean_text = (text or "").strip()
         if not clean_text:
             return None
-        path=build_cache_path(self.cache_dir,"windows-ko",clean_text)
-        if path.exists() and path.stat().st_size>44:
-            return path
-        result=synthesize_windows_sapi_wav(clean_text,path)
-        if not result:
-            self._emit_status("Windows 음성 생성을 확인할 수 없습니다.")
-        return result
+
+        eligible, reject_reason = check_dialogue_eligibility(
+            speaker=speaker,
+            text=clean_text,
+            source=source,
+        )
+        if not eligible:
+            return self._fallback_to_windows_sapi(
+                clean_text,
+                reason=reject_reason,
+                verified_free=False,
+                emit_fallback_warning=False,
+            )
+
+        if not self._is_active_for_remote():
+            self._update_status("idle", self._inactive_reason(), cached=False, verified_free=False)
+            return None
+
+        voice_name = select_voice_for_speaker(speaker)
+        gemini_path = build_gemini_cache_path(
+            self.cache_dir,
+            GEMINI_FREE_TTS_MODEL,
+            voice_name,
+            clean_text,
+        )
+        if is_valid_wav_file(gemini_path):
+            self._update_status("gemini_free", "cache_hit", cached=True, verified_free=False)
+            self._emit_status(f"🔊 캐시 즉시 재생 (Gemini 무료, {voice_name})")
+            return gemini_path
+
+        with self._status_lock:
+            cooldown_remaining = self._remaining_cooldown_locked()
+        if cooldown_remaining > 0:
+            return self._fallback_to_windows_sapi(
+                clean_text,
+                reason="cooldown_active",
+                verified_free=False,
+                emit_fallback_warning=True,
+            )
+
+        flight_key = (GEMINI_FREE_TTS_MODEL, voice_name, clean_text)
+        with self._inflight_lock:
+            if not self._is_active_for_remote():
+                self._update_status("idle", self._inactive_reason(), cached=False, verified_free=False)
+                return None
+            if is_valid_wav_file(gemini_path):
+                self._update_status("gemini_free", "cache_hit", cached=True, verified_free=False)
+                self._emit_status(f"🔊 캐시 즉시 재생 (Gemini 무료, {voice_name})")
+                return gemini_path
+            existing = self._inflight.get(flight_key)
+            if existing is None:
+                flight = _InFlightGeminiRequest()
+                self._inflight[flight_key] = flight
+                leader = True
+            else:
+                flight = existing
+                leader = False
+
+        if not leader:
+            flight.event.wait(timeout=max(1.0, self._timeout_sec + 5.0))
+            if not self._is_active_for_remote():
+                self._update_status(
+                    "idle",
+                    self._inactive_reason(),
+                    cached=False,
+                    verified_free=flight.verified_free,
+                )
+                return None
+            if flight.cache_path is not None and is_valid_wav_file(flight.cache_path):
+                self._update_status(
+                    "gemini_free",
+                    "cache_hit",
+                    cached=True,
+                    verified_free=flight.verified_free,
+                )
+                self._emit_status(f"🔊 캐시 즉시 재생 (Gemini 무료, {voice_name})")
+                return flight.cache_path
+            return self._fallback_to_windows_sapi(
+                clean_text,
+                reason=flight.reason,
+                verified_free=flight.verified_free,
+                emit_fallback_warning=flight.verified_free,
+            )
+
+        try:
+            if not self._is_active_for_remote():
+                flight.reason = self._inactive_reason()
+                self._update_status("idle", flight.reason, cached=False, verified_free=False)
+                return None
+            self._emit_status("⏳ 음성 생성 중...")
+            remote = request_gemini_free_tts_wav(
+                text=clean_text,
+                voice_name=voice_name,
+                timeout_sec=self._timeout_sec,
+                opener_factory=self._http_opener_factory,
+                should_cancel=lambda: not self._is_active_for_remote(),
+            )
+            flight.verified_free = remote.verified_free
+            if remote.reason == "cancelled" or not self._is_active_for_remote():
+                flight.reason = self._inactive_reason()
+                self._update_status("idle", flight.reason, cached=False, verified_free=remote.verified_free)
+                return None
+            if remote.ok and remote.wav_bytes is not None:
+                if write_wav_atomically(gemini_path, remote.wav_bytes):
+                    flight.cache_path = gemini_path
+                    flight.reason = "ok"
+                    self._update_status("gemini_free", "ok", cached=False, verified_free=True)
+                    self._emit_status(f"🔊 재생 중 (Gemini 무료, {voice_name})")
+                    return gemini_path
+                flight.reason = "cache_write_error"
+            else:
+                flight.reason = remote.reason
+                if remote.reason == "rate_limited":
+                    self._set_cooldown(remote.retry_after_seconds)
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(flight_key, None)
+            flight.event.set()
+
+        if not self._is_active_for_remote():
+            self._update_status("idle", self._inactive_reason(), cached=False, verified_free=flight.verified_free)
+            return None
+
+        return self._fallback_to_windows_sapi(
+            clean_text,
+            reason=flight.reason,
+            verified_free=flight.verified_free,
+            emit_fallback_warning=flight.verified_free,
+        )
 
     def _play_wav_file(self, wav_path: Path) -> None:
         if not self._play_audio or winsound is None:
@@ -539,16 +815,20 @@ class KoreanDubbingEngine:
                 self._queue.task_done()
                 break
 
-            speaker, dialogue = item
+            speaker, dialogue, source = item
             norm_speaker = _normalize_dub_text(speaker)
             with self._lock:
                 if norm_speaker in self._queued_speakers:
                     self._queued_speakers.remove(norm_speaker)
                 self._active_speaker = norm_speaker
             try:
-                if not self._stop_event.is_set():
-                    wav_path = self.synthesize_to_cache(dialogue, speaker=speaker)
-                    if wav_path is not None and not self._stop_event.is_set():
+                if not self._stop_event.is_set() and (source == "test" or self._is_active_for_remote()):
+                    wav_path = self.synthesize_to_cache(dialogue, speaker=speaker, source=source)
+                    if (
+                        wav_path is not None
+                        and not self._stop_event.is_set()
+                        and (source == "test" or self._is_active_for_remote())
+                    ):
                         self._play_wav_file(wav_path)
             except Exception:
                 pass
