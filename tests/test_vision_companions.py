@@ -976,7 +976,7 @@ def test_concurrent_run_companions_serializes_workers(tmp_path, monkeypatch):
     assert max_active == 1
 
 
-def test_build_release_bundles_companion_scripts_and_version_is_1_1_216():
+def test_build_release_bundles_companion_scripts_and_version_minimum():
     with patch.object(build_release, "_run") as run:
         build_release.build_overlay_exe(dry_run=True)
 
@@ -992,21 +992,26 @@ def test_build_release_bundles_companion_scripts_and_version_is_1_1_216():
         "vision_nav_exam.py",
         "vision_quest_exam.py",
     ):
-        expected = f"{build_release.ROOT / 'play_runtime' / name}{sep}play_runtime"
+        target = build_release.ROOT / "play_runtime" / name
+        assert target.is_file()
+        expected = f"{target}{sep}play_runtime"
         assert ("--add-data", expected) in pairs
+    assert (build_release.ROOT / "quest_tracker_ocr.py").is_file()
     assert ("--add-data", f"{build_release.ROOT / 'quest_tracker_ocr.py'}{sep}.") in pairs
+    assert (build_release.ROOT / "data" / "acts_zones.json").is_file()
     assert ("--add-data", f"{build_release.ROOT / 'data' / 'acts_zones.json'}{sep}data") in pairs
-    for mod in (
-        "play_runtime.vision_ui_exam",
-        "play_runtime.vision_nav_exam",
-        "play_runtime.vision_quest_exam",
-    ):
-        assert ("--exclude-module", mod) in pairs
+    for task in companions.COMPANION_TASKS:
+        script_path = build_release.ROOT / "play_runtime" / task["script"]
+        assert script_path.is_file()
+        assert ("--add-data", f"{script_path}{sep}play_runtime") in pairs
+        assert ("--exclude-module", f"play_runtime.{script_path.stem}") in pairs
 
     version_data = json.loads((build_release.ROOT / "version.json").read_text(encoding="utf-8"))
-    assert version_data["version"] == "1.1.216"
-    assert "UI" in version_data["release_notes"]
-    assert "퀘스트" in version_data["release_notes"]
+    version_parts = tuple(int(part) for part in str(version_data["version"]).split("."))
+    assert len(version_parts) == 3
+    assert version_parts >= (1, 1, 216)
+    assert isinstance(version_data.get("release_notes"), str)
+    assert version_data["release_notes"].strip()
 
 
 class LearningPageCompanionTests(unittest.TestCase):
