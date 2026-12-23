@@ -19,6 +19,12 @@ from torchvision.models import mobilenet_v3_small, MobileNet_V3_Small_Weights
 
 DIM = 576 * 6
 ACTION = re.compile(r"move_(up|down|left|right)|mouse_(left|right|middle|x1|x2)|dodge|skill_[0-9]{1,2}")
+_OUTCOME_MIN_EVAL_BATCHES = 2
+_OUTCOME_MIN_POS = 10
+_OUTCOME_MIN_NEG = 10
+_OUTCOME_MIN_TOTAL = 20
+_OUTCOME_MAX_WEIGHT = 0.6
+_OUTCOME_WEIGHT_SCALE = 80.0
 
 
 def _folders(root, name):
@@ -240,6 +246,7 @@ class _Labels(list):
         super().__init__()
         self.timestamps = []
         self.weights = []
+        self.batch = None
 
 
 def _teacher_weights(root):
@@ -257,7 +264,8 @@ def _teacher_weights(root):
     return {}
 
 
-def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, *, weights=None):
+def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, *,
+             weights=None, seen=None, deduplicate=False):
     if feedback:
         weights = None
     sequences = []
@@ -266,33 +274,40 @@ def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, 
         last = object()
         for t, path, keys, xy, segment in _rows(folder, feedback):
             if group and segment != last:
-                sequences.append(group)
+                sequences.append((folder.name, group))
                 group = []
             last = segment
             group.append((t, path, keys, xy))
         if group:
-            sequences.append(group)
-    total = sum(map(len, sequences))
+            sequences.append((folder.name, group))
+    total = sum(len(group) for _, group in sequences)
     processed = 0
     if total and on_frames is not None:
         on_frames(0, total)
     result = []
-    for seq in sequences:
+    used = set()
+    need_digest = bool(excluded or weights or seen is not None or deduplicate)
+    for batch_name, seq in sequences:
         previous = None
         flows = []
         chunks, labels, cursors = [], _Labels(), []
+        labels.batch = batch_name
         for start in range(0, len(seq), 8):
             frames = []
             for t, path, keys, xy in seq[start:start+8]:
                 try:
                     raw = np.fromfile(path, np.uint8)
-                    digest = hashlib.sha256(raw).hexdigest() if excluded or weights else None
-                    if excluded and digest in excluded:
+                    digest = hashlib.sha256(raw).hexdigest() if need_digest else None
+                    if (excluded and digest in excluded) or (deduplicate and digest in used):
                         continue
                     frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 except (OSError, cv2.error):
                     continue
                 if frame is not None and frame.shape == (576, 960, 3):
+                    if deduplicate:
+                        used.add(digest)
+                    if seen is not None:
+                        seen.add(digest)
                     frames.append(frame)
                     flow, previous = _motion(frame, previous)
                     flows.append(flow)
@@ -421,7 +436,417 @@ def _forward(model, features, state=None):
     return model(features, state)
 
 
-def _fit(data, keys, model=None, auxiliary=None, on_epoch=None):
+def _session_stats(folder, excluded):
+    try:
+        rows = _rows(folder)
+    except OSError:
+        return None
+    frames = active = attack = dodge = mouse = 0
+    for _, path, keys, xy, _ in rows:
+        if excluded:
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if digest in excluded:
+                continue
+        frames += 1
+        if keys:
+            active += 1
+        if "mouse_right" in keys:
+            attack += 1
+        if "dodge" in keys:
+            dodge += 1
+        if any(k.startswith("mouse_") for k in keys) and all(math.isfinite(v) for v in xy):
+            mouse += 1
+    return dict(frames=frames, active=active, attack=attack, dodge=dodge, mouse=mouse)
+
+
+def _select_tuning_sessions(training, prior=None, excluded=()):
+    training = list(training)
+    if len(training) < 2:
+        return training, []
+    raw_stats = [_session_stats(folder, excluded) for folder in training]
+    if all(s is None for s in raw_stats):
+        stats = [dict(frames=1, active=1, attack=0, dodge=0, mouse=0) for _ in training]
+    else:
+        stats = [s if s is not None else dict(frames=0, active=0, attack=0, dodge=0, mouse=0)
+                 for s in raw_stats]
+    valid_indices = [i for i, s in enumerate(stats) if s["frames"] > 0]
+    if len(valid_indices) < 2:
+        return training, []
+    seen = {name.casefold() for name in (prior or {}).get("train_sessions", ())}
+    target = min(len(valid_indices) - 1, max(1, len(training) // 5))
+    chosen = set()
+    covered = set()
+    for _ in range(target):
+        remaining = [i for i in valid_indices if i not in chosen]
+        if len(remaining) < 2:
+            break
+        remaining_active = sum(stats[i]["active"] > 0 for i in remaining)
+        candidates = [
+            i for i in remaining
+            if remaining_active < 2 or remaining_active - int(stats[i]["active"] > 0) >= 1
+        ]
+        if not candidates:
+            break
+
+        def rank(i):
+            s = stats[i]
+            sigs = {k for k in ("attack", "dodge", "mouse") if s[k] > 0}
+            new_sigs = len(sigs - covered)
+            unseen = training[i].name.casefold() not in seen
+            return (
+                s["active"] > 0,
+                bool(new_sigs or sigs),
+                unseen,
+                new_sigs,
+                len(sigs),
+                s["dodge"] > 0,
+                s["attack"] > 0,
+                s["mouse"] > 0,
+                s["dodge"] + s["attack"] + s["mouse"],
+                s["active"],
+                s["frames"],
+                i,
+                training[i].name.casefold(),
+            )
+
+        pick = max(candidates, key=rank)
+        chosen.add(pick)
+        covered.update(k for k in ("attack", "dodge", "mouse") if stats[pick][k] > 0)
+    fit = [p for i, p in enumerate(training) if i not in chosen]
+    tuning = [p for i, p in enumerate(training) if i in chosen]
+    return fit, tuning
+
+
+def _composite(metrics):
+    parts = []
+    if metrics["active_frames"] > 0:
+        action = float(metrics["active_accuracy"])
+        parts.append((40, action))
+    else:
+        action = None
+    if metrics["attacks"] > 0:
+        p, r = float(metrics["attack_precision"]), float(metrics["attack_recall"])
+        attack = 2 * p * r / (p + r) if p + r else 0.
+        parts.append((25, attack))
+    else:
+        attack = None
+    if metrics["dodges"] > 0:
+        dodge = float(metrics["dodge_recall"])
+        parts.append((20, dodge))
+    else:
+        dodge = None
+    if metrics["mouse_frames"] > 0 and metrics["cursor_error"] is not None:
+        aim = max(0., 1. - float(metrics["cursor_error"]))
+        parts.append((15, aim))
+    else:
+        aim = None
+    total = sum(weight for weight, _ in parts)
+    raw = sum(weight * value for weight, value in parts) * 100 / total if total else None
+    return dict(
+        score=round(raw, 2) if raw is not None else None,
+        raw=raw,
+        action=round(action * 100, 2) if action is not None else None,
+        attack=round(attack * 100, 2) if attack is not None else None,
+        dodge=round(dodge * 100, 2) if dodge is not None else None,
+        aim=round(aim * 100, 2) if aim is not None else None,
+    )
+
+
+def _feedback_batch_digests(folder, known, excluded):
+    pos, neg, seen = set(), set(), set()
+    try:
+        rows = _rows(folder, feedback=True)
+    except OSError:
+        return pos, neg
+    for _, path, row_keys, xy, _ in rows:
+        reward = xy[0]
+        if not row_keys or not known.issuperset(row_keys) or not math.isfinite(reward) or reward == 0:
+            continue
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if digest in excluded or digest in seen:
+            continue
+        seen.add(digest)
+        if reward > 0:
+            pos.add(digest)
+        else:
+            neg.add(digest)
+    return pos, neg
+
+
+def _feedback_all_digests(folder):
+    digests = set()
+    try:
+        rows = _rows(folder, feedback=True)
+    except OSError:
+        return digests
+    for _, path, _, _, _ in rows:
+        try:
+            digests.add(hashlib.sha256(path.read_bytes()).hexdigest())
+        except OSError:
+            continue
+    return digests
+
+
+def _split_feedback_batches(folders, keys, prior=None, excluded=()):
+    folders = list(folders)
+    known = set(keys)
+    prior_train, prior_eval = set(), set()
+    if prior is not None:
+        has_split = "feedback_train_sessions" in prior or "feedback_eval_sessions" in prior
+        if has_split:
+            raw_train = prior.get("feedback_train_sessions")
+            raw_eval = prior.get("feedback_eval_sessions")
+            if (not isinstance(raw_train, list) or not isinstance(raw_eval, list)
+                    or not all(isinstance(n, str) and n for n in raw_train + raw_eval)):
+                raise ValueError("Invalid previous feedback split")
+            train_cf = [n.casefold() for n in raw_train]
+            eval_cf = [n.casefold() for n in raw_eval]
+            if len(set(train_cf)) != len(train_cf) or len(set(eval_cf)) != len(eval_cf) or set(train_cf) & set(eval_cf):
+                raise ValueError("Invalid previous feedback split")
+            prior_train, prior_eval = set(train_cf), set(eval_cf)
+        elif (prior.get("feedback_frames") or prior.get("feedback_count") or 0) > 0:
+            return folders, [], set(), False
+    if not folders:
+        return [], [], set(), False
+    pinned_train = [f for f in folders if f.name.casefold() in prior_train]
+    pinned_eval = [f for f in folders if f.name.casefold() in prior_eval]
+    fresh = [f for f in folders if f.name.casefold() not in prior_train and f.name.casefold() not in prior_eval]
+    blocked = set(excluded)
+    for folder in pinned_train:
+        blocked.update(_feedback_all_digests(folder))
+    stats = {f: _feedback_batch_digests(f, known, blocked) for f in pinned_eval + fresh}
+    pinned_train_usable = any(
+        any(_feedback_batch_digests(f, known, excluded))
+        for f in pinned_train
+    )
+    chosen = list(pinned_eval)
+    eval_pos, eval_neg = set(), set()
+    contributing = 0
+    for folder in sorted(pinned_eval, key=lambda p: p.name.casefold()):
+        seen_eval = eval_pos | eval_neg
+        new_p = stats[folder][0] - seen_eval
+        new_n = stats[folder][1] - seen_eval
+        if new_p or new_n:
+            contributing += 1
+            eval_pos |= new_p
+            eval_neg |= new_n
+
+    def is_sufficient(batches, pos_set, neg_set):
+        return (batches >= _OUTCOME_MIN_EVAL_BATCHES
+                and len(pos_set) >= _OUTCOME_MIN_POS
+                and len(neg_set) >= _OUTCOME_MIN_NEG
+                and len(pos_set) + len(neg_set) >= _OUTCOME_MIN_TOTAL)
+
+    def has_train_sample(pool, eval_digests):
+        if pinned_train_usable:
+            return True
+        return any((stats[f][0] | stats[f][1]) - eval_digests for f in pool)
+
+    def can_finish(pool, batches, pos_set, neg_set):
+        seen_eval = pos_set | neg_set
+        if is_sufficient(batches, pos_set, neg_set):
+            return has_train_sample(pool, seen_eval)
+        train_options = [None] if pinned_train_usable else [
+            f for f in pool if (stats[f][0] | stats[f][1]) - seen_eval
+        ]
+        for reserved in train_options:
+            avail = [f for f in pool if f != reserved]
+            avail_pos = set(pos_set)
+            avail_neg = set(neg_set)
+            extra = 0
+            for f in avail:
+                cur_seen = avail_pos | avail_neg
+                np_set = stats[f][0] - cur_seen
+                nn_set = stats[f][1] - cur_seen
+                if np_set or nn_set:
+                    extra += 1
+                    avail_pos |= np_set
+                    avail_neg |= nn_set
+            if is_sufficient(batches + extra, avail_pos, avail_neg):
+                return True
+        return False
+
+    remaining = sorted(fresh, key=lambda p: p.name.casefold())
+    if pinned_eval:
+        target_batches = len(pinned_eval) + (len(fresh) // 5 if len(fresh) >= 5 else 0)
+    else:
+        target_batches = max(_OUTCOME_MIN_EVAL_BATCHES, len(fresh) // 5)
+    while remaining and (not is_sufficient(contributing, eval_pos, eval_neg)
+                         or len(chosen) < target_batches):
+        seen_eval = eval_pos | eval_neg
+        currently_sufficient = is_sufficient(contributing, eval_pos, eval_neg)
+        feasible = []
+        for candidate in remaining:
+            new_p = stats[candidate][0] - seen_eval
+            new_n = stats[candidate][1] - seen_eval
+            if not (new_p or new_n):
+                continue
+            next_pos = eval_pos | new_p
+            next_neg = eval_neg | new_n
+            next_pool = [f for f in remaining if f != candidate]
+            if currently_sufficient:
+                ok = has_train_sample(next_pool, next_pos | next_neg)
+            else:
+                ok = can_finish(next_pool, contributing + 1, next_pos, next_neg)
+            if ok:
+                feasible.append((candidate, new_p, new_n))
+        if not feasible:
+            break
+        need_p = max(0, _OUTCOME_MIN_POS - len(eval_pos))
+        need_n = max(0, _OUTCOME_MIN_NEG - len(eval_neg))
+
+        def rank(entry):
+            candidate, new_p, new_n = entry
+            gain_p = min(need_p, len(new_p))
+            gain_n = min(need_n, len(new_n))
+            return (
+                gain_p + gain_n,
+                min(gain_p, gain_n),
+                int(bool(new_p)) + int(bool(new_n)),
+                len(new_p) + len(new_n),
+                candidate.name.casefold(),
+            )
+
+        pick, new_p, new_n = max(feasible, key=rank)
+        chosen.append(pick)
+        remaining.remove(pick)
+        eval_pos |= new_p
+        eval_neg |= new_n
+        contributing += 1
+
+    eval_digests = eval_pos | eval_neg
+    chosen_set = set(chosen)
+    if not (is_sufficient(contributing, eval_pos, eval_neg)
+            and has_train_sample(remaining, eval_digests)):
+        if pinned_eval:
+            pinned_eval_set = set(pinned_eval)
+            return [f for f in folders if f not in pinned_eval_set], [], set(), False
+        return folders, [], set(), False
+    train_folders = [f for f in folders if f not in chosen_set]
+    eval_folders = [f for f in folders if f in chosen_set]
+    return train_folders, eval_folders, eval_digests, True
+
+
+def _filter_outcome_data(data, keys):
+    known = set(keys)
+    filtered = []
+    batches = set()
+    pos_count = neg_count = 0
+    for features, labels, values in data:
+        cleaned = values.clone()
+        batch_used = False
+        for i, row in enumerate(labels):
+            reward = float(cleaned[i, 0].item())
+            if not row or not known.issuperset(row) or not math.isfinite(reward) or reward == 0.0:
+                cleaned[i, 0] = 0.0
+                continue
+            batch_used = True
+            if reward > 0.0:
+                pos_count += 1
+            else:
+                neg_count += 1
+        if batch_used:
+            batch_name = getattr(labels, "batch", None)
+            if batch_name:
+                batches.add(batch_name)
+            filtered.append((features, labels, cleaned))
+    return filtered, sorted(batches), pos_count, neg_count
+
+
+@torch.no_grad()
+def _evaluate_outcome(model, keys, data):
+    key_index = {k: i for i, k in enumerate(keys)}
+    pos_count = neg_count = 0
+    pos_weight = neg_weight = 0.0
+    pos_align_sum = neg_align_sum = 0.0
+    pos_hit_sum = neg_hit_sum = 0.0
+    for features, labels, values in data:
+        state = None
+        outputs = []
+        for x in features.split(64):
+            out, state = _forward(model, x[None], state)
+            outputs.append(out[0])
+        logits = torch.cat(outputs)[:, :-2]
+        probs = logits.sigmoid()
+        pred = _decode(keys, logits)
+        for i, (row, reward_vec) in enumerate(zip(labels, values)):
+            reward = float(reward_vec[0].item())
+            if not row or not math.isfinite(reward) or reward == 0.0:
+                continue
+            chosen_probs = [
+                float(probs[i, key_index[k]].item()) if k in key_index else 0.0
+                for k in row
+            ]
+            chosen_hits = [
+                1.0 if (k in key_index and bool(pred[i, key_index[k]].item())) else 0.0
+                for k in row
+            ]
+            mean_p = sum(chosen_probs) / len(chosen_probs)
+            mean_hit = sum(chosen_hits) / len(chosen_hits)
+            weight = abs(reward)
+            if reward > 0.0:
+                pos_count += 1
+                pos_weight += weight
+                pos_align_sum += weight * mean_p
+                pos_hit_sum += weight * mean_hit
+            else:
+                neg_count += 1
+                neg_weight += weight
+                neg_align_sum += weight * (1.0 - mean_p)
+                neg_hit_sum += weight * (1.0 - mean_hit)
+    if pos_count == 0 or neg_count == 0 or pos_weight <= 0.0 or neg_weight <= 0.0:
+        return dict(
+            ready=False,
+            score=None,
+            raw=None,
+            positive_score=None,
+            negative_score=None,
+            balanced_accuracy=None,
+            positive_samples=pos_count,
+            negative_samples=neg_count,
+            total_samples=pos_count + neg_count,
+        )
+    pos_align = pos_align_sum / pos_weight
+    neg_align = neg_align_sum / neg_weight
+    raw = 0.5 * (pos_align + neg_align)
+    bal_acc = 0.5 * (pos_hit_sum / pos_weight + neg_hit_sum / neg_weight)
+    return dict(
+        ready=True,
+        score=round(raw * 100, 2),
+        raw=raw,
+        positive_score=round(pos_align * 100, 2),
+        negative_score=round(neg_align * 100, 2),
+        balanced_accuracy=round(bal_acc * 100, 2),
+        positive_samples=pos_count,
+        negative_samples=neg_count,
+        total_samples=pos_count + neg_count,
+    )
+
+
+def _feedback_weight(rewards, demo_frames, *, outcome_reliable=False):
+    total = int(rewards.ne(0).sum())
+    if total <= 0:
+        return 0.0
+    base = min(.1, total / max(1, int(demo_frames)))
+    if not outcome_reliable:
+        return base
+    pos = int(rewards.gt(0).sum())
+    neg = int(rewards.lt(0).sum())
+    balanced = 2 * min(pos, neg)
+    if balanced <= 0:
+        return base
+    evidence = _OUTCOME_MAX_WEIGHT * (balanced / (balanced + _OUTCOME_WEIGHT_SCALE))
+    return min(_OUTCOME_MAX_WEIGHT, max(base, evidence))
+
+
+def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
+         tuning=None, baseline=(), selection=None, outcome_eval=None):
     if model is None:
         model = _MotionHead(keys)
     model.train()
@@ -444,11 +869,19 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None):
     mouse = _mouse(keys, actions.flatten(0, 1)).reshape_as(valid)
     aim_weight = importance * aim_valid * (1 + 5 * mouse.float())
     aim_mass = aim_weight.sum().clamp_min(1) / batches
+    use_outcome = bool(outcome_eval)
+    weight = 0.0
     if auxiliary is not None:
         ax, chosen, rewards = auxiliary
-        # Bound the auxiliary share by both sample count and loss coefficient.
-        weight = min(.1, int(rewards.ne(0).sum()) / int(valid.sum()))
+        weight = _feedback_weight(rewards, int(valid.sum()), outcome_reliable=use_outcome)
+    best_state = None
+    best_rank = None
+    best_epoch = 20
+    best_score = None
+    epoch_scores = []
+    criterion = "reward_prediction_validation" if use_outcome else ("human_tuning" if tuning else "last_epoch_fallback")
     for epoch in range(1, 21):
+        model.train()
         for idx in torch.randperm(len(features)).split(batch_size):
             output, _ = _forward(model, features[idx])
             bce = classify(output[..., :-2], actions[idx])
@@ -466,8 +899,58 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None):
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.)
             opt.step()
+        if use_outcome:
+            model.eval()
+            out_summary = _evaluate_outcome(model, keys, outcome_eval)
+            human_summary = _composite(_evaluate(model, keys, tuning, baseline)) if tuning else None
+            epoch_scores.append(dict(
+                epoch=epoch,
+                score=out_summary["score"],
+                positive_score=out_summary["positive_score"],
+                negative_score=out_summary["negative_score"],
+                balanced_accuracy=out_summary["balanced_accuracy"],
+                human_score=human_summary["score"] if human_summary else None,
+            ))
+            if out_summary["raw"] is not None:
+                rank_val = (
+                    out_summary["raw"],
+                    human_summary["raw"] if human_summary and human_summary["raw"] is not None else -1.0,
+                )
+                if best_rank is None or rank_val > best_rank:
+                    best_rank = rank_val
+                    best_epoch = epoch
+                    best_score = out_summary["score"]
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        elif tuning:
+            model.eval()
+            summary = _composite(_evaluate(model, keys, tuning, baseline))
+            epoch_scores.append(dict(
+                epoch=epoch,
+                score=summary["score"],
+                action=summary["action"],
+                attack=summary["attack"],
+                dodge=summary["dodge"],
+                aim=summary["aim"],
+            ))
+            if summary["raw"] is not None and (best_rank is None or summary["raw"] > best_rank):
+                best_rank = summary["raw"]
+                best_epoch = epoch
+                best_score = summary["score"]
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if selection is not None:
+            selection.update(
+                best_epoch=best_epoch,
+                best_epoch_score=best_score,
+                last_epoch_score=epoch_scores[-1]["score"] if epoch_scores else None,
+                epoch_scores=epoch_scores,
+                tuning_fallback=best_state is None,
+                criterion=criterion,
+                feedback_weight=weight,
+            )
         if on_epoch is not None:
             on_epoch(epoch)
+    if best_state is not None:
+        model.load_state_dict(best_state)
     return model.eval()
 
 
@@ -570,6 +1053,77 @@ def _regressed(old, new):
                 (new["cursor_error"] is None or new["cursor_error"] > old["cursor_error"])))
 
 
+def _regression_reasons(old, new, exam=None, prior=None, exam_v2=None):
+    reasons = []
+    if old is not None:
+        for key in ("active_accuracy", "attack_precision", "attack_recall", "dodge_recall"):
+            if new[key] < old[key]:
+                reasons.append(dict(
+                    gate="heldout",
+                    metric=key,
+                    previous=old[key],
+                    current=new[key],
+                    detail=f"{key} {old[key]:.4f}->{new[key]:.4f}",
+                ))
+        if old["cursor_error"] is not None and (
+                new["cursor_error"] is None or new["cursor_error"] > old["cursor_error"]):
+            curr = "none" if new["cursor_error"] is None else f"{new['cursor_error']:.4f}"
+            reasons.append(dict(
+                gate="heldout",
+                metric="cursor_error",
+                previous=old["cursor_error"],
+                current=new["cursor_error"],
+                detail=f"cursor_error {old['cursor_error']:.4f}->{curr}",
+            ))
+    if isinstance(exam, dict) and exam.get("regressed"):
+        reasons.append(dict(
+            gate="exam",
+            metric="score",
+            previous=exam.get("previous_score"),
+            current=exam.get("score"),
+            detail=f"exam {exam.get('previous_score')}->{exam.get('score')}",
+        ))
+    if isinstance(exam_v2, dict) and _v2_regressed(prior, exam_v2):
+        prev_v2 = ((prior or {}).get("exam_v2") or {}).get("score")
+        reasons.append(dict(
+            gate="exam_v2",
+            metric="score",
+            previous=prev_v2,
+            current=exam_v2.get("score"),
+            detail=f"exam_v2 {prev_v2}->{exam_v2.get('score')}",
+        ))
+    return reasons
+
+
+def _outcome_regression_reasons(outcome_validation):
+    if not isinstance(outcome_validation, dict) or not outcome_validation.get("ready") or not outcome_validation.get("regressed"):
+        return []
+    prev_score = outcome_validation.get("previous_score")
+    curr_score = outcome_validation.get("score")
+    return [dict(
+        gate="outcome",
+        metric="reward_prediction_score",
+        previous=prev_score,
+        current=curr_score,
+        detail=f"reward_prediction {prev_score}->{curr_score}",
+    )]
+
+
+def _regression_summary(reasons):
+    names = {
+        ("heldout", "active_accuracy"): "행동",
+        ("heldout", "attack_precision"): "공격정밀",
+        ("heldout", "attack_recall"): "공격재현",
+        ("heldout", "dodge_recall"): "회피",
+        ("heldout", "cursor_error"): "조준",
+        ("exam", "score"): "고정시험",
+        ("exam_v2", "score"): "새시험",
+        ("outcome", "reward_prediction_score"): "보상예측",
+    }
+    labels = [names.get((r["gate"], r["metric"]), r["metric"]) for r in reasons]
+    return ",".join(labels) if labels else "검증"
+
+
 def _exam_split(root, prior):
     exam = runpy.run_path(Path(__file__).with_name("vision_exam.py"))
     snapshot = exam["_snapshot"](root, prior)
@@ -636,8 +1190,31 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
         target = torch.device("cpu")
         net.cpu()
     options = {"weights": _teacher_weights(root)} if teacher is True else {}
-    data = _extract(training, net, target, excluded=excluded,
-                    on_frames=frames("학습", 2, 40), **options)
+    feedback_folders = _folders(root, "vision_feedback")
+    fit_hashes = set()
+    fit_options = dict(options, seen=fit_hashes) if feedback_folders else options
+    fit_sessions, tuning_sessions = _select_tuning_sessions(training, prior, excluded)
+    if tuning_sessions:
+        try:
+            data = _extract(fit_sessions, net, target, excluded=excluded,
+                            on_frames=frames("학습", 2, 34), **fit_options)
+        except ValueError:
+            fit_hashes.clear()
+            fit_sessions, tuning_sessions = training, []
+            data = _extract(fit_sessions, net, target, excluded=excluded,
+                            on_frames=frames("학습", 2, 40), **fit_options)
+            tuning_data = []
+        else:
+            try:
+                tuning_data = _extract(tuning_sessions, net, next(net.parameters()).device,
+                                       excluded=excluded,
+                                       on_frames=frames("튜닝 검증", 35, 40))
+            except ValueError:
+                tuning_sessions, tuning_data = [], []
+    else:
+        data = _extract(fit_sessions, net, target, excluded=excluded,
+                        on_frames=frames("학습", 2, 40), **fit_options)
+        tuning_data = []
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
     initial = None
@@ -645,29 +1222,136 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
         keys = sorted(set(keys).union(previous.keys))
         initial = _expand(previous.head, previous.keys, keys)
     emit(41, "피드백 확인")
-    feedback = _extract(_folders(root, "vision_feedback"), net,
-                        next(net.parameters()).device, feedback=True, excluded=excluded,
-                        on_frames=frames("피드백", 42, 45))
-    auxiliary = _auxiliary(feedback, keys)
+    fb_train_folders, fb_eval_folders, fb_eval_hashes, fb_split_ok = _split_feedback_batches(
+        feedback_folders, keys, prior, excluded | fit_hashes
+    )
+    outcome_eval = None
+    outcome_reliable = False
+    eval_batches = []
+    if fb_split_ok and fb_eval_folders:
+        fb_train_hashes = set()
+        feedback = _extract(fb_train_folders, net,
+                            next(net.parameters()).device, feedback=True,
+                            excluded=excluded | fb_eval_hashes,
+                            on_frames=frames("피드백", 42, 43),
+                            seen=fb_train_hashes)
+        raw_outcome_eval = _extract(fb_eval_folders, net,
+                                    next(net.parameters()).device, feedback=True,
+                                    excluded=excluded | fit_hashes | fb_train_hashes,
+                                    on_frames=frames("보상예측 검증 자료", 44, 45),
+                                    deduplicate=True)
+        auxiliary = _auxiliary(feedback, keys)
+        filtered_eval, eval_batches, eval_pos, eval_neg = _filter_outcome_data(raw_outcome_eval, keys)
+        train_fb_count = int(auxiliary[2].ne(0).sum()) if auxiliary is not None else 0
+        if (len(eval_batches) >= _OUTCOME_MIN_EVAL_BATCHES
+                and eval_pos >= _OUTCOME_MIN_POS
+                and eval_neg >= _OUTCOME_MIN_NEG
+                and eval_pos + eval_neg >= _OUTCOME_MIN_TOTAL
+                and train_fb_count > 0):
+            outcome_eval = filtered_eval
+            outcome_reliable = True
+        else:
+            eval_batches = []
+            fb_eval_folders = []
+    else:
+        feedback = _extract(fb_train_folders, net,
+                            next(net.parameters()).device, feedback=True, excluded=excluded,
+                            on_frames=frames("피드백", 42, 45))
+        auxiliary = _auxiliary(feedback, keys)
     emit(46, "반복 학습 준비")
-    model = _fit(data, keys, initial, auxiliary,
-                 on_epoch=lambda n: emit(46 + 30 * n // 20, f"반복 학습 {n}/20"))
     baseline = counts.most_common(1)[0][0] if counts else ()
+    selection = dict(
+        best_epoch=20,
+        best_epoch_score=None,
+        last_epoch_score=None,
+        epoch_scores=[],
+        tuning_fallback=not (outcome_reliable or tuning_data),
+        criterion="reward_prediction_validation" if outcome_reliable else ("human_tuning" if tuning_data else "last_epoch_fallback"),
+        feedback_weight=0.0,
+    )
+
+    def on_epoch(n):
+        detail = f"반복 학습 {n}/20"
+        if selection.get("best_epoch_score") is not None:
+            if outcome_reliable:
+                detail += f" 보상예측 최고 {selection['best_epoch']}회차 {selection['best_epoch_score']:.1f}점"
+            else:
+                detail += f" 최고 {selection['best_epoch']}회차 {selection['best_epoch_score']:.1f}점"
+        emit(46 + 30 * n // 20, detail)
+
+    model = _fit(data, keys, initial, auxiliary, on_epoch=on_epoch,
+                 tuning=tuning_data, baseline=baseline, selection=selection,
+                 outcome_eval=outcome_eval if outcome_reliable else None)
     independent = heldout[0].parent == root.resolve() / "sessions"
     validation = _extract(heldout, net, next(net.parameters()).device,
                           excluded=v1_excluded if independent else (),
                           on_frames=frames("검증", 77, 86))
-    emit(87, "별도 세션 검증")
+    if selection.get("best_epoch_score") is not None:
+        if outcome_reliable:
+            emit(87, f"보상예측 검증 {selection['best_epoch']}회차 선택")
+        else:
+            emit(87, f"별도 세션 검증 {selection['best_epoch']}회차 선택")
+    else:
+        emit(87, "별도 세션 검증")
     metrics = _evaluate(model, keys, validation, baseline)
+    base_promoted = metrics["promoted"]
     old = _evaluate(previous.head, previous.keys, validation, baseline) if previous else None
-    regressed = old is not None and _regressed(old, metrics)
-    if regressed:
-        metrics["promoted"] = False
+    prior_tuning_score = (
+        _composite(_evaluate(previous.head, previous.keys, tuning_data, baseline))["score"]
+        if previous and tuning_data else None
+    )
+    outcome_new = _evaluate_outcome(model, keys, outcome_eval) if outcome_reliable else None
+    outcome_old = (
+        _evaluate_outcome(previous.head, previous.keys, outcome_eval)
+        if outcome_reliable and previous else None
+    )
+    if outcome_reliable and (not outcome_new["ready"] or (previous and not outcome_old["ready"])):
+        outcome_reliable = False
+    if outcome_reliable:
+        outcome_regressed = bool(outcome_old is not None and outcome_new["score"] < outcome_old["score"])
+        outcome_validation = dict(
+            ready=True,
+            metric="sign_balanced_chosen_action_reward_prediction",
+            basis="unseen_api_feedback_batches",
+            is_actual_game_success=False,
+            score=outcome_new["score"],
+            positive_score=outcome_new["positive_score"],
+            negative_score=outcome_new["negative_score"],
+            balanced_accuracy=outcome_new["balanced_accuracy"],
+            positive_samples=outcome_new["positive_samples"],
+            negative_samples=outcome_new["negative_samples"],
+            total_samples=outcome_new["total_samples"],
+            batches=list(eval_batches),
+            previous_score=outcome_old["score"] if outcome_old is not None else None,
+            regressed=outcome_regressed,
+        )
+    else:
+        outcome_validation = dict(
+            ready=False,
+            metric="sign_balanced_chosen_action_reward_prediction",
+            basis="unseen_api_feedback_batches",
+            is_actual_game_success=False,
+            score=None,
+            positive_score=None,
+            negative_score=None,
+            balanced_accuracy=None,
+            positive_samples=0,
+            negative_samples=0,
+            total_samples=0,
+            batches=[],
+            previous_score=None,
+            regressed=False,
+        )
     feedback_count = int(auxiliary[2].ne(0).sum()) if auxiliary is not None else 0
-    metrics.update(resumed=previous is not None, regressed=regressed,
+    metrics.update(resumed=previous is not None, regressed=False,
                    previous_accuracy=old["active_accuracy"] if old else None,
                    previous_active_accuracy=old["active_accuracy"] if old else None,
-                   feedback_frames=feedback_count, feedback_count=feedback_count)
+                   feedback_frames=feedback_count, feedback_count=feedback_count,
+                   feedback_weight=selection.get("feedback_weight", 0.0),
+                   feedback_train_sessions=[p.name for p in fb_train_folders],
+                   feedback_eval_sessions=[p.name for p in fb_eval_folders] if outcome_reliable else [],
+                   outcome_validation=outcome_validation,
+                   validation_mode="reward_prediction" if outcome_reliable else "human_imitation")
     dodge_frames, dodge_events = _train_dodge_counts(data)
     metrics.update(train_dodge_frames=dodge_frames, train_dodge_events=dodge_events,
                    device=str(next(model.parameters()).device),
@@ -675,12 +1359,21 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
                    train_frames=sum(len(x) for x, _, _ in data),
                    validation_frames=sum(len(x) for x, _, _ in validation),
                    train_sessions=[p.name for p in training],
-                   validation_sessions=[p.name for p in heldout], baseline_keys=baseline)
+                   validation_sessions=[p.name for p in heldout], baseline_keys=baseline,
+                   best_epoch=selection["best_epoch"],
+                   best_epoch_score=selection["best_epoch_score"],
+                   last_epoch_score=selection["last_epoch_score"],
+                   epoch_scores=selection["epoch_scores"],
+                   tuning_sessions=[p.name for p in tuning_sessions],
+                   tuning_frames=sum(len(x) for x, _, _ in tuning_data),
+                   tuning_fallback=selection["tuning_fallback"])
     # Remember unavailable recordings too, in case they are restored later.
     if prior:
-        for field in ("train_sessions", "validation_sessions"):
-            present = {name.casefold() for name in metrics[field]}
-            metrics[field].extend(n for n in prior[field] if n.casefold() not in present)
+        for field in ("train_sessions", "validation_sessions",
+                      "feedback_train_sessions", "feedback_eval_sessions"):
+            if isinstance(prior.get(field), list):
+                present = {name.casefold() for name in metrics[field]}
+                metrics[field].extend(n for n in prior[field] if n.casefold() not in present)
     if prior and "exam" in prior:
         metrics["exam"] = prior["exam"]
     history = root / "vision_exam" / "results.jsonl"
@@ -693,8 +1386,41 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
     metrics["exam"] = exam["evaluate"](root, metrics, model, previous, keys, net,
                                        dict(globals(), _extract=exam_extract))
     metrics["exam_v2"] = exam_v2["evaluate"](root, model, keys, net, globals())
-    if metrics["exam"]["regressed"] or _v2_regressed(prior, metrics["exam_v2"]):
-        metrics.update(regressed=True, promoted=False)
+    human_regressed = bool(
+        (old is not None and _regressed(old, metrics))
+        or metrics["exam"]["regressed"]
+        or _v2_regressed(prior, metrics["exam_v2"])
+    )
+    human_reasons = _regression_reasons(old, metrics, metrics["exam"], prior, metrics["exam_v2"])
+    if outcome_reliable:
+        final_regressed = outcome_validation["regressed"]
+        regression_reasons = _outcome_regression_reasons(outcome_validation)
+        diagnostic_regression_reasons = human_reasons
+    else:
+        final_regressed = human_regressed
+        regression_reasons = human_reasons
+        diagnostic_regression_reasons = []
+    metrics["regressed"] = final_regressed
+    metrics["promoted"] = False if final_regressed else base_promoted
+    prior_baseline = (
+        dict(
+            active_accuracy=old["active_accuracy"],
+            attack_precision=old["attack_precision"],
+            attack_recall=old["attack_recall"],
+            dodge_recall=old["dodge_recall"],
+            cursor_error=old["cursor_error"],
+            composite_score=_composite(old)["score"],
+            tuning_score=prior_tuning_score,
+            exam_score=metrics["exam"].get("previous_score"),
+            exam_v2_score=((prior or {}).get("exam_v2") or {}).get("score"),
+            outcome_score=outcome_validation["previous_score"],
+        )
+        if old is not None else None
+    )
+    metrics.update(prior_baseline=prior_baseline,
+                   regression_reasons=regression_reasons,
+                   human_regressed=human_regressed,
+                   diagnostic_regression_reasons=diagnostic_regression_reasons)
     # Only published reports survive the bridge's final acceptance decision.
     adopted = dict((prior or {}).get("exam_adoptions", {}))
     if not metrics["regressed"]:
@@ -712,9 +1438,10 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
         report.replace(out / report.name)
     if metrics["regressed"]:
         events = metrics["dodge_events"]
-        emit(97, f"성능 하락 학습 회피 {dodge_frames}프레임 {dodge_events}회 "
-                 f"검증 실제 {events['expected']}회 예측 {events['predicted']}회 "
-                 f"일치 {events['matched']}회 누락 {events['misses']}회 오탐 {events['false_positives']}회")
+        cause = _regression_summary(regression_reasons)
+        detail = (f"성능 하락 {selection['best_epoch']}회차 원인 {cause} "
+                  f"회피 {events['matched']}/{events['expected']} 예측 {events['predicted']}")
+        emit(97, detail[:100].rstrip())
     emit(98, "검증 보고서 저장 완료")
     return metrics
 

@@ -57,21 +57,41 @@ def _digest(path):
         return h.hexdigest()
 
 
-def _qualified(m):
-    train, val = m["train_sessions"], m["validation_sessions"]
-    if not all(isinstance(s, list) and s and all(isinstance(x, str) and x for x in s)
-               for s in (train, val)) or set(train).intersection(val):
+def _valid_metrics(m):
+    if not isinstance(m, dict):
         return False
-    for key in ("active_accuracy", "baseline", "attack_precision", "attack_recall",
-                "dodge_recall", "cursor_error", "center_error"):
-        if type(m[key]) not in (int, float) or not 0 <= m[key] <= 1.415:
+    if "regressed" in m and type(m["regressed"]) is not bool:
+        return False
+    if m.get("regressed") is True or type(m["promoted"]) is not bool:
+        return False
+    train, val = m["train_sessions"], m["validation_sessions"]
+    if not all(isinstance(s, list) and s and all(isinstance(x, str) and x.strip() for x in s)
+               for s in (train, val)):
+        return False
+    if {x.casefold() for x in train}.intersection(x.casefold() for x in val):
+        return False
+    total = m["validation_frames"]
+    if type(total) is not int or total <= 0:
+        return False
+    for key in ("active_frames", "mouse_frames", "attacks", "dodges"):
+        if type(m[key]) is not int or not 0 <= m[key] <= total:
             return False
-        if key != "center_error" and m[key] > 1:
+    for key in ("active_accuracy", "baseline", "attack_precision", "attack_recall", "dodge_recall"):
+        if type(m[key]) not in (int, float) or not 0 <= m[key] <= 1:
             return False
+    err, center = m["cursor_error"], m["center_error"]
+    if m["mouse_frames"] == 0:
+        return err is None and center is None
+    return (type(err) in (int, float) and 0 <= err <= 1.415
+            and type(center) in (int, float) and 0 <= center <= 1.415)
+
+
+def _qualified(m):
+    if not _valid_metrics(m):
+        return False
     for key, minimum in (("active_frames", 100), ("mouse_frames", 30),
                          ("attacks", 30), ("dodges", 10)):
-        if not (type(m["validation_frames"]) is int and type(m[key]) is int
-                and minimum <= m[key] <= m["validation_frames"]):
+        if m[key] < minimum:
             return False
     return (m["promoted"] is True and m["active_accuracy"] >= .85
             and m["active_accuracy"] > m["baseline"]
@@ -80,17 +100,33 @@ def _qualified(m):
             and m["cursor_error"] < .8 * m["center_error"])
 
 
-def model_ready(model_dir: Path) -> bool:
+def _load_verified_metrics(model_dir: Path):
     try:
         report = model_dir / "metrics.json"
         path = model_dir / "candidate.pt"
-        if not (report.is_file() and path.is_file() and report.stat().st_size <= 1048576
+        if not (report.is_file() and path.is_file()
+                and 0 < report.stat().st_size <= 1048576
                 and path.stat().st_size > 0):
-            return False
+            return None
         m = json.loads(report.read_text(encoding="utf8"))
-        return _qualified(m) and m["sha256"] == _digest(path)
+        if not isinstance(m, dict):
+            return None
+        sha = m.get("sha256")
+        if not isinstance(sha, str) or not sha.strip() or sha != _digest(path):
+            return None
+        return m if _valid_metrics(m) else None
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
-        return False
+        return None
+
+
+def model_ready(model_dir: Path) -> bool:
+    m = _load_verified_metrics(model_dir)
+    return m is not None and _qualified(m)
+
+
+def practice_ready(model_dir: Path) -> bool:
+    m = _load_verified_metrics(model_dir)
+    return m is not None and m["promoted"] is False and not _qualified(m)
 
 
 def _train_policy(policy, root, stage, torch, progress=None, *, teacher=False):
@@ -212,15 +248,32 @@ def _environment(mode, folder):
     return env
 
 
-def _watch_training(sock, commit):
-    # Sole reader until publication. Never interrupt the two-file commit.
+def _watch_training(sock, commit, keepalive=None):
     try:
-        if sock.recv(1) == b"C":
-            commit.set()
-            return
+        while True:
+            op = sock.recv(1)
+            if op == b"C":
+                commit.set()
+                return
+            if op == b"K":
+                if keepalive is not None:
+                    keepalive.set()
+                continue
+            break
     except OSError:
         pass
     os._exit(1)
+
+
+def _wait_commit(commit, keepalive, timeout=15):
+    while True:
+        keepalive.clear()
+        if commit.wait(timeout):
+            return True
+        if commit.is_set():
+            return True
+        if not keepalive.is_set():
+            return False
 
 
 def _child_main():
@@ -246,7 +299,8 @@ def _child_main():
             send({"worker_error": _details(phase, error)})
         sys.excepthook = failed
         commit = threading.Event()
-        threading.Thread(target=_watch_training, args=(s, commit), daemon=True).start()
+        keepalive = threading.Event()
+        threading.Thread(target=_watch_training, args=(s, commit, keepalive), daemon=True).start()
     if Path.cwd() != _base():
         raise PermissionError("Unexpected desktop profile")
     folder = _base() / "vision-policy"
@@ -288,7 +342,7 @@ def _child_main():
             m['sha256'] = hashlib.sha256(model.read_bytes()).hexdigest()
             report.write_text(json.dumps(m, allow_nan=False, indent=2), encoding='utf8')
             send(m)
-            if commit.wait(15):
+            if _wait_commit(commit, keepalive, 15):
                 phase = "publish"
                 backup = stage / 'previous'
                 if target.exists():
@@ -544,8 +598,40 @@ def _save_latest(root, report, teacher):
         temp.unlink(missing_ok=True)
 
 
+def _pair_state(folder):
+    state = []
+    for name in ("candidate.pt", "metrics.json"):
+        path = folder / name
+        try:
+            st = path.stat()
+            state.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except FileNotFoundError:
+            state.append(None)
+    return tuple(state)
+
+
+def _wait_publish(worker, cancel, publish_event, interval, on_wait=None):
+    if on_wait is not None:
+        on_wait()
+    interval = max(.05, float(interval))
+    next_ping = monotonic() + interval
+    while not publish_event.is_set():
+        if cancel.is_set():
+            raise InterruptedError()
+        remaining = next_ping - monotonic()
+        if remaining <= 0:
+            worker.send(b"K")
+            next_ping = monotonic() + interval
+            continue
+        if publish_event.wait(min(remaining, .1)):
+            break
+
+
 def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], None],
-                 *, teacher: bool = False) -> str:
+                 *, teacher: bool = False,
+                 publish_event: threading.Event | None = None,
+                 on_publish_wait: Callable[[], None] | None = None,
+                 keepalive_interval: float = 5.0) -> str:
     if cancel.is_set():
         return "화면 학습 중지"
     if root != _base() / "training":
@@ -572,6 +658,7 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
 
     try:
         folder = root.parent / "vision-policy"
+        baseline_pair = _pair_state(folder) if publish_event is not None else None
         status("학습 진행 0% 학습 준비")
         worker = _Worker("train_teacher" if teacher else "train", cancel)
         stage = "receive"
@@ -591,7 +678,15 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
             return finish("검증 기준 미달로 기존 합격 모델을 유지했습니다.", "기존 모델 유지")
         if cancel.is_set():
             raise InterruptedError()
-        worker.cancel = None  # finish the short publication transaction
+        if publish_event is not None:
+            if _pair_state(folder) != baseline_pair:
+                raise ValueError()
+            _wait_publish(worker, cancel, publish_event, keepalive_interval, on_publish_wait)
+            if cancel.is_set():
+                raise InterruptedError()
+            if _pair_state(folder) != baseline_pair:
+                raise ValueError()
+        worker.cancel = None
         stage = "publish"
         worker.send(b"C")
         if _response(worker, 15) is not True or _digest(folder / "candidate.pt") != report["sha256"]:

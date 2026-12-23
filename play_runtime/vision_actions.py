@@ -1,11 +1,14 @@
 """Translate a single policy prediction into bounded, synchronous worker calls."""
 
+from collections import deque
 from time import monotonic
 
 
 _DIRECTIONS = ("up", "down", "left", "right")
 _MOVES = dict(zip(_DIRECTIONS, "WSAD"))
 _SKILLS = {f"skill_{i}" for i in range(1, 9)}
+_MAX_COMMANDS_PER_SECOND = 20
+_RATE_WINDOW_SECONDS = 1.0
 
 
 def _point(prediction, shot, frame):
@@ -78,8 +81,30 @@ def _plan(keys, bindings, point):
 
 
 class VisionActions:
-    def __init__(self):
+    def __init__(self, max_commands=_MAX_COMMANDS_PER_SECOND, window_seconds=_RATE_WINDOW_SECONDS):
+        if type(max_commands) is not int or max_commands < 1:
+            raise ValueError("max_commands must be a positive integer")
+        if type(window_seconds) not in (int, float) or not (0 < window_seconds < float("inf")):
+            raise ValueError("window_seconds must be a positive finite number")
         self._ready = {}
+        self._max_commands = max_commands
+        self._window_seconds = float(window_seconds)
+        self._dispatches = deque()
+
+    def _prune(self, now):
+        while self._dispatches and now - self._dispatches[0] >= self._window_seconds:
+            self._dispatches.popleft()
+
+    def _has_budget(self, now, count):
+        self._prune(now)
+        return len(self._dispatches) + count <= self._max_commands
+
+    def _consume_slot(self, now):
+        self._prune(now)
+        if len(self._dispatches) >= self._max_commands:
+            return False
+        self._dispatches.append(now)
+        return True
 
     def release(self, worker):
         # The worker releases every pulse before returning. Preserve cooldowns
@@ -99,12 +124,17 @@ class VisionActions:
             if not pending:
                 return False
             pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))
+            if not self._has_budget(now, len(pending)):
+                return False
             for action, params, group, delay in pending:
                 if allow() is not True:
                     return False
+                attempt_at = monotonic()
+                if not self._consume_slot(attempt_at):
+                    return False
                 if group:
                     # A timeout may still have delivered the input.
-                    self._ready[group] = monotonic() + delay
+                    self._ready[group] = attempt_at + delay
                 if worker(action, params).get("ok") is not True:
                     return False
             return True

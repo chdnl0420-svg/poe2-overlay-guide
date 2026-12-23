@@ -221,3 +221,84 @@ def test_failed_validation_keeps_existing_model(tmp_path, monkeypatch, report):
     assert "유지" in result and closed == [True]
     assert (tmp_path / "training/vision_latest.json").is_file()
     assert bridge.model_ready(folder)
+
+
+def test_practice_ready_distinguishes_below_threshold_from_qualified(tmp_path, report):
+    below = dict(report, promoted=False, active_accuracy=.45, attack_precision=.4,
+                 attack_recall=.35, dodge_recall=.2, dodges=3, attacks=12,
+                 cursor_error=.35, center_error=.4)
+    path = tmp_path / "metrics.json"
+    path.write_text(json.dumps(below), encoding="utf8")
+    assert not bridge.model_ready(tmp_path)
+    assert bridge.practice_ready(tmp_path)
+
+    no_mouse = dict(below, mouse_frames=0, cursor_error=None, center_error=None)
+    path.write_text(json.dumps(no_mouse), encoding="utf8")
+    assert not bridge.model_ready(tmp_path)
+    assert bridge.practice_ready(tmp_path)
+
+    path.write_text(json.dumps(report), encoding="utf8")
+    assert bridge.model_ready(tmp_path)
+    assert not bridge.practice_ready(tmp_path)
+
+
+@pytest.mark.parametrize("change", [
+    dict(promoted=True, active_accuracy=.5),
+    dict(promoted=1),
+    dict(regressed=True),
+    dict(regressed="no"),
+    dict(sha256=""),
+    dict(sha256="   "),
+    dict(sha256="0" * 64),
+    dict(validation_sessions=["one"]),
+    dict(validation_sessions=["ONE"]),
+    dict(validation_sessions=[]),
+    dict(train_sessions=[]),
+    dict(train_sessions=[""]),
+    dict(validation_frames=0),
+    dict(validation_frames=True),
+    dict(active_frames=-1),
+    dict(active_frames=121),
+    dict(dodges=True),
+    dict(active_accuracy=float("nan")),
+    dict(attack_recall=1.01),
+    dict(dodge_recall=-.1),
+    dict(mouse_frames=10, cursor_error=None),
+    dict(mouse_frames=10, cursor_error=1.5),
+    dict(mouse_frames=0, cursor_error=.2, center_error=.3),
+])
+def test_practice_ready_rejects_corrupt_or_invalid_metrics(tmp_path, report, change):
+    below = dict(report, promoted=False, active_accuracy=.5)
+    (tmp_path / "metrics.json").write_text(json.dumps({**below, **change}), encoding="utf8")
+    assert not bridge.model_ready(tmp_path)
+    assert not bridge.practice_ready(tmp_path)
+
+
+def test_practice_ready_rejects_missing_empty_or_changed_files(tmp_path, report):
+    below = dict(report, promoted=False, active_accuracy=.5)
+    metrics = tmp_path / "metrics.json"
+    candidate = tmp_path / "candidate.pt"
+    assert not bridge.practice_ready(tmp_path)
+
+    metrics.write_text(json.dumps(below), encoding="utf8")
+    assert bridge.practice_ready(tmp_path)
+
+    candidate.write_bytes(b"")
+    metrics.write_text(json.dumps(dict(below, sha256=hashlib.sha256(b"").hexdigest())), encoding="utf8")
+    assert not bridge.model_ready(tmp_path)
+    assert not bridge.practice_ready(tmp_path)
+
+    candidate.write_bytes(b"tampered")
+    metrics.write_text(json.dumps(below), encoding="utf8")
+    assert not bridge.practice_ready(tmp_path)
+
+    candidate.write_bytes(b"candidate")
+    metrics.write_text("{", encoding="utf8")
+    assert not bridge.practice_ready(tmp_path)
+
+    metrics.write_text("[]", encoding="utf8")
+    assert not bridge.practice_ready(tmp_path)
+
+    candidate.unlink()
+    metrics.write_text(json.dumps(below), encoding="utf8")
+    assert not bridge.practice_ready(tmp_path)

@@ -270,3 +270,243 @@ class VisionUiTests(unittest.TestCase):
         self.assertEqual(self.bridge.train_vision.call_args.args[:2], (page.root, page._cancel))
         self.assertFalse(self.bridge.train_vision.call_args.kwargs)
         self.session.run.assert_not_called()
+
+    def test_practice_opt_in_confirmation_distinction_and_stop(self):
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QLabel, QPushButton
+
+        page = self.page
+        self.bridge.model_ready.return_value = False
+        self.bridge.practice_ready.return_value = True
+        page._sync()
+
+        page.resize(800, 600)
+        page.show()
+        self.addCleanup(page.close)
+        self.app.processEvents()
+        visible_buttons = [b.text() for b in page.findChildren(QPushButton) if b.isVisibleTo(page)]
+        self.assertEqual(visible_buttons, ["녹화", "녹화 중지", "AI 학습", "AI 플레이"])
+        self.assertTrue(page.vision_play.isEnabled())
+        self.assertEqual(page._vision_state_pill.text(), "연습 가능")
+        self.assertIn("미달", page._vision_lock_label.text())
+        self.assertIn("피드백", page._vision_lock_label.text())
+
+        normal_dlg = page._build_vision_play_dialog(practice=False)
+        practice_dlg = page._build_vision_play_dialog(practice=True)
+        self.addCleanup(normal_dlg.deleteLater)
+        self.addCleanup(practice_dlg.deleteLater)
+        normal_text = " ".join(lbl.text() for lbl in normal_dlg.findChildren(QLabel))
+        practice_text = " ".join(lbl.text() for lbl in practice_dlg.findChildren(QLabel))
+        self.assertNotEqual(normal_dlg.windowTitle(), practice_dlg.windowTitle())
+        self.assertIn("연습", practice_dlg.windowTitle())
+        self.assertIn("미달", practice_text)
+        self.assertIn("사망", practice_text)
+        self.assertIn("피드백", practice_text)
+        self.assertIn("장비", practice_text)
+        self.assertIn("Esc", practice_text)
+        self.assertNotIn("사망", normal_text)
+        practice_btns = {b.text(): b for b in practice_dlg.findChildren(QPushButton)}
+        self.assertIn("연습 플레이 시작", practice_btns)
+        self.assertIn("취소", practice_btns)
+        self.assertFalse(practice_btns["연습 플레이 시작"].autoDefault())
+        self.assertEqual(practice_btns["연습 플레이 시작"].focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertTrue(practice_btns["취소"].isDefault())
+
+        self.confirm.return_value = False
+        page.vision_play.click()
+        self.confirm.assert_called_once_with(practice=True)
+        self.assertIsNone(page._job)
+        self.session.run.assert_not_called()
+
+        self.confirm.reset_mock()
+        self.confirm.return_value = True
+        self.session.run.side_effect = lambda root, cancel, emit, **kw: (
+            cancel.wait(2) and "정지" or "종료")
+        page.vision_play.click()
+        self.confirm.assert_called_once_with(practice=True)
+        self.assertEqual(page.vision_play.text(), "플레이 중지")
+        self.assertEqual(page._vision_state_pill.text(), "연습 중")
+        page.eventFilter(page, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        self.assertTrue(page._cancel.is_set())
+        self.finish()
+        self.assertEqual(page.vision_play.text(), "AI 플레이")
+        self.assertTrue(self.session.run.call_args.kwargs.get("practice"))
+        self.assertFalse(self.session.run.call_args.kwargs.get("preview"))
+        self.assertIsNotNone(self.session.run.call_args.kwargs.get("expected_files"))
+
+        page.vision_play.click()
+        self.assertEqual(self.confirm.call_count, 2)
+        page.vision_play.click()
+        self.finish()
+
+    def test_confirmation_verifies_same_files_and_mode_and_blocks_auto_practice(self):
+        page = self.page
+        folder = page.root.parent / "vision-policy"
+        candidate = folder / "candidate.pt"
+        metrics = folder / "metrics.json"
+        candidate.write_bytes(b"first-candidate")
+        metrics.write_text('{"promoted":false}', encoding="utf8")
+
+        self.bridge.model_ready.return_value = False
+        self.bridge.practice_ready.return_value = True
+        page._sync()
+
+        def mutate_candidate(*, practice=False):
+            candidate.write_bytes(b"second-candidate")
+            return True
+
+        self.confirm.side_effect = mutate_candidate
+        page.vision_play.click()
+        self.assertIsNone(page._job)
+        self.session.run.assert_not_called()
+        self.assertIn("변경", page.vision_status.text())
+
+        def mutate_metrics(*, practice=False):
+            metrics.write_text('{"promoted":false,"changed":1}', encoding="utf8")
+            return True
+
+        self.confirm.side_effect = mutate_metrics
+        page.vision_play.click()
+        self.assertIsNone(page._job)
+        self.session.run.assert_not_called()
+
+        self.confirm.side_effect = None
+        self.confirm.return_value = True
+        self.bridge.model_ready.side_effect = [True, False]
+        self.bridge.practice_ready.return_value = True
+        page._vision("vision_play")
+        self.bridge.model_ready.side_effect = None
+        self.assertIsNone(page._job)
+        self.session.run.assert_not_called()
+
+        self.bridge.model_ready.return_value = False
+        self.bridge.practice_ready.return_value = True
+        page._sync()
+        path = page.root / "sessions" / "one" / "manifest.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}\n")
+        page._auto_tick()
+        self.finish()
+        self.session.run.assert_not_called()
+
+    def test_real_bridge_rejects_corrupt_and_enables_legitimate_below_threshold(self):
+        import hashlib
+        from play_runtime import vision_bridge as real_bridge
+
+        page = self.page
+        folder = page.root.parent / "vision-policy"
+        candidate = folder / "candidate.pt"
+        metrics = folder / "metrics.json"
+
+        with patch.dict(sys.modules, {"play_runtime.vision_bridge": real_bridge}):
+            with patch.object(real_bridge, "available", return_value=True):
+                candidate.write_bytes(b"")
+                metrics.write_text('{"promoted":false}', encoding="utf8")
+                page._sync()
+                self.assertFalse(page.vision_play.isEnabled())
+
+                candidate.write_bytes(b"real-candidate-bytes")
+                valid_below = dict(
+                    promoted=False,
+                    sha256=hashlib.sha256(b"real-candidate-bytes").hexdigest(),
+                    train_sessions=["s1"],
+                    validation_sessions=["s2"],
+                    validation_frames=80,
+                    active_frames=50,
+                    mouse_frames=10,
+                    attacks=8,
+                    dodges=2,
+                    active_accuracy=.55,
+                    baseline=.4,
+                    attack_precision=.5,
+                    attack_recall=.4,
+                    dodge_recall=.2,
+                    cursor_error=.25,
+                    center_error=.3,
+                )
+                metrics.write_text(json.dumps(valid_below), encoding="utf8")
+                page._sync()
+                self.assertTrue(page.vision_play.isEnabled())
+                self.assertEqual(page._vision_state_pill.text(), "연습 가능")
+
+                overlap = dict(valid_below, validation_sessions=["s1"])
+                metrics.write_text(json.dumps(overlap), encoding="utf8")
+                page._sync()
+                self.assertFalse(page.vision_play.isEnabled())
+                self.assertEqual(page._vision_state_pill.text(), "플레이 잠김")
+
+    def test_end_to_end_real_bridge_and_session_run(self):
+        import hashlib
+        from play_runtime import vision_bridge as real_bridge
+        from play_runtime import vision_session as real_session
+
+        page = self.page
+        folder = page.root.parent / "vision-policy"
+        candidate = folder / "candidate.pt"
+        metrics = folder / "metrics.json"
+        candidate.write_bytes(b"below-threshold-model")
+        below = dict(
+            promoted=False,
+            sha256=hashlib.sha256(b"below-threshold-model").hexdigest(),
+            train_sessions=["s1"],
+            validation_sessions=["s2"],
+            validation_frames=80,
+            active_frames=50,
+            mouse_frames=10,
+            attacks=8,
+            dodges=2,
+            active_accuracy=.55,
+            baseline=.4,
+            attack_precision=.5,
+            attack_recall=.4,
+            dodge_recall=.2,
+            cursor_error=.25,
+            center_error=.3,
+        )
+        metrics.write_text(json.dumps(below), encoding="utf8")
+
+        fake_play = Mock()
+        with patch.dict(sys.modules, {
+            "play_runtime.vision_bridge": real_bridge,
+            "play_runtime.vision_session": real_session,
+        }):
+            with patch.object(real_bridge, "available", return_value=True), \
+                 patch.object(real_session, "_play", fake_play):
+                page._sync()
+                self.assertTrue(page.vision_play.isEnabled())
+                self.confirm.return_value = True
+                page.vision_play.click()
+                self.finish()
+                self.confirm.assert_called_once_with(practice=True)
+                fake_play.assert_called_once()
+                self.assertIs(fake_play.call_args.kwargs.get("practice"), True)
+
+                fake_play.reset_mock()
+                self.confirm.reset_mock()
+                candidate.write_bytes(b"qualified-model")
+                qualified = dict(
+                    below,
+                    promoted=True,
+                    sha256=hashlib.sha256(b"qualified-model").hexdigest(),
+                    validation_frames=120,
+                    active_frames=100,
+                    mouse_frames=30,
+                    attacks=30,
+                    dodges=10,
+                    active_accuracy=.9,
+                    baseline=.5,
+                    attack_precision=.9,
+                    attack_recall=.9,
+                    dodge_recall=.8,
+                    cursor_error=.1,
+                    center_error=.3,
+                )
+                metrics.write_text(json.dumps(qualified), encoding="utf8")
+                page._sync()
+                self.assertEqual(page._vision_state_pill.text(), "플레이 가능")
+                page.vision_play.click()
+                self.finish()
+                self.confirm.assert_called_once_with(practice=False)
+                fake_play.assert_called_once()
+                self.assertIs(fake_play.call_args.kwargs.get("practice"), False)

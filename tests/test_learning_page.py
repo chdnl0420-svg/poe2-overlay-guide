@@ -28,6 +28,7 @@ class LearningPageTests(unittest.TestCase):
         self.recorder.cancel.side_effect = lambda: state.update(running=False)
         self.factory = Mock(return_value=self.recorder)
         modules = patch.dict(sys.modules, {
+            "ai_direction_guide": SimpleNamespace(is_town_zone=lambda zone_name: False),
             "play_runtime.demo_recording": SimpleNamespace(DemoRecorder=self.factory),
             "play_runtime.vision_bridge": Mock(available=Mock(return_value=True)),
         })

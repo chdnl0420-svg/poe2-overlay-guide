@@ -1,5 +1,6 @@
 """One explicit screen-policy session. Never start the legacy play loop."""
 import configparser
+import hashlib
 import re
 from contextlib import ExitStack
 import itertools
@@ -52,23 +53,64 @@ def _healthy(read, path, pid, stamp="ts"):
             and 0 <= now - path.stat().st_mtime < 1.25)
 
 
-def run(root: Path, cancel: threading.Event, status: Callable[[str], None], *, preview: bool) -> str:
+def _file_snapshot(paths):
+    items = []
+    for path in paths:
+        try:
+            if not path.is_file():
+                items.append(None)
+                continue
+            stat = path.stat()
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1048576), b""):
+                    digest.update(chunk)
+            items.append((stat.st_ino, stat.st_mtime_ns, stat.st_size, digest.hexdigest()))
+        except OSError:
+            return None
+    return tuple(items)
+
+
+def run(
+    root: Path,
+    cancel: threading.Event,
+    status: Callable[[str], None],
+    *,
+    preview: bool,
+    practice: bool = False,
+    expected_files=None,
+) -> str:
     if not _lock.acquire(False):
         return "가이드 AI가 이미 실행 중입니다."
     try:
         if cancel.is_set():
             return "가이드 AI를 중지했습니다."
+        if type(preview) is not bool or type(practice) is not bool:
+            return "잘못된 실행 모드입니다."
+        if preview and practice:
+            return "미리보기와 연습 플레이는 동시에 실행할 수 없습니다."
         folder = root.parent / "vision-policy"
         if not (folder / "candidate.pt").is_file():
             return "학습된 후보 모델이 없습니다."
         bridge = _bridge()
         files = (folder / "candidate.pt", folder / "metrics.json")
         baseline = demo._flags(files)
-        if not preview and bridge.model_ready(folder) is not True:
-            return "검증을 통과해 승인된 모델이 필요합니다."
+        if expected_files is not None and _file_snapshot(files) != expected_files:
+            return "모델 파일이 변경되어 시작할 수 없습니다."
+        if not preview:
+            if practice:
+                if bridge.model_ready(folder) is True:
+                    return "검증을 통과한 모델은 일반 AI 플레이로 실행하세요."
+                if bridge.practice_ready(folder) is not True:
+                    return "연습 플레이할 유효한 후보 모델이 필요합니다."
+            elif bridge.model_ready(folder) is not True:
+                return "검증을 통과해 승인된 모델이 필요합니다."
+        if demo._flags(files) != baseline or (
+                expected_files is not None and _file_snapshot(files) != expected_files):
+            return "모델 파일이 변경되어 시작할 수 없습니다."
         with ExitStack() as stack:
-            _play(stack, root, cancel, status, preview, bridge, files, baseline)
-        return "가이드 AI를 중지했습니다."
+            _play(stack, root, cancel, status, preview, bridge, files, baseline, practice=practice)
+        return "연습 AI를 중지했습니다." if practice else "가이드 AI를 중지했습니다."
     except _Stop as exc:
         return str(exc)
     except demo._End as exc:
@@ -219,7 +261,7 @@ def _verify_attacks(frame, keys, slots):
                      name and skill_bar.catalog()[1][name][1] in ("primary", "area", "channel"))
 
 
-def _play(stack, root, cancel, status, preview, bridge, files, baseline):
+def _play(stack, root, cancel, status, preview, bridge, files, baseline, *, practice=False):
     import psutil
     from . import controller, skill_bar
     from . import poe2_local_reflex_bot as bot
@@ -311,6 +353,9 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         initial = (None,) * len(flags)
         guard()
         feedback = Feedback(root, bot)
+        from .vision_live_training import LiveTrainer
+        live_trainer = LiveTrainer(root, cancel)
+        stack.callback(live_trainer.finish)
         stack.callback(feedback.close)
         session = controller.Session(queue.Queue())
         stack.callback(_shutdown, session, bot, read)
@@ -366,7 +411,7 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         prediction = _predict(predictor, frame)
         guard()
         _require(0 <= time.monotonic() - after < .4 and rect == demo._client(hwnd))
-        label = "미리보기" if preview else "가이드 AI"
+        label = "미리보기" if preview else "연습 AI" if practice else "가이드 AI"
         status(f"{label}  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
         if preview:
             continue

@@ -1,3 +1,5 @@
+import hashlib
+import importlib
 import json
 import logging
 import os
@@ -302,6 +304,8 @@ class LearningPage(QtWidgets.QWidget):
         self._job = None
         self._worker = None
         self._cancel = Event()
+        self._play_mode = None
+        self._play_practice = False
         self._saved = {}
         self._saved_seconds = 0.0
         self._stop_generation = 0
@@ -894,12 +898,16 @@ class LearningPage(QtWidgets.QWidget):
         self._reset_vision_progress()
         box.addWidget(self._vision_progress_box)
 
+        self.exam_summary = self._plain_label("", "MetricsStrip")
+        self.exam_summary.hide()
+        box.addWidget(self.exam_summary)
+
         api_box = QtWidgets.QFrame()
         api_box.setObjectName("ApiCostNotice")
         abox = QtWidgets.QVBoxLayout(api_box)
         abox.setContentsMargins(10, 6, 10, 6)
         self.api_cost_notice = self._plain_label(
-            "OpenAI API: 마스킹 화면만 전송, 수동 회당·자동 일일 최대 100건($1 이내), 요금 발생 가능",
+            "마스킹한 화면과 행동을 OpenAI에 전송합니다. 수동 회당 100건, 자동 하루 100건 한도. 요금이 발생할 수 있습니다.",
             "MutedNote",
         )
         abox.addWidget(self.api_cost_notice)
@@ -1340,7 +1348,19 @@ class LearningPage(QtWidgets.QWidget):
         self._exam_score_value.setText(f"{row['score']:.2f}" if ready else "—")
         self._exam_status_badge.setText("시험 완료" if ready else "새 시험 준비 중")
         self._exam_status_badge.setStyleSheet(_pill_qss("mint" if ready else "idle"))
-        meta = [f"회피 {row.get('expected', 0)}/{row.get('required', 20)}회"]
+        expected = row.get("expected", 0)
+        required = row.get("required", 20)
+        if not isinstance(expected, int) or isinstance(expected, bool):
+            expected = 0
+        if not isinstance(required, int) or isinstance(required, bool) or required < 0:
+            required = 20
+        remaining = max(0, required - expected)
+        if ready:
+            meta = [f"회피 {expected}/{required}회"]
+        elif remaining > 0:
+            meta = [f"회피 {expected}/{required}회 (독립 회피 {remaining}회 더 필요)"]
+        else:
+            meta = [f"회피 {expected}/{required}회 (독립 회피 0회 남음, 평가 대기)"]
         if "train_dodge_events" in latest:
             meta.append(f"학습 회피 {latest['train_dodge_events']}회 (구르기)")
         methods = row.get("methods")
@@ -1357,16 +1377,14 @@ class LearningPage(QtWidgets.QWidget):
             meta.append("회피 시도 타이밍 모방 (±0.25초) · 실제 성공 여부 미확인")
         if ready:
             meta.append(f"일치 {row['matched']}회 · 재현율 {row['recall']:.1f}%")
-        self._exam_meta.setText("\n".join(meta))
-        self._exam_meta.setToolTip("시연과 같은 방향이나 스킬의 입력 시작 시점을 비교합니다.")
-        self._exam_meta.show()
         for key, (bar, label, anim) in self._exam_bars.items():
             insufficient = key == "dodge" and not ready
-            value = None if insufficient else row.get(key)
+            value = row.get(key) if ready else None
             label.setText("표본 부족" if insufficient else "—" if value is None else f"{value:.2f}")
             self._animate_exam_bar(bar, anim, round((value or 0) * 10))
 
         history = self.root / "vision_exam" / "results.jsonl"
+        latest_prior = None
         try:
             report = json.loads((self.root.parent / "vision-policy" / "metrics.json").read_bytes())
             adopted = report.get("exam_adoptions", {})
@@ -1410,6 +1428,7 @@ class LearningPage(QtWidgets.QWidget):
                 offset += len(line)
             if not entries:
                 raise FileNotFoundError
+            latest_prior = latest_row
             title = f"고정 시험 {latest_row['exam_id'][:8]}, {latest_row['frames']:,}프레임, 최근 {len(entries)}회"
             detail = "최근 " + ", ".join(f"{name} {latest_row[key]:.2f}" for key, name in (
                 ("action", "행동"), ("attack", "공격"), ("dodge", "회피"), ("aim", "조준")))
@@ -1430,8 +1449,54 @@ class LearningPage(QtWidgets.QWidget):
             self._exam_history_section.set_subtitle("")
             self._exam_history_section.set_badge("오류", "error")
             self._exam_history_section.show()
+        if not ready and latest_prior is not None:
+            prior_old = latest_prior.get("previous_score")
+            prior_score = latest_prior.get("score")
+            if prior_old is not None and prior_score is not None:
+                prior_diff = prior_score - prior_old
+                prior_tag = (
+                    "성능 하락" if latest_prior.get("regressed") or prior_diff < 0
+                    else "동점" if prior_diff == 0 else "성능 향상"
+                )
+                meta.insert(1, f"기존 고정 시험 {prior_score:.2f} ({prior_diff:+.2f}, {prior_tag})")
+        self._exam_meta.setText("\n".join(meta))
+        self._exam_meta.setToolTip("시연과 같은 방향이나 스킬의 입력 시작 시점을 비교합니다.")
+        self._exam_meta.show()
 
-    def _update_vision_lock_notice(self, available, candidate, ready):
+    def _vision_play_state(self):
+        folder = self.root.parent / "vision-policy"
+        try:
+            bridge = importlib.import_module(".vision_bridge", __package__)
+            available = bool(bridge.available())
+            candidate = available and (folder / "candidate.pt").is_file()
+            ready = candidate and bridge.model_ready(folder) is True
+            practice_check = getattr(bridge, "practice_ready", None)
+            practice = (candidate and not ready
+                        and callable(practice_check) and practice_check(folder) is True)
+        except Exception:
+            return False, False, False, False
+        return available, candidate, ready, practice
+
+    def _vision_model_snapshot(self):
+        folder = self.root.parent / "vision-policy"
+        items = []
+        for name in ("candidate.pt", "metrics.json"):
+            path = folder / name
+            try:
+                if not path.is_file():
+                    items.append(None)
+                    continue
+                stat = path.stat()
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1048576), b""):
+                        digest.update(chunk)
+                items.append((stat.st_ino, stat.st_mtime_ns, stat.st_size, digest.hexdigest()))
+            except OSError:
+                return None
+        return tuple(items)
+
+    def _update_vision_lock_notice(self, available, candidate, ready, practice=False):
         if self._closing:
             return
         if self._recording:
@@ -1441,8 +1506,12 @@ class LearningPage(QtWidgets.QWidget):
             self.vision_train.setToolTip(tip)
             self.vision_play.setToolTip(tip)
         elif self.is_playing():
-            pill, tone = "플레이 중", "mint"
-            msg = "AI 플레이 중입니다. 플레이 중지 버튼 또는 Esc로 정지합니다."
+            if self._play_practice:
+                pill, tone = "연습 중", "warn"
+                msg = "연습 플레이 중입니다 (검증 기준 미달 후보). 플레이 중지 버튼 또는 Esc로 정지합니다."
+            else:
+                pill, tone = "플레이 중", "mint"
+                msg = "AI 플레이 중입니다. 플레이 중지 버튼 또는 Esc로 정지합니다."
             self.vision_train.setToolTip("현재 작업 완료 후 사용 가능")
             self.vision_play.setToolTip("플레이 중지 (Esc)")
         elif self._job:
@@ -1462,6 +1531,11 @@ class LearningPage(QtWidgets.QWidget):
             msg = "학습된 모델이 없습니다. 먼저 학습을 실행하세요."
             self.vision_train.setToolTip("PC 녹화로 시각 AI를 학습합니다. 다음 학습은 기존 모델에서 이어갑니다.")
             self.vision_play.setToolTip("학습 및 검증 통과 후 사용 가능")
+        elif practice:
+            pill, tone = "연습 가능", "warn"
+            msg = "검증 기준 미달 후보입니다. 확인 후 연습 플레이로 피드백을 수집할 수 있습니다. Esc로 정지합니다."
+            self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
+            self.vision_play.setToolTip("검증 기준 미달 후보, 매번 확인 후 연습 플레이 (실수 및 사망 가능, 피드백 수집, Esc 정지)")
         elif not ready:
             pill, tone = "플레이 잠김", "warn"
             msg = "검증 기준 미달. 추가 학습이 필요합니다."
@@ -1479,19 +1553,16 @@ class LearningPage(QtWidgets.QWidget):
         self._vision_lock_box.setStyleSheet(_banner_qss(tone))
 
     def _sync_vision(self):
-        available = candidate = ready = False
+        available = candidate = ready = practice = False
         if not (self._closing or self._job or self._recording):
             folder = self.root.parent / "vision-policy"
-            try:
-                from .vision_bridge import available as installed, model_ready
-                available = installed()
-                candidate = available and (folder / "candidate.pt").is_file()
-                ready = candidate and model_ready(folder)
-            except Exception:
-                available = candidate = ready = False
+            available, candidate, ready, practice = self._vision_play_state()
+            self._play_mode = "qualified" if ready else "practice" if practice else None
             parts = ["실행 환경 없음" if not available else
                      "학습 필요" if not candidate else
-                     "검증 통과, 플레이 가능" if ready else "검증 기준 미달, 학습 필요"]
+                     "검증 통과, 플레이 가능" if ready else
+                     "검증 기준 미달, 확인 후 연습 플레이 가능" if practice else
+                     "검증 기준 미달, 학습 필요"]
             try:
                 metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -1516,22 +1587,87 @@ class LearningPage(QtWidgets.QWidget):
             detail_tip = "\n".join(parts)
             self._exam_panel.setToolTip(detail_tip)
             self._vision_lock_box.setToolTip(detail_tip)
+        else:
+            self._play_mode = None
         training = self.is_training()
         playing = self.is_playing()
         self.vision_train.setText("학습 중지" if training else "AI 학습")
         self.vision_train.setEnabled(not self._cancel.is_set() if training else bool(available))
         self.vision_play.setText("플레이 중지" if playing else "AI 플레이")
-        self.vision_play.setEnabled(not self._cancel.is_set() if playing else bool(ready))
-        self._update_vision_lock_notice(available, candidate, ready)
+        self.vision_play.setEnabled(not self._cancel.is_set() if playing else bool(ready or practice))
+        self._update_vision_lock_notice(available, candidate, ready, practice)
         self._vision_lock_box.setVisible(not training)
         if training:
             self.vision_train.setToolTip("학습 중지")
         if playing:
             self.vision_play.setToolTip("플레이 중지 (Esc)")
+        self._refresh_exam_summary()
 
-    def _confirm_vision_play(self):
+    def _refresh_exam_summary(self):
+        if self._closing:
+            return
+
+        def is_number(value):
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and float("-inf") < value < float("inf")
+            )
+
+        parts = []
+        history = self.root / "vision_exam" / "results.jsonl"
+        try:
+            with history.open("rb") as stream:
+                start = max(0, stream.seek(0, 2) - 32768)
+                stream.seek(start)
+                if start:
+                    stream.readline(32768)
+                lines = [line for line in stream.read(32768).splitlines() if line.strip()]
+            fixed = json.loads(lines[-1]) if lines else None
+        except (OSError, ValueError):
+            fixed = None
+        if isinstance(fixed, dict) and is_number(fixed.get("score")):
+            score = fixed["score"]
+            old = fixed.get("previous_score")
+            if is_number(old):
+                parts.append(f"고정 시험 {old:.2f} → {score:.2f}/100 ({score - old:+.2f})")
+            else:
+                parts.append(f"고정 시험 {score:.2f}/100")
+
+        new_exam = self._read_report(self.root / "vision_exam_v2" / "status.json")
+        if new_exam:
+            ready = new_exam.get("ready") is True
+            score = new_exam.get("score")
+            if ready and is_number(score):
+                old = new_exam.get("previous_score")
+                if is_number(old):
+                    parts.append(f"새 시험 {old:.2f} → {score:.2f}/100 ({score - old:+.2f})")
+                else:
+                    parts.append(f"새 시험 {score:.2f}/100")
+            else:
+                expected = new_exam.get("expected")
+                required = new_exam.get("required", 20)
+                if (
+                    isinstance(expected, int)
+                    and not isinstance(expected, bool)
+                    and expected >= 0
+                    and isinstance(required, int)
+                    and not isinstance(required, bool)
+                    and required > 0
+                ):
+                    remaining = max(0, required - expected)
+                    if ready or remaining == 0:
+                        parts.append(f"새 시험 회피 {expected}/{required}회 (평가 대기)")
+                    else:
+                        parts.append(f"새 시험 회피 {expected}/{required}회 ({remaining}회 더 필요)")
+
+        summary = "\n".join(parts)
+        self.exam_summary.setText(summary)
+        self.exam_summary.setVisible(bool(summary))
+
+    def _build_vision_play_dialog(self, *, practice=False):
         dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("AI 플레이 시작 확인")
+        dialog.setWindowTitle("연습 플레이 시작 확인 (검증 기준 미달)" if practice else "AI 플레이 시작 확인")
         dialog.setStyleSheet("""
             QDialog {background:#0b1320; color:#f2f8ff;}
             QLabel {background:transparent; color:#dbe9f9; font-size:14px;}
@@ -1543,18 +1679,37 @@ class LearningPage(QtWidgets.QWidget):
                 font-size:15px; font-weight:600;}
             QPushButton#ConfirmPlay:hover {background:#6af2cb;}
             QPushButton#ConfirmPlay:disabled {background:#15252d; color:#b8d8d0; border:1px solid #2c4a4b;}
+            QPushButton#ConfirmPractice {background:#e0a83b; color:#1f1404; border:none;
+                font-size:15px; font-weight:600;}
+            QPushButton#ConfirmPractice:hover {background:#f2c361;}
+            QPushButton#ConfirmPractice:disabled {background:#2b2416; color:#d8c8a8; border:1px solid #594a2c;}
         """)
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
-        layout.addWidget(QtWidgets.QLabel(
-            "AI가 게임에 입력을 보냅니다.\n"
-            "WASD로 이동하고 우클릭과 스킬로 전투합니다.\n"
-            "안전한 위치에서 좌클릭을 두 번 연속 예측하면 한 번 클릭합니다.\n"
-            "드래그, 장비와 아이템 조작, 채팅, 종료 명령은 차단합니다.\n"
-            "Esc로 정지합니다."))
-        start = QtWidgets.QPushButton("AI 플레이 시작")
-        start.setObjectName("ConfirmPlay")
+        if practice:
+            body = (
+                "검증 기준 미달 후보 모델로 연습 플레이를 시작합니다.\n"
+                "공격 빗나감, 오동작, 캐릭터 사망 위험이 있습니다.\n"
+                "실제 플레이 중 화면과 행동 피드백을 수집해 다음 학습에 활용합니다.\n"
+                "드래그, 장비와 아이템 조작, 채팅, 종료, 열린 UI 보호는 그대로 유지합니다.\n"
+                "매번 확인 후 시작하며 플레이 중지 버튼 또는 Esc로 언제든 정지합니다."
+            )
+            button_text = "연습 플레이 시작"
+            button_name = "ConfirmPractice"
+        else:
+            body = (
+                "AI가 게임에 입력을 보냅니다.\n"
+                "WASD로 이동하고 우클릭과 스킬로 전투합니다.\n"
+                "안전한 위치에서 좌클릭을 두 번 연속 예측하면 한 번 클릭합니다.\n"
+                "드래그, 장비와 아이템 조작, 채팅, 종료 명령은 차단합니다.\n"
+                "Esc로 정지합니다."
+            )
+            button_text = "AI 플레이 시작"
+            button_name = "ConfirmPlay"
+        layout.addWidget(QtWidgets.QLabel(body))
+        start = QtWidgets.QPushButton(button_text)
+        start.setObjectName(button_name)
         start.setAutoDefault(False)
         start.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         start.clicked.connect(dialog.accept)
@@ -1564,6 +1719,10 @@ class LearningPage(QtWidgets.QWidget):
         cancel.clicked.connect(dialog.reject)
         layout.addWidget(cancel)
         cancel.setFocus()
+        return dialog
+
+    def _confirm_vision_play(self, *, practice=False):
+        dialog = self._build_vision_play_dialog(practice=practice)
         try:
             return dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
         finally:
@@ -1867,24 +2026,47 @@ class LearningPage(QtWidgets.QWidget):
     def _vision(self, job):
         if not self._vision_allowed(job):
             return
-        if job == "vision_play" and (not self._confirm_vision_play() or not self._vision_allowed(job)):
-            return
+        play_mode = None
+        play_snapshot = None
+        if job == "vision_play":
+            play_mode = self._play_mode
+            play_snapshot = self._vision_model_snapshot()
+            if play_mode not in ("qualified", "practice") or play_snapshot is None:
+                return
+            practice = play_mode == "practice"
+            if not self._confirm_vision_play(practice=practice) or not self._vision_allowed(job):
+                return
+            if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
+                self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
+                return
+            self._play_practice = practice
         self._cancel.clear()
         self._judge_cancel.clear()
         self._active_snapshot = None
-        self._set_vision_status(getattr(self, job).text() + " 준비 중")
+        if job == "vision_play" and self._play_practice:
+            self._set_vision_status("연습 플레이 준비 중")
+        else:
+            self._set_vision_status(getattr(self, job).text() + " 준비 중")
         if job in _PLAYBACK:
             QtWidgets.QApplication.instance().installEventFilter(self)
             if os.name == "nt":
                 self._escape_timer.start(30)
 
         teacher = job == "vision_train" and self.teacher.isChecked()
+        practice_run = play_mode == "practice"
+        expected_snapshot = play_snapshot
+
         def run():
             if job == "vision_train":
                 snapshot = self._snapshot(False, False)
                 self._active_snapshot = snapshot
                 return self._train_snapshot(snapshot, False, teacher=teacher)
+            if self._vision_model_snapshot() != expected_snapshot:
+                return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
+            if practice_run:
+                return play(self.root, self._cancel, self.progress.emit,
+                            preview=False, practice=True, expected_files=expected_snapshot)
             return play(self.root, self._cancel, self.progress.emit, preview=False)
 
         self._launch(job, run)
@@ -2079,6 +2261,8 @@ class LearningPage(QtWidgets.QWidget):
         job, self._job = self._job, None
         if job in _VISION:
             self._end_escape_watch()
+            if job == "vision_play":
+                self._play_practice = False
             cancelled = self._cancel.is_set()
             status_text = ("시각 AI 정지" if cancelled else
                            f"작업 실패: {error}" if error else str(result))
@@ -2140,4 +2324,5 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording and self.recorder.status()["running"]:
             self.recorder.shutdown()
         self._recording = False
+        self._play_practice = False
         self._sync()
