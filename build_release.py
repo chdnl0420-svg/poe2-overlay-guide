@@ -82,15 +82,27 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "--exclude-module", "torch",
         "--exclude-module", "torchvision",
         "--exclude-module", "play_runtime.vision_policy",
+        "--exclude-module", "play_runtime.vision_ui_exam",
+        "--exclude-module", "play_runtime.vision_nav_exam",
+        "--exclude-module", "play_runtime.vision_quest_exam",
         "--name",
         "Poe2GuideOverlay",
         "--add-data",
         f"{DATA_DIR / 'acts_zones.json'}{sep}data",
     ]
-    for name in ("game_worker.ps1", "poe2_label_features.npz", "skill_features.npz", "checkpoint_button.png",
-                 "poe2_play_lessons.txt", "reflex_tuning.json", "vision_policy.py", "vision_exam.py",
-                 "vision_exam_v2.py", "vision_bridge.py"):
-        cmd.extend(["--add-data", f"{ROOT / 'play_runtime' / name}{sep}play_runtime"])
+    for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz",
+                 "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
+                 "panels.py", "poe2_quest_goal_matcher.py", "vision_policy.py", "vision_exam.py",
+                 "vision_exam_v2.py", "vision_bridge.py", "vision_companions.py",
+                 "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py"):
+        target = ROOT / "play_runtime" / name
+        if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):
+            raise ValueError(f"Unsafe bundle path: {target}")
+        cmd.extend(["--add-data", f"{target}{sep}play_runtime"])
+    quest_ocr = ROOT / "quest_tracker_ocr.py"
+    if quest_ocr.is_symlink() or not quest_ocr.resolve(strict=False).is_relative_to(ROOT.resolve()):
+        raise ValueError(f"Unsafe bundle path: {quest_ocr}")
+    cmd.extend(["--add-data", f"{quest_ocr}{sep}."])
     if APP_ICON_ICO.exists():
         cmd.extend(["--icon", str(APP_ICON_ICO)])
         cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])

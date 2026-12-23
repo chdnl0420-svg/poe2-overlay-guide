@@ -11,6 +11,7 @@ from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
+from . import vision_companions
 from .demo_speed import SpeedTimers
 
 _PLAYBACK = ("vision_play",)
@@ -1661,6 +1662,8 @@ class LearningPage(QtWidgets.QWidget):
                     else:
                         parts.append(f"새 시험 회피 {expected}/{required}회 ({remaining}회 더 필요)")
 
+        parts.extend(vision_companions.format_companion_lines(self.root))
+
         summary = "\n".join(parts)
         self.exam_summary.setText(summary)
         self.exam_summary.setVisible(bool(summary))
@@ -1961,7 +1964,38 @@ class LearningPage(QtWidgets.QWidget):
             return None
         return current
 
-    def _train_snapshot(self, snapshot, busy, *, teacher=False):
+    def _run_companions(self):
+        if self._cancel.is_set():
+            return
+        try:
+            vision_companions.run_companions(
+                self.root,
+                self._cancel,
+                self.progress.emit,
+                log=self._append_log,
+            )
+        except Exception as exc:
+            if self._cancel.is_set():
+                return
+            reason = str(exc).strip() or type(exc).__name__
+            detail = f"보조 시험 실행 오류 ({_clean_visible(reason)}), 건너뛰고 계속 진행"
+            _logger.warning("%s", detail)
+            self._append_log(detail)
+
+    @staticmethod
+    def _is_settled_train_result(result):
+        text = str(result or "")
+        if "실패" in text or "중지" in text or "대기" in text:
+            return False
+        return (
+            "학습 완료" in text
+            or "유지했습니다" in text
+            or "새 자료 없음" in text
+            or "새 학습 자료가 없" in text
+            or "새 프레임이 없" in text
+        )
+
+    def _train_snapshot(self, snapshot, busy, *, teacher=False, manual=False):
         from .vision_bridge import train_vision
         if snapshot is None or self._cancel.is_set():
             return "학습 중지"
@@ -1995,13 +2029,17 @@ class LearningPage(QtWidgets.QWidget):
                     self.progress.emit(f"API 채점 실패 ({fallback_reason}), 로컬 학습 진행")
             if self._cancel.is_set():
                 return "학습 중지"
-            result = train_vision(self.root, self._cancel, self.progress.emit,
-                                  **({"teacher": True} if use_teacher else {}))
+            train_kwargs = {}
+            if use_teacher:
+                train_kwargs["teacher"] = True
+            if not manual:
+                train_kwargs["manual"] = False
+            result = train_vision(self.root, self._cancel, self.progress.emit, **train_kwargs)
         finally:
             if busy:
                 flag.unlink(missing_ok=True)
         if not self._cancel.is_set():
-            if "학습 완료" in result or "유지했습니다" in result:
+            if self._is_settled_train_result(result):
                 tmp = self._attempt.with_suffix(".tmp")
                 tmp.write_text(json.dumps(snapshot), encoding="utf8")
                 tmp.replace(self._attempt)
@@ -2009,6 +2047,10 @@ class LearningPage(QtWidgets.QWidget):
                 self._tries = 0
             elif self._auto_job:
                 self._retry_at = time.monotonic() + 300
+        if manual and not self._cancel.is_set():
+            self._run_companions()
+            if self._cancel.is_set():
+                return "학습 중지"
         return result
 
     def _toggle_training(self):
@@ -2060,7 +2102,7 @@ class LearningPage(QtWidgets.QWidget):
             if job == "vision_train":
                 snapshot = self._snapshot(False, False)
                 self._active_snapshot = snapshot
-                return self._train_snapshot(snapshot, False, teacher=teacher)
+                return self._train_snapshot(snapshot, False, teacher=teacher, manual=True)
             if self._vision_model_snapshot() != expected_snapshot:
                 return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
@@ -2271,7 +2313,7 @@ class LearningPage(QtWidgets.QWidget):
                 idle_auto_check = (self._auto_job and not self._attempted
                                    and not self._vision_progress_seen)
                 completed = (not error and not cancelled
-                             and ("학습 완료" in status_text or "유지했습니다" in status_text))
+                             and self._is_settled_train_result(status_text))
                 if cancelled:
                     stopped = self._active_snapshot
                     if stopped is None:

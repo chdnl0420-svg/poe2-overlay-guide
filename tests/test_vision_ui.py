@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 
+from play_runtime import vision_bridge as _real_vision_bridge
+from play_runtime import vision_session as _real_vision_session
 from play_runtime.learning_page import LearningPage
 
 
@@ -392,7 +394,7 @@ class VisionUiTests(unittest.TestCase):
 
     def test_real_bridge_rejects_corrupt_and_enables_legitimate_below_threshold(self):
         import hashlib
-        from play_runtime import vision_bridge as real_bridge
+        real_bridge = _real_vision_bridge
 
         page = self.page
         folder = page.root.parent / "vision-policy"
@@ -438,8 +440,8 @@ class VisionUiTests(unittest.TestCase):
 
     def test_end_to_end_real_bridge_and_session_run(self):
         import hashlib
-        from play_runtime import vision_bridge as real_bridge
-        from play_runtime import vision_session as real_session
+        real_bridge = _real_vision_bridge
+        real_session = _real_vision_session
 
         page = self.page
         folder = page.root.parent / "vision-policy"

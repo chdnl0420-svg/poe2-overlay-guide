@@ -5,11 +5,15 @@ import io
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import re
 import runpy
+import sqlite3
+import stat
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 import cv2
 import numpy as np
@@ -25,6 +29,7 @@ _OUTCOME_MIN_NEG = 10
 _OUTCOME_MIN_TOTAL = 20
 _OUTCOME_MAX_WEIGHT = 0.6
 _OUTCOME_WEIGHT_SCALE = 80.0
+_QUARANTINE_FILE = "vision_quarantine.json"
 
 
 def _folders(root, name):
@@ -264,8 +269,497 @@ def _teacher_weights(root):
     return {}
 
 
+_FEATURE_CACHE_DIRNAME = "feature_cache"
+_FEATURE_CACHE_DB = "vision_features.sqlite3"
+_FEATURE_CACHE_PREPROC_REV = "v1:960x576:mask245x435:256x160_area:rgb_imagenet:f32"
+_FEATURE_CACHE_MAX_ENTRIES = 16384
+_FEATURE_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_FEATURE_CACHE_FLUSH_BATCH = 64
+_RAW_FEATURES = _features
+
+
+def _is_reparse_or_link(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return bool(stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 1024))
+
+
+def _is_standard_features(fn):
+    if fn is _RAW_FEATURES:
+        return True
+    closure = getattr(fn, "__closure__", None)
+    if getattr(fn, "__name__", None) == "bounded" and closure:
+        return any(cell.cell_contents is _RAW_FEATURES for cell in closure)
+    return False
+
+
+def _default_feature_cache_dir(folders):
+    if not folders:
+        return None
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app:
+        return None
+    try:
+        local_root = Path(local_app).resolve(strict=True)
+        base = local_root / "Poe2Guide"
+        training = base / "training"
+        if not training.is_dir() or _is_reparse_or_link(base) or _is_reparse_or_link(training):
+            return None
+        if base.resolve(strict=True) != base or training.resolve(strict=True) != training:
+            return None
+        for folder in folders:
+            resolved = Path(folder).resolve(strict=True)
+            resolved.relative_to(training)
+        policy_dir = base / "vision-policy"
+        if policy_dir.exists() and (not policy_dir.is_dir() or _is_reparse_or_link(policy_dir)
+                                    or policy_dir.resolve(strict=True) != policy_dir):
+            return None
+        cache_path = policy_dir / _FEATURE_CACHE_DIRNAME
+        if cache_path.exists() and (not cache_path.is_dir() or _is_reparse_or_link(cache_path)
+                                    or cache_path.resolve(strict=True) != cache_path):
+            return None
+        return cache_path
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _device_compute_mode(device):
+    if device is None:
+        return None
+    try:
+        dev = torch.device(device)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    return "cuda_fp16" if dev.type == "cuda" else "cpu_fp32"
+
+
+def _tensor_fingerprint_bytes(tensor):
+    arr = tensor.detach().cpu().contiguous()
+    if arr.dtype == torch.bfloat16:
+        return arr.view(torch.uint16).numpy().tobytes()
+    return arr.numpy().tobytes()
+
+
+def _encoder_cache_key(net, device, *, require_frozen=True, preproc_rev=None):
+    if net is None or not isinstance(net, nn.Module) or net.training:
+        return None
+    mode = _device_compute_mode(device)
+    if mode is None:
+        return None
+    if require_frozen and any(p.requires_grad for p in net.parameters()):
+        return None
+    state = net.state_dict()
+    if not state:
+        return None
+    rev = _FEATURE_CACHE_PREPROC_REV if preproc_rev is None else preproc_rev
+    arch = json.dumps([[name, type(module).__qualname__] for name, module in net.named_modules()],
+                      separators=(",", ":")).encode("utf8")
+    digest = hashlib.sha256()
+    for part in (rev.encode("utf8"), mode.encode("utf8"), arch):
+        digest.update(len(part).to_bytes(8, "little"))
+        digest.update(part)
+    for key in sorted(state):
+        tensor = state[key]
+        header = f"{key}|{tensor.dtype}|{tuple(tensor.shape)}".encode("utf8")
+        raw = _tensor_fingerprint_bytes(tensor)
+        digest.update(len(header).to_bytes(8, "little"))
+        digest.update(header)
+        digest.update(len(raw).to_bytes(8, "little"))
+        digest.update(raw)
+    return digest.hexdigest()
+
+
+def _entry_checksum(namespace_key, frame_digest, dim, payload):
+    h = hashlib.sha256()
+    h.update(namespace_key.encode("ascii"))
+    h.update(b"\0")
+    h.update(frame_digest.encode("ascii"))
+    h.update(b"\0")
+    h.update(int(dim).to_bytes(8, "little"))
+    h.update(payload)
+    return h.digest()[:16]
+
+
+def _encode_feature_vector(vec):
+    if not isinstance(vec, torch.Tensor) or vec.ndim != 1 or vec.numel() <= 0:
+        return None
+    detached = vec.detach().cpu().to(torch.float32)
+    if not bool(torch.isfinite(detached).all()):
+        return None
+    arr = np.ascontiguousarray(detached.numpy(), dtype="<f4")
+    return int(arr.size), arr.tobytes()
+
+
+def _decode_feature_vector(namespace_key, frame_digest, dim, checksum, payload, expected_dim=None):
+    if type(dim) is not int or dim <= 0:
+        return None
+    if expected_dim is not None and dim != expected_dim:
+        return None
+    try:
+        raw = bytes(payload)
+        saved_checksum = bytes(checksum)
+    except (TypeError, ValueError):
+        return None
+    if len(raw) != dim * 4 or saved_checksum != _entry_checksum(namespace_key, frame_digest, dim, raw):
+        return None
+    arr = np.frombuffer(raw, dtype="<f4").copy()
+    if not bool(np.isfinite(arr).all()):
+        return None
+    return torch.from_numpy(arr)
+
+
+def _is_corrupt_db_error(exc):
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg or "readonly" in msg:
+        return False
+    return (not isinstance(exc, sqlite3.OperationalError)
+            or any(tok in msg for tok in ("not a database", "malformed", "corrupt", "file is encrypted")))
+
+
+class _FeatureCache:
+    def __init__(self, cache_dir, *, max_entries=_FEATURE_CACHE_MAX_ENTRIES,
+                 max_bytes=_FEATURE_CACHE_MAX_BYTES, expected_dim=None):
+        self._cache_dir = Path(cache_dir)
+        self._db_path = self._cache_dir / _FEATURE_CACHE_DB
+        self._max_entries = max(1, int(max_entries))
+        self._max_bytes = max(4, int(max_bytes))
+        self._expected_dim = expected_dim
+        self._conn = None
+        self._disabled = False
+        self._pending_puts = {}
+        self._pending_touches = {}
+        self._clock = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def _next_tick(self):
+        now = time.time_ns()
+        self._clock = now if now > self._clock else self._clock + 1
+        return self._clock
+
+    def _close_conn(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
+
+    def _remove_corrupt_db(self):
+        self._close_conn()
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            target = Path(str(self._db_path) + suffix)
+            try:
+                if target.exists() and not _is_reparse_or_link(target) and target.is_file():
+                    target.unlink()
+            except OSError:
+                pass
+
+    def _connect_fresh(self):
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS entries ("
+                "ns TEXT NOT NULL, "
+                "digest TEXT NOT NULL, "
+                "dim INTEGER NOT NULL, "
+                "checksum BLOB NOT NULL, "
+                "vec BLOB NOT NULL, "
+                "last_used INTEGER NOT NULL, "
+                "PRIMARY KEY (ns, digest))"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_lru ON entries (last_used ASC)")
+            row = conn.execute("SELECT COALESCE(MAX(last_used), 0) FROM entries").fetchone()
+            max_used = int(row[0]) if row and row[0] is not None else 0
+            if max_used > self._clock:
+                self._clock = max_used
+            return conn
+        except BaseException:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _ensure_open(self):
+        if self._disabled:
+            return None
+        if self._conn is not None:
+            return self._conn
+        try:
+            if self._cache_dir.exists():
+                if not self._cache_dir.is_dir() or _is_reparse_or_link(self._cache_dir):
+                    self._disabled = True
+                    return None
+            else:
+                self._cache_dir.mkdir(parents=True, exist_ok=True)
+            resolved_dir = self._cache_dir.resolve(strict=True)
+            self._cache_dir = resolved_dir
+            self._db_path = resolved_dir / _FEATURE_CACHE_DB
+            if self._db_path.exists():
+                info = self._db_path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or _is_reparse_or_link(self._db_path)
+                        or info.st_nlink != 1 or self._db_path.resolve(strict=True) != self._db_path):
+                    self._disabled = True
+                    return None
+        except OSError:
+            self._disabled = True
+            return None
+        for attempt in range(2):
+            try:
+                self._conn = self._connect_fresh()
+                return self._conn
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _is_corrupt_db_error(exc):
+                    self._remove_corrupt_db()
+                    continue
+                self._disabled = True
+                return None
+            except (sqlite3.Error, OSError):
+                self._disabled = True
+                return None
+        return None
+
+    def get_many(self, namespace_key, digests):
+        hits = {}
+        missing = []
+        seen_missing = set()
+        for digest in digests:
+            pending = self._pending_puts.get((namespace_key, digest))
+            if pending is not None:
+                dim, checksum, payload = pending
+                vec = _decode_feature_vector(namespace_key, digest, dim, checksum, payload, self._expected_dim)
+                if vec is not None:
+                    hits[digest] = vec
+                    continue
+            if digest not in hits and digest not in seen_missing:
+                seen_missing.add(digest)
+                missing.append(digest)
+        if not missing:
+            return hits
+        conn = self._ensure_open()
+        if conn is None:
+            return hits
+        corrupt = []
+        try:
+            for start in range(0, len(missing), 400):
+                batch = missing[start:start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT digest, dim, checksum, vec FROM entries WHERE ns = ? AND digest IN ({placeholders})",
+                    [namespace_key, *batch],
+                ).fetchall()
+                for digest, dim, checksum, payload in rows:
+                    vec = _decode_feature_vector(
+                        namespace_key, digest, dim, checksum, payload, self._expected_dim
+                    )
+                    if vec is None:
+                        corrupt.append((namespace_key, digest))
+                    else:
+                        hits[digest] = vec
+                        self._pending_touches.setdefault(namespace_key, set()).add(digest)
+            if corrupt:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.executemany("DELETE FROM entries WHERE ns = ? AND digest = ?", corrupt)
+                    conn.execute("COMMIT")
+                except sqlite3.Error:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_db_error(exc):
+                self._remove_corrupt_db()
+            return hits
+        except sqlite3.Error:
+            return hits
+        return hits
+
+    def put_many(self, namespace_key, items):
+        if self._disabled:
+            return
+        for digest, vec in items:
+            encoded = _encode_feature_vector(vec)
+            if encoded is None:
+                continue
+            dim, payload = encoded
+            if self._expected_dim is not None and dim != self._expected_dim:
+                continue
+            if len(payload) > self._max_bytes:
+                continue
+            checksum = _entry_checksum(namespace_key, digest, dim, payload)
+            self._pending_puts[(namespace_key, digest)] = (dim, checksum, payload)
+        if len(self._pending_puts) >= _FEATURE_CACHE_FLUSH_BATCH:
+            self.flush()
+
+    def _evict_locked(self, conn):
+        row = conn.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(vec)), 0) FROM entries").fetchone()
+        count, total_bytes = int(row[0]), int(row[1])
+        deleted = 0
+        while count > self._max_entries or total_bytes > self._max_bytes:
+            candidates = conn.execute(
+                "SELECT rowid, LENGTH(vec) FROM entries ORDER BY last_used ASC, rowid ASC LIMIT 256"
+            ).fetchall()
+            if not candidates:
+                break
+            to_delete = []
+            for rowid, size in candidates:
+                to_delete.append((rowid,))
+                count -= 1
+                total_bytes -= int(size)
+                if count <= self._max_entries and total_bytes <= self._max_bytes:
+                    break
+            conn.executemany("DELETE FROM entries WHERE rowid = ?", to_delete)
+            deleted += len(to_delete)
+        return deleted
+
+    def flush(self):
+        if not self._pending_puts and not self._pending_touches:
+            return
+        conn = self._ensure_open()
+        if conn is None:
+            self._pending_puts.clear()
+            self._pending_touches.clear()
+            return
+        evicted = 0
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for ns, touched in self._pending_touches.items():
+                if not touched:
+                    continue
+                tick = self._next_tick()
+                digests = list(touched)
+                for start in range(0, len(digests), 400):
+                    batch = digests[start:start + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(
+                        f"UPDATE entries SET last_used = ? WHERE ns = ? AND digest IN ({placeholders})",
+                        [tick, ns, *batch],
+                    )
+            if self._pending_puts:
+                rows = []
+                for (ns, digest), (dim, checksum, payload) in self._pending_puts.items():
+                    rows.append((ns, digest, dim, checksum, payload, self._next_tick()))
+                conn.executemany(
+                    "INSERT OR REPLACE INTO entries (ns, digest, dim, checksum, vec, last_used) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                evicted = self._evict_locked(conn)
+            conn.execute("COMMIT")
+            if evicted:
+                try:
+                    conn.execute("PRAGMA incremental_vacuum(64)")
+                except sqlite3.Error:
+                    pass
+        except sqlite3.DatabaseError as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            if _is_corrupt_db_error(exc):
+                self._remove_corrupt_db()
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        finally:
+            self._pending_puts.clear()
+            self._pending_touches.clear()
+
+    def close(self):
+        try:
+            self.flush()
+        finally:
+            self._close_conn()
+
+
+def _resolve_feature_cache(folders, net, device, cache_dir):
+    if cache_dir is False:
+        return None, None, False, True
+    if isinstance(cache_dir, _FeatureCache):
+        ns = _encoder_cache_key(net, device, require_frozen=False)
+        return (cache_dir, ns, False, False) if ns is not None else (None, None, False, False)
+    if cache_dir is not None:
+        ns = _encoder_cache_key(net, device, require_frozen=False)
+        if ns is None:
+            return None, None, False, False
+        return _FeatureCache(Path(cache_dir)), ns, True, False
+    if not _is_standard_features(_features):
+        return None, None, False, True
+    auto_dir = _default_feature_cache_dir(folders)
+    if auto_dir is None:
+        return None, None, False, True
+    ns = _encoder_cache_key(net, device, require_frozen=True)
+    if ns is None:
+        return None, None, False, True
+    return _FeatureCache(auto_dir), ns, True, True
+
+
+def _extract_chunk_features(net, frames, frame_digests, device, store, namespace_key, require_frozen):
+    if store is None or namespace_key is None:
+        try:
+            return _features(net, frames, device), net, device, namespace_key
+        except torch.cuda.OutOfMemoryError:
+            device = torch.device("cpu")
+            net = net.cpu()
+            return _features(net, frames, device), net, device, None
+    cached = store.get_many(namespace_key, frame_digests)
+    miss_digests = []
+    miss_frames = []
+    miss_seen = set()
+    for frame, digest in zip(frames, frame_digests):
+        if digest not in cached and digest not in miss_seen:
+            miss_seen.add(digest)
+            miss_digests.append(digest)
+            miss_frames.append(frame)
+    if miss_frames:
+        try:
+            computed = _features(net, miss_frames, device)
+        except torch.cuda.OutOfMemoryError:
+            device = torch.device("cpu")
+            net = net.cpu()
+            namespace_key = _encoder_cache_key(net, device, require_frozen=require_frozen)
+            computed = _features(net, frames, device)
+            if namespace_key is not None and computed.ndim == 2 and computed.shape[0] == len(frames):
+                store.put_many(namespace_key, list(zip(frame_digests, computed)))
+            return computed, net, device, namespace_key
+        if computed.ndim != 2 or computed.shape[0] != len(miss_frames):
+            return _features(net, frames, device), net, device, namespace_key
+        feat_dim = int(computed.shape[1])
+        if any(vec.numel() != feat_dim for vec in cached.values()):
+            full = _features(net, frames, device)
+            if full.ndim == 2 and full.shape[0] == len(frames):
+                store.put_many(namespace_key, list(zip(frame_digests, full)))
+            return full, net, device, namespace_key
+        store.put_many(namespace_key, list(zip(miss_digests, computed)))
+        for digest, vec in zip(miss_digests, computed):
+            cached[digest] = vec
+    dims = {vec.numel() for vec in cached.values()}
+    if len(dims) != 1:
+        full = _features(net, frames, device)
+        if full.ndim == 2 and full.shape[0] == len(frames):
+            store.put_many(namespace_key, list(zip(frame_digests, full)))
+        return full, net, device, namespace_key
+    return torch.stack([cached[digest] for digest in frame_digests], dim=0), net, device, namespace_key
+
+
 def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, *,
-             weights=None, seen=None, deduplicate=False):
+             weights=None, seen=None, deduplicate=False, cache_dir=None):
     if feedback:
         weights = None
     sequences = []
@@ -284,51 +778,62 @@ def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, 
     processed = 0
     if total and on_frames is not None:
         on_frames(0, total)
+    store, namespace_key, owns_store, require_frozen = (
+        _resolve_feature_cache(folders, net, device, cache_dir)
+        if total else (None, None, False, True)
+    )
     result = []
     used = set()
-    need_digest = bool(excluded or weights or seen is not None or deduplicate)
-    for batch_name, seq in sequences:
-        previous = None
-        flows = []
-        chunks, labels, cursors = [], _Labels(), []
-        labels.batch = batch_name
-        for start in range(0, len(seq), 8):
-            frames = []
-            for t, path, keys, xy in seq[start:start+8]:
-                try:
-                    raw = np.fromfile(path, np.uint8)
-                    digest = hashlib.sha256(raw).hexdigest() if need_digest else None
-                    if (excluded and digest in excluded) or (deduplicate and digest in used):
+    need_digest = bool(excluded or weights or seen is not None or deduplicate or store is not None)
+    try:
+        for batch_name, seq in sequences:
+            previous = None
+            flows = []
+            chunks, labels, cursors = [], _Labels(), []
+            labels.batch = batch_name
+            for start in range(0, len(seq), 8):
+                frames = []
+                frame_digests = []
+                for t, path, keys, xy in seq[start:start+8]:
+                    try:
+                        raw = np.fromfile(path, np.uint8)
+                        digest = hashlib.sha256(raw).hexdigest() if need_digest else None
+                        if (excluded and digest in excluded) or (deduplicate and digest in used):
+                            continue
+                        frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+                    except (OSError, cv2.error):
                         continue
-                    frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-                except (OSError, cv2.error):
-                    continue
-                if frame is not None and frame.shape == (576, 960, 3):
-                    if deduplicate:
-                        used.add(digest)
-                    if seen is not None:
-                        seen.add(digest)
-                    frames.append(frame)
-                    flow, previous = _motion(frame, previous)
-                    flows.append(flow)
-                    labels.append(keys)
-                    labels.timestamps.append(t)
-                    if weights:
-                        labels.weights.append(weights.get(digest, 1.))
-                    cursors.append(xy)
-            if frames:
-                try:
-                    chunks.append(_features(net, frames, device))
-                except torch.cuda.OutOfMemoryError:
-                    device = torch.device("cpu")
-                    chunks.append(_features(net.cpu(), frames, device))
-            # Count examined inputs, including excluded or unreadable frames.
-            processed += min(8, len(seq) - start)
-            if on_frames is not None:
-                on_frames(processed, total)
-        if chunks:
-            features = torch.cat((torch.cat(chunks), torch.stack(flows)), 1)
-            result.append((features, labels, torch.tensor(cursors, dtype=torch.float32)))
+                    if frame is not None and frame.shape == (576, 960, 3):
+                        if deduplicate:
+                            used.add(digest)
+                        if seen is not None:
+                            seen.add(digest)
+                        frames.append(frame)
+                        frame_digests.append(digest)
+                        flow, previous = _motion(frame, previous)
+                        flows.append(flow)
+                        labels.append(keys)
+                        labels.timestamps.append(t)
+                        if weights:
+                            labels.weights.append(weights.get(digest, 1.))
+                        cursors.append(xy)
+                if frames:
+                    chunk, net, device, namespace_key = _extract_chunk_features(
+                        net, frames, frame_digests, device, store, namespace_key, require_frozen
+                    )
+                    chunks.append(chunk)
+                processed += min(8, len(seq) - start)
+                if on_frames is not None:
+                    on_frames(processed, total)
+            if chunks:
+                features = torch.cat((torch.cat(chunks), torch.stack(flows)), 1)
+                result.append((features, labels, torch.tensor(cursors, dtype=torch.float32)))
+    finally:
+        if store is not None:
+            if owns_store:
+                store.close()
+            else:
+                store.flush()
     if not result and not feedback:
         raise ValueError("No valid frames in split")
     return result
@@ -593,7 +1098,7 @@ def _feedback_all_digests(folder):
     return digests
 
 
-def _split_feedback_batches(folders, keys, prior=None, excluded=()):
+def _split_feedback_batches(folders, keys, prior=None, excluded=(), *, require_fresh_train=False):
     folders = list(folders)
     known = set(keys)
     prior_train, prior_eval = set(), set()
@@ -621,7 +1126,7 @@ def _split_feedback_batches(folders, keys, prior=None, excluded=()):
     for folder in pinned_train:
         blocked.update(_feedback_all_digests(folder))
     stats = {f: _feedback_batch_digests(f, known, blocked) for f in pinned_eval + fresh}
-    pinned_train_usable = any(
+    pinned_train_usable = (not require_fresh_train) and any(
         any(_feedback_batch_digests(f, known, excluded))
         for f in pinned_train
     )
@@ -851,29 +1356,34 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         model = _MotionHead(keys)
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=.002)
-    features, actions, coords, valid, scale = _chunks(data, keys, weighted=True)
-    importance = torch.where(actions.any(-1), 1., .2) * valid
-    positives = (actions * importance[..., None]).sum((0, 1))
-    negatives = importance.sum() - positives
-    ratio = (negatives / positives.clamp_min(1)).clamp(.25, 100)
-    # Keep class balancing independent of grading so it cannot cancel a rare action's grade.
-    importance = importance * scale
-    positives = (actions * importance[..., None]).sum((0, 1))
-    negatives = importance.sum() - positives
-    classify = nn.BCEWithLogitsLoss(pos_weight=ratio, reduction="none")
-    # Normalize over the epoch so short tails contribute in proportion to their length.
     batch_size = 8
-    batches = math.ceil(len(features) / batch_size)
-    mass = (negatives + ratio * positives).clamp_min(1) / batches
-    aim_valid = valid & torch.isfinite(coords).all(-1)
-    mouse = _mouse(keys, actions.flatten(0, 1)).reshape_as(valid)
-    aim_weight = importance * aim_valid * (1 + 5 * mouse.float())
-    aim_mass = aim_weight.sum().clamp_min(1) / batches
     use_outcome = bool(outcome_eval)
-    weight = 0.0
-    if auxiliary is not None:
+    feedback_only = not data
+    if feedback_only:
+        if auxiliary is None:
+            raise ValueError("No training data")
         ax, chosen, rewards = auxiliary
-        weight = _feedback_weight(rewards, int(valid.sum()), outcome_reliable=use_outcome)
+        weight = 1.0
+    else:
+        features, actions, coords, valid, scale = _chunks(data, keys, weighted=True)
+        importance = torch.where(actions.any(-1), 1., .2) * valid
+        positives = (actions * importance[..., None]).sum((0, 1))
+        negatives = importance.sum() - positives
+        ratio = (negatives / positives.clamp_min(1)).clamp(.25, 100)
+        importance = importance * scale
+        positives = (actions * importance[..., None]).sum((0, 1))
+        negatives = importance.sum() - positives
+        classify = nn.BCEWithLogitsLoss(pos_weight=ratio, reduction="none")
+        batches = math.ceil(len(features) / batch_size)
+        mass = (negatives + ratio * positives).clamp_min(1) / batches
+        aim_valid = valid & torch.isfinite(coords).all(-1)
+        mouse = _mouse(keys, actions.flatten(0, 1)).reshape_as(valid)
+        aim_weight = importance * aim_valid * (1 + 5 * mouse.float())
+        aim_mass = aim_weight.sum().clamp_min(1) / batches
+        weight = 0.0
+        if auxiliary is not None:
+            ax, chosen, rewards = auxiliary
+            weight = _feedback_weight(rewards, int(valid.sum()), outcome_reliable=use_outcome)
     best_state = None
     best_rank = None
     best_epoch = 20
@@ -882,23 +1392,32 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
     criterion = "reward_prediction_validation" if use_outcome else ("human_tuning" if tuning else "last_epoch_fallback")
     for epoch in range(1, 21):
         model.train()
-        for idx in torch.randperm(len(features)).split(batch_size):
-            output, _ = _forward(model, features[idx])
-            bce = classify(output[..., :-2], actions[idx])
-            loss = ((bce * importance[idx, :, None]).sum((0, 1)) / mass).mean()
-            mask = aim_valid[idx]
-            if mask.any():
-                delta = output[..., -2:][mask].sigmoid() - coords[idx][mask]
-                loss = loss + 2 * (aim_weight[idx][mask] * delta.norm(dim=-1)).sum() / aim_mass
-            if auxiliary is not None:
-                sample = torch.randint(len(ax), (len(idx),))
-                logits, _ = _forward(model, ax[sample])
-                aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample])
-                loss = (1 - weight) * loss + weight * aux
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.)
-            opt.step()
+        if feedback_only:
+            for idx in torch.randperm(len(ax)).split(batch_size):
+                logits, _ = _forward(model, ax[idx])
+                loss = _reward_loss(logits[..., :-2], chosen[idx], rewards[idx])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.)
+                opt.step()
+        else:
+            for idx in torch.randperm(len(features)).split(batch_size):
+                output, _ = _forward(model, features[idx])
+                bce = classify(output[..., :-2], actions[idx])
+                loss = ((bce * importance[idx, :, None]).sum((0, 1)) / mass).mean()
+                mask = aim_valid[idx]
+                if mask.any():
+                    delta = output[..., -2:][mask].sigmoid() - coords[idx][mask]
+                    loss = loss + 2 * (aim_weight[idx][mask] * delta.norm(dim=-1)).sum() / aim_mass
+                if auxiliary is not None:
+                    sample = torch.randint(len(ax), (len(idx),))
+                    logits, _ = _forward(model, ax[sample])
+                    aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample])
+                    loss = (1 - weight) * loss + weight * aux
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.)
+                opt.step()
         if use_outcome:
             model.eval()
             out_summary = _evaluate_outcome(model, keys, outcome_eval)
@@ -1149,7 +1668,228 @@ def _v2_regressed(prior, current):
                 and current["score"] < old["score"])
 
 
-def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
+def _quarantine_path(root):
+    return root.resolve().parent / "vision-policy" / _QUARANTINE_FILE
+
+
+def _unique_names(items):
+    seen, result = set(), []
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                result.append(name)
+    return result
+
+
+def _load_quarantine(root):
+    path = _quarantine_path(root)
+    if not path.exists():
+        return []
+    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Invalid quarantine store")
+    raw = json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("batches"), list):
+        raise ValueError("Invalid quarantine store")
+    batches = []
+    for entry in raw["batches"]:
+        if not isinstance(entry, dict):
+            continue
+        batch_id = entry.get("id")
+        if not isinstance(batch_id, str) or not batch_id.strip():
+            continue
+        sessions = _unique_names(entry.get("sessions", []))
+        feedback_sessions = _unique_names(entry.get("feedback_sessions", []))
+        if not sessions and not feedback_sessions:
+            continue
+        rejected = [
+            b for b in entry.get("rejected_baselines", [])
+            if isinstance(b, str) and b.strip()
+        ]
+        batches.append(dict(
+            id=batch_id,
+            sessions=sessions,
+            feedback_sessions=feedback_sessions,
+            rejected_baselines=rejected,
+        ))
+    return batches
+
+
+def _accepted_identities(prior):
+    if prior is None:
+        return set(), set(), set()
+    human = {n.casefold() for n in _unique_names(prior.get("train_sessions", []))}
+    human.update(n.casefold() for n in _unique_names(prior.get("tuning_sessions", [])))
+    fb_train = {n.casefold() for n in _unique_names(prior.get("feedback_train_sessions", []))}
+    fb_eval = {n.casefold() for n in _unique_names(prior.get("feedback_eval_sessions", []))}
+    return human, fb_train, fb_eval
+
+
+def _merge_session_history(prior_names, added_names):
+    result = []
+    seen = set()
+    for group in (prior_names, added_names):
+        if not isinstance(group, list):
+            continue
+        for name in group:
+            if isinstance(name, str) and name.strip():
+                key = name.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    result.append(name)
+    return result
+
+
+def _plan_incremental(root, training, heldout, feedback_folders, prior, *, manual):
+    if prior is None:
+        return dict(
+            mode="full",
+            skip_reason=None,
+            retry_batch_id=None,
+            active_human=list(training),
+            active_fb=list(feedback_folders),
+            pinned_fb_eval=[],
+            accepted_fb_train_present=[],
+            accepted_fb_train_cf=set(),
+            accepted_fb_eval_cf=set(),
+            skipped_accepted_human=0,
+            skipped_accepted_fb=0,
+            quarantined_batches=[],
+            eligible_deferred_batches=[],
+        )
+    accepted_human_cf, accepted_fb_train_cf, accepted_fb_eval_cf = _accepted_identities(prior)
+    heldout_cf = {p.name.casefold() for p in heldout} | {
+        n.casefold() for n in _unique_names(prior.get("validation_sessions", []))
+    }
+    quarantined = _load_quarantine(root)
+    quarantined_human_cf = {n.casefold() for b in quarantined for n in b["sessions"]}
+    quarantined_fb_cf = {n.casefold() for b in quarantined for n in b["feedback_sessions"]}
+    accepted_human_present = [p for p in training if p.name.casefold() in accepted_human_cf]
+    fresh_human = [
+        p for p in training
+        if p.name.casefold() not in accepted_human_cf
+        and p.name.casefold() not in heldout_cf
+        and p.name.casefold() not in quarantined_human_cf
+    ]
+    accepted_fb_train_present = [p for p in feedback_folders if p.name.casefold() in accepted_fb_train_cf]
+    pinned_fb_eval = [p for p in feedback_folders if p.name.casefold() in accepted_fb_eval_cf]
+    accepted_fb_all_cf = accepted_fb_train_cf | accepted_fb_eval_cf
+    fresh_fb = [
+        p for p in feedback_folders
+        if p.name.casefold() not in accepted_fb_all_cf
+        and p.name.casefold() not in quarantined_fb_cf
+    ]
+    human_by_cf = {
+        p.name.casefold(): p for p in training
+        if p.name.casefold() not in accepted_human_cf and p.name.casefold() not in heldout_cf
+    }
+    fb_by_cf = {
+        p.name.casefold(): p for p in feedback_folders
+        if p.name.casefold() not in accepted_fb_all_cf
+    }
+    baseline_sha = prior.get("sha256")
+    present_quarantined = []
+    eligible_deferred = []
+    for batch in quarantined:
+        b_human = [human_by_cf[n.casefold()] for n in batch["sessions"] if n.casefold() in human_by_cf]
+        b_fb = [fb_by_cf[n.casefold()] for n in batch["feedback_sessions"] if n.casefold() in fb_by_cf]
+        if b_human or b_fb:
+            entry = (batch, b_human, b_fb)
+            present_quarantined.append(entry)
+            if isinstance(baseline_sha, str) and baseline_sha and baseline_sha not in batch["rejected_baselines"]:
+                eligible_deferred.append(entry)
+    common = dict(
+        pinned_fb_eval=pinned_fb_eval,
+        accepted_fb_train_present=accepted_fb_train_present,
+        accepted_fb_train_cf=accepted_fb_train_cf,
+        accepted_fb_eval_cf=accepted_fb_eval_cf,
+        skipped_accepted_human=len(accepted_human_present),
+        skipped_accepted_fb=len(accepted_fb_train_present) + len(pinned_fb_eval),
+        quarantined_batches=[b for b, _, _ in present_quarantined],
+        eligible_deferred_batches=[b for b, _, _ in eligible_deferred],
+    )
+    if fresh_human or fresh_fb:
+        return dict(
+            common,
+            mode="incremental" if fresh_human else "feedback_only",
+            skip_reason=None,
+            retry_batch_id=None,
+            active_human=fresh_human,
+            active_fb=fresh_fb,
+        )
+    if eligible_deferred and manual:
+        batch, b_human, b_fb = eligible_deferred[0]
+        return dict(
+            common,
+            mode="deferred_retry",
+            skip_reason=None,
+            retry_batch_id=batch["id"],
+            active_human=b_human,
+            active_fb=b_fb,
+        )
+    if eligible_deferred and not manual:
+        skip_reason = "deferred_auto_skipped"
+    elif present_quarantined:
+        skip_reason = "deferred_already_retried"
+    else:
+        skip_reason = "no_new_data"
+    return dict(
+        common,
+        mode="skip",
+        skip_reason=skip_reason,
+        retry_batch_id=None,
+        active_human=[],
+        active_fb=[],
+    )
+
+
+def _write_skip_report(out, prior, plan, skip_reason, emit):
+    labels = {
+        "deferred_auto_skipped": "자동 학습 보류 자료 건너뜀",
+        "deferred_already_retried": "현재 기준 모델에서 보류 자료 재평가 완료",
+        "no_usable_frames": "학습 가능한 새 프레임 없음",
+    }
+    report = dict(
+        skipped=True,
+        skip_reason=skip_reason,
+        resumed=True,
+        regressed=False,
+        promoted=bool(prior.get("promoted", False)),
+        train_sessions=list(prior.get("train_sessions", [])),
+        validation_sessions=list(prior.get("validation_sessions", [])),
+        train_frames=0,
+        feedback_frames=0,
+        feedback_count=0,
+        incremental=dict(
+            mode="skip",
+            skip_reason=skip_reason,
+            baseline_sha256=prior.get("sha256"),
+            retry_batch_id=None,
+            fit_sessions=[],
+            tuning_sessions=[],
+            attempt_sessions=[],
+            attempt_feedback_sessions=[],
+            feedback_train_sessions=[],
+            feedback_eval_sessions=[],
+            skipped_accepted_sessions=plan["skipped_accepted_human"],
+            skipped_accepted_feedback_sessions=plan["skipped_accepted_fb"],
+            quarantined_batches=len(plan["quarantined_batches"]),
+            eligible_deferred_batches=len(plan["eligible_deferred_batches"]),
+        ),
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out) as tmp:
+        staged = Path(tmp) / "metrics.json"
+        staged.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
+        staged.replace(out / staged.name)
+    emit(98, labels.get(skip_reason, "새 학습 자료 없음"))
+    return report
+
+
+def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, manual=None):
     last = -1
 
     def emit(percent, detail):
@@ -1169,9 +1909,13 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
         device = "cpu"
         cv2.setNumThreads(1)
         torch.set_num_threads(1)
+    is_manual = (not background) if manual is None else bool(manual)
     previous, prior = _prior(root)
     exam, training, heldout, v1_excluded = _exam_split(root, prior)
-    # The isolated worker (-I) does not put the bundled package on sys.path.
+    feedback_folders = _folders(root, "vision_feedback")
+    plan = _plan_incremental(root, training, heldout, feedback_folders, prior, manual=is_manual)
+    if plan["mode"] == "skip":
+        return _write_skip_report(out, prior, plan, plan["skip_reason"], emit)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     try:
         exam_v2 = runpy.run_path(Path(__file__).with_name("vision_exam_v2.py"),
@@ -1189,32 +1933,45 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
     except torch.cuda.OutOfMemoryError:
         target = torch.device("cpu")
         net.cpu()
+    active_human = plan["active_human"]
+    active_fb = plan["active_fb"]
     options = {"weights": _teacher_weights(root)} if teacher is True else {}
-    feedback_folders = _folders(root, "vision_feedback")
     fit_hashes = set()
-    fit_options = dict(options, seen=fit_hashes) if feedback_folders else options
-    fit_sessions, tuning_sessions = _select_tuning_sessions(training, prior, excluded)
-    if tuning_sessions:
-        try:
-            data = _extract(fit_sessions, net, target, excluded=excluded,
-                            on_frames=frames("학습", 2, 34), **fit_options)
-        except ValueError:
-            fit_hashes.clear()
-            fit_sessions, tuning_sessions = training, []
-            data = _extract(fit_sessions, net, target, excluded=excluded,
-                            on_frames=frames("학습", 2, 40), **fit_options)
-            tuning_data = []
+    fit_options = dict(options, seen=fit_hashes) if (active_fb or plan["pinned_fb_eval"]) else options
+    fit_sessions, tuning_sessions = _select_tuning_sessions(active_human, prior, excluded)
+    data = []
+    tuning_data = []
+    if fit_sessions:
+        if tuning_sessions:
+            try:
+                data = _extract(fit_sessions, net, target, excluded=excluded,
+                                on_frames=frames("학습", 2, 34), **fit_options)
+            except ValueError:
+                fit_hashes.clear()
+                fit_sessions, tuning_sessions = list(active_human), []
+                try:
+                    data = _extract(fit_sessions, net, target, excluded=excluded,
+                                    on_frames=frames("학습", 2, 40), **fit_options)
+                except ValueError:
+                    if previous is None:
+                        raise
+                    fit_sessions, data = [], []
+                tuning_data = []
+            else:
+                try:
+                    tuning_data = _extract(tuning_sessions, net, next(net.parameters()).device,
+                                           excluded=excluded,
+                                           on_frames=frames("튜닝 검증", 35, 40))
+                except ValueError:
+                    tuning_sessions, tuning_data = [], []
         else:
             try:
-                tuning_data = _extract(tuning_sessions, net, next(net.parameters()).device,
-                                       excluded=excluded,
-                                       on_frames=frames("튜닝 검증", 35, 40))
+                data = _extract(fit_sessions, net, target, excluded=excluded,
+                                on_frames=frames("학습", 2, 40), **fit_options)
             except ValueError:
-                tuning_sessions, tuning_data = [], []
-    else:
-        data = _extract(fit_sessions, net, target, excluded=excluded,
-                        on_frames=frames("학습", 2, 40), **fit_options)
-        tuning_data = []
+                if previous is None:
+                    raise
+                fit_sessions, data = [], []
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
     initial = None
@@ -1222,22 +1979,34 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
         keys = sorted(set(keys).union(previous.keys))
         initial = _expand(previous.head, previous.keys, keys)
     emit(41, "피드백 확인")
+    fb_split_input = plan["accepted_fb_train_present"] + plan["pinned_fb_eval"] + active_fb
     fb_train_folders, fb_eval_folders, fb_eval_hashes, fb_split_ok = _split_feedback_batches(
-        feedback_folders, keys, prior, excluded | fit_hashes
+        fb_split_input, keys, prior, excluded | fit_hashes, require_fresh_train=not bool(data)
+    )
+    accepted_fb_train_cf = plan["accepted_fb_train_cf"]
+    accepted_fb_eval_cf = plan["accepted_fb_eval_cf"]
+    active_fb_train = [p for p in fb_train_folders if p.name.casefold() not in accepted_fb_train_cf]
+    prior_fb_train_present = [p for p in fb_train_folders if p.name.casefold() in accepted_fb_train_cf]
+    prior_fb_blocked = set()
+    for folder in prior_fb_train_present:
+        prior_fb_blocked.update(_feedback_all_digests(folder))
+    prior_fb_train_usable = any(
+        any(_feedback_batch_digests(f, set(keys), excluded))
+        for f in prior_fb_train_present
     )
     outcome_eval = None
     outcome_reliable = False
     eval_batches = []
     if fb_split_ok and fb_eval_folders:
         fb_train_hashes = set()
-        feedback = _extract(fb_train_folders, net,
+        feedback = _extract(active_fb_train, net,
                             next(net.parameters()).device, feedback=True,
                             excluded=excluded | fb_eval_hashes,
                             on_frames=frames("피드백", 42, 43),
-                            seen=fb_train_hashes)
+                            seen=fb_train_hashes) if (active_fb_train or previous is None) else []
         raw_outcome_eval = _extract(fb_eval_folders, net,
                                     next(net.parameters()).device, feedback=True,
-                                    excluded=excluded | fit_hashes | fb_train_hashes,
+                                    excluded=excluded | fit_hashes | prior_fb_blocked | fb_train_hashes,
                                     on_frames=frames("보상예측 검증 자료", 44, 45),
                                     deduplicate=True)
         auxiliary = _auxiliary(feedback, keys)
@@ -1247,19 +2016,21 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
                 and eval_pos >= _OUTCOME_MIN_POS
                 and eval_neg >= _OUTCOME_MIN_NEG
                 and eval_pos + eval_neg >= _OUTCOME_MIN_TOTAL
-                and train_fb_count > 0):
+                and (train_fb_count > 0 or (bool(data) and prior_fb_train_usable))):
             outcome_eval = filtered_eval
             outcome_reliable = True
         else:
             eval_batches = []
             fb_eval_folders = []
     else:
-        feedback = _extract(fb_train_folders, net,
+        feedback = _extract(active_fb_train, net,
                             next(net.parameters()).device, feedback=True, excluded=excluded,
-                            on_frames=frames("피드백", 42, 45))
+                            on_frames=frames("피드백", 42, 45)) if (active_fb_train or previous is None) else []
         auxiliary = _auxiliary(feedback, keys)
+    if previous is not None and not data and auxiliary is None:
+        return _write_skip_report(out, prior, plan, "no_usable_frames", emit)
     emit(46, "반복 학습 준비")
-    baseline = counts.most_common(1)[0][0] if counts else ()
+    baseline = counts.most_common(1)[0][0] if counts else tuple((prior or {}).get("baseline_keys") or ())
     selection = dict(
         best_epoch=20,
         best_epoch_score=None,
@@ -1343,13 +2114,36 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
             regressed=False,
         )
     feedback_count = int(auxiliary[2].ne(0).sum()) if auxiliary is not None else 0
+    new_fb_eval = (
+        [p for p in fb_eval_folders if p.name.casefold() not in accepted_fb_eval_cf]
+        if outcome_reliable else []
+    )
+    merged_train_sessions = _merge_session_history(
+        prior.get("train_sessions", []) if prior else [],
+        [p.name for p in active_human],
+    )
+    merged_val_sessions = _merge_session_history(
+        prior.get("validation_sessions", []) if prior else [],
+        [p.name for p in heldout],
+    )
+    merged_fb_train = _merge_session_history(
+        prior.get("feedback_train_sessions", []) if prior else [],
+        [p.name for p in active_fb_train],
+    )
+    merged_fb_eval = _merge_session_history(
+        prior.get("feedback_eval_sessions", []) if prior else [],
+        [p.name for p in new_fb_eval],
+    )
+    effective_mode = plan["mode"]
+    if effective_mode == "incremental" and not data and auxiliary is not None:
+        effective_mode = "feedback_only"
     metrics.update(resumed=previous is not None, regressed=False,
                    previous_accuracy=old["active_accuracy"] if old else None,
                    previous_active_accuracy=old["active_accuracy"] if old else None,
                    feedback_frames=feedback_count, feedback_count=feedback_count,
                    feedback_weight=selection.get("feedback_weight", 0.0),
-                   feedback_train_sessions=[p.name for p in fb_train_folders],
-                   feedback_eval_sessions=[p.name for p in fb_eval_folders] if outcome_reliable else [],
+                   feedback_train_sessions=merged_fb_train,
+                   feedback_eval_sessions=merged_fb_eval,
                    outcome_validation=outcome_validation,
                    validation_mode="reward_prediction" if outcome_reliable else "human_imitation")
     dodge_frames, dodge_events = _train_dodge_counts(data)
@@ -1358,22 +2152,29 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
                    encoder_device=str(next(net.parameters()).device),
                    train_frames=sum(len(x) for x, _, _ in data),
                    validation_frames=sum(len(x) for x, _, _ in validation),
-                   train_sessions=[p.name for p in training],
-                   validation_sessions=[p.name for p in heldout], baseline_keys=baseline,
+                   train_sessions=merged_train_sessions,
+                   validation_sessions=merged_val_sessions, baseline_keys=baseline,
                    best_epoch=selection["best_epoch"],
                    best_epoch_score=selection["best_epoch_score"],
                    last_epoch_score=selection["last_epoch_score"],
                    epoch_scores=selection["epoch_scores"],
                    tuning_sessions=[p.name for p in tuning_sessions],
                    tuning_frames=sum(len(x) for x, _, _ in tuning_data),
-                   tuning_fallback=selection["tuning_fallback"])
-    # Remember unavailable recordings too, in case they are restored later.
-    if prior:
-        for field in ("train_sessions", "validation_sessions",
-                      "feedback_train_sessions", "feedback_eval_sessions"):
-            if isinstance(prior.get(field), list):
-                present = {name.casefold() for name in metrics[field]}
-                metrics[field].extend(n for n in prior[field] if n.casefold() not in present)
+                   tuning_fallback=selection["tuning_fallback"],
+                   incremental=dict(
+                       mode=effective_mode,
+                       baseline_sha256=prior.get("sha256") if prior else None,
+                       retry_batch_id=plan["retry_batch_id"],
+                       fit_sessions=[p.name for p in fit_sessions],
+                       tuning_sessions=[p.name for p in tuning_sessions],
+                       attempt_sessions=[p.name for p in active_human],
+                       attempt_feedback_sessions=[p.name for p in active_fb],
+                       feedback_train_sessions=[p.name for p in active_fb_train],
+                       feedback_eval_sessions=[p.name for p in new_fb_eval],
+                       skipped_accepted_sessions=plan["skipped_accepted_human"],
+                       skipped_accepted_feedback_sessions=plan["skipped_accepted_fb"],
+                       quarantined_batches=len(plan["quarantined_batches"]),
+                   ))
     if prior and "exam" in prior:
         metrics["exam"] = prior["exam"]
     history = root / "vision_exam" / "results.jsonl"

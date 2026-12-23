@@ -35,8 +35,12 @@ def _scripts_ready():
     return script.is_file() and script.with_name("vision_bridge.py").is_file()
 
 
+_TRAIN_MODES = ("train", "train_teacher", "train_auto", "train_teacher_auto")
+_QUARANTINE_FILE = "vision_quarantine.json"
+
+
 def _limits(mode):
-    if mode not in ("train", "train_teacher"):
+    if mode not in _TRAIN_MODES:
         return {}, 0
     return dict(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                 NUMEXPR_NUM_THREADS="1"), 0x4000  # BELOW_NORMAL_PRIORITY_CLASS
@@ -129,7 +133,7 @@ def practice_ready(model_dir: Path) -> bool:
     return m is not None and m["promoted"] is False and not _qualified(m)
 
 
-def _train_policy(policy, root, stage, torch, progress=None, *, teacher=False):
+def _train_policy(policy, root, stage, torch, progress=None, *, teacher=False, manual=None):
     train = policy["train"]
     namespace = train.__globals__
     features = namespace["_features"]
@@ -141,12 +145,13 @@ def _train_policy(policy, root, stage, torch, progress=None, *, teacher=False):
         return torch.cat([features(net, frames[i:i+cap], device)
                           for i in range(0, len(frames), cap)])
 
-    # runpy returns a copy. Scope the adapter to this training invocation.
     namespace["_features"] = bounded
     try:
         options = {} if progress is None else dict(progress=progress)
         if teacher is True:
             options["teacher"] = True
+        if manual is not None:
+            options["manual"] = manual
         return train(root, stage, "cuda", **options)
     finally:
         namespace["_features"] = features
@@ -282,8 +287,9 @@ def _child_main():
     if _elevated() or not sys.flags.isolated:
         sys.exit(2)
     port, nonce, mode, script = sys.argv[1:]
-    teacher = mode == "train_teacher"
-    if teacher:
+    teacher = mode in ("train_teacher", "train_teacher_auto")
+    automatic = mode in ("train_auto", "train_teacher_auto")
+    if mode in _TRAIN_MODES:
         mode = "train"
     s = socket.create_connection(('127.0.0.1', int(port)), 5)
     s.sendall(bytes.fromhex(nonce))
@@ -330,10 +336,14 @@ def _child_main():
             phase = "train"
             def progress(percent, detail):
                 send(dict(progress=percent, detail=detail))
-            _train_policy(policy, Path.cwd() / 'training', stage, torch, progress, teacher=teacher)
+            _train_policy(policy, Path.cwd() / 'training', stage, torch, progress,
+                          teacher=teacher, manual=False if automatic else None)
             phase = "report"
             model, report = stage / target.name, stage / 'metrics.json'
             m = json.loads(report.read_text(encoding='utf8'))
+            if m.get('skipped') is True:
+                send(m)
+                sys.exit(0)
             if m.get('regressed') is True:
                 send(m)
                 sys.exit(0)
@@ -571,6 +581,181 @@ def _response(worker, timeout, status=None):
             last = percent
 
 
+def _unique_names(items):
+    seen, result = set(), []
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                result.append(name)
+    return result
+
+
+def _batch_id(sessions, feedback_sessions):
+    payload = json.dumps(
+        [sorted({n.casefold() for n in sessions}), sorted({n.casefold() for n in feedback_sessions})],
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf8")
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def _read_quarantine(folder: Path):
+    path = folder / _QUARANTINE_FILE
+    if not path.exists():
+        return dict(version=1, batches=[])
+    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Invalid quarantine store")
+    raw = json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("batches"), list):
+        raise ValueError("Invalid quarantine store")
+    batches = []
+    for entry in raw["batches"]:
+        if not isinstance(entry, dict):
+            continue
+        batch_id = entry.get("id")
+        if not isinstance(batch_id, str) or not batch_id.strip():
+            continue
+        sessions = _unique_names(entry.get("sessions", []))
+        feedback_sessions = _unique_names(entry.get("feedback_sessions", []))
+        if not sessions and not feedback_sessions:
+            continue
+        rejected = []
+        for sha in entry.get("rejected_baselines", []):
+            if isinstance(sha, str) and sha.strip() and sha not in rejected:
+                rejected.append(sha)
+        item = dict(
+            id=batch_id,
+            sessions=sessions,
+            feedback_sessions=feedback_sessions,
+            rejected_baselines=rejected,
+        )
+        if isinstance(entry.get("reason"), str):
+            item["reason"] = entry["reason"]
+        if type(entry.get("rejected_at")) in (int, float) and math.isfinite(entry["rejected_at"]):
+            item["rejected_at"] = entry["rejected_at"]
+        if type(entry.get("last_rejected_at")) in (int, float) and math.isfinite(entry["last_rejected_at"]):
+            item["last_rejected_at"] = entry["last_rejected_at"]
+        batches.append(item)
+    return dict(version=1, batches=batches)
+
+
+def _write_quarantine(folder: Path, state: dict):
+    folder.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=folder, delete=False, mode="w", encoding="utf8")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(state, stream, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(folder / _QUARANTINE_FILE)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _current_baseline_sha(folder: Path):
+    report = folder / "metrics.json"
+    if not report.is_file():
+        return None
+    try:
+        data = json.loads(report.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return None
+    sha = data.get("sha256") if isinstance(data, dict) else None
+    return sha if isinstance(sha, str) and sha.strip() else None
+
+
+def _record_rejection(folder: Path, report: dict, reason: str):
+    inc = report.get("incremental")
+    if not isinstance(inc, dict):
+        return
+    baseline_sha = inc.get("baseline_sha256")
+    if not isinstance(baseline_sha, str) or not baseline_sha.strip():
+        return
+    current_sha = _current_baseline_sha(folder)
+    if current_sha is not None and current_sha != baseline_sha:
+        return
+    sessions = _unique_names(inc.get("attempt_sessions", []))
+    feedback_sessions = _unique_names(inc.get("attempt_feedback_sessions", []))
+    if not sessions and not feedback_sessions:
+        return
+    state = _read_quarantine(folder)
+    batches = state["batches"]
+    now = time()
+    retry_id = inc.get("retry_batch_id") if inc.get("mode") == "deferred_retry" else None
+    target = None
+    if isinstance(retry_id, str) and retry_id.strip():
+        for entry in batches:
+            if entry["id"] == retry_id:
+                target = entry
+                break
+    bid = _batch_id(sessions, feedback_sessions)
+    if target is None:
+        for entry in batches:
+            if entry["id"] == bid:
+                target = entry
+                break
+    if target is not None:
+        if baseline_sha not in target["rejected_baselines"]:
+            target["rejected_baselines"].append(baseline_sha)
+        target["reason"] = reason
+        target["last_rejected_at"] = now
+    else:
+        batches.append(dict(
+            id=bid,
+            sessions=sessions,
+            feedback_sessions=feedback_sessions,
+            rejected_baselines=[baseline_sha],
+            reason=reason,
+            rejected_at=now,
+        ))
+    _write_quarantine(folder, state)
+
+
+def _prune_quarantine_after_publish(folder: Path, report: dict):
+    path = folder / _QUARANTINE_FILE
+    if not path.exists():
+        return
+    state = _read_quarantine(folder)
+    accepted_human = {n.casefold() for n in _unique_names(report.get("train_sessions", []))}
+    accepted_fb = {
+        n.casefold() for n in (
+            _unique_names(report.get("feedback_train_sessions", []))
+            + _unique_names(report.get("feedback_eval_sessions", []))
+        )
+    }
+    inc = report.get("incremental") if isinstance(report.get("incremental"), dict) else {}
+    retry_id = inc.get("retry_batch_id") if inc.get("mode") == "deferred_retry" else None
+    updated = []
+    changed = False
+    for entry in state["batches"]:
+        if retry_id and entry["id"] == retry_id:
+            changed = True
+            continue
+        rem_sessions = [n for n in entry["sessions"] if n.casefold() not in accepted_human]
+        rem_fb = [n for n in entry["feedback_sessions"] if n.casefold() not in accepted_fb]
+        if len(rem_sessions) != len(entry["sessions"]) or len(rem_fb) != len(entry["feedback_sessions"]):
+            changed = True
+        if not rem_sessions and not rem_fb:
+            changed = True
+            continue
+        if len(rem_sessions) != len(entry["sessions"]) or len(rem_fb) != len(entry["feedback_sessions"]):
+            updated.append(dict(
+                entry,
+                id=_batch_id(rem_sessions, rem_fb),
+                sessions=rem_sessions,
+                feedback_sessions=rem_fb,
+            ))
+        else:
+            updated.append(entry)
+    if changed:
+        _write_quarantine(folder, dict(version=1, batches=updated))
+
+
 def _save_latest(root, report, teacher):
     def numbers(source, fields):
         return {key: source[key] for key in fields
@@ -586,6 +771,13 @@ def _save_latest(root, report, teacher):
         if type(events.get("insufficient")) is bool:
             selected["insufficient"] = events["insufficient"]
         summary["dodge_events"] = selected
+    if report.get("skipped") is True:
+        summary["skipped"] = True
+        if isinstance(report.get("skip_reason"), str):
+            summary["skip_reason"] = report["skip_reason"]
+    inc = report.get("incremental")
+    if isinstance(inc, dict) and isinstance(inc.get("mode"), str):
+        summary["incremental_mode"] = inc["mode"]
     summary.update(timestamp=time(), teacher=teacher, regressed=report.get("regressed") is True)
     root.mkdir(exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf8")
@@ -627,11 +819,21 @@ def _wait_publish(worker, cancel, publish_event, interval, on_wait=None):
             break
 
 
+def _skip_message(reason):
+    messages = {
+        "deferred_auto_skipped": "새 학습 자료가 없어 보류 자료를 자동 재시도하지 않고 기존 모델을 유지했습니다.",
+        "deferred_already_retried": "새 학습 자료가 없고 보류 자료는 현재 기준 모델에서 이미 재평가해 기존 모델을 유지했습니다.",
+        "no_usable_frames": "학습 가능한 새 프레임이 없어 기존 모델을 유지했습니다.",
+    }
+    return messages.get(reason, "새 학습 자료가 없어 기존 모델을 유지했습니다.")
+
+
 def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], None],
                  *, teacher: bool = False,
                  publish_event: threading.Event | None = None,
                  on_publish_wait: Callable[[], None] | None = None,
-                 keepalive_interval: float = 5.0) -> str:
+                 keepalive_interval: float = 5.0,
+                 manual: bool | None = None) -> str:
     if cancel.is_set():
         return "화면 학습 중지"
     if root != _base() / "training":
@@ -660,14 +862,22 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         folder = root.parent / "vision-policy"
         baseline_pair = _pair_state(folder) if publish_event is not None else None
         status("학습 진행 0% 학습 준비")
-        worker = _Worker("train_teacher" if teacher else "train", cancel)
+        auto_mode = (manual is False) or (manual is None and publish_event is not None)
+        worker_mode = (
+            ("train_teacher_auto" if teacher else "train_auto")
+            if auto_mode else ("train_teacher" if teacher else "train")
+        )
+        worker = _Worker(worker_mode, cancel)
         stage = "receive"
         report = _response(worker, 6 * 3600, status)
         if cancel.is_set():
             raise InterruptedError()
         stage = "report"
+        if report.get("skipped") is True:
+            return finish(_skip_message(report.get("skip_reason")), "새 자료 없음")
         status("학습 진행 99% 모델 채택 검토")
         if report.get("regressed") is True:
+            _record_rejection(folder, report, "regressed")
             return finish("검증 성능 하락으로 기존 모델과 지표를 유지했습니다.", "기존 모델 유지")
         if type(report["promoted"]) is not bool:
             raise ValueError()
@@ -675,6 +885,7 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         if report["promoted"] and not passed:
             raise ValueError()
         if not passed and model_ready(folder):
+            _record_rejection(folder, report, "unqualified")
             return finish("검증 기준 미달로 기존 합격 모델을 유지했습니다.", "기존 모델 유지")
         if cancel.is_set():
             raise InterruptedError()
@@ -691,6 +902,7 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         worker.send(b"C")
         if _response(worker, 15) is not True or _digest(folder / "candidate.pt") != report["sha256"]:
             raise ValueError()
+        _prune_quarantine_after_publish(folder, report)
         if passed and model_ready(folder):
             return finish("화면 학습 완료 · 별도 세션 검증 통과", "모델 채택 완료")
         return finish("화면 학습 완료 · 검증 기준 미달로 미리보기만 가능합니다.", "미리보기 저장 완료")

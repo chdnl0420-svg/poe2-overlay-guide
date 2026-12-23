@@ -15,10 +15,120 @@ from .vision_exam import _child
 
 
 _ACTION = re.compile(r"move_(up|down|left|right)|mouse_(left|right|middle|x1|x2)|dodge|skill_[0-9]{1,2}")
+_QUARANTINE_FILE = "vision_quarantine.json"
 
 
 class _Stopped(Exception):
     pass
+
+
+def _unique_names(items):
+    seen, result = set(), []
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                result.append(name)
+    return result
+
+
+def _feedback_folders(root):
+    base = _child(root, "vision_feedback")
+    if not base.exists():
+        return []
+    ordered = []
+    for folder in base.iterdir():
+        if not folder.name.startswith("api_"):
+            continue
+        manifest = folder / "manifest.jsonl"
+        if (manifest.is_file() and manifest.resolve() == manifest
+                and manifest.stat().st_nlink == 1):
+            ordered.append((manifest.stat().st_mtime_ns, folder))
+    return [p for _, p in sorted(ordered)]
+
+
+def _load_quarantine(root):
+    path = _child(_child(root.parent, "vision-policy"), _QUARANTINE_FILE)
+    if not path.exists():
+        return []
+    if not path.is_file():
+        raise ValueError("Invalid quarantine store")
+    raw = json.loads(path.read_bytes())
+    if not isinstance(raw, dict) or not isinstance(raw.get("batches"), list):
+        raise ValueError("Invalid quarantine store")
+    batches = []
+    for entry in raw["batches"]:
+        if not isinstance(entry, dict):
+            continue
+        batch_id = entry.get("id")
+        if not isinstance(batch_id, str) or not batch_id.strip():
+            continue
+        sessions = _unique_names(entry.get("sessions", []))
+        feedback_sessions = _unique_names(entry.get("feedback_sessions", []))
+        if not sessions and not feedback_sessions:
+            continue
+        rejected_raw = entry.get("rejected_baselines", [])
+        if not isinstance(rejected_raw, list):
+            raise ValueError("Invalid quarantine store")
+        rejected = [
+            b for b in rejected_raw
+            if isinstance(b, str) and b.strip()
+        ]
+        batches.append(dict(
+            id=batch_id,
+            sessions=sessions,
+            feedback_sessions=feedback_sessions,
+            rejected_baselines=rejected,
+        ))
+    return batches
+
+
+def _plan_active_human(root, training, heldout, prior):
+    if prior is None:
+        return list(training)
+    accepted_human_cf = {n.casefold() for n in _unique_names(prior.get("train_sessions", []))}
+    accepted_human_cf.update(n.casefold() for n in _unique_names(prior.get("tuning_sessions", [])))
+    accepted_fb_cf = {n.casefold() for n in _unique_names(prior.get("feedback_train_sessions", []))}
+    accepted_fb_cf.update(n.casefold() for n in _unique_names(prior.get("feedback_eval_sessions", [])))
+    heldout_cf = {p.name.casefold() for p in heldout} | {
+        n.casefold() for n in _unique_names(prior.get("validation_sessions", []))
+    }
+    quarantined = _load_quarantine(root)
+    quarantined_human_cf = {n.casefold() for b in quarantined for n in b["sessions"]}
+    quarantined_fb_cf = {n.casefold() for b in quarantined for n in b["feedback_sessions"]}
+    fresh_human = [
+        p for p in training
+        if p.name.casefold() not in accepted_human_cf
+        and p.name.casefold() not in heldout_cf
+        and p.name.casefold() not in quarantined_human_cf
+    ]
+    feedback_folders = _feedback_folders(root)
+    fresh_fb = [
+        p for p in feedback_folders
+        if p.name.casefold() not in accepted_fb_cf
+        and p.name.casefold() not in quarantined_fb_cf
+    ]
+    if fresh_human or fresh_fb:
+        return fresh_human
+    human_by_cf = {
+        p.name.casefold(): p for p in training
+        if p.name.casefold() not in accepted_human_cf and p.name.casefold() not in heldout_cf
+    }
+    fb_by_cf = {
+        p.name.casefold(): p for p in feedback_folders
+        if p.name.casefold() not in accepted_fb_cf
+    }
+    baseline_sha = prior.get("sha256")
+    if isinstance(baseline_sha, str) and baseline_sha:
+        for batch in quarantined:
+            b_human = [human_by_cf[n.casefold()] for n in batch["sessions"] if n.casefold() in human_by_cf]
+            b_fb = [fb_by_cf[n.casefold()] for n in batch["feedback_sessions"] if n.casefold() in fb_by_cf]
+            if (b_human or b_fb) and baseline_sha not in batch["rejected_baselines"]:
+                return b_human
+    return []
 
 
 def _split(root):
@@ -33,6 +143,8 @@ def _split(root):
     folders = [p for _, p in sorted(ordered)]
     metrics = _child(_child(root.parent, "vision-policy"), "metrics.json")
     prior = json.loads(metrics.read_bytes()) if metrics.exists() else None
+    if prior is not None and not isinstance(prior, dict):
+        raise ValueError
     exam = _child(root, "vision_exam")
     excluded = set()
     if exam.exists():
@@ -59,9 +171,10 @@ def _split(root):
         if not train or not val or len(known) != len(train + val) or pinned.intersection(train):
             raise ValueError
         fresh = [p for p in available if p.name.casefold() not in known]
-        # _exam_split always has a frozen fallback at this point.
         training = [p for p in available if p.name.casefold() in train] + fresh
-    return reversed(training), set(folders).difference(training), excluded
+    heldout = set(folders).difference(training)
+    active = _plan_active_human(root, training, heldout, prior)
+    return reversed(active), heldout, excluded
 
 
 def _rows(folder, check, heldout=False):

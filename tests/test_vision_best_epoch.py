@@ -396,10 +396,17 @@ def test_train_best_epoch_heldout_exam_separation_and_diagnosis(tmp_path, monkey
     assert metrics["prior_baseline"]["exam_v2_score"] == pytest.approx(80.0)
 
     extract_order = [item for item in timeline if item[0] == "extract"]
-    assert extract_order[0] == ("extract", ("s_seen", "s_unseen_fit"), False)
+    assert len(extract_order) == 4
+    assert extract_order[0] == ("extract", ("s_unseen_fit",), False)
     assert extract_order[1] == ("extract", ("s_unseen_tune",), False)
     assert extract_order[2] == ("extract", ("api_fb",), True)
     assert extract_order[3] == ("extract", ("s_held",), False)
+    assert all("s_seen" not in names for _, names, _ in extract_order)
+    assert metrics["train_frames"] == 6
+    assert metrics["train_sessions"] == ["s_seen", "s_unseen_fit", "s_unseen_tune"]
+    assert metrics["incremental"]["mode"] == "incremental"
+    assert metrics["incremental"]["fit_sessions"] == ["s_unseen_fit"]
+    assert metrics["incremental"]["skipped_accepted_sessions"] == 1
 
     held_idx = timeline.index(("extract", ("s_held",), False))
     evals_before_held = [item for item in timeline[:held_idx] if item[0] == "evaluate"]

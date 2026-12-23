@@ -137,7 +137,7 @@ class SingleAiTests(unittest.TestCase):
         self.finish()
         self.assertEqual(self.api.teacher.grade.call_count, 2)
         self.api.judge.judge_pending.assert_not_called()
-        self.assertFalse(self.api.bridge.train_vision.call_args.kwargs)
+        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {"manual": False})
 
     def test_manual_grade_api_errors_and_missing_key_fallback_to_local(self):
         p = self.page
@@ -196,7 +196,7 @@ class SingleAiTests(unittest.TestCase):
         self.finish()
         self.api.judge.judge_pending.assert_called_once()
         self.api.bridge.train_vision.assert_called_once()
-        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {})
+        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {"manual": False})
 
         session.write_text("{}\n{}\n")
         self.api.bridge.train_vision.reset_mock()
@@ -206,7 +206,7 @@ class SingleAiTests(unittest.TestCase):
         p._auto_tick()
         self.finish()
         self.api.bridge.train_vision.assert_called_once()
-        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {})
+        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {"manual": False})
         self.assertIn("API 판정", (self.root / "vision_auto.log").read_text(encoding="utf8"))
 
         session.write_text("{}\n{}\n{}\n")
@@ -246,3 +246,109 @@ class SingleAiTests(unittest.TestCase):
         p._refresh_exam()
         self.assertEqual(p._exam_score_value.text(), "83.50")
         self.assertEqual(p._exam_bars["dodge"][1].text(), "65.00")
+
+    def test_idle_auto_skip_settles_without_retry_loop_and_manual_still_runs(self):
+        p = self.page
+        skip_messages = [
+            "새 학습 자료가 없어 보류 자료를 자동 재시도하지 않고 기존 모델을 유지했습니다.",
+            "새 학습 자료가 없고 보류 자료는 현재 기준 모델에서 이미 재평가해 기존 모델을 유지했습니다.",
+            "학습 가능한 새 프레임이 없어 기존 모델을 유지했습니다.",
+            "새 학습 자료가 없어 기존 모델을 유지했습니다.",
+            "새 자료 없음",
+        ]
+        for idx, message in enumerate(skip_messages):
+            self.api.bridge.train_vision.reset_mock()
+            self.api.teacher.grade.reset_mock()
+            self.api.bridge.train_vision.return_value = message
+            session = self.root / f"sessions/s_{idx}/manifest.jsonl"
+            session.parent.mkdir(parents=True, exist_ok=True)
+            session.write_text("{}\n", encoding="utf8")
+            with self.subTest(message=message):
+                with patch("play_runtime.learning_page.time.monotonic", return_value=100 + idx * 10):
+                    p._auto_tick()
+                    self.finish()
+                self.api.bridge.train_vision.assert_called_once()
+                self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {"manual": False})
+                self.assertEqual(p._retry_at, 0)
+                self.assertEqual(p._tries, 0)
+                self.assertTrue(p._attempt.is_file())
+                with patch("play_runtime.learning_page.time.monotonic", return_value=100 + idx * 10 + 1):
+                    p._auto_tick()
+                self.assertIsNone(p._job)
+                with patch("play_runtime.learning_page.time.monotonic", return_value=100 + idx * 10 + 600):
+                    p._auto_tick()
+                self.assertIsNone(p._job)
+                self.api.bridge.train_vision.assert_called_once()
+
+        self.api.bridge.train_vision.reset_mock()
+        self.api.teacher.grade.reset_mock()
+        self.api.bridge.train_vision.return_value = "학습 완료"
+        p.vision_train.click()
+        self.finish()
+        self.api.teacher.grade.assert_called_once()
+        self.api.bridge.train_vision.assert_called_once()
+        self.assertEqual(self.api.bridge.train_vision.call_args.kwargs, {"teacher": True})
+
+    def test_real_bridge_worker_mode_distinguishes_idle_auto_and_manual(self):
+        from play_runtime import vision_bridge as real_bridge
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        training = base / "training"
+        model_dir = base / "vision-policy"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "candidate.pt").touch()
+        session = training / "sessions/b1/manifest.jsonl"
+        session.parent.mkdir(parents=True, exist_ok=True)
+        session.write_text("{}\n", encoding="utf8")
+
+        modes = []
+
+        class FakeWorker:
+            def __init__(self, mode, cancel=None):
+                modes.append(mode)
+
+            def receive(self, timeout):
+                return {
+                    "skipped": True,
+                    "skip_reason": "deferred_auto_skipped" if modes[-1].endswith("_auto") else "deferred_already_retried",
+                    "regressed": False,
+                }
+
+            def close(self):
+                pass
+
+        with patch.dict(sys.modules, {"play_runtime.vision_bridge": real_bridge}), \
+                patch.object(real_bridge, "_base", return_value=base), \
+                patch.object(real_bridge, "available", return_value=True), \
+                patch.object(real_bridge, "_Worker", FakeWorker):
+            page = LearningPage(lambda: False, training)
+            self.addCleanup(page.deleteLater)
+            self.addCleanup(page.shutdown)
+
+            page._auto_tick()
+            if page._worker:
+                page._worker.join(2)
+            self.app.processEvents()
+            self.assertEqual(modes, ["train_auto"])
+            self.assertEqual(page._tries, 0)
+            self.assertEqual(page._retry_at, 0)
+
+            page._auto_tick()
+            self.assertIsNone(page._job)
+            self.assertEqual(modes, ["train_auto"])
+
+            self.api.teacher.grade.return_value = {"graded": 0, "attempts": 0}
+            page.vision_train.click()
+            if page._worker:
+                page._worker.join(2)
+            self.app.processEvents()
+            self.assertEqual(modes, ["train_auto", "train_teacher"])
+
+            self.api.teacher.grade.return_value = {"failed": True, "attempts": 0}
+            page.vision_train.click()
+            if page._worker:
+                page._worker.join(2)
+            self.app.processEvents()
+            self.assertEqual(modes, ["train_auto", "train_teacher", "train"])
