@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import time
+from time import monotonic as report_clock
 
 from .vision_feedback import Feedback
 
@@ -39,6 +40,18 @@ class Legacy(Feedback):
     scope = receipt = held = None
     complete = armed = False
     waiting = previous = None
+    report_at = 0
+
+    def report(self):
+        try:
+            self.bot.log_event("agent", "legacy_feedback", enabled=self.enabled,
+                               counters=dict(self.stats))
+        except Exception:
+            pass
+
+    def close(self):
+        super().close()
+        self.report()
 
     def prepare(self, payload, actions, cursor):
         from . import demo_recording as demo
@@ -54,7 +67,7 @@ class Legacy(Feedback):
             actions = acknowledged(event, params, reply,
                                    demo._load_bindings() if event in ("walk_pulse", "press_key") else {})
             if not actions:
-                raise ValueError
+                raise ValueError("unverified")
             if actions == ["mouse_right"]:
                 x, y, w, h = rect
                 cursor = [(params["x"]-x)/w, (params["y"]-y)/h]
@@ -63,7 +76,12 @@ class Legacy(Feedback):
         return frame, actions, cursor
 
     def tick(self):
-        if not self.complete:
+        self.stats["ticks"] += 1
+        if report_clock() >= self.report_at:
+            self.report_at = report_clock() + 60
+            self.report()
+        if not self.complete and self.scope is not None:
+            self.stats["missed_observation"] += 1
             self.reset()
         self.complete = self.armed = False
         self.receipt = None
@@ -71,19 +89,43 @@ class Legacy(Feedback):
     def reset(self):
         self.scope = self.held = None
         self.waiting = self.previous = None
-        self.epoch += 1
+        # Break pairing in FIFO order. Already completed observations may
+        # still be encoding. Consent and queue loss invalidate the whole epoch.
+        self.continuity += 1
+
+    def before_dispatch(self, shot, image, zone, instance, status, stream):
+        if self.waiting is not None:
+            self.observe(shot, image, zone, instance, status, stream, boundary=True)
+            if self.waiting is not None:
+                self.stats["interrupted"] += 1
+                self.reset()
+            # This same capture can start the next independent pair.
+            self.previous = None
+        self.sent = time.time()
+        self.dispatched = time.monotonic()
+        self.armed = True
 
     def received(self, event, params, reply):
-        if self.armed and event not in ("mouse_curve", "mouse_move", "status", "screenshot"):
+        if event in ("status", "screenshot", "capture_secondary"):
+            return
+        if self.armed and event not in ("mouse_curve", "mouse_move"):
+            self.ack_at = time.monotonic()
             self.receipt = (event, params, reply) if self.receipt is None else False
+        elif not self.armed and self.waiting is not None:
+            if event == "ice_keep" and self.held is not None and valid(reply) and (
+                    reply.get("iceEpoch") == self.held and params and not params.get("x") and not params.get("y")):
+                return
+            self.stats["other_input"] += 1
+            self.reset()
 
-    def observe(self, shot, image, zone, instance, status, stream, reply=None):
+    def observe(self, shot, image, zone, instance, status, stream, reply=None, *, boundary=False):
         self.complete = True
         self.armed = False
         if not self.enabled or self.done.is_set():
             self.reset()
             return
         try:
+            reason = "guard"
             now = time.monotonic()
             t = shot["captureStart"]
             if (not zone or not instance or self.bot._is_town_or_camp_zone(zone)
@@ -91,17 +133,26 @@ class Legacy(Feedback):
                     or self.bot.is_town_or_ui_safe_pause(stream)
                     or not valid(status) or not valid(shot) or status["channelHeld"]
                     or status["moveHeld"] or not self.bot.game_window_matches(shot)
-                    or not t <= shot["scanTime"] <= now or not 0 <= now-t <= .45):
+                    or self.bot.PAUSE_FLAG.exists() or self.bot.STOP_FLAG.exists()):
                 raise ValueError
-            scope = (zone, instance, shot["gameHwnd"], shot["cropX"], shot["cropY"],
+            reason = "timing"
+            if not t <= shot["scanTime"] <= now or not 0 <= now-t <= .45:
+                raise ValueError
+            scope = (zone, instance, status.get("pid"), shot["gameHwnd"], shot["cropX"], shot["cropY"],
                      shot["cropWidth"], shot["cropHeight"], status["userInputSeq"],
                      status["userMouseTouchSeq"])
             if scope != self.scope:
+                if self.scope is not None:
+                    self.stats["identity_changed"] += 1
                 self.reset()
                 self.scope = scope
-            if self.previous is not None and not 0 < t - self.previous <= .6:
+            if self.previous is not None and t <= self.previous:
+                if t == self.previous and reply is None and self.receipt is None:
+                    self.stats["duplicate"] += 1
+                    return
                 raise ValueError
             self.previous = t
+            reason = "hold"
             end = None
             if status["iceHeld"]:
                 if self.held != status["iceEpoch"] or reply is not None:
@@ -109,6 +160,7 @@ class Legacy(Feedback):
             elif self.held is not None:
                 raise ValueError
             if reply is not None:
+                reason = "receipt"
                 if not t <= shot["scanTime"] <= self.dispatched <= now:
                     raise ValueError
                 event, params, ack = self.receipt
@@ -120,21 +172,29 @@ class Legacy(Feedback):
                         raise ValueError
                     if event == "ice_start":
                         self.held = ack["iceEpoch"]
-                end = now
+                end = self.ack_at
+                if not self.dispatched <= end <= now:
+                    raise ValueError
+                self.stats["ack"] += 1
             elif self.receipt is not None:
                 raise ValueError
-            # The collector replaces the pending action on each receipt.
-            # Keep checking guards every tick without queuing 60 images/s.
-            elif self.waiting is None or t - self.waiting < .25:
+            # Prefer 250 ms on idle ticks. At the last clean frame before
+            # another command, require at least 80 ms after worker return.
+            elif self.waiting is None or t - self.waiting < (.08 if boundary else .25):
                 return
+            elif t - self.waiting > 1:
+                reason = "expired"
+                raise ValueError
             self.waiting = end
-            self.offer((dict(shot), image), t, end, self.receipt)
-        except Exception:
+            self.offer((dict(shot), image), t, end, self.receipt, boundary=boundary)
+        except Exception as exc:
+            self.stats["missing_" + str(exc.args[0]) if isinstance(exc, KeyError) else reason] += 1
             self.reset()
 
 
 def start(bot):
     try:
         return Legacy(Path(os.environ["LOCALAPPDATA"]) / "Poe2Guide/training", bot)
-    except Exception:
+    except Exception as exc:
+        bot.log_event("agent", "legacy_feedback_init_failed", reason=type(exc).__name__)
         return None

@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 
 from .inventory import _has_dark_label_band
+from .legacy_feedback import start as start_legacy_feedback
 from .poe2_boss_patterns import AttackPattern, charge_cues, detect_attack_cues, predict_attacks
 from .poe2_boss_patterns import roll_axis
 from .attack_orbit import AttackOrbit, preview_only, timed_danger
@@ -37,6 +38,7 @@ from .poe2_monster_detector import (
 )
 from .poe2_quest_goal_matcher import normalize_ko_text, same_exit, QuestGoalTracker, build_goal_profile, classify_label_target, extract_dark_label_boxes_bgr, is_interaction_label, match_portal_label
 from .poe2_quest_goal_matcher import _label_features, stash_pair, field_interaction_target
+from .poe2_quest_goal_matcher import _destination, _hop, _place
 
 from .state import ROOT as BASE_DIR, log_event
 from .tab_atlas import TabAtlas, instance_key, blocked_run
@@ -5356,15 +5358,31 @@ class InteractionAttempts:
                   scope=self.key, reason=reply.get("error") or reply.get("pause"))
 
 
-def town_destination(goal):
+def _verified_exit_name(goal):
     profile = goal.get("goalProfile") or {}
     name = normalize_ko_text(profile.get("goalSummary"))
-    if (name and _is_town_or_camp_zone(goal.get("currentZone"))
-            and name == normalize_ko_text(goal.get("goalText", name))
-            and not profile.get("questInteraction") and not profile.get("fieldTalk")
-            and allowed_exit(name, goal)):
+    if (not name or profile.get("questInteraction") or profile.get("fieldTalk")
+            or not allowed_exit(name, goal)):
+        return ""
+    hop = profile.get("routeHop")
+    target = normalize_ko_text(goal.get("goalText", name))
+    if not hop:
+        return name if target == name else ""
+    objective = goal.get("questObjective", profile.get("questObjective", ""))
+    if (normalize_ko_text(hop) != name
+            or normalize_ko_text(profile.get("questObjective", objective)) != normalize_ko_text(objective)):
+        return ""
+    destination = _destination(objective)
+    if not destination:
+        return name if target == name else ""
+    if (target == normalize_ko_text(destination)
+            and _hop(_place(goal["currentZone"]), destination) == hop):
         return name
     return ""
+
+
+def town_destination(goal):
+    return _verified_exit_name(goal) if _is_town_or_camp_zone(goal.get("currentZone")) else ""
 
 
 class TownGate:
@@ -5409,6 +5427,14 @@ class TownGate:
         self.until = now + (5 if accepted else 1)
 
 
+def _field_sign_still_safe(frame, hsv, zones, goal, latest):
+    return (bool(latest.get("worldSigns"))
+            and interaction_scope(latest) == interaction_scope(goal)
+            and (latest.get("goalProfile") or {}).get("routeHop") == goal["goalProfile"]["routeHop"]
+            and not detect_monsters_with_boxes_bgr(frame, zones.waypoint_mask, hsv=hsv)[1]
+            and not detect_danger_hazards_bgr(frame, ignore_mask=zones.waypoint_mask, hsv=hsv))
+
+
 def quest_exit(frame,hsv,goal):
     if frame is None or frame.ndim!=3:
         return None
@@ -5416,14 +5442,18 @@ def quest_exit(frame,hsv,goal):
     profile=goal.get("goalProfile") or {}
     if not goal.get("currentZone") or profile.get("currentZone")!=goal["currentZone"]:
         return None
-    if _is_town_or_camp_zone(goal["currentZone"]):
-        name = town_destination(goal)
+    town = _is_town_or_camp_zone(goal["currentZone"])
+    # Tracker.step already rechecks the OCR glyph patch on this frame.
+    # A failed recheck must not fall through to a cached goal point.
+    if town or (profile.get("routeHop") and (goal.get("worldSigns") or goal.get("worldSignObserved"))):
+        name = _verified_exit_name(goal)
         signs = goal.get("worldSigns") or []
         if (not name or len(signs) != 1 or goal.get("zoneChanged") or goal.get("instanceChanged")
                 or goal.get("navigationPaused")):
             return None
         x, y, text = signs[0]
-        if (normalize_ko_text(text) != name or _is_quest_exit_hud_blocked(x/w, y/h)
+        if (not (0 <= x < w and 0 <= y < h)
+                or normalize_ko_text(text) != name or _is_quest_exit_hud_blocked(x/w, y/h)
                 or _is_in_hud_mask(x/w, y/h) or waypoint_destination(frame, (x, y))):
             return None
         # A Tab caption sits immediately above its icon. A steering pin above
@@ -6176,7 +6206,11 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return {"ok": False, "error": "INTERACTION_CHANGED"}
         elif exit_target:
             fresh_exit=quest_exit(frame,hsv,latest)
-            if _is_town_or_camp_zone(goal.get("currentZone")) and (
+            field_sign = (not _is_town_or_camp_zone(goal.get("currentZone"))
+                          and bool((goal.get("goalProfile") or {}).get("routeHop") and goal.get("worldSigns")))
+            if field_sign and not _field_sign_still_safe(frame, hsv, zones, goal, latest):
+                return {"ok": False, "error": "EXIT_CHANGED"}
+            if (field_sign or _is_town_or_camp_zone(goal.get("currentZone"))) and (
                     fresh_exit != exit_target or latest.get("instanceKey") != goal.get("instanceKey")
                     or latest.get("stageId") != goal.get("stageId")
                     or img_to_screen_xy(*aim, check) != (sx, sy)
@@ -8873,9 +8907,8 @@ def main(*, manual_navigation=False) -> None:
     hybrid = HybridDetector()
     next_ai_probe = 0.
     stats.update(aiHoverAccepted=0, aiHoverRejected=0, aiProbes=0)
-    if not manual_navigation and __package__:
-        from .legacy_feedback import start
-        _legacy_feedback = start(sys.modules[__name__])
+    if not manual_navigation:
+        _legacy_feedback = start_legacy_feedback(sys.modules[__name__])
     feedback = _legacy_feedback
     try:
         while not STOP_FLAG.exists():
@@ -10239,9 +10272,7 @@ def main(*, manual_navigation=False) -> None:
                 next_ai_probe = time.monotonic() + 1.
                 stats["aiProbes"] += 1
             if feedback and feedback.enabled and not move_held and not volley.active:
-                feedback.sent = time.time()
-                feedback.dispatched = time.monotonic()
-                feedback.armed = True
+                feedback.before_dispatch(shot, img, zone, instance, status, stream)
             reply = send_frame_input(
                 shot, img, point, action, box, publish_ts, goal, quest, perception, skills, skill_key, volley,
                 fast_verified_move=use_fast_move_hold,

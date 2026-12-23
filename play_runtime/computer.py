@@ -380,7 +380,8 @@ class GameComputer:
         self.image = None
 
     def busy(self):
-        deadline = max(self.until,self.review_until,getattr(self,"checkpoint_until",0))
+        deadline = max(self.until,self.review_until,getattr(self,"checkpoint_until",0),
+                       getattr(self,"story_until",0))
         return self.manual or self.inventory_opened or bool(self.storage) or (deadline>0 and time.monotonic()<deadline)
 
     def reset(self):
@@ -2533,8 +2534,47 @@ class GameComputer:
             log_event("session","camp_ui_exit",panel="passive" if point==(612,32) and detect_ui_headers(frame).visible_panels=={"passive"} else "refund" if point==(612,32) else "vendor" if point in ((327,51),(475,120)) else "npc_dialog")
         return bool(ok)
 
-    def close_accidental_waypoint(self,shot,frame,eligible,consume=None):
+    def story_pointer(self, shot, point, eligible, verify=None, *, close=False):
+        from .story_travel import same_view, story_frame
+        if not shot or shot.get("storyHeight") not in (520,576):
+            return False
+        def marker_ok(view):
+            return not close or view["storyHeight"] == 576 or view.get("storyClose") == (point[0],)
+        if not marker_ok(shot):
+            return False
+        dest = bot.img_to_screen_xy(*point, shot)
+        def safe():
+            return eligible() and self.ready() and bot.game_window_matches(shot)
+        def guarded(name, args):
+            if not safe():
+                return {"ok":False}
+            if name == "click":
+                fresh, frame = story_frame(*self.capture())
+                if (not verify or not fresh or frame is None or args.get("button") != "left"
+                        or (args.get("x"),args.get("y")) != dest
+                        or not same_view(shot,fresh) or not marker_ok(fresh) or not bot.game_window_matches(fresh)
+                        or bot.img_to_screen_xy(*point,fresh) != dest
+                        or not verify(frame) or not safe()):
+                    return {"ok":False}
+            return bot.call_worker(name,args)
+        if verify is None:
+            return bot.smooth_move_cursor(guarded,*dest,native=True) == dest
+        return bool(bot.smooth_click(guarded,*dest,native=True).get("ok"))
+
+    def close_accidental_waypoint(self,shot,frame,eligible,consume=None,*,world=False,story_match=None):
         from .panels import waypoint_layout, waypoint_map
+        if world:
+            from .story_travel import map_header, world_map
+            point = map_header(frame)[1]
+            if point != (612,32) and shot.get("storyHeight") != 520:
+                return False
+            def verified(image):
+                return (map_header(image)[1] == point and world_map(image)
+                        and (story_match is None or story_match is world_map or story_match(image)))
+            def active():
+                return not self.stop.is_set() and not self.manual and eligible()
+            return bool(point and active() and verified(frame)
+                        and self.story_pointer(shot,point,active,verified,close=True))
         def matches(image):
             return (consume is None or waypoint_layout(image)) and waypoint_map(image)
         def safe():
@@ -3162,16 +3202,21 @@ class GameComputer:
             self.farm_hover=None
         return {"ok":True}
 
-    def _next_portal_approach_point(self, frame, zone):
+    def _next_portal_approach_point(self, frame, zone, *, start=None, story=False):
         if frame is None or frame.shape[:2]!=(576,960) or not self.safe_field(frame):
             return None
         if not (town(zone) or self.in_camp or camp_safe(frame,zone)):
             return None
         candidates=((340,268),(620,268),(480,350),(480,195),(370,340),(590,220))
-        start=self.portal_approach_attempts%len(candidates)
+        if start is None:
+            start=self.portal_approach_attempts%len(candidates)
+        exits=bot.detect_zone_portal_exits_bgr(frame) if story else ()
         zones=bot.build_interaction_zones_bgr(frame)
         for idx in range(len(candidates)):
             x,y=candidates[(start+idx)%len(candidates)]
+            if exits and bot.avoid_zone_portal_exits_xy(
+                    x,y,exits,960,576,sector_trigger_ratio=1.0) != (x,y):
+                continue
             if not bot.ground_label_at(frame,(x,y)) and not zones.forbidden[y,x]:
                 return x,y
         return None

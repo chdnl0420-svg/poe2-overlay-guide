@@ -111,6 +111,40 @@ def test_legacy_walk_at_60fps(tmp_path):
         assert abs(int(pixels[100, 500, 0]) - value) <= 2
 
 
+def test_real_spacing_pre_dispatch_and_interruption(tmp_path):
+    for marker in ("vision_auto.enabled", "vision_judge.enabled"):
+        (tmp_path / marker).touch()
+    status = dict(ok=True, channelHeld=False, moveHeld=False, iceHeld=False,
+                  userInputSeq=7, userMouseTouchSeq=12)
+    frame = np.full((520, 960, 3), 110, np.uint8)
+    reply = dict(ok=True, keys="D", iceHeld=False)
+    with patch("play_runtime.demo_recording._client", return_value=(0, 0, 1920, 1040)), \
+            patch("play_runtime.demo_recording._check_screen"), \
+            patch("play_runtime.demo_recording._load_bindings", return_value={68: "move_right"}), \
+            patch("play_runtime.legacy_feedback.time") as clock:
+        sink = Legacy(tmp_path, active_bot())
+        try:
+            for t in (10., 10.699, 11.756, 12.45, 13.2, 13.5):
+                sink.tick()
+                shot = dict(ok=True, gameHwnd=1, cropX=0, cropY=0, cropWidth=1920,
+                            cropHeight=1040, cursorX=20, cursorY=20, captureStart=t,
+                            scanTime=t+.01, imageWidth=960, imageHeight=520)
+                args = shot, frame, "field", "id", status, {"live": {}}
+                clock.monotonic.return_value = t+.06
+                sink.before_dispatch(*args)
+                clock.monotonic.return_value = t+.21
+                sink.received("walk_pulse", dict(direction="right"), reply)
+                sink.observe(*args, reply)
+                if t == 11.756:
+                    sink.received("press_key", {}, reply)
+        finally:
+            sink.close()
+    rows = [json.loads(line) for p in tmp_path.rglob("manifest.jsonl")
+            for line in p.read_text().splitlines()]
+    assert [r["t"] for r in rows] == [10., 10.699, 12.45, 13.2]
+    assert all(r["actions"] == ["move_right"] for r in rows)
+
+
 def test_unchanged_screen_still_needs_api(tmp_path):
     (tmp_path / "vision_auto.enabled").touch()
     (tmp_path / "vision_judge.enabled").touch()

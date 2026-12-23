@@ -28,7 +28,7 @@ def accidental_waypoint(app,agent,info,moved,now):
 
 
 def _waypoint_safe(app,agent,info):
-    return bool(agent.get("running")
+    return bool(not getattr(app,"story_until",0) and agent.get("running")
                 and agent.get("mode")=="UI_OPEN_SAFE_PAUSE"
                 and not agent.get("detectedMonsters") and not agent.get("bossPattern")
                 and not app.manual and not app.stop.is_set() and not app.storage
@@ -871,6 +871,12 @@ class Live(threading.Thread):
                         read(self.root/"continuous_stream_status.json"),moved,time.time()))
         from .farm_travel import sync_portal
         sync_portal(app, agent.get("currentZone"), time.monotonic())
+        from .story_travel import StoryTravel
+        if not hasattr(self,"story"):
+            self.story=StoryTravel()
+        if self.story.tick(self,agent,message):
+            self._seen_move=token or getattr(self,"_seen_move",None)
+            return
         if ((pending or agent.get("mode")=="UI_OPEN_SAFE_PAUSE") and not app.manual
                 and not self.stop.is_set() and not agent.get("detectedMonsters")
                 and not agent.get("bossPattern")):
@@ -958,6 +964,8 @@ class Live(threading.Thread):
         log_event("session","local_started")
         try:
             while not self.stop.wait(.18):
+                if hasattr(self,"story"):
+                    self.story.poll(self.computer)
                 if self.market_search.step():
                     continue
                 image=self.frame()

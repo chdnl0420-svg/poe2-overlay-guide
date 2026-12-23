@@ -84,6 +84,8 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "--exclude-module", "play_runtime.vision_policy",
         "--name",
         "Poe2GuideOverlay",
+        "--add-data",
+        f"{DATA_DIR / 'acts_zones.json'}{sep}data",
     ]
     for name in ("game_worker.ps1", "poe2_label_features.npz", "skill_features.npz", "checkpoint_button.png",
                  "poe2_play_lessons.txt", "reflex_tuning.json", "vision_policy.py", "vision_exam.py", "vision_bridge.py"):

@@ -2265,7 +2265,7 @@ function Handle-Action([string]$action, $p) {
       return @{ok=[AgComputerUseNative]::TransferBoots([int]$p.x,[int]$p.y,$tx,$ty,$GameHwnd,$GamePid,$StateDir)}
     }
     'game_panel' {
-      $keys = @{town_portal='B'; market='/'; inventory='I'; character='C'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
+      $keys = @{world='U'; town_portal='B'; market='/'; inventory='I'; character='C'; skills='G'; passives='P'; options='O'}[[string]$p.panel]
       if (-not $keys) { throw 'INVALID_PANEL' }
       $ok = [AgComputerUseNative]::PressKeys($keys, 0, $GameHwnd, $GamePid, $StateDir)
       return @{ ok = $ok }

@@ -163,11 +163,7 @@ def test_move_survives_loading_and_ui_flicker(event):
 def test_new_waypoint_after_bag_check(monkeypatch,tmp_path):
     import queue
     from play_runtime import live, farm_travel
-    client=live.Live.__new__(live.Live)
-    client.root=tmp_path
-    client.messages=queue.Queue()
-    client.stop=Event()
-    client.order=SimpleNamespace(stage=None)
+    client=live.Live(tmp_path,Event(),queue.Queue())
     moved=live.time.time()
     agent=dict(mode="LOADING_SAFE_PAUSE",running=True,uiAutoMoveAt=moved)
     monkeypatch.setattr(live,"read",lambda path:{"reflex_bot_status.json":agent,
@@ -181,9 +177,11 @@ def test_new_waypoint_after_bag_check(monkeypatch,tmp_path):
         consume()
         calls.append(shot)
         return True
-    app=client.computer=SimpleNamespace(manual=False,stop=client.stop,storage=None,
-        inventory_opened=True,passive_open=False,cards=[],farm_hover=None,ready=lambda:True,
-        capture=lambda:("shot",False),close_accidental_waypoint=close)
+    app=client.computer
+    app.inventory_opened=True
+    app.ready=lambda:True
+    app.capture=lambda:("shot",False)
+    app.close_accidental_waypoint=close
     client.tick(None)
     app.capture=lambda:("shot",True)
     agent["mode"]="MODULES_NOT_READY_PAUSE"

@@ -51,6 +51,8 @@ _ZONE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 _NON_ZONE_SCENE_RE = re.compile(r"^(?:\(null\)|\d+장|act\s*\d+|world|login|character|title)$", re.IGNORECASE)
+_SESSION_END = re.compile(
+    r"(?:Set Source \[|\()(?:login|title|select|character(?:\s*select(?:ion)?)?|캐릭터 선택|로그인)[\])]", re.I)
 
 _SEED_PATTERN = re.compile(r'Generating\s+level\s+\d+\s+area\s+"([^"]+)"\s+with\s+seed\s+(\d+)', re.IGNORECASE)
 
@@ -59,6 +61,7 @@ _MOVE_OBJECTIVE_RE = re.compile(
 )
 
 _KNOWN_QUEST_TITLES_NORM: Tuple[str, ...] = (
+    "부족의복수",
     "바알의유산",
     "수수께끼의그늘",
     "고대인의유산",
@@ -148,6 +151,8 @@ def read_latest_instance_state(
                     if b"]" not in raw:
                         continue
                     text = raw.decode("utf-8", errors="replace")
+                    if ("[SCENE]" in text or "[LOADING SCREEN]" in text) and _SESSION_END.search(text):
+                        return zone_found, area_found, seed_found
                     if zone_found is None:
                         z = parse_zone_entry_line(text)
                         if z:
@@ -369,6 +374,9 @@ def _extract_quest_observation(raw_text: str, current_zone: str = "") -> Dict[st
 
 def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """서로 다른 행동 동사('처치' vs '반납' 등)를 문자열 유사도로 합치지 않도록 단계 동일성을 판정합니다."""
+    left, right = _destination(a.get("raw")), _destination(b.get("raw"))
+    if left or right:
+        return left == right
     ak, bk = a.get("action_kind", "unknown"), b.get("action_kind", "unknown")
     if ak != "unknown" and bk != "unknown" and ak != bk:
         return False
@@ -391,6 +399,74 @@ def _stages_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return False
 
 
+# Keep walkable links separate from the catalog's quest and waypoint shortcuts.
+_PATHS = (
+    ("지구라트 야영지", "밀림 유적", "들끓는 불모지", "아자크 습지대"),
+    ("독액 지하실", "밀림 유적"),
+    ("지구라트 야영지", "물에 잠긴 도시", "오물의 정점"),
+    ("물에 잠긴 도시", "녹아내린 금고"),
+    ("들끓는 불모지", "마틀란 수로"),
+    ("들끓는 불모지", "키메랄 습지대"),
+)
+_LINKS = {}
+for _path in _PATHS:
+    for _a, _b in zip(_path, _path[1:]):
+        _LINKS.setdefault(_a, []).append(_b)
+        _LINKS.setdefault(_b, []).append(_a)
+_LATE = ("혼돈의 사원", "지콰니의 기계실", "지콰니의 지성소", "마틀란 수로",
+         "물에 잠긴 도시", "녹아내린 금고", "혼돈의 시련", "오물의 정점")
+_NAMES = {normalize_ko_text(n): n for n in (*_LINKS, *_LATE)}
+_NAMES.update(정글유적="밀림 유적", 침수된도시="물에 잠긴 도시", 키메라습지대="키메랄 습지대")
+
+
+def _place(text):
+    return _NAMES.get(normalize_ko_text(text), "")
+
+
+def _destination(text):
+    normalized = normalize_ko_text(text)
+    for title in _KNOWN_QUEST_TITLES_NORM:
+        if normalized.startswith(title):
+            normalized = normalized[len(title):]
+            break
+    match = re.fullmatch(r"(.+?)(?:(?:으로|로|에)(?:이동|진입|입장|들어가기|가기)(?:하기)?|찾기)",
+                         normalized)
+    return _place(match[1]) if match else ""
+
+
+def _hop(start, end):
+    queue = [(start, "")]
+    seen = {start}
+    for node, first in queue:
+        if node == end:
+            return first
+        for neighbor in _LINKS.get(node, ()):
+            if neighbor not in seen:
+                seen.add(neighbor)
+                queue.append((neighbor, first or neighbor))
+    return ""
+
+
+def _story_route(zone, objective, history):
+    start = _place(zone)
+    target = _destination(objective)
+    if target:
+        return _hop(start, target)
+    seen = {_place(z) for z in history}
+    if objective and not re.search("이동|진입|입장", objective):
+        if start != "밀림 유적" or _classify_action_kind(objective)[0] in ("deliver", "collect", "interact", "kill"):
+            return ""
+    if start == "지구라트 야영지":
+        return "" if objective or seen - {"", start} else "밀림 유적"
+    if start in ("밀림 유적", "들끓는 불모지", "독액 지하실"):
+        if ("아자크 습지대" not in seen and not seen.intersection(_LATE)
+                and seen.intersection(("들끓는 불모지", "독액 지하실"))):
+            return _hop(start, "아자크 습지대")
+        if start == "밀림 유적" and seen.intersection(set(_NAMES.values()) - {"지구라트 야영지", start}):
+            return "들끓는 불모지"
+    return ""
+
+
 def canonical_exit(text, profile):
     import difflib
 
@@ -399,6 +475,8 @@ def canonical_exit(text, profile):
     if not query or not current:
         return ""
 
+    if _place(current) in _LINKS and _place(query) in _LINKS:
+        return _place(query) if _place(query) in _LINKS[_place(current)] else ""
     catalog = _load_zone_catalog()
     zone = catalog.get(current)
     if not zone:
@@ -535,6 +613,7 @@ def build_goal_profile(
     """현재 맵 이름과 퀘스트 목표에 따라 목적지 키워드·회피 키워드를 자동 구성합니다."""
     zone = str(current_zone or "").strip()
     obj = str(quest_objective or "").strip()
+    visited_zones = tuple(visited_zones or ())
     zone_norm = normalize_ko_text(zone)
 
     goal_keywords: List[str] = []
@@ -545,22 +624,20 @@ def build_goal_profile(
         goal_keywords=["지구라트 야영지","지구라트"]
         goal_summary="지구라트 찾기"
     elif zone_norm=="지구라트야영지":
-        goal_keywords=["밀림 유적","정글 유적","독액 지하실"]
         avoid_keywords.append("모래에 휩쓸린 습지")
-        goal_summary="밀림 유적"
+        goal_summary = obj or zone
     elif "밀림유적" in zone_norm or "정글유적" in zone_norm:
-        goal_keywords=["독액 지하실","마틀란 수로","침수된 도시","성가신 들개"]
+        goal_keywords=["독액 지하실","성가신 들개"]
         avoid_keywords.append("지구라트 야영지")
-        goal_summary="독액 지하실 · 마틀란 수로"
+        goal_summary="독액 지하실"
     elif "독액지하실" in zone_norm:
         goal_keywords=["독액","밀림 유적","정글 유적"]
         goal_summary="독액 지하실 보상"
     elif "아자크습지대" in zone_norm:
-        goal_keywords=["이그나그둑","습지 마녀","침수된 도시"]
+        goal_keywords=["이그나그둑","습지 마녀"]
         goal_summary="이그나그둑 (영구 정신력)"
-    elif "침수된도시" in zone_norm:
-        goal_keywords=["아자크 습지대","혼돈의 사원","더러운 첨탑"]
-        goal_summary="아자크 습지대 · 혼돈의 사원"
+    elif _place(zone) == "물에 잠긴 도시":
+        goal_summary = "물에 잠긴 도시"
     elif "통곡의길" in zone_norm:
         goal_keywords = ["데샤르의 첨탑"]
         avoid_keywords.append("데샤르")
@@ -623,12 +700,21 @@ def build_goal_profile(
         if talk:
             goal_keywords.insert(0, talk)
         goal_summary = obj
+    hop = "" if interaction else _story_route(zone, obj, visited_zones)
+    if hop:
+        goal_summary = hop
+        goal_keywords = [hop] + [k for k, v in _NAMES.items() if v == hop and k != normalize_ko_text(hop)]
+        avoid_keywords = list(ALWAYS_AVOID_KEYWORDS)
+        avoid_keywords.extend(n for n in _LINKS[_place(zone)] if n != hop)
+    elif _destination(obj) and _place(zone) in _LINKS:
+        goal_keywords = []
+        goal_summary = obj
     if visited_zones:
         for vz in visited_zones:
             vzs = str(vz or "").strip()
             vn = normalize_ko_text(vzs)
             if vn and vn != zone_norm and vzs not in avoid_keywords:
-                if not any(normalize_ko_text(g) == vn for g in goal_keywords):
+                if not any(normalize_ko_text(g) == vn for g in goal_keywords) and not (hop and _place(vzs) == hop):
                     avoid_keywords.append(vzs)
 
     if not goal_summary:
@@ -636,6 +722,7 @@ def build_goal_profile(
 
     return {
         "currentZone": zone,
+        "routeHop": hop,
         "fieldTalk": talk,
         "questInteraction": interaction,
         "questObjective": obj,
@@ -666,6 +753,8 @@ def is_waypoint_label(text: str) -> bool:
 
 def is_interaction_label(text: str) -> bool:
     tn = normalize_ko_text(text)
+    if tn == "녹아내린금고":
+        return False
     return is_waypoint_label(text) or any(word in tn for word in (
         "상자", "성소", "제단", "보급품", "보관함", "금고", "길드보관함", "우물", "탐험일지", "자르카", "두건쓴자", "chest", "shrine", "stash",
     ))
@@ -693,6 +782,11 @@ def classify_label_target(text: str, goal_profile: Dict[str, Any]) -> str:
         an = normalize_ko_text(akw)
         if not an:
             continue
+        # Distinct complete place names may share a suffix such as 습지대.
+        if _place(tn) == goal_profile.get("routeHop") and _place(an):
+            if _place(tn) == _place(an):
+                return "avoid"
+            continue
         if an in current_zone_norm and an != current_zone_norm:
             if tn == an or (an in tn and current_zone_norm not in tn):
                 return "avoid"
@@ -711,6 +805,8 @@ def classify_label_target(text: str, goal_profile: Dict[str, Any]) -> str:
             continue
         if tn == gn:
             return "goal"
+        if _place(tn) and _place(gn) and _place(tn) != _place(gn):
+            continue
         if len(gn) >= 4 and len(tn) >= 4 and abs(len(tn) - len(gn)) <= 2 and _fuzzy_match_keyword(tn, gn):
             return "goal"
     return "neutral"
@@ -1145,6 +1241,61 @@ def parse_quest_and_zone_from_ocr_lines(lines: List[Dict[str, Any]], crop_h: int
     return zone_txt, " ".join(quest_lines[:2]).strip()
 
 
+def _scene_history(path, offset=0):
+    """Read only client scene events, never chat or inferred quest completions."""
+    visits = []
+    reset = False
+    try:
+        with Path(path).open("rb") as stream:
+            stream.seek(0, 2)
+            start = max(offset, stream.tell() - 16 * 1024 * 1024)
+            stream.seek(start)
+            if start > offset:
+                stream.readline()
+            for raw in stream:
+                if b"[SCENE]" not in raw and b"[LOADING SCREEN]" not in raw:
+                    continue
+                line = raw.decode("utf8", "replace").strip()
+                if not re.match(r"^(?:[^\[]*\[(?:INFO|DEBUG) Client \d+\]\s*)?\[(?:SCENE|LOADING SCREEN)\]", line):
+                    continue
+                if _SESSION_END.search(line):
+                    visits.clear()
+                    reset = True
+                    continue
+                name = _place(parse_zone_entry_line(line))
+                if name and (not visits or visits[-1] != name):
+                    visits.append(name)
+    except OSError:
+        pass
+    return visits, reset
+
+
+def _native_destination(frame, worker, engine, recognize):
+    h, w = frame.shape[:2]
+    rw, rh = int(.30*w), int(.20*h)
+    roi = [w-rw, int(.16*h), rw, rh, w, h]
+    try:
+        reply = worker("screenshot", dict(portalRoi=roi), timeout=1.1)
+        if not reply or not reply.get("ok") or reply.get("emergencyStopped"):
+            return ""
+        image = cv2.imread(reply["path"], cv2.IMREAD_COLOR)
+        if image is None:
+            return ""
+        nh, nw = image.shape[:2]
+        if nh <= rh or not .85 < (nw*rh)/(nh*rw) < 1.15:
+            return ""
+        lines = engine.recognize_bgr(image, upscale=max(1., min(3., 520/nh))) if engine else recognize(image)
+        for line in sorted(lines or [], key=lambda item: item.get("y", 0)):
+            raw = line.get("text", "")
+            if _destination(raw):
+                return raw
+            if _classify_action_kind(raw)[0] != "unknown":
+                break
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error):
+        pass
+    return ""
+
+
 class QuestGoalTracker:
     """클라이언트 로그 + 비동기 화면 OCR 기반 현재 구역/목적지 추적 및 맵 전환 상태 관리자."""
 
@@ -1155,7 +1306,7 @@ class QuestGoalTracker:
         ocr_interval_sec: float = 1.8,
         enable_async_ocr: bool = True,
     ) -> None:
-        self.log_path = log_path if log_path is not None else find_poe2_log_path()
+        self.log_path = Path(log_path) if log_path is not None else find_poe2_log_path()
         self.ocr_interval_sec = max(0.4, float(ocr_interval_sec))
         self.enable_async_ocr = bool(enable_async_ocr)
         self._ocr_engine: Optional[PersistentWinRtOcr] = None
@@ -1256,20 +1407,25 @@ class QuestGoalTracker:
         zn = normalize_ko_text(zone)
         return f"{zn}:default" if zn else ""
 
-    def _apply_zone_update(self, new_zone: Optional[str], new_quest: Optional[str], obs_seq: Optional[int] = None) -> None:
+    def _apply_zone_update(self, new_zone: Optional[str], new_quest: Optional[str], obs_seq: Optional[int] = None,
+                           *, history_loaded=False) -> None:
         z = str(new_zone or "").strip()
         if z and normalize_ko_text(z) != normalize_ko_text(self.current_zone):
-            if self.current_zone and self.current_zone not in self.visited_zones:
+            target = _destination(self.quest_objective)
+            # A waypoint can skip several walking hops or take us through town.
+            carry = (self.quest_objective if not self._farming_active
+                     and target and _hop(_place(z), target) else "")
+            if not history_loaded and self.current_zone and self.visited_zones[-1:] != [self.current_zone]:
                 self.visited_zones.append(self.current_zone)
             self.current_zone = z
-            self.quest_objective = ""
+            self.quest_objective = carry
             self._pending_stage = None
             self._confirmed_obs = None
             self.action_kind = "find"
             self.stage_id = self._default_stage_id(z)
             self.stage_seq += 1
             self.stage_change_count += 1
-            self.goal_profile = build_goal_profile(self.current_zone, "", self.visited_zones)
+            self.goal_profile = build_goal_profile(self.current_zone, carry, self.visited_zones)
             self.confirmed_goal = str(self.goal_profile.get("goalSummary") or z)
             self.invalidate_frame()
             self._changed = True
@@ -1280,6 +1436,18 @@ class QuestGoalTracker:
             if self._farming_active:
                 return
             obs = _extract_quest_observation(q_raw, self.current_zone)
+            destination = _destination(q_raw)
+            if destination and destination == _place(self.current_zone):
+                return
+            active = _destination(self.quest_objective)
+            if (active and destination and destination != active
+                    and self.goal_profile.get("routeHop")
+                    and any(_place(v) == destination for v in self.visited_zones)):
+                return
+            if (_place(self.current_zone) in _LINKS and not _destination(q_raw)
+                    and (re.search("이동|진입|입장", q_raw)
+                         or (_destination(self.quest_objective) and obs["action_kind"] == "unknown"))):
+                return
             if not obs["is_valid"]:
                 return
             if self._confirmed_obs is not None and _stages_equivalent(self._confirmed_obs, obs):
@@ -1325,9 +1493,10 @@ class QuestGoalTracker:
         with self._lock:
             scope = (self.current_zone, self.instance_key, self.stage_id)
             name = normalize_ko_text(self.goal_profile.get("goalSummary"))
+            route = self.goal_profile.get("routeHop") if not self._farming_active else ""
         started = time.monotonic()
         signs = []
-        if name and re.search("야영지|아르두라|아르듀라|encampment|caravan", scope[0], re.I):
+        if name and (route or re.search("야영지|아르두라|아르듀라|encampment|caravan", scope[0], re.I)):
             signs = read_world_signs(img_bgr, name, self._ocr_fn, self.portal_worker, self._ocr_engine)
         with self._lock:
             if self._epoch != epoch:
@@ -1340,6 +1509,11 @@ class QuestGoalTracker:
         local_zone, labels = _match_local_labels(img_bgr) if self._ocr_engine else ("", [])
         q_crop = img_bgr[int(h*0.03):int(h*0.36), int(w*0.72):]
         zone, quest = parse_quest_and_zone_from_ocr_lines(self._ocr_fn(q_crop), q_crop.shape[0])
+        if (worker and not self._farming_active and _place(scope[0]) in _LINKS
+                and not field_interaction_target(quest, scope[0])):
+            native = _native_destination(img_bgr, worker, self._ocr_engine, self._ocr_fn)
+            if native or _destination(quest):
+                quest = native
         mx0, my0 = int(w*0.02), int(h*0.02)
         mid_crop = img_bgr[my0:int(h*0.80), mx0:int(w*0.96)]
         for line in self._ocr_fn(mid_crop) or []:
@@ -1413,10 +1587,29 @@ class QuestGoalTracker:
                 prev = self._log_stamp
                 appended = stamp and prev and stamp[2] == prev[2] and stamp[0] > prev[0]
                 log_zone, area_code, seed = read_latest_instance_state(self.log_path, since_byte=prev[0] if appended else 0)
+                history, reset = _scene_history(self.log_path, prev[0] if appended else 0) if stamp else ([], False)
                 self._log_stamp = stamp
                 with self._lock:
+                    previous_seed = self.instance_seed
+                    if reset or (prev and not appended and stamp):
+                        self.instance_seed = self.instance_area = self.instance_key = ""
+                        self.current_zone = self._log_zone = ""
+                        self.quest_objective = self.stage_id = self.confirmed_goal = ""
+                        self._pending_stage = self._confirmed_obs = self._story_snapshot = None
+                        self.goal_profile = build_goal_profile("")
+                        self.visited_zones.clear()
+                        self.invalidate_frame()
+                    prior = []
+                    if history:
+                        prior = history[:-1] if history[-1] == _place(log_zone) else history
+                        if not appended or reset:
+                            self.visited_zones = prior
+                        elif prior:
+                            for name in [self.current_zone, *prior]:
+                                if name and self.visited_zones[-1:] != [name]:
+                                    self.visited_zones.append(name)
                     if seed and seed != self.instance_seed:
-                        had_seed = bool(self.instance_seed)
+                        had_seed = bool(previous_seed and previous_seed != seed)
                         self.instance_seed = seed
                         if area_code:
                             self.instance_area = area_code
@@ -1432,7 +1625,7 @@ class QuestGoalTracker:
                     if log_zone or not appended:
                         self._log_zone = log_zone
                     if log_zone:
-                        self._apply_zone_update(log_zone, None)
+                        self._apply_zone_update(log_zone, None, history_loaded=bool(prior))
         with self._lock:
             same_obs = obs_id is not None and obs_id == self._last_obs_id
             if img_bgr is not None and not same_obs and cur - self._last_ocr_ts >= self.ocr_interval_sec:
@@ -1458,6 +1651,13 @@ class QuestGoalTracker:
             avoid = [dict(b) for b in self.avoid_boxes if self._same_label(img_bgr, b["cx"], b["cy"])]
             from .portal_detail import verified_portal_points
             portal_points = verified_portal_points(img_bgr, self.portal_observations)
+            signs = (verified_world_signs(img_bgr, self._world_signs)
+                     if self._sign_scope == (self.current_zone, self.instance_key, self.stage_id)
+                     and time.monotonic()-self._sign_time < 2.0 else [])
+            hop = self.goal_profile.get("routeHop")
+            if (signs and hop and not self._farming_active and _place(self.current_zone) != "지구라트 야영지"
+                    and _place(signs[0][2]) == hop and classify_label_target(hop, self.goal_profile) == "goal"):
+                goals.insert(0, (*signs[0][:2], hop))
             matched = goals[0][2] if goals else ""
             if self._farming_active:
                 story_id = self._story_snapshot["stage_id"] if self._story_snapshot else self.stage_id
@@ -1468,7 +1668,8 @@ class QuestGoalTracker:
                 story_id = self.stage_id
                 stage_id_out = self.stage_id
                 profile_out = dict(self.goal_profile)
-                goal_text = str(profile_out.get("goalSummary") or self.confirmed_goal or "")
+                destination = _destination(self.quest_objective) if hop else ""
+                goal_text = str(destination or profile_out.get("goalSummary") or self.confirmed_goal or "")
             return {
                 "zoneChanged": changed,
                 "instanceChanged": inst_changed,
@@ -1479,9 +1680,7 @@ class QuestGoalTracker:
                 "rawQuestOcr": self.raw_quest_ocr,
                 "goalProfile": profile_out,
                 "worldSignObserved": bool(self._world_signs),
-                "worldSigns": (verified_world_signs(img_bgr, self._world_signs)
-                               if self._sign_scope == (self.current_zone, self.instance_key, self.stage_id)
-                               and time.monotonic()-self._sign_time < 2.0 else []),
+                "worldSigns": signs,
                 "avoidBoxes": avoid,
                 "goalPoints": goals,
                 "portalPoints": portal_points,

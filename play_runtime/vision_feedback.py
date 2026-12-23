@@ -1,5 +1,5 @@
 """Passive feedback from guard-approved live frames. No worker access."""
-from collections import deque
+from collections import Counter, deque
 import json
 import hashlib
 import shutil
@@ -41,6 +41,8 @@ class Feedback:
         self.events = queue.Queue(12)
         self.done = threading.Event()
         self.epoch = 0
+        self.continuity = 0
+        self.stats = Counter()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -61,12 +63,14 @@ class Feedback:
         self.hashes = {}
         self.opened = time.monotonic()
 
-    def offer(self, frame, t, end=None, actions=(), cursor=None):
+    def offer(self, frame, t, end=None, actions=(), cursor=None, *, boundary=False):
         # demo._crop allocates an independent resized frame on each capture.
         if self.enabled and not self.done.is_set():
             try:
-                self.events.put_nowait((self.epoch, frame, t, end, actions, cursor))
+                self.events.put_nowait((self.epoch, self.continuity, frame, t, end, actions, cursor, boundary))
+                self.stats["offered"] += 1
             except queue.Full:
+                self.stats["queue_full"] += 1
                 self.epoch += 1
 
     def close(self):
@@ -77,9 +81,9 @@ class Feedback:
         try:
             self._collect()
             self._rotate()
-        except Exception:
+        except Exception as exc:
             # A partial write must leave the entire batch unclosed.
-            pass
+            self.stats["fatal_" + type(exc).__name__] += 1
         finally:
             self.done.set()
 
@@ -131,7 +135,7 @@ class Feedback:
                 pending.clear()
                 segment += 1
             try:
-                epoch, frame, t, end, actions, cursor = self.events.get(timeout=.025)
+                epoch, continuity, frame, t, end, actions, cursor, boundary = self.events.get(timeout=.025)
             except queue.Empty:
                 if self.done.is_set() and self.events.empty():
                     return
@@ -139,10 +143,10 @@ class Feedback:
             if not enabled or epoch != self.epoch or not self._allowed():
                 pending.clear()
                 continue
-            if epoch != generation or not 0 < t - previous <= .6:
+            if (epoch, continuity) != generation or not 0 < t - previous <= (1.45 if self.legacy else .6):
                 pending.clear()
                 segment += 1
-            generation, previous = epoch, t
+            generation, previous = (epoch, continuity), t
             if not pending and not actions:
                 continue
             try:
@@ -153,12 +157,15 @@ class Feedback:
                     raise ValueError
                 if actions and (end is None or not 0 <= end - t <= .45):
                     raise ValueError
-            except Exception:
+            except Exception as exc:
+                reason = str(exc) if str(exc) in ("unsafe_screen", "geometry", "bindings", "unverified") else type(exc).__name__
+                self.stats["prepare_" + reason] += 1
                 pending.clear()
                 segment += 1
                 continue
             # Use capture time for the manifest and acknowledgement for delay.
-            while pending and t - pending[0][1] >= .25:
+            delay = .08 if self.legacy and boundary and not actions else .25
+            while pending and t - pending[0][1] >= delay:
                 start, sent, pixels, keys, point = pending.popleft()
                 if t - sent > 1:
                     continue
@@ -173,6 +180,7 @@ class Feedback:
                 pre, post = self._jpeg(pixels), self._jpeg(frame)
                 size = len(pre) + len(post) + len(line) + 24576
                 if not self._room(size):
+                    self.stats["disk_limit"] += 1
                     self.enabled = False
                     self.epoch += 1
                     pending.clear()
@@ -201,6 +209,7 @@ class Feedback:
                 length += 1
                 last = start
                 self.count += 1
+                self.stats["pairs"] += 1
                 if self.count >= self.limit:
                     self._rotate()
             if self.legacy and actions:
