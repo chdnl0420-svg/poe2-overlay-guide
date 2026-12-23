@@ -1063,13 +1063,22 @@ def _chunks(data, keys, *, weighted=False, economy=False):
     return tuple(torch.cat(column) for column in zip(*batches))
 
 
+_NEW_KEY_INIT_BIAS = -3.5
+
+
 def _expand(old, previous, keys):
     model = _MotionHead(keys) if isinstance(old, _MotionHead) else _Head(len(keys))
     state = model.state_dict()
-    indices = [keys.index(k) for k in previous] + [len(keys), len(keys)+1]
+    indices = [keys.index(k) for k in previous] + [len(keys), len(keys) + 1]
+    new_indices = [i for i, k in enumerate(keys) if k not in previous]
     for name, tensor in old.state_dict().items():
         if name in ("out.weight", "out.bias", "skip.weight"):
             state[name][indices] = tensor
+            if new_indices:
+                if name in ("out.weight", "skip.weight"):
+                    state[name][new_indices] = 0.0
+                elif name == "out.bias":
+                    state[name][new_indices] = _NEW_KEY_INIT_BIAS
         elif name != "movement":
             state[name] = tensor
     model.load_state_dict(state)
@@ -1226,6 +1235,11 @@ def _select_tuning_sessions(training, prior=None, excluded=()):
             max_tune_sig[k] = totals[k] // 2
     target_frames = min(float(max_tune_frames), max(totals["frames"] * 0.20, 12.0))
     sig_limit = target_frames / totals["frames"] + 0.05
+    max_session_frames = None
+    if len(valid_indices) >= 6:
+        candidate_cap = max(1, int(target_frames * 0.35))
+        if sum(1 for i in valid_indices if stats[i]["active"] > 0 and stats[i]["frames"] <= candidate_cap) >= 2:
+            max_session_frames = candidate_cap
     chosen = set()
     covered = set()
     cur = dict(frames=0, active=0, attack=0, dodge=0, mouse=0)
@@ -1233,6 +1247,8 @@ def _select_tuning_sessions(training, prior=None, excluded=()):
     def feasible(i):
         s = stats[i]
         if s["active"] <= 0:
+            return False
+        if max_session_frames is not None and s["frames"] > max_session_frames:
             return False
         if len(valid_indices) - len(chosen) - 1 < 1:
             return False
@@ -1307,7 +1323,7 @@ def _select_tuning_sessions(training, prior=None, excluded=()):
     return fit, tuning
 
 
-def _composite(metrics):
+def _composite(metrics, *, min_dodges=1):
     parts = []
     if metrics["active_frames"] > 0:
         action = float(metrics["active_accuracy"])
@@ -1320,9 +1336,13 @@ def _composite(metrics):
         parts.append((25, attack))
     else:
         attack = None
-    if metrics["dodges"] > 0:
+    dodge_uncertain = False
+    if metrics["dodges"] >= min_dodges:
         dodge = float(metrics["dodge_recall"])
         parts.append((20, dodge))
+    elif metrics["dodges"] > 0:
+        dodge = float(metrics["dodge_recall"])
+        dodge_uncertain = True
     else:
         dodge = None
     if metrics["mouse_frames"] > 0 and metrics["cursor_error"] is not None:
@@ -1338,6 +1358,7 @@ def _composite(metrics):
         action=round(action * 100, 2) if action is not None else None,
         attack=round(attack * 100, 2) if attack is not None else None,
         dodge=round(dodge * 100, 2) if dodge is not None else None,
+        dodge_uncertain=dodge_uncertain,
         aim=round(aim * 100, 2) if aim is not None else None,
     )
 
@@ -1692,12 +1713,35 @@ def _feedback_weight(rewards, demo_frames, *, outcome_reliable=False):
     return min(_OUTCOME_MAX_WEIGHT, max(base, evidence))
 
 
+_POS_WEIGHT_MAX = 10.0
+_INCREMENTAL_LR = 0.001
+_L2_SP_WEIGHT = 0.02
+_TUNING_MIN_DODGES = 5
+
+
 def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
-         tuning=None, baseline=(), selection=None, outcome_eval=None):
+         tuning=None, baseline=(), selection=None, outcome_eval=None,
+         new_key_indices=(), l2_sp_weight=_L2_SP_WEIGHT, incremental_lr=_INCREMENTAL_LR):
+    is_incremental = model is not None
     if model is None:
         model = _MotionHead(keys)
     model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=.002)
+    opt = torch.optim.AdamW(model.parameters(), lr=incremental_lr if is_incremental else .002)
+    anchor_params = []
+    anchor_count = 0.0
+    if is_incremental and l2_sp_weight > 0:
+        new_idx = list(new_key_indices)
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            mask = None
+            if new_idx and name in ("out.weight", "out.bias", "skip.weight"):
+                mask = torch.ones_like(param, dtype=param.dtype)
+                mask[new_idx] = 0.0
+                anchor_count += float(mask.sum().item())
+            else:
+                anchor_count += float(param.numel())
+            anchor_params.append((param, param.detach().clone(), mask))
     batch_size = 8
     use_outcome = bool(outcome_eval)
     feedback_only = not data
@@ -1716,7 +1760,7 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         importance = torch.where(actions.any(-1), 1., .2) * bc_valid
         positives = (actions * importance[..., None]).sum((0, 1))
         negatives = importance.sum() - positives
-        ratio = (negatives / positives.clamp_min(1)).clamp(.25, 100)
+        ratio = (negatives / positives.clamp_min(1)).clamp(.25, _POS_WEIGHT_MAX)
         importance = importance * scale
         positives = (actions * importance[..., None]).sum((0, 1))
         negatives = importance.sum() - positives
@@ -1770,6 +1814,12 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
                     aux = _reward_loss(logits[..., :-2], chosen[sample], rewards[sample],
                                        opp[sample] if opp is not None else None)
                     loss = (1 - weight) * loss + weight * aux
+                if anchor_params and anchor_count > 0:
+                    l2_sp = sum(
+                        ((p - a).pow(2) * m).sum() if m is not None else (p - a).pow(2).sum()
+                        for p, a, m in anchor_params
+                    ) / anchor_count
+                    loss = loss + l2_sp_weight * l2_sp
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.)
@@ -1777,7 +1827,7 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
         if use_outcome:
             model.eval()
             out_summary = _evaluate_outcome(model, keys, outcome_eval)
-            human_summary = _composite(_evaluate(model, keys, tuning, baseline)) if tuning else None
+            human_summary = _composite(_evaluate(model, keys, tuning, baseline), min_dodges=_TUNING_MIN_DODGES) if tuning else None
             epoch_scores.append(dict(
                 epoch=epoch,
                 score=out_summary["score"],
@@ -1798,13 +1848,14 @@ def _fit(data, keys, model=None, auxiliary=None, on_epoch=None, *,
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         elif tuning:
             model.eval()
-            summary = _composite(_evaluate(model, keys, tuning, baseline))
+            summary = _composite(_evaluate(model, keys, tuning, baseline), min_dodges=_TUNING_MIN_DODGES)
             epoch_scores.append(dict(
                 epoch=epoch,
                 score=summary["score"],
                 action=summary["action"],
                 attack=summary["attack"],
                 dodge=summary["dodge"],
+                dodge_uncertain=summary["dodge_uncertain"],
                 aim=summary["aim"],
             ))
             if summary["raw"] is not None and (best_rank is None or summary["raw"] > best_rank):
@@ -2351,8 +2402,11 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
     initial = None
+    prior_keys = list(previous.keys) if previous else None
+    added_keys = []
     if previous:
         keys = sorted(set(keys).union(previous.keys))
+        added_keys = sorted(set(keys) - set(previous.keys))
         initial = _expand(previous.head, previous.keys, keys)
     emit(41, "피드백 확인")
     fb_split_input = plan["accepted_fb_train_present"] + plan["pinned_fb_eval"] + active_fb
@@ -2428,7 +2482,8 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
 
     model = _fit(data, keys, initial, auxiliary, on_epoch=on_epoch,
                  tuning=tuning_data, baseline=baseline, selection=selection,
-                 outcome_eval=outcome_eval if outcome_reliable else None)
+                 outcome_eval=outcome_eval if outcome_reliable else None,
+                 new_key_indices=[keys.index(k) for k in added_keys])
     independent = heldout[0].parent == root.resolve() / "sessions"
     validation = _extract(heldout, net, next(net.parameters()).device,
                           excluded=v1_excluded if independent else (),
@@ -2549,6 +2604,7 @@ def train(root: Path, out: Path, device: str, progress=None, *, teacher=False, m
                    validation_mode="reward_prediction" if outcome_reliable else "human_imitation")
     dodge_frames, dodge_events = _train_dodge_counts(data)
     metrics.update(train_dodge_frames=dodge_frames, train_dodge_events=dodge_events,
+                   keys=list(keys), prior_keys=prior_keys, added_keys=added_keys,
                    device=str(next(model.parameters()).device),
                    encoder_device=str(next(net.parameters()).device),
                    train_frames=sum(len(x) for x, _, _ in data),

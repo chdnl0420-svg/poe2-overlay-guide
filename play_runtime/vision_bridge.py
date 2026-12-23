@@ -756,7 +756,105 @@ def _prune_quarantine_after_publish(folder: Path, report: dict):
         _write_quarantine(folder, dict(version=1, batches=updated))
 
 
-def _save_latest(root, report, teacher):
+_ATTEMPT_REPORT_FILE = "vision_attempt_report.json"
+
+
+def _save_attempt_report(folder: Path, report: dict | None, *, status: str,
+                         accepted: bool, regressed: bool, teacher: bool,
+                         qualified: bool = False, practice_ready_flag: bool = False,
+                         error_detail: str | None = None) -> Path:
+    src = report if isinstance(report, dict) else {}
+    inc = src.get("incremental") if isinstance(src.get("incremental"), dict) else {}
+    exam = src.get("exam") if isinstance(src.get("exam"), dict) else {}
+    prior_sha = inc.get("baseline_sha256")
+    if not isinstance(prior_sha, str) or not prior_sha.strip():
+        prior_sha = _current_baseline_sha(folder)
+    cand_sha = src.get("sha256")
+    if not isinstance(cand_sha, str) or not cand_sha.strip():
+        cand_sha = None
+
+    def _safe_num(val):
+        if type(val) is int:
+            return val
+        if type(val) is float and math.isfinite(val):
+            return val
+        return None
+
+    cand_metrics = {}
+    for key in (
+        "active_accuracy", "baseline", "attack_precision", "attack_recall",
+        "dodge_recall", "cursor_error", "center_error", "active_frames",
+        "mouse_frames", "attacks", "dodges", "validation_frames",
+    ):
+        num = _safe_num(src.get(key))
+        if num is not None:
+            cand_metrics[key] = num
+    if isinstance(src.get("dodge_events"), dict):
+        cand_metrics["dodge_events"] = src["dodge_events"]
+    if exam:
+        cand_metrics["exam"] = {
+            k: exam[k] for k in (
+                "score", "previous_score", "action", "attack", "dodge", "aim",
+                "frames", "regressed", "extra_key_only", "missing_key_only",
+                "extra_key_breakdown", "per_key",
+            ) if k in exam
+        }
+
+    keys_info = src.get("keys_summary")
+    if not isinstance(keys_info, dict):
+        prior_keys = src.get("prior_keys") if isinstance(src.get("prior_keys"), list) else None
+        cand_keys = src.get("keys") if isinstance(src.get("keys"), list) else None
+        added_keys = src.get("added_keys") if isinstance(src.get("added_keys"), list) else None
+        if added_keys is None and prior_keys is not None and cand_keys is not None:
+            added_keys = sorted(set(cand_keys) - set(prior_keys))
+        keys_info = dict(prior=prior_keys, candidate=cand_keys, added=added_keys)
+
+    payload = dict(
+        attempt_id=f"attempt_{int(time())}_{secrets.token_hex(4)}",
+        saved_at=time(),
+        accepted=bool(accepted),
+        regressed=bool(regressed),
+        status=status,
+        teacher=bool(teacher),
+        prior_model_sha256=prior_sha,
+        candidate_model_sha256=cand_sha,
+        exam_id=exam.get("exam_id") if isinstance(exam.get("exam_id"), str) else None,
+        validation_mode=src.get("validation_mode") if isinstance(src.get("validation_mode"), str) else None,
+        best_epoch=src.get("best_epoch") if type(src.get("best_epoch")) is int else None,
+        epoch_scores=src.get("epoch_scores") if isinstance(src.get("epoch_scores"), list) else [],
+        regression_reasons=src.get("regression_reasons") if isinstance(src.get("regression_reasons"), list) else [],
+        diagnostic_regression_reasons=(
+            src.get("diagnostic_regression_reasons")
+            if isinstance(src.get("diagnostic_regression_reasons"), list) else []
+        ),
+        prior_baseline=src.get("prior_baseline") if isinstance(src.get("prior_baseline"), dict) else None,
+        candidate_metrics=cand_metrics,
+        exam_diff=exam.get("exam_diff") if isinstance(exam.get("exam_diff"), dict) else None,
+        keys=keys_info,
+        train_frames=_safe_num(src.get("train_frames")),
+        tuning_frames=_safe_num(src.get("tuning_frames")),
+        qualified=bool(qualified),
+        practice_ready=bool(practice_ready_flag),
+    )
+    if isinstance(error_detail, str) and error_detail.strip():
+        payload["error"] = error_detail.strip()
+
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / _ATTEMPT_REPORT_FILE
+    stream = tempfile.NamedTemporaryFile(dir=folder, delete=False, mode="w", encoding="utf8")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(payload, stream, indent=2, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return target
+
+
+def _save_latest(root, report, teacher, *, report_path=None):
     def numbers(source, fields):
         return {key: source[key] for key in fields
                 if type(source.get(key)) is int or
@@ -778,6 +876,17 @@ def _save_latest(root, report, teacher):
     inc = report.get("incremental")
     if isinstance(inc, dict) and isinstance(inc.get("mode"), str):
         summary["incremental_mode"] = inc["mode"]
+    if type(report.get("best_epoch")) is int:
+        summary["best_epoch"] = report["best_epoch"]
+    if isinstance(report.get("regression_reasons"), list):
+        summary["regression_reasons"] = report["regression_reasons"]
+    if isinstance(report.get("validation_mode"), str):
+        summary["validation_mode"] = report["validation_mode"]
+    if report_path is not None and (
+        report.get("regressed") is True
+        or any(k in summary for k in ("best_epoch", "regression_reasons", "validation_mode"))
+    ):
+        summary["report_path"] = str(report_path)
     summary.update(timestamp=time(), teacher=teacher, regressed=report.get("regressed") is True)
     root.mkdir(exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf8")
@@ -844,14 +953,32 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
     if not _train_lock.acquire(False):
         return "이미 화면 학습 중입니다."
     worker = None
+    report = None
     teacher = teacher is True
     stage = "environment"
-    def finish(result, detail):
+    folder = root.parent / "vision-policy"
+
+    def finish(result, detail, *, attempt_status, accepted,
+               qualified_flag=False, practice_flag=False):
         nonlocal worker
         worker.close()
         worker = None
+        saved_report_path = None
         try:
-            _save_latest(root, report, teacher)
+            saved_report_path = _save_attempt_report(
+                folder,
+                report,
+                status=attempt_status,
+                accepted=accepted,
+                regressed=report.get("regressed") is True,
+                teacher=teacher,
+                qualified=qualified_flag,
+                practice_ready_flag=practice_flag,
+            )
+        except OSError:
+            pass
+        try:
+            _save_latest(root, report, teacher, report_path=saved_report_path)
         except OSError:
             result += " · 학습 요약 저장 실패"
         if not cancel.is_set():
@@ -859,7 +986,6 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         return result
 
     try:
-        folder = root.parent / "vision-policy"
         baseline_pair = _pair_state(folder) if publish_event is not None else None
         status("학습 진행 0% 학습 준비")
         auto_mode = (manual is False) or (manual is None and publish_event is not None)
@@ -874,11 +1000,21 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
             raise InterruptedError()
         stage = "report"
         if report.get("skipped") is True:
-            return finish(_skip_message(report.get("skip_reason")), "새 자료 없음")
+            return finish(
+                _skip_message(report.get("skip_reason")),
+                "새 자료 없음",
+                attempt_status="skipped",
+                accepted=False,
+            )
         status("학습 진행 99% 모델 채택 검토")
         if report.get("regressed") is True:
             _record_rejection(folder, report, "regressed")
-            return finish("검증 성능 하락으로 기존 모델과 지표를 유지했습니다.", "기존 모델 유지")
+            return finish(
+                "검증 성능 하락으로 기존 모델과 지표를 유지했습니다.",
+                "기존 모델 유지",
+                attempt_status="rejected_regression",
+                accepted=False,
+            )
         if type(report["promoted"]) is not bool:
             raise ValueError()
         passed = _qualified(report)
@@ -886,7 +1022,12 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
             raise ValueError()
         if not passed and model_ready(folder):
             _record_rejection(folder, report, "unqualified")
-            return finish("검증 기준 미달로 기존 합격 모델을 유지했습니다.", "기존 모델 유지")
+            return finish(
+                "검증 기준 미달로 기존 합격 모델을 유지했습니다.",
+                "기존 모델 유지",
+                attempt_status="rejected_unqualified",
+                accepted=False,
+            )
         if cancel.is_set():
             raise InterruptedError()
         if publish_event is not None:
@@ -904,9 +1045,34 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
             raise ValueError()
         _prune_quarantine_after_publish(folder, report)
         if passed and model_ready(folder):
-            return finish("화면 학습 완료 · 별도 세션 검증 통과", "모델 채택 완료")
-        return finish("화면 학습 완료 · 검증 기준 미달로 미리보기만 가능합니다.", "미리보기 저장 완료")
+            return finish(
+                "화면 학습 완료 · 별도 세션 검증 통과",
+                "모델 채택 완료",
+                attempt_status="accepted",
+                accepted=True,
+                qualified_flag=True,
+                practice_flag=False,
+            )
+        return finish(
+            "화면 학습 완료 · 검증 기준 미달로 미리보기만 가능합니다.",
+            "미리보기 저장 완료",
+            attempt_status="accepted",
+            accepted=True,
+            qualified_flag=False,
+            practice_flag=practice_ready(folder),
+        )
     except InterruptedError:
+        try:
+            _save_attempt_report(
+                folder,
+                report,
+                status="cancelled",
+                accepted=False,
+                regressed=False,
+                teacher=teacher,
+            )
+        except OSError:
+            pass
         return "화면 학습 중지"
     except Exception as error:
         code = getattr(error, "exit_code", None)
@@ -914,6 +1080,18 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
             worker.close()
             code = getattr(worker, "exit_code", None)
             worker = None
+        try:
+            _save_attempt_report(
+                folder,
+                report,
+                status="failed_error",
+                accepted=False,
+                regressed=False,
+                teacher=teacher,
+                error_detail=f"{stage}:{type(error).__name__}",
+            )
+        except OSError:
+            pass
         return _failure(folder, stage, error, code)
     finally:
         if worker:

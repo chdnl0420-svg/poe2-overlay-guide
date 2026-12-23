@@ -166,6 +166,128 @@ def _fixed_inference(net):
         torch.set_num_threads(threads)
 
 
+def _eval_with_predictions(evaluate_fn, head, actions, data, baseline_keys):
+    preds = []
+    try:
+        metrics = evaluate_fn(head, actions, data, baseline_keys, predictions=preds)
+    except TypeError:
+        metrics = evaluate_fn(head, actions, data, baseline_keys)
+        preds = None
+    return metrics, preds
+
+
+def _frame_diagnostics(truth_labels, pred_labels):
+    tp = {}
+    fp = {}
+    fn = {}
+    all_keys = set()
+    extra_key_only = 0
+    missing_key_only = 0
+    extra_key_breakdown = {}
+    for truth_row, pred_row in zip(truth_labels, pred_labels):
+        t_set = set(truth_row)
+        p_set = set(pred_row)
+        all_keys.update(t_set)
+        all_keys.update(p_set)
+        for k in t_set & p_set:
+            tp[k] = tp.get(k, 0) + 1
+        for k in p_set - t_set:
+            fp[k] = fp.get(k, 0) + 1
+        for k in t_set - p_set:
+            fn[k] = fn.get(k, 0) + 1
+        if t_set:
+            extra = p_set - t_set
+            missing = t_set - p_set
+            if extra and not missing:
+                extra_key_only += 1
+                for k in extra:
+                    extra_key_breakdown[k] = extra_key_breakdown.get(k, 0) + 1
+            elif missing and not extra:
+                missing_key_only += 1
+    per_key = {}
+    for k in sorted(all_keys):
+        tp_k = tp.get(k, 0)
+        fp_k = fp.get(k, 0)
+        fn_k = fn.get(k, 0)
+        pred_frames = tp_k + fp_k
+        true_frames = tp_k + fn_k
+        precision = round(tp_k / pred_frames, 4) if pred_frames else 0.0
+        recall = round(tp_k / true_frames, 4) if true_frames else 0.0
+        denom = 2 * tp_k + fp_k + fn_k
+        f1 = round(2 * tp_k / denom, 4) if denom else 0.0
+        per_key[k] = dict(
+            tp=tp_k,
+            fp=fp_k,
+            fn=fn_k,
+            precision=precision,
+            recall=recall,
+            f1=f1,
+            pred_frames=pred_frames,
+            true_frames=true_frames,
+        )
+    return dict(
+        extra_key_only=extra_key_only,
+        missing_key_only=missing_key_only,
+        per_key=per_key,
+        extra_key_breakdown=dict(sorted(extra_key_breakdown.items())),
+    )
+
+
+def _compare_exam_predictions(truth_labels, prev_preds, cand_preds, prev_keys, cand_keys):
+    new_keys = sorted(set(cand_keys) - set(prev_keys))
+    new_key_set = set(new_keys)
+    active_frames = 0
+    exact_prev = 0
+    exact_cand = 0
+    extra_only_prev = 0
+    extra_only_cand = 0
+    improved_frames = 0
+    regressed_frames = 0
+    new_key_only_fp = 0
+    new_key_fp_frames = 0
+    for truth_row, prev_row, cand_row in zip(truth_labels, prev_preds, cand_preds):
+        t_set = set(truth_row)
+        p_prev = set(prev_row)
+        p_cand = set(cand_row)
+        if new_key_set and (p_cand - t_set) & new_key_set:
+            new_key_fp_frames += 1
+        if not t_set:
+            continue
+        active_frames += 1
+        prev_ok = p_prev == t_set
+        cand_ok = p_cand == t_set
+        if prev_ok:
+            exact_prev += 1
+        if cand_ok:
+            exact_cand += 1
+        if not prev_ok and cand_ok:
+            improved_frames += 1
+        elif prev_ok and not cand_ok:
+            regressed_frames += 1
+        if t_set.issubset(p_prev) and (p_prev - t_set):
+            extra_only_prev += 1
+        cand_extra = p_cand - t_set
+        cand_missing = t_set - p_cand
+        if cand_extra and not cand_missing:
+            extra_only_cand += 1
+            if new_key_set and cand_extra.issubset(new_key_set):
+                new_key_only_fp += 1
+    return dict(
+        active_frames=active_frames,
+        exact_match_prev=exact_prev,
+        exact_match_cand=exact_cand,
+        exact_match_delta=exact_cand - exact_prev,
+        extra_key_only_prev=extra_only_prev,
+        extra_key_only_cand=extra_only_cand,
+        extra_key_only_delta=extra_only_cand - extra_only_prev,
+        improved_frames=improved_frames,
+        regressed_frames=regressed_frames,
+        new_keys=new_keys,
+        new_key_only_false_positives=new_key_only_fp,
+        new_key_false_positive_frames=new_key_fp_frames,
+    )
+
+
 def _attempt(root, report, candidate, previous, keys, net, policy, baseline):
     index, folders, history = _snapshot(root, report)
     with _fixed_inference(net) as prepare:
@@ -173,18 +295,33 @@ def _attempt(root, report, candidate, previous, keys, net, policy, baseline):
         data = policy["_extract"](folders, encoder, next(encoder.parameters()).device)
         if sum(len(x) for x, _, _ in data) != index["frames"]:
             raise ValueError("Incomplete exam extraction")
+        truth_labels = [list(row) for _, rows, _ in data for row in rows]
+        baseline_keys = report.get("baseline_keys", ())
 
         def grade(head, actions):
-            return _score(policy["_evaluate"](prepare(head), actions, data,
-                                              report.get("baseline_keys", ())))
+            metrics, preds = _eval_with_predictions(
+                policy["_evaluate"], prepare(head), actions, data, baseline_keys
+            )
+            return _score(metrics), preds
 
-        result = grade(candidate, keys)
-        old = grade(previous.head, previous.keys)["score"] if previous is not None else None
-    dropped = old is not None and result["score"] < old
-    result.update(previous_score=old, regressed=dropped, exam_id=index["exam_id"],
+        result, cand_preds = grade(candidate, keys)
+        old_score = None
+        prev_preds = None
+        if previous is not None:
+            old_res, prev_preds = grade(previous.head, previous.keys)
+            old_score = old_res["score"]
+    if cand_preds is not None and len(cand_preds) == len(truth_labels):
+        result.update(_frame_diagnostics(truth_labels, cand_preds))
+        if (previous is not None and prev_preds is not None
+                and len(prev_preds) == len(truth_labels)):
+            result["exam_diff"] = _compare_exam_predictions(
+                truth_labels, prev_preds, cand_preds, previous.keys, keys
+            )
+    dropped = old_score is not None and result["score"] < old_score
+    result.update(previous_score=old_score, regressed=dropped, exam_id=index["exam_id"],
                   frames=index["frames"])
     outcome = ("기준 점수" if baseline else "성능 하락" if dropped else
-               "동점" if old == result["score"] else "성능 향상" if old is not None else "첫 평가")
+               "동점" if old_score == result["score"] else "성능 향상" if old_score is not None else "첫 평가")
     row = dict(result, time=time.time(), outcome=outcome)
     with _child(history.parent, history.name).open("ab") as stream:
         stream.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
