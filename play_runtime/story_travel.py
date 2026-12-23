@@ -119,17 +119,32 @@ def tooltip(frame, point):
             if not zone(row["text"]) or abs(left+row["x"]+row["w"]/2-x)<=24]
 
 
-def world_map(frame):
+_last_title = (None, None)
+
+
+def map_title(frame):
+    global _last_title
     header, point = map_header(frame)
-    return bool(point and not (set(detect_ui_headers(frame).visible_panels)-{"waypoint"})
-                and not (set(detect_ui_headers(header).visible_panels)-{"waypoint"})
-                and (panels.waypoint_map(header) or panels._map_title(header,"세계지도")))
+    if not point or set(detect_ui_headers(frame).visible_panels)-{"waypoint"}:
+        return None
+    if header is not frame and set(detect_ui_headers(header).visible_panels)-{"waypoint"}:
+        return None
+    # Cover every OCR crop in panels._map_title. Never cache X or panel checks.
+    key = (panels._map_title, header[21:42,415:546].tobytes())
+    previous, title = _last_title
+    if key != previous:
+        title = next((s for s in ("세계","순간이동","세계지도")
+                      if panels._map_title(header,s)), None)
+        _last_title = key, title
+    return title
+
+
+def world_map(frame):
+    return map_title(frame) in ("세계","세계지도")
 
 
 def waypoint_menu(frame):
-    header, point = map_header(frame)
-    return bool(point and detect_ui_headers(frame).visible_panels == {"waypoint"}
-                and panels.waypoint_map(header))
+    return map_title(frame) == "순간이동"
 
 
 class StoryTravel:
@@ -158,11 +173,12 @@ class StoryTravel:
         app.story_until = 0
         return True
 
-    def safe(self, live, agent, *, waiting=False):
+    def safe(self, live, agent, *, waiting=False, guarded=False):
         app = live.computer
         info = read(live.root/"continuous_stream_status.json")
         mode = agent.get("mode")
         return (info and agent.get("running")
+                and (not guarded or (info.get("live") or {}).get("guard"))
                 and (mode in ("MOVE","UI_OPEN_SAFE_PAUSE") or
                      (waiting and mode in ("LOADING_SAFE_PAUSE","TOWN_SAFE_PAUSE","PAUSED_FOR_SUPERVISOR")))
                 and not (live.gold_target or live.order.stage or live.protected or live.stop.is_set()
@@ -174,6 +190,39 @@ class StoryTravel:
                     "farmDestination","farmReturning","farmingFallback","instanceResetNeeded",
                     "pendingTownTask","pendingTrade","manual","waypoint","travel","resting",
                     "menu","menuOpen","interrupted","interruption","storage")))
+
+    def adopt_world(self, live, agent, message, shot, frame):
+        """Use the existing checkpoint guard before taking over an open map."""
+        from .computer import bot, town
+        app = live.computer
+        origin = agent.get("currentZone")
+        if (message or self.phase or agent.get("mode") != "UI_OPEN_SAFE_PAUSE"
+                or not zone(origin) or origin in self.attempted or agent.get("moveHeld")
+                or (agent.get("lastHpRatio") or 0)<.8 or not self.safe(live,agent,guarded=True)
+                or not app.ready() or not bot.game_window_matches(shot)):
+            return False
+        goal = story_goal(agent)
+        path = route(origin,goal)
+        normalized, image = story_frame(shot,frame)
+        if not path or image is None or (self.field_checked and not town(origin)):
+            return False
+        # U replaces the skill strip. Check both visible globes on the map itself.
+        hp, mp = bot.estimate_hp_mp_ratio_bgr(frame)
+        if hp < .8 or mp <= 0:
+            return False
+        try:
+            if not world_map(image):
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+        self.origin, self.goal, self.path, self.hub = origin, goal, path, town(origin)
+        self.view, self.scan_phase = normalized, ""
+        self.phase, self.confirmed = "world", set()
+        self.attempted.add(origin)
+        self.field_checked |= not self.hub
+        now = time.monotonic()
+        self.deadline, app.story_until = now+3, now+5
+        return True
 
     def tick(self, live, agent, message):
         from .computer import town
@@ -208,7 +257,7 @@ class StoryTravel:
 
         def eligible():
             latest = read(live.root/"reflex_bot_status.json")
-            return (time.monotonic()<app.story_until and self.safe(live,latest)
+            return (time.monotonic()<app.story_until and self.safe(live,latest,guarded=True)
                     and latest.get("currentZone")==self.origin
                     and story_goal(latest)==self.goal
                     and not latest.get("moveHeld") and (latest.get("lastHpRatio") or 0)>=.8)
@@ -319,7 +368,15 @@ class StoryTravel:
             return True
 
         self.scan_phase = ""
-        if not app.close_accidental_waypoint(shot,frame,eligible,world=True,story_match=matches):
+        if world:
+            closed = app.close_accidental_waypoint(shot,frame,eligible,world=True,story_match=matches)
+        else:
+            point = map_header(frame)[1]
+            def same_menu(v):
+                return map_header(v)[1] == point and waypoint_menu(v)
+            closed = (point and (point == (612,32) or shot.get("storyHeight")==520)
+                      and eligible() and app.story_pointer(shot,point,eligible,same_menu,close=True))
+        if not closed:
             return self.finish(app,"verified_close_failed")
         self.target = choose(self.path,self.confirmed)
         if not world or not self.target:

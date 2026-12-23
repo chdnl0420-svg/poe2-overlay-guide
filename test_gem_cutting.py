@@ -65,14 +65,22 @@ class TestGemCuttingOverlay(unittest.TestCase):
             self.assertTrue(0.15 < rw < 0.30 and 0.08 < rh < 0.16)
 
     def test_recommended_gems_by_level_early_vs_mid(self) -> None:
+        start = get_recommended_bow_gems(4)
+        self.assertEqual([x["name"] for x in start], ["번개 화살", "피뢰침", "탈출 사격", "얼음 화살"])
+
         early = get_recommended_bow_gems(10)
         early_names = [x["name"] for x in early]
-        self.assertEqual(early_names, ["번개 화살", "피뢰침", "탈출 사격", "얼음 화살"])
+        self.assertEqual(early_names, ["번개 화살", "저격", "피뢰침", "탈출 사격", "얼음 화살"])
         self.assertTrue(all("Lv." in x["badge"] for x in early))
+
+        lv41 = get_recommended_bow_gems(41)
+        lv41_names = [x["name"] for x in lv41]
+        self.assertEqual(lv41_names, ["얼음 화살", "저격", "저격수의 징표", "연발 사격"])
+        self.assertNotIn("얼어붙는 포화", lv41_names)
 
         mid = get_recommended_bow_gems(55)
         mid_names = [x["name"] for x in mid]
-        self.assertEqual(mid_names, ["얼음 화살", "저격수의 징표", "회오리 사격"])
+        self.assertEqual(mid_names, ["얼음 화살", "저격", "저격수의 징표", "회오리 사격"])
         self.assertTrue(all("Lv." in x["badge"] for x in mid))
 
     def test_detect_gem_cutting_panel_on_real_screenshot_and_reject_passive_tree(self) -> None:
@@ -585,8 +593,9 @@ class TestGemCuttingOverlay(unittest.TestCase):
         all_link_text = " ".join(
             r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"]
         )
-        for kw in ("얼음 화살", "얼어붙는 포화", "탈출 사격", "얼음의 전령", "바람의 무희"):
+        for kw in ("얼음 화살", "저격", "탈출 사격", "얼음의 전령", "바람의 무희"):
             self.assertIn(kw, all_link_text, f"Lv.15 스킬 링크 가이드에 {kw} 누락: {all_link_text}")
+        self.assertNotIn("얼어붙는 포화", all_link_text)
         for locked_kw in ("전투 격분", "회오리 사격", "혼의 춤", "초치명타"):
             self.assertNotIn(locked_kw, all_link_text, f"Lv.15 미해금 스킬({locked_kw})이 섞여 있음: {all_link_text}")
             self.assertFalse(
@@ -636,8 +645,19 @@ class TestGemCuttingOverlay(unittest.TestCase):
         self.assertEqual(spirit15[1]["name"], "바람의 무희 (Lv.14)")
         links15 = get_skill_links_guide(15)
         all_txt = " ".join(r["skill"] + " " + " ".join(r["supports"]) for r in links15["rows"])
-        self.assertIn("얼어붙는 포화", all_txt)
+        self.assertIn("저격", all_txt)
+        self.assertNotIn("얼어붙는 포화", all_txt)
         self.assertIn("바람의 무희", all_txt)
+
+        # 감지용 그리드 좌표에는 얼어붙는 포화를 유지하고, Lv.41 추천에는 저격 1~4등급 보조 5종만 노출
+        self.assertIn("얼어붙는 포화", BOW_GEM_POSITIONS)
+        links41 = get_skill_links_guide(41)
+        snipe_rows = [r for r in links41["rows"] if r["skill"].split("(")[0].strip() == "저격"]
+        self.assertEqual(len(snipe_rows), 1)
+        self.assertEqual(
+            snipe_rows[0]["supports"],
+            ["기회의 창 I(Lv.1)", "모래시계(Lv.1)", "원거리 사격 I(Lv.14)", "요지부동 II(Lv.31)", "완벽(Lv.41)"],
+        )
 
 
 if __name__ == "__main__":

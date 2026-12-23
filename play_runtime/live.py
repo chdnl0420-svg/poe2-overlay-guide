@@ -889,6 +889,11 @@ class Live(threading.Thread):
             shot,frame=app.capture()
             if frame is None:
                 return
+            if self.story.adopt_world(self,agent,message,shot,frame):
+                self._startup_until=0
+                app.checkpoint_until=0
+                self._seen_move=token or getattr(self,"_seen_move",None)
+                return
             if pending:
                 self._startup_until=0
                 if panel_mod.waypoint_layout(frame):

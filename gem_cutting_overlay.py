@@ -79,6 +79,8 @@ _SUPPORT_GEM_UNCUT_TIER_MAP: Dict[str, Tuple[int, int]] = {
     "관통 I": (1, 1),
     "다중 사격 I": (1, 1),
     "결빙": (1, 1),
+    "기회의 창 I": (1, 1),
+    "기회의 창": (1, 1),
     "모래시계": (1, 1),
     "원소 집중": (1, 1),
     "고정": (1, 1),
@@ -93,6 +95,8 @@ _SUPPORT_GEM_UNCUT_TIER_MAP: Dict[str, Tuple[int, int]] = {
     # 2등급 (Lv.14~16)
     "원소 병기 I": (2, 14),
     "원소 병기 II": (2, 14),
+    "원거리 사격 I": (2, 14),
+    "원거리 사격": (2, 14),
     "범위 집중": (2, 14),
     "효율 I": (2, 14),
     "넘치는 충전 I": (2, 14),
@@ -102,10 +106,14 @@ _SUPPORT_GEM_UNCUT_TIER_MAP: Dict[str, Tuple[int, int]] = {
     "갈래": (2, 14),
     "사슬": (2, 14),
     # 3등급 (Lv.31~33)
+    "요지부동 II": (3, 31),
+    "요지부동": (3, 31),
     "살을 에는 서리 I": (3, 31),
     "살을 에는 서리 II": (3, 31),
     "초치명타": (3, 31),
     "치명타 피해 증가": (3, 31),
+    # 4등급 (Lv.41+)
+    "완벽": (4, 41),
 }
 
 
@@ -164,12 +172,33 @@ def get_gem_card_rel_rect(gem_name: str) -> Optional[Tuple[float, float, float, 
     return (rx, ry, CARD_WIDTH_RATIO, CARD_HEIGHT_RATIO)
 
 
+def _snipe_supports_for_level(level: int) -> List[str]:
+    """저격(Lv.6 · 미가공 스킬 3레벨)의 캐릭터 레벨별 추천 보조 젬(1~4등급)을 반환합니다."""
+    lv = max(1, int(level or 1))
+    supports = ["기회의 창 I(Lv.1)", "모래시계(Lv.1)"]
+    if lv >= 14:
+        supports.append("원거리 사격 I(Lv.14)")
+    if lv >= 31:
+        supports.append("요지부동 II(Lv.31)")
+    if lv >= 41:
+        supports.append("완벽(Lv.41)")
+    return supports
+
+
 def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
     """현재 캐릭터 레벨에 맞춰 「젬 가공 - 활」 창에서 하이라이트할 추천 스킬젬 목록을 반환합니다."""
     lv = max(1, int(level or 1))
-    if lv <= 13:
+    if lv <= 5:
         specs = [
             ("번개 화살", "★ 1순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
+            ("피뢰침", "★ 2순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
+            ("탈출 사격", "★ 3순위 · I (Lv.1)", "#E0B05C", "#FFE28A"),
+            ("얼음 화살", "⏳ V (Lv.14 해금)", "#C8A96A", "#F3DC9B"),
+        ]
+    elif lv <= 13:
+        specs = [
+            ("번개 화살", "★ 1순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
+            ("저격", "★ 보스 주력 · III (미가공 3레벨 · Lv.6)", "#34D399", "#75FFD6"),
             ("피뢰침", "★ 2순위 · I (Lv.1)", "#38BDF8", "#A6ECFF"),
             ("탈출 사격", "★ 3순위 · I (Lv.1)", "#E0B05C", "#FFE28A"),
             ("얼음 화살", "⏳ V (Lv.14 해금)", "#C8A96A", "#F3DC9B"),
@@ -177,22 +206,23 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
     elif lv <= 25:
         specs = [
             ("얼음 화살", "★ 1순위 · V (미가공 5레벨 · Lv.14)", "#38BDF8", "#A6ECFF"),
-            ("얼어붙는 포화", "★ 2순위 · III (미가공 3레벨 · Lv.6)", "#34D399", "#75FFD6"),
+            ("저격", "★ 보스 주력 · III (미가공 3레벨 · Lv.6)", "#34D399", "#75FFD6"),
             ("연발 사격", "★ 보스 · V (미가공 5레벨 · Lv.14)", "#E0B05C", "#FFE28A"),
             ("탈출 사격", "★ 유틸 · I (미가공 1레벨 · Lv.1)", "#A78BFA", "#DDD6FE"),
         ]
     elif lv <= 51:
         specs = [
             ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
-            ("저격수의 징표", "★ 2순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
-            ("얼어붙는 포화", "★ 3순위 · III (Lv.6)", "#34D399", "#75FFD6"),
+            ("저격", "★ 보스 주력 · III (Lv.6)", "#34D399", "#75FFD6"),
+            ("저격수의 징표", "★ 3순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
             ("연발 사격", "★ 보스 · V (Lv.14)", "#A78BFA", "#DDD6FE"),
         ]
     else:
         specs = [
             ("얼음 화살", "★ 1순위 · V (Lv.14)", "#38BDF8", "#A6ECFF"),
-            ("저격수의 징표", "★ 2순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
-            ("회오리 사격", "★ 3순위 · XI (Lv.41)", "#34D399", "#75FFD6"),
+            ("저격", "★ 보스 주력 · III (Lv.6)", "#34D399", "#75FFD6"),
+            ("저격수의 징표", "★ 3순위 · VII (Lv.22)", "#E0B05C", "#FFE28A"),
+            ("회오리 사격", "★ 보조 · XI (Lv.41)", "#A78BFA", "#DDD6FE"),
         ]
 
     out: List[Dict[str, Any]] = []
@@ -215,12 +245,30 @@ def get_recommended_bow_gems(level: int = 1) -> List[Dict[str, Any]]:
 def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
     """현재 캐릭터 레벨에 맞춰 「젬 가공 - 보조 젬」 창 상단에 표시할 추천 보조 젬 가이드를 반환합니다."""
     lv = max(1, int(level or 1))
+    if lv <= 5:
+        return [
+            {
+                "skill": "번개 화살(Lv.1)",
+                "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
+                "color": "#5FD3FF",
+            },
+            {
+                "skill": "피뢰침(Lv.1)",
+                "supports": ["과증폭(Lv.14)", "원소 집중(Lv.1)", "범위 집중(Lv.14)"],
+                "color": "#FFE28A",
+            },
+        ]
     if lv <= 13:
         return [
             {
                 "skill": "번개 화살(Lv.1)",
                 "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
                 "color": "#5FD3FF",
+            },
+            {
+                "skill": "저격(Lv.6)",
+                "supports": _snipe_supports_for_level(lv),
+                "color": "#34D399",
             },
             {
                 "skill": "피뢰침(Lv.1)",
@@ -235,13 +283,13 @@ def get_recommended_support_gems(level: int = 1) -> List[Dict[str, Any]]:
             "color": "#5FD3FF",
         },
         {
-            "skill": "얼어붙는 포화(Lv.6)",
-            "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "결빙(Lv.1)"],
-            "color": "#FFE28A",
+            "skill": "저격(Lv.6)",
+            "supports": _snipe_supports_for_level(lv),
+            "color": "#34D399",
         },
         {
             "skill": "얼음의 전령(Lv.14)",
-            "supports": ["살을 에는 서리 I(Lv.14)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
+            "supports": ["범위 확대 I(Lv.1)", "원소 병기 I(Lv.14)", "냉기 조율(Lv.1)"],
             "color": "#75FFD6",
         },
     ]
@@ -702,17 +750,27 @@ def detect_skills_panel(bgr: Optional[np.ndarray]) -> Optional[Tuple[int, int, i
 def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
     """현재 캐릭터 레벨에 맞춘 `G` 키 스킬 창용 「스킬별 보조 젬 연결 가이드」 데이터를 반환합니다."""
     lv = max(1, int(level or 1))
+    snipe_supports = _snipe_supports_for_level(lv)
     if lv <= 13:
-        return {
-            "level": lv,
-            "stage_label": "Lv.1~13 · 초반 번개 구간",
-            "rows": [
+        rows = [
+            {
+                "skill": "번개 화살(Lv.1)",
+                "role": "1순위",
+                "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
+                "color": "#5FD3FF",
+            },
+        ]
+        if lv >= 6:
+            rows.append(
                 {
-                    "skill": "번개 화살(Lv.1)",
-                    "role": "1순위",
-                    "supports": ["빠른 공격 I(Lv.1)", "다중 사격 I(Lv.1)", "번개 조율(Lv.1)", "원소 병기 I(Lv.14)"],
-                    "color": "#5FD3FF",
-                },
+                    "skill": "저격(Lv.6)",
+                    "role": "보스 주력",
+                    "supports": snipe_supports,
+                    "color": "#34D399",
+                }
+            )
+        rows.extend(
+            [
                 {
                     "skill": "피뢰침(Lv.1)",
                     "role": "2순위",
@@ -737,8 +795,13 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "supports": ["고정(Lv.1)", "힘줄 절단(Lv.1)", "눈부신 효력(Lv.1)"],
                     "color": "#6EE7B7",
                 },
-            ],
-            "footer_tip": "💡 Lv.14(5레벨 젬) 도달 시 [번개 화살(Lv.1)] → [얼음 화살(Lv.14)] 즉시 교체!",
+            ]
+        )
+        return {
+            "level": lv,
+            "stage_label": "Lv.6~13 · 초반 번개 · 저격 구간" if lv >= 6 else "Lv.1~5 · 초반 번개 구간",
+            "rows": rows,
+            "footer_tip": "💡 Lv.14(5레벨 젬) 도달 시 [번개 화살(Lv.1)] → [얼음 화살(Lv.14)] 즉시 교체! 보스는 [저격(Lv.6)] 집중 유지 후 완벽한 타이밍에 직접 명중.",
         }
     if lv <= 25:
         return {
@@ -752,9 +815,9 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "얼어붙는 포화(Lv.6)",
-                    "role": "보스 2버튼",
-                    "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
+                    "skill": "저격(Lv.6)",
+                    "role": "보스 주력",
+                    "supports": snipe_supports,
                     "color": "#34D399",
                 },
                 {
@@ -782,12 +845,12 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 평소 맵핑은 [얼음 화살] 1버튼 · 보스만 [얼어붙는 포화/연발 사격] 2~3버튼! (Lv.26+ 전투 격분 해금)",
+            "footer_tip": "💡 평소 맵핑은 [얼음 화살] 1버튼 · 보스는 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화! (Lv.26+ 전투 격분 해금)",
         }
     if lv <= 64:
         return {
             "level": lv,
-            "stage_label": "Lv.26~64 · 아이스샷 중반 완성 구간",
+            "stage_label": "Lv.41~64 · 아이스샷 · 저격 완성 구간" if lv >= 41 else "Lv.26~40 · 아이스샷 중반 완성 구간",
             "rows": [
                 {
                     "skill": "얼음 화살(Lv.14)",
@@ -796,9 +859,9 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#5FD3FF",
                 },
                 {
-                    "skill": "얼어붙는 포화(Lv.6)",
-                    "role": "보스 2버튼",
-                    "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "범위 집중(Lv.14)"],
+                    "skill": "저격(Lv.6)",
+                    "role": "보스 주력",
+                    "supports": snipe_supports,
                     "color": "#34D399",
                 },
                 {
@@ -838,7 +901,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                     "color": "#C4B5FD",
                 },
             ],
-            "footer_tip": "💡 맵핑 1버튼(얼음 화살) · 보스 2~3버튼(얼어붙는 포화/연발 사격) · Lv.65+ 혼의 춤·초치명타 확장",
+            "footer_tip": "💡 맵핑 1버튼(얼음 화살) · 보스: 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화 · Lv.65+ 혼의 춤·초치명타 확장",
         }
     return {
         "level": lv,
@@ -851,9 +914,9 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 "color": "#5FD3FF",
             },
             {
-                "skill": "얼어붙는 포화(Lv.6)",
-                "role": "보스 2버튼",
-                "supports": ["모래시계(Lv.1)", "냉기 조율(Lv.1)", "원소 병기 I(Lv.14)", "초치명타(Lv.31)"],
+                "skill": "저격(Lv.6)",
+                "role": "보스 주력",
+                "supports": snipe_supports,
                 "color": "#34D399",
             },
             {
@@ -887,7 +950,7 @@ def get_skill_links_guide(level: int = 1) -> Dict[str, Any]:
                 "color": "#6EE7B7",
             },
         ],
-        "footer_tip": "💡 치명타 확률 40%+ 확보 후 초치명타(Lv.31) 보조 효율 극대화",
+        "footer_tip": "💡 보스: 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화 · 치명타 확률 40%+ 확보 후 초치명타(Lv.31) 효율 극대화",
     }
 
 

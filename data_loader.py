@@ -122,9 +122,9 @@ DEFAULT_ACTS_ZONES: Dict[str, Any] = {
             "name_en": "Ziggurat Encampment",
             "level_range": "31-35",
             "todo": [
-                "★ Lv.14(5레벨 젬) 전환 타이밍! '얼음 화살(Ice Shot)' + '얼어붙는 포화' 해금",
+                "★ Lv.14(5레벨 젬) 전환 타이밍! '얼음 화살(Ice Shot)' 해금 (맵핑 주력)",
                 "천둥의 전령 → '얼음의 전령(Herald of Ice)' 교체",
-                "저격(Snipe) + 동결의 징표(Freezing Mark) 세팅 (무기 세트 2 활용)",
+                "보스 주력 '저격(Snipe)' + 동결의 징표(Freezing Mark) 세팅 (무기 세트 2 활용)",
                 "Lv.33 광신도 활(Cultist Bow) / 쌍줄 활(Dualstring Bow) 교체",
             ],
             "next_zone_ko": "정글 폐허 (Jungle Ruins) → 혼돈의 사원",
@@ -141,7 +141,7 @@ DEFAULT_ACTS_ZONES: Dict[str, Any] = {
                 "아이스샷 + 얼음의 전령 연쇄 시폭 체감 및 마나 수급 점검",
             ],
             "next_zone_ko": "독액 납골당 → 침수된 도시",
-            "tip": "보스는 동결의 징표 → 얼음 화살/연발 사격으로 동결 → 저격 차징 한 방!",
+            "tip": "보스는 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화!",
         },
         {
             "id": "a4_act4_hub",
@@ -212,7 +212,7 @@ DEFAULT_PASSIVE_PROGRESSION: Dict[str, Any] = {
             "title": "2단계: Lv.14 아이스샷 전환 & 리스펙 (Lv.14~44)",
             "level_min": 14,
             "level_max": 44,
-            "summary": "5레벨 젬(Lv.14)으로 얼음 화살·얼어붙는 포화·얼음의 전령에 진입하는 핵심 분기점! 초반 번개 전용 노드를 빼고 냉기·동결 축적 노드로 바꿔 찍습니다.",
+            "summary": "5레벨 젬(Lv.14)으로 얼음 화살(맵핑)·저격(보스 주력)·얼음의 전령에 진입하는 핵심 분기점! 초반 번개 전용 노드를 빼고 냉기·동결 축적 노드로 바꿔 찍습니다.",
             "take_next": [
                 {"name_ko": "얼음의 심장 (Heart of Ice)", "name_en": "Heart of Ice", "reason": "냉기 피해 및 냉기 저항 관통 확보"},
                 {"name_ko": "끝없는 눈보라 (Endless Blizzard)", "name_en": "Endless Blizzard", "reason": "잡몹 즉시 동결 → 얼음의 전령 연쇄 시폭 발동"},
@@ -457,16 +457,16 @@ class GuideDataStore:
         return stages[-1]
 
     def get_level_build_tip(self, level: int) -> str:
-        if level < 16:
-            return "Lv.1~15: 번개 화살 + 피뢰침으로 액트 1 고속 돌파! Lv.11 감시자 활 교체 확인."
+        if level < 6:
+            return "Lv.1~5: 번개 화살 + 피뢰침으로 액트 1 초반 돌파! Lv.6(미가공 3레벨) 저격 해금 준비."
         if level < 14:
-            return "Lv.1~13: 번개 화살 + 피뢰침으로 액트 1 초반 돌파! Lv.14(5레벨 젬) 도달 시 얼음 화살 즉시 전환."
+            return "Lv.6~13: 번개 화살 + 저격(보스 주력) · 피뢰침으로 액트 1 돌파! Lv.14(5레벨 젬) 도달 시 얼음 화살 즉시 전환."
         if level <= 25:
-            return "★ Lv.14~25 아이스샷 전환 구간! 얼음 화살 + 얼어붙는 포화 + 저격 + 얼음의 전령·바람의 무희 세팅."
+            return "★ Lv.14~25 아이스샷 전환 구간! 맵핑은 얼음 화살, 보스는 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화."
         if level < 45:
-            return "Lv.26~44: 얼음 화살 + 얼음의 전령 + 전투 격분! 보스는 저격수의 징표 → 동결 → 저격 차징."
+            return "Lv.26~44: 얼음 화살 + 얼음의 전령 + 전투 격분! 보스는 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화."
         if level < 56:
-            return "Lv.45~55: Lv.45 포격 활 교체 + 2차 끝없는 탄약 / 3차 몰려드는 바람(순풍) 확보."
+            return "Lv.45~55: Lv.45 포격 활 교체 + 2차 끝없는 탄약 / 3차 몰려드는 바람(순풍) 확보 · 보스는 저격 주력 유지."
         return "Lv.56+: 원소 저항 75% · 생명력 2,500+ 확인 후 아틀라스 초반 맵핑 진입 & 회피/ES 하이브리드 준비!"
 
 

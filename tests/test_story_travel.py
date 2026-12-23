@@ -1,6 +1,32 @@
 from play_runtime.story_travel import route, choose, label
 
 
+def test_exact_map_titles_without_panel_detection(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import story_travel as story
+    frame = np.zeros((576,960,3),np.uint8)
+    visible = set()
+    calls = []
+    def title(v, expected):
+        calls.append(expected)
+        return expected == ("세계","순간이동","세계 탐험")[v[30,480,0]]
+    monkeypatch.setattr(story.panels,"_map_title",title)
+    monkeypatch.setattr(story.panels,"close_point",lambda v,x,y: x==612)
+    monkeypatch.setattr(story,"detect_ui_headers",lambda v: SimpleNamespace(visible_panels=visible))
+    assert story.world_map(frame)
+    count = len(calls)
+    frame[250,400] = 255
+    assert not story.waypoint_menu(frame) and len(calls)==count
+    frame[30,480] = 1
+    assert story.waypoint_menu(frame) and not story.world_map(frame)
+    visible.add("inventory")
+    assert not story.waypoint_menu(frame)
+    visible.clear()
+    frame[30,480] = 2
+    assert not story.world_map(frame) and not story.waypoint_menu(frame)
+
+
 def test_current_objective_extends_only_matching_hop():
     from play_runtime.story_travel import story_goal
     agent = dict(currentZone="지구라트 야영지", goalText="밀림 유적",
@@ -8,6 +34,38 @@ def test_current_objective_extends_only_matching_hop():
     assert story_goal(agent) == "아자크 습지대"
     assert story_goal(dict(agent, questObjective="")) == "밀림 유적"
     assert story_goal(dict(agent, goalText="마틀란 수로")) != "아자크 습지대"
+
+
+def test_guarded_open_world_scans_then_approaches(monkeypatch,tmp_path):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import computer, story_travel as story
+    frame = np.zeros((576,960,3),np.uint8)
+    shot = dict(gameHwnd=3,imageHeight=576,imageWidth=960,cropWidth=960,cropHeight=576)
+    agent = dict(running=True,mode="UI_OPEN_SAFE_PAUSE",currentZone="지구라트 야영지",
+                 goalText="밀림 유적",lastHpRatio=1)
+    info = {"live":{"guard":False}}
+    monkeypatch.setattr(story,"read",lambda p: agent if p.name.startswith("reflex") else info)
+    monkeypatch.setattr(story,"log_event",lambda *a,**kw: None)
+    monkeypatch.setattr(computer.bot,"game_window_matches",lambda s: True)
+    monkeypatch.setattr(computer.bot,"estimate_hp_mp_ratio_bgr",lambda v: (1,1))
+    monkeypatch.setattr(story,"world_map",lambda v: True)
+    rows = iter([[],["밀림 유적"]])
+    monkeypatch.setattr(story,"tooltip",lambda *a: next(rows))
+    app = SimpleNamespace(manual=False,storage="",inventory_opened=False,passive_open=False,
+                          cards={},farm_hover=None,ready=lambda: True,capture=lambda: (shot,frame),
+                          _waypoint_markers=lambda v: [(200,300)],stop=SimpleNamespace(wait=lambda s: False),
+                          story_pointer=lambda s,p,eligible: eligible(),
+                          close_accidental_waypoint=lambda s,v,eligible,**kw: eligible())
+    live = SimpleNamespace(computer=app,root=tmp_path,gold_target=None,protected=False,
+                           order=SimpleNamespace(stage=""),stop=SimpleNamespace(is_set=lambda: False),
+                           messages=SimpleNamespace(empty=lambda: True))
+    t = story.StoryTravel()
+    assert not t.adopt_world(live,agent,None,shot,frame)
+    info["live"]["guard"] = True
+    assert t.adopt_world(live,agent,None,shot,frame) and t.phase=="world"
+    assert t.tick(live,agent,None) and t.confirmed=={"밀림 유적"}
+    assert t.tick(live,agent,None) and t.phase=="approach"
 
 
 def test_story_capture_geometry_and_fresh_click(monkeypatch):
@@ -174,3 +232,32 @@ def test_arrival_requires_new_matching_log(monkeypatch):
     travel.poll(app)
     assert events[0]["verified"] is False
     assert not app.story_until and app.review_until == 99
+
+
+def test_menu_rechecks_hover_name_before_travel(monkeypatch,tmp_path):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import story_travel as story
+    frame = np.zeros((576,960,3),np.uint8)
+    raw = dict(gameHwnd=3,imageHeight=576,imageWidth=960,cropWidth=960,cropHeight=576)
+    shot,_ = story.story_frame(raw,frame)
+    t = story.StoryTravel()
+    t.origin, t.target = "지구라트 야영지","밀림 유적"
+    t.phase, t.scan_phase, t.deadline, t.path = "menu","",5,[t.target]
+    log = tmp_path/"client.txt"
+    log.write_bytes(b"abc")
+    monkeypatch.setattr(story.goals,"find_poe2_log_path",lambda: log)
+    monkeypatch.setattr(story.goals,"read_latest_zone_from_log",lambda p: t.origin)
+    monkeypatch.setattr(story,"waypoint_menu",lambda v: True)
+    rows = iter([[],[t.target],["아자크 습지대"],[t.target]])
+    monkeypatch.setattr(story,"tooltip",lambda *a: next(rows))
+    def pointer(s,p,eligible,verify=None):
+        if verify:
+            assert not verify(frame)
+            return verify(frame)
+        return True
+    app = SimpleNamespace(capture=lambda: (raw,frame),story_pointer=pointer,
+                          stop=SimpleNamespace(wait=lambda s: False),
+                          _waypoint_markers=lambda v: [(200,300)])
+    assert t.advance(app,shot,frame,lambda: True,1)
+    assert t.phase=="arrival" and t.arrival[:3]==(log,3,t.target)

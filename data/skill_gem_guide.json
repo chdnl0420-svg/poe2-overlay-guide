@@ -3,40 +3,58 @@
   "build_name": "POE2 1.0 레인저 데드아이 아이스샷",
   "stages": [
     {
-      "id": "early_lightning",
-      "label": "Lv.1~13 액트 1 초반 육성 (번개 화살 구간)",
+      "id": "early_lightning_start",
+      "label": "Lv.1~5 액트 1 초반 육성 (번개 화살 시작 구간)",
       "min_level": 1,
-      "max_level": 13,
+      "max_level": 5,
       "recommended_uncut_skill": ["번개 화살", "피뢰침", "탈출 사격"],
       "recommended_uncut_spirit": ["천둥의 전령", "바람의 무희"],
       "recommended_uncut_support": ["빠른 공격 I", "다중 사격 I", "번개 조율"]
     },
     {
+      "id": "early_lightning",
+      "label": "Lv.6~13 액트 1 초반 육성 (번개 화살 · 저격 구간)",
+      "min_level": 6,
+      "max_level": 13,
+      "recommended_uncut_skill": ["번개 화살", "저격", "피뢰침", "탈출 사격"],
+      "recommended_uncut_spirit": ["천둥의 전령", "바람의 무희"],
+      "recommended_uncut_support": ["빠른 공격 I", "기회의 창 I", "모래시계", "다중 사격 I"]
+    },
+    {
       "id": "early_iceshot",
-      "label": "Lv.14~25 얼음 화살 초반 전환 구간",
+      "label": "Lv.14~25 얼음 화살 · 저격 초반 전환 구간",
       "min_level": 14,
       "max_level": 25,
-      "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "연발 사격", "탈출 사격"],
+      "recommended_uncut_skill": ["얼음 화살", "저격", "연발 사격", "탈출 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희"],
-      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"]
+      "recommended_uncut_support": ["빠른 공격 I", "기회의 창 I", "원거리 사격 I", "모래시계", "냉기 조율", "결빙", "원소 병기 I"]
     },
     {
       "id": "mid_iceshot_swap",
-      "label": "Lv.26~64 아이스샷 중반 완성 구간",
+      "label": "Lv.26~40 아이스샷 · 저격 중반 구간",
       "min_level": 26,
-      "max_level": 64,
-      "recommended_uncut_skill": ["얼음 화살", "얼어붙는 포화", "저격수의 징표", "연발 사격"],
+      "max_level": 40,
+      "recommended_uncut_skill": ["얼음 화살", "저격", "저격수의 징표", "연발 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희", "전투 격분"],
-      "recommended_uncut_support": ["빠른 공격 I", "냉기 조율", "결빙", "원소 병기 I"]
+      "recommended_uncut_support": ["빠른 공격 I", "요지부동 II", "원거리 사격 I", "기회의 창 I", "모래시계", "냉기 조율", "결빙"]
+    },
+    {
+      "id": "mid_late_iceshot_snipe",
+      "label": "Lv.41~64 아이스샷 · 저격 완성 구간",
+      "min_level": 41,
+      "max_level": 64,
+      "recommended_uncut_skill": ["얼음 화살", "저격", "저격수의 징표", "연발 사격"],
+      "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희", "전투 격분"],
+      "recommended_uncut_support": ["완벽", "요지부동 II", "원거리 사격 I", "기회의 창 I", "모래시계", "빠른 공격 I", "원소 병기 I"]
     },
     {
       "id": "endgame_iceshot",
       "label": "Lv.65+ 엔드게임·맵핑 구간",
       "min_level": 65,
       "max_level": 100,
-      "recommended_uncut_skill": ["얼음 화살", "연발 사격", "회오리 사격"],
+      "recommended_uncut_skill": ["얼음 화살", "저격", "연발 사격", "회오리 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "혼의 춤", "바람의 무희"],
-      "recommended_uncut_support": ["원소 병기 I", "초치명타", "다중 사격 I"]
+      "recommended_uncut_support": ["원소 병기 I", "완벽", "요지부동 II", "초치명타", "다중 사격 I"]
     }
   ],
   "gems": [
@@ -65,7 +83,7 @@
       "max_level": 13,
       "stage_range": "Lv.1~13 (액트 1 초반 보스전)",
       "socket_target": "보조 공격 스킬 슬롯 (보스/희귀 몬스터용)",
-      "replaces": "빈 슬롯에 새로 장착 (Lv.14 전환 후 [얼어붙는 포화]·[저격]과 교체)",
+      "replaces": "빈 슬롯에 새로 장착 (Lv.6+ 보스 주력 [저격]으로 전환)",
       "replace_action": "equip",
       "recommended_supports": ["다중 사격 I", "번개 조율", "과증폭"],
       "reason": "바닥에 피뢰침을 깔고 번개 화살로 터뜨리면 초반 보스 딜이 폭발합니다."
@@ -86,21 +104,6 @@
       "reason": "빌드 핵심 주력기입니다. Lv.14(5레벨 젬)부터 냉기 파편 폭발 + 얼음의 전령 연쇄로 맵핑 속도가 압도적입니다."
     },
     {
-      "id": "freezing_salvo",
-      "name_ko": "얼어붙는 포화",
-      "name_en": "Freezing Salvo",
-      "aliases": ["얼어붙는 포화", "얼어붙는포화", "freezing salvo"],
-      "role": "active",
-      "min_level": 6,
-      "max_level": 100,
-      "stage_range": "Lv.6~100 (보스·희귀 동결 폭딜 보조기)",
-      "socket_target": "보스전/희귀 몹 폭딜 보조 스킬 슬롯",
-      "replaces": "Lv.14 아이스샷 전환 시 [피뢰침]과 교체",
-      "replace_action": "equip",
-      "recommended_supports": ["모래시계", "냉기 조율", "결빙"],
-      "reason": "자동 충전되는 얼음 화살을 한 번에 쏟아부어 보스 동결 축적과 순간 딜을 크게 높입니다."
-    },
-    {
       "id": "snipe",
       "name_ko": "저격",
       "name_en": "Snipe",
@@ -108,12 +111,12 @@
       "role": "active",
       "min_level": 6,
       "max_level": 100,
-      "stage_range": "Lv.6~100 (동결된 보스 일격 폭딜기)",
-      "socket_target": "보스 동결 후 사용하는 차징 폭딜 스킬 슬롯",
-      "replaces": "빈 스킬 슬롯에 장착",
+      "stage_range": "Lv.6~100 (미가공 스킬 3레벨 · 보스 주력 스킬)",
+      "socket_target": "보스 주력 스킬 슬롯 (동결 후 집중 유지·완벽 타이밍 발사)",
+      "replaces": "빈 스킬 슬롯에 장착 (Lv.6 미가공 스킬 젬 3레벨부터 보스 주력으로 사용)",
       "replace_action": "equip",
-      "recommended_supports": ["모래시계", "냉기 조율", "원소 병기 I"],
-      "reason": "얼음 화살·얼어붙는 포화로 동결시킨 보스에게 완벽 타이밍으로 쏘면 확정 치명타 폭딜이 들어갑니다."
+      "recommended_supports": ["기회의 창 I", "모래시계", "원거리 사격 I", "요지부동 II", "완벽"],
+      "reason": "얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화."
     },
     {
       "id": "escape_shot",
@@ -444,6 +447,81 @@
       "replace_action": "equip",
       "recommended_supports": [],
       "reason": "적중 시 화살이 양옆으로 갈라져 화면 전체 커버 범위를 넓힙니다."
+    },
+    {
+      "id": "window_of_opportunity",
+      "name_ko": "기회의 창 I",
+      "name_en": "Window of Opportunity I",
+      "aliases": ["기회의 창", "기회의 창 II", "window of opportunity", "window of opportunity i", "window of opportunity ii"],
+      "role": "support",
+      "min_level": 1,
+      "max_level": 100,
+      "stage_range": "Lv.1~100 (1등급 · 저격 보스 주력 핵심 보조젬)",
+      "socket_target": "[저격 (Snipe)] 1등급 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 최우선 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "완벽한 타이밍에 발사한 저격의 명중·폭발 피해를 크게 증폭하는 1등급 핵심 보조젬입니다."
+    },
+    {
+      "id": "hourglass",
+      "name_ko": "모래시계",
+      "name_en": "Hourglass",
+      "aliases": ["모래시계 보조", "hourglass"],
+      "role": "support",
+      "min_level": 1,
+      "max_level": 100,
+      "stage_range": "Lv.1~100 (1등급 · 저격 보스 주력 핵심 보조젬)",
+      "socket_target": "[저격 (Snipe)] 1등급 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "재사용 대기시간을 추가하는 대신 저격 한 방의 폭발 피해를 크게 증폭합니다."
+    },
+    {
+      "id": "longshot",
+      "name_ko": "원거리 사격 I",
+      "name_en": "Longshot I",
+      "aliases": ["원거리 사격", "원거리 사격 II", "longshot", "longshot i", "longshot ii"],
+      "role": "support",
+      "min_level": 14,
+      "max_level": 100,
+      "stage_range": "Lv.14~100 (2등급 · 저격 보스 주력 핵심 보조젬)",
+      "socket_target": "[저격 (Snipe)] 2등급 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "안전 거리를 유지한 원거리 저격 명중 시 피해를 크게 끌어올리는 2등급 보조젬입니다."
+    },
+    {
+      "id": "stoicism",
+      "name_ko": "요지부동 II",
+      "name_en": "Stoicism II",
+      "aliases": ["요지부동", "요지부동 I", "stoicism", "stoicism ii", "steadfast", "steadfast ii"],
+      "role": "support",
+      "min_level": 31,
+      "max_level": 100,
+      "stage_range": "Lv.31~100 (3등급 · 저격 집중 유지 안정성 보조젬)",
+      "socket_target": "[저격 (Snipe)] 3등급 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "저격 집중 유지 중 끊김을 줄여 완벽한 타이밍에 안정적으로 직접 명중하게 돕는 3등급 보조젬입니다."
+    },
+    {
+      "id": "perfection",
+      "name_ko": "완벽",
+      "name_en": "Perfection",
+      "aliases": ["완벽 보조", "perfection", "flawless"],
+      "role": "support",
+      "min_level": 41,
+      "max_level": 100,
+      "stage_range": "Lv.41~100 (4등급 · 저격 완벽 타이밍 강화 보조젬)",
+      "socket_target": "[저격 (Snipe)] 4등급 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "완벽한 타이밍에 직접 명중해 동결 소모로 폭발을 강화하는 저격의 화력을 극대화하는 4등급 보조젬입니다."
     },
     {
       "id": "critical_damage",

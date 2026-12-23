@@ -17,7 +17,9 @@ from .learning_history import RecordingClock
 
 
 class _End(Exception):
-    pass
+    def __init__(self, reason, detail=""):
+        super().__init__(reason)
+        self.detail = detail
 
 
 _MESSAGES = {
@@ -129,11 +131,17 @@ def _bindings(text):
 
 
 def _chat(frame):
-    # Long horizontal borders or a dark chat entry bar above the globes.
+    # Fixed 960x576 client coordinates. A long chat border is enough to veto.
     gray = cv2.cvtColor(frame[285:472, 16:348], cv2.COLOR_BGR2GRAY)
-    edges = np.abs(np.diff(gray.astype(np.int16), axis=0))
-    return bool(((edges > 18).mean(axis=1) > .72).any()
-                or ((gray < 26).mean(axis=1) > .93).sum() >= 14)
+    edges = np.diff(gray.astype(np.int16), axis=0)
+    if ((np.abs(edges) > 18).mean(axis=1) > .72).any():
+        return True
+    # On dim terrain require a coherent step down into the input box and
+    # a step back up 10-36 pixels later, just above the globes.
+    entry = edges[380-285:]
+    tops = np.flatnonzero((entry < -5).mean(axis=1) > .65)
+    bottoms = (entry > 5).mean(axis=1) > .65
+    return any(bottoms[y+10:y+37].any() for y in tops)
 
 
 def _human_screen(bot, frame):
@@ -141,9 +149,11 @@ def _human_screen(bot, frame):
     from ui_header_detector import detect_ui_headers
     panels = set(detect_ui_headers(frame).visible_panels)
     if panels:
-        if (panels - {"inventory", "stash"} or _chat(frame)
+        if _chat(frame):
+            raise _End("unsafe_screen", "채팅 입력창")
+        if (panels - {"inventory", "stash"}
                 or death_banner(frame) or not _panel_hud(frame)):
-            raise _End("unsafe_screen")
+            raise _End("unsafe_screen", "패널 또는 HUD 확인 실패")
         from .inventory import vendor_open
         try:
             if vendor_open(frame, panels):
@@ -159,11 +169,16 @@ def _human_screen(bot, frame):
 def _check_screen(bot, frame):
     from .poe2_checkpoint import death_banner
     from ui_header_detector import detect_ui_headers
-    if (_chat(frame) or death_banner(frame) or detect_ui_headers(frame).visible_panels
-            or bot.detect_any_ui_panel_open_bgr(frame)
-            or not bot.is_active_ingame_hud_bgr(frame)
-            or not bot.estimate_hp_mp_ratio_bgr(frame)[0] > .02):
-        raise _End("unsafe_screen")
+    if _chat(frame):
+        raise _End("unsafe_screen", "채팅 입력창")
+    if death_banner(frame):
+        raise _End("unsafe_screen", "사망 화면")
+    if detect_ui_headers(frame).visible_panels or bot.detect_any_ui_panel_open_bgr(frame):
+        raise _End("unsafe_screen", "메뉴 또는 패널")
+    if not bot.is_active_ingame_hud_bgr(frame):
+        raise _End("unsafe_screen", "HUD 미감지")
+    if not bot.estimate_hp_mp_ratio_bgr(frame)[0] > .02:
+        raise _End("unsafe_screen", "생명력 확인 실패")
 
 
 def _panel_hud(frame):
@@ -645,10 +660,10 @@ class DemoRecorder:
                     segment += 1
                 folder = None
                 stable = 0
-                if paused != cause:
+                if paused != cause or self._state.get("error", "") != exc.detail:
                     paused = cause
                     with self._lock:
-                        self._publish("paused", cause, running=True)
+                        self._publish("paused", cause, error=exc.detail, running=True)
                 lost.clear()
                 after = time.monotonic()
                 self._stop.wait(.1)

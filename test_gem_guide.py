@@ -225,6 +225,45 @@ class TestGemGuide(unittest.TestCase):
         self.assertEqual(eval_res["gem_sockets"], 4)
         self.assertTrue(eval_res["corrupted"])
 
+    def test_snipe_boss_main_skill_and_freezing_salvo_skipped(self) -> None:
+        snipe_txt = "아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n저격\n--------\n레벨: 3\n"
+        for lv in (6, 15, 41):
+            res = evaluate_gem_clipboard(snipe_txt, level=lv)
+            self.assertIsNotNone(res)
+            self.assertEqual(res["verdict_kind"], "equip")
+            self.assertEqual(
+                res["recommended_supports"],
+                ["기회의 창 I", "모래시계", "원거리 사격 I", "요지부동 II", "완벽"],
+            )
+            joined = " ".join(res["summary_lines"])
+            self.assertIn("얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.", joined)
+            self.assertNotIn("확정 치명타", joined)
+            self.assertNotIn("얼어붙는 포화", joined)
+
+        salvo_txt = "아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n얼어붙는 포화\n--------\n레벨: 3\n"
+        res_salvo = evaluate_gem_clipboard(salvo_txt, level=41)
+        self.assertIsNotNone(res_salvo)
+        self.assertEqual(res_salvo["verdict_kind"], "skip")
+
+        uncut_lv41 = (
+            "아이템 종류: 미가공 스킬 젬\n"
+            "아이템 희귀도: 화폐\n"
+            "미가공 스킬 젬 (레벨 11)\n"
+            "--------\n"
+            "우클릭하여 스킬 젬을 조각합니다.\n"
+        )
+        res_uncut = evaluate_gem_clipboard(uncut_lv41, level=41)
+        self.assertIsNotNone(res_uncut)
+        top_names = [it["name_ko"] for it in res_uncut["recommended_top3"]]
+        self.assertEqual(top_names[:2], ["얼음 화살", "저격"])
+        self.assertNotIn("얼어붙는 포화", top_names)
+
+        for sup_name in ("기회의 창 I", "모래시계", "원거리 사격 I", "요지부동 II", "완벽"):
+            sup_txt = f"아이템 종류: 보조 젬\n아이템 희귀도: 젬\n{sup_name}\n--------\n레벨: 1\n"
+            res_sup = evaluate_gem_clipboard(sup_txt, level=41)
+            self.assertIsNotNone(res_sup, f"{sup_name} 매칭 실패")
+            self.assertEqual(res_sup["verdict_kind"], "equip", f"{sup_name} Lv.41 장착 추천 실패")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

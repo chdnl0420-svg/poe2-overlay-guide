@@ -136,8 +136,10 @@ class TestInAppGameViews(unittest.TestCase):
             self.assertEqual(len(w.bow_gem_cards), 24, "활 젬 가공 그리드 24개 카드가 모두 렌더링되어야 함")
             self.assertIn("얼어붙는 포화", w.bow_gem_cards)
             self.assertIn("얼음 화살", w.bow_gem_cards)
+            self.assertIn("저격", w.bow_gem_cards)
             self.assertTrue(w.is_bow_gem_recommended("얼음 화살"))
-            self.assertTrue(w.is_bow_gem_recommended("얼어붙는 포화"))
+            self.assertTrue(w.is_bow_gem_recommended("저격"))
+            self.assertFalse(w.is_bow_gem_recommended("얼어붙는 포화"))
 
             spirit_names = [c.property("gem_name") for c in w.spirit_cards]
             self.assertTrue(any("바람의 무희" in str(n) for n in spirit_names))
@@ -399,14 +401,14 @@ class TestInAppGameViews(unittest.TestCase):
         rows = g15["rows"]
         skill_names = [r["skill"] for r in rows]
 
-        for expected in ("얼음 화살", "얼어붙는 포화", "얼음의 전령", "바람의 무희", "탈출 사격"):
+        for expected in ("얼음 화살", "저격", "얼음의 전령", "바람의 무희", "탈출 사격"):
             matched = [r for r in rows if expected in r["skill"]]
             self.assertEqual(len(matched), 1, f"Lv.15에 '{expected}'가 정확히 1개의 독립 행으로 있어야 함: {skill_names}")
             self.assertNotIn("·", matched[0]["skill"], f"합쳐진 스킬 행이 남아 있음: {matched[0]['skill']}")
             self.assertGreaterEqual(len(matched[0]["supports"]), 1, f"'{expected}' 행에 전용 보조 젬이 있어야 함")
         self.assertFalse(
-            any(r["skill"].split("(")[0].strip() == "저격" for r in rows),
-            f"v1.0.96: Lv.15에 저격이 제거되어야 함: {skill_names}",
+            any(r["skill"].split("(")[0].strip() == "얼어붙는 포화" for r in rows),
+            f"Lv.15에 얼어붙는 포화 추천이 제거되어야 함: {skill_names}",
         )
 
         # 얼음의 전령 보조 소켓에 바람의 무희가 잘못 섞이면 안 됨
@@ -416,17 +418,25 @@ class TestInAppGameViews(unittest.TestCase):
             f"얼음의 전령 보조 소켓에 바람의 무희가 섞여 있음: {hoi_row['supports']}",
         )
 
-        # 모든 구간(Lv.10, Lv.35, Lv.75)에서 합쳐진 '·' 스킬 행 0건
-        for lv in (10, 35, 75):
-            for r in get_skill_links_guide(lv)["rows"]:
+        # 모든 구간(Lv.6, 10, 15, 29, 35, 41, 75)에서 합쳐진 '·' 스킬 행 0건 + 중복 행 0건 + 저격 보스 주력 유지
+        for lv in (6, 10, 15, 29, 35, 41, 75):
+            lv_rows = get_skill_links_guide(lv)["rows"]
+            base_names = [r["skill"].split("(")[0].strip() for r in lv_rows]
+            self.assertEqual(len(base_names), len(set(base_names)), f"Lv.{lv}에 중복 스킬 행 존재: {base_names}")
+            self.assertEqual(base_names.count("저격"), 1, f"Lv.{lv}에 저격 행이 정확히 1개여야 함: {base_names}")
+            self.assertNotIn("얼어붙는 포화", base_names, f"Lv.{lv}에 얼어붙는 포화가 남아 있음: {base_names}")
+            for r in lv_rows:
                 self.assertNotIn("·", r["skill"], f"Lv.{lv}에 합쳐진 스킬 행 존재: {r['skill']}")
 
         # InAppSkillGuideWidget 추천 활 젬 카드에 보조 젬 요약 툴팁 및 텍스트 표시 검증
         w = InAppSkillGuideWidget()
         try:
-            w.set_level(15)
-            card_salvo = w.bow_gem_cards["얼어붙는 포화"]
-            self.assertIn("모래시계", card_salvo.toolTip())
+            w.set_level(41)
+            card_snipe = w.bow_gem_cards["저격"]
+            self.assertIn("기회의 창 I", card_snipe.toolTip())
+            self.assertIn("모래시계", card_snipe.toolTip())
+            self.assertIn("완벽", card_snipe.toolTip())
+            self.assertNotIn("확정 치명타", card_snipe.toolTip())
             card_ice = w.bow_gem_cards["얼음 화살"]
             self.assertIn("빠른 공격", card_ice.toolTip())
         finally:
@@ -1280,10 +1290,11 @@ class TestInAppGameViews(unittest.TestCase):
         self.assertIn("거신의 계곡", act2_zones)
         self.assertNotIn("거인의 계곡", act2_zones)
 
-    def test_no_snipe_and_uncut_gem_level_tier_badges_and_tooltips(self) -> None:
-        """v1.0.96: 저격 제거 + 버튼 역할 표기 명확화 + 모든 스킬·정신력·보조 젬 최소 미가공 젬 레벨/등급 표시 검증."""
+    def test_snipe_boss_main_and_uncut_gem_level_tier_badges_and_tooltips(self) -> None:
+        """v1.1.209: 저격 보스 주력 전환 + 얼어붙는 포화 추천 제거 + 1~4등급 미가공 젬 배지·툴팁·데이터 정합성 검증."""
         from PySide6 import QtWidgets
         from gem_cutting_overlay import (
+            BOW_GEM_POSITIONS,
             get_gem_uncut_requirement,
             get_recommended_bow_gems,
             get_recommended_support_gems,
@@ -1291,36 +1302,65 @@ class TestInAppGameViews(unittest.TestCase):
         )
         from in_app_game_views import InAppSkillGuideWidget, build_gem_tooltip
 
-        # 1) Lv.20 / Lv.29 / Lv.70에서 저격(Snipe) 완전 제거 & 직관적 버튼 역할 표기 확인
-        for lv in (20, 29, 70):
+        # 1) 모든 Lv.6+ 구간(특히 Lv.41)에서 저격 보스 주력 1행 유지 & 얼어붙는 포화 추천 완전 제거
+        for lv in (6, 10, 15, 20, 29, 41, 70):
             rows = get_skill_links_guide(lv)["rows"]
             base_names = [r["skill"].split("(")[0].strip() for r in rows]
-            self.assertNotIn("저격", base_names, f"Lv.{lv}에 '저격'이 남아 있음: {base_names}")
+            self.assertEqual(len(base_names), len(set(base_names)), f"Lv.{lv} 중복 스킬 행 존재: {base_names}")
+            self.assertEqual(base_names.count("저격"), 1, f"Lv.{lv}에 '저격' 행이 정확히 1개여야 함: {base_names}")
+            self.assertNotIn("얼어붙는 포화", base_names, f"Lv.{lv}에 '얼어붙는 포화'가 남아 있음: {base_names}")
 
-        rec20_names = [r["name"] for r in get_recommended_bow_gems(20)]
-        self.assertNotIn("저격", rec20_names)
-        self.assertIn("얼음 화살", rec20_names)
-        self.assertIn("얼어붙는 포화", rec20_names)
+        for lv in (6, 20, 41, 55):
+            rec_names = [r["name"] for r in get_recommended_bow_gems(lv)]
+            self.assertIn("저격", rec_names)
+            self.assertNotIn("얼어붙는 포화", rec_names)
+            if lv >= 14:
+                self.assertEqual(rec_names[0], "얼음 화살")
 
-        sup20_skills = " ".join(s["skill"] for s in get_recommended_support_gems(20))
-        self.assertNotIn("저격(Lv.6)", sup20_skills)
+        # Lv.41 저격 추천 보조 젬 5종 (1~4등급) 정확성 검증
+        expected_lv41_snipe_sups = [
+            "기회의 창 I(Lv.1)",
+            "모래시계(Lv.1)",
+            "원거리 사격 I(Lv.14)",
+            "요지부동 II(Lv.31)",
+            "완벽(Lv.41)",
+        ]
+        sup41 = get_recommended_support_gems(41)
+        sup41_by_skill = {s["skill"]: s["supports"] for s in sup41}
+        self.assertIn("저격(Lv.6)", sup41_by_skill)
+        self.assertEqual(sup41_by_skill["저격(Lv.6)"], expected_lv41_snipe_sups)
+        self.assertFalse(any("얼어붙는 포화" in s["skill"] for s in sup41))
 
-        roles29 = {r["skill"].split("(")[0].strip(): r["role"] for r in get_skill_links_guide(29)["rows"]}
-        self.assertEqual(roles29["얼음 화살"], "맵핑 1버튼")
-        self.assertEqual(roles29["얼어붙는 포화"], "보스 2버튼")
-        self.assertEqual(roles29["연발 사격"], "보스 3버튼")
-        self.assertEqual(roles29["얼음의 전령"], "자동 오라(버튼X)")
-        self.assertEqual(roles29["탈출 사격"], "유틸(선택)")
+        links41 = get_skill_links_guide(41)
+        rows41_by_base = {r["skill"].split("(")[0].strip(): r for r in links41["rows"]}
+        self.assertEqual(rows41_by_base["얼음 화살"]["role"], "맵핑 1버튼")
+        self.assertEqual(rows41_by_base["저격"]["role"], "보스 주력")
+        self.assertEqual(rows41_by_base["저격"]["supports"], expected_lv41_snipe_sups)
+        self.assertEqual(rows41_by_base["연발 사격"]["role"], "보스 3버튼")
+        self.assertEqual(rows41_by_base["얼음의 전령"]["role"], "자동 오라(버튼X)")
+        self.assertEqual(rows41_by_base["탈출 사격"]["role"], "유틸(선택)")
 
-        # 2) SSOT get_gem_uncut_requirement 검증
+        # 감지용 그리드 좌표 및 아이콘 매핑에는 얼어붙는 포화가 유지되어야 함
+        self.assertIn("얼어붙는 포화", BOW_GEM_POSITIONS)
+        icon_idx = json.loads((ROOT / "data" / "gem_icons" / "index.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("얼어붙는 포화", icon_idx)
+        self.assertIn("저격", icon_idx)
+
+        # 2) SSOT get_gem_uncut_requirement 검증 (저격 + 1~4등급 보조 젬 포함)
         cases = [
             ("얼음 화살", "skill", 5, "미가공 스킬 5레벨"),
+            ("저격", "skill", 3, "미가공 스킬 3레벨"),
             ("얼어붙는 포화", "skill", 3, "미가공 스킬 3레벨"),
             ("얼음의 전령", "spirit", 4, "미가공 정신력 4레벨"),
             ("전투 격분", "spirit", 8, "미가공 정신력 8레벨"),
+            ("기회의 창 I", "support", 1, "미가공 보조 1등급"),
+            ("모래시계", "support", 1, "미가공 보조 1등급"),
+            ("원거리 사격 I", "support", 2, "미가공 보조 2등급"),
             ("원소 병기 I", "support", 2, "미가공 보조 2등급"),
             ("눈부신 효력", "support", 1, "미가공 보조 1등급"),
+            ("요지부동 II", "support", 3, "미가공 보조 3등급"),
             ("초치명타", "support", 3, "미가공 보조 3등급"),
+            ("완벽", "support", 4, "미가공 보조 4등급"),
         ]
         for gname, exp_kind, exp_lv, exp_badge in cases:
             req = get_gem_uncut_requirement(gname)
@@ -1329,24 +1369,38 @@ class TestInAppGameViews(unittest.TestCase):
             self.assertEqual(req["short_badge"], exp_badge, gname)
             self.assertIn("미가공", req["full_label"], gname)
 
-        # 3) build_gem_tooltip에 미가공 생성 요구 포함 검증
+        # 3) build_gem_tooltip에 미가공 생성 요구·저격 운용법 포함 & 확정 치명타 금지 검증
+        snipe_tip = build_gem_tooltip("저격")
+        self.assertIn("미가공 스킬 젬 3레벨", snipe_tip)
+        self.assertIn("얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.", snipe_tip)
+        self.assertNotIn("확정 치명타", snipe_tip)
         self.assertIn("미가공 스킬 젬 5레벨", build_gem_tooltip("얼음 화살"))
         self.assertIn("미가공 정신력 젬 8레벨", build_gem_tooltip("전투 격분"))
-        self.assertIn("미가공 보조 젬 2등급", build_gem_tooltip("원소 병기 I"))
+        self.assertIn("미가공 보조 젬 2등급", build_gem_tooltip("원거리 사격 I"))
+        self.assertIn("미가공 보조 젬 3등급", build_gem_tooltip("요지부동 II"))
+        self.assertIn("미가공 보조 젬 4등급", build_gem_tooltip("완벽"))
 
-        # 4) InAppSkillGuideWidget UI 라벨에 미가공 레벨/등급 실제 렌더링 검증
+        # 4) InAppSkillGuideWidget UI 라벨에 Lv.41 저격 + 1~4등급 미가공 배지 실제 렌더링 검증
         w = InAppSkillGuideWidget()
         try:
-            w.set_level(29)
+            w.set_level(41)
             all_row_texts = "\n".join(
                 lbl.text()
                 for rf in w.skill_rows
                 for lbl in rf.findChildren(QtWidgets.QLabel)
             )
+            self.assertIn("미가공 스킬 3레벨", all_row_texts)
             self.assertIn("미가공 스킬 5레벨", all_row_texts)
             self.assertIn("미가공 보조 1등급", all_row_texts)
             self.assertIn("미가공 보조 2등급", all_row_texts)
+            self.assertIn("미가공 보조 3등급", all_row_texts)
+            self.assertIn("미가공 보조 4등급", all_row_texts)
+            self.assertIn("기회의 창 I", all_row_texts)
+            self.assertIn("원거리 사격 I", all_row_texts)
+            self.assertIn("요지부동 II", all_row_texts)
+            self.assertIn("완벽", all_row_texts)
             self.assertIn("맵핑 1버튼", all_row_texts)
+            self.assertIn("보스 주력", all_row_texts)
 
             all_spirit_texts = "\n".join(
                 lbl.text()
@@ -1359,6 +1413,21 @@ class TestInAppGameViews(unittest.TestCase):
         finally:
             w.close()
             self._app.processEvents()
+
+        # 5) 데이터셋·버전 정합성 검증 (skill_gem_guide / passive_progression / data_loader / version.json)
+        sgg = json.loads((ROOT / "data" / "skill_gem_guide.json").read_text(encoding="utf-8-sig"))
+        sgg_blob = json.dumps(sgg, ensure_ascii=False)
+        self.assertNotIn("얼어붙는 포화", sgg_blob)
+        self.assertNotIn("확정 치명타", sgg_blob)
+        pp_txt = (ROOT / "data" / "passive_progression.json").read_text(encoding="utf-8-sig")
+        self.assertNotIn("얼어붙는 포화", pp_txt)
+        self.assertNotIn("확정 치명타", pp_txt)
+        dl_txt = (ROOT / "data_loader.py").read_text(encoding="utf-8-sig")
+        self.assertNotIn("얼어붙는 포화", dl_txt)
+        ver = json.loads((ROOT / "version.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(ver["version"], "1.1.209")
+        self.assertIn("학습 대시보드", ver["release_notes"])
+        self.assertIn("저격", ver["release_notes"])
 
     def test_passive_tree_deadeye_ascendancy_guide_cards_and_level_highlight(self) -> None:
         """v1.0.97: 패시브 추천 탭에 데드아이 1~4차 전직 패시브 가이드 패널(4카드+툴팁+레벨별 강조) 및 공식 명칭('몰려드는 바람') 검증."""
@@ -1534,6 +1603,16 @@ class TestInAppGameViews(unittest.TestCase):
         self.assertTrue(any("혜성" in s for s in g3["active_skills"]))
         self.assertIn("폴시르켈른", g3["spirit_auras"])
         self.assertIn("폴시르켈른", g3["mapping_howto"])
+
+        for bid in expected_ids:
+            gb = get_target_build_skill_guide(bid)
+            joined = " ".join(gb["active_skills"]) + " " + gb["boss_howto"] + " " + gb["mapping_howto"]
+            self.assertIn("저격", joined)
+            self.assertIn("기회의 창 I", joined)
+            self.assertIn("완벽", joined)
+            self.assertIn("얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화", gb["boss_howto"])
+            self.assertNotIn("얼어붙는 포화", joined)
+            self.assertNotIn("확정 치명타", joined)
 
         # 미등록 ID 폴백 시 1위 빌드 반환
         g_fallback = get_target_build_skill_guide("unknown_build_id")

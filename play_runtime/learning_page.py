@@ -1,8 +1,9 @@
-﻿import os
+﻿import json
+import math
+import os
 from pathlib import Path
-import time
-import json
 from threading import Event, Lock, Thread
+import time
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -12,6 +13,39 @@ from .demo_speed import BASE_SECONDS, SpeedTimers, speed_points
 _PLAYBACK = ("vision_preview", "vision_play")
 _VISION = ("vision_train", *_PLAYBACK)
 _automatic_lock = Lock()
+
+_TONE_STYLES = {
+    "idle": ("#17263b", "#d2e4f7", "#365273"),
+    "live": ("#3a1925", "#ff9ca3", "#a1435a"),
+    "cyan": ("#112e42", "#91e6ff", "#3480a8"),
+    "mint": ("#0f332c", "#7df7d4", "#2e9178"),
+    "warn": ("#352712", "#ffd778", "#966d28"),
+    "error": ("#3a1925", "#ffa3aa", "#a1435a"),
+}
+
+_EXAM_COMPONENTS = (
+    ("action", "행동", "40%", "ExamBarAction", "#67d8ff"),
+    ("attack", "공격", "25%", "ExamBarAttack", "#5ef0c6"),
+    ("dodge", "회피", "20%", "ExamBarDodge", "#4ae2d6"),
+    ("aim", "조준", "15%", "ExamBarAim", "#7cb2ff"),
+)
+
+
+def _pill_qss(tone):
+    bg, fg, border = _TONE_STYLES.get(tone, _TONE_STYLES["idle"])
+    return (
+        f"QLabel {{background:{bg}; color:{fg}; border:1px solid {border};"
+        "border-radius:10px; padding:2px 9px; font-size:13px; font-weight:600;}"
+    )
+
+
+def _banner_qss(tone):
+    bg, fg, border = _TONE_STYLES.get(tone, _TONE_STYLES["idle"])
+    return (
+        f"QFrame#VisionLockBox {{background:{bg}; border:1px solid {border};"
+        f"border-left:3px solid {fg}; border-radius:8px;}}"
+        f"QLabel {{background:transparent; border:none; border-radius:0px; color:{fg}; font-size:14px; font-weight:600;}}"
+    )
 
 
 class _HistoryModel(QtCore.QAbstractTableModel):
@@ -57,6 +91,7 @@ def _summary(data):
              "train_samples": "누적 학습", "validation_samples": "누적 검증",
              "new_samples": "신규", "checkpoint_saved": "체크포인트 저장",
              "sufficient": "자료 충분", "promoted": "새 모델 적용", "status": "상태"}
+
     def format_value(value):
         if isinstance(value, bool):
             return "예" if value else "아니요"
@@ -112,8 +147,10 @@ class _RecorderBadge(QtWidgets.QLabel):
         self.setAttribute(qt.WA_ShowWithoutActivating)
         self.setAttribute(qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(qt.NoFocus)
-        self.setStyleSheet("QLabel {background:#101721;color:white;padding:6px 10px;"
-                           "font-size:14px;font-weight:bold;}")
+        self.setStyleSheet(
+            "QLabel {background:#0c1522; color:#f5faff; border:1px solid #385f8a;"
+            "border-radius:10px; padding:6px 12px; font-size:14px; font-weight:600;}"
+        )
 
     def present(self, target, title, counts, color):
         import ctypes
@@ -145,6 +182,122 @@ class _RecorderBadge(QtWidgets.QLabel):
             self.show()
 
 
+class _CollapsibleSection(QtWidgets.QFrame):
+    def __init__(self, title, subtitle="", parent=None, expanded=False, compact=False):
+        super().__init__(parent)
+        self.setObjectName("CompactCollapsible" if compact else "CollapsibleCard")
+        self._expanded = bool(expanded)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.toggle_btn = QtWidgets.QPushButton()
+        self.toggle_btn.setObjectName("CompactCollapsibleHeader" if compact else "CollapsibleHeader")
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(self._expanded)
+        self.toggle_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.toggle_btn.setMinimumHeight(30 if compact else 44)
+        self.toggle_btn.clicked.connect(self.set_expanded)
+        head = QtWidgets.QHBoxLayout(self.toggle_btn)
+        if compact:
+            head.setContentsMargins(10, 3, 10, 3)
+            head.setSpacing(6)
+        else:
+            head.setContentsMargins(16, 10, 16, 10)
+            head.setSpacing(10)
+
+        self._chevron = QtWidgets.QLabel("▾" if self._expanded else "▸")
+        self._chevron.setObjectName("CompactCollapsibleChevron" if compact else "CollapsibleChevron")
+        self._chevron.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        head.addWidget(self._chevron)
+
+        title_lbl = QtWidgets.QLabel(title)
+        title_lbl.setObjectName("CompactCollapsibleTitle" if compact else "CollapsibleTitle")
+        title_lbl.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        head.addWidget(title_lbl)
+
+        self._subtitle = QtWidgets.QLabel(subtitle)
+        self._subtitle.setObjectName("CompactCollapsibleSub" if compact else "CollapsibleSub")
+        self._subtitle.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self._subtitle.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        head.addWidget(self._subtitle, 1)
+
+        self._badge = QtWidgets.QLabel("")
+        self._badge.setStyleSheet(_pill_qss("cyan"))
+        self._badge.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self._badge.hide()
+        head.addWidget(self._badge)
+        outer.addWidget(self.toggle_btn)
+
+        self._container = QtWidgets.QWidget()
+        self._container.setObjectName("CollapsibleBody")
+        self.content_layout = QtWidgets.QVBoxLayout(self._container)
+        if compact:
+            self.content_layout.setContentsMargins(10, 2, 10, 8)
+            self.content_layout.setSpacing(6)
+        else:
+            self.content_layout.setContentsMargins(16, 6, 16, 16)
+            self.content_layout.setSpacing(12)
+        outer.addWidget(self._container)
+
+        self._anim = QtCore.QPropertyAnimation(self._container, b"maximumHeight", self)
+        self._anim.setDuration(180)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._anim.finished.connect(self._finish_anim)
+
+        if not self._expanded:
+            self._container.setMaximumHeight(0)
+            self._container.setVisible(False)
+
+    def set_subtitle(self, text):
+        self._subtitle.setText(text)
+
+    def set_badge(self, text, tone="cyan"):
+        self._badge.setText(text)
+        if text:
+            self._badge.setStyleSheet(_pill_qss(tone))
+        self._badge.setVisible(bool(text))
+
+    def set_expanded(self, expanded, *, animate=True):
+        expanded = bool(expanded)
+        if expanded == self._expanded:
+            self.toggle_btn.setChecked(expanded)
+            return
+        self._expanded = expanded
+        self.toggle_btn.setChecked(expanded)
+        self._chevron.setText("▾" if expanded else "▸")
+        self._anim.stop()
+        if expanded:
+            self._container.setVisible(True)
+            self._container.setMaximumHeight(16777215)
+            target = max(1, self._container.sizeHint().height())
+            if animate and self.isVisible():
+                self._container.setMaximumHeight(0)
+                self._anim.setStartValue(0)
+                self._anim.setEndValue(target)
+                self._anim.start()
+            else:
+                self._container.setMaximumHeight(16777215)
+        else:
+            current = self._container.height()
+            if animate and self.isVisible() and current > 0:
+                self._anim.setStartValue(current)
+                self._anim.setEndValue(0)
+                self._anim.start()
+            else:
+                self._container.setMaximumHeight(0)
+                self._container.setVisible(False)
+
+    def _finish_anim(self):
+        if self._expanded:
+            self._container.setMaximumHeight(16777215)
+        else:
+            self._container.setVisible(False)
+
+    def stop_animation(self):
+        self._anim.stop()
+
+
 class LearningPage(QtWidgets.QWidget):
     judge_progress = QtCore.Signal(str)
     history_ready = QtCore.Signal(int, object)
@@ -164,163 +317,947 @@ class LearningPage(QtWidgets.QWidget):
         self._job = None
         self._worker = None
         self._cancel = Event()
-        self.setObjectName("LearningPage")
-        self.setStyleSheet("""
-            #LearningPage {background:#0b1018;}
-            #LearningPage QLabel {color:#cedff3; font-size:14px;}
-            #LearningPage QLabel#Title {font-size:22px; font-weight:bold; color:#eff7ff;}
-            #LearningPage QPushButton {background:#162236; color:#daeafd; border:1px solid #30435c;
-                border-radius:8px; padding:8px 14px;}
-            #LearningPage QPushButton:hover {background:#244465;}
-            #LearningPage QPushButton:disabled {color:#667990; background:#101824;}
-            #LearningPage QPushButton#Folder {color:#70dbff; text-align:left; border:none;}
-        """)
-        outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea, QWidget#LearningBody {background:#0b1018;}")
-        outer.addWidget(scroll)
-        body = QtWidgets.QWidget()
-        body.setObjectName("LearningBody")
-        scroll.setWidget(body)
-        layout = QtWidgets.QVBoxLayout(body)
-        layout.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
-        layout.setContentsMargins(24, 24, 24, 20)
-        layout.setSpacing(15)
-
-        def label(text):
-            widget = QtWidgets.QLabel(text)
-            widget.setTextFormat(QtCore.Qt.PlainText)
-            widget.setWordWrap(True)
-            layout.addWidget(widget)
-            return widget
-
-        label("학습").setObjectName("Title")
-        label("자동 진행을 정지하고 직접 플레이하세요. 게임 화면과 게임 조작 입력만 녹화하며 녹화 자료는 이 PC에만 저장됩니다.")
-        folder = QtWidgets.QPushButton(str(self.root))
-        folder.setObjectName("Folder")
-        folder.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
-        folder.setToolTip("저장 폴더 열기")
-        folder.clicked.connect(self._open_folder)
-        layout.addWidget(folder)
-        self.operation = label("대기 중")
         self._saved = {}
         self._saved_seconds = 0.0
         self._stop_generation = 0
         self._folders = ()
         self._seconds = 0.0
+        self._frames = 0
+        self._events = 0
+        self._ui_frames = 0
         self._counts = "프레임 0  ·  입력 0"
-        self.counts = label("누적 00:00:00  ·  " + self._counts)
-        self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습")
-        self.teacher.setStyleSheet("color:#cedff3")
-        layout.addWidget(self.teacher)
-        label("선택 후 학습 시작 시 기존 OPENAI_API_KEY로 OpenAI에 잘라내고 가린 게임 화면과 행동 유형만 전송합니다. "
-              "키 원문·채팅·전체 로그 제외. 한 번에 최대 100개, $1 이내. 모델은 이 PC에서 학습합니다.")
-        row = QtWidgets.QHBoxLayout()
-        layout.addLayout(row)
-        def button(text, slot):
-            widget = QtWidgets.QPushButton(text)
-            widget.clicked.connect(slot)
-            row.addWidget(widget)
-            return widget
-
-        label("소지품·보관함·상점과 전리품 클릭 전후는 향후 학습용으로 PC에 별도 저장합니다. 현재 학습·시험·API에서는 제외됩니다.")
-        self.ui_count = label("이번 녹화 별도 UI 0장")
-        self.record_start = button("녹화 시작", self._start)
-        self.record_stop = button("녹화 정지", self._stop)
-        self.train_start = button("누적 학습 시작", self._train)
-        self.train_stop = button("학습 중지", self._cancel_training)
-        row.addStretch()
-        label("학습할 때마다 이전 체크포인트가 있으면 자동으로 불러와 새 자료를 추가합니다. "
-              "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.")
-        label("시각 AI가 학습과 검증에 다시 사용하는 원본 녹화는 계속 보관하세요. 자동으로 삭제하지 않습니다.")
-        label("신경망 시각 AI · PC에 저장한 녹화만 사용 · API 채점 설정과 무관하게 API 비용 없음").setStyleSheet(
-            "color:#74dbff;font-weight:bold;border-top:1px solid #30435c;padding-top:8px")
-        label("호환되는 기존 시각 모델에서 이어 학습합니다. 녹화와 실제 AI 플레이 결과를 PC에서만 학습합니다. "
-              "플레이는 직접 시작해야 하며 좌클릭은 차단됩니다. AI 정지를 누르면 자동 학습도 꺼집니다.")
         self._marker = self.root / "vision_auto.enabled"
         self._attempt = self.root / "vision_attempt.json"
         self._auto_job = False
-        self.vision_auto = QtWidgets.QCheckBox("지속 자동 학습")
-        self.vision_auto.setStyleSheet("color:#cedff3")
-        layout.addWidget(self.vision_auto)
-        self.vision_auto.setChecked(self._marker.is_file())
-        self.vision_auto.toggled.connect(self._toggle_auto)
-        self.auto_status = label("자동 학습 대기 · 30초마다 확인" if self.vision_auto.isChecked() else "자동 학습 꺼짐")
         self._judge_marker = self.root / "vision_judge.enabled"
         self._judge_cancel = Event()
         self._busy_at = self._retry_at = 0
         self._retry_snapshot = None
         self._tries = 0
         self._attempted = False
-        self.vision_judge = QtWidgets.QCheckBox("자동 진행 피드백 · OpenAI API 자동 판정")
-        self.vision_judge.setStyleSheet("color:#cedff3")
-        layout.addWidget(self.vision_judge)
-        label("지속 자동 학습과 함께 켜면 마스킹한 행동 전후 화면을 OpenAI에 보냅니다. 하루 최대 100건이며 요금이 발생할 수 있습니다.")
-        self.vision_judge.setChecked(self._judge_marker.is_file())
-        self.vision_judge.toggled.connect(self._toggle_judge)
-        self.judge_status = label("지속 자동 학습과 함께 작동" if self.vision_judge.isChecked() else "자동 판정 꺼짐")
-        self.judge_progress.connect(self.judge_status.setText)
-        self.auto_history = label("")
+        self._exam_bars = {}
+        self._exam_bar_anims = []
+
+        self.setObjectName("LearningPage")
+        self.setStyleSheet("""
+            #LearningPage {
+                background:#080e17;
+                font-family:"Malgun Gothic", "Segoe UI", sans-serif;
+            }
+            #LearningPage QLabel {
+                color:#dbe9f9;
+                font-size:14px;
+                background:transparent;
+            }
+            #LearningPage QLabel#Title {
+                font-size:22px;
+                font-weight:700;
+                color:#f7fbff;
+            }
+            #LearningPage QLabel#Subtitle {
+                color:#c7daf0;
+                font-size:13px;
+            }
+            #LearningPage QLabel#CardTitle {
+                font-size:16px;
+                font-weight:700;
+                color:#f5faff;
+            }
+            #LearningPage QLabel#CardTitleCyan {
+                font-size:16px;
+                font-weight:700;
+                color:#96e8ff;
+            }
+            #LearningPage QLabel#SectionEyebrow {
+                font-size:13px;
+                font-weight:700;
+                color:#c4d8ee;
+            }
+            #LearningPage QLabel#MutedNote {
+                color:#c4d8ee;
+                font-size:13px;
+            }
+            #LearningPage QLabel#CountsStrip {
+                color:#c7ecff;
+                font-size:14px;
+                font-weight:600;
+                background:#0b1522;
+                border:1px solid #243e5c;
+                border-radius:8px;
+                padding:8px 12px;
+            }
+            #LearningPage QLabel#OperationText {
+                color:#f5faff;
+                font-size:15px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#KpiLabel {
+                color:#c2d6ec;
+                font-size:13px;
+                font-weight:600;
+            }
+            #LearningPage QLabel#KpiHeroValue {
+                color:#91e6ff;
+                font-size:20px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#KpiValue {
+                color:#f7fbff;
+                font-size:18px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#KpiValueMint {
+                color:#7af7d3;
+                font-size:18px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#KpiSub {
+                color:#bfd3e9;
+                font-size:13px;
+            }
+            #LearningPage QLabel#ExamScoreHero {
+                color:#f7fbff;
+                font-size:28px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#ExamScoreUnit {
+                color:#c2d6ec;
+                font-size:13px;
+                font-weight:600;
+                padding-bottom:3px;
+            }
+            #LearningPage QLabel#ExamBarName {
+                color:#f0f7ff;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QLabel#ExamBarWeight {
+                color:#bfd3e9;
+                font-size:13px;
+            }
+            #LearningPage QLabel#ExamBarVal {
+                color:#f7fbff;
+                font-size:14px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#ExamLogBox, #LearningPage QLabel#ResultBox {
+                background:#0a131f;
+                color:#d4e4f7;
+                border:1px solid #243b57;
+                border-radius:8px;
+                padding:10px 12px;
+                font-size:14px;
+            }
+            #LearningPage QLabel#ExamHistoryDetail {
+                background:transparent;
+                color:#d4e4f7;
+                border:none;
+                border-top:1px solid #1e334d;
+                padding:6px 2px 2px 2px;
+                font-size:13px;
+            }
+            #LearningPage QLabel#AutoHistoryBox {
+                background:#0a131f;
+                color:#cfe1f5;
+                border:1px solid #243b57;
+                border-radius:8px;
+                padding:10px 12px;
+                font-size:14px;
+            }
+            #LearningPage QLabel#MetricsStrip {
+                color:#cfe1f5;
+                font-size:14px;
+            }
+            #LearningPage QLabel#VisionStatusText {
+                color:#f2f8ff;
+                font-size:15px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#InlineStatus {
+                color:#c6dcf2;
+                font-size:14px;
+            }
+            #LearningPage QFrame#DashCard {
+                background:#0f1826;
+                border:1px solid #243a56;
+                border-radius:12px;
+            }
+            #LearningPage QFrame#SubPanel {
+                background:#0b1320;
+                border:1px solid #203652;
+                border-radius:10px;
+            }
+            #LearningPage QFrame#PrivacyNotice {
+                background:#0e1928;
+                border:1px solid #325070;
+                border-left:3px solid #6bd4ff;
+                border-radius:8px;
+            }
+            #LearningPage QFrame#ApiCostNotice {
+                background:#1c1a14;
+                border:1px solid #5d4d2a;
+                border-left:3px solid #ffc957;
+                border-radius:8px;
+            }
+            #LearningPage QFrame#MetricTile {
+                background:#0b1420;
+                border:1px solid #213650;
+                border-radius:10px;
+            }
+            #LearningPage QFrame#MetricTileHero {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0f243a, stop:1 #0b1829);
+                border:1px solid #326690;
+                border-radius:10px;
+            }
+            #LearningPage QFrame#CollapsibleCard {
+                background:#0e1725;
+                border:1px solid #243a56;
+                border-radius:12px;
+            }
+            #LearningPage QFrame#CompactCollapsible {
+                background:#0a131f;
+                border:1px solid #243b57;
+                border-radius:8px;
+            }
+            #LearningPage QPushButton#CollapsibleHeader {
+                background:transparent;
+                border:none;
+                border-radius:11px;
+                padding:0;
+                text-align:left;
+            }
+            #LearningPage QPushButton#CollapsibleHeader:hover {
+                background:#15253a;
+            }
+            #LearningPage QPushButton#CompactCollapsibleHeader {
+                background:transparent;
+                border:none;
+                border-radius:7px;
+                padding:0;
+                text-align:left;
+            }
+            #LearningPage QPushButton#CompactCollapsibleHeader:hover {
+                background:#15253a;
+            }
+            #LearningPage QLabel#CollapsibleChevron {
+                color:#91e6ff;
+                font-size:15px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#CompactCollapsibleChevron {
+                color:#91e6ff;
+                font-size:13px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#CollapsibleTitle {
+                color:#f5faff;
+                font-size:16px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#CompactCollapsibleTitle {
+                color:#f0f7ff;
+                font-size:13px;
+                font-weight:700;
+            }
+            #LearningPage QLabel#CollapsibleSub {
+                color:#bfd3e9;
+                font-size:14px;
+            }
+            #LearningPage QLabel#CompactCollapsibleSub {
+                color:#bfd3e9;
+                font-size:13px;
+            }
+            #LearningPage QWidget#CollapsibleBody {
+                background:transparent;
+            }
+            #LearningPage QPushButton {
+                background:#182a42;
+                color:#f0f7ff;
+                border:1px solid #355478;
+                border-radius:8px;
+                padding:6px 14px;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QPushButton:hover {
+                background:#223c5e;
+                border-color:#5382b3;
+                color:#ffffff;
+            }
+            #LearningPage QPushButton:pressed {
+                background:#132236;
+            }
+            #LearningPage QPushButton:disabled {
+                color:#b8cce2;
+                background:#141f2e;
+                border:1px solid #2b4059;
+            }
+            #LearningPage QPushButton#PrimaryBtn {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #52ccff, stop:1 #7fe7ff);
+                color:#051320;
+                border:none;
+                padding:6px 15px;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QPushButton#PrimaryBtn:hover {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #74d7ff, stop:1 #a1f0ff);
+            }
+            #LearningPage QPushButton#PrimaryBtn:disabled {
+                background:#162434;
+                color:#bed3e8;
+                border:1px solid #2f4863;
+            }
+            #LearningPage QPushButton#MintBtn {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2fd4a8, stop:1 #6af2cb);
+                color:#041a14;
+                border:none;
+                padding:6px 15px;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QPushButton#MintBtn:hover {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4ae0b9, stop:1 #8cf8d8);
+            }
+            #LearningPage QPushButton#MintBtn:disabled {
+                background:#15252d;
+                color:#b8d8d0;
+                border:1px solid #2c4a4b;
+            }
+            #LearningPage QPushButton#DangerBtn {
+                background:#381a28;
+                color:#ffb8bf;
+                border:1px solid #8f3e55;
+                padding:6px 14px;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QPushButton#DangerBtn:hover {
+                background:#4a2235;
+                border-color:#b8516e;
+                color:#ffd8dc;
+            }
+            #LearningPage QPushButton#DangerBtn:disabled {
+                background:#1f1c27;
+                color:#d1bcc4;
+                border:1px solid #403446;
+            }
+            #LearningPage QPushButton#Folder {
+                background:#132338;
+                color:#91e6ff;
+                border:1px solid #2d4c6e;
+                border-radius:8px;
+                padding:6px 13px;
+                font-size:14px;
+                font-weight:600;
+            }
+            #LearningPage QPushButton#Folder:hover {
+                background:#1c3350;
+                border-color:#4b89b8;
+                color:#c2f1ff;
+            }
+            #LearningPage QPushButton#Folder:disabled {
+                background:#141f2e;
+                color:#b8cce2;
+                border:1px solid #2b4059;
+            }
+            #LearningPage QPushButton#CompactBtn {
+                padding:5px 12px;
+                font-size:14px;
+                font-weight:600;
+                border-radius:7px;
+            }
+            #LearningPage QCheckBox {
+                color:#eff7ff;
+                font-size:14px;
+                font-weight:600;
+                spacing:9px;
+            }
+            #LearningPage QCheckBox:disabled {
+                color:#b2c6dc;
+            }
+            #LearningPage QCheckBox::indicator {
+                width:17px;
+                height:17px;
+                border-radius:4px;
+                border:1px solid #486d96;
+                background:#0b1523;
+            }
+            #LearningPage QCheckBox::indicator:hover {
+                border-color:#7be0ff;
+            }
+            #LearningPage QCheckBox::indicator:checked {
+                background:#42e3b8;
+                border:1px solid #76f7d3;
+            }
+            #LearningPage QCheckBox::indicator:disabled {
+                background:#141f2e;
+                border-color:#384f6b;
+            }
+            #LearningPage QProgressBar {
+                background:#0a131f;
+                border:1px solid #233b57;
+                border-radius:5px;
+                min-height:10px;
+                max-height:10px;
+            }
+            #LearningPage QProgressBar#ExamBarAction::chunk {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2ea9e8, stop:1 #74e0ff);
+                border-radius:4px;
+            }
+            #LearningPage QProgressBar#ExamBarAttack::chunk {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #18b88e, stop:1 #5ef0c6);
+                border-radius:4px;
+            }
+            #LearningPage QProgressBar#ExamBarDodge::chunk {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #15a8b8, stop:1 #52e8dc);
+                border-radius:4px;
+            }
+            #LearningPage QProgressBar#ExamBarAim::chunk {
+                background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4e88eb, stop:1 #80c2ff);
+                border-radius:4px;
+            }
+            #LearningPage QScrollBar:vertical {
+                background:#080e17;
+                width:9px;
+                margin:2px;
+                border-radius:4px;
+            }
+            #LearningPage QScrollBar::handle:vertical {
+                background:#2a4566;
+                min-height:28px;
+                border-radius:4px;
+            }
+            #LearningPage QScrollBar::handle:vertical:hover {
+                background:#406896;
+            }
+            #LearningPage QScrollBar::add-line:vertical,
+            #LearningPage QScrollBar::sub-line:vertical {
+                height:0;
+            }
+        """)
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea, QWidget#LearningBody {background:#080e17;}")
+        outer.addWidget(scroll)
+
+        body = QtWidgets.QWidget()
+        body.setObjectName("LearningBody")
+        scroll.setWidget(body)
+        layout = QtWidgets.QVBoxLayout(body)
+        layout.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
+        layout.setContentsMargins(16, 10, 16, 16)
+        layout.setSpacing(8)
+
+        self._build_header(layout)
+        self._build_recording_card(layout)
+        self._build_vision_card(layout)
+        self._build_legacy_section(layout)
+        self._history_ui(layout)
+
         self._auto_log()
         self._auto_timer = QtCore.QTimer(self)
         self._auto_timer.timeout.connect(self._auto_tick)
         self._auto_timer.start(30000)
-        row = QtWidgets.QHBoxLayout()
-        layout.addLayout(row)
-        self.vision_train = button("시각 AI 학습", lambda: self._vision("vision_train"))
-        self.vision_preview = button("입력 없이 예측", lambda: self._vision("vision_preview"))
-        self.vision_play = button("AI 플레이", lambda: self._vision("vision_play"))
-        self.vision_stop = button("AI 정지", self._stop_vision)
-        row.addStretch()
-        self.vision_metrics = label("")
-        self.vision_exam = label("")
-        self.vision_exam.setTextFormat(QtCore.Qt.PlainText)
+
         self._refresh_exam()
-        self.vision_status = label("대기 중 · 예측과 플레이는 Esc로 정지")
         self._escape_timer = QtCore.QTimer(self)
         self._escape_timer.timeout.connect(self._check_escape)
-        self.speed = SpeedTimers(self.root)
-        self.speed_rows = {}
-        for kind, title in (("quest", "퀘스트"), ("map", "지도")):
-            row = QtWidgets.QHBoxLayout()
-            layout.addLayout(row)
-            info = QtWidgets.QLabel()
-            row.addWidget(info, 1)
-            start = button("시작", lambda checked=False, k=kind: self._mark_speed(k, False))
-            finish = button("완료", lambda checked=False, k=kind: self._mark_speed(k, True))
-            self.speed_rows[kind] = title, info, start, finish
-        self.result = label("")
-        self._history_ui(layout)
+
         self.progress.connect(self._progress)
         self.finished.connect(self._done)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
         self._sync()
 
+    def _plain_label(self, text, object_name=None, wrap=True):
+        widget = QtWidgets.QLabel(text)
+        widget.setTextFormat(QtCore.Qt.PlainText)
+        widget.setWordWrap(wrap)
+        if object_name:
+            widget.setObjectName(object_name)
+        return widget
+
+    def _build_header(self, layout):
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(12)
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
+
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.setSpacing(10)
+        title_row.addWidget(self._plain_label("학습", "Title", wrap=False))
+        local_pill = self._plain_label("PC 로컬 저장", wrap=False)
+        local_pill.setStyleSheet(_pill_qss("mint"))
+        title_row.addWidget(local_pill)
+        title_row.addStretch()
+        title_col.addLayout(title_row)
+
+        title_col.addWidget(self._plain_label(
+            "자동 진행을 정지하고 직접 플레이하세요. 게임 화면과 게임 조작 입력만 녹화하며 녹화 자료는 이 PC에만 저장됩니다.",
+            "Subtitle",
+        ))
+        top.addLayout(title_col, 1)
+
+        folder = QtWidgets.QPushButton("저장 폴더")
+        folder.setObjectName("Folder")
+        folder.setCursor(QtCore.Qt.PointingHandCursor)
+        folder.setToolTip(f"저장 폴더 열기\n{self.root}")
+        folder.clicked.connect(self._open_folder)
+        top.addWidget(folder, 0, QtCore.Qt.AlignTop)
+        layout.addLayout(top)
+
+    def _build_recording_card(self, layout):
+        card = QtWidgets.QFrame()
+        card.setObjectName("DashCard")
+        box = QtWidgets.QVBoxLayout(card)
+        box.setContentsMargins(14, 9, 14, 9)
+        box.setSpacing(7)
+
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(10)
+        status_col = QtWidgets.QVBoxLayout()
+        status_col.setSpacing(2)
+        head_line = QtWidgets.QHBoxLayout()
+        head_line.setSpacing(8)
+        head_line.addWidget(self._plain_label("플레이 녹화", "CardTitle", wrap=False))
+        self._rec_pill = self._plain_label("● 대기 중", wrap=False)
+        self._rec_pill.setStyleSheet(_pill_qss("idle"))
+        head_line.addWidget(self._rec_pill)
+        head_line.addStretch()
+        status_col.addLayout(head_line)
+
+        self.operation = self._plain_label("대기 중", "OperationText")
+        self.operation.hide()
+        status_col.addWidget(self.operation)
+        top.addLayout(status_col, 1)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.record_start = QtWidgets.QPushButton("녹화 시작")
+        self.record_start.setObjectName("PrimaryBtn")
+        self.record_start.setCursor(QtCore.Qt.PointingHandCursor)
+        self.record_start.clicked.connect(self._start)
+        btn_row.addWidget(self.record_start)
+
+        self.record_stop = QtWidgets.QPushButton("녹화 정지")
+        self.record_stop.setObjectName("DangerBtn")
+        self.record_stop.setCursor(QtCore.Qt.PointingHandCursor)
+        self.record_stop.clicked.connect(self._stop)
+        btn_row.addWidget(self.record_stop)
+        top.addLayout(btn_row)
+        box.addLayout(top)
+
+        kpi_grid = QtWidgets.QGridLayout()
+        kpi_grid.setSpacing(8)
+
+        def make_tile(title, value, sub, hero=False, val_name="KpiValue"):
+            tile = QtWidgets.QFrame()
+            tile.setObjectName("MetricTileHero" if hero else "MetricTile")
+            tbox = QtWidgets.QVBoxLayout(tile)
+            tbox.setContentsMargins(10, 6, 10, 6)
+            tbox.setSpacing(1)
+            tbox.addWidget(self._plain_label(title, "KpiLabel", wrap=False))
+            val_lbl = self._plain_label(value, "KpiHeroValue" if hero else val_name, wrap=False)
+            tbox.addWidget(val_lbl)
+            sub_lbl = self._plain_label(sub, "KpiSub", wrap=False)
+            tbox.addWidget(sub_lbl)
+            return tile, val_lbl, sub_lbl
+
+        dur_tile, self._kpi_total_duration, self._kpi_session_duration = make_tile(
+            "누적 녹화 시간", "00:00:00", "이번 녹화 대기", hero=True)
+        frm_tile, self._kpi_frames, _ = make_tile("현재 프레임", "0", "게임 화면 샘플")
+        evt_tile, self._kpi_events, _ = make_tile(
+            "조작 입력", "0", "마우스 · 키 입력", val_name="KpiValueMint")
+        ui_tile, self._kpi_ui_frames, self.ui_count = make_tile(
+            "별도 UI 저장", "0장", "이번 녹화 별도 UI 0장")
+
+        kpi_grid.addWidget(dur_tile, 0, 0)
+        kpi_grid.addWidget(frm_tile, 0, 1)
+        kpi_grid.addWidget(evt_tile, 0, 2)
+        kpi_grid.addWidget(ui_tile, 0, 3)
+        for col, stretch in ((0, 3), (1, 2), (2, 2), (3, 2)):
+            kpi_grid.setColumnStretch(col, stretch)
+        box.addLayout(kpi_grid)
+
+        self.counts = self._plain_label("누적 00:00:00  ·  " + self._counts, "CountsStrip")
+        self.counts.setParent(card)
+        self.counts.hide()
+
+        box.addWidget(self._plain_label(
+            "소지품·보관함·상점과 전리품 클릭 전후는 향후 학습용으로 PC에 별도 저장합니다. "
+            "현재 학습·시험·API에서는 제외됩니다. 시각 AI가 학습과 검증에 다시 사용하는 원본 녹화는 자동 삭제하지 않으니 계속 보관하세요.",
+            "MutedNote",
+        ))
+        layout.addWidget(card)
+
+    def _build_vision_card(self, layout):
+        card = QtWidgets.QFrame()
+        card.setObjectName("DashCard")
+        box = QtWidgets.QVBoxLayout(card)
+        box.setContentsMargins(14, 9, 14, 9)
+        box.setSpacing(7)
+
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self._plain_label("신경망 시각 AI", "CardTitleCyan", wrap=False))
+        local_cost = self._plain_label("PC 녹화 전용 · 기본 API 비용 없음", wrap=False)
+        local_cost.setStyleSheet(_pill_qss("cyan"))
+        head.addWidget(local_cost)
+        head.addStretch()
+        self._vision_state_pill = self._plain_label("상태 확인 중", wrap=False)
+        self._vision_state_pill.setStyleSheet(_pill_qss("idle"))
+        head.addWidget(self._vision_state_pill)
+        box.addLayout(head)
+
+        exam_panel = QtWidgets.QFrame()
+        exam_panel.setObjectName("SubPanel")
+        ebox = QtWidgets.QVBoxLayout(exam_panel)
+        ebox.setContentsMargins(12, 8, 12, 8)
+        ebox.setSpacing(6)
+
+        exam_top = QtWidgets.QHBoxLayout()
+        exam_top.setSpacing(14)
+
+        score_col = QtWidgets.QVBoxLayout()
+        score_col.setSpacing(3)
+        score_col.addWidget(self._plain_label("고정 시험 점수", "SectionEyebrow", wrap=False))
+        num_row = QtWidgets.QHBoxLayout()
+        num_row.setSpacing(4)
+        self._exam_score_value = self._plain_label("—", "ExamScoreHero", wrap=False)
+        num_row.addWidget(self._exam_score_value)
+        num_row.addWidget(self._plain_label("/ 100", "ExamScoreUnit", wrap=False), 0, QtCore.Qt.AlignBottom)
+        num_row.addStretch()
+        score_col.addLayout(num_row)
+
+        badge_row = QtWidgets.QHBoxLayout()
+        badge_row.setSpacing(6)
+        self._exam_delta_badge = self._plain_label("평가 대기", wrap=False)
+        self._exam_delta_badge.setStyleSheet(_pill_qss("idle"))
+        badge_row.addWidget(self._exam_delta_badge)
+        self._exam_status_badge = self._plain_label("대기", wrap=False)
+        self._exam_status_badge.setStyleSheet(_pill_qss("idle"))
+        badge_row.addWidget(self._exam_status_badge)
+        badge_row.addStretch()
+        score_col.addLayout(badge_row)
+
+        self._exam_meta = self._plain_label("시각 AI 학습 후 고정 시험 결과가 표시됩니다.", "MutedNote")
+        score_col.addWidget(self._exam_meta)
+        score_col.addStretch()
+        exam_top.addLayout(score_col, 4)
+
+        bars_col = QtWidgets.QGridLayout()
+        bars_col.setHorizontalSpacing(10)
+        bars_col.setVerticalSpacing(4)
+        for row_idx, (key, title, weight, obj_name, _color) in enumerate(_EXAM_COMPONENTS):
+            name_lbl = self._plain_label(title, "ExamBarName", wrap=False)
+            weight_lbl = self._plain_label(weight, "ExamBarWeight", wrap=False)
+            bar = QtWidgets.QProgressBar()
+            bar.setObjectName(obj_name)
+            bar.setRange(0, 1000)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            val_lbl = self._plain_label("—", "ExamBarVal", wrap=False)
+            val_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            val_lbl.setMinimumWidth(44)
+            anim = QtCore.QPropertyAnimation(bar, b"value", self)
+            anim.setDuration(240)
+            anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+            self._exam_bars[key] = (bar, val_lbl, anim)
+            self._exam_bar_anims.append(anim)
+            bars_col.addWidget(name_lbl, row_idx, 0)
+            bars_col.addWidget(weight_lbl, row_idx, 1)
+            bars_col.addWidget(bar, row_idx, 2)
+            bars_col.addWidget(val_lbl, row_idx, 3)
+        bars_col.setColumnStretch(2, 1)
+        exam_top.addLayout(bars_col, 6)
+        ebox.addLayout(exam_top)
+
+        self.vision_exam = self._plain_label("", "ExamLogBox")
+        self.vision_exam.setParent(exam_panel)
+        self.vision_exam.hide()
+
+        self._exam_history_section = _CollapsibleSection(
+            "최근 시험 기록",
+            "평가 대기",
+            parent=exam_panel,
+            expanded=False,
+            compact=True,
+        )
+        self._exam_history_detail = self._plain_label("", "ExamHistoryDetail")
+        self._exam_history_section.content_layout.addWidget(self._exam_history_detail)
+        ebox.addWidget(self._exam_history_section)
+        box.addWidget(exam_panel)
+
+        self._vision_lock_box = QtWidgets.QFrame()
+        self._vision_lock_box.setObjectName("VisionLockBox")
+        lock_layout = QtWidgets.QHBoxLayout(self._vision_lock_box)
+        lock_layout.setContentsMargins(10, 6, 10, 6)
+        self._vision_lock_label = self._plain_label("시각 AI 상태 확인 중")
+        lock_layout.addWidget(self._vision_lock_label)
+        self._vision_lock_box.setStyleSheet(_banner_qss("idle"))
+        box.addWidget(self._vision_lock_box)
+
+        action_row = QtWidgets.QHBoxLayout()
+        action_row.setSpacing(8)
+        self.vision_train = QtWidgets.QPushButton("시각 AI 학습")
+        self.vision_train.setObjectName("PrimaryBtn")
+        self.vision_train.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_train.clicked.connect(lambda: self._vision("vision_train"))
+        action_row.addWidget(self.vision_train)
+
+        self.vision_preview = QtWidgets.QPushButton("입력 없이 예측")
+        self.vision_preview.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_preview.clicked.connect(lambda: self._vision("vision_preview"))
+        action_row.addWidget(self.vision_preview)
+
+        self.vision_play = QtWidgets.QPushButton("AI 플레이")
+        self.vision_play.setObjectName("MintBtn")
+        self.vision_play.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_play.clicked.connect(lambda: self._vision("vision_play"))
+        action_row.addWidget(self.vision_play)
+
+        self.vision_stop = QtWidgets.QPushButton("AI 정지")
+        self.vision_stop.setObjectName("DangerBtn")
+        self.vision_stop.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_stop.clicked.connect(self._stop_vision)
+        action_row.addWidget(self.vision_stop)
+        action_row.addStretch()
+        box.addLayout(action_row)
+
+        self.vision_status = self._plain_label("대기 중 · 예측과 플레이는 Esc로 정지", "VisionStatusText")
+        box.addWidget(self.vision_status)
+        self.vision_metrics = self._plain_label("", "MetricsStrip")
+        box.addWidget(self.vision_metrics)
+
+        settings_panel = QtWidgets.QFrame()
+        settings_panel.setObjectName("SubPanel")
+        sbox = QtWidgets.QVBoxLayout(settings_panel)
+        sbox.setContentsMargins(14, 11, 14, 11)
+        sbox.setSpacing(9)
+        sbox.addWidget(self._plain_label("자동 학습 · API 판정 설정", "SectionEyebrow", wrap=False))
+
+        auto_row = QtWidgets.QHBoxLayout()
+        auto_row.setSpacing(10)
+        self.vision_auto = QtWidgets.QCheckBox("지속 자동 학습")
+        self.vision_auto.setChecked(self._marker.is_file())
+        self.vision_auto.toggled.connect(self._toggle_auto)
+        auto_row.addWidget(self.vision_auto)
+        auto_row.addStretch()
+        self.auto_status = self._plain_label(
+            "자동 학습 대기 · 30초마다 확인" if self.vision_auto.isChecked() else "자동 학습 꺼짐",
+            "InlineStatus",
+            wrap=False,
+        )
+        auto_row.addWidget(self.auto_status)
+        sbox.addLayout(auto_row)
+
+        judge_row = QtWidgets.QHBoxLayout()
+        judge_row.setSpacing(10)
+        self.vision_judge = QtWidgets.QCheckBox("자동 진행 피드백 · OpenAI API 자동 판정")
+        self.vision_judge.setChecked(self._judge_marker.is_file())
+        self.vision_judge.toggled.connect(self._toggle_judge)
+        judge_row.addWidget(self.vision_judge)
+        judge_row.addStretch()
+        self.judge_status = self._plain_label(
+            "지속 자동 학습과 함께 작동" if self.vision_judge.isChecked() else "자동 판정 꺼짐",
+            "InlineStatus",
+            wrap=False,
+        )
+        self.judge_progress.connect(self.judge_status.setText)
+        judge_row.addWidget(self.judge_status)
+        sbox.addLayout(judge_row)
+
+        privacy_box = QtWidgets.QFrame()
+        privacy_box.setObjectName("PrivacyNotice")
+        pbox = QtWidgets.QVBoxLayout(privacy_box)
+        pbox.setContentsMargins(11, 8, 11, 8)
+        pbox.setSpacing(4)
+        pbox.addWidget(self._plain_label(
+            "안전 · 로컬 학습 안내: 호환되는 기존 시각 모델에서 이어 학습합니다. 녹화와 실제 AI 플레이 결과를 PC에서만 학습하며 "
+            "API 채점 설정과 무관하게 기본 시각 AI 학습은 API 비용이 없습니다. 플레이는 직접 시작해야 하며 좌클릭은 차단됩니다. "
+            "AI 정지를 누르면 자동 학습도 꺼집니다.",
+            "MutedNote",
+        ))
+        sbox.addWidget(privacy_box)
+
+        api_box = QtWidgets.QFrame()
+        api_box.setObjectName("ApiCostNotice")
+        abox = QtWidgets.QVBoxLayout(api_box)
+        abox.setContentsMargins(11, 8, 11, 8)
+        abox.addWidget(self._plain_label(
+            "API 비용 · 개인정보 안내: 지속 자동 학습과 함께 OpenAI API 자동 판정을 켜면 마스킹한 행동 전후 화면만 OpenAI에 보냅니다. "
+            "키 원문·채팅·전체 로그는 제외되며 하루 최대 100건이고 요금이 발생할 수 있습니다.",
+            "MutedNote",
+        ))
+        sbox.addWidget(api_box)
+
+        self.auto_history = self._plain_label("", "AutoHistoryBox")
+        self.auto_history.hide()
+        sbox.addWidget(self.auto_history)
+        box.addWidget(settings_panel)
+
+        layout.addWidget(card)
+
+    def _build_legacy_section(self, layout):
+        self._legacy_section = _CollapsibleSection(
+            "기존 누적 학습 · 구간 속도 측정",
+            "보조 도구 · 레거시 체크포인트 학습 및 퀘스트/지도 타이머",
+            parent=self,
+            expanded=False,
+        )
+        sec = self._legacy_section.content_layout
+
+        legacy_box = QtWidgets.QFrame()
+        legacy_box.setObjectName("SubPanel")
+        lbox = QtWidgets.QVBoxLayout(legacy_box)
+        lbox.setContentsMargins(14, 12, 14, 12)
+        lbox.setSpacing(9)
+        lbox.addWidget(self._plain_label("기존 누적 학습", "SectionEyebrow", wrap=False))
+
+        self.teacher = QtWidgets.QCheckBox("API 채점 후 로컬 학습")
+        lbox.addWidget(self.teacher)
+
+        teacher_notice = QtWidgets.QFrame()
+        teacher_notice.setObjectName("ApiCostNotice")
+        tbox = QtWidgets.QVBoxLayout(teacher_notice)
+        tbox.setContentsMargins(11, 8, 11, 8)
+        tbox.addWidget(self._plain_label(
+            "선택 후 학습 시작 시 기존 OPENAI_API_KEY로 OpenAI에 잘라내고 가린 게임 화면과 행동 유형만 전송합니다. "
+            "키 원문·채팅·전체 로그 제외. 한 번에 최대 100개, $1 이내. 모델은 이 PC에서 학습합니다.",
+            "MutedNote",
+        ))
+        lbox.addWidget(teacher_notice)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.train_start = QtWidgets.QPushButton("누적 학습 시작")
+        self.train_start.setCursor(QtCore.Qt.PointingHandCursor)
+        self.train_start.clicked.connect(self._train)
+        btn_row.addWidget(self.train_start)
+
+        self.train_stop = QtWidgets.QPushButton("학습 중지")
+        self.train_stop.setObjectName("DangerBtn")
+        self.train_stop.setCursor(QtCore.Qt.PointingHandCursor)
+        self.train_stop.clicked.connect(self._cancel_training)
+        btn_row.addWidget(self.train_stop)
+        btn_row.addStretch()
+        lbox.addLayout(btn_row)
+
+        lbox.addWidget(self._plain_label(
+            "학습할 때마다 이전 체크포인트가 있으면 자동으로 불러와 새 자료를 추가합니다. "
+            "검증 성능이 개선될 때만 사용 모델을 교체합니다. 학습 후 자동 진행은 시작되지 않습니다.",
+            "MutedNote",
+        ))
+
+        self.result = self._plain_label("", "ResultBox")
+        self.result.hide()
+        lbox.addWidget(self.result)
+        sec.addWidget(legacy_box)
+
+        speed_box = QtWidgets.QFrame()
+        speed_box.setObjectName("SubPanel")
+        spbox = QtWidgets.QVBoxLayout(speed_box)
+        spbox.setContentsMargins(14, 12, 14, 12)
+        spbox.setSpacing(8)
+        spbox.addWidget(self._plain_label("구간 속도 측정 (녹화 중 활성)", "SectionEyebrow", wrap=False))
+
+        self.speed = SpeedTimers(self.root)
+        self.speed_rows = {}
+        for kind, title in (("quest", "퀘스트"), ("map", "지도")):
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(8)
+            info = self._plain_label("")
+            row.addWidget(info, 1)
+            start = QtWidgets.QPushButton("시작")
+            start.setObjectName("CompactBtn")
+            start.setCursor(QtCore.Qt.PointingHandCursor)
+            start.clicked.connect(lambda checked=False, k=kind: self._mark_speed(k, False))
+            row.addWidget(start)
+            finish = QtWidgets.QPushButton("완료")
+            finish.setObjectName("CompactBtn")
+            finish.setCursor(QtCore.Qt.PointingHandCursor)
+            finish.clicked.connect(lambda checked=False, k=kind: self._mark_speed(k, True))
+            row.addWidget(finish)
+            spbox.addLayout(row)
+            self.speed_rows[kind] = title, info, start, finish
+        sec.addWidget(speed_box)
+
+        layout.addWidget(self._legacy_section)
+
     def _history_ui(self, layout):
         self._segment_cache = {}
         self._reading = self._pending = False
         self.history_ready.connect(self._display_history)
+
+        card = QtWidgets.QFrame()
+        card.setObjectName("DashCard")
+        cbox = QtWidgets.QVBoxLayout(card)
+        cbox.setContentsMargins(14, 12, 14, 14)
+        cbox.setSpacing(8)
+        cbox.addWidget(self._plain_label("기록 히스토리", "CardTitle", wrap=False))
+
         tabs = self.history_tabs = QtWidgets.QTabWidget()
-        layout.addWidget(tabs, 1)
-        tabs.setMinimumHeight(222)
+        cbox.addWidget(tabs, 1)
+        tabs.setMinimumHeight(232)
         tabs.setStyleSheet("""
-            QTabWidget::pane {border:1px solid #293e56;background:#101a28;}
-            QTabBar::tab {background:#121d2c;color:#99afc9;padding:8px 18px;
-                border-bottom:2px solid transparent;}
-            QTabBar::tab:selected {background:#1a3047;color:#87e2ff;border-color:#56cbff;}
-            QTableView {background:#0e1724;alternate-background-color:#132032;
-                color:#e0edff;border:none;selection-background-color:#245477;font-size:13px;}
-            QHeaderView::section {background:#1b2b40;color:#aecce9;border:none;padding:6px;}
+            QTabWidget::pane {
+                border:1px solid #243b57;
+                border-radius:10px;
+                background:#0b1320;
+                top:-1px;
+            }
+            QTabBar::tab {
+                background:#111d2e;
+                color:#bfd3e9;
+                padding:8px 18px;
+                margin-right:4px;
+                border-top-left-radius:8px;
+                border-top-right-radius:8px;
+                border-bottom:2px solid transparent;
+                font-weight:600;
+                font-size:14px;
+            }
+            QTabBar::tab:hover {
+                color:#f2f8ff;
+                background:#182b44;
+            }
+            QTabBar::tab:selected {
+                background:#162d45;
+                color:#91e6ff;
+                border-bottom:2px solid #76f7d3;
+                font-weight:700;
+            }
+            QTableView {
+                background:#0a121d;
+                alternate-background-color:#101d2e;
+                color:#eff7ff;
+                border:none;
+                border-radius:6px;
+                selection-background-color:#22547c;
+                selection-color:#ffffff;
+                font-size:14px;
+            }
+            QHeaderView::section {
+                background:#16273d;
+                color:#d2e6fb;
+                border:none;
+                border-bottom:1px solid #2b4668;
+                padding:6px 6px;
+                font-size:14px;
+                font-weight:600;
+            }
         """)
         self._tables = []
         self._fade = QtCore.QPropertyAnimation(self)
         self._fade.setPropertyName(b"opacity")
-        self._fade.setDuration(115)
-        self._fade.setStartValue(.72)
+        self._fade.setDuration(150)
+        self._fade.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._fade.setStartValue(.68)
         self._fade.setEndValue(1.)
         for i, (name, headers, hint) in enumerate((
             ("녹화 기록", ["구간 시각", "길이", "프레임", "입력", "상태"],
@@ -330,16 +1267,21 @@ class LearningPage(QtWidgets.QWidget):
         )):
             page = QtWidgets.QWidget()
             box = QtWidgets.QVBoxLayout(page)
+            box.setContentsMargins(12, 10, 12, 10)
+            box.setSpacing(8)
             if not i:
                 self._live = QtWidgets.QLabel()
                 self._live.setWordWrap(True)
-                self._live.setStyleSheet("color:#74dbff;font-weight:bold")
+                self._live.setStyleSheet(
+                    "QLabel {color:#94e6ff; font-weight:600; background:#10273d;"
+                    "border:1px solid #30648c; border-radius:7px; padding:7px 11px; font-size:14px;}"
+                )
                 self._live.hide()
                 box.addWidget(self._live)
-            note = QtWidgets.QLabel(hint)
-            note.setWordWrap(True)
+            note = self._plain_label(hint, "MutedNote")
             box.addWidget(note)
             empty = QtWidgets.QLabel("기록 확인 중…")
+            empty.setObjectName("MutedNote")
             empty.setAlignment(QtCore.Qt.AlignCenter)
             box.addWidget(empty, 1)
             view = QtWidgets.QTableView()
@@ -363,16 +1305,55 @@ class LearningPage(QtWidgets.QWidget):
             tabs.addTab(page, name)
             self._tables.append((view, empty))
         tabs.currentChanged.connect(self._switch_history)
+        layout.addWidget(card, 1)
+
+    def _set_rec_state(self, pill_text, tone, op_color=None):
+        self._rec_pill.setText(pill_text)
+        self._rec_pill.setStyleSheet(_pill_qss(tone))
+        color = op_color or _TONE_STYLES.get(tone, _TONE_STYLES["idle"])[1]
+        if tone == "idle" and op_color is None:
+            color = "#f5faff"
+        self.operation.setStyleSheet(
+            f"QLabel {{background:transparent; font-size:15px; font-weight:700; color:{color};}}"
+        )
+
+    def _set_operation(self, text):
+        self.operation.setText(text)
+        cleaned = (text or "").strip()
+        self.operation.setVisible(bool(cleaned) and cleaned != "대기 중")
+
+    def _update_recording_kpis(self):
+        total = learning_history.format_duration(self._saved_seconds + self._seconds)
+        self._kpi_total_duration.setText(total)
+        if self._recording:
+            self._kpi_session_duration.setText("이번 " + learning_history.format_duration(self._seconds))
+        else:
+            self._kpi_session_duration.setText("이번 녹화 대기")
+        self._kpi_frames.setText(f"{self._frames:,}")
+        self._kpi_events.setText(f"{self._events:,}")
+        self._kpi_ui_frames.setText(f"{self._ui_frames:,}장")
+
+    def _update_legacy_badge(self):
+        if self._job == "train":
+            self._legacy_section.set_badge("누적 학습 중", "cyan")
+        elif self.speed.active:
+            self._legacy_section.set_badge(f"속도 측정 {len(self.speed.active)}건", "mint")
+        elif self.result.text():
+            self._legacy_section.set_badge("최근 결과 있음", "idle")
+        else:
+            self._legacy_section.set_badge("")
 
     def _open_segment(self, index):
         path = index.model().rows[index.row()][-1]
         if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
-            self.operation.setText("녹화 폴더를 열 수 없습니다.")
+            self._set_rec_state("● 폴더 오류", "error")
+            self._set_operation("녹화 폴더를 열 수 없습니다.")
 
     def _switch_history(self, index):
         self._fade.stop()
-        self._fade.setTargetObject(self.history_tabs.widget(index).graphicsEffect())
-        self._fade.start()
+        if self.isVisible():
+            self._fade.setTargetObject(self.history_tabs.widget(index).graphicsEffect())
+            self._fade.start()
         self._refresh_history()
 
     def showEvent(self, event):
@@ -437,6 +1418,7 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording:
             counts += "  ·  이번 " + learning_history.format_duration(self._seconds)
         self.counts.setText(counts)
+        self._update_recording_kpis()
         return counts
 
     def is_recording(self):
@@ -474,6 +1456,7 @@ class LearningPage(QtWidgets.QWidget):
             info.setText(f"{title} 기준 {BASE_SECONDS[kind] // 60}분 · 경과 {seconds:.1f}초 · {detail}")
             start.setEnabled(bool(enabled and not active))
             finish.setEnabled(bool(enabled and active and seconds > 0 and state.get("last_frame_t") is not None))
+        self._update_legacy_badge()
 
     def _sync(self):
         self._show_speed(self.recorder.status() if self._recording else {})
@@ -484,6 +1467,7 @@ class LearningPage(QtWidgets.QWidget):
         self.record_stop.setEnabled(self._recording and not self._job)
         self.train_stop.setEnabled(self._job == "train" and not self._cancel.is_set())
         self._sync_vision()
+        self._update_legacy_badge()
 
     @QtCore.Slot(str)
     def _progress(self, message):
@@ -491,7 +1475,76 @@ class LearningPage(QtWidgets.QWidget):
             if not self._cancel.is_set():
                 self.vision_status.setText(message)
         else:
-            self.operation.setText(message)
+            if self._job == "train":
+                self._set_rec_state("● 누적 학습 중", "cyan")
+            self._set_operation(message)
+
+    def _animate_exam_bar(self, bar, anim, target):
+        anim.stop()
+        if self.isVisible() and bar.value() != target:
+            anim.setStartValue(bar.value())
+            anim.setEndValue(target)
+            anim.start()
+        else:
+            bar.setValue(target)
+
+    def _update_exam_dashboard(self, row, status, count, *, error=False):
+        if row is None:
+            self._exam_score_value.setText("—")
+            self._exam_score_value.setStyleSheet(
+                "QLabel {background:transparent; color:#bfd3e9; font-size:28px; font-weight:700;}"
+            )
+            self._exam_delta_badge.setText("읽기 오류" if error else "평가 대기")
+            self._exam_delta_badge.setStyleSheet(_pill_qss("error" if error else "idle"))
+            self._exam_status_badge.setText(status)
+            self._exam_status_badge.setStyleSheet(_pill_qss("error" if error else "idle"))
+            self._exam_meta.setText(
+                "고정 시험 기록 파일을 확인하세요." if error else
+                "시각 AI 학습을 실행하면 고정 시험 점수와 세부 항목이 표시됩니다."
+            )
+            for _key, (bar, val_lbl, anim) in self._exam_bars.items():
+                self._animate_exam_bar(bar, anim, 0)
+                val_lbl.setText("—")
+            return
+
+        score = float(row["score"])
+        score_color = ("#7af7d3" if score >= 80 else
+                       "#91e6ff" if score >= 55 else
+                       "#ffd778" if score >= 35 else "#ff9ca3")
+        self._exam_score_value.setText(f"{score:.2f}")
+        self._exam_score_value.setStyleSheet(
+            f"QLabel {{background:transparent; color:{score_color}; font-size:28px; font-weight:700;}}"
+        )
+
+        old = row.get("previous_score")
+        if old is None:
+            self._exam_delta_badge.setText("첫 평가")
+            self._exam_delta_badge.setStyleSheet(_pill_qss("cyan"))
+        else:
+            diff = score - float(old)
+            if diff > 0:
+                self._exam_delta_badge.setText(f"▲ {diff:+.2f}")
+                self._exam_delta_badge.setStyleSheet(_pill_qss("mint"))
+            elif diff < 0:
+                self._exam_delta_badge.setText(f"▼ {diff:+.2f}")
+                self._exam_delta_badge.setStyleSheet(_pill_qss("error"))
+            else:
+                self._exam_delta_badge.setText("0.00 동점")
+                self._exam_delta_badge.setStyleSheet(_pill_qss("idle"))
+
+        status_tone = ("mint" if "채택" in status and "미채택" not in status else
+                       "error" if "하락" in status else
+                       "cyan" if "기준" in status else
+                       "warn" if "판정" in status else "idle")
+        self._exam_status_badge.setText(status)
+        self._exam_status_badge.setStyleSheet(_pill_qss(status_tone))
+        self._exam_meta.setText(f"시험 ID {row['exam_id'][:8]}  ·  {row['frames']:,}프레임  ·  최근 {count}회")
+
+        for key, (bar, val_lbl, anim) in self._exam_bars.items():
+            raw = float(row[key])
+            clamped = max(0.0, min(100.0, raw)) if math.isfinite(raw) else 0.0
+            self._animate_exam_bar(bar, anim, int(round(clamped * 10)))
+            val_lbl.setText(f"{raw:.2f}")
 
     def _refresh_exam(self):
         history = self.root / "vision_exam" / "results.jsonl"
@@ -510,6 +1563,8 @@ class LearningPage(QtWidgets.QWidget):
                 lines = stream.read(32768).splitlines(keepends=True)
             offset += sum(map(len, lines[:-5]))
             entries = []
+            latest_row = None
+            latest_status = ""
             for line in lines[-5:]:
                 row = json.loads(line)
                 old = row["previous_score"]
@@ -526,17 +1581,79 @@ class LearningPage(QtWidgets.QWidget):
                     status = "판정 중" if self._job == "vision_train" and line is lines[-1] else "미채택"
                 stamp = time.strftime("%m/%d %H:%M", time.localtime(row["time"]))
                 entries.append(f"{stamp} · {score:.2f}/100 · {delta} · {status}")
+                latest_row = row
+                latest_status = status
                 offset += len(line)
             if not entries:
                 raise FileNotFoundError
-            title = f"고정 시험 {row['exam_id'][:8]} · {row['frames']:,}프레임 · 최근 {len(entries)}회"
-            detail = "최근 " + " · ".join(f"{name} {row[key]:.2f}" for key, name in (
+            title = f"고정 시험 {latest_row['exam_id'][:8]} · {latest_row['frames']:,}프레임 · 최근 {len(entries)}회"
+            detail = "최근 " + " · ".join(f"{name} {latest_row[key]:.2f}" for key, name in (
                 ("action", "행동"), ("attack", "공격"), ("dodge", "회피"), ("aim", "조준")))
             self.vision_exam.setText("\n".join([title, detail, *reversed(entries)]))
+            self._exam_history_detail.setText("\n".join(reversed(entries)))
+            self._exam_history_section.set_subtitle("회차별 점수 변화 · 채택 이력")
+            self._exam_history_section.set_badge(f"최근 {len(entries)}회", "cyan")
+            self._update_exam_dashboard(latest_row, latest_status, len(entries))
         except FileNotFoundError:
             self.vision_exam.setText("고정 시험 · 평가 대기")
+            self._exam_history_detail.setText("시각 AI 학습 후 회차별 시험 기록이 여기에 표시됩니다.")
+            self._exam_history_section.set_subtitle("평가 대기")
+            self._exam_history_section.set_badge("")
+            self._update_exam_dashboard(None, "평가 대기", 0)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             self.vision_exam.setText("고정 시험 기록을 읽을 수 없습니다.")
+            self._exam_history_detail.setText("고정 시험 기록을 읽을 수 없습니다.")
+            self._exam_history_section.set_subtitle("기록 읽기 오류")
+            self._exam_history_section.set_badge("오류", "error")
+            self._update_exam_dashboard(None, "읽기 오류", 0, error=True)
+
+    def _update_vision_lock_notice(self, available, candidate, ready):
+        if self._closing:
+            return
+        if self._recording:
+            pill, tone = "녹화 중 잠금", "warn"
+            msg = "잠김 사유 · 플레이 녹화가 진행 중입니다. 녹화를 정지하면 시각 AI 기능을 사용할 수 있습니다."
+            tip = "녹화를 정지한 뒤 사용할 수 있습니다."
+            self.vision_train.setToolTip(tip)
+            self.vision_preview.setToolTip(tip)
+            self.vision_play.setToolTip(tip)
+        elif self._job:
+            pill, tone = "작업 진행 중", "cyan"
+            msg = "잠김 사유 · 현재 실행 중인 작업이 완료되거나 정지된 후 다른 신경망 작업을 시작할 수 있습니다."
+            tip = "현재 작업이 끝난 뒤 사용할 수 있습니다."
+            self.vision_train.setToolTip(tip)
+            self.vision_preview.setToolTip(tip)
+            self.vision_play.setToolTip(tip)
+        elif not available:
+            pill, tone = "구성 요소 필요", "error"
+            msg = "잠김 사유 · 시각 AI 실행 구성 요소가 확인되지 않았습니다. 설치 상태를 확인해 주세요."
+            tip = "시각 AI 실행 구성 요소 설치 확인이 필요합니다."
+            self.vision_train.setToolTip(tip)
+            self.vision_preview.setToolTip(tip)
+            self.vision_play.setToolTip(tip)
+        elif not candidate:
+            pill, tone = "학습 전 잠김", "warn"
+            msg = "예측·플레이 잠김 · 학습된 후보 모델(candidate.pt)이 없습니다. 먼저 '시각 AI 학습'을 실행하세요."
+            self.vision_train.setToolTip("PC에 저장된 녹화 자료로 신경망 시각 AI를 학습합니다.")
+            self.vision_preview.setToolTip("후보 모델(candidate.pt)을 먼저 학습해야 활성화됩니다.")
+            self.vision_play.setToolTip("학습 및 안전 검증 통과 후 활성화됩니다.")
+        elif not ready:
+            pill, tone = "예측 가능 · 플레이 잠김", "warn"
+            msg = "AI 플레이 잠김 · 후보 모델이 검증 기준을 아직 통과하지 못했습니다. '입력 없이 예측'으로 확인하거나 추가 학습하세요."
+            self.vision_train.setToolTip("기존 후보 모델에서 이어 학습합니다.")
+            self.vision_preview.setToolTip("게임 입력을 보내지 않고 모델 예측만 확인합니다. (Esc 정지)")
+            self.vision_play.setToolTip("검증 기준을 통과한 모델이 준비되면 활성화됩니다.")
+        else:
+            pill, tone = "플레이 가능", "mint"
+            msg = "플레이 준비 완료 · 검증을 통과한 모델이 적용되었습니다. (확인 창 승인 후 시작 · 좌클릭 차단 · Esc 정지)"
+            self.vision_train.setToolTip("기존 모델에서 이어 학습합니다.")
+            self.vision_preview.setToolTip("게임 입력을 보내지 않고 모델 예측만 확인합니다. (Esc 정지)")
+            self.vision_play.setToolTip("확인 창 승인 후 실제 게임 입력으로 플레이합니다. (Esc 정지)")
+
+        self._vision_state_pill.setText(pill)
+        self._vision_state_pill.setStyleSheet(_pill_qss(tone))
+        self._vision_lock_label.setText(msg)
+        self._vision_lock_box.setStyleSheet(_banner_qss(tone))
 
     def _sync_vision(self):
         self.vision_stop.setEnabled(self.vision_auto.isChecked() or
@@ -578,17 +1695,33 @@ class LearningPage(QtWidgets.QWidget):
         self.vision_train.setEnabled(bool(available))
         self.vision_preview.setEnabled(bool(candidate))
         self.vision_play.setEnabled(bool(ready))
+        self._update_vision_lock_notice(available, candidate, ready)
 
     def _confirm_vision_play(self):
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("AI 플레이 시작 확인")
+        dialog.setStyleSheet("""
+            QDialog {background:#0b1320; color:#f2f8ff;}
+            QLabel {background:transparent; color:#dbe9f9; font-size:14px;}
+            QPushButton {background:#182a42; color:#f0f7ff; border:1px solid #355478;
+                border-radius:8px; padding:8px 15px; font-size:14px; font-weight:600;}
+            QPushButton:hover {background:#223c5e; border-color:#5382b3; color:#ffffff;}
+            QPushButton:disabled {background:#141f2e; color:#b8cce2; border:1px solid #2b4059;}
+            QPushButton#ConfirmPlay {background:#2fd4a8; color:#041a14; border:none;
+                font-size:15px; font-weight:600;}
+            QPushButton#ConfirmPlay:hover {background:#6af2cb;}
+            QPushButton#ConfirmPlay:disabled {background:#15252d; color:#b8d8d0; border:1px solid #2c4a4b;}
+        """)
         layout = QtWidgets.QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
         layout.addWidget(QtWidgets.QLabel(
             "신경망 AI가 실제 게임에 입력을 보냅니다.\n"
             "WASD 이동과 우클릭 전투만 허용합니다.\n"
             "좌클릭, 드래그, 장비 조작, 종료 명령은 차단됩니다.\n"
             "Esc를 누르면 AI 플레이가 정지합니다."))
         start = QtWidgets.QPushButton("AI 플레이 시작")
+        start.setObjectName("ConfirmPlay")
         start.setAutoDefault(False)
         start.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         start.clicked.connect(dialog.accept)
@@ -638,6 +1771,7 @@ class LearningPage(QtWidgets.QWidget):
             self.auto_history.setText("최근 자동 학습 기록\n" + "\n".join(rows[-3:]) if rows else "")
         except (OSError, ValueError):
             self.auto_history.setText("자동 학습 기록 파일을 확인하세요.")
+        self.auto_history.setVisible(bool(self.auto_history.text()))
 
     def _toggle_judge(self, enabled):
         if not enabled:
@@ -827,9 +1961,11 @@ class LearningPage(QtWidgets.QWidget):
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.root))):
-                self.operation.setText("저장 폴더를 열 수 없습니다.")
+                self._set_rec_state("● 폴더 오류", "error")
+                self._set_operation("저장 폴더를 열 수 없습니다.")
         except OSError as exc:
-            self.operation.setText(str(exc))
+            self._set_rec_state("● 폴더 오류", "error")
+            self._set_operation(str(exc))
 
     def resume_on_launch(self, play_resumed=False):
         intent = self.root / "resume_recording.json"
@@ -837,7 +1973,8 @@ class LearningPage(QtWidgets.QWidget):
             return False
         if play_resumed or self.block_play():
             intent.unlink(missing_ok=True)
-            self.operation.setText("자동 진행 중이라 녹화 재개를 취소했습니다.")
+            self._set_rec_state("● 재개 취소", "warn")
+            self._set_operation("자동 진행 중이라 녹화 재개를 취소했습니다.")
             return False
         self._start(resume=True)
         return True
@@ -846,7 +1983,8 @@ class LearningPage(QtWidgets.QWidget):
         if self._recording or self._job:
             return
         if self.block_play():
-            self.operation.setText("로컬 자동 진행을 먼저 정지하세요.")
+            self._set_rec_state("● 차단됨", "warn")
+            self._set_operation("로컬 자동 진행을 먼저 정지하세요.")
             return
         self.recorder = None
         try:
@@ -860,11 +1998,15 @@ class LearningPage(QtWidgets.QWidget):
             detail = str(exc) if self.recorder and isinstance(exc, RuntimeError) else None
             if not detail:
                 detail = f"녹화 구성 요소 설치를 확인하세요. ({type(exc).__name__})"
-            self.operation.setText(f"녹화 시작 실패 · {detail}")
+            self._set_rec_state("● 시작 실패", "error")
+            self._set_operation(f"녹화 시작 실패 · {detail}")
             return
         from ai_direction_guide import is_town_zone
         self.speed = SpeedTimers(self.root, is_town_zone)
         self._recording = True
+        self._frames = 0
+        self._events = 0
+        self._ui_frames = 0
         self._tracking = _Progress(time.monotonic())
         self._target = None
         if not resume and os.name == "nt" and QtGui.QGuiApplication.platformName() == "windows":
@@ -888,9 +2030,12 @@ class LearningPage(QtWidgets.QWidget):
         self._show_speed(state)
         if state.get("target"):
             self._target = state["target"]
-        self._counts = f"프레임 {state['frames']:,}  ·  입력 {state['events']:,}"
-        if state.get("ui_frames"):
-            self._counts += f"  ·  별도 UI {state['ui_frames']:,}장"
+        self._frames = state["frames"]
+        self._events = state["events"]
+        self._ui_frames = state.get("ui_frames", 0)
+        self._counts = f"프레임 {self._frames:,}  ·  입력 {self._events:,}"
+        if self._ui_frames:
+            self._counts += f"  ·  별도 UI {self._ui_frames:,}장"
         # A pause rotates the folder, but the recorder clock spans the whole run.
         folders = state.get("recording_folders", (state.get("session"),))
         if folders != self._folders:
@@ -898,12 +2043,14 @@ class LearningPage(QtWidgets.QWidget):
             for folder in folders:
                 self._saved_seconds -= self._saved.pop(folder, 0.0)
         self._seconds = state.get("recorded_seconds", 0.0)
-        self.ui_count.setText(f"이번 녹화 별도 UI {state.get('ui_frames', 0):,}장")
+        self.ui_count.setText(f"이번 녹화 별도 UI {self._ui_frames:,}장")
         title, detail = self._tracking.read(state, time.monotonic())
         if state["running"] and state.get("stage") == "waiting":
             title = "녹화 재개 대기"
             detail = "POE2를 전면에 열어 주세요. 녹화 정지로 취소할 수 있습니다."
-        color = "#ff6868" if self._tracking.live else "#ffbf47"
+        color = "#ff6870" if self._tracking.live else "#ffbf47"
+        tone = ("cyan" if self._tracking.live and self._tracking.ui_only else
+                "live" if self._tracking.live else "warn")
         self._recording = state["running"]
         if not self._recording:
             self._stop_generation += 1
@@ -918,7 +2065,8 @@ class LearningPage(QtWidgets.QWidget):
             self._refresh_history()
             self.timer.stop()
             self._hide_badge()
-            color = "#cedff3"
+            color = "#e3effd"
+            tone = "idle"
             self._sync()
         elif self._target:
             try:
@@ -933,8 +2081,8 @@ class LearningPage(QtWidgets.QWidget):
             message = ("게임 창 복귀 대기" if self._recording and reason == "focus_lost"
                        else state.get("message") or reason)
             detail = " · ".join(filter(None, (detail, message, state.get("error"))))
-        self.operation.setStyleSheet(f"QLabel {{font-size:18px;font-weight:bold;color:{color};}}")
-        self.operation.setText(f"{title} · {detail}")
+        self._set_rec_state(f"● {title}", tone, op_color=color)
+        self._set_operation(f"{title} · {detail}")
 
     def _hide_badge(self):
         if self._badge is not None:
@@ -947,7 +2095,8 @@ class LearningPage(QtWidgets.QWidget):
             self.recorder.cancel()
             self.timer.stop()
             self._hide_badge()
-            self.operation.setText("녹화 정지 중")
+            self._set_rec_state("● 정지 중", "warn")
+            self._set_operation("녹화 정지 중")
             self._launch("stop", self.recorder.stop)
 
     def _train(self):
@@ -957,7 +2106,10 @@ class LearningPage(QtWidgets.QWidget):
         opted_in = self.teacher.isChecked()
         self.teacher.setChecked(False)
         self.result.clear()
-        self.operation.setText("이전 체크포인트와 새 학습 자료 확인 중")
+        self.result.hide()
+        self._legacy_section.set_expanded(True)
+        self._set_rec_state("● 누적 학습 중", "cyan")
+        self._set_operation("이전 체크포인트와 새 학습 자료 확인 중")
         self._history_error = False
 
         def run():
@@ -977,7 +2129,8 @@ class LearningPage(QtWidgets.QWidget):
 
     def _cancel_training(self):
         self._cancel.set()
-        self.operation.setText("학습 중지 중")
+        self._set_rec_state("● 학습 중지 중", "warn")
+        self._set_operation("학습 중지 중")
         self._sync()
 
     def _launch(self, job, task):
@@ -1026,8 +2179,12 @@ class LearningPage(QtWidgets.QWidget):
             promoted = data.pop("promoted", None)
             cancelled = self._cancel.is_set()
             complete = saved is True and not (cancelled or error)
-            self.operation.setText("학습 중지" if cancelled else
-                                   "누적 학습 완료" if complete else "누적 학습 미완료")
+            self._set_rec_state(
+                "● 학습 중지" if cancelled else "● 학습 완료" if complete else "● 미완료",
+                "warn" if cancelled else "mint" if complete else "warn",
+            )
+            self._set_operation("학습 중지" if cancelled else
+                                "누적 학습 완료" if complete else "누적 학습 미완료")
             lines = [_summary(data)] if data else []
             if promoted is not None:
                 lines.append("새 모델 적용" if promoted else "기존 모델 유지")
@@ -1038,9 +2195,11 @@ class LearningPage(QtWidgets.QWidget):
             if getattr(self, "_history_error", False):
                 lines.append("학습 기록을 저장하지 못했습니다.")
             self.result.setText("\n".join(lines))
+            self.result.setVisible(bool(lines))
             self._refresh_history()
         if error:
-            self.operation.setText(f"작업 실패 · {error}")
+            self._set_rec_state("● 작업 실패", "error")
+            self._set_operation(f"작업 실패 · {error}")
         self._sync()
 
     def shutdown(self):
@@ -1049,6 +2208,11 @@ class LearningPage(QtWidgets.QWidget):
         self._judge_cancel.set()
         self._end_escape_watch()
         self.timer.stop()
+        self._fade.stop()
+        self._exam_history_section.stop_animation()
+        self._legacy_section.stop_animation()
+        for anim in self._exam_bar_anims:
+            anim.stop()
         self._hide_badge()
         self._cancel.set()
         if self._worker and not self._auto_job:
