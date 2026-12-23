@@ -154,12 +154,220 @@ def _chat(frame):
     return any(bottoms[y+10:y+37].any() for y in tops)
 
 
+def _stash_grid_explains_chat(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    chat_gray = gray[285:472, 16:348].astype(np.int16)
+    chat_edges = np.diff(chat_gray, axis=0)
+    strong_rows = np.flatnonzero((np.abs(chat_edges) > 18).mean(axis=1) > .72) + 285
+    if strong_rows.size == 0:
+        return False
+    stash_gray = gray[75:415, 13:337].astype(np.int16)
+    h_density = (np.abs(np.diff(stash_gray, axis=0)) > 18).mean(axis=1)
+    h_rows = set((np.flatnonzero(h_density > .50) + 75).tolist())
+    best_y_phase = None
+    best_h_hits = set()
+    best_h_score = -1.0
+    for phase in range(78, 85):
+        hits = {
+            k for k in range(13)
+            if any((phase + 27 * k + d) in h_rows for d in (-1, 0, 1))
+        }
+        score = sum(
+            float(h_density[phase + 27 * k + d - 75])
+            for k in hits
+            for d in (-1, 0, 1)
+        )
+        if (len(hits), score) > (len(best_h_hits), best_h_score):
+            best_y_phase = phase
+            best_h_hits = hits
+            best_h_score = score
+    if best_y_phase is None or len(best_h_hits) < 5:
+        return False
+    if sum(1 for k in best_h_hits if k <= 7) < 2 or sum(1 for k in best_h_hits if k >= 8) < 2:
+        return False
+    allowed_y = {
+        best_y_phase + 27 * k + d
+        for k in range(8, 13)
+        for d in (-1, 0, 1)
+    }
+    allowed_y.update((best_y_phase + 324 + 2, best_y_phase + 324 + 3))
+    allowed_y_wide = set(allowed_y)
+    allowed_y_wide.update(best_y_phase + 27 * k + 2 for k in range(8, 13))
+    entry = chat_edges[380 - 285:]
+    tops = np.flatnonzero((entry < -5).mean(axis=1) > .65)
+    bottoms = (entry > 5).mean(axis=1) > .65
+    pos_strong = set((np.flatnonzero((chat_edges > 18).mean(axis=1) > .72) + 285).tolist())
+    neg_strong = set((np.flatnonzero((chat_edges < -18).mean(axis=1) > .72) + 285).tolist())
+    k11_rows = {best_y_phase + 27 * 11 + d for d in (-1, 0, 1)}
+    k12_rows = {best_y_phase + 27 * 12 + d for d in (-1, 0, 1)}
+    for y in tops:
+        matched_bottoms = np.flatnonzero(bottoms[y + 10:y + 37]) + y + 10
+        for b in matched_bottoms:
+            top_y = int(y) + 380
+            bot_y = int(b) + 380
+            is_grid_pair = (
+                top_y in k11_rows
+                and bot_y in k12_rows
+                and top_y in neg_strong
+                and bot_y in pos_strong
+                and any((top_y - step) in pos_strong for step in (1, 2, 3))
+                and any((bot_y + step) in neg_strong for step in (1, 2, 3))
+            )
+            if not is_grid_pair:
+                return False
+    if any(int(y) not in allowed_y for y in strong_rows):
+        return False
+    upper_edges = chat_edges[:456 - 285]
+    mod_rows = np.flatnonzero((np.abs(upper_edges) > 8).mean(axis=1) > .65) + 285
+    if any(int(y) not in allowed_y for y in mod_rows):
+        return False
+    step_neg = np.flatnonzero((upper_edges < -5).mean(axis=1) > .65) + 285
+    step_pos = np.flatnonzero((upper_edges > 5).mean(axis=1) > .65) + 285
+    if any(int(y) not in allowed_y_wide for y in step_neg):
+        return False
+    if any(int(y) not in allowed_y_wide for y in step_pos):
+        return False
+    for y in strong_rows:
+        gap = np.abs(np.diff(gray[int(y):int(y) + 2, 339:368].astype(np.int16), axis=0))
+        if (gap > 18).mean() > .55 or (gap > 10).mean() > .70:
+            return False
+    y_grid_top = max(75, best_y_phase + 27 * min(best_h_hits))
+    y_grid_bot = min(410, best_y_phase + 324)
+    if y_grid_bot - y_grid_top < 108:
+        return False
+    v_edges = np.abs(np.diff(gray[y_grid_top:y_grid_bot, 10:342].astype(np.int16), axis=1))
+    v_density = (v_edges > 18).mean(axis=0)
+    v_cols = set((np.flatnonzero(v_density > .35) + 10).tolist())
+    best_x_phase = None
+    best_v_hits = []
+    best_v_score = -1.0
+    for phase in range(11, 16):
+        hits = [
+            m for m in range(1, 12)
+            if any((phase + 27 * m + d) in v_cols for d in (-1, 0, 1))
+        ]
+        score = sum(
+            float(v_density[phase + 27 * m + d - 10])
+            for m in hits
+            for d in (-1, 0, 1)
+        )
+        if (len(hits), score) > (len(best_v_hits), best_v_score):
+            best_x_phase = phase
+            best_v_hits = hits
+            best_v_score = score
+    if best_x_phase is None or len(best_v_hits) < 4:
+        return False
+    if (best_v_hits[-1] - best_v_hits[0]) * 27 < 135:
+        return False
+    internal_cols = sorted(
+        c for c in v_cols
+        if best_x_phase + 10 <= c <= best_x_phase + 314
+    )
+    clusters = []
+    for col in internal_cols:
+        if not clusters or col - clusters[-1][-1] > 2:
+            clusters.append([col])
+        else:
+            clusters[-1].append(col)
+    allowed_x = {
+        best_x_phase + 27 * m + d
+        for m in range(1, 12)
+        for d in (-1, 0, 1)
+    }
+    if not clusters:
+        return False
+    on_lattice = sum(1 for group in clusters if any(c in allowed_x for c in group))
+    if on_lattice / len(clusters) < .75:
+        return False
+    upper_floors = []
+    for k in sorted(best_h_hits):
+        if k <= 7 and (k + 1) in best_h_hits:
+            uy0 = best_y_phase + 27 * k + 3
+            uy1 = best_y_phase + 27 * (k + 1) - 2
+            if uy1 > uy0 + 6:
+                upper_floors.append(float(np.percentile(gray[uy0:uy1, 16:336], 10)))
+    if not upper_floors:
+        return False
+    ref_floor = float(np.median(upper_floors))
+    min_band_cols = max(3, (len(best_v_hits) * 3 + 4) // 5)
+    min_row_cols = max(2, len(best_v_hits) // 2)
+    for k in range(8, 12):
+        y0 = best_y_phase + 27 * k + 3
+        y1 = best_y_phase + 27 * (k + 1) - 2
+        if y1 <= y0 + 6 or y1 > gray.shape[0]:
+            return False
+        band = gray[y0:y1, 10:342].astype(np.int16)
+        if abs(float(np.percentile(band[:, 6:326], 10)) - ref_floor) > 18.0:
+            return False
+        bve = np.abs(np.diff(band, axis=1))
+        surviving = [
+            m for m in best_v_hits
+            if max(
+                float((bve[:, best_x_phase + 27 * m + d - 10] > 18).mean())
+                for d in (-1, 0, 1)
+            ) >= .55
+        ]
+        if len(surviving) < min_band_cols or (surviving[-1] - surviving[0]) * 27 < 108:
+            return False
+        row_hits = np.column_stack([
+            np.max(
+                bve[:, best_x_phase + 27 * m - 1 - 10:best_x_phase + 27 * m + 2 - 10] > 18,
+                axis=1,
+            )
+            for m in best_v_hits
+        ]).sum(axis=1)
+        blank_run = 0
+        for count in row_hits:
+            if count < min_row_cols:
+                blank_run += 1
+                if blank_run >= 8:
+                    return False
+            else:
+                blank_run = 0
+    return True
+
+
+def _stash_grid_chat_override(frame, panels):
+    if (not isinstance(frame, np.ndarray) or frame.shape != (576, 960, 3)
+            or "inventory" not in panels or bool(panels - {"inventory", "stash"})):
+        return False
+    if not _panel_hud(frame):
+        return False
+    from .panels import close_point, stash_title
+    if (not close_point(frame, 327, 51) or not close_point(frame, 938, 51)
+            or close_point(frame, 475, 120)):
+        return False
+    if not _stash_grid_explains_chat(frame):
+        return False
+    from .inventory import selected_tab, vendor_open
+    try:
+        if vendor_open(frame, panels):
+            return False
+    except (OSError, RuntimeError, cv2.error):
+        return False
+    try:
+        title = stash_title(frame)
+    except (OSError, RuntimeError, cv2.error):
+        return False
+    if title == "guild_stash":
+        return False
+    if "stash" in panels or title == "stash":
+        return True
+    try:
+        return bool(selected_tab(frame))
+    except (OSError, RuntimeError, cv2.error):
+        return False
+
+
 def _human_screen(bot, frame):
     from .poe2_checkpoint import death_banner
     from ui_header_detector import detect_ui_headers
     panels = set(detect_ui_headers(frame).visible_panels)
+    stash_grid_chat = False
     if _chat(frame):
-        raise _End("unsafe_screen", "채팅 입력창", "chat")
+        if not _stash_grid_chat_override(frame, panels):
+            raise _End("unsafe_screen", "채팅 입력창", "chat")
+        stash_grid_chat = True
     if death_banner(frame):
         raise _End("unsafe_screen", "사망 화면", "death")
     if _pause_menu(frame):
@@ -171,6 +379,8 @@ def _human_screen(bot, frame):
             raise _End("unsafe_screen", "패널 " + names, "panel_" + names)
         if not _panel_hud(frame):
             raise _End("unsafe_screen", "패널 HUD 확인 실패", "panel_hud")
+        if stash_grid_chat:
+            return sorted(panels)
         from .inventory import vendor_open
         try:
             if vendor_open(frame, panels):
