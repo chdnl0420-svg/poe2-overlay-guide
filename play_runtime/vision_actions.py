@@ -1,65 +1,99 @@
 """Translate a single policy prediction into bounded, synchronous worker calls."""
 
 from collections import deque
+import math
 from time import monotonic
 
 
 _DIRECTIONS = ("up", "down", "left", "right")
 _MOVES = dict(zip(_DIRECTIONS, "WSAD"))
+_MOVE_KEYS = {f"move_{d}" for d in _DIRECTIONS}
 _SKILLS = {f"skill_{i}" for i in range(1, 9)}
 _MAX_COMMANDS_PER_SECOND = 20
 _RATE_WINDOW_SECONDS = 1.0
 
 
-def _point(prediction, shot, frame):
-    if frame.shape != (576, 960, 3) or frame.dtype != "uint8":
-        return None
+def is_walk_only(keys):
+    if not isinstance(keys, (list, tuple)) or not keys or any(type(k) is not str for k in keys):
+        return False
+    actions = set(keys)
+    if len(actions) != len(keys) or not actions <= _MOVE_KEYS:
+        return False
+    if {"move_up", "move_down"} <= actions or {"move_left", "move_right"} <= actions:
+        return False
+    return True
+
+
+def _point_or_reason(prediction, shot, frame):
+    if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
+            or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
+        return None, "invalid_frame"
+    if not isinstance(prediction, dict):
+        return None, "invalid_prediction"
+    if "confidence" not in prediction:
+        return None, "invalid_confidence"
     confidence = prediction["confidence"]
-    if type(confidence) not in (int, float) or not .70 <= confidence <= 1:
-        return None
+    if type(confidence) not in (int, float) or not (0 <= confidence <= 1):
+        return None, "invalid_confidence"
+    if confidence < .70:
+        return None, "low_confidence"
+    if "cursor" not in prediction:
+        return None, "invalid_cursor"
     cursor = prediction["cursor"]
     if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None
+        return None, "invalid_cursor"
     u, v = cursor
     if any(type(n) not in (int, float) for n in cursor):
-        return None
-    # Keep the cursor away from the HUD and the masked demonstration region.
+        return None, "invalid_cursor"
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return None, "invalid_cursor"
     if not (.10 <= u < .62 and .12 <= v <= .80):
-        return None
+        return None, "cursor_bounds"
+    if not isinstance(shot, dict) or "client" not in shot:
+        return None, "invalid_client"
     rect = shot["client"]
     if not isinstance(rect, (tuple, list)) or len(rect) != 4:
-        return None
+        return None, "invalid_client"
     if any(type(n) is not int or abs(n) > 65535 for n in rect):
-        return None
+        return None, "invalid_client"
     x, y, w, h = rect
     if w < 320 or h < 200:
-        return None
+        return None, "invalid_client"
     dx, dy = round(u*w), round(v*h)
     if dx*100 >= 62*w or dy < 35 or (dx*960 < 435*w and dy*576 >= 245*h):
-        return None
-    return {"x": x+dx, "y": y+dy}
+        return None, "cursor_masked"
+    return {"x": x+dx, "y": y+dy}, ""
 
 
-def _plan(keys, bindings, point):
-    if not isinstance(keys, list) or not keys or any(type(k) is not str for k in keys):
-        return None
+def _point(prediction, shot, frame):
+    point, _ = _point_or_reason(prediction, shot, frame)
+    return point
+
+
+def _plan_or_reason(keys, bindings, point):
+    if not isinstance(keys, list) or any(type(k) is not str for k in keys):
+        return None, "invalid_keys"
+    if not keys:
+        return None, "empty_keys"
     actions = set(keys)
     if len(actions) != len(keys):
-        return None
+        return None, "duplicate_keys"
     moves = [d for d in _DIRECTIONS if "move_"+d in actions]
     if {"up", "down"} <= set(moves) or {"left", "right"} <= set(moves):
-        return None
+        return None, "conflicting_moves"
     if len(actions & _SKILLS) > 1 or ("mouse_left" in actions and len(actions) != 1):
-        return None
+        return None, "unsafe_keys"
+    if not isinstance(bindings, dict):
+        return None, "invalid_bindings"
 
     codes = {}
     for vk, name in bindings.items():
         if name in actions:
             if type(vk) is not int or name in codes:
-                return None
+                return None, "invalid_bindings"
             codes[name] = vk
     if codes.keys() != actions:
-        return None
+        return None, "unbound_keys"
     calls = []
     for name in sorted(actions):
         vk = codes[name]
@@ -74,10 +108,45 @@ def _plan(keys, bindings, point):
         elif name in _SKILLS and (letter or 48 <= vk <= 57):
             calls.append(("press_key", dict(keys=chr(vk), holdMs=45), name, .25))
         elif not any(name == "move_"+d and vk == ord(_MOVES[d]) for d in moves):
-            return None
+            return None, "unsafe_binding"
     if moves:
         calls.append(("walk_pulse", dict(direction="+".join(moves), holdMs=110), None, 0))
+    return calls, ""
+
+
+def _plan(keys, bindings, point):
+    calls, _ = _plan_or_reason(keys, bindings, point)
     return calls
+
+
+def drop_reason(prediction, shot, frame, bindings):
+    try:
+        if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
+                or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
+            return "invalid_frame"
+        if not isinstance(prediction, dict):
+            return "invalid_prediction"
+        if "confidence" not in prediction:
+            return "invalid_confidence"
+        confidence = prediction["confidence"]
+        if type(confidence) not in (int, float) or not (0 <= confidence <= 1):
+            return "invalid_confidence"
+        if "keys" not in prediction:
+            return "invalid_keys"
+        keys = prediction["keys"]
+        if not isinstance(keys, list) or any(type(k) is not str for k in keys):
+            return "invalid_keys"
+        if not keys:
+            return "empty_keys"
+        point, reason = _point_or_reason(prediction, shot, frame)
+        if point is None:
+            return reason
+        plan, reason = _plan_or_reason(keys, bindings, point)
+        if not plan:
+            return reason or "invalid_plan"
+        return ""
+    except Exception:
+        return "invalid_input"
 
 
 class VisionActions:
@@ -123,7 +192,8 @@ class VisionActions:
             pending = [item for item in plan if now >= self._ready.get(item[2], 0)]
             if not pending:
                 return False
-            pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))
+            if not is_walk_only(prediction["keys"]):
+                pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))
             if not self._has_budget(now, len(pending)):
                 return False
             for action, params, group, delay in pending:

@@ -149,6 +149,10 @@ def test_rolling_second_cap_across_all_command_types(context, monkeypatch):
     assert adapter.step(predict("move_left"), **context)
     clock.return_value = 10.6
     assert adapter.step(predict("move_left"), **context)
+    clock.return_value = 10.7
+    assert adapter.step(predict("move_left"), **context)
+    clock.return_value = 10.8
+    assert adapter.step(predict("move_left"), **context)
 
     assert worker.call_count == 20
     assert {c.args[0] for c in worker.call_args_list} == {
@@ -179,7 +183,7 @@ def test_insufficient_budget_rejects_whole_plan_without_partial_dispatch(context
     worker = context["worker"]
     allow = context["allow"]
 
-    for _ in range(9):
+    for _ in range(18):
         assert adapter.step(predict("move_left"), **context)
     assert worker.call_count == 18
 
@@ -191,7 +195,7 @@ def test_insufficient_budget_rejects_whole_plan_without_partial_dispatch(context
     allow.assert_not_called()
 
     assert adapter.step(predict("move_left"), **context)
-    assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve", "walk_pulse"]
+    assert [c.args[0] for c in worker.call_args_list] == ["walk_pulse"]
 
     worker.reset_mock()
     clock.return_value = 11.0
@@ -206,11 +210,11 @@ def test_attempted_calls_counted_on_exceptions_and_failures(context, monkeypatch
     monkeypatch.setattr(vision_actions, "monotonic", clock)
     adapter = vision_actions.VisionActions()
     worker = context["worker"]
-    worker.side_effect = [failure] * 19
+    worker.side_effect = [failure] * 20
 
-    for _ in range(19):
+    for _ in range(20):
         assert not adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 19
+    assert worker.call_count == 20
 
     worker.reset_mock()
     worker.side_effect = None
@@ -220,7 +224,7 @@ def test_attempted_calls_counted_on_exceptions_and_failures(context, monkeypatch
 
     clock.return_value = 11.0
     assert adapter.step(predict("move_left"), **context)
-    assert worker.call_count == 2
+    assert worker.call_count == 1
 
 
 def test_mid_plan_exception_counts_each_attempted_call(context, monkeypatch):
@@ -229,11 +233,11 @@ def test_mid_plan_exception_counts_each_attempted_call(context, monkeypatch):
     adapter = vision_actions.VisionActions()
     worker = context["worker"]
 
-    for _ in range(9):
+    for _ in range(18):
         assert adapter.step(predict("move_left"), **context)
     worker.reset_mock()
     worker.side_effect = [{"ok": True}, TimeoutError()]
-    assert not adapter.step(predict("move_left"), **context)
+    assert not adapter.step(predict("dodge"), **context)
     assert worker.call_count == 2
 
     worker.reset_mock()
@@ -250,7 +254,7 @@ def test_allow_stop_never_counts_unattempted_commands(context, monkeypatch):
     worker = context["worker"]
     allow = context["allow"]
 
-    for _ in range(8):
+    for _ in range(16):
         assert adapter.step(predict("move_left"), **context)
     assert worker.call_count == 16
 
@@ -280,7 +284,7 @@ def test_release_never_delayed_and_does_not_reset_budget(context, monkeypatch):
     adapter = vision_actions.VisionActions()
     worker = context["worker"]
 
-    for _ in range(10):
+    for _ in range(20):
         assert adapter.step(predict("move_left"), **context)
     worker.reset_mock()
 
@@ -301,7 +305,7 @@ def test_cap_is_per_dispatcher_and_preserves_individual_cooldowns(context, monke
     adapter_b = vision_actions.VisionActions()
     worker = context["worker"]
 
-    for _ in range(10):
+    for _ in range(20):
         assert adapter_a.step(predict("move_left"), **context)
     worker.reset_mock()
 
@@ -309,7 +313,7 @@ def test_cap_is_per_dispatcher_and_preserves_individual_cooldowns(context, monke
     assert adapter_b.step(predict("mouse_right", "skill_5", "move_left"), **context)
     assert worker.call_count == 4
 
-    for _ in range(7):
+    for _ in range(14):
         assert adapter_b.step(predict("move_left"), **context)
     assert worker.call_count == 18
 

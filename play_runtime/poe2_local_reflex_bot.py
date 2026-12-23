@@ -138,18 +138,46 @@ def write_json_safe(path: Path, data: Dict[str, Any]) -> bool:
     if path == STATUS_FILE:
         data = dict(data, updatedAt=time.time())
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    operation = "write"
+    attempts = 1
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        operation = "replace"
+        is_status_target = path in (STREAM_STATUS_FILE, STATUS_FILE)
+        max_attempts = 3 if is_status_target else 2 if path == DEBUG_BOXES_FILE else 1
+        for attempt in range(1, max_attempts + 1):
+            attempts = attempt
+            try:
+                os.replace(tmp, path)
+                return True
+            except OSError as exc:
+                retryable = (
+                    isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (32, 33)
+                    if is_status_target
+                    else isinstance(exc, PermissionError)
+                    if path == DEBUG_BOXES_FILE
+                    else False
+                )
+                if not retryable or attempt >= max_attempts:
+                    raise
+                time.sleep(.003)
+    except OSError as exc:
         try:
-            os.replace(tmp, path)
-        except PermissionError:
-            if path != DEBUG_BOXES_FILE:
-                raise
-            time.sleep(.003)
-            os.replace(tmp, path)
-        return True
-    except OSError:
-        tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            import logging
+            logging.getLogger(__name__).warning(
+                "write_json_safe failed target=%s operation=%s winerror=%s errno=%s attempts=%d",
+                path.name,
+                operation,
+                getattr(exc, "winerror", None),
+                getattr(exc, "errno", None),
+                attempts,
+            )
+        except Exception:
+            pass
         return False
 
 

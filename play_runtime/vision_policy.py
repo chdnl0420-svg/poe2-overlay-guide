@@ -238,12 +238,37 @@ class VisionPolicy:
         if self.motion:
             flow, self.previous = _motion(frame_bgr, self.previous)
             x = torch.cat((x, flow[None]), 1)
-        y, self.state = self.head(x.unsqueeze(0), self.state)
-        probs = y[0, 0].sigmoid()
-        p = probs[:-2]
-        selected = _decode(self.keys, y[0, 0, :-2])
-        return dict(keys=[k for k, v in zip(self.keys, selected) if v],
-                    cursor=probs[-2:].tolist(), confidence=float(torch.maximum(p, 1-p).min()))
+        if not isinstance(x, torch.Tensor) or not bool(torch.isfinite(x).all()):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        y, next_state = self.head(x.unsqueeze(0), self.state)
+        if (not isinstance(y, torch.Tensor) or y.ndim != 3
+                or y.shape[0] < 1 or y.shape[1] < 1 or y.shape[2] != len(self.keys) + 2):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        raw = y[0, 0]
+        if not bool(torch.isfinite(raw).all()):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        if next_state is not None and (not isinstance(next_state, torch.Tensor)
+                                       or not bool(torch.isfinite(next_state).all())):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        self.state = next_state
+        probs = raw.sigmoid()
+        if not bool(torch.isfinite(probs).all()):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        cursor = [float(v) for v in probs[-2:].tolist()]
+        if not all(math.isfinite(c) and 0.0 <= c <= 1.0 for c in cursor):
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        selected = _decode(self.keys, raw[:-2])
+        emitted = [
+            (k, float(prob))
+            for k, chosen, prob in zip(self.keys, selected.tolist(), probs[:-2].tolist())
+            if chosen and math.isfinite(prob) and float(prob) >= .70
+        ]
+        if not emitted:
+            return dict(keys=[], cursor=cursor, confidence=0.0)
+        confidence = min(prob for _, prob in emitted)
+        if not math.isfinite(confidence) or not .70 <= confidence <= 1.0:
+            return dict(keys=[], cursor=[0.0, 0.0], confidence=0.0)
+        return dict(keys=[k for k, _ in emitted], cursor=cursor, confidence=confidence)
 
 
 class _Labels(list):

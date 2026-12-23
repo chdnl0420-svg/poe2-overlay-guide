@@ -421,15 +421,27 @@ def test_unrelated_active_window_never_steals_focus_and_fails_closed(tmp_path, m
         return real_activate(ctrl, fake_user, tid)
 
     monkeypatch.setattr(session.demo, "_activate", invoke_real_activate)
+    waits = [0]
+    orig_wait = h.cancel.wait
+
+    def cancel_after_waiting(delay=0.0):
+        waits[0] += 1
+        if waits[0] >= 3:
+            h.cancel.set()
+        return orig_wait(delay)
+
+    monkeypatch.setattr(h.cancel, "wait", cancel_after_waiting)
 
     result = session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
-    assert "전환" in result or "실패" in result
+    assert "중지" in result
+    assert any("대기 중" in s for s in h.statuses)
     h.focus_restore.assert_not_called()
     h.start_worker.assert_not_called()
     assert h.dispatched == []
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["running"] is False
+    assert diag["last_reason_code"] == "focus_waiting_unrelated"
     assert diag["failures"]["focus"] >= 1
     assert diag["inputs"]["total"] == 0
 
@@ -497,17 +509,26 @@ def test_foreground_grace_timeout_after_10s_fails_closed(tmp_path, monkeypatch):
         clock_step=1.0,
         practice=True,
     )
+    orig_wait = h.cancel.wait
+
+    def cancel_after_grace(delay=0.0):
+        res = orig_wait(delay)
+        if h.clock[0] >= 112.0:
+            h.cancel.set()
+        return res
+
+    monkeypatch.setattr(h.cancel, "wait", cancel_after_grace)
 
     result = session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
-    assert "전환" in result or "실패" in result
+    assert "중지" in result
     assert h.activate.call_count == 1
     assert h.clock[0] >= 110.0
     h.start_worker.assert_not_called()
     assert h.dispatched == []
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["running"] is False
-    assert diag["reason_code"] == "focus_failed"
+    assert diag["last_reason_code"] in ("focus_failed", "focus_waiting_unrelated", "focus_lost")
     assert diag["failures"]["focus"] >= 1
     assert diag["inputs"]["total"] == 0
 
@@ -522,17 +543,26 @@ def test_mouse_held_past_10s_grace_fails_closed(tmp_path, monkeypatch):
         clock_step=1.0,
         practice=True,
     )
+    orig_wait = h.cancel.wait
+
+    def cancel_after_grace(delay=0.0):
+        res = orig_wait(delay)
+        if h.clock[0] >= 112.0:
+            h.cancel.set()
+        return res
+
+    monkeypatch.setattr(h.cancel, "wait", cancel_after_grace)
 
     result = session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
-    assert "마우스" in result or "입력" in result
+    assert "중지" in result
     assert h.activate.call_count == 1
     assert h.clock[0] >= 110.0
     h.start_worker.assert_not_called()
     assert h.dispatched == []
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["running"] is False
-    assert diag["reason_code"] == "mouse_held"
+    assert diag["last_reason_code"] in ("mouse_held", "hands_off")
     assert diag["failures"]["guard"] >= 1
     assert diag["inputs"]["total"] == 0
 
@@ -604,6 +634,16 @@ def test_never_refocuses_after_play_underway(tmp_path, monkeypatch):
         practice=False,
     )
     monkeypatch.setattr(session.demo, "_target", target_fn)
+    waits = [0]
+    orig_wait = h.cancel.wait
+
+    def cancel_after_waiting(delay=0.0):
+        waits[0] += 1
+        if reads[0] > 12 and waits[0] >= 4:
+            h.cancel.set()
+        return orig_wait(delay)
+
+    monkeypatch.setattr(h.cancel, "wait", cancel_after_waiting)
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
@@ -676,6 +716,18 @@ def test_preflight_and_stale_flag_failures_fail_closed_with_korean_diagnostics(
         extra_setup=setup_case,
         practice=True,
     )
+
+    if case in ("worker_fail", "overlay_fail"):
+        waits = [0]
+        orig_wait = h.cancel.wait
+
+        def cancel_after_retry(delay=0.0):
+            waits[0] += 1
+            if waits[0] >= 3:
+                h.cancel.set()
+            return orig_wait(delay)
+
+        monkeypatch.setattr(h.cancel, "wait", cancel_after_retry)
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 

@@ -1,5 +1,6 @@
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -1320,6 +1321,19 @@ class LearningPage(QtWidgets.QWidget):
                     if self._job == "vision_train" and not self._vision_progress_seen:
                         self._reset_vision_progress()
                     self._set_vision_status(message)
+                    if self._job == "vision_play":
+                        if "복구 중" in message:
+                            self._vision_state_pill.setText("복구 중")
+                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                        elif "대기 중" in message or "기다립니다" in message:
+                            self._vision_state_pill.setText("대기 중")
+                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                        elif self._play_practice:
+                            self._vision_state_pill.setText("연습 중")
+                            self._vision_state_pill.setStyleSheet(_pill_qss("warn"))
+                        else:
+                            self._vision_state_pill.setText("플레이 중")
+                            self._vision_state_pill.setStyleSheet(_pill_qss("mint"))
                     if self._job == "vision_train" and self._auto_job and self.vision_auto.isChecked():
                         self._set_auto_status("자동 학습 중")
         else:
@@ -2109,6 +2123,18 @@ class LearningPage(QtWidgets.QWidget):
             if practice_run:
                 return play(self.root, self._cancel, self.progress.emit,
                             preview=False, practice=True, expected_files=expected_snapshot)
+            target_fn = getattr(play, "side_effect", None)
+            sig_target = target_fn if callable(target_fn) else play
+            accepts_expected = False
+            try:
+                params = inspect.signature(sig_target).parameters
+                accepts_expected = ("expected_files" in params
+                                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+            except (TypeError, ValueError):
+                accepts_expected = False
+            if accepts_expected:
+                return play(self.root, self._cancel, self.progress.emit,
+                            preview=False, expected_files=expected_snapshot)
             return play(self.root, self._cancel, self.progress.emit, preview=False)
 
         self._launch(job, run)
