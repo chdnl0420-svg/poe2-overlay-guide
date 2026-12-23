@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import runpy
+import sys
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -47,9 +48,9 @@ def _split(root, prior=None, frozen=()):
         if not train or not val or len(known) != len(train + val):
             raise ValueError("Invalid previous split")
         fresh = [p for p in ordered if p.name.casefold() not in known]
-        need_validation = frozen and not any(p.name.casefold() in val for p in ordered)
-        cut = len(fresh) - (max(1, len(fresh)//5) if len(fresh) >= 2 or
-                            (fresh and need_validation) else 0)
+        cut = len(fresh)
+        if not frozen and len(fresh) >= 2:
+            cut -= max(1, len(fresh)//5)
         training = [p for p in ordered if p.name.casefold() in train] + fresh[:cut]
         heldout = [p for p in ordered if p.name.casefold() in val] + fresh[cut:]
         if not training or not (heldout or frozen):
@@ -234,30 +235,59 @@ class VisionPolicy:
                     cursor=probs[-2:].tolist(), confidence=float(torch.maximum(p, 1-p).min()))
 
 
-def _extract(folders, net, device, feedback=False, excluded=()):
+class _Labels(list):
+    def __init__(self):
+        super().__init__()
+        self.timestamps = []
+        self.weights = []
+
+
+def _teacher_weights(root):
+    path = root.resolve() / "vision_teacher_weights.json"
+    try:
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+            return {}
+        saved = json.loads(path.read_bytes())
+        if isinstance(saved, dict):
+            return {k: float(v) for k, v in saved.items()
+                    if re.fullmatch("[0-9a-f]{64}", k)
+                    and type(v) in (int, float) and .25 <= v <= 6}
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return {}
+
+
+def _extract(folders, net, device, feedback=False, excluded=(), on_frames=None, *, weights=None):
+    if feedback:
+        weights = None
     sequences = []
     for folder in folders:
         group = []
         last = object()
-        for _, path, keys, xy, segment in _rows(folder, feedback):
+        for t, path, keys, xy, segment in _rows(folder, feedback):
             if group and segment != last:
                 sequences.append(group)
                 group = []
             last = segment
-            group.append((path, keys, xy))
+            group.append((t, path, keys, xy))
         if group:
             sequences.append(group)
+    total = sum(map(len, sequences))
+    processed = 0
+    if total and on_frames is not None:
+        on_frames(0, total)
     result = []
     for seq in sequences:
         previous = None
         flows = []
-        chunks, labels, cursors = [], [], []
+        chunks, labels, cursors = [], _Labels(), []
         for start in range(0, len(seq), 8):
             frames = []
-            for path, keys, xy in seq[start:start+8]:
+            for t, path, keys, xy in seq[start:start+8]:
                 try:
                     raw = np.fromfile(path, np.uint8)
-                    if excluded and hashlib.sha256(raw).hexdigest() in excluded:
+                    digest = hashlib.sha256(raw).hexdigest() if excluded or weights else None
+                    if excluded and digest in excluded:
                         continue
                     frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 except (OSError, cv2.error):
@@ -267,6 +297,9 @@ def _extract(folders, net, device, feedback=False, excluded=()):
                     flow, previous = _motion(frame, previous)
                     flows.append(flow)
                     labels.append(keys)
+                    labels.timestamps.append(t)
+                    if weights:
+                        labels.weights.append(weights.get(digest, 1.))
                     cursors.append(xy)
             if frames:
                 try:
@@ -274,6 +307,10 @@ def _extract(folders, net, device, feedback=False, excluded=()):
                 except torch.cuda.OutOfMemoryError:
                     device = torch.device("cpu")
                     chunks.append(_features(net.cpu(), frames, device))
+            # Count examined inputs, including excluded or unreadable frames.
+            processed += min(8, len(seq) - start)
+            if on_frames is not None:
+                on_frames(processed, total)
         if chunks:
             features = torch.cat((torch.cat(chunks), torch.stack(flows)), 1)
             result.append((features, labels, torch.tensor(cursors, dtype=torch.float32)))
@@ -321,7 +358,7 @@ def _targets(keys, labels):
     return torch.tensor([[k in row for k in keys] for row in labels], dtype=torch.float32)
 
 
-def _chunks(data, keys):
+def _chunks(data, keys, *, weighted=False):
     size = 32
     batches = []
     for features, labels, xy in data:
@@ -332,7 +369,12 @@ def _chunks(data, keys):
             return nn.functional.pad(t, (0, 0, 0, pad)).reshape(-1, size, t.size(1))
 
         valid = torch.arange(n + pad).reshape(-1, size) < n
-        batches.append((blocks(features), blocks(_targets(keys, labels)), blocks(xy), valid))
+        batch = (blocks(features), blocks(_targets(keys, labels)), blocks(xy), valid)
+        if weighted:
+            values = getattr(labels, "weights", None)
+            scale = torch.tensor(values, dtype=torch.float32) if values else torch.ones(n)
+            batch += (blocks(scale.reshape(n, 1)).squeeze(-1),)
+        batches.append(batch)
     return tuple(torch.cat(column) for column in zip(*batches))
 
 
@@ -379,16 +421,20 @@ def _forward(model, features, state=None):
     return model(features, state)
 
 
-def _fit(data, keys, model=None, auxiliary=None):
+def _fit(data, keys, model=None, auxiliary=None, on_epoch=None):
     if model is None:
         model = _MotionHead(keys)
     model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=.002)
-    features, actions, coords, valid = _chunks(data, keys)
+    features, actions, coords, valid, scale = _chunks(data, keys, weighted=True)
     importance = torch.where(actions.any(-1), 1., .2) * valid
     positives = (actions * importance[..., None]).sum((0, 1))
     negatives = importance.sum() - positives
     ratio = (negatives / positives.clamp_min(1)).clamp(.25, 100)
+    # Keep class balancing independent of grading so it cannot cancel a rare action's grade.
+    importance = importance * scale
+    positives = (actions * importance[..., None]).sum((0, 1))
+    negatives = importance.sum() - positives
     classify = nn.BCEWithLogitsLoss(pos_weight=ratio, reduction="none")
     # Normalize over the epoch so short tails contribute in proportion to their length.
     batch_size = 8
@@ -402,7 +448,7 @@ def _fit(data, keys, model=None, auxiliary=None):
         ax, chosen, rewards = auxiliary
         # Bound the auxiliary share by both sample count and loss coefficient.
         weight = min(.1, int(rewards.ne(0).sum()) / int(valid.sum()))
-    for _ in range(20):
+    for epoch in range(1, 21):
         for idx in torch.randperm(len(features)).split(batch_size):
             output, _ = _forward(model, features[idx])
             bce = classify(output[..., :-2], actions[idx])
@@ -420,7 +466,54 @@ def _fit(data, keys, model=None, auxiliary=None):
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.)
             opt.step()
+        if on_epoch is not None:
+            on_epoch(epoch)
     return model.eval()
+
+
+def _dodge_edges(rows, flags):
+    # Legacy lists have no clock, so only same-frame matches are reliable.
+    times = getattr(rows, "timestamps", None)
+    previous = None
+    span = 0
+    held = False
+    for i, flag in enumerate(flags):
+        t = times[i] if times is not None else i
+        if times is not None and previous is not None and not 0 <= t - previous <= .5:
+            span += 1
+            held = False
+        if flag and not held:
+            yield span, t
+        held, previous = flag, t
+
+
+def _train_dodge_counts(data):
+    frames = events = 0
+    for _, rows, _ in data:
+        flags = ["dodge" in row for row in rows]
+        frames += sum(flags)
+        events += sum(1 for _ in _dodge_edges(rows, flags))
+    return frames, events
+
+
+def _dodge_events(data, predictions):
+    expected = predicted = matched = offset = 0
+    for _, rows, _ in data:
+        actual = list(_dodge_edges(rows, ("dodge" in row for row in rows)))
+        expected += len(actual)
+        i = 0
+        for span, t in _dodge_edges(rows, predictions[offset:offset + len(rows)]):
+            predicted += 1
+            while i < len(actual) and actual[i] < (span, t - .25):
+                i += 1
+            if i < len(actual) and actual[i] <= (span, t + .25):
+                matched += 1
+                i += 1
+        offset += len(rows)
+    return dict(expected=expected, predicted=predicted, matched=matched,
+                misses=expected - matched, false_positives=predicted - matched,
+                precision=matched / max(1, predicted), recall=matched / max(1, expected),
+                f1=2 * matched / max(1, expected + predicted), insufficient=expected < 20)
 
 
 @torch.no_grad()
@@ -438,8 +531,12 @@ def _evaluate(model, keys, data, baseline):
     out = torch.cat(outputs)
     pred = torch.zeros_like(truth)
     pred[:, :len(keys)] = _decode(keys, out[:, :-2])
-    return _metrics(keys + extra, truth, pred, torch.cat([xy for _, _, xy in data]),
-                    out[:, -2:].sigmoid(), baseline)
+    actions = keys + extra
+    metrics = _metrics(actions, truth, pred, torch.cat([xy for _, _, xy in data]),
+                       out[:, -2:].sigmoid(), baseline)
+    flags = pred[:, actions.index("dodge")].tolist() if "dodge" in actions else [False] * len(labels)
+    metrics["dodge_events"] = _dodge_events(data, flags)
+    return metrics
 
 
 def _prior(root):
@@ -486,14 +583,46 @@ def _exam_split(root, prior):
     return exam, training, heldout, hashes
 
 
-def train(root: Path, out: Path, device: str):
+def _v2_regressed(prior, current):
+    # History may include rejected candidates. Compare with the installed model.
+    old = (prior or {}).get("exam_v2") or {}
+    return bool(current.get("ready") and current.get("exam_id")
+                and current["exam_id"] == old.get("exam_id")
+                and old.get("score") is not None and current.get("score") is not None
+                and current["score"] < old["score"])
+
+
+def train(root: Path, out: Path, device: str, progress=None, *, teacher=False):
+    last = -1
+
+    def emit(percent, detail):
+        nonlocal last
+        if progress is not None and percent > last:
+            progress(percent, detail)
+            last = percent
+
+    def frames(label, start, end):
+        def update(done, total):
+            emit(start + (end - start) * done // total, f"{label} {done}/{total} 프레임")
+        return update
+
+    emit(0, "학습 준비")
     background = (root / "vision_background.flag").is_file()
     if background:
         device = "cpu"
         cv2.setNumThreads(1)
         torch.set_num_threads(1)
     previous, prior = _prior(root)
-    exam, training, heldout, excluded = _exam_split(root, prior)
+    exam, training, heldout, v1_excluded = _exam_split(root, prior)
+    # The isolated worker (-I) does not put the bundled package on sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        exam_v2 = runpy.run_path(Path(__file__).with_name("vision_exam_v2.py"),
+                                 run_name="play_runtime.vision_exam_v2")
+        excluded = v1_excluded | exam_v2["prepare"](root)
+    finally:
+        sys.path.pop(0)
+    emit(1, "화면 분석 모델 준비")
     torch.manual_seed(42)
     torch.set_num_threads(1 if background else 4)
     net = previous.net if previous else _encoder(True)
@@ -503,21 +632,29 @@ def train(root: Path, out: Path, device: str):
     except torch.cuda.OutOfMemoryError:
         target = torch.device("cpu")
         net.cpu()
-    data = _extract(training, net, target, excluded=excluded)
+    options = {"weights": _teacher_weights(root)} if teacher is True else {}
+    data = _extract(training, net, target, excluded=excluded,
+                    on_frames=frames("학습", 2, 40), **options)
     counts = Counter(tuple(row) for _, rows, _ in data for row in rows if row)
     keys = sorted({"mouse_right", "dodge"} | {k for row in counts for k in row})
     initial = None
     if previous:
         keys = sorted(set(keys).union(previous.keys))
         initial = _expand(previous.head, previous.keys, keys)
+    emit(41, "피드백 확인")
     feedback = _extract(_folders(root, "vision_feedback"), net,
-                        next(net.parameters()).device, feedback=True, excluded=excluded)
+                        next(net.parameters()).device, feedback=True, excluded=excluded,
+                        on_frames=frames("피드백", 42, 45))
     auxiliary = _auxiliary(feedback, keys)
-    model = _fit(data, keys, initial, auxiliary)
+    emit(46, "반복 학습 준비")
+    model = _fit(data, keys, initial, auxiliary,
+                 on_epoch=lambda n: emit(46 + 30 * n // 20, f"반복 학습 {n}/20"))
     baseline = counts.most_common(1)[0][0] if counts else ()
     independent = heldout[0].parent == root.resolve() / "sessions"
     validation = _extract(heldout, net, next(net.parameters()).device,
-                          excluded=excluded if independent else ())
+                          excluded=v1_excluded if independent else (),
+                          on_frames=frames("검증", 77, 86))
+    emit(87, "별도 세션 검증")
     metrics = _evaluate(model, keys, validation, baseline)
     old = _evaluate(previous.head, previous.keys, validation, baseline) if previous else None
     regressed = old is not None and _regressed(old, metrics)
@@ -528,7 +665,9 @@ def train(root: Path, out: Path, device: str):
                    previous_accuracy=old["active_accuracy"] if old else None,
                    previous_active_accuracy=old["active_accuracy"] if old else None,
                    feedback_frames=feedback_count, feedback_count=feedback_count)
-    metrics.update(device=str(next(model.parameters()).device),
+    dodge_frames, dodge_events = _train_dodge_counts(data)
+    metrics.update(train_dodge_frames=dodge_frames, train_dodge_events=dodge_events,
+                   device=str(next(model.parameters()).device),
                    encoder_device=str(next(net.parameters()).device),
                    train_frames=sum(len(x) for x, _, _ in data),
                    validation_frames=sum(len(x) for x, _, _ in validation),
@@ -543,14 +682,22 @@ def train(root: Path, out: Path, device: str):
         metrics["exam"] = prior["exam"]
     history = root / "vision_exam" / "results.jsonl"
     offset = history.stat().st_size if history.exists() else 0
-    metrics["exam"] = exam["evaluate"](root, metrics, model, previous, keys, net, globals())
-    if metrics["exam"]["regressed"]:
+    emit(89, "고정 시험")
+
+    def exam_extract(*args, **kwargs):
+        return _extract(*args, **kwargs, on_frames=frames("고정 시험", 90, 95))
+
+    metrics["exam"] = exam["evaluate"](root, metrics, model, previous, keys, net,
+                                       dict(globals(), _extract=exam_extract))
+    metrics["exam_v2"] = exam_v2["evaluate"](root, model, keys, net, globals())
+    if metrics["exam"]["regressed"] or _v2_regressed(prior, metrics["exam_v2"]):
         metrics.update(regressed=True, promoted=False)
     # Only published reports survive the bridge's final acceptance decision.
     adopted = dict((prior or {}).get("exam_adoptions", {}))
     if not metrics["regressed"]:
         adopted[str(offset)] = "검증 통과" if metrics["promoted"] else "예측 전용"
     metrics["exam_adoptions"] = dict(list(adopted.items())[-5:])
+    emit(96, "후보 모델 저장")
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as tmp:
         candidate = Path(tmp) / "candidate.pt"
@@ -560,6 +707,12 @@ def train(root: Path, out: Path, device: str):
         report.write_text(json.dumps(metrics, indent=2, allow_nan=False), encoding="utf8")
         candidate.replace(out / candidate.name)
         report.replace(out / report.name)
+    if metrics["regressed"]:
+        events = metrics["dodge_events"]
+        emit(97, f"성능 하락 학습 회피 {dodge_frames}프레임 {dodge_events}회 "
+                 f"검증 실제 {events['expected']}회 예측 {events['predicted']}회 "
+                 f"일치 {events['matched']}회 누락 {events['misses']}회 오탐 {events['false_positives']}회")
+    emit(98, "검증 보고서 저장 완료")
     return metrics
 
 

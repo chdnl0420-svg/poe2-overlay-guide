@@ -1,7 +1,8 @@
 ﻿import sys
-import threading
+
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -17,7 +18,10 @@ class LearningPageTests(unittest.TestCase):
 
     def setUp(self):
         self.busy = Mock(return_value=False)
-        self.page = LearningPage(self.busy, Path("fake-training"))
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "training"
+
         self.recorder = Mock()
         state = dict(running=True, frames=42, events=7, reason="", session="demo")
         self.recorder.status.return_value = state
@@ -25,18 +29,17 @@ class LearningPageTests(unittest.TestCase):
         self.factory = Mock(return_value=self.recorder)
         modules = patch.dict(sys.modules, {
             "play_runtime.demo_recording": SimpleNamespace(DemoRecorder=self.factory),
-            "play_runtime.demo_training": SimpleNamespace(train=self.train),
+            "play_runtime.vision_bridge": Mock(available=Mock(return_value=True)),
         })
         modules.start()
         self.addCleanup(modules.stop)
-        self.addCleanup(self.page.deleteLater)
-        self.addCleanup(self.page.shutdown)
+        self.page = self.new_page()
 
-    def train(self, root, stop, report):
-        self.training_thread = threading.current_thread()
-        report("검증 중")
-        stop.wait(2)
-        return {"promoted": False, "frames": 42}
+    def new_page(self):
+        page = LearningPage(self.busy, self.root)
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.shutdown)
+        return page
 
     def test_live_time_replaces_partial_history_on_hidden_resume(self):
         state = self.recorder.status.return_value
@@ -72,12 +75,12 @@ class LearningPageTests(unittest.TestCase):
         self.assertIn("42", self.page.counts.text())
         self.page.record_stop.click()
         self.assertTrue(self.page.is_recording())
-        self.assertFalse(self.page.train_start.isEnabled())
+        self.assertFalse(self.page.vision_train.isEnabled())
         self.page._worker.join(2)
         self.app.processEvents()
         self.recorder.cancel.assert_called_once()
         self.assertFalse(self.page.is_recording())
-        self.assertTrue(self.page.train_start.isEnabled())
+        self.assertTrue(self.page.vision_train.isEnabled())
 
     def test_shutdown_stops_once(self):
         self.page.record_start.click()
@@ -87,37 +90,22 @@ class LearningPageTests(unittest.TestCase):
         self.recorder.stop.assert_not_called()
         self.recorder.cancel.assert_not_called()
 
-    def test_cumulative_results_and_one_time_api_choice(self):
-        self.assertEqual(self.page.train_start.text(), "누적 학습 시작")
-        stats = dict(train_samples=80, validation_samples=20, new_samples=7,
-                     checkpoint_saved=True, promoted=False)
-        self.page.teacher.setChecked(True)
-        with patch.object(sys.modules["play_runtime.demo_training"], "train", side_effect=[
-                stats, dict(stats, promoted=True), dict(stats, checkpoint_saved=False),
-                RuntimeError("저장 실패")]) as train:
-            for expected in ("기존 모델 유지", "새 모델 적용", "원본 녹화를 보관", "원본 녹화를 보관"):
-                self.page.train_start.click()
-                self.page._worker.join(2)
-                self.app.processEvents()
-                result = self.page.result.text()
-                self.assertIn(expected, result)
-                if train.call_count == 1:
-                    for part in ("누적 학습 80", "누적 검증 20", "신규 7", "체크포인트 저장 완료", "원본 녹화를 보관"):
-                        self.assertIn(part, result)
-                    self.assertNotIn("삭제할 수", result)
-                if train.call_count >= 3:
-                    self.assertNotIn("삭제할 수", result)
-            self.assertEqual([call.kwargs for call in train.call_args_list],
-                             [{"api_teacher": True}, {}, {}, {}])
+    def test_teacher_restores_only_explicit_choice(self):
+        marker = self.root / "demo_teacher.enabled"
+        self.assertFalse(self.page.teacher.isChecked())
+        self.page.teacher.click()
+        self.assertTrue(marker.is_file())
+        reopened = self.new_page()
+        self.assertTrue(reopened.teacher.isChecked())
+        reopened.teacher.click()
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.new_page().teacher.isChecked())
 
-    def test_cancel_and_show_unpromoted_stats(self):
-        self.page.train_start.click()
-        self.page.record_start.click()
-        self.factory.assert_not_called()
-        self.page.train_stop.click()
-        self.page._worker.join(2)
-        self.app.processEvents()
-        self.assertIsNot(self.training_thread, threading.current_thread())
-        self.assertFalse(self.page.is_training())
-        self.assertIn("42", self.page.result.text())
-        self.assertIn("원본 녹화를 보관", self.page.result.text())
+    def test_teacher_save_error_reverts_both_directions(self):
+        for method, previous in (("touch", False), ("unlink", True)):
+            with patch.object(Path, method, side_effect=PermissionError):
+                self.page.teacher.click()
+            self.assertEqual(self.page.teacher.isChecked(), previous)
+            self.assertIn("저장 실패", self.page.teacher_error.text())
+            self.page.teacher.click()
+            self.assertFalse(self.page.teacher_error.text())

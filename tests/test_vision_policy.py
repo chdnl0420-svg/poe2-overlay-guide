@@ -138,6 +138,13 @@ def test_resume_split(tmp_path):
     train, val = vp._split(tmp_path, dict(train_sessions=["g"], validation_sessions=["a"]))
     assert len(train) == 5 and len(val) == 2
     assert "g" in {p.name for p in train} and "a" in {p.name for p in val}
+    frozen = [tmp_path / "exam" / "b"]
+    train, val = vp._split(tmp_path, dict(train_sessions=["g"], validation_sessions=["a"]), frozen)
+    assert {p.name for p in train} == set("gcdef")
+    assert [p.name for p in val] == ["a"]
+    train, val = vp._split(tmp_path, dict(train_sessions=["g"], validation_sessions=["b"]), frozen)
+    assert {p.name for p in train} == set("gacdef")
+    assert val == frozen
 
 
 def test_expand_preserves_predictions():

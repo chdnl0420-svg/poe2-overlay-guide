@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import json
 import tempfile
 import unittest
@@ -49,6 +49,9 @@ class VisionUiTests(unittest.TestCase):
         (folder / "results.jsonl").write_text("\n".join(map(json.dumps, rows))+"\n")
         self.page._refresh_exam()
         text = self.page.vision_exam.text()
+        self.assertTrue(self.page._exam_history_section._container.isHidden())
+        self.assertIn("84.00/100", self.page._exam_history_detail.text())
+        self.assertEqual(self.page._exam_status_badge.text(), "새 시험 준비 중")
         self.assertIn("abcdefgh", text)
         self.assertIn("84.00/100", text)
         self.assertIn("-6.00", text)
@@ -62,10 +65,11 @@ class VisionUiTests(unittest.TestCase):
         report = self.page.root.parent / "vision-policy" / "metrics.json"
         report.write_text(json.dumps({"exam_adoptions": {str(offset): "검증 통과"}}))
         self.page._refresh_exam()
-        self.assertIn("채택 · 검증 통과", self.page.vision_exam.text())
+        self.assertIn("채택, 검증 통과", self.page.vision_exam.text())
 
     def finish(self):
-        self.page._worker.join(2)
+        if self.page._worker:
+            self.page._worker.join(2)
         self.app.processEvents()
         self.assertFalse(self.page.is_recording())
 
@@ -78,6 +82,11 @@ class VisionUiTests(unittest.TestCase):
         page._auto_tick()
         self.assertIsNone(page._worker)
         page.vision_auto.click()
+        page._auto_tick()
+        self.assertIsNone(page._job)
+        pending = page.root / "vision_pending/one"
+        pending.mkdir(parents=True)
+        (pending / "closed.flag").touch()
         with patch.dict(sys.modules, {"play_runtime.vision_judge": judge}):
             for name, count in (("raw", 20), ("api_a", 15), ("api_b", 1), ("api_c", 16)):
                 path = page.root / "vision_feedback" / name / "manifest.jsonl"
@@ -205,7 +214,7 @@ class VisionUiTests(unittest.TestCase):
 
     def test_local_only_and_automation_guard(self):
         page = self.page
-        page.teacher.setChecked(True)
+        self.assertFalse(page.teacher.isChecked())
         page.block_play.return_value = True
         page.vision_train.click()
         self.assertIsNone(page._job)

@@ -29,8 +29,18 @@ def test_launch_failure_redacted(tmp_path, monkeypatch):
 def test_only_training_is_throttled():
     assert bridge._limits("predict") == ({}, 0)
     env, flags = bridge._limits("train")
+    assert bridge._limits("train_teacher") == (env, flags)
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "1"
     assert flags == 0x4000
+
+
+def test_teacher_only_forwarded_on_request(tmp_path):
+    namespace = {"_features": None}
+    exec("def train(root, stage, device, **kwargs): return kwargs", namespace)
+    progress = object()
+    args = namespace, tmp_path, tmp_path, None, progress
+    assert bridge._train_policy(*args) == dict(progress=progress)
+    assert bridge._train_policy(*args, teacher=True) == dict(progress=progress, teacher=True)
 
 
 def test_background_batches_restore_policy(tmp_path):
@@ -123,6 +133,35 @@ def test_regression_never_commits(tmp_path, monkeypatch, report):
     assert "성능 하락" in result
     worker.send.assert_not_called()
     worker.close.assert_called_once()
+    latest = json.loads((tmp_path / "training/vision_latest.json").read_text())
+    assert latest["regressed"] is True and latest["teacher"] is False
+
+
+@pytest.mark.parametrize("teacher", [False, True])
+def test_verified_summary(tmp_path, monkeypatch, report, teacher):
+    from unittest.mock import Mock
+    root = tmp_path / "training"
+    root.mkdir()
+    (root / "vision_teacher_weights.json").write_text("{}")
+    (tmp_path / "vision-policy").mkdir()
+    (tmp_path / "candidate.pt").replace(tmp_path / "vision-policy/candidate.pt")
+    events = dict(expected=10, predicted=8, matched=8, precision=1, recall=.8,
+                  f1=.89, insufficient=False)
+    report.update(train_dodge_frames=40, train_dodge_events=12, train_frames=500,
+                  exam=.9, dodge_events=dict(events, token="secret"), token="secret")
+    launch = Mock()
+    launch.return_value.receive.side_effect = [dict(progress=25, detail="batch"), report, True]
+    monkeypatch.setattr(bridge, "_base", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "available", lambda: True)
+    monkeypatch.setattr(bridge, "_Worker", launch)
+    cancel, messages = threading.Event(), []
+    bridge.train_vision(root, cancel, messages.append, **({"teacher": True} if teacher else {}))
+    launch.assert_called_once_with("train_teacher" if teacher else "train", cancel)
+    assert "학습 진행 25% batch" in messages
+    latest = json.loads((root / "vision_latest.json").read_text())
+    assert latest.pop("timestamp") > 0
+    assert latest == dict(teacher=teacher, regressed=False, exam=.9, train_frames=500,
+                          train_dodge_frames=40, train_dodge_events=12, dodge_events=events)
 
 
 def test_pair(tmp_path, report):
@@ -180,4 +219,5 @@ def test_failed_validation_keeps_existing_model(tmp_path, monkeypatch, report):
     monkeypatch.setattr(bridge, "_Worker", lambda *args: Worker())
     result = bridge.train_vision(tmp_path / "training", threading.Event(), lambda msg: None)
     assert "유지" in result and closed == [True]
+    assert (tmp_path / "training/vision_latest.json").is_file()
     assert bridge.model_ready(folder)

@@ -2,6 +2,7 @@
 import ctypes as c
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -10,8 +11,9 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
-from time import monotonic
+from time import monotonic, time
 from typing import Callable
 
 
@@ -34,7 +36,7 @@ def _scripts_ready():
 
 
 def _limits(mode):
-    if mode != "train":
+    if mode not in ("train", "train_teacher"):
         return {}, 0
     return dict(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                 NUMEXPR_NUM_THREADS="1"), 0x4000  # BELOW_NORMAL_PRIORITY_CLASS
@@ -91,7 +93,7 @@ def model_ready(model_dir: Path) -> bool:
         return False
 
 
-def _train_policy(policy, root, stage, torch):
+def _train_policy(policy, root, stage, torch, progress=None, *, teacher=False):
     train = policy["train"]
     namespace = train.__globals__
     features = namespace["_features"]
@@ -106,7 +108,10 @@ def _train_policy(policy, root, stage, torch):
     # runpy returns a copy. Scope the adapter to this training invocation.
     namespace["_features"] = bounded
     try:
-        return train(root, stage, "cuda")
+        options = {} if progress is None else dict(progress=progress)
+        if teacher is True:
+            options["teacher"] = True
+        return train(root, stage, "cuda", **options)
     finally:
         namespace["_features"] = features
 
@@ -224,6 +229,9 @@ def _child_main():
     if _elevated() or not sys.flags.isolated:
         sys.exit(2)
     port, nonce, mode, script = sys.argv[1:]
+    teacher = mode == "train_teacher"
+    if teacher:
+        mode = "train"
     s = socket.create_connection(('127.0.0.1', int(port)), 5)
     s.sendall(bytes.fromhex(nonce))
     if s.recv(1) != b"A":
@@ -266,7 +274,9 @@ def _child_main():
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             stage = Path(tmp)
             phase = "train"
-            _train_policy(policy, Path.cwd() / 'training', stage, torch)
+            def progress(percent, detail):
+                send(dict(progress=percent, detail=detail))
+            _train_policy(policy, Path.cwd() / 'training', stage, torch, progress, teacher=teacher)
             phase = "report"
             model, report = stage / target.name, stage / 'metrics.json'
             m = json.loads(report.read_text(encoding='utf8'))
@@ -482,16 +492,60 @@ def _failure(folder, stage, error, exit_code=None):
     return f"화면 학습 실패 · {_CAUSE[stage]} ({reason})"
 
 
-def _response(worker, timeout):
-    value = worker.receive(timeout)
-    if isinstance(value, dict) and isinstance(value.get("worker_error"), dict):
-        error = RuntimeError()
-        error.child_details = value["worker_error"]
-        raise error
-    return value
+def _response(worker, timeout, status=None):
+    deadline = monotonic() + timeout
+    last = 0
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        value = worker.receive(remaining)
+        if isinstance(value, dict) and isinstance(value.get("worker_error"), dict):
+            error = RuntimeError()
+            error.child_details = value["worker_error"]
+            raise error
+        if not isinstance(value, dict) or "progress" not in value:
+            return value
+        percent, detail = value["progress"], value.get("detail")
+        if (status is None or set(value) != {"progress", "detail"}
+                or type(percent) is not int or not last <= percent < 99
+                or not isinstance(detail, str) or not detail.strip()
+                or len(detail) > 100 or not detail.isprintable() or "·" in detail):
+            raise ValueError()
+        if percent > last:
+            status(f"학습 진행 {percent}% {detail}")
+            last = percent
 
 
-def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], None]) -> str:
+def _save_latest(root, report, teacher):
+    def numbers(source, fields):
+        return {key: source[key] for key in fields
+                if type(source.get(key)) is int or
+                (type(source.get(key)) is float and math.isfinite(source[key]))}
+
+    summary = numbers(report, ("train_dodge_frames", "train_dodge_events", "train_frames", "exam"))
+    if type(report.get("exam")) is bool:
+        summary["exam"] = report["exam"]
+    events = report.get("dodge_events")
+    if isinstance(events, dict):
+        selected = numbers(events, ("expected", "predicted", "matched", "precision", "recall", "f1"))
+        if type(events.get("insufficient")) is bool:
+            selected["insufficient"] = events["insufficient"]
+        summary["dodge_events"] = selected
+    summary.update(timestamp=time(), teacher=teacher, regressed=report.get("regressed") is True)
+    root.mkdir(exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf8")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(summary, stream, separators=(",", ":"), allow_nan=False)
+        temp.replace(root / "vision_latest.json")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], None],
+                 *, teacher: bool = False) -> str:
     if cancel.is_set():
         return "화면 학습 중지"
     if root != _base() / "training":
@@ -502,23 +556,39 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
     if not _train_lock.acquire(False):
         return "이미 화면 학습 중입니다."
     worker = None
+    teacher = teacher is True
     stage = "environment"
+    def finish(result, detail):
+        nonlocal worker
+        worker.close()
+        worker = None
+        try:
+            _save_latest(root, report, teacher)
+        except OSError:
+            result += " · 학습 요약 저장 실패"
+        if not cancel.is_set():
+            status(f"학습 진행 100% {detail}")
+        return result
+
     try:
         folder = root.parent / "vision-policy"
-        status("로컬 화면 학습 및 별도 세션 검증 중")
-        worker = _Worker("train", cancel)
+        status("학습 진행 0% 학습 준비")
+        worker = _Worker("train_teacher" if teacher else "train", cancel)
         stage = "receive"
-        report = _response(worker, 6 * 3600)
+        report = _response(worker, 6 * 3600, status)
+        if cancel.is_set():
+            raise InterruptedError()
         stage = "report"
+        status("학습 진행 99% 모델 채택 검토")
         if report.get("regressed") is True:
-            return "검증 성능 하락으로 기존 모델과 지표를 유지했습니다."
+            return finish("검증 성능 하락으로 기존 모델과 지표를 유지했습니다.", "기존 모델 유지")
         if type(report["promoted"]) is not bool:
             raise ValueError()
         passed = _qualified(report)
         if report["promoted"] and not passed:
             raise ValueError()
         if not passed and model_ready(folder):
-            return "검증 기준 미달로 기존 합격 모델을 유지했습니다."
+            return finish("검증 기준 미달로 기존 합격 모델을 유지했습니다.", "기존 모델 유지")
         if cancel.is_set():
             raise InterruptedError()
         worker.cancel = None  # finish the short publication transaction
@@ -527,8 +597,8 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
         if _response(worker, 15) is not True or _digest(folder / "candidate.pt") != report["sha256"]:
             raise ValueError()
         if passed and model_ready(folder):
-            return "화면 학습 완료 · 별도 세션 검증 통과"
-        return "화면 학습 완료 · 검증 기준 미달로 미리보기만 가능합니다."
+            return finish("화면 학습 완료 · 별도 세션 검증 통과", "모델 채택 완료")
+        return finish("화면 학습 완료 · 검증 기준 미달로 미리보기만 가능합니다.", "미리보기 저장 완료")
     except InterruptedError:
         return "화면 학습 중지"
     except Exception as error:
