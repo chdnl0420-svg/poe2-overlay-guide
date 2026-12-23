@@ -434,6 +434,71 @@ def test_temporary_game_unavailable_waits_and_recovers_without_cancelling(tmp_pa
     h.state.fg_game = None
     phase = ["playing"]
     unavailable_polls = [0]
+    frame_seq = [0]
+    recovery_reads = [0]
+    dispatch_phases = []
+    unsafe_dispatches = [0]
+    initial_frame = np.zeros((576, 960, 3), dtype=np.uint8)
+
+    def make_moving_frame(seq):
+        frame = np.zeros((576, 960, 3), dtype=np.uint8)
+        # Distinct moving world region outside VisionLiveness HUD/overlay masks.
+        val_b = 40 + ((seq * 37) % 180)
+        val_g = 60 + ((seq * 53) % 170)
+        val_r = 80 + ((seq * 71) % 160)
+        frame[130:430, 320:700, 0] = val_b
+        frame[130:430, 320:700, 1] = val_g
+        frame[130:430, 320:700, 2] = val_r
+        band_x = 320 + ((seq * 47) % 260)
+        band_y = 140 + ((seq * 29) % 180)
+        frame[band_y : band_y + 96, band_x : band_x + 120] = (
+            (val_b + 90) % 255,
+            (val_g + 90) % 255,
+            (val_r + 90) % 255,
+        )
+        return frame
+
+    def read_frame_with_recovery_motion(after):
+        frame_seq[0] += 1
+        if phase[0] == "back":
+            recovery_reads[0] += 1
+            if recovery_reads[0] > 32:
+                raise AssertionError("recovery capture loop exceeded deterministic bound")
+            base = max(h.clock[0], after if after is not None else h.clock[0])
+            # Match realistic ~180ms intervals so strict liveness OS polls (>=150ms),
+            # recovery span (>=350ms over 3+ distinct moving frames), and action
+            # freshness (<400ms) all advance deterministically.
+            t = base + 0.18
+            h.clock[0] = t + 0.005
+            frame = make_moving_frame(recovery_reads[0])
+        else:
+            t = h.clock[0]
+            if after is not None and t <= after:
+                t = after + 0.01
+                h.clock[0] = t + 0.005
+            frame = initial_frame
+        return (
+            dict(
+                ok=True,
+                gameHwnd=77,
+                cropFallback=False,
+                captureStart=t,
+                frameId=frame_seq[0],
+            ),
+            frame,
+        )
+
+    monkeypatch.setattr(session.demo, "_crop", lambda shot, img, rect: (img, None))
+    h.state.read_frame_fn = read_frame_with_recovery_motion
+
+    orig_wait = h.cancel.wait
+
+    def bounded_wait(delay=0.0):
+        if len(h.wait_calls) >= 250:
+            raise AssertionError("wait loop exceeded deterministic bound during unavailable recovery")
+        return orig_wait(delay)
+
+    monkeypatch.setattr(h.cancel, "wait", bounded_wait)
 
     def target_lookup():
         if phase[0] == "unavailable":
@@ -448,6 +513,9 @@ def test_temporary_game_unavailable_waits_and_recovers_without_cancelling(tmp_pa
 
     def on_worker(action, params, hwnd):
         if action != "status":
+            if phase[0] == "unavailable" or hwnd != 77:
+                unsafe_dispatches[0] += 1
+            dispatch_phases.append(phase[0])
             if len(h.dispatched) == 0:
                 phase[0] = "unavailable"
             else:
@@ -460,12 +528,17 @@ def test_temporary_game_unavailable_waits_and_recovers_without_cancelling(tmp_pa
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
     assert h.activate.call_count == 1
+    assert unavailable_polls[0] == 5
+    assert unsafe_dispatches[0] == 0
+    assert dispatch_phases == ["playing", "back"]
     assert len(h.dispatched) == 2
     assert len(h.worker_targets) == 2
     assert all(hwnd == 77 for hwnd, _, _ in h.dispatched)
     assert len(h.wait_calls) >= 2
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
     assert diag["recoveries"].get("game_unavailable", 0) >= 1
+    assert diag["recoveries"].get("frozen_screen", 0) == 0
+    assert diag["recoveries"].get("game_hung", 0) == 0
     assert diag["reason_code"] == "escape"
     assert diag["cancel_reason"] == "escape"
 
