@@ -2,6 +2,10 @@ from pathlib import Path
 from functools import lru_cache
 import os
 import time
+import atexit
+import re
+import threading
+import subprocess
 
 import cv2
 from . import poe2_local_reflex_bot as bot
@@ -13,17 +17,110 @@ def _button():
     return cv2.imread(str(Path(__file__).with_name("checkpoint_button.png")), 0)
 
 
+_life_label = re.compile(r"^(?:생\s*명\s*력|life)\s*[:：]?\s*", re.I)
+_reader = None
+_busy = threading.Lock()
+
+
+def _zero_life(lines):
+    values = [_life_label.sub("", line.strip()) for line in lines
+              if _life_label.match(line.strip())]
+    return len(values) == 1 and bool(re.fullmatch(
+        r"0\s*/\s*[1-9](?:[0-9]{0,5}|[0-9]{0,2},[0-9]{3})", values[0]))
+
+
+@atexit.register
+def _close_reader():
+    global _reader
+    reader, _reader = _reader, None
+    if reader is not None:
+        try:
+            reader.close()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _life_lines(crop):
+    # WinRT startup and pipe reads can hang. Allow only one in-flight crop,
+    # never reuse a late result for another frame.
+    global _reader
+    if not _busy.acquire(False):
+        return []
+    done = threading.Event()
+    lines = []
+    try:
+        if _reader is None or _reader._closed:
+            from .poe2_quest_goal_matcher import PersistentWinRtOcr
+            _reader = PersistentWinRtOcr("ko")
+        reader = _reader
+        image = crop.copy()
+
+        def abort_stalled_read():
+            if not done.is_set():
+                try:
+                    reader.close()
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+        def read():
+            try:
+                rows = reader.recognize_bgr(image, upscale=max(2, 720/image.shape[1]))
+                for row in rows:
+                    if (row["x"] <= 0 or row["x"] + row["w"] >= image.shape[1]
+                            or row["y"] <= 0 or row["y"] + row["h"] >= image.shape[0]):
+                        if _life_label.match(row["text"]):
+                            lines.clear()
+                            return
+                        continue
+                    lines.append(row["text"])
+            except Exception:
+                lines.clear()
+            finally:
+                done.set()
+                _busy.release()
+
+        threading.Thread(target=read, daemon=True).start()
+    except Exception:
+        _busy.release()
+        return []
+    if done.wait(.35):
+        return lines
+    watchdog = threading.Timer(4, abort_stalled_read)
+    watchdog.daemon = True
+    watchdog.start()
+    return []
+
+
 def death_banner(frame):
+    if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+        return False
+    h, w = frame.shape[:2]
+    if h < 120 or w < 160:
+        return False
+    hp, mp = bot.estimate_hp_mp_ratio_bgr(frame)
+    if hp > .15 or (mp < .02 and _button_point(frame) is None):
+        return False
+    return _zero_life(_life_lines(frame[int(.71*h):int(.79*h), :int(.15*w)]))
+
+
+def _banner_visible(frame):
     red=cv2.inRange(frame[384:410,423:539],(0,0,100),(80,80,255))
     return cv2.countNonZero(red)>50
 
 
 def revive_point(image, *, recap=False):
-    if image is None or _button() is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
+    if image is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
+        return None
+    point = _button_point(image)
+    if not point or (not recap and not _banner_visible(cv2.resize(image,(960,576)))):
+        return None
+    return point if death_banner(image) else None
+
+
+def _button_point(image):
+    if _button() is None:
         return None
     frame = cv2.resize(image,(960,576))
-    if not recap and not death_banner(frame):
-        return None
     text = _button()[:,26:-26]
     row = cv2.cvtColor(frame[415:445,342:650],cv2.COLOR_BGR2GRAY)
     _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(row,text,cv2.TM_CCOEFF_NORMED))
@@ -175,7 +272,7 @@ class DeathRecap:
             if photo is None:
                 photo=frame
             view=cv2.resize(photo,(960,576))
-            if death_banner(view) or not changed:
+            if _banner_visible(view) or not changed:
                 if now-self.started<4:
                     self.before=self.clicked=None
                     log_event("session","death_stats_retry",reason="panel_not_open")

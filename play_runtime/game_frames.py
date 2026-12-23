@@ -51,7 +51,7 @@ def _cursor():
     return point.x, point.y
 
 
-def _pixels(hwnd, rect, buffer):
+def _pixels(hwnd, rect, buffer, *, native=False):
     x, y, width, height = rect
     if width <= 0 or height <= 0:
         raise ValueError("Empty window")
@@ -62,13 +62,17 @@ def _pixels(hwnd, rect, buffer):
         if min(padding) < 0 or buffer.shape[:2] != (h, w):
             raise ValueError("Unverified capture geometry")
         buffer = cv2.copyMakeBorder(buffer, *padding, cv2.BORDER_CONSTANT)
+    if native:
+        # Own the pixels after the WGC callback releases its buffer.
+        return cv2.cvtColor(buffer, cv2.COLOR_BGRA2BGR)
     size = 960, max(1, round(height * 960 / width))
     return cv2.cvtColor(cv2.resize(buffer, size, interpolation=cv2.INTER_AREA),
                         cv2.COLOR_BGRA2BGR)
 
 
 class GameFrames:
-    def __init__(self, foreground, next_id):
+    def __init__(self, foreground, next_id, native=False):
+        self._native = native
         self.foreground = foreground
         self.next_id = next_id
         self._changed = threading.Condition()
@@ -139,7 +143,7 @@ class GameFrames:
                     return
                 last = frame.timespan
                 cx, cy = _cursor()
-                image = _pixels(hwnd, rect, frame.frame_buffer)
+                image = _pixels(hwnd, rect, frame.frame_buffer, native=self._native)
                 if self._active(hwnd) != rect:
                     control.stop()
                     self._clear()

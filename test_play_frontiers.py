@@ -163,7 +163,9 @@ def test_revive_matches_the_checkpoint_text_with_and_without_spectate(monkeypatc
     import cv2
     from play_runtime import poe2_checkpoint as cp
     monkeypatch.setattr(cp.bot,"estimate_hp_mp_ratio_bgr",lambda a:(0.,.8))
+    monkeypatch.setattr(cp,"_life_lines",lambda crop: lines)
     for cx in (477,551):
+        lines=["생명력 0/911"]
         im=np.zeros((576,960,3),np.uint8)
         im[390:399,451:502,2]=225
         template=cp._button()
@@ -172,6 +174,9 @@ def test_revive_matches_the_checkpoint_text_with_and_without_spectate(monkeypatc
         im[419:441]=0
         assert cp.revive_point(im) is None
         im[419:441,cx-83:cx+83]=cv2.cvtColor(template,cv2.COLOR_GRAY2BGR)
+        for lines in ([], ["생명력 1/911"]):
+            assert cp.revive_point(im) is None
+        lines=["생명력 0/911"]
         im[390:399]=0
         assert cp.revive_point(im) is None
 

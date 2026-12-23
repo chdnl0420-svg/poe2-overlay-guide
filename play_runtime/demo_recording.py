@@ -25,12 +25,12 @@ class _End(Exception):
 _MESSAGES = {
     "target_changed": "게임이 종료되거나 창이 변경되었습니다. 다시 녹화를 시작하세요.",
     "no_game": "POE2를 실행하고 캐릭터로 접속한 뒤 다시 시작하세요.",
-    "focus_failed": "게임 전환 실패 · 가이드와 게임의 실행 권한을 맞추고 다시 시작하세요.",
+    "focus_failed": "게임 전환에 실패했습니다. 가이드와 게임의 실행 권한을 맞추고 다시 시작하세요.",
     "focus_lost": "게임 창 복귀를 기다립니다.",
     "bindings": "게임의 이동 방식과 키 설정을 저장한 뒤 다시 시도하세요.",
-    "frame_timeout": "게임 화면 수신 지연 · 게임 창을 복원하고 다시 시작하세요.",
+    "frame_timeout": "게임 화면 수신이 지연됩니다. 게임 창을 복원하고 다시 시작하세요.",
     "unsafe_screen": "채팅과 메뉴를 닫고 생명력이 보이는 플레이 화면에서 다시 시작하세요.",
-    "menu_or_edit": "메뉴·채팅을 닫고 키를 놓으면 자동 재개됩니다.",
+    "menu_or_edit": "메뉴와 채팅을 닫으면 자동 재개됩니다.",
     "stop_flag": "중지 요청으로 녹화를 종료했습니다.",
     "stopped": "녹화를 종료했습니다.",
     "save": "녹화 폴더의 쓰기 권한과 남은 공간을 확인하세요.",
@@ -97,11 +97,13 @@ def _client(hwnd):
     return point.x, point.y, rect.right, rect.bottom
 
 
-def _crop(shot, image, rect):
+def _crop(shot, image, rect, *, native=False):
     x, y, w, h = rect
     dx, dy = x - shot["cropX"], y - shot["cropY"]
     cw, ch = shot["cropWidth"], shot["cropHeight"]
     if min(dx, dy) < 0 or w < 320 or h < 200 or dx+w > cw or dy+h > ch:
+        raise _End("geometry")
+    if native and (image is None or image.shape != (ch, cw, 3)):
         raise _End("geometry")
     ih, iw = image.shape[:2]
     region = image[(dy*ih+ch-1)//ch:(dy+h)*ih//ch,
@@ -148,11 +150,12 @@ def _human_screen(bot, frame):
     from .poe2_checkpoint import death_banner
     from ui_header_detector import detect_ui_headers
     panels = set(detect_ui_headers(frame).visible_panels)
+    if _chat(frame):
+        raise _End("unsafe_screen", "채팅 입력창")
+    if death_banner(frame):
+        raise _End("unsafe_screen", "사망 화면")
     if panels:
-        if _chat(frame):
-            raise _End("unsafe_screen", "채팅 입력창")
-        if (panels - {"inventory", "stash"}
-                or death_banner(frame) or not _panel_hud(frame)):
+        if panels - {"inventory", "stash"} or not _panel_hud(frame):
             raise _End("unsafe_screen", "패널 또는 HUD 확인 실패")
         from .inventory import vendor_open
         try:
@@ -162,8 +165,24 @@ def _human_screen(bot, frame):
             # A failed local title read cannot substantiate a vendor tag.
             pass
         return sorted(panels)
-    _check_screen(bot, frame)
-    return []
+    if bot.detect_any_ui_panel_open_bgr(frame) or _pause_menu(frame):
+        raise _End("unsafe_screen", "메뉴 또는 패널")
+    # A checkpoint button alone blocks recording without proving death.
+    from .poe2_checkpoint import _button
+    button = _button()
+    if button is not None:
+        row = cv2.cvtColor(frame[415:445, 342:650], cv2.COLOR_BGR2GRAY)
+        if cv2.matchTemplate(row, button[:, 26:-26], cv2.TM_CCOEFF_NORMED).max() > .82:
+            raise _End("unsafe_screen", "메뉴 또는 패널")
+    hp = bot.estimate_hp_mp_ratio_bgr(frame)[0]
+    if bot.is_active_ingame_hud_bgr(frame) and .02 < hp <= 1:
+        return []
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if _textured_globe(frame, gray):
+        for bar in (gray[503:561, 706:830], gray[503:561, 130:254]):
+            if (cv2.absdiff(bar[1:], bar[:-1]) > 24).mean() >= .06:
+                return ["observation"]
+    raise _End("unsafe_screen", "HUD 미감지")
 
 
 def _check_screen(bot, frame):
@@ -181,18 +200,25 @@ def _check_screen(bot, frame):
         raise _End("unsafe_screen", "생명력 확인 실패")
 
 
-def _panel_hud(frame):
-    # Central pause menu borders, then the bottom HUD strip and one textured globe.
+def _pause_menu(frame):
     menu = frame[118:322, 408:552].max(axis=2).astype(np.int16)
     edges = np.diff(menu, axis=0)
     lines = np.flatnonzero((np.abs(edges) > 12).mean(axis=1) > .65)
-    if len(lines) >= 10 and (np.diff(lines) > 3).sum() >= 5:
+    return len(lines) >= 10 and (np.diff(lines) > 3).sum() >= 5
+
+
+def _panel_hud(frame):
+    if _pause_menu(frame):
         return False
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     strip = gray[-20:, 307:652]
     if (np.ptp(strip.mean(axis=1)) < 32 or strip.mean(axis=1).max() < 64
             or (np.ptp(strip, axis=0) >= 40).mean() < .65):
         return False
+    return _textured_globe(frame, gray)
+
+
+def _textured_globe(frame, gray):
     for x, channel in ((0, 2), (835, 0)):
         core = frame[491:547, x+33:x+91].astype(np.int16)
         rim = np.diff(gray[457:, x:x+125].astype(np.int16), axis=1)
@@ -321,7 +347,7 @@ class DemoRecorder:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
-        self._state = dict(running=False, session=None, frames=0, ui_frames=0, events=0, reason="")
+        self._state = dict(running=False, session=None, frames=0, ui_frames=0, observation_frames=0, events=0, reason="")
 
     def status(self):
         with self._lock:
@@ -332,15 +358,17 @@ class DemoRecorder:
         if stage == "paused" and running:
             hint = {
                 "focus_lost": "원래 게임 창으로 돌아오세요.",
-                "menu_or_edit": "메뉴·채팅을 닫고 키를 놓으세요.",
-                "frame_timeout": "게임 창을 복원하고 화면 수신을 기다리세요.",
-                "unsafe_screen": "채팅·메뉴를 닫고 로딩이 끝날 때까지 기다리세요.",
-            }.get(reason, "게임 화면에서 키와 마우스 버튼을 놓으세요.")
-            message = "녹화 일시정지 · " + hint + " 입력이 없으면 자동 재개됩니다."
+                "menu_or_edit": "메뉴와 채팅을 닫으세요.",
+                "frame_timeout": "화면 수신 지연. 게임 창을 복원하세요.",
+                "unsafe_screen": "채팅과 메뉴를 닫고 로딩 완료를 기다리세요.",
+            }.get(reason, "게임 화면 확인 중")
+            message = "녹화 대기 " + hint
         elif running and stage == "waiting":
-            message = "녹화 재개 대기 · POE2를 전면에 열어 주세요."
+            message = "재개 대기 POE2 창을 활성화하세요."
         elif running:
             message = "녹화 중" if stage == "recording" else "게임 화면 연결 중"
+        if self._state.get("observation_frames"):
+            message += f" 화면만 {self._state['observation_frames']}장"
         if error:
             message += f" ({error})"
         self._state.update(stage=stage, reason=reason, error=error, running=running, message=message)
@@ -349,6 +377,7 @@ class DemoRecorder:
             path = self.root / "recorder_status.json"
             data = {k: self._state[k] for k in ("stage", "reason", "error", "running", "frames", "events", "message")}
             data["ui_frames"] = self._state.get("ui_frames", 0)
+            data["observation_frames"] = self._state.get("observation_frames", 0)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf8")
             tmp.replace(path)
@@ -368,7 +397,7 @@ class DemoRecorder:
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("이미 녹화 중입니다.")
-            self._state.update(session=None, last_frame_t=None, frames=0, ui_frames=0, events=0, recorded_seconds=0.0,
+            self._state.update(session=None, last_frame_t=None, frames=0, ui_frames=0, observation_frames=0, events=0, recorded_seconds=0.0,
                                recording_folders=())
             stage = "imports"
             try:
@@ -523,7 +552,8 @@ class DemoRecorder:
                         self._stop.wait(min(.05, remaining))
                         check()
                     check()
-                    source = GameFrames(foreground, next_id)
+                    # Crop the native client before the only resize to preserve HUD edges.
+                    source = GameFrames(foreground, next_id, True)
                     source.start()
                 shot, image = source.read(timeout=.3, after=after)
                 if shot.get("emergencyStopped"):
@@ -553,6 +583,7 @@ class DemoRecorder:
 
         self._ctrl_seen = False
         ui = _FutureUI(self.root)
+        observations = _FutureUI(self.root)
         folder = None
         previous = set()
         after = None
@@ -583,7 +614,7 @@ class DemoRecorder:
                 if rect != _client(hwnd):
                     raise _End("geometry")
                 after = shot["captureStart"]
-                frame, cursor = _crop(shot, image, rect)
+                frame, cursor = _crop(shot, image, rect, native=True)
                 self._stage = "screen"
                 panels = _human_screen(bot, frame)
                 check()
@@ -591,20 +622,27 @@ class DemoRecorder:
                 if self._ctrl_seen and not inventory:
                     raise _End("menu_or_edit")
                 if panels:
-                    if not cursor:
-                        raise _End("unsafe_screen")
-                    buttons = sorted(name for code, name in keys.items()
-                                     if code in (1, 2, 4, 5, 6) and _down(code))
-                    added = ui.sample(bot, frame, time.monotonic(), cursor, buttons,
-                                      bool(inventory and _down(17)), panels, check if inventory else field_check)
+                    if panels == ["observation"]:
+                        observations.save(frame, {}, "observation", field_check)
+                        ui = _FutureUI(self.root)
+                        counter, added = "observation_frames", 1
+                    else:
+                        if not cursor:
+                            raise _End("unsafe_screen")
+                        buttons = sorted(name for code, name in keys.items()
+                                         if code in (1, 2, 4, 5, 6) and _down(code))
+                        counter = "ui_frames"
+                        added = ui.sample(bot, frame, time.monotonic(), cursor, buttons,
+                                          bool(inventory and _down(17)), panels, check if inventory else field_check)
                     if folder is not None:
                         segment += 1
                         folder = None
                     previous.clear()
                     paused, stable = "panel", 0
                     with self._lock:
-                        self._state["ui_frames"] = self._state.get("ui_frames", 0) + added
-                        if self._state["stage"] != "recording" or ui.count % 14 == 0:
+                        self._state[counter] = self._state.get(counter, 0) + added
+                        if (counter == "observation_frames" or self._state["stage"] != "recording"
+                                or ui.count % 14 == 0):
                             self._publish("recording", running=True)
                     self._ctrl_seen = False
                     due = time.monotonic() + 1/14
@@ -612,7 +650,7 @@ class DemoRecorder:
                 actions = {name for code, name in keys.items() if code != 27 and _down(code)}
                 if paused:
                     field_check()
-                    stable = 0 if actions else stable + 1
+                    stable += 1
                     if stable < 3:
                         if paused != "idle":
                             paused = "idle"

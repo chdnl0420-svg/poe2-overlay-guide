@@ -54,7 +54,7 @@ class RecorderTests(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertFalse(self.rec.status()["running"])
 
-    def simulate(self, scenario):
+    def simulate(self, scenario, held=False):
         self.rec = demo.DemoRecorder(self.root)
         source = FakeFrames(scenario)
         owners = []
@@ -93,11 +93,12 @@ class RecorderTests(unittest.TestCase):
                 return False
             self.assertTrue(source.focus)
             polled.append(code)
-            return source.n <= 2
+            return held or source.n <= 2
 
         def screen(bot, frame):
             if demo._chat(frame):
                 raise demo._End("unsafe_screen")
+            return ["observation"] if scenario == "observation" else []
 
         flag = self.root.parent / "stop.flag"
         flag.write_text("EMERGENCY_STOPPED")
@@ -111,7 +112,7 @@ class RecorderTests(unittest.TestCase):
                 patch.object(demo, "GameFrames", side_effect=create) as factory, \
                 patch.object(demo, "_target", side_effect=lambda bot: (7, 1, 2) if source.focus else None), \
                 patch.object(demo, "_client", return_value=(-100, 20, 960, 576)), \
-                patch.object(demo, "_check_screen", side_effect=screen), \
+                patch.object(demo, "_human_screen", side_effect=screen), \
                 patch.object(demo, "_down", side_effect=down):
             self.rec._run(None, [flag], baseline, {2: "mouse_right"}, (7, 1, 2))
         self.assertFalse(self.rec.status()["running"])
@@ -141,7 +142,7 @@ class RecorderTests(unittest.TestCase):
                 patch.object(demo, "_load_bindings", return_value={2: "new"}), \
                 patch.object(demo, "GameFrames", side_effect=[first, second]), \
                 patch.object(demo, "_client", return_value=(-100, 20, 960, 576)), \
-                patch.object(demo, "_check_screen"), patch.object(demo, "_guard"), \
+                patch.object(demo, "_human_screen", return_value=[]), patch.object(demo, "_guard"), \
                 patch.object(demo, "_down", return_value=True):
             self.rec._run(None, [self.root / "stop"], (None,), {2: "old"}, (7, 1, 2))
         closed, waiting = snapshots[0]
@@ -179,6 +180,25 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(self.pauses, ["focus_lost", "frame_timeout", "idle", "focus_lost"])
         state = self.rec.status()
         self.assertEqual((state["frames"], state["events"], state["reason"]), (3, 1, "stopped"))
+
+    def test_observation_without_inputs(self):
+        self.assertEqual(self.simulate("observation", held=True), [])
+        self.assertFalse((self.root / "sessions").exists())
+        state = json.loads((self.root / "recorder_status.json").read_text())
+        self.assertEqual((state["frames"], state["ui_frames"], state["observation_frames"]), (0, 0, 3))
+        manifest, = (self.root / "ui_recordings").glob("*/manifest.jsonl")
+        rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(set(row), {"frame", "context"})
+            image = cv2.imread(str(manifest.parent / row["frame"]))
+            self.assertFalse(image[300:400, :400].any())
+            self.assertTrue(image[300:400, 500:].any())
+
+    def test_resume_held_attack(self):
+        self.simulate("resume", held=True)
+        self.assertEqual(self.rec.status()["frames"], 3)
+        self.assertEqual(self.rec.status()["events"], 2)
 
     def test_other_window_chat_idle_resume_then_guide_stop(self):
         self.assertEqual(self.simulate("resume"), [2] * 5)

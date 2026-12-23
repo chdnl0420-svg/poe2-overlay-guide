@@ -8999,48 +8999,43 @@ def main(*, manual_navigation=False) -> None:
             if reason:
                 revive_gate.interrupt()
                 if reason == "LOADING_SAFE_PAUSE" and img is not None:
-                    hp, mp = estimate_hp_mp_ratio_bgr(img)
+                    from .poe2_checkpoint import death_banner
                     if loss_time is None:
                         loss_time = time.time()
-                    dead_streak = dead_streak + 1 if hp <= 0.02 else 0
+                    confirmed = not stats.get("deathFrame") and death_banner(img)
+                    dead_streak = dead_streak + 1 if confirmed else 0
                     if dead_streak >= 3:
-                        h, w = img.shape[:2]
-                        banner = img[int(h*0.61):int(h*0.69), int(w*0.4375):int(w*0.5625)]
-                        red = cv2.inRange(cv2.cvtColor(banner, cv2.COLOR_BGR2HSV), (0, 110, 95), (13, 255, 255))
-                        from .poe2_checkpoint import revive_point
-                        if not stats.get("deathFrame") and (cv2.countNonZero(red) > red.size * 0.05
-                                                            or revive_point(img,recap=True)):
-                            vision.atlas.arm_retry(stats.get("currentZone"),instance_key(getattr(quest,"log_path",None)),time.time())
-                            if "--managed" in sys.argv:
-                                buffered = scanner.recent_combat(loss_time-4,loss_time) if scanner else ()
-                                death_patterns.died(stats.get("currentZone"), time.time(),buffered,loss_time)
-                            blocked = revive_gate.died(
-                                stats.get("currentZone"),
-                                stats.get("bossFight") or stats.get("bossMarkLocked") or boss_goal.active)
-                            boss_goal.clear()
-                            stats.update(bossFight=False, deathTravelBlocked=blocked)
-                            relock.clear()
-                            mark_lock.reset()
-                            recent_move(stats,time.time(),clear=True)
-                            stats["deaths"] += 1
-                            log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
-                            if "live" in stream:
-                                archive = BASE_DIR / "screenshots" / f"screen_{int(time.time()*1000)}.jpg"
-                                archive.write_bytes(Path(shot["path"]).read_bytes())
-                                shot["path"] = str(archive)
-                            if history:
-                                unique=bool(policy.samples and time.time()-policy.samples[-1]["t"]<=6)
-                                diagnose_and_tune_on_death(list(history), tuning, shot["path"],unique=unique)
-                            if policy.learn(time.time()):
-                                stats["bossReview"]={k:policy.pending[k] for k in ("id","kind","drop")}
-                                log_event("agent","boss_review",**stats["bossReview"])
-                            policy.samples.clear()
-                            history.clear()
-                            stats["deathFrame"] = shot["path"]
-                            cfg.update(auto_detect_monsters=False, auto_attack=False, auto_move=False, force_move_until=0.0)
-                            write_json_safe(TOOLS_STATE_FILE, cfg)
-                            reason = "DEATH_DIAGNOSED"
-                            dead_streak = 0
+                        vision.atlas.arm_retry(stats.get("currentZone"),instance_key(getattr(quest,"log_path",None)),time.time())
+                        if "--managed" in sys.argv:
+                            buffered = scanner.recent_combat(loss_time-4,loss_time) if scanner else ()
+                            death_patterns.died(stats.get("currentZone"), time.time(),buffered,loss_time)
+                        blocked = revive_gate.died(
+                            stats.get("currentZone"),
+                            stats.get("bossFight") or stats.get("bossMarkLocked") or boss_goal.active)
+                        boss_goal.clear()
+                        stats.update(bossFight=False, deathTravelBlocked=blocked)
+                        relock.clear()
+                        mark_lock.reset()
+                        recent_move(stats,time.time(),clear=True)
+                        stats["deaths"] += 1
+                        log_event("agent", "death", zone=stats.get("currentZone"), deaths=stats["deaths"])
+                        if "live" in stream:
+                            archive = BASE_DIR / "screenshots" / f"screen_{int(time.time()*1000)}.jpg"
+                            archive.write_bytes(Path(shot["path"]).read_bytes())
+                            shot["path"] = str(archive)
+                        if history:
+                            unique=bool(policy.samples and time.time()-policy.samples[-1]["t"]<=6)
+                            diagnose_and_tune_on_death(list(history), tuning, shot["path"],unique=unique)
+                        if policy.learn(time.time()):
+                            stats["bossReview"]={k:policy.pending[k] for k in ("id","kind","drop")}
+                            log_event("agent","boss_review",**stats["bossReview"])
+                        policy.samples.clear()
+                        history.clear()
+                        stats["deathFrame"] = shot["path"]
+                        cfg.update(auto_detect_monsters=False, auto_attack=False, auto_move=False, force_move_until=0.0)
+                        write_json_safe(TOOLS_STATE_FILE, cfg)
+                        reason = "DEATH_DIAGNOSED"
+                        dead_streak = 0
                 else:
                     dead_streak = 0
                 ui_frame = {"path":shot["path"]} if reason == "UI_OPEN_SAFE_PAUSE" and "live" in stream else None
