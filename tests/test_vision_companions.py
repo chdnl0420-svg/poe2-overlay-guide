@@ -447,7 +447,7 @@ def test_child_main_enforces_offline_packages_and_module_execution(tmp_path, mon
     assert observed["run_name"] == "__main__"
     assert observed["alter_sys"] is True
     assert observed["packages_in_path"] is True
-    assert observed["repo_in_path"] is True
+    assert observed["repo_in_path"] is False
     assert observed["argv"] == [
         str(script.resolve()),
         "--root",

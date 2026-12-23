@@ -1,5 +1,9 @@
 import ctypes as c
 import hashlib
+import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import io
 import json
 import logging
@@ -88,6 +92,26 @@ OPTIONAL_COMPANION_TASKS = (
 )
 
 ALL_COMPANION_TASKS = COMPANION_TASKS + OPTIONAL_COMPANION_TASKS
+
+_COMPANION_PACKAGE_NAME = "play_runtime"
+_ALLOWED_COMPANION_SCRIPTS = frozenset(
+    Path(task["script"]).stem for task in ALL_COMPANION_TASKS
+)
+_ALLOWED_PLAY_RUNTIME_MODULES = frozenset({
+    *_ALLOWED_COMPANION_SCRIPTS,
+    "vision_companions",
+    "vision_exam",
+    "vision_exam_v2",
+    "vision_policy",
+    "vision_bridge",
+    "vision_reward_guard",
+    "poe2_quest_goal_matcher",
+    "panels",
+})
+_ALLOWED_ROOT_MODULES = frozenset({
+    "quest_tracker_ocr",
+})
+_FOREIGN_PY_DLL_RE = re.compile(r"^python(\d)(\d+)\.dll$", re.IGNORECASE)
 
 _ACTIVITY_SOURCE_GROUPS = (
     "sessions",
@@ -1009,6 +1033,233 @@ def _merge_sidecar_stage(
     return eff_stage, eff_started
 
 
+def _norm_path_key(path: Path) -> str:
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
+def _is_mei_or_foreign_python_dir(path: Path) -> bool:
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        return False
+    if (
+        resolved.name.casefold().startswith("_mei")
+        or resolved.parent.name.casefold().startswith("_mei")
+    ):
+        return True
+    if not resolved.is_dir():
+        return False
+    current_dll = f"python{sys.version_info.major}{sys.version_info.minor}.dll".casefold()
+    try:
+        with os.scandir(resolved) as entries:
+            for entry in entries:
+                name_low = entry.name.casefold()
+                if _FOREIGN_PY_DLL_RE.fullmatch(name_low) and name_low != current_dll:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _safe_pure_py_file(parent: Path, filename: str) -> Path | None:
+    if not isinstance(filename, str) or not filename.lower().endswith(".py"):
+        return None
+    try:
+        parent_resolved = parent.resolve(strict=True)
+        if not _is_safe_dir_path(parent_resolved):
+            return None
+        candidate = _safe_child(parent_resolved, filename)
+        if not os.path.lexists(candidate):
+            return None
+        info = candidate.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 1024
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+        ):
+            return None
+        resolved = candidate.resolve(strict=True)
+        if resolved != candidate.resolve(strict=False) or resolved.parent != parent_resolved:
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def _validate_companion_script_path(raw_path: Path) -> Path:
+    try:
+        resolved = Path(raw_path).resolve(strict=True)
+    except OSError as exc:
+        raise FileNotFoundError("Companion script missing") from exc
+    if resolved.suffix.lower() != ".py" or resolved.stem not in _ALLOWED_COMPANION_SCRIPTS:
+        raise PermissionError("Untrusted companion script")
+    safe = _safe_pure_py_file(resolved.parent, resolved.name)
+    if safe is None:
+        raise PermissionError("Untrusted companion script")
+    return safe
+
+
+class _PureSourceFileLoader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname: str):
+        source_path = self.get_filename(fullname)
+        source_bytes = self.get_data(source_path)
+        return self.source_to_code(source_bytes, source_path)
+
+
+class _AllowlistPackageLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        return None
+
+
+class _CompanionAllowlistFinder(importlib.abc.MetaPathFinder):
+    def __init__(
+        self,
+        package_dir: Path,
+        bundle_root: Path,
+        *,
+        allowed_package_modules: frozenset[str] = _ALLOWED_PLAY_RUNTIME_MODULES,
+        allowed_root_modules: frozenset[str] = _ALLOWED_ROOT_MODULES,
+    ):
+        self.package_dir = package_dir.resolve(strict=True)
+        self.bundle_root = bundle_root.resolve(strict=True)
+        self.allowed_package_modules = frozenset(allowed_package_modules)
+        self.allowed_root_modules = frozenset(allowed_root_modules)
+
+    def find_spec(self, fullname: str, path=None, target=None):
+        if fullname == _COMPANION_PACKAGE_NAME:
+            init_candidate = self.package_dir / "__init__.py"
+            if os.path.lexists(init_candidate):
+                init_py = _safe_pure_py_file(self.package_dir, "__init__.py")
+                if init_py is None:
+                    return None
+                loader = _PureSourceFileLoader(fullname, str(init_py))
+                spec = importlib.machinery.ModuleSpec(
+                    fullname,
+                    loader,
+                    origin=str(init_py),
+                    is_package=True,
+                )
+                spec.has_location = True
+                spec.submodule_search_locations = []
+                return spec
+            spec = importlib.machinery.ModuleSpec(
+                fullname,
+                _AllowlistPackageLoader(),
+                is_package=True,
+            )
+            spec.submodule_search_locations = []
+            return spec
+
+        prefix = f"{_COMPANION_PACKAGE_NAME}."
+        if fullname.startswith(prefix):
+            sub = fullname[len(prefix):]
+            if not sub or "." in sub or sub not in self.allowed_package_modules:
+                return None
+            mod_file = _safe_pure_py_file(self.package_dir, f"{sub}.py")
+            if mod_file is None:
+                return None
+            loader = _PureSourceFileLoader(fullname, str(mod_file))
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(mod_file),
+                loader=loader,
+            )
+
+        if "." not in fullname and fullname in self.allowed_root_modules:
+            mod_file = _safe_pure_py_file(self.bundle_root, f"{fullname}.py")
+            if mod_file is None:
+                return None
+            loader = _PureSourceFileLoader(fullname, str(mod_file))
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(mod_file),
+                loader=loader,
+            )
+
+        return None
+
+
+def _sanitize_worker_sys_path(
+    package_dir: Path,
+    bundle_root: Path,
+    packages_dir: Path,
+) -> None:
+    forbidden_keys = {
+        _norm_path_key(package_dir),
+        _norm_path_key(bundle_root),
+    }
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        forbidden_keys.add(_norm_path_key(Path(meipass)))
+
+    cleaned: list[str] = []
+    seen_keys: set[str] = set()
+    removed_entries: set[str] = {str(package_dir), str(bundle_root)}
+    for entry in list(sys.path):
+        if not isinstance(entry, str) or not entry.strip() or entry.strip() in (".", "./", ".\\"):
+            removed_entries.add(str(entry))
+            continue
+        entry_path = Path(entry)
+        key = _norm_path_key(entry_path)
+        if key in forbidden_keys or _is_mei_or_foreign_python_dir(entry_path):
+            removed_entries.add(entry)
+            continue
+        if key not in seen_keys:
+            seen_keys.add(key)
+            cleaned.append(entry)
+
+    packages_key = _norm_path_key(packages_dir)
+    if (
+        packages_key not in forbidden_keys
+        and not _is_mei_or_foreign_python_dir(packages_dir)
+        and packages_key not in seen_keys
+    ):
+        cleaned.append(str(packages_dir))
+
+    sys.path[:] = cleaned
+    for cache_key in list(sys.path_importer_cache):
+        if not isinstance(cache_key, str):
+            continue
+        if cache_key in removed_entries or not cache_key.strip():
+            sys.path_importer_cache.pop(cache_key, None)
+            continue
+        cpath = Path(cache_key)
+        if _norm_path_key(cpath) in forbidden_keys or _is_mei_or_foreign_python_dir(cpath):
+            sys.path_importer_cache.pop(cache_key, None)
+
+
+def _install_worker_import_runtime(
+    script_path: Path,
+    packages_dir: Path,
+) -> _CompanionAllowlistFinder:
+    safe_script = _validate_companion_script_path(script_path)
+    package_dir = safe_script.parent.resolve(strict=True)
+    bundle_root = package_dir.parent.resolve(strict=True)
+    _sanitize_worker_sys_path(package_dir, bundle_root, packages_dir)
+    finder = _CompanionAllowlistFinder(package_dir, bundle_root)
+    sys.meta_path[:] = [
+        item for item in sys.meta_path if not isinstance(item, _CompanionAllowlistFinder)
+    ]
+    sys.meta_path.insert(0, finder)
+    importlib.invalidate_caches()
+    return finder
+
+
+def _uninstall_worker_import_runtime(finder: _CompanionAllowlistFinder | None) -> None:
+    if finder is None:
+        return
+    sys.meta_path[:] = [item for item in sys.meta_path if item is not finder]
+    importlib.invalidate_caches()
+
+
 def _import_preload_module(name: str):
     try:
         return __import__(name)
@@ -1469,6 +1720,7 @@ def _child_main() -> None:
     _init_worker_stdio()
 
     gpu_lock = None
+    import_finder = None
     try:
         if Path.cwd().resolve(strict=False) != _base().resolve(strict=False):
             raise PermissionError("Unexpected desktop profile")
@@ -1482,10 +1734,8 @@ def _child_main() -> None:
         os.environ.clear()
         os.environ.update(env)
 
-        script_path = Path(script_str).resolve(strict=True)
-        for extra in (str(folder / "packages"), str(script_path.parent.parent)):
-            if extra not in sys.path:
-                sys.path.insert(0, extra)
+        script_path = _validate_companion_script_path(Path(script_str))
+        import_finder = _install_worker_import_runtime(script_path, folder / "packages")
 
         if not c.windll.kernel32.SetDllDirectoryW(None):
             raise c.WinError()
@@ -1585,6 +1835,8 @@ def _child_main() -> None:
             }
         )
     finally:
+        if import_finder is not None:
+            _uninstall_worker_import_runtime(import_finder)
         if gpu_lock is not None:
             _release_gpu_mutex(gpu_lock)
 
