@@ -80,7 +80,9 @@ class TestMCPServer(unittest.TestCase):
                 "lookup_trade_price",
                 "send_tutorial_command",
                 "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_local_task",
-                "start_local_play", "stop_local_play", "check_update", "update_guide",
+                "start_local_play", "stop_local_play",
+                "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
+                "check_update", "update_guide",
             },
         )
 
@@ -328,8 +330,13 @@ def test_gui_routes_mcp_controls_to_existing_handlers():
     from unittest.mock import Mock
     state = SimpleNamespace(play_chat=Mock(session=None), _update_downloading=False, _quitting=False,
                             btn_check_update=Mock(), _start_update_check=Mock())
+    state.play_chat.recording_active.return_value = True
     state.play_chat.start_session.side_effect = lambda: setattr(state.play_chat, "session", Mock(is_alive=lambda: True))
     invoke = lambda name: Poe2OverlayWindow._handle_play_command(state, name)
+    blocked = invoke("start_local_play")
+    assert "error" in blocked and "녹화" in blocked["error"]
+    state.play_chat.start_session.assert_not_called()
+    state.play_chat.recording_active.return_value = False
     assert invoke("start_local_play")["state"] == "starting"
     assert invoke("start_local_play")["state"] == "active"
     state.play_chat.start_session.assert_called_once()

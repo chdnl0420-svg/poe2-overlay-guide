@@ -221,6 +221,9 @@ def test_drop_reason_empty_for_valid_and_short_code_for_invalid(context):
 
     assert vision_actions.drop_reason(_predict("move_up"), shot, frame, bindings) == ""
     assert vision_actions.drop_reason(_predict("move_up", "mouse_right"), shot, frame, bindings) == ""
+    assert vision_actions.drop_reason(_predict("move_up", cursor=(.72, .45)), shot, frame, bindings) == ""
+    assert vision_actions.drop_reason(_predict("move_down", cursor=(.20, .60)), shot, frame, bindings) == ""
+    assert vision_actions.drop_reason(_predict("move_left", "move_up", cursor=(.02, .95)), shot, frame, bindings) == ""
 
     cases = [
         (_predict("move_up", confidence=.69), shot, frame, bindings),
@@ -231,9 +234,12 @@ def test_drop_reason_empty_for_valid_and_short_code_for_invalid(context):
         (_predict("mouse_left", "move_up"), shot, frame, bindings),
         (_predict("skill_5", "skill_6"), shot, frame, bindings),
         (_predict("move_up", "skill_7"), shot, frame, bindings),
-        (_predict("move_up", cursor=(.72, .45)), shot, frame, bindings),
-        (_predict("move_up", cursor=(.20, .60)), shot, frame, bindings),
+        (_predict("mouse_right", cursor=(.72, .45)), shot, frame, bindings),
+        (_predict("mouse_right", cursor=(.20, .60)), shot, frame, bindings),
+        (_predict("move_up", "mouse_right", cursor=(.72, .45)), shot, frame, bindings),
+        (_predict("move_up", "skill_5", cursor=(.20, .60)), shot, frame, bindings),
         (_predict("move_up", cursor=(float("inf"), .40)), shot, frame, bindings),
+        (_predict("move_up") | dict(cursor=None), shot, frame, bindings),
         (_predict("move_up"), {"client": (0, 0, 100, 100)}, frame, bindings),
         (_predict("move_up"), shot, np.zeros((100, 100, 3), dtype=np.uint8), bindings),
         (None, shot, frame, bindings),
@@ -255,10 +261,85 @@ def test_pure_walk_skips_mouse_curve_and_preserves_guards(context):
     ]
     assert context["allow"].call_count == 1
 
+    for bad_cursor in ((.72, .45), (.20, .60), (.02, .95), (.98, .05)):
+        context["worker"].reset_mock()
+        context["allow"].reset_mock()
+        pred = _predict("move_down", cursor=bad_cursor)
+        pt = vision_actions._point(pred, context["shot"], context["frame"])
+        assert isinstance(pt, dict) and set(pt) == {"x", "y"}
+        x, y, w, h = context["shot"]["client"]
+        dx, dy = pt["x"] - x, pt["y"] - y
+        assert dx * 100 < 62 * w and dy >= 35
+        assert not (dx * 960 < 435 * w and dy * 576 >= 245 * h)
+        assert vision_actions.drop_reason(pred, context["shot"], context["frame"], context["bindings"]) == ""
+        assert adapter.step(pred, **context) is True
+        assert context["worker"].call_args_list == [
+            call("walk_pulse", dict(direction="down", holdMs=110)),
+        ]
+        assert context["allow"].call_count == 1
+
     context["worker"].reset_mock()
-    assert adapter.step(_predict("move_up", cursor=(.72, .45)), **context) is False
-    assert adapter.step(_predict("move_up", cursor=(.20, .60)), **context) is False
+    assert adapter.step(_predict("move_up", "mouse_right", cursor=(.72, .45)), **context) is False
+    assert adapter.step(_predict("move_up", "mouse_right", cursor=(.20, .60)), **context) is False
+    assert adapter.step(_predict("mouse_right", cursor=(.72, .45)), **context) is False
+    assert adapter.step(_predict("mouse_left", cursor=(.20, .60)), **context) is False
+    assert adapter.step(_predict("skill_5", cursor=(.20, .60)), **context) is False
+    assert adapter.step(_predict("dodge", cursor=(.72, .45)), **context) is False
     assert adapter.step(_predict("move_up", confidence=.69), **context) is False
+    assert adapter.step(_predict("move_up", cursor=(float("inf"), .40)), **context) is False
+    assert adapter.step(_predict("move_up") | dict(cursor=None), **context) is False
+    context["worker"].assert_not_called()
+
+
+def test_pure_walk_safe_point_minimum_client_and_policy_masked_cursor_e2e(
+    tmp_path, monkeypatch, context
+):
+    min_shot = {"client": (-100, 50, 320, 200)}
+    pred = _predict("move_down", cursor=(.22, .74), confidence=.82)
+    pt = vision_actions._point(pred, min_shot, context["frame"])
+    assert isinstance(pt, dict) and set(pt) == {"x", "y"}
+    assert type(pt["x"]) is int and type(pt["y"]) is int
+    dx, dy = pt["x"] - (-100), pt["y"] - 50
+    assert dx * 100 < 62 * 320 and dy >= 35
+    assert not (dx * 960 < 435 * 320 and dy * 576 >= 245 * 200)
+
+    keys = ["move_down", "move_right", "mouse_right", "skill_5", "dodge"]
+    step1 = torch.tensor([[[
+        _logit(.82),
+        _logit(.48),
+        _logit(.07),
+        _logit(.02),
+        _logit(.01),
+        _logit(.22),
+        _logit(.74),
+    ]]], dtype=torch.float32)
+    step2_stationary = torch.tensor([[[
+        _logit(.64),
+        _logit(.47),
+        _logit(.07),
+        _logit(.02),
+        _logit(.01),
+        _logit(.22),
+        _logit(.74),
+    ]]], dtype=torch.float32)
+    policy = _make_policy(tmp_path, monkeypatch, keys, [step1, step2_stationary])
+
+    p1 = policy.predict(context["frame"])
+    assert p1["keys"] == ["move_down"]
+    assert p1["confidence"] >= .70
+    assert vision_actions.drop_reason(p1, context["shot"], context["frame"], context["bindings"]) == ""
+    adapter = vision_actions.VisionActions()
+    assert adapter.step(p1, **context) is True
+    assert context["worker"].call_args_list == [
+        call("walk_pulse", dict(direction="down", holdMs=110)),
+    ]
+
+    context["worker"].reset_mock()
+    p2 = policy.predict(context["frame"])
+    assert p2["keys"] == []
+    assert p2["confidence"] == 0.0
+    assert vision_actions.drop_reason(p2, context["shot"], context["frame"], context["bindings"]) == "empty_keys"
+    assert adapter.step(p2, **context) is False
     context["worker"].assert_not_called()
 
 

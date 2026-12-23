@@ -308,6 +308,8 @@ class LearningPage(QtWidgets.QWidget):
         self._cancel = Event()
         self._play_mode = None
         self._play_practice = False
+        self._consumed_mcp_requests = []
+        self._consumed_mcp_request_set = set()
         self._saved = {}
         self._saved_seconds = 0.0
         self._stop_generation = 0
@@ -1864,7 +1866,7 @@ class LearningPage(QtWidgets.QWidget):
                 self._set_auto_status("자료 확인 실패")
                 return
         self._judge_cancel.clear()
-        self._cancel.clear()
+        self._reset_cancel()
         self._active_snapshot = snapshot
         self._auto_job = True
         self._set_auto_status("자료 확인 중")
@@ -2067,60 +2069,265 @@ class LearningPage(QtWidgets.QWidget):
                 return "학습 중지"
         return result
 
-    def _toggle_training(self):
-        if self.is_training():
-            self._cancel_vision()
-        else:
-            self._vision("vision_train")
+    _SECRET_MARKERS = (
+        "sk-",
+        "sk_",
+        "aiza",
+        "bearer",
+        "token",
+        "apikey",
+        "api_key",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "authorization",
+        "cookie",
+        "private_key",
+        "data_image",
+        "data:image",
+        "base64",
+        "ghp_",
+        "gho_",
+        "xoxb",
+        "wasd_action_keys",
+    )
+    _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-    def _toggle_play(self):
-        if self.is_playing():
-            self._cancel_vision()
-        else:
-            self._vision("vision_play")
+    @classmethod
+    def _sanitize_diag_token(cls, value, *, default=""):
+        if not isinstance(value, str):
+            return default
+        raw = value.strip()
+        if not raw:
+            return default
+        lowered = raw.lower()
+        if any(marker in lowered for marker in cls._SECRET_MARKERS):
+            return "redacted"
+        cleaned = re.sub(r"[^a-z0-9_]+", "_", lowered).strip("_")[:48]
+        if not cleaned or any(marker in cleaned for marker in cls._SECRET_MARKERS):
+            return "redacted"
+        return cleaned
 
-    def _vision(self, job):
-        if not self._vision_allowed(job):
-            return
-        play_mode = None
-        play_snapshot = None
-        if job == "vision_play":
-            play_mode = self._play_mode
-            play_snapshot = self._vision_model_snapshot()
-            if play_mode not in ("qualified", "practice") or play_snapshot is None:
-                return
-            practice = play_mode == "practice"
-            if not self._confirm_vision_play(practice=practice) or not self._vision_allowed(job):
-                return
-            if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
-                self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
-                return
-            self._play_practice = practice
+    @staticmethod
+    def _safe_int(value):
+        return value if type(value) is int and value >= 0 else 0
+
+    @classmethod
+    def _safe_int_map(cls, mapping):
+        if not isinstance(mapping, dict):
+            return {}
+        out = {}
+        for key, val in mapping.items():
+            if len(out) >= 16:
+                break
+            if type(val) is not int or val < 0:
+                continue
+            cleaned = cls._sanitize_diag_token(key)
+            if not cleaned or cleaned == "redacted":
+                continue
+            out[cleaned] = out.get(cleaned, 0) + val
+        return out
+
+    @staticmethod
+    def _empty_practice_counters():
+        return {
+            "frames": 0,
+            "predictions": 0,
+            "inputs": 0,
+            "retries": 0,
+            "actions": {},
+            "drops": {},
+            "vetoes": {},
+            "recoveries": {},
+            "failures": {},
+        }
+
+    def _reset_cancel(self):
+        if hasattr(self._cancel, "_vision_cancel_reason"):
+            delattr(self._cancel, "_vision_cancel_reason")
         self._cancel.clear()
+
+    def _consume_mcp_request(self, request_id):
+        if request_id in self._consumed_mcp_request_set:
+            return False
+        self._consumed_mcp_request_set.add(request_id)
+        self._consumed_mcp_requests.append(request_id)
+        if len(self._consumed_mcp_requests) > 256:
+            stale = self._consumed_mcp_requests.pop(0)
+            self._consumed_mcp_request_set.discard(stale)
+        return True
+
+    def vision_practice_status(self):
+        available, candidate, ready, practice = self._vision_play_state()
+        snapshot = self._vision_model_snapshot()
+        model_sha256 = snapshot[0][3] if snapshot and snapshot[0] else None
+        active = bool(self.is_playing() and self._play_practice)
+        recording = bool(self._recording)
+        training = bool(self.is_training())
+        practice_ready = bool(practice and model_sha256)
+        diag = self._read_report(self.root / "vision_session_status.json")
+        is_practice_diag = diag.get("mode") == "practice"
+        if is_practice_diag and (not active or diag.get("running") is True):
+            inputs = diag.get("inputs") if isinstance(diag.get("inputs"), dict) else {}
+            counters = {
+                "frames": self._safe_int(inputs.get("frames")),
+                "predictions": self._safe_int(inputs.get("predictions")),
+                "inputs": self._safe_int(inputs.get("total")),
+                "retries": self._safe_int(diag.get("retries")),
+                "actions": self._safe_int_map(inputs.get("actions")),
+                "drops": self._safe_int_map(inputs.get("drops")),
+                "vetoes": self._safe_int_map(diag.get("vetoes")),
+                "recoveries": self._safe_int_map(diag.get("recoveries")),
+                "failures": self._safe_int_map(diag.get("failures")),
+            }
+        else:
+            counters = self._empty_practice_counters()
+        if active:
+            if self._cancel.is_set():
+                stage = "stopping"
+                reason = self._sanitize_diag_token(
+                    getattr(self._cancel, "_vision_cancel_reason", None) or "stopping",
+                    default="stopping",
+                )
+            elif is_practice_diag and diag.get("running") is True:
+                raw_stage = (
+                    diag.get("state")
+                    if diag.get("state") in ("waiting", "recovering")
+                    else (diag.get("stage") or diag.get("state"))
+                )
+                stage = self._sanitize_diag_token(raw_stage, default="running")
+                reason = self._sanitize_diag_token(
+                    diag.get("reason_code") or diag.get("last_reason_code"),
+                    default="",
+                )
+            else:
+                stage = "starting"
+                reason = ""
+        elif recording:
+            stage, reason = "recording", "recording_active"
+        elif training:
+            stage, reason = "training", "training_active"
+        elif self.is_playing():
+            stage, reason = "busy", "qualified_play_active"
+        elif self._job:
+            stage, reason = "busy", "job_active"
+        elif self.block_play():
+            stage, reason = "busy", "local_play_active"
+        elif not available:
+            stage, reason = "idle", "runtime_unavailable"
+        elif not candidate:
+            stage, reason = "idle", "missing_model"
+        elif ready:
+            stage, reason = "idle", "model_qualified"
+        elif not practice_ready:
+            stage, reason = "idle", "practice_not_ready"
+        else:
+            stage = "idle"
+            reason = (
+                self._sanitize_diag_token(
+                    diag.get("reason_code") or diag.get("last_reason_code"),
+                    default="",
+                )
+                if is_practice_diag
+                else ""
+            )
+        return {
+            "active": active,
+            "practice_ready": practice_ready,
+            "model_sha256": model_sha256,
+            "recording": recording,
+            "training": training,
+            "stage": stage,
+            "counters": counters,
+            "reason": reason,
+        }
+
+    def start_vision_practice_mcp(self, args, *, on_confirmed_start=None):
+        if not isinstance(args, dict) or set(args) != {"confirmed", "model_sha256", "request_id", "issued_at"}:
+            return {"error": "유효한 연습 플레이 시작 요청이 필요합니다."}
+        request_id = args.get("request_id")
+        issued_at = args.get("issued_at")
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+            return {"error": "유효한 요청 식별자가 필요합니다."}
+        if type(issued_at) not in (int, float) or not -0.5 <= time.time() - issued_at <= 4.0:
+            return {"error": "만료되었거나 유효하지 않은 시작 요청입니다."}
+        if not self._consume_mcp_request(request_id):
+            return {"error": "이미 처리된 시작 요청입니다."}
+        if args.get("confirmed") is not True:
+            return {"error": "연습 플레이 시작에는 confirmed=true가 필요합니다."}
+        expected_sha = args.get("model_sha256")
+        if not isinstance(expected_sha, str) or not self._SHA256_RE.match(expected_sha):
+            return {"error": "유효한 후보 모델 해시(model_sha256)가 필요합니다."}
+        if self._closing:
+            return {"error": "가이드를 종료하는 중입니다."}
+        if self._recording:
+            return {"error": "녹화 중에는 시각 AI 연습 플레이를 시작할 수 없습니다."}
+        if self.is_training():
+            return {"error": "시각 AI 학습 중에는 연습 플레이를 시작할 수 없습니다."}
+        if self._job:
+            return {"error": "이미 시각 AI 작업이 실행 중입니다."}
+        if self.block_play():
+            self._set_vision_status("자동 진행을 먼저 정지하세요.")
+            return {"error": "자동 진행을 먼저 정지하세요."}
+        available, candidate, ready, practice = self._vision_play_state()
+        if not available:
+            return {"error": "시각 AI 실행 환경을 찾을 수 없습니다."}
+        if not candidate:
+            return {"error": "학습된 후보 모델이 없습니다."}
+        if ready:
+            return {"error": "검증을 통과한 모델은 연습 플레이 MCP로 시작할 수 없습니다."}
+        if not practice:
+            return {"error": "연습 플레이 가능한 후보 모델이 아닙니다."}
+        play_snapshot = self._vision_model_snapshot()
+        if play_snapshot is None or play_snapshot[0] is None:
+            return {"error": "모델 파일을 확인할 수 없습니다."}
+        if play_snapshot[0][3] != expected_sha:
+            return {"error": "후보 모델 해시가 일치하지 않습니다. 상태를 다시 조회하세요."}
+        self._sync_vision()
+        if self._play_mode != "practice" or not self.vision_play.isEnabled():
+            return {"error": "연습 플레이를 시작할 수 없는 상태입니다."}
+        if callable(on_confirmed_start):
+            on_confirmed_start()
+        if self._closing or self._recording or self._job or self.block_play():
+            self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
+            return {"error": "상태가 변경되어 시작을 취소했습니다."}
+        available2, candidate2, ready2, practice2 = self._vision_play_state()
+        if (
+            not available2
+            or not candidate2
+            or ready2
+            or not practice2
+            or self._vision_model_snapshot() != play_snapshot
+        ):
+            self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
+            return {"error": "모델 파일 또는 상태가 변경되어 시작을 취소했습니다."}
+        self._start_vision_play_job(practice=True, expected_snapshot=play_snapshot)
+        return self.vision_practice_status()
+
+    def stop_vision_practice_mcp(self):
+        if self.is_playing() and self._play_practice:
+            self._cancel_vision(reason="manual_stop")
+        return self.vision_practice_status()
+
+    def _start_vision_play_job(self, *, practice, expected_snapshot):
+        self._play_practice = bool(practice)
+        self._reset_cancel()
         self._judge_cancel.clear()
         self._active_snapshot = None
-        if job == "vision_play" and self._play_practice:
+        if self._play_practice:
             self._set_vision_status("연습 플레이 준비 중")
         else:
-            self._set_vision_status(getattr(self, job).text() + " 준비 중")
-        if job in _PLAYBACK:
-            QtWidgets.QApplication.instance().installEventFilter(self)
-            if os.name == "nt":
-                self._escape_timer.start(30)
-
-        teacher = job == "vision_train" and self.teacher.isChecked()
-        practice_run = play_mode == "practice"
-        expected_snapshot = play_snapshot
+            self._set_vision_status(self.vision_play.text() + " 준비 중")
+        QtWidgets.QApplication.instance().installEventFilter(self)
+        if os.name == "nt":
+            self._escape_timer.start(30)
 
         def run():
-            if job == "vision_train":
-                snapshot = self._snapshot(False, False)
-                self._active_snapshot = snapshot
-                return self._train_snapshot(snapshot, False, teacher=teacher, manual=True)
             if self._vision_model_snapshot() != expected_snapshot:
                 return "모델 파일이 변경되어 AI 플레이를 취소했습니다."
             from .vision_session import run as play
-            if practice_run:
+            if practice:
                 return play(self.root, self._cancel, self.progress.emit,
                             preview=False, practice=True, expected_files=expected_snapshot)
             target_fn = getattr(play, "side_effect", None)
@@ -2137,28 +2344,71 @@ class LearningPage(QtWidgets.QWidget):
                             preview=False, expected_files=expected_snapshot)
             return play(self.root, self._cancel, self.progress.emit, preview=False)
 
+        self._launch("vision_play", run)
+
+    def _toggle_training(self):
+        if self.is_training():
+            self._cancel_vision()
+        else:
+            self._vision("vision_train")
+
+    def _toggle_play(self):
+        if self.is_playing():
+            self._cancel_vision(reason="manual_stop")
+        else:
+            self._vision("vision_play")
+
+    def _vision(self, job):
+        if not self._vision_allowed(job):
+            return
+        if job == "vision_play":
+            play_mode = self._play_mode
+            play_snapshot = self._vision_model_snapshot()
+            if play_mode not in ("qualified", "practice") or play_snapshot is None:
+                return
+            practice = play_mode == "practice"
+            if not self._confirm_vision_play(practice=practice) or not self._vision_allowed(job):
+                return
+            if self._play_mode != play_mode or self._vision_model_snapshot() != play_snapshot:
+                self._set_vision_status("모델 파일 또는 상태가 변경되어 시작을 취소했습니다.")
+                return
+            self._start_vision_play_job(practice=practice, expected_snapshot=play_snapshot)
+            return
+        self._reset_cancel()
+        self._judge_cancel.clear()
+        self._active_snapshot = None
+        self._set_vision_status(getattr(self, job).text() + " 준비 중")
+        teacher = job == "vision_train" and self.teacher.isChecked()
+
+        def run():
+            snapshot = self._snapshot(False, False)
+            self._active_snapshot = snapshot
+            return self._train_snapshot(snapshot, False, teacher=teacher, manual=True)
+
         self._launch(job, run)
 
     def eventFilter(self, obj, event):
         if (event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape
                 and self._job in _PLAYBACK):
-            self._cancel_vision()
+            self._cancel_vision(reason="escape")
         return super().eventFilter(obj, event)
 
     def _check_escape(self):
         import ctypes
         if self._job in _PLAYBACK and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
-            self._cancel_vision()
+            self._cancel_vision(reason="escape")
 
     def _end_escape_watch(self):
         self._escape_timer.stop()
         QtWidgets.QApplication.instance().removeEventFilter(self)
 
     def _stop_vision(self):
-        self._cancel_vision()
+        self._cancel_vision(reason="manual_stop")
 
-    def _cancel_vision(self):
+    def _cancel_vision(self, reason=None):
         if self._job in _VISION:
+            if self._job in _PLAYBACK and not self._cancel.is_set():
+                self._cancel._vision_cancel_reason = reason or "manual_stop"
             self._cancel.set()
             self._judge_cancel.set()
             self._end_escape_watch()
@@ -2386,6 +2636,8 @@ class LearningPage(QtWidgets.QWidget):
         for anim in self._exam_bar_anims:
             anim.stop()
         self._hide_badge()
+        if self._job in _PLAYBACK and not self._cancel.is_set():
+            self._cancel._vision_cancel_reason = "app_close"
         self._cancel.set()
         if self._worker and not self._auto_job:
             self._worker.join()

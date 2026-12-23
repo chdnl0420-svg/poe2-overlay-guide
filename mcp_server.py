@@ -135,9 +135,13 @@ PLAY_TOOLS = {
     "stop_local_play": "열린 PoE2Guide에서 로컬 진행과 재실행 시 자동 재개를 중지합니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
     "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작되며 진행 중인 로컬 세션은 자동으로 재개됩니다.",
+    "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계 및 카운터를 조회합니다.",
+    "start_vision_practice": "명시적 확인(confirmed=true)과 get_vision_practice_status로 조회한 현재 후보 model_sha256을 검증해 실행 중인 PoE2Guide의 시각 AI 연습 플레이를 시작합니다.",
+    "stop_vision_practice": "실행 중인 PoE2Guide의 시각 AI 연습 플레이만 명시적으로 중지합니다.",
 }
 for name, description in PLAY_TOOLS.items():
     properties = {}
+    required = None
     if name=="send_local_task":
         properties={"message":{"type":"string","minLength":1,"maxLength":600}}
     if name == "game_panel":
@@ -146,8 +150,16 @@ for name, description in PLAY_TOOLS.items():
     if name == "get_play_log":
         properties = {"source": {"type": "string", "enum": ["agent", "session"], "default": "agent"},
                       "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}
-    TOOL_DEFINITIONS.append(dict(name=name, description=description,
-                                 inputSchema=dict(type="object", properties=properties, additionalProperties=False)))
+    if name == "start_vision_practice":
+        properties = {
+            "confirmed": {"type": "boolean"},
+            "model_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+        }
+        required = ["confirmed", "model_sha256"]
+    schema = dict(type="object", properties=properties, additionalProperties=False)
+    if required:
+        schema["required"] = required
+    TOOL_DEFINITIONS.append(dict(name=name, description=description, inputSchema=schema))
 
 
 class Poe2GuideMCPServer:
@@ -230,6 +242,21 @@ class Poe2GuideMCPServer:
             if not isinstance(args, dict) or set(args)-{"action","x","y"} or args.get("action") not in guide_control.PANEL_ACTIONS:
                 raise ValueError("지원하지 않는 패널 작업입니다.")
             return guide_control.request(self.base_dir, name, args=args)
+        if name == "start_vision_practice":
+            if not isinstance(args, dict) or set(args) != {"confirmed", "model_sha256"}:
+                raise ValueError("confirmed=true와 현재 후보 model_sha256이 필요합니다.")
+            if args.get("confirmed") is not True:
+                raise ValueError("연습 플레이 시작에는 confirmed=true가 필요합니다.")
+            sha = args.get("model_sha256")
+            if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+                raise ValueError("유효한 64자리 소문자 model_sha256이 필요합니다.")
+            payload = {
+                "confirmed": True,
+                "model_sha256": sha,
+                "request_id": uuid.uuid4().hex,
+                "issued_at": time.time(),
+            }
+            return guide_control.request(self.base_dir, name, args=payload)
         if not isinstance(args, dict) or set(args) - ({"source", "limit"} if name == "get_play_log" else set()):
             raise ValueError("지원하지 않는 인자입니다.")
         if name == "get_play_status":

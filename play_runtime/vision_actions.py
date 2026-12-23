@@ -4,13 +4,20 @@ from collections import deque
 import math
 from time import monotonic
 
+from . import vision_ranged
+
 
 _DIRECTIONS = ("up", "down", "left", "right")
 _MOVES = dict(zip(_DIRECTIONS, "WSAD"))
 _MOVE_KEYS = {f"move_{d}" for d in _DIRECTIONS}
 _SKILLS = {f"skill_{i}" for i in range(1, 9)}
+_SAFE_WALK_CURSOR = (.50, .35)
 _MAX_COMMANDS_PER_SECOND = 20
 _RATE_WINDOW_SECONDS = 1.0
+
+
+def _safe_walk_point(x, y, w, h):
+    return {"x": x + round(_SAFE_WALK_CURSOR[0] * w), "y": y + round(_SAFE_WALK_CURSOR[1] * h)}
 
 
 def is_walk_only(keys):
@@ -24,45 +31,62 @@ def is_walk_only(keys):
     return True
 
 
-def _point_or_reason(prediction, shot, frame):
+def _resolve_point(prediction, shot, frame):
     if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
             or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
-        return None, "invalid_frame"
+        return None, "invalid_frame", False
     if not isinstance(prediction, dict):
-        return None, "invalid_prediction"
+        return None, "invalid_prediction", False
     if "confidence" not in prediction:
-        return None, "invalid_confidence"
+        return None, "invalid_confidence", False
     confidence = prediction["confidence"]
     if type(confidence) not in (int, float) or not (0 <= confidence <= 1):
-        return None, "invalid_confidence"
+        return None, "invalid_confidence", False
     if confidence < .70:
-        return None, "low_confidence"
+        return None, "low_confidence", False
     if "cursor" not in prediction:
-        return None, "invalid_cursor"
+        return None, "invalid_cursor", False
     cursor = prediction["cursor"]
     if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
-        return None, "invalid_cursor"
+        return None, "invalid_cursor", False
     u, v = cursor
     if any(type(n) not in (int, float) for n in cursor):
-        return None, "invalid_cursor"
+        return None, "invalid_cursor", False
     if not (math.isfinite(u) and math.isfinite(v)):
-        return None, "invalid_cursor"
-    if not (.10 <= u < .62 and .12 <= v <= .80):
-        return None, "cursor_bounds"
+        return None, "invalid_cursor", False
     if not isinstance(shot, dict) or "client" not in shot:
-        return None, "invalid_client"
+        return None, "invalid_client", False
     rect = shot["client"]
     if not isinstance(rect, (tuple, list)) or len(rect) != 4:
-        return None, "invalid_client"
+        return None, "invalid_client", False
     if any(type(n) is not int or abs(n) > 65535 for n in rect):
-        return None, "invalid_client"
+        return None, "invalid_client", False
     x, y, w, h = rect
     if w < 320 or h < 200:
-        return None, "invalid_client"
-    dx, dy = round(u*w), round(v*h)
-    if dx*100 >= 62*w or dy < 35 or (dx*960 < 435*w and dy*576 >= 245*h):
-        return None, "cursor_masked"
-    return {"x": x+dx, "y": y+dy}, ""
+        return None, "invalid_client", False
+    walk_only = isinstance(prediction.get("keys"), list) and is_walk_only(prediction["keys"])
+    if .10 <= u < .62 and .12 <= v <= .80:
+        dx, dy = round(u*w), round(v*h)
+        if not (dx*100 >= 62*w or dy < 35 or (dx*960 < 435*w and dy*576 >= 245*h)):
+            return {"x": x+dx, "y": y+dy}, "", False
+        if not walk_only:
+            if dx*100 >= 62*w:
+                permitted, _ = vision_ranged.validate_permit(shot, prediction, frame)
+                if permitted is not None:
+                    return permitted, "", True
+            return None, "cursor_masked", False
+    elif not walk_only:
+        if u >= .62:
+            permitted, _ = vision_ranged.validate_permit(shot, prediction, frame)
+            if permitted is not None:
+                return permitted, "", True
+        return None, "cursor_bounds", False
+    return _safe_walk_point(x, y, w, h), "", False
+
+
+def _point_or_reason(prediction, shot, frame):
+    point, reason, _ = _resolve_point(prediction, shot, frame)
+    return point, reason
 
 
 def _point(prediction, shot, frame):
@@ -182,7 +206,7 @@ class VisionActions:
 
     def step(self, prediction, *, shot, frame, bindings, allow, worker):
         try:
-            point = _point(prediction, shot, frame)
+            point, _, used_ranged = _resolve_point(prediction, shot, frame)
             if point is None:
                 return False
             plan = _plan(prediction["keys"], bindings, point)
@@ -191,6 +215,8 @@ class VisionActions:
             now = monotonic()
             pending = [item for item in plan if now >= self._ready.get(item[2], 0)]
             if not pending:
+                return False
+            if used_ranged and not any(a == "click" and p.get("button") == "right" for a, p, _, _ in pending):
                 return False
             if not is_walk_only(prediction["keys"]):
                 pending.insert(0, ("mouse_curve", dict(point, duration=55), None, 0))

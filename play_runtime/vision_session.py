@@ -6,6 +6,7 @@ from datetime import datetime
 import hashlib
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -25,6 +26,8 @@ _DIAG_FILENAME = "vision_session_status.json"
 _FAILURE_CATEGORIES = ("focus", "bindings", "worker", "overlay", "guard")
 _END_META = {
     "no_game": ("focus", "POE2를 실행하고 캐릭터로 접속한 뒤 다시 시작하세요."),
+    "game_unavailable": ("focus", "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다."),
+    "window_replaced": ("focus", "게임 창이 변경되어 새 창으로 다시 연결합니다."),
     "focus_failed": ("focus", "게임 창 활성화를 기다립니다."),
     "focus_lost": ("focus", "게임 창 포커스가 해제되어 대기합니다."),
     "target_changed": ("focus", "게임이 종료되거나 창이 변경되어 중지했습니다."),
@@ -35,8 +38,13 @@ _END_META = {
     "geometry": ("focus", "게임 창 크기를 다시 확인합니다."),
     "frame_timeout": ("guard", "게임 화면 수신이 지연되어 복구합니다."),
 }
+_KNOWN_CANCEL_REASONS = frozenset({"escape", "manual_stop", "app_close"})
+_ACTION_KEY_RE = re.compile(r"^(?:move_(?:up|down|left|right)|mouse_(?:left|right|middle|x1|x2)|dodge|skill_(?:[1-9]|1[0-2]))$")
+_MAX_PER_KEY_STATS = 8
 _STICKY_STOP_CODES = frozenset({
     "cancelled",
+    "manual_stop",
+    "app_close",
     "escape",
     "emergency_stop",
     "nonempty_stop_flag",
@@ -62,7 +70,6 @@ _FATAL_CODES = frozenset({
     "bindings_changed",
     "no_game",
     "target_changed",
-    "focus_timeout",
 })
 _PER_ACTION_VETO_CODES = frozenset({
     "aim_mask_shape",
@@ -76,8 +83,11 @@ _PER_ACTION_VETO_CODES = frozenset({
     "action_stale",
     "aim_changed",
     "cursor_mismatch",
+    "right_exec_veto",
 })
 _RESTART_SESSION_CODES = frozenset({
+    "game_unavailable",
+    "window_replaced",
     "worker_start_failed",
     "worker_status_error",
     "worker_status_invalid",
@@ -94,8 +104,11 @@ _RESTART_SESSION_CODES = frozenset({
     "session_stopped",
 })
 _WAIT_CODES = frozenset({
+    "game_unavailable",
+    "window_replaced",
     "focus_lost",
     "focus_failed",
+    "focus_timeout",
     "focus_waiting_unrelated",
     "mouse_held",
     "hands_off",
@@ -116,11 +129,55 @@ class _Stop(Exception):
         code="guard_unspecified",
         category="guard",
         detail="",
+        cancel_reason="",
     ):
         super().__init__(message)
         self.code = code
         self.category = category
         self.detail = detail
+        if cancel_reason:
+            self.cancel_reason = cancel_reason
+        elif code in _KNOWN_CANCEL_REASONS:
+            self.cancel_reason = code
+        elif code == "cancelled":
+            self.cancel_reason = "unknown"
+        else:
+            self.cancel_reason = ""
+
+
+def _cancel_reason_tag(cancel):
+    raw = getattr(cancel, "_vision_cancel_reason", None)
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in _KNOWN_CANCEL_REASONS:
+            return cleaned
+    if demo._down(27):
+        return "escape"
+    return "unknown"
+
+
+def _cancel_meta(cancel, stop_label, mode_label):
+    tag = _cancel_reason_tag(cancel)
+    if tag == "escape":
+        return "escape", "escape", "guard", "Esc 키로 중지했습니다."
+    if tag == "manual_stop":
+        return "manual_stop", "manual_stop", "", f"사용자가 {mode_label}를 중지했습니다."
+    if tag == "app_close":
+        return "app_close", "app_close", "", f"앱 종료로 {mode_label}를 중지했습니다."
+    return "cancelled", "unknown", "", stop_label
+
+
+def _cancel_stop(cancel, stop_label, mode_label):
+    code, cancel_reason, category, message = _cancel_meta(cancel, stop_label, mode_label)
+    return _Stop(message, code=code, category=category, cancel_reason=cancel_reason)
+
+
+def _process_create_time(pid):
+    import psutil
+    try:
+        return psutil.Process(pid).create_time()
+    except psutil.Error:
+        return None
 
 
 def _require(
@@ -153,6 +210,7 @@ class _SessionDiag:
         self.stages = []
         self.reason_code = ""
         self.reason = ""
+        self.cancel_reason = ""
         self.detail = ""
         self.last_reason_code = ""
         self.last_reason = ""
@@ -162,6 +220,13 @@ class _SessionDiag:
         self.vetoes = {}
         self.recoveries = {}
         self.inputs = {"total": 0, "frames": 0, "predictions": 0, "actions": {}, "drops": {}}
+        self._pred_empty = 0
+        self._pred_non_empty = 0
+        self._pred_conf_n = 0
+        self._pred_conf_sum = 0.0
+        self._pred_conf_max = 0.0
+        self._pred_empty_max_conf = 0.0
+        self._per_key_stats = {}
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -210,9 +275,69 @@ class _SessionDiag:
             self.inputs["frames"] += 1
             self._maybe_flush_locked()
 
-    def record_prediction(self):
+    def _update_per_key_locked(self, key, value):
+        if not isinstance(key, str) or not _ACTION_KEY_RE.fullmatch(key):
+            return None
+        if type(value) not in (int, float):
+            return None
+        val = float(value)
+        if not (math.isfinite(val) and 0.0 <= val <= 1.0):
+            return None
+        entry = self._per_key_stats.get(key)
+        if entry is None:
+            if len(self._per_key_stats) >= _MAX_PER_KEY_STATS:
+                return val
+            self._per_key_stats[key] = [1, val, val]
+        else:
+            entry[0] += 1
+            entry[1] += val
+            if val > entry[2]:
+                entry[2] = val
+        return val
+
+    def record_prediction(self, prediction=None):
         with self._lock:
             self.inputs["predictions"] += 1
+            if isinstance(prediction, dict):
+                keys_raw = prediction.get("keys")
+                has_keys_list = isinstance(keys_raw, (list, tuple))
+                is_empty = (len(keys_raw) == 0) if has_keys_list else True
+                if is_empty:
+                    self._pred_empty += 1
+                else:
+                    self._pred_non_empty += 1
+                conf_raw = prediction.get("confidence")
+                conf = None
+                if type(conf_raw) in (int, float):
+                    cval = float(conf_raw)
+                    if math.isfinite(cval) and 0.0 <= cval <= 1.0:
+                        conf = cval
+                if conf is not None:
+                    if conf > self._pred_conf_max:
+                        self._pred_conf_max = conf
+                    if is_empty:
+                        if conf > self._pred_empty_max_conf:
+                            self._pred_empty_max_conf = conf
+                    else:
+                        self._pred_conf_n += 1
+                        self._pred_conf_sum += conf
+                key_map = None
+                for field in ("key_confidences", "key_probs", "probs"):
+                    candidate_map = prediction.get(field)
+                    if isinstance(candidate_map, dict):
+                        key_map = candidate_map
+                        break
+                if key_map is not None:
+                    for key, value in key_map.items():
+                        val = self._update_per_key_locked(key, value)
+                        if val is not None:
+                            if val > self._pred_conf_max:
+                                self._pred_conf_max = val
+                            if is_empty and val > self._pred_empty_max_conf:
+                                self._pred_empty_max_conf = val
+                elif has_keys_list and conf is not None:
+                    for key in keys_raw:
+                        self._update_per_key_locked(key, conf)
             self._maybe_flush_locked()
 
     def record_input(self, action):
@@ -283,7 +408,7 @@ class _SessionDiag:
             self.updated_at = now
             self._write_locked(force=True)
 
-    def fail(self, code, reason, *, category="guard", detail=""):
+    def fail(self, code, reason, *, category="guard", detail="", cancel_reason=""):
         with self._lock:
             if self.finalized:
                 return
@@ -292,6 +417,10 @@ class _SessionDiag:
             self.state = "failed"
             self.reason_code = code
             self.reason = reason
+            if cancel_reason:
+                self.cancel_reason = cancel_reason
+            elif code in _KNOWN_CANCEL_REASONS:
+                self.cancel_reason = code
             self.last_reason_code = code
             self.last_reason = reason
             self.detail = detail
@@ -309,7 +438,7 @@ class _SessionDiag:
             self.ended_at = now
             self._write_locked(force=True)
 
-    def finish(self, code, reason, *, detail=""):
+    def finish(self, code, reason, *, detail="", cancel_reason=""):
         with self._lock:
             if self.finalized:
                 return
@@ -318,6 +447,12 @@ class _SessionDiag:
             self.state = "stopped"
             self.reason_code = code
             self.reason = reason
+            if cancel_reason:
+                self.cancel_reason = cancel_reason
+            elif code in _KNOWN_CANCEL_REASONS:
+                self.cancel_reason = code
+            elif code == "cancelled":
+                self.cancel_reason = "unknown"
             if not self.last_reason_code:
                 self.last_reason_code = code
                 self.last_reason = reason
@@ -326,7 +461,7 @@ class _SessionDiag:
             entry = self._find_stage(self.current_stage)
             now = _now_iso()
             if entry is not None and entry["status"] in ("started", "waiting", "recovering"):
-                entry["status"] = "cancelled" if code == "cancelled" else "ok"
+                entry["status"] = "cancelled" if code in ("cancelled", "manual_stop", "app_close", "escape") else "ok"
                 entry["at"] = now
             self.updated_at = now
             self.ended_at = now
@@ -339,6 +474,24 @@ class _SessionDiag:
             self._write_locked(force=False)
 
     def _write_locked(self, *, force):
+        pred_total = self._pred_empty + self._pred_non_empty
+        per_key_payload = {
+            key: {
+                "n": entry[0],
+                "mean": round(entry[1] / entry[0], 4),
+                "max": round(entry[2], 4),
+            }
+            for key, entry in self._per_key_stats.items()
+        }
+        prediction_stats = {
+            "empty": self._pred_empty,
+            "non_empty": self._pred_non_empty,
+            "empty_rate": round(self._pred_empty / pred_total, 4) if pred_total else 0.0,
+            "mean_conf": round(self._pred_conf_sum / self._pred_conf_n, 4) if self._pred_conf_n else 0.0,
+            "max_conf": round(self._pred_conf_max, 4),
+            "empty_max_conf": round(self._pred_empty_max_conf, 4),
+            "per_key": per_key_payload,
+        }
         payload = {
             "mode": self.mode,
             "mode_label": self.mode_label,
@@ -349,6 +502,7 @@ class _SessionDiag:
             "stages": self.stages[-12:],
             "reason_code": self.reason_code,
             "reason": self.reason,
+            "cancel_reason": self.cancel_reason,
             "last_reason_code": self.last_reason_code,
             "last_reason": self.last_reason,
             "detail": self.detail,
@@ -363,6 +517,7 @@ class _SessionDiag:
                 "predictions": self.inputs["predictions"],
                 "actions": dict(self.inputs["actions"]),
                 "drops": dict(self.inputs["drops"]),
+                "prediction_stats": prediction_stats,
             },
             "started_at": self.started_at,
             "updated_at": self.updated_at,
@@ -530,13 +685,24 @@ def _flag_text(path):
         return ""
 
 
-def _write_json_retry(bot, path, data, cancel, *, code, message, category="worker"):
+def _write_json_retry(
+    bot,
+    path,
+    data,
+    cancel,
+    *,
+    code,
+    message,
+    category="worker",
+    stop_label="가이드 AI를 중지했습니다.",
+    mode_label="가이드 AI",
+):
     for delay in (0.0, 0.005, 0.01, 0.02):
         if delay:
             if cancel.is_set():
-                raise _Stop("가이드 AI를 중지했습니다.", code="cancelled", category="")
+                raise _cancel_stop(cancel, stop_label, mode_label)
             if demo._down(27):
-                raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+                raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
             cancel.wait(delay)
         if bot.write_json_safe(path, data):
             return
@@ -587,9 +753,14 @@ def run(
             preview=preview if type(preview) is bool else False,
             practice=practice if type(practice) is bool else False,
         )
+        stop_label = "연습 AI를 중지했습니다." if practice is True else "가이드 AI를 중지했습니다."
+        mode_label = "미리보기" if preview is True else ("연습 AI" if practice is True else "가이드 AI")
         if cancel.is_set():
-            msg = "연습 AI를 중지했습니다." if practice is True else "가이드 AI를 중지했습니다."
-            diag.finish("cancelled", msg)
+            code, cancel_reason, category, msg = _cancel_meta(cancel, stop_label, mode_label)
+            if category:
+                diag.fail(code, msg, category=category, cancel_reason=cancel_reason)
+            else:
+                diag.finish(code, msg, cancel_reason=cancel_reason)
             return msg
         if not valid_mode:
             msg = "잘못된 실행 모드입니다."
@@ -653,17 +824,29 @@ def run(
                 )
         finally:
             _current_diag.value = None
-        msg = "연습 AI를 중지했습니다." if practice else "가이드 AI를 중지했습니다."
         if not diag.finalized:
-            diag.finish("cancelled" if cancel.is_set() else "stopped", msg)
-        return msg
+            if cancel.is_set():
+                code, cancel_reason, category, msg = _cancel_meta(cancel, stop_label, mode_label)
+                if category:
+                    diag.fail(code, msg, category=category, cancel_reason=cancel_reason)
+                else:
+                    diag.finish(code, msg, cancel_reason=cancel_reason)
+                return msg
+            diag.finish("stopped", stop_label)
+        return diag.reason or stop_label
     except _Stop as exc:
         msg = str(exc)
         if diag is not None and not diag.finalized:
             if exc.category:
-                diag.fail(exc.code, msg, category=exc.category, detail=exc.detail)
+                diag.fail(
+                    exc.code,
+                    msg,
+                    category=exc.category,
+                    detail=exc.detail,
+                    cancel_reason=exc.cancel_reason,
+                )
             else:
-                diag.finish(exc.code, msg, detail=exc.detail)
+                diag.finish(exc.code, msg, detail=exc.detail, cancel_reason=exc.cancel_reason)
         return msg
     except demo._End as exc:
         code, category, detail_msg = _end_message_and_category(exc)
@@ -983,9 +1166,13 @@ def _play(
 
     def verify_sticky_and_fatal(flags, initial, conflicts, external, config, settings, expected_bindings=None):
         if cancel.is_set():
-            raise _Stop(stop_label, code="cancelled", category="")
+            tag = _cancel_reason_tag(cancel)
+            if tag == "unknown" and sticky_stop[0] is not None:
+                msg, code, cat, det = sticky_stop[0]
+                raise _Stop(msg, code=code, category=cat, detail=det)
+            raise _cancel_stop(cancel, stop_label, mode_label)
         if demo._down(27):
-            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+            raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
         if sticky_stop[0] is not None:
             msg, code, cat, det = sticky_stop[0]
             raise _Stop(msg, code=code, category=cat, detail=det)
@@ -1073,6 +1260,9 @@ def _play(
                 )
             if _play_bindings(re_text) != expected_bindings:
                 raise _Stop("게임 키 설정 파일이 변경되어 중지했습니다.", code="bindings_changed", category="bindings")
+        elif preview and expected_bindings == "preview" and expected_snapshot is not None:
+            if _file_snapshot(files) != expected_snapshot:
+                raise _Stop("실행 중 모델 파일이 변경되어 중지했습니다.", code="model_changed", category="guard")
 
     try:
         diag.stage("bindings", "키 설정 확인")
@@ -1112,8 +1302,63 @@ def _play(
                 external,
                 config,
                 settings,
-                expected_bindings=(bindings, slots) if deep and not preview else None,
+                expected_bindings=("preview" if preview else (bindings, slots)) if deep else None,
             )
+
+        def reconcile_game_target(*, allow_initial_no_game=False):
+            nonlocal target
+            game = controller.game_target()
+            if not game:
+                if allow_initial_no_game and target is None and not startup_activate_done:
+                    raise demo._End("no_game")
+                raise _Stop(
+                    "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
+                    code="game_unavailable",
+                    category="focus",
+                )
+            if target is None:
+                return game
+            hwnd, pid, created = target
+            if game == (hwnd, pid):
+                return game
+            new_hwnd, new_pid = game
+            if new_pid == pid:
+                actual_created = _process_create_time(new_pid)
+                if actual_created is not None and actual_created == created:
+                    target = (new_hwnd, new_pid, created)
+                    raise _Stop(
+                        "게임 창이 변경되어 새 창으로 다시 연결합니다.",
+                        code="window_replaced",
+                        category="focus",
+                    )
+            raise _Stop(
+                "게임 창 대상이 변경되어 중지했습니다.",
+                code="target_changed",
+                category="focus",
+            )
+
+        def check_target_foreground(candidate_target):
+            try:
+                return demo._target(candidate_target) == candidate_target
+            except demo._End as exc:
+                if str(exc) == "target_changed":
+                    reconcile_game_target(allow_initial_no_game=False)
+                    raise _Stop(
+                        "게임 창 대상이 변경되어 중지했습니다.",
+                        code="target_changed",
+                        category="focus",
+                    )
+                raise
+
+        def wait_cancellable(delay):
+            end = time.monotonic() + delay
+            while True:
+                check_fatal(deep=False)
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return
+                if cancel.wait(min(0.05, remaining)):
+                    raise _cancel_stop(cancel, stop_label, mode_label)
 
         def check(*, allow_mouse_release=False):
             check_fatal(deep=False)
@@ -1181,7 +1426,7 @@ def _play(
                         category="guard",
                         detail=path.name,
                     )
-        check(allow_mouse_release=not preview)
+        check_fatal(deep=False)
         diag.stage_ok("flags")
 
         finished = threading.Event()
@@ -1190,8 +1435,11 @@ def _play(
         def watch_keys():
             while not finished.wait(.025):
                 if cancel.is_set():
+                    tag = _cancel_reason_tag(cancel)
+                    if tag == "escape":
+                        record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
                     if session is not None and not session.cancelled.is_set():
-                        session.stop(reason="cancel")
+                        session.stop(reason="cancel" if tag == "unknown" else tag)
                     return
                 try:
                     if demo._down(27):
@@ -1222,64 +1470,143 @@ def _play(
                 category="guard",
                 detail=type(exc).__name__,
             )
-        check(allow_mouse_release=not preview)
+        check_fatal(deep=False)
         diag.stage_ok("model")
 
         if preview:
+            def close_preview_source():
+                nonlocal source
+                if source is not None:
+                    src, source = source, None
+                    try:
+                        src.close()
+                    except Exception:
+                        pass
+
+            stack.callback(close_preview_source)
             diag.stage("focus", "미리보기 게임 창 전환 대기")
             status("미리보기 중입니다. 게임 창으로 전환하세요.")
-            deadline = time.monotonic() + 10
-            while not (target := demo._foreground_game()):
-                check()
-                _require(
-                    time.monotonic() < deadline,
-                    "미리보기 게임 창 전환 대기 시간이 초과되었습니다.",
-                    code="focus_timeout",
-                    category="focus",
-                )
-                cancel.wait(.05)
-            diag.stage_ok("focus")
-            hwnd, pid, _ = target
-
-            def preview_fg():
-                if not cancel.is_set() and not lost.is_set() and demo._target(target) == target:
-                    return hwnd
-                if not cancel.is_set() and not lost.is_set():
-                    record_lost("게임 창 포커스가 해제되어 중지했습니다.", "focus_lost", "focus")
-                lost.set()
-                return 0
-
-            def preview_guard():
-                check()
-                _require(preview_fg(), "게임 창 포커스가 해제되어 중지했습니다.", code="focus_lost", category="focus")
-                _require(controller.game_target() == (hwnd, pid), "게임 창 대상이 변경되어 중지했습니다.", code="target_changed", category="focus")
-
-            diag.stage("running", "플레이 실행")
-            source = demo.GameFrames(preview_fg, itertools.count(1).__next__)
-            stack.callback(source.close)
-            source.start()
-            after = None
+            preview_recoveries = 0
+            preview_had_recovery = False
+            preview_focus_ok = False
             while not cancel.is_set():
-                preview_guard()
-                rect = demo._client(hwnd)
-                shot, image = source.read(timeout=.3, after=after)
-                _capture_ok(shot, hwnd, after)
-                after = shot["captureStart"]
-                frame, _ = demo._crop(shot, image, rect)
-                _require(frame.shape == (576, 960, 3) and frame.dtype == "uint8", "화면 프레임 형식이 올바르지 않습니다.", code="invalid_frame_shape", category="guard")
-                demo._check_screen(bot, frame)
-                preview_guard()
-                _require(rect == demo._client(hwnd), "게임 창 크기가 변경되었습니다.", code="client_rect_changed", category="focus")
-                diag.record_frame()
-                prediction = _predict(predictor, frame)
-                diag.record_prediction()
-                preview_guard()
-                _require(0 <= time.monotonic() - after < .4 and rect == demo._client(hwnd), "예측 프레임이 지연되었습니다.", code="prediction_stale", category="guard")
-                status(f"미리보기  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
-            diag.finish("cancelled" if cancel.is_set() else "stopped", stop_label)
+                try:
+                    clear_transient_lost()
+                    check_fatal(deep=preview_had_recovery)
+                    if target is None:
+                        found = demo._foreground_game()
+                        if found is None:
+                            raise _Stop(
+                                "미리보기 게임 창 전환을 기다립니다.",
+                                code="focus_waiting_unrelated",
+                                category="focus",
+                            )
+                        target = found
+                    else:
+                        reconcile_game_target(allow_initial_no_game=False)
+                        if not check_target_foreground(target):
+                            raise _Stop(
+                                "게임 창 포커스 복귀를 기다립니다.",
+                                code="focus_lost",
+                                category="focus",
+                            )
+                    check()
+                    if not preview_focus_ok:
+                        diag.stage_ok("focus")
+                        preview_focus_ok = True
+                    hwnd, pid, _ = target
+
+                    def preview_fg():
+                        if not cancel.is_set() and not lost.is_set():
+                            try:
+                                if demo._target(target) == target:
+                                    return hwnd
+                            except demo._End:
+                                pass
+                        if not cancel.is_set() and not lost.is_set():
+                            record_lost("게임 창 포커스가 해제되어 대기합니다.", "focus_lost", "focus")
+                        lost.set()
+                        return 0
+
+                    def preview_guard():
+                        check()
+                        reconcile_game_target(allow_initial_no_game=False)
+                        _require(preview_fg(), "게임 창 포커스가 해제되어 대기합니다.", code="focus_lost", category="focus")
+
+                    if preview_had_recovery:
+                        predictor.reset()
+                        preview_had_recovery = False
+                    if source is None:
+                        source = demo.GameFrames(preview_fg, itertools.count(1).__next__)
+                        source.start()
+                    diag.stage("running", "플레이 실행")
+                    diag.mark_running()
+                    after = None
+                    while not cancel.is_set():
+                        preview_guard()
+                        rect = demo._client(hwnd)
+                        shot, image = source.read(timeout=.3, after=after)
+                        _capture_ok(shot, hwnd, after)
+                        after = shot["captureStart"]
+                        frame, _ = demo._crop(shot, image, rect)
+                        _require(frame.shape == (576, 960, 3) and frame.dtype == "uint8", "화면 프레임 형식이 올바르지 않습니다.", code="invalid_frame_shape", category="guard")
+                        demo._check_screen(bot, frame)
+                        preview_guard()
+                        _require(rect == demo._client(hwnd), "게임 창 크기가 변경되었습니다.", code="client_rect_changed", category="focus")
+                        diag.record_frame()
+                        prediction = _predict(predictor, frame)
+                        diag.record_prediction(prediction)
+                        preview_guard()
+                        if not (0 <= time.monotonic() - after < .4 and rect == demo._client(hwnd)):
+                            diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
+                            continue
+                        preview_recoveries = 0
+                        status(f"미리보기  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
+                except (_Stop, demo._End) as exc:
+                    if isinstance(exc, _Stop):
+                        code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
+                    else:
+                        code, category, msg = _end_message_and_category(exc)
+                        detail = getattr(exc, "detail", "")
+                    if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
+                        if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:
+                            s_msg, s_code, s_cat, s_det = sticky_stop[0]
+                            raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                        raise
+                    preview_had_recovery = True
+                    preview_recoveries += 1
+                    if code in (
+                        "game_unavailable",
+                        "window_replaced",
+                        "capture_native_fatal",
+                        "capture_failed",
+                        "capture_no_frame",
+                        "capture_hwnd_mismatch",
+                        "capture_crop_fallback",
+                        "capture_invalid_stamp",
+                        "frame_timeout",
+                    ):
+                        close_preview_source()
+                    if sticky_stop[0] is not None:
+                        s_msg, s_code, s_cat, s_det = sticky_stop[0]
+                        raise _Stop(s_msg, code=s_code, category=s_cat, detail=s_det)
+                    waiting = code in _WAIT_CODES
+                    retries = diag.record_recovery(code, msg, category=category, detail=detail, waiting=waiting)
+                    delay = _backoff_delay(preview_recoveries, cap=2.0)
+                    status(f"미리보기 대기 중 ({msg}, 재시도 {retries}회, Esc로 정지)")
+                    wait_cancellable(delay)
+            if cancel.is_set():
+                code, cancel_reason, category, msg = _cancel_meta(cancel, stop_label, mode_label)
+                if category:
+                    diag.fail(code, msg, category=category, cancel_reason=cancel_reason)
+                else:
+                    diag.finish(code, msg, cancel_reason=cancel_reason)
+            else:
+                diag.finish("stopped", stop_label)
             return
 
         from . import vision_actions as _vision_actions
+        from . import vision_ranged
         VisionActions = _vision_actions.VisionActions
         _point = _vision_actions._point
         _plan = _vision_actions._plan
@@ -1356,16 +1683,6 @@ def _play(
             initial = (None,) * len(flags)
             our_teardown_flags = False
 
-        def wait_cancellable(delay):
-            end = time.monotonic() + delay
-            while True:
-                check_fatal(deep=False)
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    return
-                if cancel.wait(min(0.05, remaining)):
-                    raise _Stop(stop_label, code="cancelled", category="")
-
         def verify_worker_and_read_seq(*, require_unchanged=True):
             info = bot.call_worker("status", timeout=.2)
             if not isinstance(info, dict):
@@ -1404,9 +1721,7 @@ def _play(
             activated = False
             was_iconic = False
             if found is None:
-                game = controller.game_target()
-                if not game:
-                    raise demo._End("no_game")
+                game = reconcile_game_target(allow_initial_no_game=True)
                 was_iconic = _is_window_iconic(game[0])
                 check(allow_mouse_release=True)
                 startup_activate_done = True
@@ -1414,7 +1729,11 @@ def _play(
                     found = _activate_game(controller)
                     activated = True
                 except psutil.Error:
-                    raise demo._End("target_changed")
+                    raise _Stop(
+                        "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
+                        code="game_unavailable",
+                        category="focus",
+                    )
                 except demo._End as exc:
                     if str(exc) == "focus_failed":
                         raise _Stop(
@@ -1422,34 +1741,41 @@ def _play(
                             code="focus_waiting_unrelated",
                             category="focus",
                         )
+                    if str(exc) == "no_game":
+                        raise _Stop(
+                            "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
+                            code="game_unavailable",
+                            category="focus",
+                        )
                     raise
             else:
                 startup_activate_done = True
             target = found
             hwnd, pid, _ = found
-            if demo._target(found) != found or _mouse_down():
+            if not check_target_foreground(found) or _mouse_down():
                 status(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.")
             post_restore_done = False
             deadline = time.monotonic() + 10
             while True:
                 check(allow_mouse_release=True)
-                if controller.game_target() != (hwnd, pid):
-                    raise demo._End("target_changed")
+                reconcile_game_target(allow_initial_no_game=False)
+                is_fg = check_target_foreground(found)
                 if (
                     activated
                     and was_iconic
                     and not post_restore_done
                     and not _is_window_iconic(hwnd)
-                    and demo._target(found) != found
+                    and not is_fg
                     and _app_owns_foreground()
                 ):
                     post_restore_done = True
                     _restore_after_unminimize(controller, hwnd)
-                if demo._target(found) == found and not _mouse_down():
+                    is_fg = check_target_foreground(found)
+                if is_fg and not _mouse_down():
                     diag.stage_ok("focus", detail="자동 전환" if activated else "이미 활성")
                     return
                 if time.monotonic() >= deadline:
-                    if demo._target(found) != found:
+                    if not is_fg:
                         raise _Stop(
                             "POE2 게임 창 활성화를 기다립니다.",
                             code="focus_failed",
@@ -1464,13 +1790,9 @@ def _play(
 
         def wait_for_focus_passive():
             nonlocal target
-            game = controller.game_target()
-            if not game:
-                raise demo._End("no_game")
+            reconcile_game_target(allow_initial_no_game=False)
             if target is not None:
-                if game != (target[0], target[1]):
-                    raise demo._End("target_changed")
-                if demo._target(target) != target:
+                if not check_target_foreground(target):
                     raise _Stop("게임 창 포커스 복귀를 기다립니다.", code="focus_lost", category="focus")
             else:
                 fg = demo._foreground_game()
@@ -1483,21 +1805,24 @@ def _play(
                 demo._guard()
             except demo._End:
                 if demo._down(27):
-                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
+                    raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 raise _Stop("메뉴 또는 보호 키가 해제되기를 기다립니다.", code="menu_or_edit", category="guard")
 
         def ensure_session_and_overlay(hwnd, pid, guard_fn):
             nonlocal session, overlay, user_seq
             if session is not None:
-                guard_fn()
-                _require(
-                    _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
-                    "오버레이 하트비트가 끊겨 복구합니다.",
-                    code="overlay_unhealthy",
-                    category="overlay",
-                )
-                user_seq = verify_worker_and_read_seq(require_unchanged=False)
-                return
+                if overlay is None:
+                    teardown_runtime(close_session=True, close_source=False, release=False)
+                else:
+                    guard_fn()
+                    _require(
+                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                        "오버레이 하트비트가 끊겨 복구합니다.",
+                        code="overlay_unhealthy",
+                        category="overlay",
+                    )
+                    user_seq = verify_worker_and_read_seq(require_unchanged=False)
+                    return
 
             clean_zero_flags()
             guard_fn()
@@ -1557,6 +1882,7 @@ def _play(
         consecutive_recoveries = 0
         had_recovery = False
         clicks = _ClickGate()
+        ranged_gate = vision_ranged.RightAttackGate()
 
         while not cancel.is_set():
             try:
@@ -1570,8 +1896,12 @@ def _play(
                 hwnd, pid, _ = target
 
                 def foreground():
-                    if not cancel.is_set() and not lost.is_set() and demo._target(target) == target:
-                        return hwnd
+                    if not cancel.is_set() and not lost.is_set():
+                        try:
+                            if demo._target(target) == target:
+                                return hwnd
+                        except demo._End:
+                            pass
                     if not cancel.is_set() and not lost.is_set():
                         record_lost("게임 창 포커스가 해제되어 대기합니다.", "focus_lost", "focus")
                     lost.set()
@@ -1579,16 +1909,11 @@ def _play(
 
                 def guard():
                     check()
+                    reconcile_game_target(allow_initial_no_game=False)
                     _require(
                         foreground(),
                         "게임 창 포커스가 해제되어 대기합니다.",
                         code="focus_lost",
-                        category="focus",
-                    )
-                    _require(
-                        controller.game_target() == (hwnd, pid),
-                        "게임 창 대상이 변경되어 중지했습니다.",
-                        code="target_changed",
                         category="focus",
                     )
 
@@ -1596,6 +1921,7 @@ def _play(
                 if had_recovery:
                     predictor.reset()
                     clicks.reset_pair()
+                    ranged_gate.reset()
                     if isinstance(getattr(feedback, "epoch", None), int):
                         feedback.epoch += 1
                     had_recovery = False
@@ -1642,9 +1968,11 @@ def _play(
                         code="stream_status_write_failed",
                         message="스트림 상태 파일 갱신에 실패해 복구합니다.",
                         category="worker",
+                        stop_label=stop_label,
+                        mode_label=mode_label,
                     )
                     prediction = _predict(predictor, frame)
-                    diag.record_prediction()
+                    diag.record_prediction(prediction)
                     guard()
                     if rect != demo._client(hwnd):
                         raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
@@ -1665,197 +1993,249 @@ def _play(
                         code="status_write_failed",
                         message="상태 파일 갱신에 실패해 복구합니다.",
                         category="worker",
+                        stop_label=stop_label,
+                        mode_label=mode_label,
                     )
                     shot["client"] = rect
-
-                    target_pixel = _point(prediction, shot, frame)
-                    keys = prediction["keys"]
-                    raw_drop = _drop_reason(prediction, shot, frame, bindings) if callable(_drop_reason) else ""
-                    drop = raw_drop if isinstance(raw_drop, str) else ""
-                    if target_pixel and keys == []:
-                        clicks.accept(None, None)
-                        diag.record_drop(drop or "empty_keys")
-                        continue
-                    plan = _plan(keys, bindings, target_pixel) if target_pixel else None
-                    if not target_pixel or not plan or drop:
-                        clicks.reset_pair()
-                        diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
-                        continue
-                    left, top, width, height = rect
-                    aim = (
-                        round((target_pixel["x"] - left) * 960 / width),
-                        round((target_pixel["y"] - top) * 576 / height),
-                    )
-                    button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
-                    if not clicks.accept(button, aim):
-                        diag.record_drop("click_gate")
-                        continue
-
-                    walk_only = callable(_is_walk_only) and (_is_walk_only(keys) is True)
-                    plan_walk_only = (
-                        not isinstance(plan, (list, tuple))
-                        or all(isinstance(item, (list, tuple)) and item and item[0] == "walk_pulse" for item in plan)
-                    )
-                    skip_aim = walk_only and plan_walk_only
-
-                    latest = after
-                    sent = []
-                    followups = []
-                    before = None
-                    last_screen = None
-                    completed = None
-                    aim_checked = False
-                    veto_hit = False
-                    cooldown_hit = False
-
-                    def allow():
-                        nonlocal latest, last_screen, aim_checked, veto_hit
-                        try:
-                            guard()
-                            latest = max(latest, time.monotonic())
-                            current, pixels = source.read(timeout=.12, after=latest)
-                            _capture_ok(current, hwnd, latest)
-                            latest = current["captureStart"]
-                            screen, _ = demo._crop(current, pixels, rect)
-                            _require(
-                                screen.shape == (576, 960, 3) and screen.dtype == "uint8",
-                                "최신 프레임 형식이 올바르지 않습니다.",
-                                code="invalid_frame_shape",
-                                category="guard",
-                            )
-                            demo._check_screen(bot, screen)
-                            if panel_veto is not None:
-                                _require(
-                                    not panel_veto(screen),
-                                    "안전 패널 감지로 대기합니다.",
-                                    code="panel_veto",
-                                    category="guard",
-                                )
-                            if skip_aim:
-                                aim_checked = False
-                            else:
-                                _clear_aim(bot, screen, aim)
-                                aim_checked = True
-                            _verify_attacks(screen, prediction["keys"], slots)
-                            _require(
-                                _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
-                                "오버레이 하트비트가 끊겨 복구합니다.",
-                                code="overlay_unhealthy",
-                                category="overlay",
-                            )
-                            for path, stamp, err_code in (
-                                (bot.STATUS_FILE, "updatedAt", "status_unhealthy"),
-                                (bot.STREAM_STATUS_FILE, "ts", "stream_status_unhealthy"),
-                            ):
-                                _require(
-                                    _healthy(read, path, os.getpid(), stamp),
-                                    "세션 상태 하트비트를 확인할 수 없어 복구합니다.",
-                                    code=err_code,
-                                    category="worker",
-                                )
-                                _require(
-                                    read(path).get("frameId") == shot["frameId"],
-                                    "세션 프레임 동기화가 어긋나 복구합니다.",
-                                    code="status_frame_mismatch",
-                                    category="worker",
-                                )
-                            guard()
-                            verify_worker_and_read_seq(require_unchanged=True)
-                            _capture_ok(current, hwnd, None)
-                            _require(
-                                rect == demo._client(hwnd),
-                                "게임 창 크기가 변경되어 입력을 보류합니다.",
-                                code="client_rect_changed",
-                                category="focus",
-                            )
-                            _require(
-                                0 <= time.monotonic() - after < .4,
-                                "입력 직전 프레임이 지연되어 입력을 보류합니다.",
-                                code="action_stale",
-                                category="guard",
-                            )
-                            last_screen = (screen, latest)
-                            return True
-                        except _Stop as exc:
-                            if exc.code in _PER_ACTION_VETO_CODES:
-                                veto_hit = True
-                                diag.record_veto(exc.code, str(exc), exc.detail)
-                                return False
-                            record_lost(str(exc), exc.code, exc.category, exc.detail)
-                            raise
-                        except demo._End as exc:
-                            code, category, detail_msg = _end_message_and_category(exc)
-                            record_lost(detail_msg, code, category, getattr(exc, "detail", ""))
-                            raise
-                        except Exception as exc:
-                            record_lost(f"입력 검증 오류로 복구합니다 ({type(exc).__name__})", "guard_error", "guard")
-                            raise
-
-                    def worker(action, params):
-                        nonlocal before, completed, veto_hit, cooldown_hit
-                        try:
-                            if not aim_checked and action != "walk_pulse":
-                                _require(
-                                    last_screen is not None,
-                                    "조준 확인을 위한 최신 프레임이 없어 입력을 보류합니다.",
-                                    code="action_stale",
-                                    category="guard",
-                                )
-                                _clear_aim(bot, last_screen[0], aim)
-                            if action == "click":
-                                _require(
-                                    rect == demo._client(hwnd),
-                                    "게임 창 크기가 변경되어 클릭을 취소합니다.",
-                                    code="client_rect_changed",
-                                    category="focus",
-                                )
-                                guard()
-                            result = _dispatch(bot.call_worker, lost, action, params)
-                        except _Stop as exc:
-                            if exc.code in _PER_ACTION_VETO_CODES:
-                                veto_hit = True
-                                clear_transient_lost()
-                                diag.record_veto(exc.code, str(exc), exc.detail)
-                                return {"ok": False, "vetoed": exc.code}
-                            record_lost(str(exc), exc.code, exc.category, exc.detail)
-                            raise
-                        if _is_cooldown_result(result):
-                            cooldown_hit = True
-                            diag.record_drop("cooldown")
-                            return result
-                        diag.record_input(action)
-                        labels = (
-                            ["mouse_left"] if action == "click" and params["button"] == "left"
-                            else executed(action, params, bindings)
-                        )
-                        if labels:
-                            completed = time.monotonic()
-                            if before is None:
-                                before = last_screen
-                            else:
-                                followups.append(last_screen)
-                            sent.extend(labels)
-                        return result
-
-                    success = actions.step(
+                    vision_ranged.clear_permit(shot)
+                    ranged = ranged_gate.evaluate(
                         prediction,
                         shot=shot,
                         frame=frame,
                         bindings=bindings,
-                        allow=allow,
-                        worker=worker,
+                        bot=bot,
+                        now=time.monotonic(),
+                        panel_veto=panel_veto,
+                        expected_hwnd=hwnd,
                     )
-                    guard()
-                    if not success and not cooldown_hit and not veto_hit:
-                        step_reason = getattr(actions, "last_drop_reason", "")
-                        diag.record_drop(step_reason if isinstance(step_reason, str) and step_reason else "cooldown")
-                    if success and sent and before is not None:
-                        cursor = [(target_pixel["x"] - left) / width, (target_pixel["y"] - top) / height]
-                        feedback.offer(*before, completed, sent, cursor)
-                        for observation in followups:
-                            feedback.offer(*observation)
-                    after = latest
+                    if ranged.primed:
+                        clicks.reset_pair()
+                        clicks.accept("mouse_right", ranged.aim)
+                        diag.record_drop("click_gate")
+                        continue
+                    if ranged.veto:
+                        clicks.reset_pair()
+                        diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
+                        continue
+                    if ranged.reason and ranged.reason.startswith(("right_", "focus_", "panel_veto")):
+                        clicks.reset_pair()
+                        diag.record_drop(ranged.reason)
+                        continue
+                    if ranged.permit is not None:
+                        vision_ranged.attach_permit(shot, ranged.permit)
+                    try:
+                        target_pixel = _point(prediction, shot, frame)
+                        keys = prediction["keys"]
+                        raw_drop = _drop_reason(prediction, shot, frame, bindings) if callable(_drop_reason) else ""
+                        drop = raw_drop if isinstance(raw_drop, str) else ""
+                        if target_pixel and keys == []:
+                            clicks.accept(None, None)
+                            diag.record_drop(drop or "empty_keys")
+                            continue
+                        plan = _plan(keys, bindings, target_pixel) if target_pixel else None
+                        if not target_pixel or not plan or drop:
+                            clicks.reset_pair()
+                            diag.record_drop(drop or ("invalid_point" if not target_pixel else "invalid_plan"))
+                            continue
+                        left, top, width, height = rect
+                        aim = (
+                            round((target_pixel["x"] - left) * 960 / width),
+                            round((target_pixel["y"] - top) * 576 / height),
+                        )
+                        button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
+                        if not clicks.accept(button, aim):
+                            diag.record_drop("click_gate")
+                            continue
+
+                        walk_only = callable(_is_walk_only) and (_is_walk_only(keys) is True)
+                        plan_walk_only = (
+                            not isinstance(plan, (list, tuple))
+                            or all(isinstance(item, (list, tuple)) and item and item[0] == "walk_pulse" for item in plan)
+                        )
+                        skip_aim = walk_only and plan_walk_only
+
+                        latest = after
+                        sent = []
+                        followups = []
+                        before = None
+                        last_screen = None
+                        completed = None
+                        aim_checked = False
+                        veto_hit = False
+                        cooldown_hit = False
+
+                        def allow():
+                            nonlocal latest, last_screen, aim_checked, veto_hit
+                            try:
+                                guard()
+                                latest = max(latest, time.monotonic())
+                                current, pixels = source.read(timeout=.12, after=latest)
+                                _capture_ok(current, hwnd, latest)
+                                latest = current["captureStart"]
+                                screen, _ = demo._crop(current, pixels, rect)
+                                _require(
+                                    screen.shape == (576, 960, 3) and screen.dtype == "uint8",
+                                    "최신 프레임 형식이 올바르지 않습니다.",
+                                    code="invalid_frame_shape",
+                                    category="guard",
+                                )
+                                demo._check_screen(bot, screen)
+                                if panel_veto is not None:
+                                    _require(
+                                        not panel_veto(screen),
+                                        "안전 패널 감지로 대기합니다.",
+                                        code="panel_veto",
+                                        category="guard",
+                                    )
+                                if skip_aim:
+                                    aim_checked = False
+                                else:
+                                    _clear_aim(bot, screen, aim)
+                                    if ranged.permit is not None:
+                                        exec_ok, exec_reason = vision_ranged.verify_before_execution(
+                                            screen, bot, aim, panel_veto=panel_veto
+                                        )
+                                        _require(
+                                            exec_ok,
+                                            "오른쪽 공격 직전 안전 검증에 실패했습니다.",
+                                            code=exec_reason if exec_reason in _PER_ACTION_VETO_CODES else "right_exec_veto",
+                                            category="guard",
+                                            detail=exec_reason,
+                                        )
+                                    aim_checked = True
+                                _verify_attacks(screen, prediction["keys"], slots)
+                                _require(
+                                    _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                    "오버레이 하트비트가 끊겨 복구합니다.",
+                                    code="overlay_unhealthy",
+                                    category="overlay",
+                                )
+                                for path, stamp, err_code in (
+                                    (bot.STATUS_FILE, "updatedAt", "status_unhealthy"),
+                                    (bot.STREAM_STATUS_FILE, "ts", "stream_status_unhealthy"),
+                                ):
+                                    _require(
+                                        _healthy(read, path, os.getpid(), stamp),
+                                        "세션 상태 하트비트를 확인할 수 없어 복구합니다.",
+                                        code=err_code,
+                                        category="worker",
+                                    )
+                                    _require(
+                                        read(path).get("frameId") == shot["frameId"],
+                                        "세션 프레임 동기화가 어긋나 복구합니다.",
+                                        code="status_frame_mismatch",
+                                        category="worker",
+                                    )
+                                guard()
+                                verify_worker_and_read_seq(require_unchanged=True)
+                                _capture_ok(current, hwnd, None)
+                                _require(
+                                    rect == demo._client(hwnd),
+                                    "게임 창 크기가 변경되어 입력을 보류합니다.",
+                                    code="client_rect_changed",
+                                    category="focus",
+                                )
+                                _require(
+                                    0 <= time.monotonic() - after < .4,
+                                    "입력 직전 프레임이 지연되어 입력을 보류합니다.",
+                                    code="action_stale",
+                                    category="guard",
+                                )
+                                last_screen = (screen, latest)
+                                return True
+                            except _Stop as exc:
+                                if exc.code in _PER_ACTION_VETO_CODES:
+                                    veto_hit = True
+                                    diag.record_veto(exc.code, str(exc), exc.detail)
+                                    return False
+                                if exc.code in _STICKY_STOP_CODES:
+                                    record_sticky(str(exc), exc.code, exc.category, exc.detail)
+                                else:
+                                    record_lost(str(exc), exc.code, exc.category, exc.detail)
+                                raise
+                            except demo._End as exc:
+                                code, category, detail_msg = _end_message_and_category(exc)
+                                record_lost(detail_msg, code, category, getattr(exc, "detail", ""))
+                                raise
+                            except Exception as exc:
+                                record_lost(f"입력 검증 오류로 복구합니다 ({type(exc).__name__})", "guard_error", "guard")
+                                raise
+
+                        def worker(action, params):
+                            nonlocal before, completed, veto_hit, cooldown_hit
+                            try:
+                                if not aim_checked and action != "walk_pulse":
+                                    _require(
+                                        last_screen is not None,
+                                        "조준 확인을 위한 최신 프레임이 없어 입력을 보류합니다.",
+                                        code="action_stale",
+                                        category="guard",
+                                    )
+                                    _clear_aim(bot, last_screen[0], aim)
+                                if action == "click":
+                                    _require(
+                                        rect == demo._client(hwnd),
+                                        "게임 창 크기가 변경되어 클릭을 취소합니다.",
+                                        code="client_rect_changed",
+                                        category="focus",
+                                    )
+                                    guard()
+                                result = _dispatch(bot.call_worker, lost, action, params)
+                            except _Stop as exc:
+                                if exc.code in _PER_ACTION_VETO_CODES:
+                                    veto_hit = True
+                                    clear_transient_lost()
+                                    diag.record_veto(exc.code, str(exc), exc.detail)
+                                    return {"ok": False, "vetoed": exc.code}
+                                if exc.code in _STICKY_STOP_CODES:
+                                    record_sticky(str(exc), exc.code, exc.category, exc.detail)
+                                else:
+                                    record_lost(str(exc), exc.code, exc.category, exc.detail)
+                                raise
+                            if _is_cooldown_result(result):
+                                cooldown_hit = True
+                                diag.record_drop("cooldown")
+                                return result
+                            diag.record_input(action)
+                            labels = (
+                                ["mouse_left"] if action == "click" and params["button"] == "left"
+                                else executed(action, params, bindings)
+                            )
+                            if labels:
+                                completed = time.monotonic()
+                                if before is None:
+                                    before = last_screen
+                                else:
+                                    followups.append(last_screen)
+                                sent.extend(labels)
+                            return result
+
+                        success = actions.step(
+                            prediction,
+                            shot=shot,
+                            frame=frame,
+                            bindings=bindings,
+                            allow=allow,
+                            worker=worker,
+                        )
+                        guard()
+                        if veto_hit and ranged.permit is not None:
+                            ranged_gate.reset()
+                            clicks.reset_pair()
+                        if not success and not cooldown_hit and not veto_hit:
+                            step_reason = getattr(actions, "last_drop_reason", "")
+                            diag.record_drop(step_reason if isinstance(step_reason, str) and step_reason else "cooldown")
+                        if success and sent and before is not None:
+                            cursor = [(target_pixel["x"] - left) / width, (target_pixel["y"] - top) / height]
+                            feedback.offer(*before, completed, sent, cursor)
+                            for observation in followups:
+                                feedback.offer(*observation)
+                        after = latest
+                    finally:
+                        vision_ranged.clear_permit(shot)
             except (_Stop, demo._End) as exc:
+                ranged_gate.reset()
+                clicks.reset_pair()
                 if isinstance(exc, _Stop):
                     code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
                 else:
@@ -1871,7 +2251,15 @@ def _play(
                 had_recovery = True
                 consecutive_recoveries += 1
                 needs_restart = code in _RESTART_SESSION_CODES
-                needs_source_reset = needs_restart or code in ("capture_native_fatal", "capture_failed", "capture_no_frame", "frame_timeout")
+                needs_source_reset = needs_restart or code in (
+                    "capture_native_fatal",
+                    "capture_failed",
+                    "capture_no_frame",
+                    "capture_hwnd_mismatch",
+                    "capture_crop_fallback",
+                    "capture_invalid_stamp",
+                    "frame_timeout",
+                )
                 teardown_runtime(close_session=needs_restart, close_source=needs_source_reset, release=True)
 
                 if sticky_stop[0] is not None:
@@ -1887,12 +2275,25 @@ def _play(
                     status(f"{mode_label} 복구 중 ({msg}, {delay:.1f}초 후 재시도 {retries}회, Esc로 정지)")
                 wait_cancellable(delay)
 
-        diag.finish("cancelled" if cancel.is_set() else "stopped", stop_label)
+        if cancel.is_set():
+            code, cancel_reason, category, msg = _cancel_meta(cancel, stop_label, mode_label)
+            if category:
+                diag.fail(code, msg, category=category, cancel_reason=cancel_reason)
+            else:
+                diag.finish(code, msg, cancel_reason=cancel_reason)
+        else:
+            diag.finish("stopped", stop_label)
     except _Stop as exc:
         if exc.category:
-            diag.fail(exc.code, str(exc), category=exc.category, detail=exc.detail)
+            diag.fail(
+                exc.code,
+                str(exc),
+                category=exc.category,
+                detail=exc.detail,
+                cancel_reason=exc.cancel_reason,
+            )
         else:
-            diag.finish(exc.code, str(exc), detail=exc.detail)
+            diag.finish(exc.code, str(exc), detail=exc.detail, cancel_reason=exc.cancel_reason)
         raise
     except demo._End as exc:
         code, category, detail_msg = _end_message_and_category(exc)

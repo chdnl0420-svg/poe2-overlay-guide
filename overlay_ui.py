@@ -2274,9 +2274,26 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.lbl_mcp_status.setText(f"⚠ MCP 등록 오류: {exc}")
             self.lbl_mcp_status.setStyleSheet("color: #F87171; font-weight: bold;")
 
+    def _focus_self_for_vision_practice(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
     def _handle_play_command(self, action, args=None):
         if self._quitting:
             return {"error": "가이드를 종료하는 중입니다."}
+        if action in ("get_vision_practice_status", "start_vision_practice", "stop_vision_practice"):
+            page = getattr(self, "learning_page", None)
+            if page is None:
+                return {"error": "학습 화면이 준비되지 않았습니다."}
+            if action == "get_vision_practice_status":
+                return page.vision_practice_status()
+            if action == "start_vision_practice":
+                return page.start_vision_practice_mcp(
+                    args,
+                    on_confirmed_start=self._focus_self_for_vision_practice,
+                )
+            return page.stop_vision_practice_mcp()
         session = self.play_chat.session
         active = bool(session and session.is_alive())
         if action=="send_local_task":
