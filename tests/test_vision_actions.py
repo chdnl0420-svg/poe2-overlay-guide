@@ -20,6 +20,23 @@ def predict(*keys):
     return dict(keys=list(keys), cursor=[.6, .5], confidence=.95)
 
 
+def test_single_left_and_shared_cooldown(context, monkeypatch):
+    adapter = vision_actions.VisionActions()
+    monkeypatch.setattr(vision_actions, "monotonic", lambda: 10)
+    assert adapter.step(predict("mouse_left"), **context)
+    assert not adapter.step(predict("mouse_left"), **context)
+    assert context["worker"].call_args_list == [
+        call("mouse_curve", dict(x=-600, y=380, duration=55)),
+        call("click", dict(x=-600, y=380, button="left", aimed=True, holdMs=40)),
+    ]
+
+
+@pytest.mark.parametrize("extra", ["move_up", "skill_5", "dodge", "mouse_right", "Ctrl"])
+def test_left_must_be_alone(context, extra):
+    assert not vision_actions.VisionActions().step(predict("mouse_left", extra), **context)
+    context["worker"].assert_not_called()
+
+
 def test_combined_pulses(context):
     adapter = vision_actions.VisionActions()
     prediction = predict("move_left", "move_up", "mouse_right", "skill_5")

@@ -72,9 +72,9 @@ def run(root: Path, cancel: threading.Event, status: Callable[[str], None], *, p
     except _Stop as exc:
         return str(exc)
     except demo._End as exc:
-        return "가이드 AI 중지 · " + demo._MESSAGES.get(str(exc), "게임 화면 확인 실패")
+        return "가이드 AI 중지  " + demo._MESSAGES.get(str(exc), "게임 화면 확인 실패")
     except Exception as exc:
-        return f"가이드 AI 중지 · {type(exc).__name__}"
+        return f"가이드 AI 중지  {type(exc).__name__}"
     finally:
         _lock.release()
 
@@ -121,7 +121,10 @@ def _play_bindings(text):
             continue
         owners.setdefault(code, []).append(name)
         skill = re.fullmatch(r"use_bound_skill([1-8])", name)
-        if skill and (code == 2 or 48 <= code <= 57 or 65 <= code <= 90):
+        if name == "use_bound_skill1" and code == 1:
+            # Normal WASD interaction has no attack icon to classify.
+            bindings[1] = "mouse_left"
+        elif skill and (code == 2 or 48 <= code <= 57 or 65 <= code <= 90):
             slot = int(skill[1])
             action = "mouse_right" if code == 2 else f"skill_{slot}"
             slots[action] = slot
@@ -140,11 +143,24 @@ def _hands_off():
                                              *range(160, 166))))
 
 
+def _cursor_position():
+    import ctypes
+    from ctypes.wintypes import POINT
+    point = POINT()
+    _require(ctypes.windll.user32.GetCursorPos(ctypes.byref(point)))
+    return point.x, point.y
+
+
 def _dispatch(call, lost, action, params):
     try:
-        _require(not lost.is_set() and (action in ("mouse_curve", "press_key", "walk_pulse")
-                 or (action == "click" and params.get("button") == "right")))
+        _require(not lost.is_set() and action in ("mouse_curve", "press_key", "walk_pulse", "click"))
         _hands_off()
+        if action == "click":
+            _require(set(params) == {"button", "x", "y", "aimed", "holdMs"}
+                     and params["button"] in ("left", "right") and params["aimed"] is True
+                     and params["holdMs"] == 40 and type(params["x"]) is type(params["y"]) is int
+                     and _cursor_position() == (params["x"], params["y"]))
+        _require(not lost.is_set())
         result = call(action, params)
         _require(result.get("ok") is True and not result.get("error")
                  and not result.get("emergencyStopped") and not result.get("nativeFatal"))
@@ -169,6 +185,29 @@ def _clear_aim(bot, frame, point):
 
 def _confirmed(previous, point):
     return previous is not None and sum((a-b)**2 for a, b in zip(previous, point)) <= 16**2
+
+
+class _ClickGate:
+    def __init__(self):
+        self.left_held = False
+        self.reset_pair()
+
+    def reset_pair(self):
+        self.previous = None
+
+    def accept(self, button, aim):
+        previous = self.previous
+        self.previous = (button, aim) if button else None
+        if button != "mouse_left":
+            self.left_held = False
+        if not button:
+            return True
+        if not previous or previous[0] != button or not _confirmed(previous[1], aim):
+            return False
+        if self.left_held:
+            return False
+        self.left_held = button == "mouse_left"
+        return True
 
 
 def _verify_attacks(frame, keys, slots):
@@ -234,7 +273,7 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
     predictor.reset()
     check()
     if preview:
-        status("미리보기 · 게임 창으로 전환하세요.")
+        status("미리보기 중입니다. 게임 창으로 전환하세요.")
         deadline = time.monotonic() + 10
         while not (target := demo._foreground_game()):
             check()
@@ -305,7 +344,7 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         stack.callback(_finish_health, bot, read)
     source.start()
     after = None
-    previous_right = None
+    clicks = _ClickGate()
     while not cancel.is_set():
         guard()
         rect = demo._client(hwnd)
@@ -327,7 +366,7 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         guard()
         _require(0 <= time.monotonic() - after < .4 and rect == demo._client(hwnd))
         label = "미리보기" if preview else "가이드 AI"
-        status(f"{label} · {prediction['keys']} · {prediction['cursor']} · {prediction['confidence']:.0%}")
+        status(f"{label}  {prediction['keys']}  {prediction['cursor']}  {prediction['confidence']:.0%}")
         if preview:
             continue
         guard()
@@ -335,18 +374,20 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
         _require(bot.write_json_safe(bot.STATUS_FILE, sample))
         shot["client"] = rect
 
-        previous, previous_right = previous_right, None
         target_pixel = _point(prediction, shot, frame)
         keys = prediction["keys"]
-        if not target_pixel or not _plan(keys, bindings, target_pixel) or "mouse_left" in keys:
+        if target_pixel and keys == []:
+            clicks.accept(None, None)
+            continue
+        if not target_pixel or not _plan(keys, bindings, target_pixel):
+            clicks.reset_pair()
             continue
         left, top, width, height = rect
         aim = (round((target_pixel["x"] - left) * 960 / width),
                round((target_pixel["y"] - top) * 576 / height))
-        if "mouse_right" in keys:
-            previous_right = aim
-            if not _confirmed(previous, aim):
-                continue
+        button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
+        if not clicks.accept(button, aim):
+            continue
 
         latest = after
         sent = []
@@ -386,8 +427,12 @@ def _play(stack, root, cancel, status, preview, bridge, files, baseline):
 
         def worker(action, params):
             nonlocal before, completed
+            if action == "click":
+                _require(rect == demo._client(hwnd))
+                guard()
             result = _dispatch(bot.call_worker, lost, action, params)
-            labels = executed(action, params, bindings)
+            labels = (["mouse_left"] if action == "click" and params["button"] == "left"
+                      else executed(action, params, bindings))
             if labels:
                 completed = time.monotonic()
                 if before is None:

@@ -1680,7 +1680,7 @@ class LearningPage(QtWidgets.QWidget):
             self.vision_play.setToolTip("검증 통과 후 사용 가능")
         else:
             pill, tone = "플레이 가능", "mint"
-            msg = "검증 통과. 확인 후 플레이를 시작합니다 (좌클릭 차단, Esc 정지)."
+            msg = "검증 통과. 확인하면 시작합니다. Esc로 정지합니다."
             self.vision_train.setToolTip("기존 시각 AI 모델에서 이어 학습합니다.")
             self.vision_preview.setToolTip("입력 없이 예측만 확인 (Esc 정지)")
             self.vision_play.setToolTip("확인 후 게임 입력으로 플레이 (Esc 정지)")
@@ -1760,8 +1760,9 @@ class LearningPage(QtWidgets.QWidget):
         layout.setSpacing(12)
         layout.addWidget(QtWidgets.QLabel(
             "AI가 게임에 입력을 보냅니다.\n"
-            "WASD 이동과 우클릭 전투만 허용합니다.\n"
-            "좌클릭, 드래그, 장비 조작, 종료 명령은 차단됩니다.\n"
+            "WASD로 이동하고 우클릭과 스킬로 전투합니다.\n"
+            "안전한 위치에서 좌클릭을 두 번 연속 예측하면 한 번 클릭합니다.\n"
+            "드래그, 장비와 아이템 조작, 채팅, 종료 명령은 차단합니다.\n"
             "Esc로 정지합니다."))
         start = QtWidgets.QPushButton("AI 플레이 시작")
         start.setObjectName("ConfirmPlay")

@@ -46,7 +46,7 @@ def _plan(keys, bindings, point):
     moves = [d for d in _DIRECTIONS if "move_"+d in actions]
     if {"up", "down"} <= set(moves) or {"left", "right"} <= set(moves):
         return None
-    if len(actions & _SKILLS) > 1:
+    if len(actions & _SKILLS) > 1 or ("mouse_left" in actions and len(actions) != 1):
         return None
 
     codes = {}
@@ -61,7 +61,9 @@ def _plan(keys, bindings, point):
     for name in sorted(actions):
         vk = codes[name]
         letter = 65 <= vk <= 90 and chr(vk) not in "WASDXIC"
-        if name == "mouse_right" and vk == 2:
+        if name == "mouse_left" and vk == 1:
+            calls.append(("click", dict(point, button="left", holdMs=40, aimed=True), "click", .6))
+        elif name == "mouse_right" and vk == 2:
             calls.append(("click", dict(point, button="right", holdMs=40, aimed=True), "click", .18))
         elif name == "dodge" and (vk == 32 or letter):
             key = "Space" if vk == 32 else chr(vk)

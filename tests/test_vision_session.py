@@ -63,6 +63,7 @@ move_up=87
 move_left=65
 move_down=83
 move_right=68
+use_bound_skill1=1
 use_bound_skill3=2
 use_bound_skill5=81
 use_dodge_roll=32
@@ -70,9 +71,10 @@ use_dodge_roll=32
 
 
 @pytest.mark.parametrize("name", ["inventory", "character", "weapon_swap", "logout", "chat"])
-@pytest.mark.parametrize("code", [87, 2, 81, 32])
+@pytest.mark.parametrize("code", [87, 1, 2, 81, 32])
 def test_active_conflicts(name, code):
     bindings, slots = session._play_bindings(_CONFIG)
+    assert bindings[1] == "mouse_left"
     assert code in bindings and slots == {"mouse_right": 3, "skill_5": 5}
     with pytest.raises(session._Stop):
         session._play_bindings(_CONFIG + f"{name}={code}\n")
@@ -148,7 +150,38 @@ def test_worker_failure_latches_stop(monkeypatch, result):
     assert lost.is_set()
 
 
-def test_no_left_dispatch(monkeypatch):
+@pytest.mark.parametrize("raw", ["use_bound_skill2=1", "use_bound_skill1=1 2", "interact=1"])
+def test_unverified_left(raw):
+    assert 1 not in session._play_bindings(_CONFIG.replace("use_bound_skill1=1", raw))[0]
+
+
+def test_button_confirmation_and_release():
+    gate = session._ClickGate()
+    aim = (480, 200)
+    assert not gate.accept("mouse_right", aim)
+    assert not gate.accept("mouse_left", aim)
+    assert not gate.accept("mouse_left", (520, 200))
+    assert gate.accept("mouse_left", (521, 200))
+    gate.reset_pair()
+    assert not gate.accept("mouse_left", aim)
+    assert not gate.accept("mouse_left", aim)
+    assert gate.accept(None, aim)
+    assert not gate.accept("mouse_left", aim)
+    assert gate.accept("mouse_left", aim)
+
+
+def test_left_dispatch_requires_cursor(monkeypatch):
+    monkeypatch.setattr(session.demo, "_down", lambda vk: False)
+    call = Mock(return_value={"ok": True})
+    params = dict(button="left", x=480, y=200, aimed=True, holdMs=40)
+    monkeypatch.setattr(session, "_cursor_position", Mock(side_effect=[(480, 200), (500, 200)]))
+    session._dispatch(call, threading.Event(), "click", params)
+    with pytest.raises(session._Stop):
+        session._dispatch(call, threading.Event(), "click", params)
+    call.assert_called_once_with("click", params)
+
+
+def test_malformed_click_dispatch(monkeypatch):
     monkeypatch.setattr(session.demo, "_down", lambda vk: False)
     call = Mock()
     for params in ({}, {"button": "left"}):
@@ -157,8 +190,9 @@ def test_no_left_dispatch(monkeypatch):
     call.assert_not_called()
 
 
+@pytest.mark.parametrize("button", ["mouse_left", "mouse_right"])
 @pytest.mark.parametrize("blocked_at", [0, 1])
-def test_fresh_veto_before_cursor_and_click(monkeypatch, blocked_at):
+def test_fresh_veto_before_cursor_and_click(monkeypatch, blocked_at, button):
     from play_runtime.vision_actions import VisionActions
     monkeypatch.setattr(session.demo, "_down", lambda vk: False)
     frames = [np.zeros((576, 960, 3), np.uint8) for _ in range(2)]
@@ -174,9 +208,9 @@ def test_fresh_veto_before_cursor_and_click(monkeypatch, blocked_at):
         return True
 
     worker = Mock(return_value={"ok": True})
-    prediction = dict(keys=["mouse_right"], confidence=.95, cursor=(.5, 200/576))
+    prediction = dict(keys=[button], confidence=.95, cursor=(.5, 200/576))
     assert not VisionActions().step(prediction, shot=dict(client=(0, 0, 960, 576)),
-                                    frame=frames[0], bindings={2: "mouse_right"},
+                                    frame=frames[0], bindings=session._play_bindings(_CONFIG)[0],
                                     allow=allow, worker=worker)
     assert [c.args[0] for c in worker.call_args_list] == ["mouse_curve"][:blocked_at]
     assert bot.build_interaction_zones_bgr.call_count == blocked_at + 1
