@@ -792,6 +792,149 @@ def match_portal_label(gray: np.ndarray, x: int, y: int) -> str:
     return label
 
 
+def world_sign_boxes(frame, name):
+    # Translucent plates can merge with terrain in a dark connected-component mask.
+    # Group the bright glyphs instead, requiring dark padding on all four sides.
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    scale = h / 576
+    pad = max(2, round(3 * scale))
+    ink = cv2.inRange(gray, 102, 255)
+    groups = cv2.dilate(ink, np.ones((1, 2*pad+1), np.uint8))
+    boxes = []
+    for x, y, width, height, _ in cv2.connectedComponentsWithStats(groups)[2][1:]:
+        x, y, width, height = map(int, (x, y, width, height))
+        if not (6*scale <= height <= 12*scale and
+                len(name)*6*scale <= width-2*pad <= len(name)*12*scale and
+                .04*w < x < w*.96-width and .08*h < y < .78*h-height):
+            continue
+        glyph = gray[y:y+height, x:x+width]
+        edge = max(1, round(2*scale))
+        if all(np.mean(strip) < 68 for strip in (
+                glyph[:, :pad], glyph[:, -pad:], gray[y-edge:y, x:x+width],
+                gray[y+height:y+height+edge, x:x+width])):
+            boxes.append((x+width//2, y+height//2, glyph.copy()))
+    return boxes
+
+
+def _sign_ink(gray):
+    return np.clip((gray.astype(np.float32)-55)/100, 0, 1)
+
+
+def _sign_position(gray, x, y, glyph):
+    gh, gw = glyph.shape
+    left, top = x-gw//2, y-gh//2
+    area = gray[top-2:top+gh+2, left-2:left+gw+2]
+    ref = _sign_ink(glyph)
+    if area.shape != (gh+4, gw+4) or ref.std() < .1:
+        return None
+    scores = cv2.matchTemplate(_sign_ink(area), ref, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    if score >= .90:
+        return x+dx-2, y+dy-2
+
+
+def native_sign_matches(frame, worker, x, y, glyph, recognize, name):
+    h, w = frame.shape[:2]
+    scale = h/576
+    gh = round(52*scale)
+    gw = max(round(80*scale), glyph.shape[1]+round(20*scale))
+    left, top = x-gw//2, y-gh//2
+    if min(left, top, w-left-gw, h-top-gh) < 0:
+        return False
+    try:
+        reply = worker("screenshot", dict(portalRoi=[left, top, gw, gh, w, h]), timeout=1.1)
+        if not reply or not reply.get("ok") or reply.get("emergencyStopped"):
+            return False
+        native = cv2.imread(reply["path"], cv2.IMREAD_COLOR)
+        if native is None or native.shape[0] <= gh:
+            return False
+        nh, nw = native.shape[:2]
+        small = cv2.resize(native, (gw, gh), interpolation=cv2.INTER_AREA)
+        pos = _sign_position(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), x-left, y-top, glyph)
+        if pos is None:
+            return False
+        name = normalize_ko_text(name)
+        if not name or is_interaction_label(name):
+            return False
+
+        def centered_labels(image, zoom, origin_x=0, origin_y=0):
+            nearby = []
+            for row in recognize(image, upscale=zoom) or []:
+                cx = (origin_x + row["x"] + row["w"]/2)*gw/nw
+                cy = (origin_y + row["y"] + row["h"]/2)*gh/nh
+                if abs(cx-pos[0]) <= max(2, 4*scale) and abs(cy-pos[1]) <= max(2, 3*scale):
+                    nearby.append(normalize_ko_text(row.get("text")))
+            return nearby
+
+        reads = [centered_labels(native, zoom) for zoom in (1.5, 2)]
+        if all(labels == [name] for labels in reads):
+            return True
+        if any(label != name and classify_label_target(label, {}) == "avoid"
+               for labels in reads for label in labels):
+            return False
+
+        # The reference already includes horizontal margins. Keep vertical context too.
+        height, width = glyph.shape
+        height = max(height, round(11*scale))
+        x0, y0 = pos[0]-width//2, pos[1]-height//2
+        left_px, right_px = round(x0*nw/gw), round((x0+width)*nw/gw)
+        top_px, bottom_px = round(y0*nh/gh), round((y0+height)*nh/gh)
+        part = native[top_px:bottom_px, left_px:right_px]
+        gray = np.clip((part.min(axis=2).astype(float)-96)*3, 0, 255).astype(np.uint8)
+        pad = 12
+        crop = cv2.cvtColor(np.pad(gray, pad), cv2.COLOR_GRAY2BGR)
+        return all(centered_labels(crop, zoom, left_px-pad, top_px-pad) == [name]
+                   for zoom in (1.5, 2.5))
+    except (OSError, KeyError, cv2.error, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def read_world_signs(frame, name, recognize, worker=None, engine=None):
+    name = normalize_ko_text(name)
+    if not name or is_interaction_label(name):
+        return []
+    h, w = frame.shape[:2]
+    boxes = [(x, y, g) for x, y, g in world_sign_boxes(frame, name)
+             if .28*w < x < .72*w and .18*h < y < .71*h]
+    if len(boxes) > 8:
+        return []
+    matches = []
+    for x, y, glyph in boxes:
+        if worker is not None:
+            reader = engine.recognize_bgr if engine is not None else recognize
+            if native_sign_matches(frame, worker, x, y, glyph, reader, name):
+                matches.append((x, y, name, glyph))
+            continue
+        for contrast in (2.2, 3.5):
+            # Enlarge isolated text on white for the local Korean OCR engine.
+            mono = np.clip(255 - (glyph.astype(np.float32)-45)*contrast, 0, 255).astype(np.uint8)
+            crop = cv2.copyMakeBorder(mono, 5, 5, 4, 4, cv2.BORDER_CONSTANT, value=255)
+            crop = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            lines = recognize(cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)) or []
+            if len(lines) == 1 and normalize_ko_text(lines[0].get("text")) == name:
+                matches.append((x, y, name, glyph))
+                break
+    return matches
+
+
+def verified_world_signs(frame, signs):
+    if frame is None or len(signs) != 1:
+        return []
+    x, y, name, reference = signs[0]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    pos = _sign_position(gray, x, y, reference)
+    if pos is None:
+        return []
+    # Match a fixed patch even if compression changes component edges by a pixel.
+    hits = [(u, v) for u, v, glyph in world_sign_boxes(frame, name)
+            if all(abs(a-b) <= 1 for a, b in zip(glyph.shape, reference.shape))
+            and _sign_position(gray, u, v, reference) is not None]
+    if len(hits) != 1 or any(abs(a-b) > 1 for a, b in zip(hits[0], pos)):
+        return []
+    return [(*pos, name)]
+
+
 def extract_dark_label_boxes_bgr(img_bgr: np.ndarray) -> List[Tuple[int, int, int, int]]:
     """화면 중앙 플레이 영역에서 어두운 명판(거점/체크포인트/출입구/보급품 이름표) 바운딩 박스를 추출합니다."""
     if img_bgr is None or img_bgr.ndim != 3:
@@ -1033,6 +1176,9 @@ class QuestGoalTracker:
         self.portal_observations = []
         self._reference: Optional[np.ndarray] = None
         self._last_ocr_ts = -math.inf
+        self._world_signs = []
+        self._sign_scope = None
+        self._sign_time = -math.inf
 
         self.current_zone: str = ""
         self.instance_area: str = ""
@@ -1097,6 +1243,7 @@ class QuestGoalTracker:
 
     def invalidate_frame(self) -> None:
         with self._lock:
+            self._world_signs = []
             self._epoch += 1
             self._last_ocr_ts = -math.inf
             self._reference = None
@@ -1175,6 +1322,17 @@ class QuestGoalTracker:
         if h < 120 or w < 160:
             return
         from .portal_detail import read_portal_detail
+        with self._lock:
+            scope = (self.current_zone, self.instance_key, self.stage_id)
+            name = normalize_ko_text(self.goal_profile.get("goalSummary"))
+        started = time.monotonic()
+        signs = []
+        if name and re.search("야영지|아르두라|아르듀라|encampment|caravan", scope[0], re.I):
+            signs = read_world_signs(img_bgr, name, self._ocr_fn, self.portal_worker, self._ocr_engine)
+        with self._lock:
+            if self._epoch != epoch:
+                return
+            self._world_signs, self._sign_scope, self._sign_time = signs, scope, started
         detail = []
         worker = self.portal_worker
         if worker is not None and self._ocr_engine:
@@ -1320,6 +1478,10 @@ class QuestGoalTracker:
                 "questObjective": self.quest_objective,
                 "rawQuestOcr": self.raw_quest_ocr,
                 "goalProfile": profile_out,
+                "worldSignObserved": bool(self._world_signs),
+                "worldSigns": (verified_world_signs(img_bgr, self._world_signs)
+                               if self._sign_scope == (self.current_zone, self.instance_key, self.stage_id)
+                               and time.monotonic()-self._sign_time < 2.0 else []),
                 "avoidBoxes": avoid,
                 "goalPoints": goals,
                 "portalPoints": portal_points,

@@ -5356,6 +5356,59 @@ class InteractionAttempts:
                   scope=self.key, reason=reply.get("error") or reply.get("pause"))
 
 
+def town_destination(goal):
+    profile = goal.get("goalProfile") or {}
+    name = normalize_ko_text(profile.get("goalSummary"))
+    if (name and _is_town_or_camp_zone(goal.get("currentZone"))
+            and name == normalize_ko_text(goal.get("goalText", name))
+            and not profile.get("questInteraction") and not profile.get("fieldTalk")
+            and allowed_exit(name, goal)):
+        return name
+    return ""
+
+
+class TownGate:
+    def __init__(self):
+        self.scope = None
+        self.steps = self.attempts = 0
+        self.until = 0
+        self.pending = False
+
+    def observe(self, goal, now):
+        zone = normalize_ko_text(goal.get("currentZone"))
+        if not zone:
+            return
+        scope = (zone, goal.get("instanceKey"), town_destination(goal))
+        result = None
+        if self.pending and zone != self.scope[0]:
+            result = "confirmed" if zone == self.scope[2] else "wrong_zone"
+        elif self.pending and now >= self.until:
+            result = "timeout"
+        if result:
+            log_event("audit", "town_exit_"+result, zone=zone, expected=self.scope[2])
+            self.pending = False
+        if scope != self.scope:
+            self.steps = self.attempts = 0
+            self.until = 0
+            self.pending = False
+            self.scope = scope
+        return result
+
+    def ready(self, now):
+        return bool(self.scope and self.scope[2] and self.attempts < 3 and now >= self.until)
+
+    def approach(self, fresh_pin):
+        if not fresh_pin or self.steps >= 24 or self.attempts:
+            return False
+        self.steps += 1
+        return True
+
+    def issued(self, now, accepted):
+        self.attempts += 1
+        self.pending = accepted
+        self.until = now + (5 if accepted else 1)
+
+
 def quest_exit(frame,hsv,goal):
     if frame is None or frame.ndim!=3:
         return None
@@ -5363,6 +5416,23 @@ def quest_exit(frame,hsv,goal):
     profile=goal.get("goalProfile") or {}
     if not goal.get("currentZone") or profile.get("currentZone")!=goal["currentZone"]:
         return None
+    if _is_town_or_camp_zone(goal["currentZone"]):
+        name = town_destination(goal)
+        signs = goal.get("worldSigns") or []
+        if (not name or len(signs) != 1 or goal.get("zoneChanged") or goal.get("instanceChanged")
+                or goal.get("navigationPaused")):
+            return None
+        x, y, text = signs[0]
+        if (normalize_ko_text(text) != name or _is_quest_exit_hud_blocked(x/w, y/h)
+                or _is_in_hud_mask(x/w, y/h) or waypoint_destination(frame, (x, y))):
+            return None
+        # A Tab caption sits immediately above its icon. A steering pin above
+        # a world plate is not itself a caption or an interaction target.
+        markers = detect_zone_portal_exits_bgr(frame, hsv)
+        markers.extend((u, v) for u, v, _ in goal.get("portalPoints") or ())
+        if any(abs(x-u) <= w*.04 and -h*.01 <= v-y <= h*.06 for u, v in markers):
+            return None
+        return x, y, name
     labels=[(x,y,text) for x,y,text in goal.get("goalPoints") or []
             if allowed_exit(text,goal) and not _is_quest_exit_hud_blocked(x/w,y/h)]
     if not labels:
@@ -6058,7 +6128,7 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if fresh_frame and check.get("gameHwnd") != shot.get("gameHwnd"):
             return {"ok":False,"error":"INPUT_CANCELLED"}
         if not check.get("ok") or check.get("emergencyStopped"):
-            if action == "strafe" or interaction:
+            if action == "strafe" or interaction or nav.get("questExit"):
                 return dict(check, ok=False, stage="capture", error=check.get("error") or "CAPTURE_REJECTED")
             return check
         if pause:
@@ -6106,6 +6176,12 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
                 return {"ok": False, "error": "INTERACTION_CHANGED"}
         elif exit_target:
             fresh_exit=quest_exit(frame,hsv,latest)
+            if _is_town_or_camp_zone(goal.get("currentZone")) and (
+                    fresh_exit != exit_target or latest.get("instanceKey") != goal.get("instanceKey")
+                    or latest.get("stageId") != goal.get("stageId")
+                    or img_to_screen_xy(*aim, check) != (sx, sy)
+                    or (params.get("x"), params.get("y")) != (sx, sy)):
+                return {"ok": False, "error": "EXIT_CHANGED"}
             if aim!=exit_target[:2] or not same_exit(exit_target,fresh_exit,latest.get("goalProfile")):
                 log_event("audit","exit_recheck_failed",previous=exit_target,current=fresh_exit)
                 return {"ok":False,"error":"EXIT_CHANGED"}
@@ -6245,6 +6321,8 @@ def send_frame_input(shot, img, aim, action, box, ts, goal, quest_tracker, analy
         if not check_all_modules_ready(tools)[0]:
             return {"ok": False, "pause": "MODULES_NOT_READY_PAUSE"}
         stream = read_json_safe(STREAM_STATUS_FILE) or {}
+        if exit_target and stream.get("live", {}).get("guard"):
+            return {"ok":False,"pause":"PAUSED_FOR_SUPERVISOR"}
         if not tools[tool] or STOP_FLAG.exists() or PAUSE_FLAG.exists() or not game_window_matches(shot):
             return {"ok": False, "error": "INPUT_CANCELLED"}
         if is_town_or_ui_safe_pause(stream) or stream.get("pendingTownTask") or (stream.get("pendingTrade") or {}).get("status") == "joined":
@@ -7254,7 +7332,8 @@ class ReflexVision:
                     if len(scored_pins) == 1 or best_score >= -0.35:
                         chosen_pin = best_pin
                         chosen_vec = best_vec
-            if chosen_vec is not None:
+            fresh_pin = chosen_vec is not None
+            if fresh_pin:
                 self.town_exit_vec = chosen_vec
                 self.town_exit_pin = chosen_pin
                 self.town_exit_ts = float(now)
@@ -7295,6 +7374,7 @@ class ReflexVision:
                 fogTargets=[],
                 mapScale=0.125,
                 goalKind="town_exit_pin",
+                freshTownPin=fresh_pin,
                 destinationId="town_exit_1",
                 destinationActive=bool(clamped_goal is not None),
                 alignmentStatus="town_pin",
@@ -8630,6 +8710,7 @@ def main(*, manual_navigation=False) -> None:
     if "--managed" in sys.argv:
         vision.atlas_store=AtlasStore(BASE_DIR)
     interactions = InteractionAttempts()
+    town_gate = TownGate()
     quest = QuestGoalTracker(ocr_interval_sec=0.6, enable_async_ocr=True)
     finished_target = None
     portal_resume_at = 0.0
@@ -8939,6 +9020,11 @@ def main(*, manual_navigation=False) -> None:
             reserved = impact.reserve(now)
             quest.portal_worker = call_worker if not reserved and now >= portal_resume_at and departure_grace.intent is None else None
             goal = quest.step(img, now=now)
+            if town_gate.observe(goal, now) == "timeout":
+                vision.town_exit_vec = vision.town_exit_pin = None
+                vision.reset_steering()
+                quest.invalidate_frame()
+                goal["worldSigns"] = []
             map_changed = map_targets.scope(goal)
             if map_changed:
                 hybrid.reset()
@@ -9491,10 +9577,19 @@ def main(*, manual_navigation=False) -> None:
                     release_move_hold("portal_replan")
             elif portals.owner and not target and not exit_block and nav.get("atlasPath") and nav.get("goalKind") == "gold":
                 nav["goalKind"] = "portal_route"
+            destination = quest_exit(img, perception.hsv, goal) if exploring and not exit_block and not target else None
+            if _is_town_or_camp_zone(zone) and not manual_navigation and not chasing_boss:
+                if (exit_block or not town_gate.ready(now) or not town_destination(goal)
+                        or goal.get("zoneChanged") or goal.get("instanceChanged") or goal.get("navigationPaused")
+                        or (exploring and not destination and (goal.get("worldSignObserved") or goal.get("worldSigns")
+                            or not town_gate.approach(nav.get("freshTownPin"))))
+                        or (destination and not safe_move_point(perception, destination[:2], allow_exit_hud=True))):
+                    exploring = move_due = False
+                    if move_held:
+                        release_move_hold("town_exit_wait")
             if exploring:
                 if nav.get("frontierImg") and nav["goalKind"] not in ("label", "gold") and not perception.patterns:
                     nav["mapScale"] = .125
-                destination=None if exit_block or target else quest_exit(img,perception.hsv,goal)
                 if (ready and not exit_block and interaction_allowed(perception, manual_navigation, shot.get("emergencyStopped"))
                         and safe_move_point(perception, target[:2])):
                     candidate = target[:2]
@@ -10210,7 +10305,9 @@ def main(*, manual_navigation=False) -> None:
             if nav.get("questInteraction") and action == "move":
                 interactions.issued(now, reply)
             if nav.get("questExit") and action=="move":
-                if (reply.get("ok") and not portals.pending and
+                if _is_town_or_camp_zone(zone):
+                    town_gate.issued(now, bool(reply.get("ok")))
+                elif (reply.get("ok") and not portals.pending and
                         allowed_exit(nav["questExit"][2], goal)):
                     portals.pending = (zone, nav["questExit"][2], now)
                 log_event("audit","exit_attempt",zone=zone,label=nav["questExit"][2],
