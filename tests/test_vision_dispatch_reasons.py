@@ -611,3 +611,65 @@ def test_drop_reason_counts_are_bounded_and_sanitized_in_diag_json(tmp_path, mon
     assert sum(drops.values()) == len(reasons)
     assert drops.get("other", 0) >= 1
     assert all(len(key) <= 32 for key in drops)
+
+
+def test_worker_cooldown_response_records_single_cooldown_drop_without_fatal_stop(tmp_path, monkeypatch):
+    env = _make_play_env(
+        tmp_path,
+        monkeypatch,
+        predictions=[
+            {"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.95},
+            {"keys": ["move_up"], "cursor": [0.5, 0.4], "confidence": 0.95},
+        ],
+    )
+    walk_calls = [0]
+
+    def worker_with_first_cooldown(action, params=None, timeout=None):
+        if action == "walk_pulse":
+            walk_calls[0] += 1
+            if walk_calls[0] == 1:
+                return {"ok": False, "error": "COOLDOWN"}
+            env.dispatched.append((action, params))
+            return {"ok": True}
+        return {
+            "ok": True,
+            "pid": 999,
+            "emergencyStopped": False,
+            "userInputSeq": 0,
+            "userMouseTouchSeq": 0,
+        }
+
+    env.bot.call_worker.side_effect = worker_with_first_cooldown
+
+    _run_play(env)
+
+    assert [action for action, _ in env.dispatched] == ["walk_pulse"]
+    diag = json.loads(env.status_path.read_text(encoding="utf-8"))
+    assert diag["inputs"]["drops"].get("cooldown") == 1
+    assert diag["inputs"]["total"] == 1
+    assert diag["reason_code"] == "cancelled"
+
+
+def test_write_json_retry_preserves_explicit_code_and_detail_filename(tmp_path, monkeypatch):
+    cancel = threading.Event()
+    monkeypatch.setattr(cancel, "wait", lambda delay=0.0: False)
+    monkeypatch.setattr(session.demo, "_down", lambda vk: False)
+    bot_mock = SimpleNamespace(write_json_safe=Mock(return_value=False))
+
+    for filename, code in (
+        ("continuous_stream_status.json", "stream_status_write_failed"),
+        ("reflex_bot_status.json", "status_write_failed"),
+    ):
+        with pytest.raises(session._Stop) as exc_info:
+            session._write_json_retry(
+                bot_mock,
+                tmp_path / filename,
+                {"running": True},
+                cancel,
+                code=code,
+                message="상태 파일 갱신에 실패해 복구합니다.",
+                category="worker",
+            )
+        assert exc_info.value.code == code
+        assert exc_info.value.detail == filename
+
