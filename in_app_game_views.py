@@ -73,14 +73,337 @@ _GEM_PM_CACHE: Dict[str, QtGui.QPixmap] = {}
 _ITEM_PM_CACHE: Dict[str, QtGui.QPixmap] = {}
 
 
+_GEM_ALIAS_TO_CANONICAL: Dict[str, str] = {
+    "토네이도": "회오리 사격",
+    "토네이도 샷": "회오리 사격",
+    "회오리사격": "회오리 사격",
+    "tornado": "회오리 사격",
+    "tornado shot": "회오리 사격",
+    "스나이프": "저격",
+    "snipe": "저격",
+    "얼음화살": "얼음 화살",
+    "아이스샷": "얼음 화살",
+    "ice shot": "얼음 화살",
+}
+
+_DEFAULT_STAGE_LEVEL_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "stage1_act1_2_lightning": (1, 13),
+    "stage2_act3_iceshot_swap": (14, 40),
+    "stage3_act4_6_freeze_complete": (41, 64),
+    "stage4_early_mapping_noncrit": (65, 79),
+    "stage5_endgame_crit_hybrid_swap": (80, 89),
+    "stage6_highend_onebutton": (90, 100),
+}
+
+_LATE_CRIT_SUPPORT_NAMES: frozenset[str] = frozenset({"초치명타", "치명타 피해 증가"})
+
+
+def nonoverlap_stage_bounds(level: int) -> Tuple[int, int, str]:
+    lv = max(1, int(level or 1))
+    if lv <= 13:
+        return (1, 13, "Lv.1~13")
+    if lv <= 40:
+        return (14, 40, "Lv.14~40")
+    if lv <= 64:
+        return (41, 64, "Lv.41~64")
+    if lv <= 79:
+        return (65, 79, "Lv.65~79")
+    if lv <= 89:
+        return (80, 89, "Lv.80~89")
+    return (90, 100, "Lv.90+")
+
+
+def match_passive_stage_for_level(stages: Iterable[Dict[str, Any]], level: int) -> Dict[str, Any]:
+    stage_list = [s for s in stages if isinstance(s, dict)]
+    if not stage_list:
+        return {}
+    lv = max(1, int(level or 1))
+    resolved: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, st in enumerate(stage_list):
+        sid = str(st.get("id", "") or "")
+        if sid in _DEFAULT_STAGE_LEVEL_BOUNDS:
+            lo, hi = _DEFAULT_STAGE_LEVEL_BOUNDS[sid]
+        else:
+            lo = int(st.get("level_min", 1) or 1)
+            hi = int(st.get("level_max", 100) or 100)
+            if idx + 1 < len(stage_list):
+                nxt = stage_list[idx + 1]
+                nxt_sid = str(nxt.get("id", "") or "")
+                nxt_lo = (
+                    _DEFAULT_STAGE_LEVEL_BOUNDS[nxt_sid][0]
+                    if nxt_sid in _DEFAULT_STAGE_LEVEL_BOUNDS
+                    else int(nxt.get("level_min", 100) or 100)
+                )
+                if hi >= nxt_lo:
+                    hi = max(lo, nxt_lo - 1)
+        resolved.append((lo, hi, st))
+    for lo, hi, st in resolved:
+        if lo <= lv <= hi:
+            return st
+    if lv < resolved[0][0]:
+        return resolved[0][2]
+    return resolved[-1][2]
+
+
+def _load_skill_gem_guide_from_store(store: Optional[GuideDataStore]) -> Dict[str, Any]:
+    if store is not None:
+        cached = getattr(store, "skill_gem_guide", None)
+        if isinstance(cached, dict) and cached.get("gems"):
+            return cached
+        p = Path(store.data_dir) / "skill_gem_guide.json"
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+    fallback_p = _resolve_data_file("skill_gem_guide.json")
+    if fallback_p.is_file():
+        try:
+            raw = json.loads(fallback_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {"stages": [], "gems": []}
+
+
+def _find_store_gem(guide: Dict[str, Any], gem_id: str, names: Tuple[str, ...]) -> Dict[str, Any]:
+    norm_targets = {n.strip().lower() for n in names if n}
+    for g in guide.get("gems") or ():
+        if not isinstance(g, dict):
+            continue
+        if str(g.get("id", "")).strip().lower() == gem_id.lower():
+            return g
+        cands = [str(g.get("name_ko", "")), str(g.get("name_en", ""))] + [
+            str(a) for a in (g.get("aliases") or ())
+        ]
+        if any(c.strip().lower() in norm_targets for c in cands if c):
+            return g
+    return {}
+
+
+def _format_support_with_level(name: str) -> str:
+    clean = str(name or "").strip()
+    if not clean:
+        return ""
+    if "(Lv." in clean:
+        return clean
+    req = get_gem_uncut_requirement(clean)
+    return f"{clean}(Lv.{req['char_level']})"
+
+
+def derive_default_deadeye_skills(
+    level: int,
+    store: Optional[GuideDataStore] = None,
+) -> Dict[str, Any]:
+    lv = max(1, int(level or 1))
+    lo, hi, range_label = nonoverlap_stage_bounds(lv)
+    guide = _load_skill_gem_guide_from_store(store)
+
+    ice_entry = _find_store_gem(guide, "ice_shot", ("얼음 화살", "ice shot", "아이스샷"))
+    snipe_entry = _find_store_gem(guide, "snipe", ("저격", "snipe", "스나이프"))
+    tornado_entry = _find_store_gem(
+        guide,
+        "tornado_shot",
+        ("회오리 사격", "토네이도", "토네이도 샷", "tornado shot"),
+    )
+
+    ice_name = str(ice_entry.get("name_ko") or "얼음 화살").strip()
+    ice_lv = int(ice_entry.get("min_level", 14) or 14)
+
+    snipe_name = str(snipe_entry.get("name_ko") or "저격").strip()
+    snipe_lv = int(snipe_entry.get("min_level", 6) or 6)
+
+    tornado_name = str(tornado_entry.get("name_ko") or "회오리 사격").strip()
+    raw_tornado_lv = int(tornado_entry.get("min_level", 41) or 41)
+    tornado_lv = min(raw_tornado_lv, 41) if raw_tornado_lv > 0 else 41
+    tornado_dex = int(tornado_entry.get("req_dex", tornado_entry.get("dex", 74)) or 74)
+    tornado_uncut = int(tornado_entry.get("uncut_level", 11) or 11)
+    raw_tornado_sups = list(tornado_entry.get("recommended_supports") or ["빠른 공격 I", "효율 I"])
+    roman_tier_order = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}
+    family_order: List[str] = []
+    family_entries: Dict[str, List[Dict[str, Any]]] = {}
+    for sup in raw_tornado_sups:
+        raw_text = str(sup or "").strip()
+        base_sup = _clean_gem_lookup_name(raw_text)
+        if not base_sup:
+            continue
+        if lv < 80 and base_sup in _LATE_CRIT_SUPPORT_NAMES:
+            continue
+        formatted = _format_support_with_level(raw_text)
+        if not formatted:
+            continue
+        m_tier = re.match(r"^(.*?)\s+([IV]+)$", base_sup)
+        if m_tier and m_tier.group(2) in roman_tier_order:
+            family = m_tier.group(1).strip()
+            tier_num = roman_tier_order[m_tier.group(2)]
+        else:
+            family = base_sup
+            tier_num = 0
+        req_char_lv = int(get_gem_uncut_requirement(base_sup).get("char_level", 1) or 1)
+        if family not in family_entries:
+            family_order.append(family)
+            family_entries[family] = []
+        if not any(item["base_sup"] == base_sup for item in family_entries[family]):
+            family_entries[family].append(
+                {
+                    "base_sup": base_sup,
+                    "formatted": formatted,
+                    "tier_num": tier_num,
+                    "char_level": req_char_lv,
+                }
+            )
+
+    tornado_sups: List[str] = []
+    tornado_support_notes: Dict[str, str] = {}
+    for family in family_order:
+        entries = family_entries[family]
+        if len(entries) == 1:
+            winner = entries[0]
+        else:
+            available = [item for item in entries if item["char_level"] <= lv]
+            if available:
+                winner = max(available, key=lambda item: (item["tier_num"], item["char_level"]))
+            else:
+                winner = min(entries, key=lambda item: (item["char_level"], item["tier_num"]))
+            replaced = [
+                item["base_sup"]
+                for item in entries
+                if item["base_sup"] != winner["base_sup"]
+                and (item["tier_num"], item["char_level"]) < (winner["tier_num"], winner["char_level"])
+            ]
+            if replaced:
+                tornado_support_notes[winner["formatted"]] = (
+                    f"{winner['base_sup']} 확보 전에는 {', '.join(replaced)} 임시 사용 후 교체합니다."
+                )
+        if winner["formatted"] not in tornado_sups:
+            tornado_sups.append(winner["formatted"])
+    if not tornado_sups:
+        tornado_sups = ["빠른 공격 I(Lv.1)", "효율 I(Lv.14)"]
+
+    active_core: List[Dict[str, Any]] = []
+    if lv >= ice_lv:
+        active_core.append(
+            {
+                "id": "ice_shot",
+                "name_ko": ice_name,
+                "min_level": ice_lv,
+                "uncut_level": 5,
+                "role": "맵핑 주력",
+            }
+        )
+    if lv >= snipe_lv:
+        active_core.append(
+            {
+                "id": "snipe",
+                "name_ko": snipe_name,
+                "min_level": snipe_lv,
+                "uncut_level": 3,
+                "role": "보스 주력",
+            }
+        )
+    if lv >= tornado_lv:
+        active_core.append(
+            {
+                "id": "tornado_shot",
+                "name_ko": tornado_name,
+                "min_level": tornado_lv,
+                "req_dex": tornado_dex,
+                "uncut_level": tornado_uncut,
+                "role": f"보스 보조 (민첩 {tornado_dex})",
+                "supports": tornado_sups,
+                "support_notes": dict(tornado_support_notes),
+            }
+        )
+
+    if lv <= 13:
+        stage_title = f"{range_label} 초반 번개 육성 구간"
+        combo_guide = (
+            "초반 운용: 번개 화살과 피뢰침으로 진행하며 Lv.6부터 저격으로 보스를 마무리하고 "
+            "Lv.14 도달 시 얼음 화살로 전환합니다."
+        )
+        short_summary = f"{range_label} 핵심 스킬: 번개 화살, {snipe_name}(Lv.{snipe_lv} 보스 주력)"
+    elif lv <= 40:
+        stage_title = f"{range_label} 얼음 화살과 저격 전환 구간"
+        combo_guide = (
+            f"보스 운용: {ice_name}로 동결 후 {snipe_name} 집중 유지, 완벽한 타이밍에 직접 명중해 "
+            f"동결 소모로 폭발 강화합니다. Lv.{tornado_lv} 민첩 {tornado_dex} 미가공 스킬 {tornado_uncut}레벨 도달 시 "
+            f"{tornado_name}을 추가합니다."
+        )
+        short_summary = (
+            f"{range_label} 핵심 스킬: {ice_name}(Lv.{ice_lv}), {snipe_name}(Lv.{snipe_lv} 보스 주력) | "
+            f"Lv.{tornado_lv}에 {tornado_name}(민첩 {tornado_dex}, 미가공 스킬 {tornado_uncut}레벨) 해금"
+        )
+    elif lv <= 64:
+        stage_title = f"{range_label} 얼음 화살, 저격, 회오리 사격 완성 구간"
+        combo_guide = (
+            f"보스 운용: 보스 근처에 회오리 1개를 세우고 {ice_name}을 회오리에 쏴 파편과 동결을 쌓은 뒤 "
+            f"사선을 비켜 동결된 보스를 {snipe_name}으로 완벽한 타이밍에 직접 명중해 동결 소모 폭발로 마무리합니다."
+        )
+        short_summary = (
+            f"{range_label} 3스킬 구성: {ice_name}(Lv.{ice_lv}), {snipe_name}(Lv.{snipe_lv} 보스 주력), "
+            f"{tornado_name}(Lv.{tornado_lv} 민첩 {tornado_dex} 미가공 스킬 {tornado_uncut}레벨) | "
+            "보스 근처 회오리 1개에 얼음 화살 사격 후 사선을 비켜 동결된 보스를 저격으로 직접 명중"
+        )
+    elif lv <= 79:
+        stage_title = f"{range_label} 초반 맵핑 비치명타 안정화 구간"
+        combo_guide = (
+            f"보스 운용: 보스 근처에 회오리 1개를 세우고 {ice_name}을 회오리에 쏴 동결을 쌓은 뒤 "
+            f"사선을 비켜 동결된 보스를 {snipe_name}으로 완벽한 타이밍에 직접 명중해 동결 소모 폭발로 마무리합니다."
+        )
+        short_summary = (
+            f"{range_label} 3스킬 구성: {ice_name}(Lv.{ice_lv}), {snipe_name}(Lv.{snipe_lv} 보스 주력), "
+            f"{tornado_name}(Lv.{tornado_lv} 민첩 {tornado_dex} 미가공 스킬 {tornado_uncut}레벨)"
+        )
+    elif lv <= 89:
+        stage_title = f"{range_label} 엔드게임 치명타와 회피/ES 전환 구간"
+        combo_guide = (
+            f"보스 운용: 보스 근처에 회오리 1개를 세우고 {ice_name}을 회오리에 쏴 동결을 쌓은 뒤 "
+            f"사선을 비켜 동결된 보스를 {snipe_name}으로 완벽한 타이밍에 직접 명중해 동결 소모 폭발로 마무리합니다."
+        )
+        short_summary = (
+            f"{range_label} 3스킬 구성: {ice_name}(Lv.{ice_lv}), {snipe_name}(Lv.{snipe_lv} 보스 주력), "
+            f"{tornado_name}(Lv.{tornado_lv} 민첩 {tornado_dex} 미가공 스킬 {tornado_uncut}레벨)"
+        )
+    else:
+        stage_title = f"{range_label} 하이엔드 최종 세팅 구간"
+        combo_guide = (
+            f"보스 운용: 보스 근처에 회오리 1개를 세우고 {ice_name}을 회오리에 쏴 동결을 쌓은 뒤 "
+            f"사선을 비켜 동결된 보스를 {snipe_name}으로 완벽한 타이밍에 직접 명중해 동결 소모 폭발로 마무리합니다."
+        )
+        short_summary = (
+            f"{range_label} 3스킬 구성: {ice_name}(Lv.{ice_lv}), {snipe_name}(Lv.{snipe_lv} 보스 주력), "
+            f"{tornado_name}(Lv.{tornado_lv} 민첩 {tornado_dex} 미가공 스킬 {tornado_uncut}레벨)"
+        )
+
+    return {
+        "level": lv,
+        "stage_min": lo,
+        "stage_max": hi,
+        "stage_range": range_label,
+        "stage_label": stage_title,
+        "active_core": active_core,
+        "tornado_meta": {
+            "name_ko": tornado_name,
+            "min_level": tornado_lv,
+            "req_dex": tornado_dex,
+            "uncut_level": tornado_uncut,
+            "supports": tornado_sups,
+            "support_notes": dict(tornado_support_notes),
+        },
+        "combo_guide": combo_guide,
+        "short_summary": short_summary,
+    }
+
+
 def _clean_gem_lookup_name(raw: str) -> str:
     s = str(raw or "").strip()
-    # "얼음 화살(Lv.14) · 저격(Lv.6)" -> "얼음 화살"
     if "·" in s:
         s = s.split("·", 1)[0].strip()
-    # "(Lv.14)" 등 괄호 부가정보 제거
     s = re.sub(r"\s*\([^)]*\)", "", s).strip()
-    return s
+    return _GEM_ALIAS_TO_CANONICAL.get(s.lower(), s)
 
 
 def resolve_gem_icon_pixmap(gem_name: str) -> Optional[QtGui.QPixmap]:
@@ -211,7 +534,7 @@ _NOTABLE_REASON_MAP: Dict[str, str] = {
     "62984": "회피 + 에너지 보호막 동시 상승으로 초반 생존력 보강",
     "38329": "살을 에는 서리 — 동결된 적에게 치명타·냉기 화력 대폭 증폭, 얼음 화살 보스 폭딜 핵심 노드",
     "336": "폭풍 팽창 — 냉기 관통 +15%로 저항 높은 액트·맵 보스에게 얼음 화살 실질 딜 대폭 상승",
-    "30132": "감싼 화살통 — 장착 화살통 보너스 +32%로 과부우박 시너지를 극대화하는 최우선 화력 노드",
+    "30132": "감싼 화살통: 장착 화살통 보너스 +32%로 화살통 공격 고정 피해와 공격 속도, 스킬 레벨 효율을 높이는 핵심 노드",
 }
 
 
@@ -1075,6 +1398,8 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self._on_allocated_changed = on_allocated_changed
         self._level: int = 1
         self._stage_summary: str = ""
+        self._active_stage_id: str = ""
+        self._custom_profile: Optional[Dict[str, Any]] = None
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1167,6 +1492,14 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         asc_outer.addLayout(asc_row)
         lay.addWidget(self.ascendancy_bar)
 
+        self.lbl_active_skills_guide = QtWidgets.QLabel("")
+        self.lbl_active_skills_guide.setWordWrap(True)
+        self.lbl_active_skills_guide.setStyleSheet(
+            "background-color: #0E1B2B; color: #BAE6FD; border: 1px solid #2A4B6C; "
+            "border-radius: 7px; padding: 6px 10px; font-size: 11px; font-weight: bold;"
+        )
+        lay.addWidget(self.lbl_active_skills_guide)
+
         self.canvas = _PassiveTreeCanvas(self)
         self.canvas.node_clicked.connect(self.toggle_node_allocated)
         lay.addWidget(self.canvas, 1)
@@ -1218,7 +1551,78 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
             self.canvas.load_full_tree(tree)
         except Exception:
             pass
+        layout_path = Path(self._store.data_dir) / "passive_tree_layout.json"
+        if layout_path.is_file():
+            try:
+                layout_data = json.loads(layout_path.read_text(encoding="utf-8-sig"))
+                if isinstance(layout_data, dict):
+                    self._apply_layout_stage_ids(layout_data)
+            except Exception:
+                pass
         self.set_build_state(level=1, allocated_ids=set())
+
+    def _apply_layout_stage_ids(self, layout_data: Dict[str, Any]) -> Set[str]:
+        new_origin = str(layout_data.get("origin_node_id", "") or "").strip()
+        if new_origin and new_origin in self.canvas.nodes_dict:
+            self.canvas.origin_id = new_origin
+            self.canvas._origin_x = float(self.canvas.nodes_dict[new_origin].get("x", 0.0))
+            self.canvas._origin_y = float(self.canvas.nodes_dict[new_origin].get("y", 0.0))
+
+        nodes_list = layout_data.get("nodes") or []
+        valid_entries = [
+            n for n in nodes_list if isinstance(n, dict) and str(n.get("id", "") or "") in self.canvas.nodes_dict
+        ]
+        if valid_entries:
+            for nd in self.canvas.nodes_dict.values():
+                nd["stage_id"] = ""
+
+        new_targets: Set[str] = set()
+        for n in valid_entries:
+            nid = str(n.get("id", "") or "")
+            new_targets.add(nid)
+            stg = str(n.get("stage_id", "") or "")
+            if stg:
+                self.canvas.nodes_dict[nid]["stage_id"] = stg
+
+        if self.canvas.origin_id in self.canvas.nodes_dict:
+            new_targets.add(self.canvas.origin_id)
+        if new_targets:
+            self.canvas.ranger_build_ids = set(new_targets)
+        return new_targets
+
+    def set_custom_build_profile(self, profile: Optional[Dict[str, Any]]) -> None:
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            self._custom_profile = dict(profile)
+        else:
+            self._custom_profile = None
+        is_non_deadeye = bool(
+            self._custom_profile
+            and str(self._custom_profile.get("ascendancy", "")).strip().lower() not in ("", "deadeye", "데드아이")
+        )
+        if hasattr(self, "ascendancy_bar"):
+            self.ascendancy_bar.setVisible(not is_non_deadeye)
+        self._refresh_active_skills_guide()
+
+    def _refresh_active_skills_guide(self) -> None:
+        if not hasattr(self, "lbl_active_skills_guide"):
+            return
+        if self._custom_profile is not None:
+            bname = str(self._custom_profile.get("build_name", "커스텀 빌드")).strip()
+            skill_names = [
+                str(s.get("skill", "")).strip()
+                for s in (self._custom_profile.get("skills") or [])
+                if isinstance(s, dict) and str(s.get("skill", "")).strip()
+            ]
+            if skill_names:
+                self.lbl_active_skills_guide.setText(f"{bname} 핵심 스킬: {', '.join(skill_names[:4])}")
+            else:
+                self.lbl_active_skills_guide.setText(f"{bname} 커스텀 패시브 경로 적용 중")
+            return
+        if self._imported_targets is not None:
+            self.lbl_active_skills_guide.setText("가져온 커스텀 패시브 경로 적용 중")
+            return
+        derived = derive_default_deadeye_skills(self._level, self._store)
+        self.lbl_active_skills_guide.setText(derived["short_summary"])
 
     def _recompute_order(self) -> None:
         prior = self.canvas.forecast_ids - self.canvas.allocated_ids
@@ -1255,7 +1659,8 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self._level = max(1, int(level or 1))
         stages = self._store.get_passive_stages()
         preview = next((s for s in stages if s.get("id") == preview_stage_id), None)
-        selected = preview or self._store.match_passive_stage(self._level)
+        selected = preview or match_passive_stage_for_level(stages, self._level) or self._store.match_passive_stage(self._level)
+        self._active_stage_id = str(selected.get("id", ""))
         rank = stages.index(selected) + 1 if selected in stages else 1
         title = stage_summary or selected.get("title", "")
         self._stage_summary = f"미리보기 · {title}" if preview else title
@@ -1307,6 +1712,7 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
         self.canvas.target_ids = tset
         self.canvas.remove_ids = base_remove
         self._refresh_ascendancy_highlight()
+        self._refresh_active_skills_guide()
         self._recompute_order()
 
     def _refresh_ascendancy_highlight(self) -> None:
@@ -1352,37 +1758,26 @@ class InAppPassiveTreeWidget(QtWidgets.QWidget):
     def fit_full_tree(self) -> None:
         self.canvas.fit_full_tree()
 
-    def reload_from_layout(self, layout_data: Optional[Dict[str, Any]], level: Optional[int] = None) -> None:
-        """빌드 URL 임포트/프리셋 전환 시 새 passive_tree_layout.json의 시작점·추천 노드 경로를 즉시 반영합니다."""
+    def reload_from_layout(
+        self,
+        layout_data: Optional[Dict[str, Any]],
+        level: Optional[int] = None,
+        is_default: Optional[bool] = None,
+    ) -> None:
         if not isinstance(layout_data, dict):
             return
-        new_origin = str(layout_data.get("origin_node_id", "") or "").strip()
-        if new_origin and new_origin in self.canvas.nodes_dict:
-            self.canvas.origin_id = new_origin
-            self.canvas._origin_x = float(self.canvas.nodes_dict[new_origin].get("x", 0.0))
-            self.canvas._origin_y = float(self.canvas.nodes_dict[new_origin].get("y", 0.0))
-
-        # 기존 노드의 stage_id 초기화 후 새 레이아웃 노드 반영
-        for nd in self.canvas.nodes_dict.values():
-            nd["stage_id"] = ""
-
-        new_targets: Set[str] = set()
-        for n in layout_data.get("nodes", []):
-            if not isinstance(n, dict):
-                continue
-            nid = str(n.get("id", "") or "")
-            if nid and nid in self.canvas.nodes_dict:
-                new_targets.add(nid)
-                stg = str(n.get("stage_id", "") or "")
-                if stg:
-                    self.canvas.nodes_dict[nid]["stage_id"] = stg
-
-        if self.canvas.origin_id in self.canvas.nodes_dict:
-            new_targets.add(self.canvas.origin_id)
-        if new_targets:
-            self.canvas.ranger_build_ids = set(new_targets)
-        # 가져온 경로에도 stage_id가 있을 수 있어 기본 프리셋에만 단계별 가지치기를 적용한다.
-        is_default = str(layout_data.get("source", "")).startswith("PathOfBuildingCommunity/PathOfBuilding-PoE2 ")
+        new_targets = self._apply_layout_stage_ids(layout_data)
+        if is_default is None:
+            src = str(layout_data.get("source", "") or "").strip()
+            stage_ids_present = {
+                str(n.get("stage_id", "") or "")
+                for n in (layout_data.get("nodes") or [])
+                if isinstance(n, dict) and n.get("stage_id")
+            }
+            default_overlap = stage_ids_present & set(_DEFAULT_STAGE_LEVEL_BOUNDS.keys())
+            is_default = src.startswith("PathOfBuildingCommunity/PathOfBuilding-PoE2") or (
+                len(default_overlap) >= 2 and not src.lower().startswith("http")
+            )
         self._imported_targets = None if is_default else new_targets
         self.set_build_state(level=self._level if level is None else int(level))
         self.fit_to_tree()
@@ -1443,8 +1838,8 @@ _GEM_TOOLTIP_DB: Dict[str, Tuple[str, str]] = {
         "독 활 빌드 전용 (아이스샷 빌드 미사용)",
     ),
     "회오리 사격": (
-        "회오리를 생성해 지나가는 투사체를 사방으로 복제·분산시킵니다.",
-        "후반 단일 대상 투사체 증폭 유틸",
+        "보스 근처에 회오리 1개를 세우고 얼음 화살을 회오리에 쏴 파편과 동결을 쌓은 뒤 사선을 비켜 동결된 보스를 저격으로 직접 명중하도록 돕습니다.",
+        "보스 보조 스킬 (Lv.41, 민첩 74, 미가공 스킬 11레벨)",
     ),
     "서리 쐐기": (
         "지면에 얼음 결정을 생성해 냉기 스킬로 파괴 시 추가 폭발을 일으킵니다.",
@@ -1580,6 +1975,14 @@ _GEM_TOOLTIP_DB: Dict[str, Tuple[str, str]] = {
         "마나 소모 감소를 더욱 강화해 고레벨 스킬 유지력을 높입니다.",
         "후반 마나 관리 보조 젬",
     ),
+    "지속시간 연장 I": (
+        "회오리 사격의 지속 시간을 늘려 보스전에서 회오리를 더 오래 유지합니다.",
+        "회오리 사격 지속 시간 보강 보조 젬",
+    ),
+    "지속시간 연장 II": (
+        "회오리 사격의 지속 시간을 한층 더 늘려 보스전 유지 효율을 높입니다. 지속시간 연장 II 확보 전에는 지속시간 연장 I 임시 사용 후 교체합니다.",
+        "회오리 사격 상위 지속 시간 보조 젬",
+    ),
     "무예 속도": (
         "공격 속도를 대폭 증가시켜 스킬 시전 반응성과 초당 타격 횟수를 끌어올립니다.",
         "공격 스킬 속도 핵심 보조 젬",
@@ -1632,6 +2035,8 @@ def build_gem_tooltip(gem_label: str, role: str = "", extra_desc: str = "") -> s
     uncut_req = get_gem_uncut_requirement(clean_name)
     if uncut_req and uncut_req.get("full_label"):
         lines.append(f"💎 생성 요구: {uncut_req['full_label']}")
+    if clean_name == "회오리 사격":
+        lines.append("• 요구 조건: Lv.41, 민첩 74, 미가공 스킬 젬 11레벨")
     if entry is not None:
         effect_desc, build_role = entry
         lines.append(f"• 효과: {effect_desc}")
@@ -1648,8 +2053,13 @@ def build_gem_tooltip(gem_label: str, role: str = "", extra_desc: str = "") -> s
 class InAppSkillGuideWidget(QtWidgets.QWidget):
     """⚔️ 스킬 추천 탭용 실제 POE2 스킬(G) + 젬 가공(활) + 정신력 젬 UI 위젯."""
 
-    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget] = None,
+        store: Optional[GuideDataStore] = None,
+    ) -> None:
         super().__init__(parent)
+        self._store = store or GuideDataStore()
         self._level: int = 1
         self._custom_profile: Optional[Dict[str, Any]] = None
         self._recommended_bow_map: Dict[str, Dict[str, Any]] = {}
@@ -1746,6 +2156,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.setParent(None)
                 w.deleteLater()
             elif item.layout() is not None:
                 InAppSkillGuideWidget._clear_layout(item.layout())
@@ -1760,14 +2171,56 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
         self._rebuild_spirit_cards()
 
     def set_custom_build_profile(self, profile: Optional[Dict[str, Any]]) -> None:
-        """커스텀 빌드 URL 프로필을 스킬/정신력 젬 추천에 즉시 반영합니다. None 또는 기본 빌드면 아이스샷으로 원복."""
         if isinstance(profile, dict) and not profile.get("is_default", False):
             self._custom_profile = dict(profile)
         else:
             self._custom_profile = None
+        is_non_bow = bool(
+            self._custom_profile
+            and str(self._custom_profile.get("weapon_type", "") or "").strip().lower() not in ("", "bow")
+        )
+        self._bow_panel.setVisible(not is_non_bow)
         self._rebuild_skill_rows()
         self._rebuild_bow_grid()
         self._rebuild_spirit_cards()
+
+    def _default_skill_rows_data(self) -> Tuple[str, str, List[Dict[str, Any]]]:
+        derived = derive_default_deadeye_skills(self._level, self._store)
+        guide = get_skill_links_guide(self._level)
+        rows_data: List[Dict[str, Any]] = []
+        has_tornado = False
+        for row in guide.get("rows", []):
+            base_name = _clean_gem_lookup_name(str(row.get("skill", "")))
+            if base_name == "얼어붙는 포화":
+                continue
+            r_copy = dict(row)
+            sups = list(r_copy.get("supports") or [])
+            if self._level < 80:
+                sups = [s for s in sups if _clean_gem_lookup_name(str(s)) not in _LATE_CRIT_SUPPORT_NAMES]
+            r_copy["supports"] = sups
+            if base_name == "회오리 사격":
+                has_tornado = True
+            rows_data.append(r_copy)
+
+        tmeta = derived["tornado_meta"]
+        if self._level >= int(tmeta["min_level"]) and not has_tornado:
+            tornado_row = {
+                "skill": f"{tmeta['name_ko']}(Lv.{tmeta['min_level']})",
+                "role": f"보스 보조 (민첩 {tmeta['req_dex']})",
+                "supports": list(tmeta["supports"]),
+                "support_notes": dict(tmeta.get("support_notes") or {}),
+                "color": "#A78BFA",
+            }
+            snipe_idx = next(
+                (i for i, r in enumerate(rows_data) if _clean_gem_lookup_name(str(r.get("skill", ""))) == "저격"),
+                -1,
+            )
+            insert_at = snipe_idx + 1 if snipe_idx >= 0 else len(rows_data)
+            rows_data.insert(insert_at, tornado_row)
+
+        banner = f"⚔️ 스킬 (G) | {derived['stage_label']}"
+        footer = derived["combo_guide"]
+        return banner, footer, rows_data
 
     def _rebuild_skill_rows(self) -> None:
         self._clear_layout(self._skill_rows_box)
@@ -1776,14 +2229,13 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             bname = str(self._custom_profile.get("build_name", "커스텀 빌드"))
             asc = str(self._custom_profile.get("ascendancy", ""))
             tag = f"{bname} ({asc})" if asc else bname
-            self.lbl_skills_banner.setText(f"⚔️ 스킬 (G)  ·  {tag}")
-            self.lbl_skills_footer.setText("💡 URL에서 자동 추출된 커스텀 빌드 스킬·보조 젬 구성입니다.")
+            self.lbl_skills_banner.setText(f"⚔️ 스킬 (G) | {tag}")
+            self.lbl_skills_footer.setText("URL에서 자동 추출된 커스텀 빌드 스킬과 보조 젬 구성입니다.")
             rows_data = list(self._custom_profile.get("skills") or [])
         else:
-            guide = get_skill_links_guide(self._level)
-            self.lbl_skills_banner.setText(f"⚔️ 스킬 (G)  ·  {guide.get('stage_label', '')}")
-            self.lbl_skills_footer.setText(str(guide.get("footer_tip", "")))
-            rows_data = list(guide.get("rows", []))
+            banner, footer, rows_data = self._default_skill_rows_data()
+            self.lbl_skills_banner.setText(banner)
+            self.lbl_skills_footer.setText(footer)
 
         for row_data in rows_data:
             row_frame = QtWidgets.QFrame()
@@ -1831,7 +2283,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
             lbl_sk.setToolTip(skill_tip)
             sk_v.addWidget(lbl_sk)
 
-            lbl_sk_meta = QtWidgets.QLabel(f"[{role}] · 💎 {sk_uncut['short_badge']}")
+            lbl_sk_meta = QtWidgets.QLabel(f"[{role}] 💎 {sk_uncut['short_badge']}")
             lbl_sk_meta.setWordWrap(True)
             lbl_sk_meta.setStyleSheet("color: #93C5FD; font-size: 10px; font-weight: bold; border: none;")
             lbl_sk_meta.setToolTip(skill_tip)
@@ -1840,10 +2292,20 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
 
             # 우측: 실제 게임처럼 5개 원형 보조 젬 소켓 슬롯 (실제 보조 젬 아이콘 30x30 + 마우스 오버 툴팁)
             supports = list(row_data.get("supports", []))
+            support_notes = row_data.get("support_notes") or {}
             for idx in range(5):
                 has_sup = idx < len(supports)
                 sup_label = supports[idx] if has_sup else "빈 소켓"
-                sup_tip = build_gem_tooltip(sup_label, role="보조 젬") if has_sup else EMPTY_SOCKET_TOOLTIP
+                sup_note = (
+                    str(support_notes.get(sup_label) or support_notes.get(_clean_gem_lookup_name(sup_label)) or "")
+                    if has_sup
+                    else ""
+                )
+                sup_tip = (
+                    build_gem_tooltip(sup_label, role="보조 젬", extra_desc=sup_note)
+                    if has_sup
+                    else EMPTY_SOCKET_TOOLTIP
+                )
 
                 slot_w = QtWidgets.QWidget()
                 slot_w.setStyleSheet("background: transparent; border: none;")
@@ -1903,15 +2365,42 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
     def _rebuild_bow_grid(self) -> None:
         self._clear_layout(self._bow_grid_box)
         self.bow_gem_cards.clear()
-        recs = get_recommended_bow_gems(self._level)
-        self._recommended_bow_map = {str(r["name"]): r for r in recs}
-
-        # 현재 레벨 스킬 링크 가이드에서 각 활 스킬별 추천 보조 젬 맵 구성
-        supports_by_skill: Dict[str, List[str]] = {}
-        for r in get_skill_links_guide(self._level).get("rows", []):
-            sname = _clean_gem_lookup_name(str(r.get("skill", "")))
-            if sname:
-                supports_by_skill[sname] = [str(s) for s in (r.get("supports") or ())]
+        if self._custom_profile and self._custom_profile.get("skills"):
+            custom_rows = list(self._custom_profile.get("skills") or [])
+            supports_by_skill: Dict[str, List[str]] = {}
+            self._recommended_bow_map = {}
+            for r in custom_rows:
+                sname = _clean_gem_lookup_name(str(r.get("skill", "")))
+                if sname:
+                    supports_by_skill[sname] = [str(s) for s in (r.get("supports") or ())]
+                    self._recommended_bow_map[sname] = {
+                        "name": sname,
+                        "badge": f"★ {r.get('role', '추천')}",
+                        "border_color": str(r.get("color", "#38BDF8")),
+                        "text_color": "#E0F2FE",
+                    }
+        else:
+            derived = derive_default_deadeye_skills(self._level, self._store)
+            tmeta = derived["tornado_meta"]
+            recs = [
+                r for r in get_recommended_bow_gems(self._level)
+                if str(r.get("name", "")) != "얼어붙는 포화"
+            ]
+            self._recommended_bow_map = {str(r["name"]): r for r in recs}
+            if self._level >= int(tmeta["min_level"]):
+                tname = str(tmeta["name_ko"])
+                self._recommended_bow_map[tname] = {
+                    "name": tname,
+                    "badge": f"★ 보스 보조 XI (Lv.{tmeta['min_level']} 민첩 {tmeta['req_dex']})",
+                    "border_color": "#A78BFA",
+                    "text_color": "#DDD6FE",
+                }
+            supports_by_skill = {}
+            _, _, derived_rows = self._default_skill_rows_data()
+            for r in derived_rows:
+                sname = _clean_gem_lookup_name(str(r.get("skill", "")))
+                if sname:
+                    supports_by_skill[sname] = [str(s) for s in (r.get("supports") or ())]
 
         for row_cfg in BOW_GEM_GRID:
             tier = str(row_cfg["tier"])
@@ -1984,7 +2473,7 @@ class InAppSkillGuideWidget(QtWidgets.QWidget):
                     lbl_b.setStyleSheet("color: #FDE68A; font-size: 9px; font-weight: bold; border: none;")
                     txt_v.addWidget(lbl_b)
                 if rec is not None and clean_sups:
-                    lbl_sup_s = QtWidgets.QLabel("보조: " + " · ".join(clean_sups[:3]))
+                    lbl_sup_s = QtWidgets.QLabel("보조: " + ", ".join(clean_sups[:3]))
                     lbl_sup_s.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
                     lbl_sup_s.setStyleSheet("color: #93C5FD; font-size: 9px; border: none;")
                     txt_v.addWidget(lbl_sup_s)
@@ -2358,9 +2847,11 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self,
         on_open_trade_url: Optional[Callable[[str], None]] = None,
         parent: Optional[QtWidgets.QWidget] = None,
+        store: Optional[GuideDataStore] = None,
     ) -> None:
         super().__init__(parent)
         self._trade_url_resolved.connect(self._on_trade_url_resolved)
+        self._store = store or GuideDataStore()
         self._level: int = 1
         self._league: str = ""
         self._on_open_trade_url: Callable[[str], None] = on_open_trade_url or (lambda u: open_trade_url_single_tab(u))
@@ -2451,13 +2942,42 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
             custom_map = self._custom_profile.get("slot_core_stats") or {}
             if slot_key in custom_map and str(custom_map[slot_key]).strip():
                 return str(custom_map[slot_key]).strip()
-        return str(_PAPERDOLL_SLOT_META[slot_key]["core_stats"])
+        if self._level < 80:
+            grounded_map = {
+                "bow": "높은 물리 DPS (얼음 화살 80% 냉기 전환), 물리 피해 증가, 공격 고정 피해, 공격 속도, 투사체 스킬 레벨",
+                "quiver": "공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨",
+                "helmet": "최대 생명력, 회피, 부족한 원소 저항",
+                "body": "높은 회피, 최대 생명력, 부족한 원소 저항, 정신력",
+                "gloves": "공격 속도, 공격 고정 피해, 최대 생명력, 부족한 원소 저항",
+                "boots": "이동 속도, 최대 생명력, 회피, 부족한 원소 저항",
+                "amulet": "투사체 스킬 레벨, 정신력, 최대 생명력, 부족한 능력치와 저항",
+                "ring1": "공격 고정 피해, 최대 생명력, 부족한 원소 저항, 마나 수급",
+                "ring2": "부족한 원소 저항, 공격 고정 피해, 최대 생명력, 마나 수급",
+                "belt": "최대 생명력, 부족한 원소 저항, 힘, 호부 슬롯",
+            }
+            if slot_key in grounded_map:
+                return grounded_map[slot_key]
+        endgame_map = {
+            "bow": "높은 물리 DPS (80% 냉기 전환), 물리 피해 증가, 공격 고정 피해, 공격 속도, 치명타 확률, 투사체 스킬 레벨",
+            "quiver": "공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨, 치명타",
+            "helmet": "에너지 보호막, 최대 생명력, 회피, 원소와 카오스 저항",
+            "body": "높은 회피, 에너지 보호막, 최대 생명력, 원소 저항, 정신력",
+            "gloves": "공격 속도, 공격 고정 피해, 최대 생명력, 원소 저항",
+            "boots": "이동 속도 30% 이상, 최대 생명력, 회피, 원소와 카오스 저항",
+            "amulet": "투사체 스킬 레벨, 정신력, 치명타, 최대 생명력과 저항",
+            "ring1": "공격 고정 피해, 최대 생명력, 원소와 카오스 저항, 마나 수급",
+            "ring2": "원소와 카오스 저항, 공격 고정 피해, 최대 생명력, 마나 수급",
+            "belt": "최대 생명력, 원소와 카오스 저항, 힘, 호부 슬롯",
+        }
+        return endgame_map.get(slot_key, str(_PAPERDOLL_SLOT_META[slot_key]["core_stats"]))
 
     def _slot_uniques_list(self, slot_key: str) -> List[Tuple[int, str, str]]:
         if self._custom_profile:
             custom_u = (self._custom_profile.get("recommended_uniques") or {}).get(slot_key)
             if isinstance(custom_u, list):
                 return [(int(u[0]), str(u[1]), str(u[2])) for u in custom_u if len(u) >= 3]
+            return []
+        if self._level > 40:
             return []
         return list(_PAPERDOLL_SLOT_META[slot_key]["uniques"])
 
@@ -2481,9 +3001,10 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         self._equipped_items = dict(equipped_items or {})
         if self._custom_profile:
             bname = str(self._custom_profile.get("build_name", "커스텀 빌드"))
-            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 · {bname} (Lv.{self._level} · 클릭 시 카카오 거래소 바로 열기)")
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 | {bname} (Lv.{self._level}, 클릭 시 거래소 열기)")
         else:
-            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} 기준 · 클릭 시 카카오 거래소 바로 열기)")
+            _, _, rng_lbl = nonoverlap_stage_bounds(self._level)
+            self.lbl_header.setText(f"🛡️ 소지품창 장비 추천 (Lv.{self._level} {rng_lbl}, 클릭 시 거래소 열기)")
 
         for skey, btn in self.slot_widgets.items():
             meta = _PAPERDOLL_SLOT_META[skey]
@@ -2543,8 +3064,10 @@ class InAppEquipmentPaperdollWidget(QtWidgets.QWidget):
         if eq is not None:
             lines.append(f"✅ 현재 장착 중: {eq.get('name', '')} ({eq.get('score', 0)}점 / {eq.get('grade', '-')})")
         if uniques:
-            u_str = "  |  ".join(f"🛒 {name} (Lv.{lv}+): {note}" for lv, name, note in uniques)
+            u_str = " | ".join(f"🛒 {name} (Lv.{lv}+): {note}" for lv, name, note in uniques)
             lines.append(u_str)
+        elif not self._custom_profile and self._level > 40:
+            lines.append("필수 유니크 강제 없이 현재 레벨에 맞는 레어 장비로 물리 DPS와 생존을 챙기세요.")
         self.lbl_slot_detail.setText("\n".join(lines))
 
     def on_slot_clicked(self, slot_key: str) -> None:
@@ -4685,38 +5208,41 @@ FINAL_BUILD_SKILL_GUIDES: Dict[str, Dict[str, Any]] = {
     "crit_eves_allrounder": {
         "title": "🥇 치명타 + EV/ES 혼의 춤 — 보스 원콤 극대화 스킬 구성",
         "active_skills": [
-            "얼음 화살 — 빠른 공격 I · 냉기 조율 · 원소 병기 II · 초치명타 · 결빙 (맵핑 1버튼)",
-            "저격(Snipe) — 기회의 창 I · 모래시계 · 원거리 사격 I · 요지부동 II · 완벽 (보스 주력 스킬)",
-            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (보스 폭딜 증폭 버프)",
-            "저격수의 징표 — 효율 I (보스 치명타·격분 충전 보너스)",
+            "얼음 화살 — 빠른 공격 I, 냉기 조율, 원소 병기 II, 초치명타, 결빙 (맵핑 1버튼)",
+            "저격(Snipe) — 기회의 창 I, 모래시계, 원거리 사격 I, 요지부동 II, 완벽 (보스 주력 스킬)",
+            "회오리 사격 — 빠른 공격 I, 효율 I (보스 보조, Lv.41 민첩 74 미가공 스킬 11레벨)",
+            "연발 사격 — 재사용 대기시간 회복 I, 효율 I (보스 폭딜 증폭 버프)",
+            "저격수의 징표 — 효율 I (보스 치명타와 격분 충전 보너스)",
         ],
-        "spirit_auras": "얼음의 전령 · 바람의 무희 · 전투 격분 · 혼의 춤 (버튼 X 자동 발동)",
-        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼만 꾹! 동결 → 얼음의 전령 연쇄 폭발로 화면 정리",
-        "boss_howto": "보스 콤보: ① [저격수의 징표] → ② 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.",
+        "spirit_auras": "얼음의 전령, 바람의 무희, 전투 격분, 혼의 춤 (버튼 X 자동 발동)",
+        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼으로 동결 후 얼음의 전령 연쇄 폭발로 화면 정리",
+        "boss_howto": "보스 콤보: 보스 근처에 회오리 1개를 세우고 얼음 화살을 회오리에 쏴 파편과 동결을 쌓은 뒤 사선을 비켜 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.",
     },
     "howa_int_dex_stack": {
         "title": "🥈 지혜와 행동의 손아귀(HoWA) — 냉기+번개 이중 원소 DPS 1위 스킬 구성",
         "active_skills": [
-            "얼음 화살 — 빠른 공격 I · 원소 병기 II · 초치명타 · 원소 집중 · 다중 사격 I (냉기+번개 동시 타격)",
-            "폭풍 소환사 화살 — 과증폭 · 번개 조율 · 효율 I (보스 고배율 감전 유발!)",
-            "저격(Snipe) — 기회의 창 I · 모래시계 · 원거리 사격 I · 요지부동 II · 완벽 (보스 주력 스킬)",
-            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (격분 충전 소모 연사)",
+            "얼음 화살 — 빠른 공격 I, 원소 병기 II, 초치명타, 원소 집중, 다중 사격 I (냉기+번개 동시 타격)",
+            "폭풍 소환사 화살 — 과증폭, 번개 조율, 효율 I (보스 고배율 감전 유발)",
+            "저격(Snipe) — 기회의 창 I, 모래시계, 원거리 사격 I, 요지부동 II, 완벽 (보스 주력 스킬)",
+            "회오리 사격 — 빠른 공격 I, 효율 I (보스 보조, Lv.41 민첩 74 미가공 스킬 11레벨)",
+            "연발 사격 — 재사용 대기시간 회복 I, 효율 I (격분 충전 소모 연사)",
         ],
-        "spirit_auras": "얼음의 전령 · 천둥의 전령 · 전투 격분 · 혼의 춤 (이중 전령 자동 연쇄)",
-        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼! HoWA 번개 플랫+냉기가 동시에 터져 얼음·천둥 이중 전령 연쇄 폭발",
-        "boss_howto": "보스 콤보: ① [폭풍 소환사 화살] 1발(보스 받는 피해 증가 감전) → ② 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.",
+        "spirit_auras": "얼음의 전령, 천둥의 전령, 전투 격분, 혼의 춤 (이중 전령 자동 연쇄)",
+        "mapping_howto": "평소 맵핑: [얼음 화살] 1버튼으로 HoWA 번개 고정 피해와 냉기가 동시에 터져 이중 전령 연쇄 폭발",
+        "boss_howto": "보스 콤보: [폭풍 소환사 화살] 감전과 보스 근처 회오리 1개에 얼음 화살 사격 후 사선을 비켜 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화.",
     },
     "polcirkeln_dual_herald": {
         "title": "🥉 폴시르켈른 + 이중 전령 — 완전 1버튼 화면삭제 스킬 구성",
         "active_skills": [
-            "얼음 화살 — 빠른 공격 I · 냉기 조율 · 원소 병기 II · 다중 사격 I · 관통 I (완전 1버튼 주력)",
-            "저격(Snipe) — 기회의 창 I · 모래시계 · 원거리 사격 I · 요지부동 II · 완벽 (보스 주력 스킬)",
-            "연발 사격 — 재사용 대기시간 회복 I · 효율 I (보스 폭딜 버프)",
-            "동결 시 시전 + 혜성 (정신력 여유 시 — 적 동결마다 하늘에서 혜성 자동 낙하!)",
+            "얼음 화살 — 빠른 공격 I, 냉기 조율, 원소 병기 II, 다중 사격 I, 관통 I (완전 1버튼 주력)",
+            "저격(Snipe) — 기회의 창 I, 모래시계, 원거리 사격 I, 요지부동 II, 완벽 (보스 주력 스킬)",
+            "회오리 사격 — 빠른 공격 I, 효율 I (보스 보조, Lv.41 민첩 74 미가공 스킬 11레벨)",
+            "연발 사격 — 재사용 대기시간 회복 I, 효율 I (보스 폭딜 버프)",
+            "동결 시 시전 + 혜성 (정신력 여유 시 적 동결마다 혜성 자동 낙하)",
         ],
-        "spirit_auras": "얼음의 전령(범위 확대 I) · 천둥의 전령 · 바람의 무희 (폴시르켈른으로 냉각만 걸려도 산산조각 발동!)",
-        "mapping_howto": "평소 맵핑: 진짜 1버튼! [얼음 화살] 1발 → 폴시르켈른 냉각 즉시 산산조각 → 얼음+천둥 이중 전령으로 화면 전체 삭제",
-        "boss_howto": "보스 콤보: ① 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화 → ② 동결 시 [혜성] 자동 낙하 + [얼음 화살] 마무리",
+        "spirit_auras": "얼음의 전령(범위 확대 I), 천둥의 전령, 바람의 무희 (폴시르켈른으로 냉각 시 산산조각 발동)",
+        "mapping_howto": "평소 맵핑: [얼음 화살] 1발로 폴시르켈른 냉각 즉시 산산조각 후 얼음과 천둥 이중 전령 연쇄 정리",
+        "boss_howto": "보스 콤보: 보스 근처 회오리 1개에 얼음 화살 사격 후 사선을 비켜 얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화 뒤 동결 시 [혜성] 자동 낙하 마무리",
     },
 }
 
@@ -4737,21 +5263,21 @@ def get_target_build_skill_guide(target_build: str = "crit_eves_allrounder") -> 
 BUILD_ROADMAP_STAGES: List[Dict[str, Any]] = [
     {
         "id": "stage1_act2_3",
-        "short_title": "1단계 · 액트 2~3",
-        "title": "과부우박 + 전투 격분 완성 (액트 2~3)",
-        "level_range": "Lv.1~44",
+        "short_title": "1단계 액트 2~3",
+        "title": "얼음 화살과 전투 격분 기반 완성 (액트 2~3)",
+        "level_range": "Lv.1~40",
         "min_level": 1,
-        "max_level": 44,
+        "max_level": 40,
         "save_target_ex": 15,
         "save_target_label": "15 엑잘",
-        "caution_tip": "15 엑잘까지는 다른 부위 푼돈 소비 금지! Stage 2 투사체 속도+2 화살통 자금으로 모으세요.",
+        "caution_tip": "15 엑잘까지는 자잘한 소비를 줄이고 Lv.41 이후 물리 DPS 활과 화살통 교체 자금으로 모으세요.",
         "upgrades": [
             {
                 "priority": "1순위",
                 "title": "[목걸이] 정신력 +30 이상 + 생명력/저항",
                 "price_label": "1~3 엑잘",
                 "cost_ex": 2,
-                "desc": "얼음의 전령 + 바람의 무희 + 전투 격분 동시 활성화를 위한 필수 정신력 확보",
+                "desc": "얼음의 전령, 바람의 무희, 전투 격분 동시 활성화를 위한 필수 정신력 확보",
                 "slot": "amulet",
             },
             {
@@ -4759,7 +5285,7 @@ BUILD_ROADMAP_STAGES: List[Dict[str, Any]] = [
                 "title": "[정신력 젬] 미가공 정신력 젬 8레벨 → 전투 격분 제작",
                 "price_label": "1~2 엑잘",
                 "cost_ex": 1,
-                "desc": "동결 시 격분 충전 자동 수급 · 연발 사격과 환상 시너지",
+                "desc": "동결 시 격분 충전 자동 수급으로 연발 사격과 시너지 확보",
                 "slot": "",
                 "query": "미가공 정신력 젬 (8레벨)",
             },
@@ -4768,91 +5294,91 @@ BUILD_ROADMAP_STAGES: List[Dict[str, Any]] = [
                 "title": "[전직] 1차 전직(액트2 세케마의 시련) → 몰려드는 바람 획득",
                 "price_label": "무료",
                 "cost_ex": 0,
-                "desc": "배반자의 통로 발발라 처치 후 세케마의 시련 클리어 → 공속·이속·회피 폭발",
+                "desc": "배반자의 통로 발발라 처치 후 세케마의 시련 클리어, 공속과 이속, 회피 확보",
                 "slot": "",
             },
         ],
     },
     {
         "id": "stage2_act4_6",
-        "short_title": "2단계 · 액트 4~6",
-        "title": "깃 화살(60764) + 투속 화살통 전환 (액트 4~6)",
-        "level_range": "Lv.45~64",
-        "min_level": 45,
+        "short_title": "2단계 액트 4~6",
+        "title": "물리 DPS 활과 3스킬 완성 (액트 4~6)",
+        "level_range": "Lv.41~64",
+        "min_level": 41,
         "max_level": 64,
         "save_target_ex": 240,
         "save_target_label": "3 디바인",
-        "caution_tip": "여기서 2~3 디바인까지 모은 뒤 T1 맵핑 진입 직전에 고회피/ES 갑옷으로 한 번에 넘어가세요.",
+        "caution_tip": "무리한 필수 유니크나 이른 치명타 전환은 피하고 높은 물리 DPS 활과 화살통, 생명력, 회피, 부족한 저항부터 챙기세요.",
         "upgrades": [
             {
                 "priority": "1순위",
-                "title": "[화살통] 투사체 속도 25%+ · 플랫 냉기/물리 · 투사체 스킬 +2",
-                "price_label": "15~25 엑잘",
+                "title": "[활] 높은 물리 DPS 레어 활 (얼음 화살 80% 냉기 전환)",
+                "price_label": "10~20 엑잘",
                 "cost_ex": 15,
-                "desc": "과부우박 230%+ 화살통 증폭과 결합해 캠페인 후반 딜량 2배 이상 급상승",
-                "slot": "quiver",
+                "desc": "물리 피해 증가, 공격 고정 피해, 공격 속도, 투사체 스킬 레벨이 붙은 레어 활로 화력 강화",
+                "slot": "bow",
             },
             {
                 "priority": "2순위",
-                "title": "[패시브] 싸맨 화살통 + 화살 장인 + 깃 화살(60764) 완성",
-                "price_label": "무료",
-                "cost_ex": 0,
-                "desc": "투사체 속도 증가를 활 피해 증가로 전환하는 과부우박 핵심 시너지 완성",
-                "slot": "",
+                "title": "[화살통] 공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨",
+                "price_label": "5~15 엑잘",
+                "cost_ex": 10,
+                "desc": "레어 화살통 교체로 얼음 화살, 저격, 회오리 사격 기본 피해 안정적 상승",
+                "slot": "quiver",
             },
             {
                 "priority": "3순위",
-                "title": "[전직·오라] 2차 전직 끝없는 탄약(투사체 +1) & Lv.58 혼의 춤 준비",
+                "title": "[방어와 3스킬] 생명력, 회피, 부족한 저항과 회오리 사격(Lv.41 민첩 74)",
                 "price_label": "무료",
                 "cost_ex": 0,
-                "desc": "혼돈의 시련 4방 클리어로 투사체 +1 확보 · Lv.58 혼의 춤 오라 준비",
+                "desc": "2차 전직 끝없는 탄약 확보 후 보스 근처 회오리 1개에 얼음 화살 사격 뒤 사선을 비켜 저격 직접 명중 운용",
                 "slot": "",
             },
         ],
     },
     {
         "id": "stage3_early_map",
-        "short_title": "3단계 · T1~T10",
-        "title": "과부우박 + EV/ES 혼의 춤 안정화 (T1~T10 맵핑)",
-        "level_range": "Lv.65~77",
+        "short_title": "3단계 T1~T10",
+        "title": "비치명타 물리 활과 EV/ES 안정화 (T1~T10 맵핑)",
+        "level_range": "Lv.65~79",
         "min_level": 65,
-        "max_level": 77,
+        "max_level": 79,
         "save_target_ex": 1600,
         "save_target_label": "20 디바인",
-        "caution_tip": "절대 과부우박에 10디바인 이상 과투자 금지! 20~25 디바인이 모일 때까지 모아 쌍둥이 활로 한 번에 전환하세요.",
+        "caution_tip": "초반 맵핑 구간에 10디바인 이상 과투자하지 말고 20~25 디바인을 모아 후반 전환 자금으로 준비하세요.",
         "upgrades": [
             {
                 "priority": "1순위",
-                "title": "[갑옷·투구] 고회피/ES 갑옷 + ES 투구 (혼의 춤 생존력 3배)",
+                "title": "[갑옷과 투구] 고회피/ES 갑옷과 투구 (혼의 춤 생존력 보강)",
                 "price_label": "2~4 디바인",
                 "cost_ex": 160,
-                "desc": "회피 비례 ES 즉시 회복으로 맵핑 즉사 방지 · 안정적인 T10 파밍",
+                "desc": "회피 비례 ES 즉시 회복으로 맵핑 급사 방지와 안정적인 T10 파밍",
                 "slot": "body",
             },
             {
                 "priority": "2순위",
-                "title": "[화살통 1티어] 투사체 속도 35~40% · 활 피해 35%+ · 투사체 +2 · 플랫 냉기",
+                "title": "[화살통] 투사체 속도, 활 스킬 피해, 투사체 +2, 공격 고정 피해",
                 "price_label": "4~7 디바인",
                 "cost_ex": 320,
-                "desc": "쌍둥이 활 전환 후에도 그대로 쓰는 졸업급 화살통 선투자",
+                "desc": "후반 활 교체 후에도 계속 쓰는 상위 레어 화살통 선투자",
                 "slot": "quiver",
             },
             {
                 "priority": "3순위",
-                "title": "[반지·장갑] 플랫 냉기/물리 피해 + 원소 저항 75% 캡",
+                "title": "[반지와 장갑] 공격 고정 피해와 원소 저항 75% 상한 확보",
                 "price_label": "2~4 디바인",
                 "cost_ex": 160,
-                "desc": "원소 저항 75% 캡 + 플랫 피해 보강으로 T10 고속 파밍 완성",
+                "desc": "원소 저항 75%와 생명력, 공격 고정 피해 보강으로 T10 고속 파밍 완성",
                 "slot": "ring1",
             },
         ],
     },
     {
         "id": "stage4_mid_map",
-        "short_title": "4단계 · T11~T15",
-        "title": "쌍둥이 활 전환 + 폴시르켈른 이중 전령 (T11~T15)",
-        "level_range": "Lv.78~84",
-        "min_level": 78,
+        "short_title": "4단계 T11~T15",
+        "title": "상위 활 전환과 엔드게임 세팅 진입 (T11~T15)",
+        "level_range": "Lv.80~84",
+        "min_level": 80,
         "max_level": 84,
         "save_target_ex": 2800,
         "save_target_label": "35~55 디바인",
@@ -5431,7 +5957,8 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             "border-radius: 5px; padding: 2px 6px; font-weight: bold; font-size: 12px; }"
         )
         self.spin_exalted.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
-        self.spin_exalted.setFixedWidth(68)
+        self.spin_exalted.setMinimumWidth(84)
+        self.spin_exalted.setFixedWidth(84)
         self.spin_exalted.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_exalted)
 
@@ -5449,7 +5976,8 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             "border-radius: 5px; padding: 2px 6px; font-weight: bold; font-size: 12px; }"
         )
         self.spin_divine.setToolTip("화폐 보관함을 열면 고해상도 스캔으로 자동 갱신됩니다")
-        self.spin_divine.setFixedWidth(64)
+        self.spin_divine.setMinimumWidth(78)
+        self.spin_divine.setFixedWidth(78)
         self.spin_divine.valueChanged.connect(self._on_controls_changed)
         row1.addWidget(self.spin_divine)
 
@@ -5489,6 +6017,14 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
         self._upgrades_box = QtWidgets.QVBoxLayout()
         self._upgrades_box.setSpacing(6)
         outer.addLayout(self._upgrades_box)
+
+        self.lbl_current_level_guide = QtWidgets.QLabel("")
+        self.lbl_current_level_guide.setWordWrap(True)
+        self.lbl_current_level_guide.setStyleSheet(
+            "background-color: #0E1B2B; color: #BAE6FD; border: 1px solid #2A4B6C; "
+            "border-radius: 7px; padding: 7px 10px; font-size: 11px; font-weight: bold;"
+        )
+        outer.addWidget(self.lbl_current_level_guide)
 
         # ── 4. 3순위(소형 · 9~10px + 기본 접힘): 상세 정보 토글 ──
         self.btn_toggle_details = QtWidgets.QPushButton("▶ 상세 정보 펼치기 (보유 화폐 내역 · 돈 아끼는 팁 · 선택 빌드 스킬/콤보)")
@@ -5681,6 +6217,7 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             item = lay.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.setParent(None)
                 w.deleteLater()
             elif item.layout() is not None:
                 InAppBuildRoadmapWidget._clear_layout(item.layout())
@@ -5853,10 +6390,24 @@ class InAppBuildRoadmapWidget(QtWidgets.QWidget):
             self._upgrades_box.addWidget(card)
             self.upgrade_cards.append(card)
 
+        cur_derived = derive_default_deadeye_skills(self._level)
+        if self._level < 80:
+            self.lbl_current_level_guide.setText(
+                f"현재 Lv.{self._level} ({cur_derived['stage_range']}) 기준 운용: "
+                f"{cur_derived['short_summary']}\n"
+                f"{cur_derived['combo_guide']}"
+            )
+        else:
+            self.lbl_current_level_guide.setText(
+                f"현재 Lv.{self._level} ({cur_derived['stage_range']}) 엔드게임 운용: "
+                f"{cur_derived['short_summary']}\n"
+                f"{cur_derived['combo_guide']}"
+            )
+
         rot = get_target_build_skill_guide(self._target_build)
-        self.lbl_rotation_title.setText(rot["title"])
+        self.lbl_rotation_title.setText(f"목표 최종 빌드 (Lv.80+ 참고): {rot['title']}")
         skills_lines = "\n".join(f"• {s}" for s in rot["active_skills"])
-        self.lbl_rotation_skills.setText(f"🎯 핵심 액티브 스킬 & 보조 젬\n{skills_lines}")
+        self.lbl_rotation_skills.setText(f"🎯 목표 최종 빌드 액티브 스킬과 보조 젬\n{skills_lines}")
         self.lbl_rotation_auras.setText(f"💠 정신력 오라 (자동 발동): {rot['spirit_auras']}")
         self.lbl_rotation_mapping.setText(f"🗺️ {rot['mapping_howto']}")
         self.lbl_rotation_boss.setText(f"💀 {rot['boss_howto']}")

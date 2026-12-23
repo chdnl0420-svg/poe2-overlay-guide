@@ -1136,6 +1136,7 @@ def load_passive_tree_layout(data_dir: Path) -> Dict[str, Any]:
     nodes_by_id: Dict[str, Dict[str, Any]] = {}
     edges: List[Tuple[str, str]] = []
     stage_routes: Dict[str, Any] = {}
+    origin_node_id: str = ""
 
     def _ingest_nodes(raw_nodes: Any) -> None:
         if isinstance(raw_nodes, list):
@@ -1152,6 +1153,7 @@ def load_passive_tree_layout(data_dir: Path) -> Dict[str, Any]:
                     "rx": float(rx),
                     "ry": float(ry),
                     "kind": str(item.get("kind", item.get("type", "small"))),
+                    "stage_id": str(item.get("stage_id", "") or ""),
                 }
         elif isinstance(raw_nodes, dict):
             for nid, item in raw_nodes.items():
@@ -1166,6 +1168,7 @@ def load_passive_tree_layout(data_dir: Path) -> Dict[str, Any]:
                     "rx": float(rx),
                     "ry": float(ry),
                     "kind": str(item.get("kind", item.get("type", "small"))),
+                    "stage_id": str(item.get("stage_id", "") or ""),
                 }
 
     def _ingest_edges(raw_edges: Any) -> None:
@@ -1188,6 +1191,9 @@ def load_passive_tree_layout(data_dir: Path) -> Dict[str, Any]:
         try:
             raw = json.loads(fpath.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
+                raw_origin = str(raw.get("origin_node_id", "") or "").strip()
+                if raw_origin:
+                    origin_node_id = raw_origin
                 if "nodes" in raw:
                     _ingest_nodes(raw["nodes"])
                     loaded_any = True
@@ -1206,12 +1212,15 @@ def load_passive_tree_layout(data_dir: Path) -> Dict[str, Any]:
         _ingest_nodes(FALLBACK_TREE_LAYOUT["nodes"])
         _ingest_edges(FALLBACK_TREE_LAYOUT["edges"])
 
-    # 중복 엣지 제거
+    if not origin_node_id and "50459" in nodes_by_id:
+        origin_node_id = "50459"
+
     unique_edges = list(dict.fromkeys(edges))
     return {
         "nodes": nodes_by_id,
         "edges": unique_edges,
         "stage_routes": stage_routes,
+        "origin_node_id": origin_node_id,
         "from_external": loaded_any,
     }
 
@@ -1424,48 +1433,67 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
         nodes = self.layout_data.get("nodes", {})
         checked_norm = {_norm(x) for x in (checked_names or set())}
 
-        # 1) stage_overlays / stage_routes에 명시적 ID 목록이 있으면 우선 적용
         stage_id = str(stage.get("id", ""))
         route_cfg = self.layout_data.get("stage_routes", {}).get(stage_id)
         if isinstance(route_cfg, dict):
-            self.taken_ids.update(str(x) for x in route_cfg.get("taken", []))
-            self.taken_ids.update(str(x) for x in route_cfg.get("active_path", []))
-            self.next_ids.update(str(x) for x in route_cfg.get("take_next", []))
-            self.next_ids.update(str(x) for x in route_cfg.get("next_nodes", []))
-            self.remove_ids.update(str(x) for x in route_cfg.get("respec_remove", []))
-            self.add_ids.update(str(x) for x in route_cfg.get("respec_add", []))
+            self.taken_ids.update(str(x) for x in route_cfg.get("taken", []) if str(x) in nodes)
+            self.taken_ids.update(str(x) for x in route_cfg.get("active_path", []) if str(x) in nodes)
+            self.next_ids.update(str(x) for x in route_cfg.get("take_next", []) if str(x) in nodes)
+            self.next_ids.update(str(x) for x in route_cfg.get("next_nodes", []) if str(x) in nodes)
+            self.remove_ids.update(str(x) for x in route_cfg.get("respec_remove", []) if str(x) in nodes)
+            self.add_ids.update(str(x) for x in route_cfg.get("respec_add", []) if str(x) in nodes)
+            for nid in list(self.next_ids):
+                nd = nodes.get(nid, {})
+                if _norm(nd.get("name_ko", "")) in checked_norm or _norm(nd.get("name_en", "")) in checked_norm:
+                    self.next_ids.discard(nid)
+                    self.taken_ids.add(nid)
+            self.next_ids -= self.remove_ids
+            self.add_ids -= self.remove_ids
+        else:
+            def _match_node_list(items: List[Dict[str, Any]]) -> List[str]:
+                found: List[str] = []
+                for it in items:
+                    ko = _norm(it.get("name_ko", ""))
+                    en = _norm(it.get("name_en", ""))
+                    matched_id: Optional[str] = None
+                    for nid, nd in nodes.items():
+                        nko = _norm(nd.get("name_ko", ""))
+                        nen = _norm(nd.get("name_en", ""))
+                        if (ko and nko and ko == nko) or (en and nen and en == nen):
+                            matched_id = nid
+                            break
+                    if matched_id is None:
+                        for nid, nd in nodes.items():
+                            nko = _norm(nd.get("name_ko", ""))
+                            nen = _norm(nd.get("name_en", ""))
+                            if (ko and nko and (ko in nko or nko in ko)) or (en and nen and (en in nen or nen in en)):
+                                matched_id = nid
+                                break
+                    if matched_id is not None:
+                        found.append(matched_id)
+                return found
 
-        # 2) 이름 매칭으로 보조 매핑 (한글/영문 부분 포함 허용)
-        def _match_node_list(items: List[Dict[str, Any]]) -> List[str]:
-            found: List[str] = []
-            for it in items:
-                ko = _norm(it.get("name_ko", ""))
-                en = _norm(it.get("name_en", ""))
-                for nid, nd in nodes.items():
-                    nko = _norm(nd.get("name_ko", ""))
-                    nen = _norm(nd.get("name_en", ""))
-                    if (ko and nko and (ko in nko or nko in ko)) or (en and nen and (en in nen or nen in en)):
-                        found.append(nid)
-                        break
-            return found
+            for nid in _match_node_list(stage.get("take_next", [])):
+                nd = nodes.get(nid, {})
+                if _norm(nd.get("name_ko", "")) in checked_norm or _norm(nd.get("name_en", "")) in checked_norm:
+                    self.taken_ids.add(nid)
+                else:
+                    self.next_ids.add(nid)
 
-        for nid in _match_node_list(stage.get("take_next", [])):
-            nd = nodes.get(nid, {})
-            if _norm(nd.get("name_ko", "")) in checked_norm or _norm(nd.get("name_en", "")) in checked_norm:
-                self.taken_ids.add(nid)
-            else:
-                self.next_ids.add(nid)
+            for nid in _match_node_list(stage.get("respec_remove", [])):
+                self.remove_ids.add(nid)
 
-        for nid in _match_node_list(stage.get("respec_remove", [])):
-            self.remove_ids.add(nid)
+            for nid in _match_node_list(stage.get("respec_add", [])):
+                self.add_ids.add(nid)
 
-        for nid in _match_node_list(stage.get("respec_add", [])):
-            self.add_ids.add(nid)
-
-        # 시작점 노드는 항상 진행 경로 기점으로 포함
-        for nid, nd in nodes.items():
-            if nd.get("kind") == "origin" or "start" in nid.lower():
-                self.taken_ids.add(nid)
+        origin_id = str(self.layout_data.get("origin_node_id", "") or "")
+        if origin_id and origin_id in nodes:
+            self.taken_ids.add(origin_id)
+            self.remove_ids.discard(origin_id)
+        else:
+            for nid, nd in nodes.items():
+                if nd.get("kind") == "origin" or "start" in nid.lower():
+                    self.taken_ids.add(nid)
 
         # 클릭 가능한 원클릭 검색 복사 바에 현재 단계 다음 노드·리스펙 노드 반영
         next_chip_names: List[str] = []
@@ -2462,12 +2490,13 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             painter.setPen(fg)
             painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, text)
 
-        # 찍어야 할 빌드 패시브 노드 아이콘에만 정교한 이중 테두리 링 + 미학습 순서 숫자 배지 표시
-        # 링 -> 숫자 배지 -> 라벨 순으로 분리해 서로 가려지지 않게 배치
+        origin_id = str(self.layout_data.get("origin_node_id", "") or "")
         allocated_ids: Set[str] = set(self._detected_allocated_ids)
+        if origin_id and origin_id in target_ids:
+            allocated_ids.add(origin_id)
         for nid in target_ids:
             nd_chk = nodes.get(nid, {})
-            if str(nd_chk.get("kind", "")).lower() in ("start", "origin"):
+            if str(nd_chk.get("kind", "")).lower() in ("start", "origin", "class_start"):
                 allocated_ids.add(nid)
         order_map = compute_unallocated_node_order(
             target_ids=target_ids,
@@ -2477,6 +2506,7 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             next_ids=self.next_ids,
             add_ids=self.add_ids,
             remove_ids=self.remove_ids,
+            start_node_id=origin_id or None,
         )
 
         pending_badges: List[Tuple[float, float, float, int]] = []
@@ -2498,11 +2528,11 @@ class PassiveTreeOverlayCanvas(QtWidgets.QWidget):
             is_allocated = (nid in allocated_ids) and (nid not in self.remove_ids)
 
             if is_allocated:
-                if kind in ("start", "origin"):
+                if kind in ("start", "origin", "class_start") or (origin_id and nid == origin_id):
                     if self.calibration_mode:
                         painter.setPen(QtGui.QPen(QtGui.QColor("#E0B05C"), w_ring))
                         painter.drawEllipse(pt, r, r)
-                        pending_labels.append((sx, sy + r + 14, "★ 레인저 시작점", QtGui.QColor("#E0B05C")))
+                        pending_labels.append((sx, sy + r + 14, f"★ {name_ko}", QtGui.QColor("#E0B05C")))
                     continue
                 # 이미 배운 노드: 시선을 뺏지 않도록 은은한 반투명 링만 표시 (숫자 배지 제외)
                 painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 45), w_glow * 0.7))

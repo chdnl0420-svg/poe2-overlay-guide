@@ -72,6 +72,9 @@ from in_app_game_views import (
     InAppPassiveTreeWidget,
     InAppQuestGuideWidget,
     InAppSkillGuideWidget,
+    derive_default_deadeye_skills,
+    match_passive_stage_for_level,
+    nonoverlap_stage_bounds,
 )
 from zone_router import analyze_zone_route, rank_quests_for_current_zone
 from gem_cutting_overlay import (
@@ -595,9 +598,27 @@ def build_level_buy_recommendations(
     level: int,
     equipped_items: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """현재 캐릭터 레벨(level)에서 즉시 착용 가능한 핵심 장비만 골라 장착 중 / 지금 구매 추천 목록을 반환합니다."""
     lv = max(1, int(level or 1))
     eq_map = equipped_items if isinstance(equipped_items, dict) else {}
+    if lv >= 41:
+        if lv <= 64:
+            return [
+                "활: 높은 물리 DPS 레어 활 (얼음 화살 80% 냉기 전환, 물리 피해 증가, 공격 고정 피해, 공격 속도, 투사체 스킬 레벨)",
+                "화살통: 공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨 우선",
+                "방어구와 장신구: 최대 생명력, 회피, 부족한 원소 저항, 장화 이동 속도, 목걸이 정신력과 투사체 스킬 레벨",
+            ]
+        if lv <= 79:
+            return [
+                "활: 초반 맵핑 비치명타 높은 물리 DPS 레어 활 (80% 냉기 전환, 공격 고정 피해, 공격 속도, 투사체 스킬 레벨)",
+                "화살통: 공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨",
+                "방어구와 장신구: 원소 저항 75% 상한, 최대 생명력, 높은 회피, 장화 이동 속도, 목걸이 정신력",
+            ]
+        return [
+            "활: 상위 물리 DPS 활 (80% 냉기 전환, 공격 고정 피해, 공격 속도, 치명타 확률, 투사체 스킬 레벨)",
+            "화살통: 공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨, 치명타",
+            "방어구와 장신구: 원소와 카오스 저항, 최대 생명력, 회피와 에너지 보호막, 목걸이 정신력",
+        ]
+
     equipped_names_blob = " ".join(
         str(rec.get("name", "") if isinstance(rec, dict) else rec).lower()
         for rec in eq_map.values()
@@ -742,6 +763,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._prev_zone_name: str = ""
         self.current_zone_data: Optional[Dict[str, Any]] = None
         self.manual_stage_override: Optional[str] = None
+        self._active_build_profile: Optional[Dict[str, Any]] = build_importer.load_active_build_profile(
+            self.store.data_dir
+        )
 
         self.guide_active: bool = bool(self.user_state.get("guide_active", True))
         # v1.0.86: 하단 가이드 배너(TutorialGuideBanner) 기본 비활성화 (기존 user_state의 show_zone_tutorial=true도 기본 OFF 전환)
@@ -865,6 +889,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         self._setup_window_flags()
         self._build_ui()
+        if self._active_build_profile is not None:
+            self._apply_build_profile_to_views(self._active_build_profile)
         self._no_wheel_filter = _NoWheelChangeFilter(self)
         self.install_no_wheel_filters()
         self._setup_system_tray()
@@ -1475,7 +1501,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     # ── 페이지 1: ⚔️ 스킬 추천 ──────────────────────────────────────
     def _build_skill_page(self) -> QtWidgets.QWidget:
-        self.in_app_skill_view = InAppSkillGuideWidget()
+        self.in_app_skill_view = InAppSkillGuideWidget(store=self.store)
         self.in_app_skill_view.set_level(self.current_level)
         return self.in_app_skill_view
 
@@ -1605,7 +1631,8 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         c_lay.setSpacing(10)
 
         self.in_app_equipment_view = InAppEquipmentPaperdollWidget(
-            on_open_trade_url=self._open_trade_url
+            on_open_trade_url=self._open_trade_url,
+            store=self.store,
         )
         self.in_app_equipment_view.update_gear(
             level=self.current_level,
@@ -1700,9 +1727,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         g_lay.setContentsMargins(14, 12, 14, 12)
         g_lay.setSpacing(8)
 
-        g_hdr = QtWidgets.QLabel("📖 부위별 추천 장비 세팅 가이드라인 (데드아이 아이스샷)")
-        g_hdr.setProperty("class", "SectionTitle")
-        g_lay.addWidget(g_hdr)
+        self.lbl_gear_guide_hdr = QtWidgets.QLabel("📖 부위별 추천 장비 세팅 가이드라인")
+        self.lbl_gear_guide_hdr.setProperty("class", "SectionTitle")
+        g_lay.addWidget(self.lbl_gear_guide_hdr)
 
         self.lbl_level_buy_guide = QtWidgets.QLabel("")
         self.lbl_level_buy_guide.setWordWrap(True)
@@ -1711,57 +1738,22 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "padding: 8px 10px; color: #E2E8F0; font-size: 11px; line-height: 1.45;"
         )
         g_lay.addWidget(self.lbl_level_buy_guide)
-        self._refresh_level_buy_guide()
 
-        guide_rows = [
-            (
-                "🏹 활 (Bow)",
-                "Lv.11 감시자 활 → Lv.28+ 이중 시위 활 → 쌍둥이 활 · 핵심: "
-                "<span style='color:#38BDF8; font-weight:bold;'>물리 피해% + 물리/원소 깡딜 + 공속 + 치명타 + 투사체 레벨</span>",
-            ),
-            (
-                "🎯 화살통 (Quiver)",
-                "<span style='color:#38BDF8; font-weight:bold;'>투사체 스킬 레벨 +1~2 · 공속 · 깡딜 · 활 피해 · 치명타</span>",
-            ),
-            (
-                "👢 장화 (Boots)",
-                "<span style='color:#E0B05C; font-weight:bold;'>이동 속도 20~35% 1순위 필수!</span> · 최대 생명력 · 원소 저항",
-            ),
-            (
-                "🛡 갑옷 (Body Armour)",
-                "회피/에쉴 · <span style='color:#E0B05C; font-weight:bold;'>정신력(Spirit) +30~60</span> · 최대 생명력 · 원소 저항 2줄+",
-            ),
-            (
-                "🪖 투구 · 장갑",
-                "투구(<span style='color:#CBD5E1;'>생명력·저항·회피/에쉴</span>) / "
-                "장갑(<span style='color:#38BDF8;'>공속·깡딜·생명력·저항</span>)",
-            ),
-            (
-                "💍 목걸이 · 반지 · 허리띠",
-                "목걸이(<span style='color:#E0B05C;'>정신력·투사체 레벨·능력치</span>) / "
-                "반지(<span style='color:#38BDF8;'>깡딜·생명력·저항 75%·마나 흡수</span>) / "
-                "허리띠(<span style='color:#CBD5E1;'>생명력·저항·부적 슬롯</span>)",
-            ),
-        ]
-        for slot_title, slot_desc in guide_rows:
-            row_lbl = QtWidgets.QLabel(
-                f"<b style='color:#F3DC9B;'>{slot_title}</b>  "
-                f"<span style='color:#E2E8F0;'>{slot_desc}</span>"
-            )
-            row_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
-            row_lbl.setWordWrap(True)
-            row_lbl.setStyleSheet("font-size: 12px; padding: 2px 0px;")
-            g_lay.addWidget(row_lbl)
+        self._gear_guide_rows_layout = QtWidgets.QVBoxLayout()
+        self._gear_guide_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._gear_guide_rows_layout.setSpacing(4)
+        self._gear_guide_row_labels: List[QtWidgets.QLabel] = []
+        g_lay.addLayout(self._gear_guide_rows_layout)
 
-        self.lbl_gear_priority_tip = QtWidgets.QLabel(
-            "⚡ 교체 우선순위: 딜 부족 → 활·화살통·반지 깡딜 / 생존 부족 → 원소 저항 75%·장화 이속·생명력"
-        )
+        self.lbl_gear_priority_tip = QtWidgets.QLabel("")
         self.lbl_gear_priority_tip.setWordWrap(True)
         self.lbl_gear_priority_tip.setStyleSheet(
             "background-color: #112333; color: #7DD3FC; border: 1px solid #1E4968; "
             "border-radius: 6px; padding: 7px 10px; font-size: 12px; font-weight: bold;"
         )
         g_lay.addWidget(self.lbl_gear_priority_tip)
+        self._refresh_level_buy_guide()
+        self._refresh_gear_guide()
         c_lay.addWidget(guide_card)
 
         c_lay.addStretch(1)
@@ -3630,7 +3622,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 "• 퀘스트 마커 및 보스 처치 후 다음 연결 지역으로 이동하세요.\n• 5~10레벨마다 주무기 교체를 점검하세요."
             )
             self.lbl_next_zone_pill.setText("다음 이동: 지도(U) 확인")
-        self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        self.lbl_level_tip.setText(f"★ {self._current_level_tip_text()}")
         advice_now = self._compute_zone_route_advice()
         self._refresh_ai_nav_target(advice=advice_now)
         self._refresh_quest_guide_view(advice=advice_now)
@@ -3652,8 +3644,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.spn_sim_lv.setValue(self.current_level)
         self.spn_sim_lv.blockSignals(False)
         self._update_build_headline()
-        self.lbl_level_tip.setText(f"★ {self.store.get_level_build_tip(self.current_level)}")
+        self.lbl_level_tip.setText(f"★ {self._current_level_tip_text()}")
         self._refresh_level_buy_guide()
+        self._refresh_gear_guide()
         if hasattr(self, "in_app_skill_view"):
             self.in_app_skill_view.set_level(self.current_level)
         if hasattr(self, "in_app_equipment_view"):
@@ -3717,21 +3710,188 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._sync_in_app_build_views()
         self._refresh_passive_panel()
 
+    def _current_level_tip_text(self) -> str:
+        profile = getattr(self, "_active_build_profile", None)
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            bname = str(profile.get("build_name", "커스텀 빌드")).strip()
+            return f"{bname} 기준 Lv.{self.current_level} 장비와 패시브를 점검하세요."
+        derived = derive_default_deadeye_skills(self.current_level, self.store)
+        if 41 <= self.current_level <= 64:
+            return (
+                f"{derived['stage_range']} 구간: 얼음 화살, 저격, 회오리 사격(Lv.41 민첩 74 미가공 스킬 11레벨)과 "
+                "높은 물리 DPS 활(80% 냉기 전환), 화살통, 생명력, 회피, 부족한 저항을 우선 챙기세요."
+            )
+        return self.store.get_level_build_tip(self.current_level)
+
     def _sync_in_app_build_views(self) -> None:
-        """빌드 URL 임포트·프리셋 전환 시 스킬·패시브·아이템 3개 인앱 탭을 모두 즉시 갱신합니다."""
         profile = build_importer.load_active_build_profile(self.store.data_dir)
+        layout_data: Optional[Dict[str, Any]] = None
+        layout_file = self.store.data_dir / "passive_tree_layout.json"
+        if layout_file.is_file():
+            try:
+                layout_data = json.loads(layout_file.read_text(encoding="utf-8-sig"))
+            except Exception:
+                layout_data = None
+        self._apply_build_profile_to_views(profile, layout_data=layout_data)
+
+    def _apply_build_profile_to_views(
+        self,
+        profile: Optional[Dict[str, Any]],
+        layout_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            self._active_build_profile = dict(profile)
+        else:
+            self._active_build_profile = None
+        is_default = self._active_build_profile is None
         if hasattr(self, "in_app_skill_view"):
-            self.in_app_skill_view.set_custom_build_profile(profile)
+            self.in_app_skill_view.set_custom_build_profile(self._active_build_profile)
         if hasattr(self, "in_app_equipment_view"):
-            self.in_app_equipment_view.set_custom_build_profile(profile)
+            self.in_app_equipment_view.set_custom_build_profile(self._active_build_profile)
         if hasattr(self, "in_app_passive_tree"):
-            layout_file = self.store.data_dir / "passive_tree_layout.json"
-            if layout_file.is_file():
-                try:
-                    layout_data = json.loads(layout_file.read_text(encoding="utf-8-sig"))
-                    self.in_app_passive_tree.reload_from_layout(layout_data, level=self.current_level)
-                except Exception:
-                    pass
+            self.in_app_passive_tree.set_custom_build_profile(self._active_build_profile)
+            if isinstance(layout_data, dict):
+                self.in_app_passive_tree.reload_from_layout(
+                    layout_data,
+                    level=self.current_level,
+                    is_default=is_default,
+                )
+        self._refresh_level_buy_guide()
+        self._refresh_gear_guide()
+        if hasattr(self, "lbl_level_tip"):
+            self.lbl_level_tip.setText(f"★ {self._current_level_tip_text()}")
+        if hasattr(self, "passive_layout"):
+            self._refresh_passive_panel()
+
+    def _refresh_gear_guide(self) -> None:
+        if not hasattr(self, "_gear_guide_rows_layout"):
+            return
+        while self._gear_guide_rows_layout.count():
+            item = self._gear_guide_rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._gear_guide_row_labels = []
+
+        profile = getattr(self, "_active_build_profile", None)
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            bname = str(profile.get("build_name", "커스텀 빌드")).strip()
+            self.lbl_gear_guide_hdr.setText(f"📖 부위별 추천 장비 세팅 가이드라인 ({bname})")
+            custom_stats = profile.get("slot_core_stats") or {}
+            slot_labels = [
+                ("bow", "🏹 주무기"),
+                ("quiver", "🎯 보조무기"),
+                ("boots", "👢 장화"),
+                ("body", "🛡 갑옷"),
+                ("helmet", "🪖 투구"),
+                ("gloves", "🧤 장갑"),
+                ("amulet", "📿 목걸이"),
+                ("ring1", "💍 반지"),
+                ("belt", "🧷 허리띠"),
+            ]
+            rows: List[Tuple[str, str]] = []
+            for skey, slabel in slot_labels:
+                val = str(custom_stats.get(skey, "") or "").strip()
+                if val:
+                    rows.append((slabel, val))
+            if not rows:
+                rows.append(("📌 핵심 옵션", f"{bname} 빌드 옵션과 생존 저항을 우선 확보하세요."))
+            for slot_title, slot_desc in rows:
+                row_lbl = QtWidgets.QLabel(
+                    f"<b style='color:#F3DC9B;'>{slot_title}</b>  "
+                    f"<span style='color:#E2E8F0;'>{slot_desc}</span>"
+                )
+                row_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+                row_lbl.setWordWrap(True)
+                row_lbl.setStyleSheet("font-size: 12px; padding: 2px 0px;")
+                self._gear_guide_rows_layout.addWidget(row_lbl)
+                self._gear_guide_row_labels.append(row_lbl)
+            self.lbl_gear_priority_tip.setText(f"⚡ {bname} 기준 주무기 화력과 부족한 저항, 생명력을 함께 맞추세요.")
+            return
+
+        lv = self.current_level
+        _, _, rng_lbl = nonoverlap_stage_bounds(lv)
+        derived = derive_default_deadeye_skills(lv, self.store)
+        skill_names = ", ".join(c["name_ko"] for c in derived["active_core"]) or "번개 화살"
+        self.lbl_gear_guide_hdr.setText(
+            f"📖 부위별 추천 장비 세팅 가이드라인 (데드아이 {rng_lbl}, {skill_names})"
+        )
+        if lv < 80:
+            guide_rows = [
+                (
+                    "🏹 활 (Bow)",
+                    "<span style='color:#38BDF8; font-weight:bold;'>높은 물리 DPS 레어 활 (얼음 화살 80% 냉기 전환)</span>, "
+                    "물리 피해 증가, 공격 고정 피해, 공격 속도, 투사체 스킬 레벨",
+                ),
+                (
+                    "🎯 화살통 (Quiver)",
+                    "<span style='color:#38BDF8; font-weight:bold;'>공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨</span>",
+                ),
+                (
+                    "👢 장화 (Boots)",
+                    "<span style='color:#E0B05C; font-weight:bold;'>이동 속도 우선</span>, 최대 생명력, 회피, 부족한 원소 저항",
+                ),
+                (
+                    "🛡 갑옷 (Body Armour)",
+                    "높은 회피, <span style='color:#E0B05C; font-weight:bold;'>정신력</span>, 최대 생명력, 부족한 원소 저항",
+                ),
+                (
+                    "🪖 투구와 장갑",
+                    "투구(최대 생명력, 회피, 부족한 원소 저항) / 장갑(공격 속도, 공격 고정 피해, 최대 생명력, 부족한 원소 저항)",
+                ),
+                (
+                    "💍 목걸이, 반지, 허리띠",
+                    "목걸이(투사체 스킬 레벨, 정신력, 부족한 능력치) / 반지(공격 고정 피해, 최대 생명력, 부족한 원소 저항, 마나 수급) / 허리띠(최대 생명력, 부족한 원소 저항, 힘, 호부 슬롯)",
+                ),
+            ]
+            priority_txt = (
+                "⚡ 교체 우선순위: 화력은 높은 물리 DPS 활(80% 냉기 전환)과 화살통, 공격 고정 피해, 공격 속도, 스킬 레벨 / "
+                "생존은 최대 생명력, 회피, 부족한 원소 저항과 장화 이동 속도"
+            )
+        else:
+            guide_rows = [
+                (
+                    "🏹 활 (Bow)",
+                    "<span style='color:#38BDF8; font-weight:bold;'>상위 물리 DPS 활 (80% 냉기 전환)</span>, "
+                    "물리 피해 증가, 공격 고정 피해, 공격 속도, 치명타 확률, 투사체 스킬 레벨",
+                ),
+                (
+                    "🎯 화살통 (Quiver)",
+                    "<span style='color:#38BDF8; font-weight:bold;'>공격 고정 피해, 활 스킬 피해, 공격 속도, 투사체 스킬 레벨, 치명타</span>",
+                ),
+                (
+                    "👢 장화 (Boots)",
+                    "<span style='color:#E0B05C; font-weight:bold;'>이동 속도 30% 이상</span>, 최대 생명력, 회피, 원소와 카오스 저항",
+                ),
+                (
+                    "🛡 갑옷 (Body Armour)",
+                    "높은 회피와 에너지 보호막, <span style='color:#E0B05C; font-weight:bold;'>정신력</span>, 최대 생명력, 원소 저항",
+                ),
+                (
+                    "🪖 투구와 장갑",
+                    "투구(에너지 보호막, 최대 생명력, 회피, 저항) / 장갑(공격 속도, 공격 고정 피해, 최대 생명력, 저항)",
+                ),
+                (
+                    "💍 목걸이, 반지, 허리띠",
+                    "목걸이(투사체 스킬 레벨, 정신력, 치명타) / 반지(공격 고정 피해, 생명력, 저항, 마나 수급) / 허리띠(생명력, 저항, 힘, 호부 슬롯)",
+                ),
+            ]
+            priority_txt = (
+                "⚡ 엔드게임 우선순위: 상위 물리 DPS 활과 치명타 전환, 화살통, 회피와 에너지 보호막 하이브리드, 원소와 카오스 저항 확보"
+            )
+
+        for slot_title, slot_desc in guide_rows:
+            row_lbl = QtWidgets.QLabel(
+                f"<b style='color:#F3DC9B;'>{slot_title}</b>  "
+                f"<span style='color:#E2E8F0;'>{slot_desc}</span>"
+            )
+            row_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
+            row_lbl.setWordWrap(True)
+            row_lbl.setStyleSheet("font-size: 12px; padding: 2px 0px;")
+            self._gear_guide_rows_layout.addWidget(row_lbl)
+            self._gear_guide_row_labels.append(row_lbl)
+        self.lbl_gear_priority_tip.setText(priority_txt)
 
     # ── 패시브 & 리스펙 렌더링 ─────────────────────────────────────
     def _on_stage_combo_changed(self, idx: int) -> None:
@@ -3745,15 +3905,17 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _refresh_passive_panel(self) -> None:
         stages = self.store.get_passive_stages()
+        manual_override = getattr(self, "manual_stage_override", None)
         stage = None
-        if self.manual_stage_override:
+        if manual_override:
             for st in stages:
-                if st.get("id") == self.manual_stage_override:
+                if st.get("id") == manual_override:
                     stage = st
                     break
         if stage is None:
             self.manual_stage_override = None
-            stage = self.store.match_passive_stage(self.current_level)
+            manual_override = None
+            stage = match_passive_stage_for_level(stages, self.current_level) or self.store.match_passive_stage(self.current_level)
             for i in range(self.cmb_stage.count()):
                 if self.cmb_stage.itemData(i) == stage.get("id"):
                     self.cmb_stage.blockSignals(True)
@@ -3765,18 +3927,36 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             saved_alloc = set(str(x) for x in (self.user_state.get("allocated_passive_ids") or []))
             self.in_app_passive_tree.set_build_state(
                 level=self.current_level,
-                preview_stage_id=self.manual_stage_override,
+                preview_stage_id=manual_override,
                 allocated_ids=saved_alloc,
                 stage_summary=str(stage.get("title", "")),
             )
-            if self.manual_stage_override:
+            if manual_override:
                 self.in_app_passive_tree.fit_to_tree()
 
         while self.passive_layout.count():
             item = self.passive_layout.takeAt(0)
             w = item.widget()
             if w:
+                w.setParent(None)
                 w.deleteLater()
+
+        if getattr(self, "_active_build_profile", None) is None:
+            derived = derive_default_deadeye_skills(self.current_level, self.store)
+            trio_card = QtWidgets.QFrame()
+            trio_card.setProperty("class", "Card")
+            tr_lay = QtWidgets.QVBoxLayout(trio_card)
+            tr_lay.setContentsMargins(14, 10, 14, 10)
+            tr_lay.setSpacing(4)
+            tr_hdr = QtWidgets.QLabel(f"▸ {derived['short_summary']}")
+            tr_hdr.setWordWrap(True)
+            tr_hdr.setStyleSheet("color: #7DD3FC; font-weight: bold;")
+            tr_lay.addWidget(tr_hdr)
+            tr_body = QtWidgets.QLabel(derived["combo_guide"])
+            tr_body.setWordWrap(True)
+            tr_body.setProperty("class", "Muted")
+            tr_lay.addWidget(tr_body)
+            self.passive_layout.addWidget(trio_card)
 
         sum_card = QtWidgets.QFrame()
         sum_card.setObjectName("TipCard")
@@ -4527,12 +4707,31 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self._refresh_level_buy_guide()
 
     def _refresh_level_buy_guide(self) -> None:
-        """장비 비교 탭의 현재 레벨 맞춤 구매 추천 목록을 갱신합니다."""
         if not hasattr(self, "lbl_level_buy_guide"):
             return
+        profile = getattr(self, "_active_build_profile", None)
+        if isinstance(profile, dict) and not profile.get("is_default", False):
+            bname = str(profile.get("build_name", "커스텀 빌드")).strip()
+            uniques_map = profile.get("recommended_uniques") or {}
+            lines: List[str] = []
+            for slot_k, entries in uniques_map.items():
+                if not isinstance(entries, list):
+                    continue
+                for u in entries:
+                    if isinstance(u, (list, tuple)) and len(u) >= 3:
+                        lines.append(f"[{slot_k}] {u[1]} (Lv.{u[0]}+) {u[2]}")
+            header = f"<b>{bname} Lv.{self.current_level} 장비 가이드</b>"
+            body = "<br>".join(lines) if lines else "가져온 빌드의 부위별 핵심 옵션에 맞춰 레어 장비를 우선 맞추세요."
+            self.lbl_level_buy_guide.setText(f"{header}<br>{body}")
+            return
+
         eq_map: Dict[str, Any] = self.user_state.get("equipped_items", {}) or {}
         recs = build_level_buy_recommendations(self.current_level, eq_map)
-        header = f"<b>🛒 현재 Lv.{self.current_level} 기준 즉시 착용·구매 추천 장비</b>"
+        _, _, rng_lbl = nonoverlap_stage_bounds(self.current_level)
+        if self.current_level >= 41:
+            header = f"<b>현재 Lv.{self.current_level} ({rng_lbl}) 우선 확보 장비 기준</b>"
+        else:
+            header = f"<b>🛒 현재 Lv.{self.current_level} 기준 즉시 착용·구매 추천 장비</b>"
         body = "<br>".join(recs) if recs else "현재 레벨 맞춤 추천 항목 없음"
         self.lbl_level_buy_guide.setText(f"{header}<br>{body}")
 

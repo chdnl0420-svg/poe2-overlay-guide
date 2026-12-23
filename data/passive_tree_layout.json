@@ -14,13 +14,40 @@
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "722",
+      "id": "328",
+      "name_ko": "활 정확도",
+      "name_en": "Bow Accuracy Rating",
+      "x": 9927.72,
+      "y": 3301.98,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
+      "id": "336",
+      "name_ko": "폭풍의 팽창",
+      "name_en": "Storm Swell",
+      "x": 6009.02,
+      "y": -1405.77,
+      "kind": "notable",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "1020",
+      "name_ko": "화살통 효과",
+      "name_en": "Quiver Effect",
+      "x": 6567.18,
+      "y": 569.75,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "2408",
       "name_ko": "능력치",
       "name_en": "Attribute",
-      "x": 8480.84,
-      "y": -5302.14,
+      "x": 6719.57,
+      "y": 1339.84,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "2582",
@@ -29,7 +56,16 @@
       "x": 8909.42,
       "y": 2283.78,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
+      "id": "3209",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 8228.62,
+      "y": 542.86,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "4709",
@@ -38,7 +74,16 @@
       "x": 6201.39,
       "y": -80.89,
       "kind": "notable",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": ""
+    },
+    {
+      "id": "4806",
+      "name_ko": "냉기 관통",
+      "name_en": "Cold Penetration",
+      "x": 6326.9,
+      "y": -1502.35,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "5390",
@@ -47,34 +92,25 @@
       "x": 9249.92,
       "y": 1985.84,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
-      "id": "5704",
-      "name_ko": "정확도 및 공격 속도",
-      "name_en": "Accuracy and Attack Speed",
-      "x": 4185.96,
-      "y": 1996.14,
+      "id": "6792",
+      "name_ko": "투사체 피해",
+      "name_en": "Projectile Damage",
+      "x": 6322.14,
+      "y": 1339.84,
       "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
-      "id": "6772",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 2081.2,
-      "y": 174.15,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "6951",
-      "name_ko": "중독 피해",
-      "name_en": "Poison Damage",
-      "x": 4591.51,
-      "y": 2090.24,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "id": "7651",
+      "name_ko": "심장 관통",
+      "name_en": "Pierce the Heart",
+      "x": 10224.79,
+      "y": 4031.63,
+      "kind": "notable",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "8456",
@@ -83,16 +119,7 @@
       "x": 7230.2,
       "y": 628.27,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
-    },
-    {
-      "id": "9275",
-      "name_ko": "정확도 및 공격 속도",
-      "name_en": "Accuracy and Attack Speed",
-      "x": 3905.36,
-      "y": 1996.14,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "9421",
@@ -110,25 +137,16 @@
       "x": 6887.33,
       "y": 536.4,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "10944",
-      "name_ko": "회피 및 에너지 보호막",
-      "name_en": "Evasion and Energy Shield",
-      "x": 4784.87,
-      "y": -1305.66,
+      "id": "11504",
+      "name_ko": "공격 속도 및 민첩",
+      "name_en": "Attack Speed and Dexterity",
+      "x": 6234.05,
+      "y": 418.33,
       "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
-    },
-    {
-      "id": "11604",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 3396.44,
-      "y": -3432.65,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "12078",
@@ -140,15 +158,6 @@
       "stage_id": "stage6_highend_onebutton"
     },
     {
-      "id": "12120",
-      "name_ko": "감속 효과 감소",
-      "name_en": "Slow Effect on You",
-      "x": 4756.07,
-      "y": 2938.98,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
       "id": "12253",
       "name_ko": "능력치",
       "name_en": "Attribute",
@@ -156,15 +165,6 @@
       "y": -735.84,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "12498",
-      "name_ko": "화살통 효과",
-      "name_en": "Quiver Effect",
-      "x": 3678.97,
-      "y": 1651.45,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "12611",
@@ -176,13 +176,31 @@
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
+      "id": "12890",
+      "name_ko": "능력치",
+      "name_en": "Attribute",
+      "x": 5823.73,
+      "y": 2515.98,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
       "id": "13411",
       "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 1763.33,
       "y": -1340.69,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "13828",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 128.29,
+      "y": 222.42,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "14262",
@@ -191,25 +209,16 @@
       "x": 8773.92,
       "y": -735.84,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "14267",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 9424.32,
-      "y": -1794.19,
-      "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "14539",
-      "name_ko": "회피 및 편향",
+      "name_ko": "튕겨내기 및 회피",
       "name_en": "Deflection and Evasion",
       "x": 8663.36,
       "y": 291.86,
       "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "14658",
@@ -221,30 +230,21 @@
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "14725",
-      "name_ko": "스킬 속도",
-      "name_en": "Skill Speed",
-      "x": 1316.61,
-      "y": -2737.8,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "15301",
-      "name_ko": "정확도 감소",
-      "name_en": "Reduced Accuracy",
-      "x": 6315.94,
-      "y": 117.52,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
-    },
-    {
       "id": "15438",
-      "name_ko": "고유 주얼 소켓 #4 (신념의 프리즘)",
+      "name_ko": "주얼 홈 4",
       "name_en": "Jewel Socket",
       "x": 6642.38,
       "y": -4453.58,
-      "kind": "keystone",
+      "kind": "jewel",
+      "stage_id": "stage6_highend_onebutton"
+    },
+    {
+      "id": "15625",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 7444.28,
+      "y": 5329.91,
+      "kind": "small",
       "stage_id": "stage6_highend_onebutton"
     },
     {
@@ -254,16 +254,7 @@
       "x": 9714.92,
       "y": -735.84,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "15775",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 8817.02,
-      "y": -4070.68,
-      "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "15975",
@@ -272,7 +263,7 @@
       "x": 1618.95,
       "y": -2274.21,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "16142",
@@ -281,16 +272,7 @@
       "x": 9542.92,
       "y": 2058.59,
       "kind": "notable",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "16387",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 4897.72,
-      "y": -4299.42,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "16460",
@@ -302,13 +284,13 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "17088",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 4165.06,
-      "y": -3876.42,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "id": "17854",
+      "name_ko": "탈출 속도",
+      "name_en": "Escape Velocity",
+      "x": 5091.07,
+      "y": 2445.98,
+      "kind": "notable",
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "18548",
@@ -326,7 +308,7 @@
       "x": 4045.66,
       "y": 1915.14,
       "kind": "notable",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": ""
     },
     {
       "id": "20787",
@@ -335,7 +317,25 @@
       "x": 9197.94,
       "y": 1590.99,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
+    },
+    {
+      "id": "20831",
+      "name_ko": "고양이 같은 날렵함",
+      "name_en": "Catlike Agility",
+      "x": 1371.77,
+      "y": 1429.11,
+      "kind": "notable",
+      "stage_id": "stage3_act4_6_freeze_complete"
+    },
+    {
+      "id": "21112",
+      "name_ko": "활 피해",
+      "name_en": "Bow Damage",
+      "x": 8931.42,
+      "y": 3685.07,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "21336",
@@ -344,7 +344,7 @@
       "x": 1504.4,
       "y": -2472.62,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "21380",
@@ -353,6 +353,15 @@
       "x": 4850.92,
       "y": -371.58,
       "kind": "notable",
+      "stage_id": ""
+    },
+    {
+      "id": "21788",
+      "name_ko": "활 피해",
+      "name_en": "Bow Damage",
+      "x": 10047.06,
+      "y": 3984.01,
+      "kind": "small",
       "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
@@ -365,22 +374,22 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "23608",
-      "name_ko": "중독 피해",
-      "name_en": "Poison Damage",
-      "x": 4867.14,
-      "y": 1964.74,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "id": "22811",
+      "name_ko": "야생 고양이",
+      "name_en": "The Wild Cat",
+      "x": 7444.28,
+      "y": 5005.91,
+      "kind": "notable",
+      "stage_id": "stage6_highend_onebutton"
     },
     {
-      "id": "23915",
-      "name_ko": "치명타 피해",
-      "name_en": "Critical Damage",
-      "x": 4673.44,
-      "y": -549.06,
+      "id": "23253",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 7282.28,
+      "y": 5167.91,
       "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage6_highend_onebutton"
     },
     {
       "id": "24287",
@@ -389,34 +398,7 @@
       "x": 7611.57,
       "y": 5406.03,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "24401",
-      "name_ko": "중독 피해",
-      "name_en": "Poison Damage",
-      "x": 4917.01,
-      "y": 1800.12,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
-    },
-    {
-      "id": "24647",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 2440.2,
-      "y": -2409.2,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "24786",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 6903.24,
-      "y": 6114.36,
-      "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage6_highend_onebutton"
     },
     {
       "id": "24825",
@@ -426,24 +408,6 @@
       "y": -445.3,
       "kind": "small",
       "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "25700",
-      "name_ko": "원소 피해 및 감전 확률",
-      "name_en": "Elemental Damage and Shock Chance",
-      "x": 4060.55,
-      "y": 1038.51,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "26034",
-      "name_ko": "회피 및 에너지 보호막",
-      "name_en": "Evasion and Energy Shield",
-      "x": 6642.55,
-      "y": -5907.9,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "26107",
@@ -461,7 +425,7 @@
       "x": 5584.49,
       "y": -1385.81,
       "kind": "notable",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "26598",
@@ -479,7 +443,7 @@
       "x": 9146.12,
       "y": 1394.23,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "27875",
@@ -491,38 +455,11 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "27910",
-      "name_ko": "공격 피해",
-      "name_en": "Attack Damage",
-      "x": 2580.51,
-      "y": -3328.77,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "28050",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 3009.56,
-      "y": 1737.56,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
       "id": "28086",
-      "name_ko": "냉기 저항 관통",
+      "name_ko": "냉기 관통",
       "name_en": "Cold Penetration",
       "x": 4935.8,
       "y": 105.91,
-      "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "28258",
-      "name_ko": "징표 효과",
-      "name_en": "Mark Effect",
-      "x": 6739.64,
-      "y": 7444.7,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
     },
@@ -545,76 +482,85 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
+      "id": "29843",
+      "name_ko": "회피 및 이동 페널티 감소",
+      "name_en": "Evasion and Reduced Movement Penalty",
+      "x": 1210.32,
+      "y": 1223.85,
+      "kind": "small",
+      "stage_id": "stage3_act4_6_freeze_complete"
+    },
+    {
+      "id": "30132",
+      "name_ko": "싸맨 화살통",
+      "name_en": "Wrapped Quiver",
+      "x": 6212.22,
+      "y": 924.71,
+      "kind": "notable",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
       "id": "30341",
       "name_ko": "화살 장인",
       "name_en": "Master Fletching",
       "x": 3678.97,
       "y": 1400.45,
       "kind": "notable",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": ""
     },
     {
-      "id": "30372",
-      "name_ko": "번개 저항 관통",
-      "name_en": "Lightning Penetration",
-      "x": 4720.12,
-      "y": 871.01,
+      "id": "30839",
+      "name_ko": "공격 속도 및 민첩",
+      "name_en": "Attack Speed and Dexterity",
+      "x": 6066.94,
+      "y": 546.96,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
-      "id": "30657",
+      "id": "31172",
+      "name_ko": "매의 기술",
+      "name_en": "Falcon Technique",
+      "x": 5751.09,
+      "y": 631.6,
+      "kind": "notable",
+      "stage_id": "stage3_act4_6_freeze_complete"
+    },
+    {
+      "id": "31683",
+      "name_ko": "주얼 슬롯 1",
+      "name_en": "Jewel Socket",
+      "x": 4307.05,
+      "y": 923.73,
+      "kind": "jewel",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "31918",
+      "name_ko": "관통 확률",
+      "name_en": "Pierce Chance",
+      "x": 5893.66,
+      "y": 1517.32,
+      "kind": "small",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "32183",
       "name_ko": "능력치",
       "name_en": "Attribute",
-      "x": 6156.26,
-      "y": 6861.32,
+      "x": 6719.57,
+      "y": -1307.82,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "30808",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 9147.32,
-      "y": -2858.62,
+      "id": "32319",
+      "name_ko": "초과 화살 확률",
+      "name_en": "Surpassing Arrow Chance",
+      "x": 10324.55,
+      "y": 290.39,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
-    },
-    {
-      "id": "31345",
-      "name_ko": "번개 저항 관통",
-      "name_en": "Lightning Penetration",
-      "x": 4803.98,
-      "y": 1183.97,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "31683",
-      "name_ko": "주얼 소켓 #1",
-      "name_en": "Jewel Socket",
-      "x": 4307.05,
-      "y": 923.73,
-      "kind": "keystone",
       "stage_id": "stage4_early_mapping_noncrit"
-    },
-    {
-      "id": "31765",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 8237.9,
-      "y": -6233.15,
-      "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
-    },
-    {
-      "id": "32155",
-      "name_ko": "원소 피해 및 감전 확률",
-      "name_en": "Elemental Damage and Shock Chance",
-      "x": 4089.68,
-      "y": 737.06,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "32683",
@@ -635,21 +581,30 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "33366",
-      "name_ko": "회피 및 에너지 보호막",
-      "name_en": "Evasion and Energy Shield",
-      "x": 4659.37,
-      "y": -926.29,
+      "id": "33245",
+      "name_ko": "투사체 피해",
+      "name_en": "Projectile Damage",
+      "x": 6153.14,
+      "y": 1339.84,
       "kind": "small",
       "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
-      "id": "33989",
-      "name_ko": "주얼 소켓 #2",
-      "name_en": "Jewel Socket",
-      "x": 5231.39,
-      "y": 1576.61,
-      "kind": "keystone",
+      "id": "33463",
+      "name_ko": "능력치",
+      "name_en": "Attribute",
+      "x": 6719.57,
+      "y": -2609.54,
+      "kind": "small",
+      "stage_id": "stage6_highend_onebutton"
+    },
+    {
+      "id": "33542",
+      "name_ko": "빠른 손가락",
+      "name_en": "Quick Fingers",
+      "x": 10541.92,
+      "y": 415.89,
+      "kind": "notable",
       "stage_id": "stage4_early_mapping_noncrit"
     },
     {
@@ -659,7 +614,7 @@
       "x": 8252.94,
       "y": 4764.65,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage6_highend_onebutton"
     },
     {
       "id": "34136",
@@ -668,7 +623,7 @@
       "x": 2015.94,
       "y": -1059.01,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "34233",
@@ -677,7 +632,7 @@
       "x": 1397.61,
       "y": -2878.1,
       "kind": "notable",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": ""
     },
     {
       "id": "34324",
@@ -686,6 +641,15 @@
       "x": 6475.05,
       "y": -6691.02,
       "kind": "notable",
+      "stage_id": ""
+    },
+    {
+      "id": "34612",
+      "name_ko": "활 피해",
+      "name_en": "Bow Damage",
+      "x": 10059.56,
+      "y": 3697.71,
+      "kind": "small",
       "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
@@ -707,22 +671,40 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
+      "id": "35671",
+      "name_ko": "공격 속도 및 민첩",
+      "name_en": "Attack Speed and Dexterity",
+      "x": 5914.33,
+      "y": 332.66,
+      "kind": "small",
+      "stage_id": "stage3_act4_6_freeze_complete"
+    },
+    {
       "id": "35696",
       "name_ko": "능력치",
       "name_en": "Attribute",
       "x": 6719.57,
       "y": 417.36,
       "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "35901",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 4358.41,
-      "y": 2515.98,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "id": "35987",
+      "name_ko": "흐릿함",
+      "name_en": "Blur",
+      "x": 833.89,
+      "y": 933.19,
+      "kind": "notable",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "36634",
+      "name_ko": "주얼 슬롯 2",
+      "name_en": "Jewel Socket",
+      "x": 10626.42,
+      "y": 4139.25,
+      "kind": "jewel",
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "36931",
@@ -731,16 +713,16 @@
       "x": 2580.51,
       "y": -3497.77,
       "kind": "notable",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": ""
     },
     {
       "id": "38296",
-      "name_ko": "고유 주얼 소켓 #3 (어둠에 맞서/우물의 심장)",
+      "name_ko": "주얼 홈 3",
       "name_en": "Jewel Socket",
       "x": 5358.82,
       "y": -1909.04,
-      "kind": "keystone",
-      "stage_id": "stage6_highend_onebutton"
+      "kind": "jewel",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "38329",
@@ -749,25 +731,16 @@
       "x": 7012.83,
       "y": 753.77,
       "kind": "notable",
-      "stage_id": "stage6_highend_onebutton"
-    },
-    {
-      "id": "38676",
-      "name_ko": "공격 피해",
-      "name_en": "Attack Damage",
-      "x": 2580.51,
-      "y": -3164.77,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "38728",
-      "name_ko": "회피 및 편향",
+      "name_ko": "튕겨내기 및 회피",
       "name_en": "Deflection and Evasion",
       "x": 8445.99,
       "y": 166.36,
       "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "40068",
@@ -785,25 +758,7 @@
       "x": 7938.24,
       "y": -738.27,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "41096",
-      "name_ko": "원소 피해 및 감전 확률",
-      "name_en": "Elemental Damage and Shock Chance",
-      "x": 4307.05,
-      "y": 1273.56,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "41529",
-      "name_ko": "치명타 피해",
-      "name_en": "Critical Damage",
-      "x": 4829.92,
-      "y": -590.99,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "41877",
@@ -821,7 +776,25 @@
       "x": 4605.57,
       "y": 1069.42,
       "kind": "notable",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": ""
+    },
+    {
+      "id": "42118",
+      "name_ko": "능력치",
+      "name_en": "Attribute",
+      "x": 6719.57,
+      "y": 1976.01,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
+      "id": "42302",
+      "name_ko": "분할 사격",
+      "name_en": "Split Shot",
+      "x": 5578.14,
+      "y": 1339.84,
+      "kind": "notable",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "42781",
@@ -833,13 +806,22 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "42805",
-      "name_ko": "회피 및 에너지 보호막",
-      "name_en": "Evasion and Energy Shield",
-      "x": 6726.05,
-      "y": -6198.02,
+      "id": "43082",
+      "name_ko": "가속",
+      "name_en": "Acceleration",
+      "x": 7013.15,
+      "y": 5500.96,
+      "kind": "notable",
+      "stage_id": ""
+    },
+    {
+      "id": "43877",
+      "name_ko": "공격 속도",
+      "name_en": "Attack Speed",
+      "x": 3747.03,
+      "y": -873.81,
       "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "44756",
@@ -848,7 +830,7 @@
       "x": 6502.76,
       "y": 7681.58,
       "kind": "notable",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": ""
     },
     {
       "id": "44776",
@@ -857,16 +839,16 @@
       "x": 9107.99,
       "y": 417.36,
       "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
-      "id": "45390",
-      "name_ko": "징표 사용 속도",
-      "name_en": "Mark Use Speed",
-      "x": 6896.12,
-      "y": 7486.63,
-      "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "id": "44974",
+      "name_ko": "우박",
+      "name_en": "Hail",
+      "x": 6260.97,
+      "y": -365.58,
+      "kind": "notable",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
       "id": "45709",
@@ -875,7 +857,25 @@
       "x": 5407.01,
       "y": -1459.33,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "47560",
+      "name_ko": "다중 사격",
+      "name_en": "Multi Shot",
+      "x": 4991.14,
+      "y": 1339.84,
+      "kind": "notable",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "47895",
+      "name_ko": "최근 4초 이내 피격된 경우 회피",
+      "name_en": "Evasion Rating on Hit Recently",
+      "x": 3950.03,
+      "y": -944.82,
+      "kind": "small",
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "48116",
@@ -884,7 +884,7 @@
       "x": 8551.38,
       "y": 3583.26,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "48198",
@@ -893,7 +893,7 @@
       "x": 1111.12,
       "y": -1960.49,
       "kind": "notable",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "48773",
@@ -902,7 +902,7 @@
       "x": 9407.32,
       "y": 416.22,
       "kind": "small",
-      "stage_id": "stage2_act3_iceshot_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "48974",
@@ -911,7 +911,7 @@
       "x": 5881.96,
       "y": -2277.28,
       "kind": "notable",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": ""
     },
     {
       "id": "49220",
@@ -920,7 +920,7 @@
       "x": 973.62,
       "y": -2185.29,
       "kind": "notable",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "49291",
@@ -928,6 +928,24 @@
       "name_en": "Life Flask Recovery",
       "x": 5578.87,
       "y": -1012.69,
+      "kind": "small",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "49691",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 307.81,
+      "y": 407.11,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "49996",
+      "name_ko": "능력치",
+      "name_en": "Attribute",
+      "x": 6719.57,
+      "y": -1732.69,
       "kind": "small",
       "stage_id": "stage6_highend_onebutton"
     },
@@ -950,13 +968,22 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
+      "id": "50884",
+      "name_ko": "원시 작렬",
+      "name_en": "Primal Sundering",
+      "x": 3080.47,
+      "y": 2631.24,
+      "kind": "notable",
+      "stage_id": ""
+    },
+    {
       "id": "51606",
       "name_ko": "이동의 자유",
       "name_en": "Freedom of Movement",
       "x": 4664.12,
       "y": 3185.48,
       "kind": "notable",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": ""
     },
     {
       "id": "51707",
@@ -965,16 +992,7 @@
       "x": 8114.99,
       "y": -155.95,
       "kind": "notable",
-      "stage_id": "stage4_early_mapping_noncrit"
-    },
-    {
-      "id": "51741",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 5630.38,
-      "y": -4722.42,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "52361",
@@ -986,13 +1004,22 @@
       "stage_id": "stage6_highend_onebutton"
     },
     {
-      "id": "53149",
-      "name_ko": "동결 축적",
-      "name_en": "Freeze Buildup",
-      "x": 2334.15,
-      "y": -1898.34,
+      "id": "52501",
+      "name_ko": "강화된 공격 동결 축적",
+      "name_en": "Empowered Attack Freeze Buildup",
+      "x": 6478.34,
+      "y": -491.08,
       "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "52800",
+      "name_ko": "초과 화살 확률",
+      "name_en": "Surpassing Arrow Chance",
+      "x": 9695.92,
+      "y": 415.89,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "53771",
@@ -1000,15 +1027,6 @@
       "name_en": "Projectile Damage",
       "x": 6832.79,
       "y": -4043.28,
-      "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
-    },
-    {
-      "id": "53958",
-      "name_ko": "마나 플라스크 회복",
-      "name_en": "Mana Flask Recovery",
-      "x": 5909.81,
-      "y": -2715.42,
       "kind": "small",
       "stage_id": "stage6_highend_onebutton"
     },
@@ -1023,10 +1041,19 @@
     },
     {
       "id": "54557",
-      "name_ko": "냉기 저항 관통",
+      "name_ko": "냉기 관통",
       "name_en": "Cold Penetration",
       "x": 5097.8,
       "y": -174.69,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "54631",
+      "name_ko": "화살통 효과",
+      "name_en": "Quiver Effect",
+      "x": 6389.7,
+      "y": 747.23,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
     },
@@ -1037,25 +1064,16 @@
       "x": 4855.88,
       "y": -1102.66,
       "kind": "notable",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": ""
     },
     {
-      "id": "55235",
-      "name_ko": "징표 숙련",
-      "name_en": "Mark Mastery",
-      "x": 6810.65,
-      "y": 7485.7,
+      "id": "55275",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 5258.57,
+      "y": 2648.86,
       "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "55400",
-      "name_ko": "번개 저항 관통",
-      "name_en": "Lightning Penetration",
-      "x": 4918.53,
-      "y": 985.56,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "55463",
@@ -1067,12 +1085,12 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "56045",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 2581.91,
-      "y": -2962.44,
-      "kind": "small",
+      "id": "56493",
+      "name_ko": "날렵한 후속타",
+      "name_en": "Agile Succession",
+      "x": 4024.91,
+      "y": -1181.7,
+      "kind": "notable",
       "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
@@ -1085,17 +1103,8 @@
       "stage_id": "stage1_act1_2_lightning"
     },
     {
-      "id": "56838",
-      "name_ko": "회피 및 에너지 보호막",
-      "name_en": "Evasion and Energy Shield",
-      "x": 6642.55,
-      "y": -6488.14,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
-    },
-    {
       "id": "57088",
-      "name_ko": "냉기 저항 관통",
+      "name_ko": "냉기 관통",
       "name_en": "Cold Penetration",
       "x": 5157.1,
       "y": 46.61,
@@ -1103,13 +1112,13 @@
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "57821",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 6904.87,
-      "y": -5463.54,
+      "id": "57615",
+      "name_ko": "초과 화살 확률",
+      "name_en": "Surpassing Arrow Chance",
+      "x": 10048.92,
+      "y": 415.89,
       "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": "stage4_early_mapping_noncrit"
     },
     {
       "id": "57945",
@@ -1118,25 +1127,61 @@
       "x": 5401.39,
       "y": -939.17,
       "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
     },
     {
-      "id": "59064",
-      "name_ko": "징표 효과",
-      "name_en": "Mark Effect",
-      "x": 6502.76,
-      "y": 7207.82,
+      "id": "59653",
+      "name_ko": "이동 속도",
+      "name_en": "Movement Speed",
+      "x": 610.79,
+      "y": 801.96,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "60505",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 2614.05,
-      "y": 1054.85,
+      "id": "59720",
+      "name_ko": "짐승의 가죽",
+      "name_en": "Beastial Skin",
+      "x": 8114.99,
+      "y": 990.67,
+      "kind": "notable",
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
+      "id": "60323",
+      "name_ko": "초과 투사체 확률",
+      "name_en": "Surpassing Projectile Chance",
+      "x": 5225.14,
+      "y": 1339.84,
       "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "60700",
+      "name_ko": "강화된 공격 동결 축적",
+      "name_en": "Empowered Attack Freeze Buildup",
+      "x": 6196.01,
+      "y": -608.03,
+      "kind": "small",
+      "stage_id": "stage5_endgame_crit_hybrid_swap"
+    },
+    {
+      "id": "60764",
+      "name_ko": "깃 화살",
+      "name_en": "Feathered Fletching",
+      "x": 9980.93,
+      "y": 3481.67,
+      "kind": "notable",
+      "stage_id": "stage4_early_mapping_noncrit"
+    },
+    {
+      "id": "61106",
+      "name_ko": "이동 속도",
+      "name_en": "Movement Speed",
+      "x": 370.74,
+      "y": 699.14,
+      "kind": "small",
+      "stage_id": "stage2_act3_iceshot_swap"
     },
     {
       "id": "61246",
@@ -1148,40 +1193,13 @@
       "stage_id": "stage2_act3_iceshot_swap"
     },
     {
-      "id": "61356",
-      "name_ko": "화살통 효과",
-      "name_en": "Quiver Effect",
-      "x": 3678.97,
-      "y": 1902.45,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
-    },
-    {
-      "id": "62166",
-      "name_ko": "정확도 및 공격 속도",
-      "name_en": "Accuracy and Attack Speed",
-      "x": 4045.66,
-      "y": 1753.14,
-      "kind": "small",
-      "stage_id": "stage4_early_mapping_noncrit"
-    },
-    {
       "id": "62984",
       "name_ko": "주의 깊은 인지",
       "name_en": "Mindful Awareness",
       "x": 1801.18,
       "y": -2511.69,
       "kind": "notable",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "63517",
-      "name_ko": "마나 플라스크 회복",
-      "name_en": "Mana Flask Recovery",
-      "x": 5915.51,
-      "y": -2532.13,
-      "kind": "small",
-      "stage_id": "stage6_highend_onebutton"
+      "stage_id": "stage3_act4_6_freeze_complete"
     },
     {
       "id": "63759",
@@ -1190,7 +1208,7 @@
       "x": 5084.51,
       "y": 1755.24,
       "kind": "notable",
-      "stage_id": "stage4_early_mapping_noncrit"
+      "stage_id": ""
     },
     {
       "id": "63830",
@@ -1199,34 +1217,7 @@
       "x": 6976.52,
       "y": 7207.82,
       "kind": "notable",
-      "stage_id": "stage2_act3_iceshot_swap"
-    },
-    {
-      "id": "63888",
-      "name_ko": "능력치",
-      "name_en": "Attribute",
-      "x": 3680.7,
-      "y": 2125.85,
-      "kind": "small",
-      "stage_id": "stage1_act1_2_lightning"
-    },
-    {
-      "id": "64056",
-      "name_ko": "기절 축적",
-      "name_en": "Stun Buildup",
-      "x": 2742.51,
-      "y": -3246.77,
-      "kind": "small",
-      "stage_id": "stage3_act4_6_freeze_complete"
-    },
-    {
-      "id": "64064",
-      "name_ko": "정확도",
-      "name_en": "Accuracy",
-      "x": 6357.87,
-      "y": -38.96,
-      "kind": "small",
-      "stage_id": "stage5_endgame_crit_hybrid_swap"
+      "stage_id": ""
     },
     {
       "id": "64213",
@@ -1236,6 +1227,15 @@
       "y": 737.06,
       "kind": "small",
       "stage_id": "stage2_act3_iceshot_swap"
+    },
+    {
+      "id": "65091",
+      "name_ko": "회피",
+      "name_en": "Evasion",
+      "x": 8228.62,
+      "y": 291.86,
+      "kind": "small",
+      "stage_id": "stage4_early_mapping_noncrit"
     }
   ],
   "edges": [
@@ -1252,12 +1252,36 @@
       "61246"
     ],
     [
-      "722",
-      "15775"
+      "328",
+      "21112"
     ],
     [
-      "722",
-      "31765"
+      "328",
+      "60764"
+    ],
+    [
+      "336",
+      "4806"
+    ],
+    [
+      "1020",
+      "35696"
+    ],
+    [
+      "1020",
+      "54631"
+    ],
+    [
+      "2408",
+      "6792"
+    ],
+    [
+      "2408",
+      "35696"
+    ],
+    [
+      "2408",
+      "42118"
     ],
     [
       "2582",
@@ -1268,8 +1292,16 @@
       "48116"
     ],
     [
-      "4709",
-      "15301"
+      "3209",
+      "59720"
+    ],
+    [
+      "3209",
+      "65091"
+    ],
+    [
+      "4806",
+      "32183"
     ],
     [
       "5390",
@@ -1280,28 +1312,12 @@
       "20787"
     ],
     [
-      "5704",
-      "9275"
+      "6792",
+      "33245"
     ],
     [
-      "5704",
-      "62166"
-    ],
-    [
-      "6772",
-      "16460"
-    ],
-    [
-      "6772",
-      "60505"
-    ],
-    [
-      "6951",
-      "23608"
-    ],
-    [
-      "6951",
-      "35901"
+      "7651",
+      "21788"
     ],
     [
       "8456",
@@ -1312,10 +1328,6 @@
       "38329"
     ],
     [
-      "9275",
-      "63888"
-    ],
-    [
       "9421",
       "54557"
     ],
@@ -1324,20 +1336,12 @@
       "35696"
     ],
     [
-      "10944",
-      "33366"
+      "11504",
+      "30839"
     ],
     [
-      "10944",
-      "55193"
-    ],
-    [
-      "11604",
-      "17088"
-    ],
-    [
-      "11604",
-      "56045"
+      "11504",
+      "35696"
     ],
     [
       "12078",
@@ -1348,16 +1352,12 @@
       "53771"
     ],
     [
-      "12120",
-      "35901"
-    ],
-    [
-      "12120",
-      "51606"
+      "12253",
+      "14658"
     ],
     [
       "12253",
-      "14658"
+      "32183"
     ],
     [
       "12253",
@@ -1368,12 +1368,8 @@
       "41017"
     ],
     [
-      "12498",
-      "30341"
-    ],
-    [
-      "12498",
-      "61356"
+      "12253",
+      "52501"
     ],
     [
       "12611",
@@ -1381,11 +1377,15 @@
     ],
     [
       "12611",
-      "32155"
+      "64213"
     ],
     [
-      "12611",
-      "64213"
+      "12890",
+      "42118"
+    ],
+    [
+      "12890",
+      "55275"
     ],
     [
       "13411",
@@ -1396,20 +1396,20 @@
       "48198"
     ],
     [
+      "13828",
+      "49691"
+    ],
+    [
+      "13828",
+      "50459"
+    ],
+    [
       "14262",
       "15671"
     ],
     [
       "14262",
       "41017"
-    ],
-    [
-      "14267",
-      "15671"
-    ],
-    [
-      "14267",
-      "30808"
     ],
     [
       "14539",
@@ -1428,28 +1428,20 @@
       "57945"
     ],
     [
-      "14725",
-      "34233"
-    ],
-    [
-      "14725",
-      "49220"
-    ],
-    [
-      "15301",
-      "64064"
-    ],
-    [
       "15438",
       "26107"
     ],
     [
-      "15671",
-      "48773"
+      "15625",
+      "23253"
     ],
     [
-      "15775",
-      "30808"
+      "15625",
+      "24287"
+    ],
+    [
+      "15671",
+      "48773"
     ],
     [
       "15975",
@@ -1460,20 +1452,16 @@
       "62984"
     ],
     [
-      "16387",
-      "17088"
-    ],
-    [
-      "16387",
-      "51741"
-    ],
-    [
       "16460",
       "24825"
     ],
     [
       "16460",
       "28992"
+    ],
+    [
+      "17854",
+      "55275"
     ],
     [
       "18548",
@@ -1484,12 +1472,16 @@
       "35660"
     ],
     [
-      "19337",
-      "62166"
-    ],
-    [
       "20787",
       "27705"
+    ],
+    [
+      "20831",
+      "29843"
+    ],
+    [
+      "21112",
+      "48116"
     ],
     [
       "21336",
@@ -1500,8 +1492,8 @@
       "62984"
     ],
     [
-      "21380",
-      "41529"
+      "21788",
+      "34612"
     ],
     [
       "22795",
@@ -1512,60 +1504,16 @@
       "42781"
     ],
     [
-      "23608",
-      "24401"
-    ],
-    [
-      "23915",
-      "26598"
-    ],
-    [
-      "23915",
-      "41529"
-    ],
-    [
-      "24287",
-      "24786"
+      "22811",
+      "23253"
     ],
     [
       "24287",
       "34015"
     ],
     [
-      "24401",
-      "63759"
-    ],
-    [
-      "24647",
-      "53149"
-    ],
-    [
-      "24647",
-      "56045"
-    ],
-    [
-      "24786",
-      "30657"
-    ],
-    [
       "24825",
       "29479"
-    ],
-    [
-      "25700",
-      "32155"
-    ],
-    [
-      "25700",
-      "41096"
-    ],
-    [
-      "26034",
-      "42805"
-    ],
-    [
-      "26034",
-      "57821"
     ],
     [
       "26107",
@@ -1585,10 +1533,6 @@
     ],
     [
       "26598",
-      "33366"
-    ],
-    [
-      "26598",
       "54176"
     ],
     [
@@ -1600,32 +1544,8 @@
       "55463"
     ],
     [
-      "27910",
-      "38676"
-    ],
-    [
-      "27910",
-      "64056"
-    ],
-    [
-      "28050",
-      "60505"
-    ],
-    [
-      "28050",
-      "63888"
-    ],
-    [
       "28086",
       "57088"
-    ],
-    [
-      "28258",
-      "45390"
-    ],
-    [
-      "28258",
-      "59064"
     ],
     [
       "29479",
@@ -1636,52 +1556,72 @@
       "50469"
     ],
     [
-      "30372",
-      "42065"
+      "29843",
+      "35987"
     ],
     [
-      "30372",
-      "55400"
+      "30132",
+      "54631"
     ],
     [
-      "30657",
-      "59064"
+      "30839",
+      "35671"
     ],
     [
-      "31345",
-      "41096"
+      "31172",
+      "35671"
     ],
     [
-      "31345",
-      "55400"
+      "31918",
+      "33245"
     ],
     [
-      "31765",
-      "57821"
+      "31918",
+      "42302"
+    ],
+    [
+      "31918",
+      "60323"
+    ],
+    [
+      "32183",
+      "49996"
+    ],
+    [
+      "32319",
+      "33542"
+    ],
+    [
+      "32319",
+      "57615"
     ],
     [
       "32683",
       "40068"
     ],
     [
-      "32683",
-      "53149"
+      "32701",
+      "43877"
     ],
     [
       "32701",
       "50469"
     ],
     [
-      "33989",
-      "63759"
+      "33463",
+      "41877"
+    ],
+    [
+      "33463",
+      "49996"
     ],
     [
       "34015",
       "48116"
     ],
     [
-      "34324",
-      "56838"
+      "34612",
+      "60764"
     ],
     [
       "35234",
@@ -1692,32 +1632,16 @@
       "56651"
     ],
     [
-      "35696",
-      "64064"
+      "35987",
+      "59653"
     ],
     [
-      "35901",
-      "41096"
-    ],
-    [
-      "35901",
-      "63888"
-    ],
-    [
-      "36931",
-      "64056"
+      "36634",
+      "60764"
     ],
     [
       "38296",
       "45709"
-    ],
-    [
-      "38296",
-      "48974"
-    ],
-    [
-      "38676",
-      "56045"
     ],
     [
       "38728",
@@ -1728,48 +1652,56 @@
       "48198"
     ],
     [
-      "41877",
-      "53958"
-    ],
-    [
-      "42805",
-      "56838"
-    ],
-    [
-      "44756",
-      "55235"
+      "43877",
+      "47895"
     ],
     [
       "44776",
       "48773"
     ],
     [
-      "45390",
-      "63830"
+      "44974",
+      "60700"
     ],
     [
-      "48974",
-      "63517"
+      "47560",
+      "60323"
+    ],
+    [
+      "47895",
+      "56493"
+    ],
+    [
+      "48773",
+      "52800"
     ],
     [
       "49291",
       "57945"
     ],
     [
+      "49691",
+      "61106"
+    ],
+    [
       "50459",
       "56651"
     ],
     [
-      "51741",
-      "57821"
+      "51707",
+      "65091"
     ],
     [
       "52361",
       "53771"
     ],
     [
-      "53958",
-      "63517"
+      "52501",
+      "60700"
+    ],
+    [
+      "52800",
+      "57615"
     ],
     [
       "54176",
@@ -1780,693 +1712,577 @@
       "57088"
     ],
     [
-      "55235",
-      "63830"
+      "59653",
+      "61106"
     ],
     [
       "61246",
       "64213"
-    ],
-    [
-      "61356",
-      "63888"
     ]
   ],
   "stage_overlays": {
     "stage1_act1_2_lightning": {
-      "title": "① 액트 1~2 (Lv.1~30) 번개 육성 경로",
+      "title": "1단계 액트 1 초반 (Lv.1~13) 번개 육성",
       "active_path": [
-        "6772",
-        "13411",
-        "15975",
         "16460",
         "18548",
-        "21336",
         "22795",
         "24825",
         "26598",
         "27875",
-        "28050",
         "28992",
         "29479",
-        "30372",
-        "31345",
         "32701",
-        "34136",
         "35234",
         "35660",
-        "35901",
-        "41096",
-        "42065",
         "42781",
-        "48198",
-        "49220",
         "50459",
         "50469",
         "54176",
-        "55400",
         "55463",
-        "56651",
-        "60505",
-        "62984",
-        "63888"
+        "56651"
       ],
       "next_nodes": [
         "28992",
         "42781",
-        "49220",
-        "42065",
         "27875"
       ],
       "respec_remove": [],
       "respec_add": []
     },
     "stage2_act3_iceshot_swap": {
-      "title": "② 액트 3 (Lv.31~40) 아이스샷 전환 리스펙",
+      "title": "2단계 캠페인 초중반 (Lv.14~40) 얼음 화살 전환",
       "active_path": [
         "144",
-        "2582",
-        "5390",
+        "336",
+        "1020",
+        "4806",
+        "8456",
         "9421",
+        "10267",
         "12253",
         "12611",
         "13411",
-        "14262",
+        "13828",
         "14658",
-        "15671",
-        "15975",
-        "16142",
         "16460",
         "18548",
-        "20787",
-        "21336",
         "22795",
-        "24287",
-        "24786",
         "24825",
         "26598",
-        "27705",
         "28086",
-        "28258",
         "28992",
         "29479",
-        "30657",
+        "30132",
+        "31683",
+        "32183",
         "32683",
         "32701",
-        "34015",
         "34136",
         "35234",
         "35660",
+        "35696",
+        "35987",
+        "38329",
         "40068",
-        "41017",
         "42781",
-        "45390",
-        "48116",
         "48198",
-        "48773",
-        "49220",
+        "49691",
         "50459",
         "50469",
         "54557",
+        "54631",
         "56651",
         "57088",
-        "59064",
+        "59653",
+        "61106",
         "61246",
-        "62984",
-        "63830",
         "64213"
       ],
       "next_nodes": [
-        "32683",
-        "9421",
         "12611",
-        "16142",
-        "63830"
+        "9421",
+        "336",
+        "38329",
+        "30132",
+        "35987",
+        "32683"
       ],
       "respec_remove": [
-        "6772",
         "27875",
-        "28050",
-        "30372",
-        "31345",
-        "35901",
-        "41096",
-        "42065",
         "54176",
-        "55400",
-        "55463",
-        "60505",
-        "63888"
+        "55463"
       ],
       "respec_add": [
         "144",
-        "2582",
-        "5390",
+        "336",
+        "1020",
+        "4806",
+        "8456",
         "9421",
+        "10267",
         "12253",
         "12611",
-        "14262",
+        "13411",
+        "13828",
         "14658",
-        "15671",
-        "16142",
-        "20787",
-        "24287",
-        "24786",
-        "27705",
         "28086",
-        "28258",
-        "30657",
+        "30132",
+        "31683",
+        "32183",
         "32683",
-        "34015",
+        "34136",
+        "35696",
+        "35987",
+        "38329",
         "40068",
-        "41017",
-        "45390",
-        "48116",
-        "48773",
+        "48198",
+        "49691",
         "54557",
+        "54631",
         "57088",
-        "59064",
+        "59653",
+        "61106",
         "61246",
-        "63830",
         "64213"
       ]
     },
     "stage3_act4_6_freeze_complete": {
-      "title": "③ 액트 4~6 (Lv.41~65) 동결 완성 및 캠페인 돌파",
+      "title": "3단계 캠페인 후반 (Lv.41~64) 동결과 회피 완성",
       "active_path": [
         "144",
-        "2582",
+        "336",
+        "1020",
+        "4806",
         "5390",
+        "8456",
         "9421",
-        "12120",
+        "10267",
+        "11504",
         "12253",
         "12611",
         "13411",
+        "13828",
         "14262",
+        "14539",
         "14658",
-        "14725",
         "15671",
         "15975",
         "16142",
         "16460",
         "18548",
         "20787",
+        "20831",
         "21336",
         "22795",
-        "24287",
-        "24647",
-        "24786",
         "24825",
-        "25700",
         "26598",
         "27705",
-        "27910",
         "28086",
-        "28258",
         "28992",
         "29479",
-        "30657",
-        "32155",
+        "29843",
+        "30132",
+        "30839",
+        "31172",
+        "31683",
+        "32183",
         "32683",
         "32701",
-        "34015",
         "34136",
-        "34233",
         "35234",
         "35660",
-        "35901",
-        "36931",
-        "38676",
+        "35671",
+        "35696",
+        "35987",
+        "38329",
+        "38728",
         "40068",
         "41017",
-        "41096",
         "42781",
-        "44756",
-        "45390",
-        "48116",
+        "43877",
+        "44776",
+        "47895",
         "48198",
         "48773",
         "49220",
+        "49691",
         "50459",
         "50469",
-        "51606",
-        "53149",
+        "51707",
         "54557",
-        "55235",
-        "56045",
+        "54631",
+        "56493",
         "56651",
         "57088",
-        "59064",
+        "59653",
+        "61106",
         "61246",
         "62984",
-        "63830",
-        "64056",
         "64213"
       ],
       "next_nodes": [
-        "34233",
-        "36931",
-        "51606",
-        "44756"
+        "31172",
+        "56493",
+        "20831",
+        "16142",
+        "51707",
+        "49220"
       ],
       "respec_remove": [],
-      "respec_add": [
-        "14725",
-        "34233",
-        "53149",
-        "24647",
-        "56045",
-        "38676",
-        "27910",
-        "64056",
-        "36931",
-        "32155",
-        "25700",
-        "41096",
-        "35901",
-        "12120",
-        "51606",
-        "55235",
-        "44756"
-      ]
+      "respec_add": []
     },
     "stage4_early_mapping_noncrit": {
-      "title": "④ 초반 맵핑 (Lv.65~80) 비치명타 안정화",
+      "title": "4단계 초반 맵핑 (Lv.65~79) 물리 활과 추가 화살 확장",
       "active_path": [
         "144",
+        "328",
+        "336",
+        "1020",
+        "2408",
         "2582",
+        "3209",
+        "4806",
         "5390",
-        "5704",
-        "6951",
-        "9275",
+        "8456",
         "9421",
-        "12120",
+        "10267",
+        "11504",
         "12253",
-        "12498",
         "12611",
+        "12890",
         "13411",
+        "13828",
         "14262",
         "14539",
         "14658",
-        "14725",
         "15671",
         "15975",
         "16142",
         "16460",
+        "17854",
         "18548",
-        "19337",
         "20787",
+        "20831",
+        "21112",
         "21336",
         "22795",
-        "23608",
-        "24287",
-        "24401",
-        "24647",
-        "24786",
         "24825",
-        "25700",
         "26598",
         "27705",
-        "27910",
         "28086",
-        "28258",
         "28992",
         "29479",
-        "30341",
-        "30657",
+        "29843",
+        "30132",
+        "30839",
+        "31172",
         "31683",
-        "32155",
+        "32183",
+        "32319",
         "32683",
         "32701",
-        "33989",
-        "34015",
+        "33542",
         "34136",
-        "34233",
         "35234",
         "35660",
-        "35901",
-        "36931",
-        "38676",
+        "35671",
+        "35696",
+        "35987",
+        "36634",
+        "38329",
         "38728",
         "40068",
         "41017",
-        "41096",
+        "42118",
         "42781",
-        "44756",
+        "43877",
         "44776",
-        "45390",
+        "47895",
         "48116",
         "48198",
         "48773",
         "49220",
+        "49691",
         "50459",
         "50469",
-        "51606",
         "51707",
-        "53149",
+        "52800",
         "54557",
-        "55235",
-        "56045",
+        "54631",
+        "55275",
+        "56493",
         "56651",
         "57088",
-        "59064",
+        "57615",
+        "59653",
+        "59720",
+        "60764",
+        "61106",
         "61246",
-        "61356",
-        "62166",
         "62984",
-        "63759",
-        "63830",
-        "63888",
-        "64056",
-        "64213"
+        "64213",
+        "65091"
       ],
       "next_nodes": [
-        "19337",
-        "30341",
-        "51707",
-        "31683",
-        "33989"
+        "60764",
+        "36634",
+        "33542",
+        "59720",
+        "17854"
       ],
       "respec_remove": [],
-      "respec_add": [
-        "63888",
-        "9275",
-        "5704",
-        "62166",
-        "19337",
-        "61356",
-        "12498",
-        "30341",
-        "44776",
-        "14539",
-        "38728",
-        "51707",
-        "31683",
-        "6951",
-        "23608",
-        "24401",
-        "63759",
-        "33989"
-      ]
+      "respec_add": []
     },
     "stage5_endgame_crit_hybrid_swap": {
-      "title": "⑤ 엔드게임 (Lv.80~90) 치명타 + 회피/ES 하이브리드 전환 리스펙",
+      "title": "5단계 엔드게임 (Lv.80~89) 다중 투사체와 보스 화력 강화",
       "active_path": [
         "144",
+        "328",
+        "336",
+        "1020",
+        "2408",
         "2582",
-        "4709",
+        "3209",
+        "4806",
         "5390",
-        "6951",
+        "6792",
+        "7651",
+        "8456",
         "9421",
-        "10944",
-        "11604",
-        "12120",
+        "10267",
+        "11504",
         "12253",
-        "12498",
         "12611",
+        "12890",
         "13411",
+        "13828",
         "14262",
         "14539",
         "14658",
-        "14725",
-        "15301",
         "15671",
         "15975",
         "16142",
-        "16387",
         "16460",
-        "17088",
+        "17854",
         "18548",
         "20787",
+        "20831",
+        "21112",
         "21336",
-        "21380",
+        "21788",
         "22795",
-        "23608",
-        "23915",
-        "24287",
-        "24401",
-        "24647",
-        "24786",
         "24825",
-        "25700",
-        "26034",
+        "26363",
         "26598",
         "27705",
-        "27910",
         "28086",
-        "28258",
         "28992",
         "29479",
-        "30341",
-        "30657",
+        "29843",
+        "30132",
+        "30839",
+        "31172",
         "31683",
-        "32155",
+        "31918",
+        "32183",
+        "32319",
         "32683",
         "32701",
-        "33366",
-        "33989",
-        "34015",
+        "33245",
+        "33542",
         "34136",
-        "34233",
-        "34324",
+        "34612",
         "35234",
         "35660",
+        "35671",
         "35696",
-        "35901",
-        "36931",
-        "38676",
+        "35987",
+        "36634",
+        "38296",
+        "38329",
         "38728",
         "40068",
         "41017",
-        "41096",
-        "41529",
+        "42118",
+        "42302",
         "42781",
-        "42805",
-        "44756",
+        "43877",
         "44776",
-        "45390",
+        "44974",
+        "45709",
+        "47560",
+        "47895",
         "48116",
         "48198",
         "48773",
         "49220",
+        "49291",
+        "49691",
         "50459",
         "50469",
-        "51606",
         "51707",
-        "51741",
-        "53149",
+        "52501",
+        "52800",
         "54557",
-        "55193",
-        "55235",
-        "56045",
+        "54631",
+        "55275",
+        "56493",
         "56651",
-        "56838",
         "57088",
-        "57821",
-        "59064",
+        "57615",
+        "57945",
+        "59653",
+        "59720",
+        "60323",
+        "60700",
+        "60764",
+        "61106",
         "61246",
-        "61356",
         "62984",
-        "63759",
-        "63830",
-        "63888",
-        "64056",
-        "64064",
-        "64213"
+        "64213",
+        "65091"
       ],
       "next_nodes": [
-        "55193",
-        "62984",
-        "34324",
-        "21380",
-        "4709"
+        "42302",
+        "47560",
+        "7651",
+        "44974",
+        "26363",
+        "38296"
       ],
-      "respec_remove": [
-        "5704",
-        "9275",
-        "19337",
-        "62166"
-      ],
-      "respec_add": [
-        "4709",
-        "10944",
-        "11604",
-        "15301",
-        "16387",
-        "17088",
-        "21380",
-        "23915",
-        "26034",
-        "33366",
-        "34324",
-        "35696",
-        "41529",
-        "42805",
-        "51741",
-        "55193",
-        "56838",
-        "57821",
-        "64064"
-      ]
+      "respec_remove": [],
+      "respec_add": []
     },
     "stage6_highend_onebutton": {
-      "title": "⑥ 하이엔드 (Lv.90+) 종결 극딜 & 원버튼 전환",
+      "title": "6단계 엔드게임 완성 (Lv.90+) 투사체 속도와 회피 마무리",
       "active_path": [
         "144",
-        "722",
+        "328",
+        "336",
+        "1020",
+        "2408",
         "2582",
-        "4709",
+        "3209",
+        "4806",
         "5390",
-        "6951",
+        "6792",
+        "7651",
         "8456",
         "9421",
         "10267",
-        "10944",
+        "11504",
         "12078",
-        "12120",
         "12253",
-        "12498",
         "12611",
+        "12890",
         "13411",
+        "13828",
         "14262",
-        "14267",
         "14539",
         "14658",
-        "14725",
-        "15301",
         "15438",
+        "15625",
         "15671",
-        "15775",
         "15975",
         "16142",
         "16460",
+        "17854",
         "18548",
         "20787",
+        "20831",
+        "21112",
         "21336",
-        "21380",
+        "21788",
         "22795",
-        "23608",
-        "23915",
+        "22811",
+        "23253",
         "24287",
-        "24401",
-        "24786",
         "24825",
-        "25700",
-        "26034",
         "26107",
         "26363",
         "26598",
         "27705",
         "28086",
-        "28258",
         "28992",
         "29479",
-        "30341",
-        "30657",
-        "30808",
+        "29843",
+        "30132",
+        "30839",
+        "31172",
         "31683",
-        "31765",
-        "32155",
+        "31918",
+        "32183",
+        "32319",
         "32683",
         "32701",
-        "33366",
-        "33989",
+        "33245",
+        "33463",
+        "33542",
         "34015",
         "34136",
-        "34233",
-        "34324",
+        "34612",
         "35234",
         "35660",
+        "35671",
         "35696",
-        "35901",
+        "35987",
+        "36634",
         "38296",
         "38329",
         "38728",
         "40068",
         "41017",
-        "41096",
-        "41529",
         "41877",
+        "42118",
+        "42302",
         "42781",
-        "42805",
-        "44756",
+        "43877",
         "44776",
-        "45390",
+        "44974",
         "45709",
+        "47560",
+        "47895",
         "48116",
         "48198",
         "48773",
-        "48974",
         "49220",
         "49291",
+        "49691",
+        "49996",
         "50459",
         "50469",
-        "51606",
         "51707",
         "52361",
+        "52501",
+        "52800",
         "53771",
-        "53958",
         "54557",
-        "55193",
-        "55235",
+        "54631",
+        "55275",
+        "56493",
         "56651",
-        "56838",
         "57088",
-        "57821",
+        "57615",
         "57945",
-        "59064",
+        "59653",
+        "59720",
+        "60323",
+        "60700",
+        "60764",
+        "61106",
         "61246",
-        "61356",
         "62984",
-        "63517",
-        "63759",
-        "63830",
-        "63888",
-        "64064",
-        "64213"
+        "64213",
+        "65091"
       ],
       "next_nodes": [
-        "38329",
-        "38296",
-        "15438"
-      ],
-      "respec_remove": [
-        "11604",
-        "16387",
-        "17088",
-        "24647",
-        "27910",
-        "36931",
-        "38676",
-        "51741",
-        "53149",
-        "56045",
-        "64056"
-      ],
-      "respec_add": [
-        "722",
-        "8456",
-        "10267",
-        "12078",
-        "14267",
-        "15438",
-        "15775",
         "26107",
-        "26363",
-        "30808",
-        "31765",
-        "38296",
-        "38329",
-        "41877",
-        "45709",
-        "48974",
-        "49291",
-        "52361",
-        "53771",
-        "53958",
-        "57945",
-        "63517"
-      ]
+        "15438",
+        "22811"
+      ],
+      "respec_remove": [],
+      "respec_add": []
     }
   }
 }

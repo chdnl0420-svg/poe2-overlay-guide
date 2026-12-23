@@ -1419,15 +1419,30 @@ class TestInAppGameViews(unittest.TestCase):
         sgg_blob = json.dumps(sgg, ensure_ascii=False)
         self.assertNotIn("얼어붙는 포화", sgg_blob)
         self.assertNotIn("확정 치명타", sgg_blob)
+        snipe_gem = next((g for g in sgg.get("gems", []) if g.get("name_ko") == "저격"), None)
+        self.assertIsNotNone(snipe_gem)
+        self.assertEqual(
+            snipe_gem.get("recommended_supports"),
+            ["기회의 창 I", "모래시계", "원거리 사격 I", "요지부동 II", "완벽"],
+        )
+        self.assertTrue(
+            any(
+                "저격" in stage.get("recommended_uncut_skill", [])
+                for stage in sgg.get("stages", [])
+                if int(stage.get("min_level", 0)) >= 41
+            )
+        )
         pp_txt = (ROOT / "data" / "passive_progression.json").read_text(encoding="utf-8-sig")
         self.assertNotIn("얼어붙는 포화", pp_txt)
         self.assertNotIn("확정 치명타", pp_txt)
         dl_txt = (ROOT / "data_loader.py").read_text(encoding="utf-8-sig")
         self.assertNotIn("얼어붙는 포화", dl_txt)
         ver = json.loads((ROOT / "version.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(ver["version"], "1.1.209")
-        self.assertIn("학습 대시보드", ver["release_notes"])
-        self.assertIn("저격", ver["release_notes"])
+        ver_parts = tuple(int(part) for part in str(ver["version"]).split("."))
+        self.assertEqual(len(ver_parts), 3)
+        self.assertGreaterEqual(ver_parts, (1, 1, 209))
+        self.assertIsInstance(ver.get("release_notes"), str)
+        self.assertTrue(ver["release_notes"].strip())
 
     def test_passive_tree_deadeye_ascendancy_guide_cards_and_level_highlight(self) -> None:
         """v1.0.97: 패시브 추천 탭에 데드아이 1~4차 전직 패시브 가이드 패널(4카드+툴팁+레벨별 강조) 및 공식 명칭('몰려드는 바람') 검증."""

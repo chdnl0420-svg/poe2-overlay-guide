@@ -3,256 +3,258 @@
   "stages": [
     {
       "id": "stage1_act1_2_lightning",
-      "title": "① 액트 1~2 (Lv.1~30) 번개 육성 구간",
+      "title": "1단계 액트 1 초반 (Lv.1~13) 번개 육성",
       "level_min": 1,
-      "level_max": 30,
-      "summary": "아이스샷 해금(Lv.31) 전까지 번개 화살 + 피뢰침로 캠페인을 가장 빠르게 미는 구간입니다. 치명타는 절대 찍지 말고 순수 투사체·공속·회피에 집중하세요.",
+      "level_max": 13,
+      "summary": "Lv.14 얼음 화살 해금 전까지 번개 화살, 피뢰침, 저격으로 액트 1을 빠르게 미는 구간입니다. 투사체 피해, 공격 속도, 초반 번개 노드 3개만 짧게 챙겨 16포인트 안에 맞춥니다.",
       "take_next": [
         {
-          "name_ko": "연마된 본능",
+          "name_ko": "숙련된 본능",
           "name_en": "Honed Instincts",
-          "reason": "초반 명중률과 공격 속도를 동시에 챙겨 쾌적한 사냥 보장"
-        },
-        {
-          "name_ko": "흐르는 물처럼",
-          "name_en": "Flow Like Water",
-          "reason": "공격 속도와 마나 재생/회복을 보강해 초반 마나 부족 해소"
+          "reason": "초반 투사체 속도와 공격 속도, 민첩을 함께 챙겨 사냥 속도를 올림"
         },
         {
           "name_ko": "깔끔한 사격",
           "name_en": "Clean Shot",
-          "reason": "투사체 피해와 회피를 동시에 올려 공수 밸런스 확보"
+          "reason": "투사체 관통 확률과 투사체 피해를 올려 잡몹 정리를 빠르게 만듦"
         },
         {
-          "name_ko": "감전/번개 피해 소노드",
-          "name_en": "Lightning / Shock Nodes",
-          "reason": "액트 1~2 번개 화살 + 피뢰침 딜을 극대화 (Lv.31에 리스펙 예정)"
+          "name_ko": "전기 장군",
+          "name_en": "General Electric",
+          "reason": "Lv.1~13 번개 화살 화력을 짧게 보강하며 Lv.14 전환 시 3포인트만 반환"
         }
       ],
       "respec_remove": [],
       "respec_add": [],
-      "ascendancy_tip": "1차 전직(세케마의 시련): '바람 모으기(Gathering Winds / 순풍)'로 이동·공격 속도 대폭 상승 또는 보스 딜 우선 시 '근접 사격(Point Blank)' 선택.",
-      "anoint_tip": "캠페인 초반은 성유 불필요. 능력치(힘/지능)와 저항이 붙은 레어 목걸이 착용."
+      "ascendancy_tip": "1차 전직(세케마의 시련)은 몰려드는 바람(순풍)으로 이동 속도, 공격 속도, 회피를 먼저 확보합니다.",
+      "anoint_tip": "초반에는 성유가 필요 없습니다. 생명력, 저항, 능력치가 붙은 목걸이를 착용하세요."
     },
     {
       "id": "stage2_act3_iceshot_swap",
-      "title": "② 액트 3 (Lv.31~40) 아이스샷 전환 리스펙",
-      "level_min": 31,
+      "title": "2단계 캠페인 초중반 (Lv.14~40) 얼음 화살 전환",
+      "level_min": 14,
       "level_max": 40,
-      "summary": "Lv.31 얼음 화살(Ice Shot) 해금 시점! 번개 전용 노드를 골드로 환불하고 냉기 피해·동결 누적·징표 노드로 갈아탑니다.",
+      "summary": "Lv.14에서 얼음 화살과 얼음의 전령으로 전환하고 보스전은 저격으로 마무리하는 구간입니다. 초반 번개 노드 3개만 되돌리고 냉기 피해, 냉기 관통, 동결 축적, 화살통 효과, 회피와 이동 속도를 44포인트로 연결합니다.",
       "take_next": [
         {
-          "name_ko": "깊은 동결",
-          "name_en": "Deep Freeze",
-          "reason": "동결 누적량과 지속 시간을 늘려 정예·보스를 안전하게 얼림"
-        },
-        {
-          "name_ko": "질병의 징표",
-          "name_en": "Marked for Sickness",
-          "reason": "동결의 징표(Freezing Mark) 효율을 끌어올려 단일 보스 딜 강화"
-        },
-        {
-          "name_ko": "원소 지배",
+          "name_ko": "원소 조종",
           "name_en": "Harness the Elements",
-          "reason": "냉기/원소 피해 배율을 크게 높여 얼음의 전령 연쇄 폭발 강화"
+          "reason": "냉각과 동결 등 원소 상태 이상당 피해를 올려 얼음 화살 화력을 키움"
+        },
+        {
+          "name_ko": "관통하는 얼음",
+          "name_en": "Piercing Ice",
+          "reason": "냉기 저항 15% 관통으로 정예와 보스 상대 실질 피해를 높임"
+        },
+        {
+          "name_ko": "폭풍의 팽창",
+          "name_en": "Storm Swell",
+          "reason": "추가 냉기 저항 15% 관통으로 액트 보스 화력을 안정적으로 끌어올림"
+        },
+        {
+          "name_ko": "살을 에는 서리",
+          "name_en": "Biting Frost",
+          "reason": "동결된 적이 받는 냉기 피해를 늘려 얼음 화살과 저격 연계를 강화"
+        },
+        {
+          "name_ko": "싸맨 화살통",
+          "name_en": "Wrapped Quiver",
+          "reason": "장착 화살통 보너스 32% 증가로 물리 활과 냉기 화살통 효율을 극대화"
+        },
+        {
+          "name_ko": "흐릿함",
+          "name_en": "Blur",
+          "reason": "이동 속도와 회피를 함께 챙겨 캠페인 생존력과 기동성을 보강"
+        },
+        {
+          "name_ko": "산의 정수",
+          "name_en": "Essence of the Mountain",
+          "reason": "추가 냉기 피해와 동결 축적 20% 증가로 보스 빙결을 더 빠르게 만듦"
         }
       ],
       "respec_remove": [
         {
-          "name_ko": "번개 피해 전용 노드",
-          "name_en": "Pure Lightning Damage Nodes",
-          "reason": "주력 스킬이 번개 화살에서 얼음 화살(냉기 전환)로 바뀌어 효율 급감"
+          "name_ko": "전기 장군",
+          "name_en": "General Electric",
+          "reason": "얼음 화살 전환 이후 번개 전용 노드는 효율이 떨어져 반환"
         },
         {
-          "name_ko": "감전 확률·효과 노드",
-          "name_en": "Shock Chance / Magnitude Nodes",
-          "reason": "감전 대신 동결(Freeze) 누적으로 방어와 저격(Snipe) 시너지를 챙겨야 함"
+          "name_ko": "번개 피해 소노드 2개",
+          "name_en": "Lightning Damage Small Nodes",
+          "reason": "전기 장군 진입용 번개 피해 소노드 2개를 함께 회수해 냉기 경로로 이동"
         }
       ],
       "respec_add": [
         {
-          "name_ko": "깊은 동결",
-          "name_en": "Deep Freeze",
-          "reason": "얼음 화살의 핵심 생존기이자 저격 폭딜 조건인 동결을 빠르게 유발"
+          "name_ko": "관통하는 얼음",
+          "name_en": "Piercing Ice",
+          "reason": "얼음 화살 본체와 파편, 얼음의 전령 냉기 피해를 함께 증폭"
         },
         {
-          "name_ko": "냉기 피해 및 관통 노드",
-          "name_en": "Cold Damage & Penetration Nodes",
-          "reason": "얼음 화살 본체와 부채꼴 파편, 얼음의 전령 딜을 동시에 증폭"
+          "name_ko": "살을 에는 서리",
+          "name_en": "Biting Frost",
+          "reason": "동결된 적에게 냉기 피해 증폭으로 저격 보스전 화력을 크게 끌어올림"
+        },
+        {
+          "name_ko": "싸맨 화살통",
+          "name_en": "Wrapped Quiver",
+          "reason": "화살통 물리, 냉기, 공격 속도 옵션을 그대로 증폭"
         }
       ],
-      "ascendancy_tip": "2차 전직(혼돈의 시련): '끝없는 탄약(Endless Munitions)' 필수 확보. 추가 투사체로 맵핑 범위와 보스 빙결 속도가 폭발적으로 증가합니다.",
-      "anoint_tip": "아직 성유 투자 전 단계. '투사체 스킬 레벨 +1' 또는 생명력/저항 목걸이를 우선 착용하세요."
+      "ascendancy_tip": "2차 전직(혼돈의 시련)은 끝없는 탄약을 선택해 투사체 1개를 추가 확보합니다.",
+      "anoint_tip": "성유보다 투사체 스킬 레벨, 생명력, 원소 저항이 붙은 목걸이를 먼저 챙기세요."
     },
     {
       "id": "stage3_act4_6_freeze_complete",
-      "title": "③ 액트 4~6 (Lv.41~65) 동결 완성 및 캠페인 돌파",
+      "title": "3단계 캠페인 후반 (Lv.41~64) 동결과 회피 완성",
       "level_min": 41,
-      "level_max": 65,
-      "summary": "아이스샷 + 얼음의 전령 맵핑과 동결의 징표 + 저격(Snipe) 보스 콤보를 완성하는 구간입니다. 4~6액트 급증하는 몹 딜에 대비해 회피와 이동 속도를 단단히 챙깁니다.",
+      "level_max": 64,
+      "summary": "얼음 화살 맵핑과 저격 보스전, Lv.52 회오리 사격 연계를 안정화하는 구간입니다. 기존 경로를 그대로 유지한 채 69포인트까지 공격 속도, 깊은 동결, 회피와 튕겨내기 생존 노드를 확장합니다.",
       "take_next": [
         {
-          "name_ko": "징표의 민첩함",
-          "name_en": "Marked Agility",
-          "reason": "징표 대상 전투 시 공격·이동 속도와 회피 효율을 함께 확보"
+          "name_ko": "매의 기술",
+          "name_en": "Falcon Technique",
+          "reason": "민첩 비례 공격 속도 상승으로 얼음 화살과 회오리 사격 템포를 끌어올림"
         },
         {
-          "name_ko": "흐름 상태",
-          "name_en": "Flow State",
-          "reason": "스킬 사용 속도와 마나 관리 효율 상승"
+          "name_ko": "날렵한 후속타",
+          "name_en": "Agile Succession",
+          "reason": "공격 속도와 명중 시 회피 30% 증가로 공수 균형을 보강"
         },
         {
-          "name_ko": "충격 공격",
-          "name_en": "Concussive Attack",
-          "reason": "단일 보스전 저격(Snipe) 및 기절/동결 연계 화력 보강"
+          "name_ko": "고양이 같은 날렵함",
+          "name_en": "Catlike Agility",
+          "reason": "구르기 후 회피 대폭 증가와 이동 사격 페널티 감소로 보스전 생존력 확보"
         },
         {
-          "name_ko": "회피 및 이동 속도 클러스터",
-          "name_en": "Evasion & Movement Speed Clusters",
-          "reason": "액트 5~6 보스 패턴 회피 및 빗겨내기(Deflect) 효율 극대화"
-        }
-      ],
-      "respec_remove": [
+          "name_ko": "깊은 동결",
+          "name_en": "Deep Freeze",
+          "reason": "동결 축적 증가와 동결된 적 냉기 저항 감소로 정예와 보스를 안정적으로 제압"
+        },
         {
-          "name_ko": "초반 임시 능력치(+10 힘/지능) 과투자 노드",
-          "name_en": "Temporary Early Attribute Travel Nodes",
-          "reason": "중반 장비에서 힘/지능을 해결했다면 패시브 포인트를 딜·회피로 회수"
-        }
-      ],
-      "respec_add": [
+          "name_ko": "강화 반사신경",
+          "name_en": "Enhanced Reflexes",
+          "reason": "회피, 튕겨내기 평점, 민첩 비율 증가를 한 번에 확보"
+        },
         {
-          "name_ko": "활·투사체 피해 및 회피 핵심 클러스터",
-          "name_en": "Bow / Projectile & Evasion Clusters",
-          "reason": "엔드게임 진입 직전 기본 DPS와 생존력 바닥을 끌어올림"
+          "name_ko": "물 같은 흐름",
+          "name_en": "Flow Like Water",
+          "reason": "스킬 속도 8% 증가로 얼음 화살 연사와 저격 집중 속도를 개선"
         }
       ],
-      "ascendancy_tip": "3차 전직 확보 시 '근접 사격(Point Blank)' + '끝없는 탄약' + '바람 모으기' 3축 완성.",
-      "anoint_tip": "델리리움 증류 감정이 모이면 저렴한 공속·투사체 피해 노터블로 임시 성유 적용 가능."
+      "respec_remove": [],
+      "respec_add": [],
+      "ascendancy_tip": "3차 전직은 장거리 사격 또는 근접 사격을 선택해 투사체 명중 피해를 증폭합니다.",
+      "anoint_tip": "감정이 모이면 화살 장인이나 회피, 이동 속도 계열 노드를 성유로 보강할 수 있습니다."
     },
     {
       "id": "stage4_early_mapping_noncrit",
-      "title": "④ 초반 맵핑 (Lv.65~80) 비치명타 안정화",
+      "title": "4단계 초반 맵핑 (Lv.65~79) 물리 활과 추가 화살 확장",
       "level_min": 65,
-      "level_max": 80,
-      "summary": "아틀라스 1~12티어 파밍 구간. 치명타 장비가 비싸므로 비치명타(Non-Crit) 깡딜 + 고회피로 안정적으로 자금을 모읍니다.",
+      "level_max": 79,
+      "summary": "아틀라스 초반 맵핑에서 물리 활 피해, 추가 화살, 순수 회피 생존력을 함께 끌어올리는 구간입니다. 기존 노드를 되돌리지 않고 87포인트까지 깃 화살, 빠른 손가락, 짐승의 가죽, 2번 주얼 슬롯을 이어서 찍습니다.",
       "take_next": [
         {
-          "name_ko": "투사체 속도 및 활 피해 노드",
-          "name_en": "Projectile Speed & Bow Damage Nodes",
-          "reason": "비치명타 구간에서 가장 가성비 좋게 툴팁 DPS와 사거리를 확장"
+          "name_ko": "깃 화살",
+          "name_en": "Feathered Fletching",
+          "reason": "투사체 속도 증가가 활 피해에 그대로 적용되어 얼음 화살, 저격, 회오리 사격 화력이 함께 상승"
         },
         {
-          "name_ko": "주얼 소켓 2~3개 확보",
-          "name_en": "Jewel Sockets",
-          "reason": "원소/투사체 피해 + 공속 레어 주얼로 효율적인 스펙업"
+          "name_ko": "주얼 슬롯 2",
+          "name_en": "Jewel Socket",
+          "reason": "활 피해, 냉기 피해, 공격 속도, 회피 옵션 주얼을 장착해 스펙을 보강"
         },
         {
-          "name_ko": "회피 및 빗겨내기(Deflect) 강화 노드",
-          "name_en": "Evasion & Deflect Scaling Nodes",
-          "reason": "히리의 진노(Hyrri's Ire)와 시너지로 고티어 맵 급사 방지"
-        }
-      ],
-      "respec_remove": [
+          "name_ko": "빠른 손가락",
+          "name_en": "Quick Fingers",
+          "reason": "활 공격 추가 투사체 초과 확률 증가로 맵핑 범위와 회오리 사격 중첩을 강화"
+        },
         {
-          "name_ko": "캠페인용 마나 재생 과투자 노드",
-          "name_en": "Excess Mana Regen Nodes",
-          "reason": "반지/장갑의 마나 흡수(Mana Leech)나 처치 시 마나 회복을 챙겼다면 회수"
-        }
-      ],
-      "respec_add": [
+          "name_ko": "짐승의 가죽",
+          "name_en": "Beastial Skin",
+          "reason": "갑옷이 제공하는 회피 100% 증가로 초반 맵핑 급사를 예방"
+        },
         {
-          "name_ko": "원소 관통 및 주얼 소켓",
-          "name_en": "Elemental Penetration & Jewel Sockets",
-          "reason": "저항이 높은 레어 몹과 맵 보스 처치 속도 개선"
+          "name_ko": "탈출 속도",
+          "name_en": "Escape Velocity",
+          "reason": "이동 속도와 회피 30% 증가로 맵핑 기동력과 회피율을 동시에 끌어올림"
         }
       ],
-      "ascendancy_tip": "4차 전직(8포인트) 완료 시 생존·유틸 또는 추가 투사체/표식 시너지 노드로 마무리.",
-      "anoint_tip": "목걸이 성유 추천: 생존 부족 시 '교묘한 가면(Subterfuge Mask)', 딜 부족 시 외곽 투사체/냉기 관통 노터블."
+      "respec_remove": [],
+      "respec_add": [],
+      "ascendancy_tip": "4차 전직은 짜릿한 추격으로 연발 사격과 격분 화력을 강화하거나 생존이 부족하면 바람 수호를 선택합니다.",
+      "anoint_tip": "화살 장인이나 냉기 관통, 회피 계열 노드를 목걸이 성유로 선택하면 무난합니다."
     },
     {
       "id": "stage5_endgame_crit_hybrid_swap",
-      "title": "⑤ 엔드게임 (Lv.80~90) 치명타 + 회피/ES 하이브리드 전환 리스펙",
+      "title": "5단계 엔드게임 (Lv.80~89) 다중 투사체와 보스 화력 강화",
       "level_min": 80,
-      "level_max": 90,
-      "summary": "피나클 보스·15티어 고강도 맵핑을 위한 핵심 대격변! 치명타 활과 고ES 투구, 회피 갑옷이 준비되면 비치명타 노드를 빼고 치명타 + 회피/ES 하이브리드(혼의 춤)로 완전 전환합니다.",
+      "level_max": 89,
+      "summary": "고티어 맵핑과 보스전에서 얼음 화살, 저격, 회오리 사격 구성을 그대로 유지한 채 104포인트까지 누적 확장하는 구간입니다. 억지 빌드 전환 없이 분할 사격, 다중 사격, 심장 관통, 우박, 플라스크 튕겨내기와 3번 주얼 홈을 추가합니다.",
       "take_next": [
         {
-          "name_ko": "교묘한 가면",
-          "name_en": "Subterfuge Mask",
-          "reason": "고ES 투구의 에너지 보호막 1당 회피를 대량 획득하는 하이브리드 핵심"
+          "name_ko": "분할 사격",
+          "name_en": "Split Shot",
+          "reason": "투사체 갈라짐 시 추가 투사체 생성으로 얼음 화살과 회오리 사격 광역 화력을 확장"
         },
         {
-          "name_ko": "영혼 보호막",
-          "name_en": "Spectral Ward",
-          "reason": "고회피 갑옷(히리의 진노 등)의 회피를 최대 ES로 전환해 혼의 춤 버퍼 확보"
+          "name_ko": "다중 사격",
+          "name_en": "Multi Shot",
+          "reason": "추가 투사체 초과 확률 24% 증가로 맵핑과 단일 중첩 딜을 함께 상승"
         },
         {
-          "name_ko": "활 치명타 확률·치명타 피해 배율 클러스터",
-          "name_en": "Bow Critical Strike Chance & Damage Clusters",
-          "reason": "치명타 활·화살통과 결합해 보스 폭딜을 수 배 이상 증폭"
+          "name_ko": "심장 관통",
+          "name_en": "Pierce the Heart",
+          "reason": "활 피해 소노드와 추가 화살 관통으로 물리 활 기본 화력을 단단히 확보"
+        },
+        {
+          "name_ko": "우박",
+          "name_en": "Hail",
+          "reason": "연발 사격으로 강화된 공격에 추가 냉기 피해 16%와 동결 축적을 더해 보스 폭딜 강화"
+        },
+        {
+          "name_ko": "지친 여행자",
+          "name_en": "Weary Traveller",
+          "reason": "생명력 플라스크 회복과 자동 충전, 튕겨내기 평점 증가로 장기 보스전 생존력 보강"
+        },
+        {
+          "name_ko": "주얼 홈 3",
+          "name_en": "Jewel Socket",
+          "reason": "활과 투사체 피해, 공격 속도, 회피, 저항 보강용 세 번째 주얼 슬롯 확보"
         }
       ],
-      "respec_remove": [
-        {
-          "name_ko": "비치명타용 단순 증가 피해(Increased Damage) 소노드",
-          "name_en": "Generic Non-Crit Increased Damage Nodes",
-          "reason": "치명타 배율(Multiplier) 대비 효율이 떨어지므로 포인트를 회수"
-        },
-        {
-          "name_ko": "순수 생명력 전용 저효율 노드",
-          "name_en": "Low-Efficiency Pure Life Nodes",
-          "reason": "회피/ES 하이브리드(혼의 춤) 체계로 넘어가므로 ES 연계 노드에 투자"
-        }
-      ],
-      "respec_add": [
-        {
-          "name_ko": "치명타 확률 & 치명타 피해 보너스 핵심 노드",
-          "name_en": "Critical Strike Chance & Critical Damage Bonus Nodes",
-          "reason": "치명타율 50~70%+ 확보로 얼음 화살과 저격(Snipe)의 극딜 완성"
-        },
-        {
-          "name_ko": "교묘한 가면 / 영혼 보호막 / ES 노드",
-          "name_en": "Subterfuge Mask / Spectral Ward / ES Nodes",
-          "reason": "혼의 춤(Ghost Dance) + 바람 무희(Wind Dancer) 생존 루프 완성"
-        }
-      ],
-      "ascendancy_tip": "데드아이 8포인트 고정 유지. 치명타 전환 후에도 근접 사격 + 끝없는 탄약 + 순풍 시너지가 최강입니다.",
-      "anoint_tip": "목걸이 성유 종결 후보: '영혼 보호막(Spectral Ward - 질투+공포+고통)', '교묘한 가면(Subterfuge Mask - 편집증+질투+고통)', 또는 '인내의 장벽(Patient Barrier - 고통+고립+공포)'."
+      "respec_remove": [],
+      "respec_add": [],
+      "ascendancy_tip": "데드아이 8포인트를 그대로 유지하며 얼음 화살, 저격, 회오리 사격 보스 연계를 이어 갑니다.",
+      "anoint_tip": "장비에 부족한 화력이나 생존에 맞춰 화살 장인, 우주 노출, 인내의 튕겨내기 중 선택하세요."
     },
     {
       "id": "stage6_highend_onebutton",
-      "title": "⑥ 하이엔드 (Lv.90+) 종결 극딜 & 원버튼 전환",
+      "title": "6단계 엔드게임 완성 (Lv.90+) 투사체 속도와 회피 마무리",
       "level_min": 90,
       "level_max": 100,
-      "summary": "미러급 활, 헤드헌터/인제뉴이티, 고유 주얼(어둠에 맞서·우물의 심장·신념의 프리즘)을 장착해 저격(Snipe) 없이 얼음 화살만으로 맵과 보스를 모두 지우는 최종 단계입니다.",
+      "summary": "얼음 화살 맵핑과 저격, 회오리 사격 보스 연계를 끝까지 유지하며 117포인트로 마무리하는 완성 구간입니다. 기존 경로를 그대로 두고 연 날리기와 4번 주얼 홈, 야생 고양이로 투사체 속도 기반 활 피해와 이동 회피, 튕겨내기 생존력을 완성합니다.",
       "take_next": [
         {
-          "name_ko": "고유 주얼 최적화 소켓 확장",
-          "name_en": "Optimized Unique Jewel Sockets",
-          "reason": "어둠에 맞서(Against the Darkness), 우물의 심장(Heart of the Well), 신념의 프리즘(Prism of Belief) 배치"
+          "name_ko": "연 날리기",
+          "name_en": "Kite Runner",
+          "reason": "이동 속도, 투사체 피해, 투사체 속도 15% 증가가 깃 화살과 맞물려 활 피해를 크게 증폭"
         },
         {
-          "name_ko": "최상위 치명타 배율·공격 속도 마무리 노드",
-          "name_en": "High-End Crit Multiplier & Attack Speed Nodes",
-          "reason": "저격 없이 얼음 화살 원버튼(1-Button)으로 피나클 보스까지 녹이는 DPS 달성"
-        }
-      ],
-      "respec_remove": [
+          "name_ko": "주얼 홈 4",
+          "name_en": "Jewel Socket",
+          "reason": "후반 주얼 세팅으로 활 피해, 냉기 피해, 공속, 생존 스탯을 자유롭게 마무리"
+        },
         {
-          "name_ko": "저격(Snipe) 전용 또는 과잉 동결 보조 노드",
-          "name_en": "Snipe-Specific / Excess Freeze Buildup Nodes",
-          "reason": "초고자본 깡딜로 이미 즉각 동결되므로 순수 화력·주얼 소켓으로 전환"
+          "name_ko": "야생 고양이",
+          "name_en": "The Wild Cat",
+          "reason": "회피 비례 튕겨내기 평점과 이동 중 회피 40% 증가로 고티어 보스전 안정성 완성"
         }
       ],
-      "respec_add": [
-        {
-          "name_ko": "고유 주얼 반경 내 고효율 소노드 및 추가 주얼 소켓",
-          "name_en": "Jewel Radius Synergy & Extra Jewel Sockets",
-          "reason": "어둠에 맞서(추가 냉기/원소 피해) 반경 효율을 극대화"
-        }
-      ],
-      "ascendancy_tip": "기존 데드아이 핵심 8포인트 유지. 맵핑 극대화 시 헤드헌터와 순풍 스택 시너지가 압도적입니다.",
-      "anoint_tip": "방어가 충분하다면 목걸이 성유를 '인내의 장벽(Patient Barrier)'에서 최상위 치명타 배율/냉기 관통 노터블로 교체해 딜을 종결하세요."
+      "respec_remove": [],
+      "respec_add": [],
+      "ascendancy_tip": "기존 데드아이 8포인트를 유지합니다. 장비 여건에 따라 원하는 보조 선택지만 자유롭게 조율하세요.",
+      "anoint_tip": "기본 추천은 화살 장인이나 우주 노출, 인내의 튕겨내기이며 보유 장비에 맞춰 자유롭게 선택하세요."
     }
   ]
 }

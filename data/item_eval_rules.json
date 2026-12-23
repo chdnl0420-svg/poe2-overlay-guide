@@ -1,5 +1,6 @@
 {
-  "build_name": "POE2 1.0 레인저 데드아이 아이스샷",
+  "ruleset_profile": "deadeye_iceshot",
+  "build_name": "POE2 1.0 레인저 데드아이 (얼음 화살 · 저격 · 회오리 사격)",
   "slots": {
     "bow": {
       "label_ko": "활 (Bow)",
@@ -10,52 +11,73 @@
       ],
       "good_mods": [
         {
-          "pattern": "화살\\s*\\d+개\\s*추가\\s*발사|추가\\s*화살|Fires\\s+an\\s+additional\\s+Arrow|additional\\s+Arrow",
-          "label": "화살 추가 발사 (핵심 1티어)",
-          "weight": 35
+          "pattern": "장착(?:된|한)\\s*화살통에서\\s*얻는\\s*보너스\\s*\\d+%\\s*증가|Bonuses\\s+gained\\s+from\\s+Equipped\\s+Quiver",
+          "label": "화살통 보너스 증폭 (과부우박 핵심)",
+          "weight": 68,
+          "stat_kind": "quiver_bonus"
         },
         {
           "pattern": "물리\\s*피해\\s*\\d+%\\s*증가|increased\\s+Physical\\s+Damage",
-          "label": "물리 피해 % 증가",
-          "weight": 25
+          "label": "물리 피해 % 증가 (80% 냉기 전환·저격 핵심)",
+          "weight": 26,
+          "stat_kind": "pct_phys"
         },
         {
-          "pattern": "물리\\s*피해\\s*\\d+~\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Physical\\s+Damage",
-          "label": "물리 고정 피해 추가",
-          "weight": 25
+          "pattern": "물리\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Physical\\s+Damage",
+          "label": "물리 고정 피해 추가 (80% 냉기 전환)",
+          "weight": 26,
+          "stat_kind": "flat_dmg_weapon"
         },
         {
-          "pattern": "냉기\\s*피해\\s*\\d+~\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage",
+          "pattern": "냉기\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage",
           "label": "냉기 고정 피해 추가",
-          "weight": 25
+          "weight": 26,
+          "stat_kind": "flat_dmg_weapon"
         },
         {
           "pattern": "공격\\s*속도\\s*\\d+%\\s*증가|increased\\s+Attack\\s+Speed",
           "label": "공격 속도 증가",
-          "weight": 20
+          "weight": 22,
+          "stat_kind": "attack_speed"
         },
         {
-          "pattern": "치명타\\s*확률|치명타\\s*명중\\s*확률|Critical\\s+Hit\\s+Chance|Critical\\s+Strike\\s+Chance",
-          "label": "치명타 확률 (엔드게임 핵심)",
-          "weight": 20
-        },
-        {
-          "pattern": "치명타\\s*피해\\s*보너스|Critical\\s+Damage\\s+Bonus|Critical\\s+Strike\\s+Multiplier",
-          "label": "치명타 피해 보너스",
-          "weight": 18
-        },
-        {
-          "pattern": "모든\\s*투사체\\s*스킬\\s*레벨|투사체\\s*스킬\\s*젬\\s*레벨|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
+          "pattern": "모든\\s*투사체\\s*스킬(?:의|\\s*젬)?\\s*레벨\\s*\\+?\\d+|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
           "label": "투사체 스킬 레벨 +",
-          "weight": 20
+          "weight": 22,
+          "stat_kind": "skill_level"
         },
         {
-          "pattern": "공격\\s*시\\s*원소\\s*피해|Elemental\\s+Damage\\s+with\\s+Attacks",
+          "pattern": "(?:활\\s*공격\\s*시\\s*)?(?:화살|투사체)\\s*\\d+개\\s*추가\\s*발사|추가\\s*화살\\s*\\+?\\d*|(?:Fires|fire)\\s+(?:an|\\d+)\\s+additional\\s+(?:Arrow|Arrows|Projectile|Projectiles)|additional\\s+Arrow",
+          "label": "화살 추가 발사 (맵핑 범위 보너스 · 보스 딜 3배 보장 아님)",
+          "weight": 18,
+          "stat_kind": "extra_arrow"
+        },
+        {
+          "pattern": "번개\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Lightning\\s+Damage",
+          "label": "번개 고정 피해 추가",
+          "weight": 18,
+          "stat_kind": "flat_dmg_weapon"
+        },
+        {
+          "pattern": "공격(?:\\s*시|\\s*으로\\s*주는)\\s*원소\\s*피해\\s*\\d+%\\s*증가|Elemental\\s+Damage\\s+with\\s+Attacks",
           "label": "공격 시 원소 피해 증가",
-          "weight": 15
+          "weight": 16,
+          "stat_kind": "bow_dmg_pct"
+        },
+        {
+          "pattern": "치명타\\s*(?:명중\\s*)?확률\\s*(?:\\+?\\d+(?:\\.\\d+)?%|\\d+%\\s*증가)|(?:to|increased)\\s+Critical\\s+(?:Hit|Strike)\\s+Chance",
+          "label": "치명타 확률 (후반 전환 핵심)",
+          "weight": 20,
+          "stat_kind": "crit_chance"
+        },
+        {
+          "pattern": "치명타\\s*피해\\s*보너스\\s*(?:\\+?\\d+%|\\d+%\\s*증가)|(?:to|increased)\\s+Critical\\s+(?:Damage\\s+Bonus|Strike\\s+Multiplier)",
+          "label": "치명타 피해 보너스 (후반 전환 핵심)",
+          "weight": 18,
+          "stat_kind": "crit_bonus"
         }
       ],
-      "stage_tip": "초반~중반은 물리/냉기 고정 피해가 높은 활을 5~10레벨마다 교체! 엔드게임은 '추가 화살 + 치명타 확률 + 높은 물리/냉기 딜'이 종결입니다."
+      "stage_tip": "얼음 화살은 물리 피해의 80%를 냉기로 전환하며 저격·회오리 사격도 활 물리 DPS에 직결됩니다. 초·중반은 치명타보다 실제 물리/냉기 DPS·플랫 물리/냉기·공속이 최우선이며, 화살 추가 발사는 맵핑·동결 확산용(보스 단일 딜 3배 보장 아님)입니다. 과부우박은 화살통 보너스 수치(150~250%)가 핵심이고, 치명타는 Lv.80+ 전환 시 최우선으로 챙기세요."
     },
     "quiver": {
       "label_ko": "화살통 (Quiver)",
@@ -66,42 +88,73 @@
       ],
       "good_mods": [
         {
-          "pattern": "활\\s*스킬로\\s*주는\\s*피해|increased\\s+Damage\\s+with\\s+Bow\\s+Skills",
+          "pattern": "활\\s*(?:스킬|공격)(?:로|으로)\\s*주는\\s*피해\\s*\\d+%\\s*증가|increased\\s+Damage\\s+with\\s+Bow\\s+Skills",
           "label": "활 스킬 피해 증가",
-          "weight": 25
+          "weight": 24,
+          "stat_kind": "bow_dmg_pct"
         },
         {
-          "pattern": "모든\\s*투사체\\s*스킬\\s*레벨|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
+          "pattern": "모든\\s*투사체\\s*스킬(?:의|\\s*젬)?\\s*레벨\\s*\\+?\\d+|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
           "label": "모든 투사체 스킬 레벨 +",
-          "weight": 25
+          "weight": 26,
+          "stat_kind": "skill_level"
         },
         {
-          "pattern": "냉기\\s*피해\\s*\\d+~\\d+\\s*추가|물리\\s*피해\\s*\\d+~\\d+\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+(?:Cold|Physical)\\s+Damage",
-          "label": "냉기/물리 고정 피해 추가",
-          "weight": 22
+          "pattern": "(?:공격(?:에|\\s*시)\\s*)?(?:물리\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*물리\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Physical\\s+Damage(?:\\s+to\\s+Attacks)?",
+          "label": "공격 물리 고정 피해 추가 (80% 냉기 전환)",
+          "weight": 24,
+          "stat_kind": "flat_dmg_accessory"
+        },
+        {
+          "pattern": "(?:공격(?:에|\\s*시)\\s*)?(?:냉기\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*냉기\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage(?:\\s+to\\s+Attacks)?",
+          "label": "공격 냉기 고정 피해 추가",
+          "weight": 24,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
           "pattern": "공격\\s*속도\\s*\\d+%\\s*증가|increased\\s+Attack\\s+Speed",
           "label": "공격 속도 증가",
-          "weight": 20
+          "weight": 22,
+          "stat_kind": "attack_speed"
         },
         {
-          "pattern": "치명타\\s*피해\\s*보너스|Critical\\s+Damage\\s+Bonus",
-          "label": "치명타 피해 보너스",
-          "weight": 20
-        },
-        {
-          "pattern": "치명타\\s*확률|Critical\\s+Hit\\s+Chance",
-          "label": "공격 치명타 확률",
-          "weight": 18
-        },
-        {
-          "pattern": "투사체\\s*속도|Projectile\\s+Speed",
+          "pattern": "투사체\\s*속도\\s*\\d+%\\s*증가|increased\\s+Projectile\\s+Speed",
           "label": "투사체 속도 증가",
-          "weight": 12
+          "weight": 16,
+          "stat_kind": "proj_speed"
+        },
+        {
+          "pattern": "(?:공격(?:에|\\s*시)\\s*)?(?:번개\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*번개\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Lightning\\s+Damage(?:\\s+to\\s+Attacks)?",
+          "label": "공격 번개 고정 피해 추가",
+          "weight": 16,
+          "stat_kind": "flat_dmg_accessory"
+        },
+        {
+          "pattern": "(?:공격\\s*)?치명타\\s*(?:명중\\s*)?확률\\s*\\d+%\\s*증가|increased\\s+Critical\\s+(?:Hit|Strike)\\s+Chance",
+          "label": "공격 치명타 확률 (후반 전환 핵심)",
+          "weight": 18,
+          "stat_kind": "crit_chance"
+        },
+        {
+          "pattern": "(?:공격\\s*)?치명타\\s*피해\\s*보너스\\s*(?:\\+?\\d+%|\\d+%\\s*증가)|(?:to|increased)\\s+Critical\\s+Damage\\s+Bonus",
+          "label": "치명타 피해 보너스 (후반 전환 핵심)",
+          "weight": 20,
+          "stat_kind": "crit_bonus"
+        },
+        {
+          "pattern": "처치\\s*시\\s*마나\\s*\\d+\\s*회복|마나\\s*흡수|Mana\\s+on\\s+Kill|Leech.*Mana",
+          "label": "마나 수급 (처치 시 회복/흡수)",
+          "weight": 12,
+          "stat_kind": "utility"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])민첩\\s*\\+\\d+|\\+\\d+\\s+to\\s+Dexterity",
+          "label": "민첩 능력치 보정",
+          "weight": 10,
+          "stat_kind": "attribute"
         }
       ],
-      "stage_tip": "중반에는 고유 화살통 '카디로의 도박(Cadiro's Gambit)'이 맵핑에 매우 좋고, 엔드게임은 활 스킬 피해 + 투사체 레벨 + 치명타 배율 + 공속 레어 화살통이 종결입니다."
+      "stage_tip": "얼음 화살·저격·회오리 사격 화살통은 투사체 스킬 레벨 + · 활 스킬 피해 · 물리/냉기 고정 피해 · 공격 속도 · 투사체 속도 조합이 핵심입니다. 중반 고유 '카디로의 책략'도 유용하며, 치명타 옵션은 Lv.80+ 전환 이후 우선순위가 크게 올라갑니다."
     },
     "helmet": {
       "label_ko": "투구 (Helmet)",
@@ -112,37 +165,50 @@
       ],
       "good_mods": [
         {
-          "pattern": "에너지\\s*보호막\\s*최대치|에너지\\s*보호막\\s*\\d+%\\s*증가|Maximum\\s+Energy\\s+Shield|increased\\s+Energy\\s+Shield",
-          "label": "에너지 보호막 (교묘한 가면 핵심)",
-          "weight": 30
-        },
-        {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
           "label": "최대 생명력",
-          "weight": 20
+          "weight": 24,
+          "stat_kind": "life"
         },
         {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 20
-        },
-        {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
           "label": "원소 저항",
-          "weight": 16
+          "weight": 18,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "치명타\\s*확률|Critical\\s+Hit\\s+Chance",
-          "label": "치명타 확률",
-          "weight": 18
+          "pattern": "(?:회피(?:\\s*및\\s*에너지\\s*보호막|\\s*및\\s*방어도)?|방어도\\s*및\\s*회피)\\s*(?:\\+\\d+|\\d+%\\s*증가)|(?:increased|to)\\s+(?:Evasion(?:\\s+Rating)?|Evasion\\s+and\\s+Energy\\s+Shield|Armour\\s+and\\s+Evasion)",
+          "label": "회피 (초·중반 생존)",
+          "weight": 16,
+          "stat_kind": "evasion"
         },
         {
-          "pattern": "회피|Evasion\\s+Rating",
-          "label": "회피 (초·중반 유용)",
-          "weight": 12
+          "pattern": "(?:에너지\\s*보호막\\s*최대치|최대\\s*에너지\\s*보호막)\\s*\\+\\d+|(?:에너지\\s*보호막|회피\\s*및\\s*에너지\\s*보호막)\\s*\\d+%\\s*증가|\\+\\d+\\s+to\\s+maximum\\s+Energy\\s+Shield|\\d+%\\s+increased\\s+(?:Energy\\s+Shield|Evasion\\s+and\\s+Energy\\s+Shield)",
+          "label": "에너지 보호막 (기만의 가면 핵심)",
+          "weight": 28,
+          "stat_kind": "energy_shield"
+        },
+        {
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 20,
+          "stat_kind": "chaos_res"
+        },
+        {
+          "pattern": "(?:공격\\s*)?치명타\\s*(?:명중\\s*)?확률\\s*\\d+%\\s*증가|increased\\s+Critical\\s+(?:Hit|Strike)\\s+Chance",
+          "label": "치명타 확률 (후반 전환 핵심)",
+          "weight": 18,
+          "stat_kind": "crit_chance"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치|힘\\s*및\\s*지능|힘\\s*및\\s*민첩|민첩\\s*및\\s*지능)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes|Strength\\s+and\\s+Intelligence|Strength\\s+and\\s+Dexterity|Dexterity\\s+and\\s+Intelligence)",
+          "label": "스킬 요구 능력치 보정 (힘/지능)",
+          "weight": 12,
+          "stat_kind": "attribute"
         }
       ],
-      "stage_tip": "초반은 생명력+저항 투구, 엔드게임 하이브리드 전환 시 '교묘한 가면(Subterfuge Mask)'과 연동되는 최상급 순수 에너지 보호막(ES) 투구가 핵심입니다."
+      "stage_tip": "초·중반은 생명력 + 75% 미달 원소 저항 우선 + 회피 투구로 안정성을 챙기고, 젬 요구 힘/지능이 깨지지 않게 유지하세요. Lv.80+ 하이브리드 전환 시 '기만의 가면' 연동 고ES 투구가 핵심입니다."
     },
     "body": {
       "label_ko": "갑옷 (Body Armour)",
@@ -153,37 +219,44 @@
       ],
       "good_mods": [
         {
-          "pattern": "회피\\s*\\d+%\\s*증가|회피\\s*\\+|increased\\s+Evasion\\s+Rating|to\\s+Evasion\\s+Rating",
-          "label": "높은 회피 (영혼 보호막·빗겨내기 핵심)",
-          "weight": 32
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
+          "label": "최대 생명력 (갑옷 핵심)",
+          "weight": 28,
+          "stat_kind": "life"
         },
         {
-          "pattern": "정신력|to\\s+Spirit",
-          "label": "정신력(Spirit) 추가",
-          "weight": 25
+          "pattern": "(?:회피(?:\\s*및\\s*에너지\\s*보호막|\\s*및\\s*방어도)?|방어도\\s*및\\s*회피)\\s*(?:\\+\\d+|\\d+%\\s*증가)|(?:increased|to)\\s+(?:Evasion(?:\\s+Rating)?|Evasion\\s+and\\s+Energy\\s+Shield|Armour\\s+and\\s+Evasion)",
+          "label": "높은 회피 (갑옷 생존·영체 수호 핵심)",
+          "weight": 30,
+          "stat_kind": "evasion"
         },
         {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
-          "label": "최대 생명력",
-          "weight": 22
-        },
-        {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 20
-        },
-        {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
           "label": "원소 저항",
-          "weight": 16
+          "weight": 18,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "에너지\\s*보호막|Energy\\s+Shield",
+          "pattern": "정신력(?:\\s*최대치)?\\s*\\+\\d+|\\+\\d+\\s+to\\s+Spirit",
+          "label": "정신력(Spirit) 추가 (전령·버프 유지)",
+          "weight": 24,
+          "stat_kind": "spirit"
+        },
+        {
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 18,
+          "stat_kind": "chaos_res"
+        },
+        {
+          "pattern": "(?:에너지\\s*보호막\\s*최대치|최대\\s*에너지\\s*보호막)\\s*\\+\\d+|(?:에너지\\s*보호막|회피\\s*및\\s*에너지\\s*보호막)\\s*\\d+%\\s*증가|\\+\\d+\\s+to\\s+maximum\\s+Energy\\s+Shield|\\d+%\\s+increased\\s+(?:Energy\\s+Shield|Evasion\\s+and\\s+Energy\\s+Shield)",
           "label": "에너지 보호막",
-          "weight": 15
+          "weight": 14,
+          "stat_kind": "energy_shield"
         }
       ],
-      "stage_tip": "중반~엔드게임 추천 고유 갑옷은 '히리의 진노(Hyrri's Ire)'. 레어 갑옷을 쓸 경우 초고회피 베이스에 정신력·생명력·저항을 챙겨 '영혼 보호막'으로 ES를 펌핑하세요."
+      "stage_tip": "갑옷은 최대 생명력 + 높은 회피가 최우선이며, 75% 미달 원소 저항과 전령·바람의 무희·혼의 춤 유지용 정신력(Spirit)을 챙기세요. 중후반 고유 '히리의 진노' 또는 고회피 레어 갑옷으로 '영체 수호' 시너지를 노립니다."
     },
     "gloves": {
       "label_ko": "장갑 (Gloves)",
@@ -195,35 +268,60 @@
         {
           "pattern": "공격\\s*속도\\s*\\d+%\\s*증가|increased\\s+Attack\\s+Speed",
           "label": "공격 속도 증가",
-          "weight": 28
+          "weight": 28,
+          "stat_kind": "attack_speed"
         },
         {
-          "pattern": "공격에\\s*(?:냉기|물리|번개)\\s*피해|Adds\\s+\\d+\\s+to\\s+\\d+\\s+(?:Cold|Physical|Lightning)\\s+Damage\\s+to\\s+Attacks",
-          "label": "공격 고정 피해 추가 (냉기/물리 최우선)",
-          "weight": 26
+          "pattern": "공격(?:에|\\s*시)\\s*(?:물리\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*물리\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Physical\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 물리 고정 피해 추가 (80% 냉기 전환)",
+          "weight": 26,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
+          "pattern": "공격(?:에|\\s*시)\\s*(?:냉기\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*냉기\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 냉기 고정 피해 추가",
+          "weight": 26,
+          "stat_kind": "flat_dmg_accessory"
+        },
+        {
+          "pattern": "공격(?:에|\\s*시)\\s*(?:번개\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*번개\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Lightning\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 번개 고정 피해 추가",
+          "weight": 18,
+          "stat_kind": "flat_dmg_accessory"
+        },
+        {
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
           "label": "최대 생명력",
-          "weight": 18
+          "weight": 18,
+          "stat_kind": "life"
         },
         {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 18
-        },
-        {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
           "label": "원소 저항",
-          "weight": 15
+          "weight": 16,
+          "stat_kind": "elemental_res",
+          "multi_match": true
+        },
+        {
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 16,
+          "stat_kind": "chaos_res"
         },
         {
           "pattern": "마나\\s*흡수|Leech.*Mana|처치\\s*시\\s*마나|Mana\\s+on\\s+Kill",
-          "label": "마나 수급(흡수/처치 시 회복)",
-          "weight": 15
+          "label": "마나 수급 (흡수/처치 시 회복)",
+          "weight": 14,
+          "stat_kind": "utility"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치|힘\\s*및\\s*지능|힘\\s*및\\s*민첩|민첩\\s*및\\s*지능)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes|Strength\\s+and\\s+Intelligence|Strength\\s+and\\s+Dexterity|Dexterity\\s+and\\s+Intelligence)",
+          "label": "스킬 요구 능력치 보정",
+          "weight": 12,
+          "stat_kind": "attribute"
         }
       ],
-      "stage_tip": "장갑은 공격 속도와 냉기/물리 고정 피해가 딜 상승 체감이 가장 큽니다. 부족한 저항과 마나 수급을 함께 보강하세요."
+      "stage_tip": "장갑은 공격 속도와 물리/냉기 공격 고정 피해가 얼음 화살·저격·회오리 사격 화력을 직접 끌어올립니다. 75% 미달 원소 저항과 마나 수급·능력치를 함께 보강하세요."
     },
     "boots": {
       "label_ko": "장화 (Boots)",
@@ -233,37 +331,50 @@
       ],
       "good_mods": [
         {
-          "pattern": "이동\\s*속도\\s*(?:2[5-9]|3[0-5])%\\s*증가|(?:2[5-9]|3[0-5])%\\s+increased\\s+Movement\\s+Speed",
-          "label": "높은 이동 속도 (25~35% 최우선)",
-          "weight": 35
+          "pattern": "이동\\s*속도\\s*\\d+%\\s*증가|\\d+%\\s+increased\\s+Movement\\s+Speed",
+          "label": "이동 속도 증가 (장화 최우선)",
+          "weight": 38,
+          "stat_kind": "movement_speed"
         },
         {
-          "pattern": "이동\\s*속도\\s*\\d+%\\s*증가|increased\\s+Movement\\s+Speed",
-          "label": "이동 속도 증가",
-          "weight": 20
-        },
-        {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
           "label": "최대 생명력",
-          "weight": 20
+          "weight": 22,
+          "stat_kind": "life"
         },
         {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 20
-        },
-        {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
           "label": "원소 저항",
-          "weight": 16
+          "weight": 18,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "회피|에너지\\s*보호막|Evasion\\s+Rating|Energy\\s+Shield",
-          "label": "회피 / 에너지 보호막",
-          "weight": 14
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 18,
+          "stat_kind": "chaos_res"
+        },
+        {
+          "pattern": "(?:회피(?:\\s*및\\s*에너지\\s*보호막|\\s*및\\s*방어도)?|방어도\\s*및\\s*회피)\\s*(?:\\+\\d+|\\d+%\\s*증가)|(?:increased|to)\\s+(?:Evasion(?:\\s+Rating)?|Evasion\\s+and\\s+Energy\\s+Shield|Armour\\s+and\\s+Evasion)",
+          "label": "회피",
+          "weight": 12,
+          "stat_kind": "evasion"
+        },
+        {
+          "pattern": "(?:에너지\\s*보호막\\s*최대치|최대\\s*에너지\\s*보호막)\\s*\\+\\d+|(?:에너지\\s*보호막|회피\\s*및\\s*에너지\\s*보호막)\\s*\\d+%\\s*증가|\\+\\d+\\s+to\\s+maximum\\s+Energy\\s+Shield|\\d+%\\s+increased\\s+(?:Energy\\s+Shield|Evasion\\s+and\\s+Energy\\s+Shield)",
+          "label": "에너지 보호막",
+          "weight": 12,
+          "stat_kind": "energy_shield"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치|힘\\s*및\\s*지능|힘\\s*및\\s*민첩|민첩\\s*및\\s*지능)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes|Strength\\s+and\\s+Intelligence|Strength\\s+and\\s+Dexterity|Dexterity\\s+and\\s+Intelligence)",
+          "label": "스킬 요구 능력치 보정",
+          "weight": 10,
+          "stat_kind": "attribute"
         }
       ],
-      "stage_tip": "장화는 무조건 이동 속도 30~35%가 1순위! 여기에 생명력·저항·부족한 지능/힘 능력치를 챙기면 완성입니다."
+      "stage_tip": "장화는 이동 속도(25~35%)가 절대 1순위입니다! 여기에 생명력·75% 미달 원소 저항(오버캡보다 미달 보충 우선)·부족한 힘/지능 능력치를 챙기세요."
     },
     "ring": {
       "label_ko": "반지 (Ring)",
@@ -274,42 +385,62 @@
       ],
       "good_mods": [
         {
-          "pattern": "공격에\\s*냉기\\s*피해|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage\\s+to\\s+Attacks",
-          "label": "공격에 냉기 고정 피해 추가 (1티어)",
-          "weight": 28
+          "pattern": "공격(?:에|\\s*시)\\s*(?:물리\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*물리\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Physical\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 물리 고정 피해 추가 (80% 냉기 전환 1티어)",
+          "weight": 28,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
-          "pattern": "공격에\\s*(?:물리|번개|화염)\\s*피해|Adds\\s+\\d+\\s+to\\s+\\d+\\s+(?:Physical|Lightning|Fire)\\s+Damage\\s+to\\s+Attacks",
-          "label": "공격에 물리/원소 고정 피해",
-          "weight": 22
+          "pattern": "공격(?:에|\\s*시)\\s*(?:냉기\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*냉기\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Cold\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 냉기 고정 피해 추가 (1티어)",
+          "weight": 28,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 20
+          "pattern": "공격(?:에|\\s*시)\\s*(?:번개\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*번개\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Lightning\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 번개 고정 피해 추가",
+          "weight": 20,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
-          "label": "원소 저항",
-          "weight": 18
+          "pattern": "공격(?:에|\\s*시)\\s*(?:화염\\s*피해\\s*\\d+\\s*[~-]\\s*\\d+|\\d+\\s*[~-]\\s*\\d+의\\s*화염\\s*피해)\\s*추가|Adds\\s+\\d+\\s+to\\s+\\d+\\s+Fire\\s+Damage\\s+to\\s+Attacks",
+          "label": "공격 화염 고정 피해 (보조)",
+          "weight": 12,
+          "stat_kind": "flat_dmg_accessory"
         },
         {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
           "label": "최대 생명력",
-          "weight": 18
+          "weight": 20,
+          "stat_kind": "life"
         },
         {
-          "pattern": "마나\\s*흡수|Leech.*Mana|처치\\s*시\\s*마나|Mana\\s+on\\s+Kill",
-          "label": "마나 흡수 / 처치 시 마나",
-          "weight": 16
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
+          "label": "원소 저항",
+          "weight": 18,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "(?:힘|지능|모든\\s*능력치)|(?:Strength|Intelligence|all\\s+Attributes)",
-          "label": "부족한 능력치(힘/지능) 보정",
-          "weight": 14
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 18,
+          "stat_kind": "chaos_res"
+        },
+        {
+          "pattern": "마나\\s*흡수|Leech.*Mana|처치\\s*시\\s*마나|Mana\\s+on\\s+Kill|마나\\s*재생\\s*속도\\s*\\d+%\\s*증가|increased\\s+Mana\\s+Regeneration\\s+Rate",
+          "label": "마나 수급 (흡수/처치/재생)",
+          "weight": 14,
+          "stat_kind": "utility"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치|힘\\s*및\\s*지능|힘\\s*및\\s*민첩|민첩\\s*및\\s*지능)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes|Strength\\s+and\\s+Intelligence|Strength\\s+and\\s+Dexterity|Dexterity\\s+and\\s+Intelligence)",
+          "label": "스킬 요구 능력치 보정 (힘/지능/민첩)",
+          "weight": 15,
+          "stat_kind": "attribute"
         }
       ],
-      "stage_tip": "반지는 냉기/물리 고정 피해 + 저항 + 생명력 조합이 정석입니다. 후반 '인제뉴이티(Ingenuity)' 벨트 착용 시 반지 스펙이 그대로 증폭됩니다."
+      "stage_tip": "반지는 공격 물리/냉기 고정 피해 + 75% 미달 원소 저항(오버캡보다 미달 보충 우선) + 생명력 + 부족한 힘/지능 보정이 정석입니다. 교체 시 스킬 젬 요구 능력치가 깨지지 않도록 확인하고, 후반 '인제뉴이티' 벨트로 반지 스펙을 증폭하세요."
     },
     "amulet": {
       "label_ko": "목걸이 (Amulet)",
@@ -320,37 +451,62 @@
       ],
       "good_mods": [
         {
-          "pattern": "모든\\s*투사체\\s*스킬\\s*레벨|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
+          "pattern": "모든\\s*투사체\\s*스킬(?:의|\\s*젬)?\\s*레벨\\s*\\+?\\d+|Level\\s+of\\s+all\\s+Projectile\\s+Skills",
           "label": "모든 투사체 스킬 레벨 + (핵심 1티어)",
-          "weight": 35
+          "weight": 32,
+          "stat_kind": "skill_level"
         },
         {
-          "pattern": "정신력|to\\s+Spirit",
-          "label": "정신력(Spirit) 추가",
-          "weight": 26
+          "pattern": "정신력(?:\\s*최대치)?\\s*\\+\\d+|\\+\\d+\\s+to\\s+Spirit",
+          "label": "정신력(Spirit) 추가 (스킬·전령 유지 핵심)",
+          "weight": 28,
+          "stat_kind": "spirit"
         },
         {
-          "pattern": "치명타\\s*피해\\s*보너스|치명타\\s*확률|Critical\\s+Damage\\s+Bonus|Critical\\s+Hit\\s+Chance",
-          "label": "치명타 확률/배율",
-          "weight": 22
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
+          "label": "최대 생명력",
+          "weight": 20,
+          "stat_kind": "life"
         },
         {
-          "pattern": "생명력\\s*최대치|에너지\\s*보호막\\s*최대치|to\\s+maximum\\s+Life|Maximum\\s+Energy\\s+Shield",
-          "label": "최대 생명력 / ES",
-          "weight": 18
+          "pattern": "(?:에너지\\s*보호막\\s*최대치|최대\\s*에너지\\s*보호막)\\s*\\+\\d+|에너지\\s*보호막\\s*\\d+%\\s*증가|\\+\\d+\\s+to\\s+maximum\\s+Energy\\s+Shield|\\d+%\\s+increased\\s+Energy\\s+Shield",
+          "label": "에너지 보호막",
+          "weight": 16,
+          "stat_kind": "energy_shield"
         },
         {
-          "pattern": "(?:모든\\s*원소|카오스|화염|냉기|번개)\\s*저항|(?:all\\s+Elemental|Chaos|Fire|Cold|Lightning)\\s+Resistance",
-          "label": "원소/카오스 저항",
-          "weight": 16
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
+          "label": "원소 저항",
+          "weight": 16,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "(?:모든\\s*능력치|힘|지능)|(?:all\\s+Attributes|Strength|Intelligence)",
-          "label": "능력치 보정",
-          "weight": 14
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 16,
+          "stat_kind": "chaos_res"
+        },
+        {
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치|힘\\s*및\\s*지능|힘\\s*및\\s*민첩|민첩\\s*및\\s*지능)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes|Strength\\s+and\\s+Intelligence|Strength\\s+and\\s+Dexterity|Dexterity\\s+and\\s+Intelligence)",
+          "label": "스킬 요구 능력치 보정 (힘/지능/모든 능력치)",
+          "weight": 18,
+          "stat_kind": "attribute"
+        },
+        {
+          "pattern": "(?:공격\\s*)?치명타\\s*(?:명중\\s*)?확률\\s*\\d+%\\s*증가|increased\\s+Critical\\s+(?:Hit|Strike)\\s+Chance",
+          "label": "치명타 확률 (후반 전환 핵심)",
+          "weight": 18,
+          "stat_kind": "crit_chance"
+        },
+        {
+          "pattern": "(?:공격\\s*)?치명타\\s*피해\\s*보너스\\s*(?:\\+?\\d+%|\\d+%\\s*증가)|(?:to|increased)\\s+Critical\\s+Damage\\s+Bonus",
+          "label": "치명타 피해 보너스 (후반 전환 핵심)",
+          "weight": 20,
+          "stat_kind": "crit_bonus"
         }
       ],
-      "stage_tip": "투사체 스킬 레벨(+2~3)과 정신력(Spirit)이 가장 귀합니다. 엔드게임에서는 '교묘한 가면' 또는 '영혼 보호막' 성유(Instill)를 반드시 발라 쓰세요."
+      "stage_tip": "목걸이는 정신력(Spirit +30 이상으로 전령·버프 유지), 모든 투사체 스킬 레벨 +, 부족한 힘/지능 능력치 확보의 핵심 부위입니다. 엔드게임에서는 '기만의 가면' 또는 '영체 수호' 성유(Instill)를 바르세요."
     },
     "belt": {
       "label_ko": "허리띠 (Belt)",
@@ -361,37 +517,44 @@
       ],
       "good_mods": [
         {
-          "pattern": "호신부\\s*슬롯|참\\s*슬롯|Charm\\s+Slot",
-          "label": "호신부(참) 슬롯 추가 (필수급)",
-          "weight": 30
+          "pattern": "(?:호신부|참)\\s*슬롯\\s*(?:\\+[1-9]|[1-9]개\\s*추가|:\\s*[2-9])|Has\\s+[1-9]\\s+additional\\s+Charm\\s+Slot|Charm\\s+Slots:\\s*[2-9]",
+          "label": "호신부(참) 슬롯 추가",
+          "weight": 26,
+          "stat_kind": "charm_slot"
         },
         {
-          "pattern": "생명력\\s*최대치|최대\\s*생명력|to\\s+maximum\\s+Life",
+          "pattern": "(?:생명력\\s*최대치|최대\\s*생명력)\\s*\\+\\d+|\\+\\d+\\s+to\\s+maximum\\s+Life",
           "label": "최대 생명력",
-          "weight": 24
+          "weight": 26,
+          "stat_kind": "life"
         },
         {
-          "pattern": "카오스\\s*저항|Chaos\\s+Resistance",
-          "label": "카오스 저항",
-          "weight": 22
-        },
-        {
-          "pattern": "(?:화염|냉기|번개|모든\\s*원소)\\s*저항|(?:Fire|Cold|Lightning|all\\s+Elemental)\\s+Resistance",
+          "pattern": "(?:화염|냉기|번개|모든\\s*원소|화염\\s*및\\s*냉기|화염\\s*및\\s*번개|냉기\\s*및\\s*번개)\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+(?:Fire|Cold|Lightning|all\\s+Elemental|Fire\\s+and\\s+Cold|Fire\\s+and\\s+Lightning|Cold\\s+and\\s+Lightning)\\s+Resistance",
           "label": "원소 저항",
-          "weight": 18
+          "weight": 20,
+          "stat_kind": "elemental_res",
+          "multi_match": true
         },
         {
-          "pattern": "힘\\s*\\+|to\\s+Strength",
-          "label": "힘 능력치 보정",
-          "weight": 16
+          "pattern": "카오스\\s*저항\\s*\\+\\d+%|\\+\\d+%\\s+to\\s+Chaos\\s+Resistance",
+          "label": "카오스 저항",
+          "weight": 20,
+          "stat_kind": "chaos_res"
         },
         {
-          "pattern": "플라스크|호신부\\s*충전|Flask|Charm\\s+Charges",
+          "pattern": "(?:^|[\\s,+])(?:힘|지능|민첩|모든\\s*능력치)\\s*\\+\\d+|\\+\\d+\\s+to\\s+(?:Strength|Intelligence|Dexterity|all\\s+Attributes)",
+          "label": "스킬 요구 능력치 보정 (힘)",
+          "weight": 16,
+          "stat_kind": "attribute"
+        },
+        {
+          "pattern": "(?:플라스크|호신부)\\s*충전|Flask\\s+Charges|Charm\\s+Charges",
           "label": "플라스크/호신부 충전 효율",
-          "weight": 12
+          "weight": 12,
+          "stat_kind": "utility"
         }
       ],
-      "stage_tip": "초·중반은 힘·생명력·저항 + 2~3 호신부(참) 슬롯 레어 허리띠를 쓰고, 종결은 맵핑 '헤드헌터(Headhunter)' 또는 밸런스 '인제뉴이티(Ingenuity)'입니다."
+      "stage_tip": "허리띠는 최대 생명력 + 75% 미달 원소 저항 + 보조 젬 요구 힘(Strength) + 추가 호신부 슬롯(2~3칸) 확보용입니다. 엔드게임 종결은 맵핑 '헤드헌터' 또는 반지 증폭 '인제뉴이티'입니다."
     }
   }
 }

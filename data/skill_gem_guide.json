@@ -40,21 +40,21 @@
     },
     {
       "id": "mid_late_iceshot_snipe",
-      "label": "Lv.41~64 아이스샷 · 저격 완성 구간",
+      "label": "Lv.41~64 얼음 화살, 저격, 회오리 사격 완성 구간",
       "min_level": 41,
       "max_level": 64,
-      "recommended_uncut_skill": ["얼음 화살", "저격", "저격수의 징표", "연발 사격"],
+      "recommended_uncut_skill": ["얼음 화살", "저격", "회오리 사격", "저격수의 징표", "연발 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "바람의 무희", "전투 격분"],
-      "recommended_uncut_support": ["완벽", "요지부동 II", "원거리 사격 I", "기회의 창 I", "모래시계", "빠른 공격 I", "원소 병기 I"]
+      "recommended_uncut_support": ["완벽", "요지부동 II", "원거리 사격 I", "기회의 창 I", "모래시계", "지속시간 연장 II", "힘줄 절단", "효율 II", "지속시간 연장 I", "빠른 공격 I", "원소 병기 I"]
     },
     {
       "id": "endgame_iceshot",
-      "label": "Lv.65+ 엔드게임·맵핑 구간",
+      "label": "Lv.65+ 엔드게임 얼음 화살, 저격, 회오리 사격 구간",
       "min_level": 65,
       "max_level": 100,
-      "recommended_uncut_skill": ["얼음 화살", "저격", "연발 사격", "회오리 사격"],
+      "recommended_uncut_skill": ["얼음 화살", "저격", "회오리 사격", "연발 사격"],
       "recommended_uncut_spirit": ["얼음의 전령", "혼의 춤", "바람의 무희"],
-      "recommended_uncut_support": ["원소 병기 I", "완벽", "요지부동 II", "초치명타", "다중 사격 I"]
+      "recommended_uncut_support": ["원소 병기 I", "완벽", "요지부동 II", "초치명타", "다중 사격 I", "지속시간 연장 II", "힘줄 절단", "효율 II"]
     }
   ],
   "gems": [
@@ -96,12 +96,12 @@
       "role": "active",
       "min_level": 14,
       "max_level": 100,
-      "stage_range": "Lv.14~100 (5레벨 젬 해금 즉시 핵심 주력기)",
+      "stage_range": "Lv.14~100 (미가공 스킬 젬 5레벨, 민첩 28, 맵핑과 동결 주력기)",
       "socket_target": "메인 공격 스킬 슬롯 (주력기 1번 자리)",
-      "replaces": "Lv.14(5레벨 젬) 전환 시 [번개 화살]과 교체",
+      "replaces": "Lv.14(미가공 스킬 젬 5레벨, 민첩 28) 전환 시 [번개 화살]과 교체",
       "replace_action": "replace",
       "recommended_supports": ["빠른 공격 I", "냉기 조율", "원소 병기 I", "다중 사격 I", "결빙"],
-      "reason": "빌드 핵심 주력기입니다. Lv.14(5레벨 젬)부터 냉기 파편 폭발 + 얼음의 전령 연쇄로 맵핑 속도가 압도적입니다."
+      "reason": "물리 피해의 80%를 냉기 피해로 전환하는 맵핑 및 동결 주력기입니다. Lv.14(미가공 스킬 젬 5레벨, 민첩 28)부터 냉기 파편 폭발과 얼음의 전령 연쇄로 사냥하며, Lv.41 이후 정지한 보스 옆 회오리에 얼음 화살을 쏴 동결과 추가 타격을 보조합니다."
     },
     {
       "id": "snipe",
@@ -111,12 +111,12 @@
       "role": "active",
       "min_level": 6,
       "max_level": 100,
-      "stage_range": "Lv.6~100 (미가공 스킬 3레벨 · 보스 주력 스킬)",
-      "socket_target": "보스 주력 스킬 슬롯 (동결 후 집중 유지·완벽 타이밍 발사)",
-      "replaces": "빈 스킬 슬롯에 장착 (Lv.6 미가공 스킬 젬 3레벨부터 보스 주력으로 사용)",
+      "stage_range": "Lv.6~100 (미가공 스킬 젬 3레벨, 민첩 14, 보스 주력 스킬)",
+      "socket_target": "보스 주력 스킬 슬롯 (동결 후 집중 유지, 완벽 타이밍 발사)",
+      "replaces": "빈 스킬 슬롯에 장착 (Lv.6, 민첩 14, 미가공 스킬 젬 3레벨부터 보스 주력으로 사용)",
       "replace_action": "equip",
       "recommended_supports": ["기회의 창 I", "모래시계", "원거리 사격 I", "요지부동 II", "완벽"],
-      "reason": "얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화."
+      "reason": "얼음 화살로 동결 후 저격 집중 유지, 완벽한 타이밍에 직접 명중해 동결 소모로 폭발 강화. 회오리 사격과 함께 쓸 때는 보스가 동결되면 회오리를 피해 보스를 직접 조준해 발사합니다."
     },
     {
       "id": "escape_shot",
@@ -182,16 +182,16 @@
       "id": "tornado_shot",
       "name_ko": "회오리 사격",
       "name_en": "Tornado Shot",
-      "aliases": ["회오리사격", "토네이도 샷", "tornado shot"],
+      "aliases": ["회오리사격", "토네이도", "토네이도 샷", "토네이도샷", "tornado shot"],
       "role": "active",
-      "min_level": 52,
+      "min_level": 41,
       "max_level": 100,
-      "stage_range": "Lv.52~100 (엔드게임 단일·보스 보조기)",
-      "socket_target": "보스전 투사체 복제 보조 스킬 슬롯",
-      "replaces": "엔드게임 진입 시 [피뢰침]과 교체",
-      "replace_action": "replace",
-      "recommended_supports": ["빠른 공격 I", "효율 I"],
-      "reason": "보스 옆에 회오리를 깔고 얼음 화살을 쏘면 투사체가 복제돼 단일 딜이 급증합니다."
+      "stage_range": "Lv.41~100 (미가공 스킬 젬 11레벨, 민첩 74, 보스전 투사체 보조기)",
+      "socket_target": "보스전 투사체 보조 스킬 슬롯 (얼음 화살과 저격에 추가해 사용)",
+      "replaces": "빈 스킬 슬롯에 장착 (Lv.41, 민첩 74, 미가공 스킬 젬 11레벨부터 사용)",
+      "replace_action": "equip",
+      "recommended_supports": ["지속시간 연장 I", "힘줄 절단", "지속시간 연장 II", "효율 II"],
+      "reason": "정지한 보스 근처에 회오리 1개를 깔고 얼음 화살을 쏘면 반경 6m 범위로 감소된 피해의 투사체 복제 3발을 방사형 발사합니다(확정 3배 피해 아님). 회오리는 7~8회 피격 또는 15초 후 소멸하며, 보스가 동결되면 저격은 회오리를 피해 보스를 직접 조준해 발사합니다. 지속시간 연장 I은 확보 후 지속시간 연장 II로 교체합니다."
     },
     {
       "id": "herald_of_thunder",
@@ -407,7 +407,7 @@
       "id": "inspiration",
       "name_ko": "효율 I",
       "name_en": "Efficiency I",
-      "aliases": ["효율", "효율 II", "영감", "영감 보조", "inspiration", "efficiency", "efficiency i", "efficiency ii"],
+      "aliases": ["효율", "영감", "영감 보조", "inspiration", "efficiency", "efficiency i"],
       "role": "support",
       "min_level": 14,
       "max_level": 100,
@@ -417,6 +417,66 @@
       "replace_action": "equip",
       "recommended_supports": [],
       "reason": "스킬 마나 소모량을 30~40% 줄여 보스전 마나 고갈을 방지합니다."
+    },
+    {
+      "id": "efficiency_ii",
+      "name_ko": "효율 II",
+      "name_en": "Efficiency II",
+      "aliases": ["효율 2", "efficiency ii"],
+      "role": "support",
+      "min_level": 41,
+      "max_level": 100,
+      "stage_range": "Lv.41~100 (회오리 사격 마나 절감 보조젬)",
+      "socket_target": "[회오리 사격] 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착 (마나 부담 시 [효율 I]에서 상위 교체)",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "스킬 마나 소모량을 크게 줄여 Lv.41 이후 회오리 사격 설치와 보스전 연사 시 마나 부담을 낮춰줍니다."
+    },
+    {
+      "id": "prolonged_duration_i",
+      "name_ko": "지속시간 연장 I",
+      "name_en": "Prolonged Duration I",
+      "aliases": ["지속시간 연장", "지속시간 연장 보조", "persistence", "prolonged duration", "prolonged duration i"],
+      "role": "support",
+      "min_level": 41,
+      "max_level": 100,
+      "stage_range": "Lv.41~100 (회오리 사격 초기 지속시간 보조젬)",
+      "socket_target": "[회오리 사격] 보조 슬롯에 장착",
+      "replaces": "빈 보조 슬롯에 장착 (상위 [지속시간 연장 II] 확보 시 교체)",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "회오리 사격의 15초 기본 지속시간을 늘려 보스전에서 회오리를 덜 다시 깔아도 되게 돕습니다. 상위 [지속시간 연장 II]를 얻으면 교체합니다."
+    },
+    {
+      "id": "prolonged_duration_ii",
+      "name_ko": "지속시간 연장 II",
+      "name_en": "Prolonged Duration II",
+      "aliases": ["지속시간 연장 2", "prolonged duration ii"],
+      "role": "support",
+      "min_level": 41,
+      "max_level": 100,
+      "stage_range": "Lv.41~100 (회오리 사격 상위 지속시간 보조젬)",
+      "socket_target": "[회오리 사격] 보조 슬롯에 장착",
+      "replaces": "[회오리 사격] 링크의 [지속시간 연장 I]과 교체",
+      "replace_action": "replace",
+      "recommended_supports": [],
+      "reason": "[지속시간 연장 I]을 대체하는 상위 보조젬으로 회오리 사격 지속시간을 더 길게 유지해 정지한 보스전 편의성을 높입니다."
+    },
+    {
+      "id": "maim",
+      "name_ko": "힘줄 절단",
+      "name_en": "Maim",
+      "aliases": ["힘줄절단", "maim"],
+      "role": "support",
+      "min_level": 1,
+      "max_level": 100,
+      "stage_range": "Lv.1~100 (1등급 보조젬, 회오리 사격 및 바람의 무희 활용)",
+      "socket_target": "[회오리 사격] 보조 슬롯에 장착 (초반에는 [바람의 무희]에도 활용)",
+      "replaces": "빈 보조 슬롯에 장착",
+      "replace_action": "equip",
+      "recommended_supports": [],
+      "reason": "타격 시 힘줄 절단을 유발해 적 이동 속도를 늦추고 받는 물리 피해를 늘립니다. Lv.41 이후 회오리 사격 링크에서 정지한 보스전 보조에 활용합니다."
     },
     {
       "id": "chain",
