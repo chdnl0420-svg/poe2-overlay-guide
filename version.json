@@ -1,4 +1,4 @@
 {
-  "version": "1.1.246",
-  "release_notes": "순간이동 지도 창이 열렸을 때 정적 UI를 frozen_screen으로 오인하지 않도록 보호하고, town_zone_log_missing 보류 및 거점 호버·목적지 선택(waypoint_select) 경로를 보강했습니다."
+  "version": "1.1.247",
+  "release_notes": "7탭 순간이동 지도 창 닫기 버튼 좌표 탐지(_has_7tab_waypoint_close)와 한글 제목 OCR 캐시 재사용을 보강해 순간이동 창을 안정적으로 인식하고 거점 선택으로 진입하도록 개선했습니다."
 }

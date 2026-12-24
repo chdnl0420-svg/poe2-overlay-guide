@@ -1,11 +1,19 @@
 import re
+import threading
 import cv2
 import numpy as np
 
 
-def close_point(frame, x, y, *, recap=False):
+_MAP_TITLE_OCR_LOCK = threading.Lock()
+_MAP_TITLE_OCR_REF = None
+_MAP_TITLE_OCR_CLS = None
+
+
+def _is_red_close_at(frame, x, y, *, min_y=24):
     h,w = frame.shape[:2]
-    if not (8 < x < w-8 and (24 < y < h*.20 or ((h,w)==(576,960) and ((x,y)==(475,120) or (recap and (x,y)==(643,206)))))):
+    if not (8 < x < w-8 and min_y < y < h*.20):
+        return False
+    if y - 6 < 0 or y + 7 > h or x - 6 < 0 or x + 7 > w:
         return False
     b,g,r = cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))
     if (r-b > 32).sum() < 40 or (r-g > 15).sum() < 40:
@@ -15,6 +23,28 @@ def close_point(frame, x, y, *, recap=False):
             if r[5+dy:8+dy,5+dx:8+dx].max() < 125:
                 return False
     return r[5:8,5:8].max() >= 135
+
+
+def close_point(frame, x, y, *, recap=False):
+    h,w = frame.shape[:2]
+    if (h,w)==(576,960) and ((x,y)==(475,120) or (recap and (x,y)==(643,206))):
+        return _is_red_close_at(frame, x, y, min_y=24) if y < h*.20 else (
+            (cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2] - cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[0] > 32).sum() >= 40
+            and (cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2] - cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[1] > 15).sum() >= 40
+            and all(cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2][5+dy:8+dy,5+dx:8+dx].max() >= 125 for dy in (-2,2) for dx in (-2,2))
+            and cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2][5:8,5:8].max() >= 135
+        )
+    return _is_red_close_at(frame, x, y, min_y=24)
+
+
+def _has_7tab_waypoint_close(frame):
+    if frame is None or frame.shape[:2] != (576, 960):
+        return False
+    for cy in range(19, 28):
+        for cx in range(746, 755):
+            if _is_red_close_at(frame, cx, cy, min_y=16):
+                return True
+    return False
 
 
 def bag_mask(frame):
@@ -368,25 +398,43 @@ def waypoint_map(frame):
 
 
 def _map_title(frame,title):
-    from .poe2_quest_goal_matcher import PersistentWinRtOcr,normalize_ko_text
+    global _MAP_TITLE_OCR_REF, _MAP_TITLE_OCR_CLS
+    from . import poe2_quest_goal_matcher as _pqm
+    normalize_ko_text=_pqm.normalize_ko_text
+    ocr_cls=_pqm.PersistentWinRtOcr
     if frame is None or frame.shape[:2]!=(576,960):
         return False
     has_legacy_close=close_point(frame,612,32)
-    has_7tab_close=(title=="순간이동" and close_point(frame,750,25))
+    has_7tab_close=(title=="순간이동" and _has_7tab_waypoint_close(frame))
     if not (has_legacy_close or has_7tab_close):
         return False
-    ocr=PersistentWinRtOcr("ko")
+    crops=[]
+    if has_legacy_close:
+        crops.extend([(25,42,415,546,scale) for scale in (4,5,3)])
+        if title=="순간이동":
+            crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
+    if has_7tab_close:
+        crops.extend([(8,38,520,680,scale) for scale in (3,4,5)])
+    use_cached = (
+        getattr(ocr_cls, "__module__", "") == _pqm.__name__
+        and getattr(ocr_cls, "__name__", "") == "PersistentWinRtOcr"
+    )
+    if use_cached:
+        with _MAP_TITLE_OCR_LOCK:
+            if _MAP_TITLE_OCR_REF is None or _MAP_TITLE_OCR_CLS is not ocr_cls:
+                _MAP_TITLE_OCR_REF = ocr_cls("ko")
+                _MAP_TITLE_OCR_CLS = ocr_cls
+            ocr = _MAP_TITLE_OCR_REF
+            for top,bottom,left,right,scale in crops:
+                lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
+                if any(normalize_ko_text(ln.get("text",""))==title for ln in lines):
+                    return True
+            return False
+    ocr=ocr_cls("ko")
     try:
-        crops=[]
-        if has_legacy_close:
-            crops.extend([(25,42,415,546,scale) for scale in (4,5,3)])
-            if title=="순간이동":
-                crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
-        if has_7tab_close:
-            crops.extend([(10,36,530,670,scale) for scale in (4,5,3)])
         for top,bottom,left,right,scale in crops:
             lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
-            if len(lines)==1 and normalize_ko_text(lines[0]["text"])==title:
+            if any(normalize_ko_text(ln.get("text",""))==title for ln in lines):
                 return True
         return False
     finally:

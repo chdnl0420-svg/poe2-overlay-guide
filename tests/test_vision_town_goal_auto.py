@@ -700,6 +700,42 @@ def test_zone_tracker_ignores_act6_set_source_and_preserves_hideout(tmp_path):
     assert tracker.log_zone_name == "성소 은신처"
 
 
+def test_panels_waypoint_map_recognizes_7tab_close_button_with_shift(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import panels, poe2_quest_goal_matcher as pqm
+    import ui_header_detector
+
+    class FakeOcr:
+        def __init__(self, lang):
+            pass
+
+        def recognize_bgr(self, img, upscale=3):
+            return [{"text": "순간이동"}]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pqm, "PersistentWinRtOcr", FakeOcr)
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda frame: SimpleNamespace(visible_panels=set()),
+    )
+
+    # Normal hideout frame without red X close button -> False
+    plain = np.full((576, 960, 3), 25, dtype=np.uint8)
+    assert panels.waypoint_map(plain) is False
+
+    # 7-tab waypoint close button centered at y=22..24 with dy=-2..+2 shift -> True
+    for dy in (-2, -1, 0, 1, 2):
+        frame = np.full((576, 960, 3), 25, dtype=np.uint8)
+        cx, cy = 750, 23 + dy
+        frame[cy - 4 : cy + 5, cx - 4 : cx + 5] = (20, 40, 200)
+        assert panels.waypoint_map(frame) is True
+
+
+
 
 
 
