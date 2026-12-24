@@ -440,6 +440,33 @@ def test_hub_explore_walk_prediction_rotates_8_directions_walk_only():
     assert len(seen) == 8
 
 
+def test_should_hub_explore_walk_triggers_on_wall_stall_even_with_non_empty_keys():
+    from play_runtime import vision_session as vs
+
+    # Even when hub_empty_streak=0 (e.g. model emits mouse_left into wall), static_streak>=16 triggers
+    assert vs._should_hub_explore_walk(
+        zone_kind="hideout",
+        has_active_town_goal=True,
+        hub_empty_streak=0,
+        static_streak=16,
+    ) is True
+    assert vs._should_hub_explore_walk(
+        zone_kind="hideout",
+        has_active_town_goal=False,
+        hub_empty_streak=10,
+        static_streak=20,
+    ) is False
+
+    # Direction rotates strictly on 2.0s elapsed time, never every frame
+    idx, rot = vs._advance_hub_explore_dir(0, 0.0, 100.0, interval=2.0)
+    assert (idx, rot) == (0, 100.0)
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 101.9, interval=2.0)
+    assert (idx, rot) == (0, 100.0)
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 102.0, interval=2.0)
+    assert (idx, rot) == (1, 102.0)
+
+
+
 
 
 

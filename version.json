@@ -1,4 +1,4 @@
 {
-  "version": "1.1.240",
-  "release_notes": "_ZoneTracker에 구역명(zone_name/log_zone_name) 노출을 보강해 은신처·마을에서 town_gate가 확실히 기동되도록 개선하고, 유효한 목표가 있는 은신처·마을에서 주모델이 연속 무입력(empty_keys)을 낼 때 8방향 순수 WASD 탐색(hub_explore_walk_recovery)으로 거점을 찾도록 보강했습니다."
+  "version": "1.1.241",
+  "release_notes": "유효한 목표가 있는 은신처·마을에서 벽 걸림 등으로 정적 화면(static_streak>=16)이 지속될 때도 2초마다 8방향 순수 WASD 탐색(hub_explore_walk_recovery)으로 방향을 전환해 거점을 찾도록 보강했습니다."
 }

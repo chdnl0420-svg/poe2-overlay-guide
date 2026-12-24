@@ -732,6 +732,28 @@ def _hub_explore_walk_prediction(step_idx: int) -> dict:
     return {"keys": list(combo), "cursor": [0.50, 0.35], "confidence": 0.90}
 
 
+def _should_hub_explore_walk(
+    *,
+    zone_kind: str,
+    has_active_town_goal: bool,
+    hub_empty_streak: int,
+    static_streak: int,
+) -> bool:
+    return bool(
+        zone_kind in ("hideout", "town")
+        and has_active_town_goal
+        and (hub_empty_streak >= 8 or static_streak >= 16)
+    )
+
+
+def _advance_hub_explore_dir(idx: int, rot_at: float, now_mono: float, *, interval: float = 2.0) -> tuple[int, float]:
+    if rot_at <= 0.0:
+        return idx % len(_HUB_EXPLORE_DIRECTIONS), now_mono
+    if (now_mono - rot_at) >= interval:
+        return (idx + 1) % len(_HUB_EXPLORE_DIRECTIONS), now_mono
+    return idx % len(_HUB_EXPLORE_DIRECTIONS), rot_at
+
+
 def _build_zone_tracker(*, root=None, controller=None, log_path=None):
     return _ZoneTracker(root=root, controller=controller, log_path=log_path)
 
@@ -5199,36 +5221,37 @@ def _play(
                             diag.record_gate("wasd_separated")
                             return walk_pred, walk_pt, walk_pl
 
-                        if isinstance(keys, list) and len(keys) == 0:
-                            cur_static = int(getattr(diag, "_static_streak", 0) or 0)
-                            if zone_kind in ("hideout", "town") and has_active_town_goal:
-                                hub_empty_streak += 1
-                                if hub_empty_streak >= 8 or cur_static >= 16:
-                                    now_exp = time.monotonic()
-                                    if hub_explore_rot_at <= 0.0:
-                                        hub_explore_rot_at = now_exp
-                                    elif (now_exp - hub_explore_rot_at) >= 2.2 or cur_static >= 18:
-                                        hub_explore_idx = (hub_explore_idx + 1) % len(_HUB_EXPLORE_DIRECTIONS)
-                                        hub_explore_rot_at = now_exp
-                                    exp_pred = _hub_explore_walk_prediction(hub_explore_idx)
-                                    exp_pt = _point(exp_pred, shot, frame)
-                                    exp_pl = _plan(exp_pred["keys"], bindings, exp_pt) if exp_pt else None
-                                    if exp_pt and exp_pl:
-                                        prediction = exp_pred
-                                        keys = exp_pred["keys"]
-                                        target_pixel = exp_pt
-                                        drop = ""
-                                        has_left = False
-                                        has_right = False
-                                        has_click = False
-                                        has_move = True
-                                        clicks.reset_pair()
-                                        reset_opportunity()
-                                        diag.record_drop("hub_explore_walk_recovery")
-                            else:
-                                hub_empty_streak = 0
+                        if isinstance(keys, list) and len(keys) == 0 and zone_kind in ("hideout", "town") and has_active_town_goal:
+                            hub_empty_streak += 1
                         else:
                             hub_empty_streak = 0
+
+                        cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                        if _should_hub_explore_walk(
+                            zone_kind=zone_kind,
+                            has_active_town_goal=has_active_town_goal,
+                            hub_empty_streak=hub_empty_streak,
+                            static_streak=cur_static,
+                        ):
+                            now_exp = time.monotonic()
+                            hub_explore_idx, hub_explore_rot_at = _advance_hub_explore_dir(
+                                hub_explore_idx, hub_explore_rot_at, now_exp, interval=2.0
+                            )
+                            exp_pred = _hub_explore_walk_prediction(hub_explore_idx)
+                            exp_pt = _point(exp_pred, shot, frame)
+                            exp_pl = _plan(exp_pred["keys"], bindings, exp_pt) if exp_pt else None
+                            if exp_pt and exp_pl:
+                                prediction = exp_pred
+                                keys = exp_pred["keys"]
+                                target_pixel = exp_pt
+                                drop = ""
+                                has_left = False
+                                has_right = False
+                                has_click = False
+                                has_move = True
+                                clicks.reset_pair()
+                                reset_opportunity()
+                                diag.record_drop("hub_explore_walk_recovery")
 
                         if isinstance(keys, list) and len(keys) == 0:
                             if _is_valid_idle_prediction(prediction):
