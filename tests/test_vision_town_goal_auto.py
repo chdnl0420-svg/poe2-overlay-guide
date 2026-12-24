@@ -443,27 +443,55 @@ def test_hub_explore_walk_prediction_rotates_8_directions_walk_only():
 def test_should_hub_explore_walk_triggers_on_wall_stall_even_with_non_empty_keys():
     from play_runtime import vision_session as vs
 
-    # Even when hub_empty_streak=0 (e.g. model emits mouse_left into wall), static_streak>=16 triggers
+    # Triggers on wall stall, oscillation, or scan_frames >= 10
     assert vs._should_hub_explore_walk(
         zone_kind="hideout",
         has_active_town_goal=True,
         hub_empty_streak=0,
-        static_streak=16,
+        static_streak=10,
+    ) is True
+    assert vs._should_hub_explore_walk(
+        zone_kind="hideout",
+        has_active_town_goal=True,
+        hub_empty_streak=0,
+        static_streak=0,
+        scan_frames=10,
+    ) is True
+    assert vs._should_hub_explore_walk(
+        zone_kind="hideout",
+        has_active_town_goal=True,
+        hub_empty_streak=0,
+        static_streak=0,
+        oscillations=4,
+    ) is True
+    # Latched explore stays active even when static_streak drops back to 0
+    assert vs._should_hub_explore_walk(
+        zone_kind="hideout",
+        has_active_town_goal=True,
+        hub_empty_streak=0,
+        static_streak=0,
+        hub_explore_active=True,
     ) is True
     assert vs._should_hub_explore_walk(
         zone_kind="hideout",
         has_active_town_goal=False,
         hub_empty_streak=10,
         static_streak=20,
+        hub_explore_active=True,
     ) is False
 
-    # Direction rotates strictly on 2.0s elapsed time, never every frame
-    idx, rot = vs._advance_hub_explore_dir(0, 0.0, 100.0, interval=2.0)
+    # Open corridor holds for 2.8s; wall stall (static_streak >= 5) turns early after 0.7s
+    idx, rot = vs._advance_hub_explore_dir(0, 0.0, 100.0, interval=2.8, static_streak=0)
     assert (idx, rot) == (0, 100.0)
-    idx, rot = vs._advance_hub_explore_dir(idx, rot, 101.9, interval=2.0)
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 102.7, interval=2.8, static_streak=0)
     assert (idx, rot) == (0, 100.0)
-    idx, rot = vs._advance_hub_explore_dir(idx, rot, 102.0, interval=2.0)
-    assert (idx, rot) == (1, 102.0)
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 102.81, interval=2.8, static_streak=0)
+    assert (idx, rot) == (1, 102.81)
+    # Wall hit before 0.7s does not spin; after 0.7s turns immediately
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 103.2, interval=2.8, static_streak=5)
+    assert (idx, rot) == (1, 102.81)
+    idx, rot = vs._advance_hub_explore_dir(idx, rot, 103.52, interval=2.8, static_streak=5)
+    assert (idx, rot) == (2, 103.52)
 
 
 

@@ -1,4 +1,4 @@
 {
-  "version": "1.1.241",
-  "release_notes": "유효한 목표가 있는 은신처·마을에서 벽 걸림 등으로 정적 화면(static_streak>=16)이 지속될 때도 2초마다 8방향 순수 WASD 탐색(hub_explore_walk_recovery)으로 방향을 전환해 거점을 찾도록 보강했습니다."
+  "version": "1.1.242",
+  "release_notes": "은신처·마을에서 거점을 찾을 때 왕복 진동(oscillation)이나 장시간 스캔(local_waypoint_scanning)을 감지하면 아래쪽 홀 방향부터 8방향 순수 WASD 탐색(hub_waypoint_exploring)을 유지하고 벽 접촉 시 빠르게 방향을 전환하도록 개선했습니다."
 }

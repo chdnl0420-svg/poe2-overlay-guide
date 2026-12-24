@@ -716,9 +716,9 @@ class _ZoneTracker:
 
 
 _HUB_EXPLORE_DIRECTIONS = (
+    ("move_down",),
     ("move_down", "move_right"),
     ("move_right",),
-    ("move_down",),
     ("move_down", "move_left"),
     ("move_left",),
     ("move_up", "move_left"),
@@ -732,24 +732,57 @@ def _hub_explore_walk_prediction(step_idx: int) -> dict:
     return {"keys": list(combo), "cursor": [0.50, 0.35], "confidence": 0.90}
 
 
+def _count_move_oscillations(recent_moves) -> int:
+    flips = 0
+    prev = None
+    for cur in recent_moves:
+        if prev is not None and cur and prev:
+            if (
+                ("move_left" in prev and "move_right" in cur)
+                or ("move_right" in prev and "move_left" in cur)
+                or ("move_up" in prev and "move_down" in cur)
+                or ("move_down" in prev and "move_up" in cur)
+            ):
+                flips += 1
+        prev = cur
+    return flips
+
+
 def _should_hub_explore_walk(
     *,
     zone_kind: str,
     has_active_town_goal: bool,
     hub_empty_streak: int,
     static_streak: int,
+    hub_explore_active: bool = False,
+    scan_frames: int = 0,
+    oscillations: int = 0,
 ) -> bool:
+    if not (zone_kind in ("hideout", "town") and has_active_town_goal):
+        return False
+    if hub_explore_active:
+        return True
     return bool(
-        zone_kind in ("hideout", "town")
-        and has_active_town_goal
-        and (hub_empty_streak >= 8 or static_streak >= 16)
+        hub_empty_streak >= 6
+        or static_streak >= 10
+        or oscillations >= 4
+        or scan_frames >= 10
     )
 
 
-def _advance_hub_explore_dir(idx: int, rot_at: float, now_mono: float, *, interval: float = 2.0) -> tuple[int, float]:
+def _advance_hub_explore_dir(
+    idx: int,
+    rot_at: float,
+    now_mono: float,
+    *,
+    interval: float = 2.8,
+    static_streak: int = 0,
+    min_wall_turn_sec: float = 0.7,
+) -> tuple[int, float]:
     if rot_at <= 0.0:
         return idx % len(_HUB_EXPLORE_DIRECTIONS), now_mono
-    if (now_mono - rot_at) >= interval:
+    elapsed = now_mono - rot_at
+    if elapsed >= interval or (elapsed >= min_wall_turn_sec and static_streak >= 5):
         return (idx + 1) % len(_HUB_EXPLORE_DIRECTIONS), now_mono
     return idx % len(_HUB_EXPLORE_DIRECTIONS), rot_at
 
@@ -3994,6 +4027,9 @@ def _play(
         bounds_block_streak = 0
         bounds_recovery_last = 0.0
         hub_empty_streak = 0
+        hub_explore_active = False
+        hub_scan_frames = 0
+        hub_recent_moves = deque(maxlen=10)
         hub_explore_idx = 0
         hub_explore_rot_at = 0.0
         feedback = Feedback(root_path, bot)
@@ -4578,6 +4614,9 @@ def _play(
                     if zone_changed:
                         clicks.on_zone_change()
                         hub_empty_streak = 0
+                        hub_explore_active = False
+                        hub_scan_frames = 0
+                        hub_recent_moves.clear()
 
                     has_active_town_goal = False
                     active_zone_name = (
@@ -4662,7 +4701,12 @@ def _play(
                             and town_state_after in ("", "idle")
                             and town_reason in _TOWN_PASSTHROUGH_IDLE_REASONS
                         )
+                        if passthrough_idle and town_reason == "local_waypoint_scanning":
+                            hub_scan_frames += 1
                         if not passthrough_idle:
+                            hub_explore_active = False
+                            hub_scan_frames = 0
+                            hub_recent_moves.clear()
                             clicks.reset_pair()
                             ranged_gate.reset()
                             reset_opportunity()
@@ -5226,16 +5270,35 @@ def _play(
                         else:
                             hub_empty_streak = 0
 
+                        if not (zone_kind in ("hideout", "town") and has_active_town_goal):
+                            hub_explore_active = False
+                            hub_scan_frames = 0
+                            hub_recent_moves.clear()
+                        elif isinstance(keys, list):
+                            cur_moves = tuple(sorted(k for k in keys if k in _MOVE_KEYS))
+                            if cur_moves:
+                                hub_recent_moves.append(cur_moves)
+
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                        hub_oscillations = _count_move_oscillations(hub_recent_moves)
                         if _should_hub_explore_walk(
                             zone_kind=zone_kind,
                             has_active_town_goal=has_active_town_goal,
                             hub_empty_streak=hub_empty_streak,
                             static_streak=cur_static,
+                            hub_explore_active=hub_explore_active,
+                            scan_frames=hub_scan_frames,
+                            oscillations=hub_oscillations,
                         ):
+                            hub_explore_active = True
                             now_exp = time.monotonic()
                             hub_explore_idx, hub_explore_rot_at = _advance_hub_explore_dir(
-                                hub_explore_idx, hub_explore_rot_at, now_exp, interval=2.0
+                                hub_explore_idx,
+                                hub_explore_rot_at,
+                                now_exp,
+                                interval=2.8,
+                                static_streak=cur_static,
+                                min_wall_turn_sec=0.7,
                             )
                             exp_pred = _hub_explore_walk_prediction(hub_explore_idx)
                             exp_pt = _point(exp_pred, shot, frame)
@@ -5252,6 +5315,7 @@ def _play(
                                 clicks.reset_pair()
                                 reset_opportunity()
                                 diag.record_drop("hub_explore_walk_recovery")
+                                diag.record_gate("hub_waypoint_exploring")
 
                         if isinstance(keys, list) and len(keys) == 0:
                             if _is_valid_idle_prediction(prediction):
