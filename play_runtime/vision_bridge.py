@@ -38,6 +38,7 @@ def _scripts_ready():
 _TRAIN_MODES = ("train", "train_teacher", "train_auto", "train_teacher_auto")
 _QUARANTINE_FILE = "vision_quarantine.json"
 _REGRESSION_POLICY_VERSION = "v2_composite"
+_MIN_BISECT_SESSIONS = 16
 
 
 def _limits(mode):
@@ -701,6 +702,33 @@ def _record_rejection(folder: Path, report: dict, reason: str):
                 target = entry
                 break
     gate_tag = f"{baseline_sha}:{_REGRESSION_POLICY_VERSION}"
+    if reason == "regressed" and len(sessions) > _MIN_BISECT_SESSIONS:
+        if target is not None and target in batches:
+            batches.remove(target)
+        mid = len(sessions) // 2
+        fb_mid = len(feedback_sessions) // 2
+        halves = (
+            (sessions[:mid], feedback_sessions[:fb_mid]),
+            (sessions[mid:], feedback_sessions[fb_mid:]),
+        )
+        existing_ids = {entry["id"] for entry in batches}
+        for sub_sessions, sub_fb in halves:
+            if not sub_sessions and not sub_fb:
+                continue
+            sub_id = _batch_id(sub_sessions, sub_fb)
+            if sub_id in existing_ids:
+                continue
+            existing_ids.add(sub_id)
+            batches.append(dict(
+                id=sub_id,
+                sessions=sub_sessions,
+                feedback_sessions=sub_fb,
+                rejected_baselines=[],
+                reason="bisected_from_regressed",
+                rejected_at=now,
+            ))
+        _write_quarantine(folder, state)
+        return
     if target is not None:
         if gate_tag not in target["rejected_baselines"]:
             target["rejected_baselines"].append(gate_tag)
@@ -939,6 +967,14 @@ def _skip_message(reason):
     return messages.get(reason, "새 학습 자료가 없어 기존 모델을 유지했습니다.")
 
 
+def _stage_extra_recordings_safe(root: Path) -> None:
+    try:
+        from .recording_sources import stage_extra_recordings
+        stage_extra_recordings(root, root / "sessions")
+    except Exception:
+        pass
+
+
 def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], None],
                  *, teacher: bool = False,
                  publish_event: threading.Event | None = None,
@@ -990,6 +1026,7 @@ def train_vision(root: Path, cancel: threading.Event, status: Callable[[str], No
     try:
         baseline_pair = _pair_state(folder) if publish_event is not None else None
         status("학습 진행 0% 학습 준비")
+        _stage_extra_recordings_safe(root)
         auto_mode = (manual is False) or (manual is None and publish_event is not None)
         worker_mode = (
             ("train_teacher_auto" if teacher else "train_auto")
