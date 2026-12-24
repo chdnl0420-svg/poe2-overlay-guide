@@ -1027,6 +1027,39 @@ class LearningPage(QtWidgets.QWidget):
         self._full_retrain_box.hide()
         box.addWidget(self._full_retrain_box)
 
+        goal_box = QtWidgets.QFrame()
+        goal_box.setObjectName("AiPlayGoalBox")
+        goal_box.setStyleSheet(
+            "QFrame#AiPlayGoalBox {background:#0b1320; border:1px solid #203652; border-radius:8px;}"
+        )
+        gbox = QtWidgets.QVBoxLayout(goal_box)
+        gbox.setContentsMargins(10, 7, 10, 7)
+        gbox.setSpacing(5)
+        ghead = QtWidgets.QHBoxLayout()
+        ghead.setSpacing(8)
+        ghead.addWidget(self._plain_label("AI 플레이 목표", "CardTitleCyan", wrap=False))
+        self._ai_play_goal_status = self._plain_label("", "MutedNote", wrap=False)
+        ghead.addWidget(self._ai_play_goal_status)
+        ghead.addStretch()
+        gbox.addLayout(ghead)
+        grow = QtWidgets.QHBoxLayout()
+        grow.setSpacing(6)
+        self.ai_play_goal_edit = QtWidgets.QLineEdit()
+        self.ai_play_goal_edit.setObjectName("AiPlayGoalEdit")
+        self.ai_play_goal_edit.setPlaceholderText(
+            "예: 아틀라스 지도 매핑 및 사냥 (은신처나 마을에서는 지도장치 열기)"
+        )
+        self.ai_play_goal_edit.returnPressed.connect(self._save_ai_play_goal)
+        grow.addWidget(self.ai_play_goal_edit, 1)
+        self.ai_play_goal_save = QtWidgets.QPushButton("저장")
+        self.ai_play_goal_save.setObjectName("SecondaryBtn")
+        self.ai_play_goal_save.setCursor(QtCore.Qt.PointingHandCursor)
+        self.ai_play_goal_save.clicked.connect(self._save_ai_play_goal)
+        grow.addWidget(self.ai_play_goal_save)
+        gbox.addLayout(grow)
+        box.addWidget(goal_box)
+        self._load_ai_play_goal()
+
         self.exam_summary = self._plain_label("", "MetricsStrip")
         self.exam_summary.hide()
         box.addWidget(self.exam_summary)
@@ -2063,6 +2096,31 @@ class LearningPage(QtWidgets.QWidget):
 
     def _policy_dir(self):
         return self.root.parent / "vision-policy"
+
+    def _load_ai_play_goal(self):
+        if not hasattr(self, "ai_play_goal_edit"):
+            return
+        try:
+            from . import play_goal
+
+            saved = play_goal.load_play_goal(self.root.parent)
+            self.ai_play_goal_edit.setText(saved)
+            self._ai_play_goal_status.setText("저장됨" if saved else "")
+        except Exception:
+            pass
+
+    def _save_ai_play_goal(self):
+        if not hasattr(self, "ai_play_goal_edit"):
+            return
+        try:
+            from . import play_goal
+
+            text = self.ai_play_goal_edit.text().strip()
+            play_goal.save_play_goal(text, self.root.parent)
+            self.ai_play_goal_edit.setText(text)
+            self._ai_play_goal_status.setText("저장 완료" if text else "비워짐")
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "목표 저장 실패", str(exc))
 
     def _refresh_full_retrain_progress(self):
         if not hasattr(self, "_full_retrain_box"):
