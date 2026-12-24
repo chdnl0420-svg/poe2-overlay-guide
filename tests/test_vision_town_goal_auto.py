@@ -80,3 +80,35 @@ def test_ensure_auto_town_goal_prefers_quest_target_over_log_fallback(tmp_path):
     assert goal["zone"] == "클리어펠 야영지"
     assert goal["target"] == "클리어펠"
     assert goal["quest_target"] == "클리어펠"
+
+
+def test_latest_field_zone_skips_unknown_and_null_system_scenes(tmp_path):
+    root = tmp_path / "training"
+    root.mkdir()
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text(
+        "\n".join(
+            [
+                "2026/12/24 11:00:00 100 [INFO KakaoClient 1] : 붉은 협곡에 진입했습니다.",
+                "2026/12/24 11:01:00 110 [INFO KakaoClient 1] [SCENE] Set Source [(null)]",
+                "2026/12/24 11:02:00 120 [INFO KakaoClient 1] [SCENE] Set Source [(unknown)]",
+                "2026/12/24 11:03:00 130 [INFO KakaoClient 1] : (unknown)에 진입했습니다.",
+                "2026/12/24 11:04:00 140 [INFO KakaoClient 1] : 성소 은신처에 진입했습니다.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    now = 1_798_051_200.0
+    goal = vtg.ensure_auto_town_goal(
+        root,
+        current_zone="성소 은신처",
+        log_path=log_path,
+        now=now,
+    )
+    assert goal is not None
+    assert goal["zone"] == "성소 은신처"
+    assert goal["target"] == "붉은 협곡"
+    assert goal["quest_target"] == "붉은 협곡"
+

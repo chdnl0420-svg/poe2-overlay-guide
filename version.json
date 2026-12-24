@@ -1,4 +1,4 @@
 {
-  "version": "1.1.234",
-  "release_notes": "은신처·마을 체류 중 AI 플레이가 목적지 없이 정지(hub_no_objective)되지 않도록 활성 퀘스트 및 최근 사냥터(KakaoClient.txt) 기반으로 town_goal.json을 자동 생성하고 필드 도착 시 자동 해제하는 기능을 추가했습니다."
+  "version": "1.1.235",
+  "release_notes": "town_goal.json 자동 목표 생성 시 (unknown)/(null)/괄호 시스템 문자열을 차단하고 최대 2MB 로그 꼬리 스캔으로 실제 최근 사냥터를 찾도록 개선했으며, 유효한 목표가 있는 은신처·마을에서 커서 경계 차단 12회 연속 시 순수 WASD 이동 복구를 연결했습니다."
 }

@@ -4517,6 +4517,7 @@ def _play(
                     if zone_changed:
                         clicks.on_zone_change()
 
+                    has_active_town_goal = False
                     if town_gate is not None and (
                         zone_tracker.log_zone_kind in ("town", "hideout")
                         or town_state_before not in ("", "idle")
@@ -4526,12 +4527,13 @@ def _play(
                         if zone_tracker.log_zone_kind in ("town", "hideout") and town_log_path is not None:
                             try:
                                 from . import vision_town_goal as _vtg
-                                _vtg.ensure_auto_town_goal(
+                                active_goal = _vtg.ensure_auto_town_goal(
                                     root_path,
                                     current_zone=getattr(zone_tracker, "log_zone_name", None),
                                     log_path=town_log_path,
                                     now=now_wall,
                                 )
+                                has_active_town_goal = active_goal is not None
                             except Exception:
                                 pass
                         town_stopped = bool(
@@ -5189,7 +5191,7 @@ def _play(
                                 has_left
                                 and not has_move
                                 and drop in ("cursor_bounds", "cursor_masked")
-                                and zone_kind not in ("hideout", "town")
+                                and (zone_kind not in ("hideout", "town") or has_active_town_goal)
                             ):
                                 bounds_block_streak += 1
                                 now_rec = time.monotonic()

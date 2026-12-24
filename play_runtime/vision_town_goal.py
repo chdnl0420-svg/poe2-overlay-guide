@@ -38,7 +38,7 @@ _SESSION_END_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_ZONE_SCENE_RE = re.compile(
-    r"^(?:\(null\)|null|none|\d+장|act\s*\d+|world|credits)$",
+    r"^(?:\([^)]*\)|null|none|unknown|loading|login|title|select|\d+장|act\s*\d+|world|credits)$",
     re.IGNORECASE,
 )
 _KO_RIGHT_SUFFIX_RE = re.compile(
@@ -761,13 +761,14 @@ def _is_hub_zone_name(name: str, zones: Optional[Sequence[Mapping[str, Any]]] = 
     return False
 
 
-def _read_log_zones_reversed(log_path: Path | str) -> List[str]:
+def _read_log_zones_reversed(log_path: Path | str, *, max_bytes: int = MAX_LOG_TAIL_BYTES) -> List[str]:
     path = _coerce_local_path(log_path)
     if path is None:
         return []
     st = _safe_regular_file(path)
     if st is None or st.st_size <= 0:
         return []
+    read_bytes = max(MAX_LOG_TAIL_BYTES, int(max_bytes))
     try:
         with path.open("rb") as fp:
             fst = os.fstat(fp.fileno())
@@ -776,9 +777,9 @@ def _read_log_zones_reversed(log_path: Path | str) -> List[str]:
             end_pos = fp.seek(0, os.SEEK_END)
             if end_pos <= 0:
                 return []
-            start = max(0, end_pos - MAX_LOG_TAIL_BYTES)
+            start = max(0, end_pos - read_bytes)
             fp.seek(start)
-            chunk = fp.read(MAX_LOG_TAIL_BYTES)
+            chunk = fp.read(read_bytes)
     except OSError:
         return []
     if start > 0:
@@ -813,15 +814,16 @@ def latest_field_zone(
 ) -> Optional[str]:
     """Return the most recently visited non-town/non-hideout hunting field zone from client log."""
     cur_norm = _norm_key(current_zone) if isinstance(current_zone, str) and current_zone.strip() else ""
-    for raw_zone in _read_log_zones_reversed(log_path):
-        cleaned = _valid_place_field(raw_zone)
-        if not cleaned:
-            continue
-        if cur_norm and _norm_key(cleaned) == cur_norm:
-            continue
-        if _is_hub_zone_name(cleaned, zones=zones):
-            continue
-        return cleaned
+    for tail_size in (MAX_LOG_TAIL_BYTES, MAX_LOG_TAIL_BYTES * 8):
+        for raw_zone in _read_log_zones_reversed(log_path, max_bytes=tail_size):
+            cleaned = _valid_place_field(raw_zone)
+            if not cleaned or _NON_ZONE_SCENE_RE.match(cleaned):
+                continue
+            if cur_norm and _norm_key(cleaned) == cur_norm:
+                continue
+            if _is_hub_zone_name(cleaned, zones=zones):
+                continue
+            return cleaned
     return None
 
 
