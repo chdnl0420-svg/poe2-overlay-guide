@@ -4523,6 +4523,17 @@ def _play(
                     ):
                         town_log_path = zone_tracker.resolved_log_path
                         cap_wall, now_wall = _capture_wall_times(after)
+                        if zone_tracker.log_zone_kind in ("town", "hideout") and town_log_path is not None:
+                            try:
+                                from . import vision_town_goal as _vtg
+                                _vtg.ensure_auto_town_goal(
+                                    root_path,
+                                    current_zone=getattr(zone_tracker, "log_zone_name", None),
+                                    log_path=town_log_path,
+                                    now=now_wall,
+                                )
+                            except Exception:
+                                pass
                         town_stopped = bool(
                             cancel.is_set() or sticky_stop[0] is not None or demo._down(27)
                         )

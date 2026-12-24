@@ -732,3 +732,160 @@ def latest_zone(
             continue
         return _resolve_strict_zone(raw_zone, name_to_canonicals)
     return None
+
+
+_HUB_ZONE_RE = re.compile(
+    r"(?:은신처|마을|야영지|hideout|town|encampment|camp|refuge|ziggurat)",
+    re.IGNORECASE,
+)
+
+
+def _is_hub_zone_name(name: str, zones: Optional[Sequence[Mapping[str, Any]]] = None) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return True
+    cleaned = name.strip()
+    if _HUB_ZONE_RE.search(cleaned):
+        return True
+    if isinstance(zones, (list, tuple)):
+        norm = _norm_key(cleaned)
+        for entry in zones:
+            if not isinstance(entry, Mapping):
+                continue
+            names = [entry.get("name_ko"), entry.get("name_en")]
+            aliases = entry.get("aliases_ko")
+            if isinstance(aliases, (list, tuple)):
+                names.extend(aliases)
+            if any(isinstance(n, str) and _norm_key(n) == norm for n in names):
+                if entry.get("is_town") is True or entry.get("kind") in ("town", "hideout"):
+                    return True
+    return False
+
+
+def _read_log_zones_reversed(log_path: Path | str) -> List[str]:
+    path = _coerce_local_path(log_path)
+    if path is None:
+        return []
+    st = _safe_regular_file(path)
+    if st is None or st.st_size <= 0:
+        return []
+    try:
+        with path.open("rb") as fp:
+            fst = os.fstat(fp.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return []
+            end_pos = fp.seek(0, os.SEEK_END)
+            if end_pos <= 0:
+                return []
+            start = max(0, end_pos - MAX_LOG_TAIL_BYTES)
+            fp.seek(start)
+            chunk = fp.read(MAX_LOG_TAIL_BYTES)
+    except OSError:
+        return []
+    if start > 0:
+        newline_idx = chunk.find(b"\n")
+        if newline_idx < 0:
+            return []
+        chunk = chunk[newline_idx + 1 :]
+    text = chunk.decode("utf-8", errors="replace")
+    found: List[str] = []
+    for raw_line in reversed(text.splitlines()):
+        line = raw_line.strip()
+        body = _extract_trusted_log_body(line)
+        if body is None:
+            continue
+        if _SESSION_END_RE.search(body):
+            break
+        ev = _LOG_PARSER.parse_line("] " + body)
+        if ev is None or ev.kind != "zone":
+            continue
+        raw_zone = str(ev.value or "").strip()
+        if not raw_zone or _NON_ZONE_SCENE_RE.match(raw_zone):
+            continue
+        found.append(raw_zone)
+    return found
+
+
+def latest_field_zone(
+    log_path: Path | str,
+    *,
+    current_zone: Optional[str] = None,
+    zones: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[str]:
+    """Return the most recently visited non-town/non-hideout hunting field zone from client log."""
+    cur_norm = _norm_key(current_zone) if isinstance(current_zone, str) and current_zone.strip() else ""
+    for raw_zone in _read_log_zones_reversed(log_path):
+        cleaned = _valid_place_field(raw_zone)
+        if not cleaned:
+            continue
+        if cur_norm and _norm_key(cleaned) == cur_norm:
+            continue
+        if _is_hub_zone_name(cleaned, zones=zones):
+            continue
+        return cleaned
+    return None
+
+
+def ensure_auto_town_goal(
+    root: Path | str,
+    *,
+    current_zone: Optional[str] = None,
+    log_path: Optional[Path | str] = None,
+    quests: Optional[Sequence[Any]] = None,
+    zones: Optional[Sequence[Mapping[str, Any]]] = None,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Ensure an active town/hideout travel goal exists; auto-clear once in a field zone.
+
+    Priority:
+      1) Keep existing valid fresh town_goal.json for current_zone.
+      2) Resolve from active quests + zones graph when available.
+      3) Fallback to most recent non-hub hunting field zone in KakaoClient.txt.
+    """
+    now_ts = _resolve_now(now)
+    if now_ts is None:
+        return None
+    cur = _valid_place_field(current_zone) if isinstance(current_zone, str) else None
+    if not cur and log_path is not None:
+        recent = _read_log_zones_reversed(log_path)
+        if recent:
+            cur = _valid_place_field(recent[0])
+    if not cur:
+        return None
+
+    # Arrived at a non-hub hunting field -> clear any leftover town_goal.json
+    if not _is_hub_zone_name(cur, zones=zones):
+        publish_goal(root, None)
+        return None
+
+    existing = read_goal(root, log_zone=cur, now=now_ts)
+    if existing is not None:
+        return existing
+
+    # Priority 1: active quest objective
+    if quests and zones:
+        resolved = resolve_goal(
+            cur,
+            quests,
+            zones,
+            log_zone=cur,
+            observed_at=now_ts,
+            now=now_ts,
+        )
+        if resolved is not None:
+            return publish_goal(root, resolved)
+
+    # Priority 2: most recent non-hub hunting field from KakaoClient.txt
+    if log_path is not None:
+        field_zone = latest_field_zone(log_path, current_zone=cur, zones=zones)
+        if field_zone and _norm_key(field_zone) != _norm_key(cur):
+            return publish_goal(
+                root,
+                {
+                    "version": SCHEMA_VERSION,
+                    "zone": cur,
+                    "target": field_zone,
+                    "quest_target": field_zone,
+                    "observed_at": now_ts,
+                },
+            )
+    return None
