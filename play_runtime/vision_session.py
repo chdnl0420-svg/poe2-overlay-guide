@@ -53,7 +53,23 @@ _ISO_TS_RE = re.compile(
 _VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z._-]{1,16})?$")
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{8,64}$")
 _TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-_DISPATCH_ACTIONS = frozenset({"mouse_curve", "press_key", "walk_pulse", "click"})
+_DISPATCH_ACTIONS = frozenset({"mouse_curve", "press_key", "walk_pulse", "click", "vision_hold", "vision_release"})
+_CANONICAL_DIRECTIONS = frozenset({
+    "",
+    "up",
+    "down",
+    "left",
+    "right",
+    "up+left",
+    "up+right",
+    "down+left",
+    "down+right",
+})
+_APPROVED_CHANNEL_KEYS = frozenset(
+    ch for ch in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" if ch not in "WASDXIC"
+)
+_VISION_HOLD_LEASE_MS = 350
+_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
 _ALLOWED_MODES = frozenset({"practice", "regular", "preview"})
 _ALLOWED_STATES = frozenset(
     {"starting", "running", "waiting", "recovering", "stopped", "failed", "interrupted"}
@@ -3059,9 +3075,122 @@ def _play_bindings(text):
     return bindings, slots
 
 
-def _hands_off():
+def _is_mock_object(obj):
+    if type(obj).__module__ != "unittest.mock":
+        return False
+    from unittest.mock import NonCallableMock
+    return isinstance(obj, NonCallableMock)
+
+
+def _is_hex32(value):
+    return type(value) is str and len(value) == 32 and all(ch in _HEX_LOWER_CHARS for ch in value)
+
+
+def _valid_vision_hold_attack(attack):
+    if type(attack) is not str:
+        return False
+    if attack in ("", "right"):
+        return True
+    return attack.startswith("channel:") and len(attack) == 9 and attack[8] in _APPROVED_CHANNEL_KEYS
+
+
+def _valid_vision_hold_params(params):
+    if not isinstance(params, dict):
+        return False
+    if set(params) != {"direction", "attack", "leaseMs", "seq", "owner"}:
+        return False
+    direction = params["direction"]
+    attack = params["attack"]
+    lease_ms = params["leaseMs"]
+    seq = params["seq"]
+    owner = params["owner"]
+    return (
+        type(direction) is str
+        and direction in _CANONICAL_DIRECTIONS
+        and _valid_vision_hold_attack(attack)
+        and type(lease_ms) is int
+        and lease_ms == _VISION_HOLD_LEASE_MS
+        and type(seq) is int
+        and seq > 0
+        and _is_hex32(owner)
+    )
+
+
+def _valid_vision_release_params(params):
+    if not isinstance(params, dict):
+        return False
+    if set(params) != {"owner", "seq"}:
+        return False
+    return (
+        _is_hex32(params["owner"])
+        and type(params["seq"]) is int
+        and params["seq"] > 0
+    )
+
+
+def _vision_hold_labels(params, bindings):
+    if not isinstance(params, dict):
+        return []
+    labels = []
+    direction = params.get("direction")
+    if type(direction) is str and direction:
+        for part in direction.split("+"):
+            if part in ("up", "down", "left", "right"):
+                labels.append("move_" + part)
+    attack = params.get("attack")
+    if attack == "right":
+        labels.append("mouse_right")
+    elif type(attack) is str and attack.startswith("channel:") and len(attack) == 9:
+        key_label = bindings.get(ord(attack[8])) if isinstance(bindings, dict) else None
+        if type(key_label) is str and _ACTION_KEY_RE.fullmatch(key_label):
+            labels.append(key_label)
+    return labels
+
+
+def _sustained_step_fn(actions):
+    if actions is None:
+        return None
+    if _is_mock_object(actions):
+        fn = actions.__dict__.get("step_sustained")
+        return fn if callable(fn) else None
+    fn = getattr(actions, "step_sustained", None)
+    return fn if callable(fn) else None
+
+
+def _actions_holding(actions):
+    if actions is None or _sustained_step_fn(actions) is None:
+        return False
+    return getattr(actions, "holding", False) is True
+
+
+def _actions_held_keys(actions):
+    if actions is None or _sustained_step_fn(actions) is None:
+        return frozenset()
+    raw = getattr(actions, "held_keys", None)
+    if isinstance(raw, (set, frozenset, list, tuple)):
+        return frozenset(k for k in raw if type(k) is str)
+    return frozenset()
+
+
+def _actions_held_attack(actions):
+    if actions is None or _sustained_step_fn(actions) is None:
+        return ""
+    raw = getattr(actions, "held_attack", "")
+    return raw if type(raw) is str else ""
+
+
+def _actions_holding_right(actions):
+    if not _actions_holding(actions):
+        return False
+    if "mouse_right" in _actions_held_keys(actions):
+        return True
+    return _actions_held_attack(actions) in ("right", "mouse_right")
+
+
+def _hands_off(*, allow_right=False):
+    mouse_keys = tuple(k for k in _MOUSE_KEYS if not (allow_right and k == 2))
     _require(
-        not any(demo._down(k) for k in (*_MOUSE_KEYS, *_MODIFIER_KEYS)),
+        not any(demo._down(k) for k in (*mouse_keys, *_MODIFIER_KEYS)),
         "사용자 키보드 또는 마우스 입력이 감지되어 대기합니다.",
         code="hands_off",
         category="guard",
@@ -3080,7 +3209,7 @@ def _cursor_position():
     return point.x, point.y
 
 
-def _dispatch(call, lost, action, params):
+def _dispatch(call, lost, action, params, *, allow_own_right=False):
     try:
         _require(
             not lost.is_set(),
@@ -3089,12 +3218,12 @@ def _dispatch(call, lost, action, params):
             category="guard",
         )
         _require(
-            action in ("mouse_curve", "press_key", "walk_pulse", "click"),
+            action in _DISPATCH_ACTIONS,
             "허용되지 않은 입력 동작이 차단되었습니다.",
             code="dispatch_invalid_action",
             category="guard",
         )
-        _hands_off()
+        _hands_off(allow_right=allow_own_right)
         if action == "click":
             _require(
                 set(params) == {"button", "x", "y", "aimed", "holdMs"}
@@ -3110,6 +3239,20 @@ def _dispatch(call, lost, action, params):
                 _cursor_position() == (params["x"], params["y"]),
                 "커서 위치가 조준 좌표와 달라 클릭을 취소했습니다.",
                 code="cursor_mismatch",
+                category="guard",
+            )
+        elif action == "vision_hold":
+            _require(
+                _valid_vision_hold_params(params),
+                "홀드 매개변수 검증에 실패했습니다.",
+                code="dispatch_invalid_hold",
+                category="guard",
+            )
+        elif action == "vision_release":
+            _require(
+                _valid_vision_release_params(params),
+                "해제 매개변수 검증에 실패했습니다.",
+                code="dispatch_invalid_release",
                 category="guard",
             )
         _require(
@@ -3141,6 +3284,16 @@ def _dispatch(call, lost, action, params):
             category="worker",
             detail=err,
         )
+        if action == "vision_hold":
+            _require(
+                result.get("direction") == params["direction"]
+                and result.get("attack") == params["attack"]
+                and type(result.get("seq")) is int
+                and result.get("seq") == params["seq"],
+                "입력 워커 홀드 응답 검증에 실패했습니다.",
+                code="worker_dispatch",
+                category="worker",
+            )
         return result
     except Exception:
         lost.set()
@@ -3297,7 +3450,7 @@ class _ClickGate:
             return True
         return False
 
-    def evaluate(self, button, aim, *, frame_sig=None, record_click=True):
+    def evaluate(self, button, aim, *, frame_sig=None, record_click=True, keep_held_right=False):
         self._last_left_rollback = None
         previous = self.previous
         self.previous = (button, aim) if button else None
@@ -3307,6 +3460,10 @@ class _ClickGate:
         else:
             self.no_click_streak = 0
         if not button:
+            return True, ""
+        if keep_held_right and button == "mouse_right":
+            if frame_sig is not None and record_click:
+                self.last_click = (button, aim, frame_sig, 1)
             return True, ""
         if not self.require_confirm:
             if frame_sig is not None and record_click:
@@ -3362,19 +3519,101 @@ class _ClickGate:
         return ok
 
 
+def _skill_role_for_name(name, meta):
+    if not isinstance(name, str) or not name:
+        return "unknown"
+    entry = meta.get(name) if isinstance(meta, dict) else None
+    if isinstance(entry, (tuple, list)) and len(entry) >= 2 and isinstance(entry[1], str) and entry[1]:
+        return entry[1]
+    if name == "Escape_Shot":
+        return "retreat"
+    return "unknown"
+
+
+def _resolve_role_by_key(frame, keys, slots):
+    from . import skill_bar
+    if not isinstance(keys, (list, tuple)) or not isinstance(slots, dict):
+        return {}
+    roles = {}
+    meta = None
+    for action in keys:
+        if not isinstance(action, str) or action not in slots or action in roles:
+            continue
+        slot = slots[action]
+        if type(slot) is not int or not (1 <= slot <= 8):
+            continue
+        name = skill_bar.identify(frame, slot)
+        if not isinstance(name, str) or not name:
+            roles[action] = "unknown"
+            continue
+        if meta is None:
+            cat = skill_bar.catalog()
+            meta = cat[1] if isinstance(cat, tuple) and len(cat) >= 2 and isinstance(cat[1], dict) else {}
+        roles[action] = _skill_role_for_name(name, meta)
+    return roles
+
+
 def _verify_attacks(frame, keys, slots):
     from . import skill_bar
+    verified = {}
     for action in keys:
         if action in slots:
             name = skill_bar.identify(frame, slots[action])
+            if name == "Escape_Shot":
+                verified[action] = "retreat"
+                continue
+            role = ""
+            if name:
+                cat = skill_bar.catalog()
+                meta = cat[1] if isinstance(cat, tuple) and len(cat) >= 2 and isinstance(cat[1], dict) else {}
+                entry = meta.get(name)
+                if isinstance(entry, (tuple, list)) and len(entry) >= 2 and isinstance(entry[1], str):
+                    role = entry[1]
             _require(
-                name == "Escape_Shot" or
-                name and skill_bar.catalog()[1][name][1] in ("primary", "area", "channel"),
+                bool(name) and role in ("primary", "area", "channel"),
                 "공격 스킬 슬롯을 확인할 수 없어 입력을 보류했습니다.",
                 code="unverified_attack_slot",
                 category="guard",
                 detail=f"{action}:{name or 'unknown'}",
             )
+            verified[action] = role
+    return verified
+
+
+def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_roles):
+    if not isinstance(params, dict):
+        return
+    key_set = set(eff_keys) if isinstance(eff_keys, (list, tuple)) else set()
+    direction = params.get("direction")
+    if type(direction) is str and direction:
+        for part in direction.split("+"):
+            _require(
+                ("move_" + part) in key_set,
+                "예측되지 않은 이동 홀드 명령이 차단되었습니다.",
+                code="unverified_attack_slot",
+                category="guard",
+            )
+    attack = params.get("attack")
+    if attack == "right":
+        _require(
+            "mouse_right" in key_set
+            and "mouse_right" in slots
+            and verified_roles.get("mouse_right") in ("primary", "channel"),
+            "우클릭 홀드 가능 스킬이 확인되지 않아 입력을 보류했습니다.",
+            code="unverified_attack_slot",
+            category="guard",
+        )
+    elif type(attack) is str and attack.startswith("channel:") and len(attack) == 9:
+        logical = bindings.get(ord(attack[8])) if isinstance(bindings, dict) else None
+        _require(
+            type(logical) is str
+            and logical in key_set
+            and logical in slots
+            and verified_roles.get(logical) == "channel",
+            "채널링 스킬이 확인되지 않아 홀드를 보류했습니다.",
+            code="unverified_attack_slot",
+            category="guard",
+        )
 
 
 def _play(
@@ -3432,7 +3671,19 @@ def _play(
     startup_activate_done = False
     our_teardown_flags = False
 
+    def release_inputs():
+        if actions is not None:
+            try:
+                actions.release(bot.call_worker)
+            except Exception:
+                pass
+
+    def release_held_inputs():
+        if _actions_holding(actions):
+            release_inputs()
+
     def raise_liveness_block(snap, *, for_window_call=False):
+        release_held_inputs()
         diag.record_liveness(snap)
         if snap.state == LivenessState.GAME_HUNG:
             raise _Stop(
@@ -3508,11 +3759,13 @@ def _play(
     mode_label = "미리보기" if preview else ("연습 AI" if practice else "가이드 AI")
 
     def record_lost(message, code, category, detail=""):
+        release_held_inputs()
         if lost_info[0] is None:
             lost_info[0] = (message, code, category, detail)
         lost.set()
 
     def record_sticky(message, code, category, detail=""):
+        release_held_inputs()
         if sticky_stop[0] is None:
             sticky_stop[0] = (message, code, category, detail)
         if town_gate is not None:
@@ -3747,7 +4000,7 @@ def _play(
                         category="guard",
                     )
                 else:
-                    _hands_off()
+                    _hands_off(allow_right=_actions_holding_right(actions))
             worker_pid = read(bot.WORKER_FILE).get("pid")
             if session is None:
                 _require(
@@ -3799,6 +4052,7 @@ def _play(
         def watch_keys():
             while not finished.wait(.025):
                 if cancel.is_set():
+                    release_held_inputs()
                     tag = _cancel_reason_tag(cancel)
                     if tag == "escape":
                         record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
@@ -3812,12 +4066,14 @@ def _play(
                     return
                 try:
                     if demo._down(27):
+                        release_held_inputs()
                         record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
                         if session is not None and not session.cancelled.is_set():
                             session.stop(reason="escape")
                         return
                     demo._guard()
                 except Exception:
+                    release_held_inputs()
                     if demo._down(27):
                         record_sticky("Esc 키로 중지했습니다.", "escape", "guard")
                         if session is not None and not session.cancelled.is_set():
@@ -4107,6 +4363,9 @@ def _play(
             nonlocal opp_last_hwnd, opp_last_worker_pid
             if opportunity_tracker is None:
                 return
+            if _actions_holding(actions):
+                reset_opportunity()
+                return
             if not liveness.snapshot().allow_play:
                 reset_opportunity()
                 return
@@ -4181,13 +4440,6 @@ def _play(
                 opp_no_evidence_streak = 0
             else:
                 opp_no_evidence_streak = min(opp_no_evidence_streak + 1, 4)
-
-        def release_inputs():
-            if actions is not None:
-                try:
-                    actions.release(bot.call_worker)
-                except Exception:
-                    pass
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
             nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
@@ -4538,6 +4790,7 @@ def _play(
                             no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
                             and (now_gap - no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
                         ):
+                            release_held_inputs()
                             clicks.reset_pair()
                             ranged_gate.reset()
                             diag.record_gate("capture_no_frame_gap")
@@ -4574,8 +4827,10 @@ def _play(
                             )
                         )
                         if in_static_wp_ui:
+                            release_held_inputs()
                             liveness.reset()
                         else:
+                            release_held_inputs()
                             clicks.reset_pair()
                             ranged_gate.reset()
                             reset_opportunity()
@@ -4604,6 +4859,7 @@ def _play(
                     try:
                         demo._check_screen(bot, frame)
                     except demo._End as exc:
+                        release_held_inputs()
                         if str(exc) == "unsafe_screen" and getattr(exc, "detail", "") in ("사망 화면", "HUD 미감지", ""):
                             now_rev = time.monotonic()
                             if (now_rev - last_revive_click_mono) >= 4.0:
@@ -4706,6 +4962,7 @@ def _play(
                     if rect != demo._client(hwnd):
                         raise _Stop("게임 창 크기가 변경되어 다시 확인합니다.", code="client_rect_changed", category="focus")
                     if not (0 <= time.monotonic() - after < .4):
+                        release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
@@ -4720,6 +4977,7 @@ def _play(
                         force=(town_state_before == "awaiting_transition")
                     )
                     if zone_changed:
+                        release_held_inputs()
                         clicks.on_zone_change()
                         hub_empty_streak = 0
                         hub_explore_active = False
@@ -4784,6 +5042,7 @@ def _play(
                                 fallback_zone=active_zone_name,
                             )
                         except Exception:
+                            release_held_inputs()
                             if screen_check_exc is not None:
                                 raise screen_check_exc
                             clicks.reset_pair()
@@ -4825,6 +5084,7 @@ def _play(
                         if passthrough_idle and town_reason == "local_waypoint_scanning":
                             hub_scan_frames += 1
                         if not passthrough_idle:
+                            release_held_inputs()
                             hub_explore_active = False
                             hub_scan_frames = 0
                             hub_recent_moves.clear()
@@ -5396,6 +5656,7 @@ def _play(
 
                     guard()
                     if not (0 <= time.monotonic() - after < .4):
+                        release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
@@ -5424,6 +5685,7 @@ def _play(
                         expected_hwnd=hwnd,
                     )
                     if ranged.primed:
+                        release_held_inputs()
                         clicks.reset_pair()
                         clicks.accept("mouse_right", ranged.aim)
                         reset_opportunity()
@@ -5432,6 +5694,7 @@ def _play(
                         emit_idle_reason("ranged_primed")
                         continue
                     if ranged.veto:
+                        release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
@@ -5439,6 +5702,7 @@ def _play(
                         emit_idle_reason("ranged_veto")
                         continue
                     if ranged.reason and ranged.reason.startswith(("right_", "focus_", "panel_veto")):
+                        release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
                         diag.record_drop(ranged.reason)
@@ -5570,6 +5834,7 @@ def _play(
                                 diag.record_gate("field_exploring")
 
                         if isinstance(keys, list) and len(keys) == 0:
+                            release_held_inputs()
                             if _is_valid_idle_prediction(prediction):
                                 if clicks.observe_no_click(fresh=True):
                                     diag.record_gate("left_latch_released")
@@ -5588,6 +5853,11 @@ def _play(
                             emit_idle_reason("empty")
                             continue
 
+                        sustained_step = _sustained_step_fn(actions)
+                        use_sustained = bool(sustained_step is not None and zone_kind not in ("hideout", "town"))
+                        if not use_sustained:
+                            release_held_inputs()
+                        pre_role_by_key = None
                         plan = _plan(keys, bindings, target_pixel) if target_pixel else None
                         eff_prediction = prediction
                         eff_target_pixel = target_pixel
@@ -5633,6 +5903,7 @@ def _play(
                             else:
                                 bounds_block_streak = 0
                             if effective is None:
+                                release_held_inputs()
                                 conf_val = prediction.get("confidence") if isinstance(prediction, dict) else None
                                 if (
                                     not has_left
@@ -5678,12 +5949,14 @@ def _play(
                                         has_left = False
                                         has_move = True
                                     else:
+                                        release_held_inputs()
                                         clicks.reset_pair()
                                         reset_opportunity()
                                         diag.record_drop("hub_goal_walk_wait")
                                         emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
                                         continue
                                 else:
+                                    release_held_inputs()
                                     clicks.reset_pair()
                                     reset_opportunity()
                                     diag.record_drop("hub_no_objective")
@@ -5697,6 +5970,10 @@ def _play(
                                 round((target_pixel["y"] - top) * 576 / height),
                             )
                             button = next((k for k in keys if k in ("mouse_left", "mouse_right")), None)
+                            keeping_held_right = False
+                            if use_sustained and button == "mouse_right" and _actions_holding_right(actions):
+                                pre_role_by_key = _resolve_role_by_key(frame, keys, slots)
+                                keeping_held_right = pre_role_by_key.get("mouse_right") in ("primary", "channel")
                             now_check = time.monotonic()
                             is_cd = (
                                 button is not None
@@ -5707,17 +5984,25 @@ def _play(
                                 callable(getattr(actions, "has_ready_non_move", None))
                                 and actions.has_ready_non_move(keys, now_check)
                             )
-                            skip_click_for_cd = bool(button is not None and has_move and is_cd and not has_other_ready)
+                            skip_click_for_cd = bool(
+                                button is not None
+                                and has_move
+                                and is_cd
+                                and not has_other_ready
+                                and not keeping_held_right
+                            )
                             click_ok, click_reason = clicks.evaluate(
                                 button,
                                 aim,
                                 frame_sig=frame_sig,
                                 record_click=not skip_click_for_cd,
+                                keep_held_right=keeping_held_right,
                             )
                             if not click_ok:
                                 diag.record_drop("click_gate")
                                 effective = separate_walk(click_reason)
                                 if effective is None:
+                                    release_held_inputs()
                                     diag.record_gate(click_reason)
                                     emit_idle_reason(click_reason)
                                     continue
@@ -5734,6 +6019,12 @@ def _play(
                             round((eff_target_pixel["y"] - top) * 576 / height),
                         )
                         eff_keys = eff_prediction["keys"]
+                        role_by_key = {}
+                        if use_sustained:
+                            if pre_role_by_key is not None and eff_keys == keys:
+                                role_by_key = pre_role_by_key
+                            else:
+                                role_by_key = _resolve_role_by_key(frame, eff_keys, slots)
                         walk_only = callable(_is_walk_only) and (_is_walk_only(eff_keys) is True)
                         plan_walk_only = (
                             not isinstance(eff_plan, (list, tuple))
@@ -5751,10 +6042,11 @@ def _play(
                         veto_hit = False
                         cooldown_hit = False
                         no_frame_gap_hit = False
+                        verified_roles = {}
 
                         def allow():
                             nonlocal latest, last_screen, aim_checked, veto_hit
-                            nonlocal no_frame_streak, no_frame_started, no_frame_gap_hit
+                            nonlocal no_frame_streak, no_frame_started, no_frame_gap_hit, verified_roles
                             try:
                                 guard()
                                 latest = max(latest, time.monotonic())
@@ -5776,6 +6068,7 @@ def _play(
                                         no_frame_streak <= _SHORT_NO_FRAME_MAX_STREAK
                                         and (now_gap - no_frame_started) <= _SHORT_NO_FRAME_MAX_SEC
                                     ):
+                                        release_held_inputs()
                                         no_frame_gap_hit = True
                                         clicks.reset_pair()
                                         ranged_gate.reset()
@@ -5823,7 +6116,17 @@ def _play(
                                             detail=exec_reason,
                                         )
                                     aim_checked = True
-                                _verify_attacks(screen, eff_keys, slots)
+                                verified_roles = _verify_attacks(screen, eff_keys, slots)
+                                if use_sustained:
+                                    for rkey, expected_role in role_by_key.items():
+                                        if (rkey == "mouse_right" and expected_role in ("primary", "channel")) or expected_role == "channel":
+                                            _require(
+                                                verified_roles.get(rkey) == expected_role,
+                                                "지속 공격 스킬 슬롯이 변경되어 입력을 보류했습니다.",
+                                                code="unverified_attack_slot",
+                                                category="guard",
+                                                detail=f"{rkey}:{verified_roles.get(rkey) or 'unknown'}",
+                                            )
                                 _require(
                                     _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
                                     "오버레이 하트비트가 끊겨 복구합니다.",
@@ -5864,6 +6167,7 @@ def _play(
                                 last_screen = (screen, latest)
                                 return True
                             except _Stop as exc:
+                                release_held_inputs()
                                 if exc.code in _PER_ACTION_VETO_CODES:
                                     veto_hit = True
                                     diag.record_veto(exc.code, str(exc), exc.detail)
@@ -5874,17 +6178,27 @@ def _play(
                                     record_lost(str(exc), exc.code, exc.category, exc.detail)
                                 raise
                             except demo._End as exc:
+                                release_held_inputs()
                                 code, category, detail_msg = _end_message_and_category(exc)
                                 record_lost(detail_msg, code, category, getattr(exc, "detail", ""))
                                 raise
                             except Exception as exc:
+                                release_held_inputs()
                                 record_lost(f"입력 검증 오류로 복구합니다 ({type(exc).__name__})", "guard_error", "guard")
                                 raise
 
                         def worker(action, params):
                             nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until
                             try:
-                                if not aim_checked and action != "walk_pulse":
+                                needs_aim = (
+                                    action not in ("walk_pulse", "vision_release")
+                                    and not (
+                                        action == "vision_hold"
+                                        and isinstance(params, dict)
+                                        and params.get("attack") == ""
+                                    )
+                                )
+                                if not aim_checked and needs_aim:
                                     _require(
                                         last_screen is not None,
                                         "조준 확인을 위한 최신 프레임이 없어 입력을 보류합니다.",
@@ -5892,7 +6206,13 @@ def _play(
                                         category="guard",
                                     )
                                     _clear_aim(bot, last_screen[0], aim)
-                                if action == "click":
+                                if action == "vision_hold":
+                                    _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_roles)
+                                if action == "click" or (
+                                    action == "vision_hold"
+                                    and isinstance(params, dict)
+                                    and bool(params.get("attack"))
+                                ):
                                     _require(
                                         rect == demo._client(hwnd),
                                         "게임 창 크기가 변경되어 클릭을 취소합니다.",
@@ -5905,9 +6225,16 @@ def _play(
                                 if not work_snap.allow_play:
                                     raise_liveness_block(work_snap)
                                 dispatch_start = time.monotonic()
-                                result = _dispatch(bot.call_worker, lost, action, params)
+                                result = _dispatch(
+                                    bot.call_worker,
+                                    lost,
+                                    action,
+                                    params,
+                                    allow_own_right=_actions_holding_right(actions),
+                                )
                                 dispatch_ms = max(0.0, (time.monotonic() - dispatch_start) * 1000.0)
                             except _Stop as exc:
+                                release_held_inputs()
                                 if exc.code in _PER_ACTION_VETO_CODES:
                                     veto_hit = True
                                     clear_transient_lost()
@@ -5919,15 +6246,30 @@ def _play(
                                     record_lost(str(exc), exc.code, exc.category, exc.detail)
                                 raise
                             if _is_cooldown_result(result):
+                                release_held_inputs()
                                 cooldown_hit = True
                                 worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
                                 diag.record_drop("cooldown")
                                 return result
                             try:
-                                labels = (
-                                    ["mouse_left"] if action == "click" and params["button"] == "left"
-                                    else executed(action, params, bindings)
-                                )
+                                if action == "click" and params["button"] == "left":
+                                    labels = ["mouse_left"]
+                                elif action == "vision_release":
+                                    labels = []
+                                elif action == "vision_hold":
+                                    keep = (
+                                        getattr(actions, "last_hold_was_keep", False) is True
+                                        or result.get("keep") is True
+                                        or result.get("changed") is False
+                                        or result.get("unchanged") is True
+                                    )
+                                    previous_held = _actions_held_keys(actions)
+                                    labels = [] if keep else [
+                                        label for label in _vision_hold_labels(result, bindings)
+                                        if label not in previous_held
+                                    ]
+                                else:
+                                    labels = executed(action, params, bindings)
                             except Exception:
                                 diag.record_input(action, duration_ms=dispatch_ms)
                                 raise
@@ -5938,17 +6280,33 @@ def _play(
                                     before = last_screen
                                 else:
                                     followups.append(last_screen)
-                                sent.extend(labels)
+                                for lbl in labels:
+                                    if lbl not in sent:
+                                        sent.append(lbl)
                             return result
 
-                        success = actions.step(
-                            eff_prediction,
-                            shot=shot,
-                            frame=frame,
-                            bindings=bindings,
-                            allow=allow,
-                            worker=worker,
-                        )
+                        if use_sustained:
+                            success = sustained_step(
+                                eff_prediction,
+                                shot=shot,
+                                frame=frame,
+                                bindings=bindings,
+                                allow=allow,
+                                worker=worker,
+                                role_by_key=role_by_key,
+                                release_worker=bot.call_worker,
+                            )
+                            if not success:
+                                release_held_inputs()
+                        else:
+                            success = actions.step(
+                                eff_prediction,
+                                shot=shot,
+                                frame=frame,
+                                bindings=bindings,
+                                allow=allow,
+                                worker=worker,
+                            )
                         guard()
                         if veto_hit and ranged.permit is not None:
                             ranged_gate.reset()
@@ -5962,6 +6320,13 @@ def _play(
                             if clicks.observe_dispatched_action(sent):
                                 diag.record_gate("left_action_unlocked")
                             emitter.emit(f"{mode_label} · {_summarize_action_ko(sent)}", kind="action")
+                        elif use_sustained and success and _actions_holding(actions):
+                            clicks.rollback_undispatched_left()
+                            held_list = sorted(_actions_held_keys(actions))
+                            if held_list:
+                                emitter.emit(f"{mode_label} · {_summarize_action_ko(held_list)}", kind="action")
+                            else:
+                                emit_idle_reason("idle")
                         else:
                             clicks.rollback_undispatched_left()
                             if veto_hit:
@@ -5982,6 +6347,7 @@ def _play(
                     finally:
                         vision_ranged.clear_permit(shot)
             except (_Stop, demo._End) as exc:
+                release_held_inputs()
                 ranged_gate.reset()
                 clicks.reset_pair()
                 reset_opportunity()

@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 import math
 from time import monotonic
+import uuid
 
 from . import vision_ranged
 
@@ -17,6 +18,9 @@ _ALLOWED_MIXED_KEYS = frozenset(_MOUSE_BUTTONS | {"dodge"} | _MOVE_KEYS | _SKILL
 _SAFE_WALK_CURSOR = (.50, .35)
 _MAX_COMMANDS_PER_SECOND = 20
 _RATE_WINDOW_SECONDS = 1.0
+_HOLD_LEASE_MS = 350
+_HOLD_KEEP_INTERVAL = 0.12
+_CHANNEL_MAX_HOLD_SECONDS = 2.0
 _TOWN_PERMIT_KEY = "_vision_town_click_permit"
 _TOWN_PERMIT_TOKEN = object()
 _TOWN_WAYPOINT_CLOSE_POINT = (612, 32)
@@ -418,6 +422,43 @@ def extract_bounds_recovery_walk(prediction, shot, frame, bindings):
     return dict(prediction, keys=moves)
 
 
+def _is_safe_channel_char(ch):
+    return isinstance(ch, str) and len(ch) == 1 and (
+        ("A" <= ch <= "Z" and ch not in "WASDXIC") or ("0" <= ch <= "9")
+    )
+
+
+def _valid_hold_response(res, direction, attack, seq):
+    return (
+        isinstance(res, dict)
+        and res.get("ok") is True
+        and res.get("direction") == direction
+        and res.get("attack") == attack
+        and type(res.get("seq")) is int
+        and res.get("seq") == seq
+    )
+
+
+def _held_bindings_unchanged(held_vks, bindings):
+    if not held_vks:
+        return True
+    if not isinstance(bindings, dict):
+        return False
+    for label, expected_vk in held_vks.items():
+        matches = [vk for vk, name in bindings.items() if name == label]
+        if len(matches) != 1 or type(matches[0]) is not int or matches[0] != expected_vk:
+            return False
+    return True
+
+
+def _binding_codes_for_actions(actions, bindings):
+    codes = {}
+    for vk, name in bindings.items():
+        if name in actions:
+            codes[name] = vk
+    return codes
+
+
 class VisionActions:
     def __init__(self, max_commands=_MAX_COMMANDS_PER_SECOND, window_seconds=_RATE_WINDOW_SECONDS):
         if type(max_commands) is not int or max_commands < 1:
@@ -429,6 +470,68 @@ class VisionActions:
         self._window_seconds = float(window_seconds)
         self._dispatches = deque()
         self.last_drop_reason = ""
+        self._owner = uuid.uuid4().hex
+        self._seq = 0
+        self._held_direction = ""
+        self._held_attack = ""
+        self._held_attack_label = ""
+        self._held_attack_role = ""
+        self._held_vks = {}
+        self._last_hold_at = None
+        self._last_aim_point = None
+        self._channel_started_at = None
+        self._channel_locked = None
+        self.last_hold_was_keep = False
+
+    @property
+    def owner(self):
+        return self._owner
+
+    @property
+    def held_keys(self):
+        keys = set()
+        if self._held_direction:
+            for d in self._held_direction.split("+"):
+                keys.add("move_" + d)
+        if self._held_attack_label:
+            keys.add(self._held_attack_label)
+        return keys
+
+    @property
+    def held_attack(self):
+        return self._held_attack
+
+    @property
+    def holding(self):
+        return bool(self._held_direction or self._held_attack)
+
+    def _next_seq(self):
+        self._seq += 1
+        return self._seq
+
+    def _clear_hold_state(self):
+        self._held_direction = ""
+        self._held_attack = ""
+        self._held_attack_label = ""
+        self._held_attack_role = ""
+        self._held_vks = {}
+        self._last_hold_at = None
+        self._last_aim_point = None
+        self._channel_started_at = None
+
+    def _release_hold(self, worker, *, force=False):
+        if not self.holding and not force:
+            return True
+        seq = self._next_seq()
+        params = {"owner": self._owner, "seq": seq}
+        self._clear_hold_state()
+        if not callable(worker):
+            return False
+        try:
+            res = worker("vision_release", params)
+        except Exception:
+            return False
+        return isinstance(res, dict) and res.get("ok") is True
 
     def is_click_on_cooldown(self, now=None):
         t = monotonic() if now is None else now
@@ -464,12 +567,329 @@ class VisionActions:
         return True
 
     def release(self, worker):
-        # The worker releases every pulse before returning. Preserve cooldowns
-        # across guard transitions and never release another controller's holds.
-        return True
+        return self._release_hold(worker)
+
+    def _maybe_clear_channel_lock(self, prediction):
+        if self._channel_locked is None:
+            return
+        if not isinstance(prediction, dict):
+            return
+        keys = prediction.get("keys")
+        if isinstance(keys, list) and all(type(k) is str for k in keys):
+            if self._channel_locked not in keys:
+                self._channel_locked = None
+
+    def step_sustained(
+        self,
+        prediction,
+        *,
+        shot,
+        frame,
+        bindings,
+        allow,
+        worker,
+        role_by_key=None,
+        release_worker=None,
+    ):
+        self.last_drop_reason = ""
+        self.last_hold_was_keep = False
+        raw_release = release_worker if release_worker is not None else worker
+        hold_attempted = False
+        dispatching = False
+        try:
+            self._maybe_clear_channel_lock(prediction)
+            if role_by_key is None:
+                roles = {}
+            elif isinstance(role_by_key, dict):
+                roles = role_by_key
+            else:
+                self._release_hold(raw_release)
+                self.last_drop_reason = "invalid_roles"
+                return False
+
+            point, point_reason, used_ranged = _resolve_point(prediction, shot, frame)
+            if point is None:
+                self._release_hold(raw_release)
+                self.last_drop_reason = point_reason or "invalid_point"
+                return False
+
+            keys = prediction["keys"]
+            plan, plan_reason = _plan_or_reason(keys, bindings, point)
+            if not plan:
+                self._release_hold(raw_release)
+                self.last_drop_reason = plan_reason or "invalid_plan"
+                return False
+
+            if self.holding and not _held_bindings_unchanged(self._held_vks, bindings):
+                self._release_hold(raw_release)
+                self.last_drop_reason = "changed_key"
+                return False
+
+            actions = set(keys)
+            codes = _binding_codes_for_actions(actions, bindings)
+            moves = [d for d in _DIRECTIONS if "move_" + d in actions]
+            desired_dir = "+".join(moves)
+            move_vks = {f"move_{d}": codes[f"move_{d}"] for d in moves}
+
+            skill_name = next(iter(actions & _SKILLS), None)
+            skill_role = roles.get(skill_name) if skill_name else None
+            right_role = roles.get("mouse_right") if "mouse_right" in actions else None
+            skill_is_channel = skill_name is not None and skill_role == "channel"
+            right_is_primary = "mouse_right" in actions and right_role == "primary"
+            right_is_channel = "mouse_right" in actions and right_role == "channel"
+            right_is_sustained = right_is_primary or right_is_channel
+
+            now = monotonic()
+            if self._held_attack_role == "channel":
+                still_channeling = (
+                    (self._held_attack_label == skill_name and skill_is_channel)
+                    or (self._held_attack_label == "mouse_right" and right_is_channel)
+                )
+                if (
+                    still_channeling
+                    and self._channel_started_at is not None
+                    and (now - self._channel_started_at) >= _CHANNEL_MAX_HOLD_SECONDS - 1e-9
+                ):
+                    capped_label = self._held_attack_label
+                    self._release_hold(raw_release)
+                    self._channel_locked = capped_label
+                    self.last_drop_reason = "channel_cap"
+                    return False
+
+            plan_by_key = {}
+            for item in plan:
+                if item[0] == "click":
+                    plan_by_key["mouse_" + item[1]["button"]] = item
+                elif item[0] == "press_key":
+                    plan_by_key[item[2]] = item
+
+            desired_attack = ""
+            desired_attack_label = ""
+            desired_attack_role = ""
+            attack_vks = {}
+            oneshots = []
+            channel_locked_hit = False
+            cooldown_blocked = False
+
+            if skill_is_channel:
+                ch = chr(codes[skill_name])
+                if not _is_safe_channel_char(ch):
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "unsafe_binding"
+                    return False
+                if self._channel_locked == skill_name:
+                    channel_locked_hit = True
+                else:
+                    attack_token = "channel:" + ch
+                    continuing = (
+                        self._held_attack == attack_token
+                        and self._held_attack_label == skill_name
+                        and self._held_attack_role == "channel"
+                    )
+                    if continuing or now >= self._ready.get(skill_name, 0):
+                        desired_attack = attack_token
+                        desired_attack_label = skill_name
+                        desired_attack_role = "channel"
+                        attack_vks[skill_name] = codes[skill_name]
+                    else:
+                        cooldown_blocked = True
+            elif skill_name is not None:
+                item = plan_by_key.get(skill_name)
+                if item is not None:
+                    if now >= self._ready.get(item[2], 0):
+                        oneshots.append(item)
+                    else:
+                        cooldown_blocked = True
+
+            if right_is_sustained:
+                if not desired_attack:
+                    if right_is_channel and self._channel_locked == "mouse_right":
+                        channel_locked_hit = True
+                    else:
+                        continuing = (
+                            self._held_attack == "right"
+                            and self._held_attack_label == "mouse_right"
+                            and self._held_attack_role == right_role
+                        )
+                        if continuing or now >= self._ready.get("click", 0):
+                            desired_attack = "right"
+                            desired_attack_label = "mouse_right"
+                            desired_attack_role = right_role
+                            attack_vks["mouse_right"] = codes["mouse_right"]
+                        else:
+                            cooldown_blocked = True
+            elif "mouse_right" in actions and not desired_attack:
+                item = plan_by_key.get("mouse_right")
+                if item is not None:
+                    if now >= self._ready.get(item[2], 0):
+                        oneshots.append(item)
+                    else:
+                        cooldown_blocked = True
+
+            if "mouse_left" in actions:
+                item = plan_by_key.get("mouse_left")
+                if item is not None:
+                    if now >= self._ready.get(item[2], 0):
+                        oneshots.append(item)
+                    else:
+                        cooldown_blocked = True
+
+            if "dodge" in actions:
+                item = plan_by_key.get("dodge")
+                if item is not None:
+                    if now >= self._ready.get(item[2], 0):
+                        oneshots.append(item)
+                        desired_attack = desired_attack_label = desired_attack_role = ""
+                        attack_vks.clear()
+                    else:
+                        cooldown_blocked = True
+
+            oneshots.sort(key=lambda item: (item[0], item[2] or ""))
+
+            has_right_exec = desired_attack == "right" or any(
+                a == "click" and p.get("button") == "right" for a, p, _, _ in oneshots
+            )
+            if used_ranged and not has_right_exec:
+                self._release_hold(raw_release)
+                self.last_drop_reason = "channel_locked" if channel_locked_hit else "cooldown"
+                return False
+
+            wants_hold = bool(desired_dir or desired_attack)
+            if not wants_hold and not oneshots:
+                self._release_hold(raw_release)
+                if channel_locked_hit:
+                    self.last_drop_reason = "channel_locked"
+                elif cooldown_blocked:
+                    self.last_drop_reason = "cooldown"
+                else:
+                    self.last_drop_reason = "invalid_plan"
+                return False
+
+            if not wants_hold:
+                self._release_hold(raw_release)
+
+            state_unchanged = (
+                self.holding
+                and desired_dir == self._held_direction
+                and desired_attack == self._held_attack
+                and desired_attack_label == self._held_attack_label
+                and desired_attack_role == self._held_attack_role
+            )
+
+            keep_due = (
+                self._last_hold_at is None
+                or (now - self._last_hold_at) >= _HOLD_KEEP_INTERVAL - 1e-9
+            )
+            needs_aim = bool(oneshots) or (
+                bool(desired_attack)
+                and (desired_attack != self._held_attack or point != self._last_aim_point)
+            )
+            commands = []
+            if needs_aim:
+                commands.append(("mouse_curve", dict(point, duration=55), None, 0))
+            commands.extend(oneshots)
+            if wants_hold and (oneshots or not state_unchanged or keep_due):
+                commands.append(("vision_hold", None, None, 0))
+            if not commands:
+                if allow() is not True:
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "allow_veto"
+                    return False
+                self.last_hold_was_keep = True
+                return True
+
+            if not self._has_budget(now, len(commands)):
+                self._release_hold(raw_release)
+                self.last_drop_reason = "rate_limit"
+                return False
+
+            starting_new_attack = bool(desired_attack) and (
+                desired_attack != self._held_attack
+                or desired_attack_label != self._held_attack_label
+                or desired_attack_role != self._held_attack_role
+            )
+            attack_group = None
+            attack_delay = 0
+            if starting_new_attack:
+                if desired_attack_label == "mouse_right":
+                    attack_group = "click"
+                    attack_delay = 0.18
+                else:
+                    attack_group = desired_attack_label
+                    attack_delay = 0.25
+
+            dispatching = True
+            for action, params, group, delay in commands:
+                if allow() is not True:
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "allow_veto"
+                    return False
+                attempt_at = monotonic()
+                if not self._consume_slot(attempt_at):
+                    self._release_hold(raw_release)
+                    self.last_drop_reason = "rate_limit"
+                    return False
+                if action == "mouse_curve":
+                    res = worker(action, params)
+                    if not isinstance(res, dict) or res.get("ok") is not True:
+                        self._release_hold(raw_release)
+                        self.last_drop_reason = "worker_error"
+                        return False
+                    self._last_aim_point = dict(point)
+                elif action == "vision_hold":
+                    seq = self._next_seq()
+                    hold_params = {
+                        "direction": desired_dir,
+                        "attack": desired_attack,
+                        "leaseMs": _HOLD_LEASE_MS,
+                        "seq": seq,
+                        "owner": self._owner,
+                    }
+                    if attack_group:
+                        self._ready[attack_group] = attempt_at + attack_delay
+                    self.last_hold_was_keep = state_unchanged and not oneshots
+                    hold_attempted = True
+                    res = worker("vision_hold", hold_params)
+                    if not _valid_hold_response(res, desired_dir, desired_attack, seq):
+                        self._release_hold(raw_release, force=True)
+                        self.last_drop_reason = "worker_error"
+                        return False
+                    was_same_channel = (
+                        self._held_attack_role == "channel"
+                        and desired_attack_role == "channel"
+                        and desired_attack == self._held_attack
+                        and desired_attack_label == self._held_attack_label
+                    )
+                    self._held_direction = desired_dir
+                    self._held_attack = desired_attack
+                    self._held_attack_label = desired_attack_label
+                    self._held_attack_role = desired_attack_role
+                    self._held_vks = {**move_vks, **attack_vks}
+                    self._last_hold_at = attempt_at
+                    if desired_attack_role == "channel":
+                        if not was_same_channel:
+                            self._channel_started_at = attempt_at
+                    else:
+                        self._channel_started_at = None
+                else:
+                    if group:
+                        self._ready[group] = attempt_at + delay
+                    res = worker(action, params)
+                    if not isinstance(res, dict) or res.get("ok") is not True:
+                        self._release_hold(raw_release)
+                        self.last_drop_reason = "worker_error"
+                        return False
+            return True
+        except Exception:
+            if self.holding or hold_attempted:
+                self._release_hold(raw_release, force=True)
+            self.last_drop_reason = "worker_error" if dispatching else "invalid_input"
+            return False
 
     def step(self, prediction, *, shot, frame, bindings, allow, worker):
         self.last_drop_reason = ""
+        if self.holding:
+            self._release_hold(worker)
         try:
             point, point_reason, used_ranged = _resolve_point(prediction, shot, frame)
             if point is None:

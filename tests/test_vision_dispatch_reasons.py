@@ -168,6 +168,8 @@ def _make_play_env(
     def fake_call_worker(action, params=None, timeout=None):
         if action not in ("status", "shutdown"):
             dispatched.append((action, params))
+        if action == "vision_hold":
+            return {"ok": True, **params}
         return {
             "ok": True,
             "pid": 999,
@@ -380,7 +382,7 @@ def test_pure_wasd_without_mouse_curve_skips_clear_aim_but_keeps_all_guards(tmp_
 
     _run_play(env)
 
-    assert [action for action, _ in env.dispatched] == ["walk_pulse"]
+    assert [action for action, _ in env.dispatched] == ["vision_hold", "vision_release"]
     env.bot.build_interaction_zones_bgr.assert_not_called()
     env.bot.ground_label_at.assert_not_called()
     env.bot.waypoint_destination.assert_not_called()
@@ -625,12 +627,14 @@ def test_worker_cooldown_response_records_single_cooldown_drop_without_fatal_sto
     walk_calls = [0]
 
     def worker_with_first_cooldown(action, params=None, timeout=None):
-        if action == "walk_pulse":
+        if action == "vision_release":
+            env.dispatched.append((action, params))
+        if action == "vision_hold":
             walk_calls[0] += 1
             if walk_calls[0] == 1:
                 return {"ok": False, "error": "COOLDOWN"}
             env.dispatched.append((action, params))
-            return {"ok": True}
+            return {"ok": True, **params}
         return {
             "ok": True,
             "pid": 999,
@@ -643,7 +647,7 @@ def test_worker_cooldown_response_records_single_cooldown_drop_without_fatal_sto
 
     _run_play(env)
 
-    assert [action for action, _ in env.dispatched] == ["walk_pulse"]
+    assert [action for action, _ in env.dispatched] == ["vision_release", "vision_hold", "vision_release"]
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["inputs"]["drops"].get("cooldown") == 1
     assert diag["inputs"]["total"] == 1

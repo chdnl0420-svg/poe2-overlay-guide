@@ -295,6 +295,7 @@ public static class AgComputerUseNative
                 try { WatchIce(); } catch { ReleaseIce(); }
                 try { WatchChannel(); } catch { ReleaseChannel(); }
                 try { WatchMove(); } catch { ReleaseMove(); }
+                try { WatchVisionHold(); } catch { ReleaseVisionHold(); }
                 Thread.Sleep(15);
             }
         });
@@ -365,7 +366,7 @@ public static class AgComputerUseNative
         {
             return true;
         }
-        if ((GetAsyncKeyState(2) & 0x8000) != 0 && System.Threading.Interlocked.Read(ref iceWindow) == 0)
+        if ((GetAsyncKeyState(2) & 0x8000) != 0 && System.Threading.Interlocked.Read(ref iceWindow) == 0 && !IsVisionRightHeld())
         {
             return true;
         }
@@ -387,6 +388,12 @@ public static class AgComputerUseNative
         {
             if (!IsMonitorableUserKey(vk))
             {
+                continue;
+            }
+
+            if (IsVisionHeldKey(vk))
+            {
+                prevKeyDown[vk] = true;
                 continue;
             }
 
@@ -529,6 +536,7 @@ public static class AgComputerUseNative
     {
         if (EmergencyStopped) return;
         bool triggeredPause = false;
+        bool visionUserClick = false;
         uint curTick = GetLastInputTick();
         POINT pt = new POINT();
         bool gotPt = GetCursorPos(out pt);
@@ -615,6 +623,10 @@ public static class AgComputerUseNative
             {
                 userMouseTouchSeqValue++;
             }
+            if (mouseClickEdge)
+            {
+                visionUserClick = true;
+            }
 
             if (mouseActiveNow)
             {
@@ -655,6 +667,11 @@ public static class AgComputerUseNative
             ReleaseMove();
             ReleaseIce();
             ReleaseChannel();
+            ReleaseVisionHold();
+        }
+        else if (visionUserClick)
+        {
+            ReleaseVisionHold();
         }
     }
 
@@ -1824,12 +1841,718 @@ public static class AgComputerUseNative
         return true;
     }
 
+    public const int VisionHoldMaxLeaseMs = 350;
+
+    public sealed class VisionHoldHooks
+    {
+        public Func<ushort, bool, bool> SendKey;
+        public Func<bool, bool> SendMouseRight;
+        public Func<int, bool> IsKeyDown;
+        public Func<long, uint, string, bool> CanHold;
+        public Func<long, bool> IsCursorInCombatArea;
+        public Func<long> GetTimestamp;
+        public long TimestampFrequency;
+        public Func<bool> IsEmergencyStopped;
+        public Func<bool> IsOwnerAlive;
+    }
+
+    private static readonly object visionLock = new object();
+    private static VisionHoldHooks visionHooks = null;
+    private static int visionOwnerPid = 0;
+    private static Process visionOwnerProcess = null;
+    private static bool visionActive = false;
+    private static string visionOwner = "";
+    private static string visionDirection = "";
+    private static string visionAttack = "";
+    private static readonly List<ushort> visionMoveVks = new List<ushort>(2);
+    private static bool visionAttackIsRight = false;
+    private static ushort visionAttackVk = 0;
+    private static long visionWindow = 0;
+    private static uint visionPid = 0;
+    private static string visionDir = null;
+    private static long visionDeadline = 0;
+    private static readonly Dictionary<string, long> visionLastSeqByOwner = new Dictionary<string, long>(StringComparer.Ordinal);
+    private static readonly Queue<string> visionOwnerHistory = new Queue<string>();
+    private static int visionHeldMoveVk0 = 0;
+    private static int visionHeldMoveVk1 = 0;
+    private static int visionHeldAttackVk = 0;
+    private static volatile bool visionHeldRight = false;
+
+    public static bool VisionHeld
+    {
+        get { lock (visionLock) return visionActive; }
+    }
+
+    public static string VisionDirection
+    {
+        get { lock (visionLock) return visionDirection; }
+    }
+
+    public static string VisionAttack
+    {
+        get { lock (visionLock) return visionAttack; }
+    }
+
+    public static string VisionOwner
+    {
+        get { lock (visionLock) return visionOwner; }
+    }
+
+    public static bool IsVisionRightHeld()
+    {
+        return visionHeldRight;
+    }
+
+    public static bool IsVisionHeldKey(int vk)
+    {
+        if (vk <= 0) return false;
+        return vk == System.Threading.Volatile.Read(ref visionHeldMoveVk0)
+            || vk == System.Threading.Volatile.Read(ref visionHeldMoveVk1)
+            || vk == System.Threading.Volatile.Read(ref visionHeldAttackVk);
+    }
+
+    public static void SetOwnerPid(int pid)
+    {
+        lock (visionLock)
+        {
+            visionOwnerPid = pid;
+            if (visionOwnerProcess != null)
+            {
+                try { visionOwnerProcess.Dispose(); } catch { }
+                visionOwnerProcess = null;
+            }
+            if (pid > 0)
+            {
+                try { visionOwnerProcess = Process.GetProcessById(pid); }
+                catch { visionOwnerProcess = null; }
+            }
+        }
+    }
+
+    public static void ConfigureVisionHoldHooks(VisionHoldHooks hooks)
+    {
+        lock (visionLock)
+        {
+            visionHooks = hooks;
+            visionActive = false;
+            visionOwner = "";
+            visionDirection = "";
+            visionAttack = "";
+            visionMoveVks.Clear();
+            visionAttackIsRight = false;
+            visionAttackVk = 0;
+            visionWindow = 0;
+            visionPid = 0;
+            visionDir = null;
+            visionDeadline = 0;
+            visionLastSeqByOwner.Clear();
+            visionOwnerHistory.Clear();
+            System.Threading.Volatile.Write(ref visionHeldMoveVk0, 0);
+            System.Threading.Volatile.Write(ref visionHeldMoveVk1, 0);
+            System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
+            visionHeldRight = false;
+        }
+    }
+
+    public static bool IsValidVisionOwner(string owner)
+    {
+        if (string.IsNullOrEmpty(owner) || owner.Length != 32) return false;
+        for (int i = 0; i < 32; i++)
+        {
+            char c = owner[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    public static bool IsCanonicalVisionDirection(string direction)
+    {
+        if (direction == null) return false;
+        switch (direction)
+        {
+            case "":
+            case "up":
+            case "down":
+            case "left":
+            case "right":
+            case "up+left":
+            case "up+right":
+            case "down+left":
+            case "down+right":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static bool IsAttackCursorInAllowedCombatArea(int cx, int cy, int left, int top, int width, int height)
+    {
+        if (width < 320 || height < 200) return false;
+        if (cx < left + 5 || cx >= left + width - 5 || cy < top + 35 || cy >= top + height - 5) return false;
+        long dx = cx - left;
+        long dy = cy - top;
+        if (dy < 35) return false;
+        if (dx * 100L >= 10L * width && dx * 100L < 62L * width)
+        {
+            if (dy * 100L < 12L * height || dy * 100L > 80L * height) return false;
+            if (dx * 960L < 435L * width && dy * 576L >= 245L * height) return false;
+            return true;
+        }
+        if (dx * 100L >= 62L * width && dx * 100L <= 90L * width)
+        {
+            if (dy * 100L < 14L * height || dy * 100L > 78L * height) return false;
+            if (dx * 100L >= 82L * width && dy * 100L <= 36L * height) return false;
+            if (dx * 100L >= 80L * width && dy * 100L >= 70L * height) return false;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool SendVkVerified(ushort vk, bool keyUp)
+    {
+        INPUT[] inp = new INPUT[1];
+        inp[0].type = INPUT_KEYBOARD;
+        inp[0].U.ki = BuildKeyInput(vk, keyUp);
+        BeginBotInput();
+        try { return SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 1; }
+        finally { EndBotInput(false); }
+    }
+
+    private static bool SendMouseFlagVerified(uint flag, uint data = 0)
+    {
+        INPUT[] inp = new INPUT[1];
+        inp[0].type = INPUT_MOUSE;
+        inp[0].U.mi.dwFlags = flag | MOUSEEVENTF_VIRTUALDESK;
+        inp[0].U.mi.mouseData = data;
+        BeginBotInput();
+        try
+        {
+            uint sent = SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            RecordRightDown(flag, sent);
+            return sent == 1;
+        }
+        finally { EndBotInput(false); }
+    }
+
+    private static bool DispatchVisionKey(ushort vk, bool keyUp)
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.SendKey != null) return hooks.SendKey(vk, keyUp);
+        return SendVkVerified(vk, keyUp);
+    }
+
+    private static bool DispatchVisionMouseRight(bool down)
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.SendMouseRight != null) return hooks.SendMouseRight(down);
+        return SendMouseFlagVerified(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
+    }
+
+    private static bool IsVisionPhysicallyDown(int vk)
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.IsKeyDown != null) return hooks.IsKeyDown(vk);
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    private static bool IsVisionEmergencyStopped()
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.IsEmergencyStopped != null) return hooks.IsEmergencyStopped();
+        if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) EmergencyStopped = true;
+        return EmergencyStopped;
+    }
+
+    private static bool IsVisionOwnerAlive()
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.IsOwnerAlive != null) return hooks.IsOwnerAlive();
+        if (visionOwnerPid <= 0) return true;
+        if (visionOwnerProcess == null) return false;
+        try { return !visionOwnerProcess.HasExited; }
+        catch { return false; }
+    }
+
+    private static long VisionNowTicks()
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.GetTimestamp != null) return hooks.GetTimestamp();
+        return Stopwatch.GetTimestamp();
+    }
+
+    private static long VisionTickFrequency()
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.TimestampFrequency > 0) return hooks.TimestampFrequency;
+        return Stopwatch.Frequency;
+    }
+
+    public static bool IsVisionStateDirHealthy(string dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return false;
+        foreach (string name in new[] { "reflex_stop", "reflex_pause", "continuous_stream_stop", "debug_overlay_stop", "panel_hold" })
+        {
+            if (File.Exists(Path.Combine(dir, name + ".flag"))) return false;
+        }
+        foreach (string name in new[] { "reflex_bot_status", "overlay_heartbeat", "continuous_stream_status" })
+        {
+            string path = Path.Combine(dir, name + ".json");
+            if (!File.Exists(path)) return false;
+            if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalSeconds >= 1.25) return false;
+        }
+        return true;
+    }
+
+    private static bool CanVisionHoldLocked(long hwnd, uint pid, string dir)
+    {
+        if (IsVisionEmergencyStopped() || !IsVisionOwnerAlive()) return false;
+        var hooks = visionHooks;
+        if (hooks != null && hooks.CanHold != null) return hooks.CanHold(hwnd, pid, dir);
+        if (!IsVisionStateDirHealthy(dir)) return false;
+        if (!CanMove(hwnd, pid, dir)) return false;
+        return true;
+    }
+
+    private static bool IsVisionCursorAllowedLocked(long hwnd)
+    {
+        var hooks = visionHooks;
+        if (hooks != null && hooks.IsCursorInCombatArea != null) return hooks.IsCursorInCombatArea(hwnd);
+        int left, top, width, height;
+        if (!GetWindowBounds(hwnd, "", out left, out top, out width, out height)) return false;
+        POINT cursor;
+        if (!GetCursorPos(out cursor)) return false;
+        return IsAttackCursorInAllowedCombatArea(cursor.X, cursor.Y, left, top, width, height);
+    }
+
+    private static void SyncVisionHeldMoveVksLocked()
+    {
+        int vk0 = visionMoveVks.Count > 0 ? (int)visionMoveVks[0] : 0;
+        int vk1 = visionMoveVks.Count > 1 ? (int)visionMoveVks[1] : 0;
+        System.Threading.Volatile.Write(ref visionHeldMoveVk0, vk0);
+        System.Threading.Volatile.Write(ref visionHeldMoveVk1, vk1);
+    }
+
+    private static void RecordVisionSeqLocked(string owner, long seq)
+    {
+        if (!visionLastSeqByOwner.ContainsKey(owner))
+        {
+            visionOwnerHistory.Enqueue(owner);
+            while (visionOwnerHistory.Count > 64)
+            {
+                string oldest = visionOwnerHistory.Dequeue();
+                if (!string.Equals(oldest, visionOwner, StringComparison.Ordinal))
+                {
+                    visionLastSeqByOwner.Remove(oldest);
+                }
+            }
+        }
+        visionLastSeqByOwner[owner] = seq;
+    }
+
+    private static void ReleaseVisionHoldLocked()
+    {
+        try
+        {
+            if (visionAttackIsRight)
+            {
+                visionAttackIsRight = false;
+                try { DispatchVisionMouseRight(false); } catch { }
+                visionHeldRight = false;
+            }
+            if (visionAttackVk != 0)
+            {
+                ushort atk = visionAttackVk;
+                visionAttackVk = 0;
+                try { DispatchVisionKey(atk, true); } catch { }
+                System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
+            }
+            if (visionMoveVks.Count > 0)
+            {
+                var snapshot = new List<ushort>(visionMoveVks);
+                visionMoveVks.Clear();
+                foreach (ushort vk in snapshot)
+                {
+                    try { DispatchVisionKey(vk, true); } catch { }
+                }
+                SyncVisionHeldMoveVksLocked();
+            }
+        }
+        finally
+        {
+            visionActive = false;
+            visionOwner = "";
+            visionDirection = "";
+            visionAttack = "";
+            visionMoveVks.Clear();
+            visionAttackIsRight = false;
+            visionAttackVk = 0;
+            visionWindow = 0;
+            visionPid = 0;
+            visionDir = null;
+            visionDeadline = 0;
+            System.Threading.Volatile.Write(ref visionHeldMoveVk0, 0);
+            System.Threading.Volatile.Write(ref visionHeldMoveVk1, 0);
+            System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
+            visionHeldRight = false;
+        }
+    }
+
+    public static void ReleaseVisionHold()
+    {
+        lock (visionLock)
+        {
+            ReleaseVisionHoldLocked();
+        }
+    }
+
+    private static void WatchVisionHoldLocked()
+    {
+        if (!visionActive) return;
+        if (IsVisionEmergencyStopped()
+            || !IsVisionOwnerAlive()
+            || VisionNowTicks() >= visionDeadline
+            || !CanVisionHoldLocked(visionWindow, visionPid, visionDir))
+        {
+            ReleaseVisionHoldLocked();
+        }
+    }
+
+    public static void WatchVisionHold()
+    {
+        lock (visionLock)
+        {
+            WatchVisionHoldLocked();
+        }
+    }
+
+    public static bool VisionRelease(string owner, long seq, out string error)
+    {
+        error = null;
+        if (!IsValidVisionOwner(owner))
+        {
+            error = "INVALID_OWNER";
+            return false;
+        }
+        if (seq <= 0)
+        {
+            error = "INVALID_SEQ";
+            return false;
+        }
+        lock (visionLock)
+        {
+            if (visionActive && !string.Equals(visionOwner, owner, StringComparison.Ordinal))
+            {
+                error = "OWNER_CONFLICT";
+                return false;
+            }
+            long prevSeq;
+            if (visionLastSeqByOwner.TryGetValue(owner, out prevSeq) && seq <= prevSeq)
+            {
+                error = "STALE_SEQ";
+                return false;
+            }
+            RecordVisionSeqLocked(owner, seq);
+            ReleaseVisionHoldLocked();
+            return true;
+        }
+    }
+
+    public static bool VisionHold(
+        string owner,
+        long seq,
+        string direction,
+        ushort[] moveVks,
+        string attack,
+        bool attackIsRight,
+        ushort attackVk,
+        int leaseMs,
+        long hwnd,
+        uint pid,
+        string dir,
+        out string error)
+    {
+        error = null;
+        if (!IsValidVisionOwner(owner))
+        {
+            error = "INVALID_OWNER";
+            return false;
+        }
+        if (seq <= 0)
+        {
+            error = "INVALID_SEQ";
+            return false;
+        }
+        if (leaseMs < 1 || leaseMs > VisionHoldMaxLeaseMs)
+        {
+            error = "INVALID_LEASE";
+            return false;
+        }
+        if (!IsCanonicalVisionDirection(direction))
+        {
+            error = "INVALID_DIRECTION";
+            return false;
+        }
+        int expectedMoves = string.IsNullOrEmpty(direction) ? 0 : (direction.IndexOf('+') >= 0 ? 2 : 1);
+        ushort[] targetMoves = moveVks ?? new ushort[0];
+        if (targetMoves.Length != expectedMoves)
+        {
+            error = "INVALID_DIRECTION";
+            return false;
+        }
+        for (int i = 0; i < targetMoves.Length; i++)
+        {
+            ushort vk = targetMoves[i];
+            if (vk < 65 || vk > 90 || vk == VK_ESCAPE)
+            {
+                error = "INVALID_DIRECTION";
+                return false;
+            }
+            for (int j = 0; j < i; j++)
+            {
+                if (targetMoves[j] == vk)
+                {
+                    error = "INVALID_DIRECTION";
+                    return false;
+                }
+            }
+        }
+        if (attack == null)
+        {
+            error = "INVALID_ATTACK";
+            return false;
+        }
+        if (attack.Length == 0)
+        {
+            if (attackIsRight || attackVk != 0)
+            {
+                error = "INVALID_ATTACK";
+                return false;
+            }
+        }
+        else if (string.Equals(attack, "right", StringComparison.Ordinal))
+        {
+            if (!attackIsRight || attackVk != 0)
+            {
+                error = "INVALID_ATTACK";
+                return false;
+            }
+        }
+        else if (attack.Length == 9 && attack.StartsWith("channel:", StringComparison.Ordinal))
+        {
+            char skillChar = attack[8];
+            bool allowedChar = (skillChar >= 'A' && skillChar <= 'Z') || (skillChar >= '0' && skillChar <= '9');
+            bool forbiddenChar = skillChar == 'W' || skillChar == 'A' || skillChar == 'S' || skillChar == 'D'
+                || skillChar == 'X' || skillChar == 'I' || skillChar == 'C';
+            if (attackIsRight || !allowedChar || forbiddenChar || attackVk != (ushort)skillChar || attackVk == VK_ESCAPE)
+            {
+                error = "INVALID_ATTACK";
+                return false;
+            }
+            for (int i = 0; i < targetMoves.Length; i++)
+            {
+                if (targetMoves[i] == attackVk)
+                {
+                    error = "INVALID_ATTACK";
+                    return false;
+                }
+            }
+        }
+        else
+        {
+            error = "INVALID_ATTACK";
+            return false;
+        }
+
+        lock (visionLock)
+        {
+            WatchVisionHoldLocked();
+            if (visionActive && !string.Equals(visionOwner, owner, StringComparison.Ordinal))
+            {
+                error = "OWNER_CONFLICT";
+                return false;
+            }
+            long prevSeq;
+            if (visionLastSeqByOwner.TryGetValue(owner, out prevSeq) && seq <= prevSeq)
+            {
+                error = "STALE_SEQ";
+                return false;
+            }
+            if (!CanVisionHoldLocked(hwnd, pid, dir))
+            {
+                ReleaseVisionHoldLocked();
+                error = IsVisionEmergencyStopped() ? "EMERGENCY_STOPPED" : "UNSAFE_HOLD";
+                return false;
+            }
+            if (MoveHeld) ReleaseMove();
+            if (IceHeld) ReleaseIce();
+            if (ChannelHeld) ReleaseChannel();
+
+            bool releaseRight = visionAttackIsRight && !attackIsRight;
+            ushort releaseAttackVk = (visionAttackVk != 0 && visionAttackVk != attackVk) ? visionAttackVk : (ushort)0;
+            var releaseMoves = new List<ushort>(2);
+            for (int i = 0; i < visionMoveVks.Count; i++)
+            {
+                ushort curVk = visionMoveVks[i];
+                bool keep = false;
+                for (int j = 0; j < targetMoves.Length; j++)
+                {
+                    if (targetMoves[j] == curVk) { keep = true; break; }
+                }
+                if (!keep) releaseMoves.Add(curVk);
+            }
+
+            var pressMoves = new List<ushort>(2);
+            for (int i = 0; i < targetMoves.Length; i++)
+            {
+                ushort wantVk = targetMoves[i];
+                if (!visionMoveVks.Contains(wantVk)) pressMoves.Add(wantVk);
+            }
+            bool pressRight = attackIsRight && !visionAttackIsRight;
+            ushort pressAttackVk = (attackVk != 0 && attackVk != visionAttackVk) ? attackVk : (ushort)0;
+
+            if (pressRight || pressAttackVk != 0)
+            {
+                if (!IsVisionCursorAllowedLocked(hwnd))
+                {
+                    error = "ATTACK_CURSOR_BLOCKED";
+                    return false;
+                }
+            }
+
+            for (int i = 0; i < pressMoves.Count; i++)
+            {
+                if (IsVisionPhysicallyDown(pressMoves[i]))
+                {
+                    ReleaseVisionHoldLocked();
+                    error = "USER_INPUT_CONFLICT";
+                    return false;
+                }
+            }
+            if (pressAttackVk != 0 && IsVisionPhysicallyDown(pressAttackVk))
+            {
+                ReleaseVisionHoldLocked();
+                error = "USER_INPUT_CONFLICT";
+                return false;
+            }
+            if (pressRight && IsVisionPhysicallyDown(0x02))
+            {
+                ReleaseVisionHoldLocked();
+                error = "USER_INPUT_CONFLICT";
+                return false;
+            }
+
+            if (releaseRight)
+            {
+                bool ok = DispatchVisionMouseRight(false);
+                visionAttackIsRight = false;
+                visionHeldRight = false;
+                if (!ok)
+                {
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+            }
+            if (releaseAttackVk != 0)
+            {
+                bool ok = DispatchVisionKey(releaseAttackVk, true);
+                visionAttackVk = 0;
+                System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
+                if (!ok)
+                {
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+            }
+            for (int i = 0; i < releaseMoves.Count; i++)
+            {
+                ushort vk = releaseMoves[i];
+                bool ok = DispatchVisionKey(vk, true);
+                visionMoveVks.Remove(vk);
+                SyncVisionHeldMoveVksLocked();
+                if (!ok)
+                {
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+            }
+
+            for (int i = 0; i < pressMoves.Count; i++)
+            {
+                ushort vk = pressMoves[i];
+                visionMoveVks.Add(vk);
+                SyncVisionHeldMoveVksLocked();
+                if (!DispatchVisionKey(vk, false))
+                {
+                    visionMoveVks.Remove(vk);
+                    SyncVisionHeldMoveVksLocked();
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+            }
+            if (pressRight)
+            {
+                visionHeldRight = true;
+                if (!DispatchVisionMouseRight(true))
+                {
+                    visionHeldRight = false;
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+                visionAttackIsRight = true;
+            }
+            if (pressAttackVk != 0)
+            {
+                System.Threading.Volatile.Write(ref visionHeldAttackVk, (int)pressAttackVk);
+                if (!DispatchVisionKey(pressAttackVk, false))
+                {
+                    System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
+                    ReleaseVisionHoldLocked();
+                    error = "DISPATCH_FAILED";
+                    return false;
+                }
+                visionAttackVk = pressAttackVk;
+            }
+
+            RecordVisionSeqLocked(owner, seq);
+            bool anyHeld = visionMoveVks.Count > 0 || visionAttackIsRight || visionAttackVk != 0;
+            if (anyHeld)
+            {
+                int effectiveLease = Math.Max(1, Math.Min(VisionHoldMaxLeaseMs, leaseMs));
+                visionActive = true;
+                visionOwner = owner;
+                visionDirection = direction;
+                visionAttack = attack;
+                visionWindow = hwnd;
+                visionPid = pid;
+                visionDir = dir;
+                visionDeadline = VisionNowTicks() + (long)(VisionTickFrequency() * effectiveLease / 1000.0);
+            }
+            else
+            {
+                visionActive = false;
+                visionOwner = "";
+                visionDirection = "";
+                visionAttack = "";
+                visionWindow = 0;
+                visionPid = 0;
+                visionDir = null;
+                visionDeadline = 0;
+            }
+            return true;
+        }
+    }
 
 }
 '@
 
 Add-Type -TypeDefinition $csCode -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [AgComputerUseNative]::Init()
+[AgComputerUseNative]::SetOwnerPid($OwnerPid)
 
 $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
 $tokBytes = New-Object byte[] 24
@@ -1971,7 +2694,37 @@ function Get-WalkCombo([string]$direction) {
   return (($direction.Split('+') | ForEach-Object { $bindings[$_] }) -join '+')
 }
 
-$MUTATING_ACTIONS = @('walk_pulse','market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','move_start','move_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+$MUTATING_ACTIONS = @('vision_hold','walk_pulse','market_text','transfer_boots','ice_start','ice_keep','ice_step','channel_start','channel_keep','move_start','move_keep','click', 'ctrl_click', 'mouse_move', 'press_key', 'capture_secondary', 'game_panel', 'mouse_curve', 'tree_zoom', 'stash_deposit', 'inspect_bag', 'open_vendor')
+function Test-StrictInt($value) {
+  return ($null -ne $value) -and (($value -is [int]) -or ($value -is [long]))
+}
+function Test-VisionSkillKey([string]$Key, [string]$ConfigPath = '') {
+  if ($Key -cnotmatch '^[A-Z0-9]$') { return $false }
+  if ($Key -cin @('W','A','S','D','X','I','C')) { return $false }
+  $code = [int][char]$Key
+  $file = if ($ConfigPath) { $ConfigPath } else { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Path of Exile 2\poe2_production_Config.ini' }
+  if (-not [IO.File]::Exists($file)) { return $false }
+  $lines = [IO.File]::ReadAllLines($file)
+  $section = if ($lines -contains 'last_selected_KBM_input_mode=wasd') { '[WASD_ACTION_KEYS]' } else { '[ACTION_KEYS]' }
+  $inWasd = $false
+  $inActive = $false
+  $boundSkill = $false
+  foreach ($raw in $lines) {
+    $line = $raw.Trim()
+    if ($line.StartsWith('[')) {
+      $inWasd = ($line -ceq '[WASD_ACTION_KEYS]')
+      $inActive = ($line -ceq $section)
+      continue
+    }
+    if ($inWasd -and $line -cmatch '^move_(up|down|left|right)\s*=\s*(.*)$' -and $Matches[2] -ceq "$code") {
+      return $false
+    }
+    if ($inActive -and $line -cmatch '^use_bound_skill(?:[1-9]|1[0-3])=(.+)$' -and $Matches[1] -ceq "$code") {
+      $boundSkill = $true
+    }
+  }
+  return $boundSkill
+}
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
   if (-not $Dodge -and $Key -cin @('1','2','Space')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
@@ -2131,6 +2884,7 @@ function Get-HoldStateSnapshot {
     iceHeld          = [bool][AgComputerUseNative]::IceHeld
     channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
     moveHeld         = [bool][AgComputerUseNative]::MoveHeld
+    visionHeld       = [bool][AgComputerUseNative]::VisionHeld
     iceEpoch         = [long][AgComputerUseNative]::IceEpoch
     releaseSeq       = [long][AgComputerUseNative]::IceReleaseSeq
     workerPid        = [int]$PID
@@ -2162,6 +2916,20 @@ function Handle-Action([string]$action, $p) {
     $snap['ok'] = (-not $snap.moveHeld)
     return $snap
   }
+  if ($action -eq 'vision_release') {
+    if ($null -eq $p -or -not ($p.PSObject.Properties.Name -contains 'owner') -or -not ($p.owner -is [string])) {
+      return @{ ok = $false; error = 'INVALID_OWNER' }
+    }
+    if (-not ($p.PSObject.Properties.Name -contains 'seq') -or -not (Test-StrictInt $p.seq)) {
+      return @{ ok = $false; error = 'INVALID_SEQ' }
+    }
+    [string]$relErr = ''
+    $relOk = [AgComputerUseNative]::VisionRelease([string]$p.owner, [long]$p.seq, [ref]$relErr)
+    if (-not $relOk) {
+      return @{ ok = $false; error = $relErr }
+    }
+    return @{ ok = $true; direction = ''; attack = ''; seq = [long]$p.seq }
+  }
   $keepIceFlask = ($action -eq 'press_key' -and $p.keys -in '1','2' -and [AgComputerUseNative]::IceHeld)
   if (-not $keepIceFlask -and $action -in $MUTATING_ACTIONS -and $action -notin 'walk_pulse','ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
     [AgComputerUseNative]::ReleaseIce()
@@ -2172,7 +2940,11 @@ function Handle-Action([string]$action, $p) {
   if ($action -in $MUTATING_ACTIONS -and $action -notin 'move_start','move_keep','mouse_move','mouse_curve') {
     [AgComputerUseNative]::ReleaseMove()
   }
+  if ($action -in $MUTATING_ACTIONS -and $action -notin 'vision_hold','mouse_curve') {
+    [AgComputerUseNative]::ReleaseVisionHold()
+  }
   if ($MUTATING_ACTIONS -contains $action -and [AgComputerUseNative]::EmergencyStopped) {
+    [AgComputerUseNative]::ReleaseVisionHold()
     return @{
       ok      = $false
       error   = 'EMERGENCY_STOPPED'
@@ -2181,9 +2953,9 @@ function Handle-Action([string]$action, $p) {
   }
 
   if ($action -in $MUTATING_ACTIONS) {
-    if (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { throw 'GAME_NOT_FOREGROUND' }
+    if (-not [AgComputerUseNative]::IsGame($GameHwnd, $GamePid)) { [AgComputerUseNative]::ReleaseVisionHold(); throw 'GAME_NOT_FOREGROUND' }
     foreach ($stop in 'reflex_stop.flag','reflex_pause.flag','continuous_stream_stop.flag','debug_overlay_stop.flag') {
-      if ([IO.File]::Exists((Join-Path $StateDir $stop))) { throw 'STOPPED' }
+      if ([IO.File]::Exists((Join-Path $StateDir $stop))) { [AgComputerUseNative]::ReleaseVisionHold(); throw 'STOPPED' }
     }
     if ($action -eq 'press_key' -and -not (Test-SkillBinding ([string]$p.keys) ($p.PSObject.Properties.Name -contains 'dodge' -and $p.dodge -eq $true))) { throw 'INVALID_KEY' }
     if ($action -eq 'channel_start' -and -not (Test-SkillBinding ([string]$p.keys) $false)) { throw 'INVALID_KEY' }
@@ -2230,6 +3002,9 @@ function Handle-Action([string]$action, $p) {
         iceHeld          = [bool][AgComputerUseNative]::IceHeld
         channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
         moveHeld         = [bool][AgComputerUseNative]::MoveHeld
+        visionHeld       = [bool][AgComputerUseNative]::VisionHeld
+        visionDirection  = [string][AgComputerUseNative]::VisionDirection
+        visionAttack     = [string][AgComputerUseNative]::VisionAttack
         iceEpoch         = [long][AgComputerUseNative]::IceEpoch
         releaseSeq       = [long][AgComputerUseNative]::IceReleaseSeq
         lastIceKeepAgeMs = [int][AgComputerUseNative]::LastIceKeepAgeMs
@@ -2390,6 +3165,68 @@ function Handle-Action([string]$action, $p) {
       }
       return @{ok=$true;keys=$keys;holdMs=$hold}
     }
+    'vision_hold' {
+      if ($null -eq $p -or -not ($p.PSObject.Properties.Name -contains 'owner') -or -not ($p.owner -is [string])) {
+        return @{ ok = $false; error = 'INVALID_OWNER' }
+      }
+      $ownerVal = [string]$p.owner
+      if (-not [AgComputerUseNative]::IsValidVisionOwner($ownerVal)) {
+        return @{ ok = $false; error = 'INVALID_OWNER' }
+      }
+      if (-not ($p.PSObject.Properties.Name -contains 'seq') -or -not (Test-StrictInt $p.seq)) {
+        return @{ ok = $false; error = 'INVALID_SEQ' }
+      }
+      $seqVal = [long]$p.seq
+      if (-not ($p.PSObject.Properties.Name -contains 'leaseMs') -or -not (Test-StrictInt $p.leaseMs)) {
+        return @{ ok = $false; error = 'INVALID_LEASE' }
+      }
+      $leaseVal = [int]$p.leaseMs
+      if ($leaseVal -lt 1 -or $leaseVal -gt 350) {
+        return @{ ok = $false; error = 'INVALID_LEASE' }
+      }
+      if (-not ($p.PSObject.Properties.Name -contains 'direction') -or -not ($p.direction -is [string])) {
+        return @{ ok = $false; error = 'INVALID_DIRECTION' }
+      }
+      $dirVal = [string]$p.direction
+      if (-not [AgComputerUseNative]::IsCanonicalVisionDirection($dirVal)) {
+        return @{ ok = $false; error = 'INVALID_DIRECTION' }
+      }
+      if (-not ($p.PSObject.Properties.Name -contains 'attack') -or -not ($p.attack -is [string])) {
+        return @{ ok = $false; error = 'INVALID_ATTACK' }
+      }
+      $atkVal = [string]$p.attack
+      if ([IO.File]::Exists((Join-Path $StateDir 'panel_hold.flag'))) {
+        [AgComputerUseNative]::ReleaseVisionHold()
+        return @{ ok = $false; error = 'PANEL_HOLD' }
+      }
+      [uint16[]]$moveVks = @()
+      if ($dirVal.Length -gt 0) {
+        $combo = Get-WalkCombo $dirVal
+        $moveVks = [uint16[]]@($combo.Split('+') | ForEach-Object { [uint16][char]$_ })
+      }
+      $attackIsRight = $false
+      [uint16]$attackVk = 0
+      if ($atkVal -ceq 'right') {
+        $attackIsRight = $true
+      } elseif ($atkVal -cmatch '^channel:([A-Z0-9])$') {
+        $skillKey = $Matches[1]
+        if (-not (Test-VisionSkillKey $skillKey)) {
+          return @{ ok = $false; error = 'INVALID_KEY' }
+        }
+        $attackVk = [uint16][char]$skillKey
+        if ($moveVks -contains $attackVk) {
+          return @{ ok = $false; error = 'INVALID_ATTACK' }
+        }
+      } elseif ($atkVal.Length -gt 0) {
+        return @{ ok = $false; error = 'INVALID_ATTACK' }
+      }
+      [string]$holdErr = ''
+      $ok = [AgComputerUseNative]::VisionHold($ownerVal, $seqVal, $dirVal, $moveVks, $atkVal, $attackIsRight, $attackVk, $leaseVal, $GameHwnd, $GamePid, $StateDir, [ref]$holdErr)
+      if (-not $ok) {
+        return @{ ok = $false; error = $holdErr }
+      }
+      return @{ ok = $true; direction = $dirVal; attack = $atkVal; seq = $seqVal }
+    }
     default {
       return @{ ok = $false; error = "Unknown action: $action" }
     }
@@ -2405,7 +3242,7 @@ try {
     try {
       $accept = $Listener.AcceptTcpClientAsync()
       while (-not $accept.Wait(300)) {
-        if ($owner.HasExited) { return }
+        if ($owner.HasExited) { [AgComputerUseNative]::ReleaseVisionHold(); return }
       }
       $client = $accept.Result
     } catch {
@@ -2417,7 +3254,7 @@ try {
       $client.SendTimeout = 10000
       $stream = $client.GetStream()
       $req = Read-HttpRequest $stream
-      if ($owner.HasExited) { return }
+      if ($owner.HasExited) { [AgComputerUseNative]::ReleaseVisionHold(); return }
       if (-not $req) { continue }
       Complete-WorkerCaptures
 
@@ -2454,9 +3291,9 @@ try {
           $client = $null
           continue
         }
-        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'walk_pulse', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
+        if ($act -notin @('status', 'emergency_stop', 'ice_release', 'channel_release', 'move_release', 'vision_release', 'vision_hold', 'mouse_curve', 'ice_start', 'ice_keep', 'ice_step', 'walk_pulse', 'click', 'press_key')) { Complete-WorkerCaptures -Wait }
         if ($act -eq 'shutdown') {
-
+          [AgComputerUseNative]::ReleaseVisionHold()
           Write-HttpJson $stream 200 @{ ok = $true; shutdown = $true }
           break
         }
@@ -2475,6 +3312,7 @@ try {
     }
   }
 } finally {
+  [AgComputerUseNative]::ReleaseVisionHold()
   [AgComputerUseNative]::ReleaseIce()
   [AgComputerUseNative]::ReleaseChannel()
   [AgComputerUseNative]::ReleaseMove()

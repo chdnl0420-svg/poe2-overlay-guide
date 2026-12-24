@@ -266,6 +266,8 @@ def _make_env(
             cursor_pos[0], cursor_pos[1] = params["x"], params["y"]
         if action not in ("status", "shutdown"):
             dispatched.append((action, params))
+        if action == "vision_hold":
+            return {"ok": True, **params}
         return {
             "ok": True,
             "pid": 999,
@@ -499,7 +501,10 @@ def test_unsafe_mixed_left_dispatches_safe_wasd_once_and_bypasses_aim_only(tmp_p
 
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
-    assert env.dispatched == [("walk_pulse", {"direction": "up+left", "holdMs": 110})]
+    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"]
+    owner = env.dispatched[0][1]["owner"]
+    assert env.dispatched[0][1] == {"direction": "up+left", "attack": "", "leaseMs": 350, "owner": owner, "seq": 1}
+    assert env.dispatched[1][1] == {"owner": owner, "seq": 2}
     env.bot.build_interaction_zones_bgr.assert_not_called()
     env.bot.ground_label_at.assert_not_called()
     env.bot.waypoint_destination.assert_not_called()
@@ -792,7 +797,7 @@ def test_allow_short_no_frame_gap_vetoes_action_without_resetting_predictor_and_
     session.run(env.root, env.cancel, env.statuses.append, preview=False, practice=True)
 
     assert allow_gap_done[0] is True
-    assert len(env.dispatched) == 2
+    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"] * 2
     assert env.predictor_resets[0] >= 2
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["inputs"]["gate_reasons"].get("allow_no_frame_gap", 0) == 1

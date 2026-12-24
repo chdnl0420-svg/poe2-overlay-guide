@@ -357,6 +357,8 @@ def _make_liveness_env(
             cursor_pos[0], cursor_pos[1] = params["x"], params["y"]
         if action not in ("status", "shutdown"):
             dispatched.append((action, params))
+        if action == "vision_hold":
+            return {"ok": True, **params}
         return {
             "ok": True,
             "pid": 999,
@@ -721,7 +723,7 @@ def test_deadlock_log_mid_session_gates_prediction_dispatch_feedback_and_opportu
 
     assert deadlock_written[0] is True
     assert env.predictor.predict.call_count == 1
-    assert len(env.dispatched) == 1
+    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"]
     assert env.worker_starts[0] == 1
     assert len(tracker.observed) == 0
     assert tracker.resets >= 1
@@ -994,7 +996,7 @@ def test_recovery_requires_distinct_moving_frames_and_healthy_os_before_resuming
 
     assert pred_at_step == [0, 1, 1, 1, 1, 1, 1, 2, 3, 4]
     assert env.predictor.predict.call_count == 5
-    assert len(env.dispatched) == 5
+    assert [a for a, _ in env.dispatched] == ["vision_hold", "vision_release"] + ["vision_hold"] * 4 + ["vision_release"]
     diag = json.loads(env.status_path.read_text(encoding="utf-8"))
     assert diag["liveness"]["states"].get("frozen_screen", 0) >= 1
     assert diag["liveness"]["states"].get("recovering", 0) >= 1

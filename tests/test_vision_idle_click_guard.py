@@ -267,6 +267,8 @@ def _make_env(
             cursor_pos[0], cursor_pos[1] = params["x"], params["y"]
         if action not in ("status", "shutdown"):
             dispatched.append((action, params))
+        if action == "vision_hold":
+            return {"ok": True, **params}
         return {
             "ok": True,
             "pid": 999,

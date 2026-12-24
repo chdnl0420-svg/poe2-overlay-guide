@@ -29,7 +29,63 @@ def right_slot():
         return None
 
 
-def executed(action, params, bindings):
+_HOLD_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+
+
+def _hold_labels(params, bindings):
+    if not isinstance(params, dict):
+        return []
+    labels = []
+    direction = params.get("direction", "")
+    if isinstance(direction, str) and direction:
+        parts = direction.split("+")
+        if (
+            len(set(parts)) == len(parts)
+            and set(parts) <= _HOLD_DIRECTIONS
+            and not ({"up", "down"} <= set(parts))
+            and not ({"left", "right"} <= set(parts))
+        ):
+            for part in parts:
+                labels.append("move_" + part)
+    attack = params.get("attack", "")
+    if attack == "right":
+        labels.append("mouse_right")
+    elif isinstance(attack, str) and attack.startswith("channel:") and len(attack) == 9:
+        ch = attack[8]
+        if ("A" <= ch <= "Z" and ch not in "WASDXIC") or ("0" <= ch <= "9"):
+            if isinstance(bindings, dict):
+                label = bindings.get(ord(ch))
+                if isinstance(label, str) and _ACTION.fullmatch(label):
+                    labels.append(label)
+    return labels
+
+
+def _is_hold_keep(params, labels, result, previous, keep):
+    if keep is True:
+        return True
+    if isinstance(params, dict) and params.get("keep") is True:
+        return True
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return True
+        if result.get("keep") is True or result.get("changed") is False or result.get("unchanged") is True:
+            return True
+    if previous is None:
+        return False
+    if isinstance(previous, dict):
+        return (
+            previous.get("direction", "") == params.get("direction", "")
+            and previous.get("attack", "") == params.get("attack", "")
+        )
+    if isinstance(previous, tuple) and len(previous) == 2 and all(isinstance(x, str) for x in previous):
+        if not any(x and _ACTION.fullmatch(x) for x in previous):
+            return previous == (params.get("direction", ""), params.get("attack", ""))
+    if isinstance(previous, (set, frozenset, list, tuple)):
+        return set(labels) == set(previous)
+    return False
+
+
+def executed(action, params, bindings, *, result=None, previous=None, keep=False):
     if action == "walk_pulse":
         return ["move_" + d for d in params["direction"].split("+")]
     if action == "press_key":
@@ -37,6 +93,15 @@ def executed(action, params, bindings):
         return [bindings[32 if key == "Space" else ord(key)]]
     if action == "click" and params["button"] == "right":
         return ["mouse_right"]
+    if action == "vision_release":
+        return []
+    if action == "vision_hold":
+        if not isinstance(params, dict):
+            return []
+        labels = _hold_labels(params, bindings)
+        if _is_hold_keep(params, labels, result, previous, keep):
+            return []
+        return labels
     return []
 
 
