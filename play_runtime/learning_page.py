@@ -836,6 +836,10 @@ class LearningPage(QtWidgets.QWidget):
         self._auto_timer.timeout.connect(self._auto_tick)
         self._auto_timer.start(30000)
 
+        self._retrain_timer = QtCore.QTimer(self)
+        self._retrain_timer.timeout.connect(self._refresh_full_retrain_progress)
+        self._retrain_timer.start(3000)
+
         self._refresh_exam()
         self._escape_timer = QtCore.QTimer(self)
         self._escape_timer.timeout.connect(self._check_escape)
@@ -916,6 +920,13 @@ class LearningPage(QtWidgets.QWidget):
         self.vision_train.clicked.connect(self._toggle_training)
         btn_row.addWidget(self.vision_train)
 
+        self.vision_full_retrain = QtWidgets.QPushButton("전체 재학습")
+        self.vision_full_retrain.setObjectName("SecondaryBtn")
+        self.vision_full_retrain.setCursor(QtCore.Qt.PointingHandCursor)
+        self.vision_full_retrain.setToolTip("전체 녹화를 처음부터 또는 이어서 이진 분할 재학습합니다.")
+        self.vision_full_retrain.clicked.connect(self._on_full_retrain_clicked)
+        btn_row.addWidget(self.vision_full_retrain)
+
         self.vision_play = QtWidgets.QPushButton("AI 플레이")
         self.vision_play.setObjectName("MintBtn")
         self.vision_play.setCursor(QtCore.Qt.PointingHandCursor)
@@ -983,6 +994,38 @@ class LearningPage(QtWidgets.QWidget):
         pbox.addWidget(self.vision_progress)
         self._reset_vision_progress()
         box.addWidget(self._vision_progress_box)
+
+        self._full_retrain_box = QtWidgets.QFrame()
+        self._full_retrain_box.setObjectName("FullRetrainBox")
+        self._full_retrain_box.setStyleSheet(
+            "QFrame#FullRetrainBox {background:#0b1320; border:1px solid #2b4b6f;"
+            "border-radius:8px;}"
+        )
+        rbox = QtWidgets.QVBoxLayout(self._full_retrain_box)
+        rbox.setContentsMargins(10, 7, 10, 7)
+        rbox.setSpacing(5)
+        rrow = QtWidgets.QHBoxLayout()
+        rrow.setSpacing(8)
+        self._full_retrain_label = self._plain_label("", "FullRetrainDetail")
+        self._full_retrain_label.setStyleSheet(
+            "QLabel {background:transparent; color:#dbe9f9; font-size:12px; font-weight:600;}"
+        )
+        rrow.addWidget(self._full_retrain_label, 1)
+        self._full_retrain_pct = self._plain_label("", "FullRetrainPercent", wrap=False)
+        self._full_retrain_pct.setStyleSheet(
+            "QLabel {background:transparent; color:#91e6ff; font-size:12px; font-weight:700;}"
+        )
+        rrow.addWidget(self._full_retrain_pct)
+        rbox.addLayout(rrow)
+        self._full_retrain_bar = QtWidgets.QProgressBar()
+        self._full_retrain_bar.setObjectName("FullRetrainBar")
+        self._full_retrain_bar.setRange(0, 100)
+        self._full_retrain_bar.setValue(0)
+        self._full_retrain_bar.setTextVisible(False)
+        self._full_retrain_bar.setStyleSheet(self._vision_progress_bar_qss(False))
+        rbox.addWidget(self._full_retrain_bar)
+        self._full_retrain_box.hide()
+        box.addWidget(self._full_retrain_box)
 
         self.exam_summary = self._plain_label("", "MetricsStrip")
         self.exam_summary.hide()
@@ -2016,6 +2059,71 @@ class LearningPage(QtWidgets.QWidget):
         if playing:
             self.vision_play.setToolTip("플레이 중지 (Esc)")
         self._refresh_exam_summary()
+        self._refresh_full_retrain_progress()
+
+    def _policy_dir(self):
+        return self.root.parent / "vision-policy"
+
+    def _refresh_full_retrain_progress(self):
+        if not hasattr(self, "_full_retrain_box"):
+            return
+        try:
+            from . import full_retrain
+        except Exception:
+            return
+        info = full_retrain.read_retrain_progress(self._policy_dir(), check_external=True)
+        text, pct, active = full_retrain.format_retrain_status(info)
+        if not info or not text:
+            self._full_retrain_box.hide()
+            return
+        self._full_retrain_label.setText(text)
+        if pct is None:
+            self._full_retrain_pct.setText("진행 중" if active else "")
+            self._full_retrain_bar.setRange(0, 0 if active else 100)
+        else:
+            self._full_retrain_pct.setText(f"{pct}%")
+            self._full_retrain_bar.setRange(0, 100)
+            self._full_retrain_bar.setValue(pct)
+        self._full_retrain_box.show()
+
+    def _on_full_retrain_clicked(self):
+        from . import full_retrain
+
+        policy_dir = self._policy_dir()
+        if self.is_training() or full_retrain.is_retrain_running(policy_dir, check_external=True):
+            QtWidgets.QMessageBox.information(
+                self,
+                "전체 재학습 진행 중",
+                "이미 AI 학습 또는 전체 재학습이 진행 중입니다.\n진행도 표시줄에서 완료 여부를 확인해 주세요.",
+            )
+            self._refresh_full_retrain_progress()
+            return
+
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("전체 재학습 방식 선택")
+        box.setText("전체 녹화를 어떻게 재학습할까요?")
+        box.setInformativeText(
+            "• 처음부터 재학습: 기존 모델을 백업한 뒤 맨바닥부터 이진 분할 재학습\n"
+            "• 이어서 학습: 기존 모델과 진행 기록을 유지한 채 남은 묶음부터 이어서 학습"
+        )
+        btn_scratch = box.addButton("처음부터 재학습", QtWidgets.QMessageBox.AcceptRole)
+        btn_resume = box.addButton("이어서 학습", QtWidgets.QMessageBox.ActionRole)
+        box.addButton("취소", QtWidgets.QMessageBox.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_scratch:
+            mode = "from_scratch"
+        elif clicked == btn_resume:
+            mode = "resume"
+        else:
+            return
+
+        try:
+            full_retrain.launch_full_retrain_background(self.root, policy_dir, mode=mode)
+            self._refresh_full_retrain_progress()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "전체 재학습 시작 실패", str(exc))
 
     def _refresh_exam_summary(self):
         if self._closing:
