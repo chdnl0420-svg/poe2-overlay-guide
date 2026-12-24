@@ -151,3 +151,39 @@ def test_town_control_gate_accepts_hideout_auto_goal_for_known_field(tmp_path):
     assert resolved[0] == "항만"
 
 
+def test_vision_session_recovery_uses_real_point_and_plan_without_undefined_symbol():
+    import ast
+    import numpy as np
+    from play_runtime import vision_actions as va
+
+    session_src = (
+        Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(session_src)
+    undef = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == "_point_or_reason"
+    ]
+    assert undef == []
+
+    # Verify real _point / _plan / extract_bounds_recovery_walk pipeline end-to-end
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    shot = {"client": (0, 0, 960, 576)}
+    bindings = {
+        1: "mouse_left",
+        ord("W"): "move_up",
+        ord("S"): "move_down",
+        ord("A"): "move_left",
+        ord("D"): "move_right",
+    }
+    pred = {"keys": ["mouse_left"], "cursor": [0.82, 0.28], "confidence": 0.91}
+    rec_pred = va.extract_bounds_recovery_walk(pred, shot, frame, bindings)
+    assert rec_pred is not None
+    rec_point = va._point(rec_pred, shot, frame)
+    assert isinstance(rec_point, dict) and "x" in rec_point and "y" in rec_point
+    rec_plan = va._plan(rec_pred["keys"], bindings, rec_point)
+    assert rec_plan and all(call[0] == "walk_pulse" for call in rec_plan)
+
+
+

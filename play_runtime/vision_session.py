@@ -5199,8 +5199,8 @@ def _play(
                                     rec_fn = getattr(_vision_actions, "extract_bounds_recovery_walk", None)
                                     rec_pred = rec_fn(prediction, shot, frame, bindings) if callable(rec_fn) else None
                                     if rec_pred is not None:
-                                        rec_point, rec_drop = _point_or_reason(rec_pred, shot, frame)
-                                        rec_plan = _plan(rec_pred["keys"], bindings, rec_point) if rec_point and not rec_drop else None
+                                        rec_point = _point(rec_pred, shot, frame)
+                                        rec_plan = _plan(rec_pred["keys"], bindings, rec_point) if rec_point else None
                                         if rec_point and rec_plan:
                                             clicks.reset_pair()
                                             effective = (rec_pred, rec_point, rec_plan)
@@ -5242,8 +5242,8 @@ def _play(
                                     rec_point = None
                                     rec_plan = None
                                     if rec_pred is not None:
-                                        rec_point, rec_drop = _point_or_reason(rec_pred, shot, frame)
-                                        if rec_point and not rec_drop:
+                                        rec_point = _point(rec_pred, shot, frame)
+                                        if rec_point:
                                             rec_plan = _plan(rec_pred["keys"], bindings, rec_point)
                                     if rec_pred is not None and rec_point and rec_plan:
                                         clicks.reset_pair()
