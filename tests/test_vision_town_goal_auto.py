@@ -168,7 +168,7 @@ def test_vision_session_recovery_uses_real_point_and_plan_without_undefined_symb
     assert undef == []
 
     # Verify real _point / _plan / extract_bounds_recovery_walk pipeline end-to-end
-    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    frame = np.random.default_rng(7).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
     shot = {"client": (0, 0, 960, 576)}
     bindings = {
         1: "mouse_left",
@@ -184,6 +184,132 @@ def test_vision_session_recovery_uses_real_point_and_plan_without_undefined_symb
     assert isinstance(rec_point, dict) and "x" in rec_point and "y" in rec_point
     rec_plan = va._plan(rec_pred["keys"], bindings, rec_point)
     assert rec_plan and all(call[0] == "walk_pulse" for call in rec_plan)
+
+
+def _setup_hideout_goal(tmp_path, target="항만", now=None):
+    import time
+    if now is None:
+        now = time.time()
+    root = tmp_path / "training"
+    root.mkdir(exist_ok=True)
+    log_path = tmp_path / "KakaoClient.txt"
+    ts1 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 10.0))
+    ts2 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 2.0))
+    log_path.write_text(
+        "\n".join(
+            [
+                f"{ts1} 100 [INFO KakaoClient 1] : {target}에 진입했습니다.",
+                f"{ts2} 200 [INFO KakaoClient 1] : 성소 은신처에 진입했습니다.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    goal = vtg.ensure_auto_town_goal(root, current_zone="성소 은신처", log_path=log_path, now=now)
+    assert goal is not None
+    return root, log_path, now
+
+
+def test_local_waypoint_fallback_opens_waypoint_in_hideout_without_model(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    root, log_path, now = _setup_hideout_goal(tmp_path)
+    frame = np.random.default_rng(7).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: (459, 144),
+        waypoint_map_fn=lambda f: False,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [],
+        prohibited_ui_fn=lambda f: False,
+    )
+    # 1st frame primes pair, 2nd frame issues waypoint_open
+    d1 = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d1.allow is False and d1.primed is True
+    frame2 = frame.copy()
+    frame2[0, 0] ^= 1
+    d2 = gate.decide(frame_bgr=frame2, frame_id=2, captured_at=now + 1.1, now=now + 1.15)
+    assert d2.allow is True
+    assert d2.kind == "waypoint_open"
+    assert d2.actions == ("mouse_left",)
+    v = gate.validate(d2, frame_bgr=frame2, frame_id=3, captured_at=now + 1.2, now=now + 1.25)
+    assert v.allow is True
+
+
+def test_local_waypoint_fallback_scans_without_timeout_when_waypoint_not_visible(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    root, log_path, now = _setup_hideout_goal(tmp_path)
+    frame = np.random.default_rng(7).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: None,
+        waypoint_map_fn=lambda f: False,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [],
+        prohibited_ui_fn=lambda f: False,
+    )
+    d = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d.allow is False
+    assert d.reason == "local_waypoint_scanning"
+    assert d.state == vtc.TownState.IDLE
+
+
+def test_local_waypoint_fallback_selects_verified_field_when_endgame_target_not_on_map(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    root, log_path, now = _setup_hideout_goal(tmp_path, target="항만")
+    frame = np.random.default_rng(7).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    ocr_rows = [{"text": "오리아스 광장", "x": 300, "y": 200, "w": 80, "h": 20}]
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: None,
+        waypoint_map_fn=lambda f: True,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [{"panel": "waypoint", "text": "거점", "x": 100, "y": 40, "w": 40, "h": 20}],
+        ocr_reader_fn=lambda f: ocr_rows,
+        prohibited_ui_fn=lambda f: False,
+    )
+    d1 = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d1.allow is False and d1.primed is True
+    frame2 = frame.copy()
+    frame2[0, 0] ^= 1
+    d2 = gate.decide(frame_bgr=frame2, frame_id=2, captured_at=now + 1.1, now=now + 1.15)
+    assert d2.allow is True
+    assert d2.kind == "waypoint_select"
+    assert d2.actions == ("mouse_left",)
+    v = gate.validate(d2, frame_bgr=frame2, frame_id=3, captured_at=now + 1.2, now=now + 1.25)
+    assert v.allow is True
+
+
+def test_default_town_gate_strict_contract_unchanged_without_fallback(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    root, log_path, now = _setup_hideout_goal(tmp_path)
+    frame = np.random.default_rng(7).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        # default allow_local_waypoint_fallback=False
+    )
+    d = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d.allow is False
+    assert d.reason == "not_in_town"
+
 
 
 

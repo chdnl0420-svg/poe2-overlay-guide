@@ -1,4 +1,4 @@
 {
-  "version": "1.1.237",
-  "release_notes": "vision_session.py의 이동 복구 경로에서 미정의 함수(_point_or_reason) 호출로 발생하던 NameError를 수정해 _point로 정상 연결했습니다."
+  "version": "1.1.238",
+  "release_notes": "은신처·마을에서 보조 마을 모델이 없어도 로컬 거점 탐지·선택 폴백(allow_local_waypoint_fallback)으로 거점을 열고 사냥터 목적지를 선택할 수 있도록 연결하고, 파란 거점 라벨 탐지 민감도를 보강했습니다."
 }

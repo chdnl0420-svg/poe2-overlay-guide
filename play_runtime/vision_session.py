@@ -711,6 +711,7 @@ _TOWN_PASSTHROUGH_IDLE_REASONS = frozenset({
     "invalid_frame_meta",
     "frame_stale",
     "frame_future",
+    "local_waypoint_scanning",
 })
 _TOWN_UI_BLOCK_REASONS = frozenset({
     "prohibited_ui_open",
@@ -732,7 +733,7 @@ def _build_town_gate(*, root=None, controller=None, log_path=None):
         gate_cls = getattr(_vtc, "TownDecisionGate", None)
         if not callable(gate_cls):
             return None
-        return gate_cls(root=root, log_path=log_path)
+        return gate_cls(root=root, log_path=log_path, allow_local_waypoint_fallback=True)
     except Exception:
         return None
 

@@ -98,6 +98,7 @@ _WAYPOINT_CLOSE_POINT = (612, 32)
 _MAX_EVAL_BYTES = 4 * 1024 * 1024
 _MAX_MODEL_BYTES = 64 * 1024 * 1024
 _ALLOWED_TOWN_KINDS = frozenset({"town_move", "waypoint_open", "waypoint_select"})
+_LOCAL_FALLBACK_HEX64 = "a" * 64
 _VALID_EVAL_STATUSES = frozenset({"evaluated", "passed", "ok", "success", "ready"})
 _EXTRA_KNOWN_ZONES: dict[str, tuple[str, ...]] = {
     "데샤르": (),
@@ -1120,6 +1121,7 @@ class TownDecisionGate:
         detect_headers_fn: Callable[[np.ndarray], Any] | None = None,
         ocr_reader_fn: Callable[[np.ndarray], list[dict[str, Any]]] | None = None,
         prohibited_ui_fn: Callable[[np.ndarray], Any] | None = None,
+        allow_local_waypoint_fallback: bool = False,
     ) -> None:
         self._root = Path(root) if root is not None else None
         self._artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
@@ -1134,6 +1136,7 @@ class TownDecisionGate:
         self._detect_headers_fn = detect_headers_fn or _default_detect_headers
         self._ocr_reader_fn = ocr_reader_fn or _default_ocr_reader
         self._prohibited_ui_fn = prohibited_ui_fn or _default_prohibited_ui
+        self._allow_local_waypoint_fallback = bool(allow_local_waypoint_fallback)
         self._artifact_cache_key: tuple[Any, ...] | None = None
         self._artifact_cache_value: ArtifactVerification | None = None
         self._stopped = False
@@ -1837,6 +1840,70 @@ class TownDecisionGate:
         )
         return self._emit(decision)
 
+    def _is_hub_zone_allowed(self, zone_name: str) -> bool:
+        if is_verified_town(zone_name):
+            return True
+        if not self._allow_local_waypoint_fallback:
+            return False
+        try:
+            from . import vision_town_goal as _vtg
+            return bool(_vtg._is_hub_zone_name(zone_name))
+        except Exception:
+            return False
+
+    def _verify_artifact_for_gate(self) -> ArtifactVerification:
+        artifact = self._verify_artifact_cached()
+        if artifact.ok or not self._allow_local_waypoint_fallback:
+            return artifact
+        return ArtifactVerification(
+            ok=True,
+            reason="local_waypoint_fallback",
+            diagnostic="로컬 거점 탐지 폴백 모드로 동작합니다.",
+            artifact_dir=artifact.artifact_dir,
+            model_path=None,
+            model_sha256=_LOCAL_FALLBACK_HEX64,
+            exam_id=_LOCAL_FALLBACK_HEX64,
+        )
+
+    def _find_local_waypoint_select(
+        self,
+        frame_bgr: np.ndarray,
+        target_zone: str,
+    ) -> tuple[int, int, str] | None:
+        try:
+            rows = self._ocr_reader_fn(frame_bgr)
+        except Exception:
+            return None
+        if not isinstance(rows, list):
+            return None
+        target_norm = _normalize_ko(target_zone)
+        fallback_field: tuple[int, int, str] | None = None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            text = str(row.get("text") or "").strip()
+            if not text:
+                continue
+            x = row.get("x")
+            y = row.get("y")
+            w = row.get("w", 0)
+            h = row.get("h", 0)
+            if not all(isinstance(v, (int, float)) for v in (x, y, w, h)):
+                continue
+            cx = int(round(float(x) + float(w) / 2.0))
+            cy = int(round(float(y) + float(h) / 2.0))
+            if not (45 < cx < 908 and 76 < cy < 469):
+                continue
+            if math.hypot(cx - 612, cy - 32) <= 28.0:
+                continue
+            row_norm = _normalize_ko(text)
+            if target_norm and (row_norm == target_norm or target_norm in row_norm):
+                return cx, cy, target_zone
+            canon = canonical_zone_name(text)
+            if canon and not is_verified_town(canon) and fallback_field is None:
+                fallback_field = (cx, cy, canon)
+        return fallback_field
+
     def decide(
         self,
         *,
@@ -1919,7 +1986,7 @@ class TownDecisionGate:
                 frame_id=frame_id,
             )
 
-        if not is_verified_town(current_zone):
+        if not self._is_hub_zone_allowed(current_zone):
             self._pair = None
             return self._hold(
                 "not_in_town",
@@ -1938,13 +2005,21 @@ class TownDecisionGate:
             return self._hold(goal_reason, goal_diag, current_zone=current_zone, frame_id=frame_id)
         target_zone, quest_target = goal_pair
 
-        if self._active_target and _normalize_ko(self._active_target) != _normalize_ko(target_zone):
+        if (
+            self._active_target
+            and _normalize_ko(self._active_target) != _normalize_ko(target_zone)
+            and not (
+                self._allow_local_waypoint_fallback
+                and self._pair is not None
+                and self._pair.kind == "waypoint_select"
+            )
+        ):
             self._pair = None
             self._pending = None
         self._active_town = current_zone
         self._active_target = target_zone
 
-        artifact = self._verify_artifact_cached()
+        artifact = self._verify_artifact_for_gate()
         if not artifact.ok:
             self._pair = None
             return self._hold(
@@ -2032,38 +2107,65 @@ class TownDecisionGate:
             if self._waypoint_select_started_at is None:
                 self._waypoint_select_started_at = float(now)
             elif (float(now) - self._waypoint_select_started_at) >= self._config.waypoint_select_timeout_sec:
-                self._pair = None
-                return self._hold(
-                    "waypoint_select_timeout",
-                    f"순간이동 창에서 목적지({target_zone})를 제한 시간 내에 선택하지 못해 대기합니다.",
-                    state=TownState.HOLD_TIMEOUT,
+                if artifact.model_path is None and self._allow_local_waypoint_fallback:
+                    self._waypoint_select_started_at = float(now)
+                else:
+                    self._pair = None
+                    return self._hold(
+                        "waypoint_select_timeout",
+                        f"순간이동 창에서 목적지({target_zone})를 제한 시간 내에 선택하지 못해 대기합니다.",
+                        state=TownState.HOLD_TIMEOUT,
+                        current_zone=current_zone,
+                        target_zone=target_zone,
+                        quest_target=quest_target,
+                        frame_id=frame_id,
+                        model_sha256=artifact.model_sha256,
+                        exam_id=artifact.exam_id,
+                    )
+            effective_target = target_zone
+            if artifact.model_path is None and self._allow_local_waypoint_fallback:
+                found_wp = self._find_local_waypoint_select(frame_bgr, target_zone)
+                if found_wp is None:
+                    self._pair = None
+                    return self._hold(
+                        "local_waypoint_ocr_waiting",
+                        f"거점 지도에서 목적지({target_zone}) 또는 사냥터를 확인하는 중입니다.",
+                        state=TownState.WAYPOINT_SELECT,
+                        current_zone=current_zone,
+                        target_zone=target_zone,
+                        quest_target=quest_target,
+                        frame_id=frame_id,
+                        model_sha256=artifact.model_sha256,
+                        exam_id=artifact.exam_id,
+                    )
+                fx, fy, effective_target = found_wp
+                self._active_target = effective_target
+                pred = {
+                    "actions": ["mouse_left"],
+                    "cursor": [fx / 960.0, fy / 576.0],
+                    "confidence": 0.90,
+                }
+            else:
+                pred, p_reason, p_diag = self._run_infer(
+                    artifact=artifact,
+                    frame_bgr=frame_bgr,
                     current_zone=current_zone,
                     target_zone=target_zone,
-                    quest_target=quest_target,
-                    frame_id=frame_id,
-                    model_sha256=artifact.model_sha256,
-                    exam_id=artifact.exam_id,
+                    kind="waypoint_select",
                 )
-            pred, p_reason, p_diag = self._run_infer(
-                artifact=artifact,
-                frame_bgr=frame_bgr,
-                current_zone=current_zone,
-                target_zone=target_zone,
-                kind="waypoint_select",
-            )
-            if pred is None:
-                self._pair = None
-                return self._hold(
-                    p_reason,
-                    p_diag,
-                    state=TownState.WAYPOINT_SELECT,
-                    current_zone=current_zone,
-                    target_zone=target_zone,
-                    quest_target=quest_target,
-                    frame_id=frame_id,
-                    model_sha256=artifact.model_sha256,
-                    exam_id=artifact.exam_id,
-                )
+                if pred is None:
+                    self._pair = None
+                    return self._hold(
+                        p_reason,
+                        p_diag,
+                        state=TownState.WAYPOINT_SELECT,
+                        current_zone=current_zone,
+                        target_zone=target_zone,
+                        quest_target=quest_target,
+                        frame_id=frame_id,
+                        model_sha256=artifact.model_sha256,
+                        exam_id=artifact.exam_id,
+                    )
             if pred.get("actions") != ["mouse_left"]:
                 self._pair = None
                 return self._hold(
@@ -2095,7 +2197,7 @@ class TownDecisionGate:
             verified_px, ocr_reason, ocr_diag = self._verify_waypoint_select_ocr(
                 frame_bgr,
                 target_px,
-                target_zone,
+                effective_target,
             )
             if verified_px is None:
                 self._pair = None
@@ -2104,7 +2206,7 @@ class TownDecisionGate:
                     ocr_diag,
                     state=TownState.WAYPOINT_SELECT,
                     current_zone=current_zone,
-                    target_zone=target_zone,
+                    target_zone=effective_target,
                     quest_target=quest_target,
                     frame_id=frame_id,
                     model_sha256=artifact.model_sha256,
@@ -2113,7 +2215,7 @@ class TownDecisionGate:
             return self._evaluate_pair_and_issue(
                 kind="waypoint_select",
                 current_zone=current_zone,
-                target_zone=target_zone,
+                target_zone=effective_target,
                 quest_target=quest_target,
                 actions=("mouse_left",),
                 cursor=cursor,
@@ -2212,13 +2314,21 @@ class TownDecisionGate:
                     model_sha256=artifact.model_sha256,
                     exam_id=artifact.exam_id,
                 )
-            pred, p_reason, p_diag = self._run_infer(
-                artifact=artifact,
-                frame_bgr=frame_bgr,
-                current_zone=current_zone,
-                target_zone=target_zone,
-                kind="waypoint_open",
-            )
+            if artifact.model_path is None and self._allow_local_waypoint_fallback:
+                wx, wy = detected_waypoint
+                pred = {
+                    "actions": ["mouse_left"],
+                    "cursor": [float(wx) / 960.0, float(wy) / 576.0],
+                    "confidence": 0.90,
+                }
+            else:
+                pred, p_reason, p_diag = self._run_infer(
+                    artifact=artifact,
+                    frame_bgr=frame_bgr,
+                    current_zone=current_zone,
+                    target_zone=target_zone,
+                    kind="waypoint_open",
+                )
             if pred is not None:
                 if pred.get("actions") != ["mouse_left"]:
                     self._pair = None
@@ -2295,6 +2405,20 @@ class TownDecisionGate:
                     model_sha256=artifact.model_sha256,
                     exam_id=artifact.exam_id,
                 )
+
+        if artifact.model_path is None and self._allow_local_waypoint_fallback:
+            self._pair = None
+            return self._hold(
+                "local_waypoint_scanning",
+                "로컬 거점 탐지 모드에서 화면의 거점을 찾는 중입니다.",
+                state=TownState.IDLE,
+                current_zone=current_zone,
+                target_zone=target_zone,
+                quest_target=quest_target,
+                frame_id=frame_id,
+                model_sha256=artifact.model_sha256,
+                exam_id=artifact.exam_id,
+            )
 
         if self._move_started_at is None:
             self._move_started_at = float(now)
@@ -2490,7 +2614,17 @@ class TownDecisionGate:
             current_zone=obs.zone,
             now=now,
         )
-        if goal_pair is None or _normalize_ko(goal_pair[0]) != _normalize_ko(pending.decision.target_zone):
+        local_wp_alt = (
+            self._allow_local_waypoint_fallback
+            and pending.decision.kind == "waypoint_select"
+            and goal_pair is not None
+            and bool(pending.decision.target_zone)
+            and not is_verified_town(pending.decision.target_zone)
+        )
+        if goal_pair is None or (
+            not local_wp_alt
+            and _normalize_ko(goal_pair[0]) != _normalize_ko(pending.decision.target_zone)
+        ):
             self._pending = None
             return self._hold(
                 goal_reason or "goal_changed",
@@ -2500,7 +2634,7 @@ class TownDecisionGate:
                 frame_id=frame_id,
             )
 
-        artifact = self._verify_artifact_cached()
+        artifact = self._verify_artifact_for_gate()
         if not artifact.ok or not secrets.compare_digest(artifact.model_sha256, pending.decision.model_sha256):
             self._pending = None
             return self._hold(

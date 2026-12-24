@@ -52,13 +52,14 @@ def waypoint_name(frame,verified=None):
         if not 65<x<895 or not 95<y<444:
             continue
         blue=cv2.inRange(cv2.cvtColor(frame[y-50:y+50,x-60:x+60],cv2.COLOR_BGR2HSV),(94,70,115),(130,255,255))
-        if cv2.countNonZero(blue)<=420:
+        blue_px=cv2.countNonZero(blue)
+        if blue_px<=420:
             continue
         if verified is not None:
             if math.dist(verified,(x,y))<=3:
                 return x,y
             continue
-        if row["score"]>=.72 or any(normalize_ko_text(t["text"])=="거점" for dy in (0,1,-1) for t in passive_text(frame[y-15+dy:y+15+dy,x-36:x+36])):
+        if row["score"]>=.72 or (row["score"]>=.60 and blue_px>=1200) or any(normalize_ko_text(t["text"])=="거점" for dy in (0,1,-1) for t in passive_text(frame[y-15+dy:y+15+dy,x-36:x+36])):
             return x,y
     return None
 
