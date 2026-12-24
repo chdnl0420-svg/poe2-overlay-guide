@@ -175,3 +175,82 @@ def test_live_trainer_runs_local_judge_and_training_without_api_consent(tmp_path
     assert trainer.stats["judge_calls"] == 0
     assert len(trained) == 1
     assert trainer.stats["published"] == 1
+
+
+def test_live_trainer_falls_back_to_local_judge_when_api_judge_returns_zero(tmp_path):
+    root = tmp_path / "training"
+    root.mkdir()
+    (root / "vision_auto.enabled").write_text("", encoding="utf8")
+    (root / "vision_judge.enabled").write_text("", encoding="utf8")
+
+    policy_dir = tmp_path / "vision-policy"
+    policy_dir.mkdir()
+    (policy_dir / "candidate.pt").write_bytes(b"model")
+    (policy_dir / "metrics.json").write_text("{}", encoding="utf8")
+
+    b1 = _make_frame(bar_width=140, shield_fill=0.8)
+    a1 = _make_frame(bar_width=100, shield_fill=0.8)
+    r1 = dict(segment=0, t=1.0, actions=["attack"], cursor=[0.5, 0.5])
+    _write_pending_batch(root, "c" * 32, [(r1, b1, a1)])
+
+    class FakeApiJudge:
+        @staticmethod
+        def judge_pending(r, cancel, status):
+            # Simulates no_key / API failure with 0 judged & 0 accepted
+            return dict(judged=0, accepted=0, unknown=0, failed=1, pending=1)
+
+    trained = []
+
+    class FakeBridge:
+        _train_lock = threading.Lock()
+
+        @staticmethod
+        def available():
+            return True
+
+        @staticmethod
+        def train_vision(r, cancel, status, **kwargs):
+            trained.append(r)
+            return "화면 학습 완료 · 별도 세션 검증 통과"
+
+    cancel = threading.Event()
+    with patch.object(vlt, "_judge", return_value=FakeApiJudge), patch.object(
+        vlt, "_bridge", return_value=FakeBridge
+    ):
+        trainer = vlt.LiveTrainer(root, cancel, interval=10.0, min_samples=1)
+        try:
+            trainer._step()
+        finally:
+            trainer.finish()
+
+    assert trainer.stats["judge_calls"] == 1
+    assert trainer.stats["local_judge_fallback_calls"] == 1
+    assert trainer.stats["local_judge_calls"] == 1
+    assert len(trained) == 1
+    assert (root / "vision_feedback" / ("local_" + "c" * 32) / "manifest.jsonl").is_file()
+
+
+def test_extract_bounds_recovery_walk_emits_walk_only_without_mouse_click():
+    from play_runtime import vision_actions as va
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    shot = {"client": (0, 0, 960, 576)}
+    bindings = {
+        1: "mouse_left",
+        ord("W"): "move_up",
+        ord("S"): "move_down",
+        ord("A"): "move_left",
+        ord("D"): "move_right",
+    }
+    # Cursor in protected right-hand inventory zone (u=0.85 >= 0.62) -> normally blocked by cursor_bounds
+    pred = {"keys": ["mouse_left"], "cursor": [0.85, 0.30], "confidence": 0.92}
+    assert va.drop_reason(pred, shot, frame, bindings) == "cursor_bounds"
+
+    rec = va.extract_bounds_recovery_walk(pred, shot, frame, bindings)
+    assert rec is not None
+    assert "mouse_left" not in rec["keys"]
+    assert va.is_walk_only(rec["keys"])
+    assert "move_right" in rec["keys"]
+    assert "move_up" in rec["keys"]
+    assert va.drop_reason(rec, shot, frame, bindings) == ""
+

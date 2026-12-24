@@ -371,6 +371,52 @@ def extract_safe_walk_prediction(prediction, shot, frame, bindings):
     return dict(prediction, keys=moves)
 
 
+def extract_bounds_recovery_walk(prediction, shot, frame, bindings):
+    """Convert a repeatedly bounds-blocked click into a safe walk-only prediction (no mouse click)."""
+    if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
+            or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
+        return None
+    if not isinstance(prediction, dict):
+        return None
+    confidence = prediction.get("confidence")
+    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (.70 <= confidence <= 1):
+        return None
+    cursor = prediction.get("cursor")
+    if not isinstance(cursor, (tuple, list)) or len(cursor) != 2:
+        return None
+    u, v = cursor
+    if any(type(n) not in (int, float) for n in cursor) or not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    if not isinstance(shot, dict) or "client" not in shot:
+        return None
+    rect = shot["client"]
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+        return None
+    if any(type(n) is not int or abs(n) > 65535 for n in rect):
+        return None
+    x, y, w, h = rect
+    if w < 320 or h < 200:
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    du = float(u) - 0.5
+    dv = float(v) - 0.5
+    moves = []
+    if abs(dv) >= 0.08:
+        moves.append("move_down" if dv > 0 else "move_up")
+    if abs(du) >= 0.08:
+        moves.append("move_right" if du > 0 else "move_left")
+    if not moves:
+        moves = ["move_up"]
+    if not is_walk_only(moves):
+        return None
+    safe_point = _safe_walk_point(x, y, w, h)
+    plan, reason = _plan_or_reason(moves, bindings, safe_point)
+    if reason or not plan or any(item[0] != "walk_pulse" for item in plan):
+        return None
+    return dict(prediction, keys=moves)
+
+
 class VisionActions:
     def __init__(self, max_commands=_MAX_COMMANDS_PER_SECOND, window_seconds=_RATE_WINDOW_SECONDS):
         if type(max_commands) is not int or max_commands < 1:

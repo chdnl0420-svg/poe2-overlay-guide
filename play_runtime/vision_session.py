@@ -3933,6 +3933,8 @@ def _play(
         panel_veto = load_veto()
         actions = VisionActions()
         clicks = _ClickGate()
+        bounds_block_streak = 0
+        bounds_recovery_last = 0.0
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5172,6 +5174,28 @@ def _play(
                                 effective = separate_walk("click_cursor_blocked")
                                 if effective is not None:
                                     diag.record_drop(drop)
+                            elif (
+                                has_left
+                                and not has_move
+                                and drop in ("cursor_bounds", "cursor_masked")
+                                and zone_kind not in ("hideout", "town")
+                            ):
+                                bounds_block_streak += 1
+                                now_rec = time.monotonic()
+                                if bounds_block_streak >= 12 and now_rec - bounds_recovery_last >= 0.8:
+                                    rec_fn = getattr(_vision_actions, "extract_bounds_recovery_walk", None)
+                                    rec_pred = rec_fn(prediction, shot, frame, bindings) if callable(rec_fn) else None
+                                    if rec_pred is not None:
+                                        rec_point, rec_drop = _point_or_reason(rec_pred, shot, frame)
+                                        rec_plan = _plan(rec_pred["keys"], bindings, rec_point) if rec_point and not rec_drop else None
+                                        if rec_point and rec_plan:
+                                            clicks.reset_pair()
+                                            effective = (rec_pred, rec_point, rec_plan)
+                                            bounds_block_streak = 0
+                                            bounds_recovery_last = now_rec
+                                            diag.record_drop("cursor_bounds_walk_recovery")
+                            else:
+                                bounds_block_streak = 0
                             if effective is None:
                                 conf_val = prediction.get("confidence") if isinstance(prediction, dict) else None
                                 if (
@@ -5192,6 +5216,7 @@ def _play(
                             reset_opportunity()
                             eff_prediction, eff_target_pixel, eff_plan = effective
                         else:
+                            bounds_block_streak = 0
                             if (
                                 zone_kind in ("hideout", "town")
                                 and has_left

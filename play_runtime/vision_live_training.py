@@ -236,13 +236,25 @@ class LiveTrainer:
         if not _safe_file(auto_marker):
             return
         if _has_closed_pending(self.root) and not self._stopped():
-            if _safe_file(judge_marker):
+            run_local = not _safe_file(judge_marker)
+            if not run_local:
                 self.stats["judge_calls"] += 1
                 try:
-                    _judge().judge_pending(self.root, self._judge_cancel, self._record_status)
+                    res = _judge().judge_pending(self.root, self._judge_cancel, self._record_status)
+                    if (
+                        isinstance(res, dict)
+                        and int(res.get("accepted", 0)) == 0
+                        and int(res.get("judged", 0)) == 0
+                        and _has_closed_pending(self.root)
+                    ):
+                        run_local = True
+                        self.stats["local_judge_fallback_calls"] += 1
                 except Exception:
                     self.stats["judge_errors"] += 1
-            else:
+                    if _has_closed_pending(self.root):
+                        run_local = True
+                        self.stats["local_judge_fallback_calls"] += 1
+            if run_local and not self._stopped():
                 self.stats["local_judge_calls"] += 1
                 try:
                     _local_judge().judge_pending_local(self.root, self._judge_cancel, self._record_status)
