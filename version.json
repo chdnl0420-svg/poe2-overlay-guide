@@ -1,4 +1,4 @@
 {
-  "version": "1.1.235",
-  "release_notes": "town_goal.json 자동 목표 생성 시 (unknown)/(null)/괄호 시스템 문자열을 차단하고 최대 2MB 로그 꼬리 스캔으로 실제 최근 사냥터를 찾도록 개선했으며, 유효한 목표가 있는 은신처·마을에서 커서 경계 차단 12회 연속 시 순수 WASD 이동 복구를 연결했습니다."
+  "version": "1.1.236",
+  "release_notes": "은신처·마을에서 자동 생성된 사냥터 목표(town_goal.json)를 TownDecisionGate가 정상 수용하도록 보강하고, 유효한 목표가 있을 때 무목표 대기(hub_no_objective) 대신 안전한 순수 WASD 이동(walk_pulse)으로 전환하도록 개선했습니다."
 }

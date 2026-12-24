@@ -5236,12 +5236,37 @@ def _play(
                                 and not has_move
                                 and not clicks.has_confirmed_opportunity
                             ):
-                                clicks.reset_pair()
-                                reset_opportunity()
-                                diag.record_drop("hub_no_objective")
-                                diag.record_gate("hub_idle_wait")
-                                emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
-                                continue
+                                if has_active_town_goal:
+                                    rec_fn = getattr(_vision_actions, "extract_bounds_recovery_walk", None)
+                                    rec_pred = rec_fn(prediction, shot, frame, bindings) if callable(rec_fn) else None
+                                    rec_point = None
+                                    rec_plan = None
+                                    if rec_pred is not None:
+                                        rec_point, rec_drop = _point_or_reason(rec_pred, shot, frame)
+                                        if rec_point and not rec_drop:
+                                            rec_plan = _plan(rec_pred["keys"], bindings, rec_point)
+                                    if rec_pred is not None and rec_point and rec_plan:
+                                        clicks.reset_pair()
+                                        reset_opportunity()
+                                        eff_prediction = rec_pred
+                                        eff_target_pixel = rec_point
+                                        eff_plan = rec_plan
+                                        keys = rec_pred["keys"]
+                                        has_left = False
+                                        has_move = True
+                                    else:
+                                        clicks.reset_pair()
+                                        reset_opportunity()
+                                        diag.record_drop("hub_goal_walk_wait")
+                                        emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
+                                        continue
+                                else:
+                                    clicks.reset_pair()
+                                    reset_opportunity()
+                                    diag.record_drop("hub_no_objective")
+                                    diag.record_gate("hub_idle_wait")
+                                    emitter.emit(_hub_wait_text(mode_label, zone_kind), kind="hub_idle")
+                                    continue
                             reset_opportunity()
                             left, top, width, height = rect
                             aim = (

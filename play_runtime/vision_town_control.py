@@ -1394,6 +1394,18 @@ class TownDecisionGate:
         if _AMBIGUOUS_TARGET_RE.search(raw_target):
             return None, "goal_ambiguous", f"목적지({raw_target})가 단일 구역으로 확정되지 않아 대기합니다."
         target_zone = canonical_zone_name(raw_target)
+        if not target_zone and raw_target == goal.get("quest_target"):
+            try:
+                from . import vision_town_goal as _vtg
+                cleaned_target = _vtg._valid_place_field(raw_target.strip())
+                if (
+                    cleaned_target
+                    and not _vtg._NON_ZONE_SCENE_RE.match(cleaned_target)
+                    and not _vtg._is_hub_zone_name(cleaned_target)
+                ):
+                    target_zone = cleaned_target
+            except Exception:
+                target_zone = None
         if not target_zone:
             return None, "goal_unknown_target", f"알 수 없는 목적지({raw_target})여서 이동을 차단했습니다."
         if _normalize_ko(target_zone) == _normalize_ko(current_zone):

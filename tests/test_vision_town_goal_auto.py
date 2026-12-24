@@ -112,3 +112,42 @@ def test_latest_field_zone_skips_unknown_and_null_system_scenes(tmp_path):
     assert goal["target"] == "붉은 협곡"
     assert goal["quest_target"] == "붉은 협곡"
 
+
+def test_town_control_gate_accepts_hideout_auto_goal_for_known_field(tmp_path):
+    from play_runtime import vision_town_control as vtc
+
+    root = tmp_path / "training"
+    root.mkdir()
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text(
+        "\n".join(
+            [
+                "2026/12/24 11:00:00 100 [INFO KakaoClient 1] : 항만에 진입했습니다.",
+                "2026/12/24 11:05:00 200 [INFO KakaoClient 1] : 성소 은신처에 진입했습니다.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    now = 1_798_051_300.0
+    goal = vtg.ensure_auto_town_goal(
+        root,
+        current_zone="성소 은신처",
+        log_path=log_path,
+        now=now,
+    )
+    assert goal is not None
+    assert goal["zone"] == "성소 은신처"
+    assert goal["target"] == "항만"
+
+    gate = vtc.TownDecisionGate(root=root, log_path=log_path)
+    resolved, err_code, _ = gate._read_and_validate_goal(
+        root=root,
+        current_zone="성소 은신처",
+        now=now + 1.0,
+    )
+    assert err_code == ""
+    assert resolved is not None
+    assert resolved[0] == "항만"
+
+
