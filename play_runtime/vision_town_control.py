@@ -26,6 +26,8 @@ _LOG_LINE_TS_RE = re.compile(r"^(?P<ts>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+
 _ZONE_ENTRY_PATTERNS = (
     re.compile(r"\]\s*:\s*(.+?)(?:에|으로)\s*(?:진입했습니다|입장했습니다|들어왔습니다)\.?\s*$"),
     re.compile(r"\]\s*:\s*You have entered\s+(.+?)\.?\s*$", re.IGNORECASE),
+    re.compile(r"\]\s*\[SCENE\]\s+Set\s+Source\s+\[(.+?)\]\s*$", re.IGNORECASE),
+    re.compile(r"\]\s*\[LOADING SCREEN\]\s+\((.+?)\)\s+Duration\b", re.IGNORECASE),
 )
 _CHAT_ZONE_PREFIXES = ("#", "$", "@", "%", "&", "<")
 _SESSION_BOUNDARY_RE = re.compile(

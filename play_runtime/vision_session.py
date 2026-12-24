@@ -4658,6 +4658,18 @@ def _play(
                         hub_scan_frames = 0
                         hub_recent_moves.clear()
 
+                    if (
+                        town_gate is not None
+                        and town_state_before == "hold_timeout"
+                        and zone_tracker.zone_kind in ("field", "combat")
+                        and zone_tracker.log_zone_kind in ("field", "combat")
+                    ):
+                        try:
+                            town_gate.reset(clear_stop=False)
+                            town_state_before = ""
+                        except Exception:
+                            pass
+
                     has_active_town_goal = False
                     active_zone_name = (
                         getattr(zone_tracker, "zone_name", None)

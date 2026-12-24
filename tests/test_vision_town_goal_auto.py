@@ -848,6 +848,33 @@ def test_act6_field_zones_select_and_validate_while_hideout_excluded(tmp_path):
     assert v.allow is True
 
 
+def test_read_recent_zone_parses_scene_and_loading_screen_and_ignores_act6(tmp_path):
+    import time
+    from play_runtime import vision_town_control as vtc
+
+    now = time.time()
+    ts1 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 4.0))
+    ts2 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 2.0))
+    ts3 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 1.0))
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text(
+        "\n".join(
+            [
+                f"{ts1} 100 a1b2 [INFO Client 199076] [SCENE] Set Source [도리아니의 꿈]",
+                f"{ts2} 200 a1b2 [INFO Client 199076] [LOADING SCREEN] (도리아니의 꿈) Duration = 1.54242 seconds",
+                f"{ts3} 300 a1b2 [INFO Client 199076] [SCENE] Set Source [6장]",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    obs, reason, _ = vtc.read_recent_zone_from_log(log_path, now=now)
+    assert reason == ""
+    assert obs is not None
+    assert obs.zone == "도리아니의 꿈"
+
+
+
 
 
 
