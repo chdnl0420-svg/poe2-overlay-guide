@@ -13,6 +13,9 @@ CENTERS = ((770, 518), (796, 518), (823, 518), (717, 552), (743, 552), (769, 552
 # Recorder HUD geometry in the same 960 x 576 reference coordinates.
 RECORDER_CENTERS = ((771, 520), (798, 520), (825, 520),
                     (717, 555), (744, 555), (771, 555), (798, 555), (825, 555))
+# Wide/borderless (e.g. 2560x1351 -> 960x576) right-anchored skill bar centers.
+WIDE_CENTERS = ((791, 518), (816, 518), (841, 518),
+                (742, 552), (767, 552), (791, 552), (816, 552), (841, 552))
 INTERVAL = {"retreat": 2., "mark": 6., "buff": 6., "area": 0.9, "deploy": 3., "primary": .06, "channel": 2., "travel": 3.}
 
 
@@ -124,7 +127,13 @@ def identify(frame, slot):
     if size < 12 or min(x, y, w-x, h-y) < size//2+3:
         return None
     core = frame[y-size//3:y+size//3, x-size//3:x+size//3]
-    if core.std() < 13 or core.max() < 85:
+    wbx, wby = WIDE_CENTERS[position]
+    wx, wy = round(w-(960-wbx)*scale), round(wby*scale)
+    w_valid = min(wx, wy, w-wx, h-wy) >= size//2+3
+    w_core = frame[wy-size//3:wy+size//3, wx-size//3:wx+size//3] if w_valid else None
+    if (core.std() < 13 or core.max() < 85) and (
+        w_core is None or w_core.std() < 13 or w_core.max() < 85
+    ):
         return None
     crops = []
     for n in (size-1, size, size+1):
@@ -145,13 +154,25 @@ def identify(frame, slot):
         margin = min(cx, cy, w-cx, h-cy)
         radii = sorted({round(r*scale) for r in range(9, 14)})
         extra = [frame[cy-r:cy+r, cx-r:cx+r] for r in radii if r <= margin]
-        if not extra:
-            return None
-        extra_dist, extra_idx = distances(extra)
-        # Keep competing matches from both searches for the ambiguity check.
-        dist = np.vstack((dist, extra_dist))
-        idx = np.vstack((idx, extra_idx))
-        crops.extend(extra)
+        if extra:
+            extra_dist, extra_idx = distances(extra)
+            # Keep competing matches from both searches for the ambiguity check.
+            dist = np.vstack((dist, extra_dist))
+            idx = np.vstack((idx, extra_idx))
+            crops.extend(extra)
+    if dist[:, 0].min() > 148 and w_valid:
+        wide_crops = []
+        for n in sorted({max(12, round(sz*scale)) for sz in (18, 20, 22)}):
+            left, top = round(wx-n/2), round(wy-n/2)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if top+dy >= 0 and left+dx >= 0 and top+dy+n <= h and left+dx+n <= w:
+                        wide_crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
+        if wide_crops:
+            w_dist, w_idx = distances(wide_crops)
+            dist = np.vstack((dist, w_dist))
+            idx = np.vstack((idx, w_idx))
+            crops.extend(wide_crops)
     i = int(dist[:, 0].argmin())
     best = int(idx[i, 0])
     if dist[i, 0] > 148 or dist[idx != best].min()-dist[i, 0] < 18:

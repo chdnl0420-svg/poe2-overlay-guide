@@ -46,3 +46,20 @@ class SkillSlotAlignmentTests(unittest.TestCase):
         for options in (dict(score=149), dict(brightness=200), dict(score=140, rival=155)):
             with self.subTest(options=options):
                 self.assertIsNone(self.match(7, target, **options)[0])
+
+    def test_wide_centers_fallback_for_borderless_aspect(self):
+        # Slot 3 (RMB) at wide borderless center (841, 518), size=20
+        target = self.frame[508:528, 831:851]
+        name, batches = self.match(3, target)
+        self.assertEqual(name, "candidate")
+        self.assertEqual(len(batches), 3)
+        self.assertEqual(batches[:2], [27, 5])
+
+    def test_wide_centers_not_blocked_when_original_center_is_dark_border(self):
+        # Original slot 1 center (770, 518) is dark/flat border, while wide center (791, 518) has icon
+        frame = self.frame.copy()
+        frame[505:532, 757:784] = 10
+        self.frame = frame
+        target = self.frame[508:528, 781:801]
+        name, _ = self.match(1, target)
+        self.assertEqual(name, "candidate")
