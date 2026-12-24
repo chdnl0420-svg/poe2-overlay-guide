@@ -874,6 +874,21 @@ def test_read_recent_zone_parses_scene_and_loading_screen_and_ignores_act6(tmp_p
     assert obs.zone == "도리아니의 꿈"
 
 
+def test_should_field_explore_walk_requires_10_empty_frames_and_only_in_field():
+    from play_runtime import vision_session as vs
+
+    # Below 10 empty frames -> False (preserves short empty_keys behavior)
+    assert vs._should_field_explore_walk(zone_kind="combat", field_empty_streak=9) is False
+    assert vs._should_field_explore_walk(zone_kind="field", field_empty_streak=9) is False
+    # >= 10 empty frames in hunting field -> True
+    assert vs._should_field_explore_walk(zone_kind="combat", field_empty_streak=10) is True
+    assert vs._should_field_explore_walk(zone_kind="field", field_empty_streak=15) is True
+    # Never triggers in hideout or town
+    assert vs._should_field_explore_walk(zone_kind="hideout", field_empty_streak=20) is False
+    assert vs._should_field_explore_walk(zone_kind="town", field_empty_streak=20) is False
+
+
+
 
 
 

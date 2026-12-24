@@ -782,6 +782,14 @@ def _should_hub_explore_walk(
     )
 
 
+def _should_field_explore_walk(
+    *,
+    zone_kind: str,
+    field_empty_streak: int,
+) -> bool:
+    return bool(zone_kind not in ("hideout", "town") and field_empty_streak >= 10)
+
+
 def _advance_hub_explore_dir(
     idx: int,
     rot_at: float,
@@ -4055,6 +4063,9 @@ def _play(
         hub_recent_moves = deque(maxlen=10)
         hub_explore_idx = 0
         hub_explore_rot_at = 0.0
+        field_empty_streak = 0
+        field_explore_idx = 0
+        field_explore_rot_at = 0.0
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -4657,6 +4668,7 @@ def _play(
                         hub_explore_active = False
                         hub_scan_frames = 0
                         hub_recent_moves.clear()
+                        field_empty_streak = 0
 
                     if (
                         town_gate is not None
@@ -4759,6 +4771,7 @@ def _play(
                             hub_explore_active = False
                             hub_scan_frames = 0
                             hub_recent_moves.clear()
+                            field_empty_streak = 0
                             clicks.reset_pair()
                             ranged_gate.reset()
                             reset_opportunity()
@@ -5412,6 +5425,16 @@ def _play(
                         else:
                             hub_empty_streak = 0
 
+                        if (
+                            zone_kind not in ("hideout", "town")
+                            and isinstance(keys, list)
+                            and len(keys) == 0
+                            and drop in ("", "empty_keys")
+                        ):
+                            field_empty_streak += 1
+                        else:
+                            field_empty_streak = 0
+
                         if not (zone_kind in ("hideout", "town") and has_active_town_goal):
                             hub_explore_active = False
                             hub_scan_frames = 0
@@ -5458,6 +5481,35 @@ def _play(
                                 reset_opportunity()
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
+                        elif _should_field_explore_walk(
+                            zone_kind=zone_kind,
+                            field_empty_streak=field_empty_streak,
+                        ):
+                            now_exp = time.monotonic()
+                            field_explore_idx, field_explore_rot_at = _advance_hub_explore_dir(
+                                field_explore_idx,
+                                field_explore_rot_at,
+                                now_exp,
+                                interval=3.5,
+                                static_streak=cur_static,
+                                min_wall_turn_sec=0.8,
+                            )
+                            exp_pred = _hub_explore_walk_prediction(field_explore_idx)
+                            exp_pt = _point(exp_pred, shot, frame)
+                            exp_pl = _plan(exp_pred["keys"], bindings, exp_pt) if exp_pt else None
+                            if exp_pt and exp_pl:
+                                prediction = exp_pred
+                                keys = exp_pred["keys"]
+                                target_pixel = exp_pt
+                                drop = ""
+                                has_left = False
+                                has_right = False
+                                has_click = False
+                                has_move = True
+                                clicks.reset_pair()
+                                reset_opportunity()
+                                diag.record_drop("field_empty_walk_recovery")
+                                diag.record_gate("field_exploring")
 
                         if isinstance(keys, list) and len(keys) == 0:
                             if _is_valid_idle_prediction(prediction):
