@@ -109,11 +109,11 @@ def judge_pair_local(
             outcome = "success"
             strength = 1 if drop < 12 else (2 if drop < 28 else 3)
     else:
-        # Evasion / movement categories
+        # Evasion / movement categories (never assign positive reward for plain movement)
         if took_hit:
             outcome = "failure"
             strength = 3 if died else 2
-        elif _playfield_mad(before_bgr, after_bgr) >= _MOVED_MAD:
+        elif category in ("dodge", "escape_shot") and _playfield_mad(before_bgr, after_bgr) >= _MOVED_MAD:
             outcome = "success"
             strength = 1
 

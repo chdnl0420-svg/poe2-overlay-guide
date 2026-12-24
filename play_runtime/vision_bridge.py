@@ -37,6 +37,7 @@ def _scripts_ready():
 
 _TRAIN_MODES = ("train", "train_teacher", "train_auto", "train_teacher_auto")
 _QUARANTINE_FILE = "vision_quarantine.json"
+_REGRESSION_POLICY_VERSION = "v2_composite"
 
 
 def _limits(mode):
@@ -699,9 +700,10 @@ def _record_rejection(folder: Path, report: dict, reason: str):
             if entry["id"] == bid:
                 target = entry
                 break
+    gate_tag = f"{baseline_sha}:{_REGRESSION_POLICY_VERSION}"
     if target is not None:
-        if baseline_sha not in target["rejected_baselines"]:
-            target["rejected_baselines"].append(baseline_sha)
+        if gate_tag not in target["rejected_baselines"]:
+            target["rejected_baselines"].append(gate_tag)
         target["reason"] = reason
         target["last_rejected_at"] = now
     else:
@@ -709,7 +711,7 @@ def _record_rejection(folder: Path, report: dict, reason: str):
             id=bid,
             sessions=sessions,
             feedback_sessions=feedback_sessions,
-            rejected_baselines=[baseline_sha],
+            rejected_baselines=[gate_tag],
             reason=reason,
             rejected_at=now,
         ))

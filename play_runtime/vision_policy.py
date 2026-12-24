@@ -1984,6 +1984,25 @@ def _prior(root):
 
 
 def _regressed(old, new):
+    comp_keys = ("active_frames", "attacks", "dodges", "mouse_frames")
+    if all(k in old and k in new for k in comp_keys):
+        old_comp = _composite(old)["raw"]
+        new_comp = _composite(new)["raw"]
+        if old_comp is not None and new_comp is not None:
+            if new_comp < old_comp - 1e-6:
+                return True
+            if (
+                new["active_accuracy"] < old["active_accuracy"] - 0.05
+                or new["attack_precision"] < old["attack_precision"] - 0.08
+                or new["attack_recall"] < old["attack_recall"] - 0.08
+                or new["dodge_recall"] < old["dodge_recall"] - 0.10
+                or (
+                    old["cursor_error"] is not None
+                    and (new["cursor_error"] is None or new["cursor_error"] > old["cursor_error"] + 0.05)
+                )
+            ):
+                return True
+            return False
     return (any(new[k] < old[k] for k in ("active_accuracy", "attack_precision",
                                           "attack_recall", "dodge_recall"))
             or (old["cursor_error"] is not None and
@@ -2209,6 +2228,11 @@ def _plan_incremental(root, training, heldout, feedback_folders, prior, *, manua
         if p.name.casefold() not in accepted_fb_all_cf
     }
     baseline_sha = prior.get("sha256")
+    gate_tag = (
+        f"{baseline_sha}:{_REGRESSION_POLICY_VERSION}"
+        if isinstance(baseline_sha, str) and baseline_sha
+        else ""
+    )
     present_quarantined = []
     eligible_deferred = []
     for batch in quarantined:
@@ -2217,7 +2241,7 @@ def _plan_incremental(root, training, heldout, feedback_folders, prior, *, manua
         if b_human or b_fb:
             entry = (batch, b_human, b_fb)
             present_quarantined.append(entry)
-            if isinstance(baseline_sha, str) and baseline_sha and baseline_sha not in batch["rejected_baselines"]:
+            if gate_tag and gate_tag not in batch["rejected_baselines"]:
                 eligible_deferred.append(entry)
     common = dict(
         pinned_fb_eval=pinned_fb_eval,
@@ -2238,7 +2262,7 @@ def _plan_incremental(root, training, heldout, feedback_folders, prior, *, manua
             active_human=fresh_human,
             active_fb=fresh_fb,
         )
-    if eligible_deferred and manual:
+    if eligible_deferred:
         batch, b_human, b_fb = eligible_deferred[0]
         return dict(
             common,
@@ -2248,9 +2272,7 @@ def _plan_incremental(root, training, heldout, feedback_folders, prior, *, manua
             active_human=b_human,
             active_fb=b_fb,
         )
-    if eligible_deferred and not manual:
-        skip_reason = "deferred_auto_skipped"
-    elif present_quarantined:
+    if present_quarantined:
         skip_reason = "deferred_already_retried"
     else:
         skip_reason = "no_new_data"
