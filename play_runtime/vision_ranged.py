@@ -259,7 +259,16 @@ def check_screen_safe(frame: Any, bot: Any, *, panel_veto: Any = None) -> tuple[
         if getattr(headers, "visible_panels", None):
             return False, "right_ui_open"
         panel_fn = getattr(bot, "detect_any_ui_panel_open_bgr", None)
-        if not callable(panel_fn) or panel_fn(frame) is not False:
+        if not callable(panel_fn):
+            return False, "right_ui_open"
+        from . import poe2_local_reflex_bot as _real_bot
+        if panel_fn is _real_bot.detect_any_ui_panel_open_bgr:
+            # Avoid false positives from coarse _has_panel_title HSV heuristic during combat;
+            # real panels are already gated by detect_ui_headers, _CLOSE_POINTS, _pause_menu,
+            # _dialog_exit_point, waypoint_layout, and panel_veto.
+            if _panels.waypoint_map(frame) is not False:
+                return False, "right_waypoint_open"
+        elif panel_fn(frame) is not False:
             return False, "right_ui_open"
         if _panels.waypoint_layout(frame) is not False:
             return False, "right_waypoint_open"

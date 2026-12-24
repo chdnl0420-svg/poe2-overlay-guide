@@ -112,9 +112,40 @@ def revive_point(image, *, recap=False):
     if image is None or bot.estimate_hp_mp_ratio_bgr(image)[0] > .02:
         return None
     point = _button_point(image)
-    if not point or (not recap and not _banner_visible(cv2.resize(image,(960,576)))):
+    if point and (recap or _banner_visible(cv2.resize(image,(960,576)))):
+        if death_banner(image):
+            return point
+    return revive_point_from_overlay(image)
+
+
+def revive_point_from_overlay(image):
+    """Fallback death-screen detector using red '사망했습니다' banner + center revive button OCR."""
+    if image is None or getattr(image, "ndim", 0) != 3 or image.shape[2] != 3:
         return None
-    return point if death_banner(image) else None
+    frame = cv2.resize(image, (960, 576)) if image.shape[:2] != (576, 960) else image
+    if bot.estimate_hp_mp_ratio_bgr(frame)[0] > 0.05:
+        return None
+    if not _banner_visible(frame):
+        return None
+    try:
+        from . import panels as _panels
+        crop = frame[375:455, 410:560]
+        rows = _panels.passive_text(crop)
+    except Exception:
+        return None
+    has_death = False
+    revive_pt = None
+    for row in rows:
+        txt = str(row.get("text") or "")
+        if "사망" in txt:
+            has_death = True
+        if "부활" in txt:
+            rx = 410 + int(round(float(row["x"]) + float(row["w"]) * 0.5))
+            ry = 375 + int(round(float(row["y"]) + float(row["h"]) * 0.5))
+            revive_pt = (rx, ry)
+    if has_death and revive_pt is not None:
+        return revive_pt
+    return None
 
 
 def _button_point(image):

@@ -22,19 +22,19 @@ def _is_red_close_at(frame, x, y, *, min_y=24):
         for dx in (-2,2):
             if r[5+dy:8+dy,5+dx:8+dx].max() < 125:
                 return False
-    return r[5:8,5:8].max() >= 135
+    return bool(r[5:8,5:8].max() >= 135)
 
 
 def close_point(frame, x, y, *, recap=False):
     h,w = frame.shape[:2]
     if (h,w)==(576,960) and ((x,y)==(475,120) or (recap and (x,y)==(643,206))):
-        return _is_red_close_at(frame, x, y, min_y=24) if y < h*.20 else (
+        return bool(_is_red_close_at(frame, x, y, min_y=24)) if y < h*.20 else bool(
             (cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2] - cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[0] > 32).sum() >= 40
             and (cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2] - cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[1] > 15).sum() >= 40
             and all(cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2][5+dy:8+dy,5+dx:8+dx].max() >= 125 for dy in (-2,2) for dx in (-2,2))
             and cv2.split(frame[y-6:y+7,x-6:x+7].astype(np.int16))[2][5:8,5:8].max() >= 135
         )
-    return _is_red_close_at(frame, x, y, min_y=24)
+    return bool(_is_red_close_at(frame, x, y, min_y=24))
 
 
 def _has_7tab_waypoint_close(frame):

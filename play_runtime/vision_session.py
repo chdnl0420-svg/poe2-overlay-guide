@@ -4066,6 +4066,7 @@ def _play(
         field_empty_streak = 0
         field_explore_idx = 0
         field_explore_rot_at = 0.0
+        last_revive_click_mono = 0.0
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -4597,6 +4598,48 @@ def _play(
                     try:
                         demo._check_screen(bot, frame)
                     except demo._End as exc:
+                        if str(exc) == "unsafe_screen" and getattr(exc, "detail", "") in ("사망 화면", "HUD 미감지", ""):
+                            now_rev = time.monotonic()
+                            if (now_rev - last_revive_click_mono) >= 4.0:
+                                try:
+                                    from . import poe2_checkpoint as _ckpt
+                                    rev_pt = _ckpt.revive_point(frame)
+                                except Exception:
+                                    rev_pt = None
+                                if rev_pt is not None:
+                                    guard()
+                                    now_hb = time.time()
+                                    _write_json_retry(
+                                        bot,
+                                        bot.STATUS_FILE,
+                                        dict(sample, updatedAt=now_hb),
+                                        cancel,
+                                        code="status_write_failed",
+                                        message="상태 파일 갱신에 실패해 복구합니다.",
+                                        category="worker",
+                                        stop_label=stop_label,
+                                        mode_label=mode_label,
+                                    )
+                                    _write_json_retry(
+                                        bot,
+                                        bot.STREAM_STATUS_FILE,
+                                        dict(sample, ts=now_hb),
+                                        cancel,
+                                        code="stream_status_write_failed",
+                                        message="스트림 상태 파일 갱신에 실패해 복구합니다.",
+                                        category="worker",
+                                        stop_label=stop_label,
+                                        mode_label=mode_label,
+                                    )
+                                    rx, ry = rev_pt
+                                    sx = rect[0] + round(rx / 960.0 * rect[2])
+                                    sy = rect[1] + round(ry / 576.0 * rect[3])
+                                    bot.call_worker("mouse_curve", {"x": sx, "y": sy, "duration": 55})
+                                    bot.call_worker("click", {"x": sx, "y": sy, "button": "left", "holdMs": 45, "aimed": True})
+                                    last_revive_click_mono = now_rev
+                                    diag.record_gate("revive_click")
+                                    emitter.emit(f"{mode_label} · 체크포인트에서 부활 시도", kind="action", force=True)
+                                    continue
                         if (
                             str(exc) == "unsafe_screen"
                             and town_gate is not None

@@ -888,6 +888,29 @@ def test_should_field_explore_walk_requires_10_empty_frames_and_only_in_field():
     assert vs._should_field_explore_walk(zone_kind="town", field_empty_streak=20) is False
 
 
+def test_revive_point_from_overlay_detects_death_banner_and_button(monkeypatch):
+    import numpy as np
+    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+
+    frame = np.full((576, 960, 3), 20, dtype=np.uint8)
+    # Red death banner inside [384:410, 423:539]
+    frame[388:404, 440:520] = (10, 10, 200)
+    monkeypatch.setattr(bot, "estimate_hp_mp_ratio_bgr", lambda f: (0.0, 0.5))
+    monkeypatch.setattr(
+        panels,
+        "passive_text",
+        lambda crop: [
+            {"text": "사망했습니다", "x": 25, "y": 10, "w": 90, "h": 18},
+            {"text": "체크포인트에서 부활", "x": 48, "y": 50, "w": 66, "h": 8},
+        ],
+    )
+    pt = ckpt.revive_point_from_overlay(frame)
+    assert pt is not None
+    assert 450 <= pt[0] <= 530
+    assert 415 <= pt[1] <= 445
+
+
+
 
 
 

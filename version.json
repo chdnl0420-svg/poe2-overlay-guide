@@ -1,4 +1,4 @@
 {
-  "version": "1.1.253",
-  "release_notes": "사냥터 필드에서 주모델이 연속 무입력(empty_keys)을 낼 때 안전한 순수 WASD 탐색 이동(field_exploring)으로 정지를 해소하고 실제 이동·전투로 이어지도록 보강했습니다."
+  "version": "1.1.254",
+  "release_notes": "사망 시 [체크포인트에서 부활] 버튼을 감지해 자동 부활(revive_click)하도록 보강하고, 필드 전투 중 우클릭 스킬이 right_ui_open 오인으로 차단되지 않도록 개선했습니다."
 }
