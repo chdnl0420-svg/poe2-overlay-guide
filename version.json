@@ -1,4 +1,4 @@
 {
-  "version": "1.1.250",
-  "release_notes": "순간이동 창에서 town_goal.json 신선도를 자동 연장해 town_goal_stale 반복 보류를 해소하고, 거점 파란 노드 실제 마우스 hover 이동 및 목적지 선택(waypoint_select) 경로를 보강했습니다."
+  "version": "1.1.251",
+  "release_notes": "순간이동 창에서 거점 hover 툴팁 OCR 매칭과 목적지 선택(waypoint_select) 및 사냥터 진입 경로를 보강했습니다."
 }

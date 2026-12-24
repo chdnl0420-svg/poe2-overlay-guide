@@ -113,7 +113,86 @@ _EXTRA_KNOWN_ZONES: dict[str, tuple[str, ...]] = {
     "녹아내린 금고": (),
     "마틀란 수로": (),
     "키메랄 습지대": ("키메라 습지대",),
+    # 4~6장 및 후반 사냥터
+    "타락한 광야": ("타락한광야",),
+    "타바카이의 꿈": ("타바카이의꿈",),
+    "도리아니의 꿈": ("도리아니의꿈",),
+    "아살라의 꿈": ("아살라의꿈",),
+    "오리아나의 꿈": ("오리아나의꿈",),
+    "짐승의 영역": (),
+    "악몽의 연결부": (),
+    "킹스마치의 폐허": (),
+    "항만": (),
+    "개울": (),
+    "유황 동굴": (),
+    "혈족의 섬": (),
+    "화산 땅굴": (),
+    "와카파누 섬": (),
+    "노래하는 암굴": (),
+    "히네코라의 눈": (),
+    "죽음의 전당": (),
+    "선조들의 심판": (),
+    "아라스타스": (),
+    "닻의 만": (),
+    "여정의 끝": (),
+    "버려진 감옥": (),
+    "독방 감금실": (),
+    "때까치 섬": (),
+    "발굴터": (),
+    "응가카누": (),
+    "심연 지하": (),
+    "부족의 심장부": (),
+    "테오폴리스의 빈민가": (),
+    "수로": (),
+    "후원자들의 대광장": (),
+    "대 투기장": (),
+    "영원한 판테온": (),
+    "거룩한 무덤": (),
+    "세실리아의 정원": (),
+    "몰락한 영지": (),
+    "쾌락의 굴": (),
+    "고위 템플러의 영지": (),
+    "둥근 지하실": (),
+    "아홉의 요람": (),
+    "행진의 전당": (),
+    "고귀한 테라스": (),
+    "구원자의 광장": (),
+    "남은 모든 것": (),
+    # 마을 및 은신처
+    "성소 은신처": ("성소은신처",),
+    "운하 은신처": (),
+    "석회암 은신처": (),
+    "벌채된 은신처": (),
+    "해안선 은신처": (),
+    "희생의 정점 은신처": (),
+    "거신의 정점 은신처": (),
+    "신성의 정점 은신처": (),
+    "드레드노트 은신처": (),
+    "피 강탈자 저택 은신처": (),
+    "킹스마치": (),
+    "오리아스 항구": (),
+    "은신처": (),
+    "지구라트 피난처": (),
 }
+
+_EXTRA_TOWN_ZONES: frozenset[str] = frozenset(
+    {
+        "성소 은신처",
+        "운하 은신처",
+        "석회암 은신처",
+        "벌채된 은신처",
+        "해안선 은신처",
+        "희생의 정점 은신처",
+        "거신의 정점 은신처",
+        "신성의 정점 은신처",
+        "드레드노트 은신처",
+        "피 강탈자 저택 은신처",
+        "킹스마치",
+        "오리아스 항구",
+        "은신처",
+        "지구라트 피난처",
+    }
+)
 
 
 class TownState(StrEnum):
@@ -327,6 +406,7 @@ def _load_zone_tables() -> tuple[dict[str, str], frozenset[str]]:
         alias_to_canon.setdefault(_normalize_ko(canon), canon)
         for alias in aliases:
             alias_to_canon.setdefault(_normalize_ko(alias), canon)
+    town_zones.update(_EXTRA_TOWN_ZONES)
     alias_to_canon.setdefault(_normalize_ko("아르두라 카라반"), "아르듀라 카라반")
     alias_to_canon.setdefault(_normalize_ko("정글 유적"), "밀림 유적")
     return alias_to_canon, frozenset(town_zones)
@@ -1189,6 +1269,7 @@ class TownDecisionGate:
         self._transition_log_offset = -1
         self._local_hover_idx = 0
         self._local_hover_last_mono = 0.0
+        self._last_hover_pt: tuple[int, int] | None = None
         self._transition_log_ts = -1.0
         self._transition_log_path: Path | None = None
 
@@ -1569,7 +1650,7 @@ class TownDecisionGate:
         if any(math.hypot(px - cx, py - cy) <= 28.0 for cx, cy in _WAYPOINT_CLOSE_POINTS):
             return None, "cursor_out_of_bounds", "거점 선택 좌표가 닫기 버튼과 겹쳐 차단했습니다."
         top = max(20, py - 210)
-        bottom = min(_FRAME_HEIGHT, py + 66)
+        bottom = min(_FRAME_HEIGHT, py + 130)
         left = max(0, px - 200)
         right = min(_FRAME_WIDTH, px + 200)
         if precomputed_ocr_rows is not None:
@@ -1616,6 +1697,8 @@ class TownDecisionGate:
                 continue
             dist = math.hypot(cx - px, cy - py)
             row_canon = canonical_zone_name(row["text"])
+            if not row_canon and target_norm and norm == target_norm:
+                row_canon = target_canon
             if not row_canon:
                 continue
             if _normalize_ko(row_canon) == target_norm:
@@ -1932,6 +2015,7 @@ class TownDecisionGate:
         pt = nodes[self._local_hover_idx % len(nodes)]
         self._local_hover_idx = (self._local_hover_idx + 1) % len(nodes)
         self._local_hover_last_mono = now_m
+        self._last_hover_pt = pt
         return pt
 
     def _find_local_waypoint_select(
@@ -1948,30 +2032,49 @@ class TownDecisionGate:
         nodes = find_waypoint_blue_nodes(frame_bgr)
 
         def _snap_to_node(cx: int, cy: int) -> tuple[int, int]:
+            if self._last_hover_pt is not None:
+                hx, hy = self._last_hover_pt
+                if abs(cx - hx) <= 45 and -70 <= (hy - cy) <= 200:
+                    for bx, by in nodes:
+                        if math.hypot(bx - hx, by - hy) <= 12.0:
+                            return bx, by
             best = None
             for bx, by in nodes:
                 if abs(cx - bx) <= 165 and -70 <= (by - cy) <= 200:
-                    d = math.hypot(cx - bx, cy - by)
-                    if best is None or d < best[0]:
-                        best = (d, bx, by)
+                    score = abs(cx - bx) * 4.0 + abs(by - cy) * 0.25
+                    if best is None or score < best[0]:
+                        best = (score, bx, by)
             return (best[1], best[2]) if best is not None else (cx, cy)
 
         target_norm = _normalize_ko(target_zone)
         fallback_field: tuple[int, int, str, list[dict[str, Any]]] | None = None
+        subtitle_tokens = ("몬스터", "레벨", "리밥", "비빈", "이동합니다")
+        parsed_rows: list[tuple[int, int, str]] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
             text = str(row.get("text") or "").strip()
-            if not text:
-                continue
             x = row.get("x")
             y = row.get("y")
             w = row.get("w", 0)
             h = row.get("h", 0)
-            if not all(isinstance(v, (int, float)) for v in (x, y, w, h)):
-                continue
-            cx = int(round(float(x) + float(w) / 2.0))
-            cy = int(round(float(y) + float(h) / 2.0))
+            if text and all(isinstance(v, (int, float)) for v in (x, y, w, h)):
+                parsed_rows.append(
+                    (
+                        int(round(float(x) + float(w) / 2.0)),
+                        int(round(float(y) + float(h) / 2.0)),
+                        text,
+                    )
+                )
+
+        def _has_tooltip_subtitle(cx: int, cy: int) -> bool:
+            for ncx, ncy, ntxt in parsed_rows:
+                if 4 <= (ncy - cy) <= 34 and abs(ncx - cx) <= 85:
+                    if any(tok in ntxt for tok in subtitle_tokens):
+                        return True
+            return False
+
+        for cx, cy, text in parsed_rows:
             if not (45 < cx < 908 and 76 < cy < 469):
                 continue
             if any(math.hypot(cx - clx, cy - cly) <= 28.0 for clx, cly in _WAYPOINT_CLOSE_POINTS):
@@ -1984,6 +2087,18 @@ class TownDecisionGate:
             if canon and not is_verified_town(canon) and fallback_field is None:
                 sx, sy = _snap_to_node(cx, cy)
                 fallback_field = (sx, sy, canon, rows)
+            elif (
+                not canon
+                and fallback_field is None
+                and nodes
+                and _has_tooltip_subtitle(cx, cy)
+                and not is_verified_town(text)
+                and "은신처" not in text
+                and "마을" not in text
+            ):
+                sx, sy = _snap_to_node(cx, cy)
+                if (sx, sy) != (cx, cy):
+                    fallback_field = (sx, sy, text, rows)
         return fallback_field
 
     def decide(

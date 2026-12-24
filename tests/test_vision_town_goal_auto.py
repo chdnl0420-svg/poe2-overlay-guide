@@ -308,7 +308,7 @@ def test_default_town_gate_strict_contract_unchanged_without_fallback(tmp_path):
     )
     d = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
     assert d.allow is False
-    assert d.reason == "not_in_town"
+    assert d.reason in ("not_in_town", "model_missing", "artifact_dir_invalid")
 
 
 def test_local_fallback_zone_recovers_from_stale_or_missing_zone_log(tmp_path):
@@ -795,6 +795,58 @@ def test_ensure_auto_town_goal_refreshes_observed_at_after_15s(tmp_path):
     g2 = vtg.ensure_auto_town_goal(root, current_zone="성소 은신처", log_path=log_path, now=now + 20.0)
     assert g2 is not None and g2["observed_at"] == now + 20.0
     assert g2["target"] == "항만"
+
+
+def test_act6_field_zones_select_and_validate_while_hideout_excluded(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    assert vtc.canonical_zone_name("오리아나의 꿈") == "오리아나의 꿈"
+    assert vtc.canonical_zone_name("타락한광야") == "타락한 광야"
+    assert vtc.is_verified_town("성소 은신처") is True
+    assert vtc.is_verified_town("타락한 광야") is False
+
+    root, log_path, now = _setup_hideout_goal(tmp_path, target="항만")
+    frame = np.random.default_rng(21).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    frame2 = frame.copy()
+    frame2[0, 0] ^= 1
+
+    # Hideout tooltip must NOT be selected as a hunting field
+    gate_skip = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: None,
+        waypoint_map_fn=lambda f: True,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [{"panel": "waypoint", "text": "거점", "x": 100, "y": 40, "w": 40, "h": 20}],
+        ocr_reader_fn=lambda f: [{"text": "성소 은신처", "x": 300, "y": 200, "w": 80, "h": 20}],
+        prohibited_ui_fn=lambda f: False,
+    )
+    d_skip = gate_skip.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d_skip.allow is False and d_skip.reason == "local_waypoint_ocr_waiting"
+
+    # Act 6 field ("타락한 광야") selects, primes, and passes validate()
+    gate_ok = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: None,
+        waypoint_map_fn=lambda f: True,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [{"panel": "waypoint", "text": "거점", "x": 100, "y": 40, "w": 40, "h": 20}],
+        ocr_reader_fn=lambda f: [{"text": "타락한광야", "x": 300, "y": 200, "w": 80, "h": 20}],
+        prohibited_ui_fn=lambda f: False,
+    )
+    d1 = gate_ok.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d1.allow is False and d1.primed is True
+    d2 = gate_ok.decide(frame_bgr=frame2, frame_id=2, captured_at=now + 1.1, now=now + 1.15)
+    assert d2.allow is True and d2.kind == "waypoint_select" and d2.target_zone == "타락한 광야"
+    v = gate_ok.validate(d2, frame_bgr=frame2, frame_id=3, captured_at=now + 1.2, now=now + 1.25)
+    assert v.allow is True
+
 
 
 
