@@ -3189,7 +3189,8 @@ def _confirmed(previous, point):
 
 
 class _ClickGate:
-    def __init__(self):
+    def __init__(self, *, require_confirm: bool = False):
+        self.require_confirm = bool(require_confirm)
         self.left_held = False
         self.no_click_streak = 0
         self.last_click = None
@@ -3306,6 +3307,10 @@ class _ClickGate:
         else:
             self.no_click_streak = 0
         if not button:
+            return True, ""
+        if not self.require_confirm:
+            if frame_sig is not None and record_click:
+                self.last_click = (button, aim, frame_sig, 1)
             return True, ""
         if not previous or previous[0] != button:
             return False, "click_unconfirmed_first"

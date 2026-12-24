@@ -396,10 +396,12 @@ class RightAttackGate:
         confirm_radius: int = CONFIRM_RADIUS,
         max_pair_gap: float = MAX_PAIR_GAP_SECONDS,
         max_plan_age: float = MAX_PLAN_AGE_SECONDS,
+        require_pair: bool = False,
     ):
         self._confirm_radius = confirm_radius
         self._max_pair_gap = max_pair_gap
         self._max_plan_age = max_plan_age
+        self._require_pair = bool(require_pair)
         self._previous = None
 
     def reset(self) -> None:
@@ -453,8 +455,8 @@ class RightAttackGate:
         capture_start = shot["captureStart"]
         game_hwnd = shot.get("gameHwnd")
         prev = self._previous
-        confirmed = False
-        if prev is not None:
+        confirmed = not self._require_pair
+        if not confirmed and prev is not None:
             prev_id, prev_start, prev_aim, prev_hwnd = prev
             if (
                 frame_id != prev_id

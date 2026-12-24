@@ -6,6 +6,11 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from .currency_rewards import (
+    is_supported_currency_name,
+    points_per_currency,
+    resolve_currency_multipliers,
+)
 from .exalted_baseline import apply_baseline_gate, finalize_baseline_state, load_user_baseline
 from .vision_exam import _child
 
@@ -72,8 +77,10 @@ EVENT_TYPES = frozenset({
     "baseline_snapshot",
     "lot_acquired",
     "exalted_receipt",
+    "currency_receipt",
     "stash_confirmed",
     "exalted_spend",
+    "currency_spend",
     "internal_transfer",
 })
 
@@ -581,7 +588,8 @@ def _settle_stash(ledger: dict, account: dict, character_id: str, snap: dict,
             if take > 0:
                 pending["remaining_to_store"] -= take
                 remaining_credit -= take
-                _add_points(ledger, pending["frame_digest"], take * EXALTED_POINTS)
+                unit_points = pending.get("points_per_unit", EXALTED_POINTS)
+                _add_points(ledger, pending["frame_digest"], take * unit_points)
         account["pending_receipts"] = [
             p for p in account["pending_receipts"] if p["remaining_to_store"] > 0
         ]
@@ -692,7 +700,15 @@ def _handle_internal_transfer(account: dict, character_id: str, event: dict) -> 
     return True
 
 
-def _handle_exalted_receipt(ledger: dict, account: dict, character_id: str, event: dict) -> bool:
+def _handle_exalted_receipt(
+    ledger: dict,
+    account: dict,
+    character_id: str,
+    event: dict,
+    *,
+    allow_multi_currency: bool = False,
+    currency_multipliers: dict[str, float] | None = None,
+) -> bool:
     if not account["initialized"]:
         return False
     prov_id = _clean_text(event.get("provenance_id"))
@@ -700,7 +716,12 @@ def _handle_exalted_receipt(ledger: dict, account: dict, character_id: str, even
     currency_name = event.get("currency_name")
     quantity = event.get("quantity")
     frame_digest = event.get("frame_digest")
-    if not (prov_id and source_type in ELIGIBLE_RECEIPT_SOURCES and is_exalted_orb_name(currency_name)
+    valid_currency = (
+        is_supported_currency_name(currency_name)
+        if allow_multi_currency
+        else is_exalted_orb_name(currency_name)
+    )
+    if not (prov_id and source_type in ELIGIBLE_RECEIPT_SOURCES and valid_currency
             and _is_positive_int(quantity) and is_valid_digest(frame_digest)):
         return False
     if prov_id in account["seen_provenance_ids"]:
@@ -771,6 +792,11 @@ def _handle_exalted_receipt(ledger: dict, account: dict, character_id: str, even
             "source_lot_provenance_id": source_lot_id,
         })
 
+    unit_points = (
+        points_per_currency(currency_name, multipliers=currency_multipliers, base_points=EXALTED_POINTS)
+        if allow_multi_currency
+        else EXALTED_POINTS
+    )
     account["pending_receipts"].append({
         "provenance_id": prov_id,
         "transaction_id": event["transaction_id"],
@@ -778,6 +804,7 @@ def _handle_exalted_receipt(ledger: dict, account: dict, character_id: str, even
         "frame_digest": frame_digest,
         "quantity": quantity,
         "remaining_to_store": quantity,
+        "points_per_unit": unit_points,
         "source_type": source_type,
         "session_id": session_id,
         "action_window": action_window,
@@ -802,10 +829,24 @@ def _handle_stash_confirmed(ledger: dict, account: dict, character_id: str, even
     return _settle_stash(ledger, account, character_id, snap, deposit_provenance_ids=dep_ids)
 
 
-def _handle_exalted_spend(ledger: dict, account: dict, character_id: str, event: dict) -> bool:
+def _handle_exalted_spend(
+    ledger: dict,
+    account: dict,
+    character_id: str,
+    event: dict,
+    *,
+    allow_multi_currency: bool = False,
+    currency_multipliers: dict[str, float] | None = None,
+) -> bool:
     if not account["initialized"]:
         return False
-    if not is_exalted_orb_name(event.get("currency_name")):
+    currency_name = event.get("currency_name")
+    valid_currency = (
+        is_supported_currency_name(currency_name)
+        if allow_multi_currency
+        else is_exalted_orb_name(currency_name)
+    )
+    if not valid_currency:
         return False
     quantity = event.get("quantity")
     if not _is_positive_int(quantity):
@@ -836,7 +877,12 @@ def _handle_exalted_spend(ledger: dict, account: dict, character_id: str, event:
         return False
 
     verified_spent = min(quantity, combined_drop)
-    _add_points(ledger, frame_digest, -verified_spent * EXALTED_POINTS)
+    unit_points = (
+        points_per_currency(currency_name, multipliers=currency_multipliers, base_points=EXALTED_POINTS)
+        if allow_multi_currency
+        else EXALTED_POINTS
+    )
+    _add_points(ledger, frame_digest, -verified_spent * unit_points)
     account["committed_stash_total"] = snap["stash_total"]
     account["committed_combined_total"] -= verified_spent
 
@@ -846,7 +892,14 @@ def _handle_exalted_spend(ledger: dict, account: dict, character_id: str, event:
     return True
 
 
-def _process_event(ledger: dict, event: dict, *, baseline_load=None, current_league=None) -> bool:
+def _process_event(
+    ledger: dict,
+    event: dict,
+    *,
+    baseline_load=None,
+    current_league=None,
+    currency_multipliers: dict[str, float] | None = None,
+) -> bool:
     if not isinstance(event, dict):
         return False
     if event.get("schema_version") != SCHEMA_VERSION:
@@ -892,10 +945,28 @@ def _process_event(ledger: dict, event: dict, *, baseline_load=None, current_lea
         committed = _handle_internal_transfer(account, character_id, event)
     elif event_type == "exalted_receipt":
         committed = _handle_exalted_receipt(ledger, account, character_id, event)
+    elif event_type == "currency_receipt":
+        committed = _handle_exalted_receipt(
+            ledger,
+            account,
+            character_id,
+            event,
+            allow_multi_currency=True,
+            currency_multipliers=currency_multipliers,
+        )
     elif event_type == "stash_confirmed":
         committed = _handle_stash_confirmed(ledger, account, character_id, event)
     elif event_type == "exalted_spend":
         committed = _handle_exalted_spend(ledger, account, character_id, event)
+    elif event_type == "currency_spend":
+        committed = _handle_exalted_spend(
+            ledger,
+            account,
+            character_id,
+            event,
+            allow_multi_currency=True,
+            currency_multipliers=currency_multipliers,
+        )
 
     if committed:
         account["seen_event_ids"].append(event_id)
@@ -907,7 +978,7 @@ def _build_weights_sidecar(points_map: dict[str, int]) -> dict:
     points_by_digest = {}
     running_total = 0
     for digest, pts in sorted(points_map.items()):
-        if not is_valid_digest(digest) or not _is_int(pts) or pts == 0 or pts % EXALTED_POINTS != 0:
+        if not is_valid_digest(digest) or not _is_int(pts) or pts == 0:
             raise ValueError("Invalid economy sidecar entry")
         points_by_digest[digest] = pts
         running_total += pts
@@ -926,7 +997,7 @@ def _build_sidecar(ledger: dict, *, extra_points: dict[str, int] | None = None) 
         return base_sidecar
     combined = dict(base_sidecar["points_by_digest"])
     for digest, pts in extra_points.items():
-        if not is_valid_digest(digest) or not _is_int(pts) or pts == 0 or pts % EXALTED_POINTS != 0:
+        if not is_valid_digest(digest) or not _is_int(pts) or pts == 0:
             raise ValueError("Invalid economy sidecar entry")
         updated = combined.get(digest, 0) + pts
         if updated == 0:
@@ -949,6 +1020,7 @@ def evaluate_evidence(root: Path, *, current_league: str | None = None) -> dict:
 
     ledger = _load_ledger(ledger_path)
     baseline_load = load_user_baseline(root=root)
+    currency_multipliers = resolve_currency_multipliers(root=root)
     mutated = False
 
     if evidence_path.exists():
@@ -968,6 +1040,7 @@ def evaluate_evidence(root: Path, *, current_league: str | None = None) -> dict:
                     event,
                     baseline_load=baseline_load,
                     current_league=current_league,
+                    currency_multipliers=currency_multipliers,
                 ):
                     mutated = True
 

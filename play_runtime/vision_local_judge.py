@@ -18,6 +18,8 @@ _LOCAL_LEDGER = "vision_local_judge.json"
 _MIN_HP_DROP_PX = 4
 _SHIELD_DROP_RATIO = 0.15
 _STAGNANT_MAD = 1.5
+_MOVED_MAD = 3.0
+_CLOCK_RESET_DROP_SEC = 60.0
 
 
 def _safe_bar(frame: np.ndarray):
@@ -111,6 +113,9 @@ def judge_pair_local(
         if took_hit:
             outcome = "failure"
             strength = 3 if died else 2
+        elif _playfield_mad(before_bgr, after_bgr) >= _MOVED_MAD:
+            outcome = "success"
+            strength = 1
 
     if outcome == "unknown":
         return dict(
@@ -237,17 +242,28 @@ def judge_pending_local(
             token = hashlib.sha256(folder.name.encode() + b"\0" + line).hexdigest()
             batches.setdefault(folder, []).append((line, token))
             if token not in done:
-                queue.append((folder, line, token))
+                try:
+                    t_val = float(json.loads(line).get("t", 0.0))
+                except Exception:
+                    t_val = 0.0
+                queue.append((t_val, folder.name, folder, line, token))
+        queue.sort(key=lambda item: (item[0], item[1]))
         counts["pending"] = len(queue)
 
         changed = False
-        for folder, line, token in queue:
+        for t_val, _fname, folder, line, token in queue:
             if not _local_enabled(root, cancel):
                 break
             if token in done:
                 counts["pending"] -= 1
                 continue
             try:
+                last_t = reward_guard.get("last_t")
+                if last_t is not None and float(last_t) - t_val > _CLOCK_RESET_DROP_SEC:
+                    reward_guard["last_t"] = None
+                    reward_guard["last_emitted_t"] = None
+                    reward_guard["evade_ok_t"] = None
+                    reward_guard["penalty_t"] = None
                 row = json.loads(line)
                 before_bgr = _load_frame_bgr(folder, row["frame"])
                 after_bgr = _load_frame_bgr(folder, row["after"])
