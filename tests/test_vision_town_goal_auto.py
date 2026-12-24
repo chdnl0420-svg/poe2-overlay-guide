@@ -395,6 +395,52 @@ def test_farm_travel_waypoint_name_blue_pillar_fallback(monkeypatch):
     assert 160 <= pt[1] <= 200
 
 
+def test_zone_tracker_exposes_zone_name_and_kind_from_user_state(tmp_path, monkeypatch):
+    import json
+    from play_runtime import vision_session as vs
+
+    appdata = tmp_path / "appdata"
+    state_dir = appdata / "Poe2Guide"
+    state_dir.mkdir(parents=True)
+    (state_dir / "user_state.json").write_text(
+        json.dumps({"current_zone": "성소 은신처"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("APPDATA", str(appdata))
+    tracker = vs._ZoneTracker(root=tmp_path / "training")
+    kind, _ = tracker.poll(force=True)
+    assert kind == "hideout"
+    assert tracker.zone_kind == "hideout"
+    assert tracker.zone_name == "성소 은신처"
+
+
+def test_hub_explore_walk_prediction_rotates_8_directions_walk_only():
+    import numpy as np
+    from play_runtime import vision_actions as va
+    from play_runtime import vision_session as vs
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    shot = {"client": (0, 0, 960, 576)}
+    bindings = {
+        1: "mouse_left",
+        ord("W"): "move_up",
+        ord("S"): "move_down",
+        ord("A"): "move_left",
+        ord("D"): "move_right",
+    }
+    seen = set()
+    for idx in range(len(vs._HUB_EXPLORE_DIRECTIONS)):
+        pred = vs._hub_explore_walk_prediction(idx)
+        seen.add(tuple(pred["keys"]))
+        assert va.is_walk_only(pred["keys"])
+        pt = va._point(pred, shot, frame)
+        assert pt is not None
+        plan = va._plan(pred["keys"], bindings, pt)
+        assert plan and all(call[0] == "walk_pulse" for call in plan)
+    assert len(seen) == 8
+
+
+
 
 
 

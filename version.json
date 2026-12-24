@@ -1,4 +1,4 @@
 {
-  "version": "1.1.239",
-  "release_notes": "은신처·마을 체류 시 오래된 구역 로그(zone_log_stale) 때문에 거점 탐색이 보류되지 않도록 안전한 fallback_zone을 연결하고, 파란 거점 기둥 기반 로컬 템플릿 매칭 폴백(체크포인트·보관함·상인·작업대·차원문 차단)을 추가했습니다."
+  "version": "1.1.240",
+  "release_notes": "_ZoneTracker에 구역명(zone_name/log_zone_name) 노출을 보강해 은신처·마을에서 town_gate가 확실히 기동되도록 개선하고, 유효한 목표가 있는 은신처·마을에서 주모델이 연속 무입력(empty_keys)을 낼 때 8방향 순수 WASD 탐색(hub_explore_walk_recovery)으로 거점을 찾도록 보강했습니다."
 }

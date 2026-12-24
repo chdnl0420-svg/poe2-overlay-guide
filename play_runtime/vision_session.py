@@ -466,16 +466,26 @@ class _ZoneTracker:
         self._head_digest = b""
         self._log_zone_kind = "unknown"
         self._log_zone_key = ""
+        self._log_zone_name = ""
         self._last_kind = "unknown"
         self._last_key = ""
+        self._last_zone_name = ""
 
     @property
     def zone_kind(self):
         return self._last_kind
 
     @property
+    def zone_name(self):
+        return self._last_zone_name
+
+    @property
     def log_zone_kind(self):
         return self._log_zone_kind
+
+    @property
+    def log_zone_name(self):
+        return self._log_zone_name
 
     @property
     def resolved_log_path(self):
@@ -494,11 +504,12 @@ class _ZoneTracker:
         self._last_poll_mono = None
         self._log_zone_kind = "unknown"
         self._log_zone_key = ""
+        self._log_zone_name = ""
 
     def _read_controller_zone(self):
         ctrl = self._controller
         if ctrl is None:
-            return "unknown", ""
+            return "unknown", "", ""
         raw = None
         for attr in ("get_current_zone", "current_zone", "current_zone_name"):
             val = getattr(ctrl, attr, None)
@@ -510,8 +521,9 @@ class _ZoneTracker:
             elif isinstance(val, str):
                 raw = val
             if isinstance(raw, str) and raw.strip():
-                return _classify_zone(raw)
-        return "unknown", ""
+                kind, norm_key = _classify_zone(raw)
+                return kind, norm_key, raw.strip()
+        return "unknown", "", ""
 
     def _read_fresh_user_state_zone(self):
         candidates = []
@@ -550,8 +562,9 @@ class _ZoneTracker:
                 continue
             raw = data.get("current_zone") or data.get("currentZone")
             if isinstance(raw, str) and raw.strip():
-                return _classify_zone(raw)
-        return "unknown", ""
+                kind, norm_key = _classify_zone(raw)
+                return kind, norm_key, raw.strip()
+        return "unknown", "", ""
 
     def _resolve_log_path(self, mono_now):
         if self._explicit_log_path is not None:
@@ -601,6 +614,7 @@ class _ZoneTracker:
             kind, norm_key = _classify_zone(extracted)
             self._log_zone_kind = kind
             self._log_zone_key = norm_key
+            self._log_zone_name = extracted.strip()
 
     def _poll_log(self, mono_now):
         if self._target_pid is None or self._target_pid <= 0:
@@ -683,18 +697,39 @@ class _ZoneTracker:
         ):
             return self._last_kind, False
         self._last_poll_mono = mono_now
-        kind, key = self._read_controller_zone()
+        kind, key, zname = self._read_controller_zone()
         if kind == "unknown":
             self._poll_log(mono_now)
-            kind, key = self._log_zone_kind, self._log_zone_key
+            kind, key, zname = self._log_zone_kind, self._log_zone_key, self._log_zone_name
         if kind == "unknown":
-            kind, key = self._read_fresh_user_state_zone()
+            kind, key, zname = self._read_fresh_user_state_zone()
         changed = False
         if kind != "unknown" and (kind != self._last_kind or (key and key != self._last_key)):
             changed = bool(self._last_key or self._last_kind != "unknown")
         self._last_kind = kind
         self._last_key = key
+        if zname:
+            self._last_zone_name = zname
+        elif kind == "unknown":
+            self._last_zone_name = ""
         return kind, changed
+
+
+_HUB_EXPLORE_DIRECTIONS = (
+    ("move_down", "move_right"),
+    ("move_right",),
+    ("move_down",),
+    ("move_down", "move_left"),
+    ("move_left",),
+    ("move_up", "move_left"),
+    ("move_up",),
+    ("move_up", "move_right"),
+)
+
+
+def _hub_explore_walk_prediction(step_idx: int) -> dict:
+    combo = _HUB_EXPLORE_DIRECTIONS[int(step_idx) % len(_HUB_EXPLORE_DIRECTIONS)]
+    return {"keys": list(combo), "cursor": [0.50, 0.35], "confidence": 0.90}
 
 
 def _build_zone_tracker(*, root=None, controller=None, log_path=None):
@@ -3936,6 +3971,9 @@ def _play(
         clicks = _ClickGate()
         bounds_block_streak = 0
         bounds_recovery_last = 0.0
+        hub_empty_streak = 0
+        hub_explore_idx = 0
+        hub_explore_rot_at = 0.0
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -4517,20 +4555,32 @@ def _play(
                     )
                     if zone_changed:
                         clicks.on_zone_change()
+                        hub_empty_streak = 0
 
                     has_active_town_goal = False
+                    active_zone_name = (
+                        getattr(zone_tracker, "zone_name", None)
+                        or getattr(zone_tracker, "log_zone_name", None)
+                        or ""
+                    )
                     if town_gate is not None and (
-                        zone_tracker.log_zone_kind in ("town", "hideout")
+                        zone_tracker.zone_kind in ("town", "hideout")
+                        or zone_tracker.log_zone_kind in ("town", "hideout")
                         or town_state_before not in ("", "idle")
                     ):
-                        town_log_path = zone_tracker.resolved_log_path
+                        town_log_path = zone_tracker.resolved_log_path or _resolve_client_log_path(
+                            root=root_path, controller=controller
+                        )
                         cap_wall, now_wall = _capture_wall_times(after)
-                        if zone_tracker.log_zone_kind in ("town", "hideout") and town_log_path is not None:
+                        if (
+                            zone_tracker.zone_kind in ("town", "hideout")
+                            or zone_tracker.log_zone_kind in ("town", "hideout")
+                        ):
                             try:
                                 from . import vision_town_goal as _vtg
                                 active_goal = _vtg.ensure_auto_town_goal(
                                     root_path,
-                                    current_zone=getattr(zone_tracker, "log_zone_name", None),
+                                    current_zone=active_zone_name or None,
                                     log_path=town_log_path,
                                     now=now_wall,
                                 )
@@ -4549,7 +4599,7 @@ def _play(
                                 log_path=town_log_path,
                                 root=root_path,
                                 stopped=town_stopped,
-                                fallback_zone=(getattr(zone_tracker, "log_zone_name", None) or ""),
+                                fallback_zone=active_zone_name,
                             )
                         except Exception:
                             if screen_check_exc is not None:
@@ -4817,7 +4867,7 @@ def _play(
                                             or sticky_stop[0] is not None
                                             or demo._down(27)
                                         ),
-                                        fallback_zone=(getattr(zone_tracker, "log_zone_name", None) or ""),
+                                        fallback_zone=active_zone_name,
                                     )
                                     if not _town_revalidation_matches(
                                         town_decision,
@@ -5148,6 +5198,37 @@ def _play(
                             diag.record_gate(reason_code)
                             diag.record_gate("wasd_separated")
                             return walk_pred, walk_pt, walk_pl
+
+                        if isinstance(keys, list) and len(keys) == 0:
+                            cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                            if zone_kind in ("hideout", "town") and has_active_town_goal:
+                                hub_empty_streak += 1
+                                if hub_empty_streak >= 8 or cur_static >= 16:
+                                    now_exp = time.monotonic()
+                                    if hub_explore_rot_at <= 0.0:
+                                        hub_explore_rot_at = now_exp
+                                    elif (now_exp - hub_explore_rot_at) >= 2.2 or cur_static >= 18:
+                                        hub_explore_idx = (hub_explore_idx + 1) % len(_HUB_EXPLORE_DIRECTIONS)
+                                        hub_explore_rot_at = now_exp
+                                    exp_pred = _hub_explore_walk_prediction(hub_explore_idx)
+                                    exp_pt = _point(exp_pred, shot, frame)
+                                    exp_pl = _plan(exp_pred["keys"], bindings, exp_pt) if exp_pt else None
+                                    if exp_pt and exp_pl:
+                                        prediction = exp_pred
+                                        keys = exp_pred["keys"]
+                                        target_pixel = exp_pt
+                                        drop = ""
+                                        has_left = False
+                                        has_right = False
+                                        has_click = False
+                                        has_move = True
+                                        clicks.reset_pair()
+                                        reset_opportunity()
+                                        diag.record_drop("hub_explore_walk_recovery")
+                            else:
+                                hub_empty_streak = 0
+                        else:
+                            hub_empty_streak = 0
 
                         if isinstance(keys, list) and len(keys) == 0:
                             if _is_valid_idle_prediction(prediction):
