@@ -656,7 +656,11 @@ def test_waypoint_blue_nodes_detection_hover_cycle_and_snap(tmp_path):
         allow_local_waypoint_fallback=True,
         ocr_reader_fn=lambda f: [{"text": "오리아스 광장", "x": 280, "y": 170, "w": 80, "h": 20}],
     )
-    # Hover cycles with >= 0.55s interval
+    # Hover cycles with default now_mono=None (exercises time.monotonic()) and explicit now_mono
+    h0 = gate.next_local_waypoint_hover_px(frame)
+    assert h0 == nodes[0]
+    gate._local_hover_idx = 0
+    gate._local_hover_last_mono = 0.0
     h1 = gate.next_local_waypoint_hover_px(frame, now_mono=10.0)
     assert h1 == nodes[0]
     assert gate.next_local_waypoint_hover_px(frame, now_mono=10.3) is None
@@ -727,12 +731,33 @@ def test_panels_waypoint_map_recognizes_7tab_close_button_with_shift(monkeypatch
     plain = np.full((576, 960, 3), 25, dtype=np.uint8)
     assert panels.waypoint_map(plain) is False
 
-    # 7-tab waypoint close button centered at y=22..24 with dy=-2..+2 shift -> True
-    for dy in (-2, -1, 0, 1, 2):
+    # 7-tab waypoint close button centered at actual GameFrames (600, 14) and legacy (750, 23)
+    for cx, cy in ((600, 14), (600, 15), (750, 21), (750, 23), (750, 25)):
         frame = np.full((576, 960, 3), 25, dtype=np.uint8)
-        cx, cy = 750, 23 + dy
         frame[cy - 4 : cy + 5, cx - 4 : cx + 5] = (20, 40, 200)
         assert panels.waypoint_map(frame) is True
+
+
+def test_zone_tracker_recovers_hideout_after_600kb_chat_padding(tmp_path):
+    import time
+    from play_runtime import vision_session as vs
+
+    now = time.time()
+    ts1 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 30.0))
+    ts2 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 2.0))
+    log_path = tmp_path / "KakaoClient.txt"
+    pad_line = f"{ts2} 200 a1b2c3d4 [INFO Client 4321] # global chat noise " + ("x" * 100) + "\n"
+    # Exceed 512KB initial tail so expanded 4MB scan is exercised
+    content = f"{ts1} 100 a1b2c3d4 [INFO Client 4321] : 성소 은신처에 진입했습니다.\n" + (pad_line * 4200)
+    assert len(content.encode("utf-8")) > 524_288
+    log_path.write_text(content, encoding="utf-8")
+
+    tracker = vs._ZoneTracker(root=tmp_path / "training", log_path=log_path)
+    tracker.bind_target(4321, process_create_time=now - 120.0)
+    kind, _ = tracker.poll(force=True)
+    assert kind == "hideout"
+    assert tracker.zone_name == "성소 은신처"
+
 
 
 

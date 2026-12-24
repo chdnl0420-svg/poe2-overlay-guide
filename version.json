@@ -1,4 +1,4 @@
 {
-  "version": "1.1.247",
-  "release_notes": "7탭 순간이동 지도 창 닫기 버튼 좌표 탐지(_has_7tab_waypoint_close)와 한글 제목 OCR 캐시 재사용을 보강해 순간이동 창을 안정적으로 인식하고 거점 선택으로 진입하도록 개선했습니다."
+  "version": "1.1.248",
+  "release_notes": "구역 로그가 오래돼 zone_kind가 unknown일 때도 순간이동 지도 창이 열려 있으면 town_gate와 자동 목표 생성이 즉시 진입하도록 연결하고, 7탭 순간이동 창 거점 hover·선택 경로를 보강했습니다."
 }

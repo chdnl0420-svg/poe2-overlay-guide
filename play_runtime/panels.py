@@ -40,6 +40,12 @@ def close_point(frame, x, y, *, recap=False):
 def _has_7tab_waypoint_close(frame):
     if frame is None or frame.shape[:2] != (576, 960):
         return False
+    # Actual GameFrames DPI-aware 960x576 close X around (600, 14..15)
+    for cy in range(10, 35):
+        for cx in range(595, 616):
+            if _is_red_close_at(frame, cx, cy, min_y=6):
+                return True
+    # Secondary scaled range (746..754, 19..27)
     for cy in range(19, 28):
         for cx in range(746, 755):
             if _is_red_close_at(frame, cx, cy, min_y=16):
@@ -414,7 +420,8 @@ def _map_title(frame,title):
         if title=="순간이동":
             crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
     if has_7tab_close:
-        crops.extend([(8,38,520,680,scale) for scale in (3,4,5)])
+        crops.extend([(2,34,415,550,scale) for scale in (5,4,3)])
+        crops.extend([(8,38,520,680,scale) for scale in (5,4,3)])
     use_cached = (
         getattr(ocr_cls, "__module__", "") == _pqm.__name__
         and getattr(ocr_cls, "__name__", "") == "PersistentWinRtOcr"

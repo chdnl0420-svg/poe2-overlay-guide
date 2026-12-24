@@ -221,7 +221,8 @@ _LEFT_PROGRESS_SUSTAINED_FRAMES = 2
 _LEFT_PROGRESS_ACTION_COUNT = 2
 _STATUS_REPEAT_INTERVAL_SEC = 1.0
 _STATUS_IDLE_CHANGE_INTERVAL_SEC = 0.6
-_ZONE_LOG_INITIAL_TAIL_BYTES = 131_072
+_ZONE_LOG_INITIAL_TAIL_BYTES = 524_288
+_ZONE_LOG_EXPANDED_TAIL_BYTES = 4_194_304
 _ZONE_LOG_MAX_READ_BYTES = 131_072
 _ZONE_LOG_MAX_CARRY_BYTES = 8192
 _ZONE_LOG_HEAD_BYTES = 256
@@ -648,6 +649,16 @@ class _ZoneTracker:
                         nl = chunk.find(b"\n")
                         chunk = chunk[nl + 1 :] if nl != -1 else b""
                     self._consume_log_chunk(chunk)
+                    if not self._log_zone_name and file_size > _ZONE_LOG_INITIAL_TAIL_BYTES:
+                        self._carry = b""
+                        exp_start = max(0, file_size - _ZONE_LOG_EXPANDED_TAIL_BYTES)
+                        fh.seek(exp_start)
+                        exp_chunk = fh.read(_ZONE_LOG_EXPANDED_TAIL_BYTES)
+                        self._offset = exp_start + len(exp_chunk)
+                        if exp_start > 0:
+                            nl = exp_chunk.find(b"\n")
+                            exp_chunk = exp_chunk[nl + 1 :] if nl != -1 else b""
+                        self._consume_log_chunk(exp_chunk)
                 else:
                     rolled = (
                         file_id != self._file_id

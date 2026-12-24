@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -95,7 +96,7 @@ _PROHIBITED_OCR_TOKENS = frozenset(
 )
 _NON_WAYPOINT_CLOSE_POINTS = ((938, 51), (327, 51), (475, 120))
 _WAYPOINT_CLOSE_POINT = (612, 32)
-_WAYPOINT_CLOSE_POINTS = ((612, 32), (750, 25))
+_WAYPOINT_CLOSE_POINTS = ((612, 32), (600, 15), (750, 25))
 _MAX_EVAL_BYTES = 4 * 1024 * 1024
 _MAX_MODEL_BYTES = 64 * 1024 * 1024
 _ALLOWED_TOWN_KINDS = frozenset({"town_move", "waypoint_open", "waypoint_select"})
