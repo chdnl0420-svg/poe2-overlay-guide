@@ -1914,6 +1914,7 @@ class TownDecisionGate:
         log_path: Path | None = None,
         root: Path | None = None,
         stopped: bool = False,
+        fallback_zone: str = "",
     ) -> TownDecision:
         safe_frame_id = frame_id if type(frame_id) is int and frame_id >= 0 else None
         if stopped:
@@ -1958,8 +1959,24 @@ class TownDecisionGate:
             return self._hold(frame_reason, frame_diag)
 
         if obs is None:
-            self._pair = None
-            return self._hold(obs_reason, obs_diag, frame_id=frame_id)
+            fb_z = fallback_zone.strip() if isinstance(fallback_zone, str) else ""
+            if (
+                self._allow_local_waypoint_fallback
+                and self._state != TownState.AWAITING_TRANSITION
+                and obs_reason in ("zone_log_missing", "zone_log_stale")
+                and fb_z
+                and self._is_hub_zone_allowed(fb_z)
+            ):
+                fb_offset = 0
+                if effective_log_path is not None:
+                    try:
+                        fb_offset = int(Path(effective_log_path).stat().st_size)
+                    except OSError:
+                        fb_offset = 0
+                obs = LogZoneObservation(zone=fb_z, observed_at=float(now), offset=fb_offset)
+            else:
+                self._pair = None
+                return self._hold(obs_reason, obs_diag, frame_id=frame_id)
 
         current_zone = obs.zone
         if self._active_town and _normalize_ko(current_zone) != _normalize_ko(self._active_town):
@@ -2529,6 +2546,7 @@ class TownDecisionGate:
         log_path: Path | None = None,
         root: Path | None = None,
         stopped: bool = False,
+        fallback_zone: str = "",
     ) -> TownDecision:
         safe_frame_id = frame_id if type(frame_id) is int and frame_id >= 0 else None
         if stopped:
@@ -2596,8 +2614,24 @@ class TownDecisionGate:
         effective_root = root if root is not None else pending.root
         obs, obs_reason, obs_diag = self._read_zone_observation(now=now, log_path=effective_log_path)
         if obs is None:
-            self._pending = None
-            return self._hold(obs_reason, obs_diag, frame_id=frame_id)
+            fb_z = fallback_zone.strip() if isinstance(fallback_zone, str) else ""
+            if (
+                self._allow_local_waypoint_fallback
+                and self._state != TownState.AWAITING_TRANSITION
+                and obs_reason in ("zone_log_missing", "zone_log_stale")
+                and fb_z
+                and self._is_hub_zone_allowed(fb_z)
+            ):
+                fb_offset = 0
+                if effective_log_path is not None:
+                    try:
+                        fb_offset = int(Path(effective_log_path).stat().st_size)
+                    except OSError:
+                        fb_offset = 0
+                obs = LogZoneObservation(zone=fb_z, observed_at=float(now), offset=fb_offset)
+            else:
+                self._pending = None
+                return self._hold(obs_reason, obs_diag, frame_id=frame_id)
         if _normalize_ko(obs.zone) != _normalize_ko(pending.decision.current_zone):
             self._pending = None
             return self._hold(

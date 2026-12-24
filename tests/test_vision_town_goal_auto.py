@@ -311,5 +311,90 @@ def test_default_town_gate_strict_contract_unchanged_without_fallback(tmp_path):
     assert d.reason == "not_in_town"
 
 
+def test_local_fallback_zone_recovers_from_stale_or_missing_zone_log(tmp_path):
+    import time
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    now = time.time()
+    root = tmp_path / "training"
+    root.mkdir()
+    # Log file with no zone lines in tail (simulates 4MB+ debug log after 2.5h in hideout)
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text("2026/12/24 13:00:00 100 [INFO KakaoClient 1] debug line only\n" * 20, encoding="utf-8")
+    vtg.publish_goal(
+        root,
+        {
+            "version": 1,
+            "zone": "성소 은신처",
+            "target": "항만",
+            "quest_target": "항만",
+            "observed_at": now,
+        },
+    )
+    frame = np.random.default_rng(11).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    frame2 = frame.copy()
+    frame2[0, 0] ^= 1
+
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: (459, 144),
+        waypoint_map_fn=lambda f: False,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [],
+        prohibited_ui_fn=lambda f: False,
+    )
+    # Without fallback_zone -> stays zone_log_missing
+    d_miss = gate.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert d_miss.allow is False
+    assert d_miss.reason == "zone_log_missing"
+
+    # With fallback_zone="성소 은신처" -> primes, issues waypoint_open, and passes validate()
+    d1 = gate.decide(
+        frame_bgr=frame, frame_id=2, captured_at=now + 1.1, now=now + 1.15, fallback_zone="성소 은신처"
+    )
+    assert d1.allow is False and d1.primed is True
+    d2 = gate.decide(
+        frame_bgr=frame2, frame_id=3, captured_at=now + 1.2, now=now + 1.25, fallback_zone="성소 은신처"
+    )
+    assert d2.allow is True and d2.kind == "waypoint_open"
+    v = gate.validate(
+        d2, frame_bgr=frame2, frame_id=4, captured_at=now + 1.3, now=now + 1.35, fallback_zone="성소 은신처"
+    )
+    assert v.allow is True
+
+
+def test_farm_travel_waypoint_name_blue_pillar_fallback(monkeypatch):
+    import cv2
+    import numpy as np
+    from play_runtime import farm_travel, poe2_quest_goal_matcher
+
+    # Create synthetic frame with a blue pillar (HSV ~ (110, 200, 230)) and blended waypoint template
+    frame = np.full((576, 960, 3), 30, dtype=np.uint8)
+    pillar_hsv = np.full((85, 45, 3), (110, 200, 230), dtype=np.uint8)
+    pillar_bgr = cv2.cvtColor(pillar_hsv, cv2.COLOR_HSV2BGR)
+    frame[180:265, 680:725] = pillar_bgr
+
+    tpl = np.zeros((16, 32), dtype=np.uint8)
+    tpl[4:12, 6:26] = 220
+    tpl[2:14, 14:18] = 255
+    # Blend template onto frame above the pillar (score ~0.7+ on local template match)
+    patch = cv2.cvtColor(tpl, cv2.COLOR_GRAY2BGR)
+    frame[170:186, 686:718] = (0.65 * patch + 0.35 * frame[170:186, 686:718]).astype(np.uint8)
+
+    monkeypatch.setattr(farm_travel, "_match_local_labels", lambda f: (None, []))
+    monkeypatch.setattr(poe2_quest_goal_matcher, "_label_features", lambda: {"waypoint": tpl})
+    monkeypatch.setattr(farm_travel, "passive_text", lambda f: [])
+
+    pt = farm_travel.waypoint_name(frame)
+    assert pt is not None
+    assert 670 <= pt[0] <= 730
+    assert 160 <= pt[1] <= 200
+
+
+
 
 

@@ -4549,6 +4549,7 @@ def _play(
                                 log_path=town_log_path,
                                 root=root_path,
                                 stopped=town_stopped,
+                                fallback_zone=(getattr(zone_tracker, "log_zone_name", None) or ""),
                             )
                         except Exception:
                             if screen_check_exc is not None:
@@ -4816,6 +4817,7 @@ def _play(
                                             or sticky_stop[0] is not None
                                             or demo._down(27)
                                         ),
+                                        fallback_zone=(getattr(zone_tracker, "log_zone_name", None) or ""),
                                     )
                                     if not _town_revalidation_matches(
                                         town_decision,

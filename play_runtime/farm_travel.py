@@ -59,8 +59,57 @@ def waypoint_name(frame,verified=None):
             if math.dist(verified,(x,y))<=3:
                 return x,y
             continue
-        if row["score"]>=.72 or (row["score"]>=.60 and blue_px>=1200) or any(normalize_ko_text(t["text"])=="거점" for dy in (0,1,-1) for t in passive_text(frame[y-15+dy:y+15+dy,x-36:x+36])):
+        if row["score"]>=.72 or (row["score"]>=.56 and blue_px>=1200) or any(normalize_ko_text(t["text"])=="거점" for dy in (0,1,-1) for t in passive_text(frame[y-15+dy:y+15+dy,x-36:x+36])):
             return x,y
+    # Fallback: locate blue waypoint pillar blob and match waypoint label template locally
+    fh,fw=frame.shape[:2]
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    mask=cv2.inRange(hsv,(94,70,115),(130,255,255))
+    num,_,stats,centroids=cv2.connectedComponentsWithStats(mask)
+    tpl=None
+    try:
+        from .poe2_quest_goal_matcher import _label_features
+        feats=_label_features()
+        if isinstance(feats,dict):
+            tpl=feats.get("waypoint")
+    except Exception:
+        tpl=None
+    if tpl is not None:
+        forbidden=("체크포인트","보관함","작업대","상인","차원문")
+        for i in range(1,num):
+            x1,y1,bw,bh,area=stats[i]
+            if area<1500 or bw<30 or bh<50:
+                continue
+            cx,cy=int(round(centroids[i][0])),int(round(centroids[i][1]))
+            if not (65<cx<895 and 95<cy<444):
+                continue
+            ry1,ry2=max(0,y1-20),min(fh,y1+bh+35)
+            rx1,rx2=max(0,x1-30),min(fw,x1+bw+30)
+            crop=frame[ry1:ry2,rx1:rx2]
+            if tpl.ndim==2:
+                src=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+            else:
+                src=crop
+            th,tw=tpl.shape[:2]
+            if src.shape[0]<th or src.shape[1]<tw:
+                continue
+            res=cv2.matchTemplate(src,tpl,cv2.TM_CCOEFF_NORMED)
+            _,max_val,_,max_loc=cv2.minMaxLoc(res)
+            if max_val<0.52:
+                continue
+            wx=rx1+max_loc[0]+tw//2
+            wy=ry1+max_loc[1]+th//2
+            if not (65<wx<895 and 95<wy<444):
+                continue
+            if verified is not None and math.dist(verified,(wx,wy))>6:
+                continue
+            try:
+                nearby=passive_text(frame[max(0,wy-20):min(fh,wy+20),max(0,wx-50):min(fw,wx+50)])
+            except Exception:
+                nearby=[]
+            if any(any(bad in normalize_ko_text(t.get("text","")) for bad in forbidden) for t in nearby):
+                continue
+            return wx,wy
     return None
 
 
