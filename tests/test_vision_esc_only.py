@@ -355,8 +355,8 @@ def _build_env(tmp_path, monkeypatch, *, practice=False, preview=False):
             return state.target_fn(target)
         return target
 
-    activate_mock = Mock(return_value=(77, 123, 1.0))
-    monkeypatch.setattr(session.demo, "_activate", activate_mock)
+    activate_mock = controller_mock.FocusRecovery.restore
+    monkeypatch.setattr(session.demo, "_verify", fake_target)
     monkeypatch.setattr(session, "_bridge", lambda: bridge)
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(session.time, "time", lambda: wall[0])

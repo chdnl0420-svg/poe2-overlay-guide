@@ -1,6 +1,4 @@
 from contextlib import ExitStack
-import ctypes
-from ctypes import wintypes
 import json
 import os
 import sys
@@ -47,7 +45,6 @@ def _setup_harness(
     foreground_seq=None,
     target_seq=None,
     down_fn=None,
-    activate_fn=None,
     start_worker_ok=True,
     overlay_healthy=True,
     overlay_poll=None,
@@ -287,12 +284,14 @@ def _setup_harness(
     cancel_wait_orig = cancel.wait
     monkeypatch.setattr(cancel, "wait", advance_wait)
 
-    if activate_fn is None:
-        activate_mock = Mock(side_effect=lambda ctrl, user, tid: (events.append("activate") or (77, 123, 1.0)))
-        monkeypatch.setattr(session.demo, "_activate", activate_mock)
-    else:
-        activate_mock = Mock(side_effect=activate_fn)
-        monkeypatch.setattr(session.demo, "_activate", activate_mock)
+    from test_vision_liveness_session import _FakeWin32Probe
+
+    monkeypatch.setattr(session, "_resolve_client_log_path", lambda **kwargs: tmp_path / "mock.log")
+    monkeypatch.setattr(session, "_default_liveness_probe", lambda: _FakeWin32Probe())
+    monkeypatch.setattr(session, "_process_create_time", lambda pid: 1.0)
+    monkeypatch.setattr(session.demo, "_verify", Mock())
+    monkeypatch.setattr(session.ctypes, "windll", Mock())
+    focus_restore.side_effect = lambda *_: events.append("activate") or True
 
     monkeypatch.setattr(session, "_bridge", lambda: bridge)
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
@@ -349,7 +348,7 @@ def _setup_harness(
         dispatched=dispatched,
         events=events,
         clock=clock,
-        activate=activate_mock,
+        activate=focus_restore,
         start_worker=start_worker_mock,
         spawn=spawn_mock,
         call_worker=call_worker_mock,
@@ -370,7 +369,7 @@ def test_app_focus_activates_once_and_waits_for_foreground_and_mouse_release(tmp
 
     def down_fn(vk):
         if vk == 1:
-            return polls[0] < 5
+            return 0 < polls[0] < 5
         return False
 
     h = _setup_harness(
@@ -400,27 +399,10 @@ def test_app_focus_activates_once_and_waits_for_foreground_and_mouse_release(tmp
         assert expected in stage_names
 
 
-def test_unrelated_active_window_never_steals_focus_and_fails_closed(tmp_path, monkeypatch):
-    real_activate = session.demo._activate
-    h = _setup_harness(tmp_path, monkeypatch, foreground_seq=[None], practice=True)
-
-    class FakeUser32:
-        def __init__(self):
-            self.GetForegroundWindow = Mock(return_value=5555)
-
-        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
-            ctypes.cast(pid_ptr, ctypes.POINTER(wintypes.DWORD))[0] = os.getpid() + 4242
-            return 1
-
-    fake_user = FakeUser32()
-    fake_proc = Mock()
-    fake_proc.create_time.return_value = 1.0
-    monkeypatch.setattr("psutil.Process", Mock(return_value=fake_proc))
-
-    def invoke_real_activate(ctrl, user, tid):
-        return real_activate(ctrl, fake_user, tid)
-
-    monkeypatch.setattr(session.demo, "_activate", invoke_real_activate)
+def test_denied_start_waits_without_input(tmp_path, monkeypatch):
+    h = _setup_harness(tmp_path, monkeypatch, target_seq=[None])
+    h.focus_restore.side_effect = None
+    h.focus_restore.return_value = False
     waits = [0]
     orig_wait = h.cancel.wait
 
@@ -436,7 +418,7 @@ def test_unrelated_active_window_never_steals_focus_and_fails_closed(tmp_path, m
 
     assert "중지" in result
     assert any("대기 중" in s for s in h.statuses)
-    h.focus_restore.assert_not_called()
+    h.focus_restore.assert_called_once()
     h.start_worker.assert_not_called()
     assert h.dispatched == []
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
@@ -447,7 +429,6 @@ def test_unrelated_active_window_never_steals_focus_and_fails_closed(tmp_path, m
 
 
 def test_real_activate_restores_once_when_app_owns_foreground_and_stops_on_no_game(tmp_path, monkeypatch):
-    real_activate = session.demo._activate
     polls = [0]
 
     def target_fn(target):
@@ -458,24 +439,10 @@ def test_real_activate_restores_once_when_app_owns_foreground_and_stops_on_no_ga
         tmp_path,
         monkeypatch,
         foreground_seq=[None],
-        down_fn=lambda vk: vk == 1 and polls[0] < 3,
+        down_fn=lambda vk: vk == 1 and 0 < polls[0] < 3,
         practice=True,
     )
     monkeypatch.setattr(session.demo, "_target", target_fn)
-
-    class AppForegroundUser32:
-        def __init__(self):
-            self.GetForegroundWindow = Mock(return_value=4444)
-
-        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
-            ctypes.cast(pid_ptr, ctypes.POINTER(wintypes.DWORD))[0] = os.getpid()
-            return 1
-
-    fake_user = AppForegroundUser32()
-    fake_proc = Mock()
-    fake_proc.create_time.return_value = 1.0
-    monkeypatch.setattr("psutil.Process", Mock(return_value=fake_proc))
-    monkeypatch.setattr(session.demo, "_activate", lambda ctrl, user, tid: real_activate(ctrl, fake_user, tid))
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
@@ -556,7 +523,7 @@ def test_mouse_held_past_10s_grace_fails_closed(tmp_path, monkeypatch):
     result = session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=True)
 
     assert "중지" in result
-    assert h.activate.call_count == 1
+    assert h.activate.call_count == 0
     assert h.clock[0] >= 110.0
     h.start_worker.assert_not_called()
     assert h.dispatched == []

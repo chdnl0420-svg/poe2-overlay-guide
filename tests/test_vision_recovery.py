@@ -1,5 +1,3 @@
-import ctypes
-from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -384,8 +382,13 @@ def _build_env(
             raise session.demo._End("menu_or_edit")
         return False
 
-    activate_mock = Mock(side_effect=lambda ctrl, user, tid: (events.append("activate") or (77, 123, 1.0)))
-    monkeypatch.setattr(session.demo, "_activate", activate_mock)
+    from test_vision_liveness_session import _FakeWin32Probe
+
+    monkeypatch.setattr(session, "_resolve_client_log_path", lambda **kwargs: tmp_path / "mock.log")
+    monkeypatch.setattr(session, "_default_liveness_probe", lambda: _FakeWin32Probe())
+    monkeypatch.setattr(session, "_process_create_time", lambda pid: 1.0)
+    monkeypatch.setattr(session.demo, "_verify", Mock())
+    monkeypatch.setattr(session.ctypes, "windll", Mock())
     monkeypatch.setattr(session, "_bridge", lambda: bridge)
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(session.time, "time", lambda: wall[0])
@@ -443,7 +446,7 @@ def _build_env(
         clock=clock,
         wall=wall,
         state=state,
-        activate=activate_mock,
+        activate=focus_restore,
         focus_restore=focus_restore,
         bot=bot_mock,
         controller=controller_mock,
@@ -551,38 +554,15 @@ def test_worker_cooldown_response_is_not_fatal_and_does_not_latch_lost(monkeypat
 
 
 def test_minimized_start_restores_poe2_with_mouse_grace(tmp_path, monkeypatch):
-    real_activate = session.demo._activate
     h = _build_env(tmp_path, monkeypatch, practice=False)
     h.state.fg_game = None
     h.state.target_ok = False
-    iconic = [True]
     polls = [0]
-
-    class MinimizedUser32:
-        def __init__(self):
-            self.GetForegroundWindow = Mock(return_value=4444)
-
-        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
-            ctypes.cast(pid_ptr, ctypes.POINTER(wintypes.DWORD))[0] = os.getpid()
-            return 1
-
-        def IsIconic(self, hwnd):
-            return 1 if iconic[0] else 0
-
-    fake_user = MinimizedUser32()
-    fake_proc = Mock()
-    fake_proc.create_time.return_value = 1.0
-    monkeypatch.setattr("psutil.Process", Mock(return_value=fake_proc))
-    monkeypatch.setattr(session, "_is_window_iconic", lambda hwnd: iconic[0])
-    monkeypatch.setattr(session, "_app_owns_foreground", lambda: True)
-    monkeypatch.setattr(session.demo, "_activate", lambda ctrl, user, tid: real_activate(ctrl, fake_user, tid))
-
-    h.state.down_keys.add(1)
 
     def target_transition(target):
         polls[0] += 1
         if polls[0] == 2:
-            iconic[0] = False
+            h.state.down_keys.add(1)
         if polls[0] >= 3:
             h.state.down_keys.discard(1)
             return target
@@ -593,7 +573,7 @@ def test_minimized_start_restores_poe2_with_mouse_grace(tmp_path, monkeypatch):
 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
-    assert h.focus_restore.call_count >= 1
+    assert h.focus_restore.call_count == 1
     assert h.focus_restore.call_args.args[2].value == 77
     assert len(h.dispatched) == 1
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
@@ -633,7 +613,6 @@ def test_focus_loss_recovers_without_stealing_focus_and_no_duplicates(tmp_path, 
     session.run(h.root, h.cancel, h.statuses.append, preview=False, practice=False)
 
     assert h.activate.call_count == 1
-    assert h.focus_restore.call_count == 0
     assert len(h.dispatched) == 2
     assert h.worker_starts[0] == 1
     assert h.feedback_inits[0] == 1

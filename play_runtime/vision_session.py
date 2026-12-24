@@ -2680,36 +2680,23 @@ def _config_path(skill_bar):
     return config
 
 
-def _is_window_iconic(hwnd):
-    try:
-        return bool(ctypes.windll.user32.IsIconic(ctypes.wintypes.HWND(hwnd)))
-    except Exception:
-        return False
-
-
-def _app_owns_foreground():
-    try:
-        user = ctypes.windll.user32
-        user.GetForegroundWindow.restype = ctypes.wintypes.HWND
-        fg = user.GetForegroundWindow()
-        if not fg:
-            return False
-        owner = ctypes.wintypes.DWORD()
-        user.GetWindowThreadProcessId(ctypes.wintypes.HWND(fg), ctypes.byref(owner))
-        return owner.value == os.getpid()
-    except Exception:
-        return False
-
-
-def _activate_game(controller):
-    return demo._activate(
-        controller,
-        ctypes.windll.user32,
-        ctypes.windll.kernel32.GetCurrentThreadId(),
+def _require_idle_keyboard():
+    _require(
+        not any(demo._down(vk) for vk in range(8, 255)),
+        "사용자 키 입력이 해제되기를 기다립니다.",
+        code="hands_off",
+        category="guard",
     )
 
 
-def _restore_after_unminimize(controller, hwnd):
+def _activate_game(controller, target):
+    hwnd, pid, created = target
+    if created is None or controller.game_target() != (hwnd, pid):
+        raise demo._End("target_changed")
+    demo._verify(target)
+    demo._guard()
+    _hands_off()
+    _require_idle_keyboard()
     try:
         return bool(
             controller.FocusRecovery.restore(
@@ -4539,63 +4526,33 @@ def _play(
             diag.stage("focus", "게임 창 전환 및 마우스 해제 대기")
             found = demo._foreground_game()
             activated = False
-            was_iconic = False
             if found is None:
                 game = reconcile_game_target(allow_initial_no_game=True)
-                g_created = _process_create_time(game[1])
-                preflight_window_safe(game[0], game[1], g_created)
-                was_iconic = _is_window_iconic(game[0])
-                check(allow_mouse_release=True)
+                found = (*game, _process_create_time(game[1]))
                 startup_activate_done = True
-                try:
-                    found = _activate_game(controller)
-                    activated = True
-                except psutil.Error:
-                    raise _Stop(
-                        "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
-                        code="game_unavailable",
-                        category="focus",
-                    )
-                except demo._End as exc:
-                    if str(exc) == "focus_failed":
-                        raise _Stop(
-                            "다른 창이 활성화되어 POE2 전환을 기다립니다.",
-                            code="focus_waiting_unrelated",
-                            category="focus",
-                        )
-                    if str(exc) == "no_game":
-                        raise _Stop(
-                            "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
-                            code="game_unavailable",
-                            category="focus",
-                        )
-                    raise
+                preflight_window_safe(*found)
+                if found[2] is None:
+                    raise demo._End("target_changed")
+                target = found
+                check()
+                activated = _activate_game(controller, found)
+                if not activated and not check_target_foreground(found):
+                    raise _Stop("POE2 게임 창 전환을 기다립니다.", code="focus_waiting_unrelated", category="focus")
             else:
-                preflight_window_safe(found[0], found[1], found[2])
                 startup_activate_done = True
+                preflight_window_safe(*found)
             target = found
-            hwnd, pid, created = found
             if not check_target_foreground(found) or _mouse_down():
                 emitter.emit(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.", kind="system", force=True)
-            post_restore_done = False
             deadline = time.monotonic() + 10
             while True:
                 check(allow_mouse_release=True)
                 reconcile_game_target(allow_initial_no_game=False)
                 is_fg = check_target_foreground(found)
-                if (
-                    activated
-                    and was_iconic
-                    and not post_restore_done
-                    and not _is_window_iconic(hwnd)
-                    and not is_fg
-                    and _app_owns_foreground()
-                ):
-                    preflight_window_safe(hwnd, pid, created)
-                    post_restore_done = True
-                    _restore_after_unminimize(controller, hwnd)
-                    is_fg = check_target_foreground(found)
                 if is_fg and not _mouse_down():
+                    preflight_window_safe(*found)
+                    check()
+                    _require_idle_keyboard()
                     diag.stage_ok("focus", detail="자동 전환" if activated else "이미 활성")
                     return
                 if time.monotonic() >= deadline:
@@ -4633,6 +4590,8 @@ def _play(
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")
                 raise _Stop("메뉴 또는 보호 키가 해제되기를 기다립니다.", code="menu_or_edit", category="guard")
+
+            _require_idle_keyboard()
 
         def ensure_session_and_overlay(hwnd, pid, guard_fn):
             nonlocal session, escape_thread, overlay, user_seq
