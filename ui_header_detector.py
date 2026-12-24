@@ -354,8 +354,8 @@ def detect_ui_headers(
 
     for key, tpl_gray in tpl_map.items():
         best_score = -1.0
+        best_ink = -1.0
         best_box: Optional[Tuple[int, int, int, int]] = None
-        best_full: Optional[np.ndarray] = None
 
         for sc in scales:
             tpl_full, tpl_coarse = _get_scaled_template(templates_id, key, tpl_gray, sc, coarse_ratio=coarse_ratio)
@@ -370,50 +370,52 @@ def detect_ui_headers(
 
             bx = int(round(max_loc[0] / coarse_ratio))
             by = int(round(max_loc[1] / coarse_ratio))
-            box = (bx, by, int(tpl_full.shape[1]), int(tpl_full.shape[0]))
+            bw, bh = int(tpl_full.shape[1]), int(tpl_full.shape[0])
+
+            # 풀해상도 ±3px 정밀 재정렬 및 점수 검증 (border == 0 포함)
+            x0, y0 = max(0, bx - 3), max(0, by - 3)
+            local = strip_gray[y0 : by + bh + 3, x0 : bx + bw + 3]
+            if local.shape[0] < bh or local.shape[1] < bw:
+                continue
+            _, full_val, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(local, tpl_full, cv2.TM_CCOEFF_NORMED))
+            full_score = float(full_val)
+            if full_score < float(threshold):
+                continue
+            bx, by = x0 + dx, y0 + dy
+            box = (bx, by, bw, bh)
 
             # (1) 금색 배너 색상 게이트: 실제 금색 픽셀 비율 >= 0.25 (흰 타이틀바 100% 탈락!)
             if _gold_banner_ratio(strip_hsv, key, box) < 0.25:
                 continue
 
-            if val > best_score:
-                best_score = val
-                best_box = box
-                best_full = tpl_full
-            if val >= 0.90:
-                break
-
-        if best_score >= float(threshold) and best_box is not None and best_full is not None:
-            bx, by, bw, bh = best_box
             # (2) 검은 한글 글자 잉크(Dark-Ink) 정밀 대조 (>= 0.50 필수)
-            if border:
-                x0,y0 = max(0,bx-3),max(0,by-3)
-                local = strip_gray[y0:by+bh+3,x0:bx+bw+3]
-                if local.shape[0]<bh or local.shape[1]<bw:
-                    continue
-                _, best_score, _, (dx,dy) = cv2.minMaxLoc(cv2.matchTemplate(local,best_full,cv2.TM_CCOEFF_NORMED))
-                if best_score < threshold:
-                    continue
-                bx,by = x0+dx,y0+dy
-                best_box = bx,by,bw,bh
-            ink_score = _dark_ink_text_score(strip_gray, best_full, key, bx, by)
-            if border and key in ("passive","passive_refund") and best_score>.87 and ink_score<.5:
-                for delta in (-1,1):
-                    scale=(bw+delta)/tpl_gray.shape[1]
-                    adjusted=cv2.resize(tpl_gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
-                    ink_score=max(ink_score,_dark_ink_text_score(strip_gray,adjusted,key,bx,by))
+            ink_score = _dark_ink_text_score(strip_gray, tpl_full, key, bx, by)
+            if border and key in ("passive", "passive_refund") and full_score > .87 and ink_score < .5:
+                for delta in (-1, 1):
+                    scale = (bw + delta) / tpl_gray.shape[1]
+                    adjusted = cv2.resize(tpl_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                    ink_score = max(ink_score, _dark_ink_text_score(strip_gray, adjusted, key, bx, by))
             if ink_score < 0.50:
                 continue
 
             # (3) 젬 가공 3종 자막 이중 검증 (상단 '젬 가공' + 하단 자막 모두 일치)
             if key in GEM_CUTTING_SUBMODES:
-                sub_score = _gem_subtitle_score(strip_gray, best_full, bx, by)
+                sub_score = _gem_subtitle_score(strip_gray, tpl_full, bx, by)
                 if sub_score < 0.55:
                     continue
                 ink_score = 0.55 * ink_score + 0.45 * sub_score
 
+            if full_score > best_score:
+                best_score = full_score
+                best_ink = ink_score
+                best_box = box
+            if full_score >= 0.90:
+                break
+
+        if best_score >= float(threshold) and best_box is not None:
+            bx, by, bw, bh = best_box
             cx = float(bx) + float(bw) * 0.5
-            candidates.append((key, best_score, ink_score, best_box, cx))
+            candidates.append((key, best_score, best_ink, best_box, cx))
 
     if not candidates:
         return UiHeaderState()

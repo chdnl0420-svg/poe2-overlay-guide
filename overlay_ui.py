@@ -3752,6 +3752,10 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         if reason:
             self._town_goal_wait_reason = reason
         if root is not None:
+            learning_page = getattr(self, "learning_page", None)
+            is_playing_fn = getattr(learning_page, "is_playing", None)
+            if callable(is_playing_fn) and is_playing_fn():
+                return
             should_clear = had_goal
             if not should_clear:
                 try:

@@ -759,6 +759,34 @@ def test_zone_tracker_recovers_hideout_after_600kb_chat_padding(tmp_path):
     assert tracker.zone_name == "성소 은신처"
 
 
+def test_panels_7tab_ocr_typo_tolerance_for_waypoint_title(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime import panels, poe2_quest_goal_matcher as pqm
+    import ui_header_detector
+
+    class TypoOcr:
+        def __init__(self, lang):
+            pass
+
+        def recognize_bgr(self, img, upscale=3):
+            return [{"text": "순간이등"}]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pqm, "PersistentWinRtOcr", TypoOcr)
+    monkeypatch.setattr(
+        ui_header_detector,
+        "detect_ui_headers",
+        lambda frame: SimpleNamespace(visible_panels=set()),
+    )
+    frame = np.full((576, 960, 3), 25, dtype=np.uint8)
+    frame[10:19, 596:605] = (20, 40, 200)
+    assert panels.waypoint_map(frame) is True
+
+
+
 
 
 

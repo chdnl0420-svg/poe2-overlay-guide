@@ -399,8 +399,15 @@ def waypoint_layout(frame):
 
 def waypoint_map(frame):
     from ui_header_detector import detect_ui_headers
-    return ((waypoint_layout(frame) or _map_title(frame,"순간이동")) and
-            not (set(detect_ui_headers(frame).visible_panels)-{"waypoint"}))
+    detected_panels = set(detect_ui_headers(frame).visible_panels)
+    return (
+        (
+            waypoint_layout(frame)
+            or _map_title(frame, "순간이동")
+            or ("waypoint" in detected_panels and _has_7tab_waypoint_close(frame))
+        )
+        and not (detected_panels - {"waypoint"})
+    )
 
 
 def _map_title(frame,title):
@@ -426,6 +433,15 @@ def _map_title(frame,title):
         getattr(ocr_cls, "__module__", "") == _pqm.__name__
         and getattr(ocr_cls, "__name__", "") == "PersistentWinRtOcr"
     )
+    def _title_matches(lines):
+        for ln in lines:
+            norm = normalize_ko_text(ln.get("text", ""))
+            if norm == title:
+                return True
+            if has_7tab_close and title == "순간이동" and len(norm) == 4 and norm.startswith("순간이"):
+                return True
+        return False
+
     if use_cached:
         with _MAP_TITLE_OCR_LOCK:
             if _MAP_TITLE_OCR_REF is None or _MAP_TITLE_OCR_CLS is not ocr_cls:
@@ -434,14 +450,14 @@ def _map_title(frame,title):
             ocr = _MAP_TITLE_OCR_REF
             for top,bottom,left,right,scale in crops:
                 lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
-                if any(normalize_ko_text(ln.get("text",""))==title for ln in lines):
+                if _title_matches(lines):
                     return True
             return False
     ocr=ocr_cls("ko")
     try:
         for top,bottom,left,right,scale in crops:
             lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
-            if any(normalize_ko_text(ln.get("text",""))==title for ln in lines):
+            if _title_matches(lines):
                 return True
         return False
     finally:
