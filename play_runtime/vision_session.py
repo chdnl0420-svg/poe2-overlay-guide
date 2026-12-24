@@ -254,7 +254,7 @@ _POE2_TOWN_ZONES = (
     "the ziggurat refuge",
 )
 _ZONE_NON_AREA_RE = re.compile(
-    r"^(?:\(null\)|null|none|\d+장|act\s*\d+|world|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인)$",
+    r"^(?:\([^)]*\)|null|none|unknown|\d+장|act\s*\d+|엔드게임|endgame|world|loading|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인|로딩)$",
     re.IGNORECASE,
 )
 _ZONE_HUB_CODE_RE = re.compile(
@@ -428,25 +428,26 @@ def _parse_zone_log_epoch(ts_text):
 def _extract_verified_area_transition(body):
     if not body or body[0] in ("#", "$", "@", "%", "&", "<"):
         return None
-    m = _ZONE_AREA_GEN_RE.match(body)
-    if m is not None:
-        return m.group(1)
-    m = _ZONE_SCENE_RE.match(body)
-    if m is not None:
-        return m.group(1)
-    m = _ZONE_LOADING_RE.match(body)
-    if m is not None:
-        return m.group(1)
-    if body.startswith(":"):
+    val = None
+    for rx in (_ZONE_AREA_GEN_RE, _ZONE_SCENE_RE, _ZONE_LOADING_RE):
+        m = rx.match(body)
+        if m is not None:
+            val = m.group(1)
+            break
+    if val is None and body.startswith(":"):
         if "님이 " in body or "has joined the area" in body.lower():
             return None
-        m = _ZONE_ENTER_KO_RE.match(body)
-        if m is not None:
-            return m.group(1)
-        m = _ZONE_ENTER_EN_RE.match(body)
-        if m is not None:
-            return m.group(1)
-    return None
+        for rx in (_ZONE_ENTER_KO_RE, _ZONE_ENTER_EN_RE):
+            m = rx.match(body)
+            if m is not None:
+                val = m.group(1)
+                break
+    if val is None:
+        return None
+    norm = " ".join(val.strip().strip("\"'").rstrip(".").split()).lower()
+    if not norm or _ZONE_NON_AREA_RE.fullmatch(norm):
+        return None
+    return val
 
 
 class _ZoneTracker:
@@ -4529,23 +4530,40 @@ def _play(
                     live_snap = liveness.observe(frame, shot.get("frameId"), after)
                     diag.record_liveness(live_snap)
                     if not live_snap.allow_play:
-                        clicks.reset_pair()
-                        ranged_gate.reset()
-                        reset_opportunity()
-                        if live_snap.state == LivenessState.RECOVERING or (
-                            live_snap.state == LivenessState.NO_FRAME
+                        in_static_wp_ui = (
+                            town_gate is not None
+                            and live_snap.state == LivenessState.FROZEN_SCREEN
+                            and live_snap.reason_code == "frozen_world"
                             and live_snap.safe_for_window_calls
-                            and live_snap.reason_code in ("frame_timeout", "no_frame")
-                        ):
-                            liveness_was_recovering = True
-                            emitter.emit(
-                                f"{mode_label} 복구 확인 중 ({live_snap.evidence.get('recovery_moving_streak', 0)}/"
-                                f"{live_snap.evidence.get('recovery_moving_required', 0)}, Esc로 정지)",
-                                kind="system",
-                                force=True,
+                            and (
+                                _town_state_name(getattr(town_gate, "state", ""))
+                                in ("awaiting_waypoint_map", "waypoint_select", "awaiting_transition")
+                                or bool(
+                                    callable(getattr(town_gate, "_waypoint_map_fn", None))
+                                    and town_gate._waypoint_map_fn(frame)
+                                )
                             )
-                            continue
-                        raise_liveness_block(live_snap)
+                        )
+                        if in_static_wp_ui:
+                            liveness.reset()
+                        else:
+                            clicks.reset_pair()
+                            ranged_gate.reset()
+                            reset_opportunity()
+                            if live_snap.state == LivenessState.RECOVERING or (
+                                live_snap.state == LivenessState.NO_FRAME
+                                and live_snap.safe_for_window_calls
+                                and live_snap.reason_code in ("frame_timeout", "no_frame")
+                            ):
+                                liveness_was_recovering = True
+                                emitter.emit(
+                                    f"{mode_label} 복구 확인 중 ({live_snap.evidence.get('recovery_moving_streak', 0)}/"
+                                    f"{live_snap.evidence.get('recovery_moving_required', 0)}, Esc로 정지)",
+                                    kind="system",
+                                    force=True,
+                                )
+                                continue
+                            raise_liveness_block(live_snap)
                     if liveness_was_recovering:
                         predictor.reset()
                         clicks.reset_pair()
@@ -4743,6 +4761,18 @@ def _play(
                                 continue
 
                             if getattr(town_decision, "allow", False) is not True:
+                                if town_reason == "local_waypoint_ocr_waiting":
+                                    hover_fn = getattr(town_gate, "next_local_waypoint_hover_px", None)
+                                    hover_pt = hover_fn(frame) if callable(hover_fn) else None
+                                    if hover_pt is not None:
+                                        guard()
+                                        hx, hy = hover_pt
+                                        sx = rect[0] + round(hx / 960.0 * rect[2])
+                                        sy = rect[1] + round(hy / 576.0 * rect[3])
+                                        bot.call_worker("mouse_curve", {"x": sx, "y": sy, "duration": 55})
+                                        diag.record_gate("town_waypoint_hover")
+                                        emitter.emit(f"{mode_label} · 순간이동 거점 확인 중", kind="idle")
+                                        continue
                                 if town_reason in ("goal_missing", "already_at_target"):
                                     diag.record_drop("hub_no_objective")
                                     diag.record_gate("hub_idle_wait")
@@ -4922,7 +4952,19 @@ def _play(
                                     allow_snap = liveness.observe(screen, cur_fid, town_latest)
                                     diag.record_liveness(allow_snap)
                                     if not allow_snap.allow_play:
-                                        raise_liveness_block(allow_snap)
+                                        if (
+                                            allow_snap.state == LivenessState.FROZEN_SCREEN
+                                            and allow_snap.reason_code == "frozen_world"
+                                            and allow_snap.safe_for_window_calls
+                                            and (
+                                                is_waypoint_select
+                                                or _town_state_name(getattr(town_gate, "state", ""))
+                                                in ("awaiting_waypoint_map", "waypoint_select", "awaiting_transition")
+                                            )
+                                        ):
+                                            liveness.reset()
+                                        else:
+                                            raise_liveness_block(allow_snap)
                                     if is_waypoint_select:
                                         try:
                                             demo._check_screen(bot, screen)

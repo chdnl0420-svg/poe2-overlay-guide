@@ -1,4 +1,4 @@
 {
-  "version": "1.1.245",
-  "release_notes": "마을 거점 클릭 직전 STREAM_STATUS_FILE 하트비트 갱신 호출의 누락 인자와 숨은 예외 처리를 수정해 stream_status_unhealthy 반복 취소를 해소했습니다."
+  "version": "1.1.246",
+  "release_notes": "순간이동 지도 창이 열렸을 때 정적 UI를 frozen_screen으로 오인하지 않도록 보호하고, town_zone_log_missing 보류 및 거점 호버·목적지 선택(waypoint_select) 경로를 보강했습니다."
 }

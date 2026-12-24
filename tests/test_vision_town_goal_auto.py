@@ -620,6 +620,88 @@ def test_write_json_retry_refreshes_heartbeat_files_for_town_allow(tmp_path):
         assert read_json(path)["frameId"] == 42
 
 
+def test_non_zone_scene_filters_act6_and_endgame():
+    from play_runtime import vision_session as vs
+    from play_runtime import vision_town_control as vtc
+
+    for non_zone in ("6장", "1장", "Act 6", "엔드게임", "endgame", "(unknown)", "loading"):
+        assert vtc._NON_ZONE_SCENE_RE.match(non_zone) is not None
+        assert vs._ZONE_NON_AREA_RE.fullmatch(non_zone) is not None
+    assert vtc._NON_ZONE_SCENE_RE.match("성소 은신처") is None
+    assert vs._ZONE_NON_AREA_RE.fullmatch("성소 은신처") is None
+
+
+def test_waypoint_blue_nodes_detection_hover_cycle_and_snap(tmp_path):
+    import cv2
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    frame = np.full((576, 960, 3), 20, dtype=np.uint8)
+    orb_bgr = cv2.cvtColor(np.full((12, 12, 3), (105, 200, 220), dtype=np.uint8), cv2.COLOR_HSV2BGR)
+    # 2 valid orbs inside map area + 1 near 7-tab close button (750, 25) that must be excluded
+    frame[220:232, 310:322] = orb_bgr
+    frame[300:312, 500:512] = orb_bgr
+    frame[20:32, 745:757] = orb_bgr
+
+    nodes = vtc.find_waypoint_blue_nodes(frame)
+    assert len(nodes) == 2
+    assert abs(nodes[0][0] - 316) <= 2 and abs(nodes[0][1] - 226) <= 2
+    assert abs(nodes[1][0] - 506) <= 2 and abs(nodes[1][1] - 306) <= 2
+
+    root, log_path, now = _setup_hideout_goal(tmp_path, target="항만")
+    gate = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        ocr_reader_fn=lambda f: [{"text": "오리아스 광장", "x": 280, "y": 170, "w": 80, "h": 20}],
+    )
+    # Hover cycles with >= 0.55s interval
+    h1 = gate.next_local_waypoint_hover_px(frame, now_mono=10.0)
+    assert h1 == nodes[0]
+    assert gate.next_local_waypoint_hover_px(frame, now_mono=10.3) is None
+    h2 = gate.next_local_waypoint_hover_px(frame, now_mono=10.6)
+    assert h2 == nodes[1]
+
+    # _find_local_waypoint_select snaps tooltip OCR (320, 180) to blue orb (316, 226)
+    found = gate._find_local_waypoint_select(frame, "항만")
+    assert found is not None
+    fx, fy, eff_target, _ = found
+    assert eff_target == "오리아스 광장"
+    assert (fx, fy) == nodes[0]
+
+
+def test_zone_tracker_ignores_act6_set_source_and_preserves_hideout(tmp_path):
+    import time
+    from play_runtime import vision_session as vs
+
+    now = time.time()
+    ts1 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 5.0))
+    ts2 = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(now - 1.0))
+    log_path = tmp_path / "KakaoClient.txt"
+    log_path.write_text(
+        "\n".join(
+            [
+                f"{ts1} 100 a1b2c3d4 [INFO Client 4321] : 성소 은신처에 진입했습니다.",
+                f"{ts2} 200 a1b2c3d4 [INFO Client 4321] [SCENE] Set Source [6장]",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert vs._extract_verified_area_transition("[SCENE] Set Source [6장]") is None
+
+    tracker = vs._ZoneTracker(root=tmp_path / "training", log_path=log_path)
+    tracker.bind_target(4321, process_create_time=now - 60.0)
+    kind, _ = tracker.poll(force=True)
+    assert kind == "hideout"
+    assert tracker.zone_kind == "hideout"
+    assert tracker.zone_name == "성소 은신처"
+    assert tracker.log_zone_name == "성소 은신처"
+
+
+
+
 
 
 

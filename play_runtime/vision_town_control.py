@@ -32,7 +32,7 @@ _SESSION_BOUNDARY_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_ZONE_SCENE_RE = re.compile(
-    r"^(?:act\s*\d+|loading|login|character\s*select|title|캐릭터\s*선택|로그인|로딩)$",
+    r"^(?:\([^)]*\)|\d+장|act\s*\d+|엔드게임|endgame|world|credits|loading|login|select|character\s*select|title|none|unknown|캐릭터\s*선택|로그인|로딩)$",
     re.IGNORECASE,
 )
 _AMBIGUOUS_TARGET_RE = re.compile(r"[/,|;]|\s+(?:또는|or)\s+", re.IGNORECASE)
@@ -95,6 +95,7 @@ _PROHIBITED_OCR_TOKENS = frozenset(
 )
 _NON_WAYPOINT_CLOSE_POINTS = ((938, 51), (327, 51), (475, 120))
 _WAYPOINT_CLOSE_POINT = (612, 32)
+_WAYPOINT_CLOSE_POINTS = ((612, 32), (750, 25))
 _MAX_EVAL_BYTES = 4 * 1024 * 1024
 _MAX_MODEL_BYTES = 64 * 1024 * 1024
 _ALLOWED_TOWN_KINDS = frozenset({"town_move", "waypoint_open", "waypoint_select"})
@@ -1104,6 +1105,30 @@ def _parse_ocr_rows(raw_rows: Any) -> list[dict[str, Any]]:
     return parsed
 
 
+def find_waypoint_blue_nodes(frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+    """Detect blue waypoint orbs inside the waypoint map area, excluding close buttons and top tabs."""
+    if not isinstance(frame_bgr, np.ndarray) or frame_bgr.shape != (_FRAME_HEIGHT, _FRAME_WIDTH, 3):
+        return []
+    import cv2
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (85, 65, 142), (132, 255, 255))
+    num, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
+    nodes: list[tuple[int, int]] = []
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < 40:
+            continue
+        cx = int(round(float(centroids[i][0])))
+        cy = int(round(float(centroids[i][1])))
+        if not (45 < cx < 908 and 76 < cy < 469):
+            continue
+        if any(math.hypot(cx - clx, cy - cly) <= 28.0 for clx, cly in _WAYPOINT_CLOSE_POINTS):
+            continue
+        nodes.append((cx, cy))
+    nodes.sort(key=lambda pt: (pt[1], pt[0]))
+    return nodes
+
+
 class TownDecisionGate:
     def __init__(
         self,
@@ -1161,6 +1186,8 @@ class TownDecisionGate:
         self._transition_origin = ""
         self._transition_target = ""
         self._transition_log_offset = -1
+        self._local_hover_idx = 0
+        self._local_hover_last_mono = 0.0
         self._transition_log_ts = -1.0
         self._transition_log_path: Path | None = None
 
@@ -1538,7 +1565,7 @@ class TownDecisionGate:
         px, py = predicted_px
         if not (45 < px < 908 and 76 < py < 469):
             return None, "cursor_out_of_bounds", "거점 선택 좌표가 순간이동 지도 범위를 벗어났습니다."
-        if math.hypot(px - _WAYPOINT_CLOSE_POINT[0], py - _WAYPOINT_CLOSE_POINT[1]) <= 28.0:
+        if any(math.hypot(px - cx, py - cy) <= 28.0 for cx, cy in _WAYPOINT_CLOSE_POINTS):
             return None, "cursor_out_of_bounds", "거점 선택 좌표가 닫기 버튼과 겹쳐 차단했습니다."
         top = max(20, py - 210)
         bottom = min(_FRAME_HEIGHT, py + 66)
@@ -1888,6 +1915,24 @@ class TownDecisionGate:
             exam_id=_LOCAL_FALLBACK_HEX64,
         )
 
+    def next_local_waypoint_hover_px(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        now_mono: float | None = None,
+        min_interval_sec: float = 0.55,
+    ) -> tuple[int, int] | None:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        if self._local_hover_last_mono > 0.0 and (now_m - self._local_hover_last_mono) < min_interval_sec:
+            return None
+        nodes = find_waypoint_blue_nodes(frame_bgr)
+        if not nodes:
+            return None
+        pt = nodes[self._local_hover_idx % len(nodes)]
+        self._local_hover_idx = (self._local_hover_idx + 1) % len(nodes)
+        self._local_hover_last_mono = now_m
+        return pt
+
     def _find_local_waypoint_select(
         self,
         frame_bgr: np.ndarray,
@@ -1899,6 +1944,17 @@ class TownDecisionGate:
             return None
         if not isinstance(rows, list):
             return None
+        nodes = find_waypoint_blue_nodes(frame_bgr)
+
+        def _snap_to_node(cx: int, cy: int) -> tuple[int, int]:
+            best = None
+            for bx, by in nodes:
+                if abs(cx - bx) <= 165 and -70 <= (by - cy) <= 200:
+                    d = math.hypot(cx - bx, cy - by)
+                    if best is None or d < best[0]:
+                        best = (d, bx, by)
+            return (best[1], best[2]) if best is not None else (cx, cy)
+
         target_norm = _normalize_ko(target_zone)
         fallback_field: tuple[int, int, str, list[dict[str, Any]]] | None = None
         for row in rows:
@@ -1917,14 +1973,16 @@ class TownDecisionGate:
             cy = int(round(float(y) + float(h) / 2.0))
             if not (45 < cx < 908 and 76 < cy < 469):
                 continue
-            if math.hypot(cx - 612, cy - 32) <= 28.0:
+            if any(math.hypot(cx - clx, cy - cly) <= 28.0 for clx, cly in _WAYPOINT_CLOSE_POINTS):
                 continue
             row_norm = _normalize_ko(text)
             if target_norm and (row_norm == target_norm or target_norm in row_norm):
-                return cx, cy, target_zone, rows
+                sx, sy = _snap_to_node(cx, cy)
+                return sx, sy, target_zone, rows
             canon = canonical_zone_name(text)
             if canon and not is_verified_town(canon) and fallback_field is None:
-                fallback_field = (cx, cy, canon, rows)
+                sx, sy = _snap_to_node(cx, cy)
+                fallback_field = (sx, sy, canon, rows)
         return fallback_field
 
     def decide(

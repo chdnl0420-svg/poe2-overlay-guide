@@ -369,13 +369,21 @@ def waypoint_map(frame):
 
 def _map_title(frame,title):
     from .poe2_quest_goal_matcher import PersistentWinRtOcr,normalize_ko_text
-    if frame is None or frame.shape[:2]!=(576,960) or not close_point(frame,612,32):
+    if frame is None or frame.shape[:2]!=(576,960):
+        return False
+    has_legacy_close=close_point(frame,612,32)
+    has_7tab_close=(title=="순간이동" and close_point(frame,750,25))
+    if not (has_legacy_close or has_7tab_close):
         return False
     ocr=PersistentWinRtOcr("ko")
     try:
-        crops=[(25,42,415,546,scale) for scale in (4,5,3)]
-        if title=="순간이동":
-            crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
+        crops=[]
+        if has_legacy_close:
+            crops.extend([(25,42,415,546,scale) for scale in (4,5,3)])
+            if title=="순간이동":
+                crops.extend([(21,42,425,542,3),(24,40,443,512,4)])
+        if has_7tab_close:
+            crops.extend([(10,36,530,670,scale) for scale in (4,5,3)])
         for top,bottom,left,right,scale in crops:
             lines=ocr.recognize_bgr(frame[top:bottom,left:right],upscale=scale)
             if len(lines)==1 and normalize_ko_text(lines[0]["text"])==title:

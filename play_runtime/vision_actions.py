@@ -20,6 +20,7 @@ _RATE_WINDOW_SECONDS = 1.0
 _TOWN_PERMIT_KEY = "_vision_town_click_permit"
 _TOWN_PERMIT_TOKEN = object()
 _TOWN_WAYPOINT_CLOSE_POINT = (612, 32)
+_TOWN_WAYPOINT_CLOSE_POINTS = ((612, 32), (750, 25))
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 
@@ -113,7 +114,7 @@ def attach_town_permit(shot, decision):
     else:
         if not (45 < px < 908 and 76 < py < 469):
             return None
-        if math.hypot(px - _TOWN_WAYPOINT_CLOSE_POINT[0], py - _TOWN_WAYPOINT_CLOSE_POINT[1]) <= 28.0:
+        if any(math.hypot(px - cx, py - cy) <= 28.0 for cx, cy in _TOWN_WAYPOINT_CLOSE_POINTS):
             return None
     dx, dy = round(uf * w), round(vf * h)
     point = (x + dx, y + dy)
