@@ -544,6 +544,28 @@ def test_local_waypoint_decide_avoids_duplicate_waypoint_and_ocr_calls(tmp_path)
     assert len(ocr_calls) == 1
 
 
+def test_capture_ok_strict_default_and_relaxed_town_max_age():
+    import time
+    import pytest
+    from play_runtime import vision_session as vs
+
+    now = time.monotonic()
+    shot = {
+        "ok": True,
+        "gameHwnd": 1234,
+        "cropFallback": False,
+        "captureStart": now - 0.45,
+    }
+    # Strict default (0.16s) rejects 0.45s age
+    with pytest.raises(vs._Stop) as exc_info:
+        vs._capture_ok(shot, 1234, None)
+    assert exc_info.value.code == "capture_stale"
+
+    # Relaxed town revalidation max_age=1.5s accepts 0.45s age after local OCR
+    vs._capture_ok(shot, 1234, None, max_age=1.5)
+
+
+
 
 
 

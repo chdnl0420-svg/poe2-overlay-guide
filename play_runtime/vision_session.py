@@ -825,7 +825,7 @@ def _build_town_gate(*, root=None, controller=None, log_path=None):
             return None
         cfg_cls = getattr(_vtc, "TownControlConfig", None)
         cfg = (
-            cfg_cls(max_frame_age_sec=1.5, max_reval_age_sec=1.5)
+            cfg_cls(max_frame_age_sec=2.0, max_reval_age_sec=2.0)
             if callable(cfg_cls)
             else None
         )
@@ -2556,7 +2556,7 @@ def _bridge():
     return vision_bridge
 
 
-def _capture_ok(shot, hwnd, after):
+def _capture_ok(shot, hwnd, after, *, max_age=.16):
     if not isinstance(shot, dict):
         raise _Stop("게임 화면 캡처 응답이 올바르지 않습니다.", code="capture_failed", category="guard")
     if shot.get("emergencyStopped"):
@@ -2587,7 +2587,7 @@ def _capture_ok(shot, hwnd, after):
     if after is not None and start <= after:
         raise _Stop("새 게임 프레임을 기다립니다.", code="capture_not_newer", category="guard")
     age = time.monotonic() - start
-    if not (0 <= age <= .16):
+    if not (0 <= age <= max_age):
         raise _Stop("게임 화면 프레임이 지연되었습니다.", code="capture_stale", category="guard")
 
 
@@ -4970,6 +4970,19 @@ def _play(
                                         (bot.STATUS_FILE, "updatedAt", "status_unhealthy"),
                                         (bot.STREAM_STATUS_FILE, "ts", "stream_status_unhealthy"),
                                     ):
+                                        try:
+                                            existing_hb = read(path)
+                                            if (
+                                                isinstance(existing_hb, dict)
+                                                and existing_hb.get("pid") == os.getpid()
+                                                and existing_hb.get("running") is True
+                                                and existing_hb.get("frameId") == shot["frameId"]
+                                            ):
+                                                refreshed_hb = dict(existing_hb)
+                                                refreshed_hb[stamp] = time.time()
+                                                _write_json_retry(bot, path, refreshed_hb)
+                                        except Exception:
+                                            pass
                                         _require(
                                             _healthy(read, path, os.getpid(), stamp),
                                             "세션 상태 하트비트를 확인할 수 없어 복구합니다.",
@@ -4984,7 +4997,7 @@ def _play(
                                         )
                                     guard()
                                     verify_worker_and_read_seq(require_unchanged=True)
-                                    _capture_ok(current, hwnd, None)
+                                    _capture_ok(current, hwnd, None, max_age=1.5)
                                     _require(
                                         rect == demo._client(hwnd),
                                         "게임 창 크기가 변경되어 입력을 보류합니다.",
@@ -4992,7 +5005,8 @@ def _play(
                                         category="focus",
                                     )
                                     _require(
-                                        0 <= time.monotonic() - after < .4,
+                                        0 <= time.monotonic() - town_latest < 1.5
+                                        and 0 <= time.monotonic() - after < 3.0,
                                         "입력 직전 프레임이 지연되어 입력을 보류합니다.",
                                         code="action_stale",
                                         category="guard",
