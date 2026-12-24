@@ -966,6 +966,19 @@ def test_revive_point_from_overlay_scales_to_input_image_resolution(monkeypatch)
     assert 830 <= pt[1] <= 890
 
 
+def test_field_explore_walk_breaks_static_deadlock_and_confirmed_tracks_moving_target():
+    from play_runtime import vision_session as vs
+
+    # Static streak >= 14 in field (e.g., repeated aim_forbidden_zone near checkpoint) triggers WASD escape
+    assert vs._should_field_explore_walk(zone_kind="field", field_empty_streak=0, static_streak=14) is True
+    assert vs._should_field_explore_walk(zone_kind="field", field_empty_streak=0, static_streak=13) is False
+    assert vs._should_field_explore_walk(zone_kind="hideout", field_empty_streak=0, static_streak=50) is False
+
+    # _confirmed allows 24px moving-monster tracking while still rejecting 40px aim jump
+    assert vs._confirmed((480, 200), (504, 200)) is True
+    assert vs._confirmed((480, 200), (520, 200)) is False
+
+
 
 
 

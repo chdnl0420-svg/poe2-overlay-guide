@@ -141,7 +141,7 @@ def identify(frame, slot):
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
-    names, _, templates, means = catalog()
+    names, meta, templates, means = catalog()
 
     def distances(patches):
         return cv2.batchDistance(fingerprints(patches), templates, cv2.CV_32S,
@@ -175,7 +175,20 @@ def identify(frame, slot):
             crops.extend(wide_crops)
     i = int(dist[:, 0].argmin())
     best = int(idx[i, 0])
-    if dist[i, 0] > 148 or dist[idx != best].min()-dist[i, 0] < 18:
+    if dist[i, 0] > 148:
+        return None
+    rival_mask = idx != best
+    rival_min = int(dist[rival_mask].min())
+    min_gap = 18
+    if rival_min - int(dist[i, 0]) < 18:
+        rival_flat = int(np.argmin(np.where(rival_mask, dist, 10**9)))
+        rival_idx = int(idx.reshape(-1)[rival_flat])
+        attack_roles = ("primary", "area", "channel")
+        best_role = meta.get(names[best], ("", ""))[1]
+        rival_role = meta.get(names[rival_idx], ("", ""))[1]
+        if best_role in attack_roles and rival_role in attack_roles:
+            min_gap = 10
+    if rival_min - int(dist[i, 0]) < min_gap:
         return None
     if crops[i].mean() < means[best]*.73:
         return None

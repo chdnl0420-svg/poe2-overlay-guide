@@ -63,3 +63,23 @@ class SkillSlotAlignmentTests(unittest.TestCase):
         target = self.frame[508:528, 781:801]
         name, _ = self.match(1, target)
         self.assertEqual(name, "candidate")
+
+    def test_combat_attack_pair_allows_gap_between_10_and_17(self):
+        target = self.frame[508:528, 831:851]
+        templates = np.array([[0] * 96, [255] * 96], dtype=np.uint8)
+
+        def fingerprints(crops):
+            bits = np.zeros((len(crops), 768), dtype=np.uint8)
+            for i, crop in enumerate(crops):
+                distance = 143 if np.array_equal(crop, target) else 384
+                if i == 0:
+                    distance = 768 - 160
+                bits[i, :distance] = 1
+            return np.packbits(bits, axis=1)
+
+        meta = {"Explosive_Spear": ("폭발 창", "area"), "Unearth": ("발굴", "primary")}
+        catalog = (["Explosive_Spear", "Unearth"], meta, templates, [100, 100])
+        with patch.object(skill_bar, "catalog", return_value=catalog), patch.object(
+            skill_bar, "fingerprints", side_effect=fingerprints
+        ):
+            self.assertEqual(skill_bar.identify(self.frame, 3), "Explosive_Spear")

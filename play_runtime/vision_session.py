@@ -786,8 +786,9 @@ def _should_field_explore_walk(
     *,
     zone_kind: str,
     field_empty_streak: int,
+    static_streak: int = 0,
 ) -> bool:
-    return bool(zone_kind not in ("hideout", "town") and field_empty_streak >= 10)
+    return bool(zone_kind not in ("hideout", "town") and (field_empty_streak >= 10 or static_streak >= 14))
 
 
 def _advance_hub_explore_dir(
@@ -3184,7 +3185,7 @@ def _clear_aim(bot, frame, point):
 
 
 def _confirmed(previous, point):
-    return previous is not None and sum((a-b)**2 for a, b in zip(previous, point)) <= 16**2
+    return previous is not None and sum((a-b)**2 for a, b in zip(previous, point)) <= 32**2
 
 
 class _ClickGate:
@@ -5535,6 +5536,7 @@ def _play(
                         elif _should_field_explore_walk(
                             zone_kind=zone_kind,
                             field_empty_streak=field_empty_streak,
+                            static_streak=cur_static,
                         ):
                             now_exp = time.monotonic()
                             field_explore_idx, field_explore_rot_at = _advance_hub_explore_dir(
