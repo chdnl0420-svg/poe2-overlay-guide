@@ -823,7 +823,18 @@ def _build_town_gate(*, root=None, controller=None, log_path=None):
         gate_cls = getattr(_vtc, "TownDecisionGate", None)
         if not callable(gate_cls):
             return None
-        return gate_cls(root=root, log_path=log_path, allow_local_waypoint_fallback=True)
+        cfg_cls = getattr(_vtc, "TownControlConfig", None)
+        cfg = (
+            cfg_cls(max_frame_age_sec=1.5, max_reval_age_sec=1.5)
+            if callable(cfg_cls)
+            else None
+        )
+        return gate_cls(
+            root=root,
+            log_path=log_path,
+            config=cfg,
+            allow_local_waypoint_fallback=True,
+        )
     except Exception:
         return None
 
@@ -4771,7 +4782,7 @@ def _play(
                                 continue
 
                             guard()
-                            if not (0 <= time.monotonic() - after < .4):
+                            if not (0 <= time.monotonic() - after < 1.5):
                                 try:
                                     town_gate.acknowledge(
                                         town_decision,

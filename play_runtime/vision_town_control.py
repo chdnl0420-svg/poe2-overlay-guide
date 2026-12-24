@@ -1489,6 +1489,8 @@ class TownDecisionGate:
         self,
         frame_bgr: np.ndarray,
         predicted_px: tuple[int, int],
+        *,
+        precomputed_waypoint: tuple[int, int] | None = None,
     ) -> tuple[tuple[int, int] | None, str, str]:
         px, py = predicted_px
         if not (65 < px < 895 and 95 < py < 444):
@@ -1507,10 +1509,13 @@ class TownDecisionGate:
                 return None, "checkpoint_forbidden", "예측 위치에서 체크포인트가 감지되어 클릭을 차단했습니다."
             if norm in _PROHIBITED_OCR_TOKENS:
                 return None, "prohibited_ui_open", f"예측 위치에서 금지된 대상({row['text']})이 감지되어 차단했습니다."
-        try:
-            confirmed = self._waypoint_name_fn(frame_bgr)
-        except Exception:
-            return None, "waypoint_check_failed", "거점 시각 검증 중 오류가 발생했습니다."
+        if precomputed_waypoint is not None:
+            confirmed = precomputed_waypoint
+        else:
+            try:
+                confirmed = self._waypoint_name_fn(frame_bgr)
+            except Exception:
+                return None, "waypoint_check_failed", "거점 시각 검증 중 오류가 발생했습니다."
         if (
             not isinstance(confirmed, (tuple, list))
             or len(confirmed) != 2
@@ -1527,6 +1532,8 @@ class TownDecisionGate:
         frame_bgr: np.ndarray,
         predicted_px: tuple[int, int],
         target_zone: str,
+        *,
+        precomputed_ocr_rows: list[dict[str, Any]] | None = None,
     ) -> tuple[tuple[int, int] | None, str, str]:
         px, py = predicted_px
         if not (45 < px < 908 and 76 < py < 469):
@@ -1537,13 +1544,29 @@ class TownDecisionGate:
         bottom = min(_FRAME_HEIGHT, py + 66)
         left = max(0, px - 200)
         right = min(_FRAME_WIDTH, px + 200)
-        patch = frame_bgr[top:bottom, left:right]
-        if patch.size == 0:
-            return None, "waypoint_target_ocr_unverified", "목적지 OCR 영역을 추출할 수 없습니다."
-        try:
-            rows = _parse_ocr_rows(self._ocr_reader_fn(patch))
-        except Exception:
-            return None, "waypoint_target_ocr_failed", "로컬 한글 OCR 검증 중 오류가 발생했습니다."
+        if precomputed_ocr_rows is not None:
+            rows = []
+            for row in _parse_ocr_rows(precomputed_ocr_rows):
+                rcx = row["x"] + row["w"] * 0.5
+                rcy = row["y"] + row["h"] * 0.5
+                if left <= rcx <= right and top <= rcy <= bottom:
+                    rows.append(
+                        {
+                            "text": row["text"],
+                            "x": row["x"] - left,
+                            "y": row["y"] - top,
+                            "w": row["w"],
+                            "h": row["h"],
+                        }
+                    )
+        else:
+            patch = frame_bgr[top:bottom, left:right]
+            if patch.size == 0:
+                return None, "waypoint_target_ocr_unverified", "목적지 OCR 영역을 추출할 수 없습니다."
+            try:
+                rows = _parse_ocr_rows(self._ocr_reader_fn(patch))
+            except Exception:
+                return None, "waypoint_target_ocr_failed", "로컬 한글 OCR 검증 중 오류가 발생했습니다."
         if not rows:
             return None, "waypoint_target_ocr_unverified", f"예측 위치에서 목적지({target_zone}) 한글 이름을 확인하지 못했습니다."
 
@@ -1869,7 +1892,7 @@ class TownDecisionGate:
         self,
         frame_bgr: np.ndarray,
         target_zone: str,
-    ) -> tuple[int, int, str] | None:
+    ) -> tuple[int, int, str, list[dict[str, Any]]] | None:
         try:
             rows = self._ocr_reader_fn(frame_bgr)
         except Exception:
@@ -1877,7 +1900,7 @@ class TownDecisionGate:
         if not isinstance(rows, list):
             return None
         target_norm = _normalize_ko(target_zone)
-        fallback_field: tuple[int, int, str] | None = None
+        fallback_field: tuple[int, int, str, list[dict[str, Any]]] | None = None
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -1898,10 +1921,10 @@ class TownDecisionGate:
                 continue
             row_norm = _normalize_ko(text)
             if target_norm and (row_norm == target_norm or target_norm in row_norm):
-                return cx, cy, target_zone
+                return cx, cy, target_zone, rows
             canon = canonical_zone_name(text)
             if canon and not is_verified_town(canon) and fallback_field is None:
-                fallback_field = (cx, cy, canon)
+                fallback_field = (cx, cy, canon, rows)
         return fallback_field
 
     def decide(
@@ -2140,6 +2163,7 @@ class TownDecisionGate:
                         exam_id=artifact.exam_id,
                     )
             effective_target = target_zone
+            precomputed_ocr_rows = None
             if artifact.model_path is None and self._allow_local_waypoint_fallback:
                 found_wp = self._find_local_waypoint_select(frame_bgr, target_zone)
                 if found_wp is None:
@@ -2155,7 +2179,7 @@ class TownDecisionGate:
                         model_sha256=artifact.model_sha256,
                         exam_id=artifact.exam_id,
                     )
-                fx, fy, effective_target = found_wp
+                fx, fy, effective_target, precomputed_ocr_rows = found_wp
                 self._active_target = effective_target
                 pred = {
                     "actions": ["mouse_left"],
@@ -2215,6 +2239,7 @@ class TownDecisionGate:
                 frame_bgr,
                 target_px,
                 effective_target,
+                precomputed_ocr_rows=precomputed_ocr_rows,
             )
             if verified_px is None:
                 self._pair = None
@@ -2375,7 +2400,11 @@ class TownDecisionGate:
                         exam_id=artifact.exam_id,
                     )
                 target_px = _cursor_to_px(cursor)
-                verified_px, wp_reason, wp_diag = self._verify_waypoint_open_point(frame_bgr, target_px)
+                verified_px, wp_reason, wp_diag = self._verify_waypoint_open_point(
+                    frame_bgr,
+                    target_px,
+                    precomputed_waypoint=detected_waypoint,
+                )
                 if verified_px is None:
                     self._pair = None
                     return self._hold(

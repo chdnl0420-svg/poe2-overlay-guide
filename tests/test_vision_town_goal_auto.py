@@ -494,6 +494,57 @@ def test_should_hub_explore_walk_triggers_on_wall_stall_even_with_non_empty_keys
     assert (idx, rot) == (2, 103.52)
 
 
+def test_local_waypoint_decide_avoids_duplicate_waypoint_and_ocr_calls(tmp_path):
+    import numpy as np
+    from play_runtime import vision_town_control as vtc
+
+    root, log_path, now = _setup_hideout_goal(tmp_path, target="항만")
+    frame = np.random.default_rng(13).integers(20, 220, size=(576, 960, 3), dtype=np.uint8)
+    wp_calls = []
+    ocr_calls = []
+
+    def count_wp(f):
+        wp_calls.append(1)
+        return (459, 144)
+
+    def count_ocr(f):
+        ocr_calls.append(1)
+        return [{"text": "오리아스 광장", "x": 300, "y": 200, "w": 80, "h": 20}]
+
+    # 1) waypoint_open: waypoint_name_fn called once per decide(), not twice
+    gate_open = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=count_wp,
+        waypoint_map_fn=lambda f: False,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [],
+        ocr_reader_fn=lambda f: [],
+        prohibited_ui_fn=lambda f: False,
+    )
+    gate_open.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert len(wp_calls) == 1
+
+    # 2) waypoint_select: ocr_reader_fn called once per decide(), not twice
+    gate_sel = vtc.TownDecisionGate(
+        root=root,
+        artifact_dir=tmp_path / "missing_town_model",
+        log_path=log_path,
+        allow_local_waypoint_fallback=True,
+        waypoint_name_fn=lambda f: None,
+        waypoint_map_fn=lambda f: True,
+        checkpoint_map_fn=lambda f: False,
+        detect_headers_fn=lambda f: [{"panel": "waypoint", "text": "거점", "x": 100, "y": 40, "w": 40, "h": 20}],
+        ocr_reader_fn=count_ocr,
+        prohibited_ui_fn=lambda f: False,
+    )
+    gate_sel.decide(frame_bgr=frame, frame_id=1, captured_at=now + 1.0, now=now + 1.05)
+    assert len(ocr_calls) == 1
+
+
+
 
 
 

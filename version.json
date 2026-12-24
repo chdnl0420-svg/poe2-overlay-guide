@@ -1,4 +1,4 @@
 {
-  "version": "1.1.242",
-  "release_notes": "은신처·마을에서 거점을 찾을 때 왕복 진동(oscillation)이나 장시간 스캔(local_waypoint_scanning)을 감지하면 아래쪽 홀 방향부터 8방향 순수 WASD 탐색(hub_waypoint_exploring)을 유지하고 벽 접촉 시 빠르게 방향을 전환하도록 개선했습니다."
+  "version": "1.1.243",
+  "release_notes": "거점 탐지·선택 검증 시 동일 프레임 내 중복 OCR 및 템플릿 매칭을 제거(precomputed_waypoint/precomputed_ocr_rows 재사용)하고, 마을 거점 게이트 전용 프레임 신선도 허용치를 1.5초로 조정해 prediction_stale 반복 리셋을 해소했습니다."
 }
