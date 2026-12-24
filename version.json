@@ -1,4 +1,4 @@
 {
-  "version": "1.1.244",
-  "release_notes": "마을 거점 재검증 경로에만 전용 캡처 신선도 허용치(max_age=1.5초)와 하트비트 갱신을 적용해 거점 클릭 직전 capture_stale 반복 리셋을 해소했습니다(전투 0.16초/0.4초 엄격 기준 유지)."
+  "version": "1.1.245",
+  "release_notes": "마을 거점 클릭 직전 STREAM_STATUS_FILE 하트비트 갱신 호출의 누락 인자와 숨은 예외 처리를 수정해 stream_status_unhealthy 반복 취소를 해소했습니다."
 }

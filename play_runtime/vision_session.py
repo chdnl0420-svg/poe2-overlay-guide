@@ -4808,6 +4808,17 @@ def _play(
                                 stop_label=stop_label,
                                 mode_label=mode_label,
                             )
+                            _write_json_retry(
+                                bot,
+                                bot.STREAM_STATUS_FILE,
+                                dict(sample, ts=time.time()),
+                                cancel,
+                                code="stream_status_write_failed",
+                                message="스트림 상태 파일 갱신에 실패해 복구합니다.",
+                                category="worker",
+                                stop_label=stop_label,
+                                mode_label=mode_label,
+                            )
                             shot["client"] = rect
                             vision_ranged.clear_permit(shot)
                             if callable(_clear_town_permit):
@@ -4970,19 +4981,26 @@ def _play(
                                         (bot.STATUS_FILE, "updatedAt", "status_unhealthy"),
                                         (bot.STREAM_STATUS_FILE, "ts", "stream_status_unhealthy"),
                                     ):
-                                        try:
-                                            existing_hb = read(path)
-                                            if (
-                                                isinstance(existing_hb, dict)
-                                                and existing_hb.get("pid") == os.getpid()
-                                                and existing_hb.get("running") is True
-                                                and existing_hb.get("frameId") == shot["frameId"]
-                                            ):
-                                                refreshed_hb = dict(existing_hb)
-                                                refreshed_hb[stamp] = time.time()
-                                                _write_json_retry(bot, path, refreshed_hb)
-                                        except Exception:
-                                            pass
+                                        existing_hb = read(path)
+                                        if (
+                                            isinstance(existing_hb, dict)
+                                            and existing_hb.get("pid") == os.getpid()
+                                            and existing_hb.get("running") is True
+                                            and existing_hb.get("frameId") == shot["frameId"]
+                                        ):
+                                            refreshed_hb = dict(existing_hb)
+                                            refreshed_hb[stamp] = time.time()
+                                            _write_json_retry(
+                                                bot,
+                                                path,
+                                                refreshed_hb,
+                                                cancel,
+                                                code=f"{err_code}_write_failed",
+                                                message="세션 상태 파일 갱신에 실패해 복구합니다.",
+                                                category="worker",
+                                                stop_label=stop_label,
+                                                mode_label=mode_label,
+                                            )
                                         _require(
                                             _healthy(read, path, os.getpid(), stamp),
                                             "세션 상태 하트비트를 확인할 수 없어 복구합니다.",

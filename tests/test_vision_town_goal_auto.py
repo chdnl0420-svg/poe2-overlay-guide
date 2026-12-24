@@ -565,6 +565,62 @@ def test_capture_ok_strict_default_and_relaxed_town_max_age():
     vs._capture_ok(shot, 1234, None, max_age=1.5)
 
 
+def test_write_json_retry_refreshes_heartbeat_files_for_town_allow(tmp_path):
+    import json
+    import os
+    import threading
+    import time
+    from types import SimpleNamespace
+    from play_runtime import vision_session as vs
+
+    status_path = tmp_path / "status.json"
+    stream_path = tmp_path / "stream_status.json"
+    old_ts = time.time() - 2.0
+    base_payload = {
+        "pid": os.getpid(),
+        "running": True,
+        "frameId": 42,
+        "updatedAt": old_ts,
+        "ts": old_ts,
+    }
+
+    def write_json(path, data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return True
+
+    def read_json(path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    bot = SimpleNamespace(write_json_safe=write_json)
+    write_json(status_path, base_payload)
+    write_json(stream_path, base_payload)
+    # Stale (>1.25s) before refresh
+    assert vs._healthy(read_json, status_path, os.getpid(), "updatedAt") is False
+    assert vs._healthy(read_json, stream_path, os.getpid(), "ts") is False
+
+    cancel = threading.Event()
+    for path, stamp, err_code in (
+        (status_path, "updatedAt", "status_unhealthy"),
+        (stream_path, "ts", "stream_status_unhealthy"),
+    ):
+        refreshed = dict(read_json(path))
+        refreshed[stamp] = time.time()
+        vs._write_json_retry(
+            bot,
+            path,
+            refreshed,
+            cancel,
+            code=f"{err_code}_write_failed",
+            message="세션 상태 파일 갱신에 실패해 복구합니다.",
+            category="worker",
+            stop_label="연습 AI 중지",
+            mode_label="연습 AI",
+        )
+        assert vs._healthy(read_json, path, os.getpid(), stamp) is True
+        assert read_json(path)["frameId"] == 42
+
+
+
 
 
 
