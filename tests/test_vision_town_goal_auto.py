@@ -663,8 +663,8 @@ def test_waypoint_blue_nodes_detection_hover_cycle_and_snap(tmp_path):
     gate._local_hover_last_mono = 0.0
     h1 = gate.next_local_waypoint_hover_px(frame, now_mono=10.0)
     assert h1 == nodes[0]
-    assert gate.next_local_waypoint_hover_px(frame, now_mono=10.3) is None
-    h2 = gate.next_local_waypoint_hover_px(frame, now_mono=10.6)
+    assert gate.next_local_waypoint_hover_px(frame, now_mono=10.5) is None
+    h2 = gate.next_local_waypoint_hover_px(frame, now_mono=10.85)
     assert h2 == nodes[1]
 
     # _find_local_waypoint_select snaps tooltip OCR (320, 180) to blue orb (316, 226)
@@ -784,6 +784,18 @@ def test_panels_7tab_ocr_typo_tolerance_for_waypoint_title(monkeypatch):
     frame = np.full((576, 960, 3), 25, dtype=np.uint8)
     frame[10:19, 596:605] = (20, 40, 200)
     assert panels.waypoint_map(frame) is True
+
+
+def test_ensure_auto_town_goal_refreshes_observed_at_after_15s(tmp_path):
+    root, log_path, now = _setup_hideout_goal(tmp_path, target="항만")
+    # Before 15s: keeps original observed_at
+    g1 = vtg.ensure_auto_town_goal(root, current_zone="성소 은신처", log_path=log_path, now=now + 10.0)
+    assert g1 is not None and g1["observed_at"] == now
+    # After 15s (e.g. 20s): refreshes observed_at so TownControlConfig(30s) never hits goal_stale
+    g2 = vtg.ensure_auto_town_goal(root, current_zone="성소 은신처", log_path=log_path, now=now + 20.0)
+    assert g2 is not None and g2["observed_at"] == now + 20.0
+    assert g2["target"] == "항만"
+
 
 
 

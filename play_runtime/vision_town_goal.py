@@ -835,6 +835,7 @@ def ensure_auto_town_goal(
     quests: Optional[Sequence[Any]] = None,
     zones: Optional[Sequence[Mapping[str, Any]]] = None,
     now: Optional[float] = None,
+    refresh_after_sec: Optional[float] = 15.0,
 ) -> Optional[Dict[str, Any]]:
     """Ensure an active town/hideout travel goal exists; auto-clear once in a field zone.
 
@@ -861,6 +862,17 @@ def ensure_auto_town_goal(
 
     existing = read_goal(root, log_zone=cur, now=now_ts)
     if existing is not None:
+        if (
+            refresh_after_sec is not None
+            and isinstance(refresh_after_sec, (int, float))
+            and not isinstance(refresh_after_sec, bool)
+            and math.isfinite(float(refresh_after_sec))
+            and float(refresh_after_sec) >= 0.0
+            and float(refresh_after_sec) <= (now_ts - float(existing["observed_at"])) < 30.0
+        ):
+            refreshed = publish_goal(root, {**existing, "observed_at": now_ts})
+            if refreshed is not None:
+                return refreshed
         return existing
 
     # Priority 1: active quest objective

@@ -1921,7 +1921,7 @@ class TownDecisionGate:
         frame_bgr: np.ndarray,
         *,
         now_mono: float | None = None,
-        min_interval_sec: float = 0.55,
+        min_interval_sec: float = 0.80,
     ) -> tuple[int, int] | None:
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         if self._local_hover_last_mono > 0.0 and (now_m - self._local_hover_last_mono) < min_interval_sec:

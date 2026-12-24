@@ -485,8 +485,20 @@ def stash_title(frame):
     return None
 
 def passive_text(patch):
-    from .poe2_quest_goal_matcher import PersistentWinRtOcr
-    ocr=PersistentWinRtOcr("ko")
+    global _MAP_TITLE_OCR_REF, _MAP_TITLE_OCR_CLS
+    from . import poe2_quest_goal_matcher as _pqm
+    ocr_cls = _pqm.PersistentWinRtOcr
+    use_cached = (
+        getattr(ocr_cls, "__module__", "") == _pqm.__name__
+        and getattr(ocr_cls, "__name__", "") == "PersistentWinRtOcr"
+    )
+    if use_cached:
+        with _MAP_TITLE_OCR_LOCK:
+            if _MAP_TITLE_OCR_REF is None or _MAP_TITLE_OCR_CLS is not ocr_cls:
+                _MAP_TITLE_OCR_REF = ocr_cls("ko")
+                _MAP_TITLE_OCR_CLS = ocr_cls
+            return _MAP_TITLE_OCR_REF.recognize_bgr(patch, upscale=4)
+    ocr=ocr_cls("ko")
     try:
         return ocr.recognize_bgr(patch,upscale=4)
     finally:

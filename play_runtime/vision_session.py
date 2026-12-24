@@ -4777,11 +4777,45 @@ def _play(
                                     hover_pt = hover_fn(frame) if callable(hover_fn) else None
                                     if hover_pt is not None:
                                         guard()
+                                        _require(
+                                            _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                            "오버레이 하트비트가 끊겨 복구합니다.",
+                                            code="overlay_unhealthy",
+                                            category="overlay",
+                                        )
+                                        verify_worker_and_read_seq(require_unchanged=True)
+                                        now_hb = time.time()
+                                        _write_json_retry(
+                                            bot,
+                                            bot.STATUS_FILE,
+                                            dict(sample, updatedAt=now_hb),
+                                            cancel,
+                                            code="status_write_failed",
+                                            message="상태 파일 갱신에 실패해 복구합니다.",
+                                            category="worker",
+                                            stop_label=stop_label,
+                                            mode_label=mode_label,
+                                        )
+                                        _write_json_retry(
+                                            bot,
+                                            bot.STREAM_STATUS_FILE,
+                                            dict(sample, ts=now_hb),
+                                            cancel,
+                                            code="stream_status_write_failed",
+                                            message="스트림 상태 파일 갱신에 실패해 복구합니다.",
+                                            category="worker",
+                                            stop_label=stop_label,
+                                            mode_label=mode_label,
+                                        )
                                         hx, hy = hover_pt
                                         sx = rect[0] + round(hx / 960.0 * rect[2])
                                         sy = rect[1] + round(hy / 576.0 * rect[3])
-                                        bot.call_worker("mouse_curve", {"x": sx, "y": sy, "duration": 55})
-                                        diag.record_gate("town_waypoint_hover")
+                                        hover_res = bot.call_worker("mouse_curve", {"x": sx, "y": sy, "duration": 55})
+                                        if isinstance(hover_res, dict) and hover_res.get("ok") is True:
+                                            diag.record_gate("town_waypoint_hover")
+                                        else:
+                                            diag.record_drop("town_waypoint_hover_failed")
+                                            diag.record_gate("town_waypoint_hover_failed")
                                         emitter.emit(f"{mode_label} · 순간이동 거점 확인 중", kind="idle")
                                         continue
                                 if town_reason in ("goal_missing", "already_at_target"):
