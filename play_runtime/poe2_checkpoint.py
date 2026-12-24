@@ -134,17 +134,28 @@ def revive_point_from_overlay(image):
     except Exception:
         return None
     has_death = False
+    death_row = None
     revive_pt = None
     for row in rows:
         txt = str(row.get("text") or "")
         if "사망" in txt:
             has_death = True
+            death_row = row
         if "부활" in txt:
             rx = 410 + int(round(float(row["x"]) + float(row["w"]) * 0.5))
             ry = 375 + int(round(float(row["y"]) + float(row["h"]) * 0.5))
             revive_pt = (rx, ry)
+    if has_death and revive_pt is None and death_row is not None:
+        # 8px-tall revive button text can be mangled by OCR; place click directly below '사망했습니다'.
+        rx = max(430, min(530, 410 + int(round(float(death_row["x"]) + float(death_row["w"]) * 0.5)) + 10))
+        ry = max(418, min(442, 375 + int(round(float(death_row["y"]) + float(death_row["h"]))) + 26))
+        revive_pt = (rx, ry)
     if has_death and revive_pt is not None:
-        return revive_pt
+        ih, iw = image.shape[:2]
+        return (
+            round(revive_pt[0] * iw / 960),
+            round(revive_pt[1] * ih / 576),
+        )
     return None
 
 

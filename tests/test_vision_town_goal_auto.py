@@ -923,6 +923,50 @@ def test_revive_branch_uses_rev_sample_not_unbound_sample():
     assert "dict(sample," not in snippet
 
 
+def test_revive_point_from_overlay_falls_back_below_death_banner_when_button_ocr_mangled(monkeypatch):
+    import numpy as np
+    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+
+    frame = np.full((576, 960, 3), 20, dtype=np.uint8)
+    frame[388:404, 440:520] = (10, 10, 200)
+    monkeypatch.setattr(bot, "estimate_hp_mp_ratio_bgr", lambda f: (0.0, 0.9))
+    monkeypatch.setattr(
+        panels,
+        "passive_text",
+        lambda crop: [
+            {"text": "사망했습니다", "x": 25, "y": 10, "w": 91, "h": 18},
+            {"text": "제크로tl트에Å| 부할", "x": 48, "y": 50, "w": 66, "h": 8},
+        ],
+    )
+    pt = ckpt.revive_point_from_overlay(frame)
+    assert pt is not None
+    assert 450 <= pt[0] <= 530
+    assert 418 <= pt[1] <= 442
+
+
+def test_revive_point_from_overlay_scales_to_input_image_resolution(monkeypatch):
+    import numpy as np
+    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+
+    # 2x resolution image (1920x1152) should return coordinates in 1920x1152 space (matching _button_point)
+    frame = np.full((1152, 1920, 3), 20, dtype=np.uint8)
+    frame[776:808, 880:1040] = (10, 10, 200)
+    monkeypatch.setattr(bot, "estimate_hp_mp_ratio_bgr", lambda f: (0.0, 0.9))
+    monkeypatch.setattr(
+        panels,
+        "passive_text",
+        lambda crop: [
+            {"text": "사망했습니다", "x": 25, "y": 10, "w": 91, "h": 18},
+            {"text": "체크포인트에서 부활", "x": 48, "y": 50, "w": 66, "h": 8},
+        ],
+    )
+    pt = ckpt.revive_point_from_overlay(frame)
+    assert pt is not None
+    assert 900 <= pt[0] <= 1060
+    assert 830 <= pt[1] <= 890
+
+
+
 
 
 

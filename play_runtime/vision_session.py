@@ -4639,8 +4639,9 @@ def _play(
                                         mode_label=mode_label,
                                     )
                                     rx, ry = rev_pt
-                                    sx = rect[0] + round(rx / 960.0 * rect[2])
-                                    sy = rect[1] + round(ry / 576.0 * rect[3])
+                                    fh, fw = frame.shape[:2]
+                                    sx = rect[0] + round(rx / float(fw) * rect[2])
+                                    sy = rect[1] + round(ry / float(fh) * rect[3])
                                     bot.call_worker("mouse_curve", {"x": sx, "y": sy, "duration": 55})
                                     bot.call_worker("click", {"x": sx, "y": sy, "button": "left", "holdMs": 45, "aimed": True})
                                     last_revive_click_mono = now_rev
