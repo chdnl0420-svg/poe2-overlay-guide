@@ -4608,11 +4608,18 @@ def _play(
                                     rev_pt = None
                                 if rev_pt is not None:
                                     guard()
+                                    verify_worker_and_read_seq(require_unchanged=True)
                                     now_hb = time.time()
+                                    rev_sample = dict(
+                                        pid=os.getpid(),
+                                        running=True,
+                                        mode="vision",
+                                        frameId=shot["frameId"],
+                                    )
                                     _write_json_retry(
                                         bot,
                                         bot.STATUS_FILE,
-                                        dict(sample, updatedAt=now_hb),
+                                        dict(rev_sample, updatedAt=now_hb),
                                         cancel,
                                         code="status_write_failed",
                                         message="상태 파일 갱신에 실패해 복구합니다.",
@@ -4623,7 +4630,7 @@ def _play(
                                     _write_json_retry(
                                         bot,
                                         bot.STREAM_STATUS_FILE,
-                                        dict(sample, ts=now_hb),
+                                        dict(rev_sample, ts=now_hb),
                                         cancel,
                                         code="stream_status_write_failed",
                                         message="스트림 상태 파일 갱신에 실패해 복구합니다.",

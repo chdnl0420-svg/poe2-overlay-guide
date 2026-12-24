@@ -910,6 +910,20 @@ def test_revive_point_from_overlay_detects_death_banner_and_button(monkeypatch):
     assert 415 <= pt[1] <= 445
 
 
+def test_revive_branch_uses_rev_sample_not_unbound_sample():
+    src = (
+        Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py"
+    ).read_text(encoding="utf-8")
+    idx = src.index('diag.record_gate("revive_click")')
+    snippet = src[max(0, idx - 2500) : idx + 80]
+    assert "rev_sample = dict(" in snippet
+    assert "dict(rev_sample, updatedAt=now_hb)" in snippet
+    assert "dict(rev_sample, ts=now_hb)" in snippet
+    assert "verify_worker_and_read_seq(require_unchanged=True)" in snippet
+    assert "dict(sample," not in snippet
+
+
+
 
 
 
