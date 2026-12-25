@@ -131,6 +131,79 @@ def test_protected_gear_sell_attempt_and_destroy_confirm_hard_blocked(tmp_path):
     assert ctrl.snapshot()["safety_blocks"] == 1
 
 
+def test_anchors_loader_and_equipped_danger_zone_hard_block():
+    from play_runtime.vision_atlas_mapping import (
+        is_point_in_equipped_danger_zone,
+        load_atlas_ui_anchors,
+        validate_click_point_safety,
+    )
+
+    anchors = load_atlas_ui_anchors()
+    assert "atlas_ui" in anchors
+    assert "reachable_blue_nodes_norm" in anchors["atlas_ui"]
+    assert "activate_button_norm" in anchors["atlas_ui"]
+
+    # Inside equipped_danger_zone_norm [0.678, 0.125, 0.992, 0.545] -> MUST be blocked
+    assert is_point_in_equipped_danger_zone(0.80, 0.30, anchors) is True
+    ok, reason = validate_click_point_safety(0.80, 0.30, anchors)
+    assert ok is False and reason == "equipped_danger_zone_blocked"
+
+    # Destroy confirm open -> MUST be blocked even at safe point
+    ok2, reason2 = validate_click_point_safety(0.432, 0.695, anchors, destroy_confirm_open=True)
+    assert ok2 is False and reason2 == "destroy_confirm_open"
+
+    # Activate button [0.432, 0.695] -> safe
+    ok3, reason3 = validate_click_point_safety(0.432, 0.695, anchors)
+    assert ok3 is True and reason3 == "ok"
+
+
+def test_build_atlas_observation_from_frame_conservative_and_bgra():
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import (
+        build_atlas_observation_from_frame,
+        load_atlas_ui_anchors,
+    )
+
+    anchors = load_atlas_ui_anchors()
+
+    # Blank/dark frame -> conservative empty observation (no false clicks)
+    dark = np.zeros((576, 960, 4), dtype=np.uint8)
+    obs_dark = build_atlas_observation_from_frame(dark, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anchors)
+    assert obs_dark.atlas_ui_open is False
+    assert obs_dark.atlas_nodes == ()
+    assert obs_dark.map_device_point is None
+
+    # Calibrated BGRA frame with cyan reachable node + gold activate button
+    bgra = np.full((576, 960, 4), 20, dtype=np.uint8)
+    bgra[:, :, 3] = 255
+    nx, ny = anchors["atlas_ui"]["reachable_blue_nodes_norm"][0]
+    px, py = int(round(nx * 960)), int(round(ny * 576))
+    bgra[py - 6 : py + 7, px - 6 : px + 7, :3] = (230, 210, 60)  # BGR cyan glow
+    ax0, ay0, ax1, ay1 = anchors["atlas_ui"]["activate_button_bounds_norm"]
+    bgra[int(ay0 * 576) : int(ay1 * 576), int(ax0 * 960) : int(ax1 * 960), :3] = (40, 150, 210)  # BGR gold
+
+    obs_ui = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anchors)
+    assert obs_ui.atlas_ui_open is True
+    assert len(obs_ui.atlas_nodes) >= 1
+    assert obs_ui.activate_button_point is not None
+
+
+def test_trade_anchors_and_session_wiring_safety():
+    from play_runtime.vision_atlas_mapping import load_atlas_ui_anchors, validate_click_point_safety
+    from play_runtime import vision_session
+
+    anchors = load_atlas_ui_anchors()
+    assert vision_session._TradeUpgradeRewardScorer is not None
+    assert vision_session._NpcMarketListingController is not None
+    assert vision_session._InGameTradeSearchController is not None
+
+    # NPC merchant shop tab and slash market search button are outside equipped danger zone
+    shop_tab = anchors["npc_merchant_shop"]["tab_shop_listing_norm"]
+    search_btn = anchors["slash_in_game_market"]["search_button_norm"]
+    assert validate_click_point_safety(shop_tab[0], shop_tab[1], anchors)[0] is True
+    assert validate_click_point_safety(search_btn[0], search_btn[1], anchors)[0] is True
+
+
 def _run_tiered_cycle(
     ctrl: AtlasMappingController,
     t0: float,

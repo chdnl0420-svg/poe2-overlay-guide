@@ -229,6 +229,8 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "Poe2GuideOverlay",
         "--add-data",
         f"{DATA_DIR / 'acts_zones.json'}{sep}data",
+        "--add-data",
+        f"{DATA_DIR / 'atlas_trade_ui_anchors.json'}{sep}data",
     ]
     for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz",
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",

@@ -16,7 +16,7 @@
 
 - **저장소 경로**: `C:\Users\NX3GAMES\.gemini\antigravity\scratch\poe2-overlay-guide` (`main` 브랜치, `https://github.com/chdnl0420-svg/poe2-overlay-guide`)
 - **역할**: `"POE2 가이드"` 컨트롤 타워
-- **소통 방식**: 쉽고 간결한 일상 한국어로 정직하게 답합니다. 직접 실행 가능한 작업은 사용자에게 떠넘기지 않고 도구로 끝까지 처리합니다.
+- **소통 방식**: 쉽고 간결한 일상 한국어로 정직하게 답합니다. 직접 실행 가능한 작업은 사용자에게 떠넘기지 않고 도구로 끝까지 처리합니다. 사용자가 원하는 최종 목표가 명확할 때는 중간에 "진행할까요?"라고 되묻지 말고 수정 → 테스트 → 배포·업데이트 → 실전 검증·보정까지 완성될 때까지 자동으로 이어서 진행합니다. (`antigravity-computer-use` 워커 `worker.json`은 `elevated: true`로 동작하며, `Poe2GuideOverlay`도 관리자 권한이므로 PoE2 화면 수집·조작·검증을 직접 수행합니다.)
 - **앱 개발·자동 업데이트 절차**:
   1. **모든 코드 작업은 항상 `/CAP:implement` 스킬 절차**(작업 브랜치/CL 확보 → TDD 실패 테스트 확인 → 최소 구현 → 테스트 통과)로 진행합니다.
   2. `version.json` 버전업 → `python build_release.py` 빌드 → Git 커밋/푸시 → GitHub Release 배포.

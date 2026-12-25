@@ -1,0 +1,111 @@
+{
+  "collected_at_kst": "2026-12-25T21:00:00+09:00",
+  "window": {
+    "title": "Path of Exile 2",
+    "hwnd": 38341688,
+    "cropX": -9,
+    "cropY": -9,
+    "width": 2578,
+    "height": 1398
+  },
+  "hideout": {
+    "name": "성소 은신처",
+    "league": "Conquerors of Wraeclast",
+    "navigation_notes": "WASD movement active in client; /hideout teleports to 성소 은신처. Waypoint at center, Ange(앤지)+Stash(보관함) at top-left of main room, Map Device(지도 장치) in north hall through center archway.",
+    "npc_ange": {
+      "world_norm_from_main_room": [0.391, 0.244],
+      "dialog_options_norm": {
+        "currency_exchange": [0.522, 0.502],
+        "manage_shop": [0.522, 0.524],
+        "gamble": [0.522, 0.562],
+        "leave": [0.522, 0.614]
+      }
+    },
+    "map_device": {
+      "world_norm_from_north_hall": [0.502, 0.123],
+      "pedestal_norm_from_north_hall": [0.502, 0.180]
+    }
+  },
+  "atlas_ui": {
+    "screenshot": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_03_atlas_ui.jpg",
+    "panel_screenshot": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_04_atlas_waystone_panel.jpg",
+    "world_close_x_norm": [0.630, 0.056],
+    "endgame_tab_norm": [0.625, 0.091],
+    "player_node_completed_norm": [0.503, 0.453],
+    "reachable_blue_nodes_norm": [
+      [0.592, 0.471],
+      [0.517, 0.625],
+      [0.576, 0.340],
+      [0.409, 0.457],
+      [0.296, 0.500]
+    ],
+    "node_color_features": {
+      "reachable_incomplete": "bright cyan/blue glowing circular orb at node base",
+      "completed": "green glowing dot/ring at node base"
+    },
+    "selected_node_panel_bounds_norm": [0.320, 0.352, 0.545, 0.735],
+    "selected_node_close_x_norm": [0.537, 0.373],
+    "waystone_device_2x2_bounds_norm": [0.399, 0.520, 0.465, 0.638],
+    "waystone_primary_slot_norm": [0.415, 0.549],
+    "tablet_slots_norm": [
+      [0.449, 0.549],
+      [0.415, 0.608],
+      [0.449, 0.608]
+    ],
+    "activate_button_norm": [0.432, 0.695],
+    "activate_button_bounds_norm": [0.402, 0.678, 0.462, 0.712],
+    "inventory_panel": {
+      "close_x_norm": [0.980, 0.087],
+      "equipped_danger_zone_norm": [0.678, 0.125, 0.992, 0.545],
+      "inventory_12x5_grid_bounds_norm": [0.684, 0.561, 0.987, 0.793],
+      "slot_0_0_norm": [0.697, 0.584]
+    }
+  },
+  "slash_in_game_market": {
+    "screenshot": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_05_slash_market.jpg",
+    "open_hotkey": "/",
+    "close_x_norm": [0.308, 0.087],
+    "results_close_x_norm": [0.980, 0.068],
+    "tabs_norm": {
+      "search": [0.059, 0.123],
+      "bookmarks": [0.131, 0.123],
+      "recent": [0.199, 0.123],
+      "ignore": [0.270, 0.123]
+    },
+    "search_input_norm": [0.105, 0.151],
+    "buyout_mode_dropdown_norm": [0.258, 0.151],
+    "type_filters": {
+      "item_category_dropdown_norm": [0.130, 0.223],
+      "rarity_dropdown_norm": [0.274, 0.223]
+    },
+    "equipment_filter_toggle_norm": [0.160, 0.295],
+    "trade_filter_toggle_norm": [0.160, 0.408],
+    "trade_filter_expanded": {
+      "gold_fee_min_norm": [0.111, 0.491],
+      "gold_fee_max_norm": [0.145, 0.491],
+      "buyout_currency_dropdown_norm": [0.200, 0.520],
+      "buyout_price_min_norm": [0.261, 0.520],
+      "buyout_price_max_norm": [0.295, 0.520]
+    },
+    "stat_filter_add_dropdown_norm": [0.160, 0.468],
+    "search_button_norm": [0.165, 0.768],
+    "clear_button_norm": [0.289, 0.768],
+    "results_panel_bounds_norm": [0.328, 0.045, 0.992, 0.985],
+    "result_rows_y_ranges_norm": [
+      [0.118, 0.376],
+      [0.382, 0.635],
+      [0.642, 0.895]
+    ]
+  },
+  "npc_merchant_shop": {
+    "shop_screenshot": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_06_npc_merchant_shop.jpg",
+    "earnings_screenshot": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_07_npc_merchant_earnings.jpg",
+    "npc_name": "앤지",
+    "close_x_norm": [0.312, 0.087],
+    "tab_shop_listing_norm": [0.129, 0.122],
+    "tab_earnings_collect_norm": [0.184, 0.122],
+    "grid_12x12_bounds_norm": [0.012, 0.169, 0.318, 0.739],
+    "earnings_slot_0_0_norm": [0.025, 0.193],
+    "highlight_search_input_norm": [0.240, 0.828]
+  }
+}

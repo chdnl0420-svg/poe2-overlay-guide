@@ -49,13 +49,32 @@ except ImportError:
     _play_goal_mod = None
 
 try:
+    from .vision_trade_upgrade import (
+        InGameTradeSearchController as _InGameTradeSearchController,
+        NpcMarketListingController as _NpcMarketListingController,
+        TradeUpgradeRewardScorer as _TradeUpgradeRewardScorer,
+    )
+except ImportError:
+    _InGameTradeSearchController = None
+    _NpcMarketListingController = None
+    _TradeUpgradeRewardScorer = None
+
+try:
     from .vision_atlas_mapping import (
         AtlasMappingController as _AtlasMappingController,
+        AtlasState as _AtlasState,
+        build_atlas_observation_from_frame as _build_atlas_obs,
         is_atlas_mapping_goal as _is_atlas_mapping_goal,
+        load_atlas_ui_anchors as _load_atlas_ui_anchors,
+        validate_click_point_safety as _validate_atlas_click_safety,
     )
 except ImportError:
     _AtlasMappingController = None
+    _AtlasState = None
+    _build_atlas_obs = None
     _is_atlas_mapping_goal = None
+    _load_atlas_ui_anchors = None
+    _validate_atlas_click_safety = None
 
 
 def _binding_has_action(bindings, action_name):
@@ -2029,6 +2048,7 @@ class _SessionDiag:
         self._liveness_os_hung_hits = 0
         self._route_summary = None
         self._atlas_summary = None
+        self._trade_summary = None
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -2596,6 +2616,13 @@ class _SessionDiag:
             self._atlas_summary = dict(summary)
             self._state_seq += 1
 
+    def record_trade(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._trade_summary = dict(summary)
+            self._state_seq += 1
+
     def _build_status_payload_locked(self):
         prediction_stats = self._build_prediction_stats_locked()
         recent_actions = [
@@ -2643,6 +2670,8 @@ class _SessionDiag:
             payload["route"] = dict(self._route_summary)
         if self._atlas_summary is not None:
             payload["atlas_mapping"] = dict(self._atlas_summary)
+        if self._trade_summary is not None:
+            payload["trade_upgrade"] = dict(self._trade_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -3789,6 +3818,9 @@ def _play(
     route_map_obs = None
     route_decision_active = False
     atlas_controller = None
+    trade_scorer = None
+    npc_listing_ctrl = None
+    trade_search_ctrl = None
     route_diag_meta = {
         "init_error": None,
         "obs_error": None,
@@ -5115,7 +5147,85 @@ def _play(
                                 if _is_atlas_mapping_goal(_atlas_goal):
                                     if atlas_controller is None:
                                         atlas_controller = _AtlasMappingController(root_path)
+                                    if _build_atlas_obs is not None:
+                                        _atlas_anchors = _load_atlas_ui_anchors() if _load_atlas_ui_anchors is not None else None
+                                        _atlas_obs = _build_atlas_obs(
+                                            frame,
+                                            zone_kind=pre_kind,
+                                            goal_text=_atlas_goal,
+                                            anchors=_atlas_anchors,
+                                            foreground_ok=True,
+                                            esc_pressed=False,
+                                            now=after,
+                                        )
+                                        _atlas_dec = atlas_controller.step(_atlas_obs)
+                                        if (
+                                            _atlas_dec.action in (
+                                                "click_map_device",
+                                                "select_atlas_node",
+                                                "insert_waystone",
+                                                "click_activate",
+                                                "click_portal",
+                                            )
+                                            and _atlas_dec.point is not None
+                                            and _validate_atlas_click_safety is not None
+                                        ):
+                                            _nx, _ny = float(_atlas_dec.point[0]), float(_atlas_dec.point[1])
+                                            _safe_ok, _ = _validate_atlas_click_safety(_nx, _ny, _atlas_anchors)
+                                            if _safe_ok and isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                                _rl, _rt, _rw, _rh = rect
+                                                _dispatch(
+                                                    bot.call_worker,
+                                                    lost,
+                                                    "click",
+                                                    {
+                                                        "button": "left",
+                                                        "x": int(round(_rl + _nx * _rw)),
+                                                        "y": int(round(_rt + _ny * _rh)),
+                                                    },
+                                                )
                                     diag.record_atlas(atlas_controller.snapshot())
+                                    if (
+                                        _AtlasState is not None
+                                        and atlas_controller.state == _AtlasState.CLEANUP_ITEMS
+                                        and _TradeUpgradeRewardScorer is not None
+                                    ):
+                                        if trade_scorer is None:
+                                            trade_scorer = _TradeUpgradeRewardScorer(root_path)
+                                        if npc_listing_ctrl is None and _NpcMarketListingController is not None:
+                                            npc_listing_ctrl = _NpcMarketListingController(root_path)
+                                        if trade_search_ctrl is None and _InGameTradeSearchController is not None:
+                                            trade_search_ctrl = _InGameTradeSearchController(root_path)
+                                        diag.record_trade(
+                                            {
+                                                "state": "cleanup_ready",
+                                                "npc_listing_ready": npc_listing_ctrl is not None,
+                                                "search_ready": trade_search_ctrl is not None,
+                                                "cleanup_plan": getattr(_atlas_dec, "cleanup_plan", None),
+                                            }
+                                        )
+                            except Exception:
+                                pass
+                        elif (pre_kind in ("field", "combat")
+                                and atlas_controller is not None
+                                and _AtlasState is not None
+                                and atlas_controller.state == _AtlasState.ENTERING_MAP
+                                and _build_atlas_obs is not None):
+                            try:
+                                _atlas_goal = (
+                                    _play_goal_mod.load_play_goal(root_path.parent)
+                                    if _play_goal_mod is not None else ""
+                                )
+                                _field_obs = _build_atlas_obs(
+                                    frame,
+                                    zone_kind=pre_kind,
+                                    goal_text=_atlas_goal,
+                                    foreground_ok=True,
+                                    esc_pressed=False,
+                                    now=after,
+                                )
+                                atlas_controller.step(_field_obs)
+                                diag.record_atlas(atlas_controller.snapshot())
                             except Exception:
                                 pass
                         if (screen_check_exc is None and live_snap.allow_play

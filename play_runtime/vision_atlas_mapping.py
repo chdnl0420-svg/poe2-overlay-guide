@@ -7,9 +7,177 @@ from enum import StrEnum
 import json
 import os
 from pathlib import Path
+import sys
 from threading import Lock
 import time
 from typing import Any, Dict, Optional, Tuple
+
+DEFAULT_EQUIPPED_DANGER_ZONE: Tuple[float, float, float, float] = (0.678, 0.125, 0.992, 0.545)
+
+
+def load_atlas_ui_anchors(anchors_path: Optional[Path | str] = None) -> Dict[str, Any]:
+    """Load calibrated normalized UI anchors from data/atlas_trade_ui_anchors.json safely."""
+    candidates: list[Path] = []
+    if anchors_path is not None:
+        candidates.append(Path(anchors_path))
+    if hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(sys._MEIPASS) / "data" / "atlas_trade_ui_anchors.json")
+    candidates.append(Path(__file__).resolve().parent.parent / "data" / "atlas_trade_ui_anchors.json")
+    for p in candidates:
+        try:
+            if p.is_file() and p.stat().st_size <= 262144:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            continue
+    return {
+        "atlas_ui": {
+            "inventory_panel": {
+                "equipped_danger_zone_norm": list(DEFAULT_EQUIPPED_DANGER_ZONE),
+            }
+        }
+    }
+
+
+def is_point_in_equipped_danger_zone(
+    norm_x: float,
+    norm_y: float,
+    anchors: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Hard check: return True if normalized (x, y) falls inside equipped gear danger zone."""
+    bounds = DEFAULT_EQUIPPED_DANGER_ZONE
+    if isinstance(anchors, dict):
+        raw = (
+            anchors.get("atlas_ui", {})
+            .get("inventory_panel", {})
+            .get("equipped_danger_zone_norm")
+        )
+        if isinstance(raw, (list, tuple)) and len(raw) == 4:
+            bounds = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+    x0, y0, x1, y1 = bounds
+    return x0 <= float(norm_x) <= x1 and y0 <= float(norm_y) <= y1
+
+
+def validate_click_point_safety(
+    norm_x: float,
+    norm_y: float,
+    anchors: Optional[Dict[str, Any]] = None,
+    *,
+    destroy_confirm_open: bool = False,
+) -> Tuple[bool, str]:
+    """Final pre-dispatch click safety gate: blocks equipped zone, out-of-bounds, and destroy dialog."""
+    if destroy_confirm_open:
+        return False, "destroy_confirm_open"
+    if not (0.02 <= float(norm_x) <= 0.98 and 0.02 <= float(norm_y) <= 0.98):
+        return False, "click_out_of_bounds"
+    if is_point_in_equipped_danger_zone(norm_x, norm_y, anchors):
+        return False, "equipped_danger_zone_blocked"
+    return True, "ok"
+
+
+def build_atlas_observation_from_frame(
+    frame: Any,
+    *,
+    zone_kind: str,
+    goal_text: str = "",
+    anchors: Optional[Dict[str, Any]] = None,
+    foreground_ok: bool = True,
+    esc_pressed: bool = False,
+    now: Optional[float] = None,
+) -> "AtlasObservation":
+    """Conservatively derive AtlasObservation from a BGR/BGRA frame using calibrated UI anchors."""
+    anc = anchors if isinstance(anchors, dict) else load_atlas_ui_anchors()
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) != 3:
+        return AtlasObservation(
+            zone_kind=zone_kind,
+            goal_text=goal_text,
+            foreground_ok=foreground_ok,
+            esc_pressed=esc_pressed,
+            now=now,
+        )
+    bgr = frame[:, :, :3] if frame.shape[2] == 4 else frame
+    if bgr.shape[2] != 3:
+        return AtlasObservation(
+            zone_kind=zone_kind,
+            goal_text=goal_text,
+            foreground_ok=foreground_ok,
+            esc_pressed=esc_pressed,
+            now=now,
+        )
+    h, w = int(bgr.shape[0]), int(bgr.shape[1])
+    if h < 120 or w < 200 or float(bgr.mean()) < 2.0:
+        return AtlasObservation(
+            zone_kind=zone_kind,
+            goal_text=goal_text,
+            foreground_ok=foreground_ok,
+            esc_pressed=esc_pressed,
+            now=now,
+        )
+
+    atlas_ui_cfg = anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}
+    nodes_cfg = atlas_ui_cfg.get("reachable_blue_nodes_norm") or []
+    detected_nodes: list[AtlasNodeCandidate] = []
+    for idx, pt in enumerate(nodes_cfg):
+        if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
+            continue
+        nx, ny = float(pt[0]), float(pt[1])
+        px, py = int(round(nx * w)), int(round(ny * h))
+        patch = bgr[max(0, py - 6) : min(h, py + 7), max(0, px - 6) : min(w, px + 7)]
+        if patch.size == 0:
+            continue
+        # Cyan/blue glowing node base: high B & G relative to R
+        b_mean = float(patch[:, :, 0].mean())
+        g_mean = float(patch[:, :, 1].mean())
+        r_mean = float(patch[:, :, 2].mean())
+        if b_mean >= 130.0 and g_mean >= 110.0 and (b_mean - r_mean) >= 35.0:
+            detected_nodes.append(
+                AtlasNodeCandidate(node_id=f"anchor_node_{idx}", x=nx, y=ny, reachable=True, completed=False)
+            )
+
+    atlas_ui_open = len(detected_nodes) > 0
+    activate_pt: Optional[Tuple[float, float]] = None
+    act_bounds = atlas_ui_cfg.get("activate_button_bounds_norm")
+    act_center = atlas_ui_cfg.get("activate_button_norm")
+    if (
+        isinstance(act_bounds, (list, tuple))
+        and len(act_bounds) == 4
+        and isinstance(act_center, (list, tuple))
+        and len(act_center) == 2
+    ):
+        ax0, ay0, ax1, ay1 = [float(v) for v in act_bounds]
+        apatch = bgr[
+            max(0, int(round(ay0 * h))) : min(h, int(round(ay1 * h))),
+            max(0, int(round(ax0 * w))) : min(w, int(round(ax1 * w))),
+        ]
+        if apatch.size > 0:
+            # Bright gold/amber activate button check
+            r_m = float(apatch[:, :, 2].mean())
+            g_m = float(apatch[:, :, 1].mean())
+            b_m = float(apatch[:, :, 0].mean())
+            if r_m >= 120.0 and g_m >= 90.0 and r_m > b_m + 20.0:
+                activate_pt = (float(act_center[0]), float(act_center[1]))
+                atlas_ui_open = True
+
+    map_dev_pt: Optional[Tuple[float, float]] = None
+    if zone_kind in ("hideout", "town") and not atlas_ui_open:
+        md = (anc.get("hideout", {}) if isinstance(anc, dict) else {}).get("map_device", {})
+        raw_md = md.get("world_norm_from_north_hall")
+        if isinstance(raw_md, (list, tuple)) and len(raw_md) == 2:
+            map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
+
+    return AtlasObservation(
+        zone_kind=zone_kind,
+        goal_text=goal_text,
+        foreground_ok=foreground_ok,
+        esc_pressed=esc_pressed,
+        map_device_point=map_dev_pt,
+        atlas_ui_open=atlas_ui_open,
+        atlas_nodes=tuple(detected_nodes),
+        activate_button_point=activate_pt,
+        entered_field_zone=(zone_kind in ("field", "combat")),
+        now=now,
+    )
 
 ATLAS_GOAL_KEYWORDS: Tuple[str, ...] = ("아틀라스", "지도장치", "매핑", "맵")
 PROTECTED_GEAR_NAMES: Tuple[str, ...] = (
