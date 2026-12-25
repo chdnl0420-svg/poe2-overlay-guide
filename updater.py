@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -16,9 +21,14 @@ from typing import Any, Callable, Dict, Optional, Tuple
 DEFAULT_VERSION = "1.0.0"
 DEFAULT_REPO = "chdnl0420-svg/poe2-overlay-guide"
 DEFAULT_ASSET_NAME = "Poe2GuideSetup.exe"
+FAST_PAYLOAD_ASSET_NAME = "payload.zip"
+FAST_SHA256_ASSET_NAME = "payload.zip.sha256"
+OVERLAY_EXE_NAME = "Poe2GuideOverlay.exe"
+MCP_EXE_NAME = "Poe2GuideMCP.exe"
 USER_AGENT = "poe2-overlay-guide-updater/1.0"
 
 _SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 
 
 @dataclass
@@ -29,6 +39,10 @@ class UpdateInfo:
     download_url: str
     release_notes: str
     html_url: str
+    fast_download_url: str = ""
+    fast_sha256_url: str = ""
+    fast_asset_name: str = ""
+    fast_expected_sha256: str = ""
 
 
 def get_app_base_dir() -> Path:
@@ -166,6 +180,10 @@ def check_for_update(
                 has_update = parse_semver(latest_clean) > parse_semver(cur_clean)
 
                 download_url = ""
+                fast_download_url = ""
+                fast_sha256_url = ""
+                fast_asset_name = ""
+                fast_expected_sha256 = ""
                 assets = data.get("assets") or []
                 target_lower = (installer_asset_name or DEFAULT_ASSET_NAME).lower()
                 if isinstance(assets, list):
@@ -173,9 +191,20 @@ def check_for_update(
                         if not isinstance(asset, dict):
                             continue
                         name = str(asset.get("name") or "")
-                        if name.lower() == target_lower:
-                            download_url = str(asset.get("browser_download_url") or "")
-                            break
+                        name_low = name.lower()
+                        url_str = str(asset.get("browser_download_url") or "")
+                        if name_low == target_lower and not download_url:
+                            download_url = url_str
+                        elif name_low == FAST_PAYLOAD_ASSET_NAME and not fast_download_url:
+                            fast_download_url = url_str
+                            fast_asset_name = name
+                            digest = str(asset.get("digest") or "")
+                            if digest.lower().startswith("sha256:"):
+                                m_dig = _SHA256_RE.search(digest)
+                                if m_dig:
+                                    fast_expected_sha256 = m_dig.group(1).lower()
+                        elif name_low == FAST_SHA256_ASSET_NAME and not fast_sha256_url:
+                            fast_sha256_url = url_str
                     if not download_url:
                         for asset in assets:
                             if not isinstance(asset, dict):
@@ -184,14 +213,21 @@ def check_for_update(
                             if name.lower().endswith(".exe"):
                                 download_url = str(asset.get("browser_download_url") or "")
                                 break
+                    if not fast_sha256_url and not fast_expected_sha256:
+                        fast_download_url = ""
+                        fast_asset_name = ""
 
                 return UpdateInfo(
                     has_update=has_update,
                     current_version=cur_clean,
                     latest_version=latest_clean,
-                    download_url=download_url,
+                    download_url=download_url or fast_download_url,
                     release_notes=str(data.get("body") or "").strip(),
                     html_url=str(data.get("html_url") or "").strip(),
+                    fast_download_url=fast_download_url,
+                    fast_sha256_url=fast_sha256_url,
+                    fast_asset_name=fast_asset_name,
+                    fast_expected_sha256=fast_expected_sha256,
                 )
     except Exception:
         pass
@@ -277,3 +313,252 @@ def launch_installer_and_exit(
     subprocess.Popen(args, close_fds=True)
     if exit_app:
         sys.exit(0)
+
+
+def parse_sha256_text(raw: str) -> str:
+    m = _SHA256_RE.search(raw or "")
+    return m.group(1).lower() if m else ""
+
+
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    expected = parse_sha256_text(expected_sha256)
+    if not expected or not Path(path).is_file():
+        return False
+    return compute_file_sha256(path) == expected
+
+
+def fetch_expected_sha256(sha256_url: str, timeout: float = 8.0) -> str:
+    if not sha256_url:
+        return ""
+    req = urllib.request.Request(sha256_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        text = resp.read(1024).decode("utf-8", errors="replace")
+    return parse_sha256_text(text)
+
+
+def select_fast_update_asset(info: Any, app_dir: Optional[Path] = None) -> Tuple[str, str]:
+    """payload.zip + SHA256 + 로컬 Poe2GuideMCP.exe가 모두 있으면 경량 zip 경로를 선택."""
+    fast_url = str(getattr(info, "fast_download_url", "") or "").strip()
+    sha_url = str(getattr(info, "fast_sha256_url", "") or "").strip()
+    sha_hex = str(getattr(info, "fast_expected_sha256", "") or "").strip()
+    base = Path(app_dir) if app_dir is not None else get_app_base_dir()
+    if fast_url and (sha_url or parse_sha256_text(sha_hex)) and (base / MCP_EXE_NAME).is_file():
+        return fast_url, "zip"
+    return str(getattr(info, "download_url", "") or ""), "exe"
+
+
+def wait_for_pid_exit(pid: int, timeout: float = 15.0) -> bool:
+    """지정 PID가 종료될 때까지 대기."""
+    if not pid or pid <= 0:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if sys.platform == "win32":
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return True
+        try:
+            ms = max(0, int((deadline - time.monotonic()) * 1000))
+            res = kernel32.WaitForSingleObject(handle, ms)
+            return res == WAIT_OBJECT_0
+        finally:
+            kernel32.CloseHandle(handle)
+
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _replace_zip_member(
+    zf: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    member_dest: Path,
+    max_retries: int = 12,
+    delay_sec: float = 0.25,
+) -> None:
+    """잠긴 EXE를 포함한 ZIP 멤버를 원자적 교체 및 재시도로 안전하게 설치."""
+    if member_dest.name == MCP_EXE_NAME and member_dest.is_file():
+        with tempfile.NamedTemporaryFile(dir=member_dest.parent, delete=False) as staged:
+            replacement = Path(staged.name)
+        previous = replacement.with_suffix(".previous")
+        try:
+            with zf.open(member) as src, replacement.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            try:
+                replacement.replace(member_dest)
+            except PermissionError:
+                member_dest.rename(previous)
+                try:
+                    replacement.rename(member_dest)
+                except OSError:
+                    previous.rename(member_dest)
+                    raise
+                try:
+                    previous.unlink()
+                except PermissionError:
+                    pass
+            return
+        finally:
+            replacement.unlink(missing_ok=True)
+
+    attempts = max(1, int(max_retries))
+    last_err: Optional[PermissionError] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with zf.open(member, "r") as src, member_dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            if attempt >= attempts:
+                raise
+            time.sleep(max(0.0, float(delay_sec)))
+    if last_err is not None:
+        raise last_err
+
+
+def cleanup_previous_artifacts(install_dir: Path) -> int:
+    """이전 업데이트에서 남은 tmp*.previous 잔여 파일을 안전 정리."""
+    removed = 0
+    dest = Path(install_dir)
+    if not dest.is_dir():
+        return 0
+    for stale in dest.glob("tmp*.previous"):
+        if stale.is_file():
+            try:
+                stale.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def apply_payload_zip(
+    payload_zip: Path,
+    install_dir: Path,
+    *,
+    expected_sha256: str = "",
+    clean_previous: bool = True,
+) -> Dict[str, Any]:
+    """SHA256 검증 후 payload.zip을 설치 폴더에 직접 압축 해제."""
+    zip_path = Path(payload_zip)
+    dest_dir = Path(install_dir).resolve()
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"업데이트 패키지를 찾을 수 없습니다: {zip_path}")
+    if expected_sha256 and not verify_file_sha256(zip_path, expected_sha256):
+        raise ValueError("payload.zip SHA256 무결성 검증에 실패했습니다.")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_dest = (dest_dir / member.filename).resolve()
+            if not member_dest.is_relative_to(dest_dir):
+                raise ValueError(f"안전하지 않은 압축 경로 감지: {member.filename}")
+            if member.is_dir():
+                member_dest.mkdir(parents=True, exist_ok=True)
+            else:
+                member_dest.parent.mkdir(parents=True, exist_ok=True)
+                _replace_zip_member(zf, member, member_dest)
+                extracted += 1
+
+    cleaned = cleanup_previous_artifacts(dest_dir) if clean_previous else 0
+    return {
+        "install_dir": str(dest_dir),
+        "extracted_files": extracted,
+        "cleaned_previous": cleaned,
+        "overlay_exe": str(dest_dir / OVERLAY_EXE_NAME),
+    }
+
+
+def launch_installed_overlay(install_dir: Path) -> bool:
+    exe = (Path(install_dir) / OVERLAY_EXE_NAME).resolve()
+    if not exe.exists():
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                str(exe),
+                None,
+                str(exe.parent),
+                1,
+            )
+            if rc > 32:
+                return True
+        except Exception:
+            pass
+        try:
+            os.startfile(str(exe))
+            return True
+        except Exception:
+            return False
+
+    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True)
+    return True
+
+
+def launch_payload_updater_and_exit(
+    payload_zip: Path,
+    install_dir: Path,
+    *,
+    expected_sha256: str = "",
+    exit_app: bool = True,
+) -> Path:
+    """Poe2GuideMCP.exe를 임시 업데이터로 복사 실행해 payload.zip을 직접 적용·재기동."""
+    zip_path = Path(payload_zip).resolve()
+    dest_dir = Path(install_dir).resolve()
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"업데이트 패키지를 찾을 수 없습니다: {zip_path}")
+    if expected_sha256 and not verify_file_sha256(zip_path, expected_sha256):
+        raise ValueError("payload.zip SHA256 무결성 검증에 실패했습니다.")
+
+    mcp_exe = dest_dir / MCP_EXE_NAME
+    if not mcp_exe.is_file():
+        raise FileNotFoundError(f"MCP 실행 파일이 없습니다: {mcp_exe}")
+
+    temp_updater = Path(tempfile.gettempdir()) / f"Poe2GuideUpdater_{os.getpid()}.exe"
+    shutil.copy2(mcp_exe, temp_updater)
+
+    cmd = [
+        str(temp_updater),
+        "--apply-update",
+        "--payload",
+        str(zip_path),
+        "--install-dir",
+        str(dest_dir),
+        "--wait-pid",
+        str(os.getpid()),
+    ]
+    if expected_sha256:
+        cmd.extend(["--sha256", parse_sha256_text(expected_sha256)])
+
+    popen_kwargs: Dict[str, Any] = {"close_fds": True, "cwd": str(temp_updater.parent)}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    subprocess.Popen(cmd, **popen_kwargs)
+    if exit_app:
+        sys.exit(0)
+    return temp_updater

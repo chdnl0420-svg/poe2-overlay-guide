@@ -27,7 +27,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from clipboard_eval import ItemClipboardEvaluator
 from log_watcher import PoeLogParser, find_poe2_log_file, match_zone
 from trade_price import TradePriceClient
-from updater import get_app_base_dir, load_version_config, check_for_update
+from updater import (
+    apply_payload_zip,
+    check_for_update,
+    get_app_base_dir,
+    launch_installed_overlay,
+    load_version_config,
+    wait_for_pid_exit,
+)
 from play_runtime import state, guide_control, economy_confirm_control
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -745,7 +752,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         choices=["antigravity", "claude", "all"],
         help="MCP 클라이언트 설정 파일에 poe2-guide 서버를 안전하게 자동 등록",
     )
+    parser.add_argument(
+        "--apply-update",
+        action="store_true",
+        help="payload.zip을 검증·적용하고 오버레이를 재실행",
+    )
+    parser.add_argument("--payload", type=str, default="", help="적용할 payload.zip 경로")
+    parser.add_argument("--install-dir", type=str, default="", help="설치 대상 폴더")
+    parser.add_argument("--wait-pid", type=int, default=0, help="종료를 기다릴 기존 프로세스 PID")
+    parser.add_argument("--sha256", type=str, default="", help="payload.zip 예상 SHA256")
+    parser.add_argument("--no-launch", action="store_true", help="적용 후 오버레이 자동 실행 생략")
     args = parser.parse_args(argv)
+
+    if args.apply_update:
+        if not args.payload:
+            raise ValueError("--apply-update에는 --payload가 필요합니다.")
+        payload_path = Path(args.payload)
+        dest_dir = Path(args.install_dir) if args.install_dir else get_app_base_dir()
+        if args.wait_pid > 0:
+            wait_for_pid_exit(args.wait_pid, timeout=15.0)
+        res = apply_payload_zip(
+            payload_path,
+            dest_dir,
+            expected_sha256=args.sha256,
+            clean_previous=True,
+        )
+        try:
+            payload_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not args.no_launch:
+            launch_installed_overlay(Path(res["install_dir"]))
+        return 0
 
     if args.register_mcp:
         res = register_mcp_config(args.register_mcp)

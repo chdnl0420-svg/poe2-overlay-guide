@@ -909,6 +909,35 @@ def test_waystone_failed_slot_excluded_and_cycles_to_next_inventory_slot(tmp_pat
     assert d4.state == AtlasState.ACTIVATE_MAP
 
 
+def test_excluded_waystone_slots_reset_when_bypassing_locked_node_to_next_node(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5, waystone_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n_locked = AtlasNodeCandidate("node_locked", 0.40, 0.45, reachable=True, completed=False)
+    n_normal = AtlasNodeCandidate("node_normal", 0.59, 0.47, reachable=True, completed=False)
+    ws_t1 = WaystoneCandidate("inventory", 0.697, 0.584, "1등급 경로석", "Waystone", tier=1)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    # Select locked T6+ node (takes 2 clicks so node_locked is in _excluded_node_ids, then opens)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_locked, n_normal), now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_locked, n_normal), now=2.6))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=3.0))
+
+    # On locked T6+ node: ws_t1 fails 2x (added to _excluded_waystone_ids), then close_node_panel bypass triggers
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, activate_button_enabled=True, candidates=(ws_t1,), now=3.5))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, activate_button_enabled=True, candidates=(ws_t1,), now=4.1))
+    d_close = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, activate_button_enabled=False, candidates=(ws_t1,), now=4.7))
+    assert d_close.action == "close_node_panel"
+    assert d_close.state == AtlasState.SELECT_ATLAS_NODE
+
+    # Select next normal node -> _excluded_waystone_ids MUST be cleared so ws_t1 is retried immediately!
+    d_sel = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_locked, n_normal), now=5.5))
+    assert d_sel.action == "select_atlas_node" and d_sel.point == (0.59, 0.47)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=6.0))
+    d_retry = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, candidates=(ws_t1,), now=6.6))
+    assert d_retry.action == "insert_waystone" and d_retry.point == (0.697, 0.584)
+
+
+
 
 
 

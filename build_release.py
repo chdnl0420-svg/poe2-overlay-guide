@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import List, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent
 DIST_DIR = ROOT / "dist"
@@ -199,6 +201,44 @@ def _is_safe_payload_data_file(fp: Path) -> bool:
     return True
 
 
+MCP_EXCLUDED_MODULES: Tuple[str, ...] = (
+    "cv2",
+    "numpy",
+    "PIL",
+    "PySide6",
+    "torch",
+    "torchvision",
+    "play_runtime.vision_exam",
+    "play_runtime.vision_exam_v2",
+    "play_runtime.vision_policy",
+    "play_runtime.vision_bridge",
+    "play_runtime.vision_session",
+    "play_runtime.economy_action_link",
+    "play_runtime.learning_page",
+)
+
+PRECOMPRESSED_ZIP_SUFFIXES = frozenset({
+    ".exe",
+    ".npz",
+    ".png",
+    ".ico",
+    ".jpg",
+    ".jpeg",
+    ".zip",
+})
+
+
+def _sha256_file(target: Path) -> str:
+    h = hashlib.sha256()
+    with target.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _run(cmd: List[str], dry_run: bool = False) -> None:
     print("[CMD]", " ".join(cmd))
     if dry_run:
@@ -206,7 +246,7 @@ def _run(cmd: List[str], dry_run: bool = False) -> None:
     subprocess.run(cmd, cwd=str(ROOT), check=True)
 
 
-def build_overlay_exe(dry_run: bool = False) -> Path:
+def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
     """Step 1: Poe2GuideOverlay.exe (--onefile --windowed --uac-admin)."""
     sep = ";" if sys.platform == "win32" else ":"
     cmd = [
@@ -214,7 +254,10 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+    ]
+    if clean:
+        cmd.append("--clean")
+    cmd.extend([
         "--onefile",
         "--windowed",
         "--uac-admin",
@@ -239,7 +282,7 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
         f"{DATA_DIR / 'skill_gem_guide.json'}{sep}data",
         "--add-data",
         f"{DATA_DIR / 'passive_progression.json'}{sep}data",
-    ]
+    ])
     for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz",
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
                  "panels.py", "poe2_quest_goal_matcher.py", "vision_policy.py", "vision_exam.py",
@@ -283,19 +326,24 @@ def build_overlay_exe(dry_run: bool = False) -> Path:
     return DIST_DIR / "Poe2GuideOverlay.exe"
 
 
-def build_mcp_exe(dry_run: bool = False) -> Path:
-    """Step 2: Poe2GuideMCP.exe (--onefile --console)."""
+def build_mcp_exe(dry_run: bool = False, clean: bool = False) -> Path:
+    """Step 2: Poe2GuideMCP.exe (--onefile --console, 비전/UI 대형 모듈 제외로 ~10MB 경량 유지)."""
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+    ]
+    if clean:
+        cmd.append("--clean")
+    cmd.extend([
         "--onefile",
         "--console",
         "--name",
         "Poe2GuideMCP",
-    ]
+    ])
+    for mod in MCP_EXCLUDED_MODULES:
+        cmd.extend(["--exclude-module", mod])
     if APP_ICON_ICO.exists():
         cmd.extend(["--icon", str(APP_ICON_ICO)])
     cmd.extend([
@@ -313,43 +361,55 @@ def build_mcp_exe(dry_run: bool = False) -> Path:
     return DIST_DIR / "Poe2GuideMCP.exe"
 
 
+def _write_zip_entry(zf: zipfile.ZipFile, src: Path, arcname: str) -> None:
+    compress_type = (
+        zipfile.ZIP_STORED
+        if src.suffix.lower() in PRECOMPRESSED_ZIP_SUFFIXES
+        else zipfile.ZIP_DEFLATED
+    )
+    zf.write(src, arcname=arcname, compress_type=compress_type)
+
+
 def create_payload_zip(
     overlay_exe: Path,
     mcp_exe: Path,
     out_zip: Path,
     dry_run: bool = False,
 ) -> Path:
-    """Step 3: EXE 2종 + version.json + data/(JSON/CSV 전체)를 payload.zip으로 압축."""
+    """Step 3: EXE 2종 + version.json + data/를 payload.zip + .sha256으로 고속 패키징."""
     print(f"[ZIP] Creating {out_zip}")
     if dry_run:
         return out_zip
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         for exe in (overlay_exe, mcp_exe):
             if not exe.exists():
                 raise FileNotFoundError(f"빌드된 EXE가 없습니다: {exe}")
-            zf.write(exe, arcname=exe.name)
+            _write_zip_entry(zf, exe, exe.name)
 
         if VERSION_FILE.exists():
-            zf.write(VERSION_FILE, arcname="version.json")
+            _write_zip_entry(zf, VERSION_FILE, "version.json")
 
         if DATA_DIR.exists():
             for fp in sorted(DATA_DIR.rglob("*")):
                 if fp.is_file() and _is_safe_payload_data_file(fp):
                     rel = fp.relative_to(ROOT).as_posix()
-                    zf.write(fp, arcname=rel)
+                    _write_zip_entry(zf, fp, rel)
 
         for asset_name in ("app_icon.ico", "app_icon.png"):
             afp = ASSETS_DIR / asset_name
             if afp.is_file():
-                zf.write(afp, arcname=f"assets/{asset_name}")
+                _write_zip_entry(zf, afp, f"assets/{asset_name}")
 
-    print(f"[ZIP] Done: {out_zip} ({out_zip.stat().st_size:,} bytes)")
+    sha_hex = _sha256_file(out_zip)
+    sha_file = out_zip.parent / f"{out_zip.name}.sha256"
+    sha_file.write_text(f"{sha_hex}  {out_zip.name}\n", encoding="utf-8")
+    print(f"[ZIP] Done: {out_zip} ({out_zip.stat().st_size:,} bytes, sha256={sha_hex[:12]}...)")
     return out_zip
 
 
-def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
+def build_setup_exe(payload_zip: Path, dry_run: bool = False, clean: bool = False) -> Path:
     """Step 4: installer_gui.py + payload.zip + version.json -> dist/Poe2GuideSetup.exe."""
     sep = ";" if sys.platform == "win32" else ":"
     cmd = [
@@ -357,13 +417,16 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+    ]
+    if clean:
+        cmd.append("--clean")
+    cmd.extend([
         "--onefile",
         "--windowed",
         "--uac-admin",
         "--name",
         "Poe2GuideSetup",
-    ]
+    ])
     if APP_ICON_ICO.exists():
         cmd.extend(["--icon", str(APP_ICON_ICO)])
         cmd.extend(["--add-data", f"{APP_ICON_ICO}{sep}assets"])
@@ -383,25 +446,60 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False) -> Path:
     return DIST_DIR / "Poe2GuideSetup.exe"
 
 
-def main(argv: List[str] | None = None) -> int:
+def _sync_fast_release_assets(payload_zip: Path, *, dry_run: bool = False) -> Tuple[Path, Path]:
+    dist_zip = DIST_DIR / payload_zip.name
+    dist_sha = DIST_DIR / f"{payload_zip.name}.sha256"
+    if dry_run:
+        return dist_zip, dist_sha
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    if payload_zip.resolve() != dist_zip.resolve():
+        shutil.copy2(payload_zip, dist_zip)
+    src_sha = payload_zip.parent / f"{payload_zip.name}.sha256"
+    if src_sha.is_file() and src_sha.resolve() != dist_sha.resolve():
+        shutil.copy2(src_sha, dist_sha)
+    return dist_zip, dist_sha
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="POE2 오버레이 가이드 릴리즈 빌더")
     parser.add_argument("--dry-run", action="store_true", help="실제 PyInstaller 실행 없이 명령만 출력")
+    parser.add_argument("--clean", action="store_true", help="PyInstaller 캐시(--clean)까지 초기화 후 전체 빌드")
+    parser.add_argument(
+        "--skip-setup",
+        "--fast",
+        dest="skip_setup",
+        action="store_true",
+        help="Poe2GuideSetup.exe 생성을 건너뛰고 경량 payload.zip(+sha256)만 빌드",
+    )
     args = parser.parse_args(argv)
 
     if not args.dry_run and BUILD_STAGE_DIR.exists():
         shutil.rmtree(BUILD_STAGE_DIR, ignore_errors=True)
     BUILD_STAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-    overlay_exe = build_overlay_exe(dry_run=args.dry_run)
-    mcp_exe = build_mcp_exe(dry_run=args.dry_run)
+    if args.dry_run:
+        overlay_exe = build_overlay_exe(dry_run=True, clean=args.clean)
+        mcp_exe = build_mcp_exe(dry_run=True, clean=args.clean)
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_overlay = pool.submit(build_overlay_exe, dry_run=False, clean=args.clean)
+            fut_mcp = pool.submit(build_mcp_exe, dry_run=False, clean=args.clean)
+            overlay_exe = fut_overlay.result()
+            mcp_exe = fut_mcp.result()
+
     payload_zip = create_payload_zip(
         overlay_exe=overlay_exe,
         mcp_exe=mcp_exe,
         out_zip=BUILD_STAGE_DIR / "payload.zip",
         dry_run=args.dry_run,
     )
-    setup_exe = build_setup_exe(payload_zip=payload_zip, dry_run=args.dry_run)
-    print(f"\n[DONE] 최종 설치 파일 경로: {setup_exe}")
+    dist_zip, dist_sha = _sync_fast_release_assets(payload_zip, dry_run=args.dry_run)
+    if args.skip_setup:
+        print(f"\n[DONE] 경량 고속 업데이트 패키지: {dist_zip} ({dist_sha})")
+        return 0
+
+    setup_exe = build_setup_exe(payload_zip=payload_zip, dry_run=args.dry_run, clean=args.clean)
+    print(f"\n[DONE] 최종 설치 파일 경로: {setup_exe} (+ {dist_zip.name})")
     return 0
 
 

@@ -2614,8 +2614,22 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             if self._update_downloading:
                 return {"state": "downloading"}
             page = getattr(self, "learning_page", None)
-            if page is not None and (page.is_recording() or page.is_training()):
-                return {"state": "deferred"}
+            if page is not None:
+                if page.is_recording():
+                    return {"state": "deferred"}
+                if page.is_training():
+                    if getattr(page, "_auto_job", False) is not True:
+                        return {"state": "deferred"}
+                    if callable(getattr(page, "pause_auto_training_for_update", None)):
+                        page.pause_auto_training_for_update()
+                    if callable(getattr(page, "stop_learning_mcp", None)):
+                        page.stop_learning_mcp({"for_update": True})
+                    self._mcp_update_requested = True
+                    if not page.is_training():
+                        if self.btn_check_update.isEnabled():
+                            self._start_update_check(silent=False)
+                        return {"state": "checking", "auto_training_stopped": True}
+                    return {"state": "checking", "auto_training_stopping": True}
             if (page is not None
                     and callable(getattr(page, "is_auto_paused_for_update", None))
                     and page.is_auto_paused_for_update() is True
@@ -2635,6 +2649,15 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             guide_control.dispatch(self._mcp_cmd_path.parent, self._handle_play_command)
         finally:
             self._mcp_dispatching = False
+        if (
+            getattr(self, "_mcp_update_requested", False)
+            and not self._quitting
+            and not self._update_downloading
+            and self.btn_check_update.isEnabled()
+        ):
+            page = getattr(self, "learning_page", None)
+            if page is None or not (page.is_recording() or page.is_training()):
+                self._start_update_check(silent=False)
         session=self.play_chat.session
         if (self.auto_update_enabled and session and session.is_alive() and not session.stop_event.is_set()
                 and session.live.policy_update.is_set() and not self._quitting and not self._update_downloading
@@ -2774,6 +2797,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             page.pause_auto_training_for_update()
         self._update_downloading = True
         self._update_auto_silent = bool(auto_silent)
+        self._update_expected_sha256 = ""
         self.btn_install_update.setEnabled(False)
         self.pb_update.setVisible(True)
         self.pb_update.setValue(0)
@@ -2784,13 +2808,40 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         else:
             self.lbl_upd_status.setText("⏳ 새 설치 파일 다운로드 중...")
 
-        dest = Path(tempfile.gettempdir()) / self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
+        fast_url = str(getattr(info, "fast_download_url", "") or "").strip()
+        fast_sha_url = str(getattr(info, "fast_sha256_url", "") or "").strip()
+        fast_sha_hex = str(getattr(info, "fast_expected_sha256", "") or "").strip()
+        can_fast_zip = False
+        if self._update_auto_silent and fast_url and (fast_sha_url or fast_sha_hex):
+            try:
+                can_fast_zip = (updater.get_app_base_dir() / "Poe2GuideMCP.exe").is_file()
+            except Exception:
+                can_fast_zip = False
+
+        asset_name = self.version_cfg.get("installer_asset_name", "Poe2GuideSetup.exe")
+        dest_exe = Path(tempfile.gettempdir()) / asset_name
+        dest_zip = Path(tempfile.gettempdir()) / "Poe2GuidePayload.zip"
 
         def _worker() -> None:
             try:
+                if can_fast_zip:
+                    try:
+                        expected_sha = fast_sha_hex or updater.fetch_expected_sha256(fast_sha_url, timeout=8.0)
+                        if expected_sha:
+                            zip_path = updater.download_installer(
+                                fast_url,
+                                dest_zip,
+                                progress_cb=lambda cur, tot: self.update_download_progress.emit(cur, tot),
+                            )
+                            if updater.verify_file_sha256(zip_path, expected_sha):
+                                self._update_expected_sha256 = expected_sha
+                                self.update_download_finished.emit(str(zip_path), "")
+                                return
+                    except Exception:
+                        pass
                 path = updater.download_installer(
                     info.download_url,
-                    dest,
+                    dest_exe,
                     progress_cb=lambda cur, tot: self.update_download_progress.emit(cur, tot),
                 )
                 self.update_download_finished.emit(str(path), "")
@@ -2828,11 +2879,20 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             page = getattr(self, "learning_page", None)
             if page is not None:
                 page.shutdown()
-            updater.launch_installer_and_exit(
-                Path(path_str),
-                silent=self._update_auto_silent,
-                exit_app=False,
-            )
+            downloaded_path = Path(path_str)
+            if downloaded_path.suffix.lower() == ".zip":
+                updater.launch_payload_updater_and_exit(
+                    downloaded_path,
+                    updater.get_app_base_dir(),
+                    expected_sha256=getattr(self, "_update_expected_sha256", ""),
+                    exit_app=False,
+                )
+            else:
+                updater.launch_installer_and_exit(
+                    downloaded_path,
+                    silent=self._update_auto_silent,
+                    exit_app=False,
+                )
             self.quit_app()
         except Exception as exc:
             self.btn_install_update.setEnabled(True)

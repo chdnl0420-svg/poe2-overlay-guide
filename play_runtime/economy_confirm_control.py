@@ -18,8 +18,12 @@ from typing import Any
 
 from . import exalted_confirmations as ec
 from . import exalted_rewards as er
-from . import vision_exam
 from .exalted_baseline import BASELINE_FILENAME, load_user_baseline
+
+
+def _vision_exam_module():
+    from . import vision_exam
+    return vision_exam
 
 ACTION_REFS_FILENAME = "economy_action_refs.jsonl"
 ALLOWED_DATASETS = frozenset({"ui_recordings", "sessions"})
@@ -665,7 +669,7 @@ def _load_existing_confirmation_ids(root: Path) -> tuple[bool, dict[str, set[Any
         "ev_ids": set(),
     }
     try:
-        conf_path = vision_exam._child(root, ec.CONFIRMATIONS_FILENAME)
+        conf_path = _vision_exam_module()._child(root, ec.CONFIRMATIONS_FILENAME)
     except ValueError:
         return False, seen
     if not conf_path.exists():
@@ -810,7 +814,7 @@ def _collect_candidate_pairs(
 
 
 def _read_sidecar_if_exists(root: Path, filename: str) -> dict[str, Any]:
-    path = vision_exam._child(root, filename)
+    path = _vision_exam_module()._child(root, filename)
     if not path.exists():
         return {
             "version": er.SCHEMA_VERSION,
@@ -837,7 +841,7 @@ def _build_staged_copy(
         er.ECONOMY_WEIGHTS_FILENAME,
         er.UI_ECONOMY_WEIGHTS_FILENAME,
     ):
-        src = vision_exam._child(root, filename)
+        src = _vision_exam_module()._child(root, filename)
         if src.is_file():
             shutil.copyfile(src, stage_root / filename)
 
@@ -921,7 +925,7 @@ def _verify_eval_commit(
         "total_points": 0,
     }
     try:
-        ledger = er._load_ledger(vision_exam._child(eval_root, er.LEDGER_FILENAME))
+        ledger = er._load_ledger(_vision_exam_module()._child(eval_root, er.LEDGER_FILENAME))
     except Exception:
         return False, "원장 검증에 실패했습니다.", empty_sidecar, empty_sidecar
 
@@ -1013,7 +1017,8 @@ class EconomyConfirmController:
 
     def _load_readonly_state(self, root: Path) -> dict[str, Any]:
         eal = _action_link_module()
-        evidence_path = vision_exam._child(root, er.EVIDENCE_FILENAME)
+        ve = _vision_exam_module()
+        evidence_path = ve._child(root, er.EVIDENCE_FILENAME)
         ok_obs, obs_by_id, max_er_ts_by_scope, evidence_pixel_digests = _load_obs_index(evidence_path)
         if not ok_obs:
             raise ValueError("경제 관측 기록을 읽지 못했습니다.")
@@ -1031,7 +1036,7 @@ class EconomyConfirmController:
         if not ok_conf:
             raise ValueError("기존 확정 기록을 읽지 못했습니다.")
 
-        ledger_path = vision_exam._child(root, er.LEDGER_FILENAME)
+        ledger_path = ve._child(root, er.LEDGER_FILENAME)
         ledger = er._load_ledger(ledger_path) if ledger_path.exists() else er._empty_ledger()
         section = ec._validate_section(ledger.get(ec.LEDGER_SECTION_KEY))
         baseline_load = load_user_baseline(root=root)
@@ -1508,7 +1513,7 @@ class EconomyConfirmController:
                     before_stage_ui = _read_sidecar_if_exists(stage_root, er.UI_ECONOMY_WEIGHTS_FILENAME)
                     _atomic_append_jsonl(
                         stage_root,
-                        vision_exam._child(stage_root, ec.CONFIRMATIONS_FILENAME),
+                        _vision_exam_module()._child(stage_root, ec.CONFIRMATIONS_FILENAME),
                         record,
                     )
                     after_stage_session = er.evaluate_evidence(stage_root, current_league=league)
@@ -1533,7 +1538,7 @@ class EconomyConfirmController:
                 if not stage_ok:
                     return {"error": stage_err}
 
-            conf_target = vision_exam._child(root, ec.CONFIRMATIONS_FILENAME)
+            conf_target = _vision_exam_module()._child(root, ec.CONFIRMATIONS_FILENAME)
             _atomic_append_jsonl(root, conf_target, record)
             real_session_sidecar = er.evaluate_evidence(root, current_league=league)
 

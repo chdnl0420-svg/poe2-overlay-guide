@@ -1083,6 +1083,9 @@ class AtlasMappingController:
 
             if self._state == AtlasState.SELECT_ATLAS_NODE:
                 if obs.atlas_node_selected:
+                    self._excluded_waystone_ids.clear()
+                    self._waystone_click_counts.clear()
+                    self._last_waystone_click_ts = -999.0
                     ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
                     if ev:
                         self._last_event = ev.event
@@ -1137,6 +1140,9 @@ class AtlasMappingController:
                     and self._last_selected_node_id is not None
                     and self._last_selected_node_id in self._excluded_node_ids
                 ):
+                    self._excluded_waystone_ids.clear()
+                    self._waystone_click_counts.clear()
+                    self._last_waystone_click_ts = -999.0
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
                     return AtlasDecision(
                         state=self._state,
@@ -1202,6 +1208,9 @@ class AtlasMappingController:
                             point=(0.415, 0.549),
                             blocked_reason="node_activate_disabled_reclaim",
                         )
+                    self._excluded_waystone_ids.clear()
+                    self._waystone_click_counts.clear()
+                    self._last_waystone_click_ts = -999.0
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
                     return AtlasDecision(
                         state=self._state,
