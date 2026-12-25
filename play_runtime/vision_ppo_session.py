@@ -6,6 +6,7 @@ import math
 import re
 import time
 import uuid
+import weakref
 from collections import Counter
 from pathlib import Path
 
@@ -65,6 +66,8 @@ class PracticePPO:
         self.predictor = predictor
         self.clock = clock
         self.events = set()
+        self.damage_history = {}
+        self.damage_samples = weakref.WeakValueDictionary()
         self.drops = Counter()
         self.counts = Counter()
         self.reasons = Counter()
@@ -193,6 +196,8 @@ class PracticePPO:
                 else:
                     episode = uuid.uuid4().hex
                 self.before = before
+                self.before_sample = weakref.ref(frame)
+                self.damage_proof = None
                 self.counts["act"] += 1
                 self.direction = direction
                 self.pending = dict(episode_id=episode, step=len(self.steps), policy_id=r["policy_id"],
@@ -224,6 +229,8 @@ class PracticePPO:
                 self._drop("dispatch", "target_changed")
                 return
             self.execution = (t, snapshot)
+            self.execution_sample = weakref.ref(frame)
+            self.independent_sample = frame is not self.before_sample()
             self.counts["pre_dispatch"] += 1
         except Exception:
             self._drop("dispatch", "invalid_preframe")
@@ -287,6 +294,8 @@ class PracticePPO:
             self.expires = t + .35
             if "ack_t" not in d:
                 self.counts["unsettled"] += 1
+                if self.execution and self.independent_sample and d["t"] < latest < t:
+                    self.damage_proof = (self.before, latest, self.execution_sample)
                 self.before = baseline
                 self.first_seq = seq
                 d.update(accepted=True, executed_action=0 if attack else 1, ack_t=t)
@@ -329,7 +338,28 @@ class PracticePPO:
                 or (kind == "quest_completed" and quest and value == 1))):
             self._drop("unknown", "no_verified_reward" if kind == "none" else "invalid_reward")
             return
-        token = _id(event["event_id"])
+        token = base = _id(event["event_id"])
+        damage = None
+        if kind == "player_damage":
+            from . import vision_ppo_evidence as hud
+            samples = [self.before_sample, weakref.ref(frame)]
+            if self.damage_proof:
+                original, dispatch_t, execution = self.damage_proof
+                samples.append(execution)
+            if (isinstance(self.before, hud._Observation) and isinstance(after, hud._Observation)
+                    and self.before.life - after.life >= 4
+                    and value == (after.life - self.before.life) / 69
+                    and event == hud._event(kind, value, self.before.life, after.life)):
+                damage = (after.life, t, self.seq)
+                if base in self.damage_history and self.damage_proof:
+                    life, previous_t, previous_seq = self.damage_history[base]
+                    if (isinstance(original, hud._Observation)
+                            and original.life > life and self.before.life > life
+                            and previous_t < d["t"] < dispatch_t < d["ack_t"] < t
+                            and previous_seq < self.first_seq
+                            and frame is not self.before_sample() and frame is not execution()
+                            and all(id(ref()) not in self.damage_samples for ref in samples)):
+                        token = _id(f"{base}:{self.first_seq}")
         if token in self.events or len(self.events) >= 65536:
             self._drop("duplicate")
             return
@@ -340,6 +370,12 @@ class PracticePPO:
             self._drop("stale")
             return
         self.events.add(token)
+        if damage:
+            self.damage_history[base] = damage
+            for ref in samples:
+                image = ref()
+                if image is not None:
+                    self.damage_samples[id(image)] = image
         decisions = self.steps + [d]
         acks = self.acks + [ack]
         self.steps.clear()
