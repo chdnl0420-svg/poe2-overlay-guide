@@ -86,6 +86,10 @@ def _run_ps_function_harness(tmp_path: Path, body_ps: str) -> dict:
 
 def test_worker_ps1_parses_cleanly_and_preserves_legacy_contracts(tmp_path: Path) -> None:
     source = _read_worker_source()
+    stats_field = "visionAttackStats = [AgComputerUseNative]::VisionAttackStats"
+    for marker in ("'status' {", "'vision_hold' {", "if ($action -eq 'vision_release') {"):
+        block = source.split(marker, 1)[1].split("\n  }", 1)[0]
+        assert stats_field in block.split("\n    }\n    '", 1)[0]
     parse_script = tmp_path / "parse_worker.ps1"
     parse_script.write_text(
         "$tokens = $null; $errors = $null\n"
@@ -196,10 +200,13 @@ def test_combined_idempotent_diff_ordering_and_shared_key_preservation(tmp_path:
         events.Clear();
 
         nowMs += 100;
-        bool ok6 = AgComputerUseNative.VisionHold("{OWNER_A}", 6, "", new ushort[0], "", false, 0, 350, 100, 200, "dir", out err);
+        bool renewed = AgComputerUseNative.VisionHold("{OWNER_A}", 6, "down", new ushort[] {{ (ushort)'S' }}, "channel:E", false, (ushort)'E', 350, 100, 200, "dir", out err);
+        if (!renewed || events.Count != 0) throw new Exception();
+        bool ok6 = AgComputerUseNative.VisionHold("{OWNER_A}", 7, "", new ushort[0], "", false, 0, 350, 100, 200, "dir", out err);
         var after6 = new List<string>(events);
 
         return new {{
+            stats = AgComputerUseNative.VisionAttackStats,
             ok1, after1,
             ok2, after2,
             ok3, after3,
@@ -210,6 +217,7 @@ def test_combined_idempotent_diff_ordering_and_shared_key_preservation(tmp_path:
         }};
         """,
     )
+    assert res["stats"] == {"down": 3, "keep": 3, "up": 3}
     assert res["ok1"] is True
     assert res["after1"] == ["KD:W", "MD:R"]
     assert res["ok2"] is True
@@ -282,6 +290,7 @@ def test_release_immediate_idempotent_when_unsafe_and_rejects_stale_and_cross_ow
         string ownerBTakeoverErr = err;
 
         return new {{
+            stats = AgComputerUseNative.VisionAttackStats,
             okStart,
             crossHold, crossHoldErr,
             crossRel, crossRelErr,
@@ -296,6 +305,7 @@ def test_release_immediate_idempotent_when_unsafe_and_rejects_stale_and_cross_ow
         }};
         """,
     )
+    assert res["stats"] == {"down": 1, "keep": 0, "up": 1}
     assert res["okStart"] is True
     assert res["crossHold"] is False and res["crossHoldErr"] == "OWNER_CONFLICT"
     assert res["crossRel"] is False and res["crossRelErr"] == "OWNER_CONFLICT"
@@ -376,6 +386,7 @@ def test_watchdog_hard_lease_350ms_and_proactive_releases(tmp_path: Path) -> Non
         var ownerDeadEvents = new List<string>(events);
 
         return new {{
+            stats = AgComputerUseNative.VisionAttackStats,
             rejectOverLease, overLeaseErr,
             rejectZeroLease, zeroLeaseErr,
             ok1, heldAt349, heldAt350, leaseEvents,
@@ -385,6 +396,7 @@ def test_watchdog_hard_lease_350ms_and_proactive_releases(tmp_path: Path) -> Non
         }};
         """,
     )
+    assert res["stats"] == {"down": 1, "keep": 0, "up": 1}
     assert res["rejectOverLease"] is False and res["overLeaseErr"] == "INVALID_LEASE"
     assert res["rejectZeroLease"] is False and res["zeroLeaseErr"] == "INVALID_LEASE"
     assert res["ok1"] is True
@@ -446,7 +458,12 @@ def test_dispatch_failure_rolls_back_all_held_inputs_and_user_clash_prevented(tm
         bool tracksRightOn = AgComputerUseNative.IsVisionRightHeld();
         bool tracksQAfter = AgComputerUseNative.IsVisionHeldKey((int)'Q');
 
+        hooks.SendMouseRight = down => {{ events.Add("failed-up"); return false; }};
+        AgComputerUseNative.ReleaseVisionHold();
+        AgComputerUseNative.ReleaseVisionHold();
+        if (events.FindAll(e => e == "failed-up").Count != 1) throw new Exception();
         return new {{
+            stats = AgComputerUseNative.VisionAttackStats,
             okDispatchFail, dispatchErr, rollbackEvents, heldAfterFail,
             okUserClash, userClashErr, clashEvents,
             okHold, tracksW, tracksD, tracksQ, tracksE, tracksRightOff,
@@ -454,6 +471,7 @@ def test_dispatch_failure_rolls_back_all_held_inputs_and_user_clash_prevented(tm
         }};
         """,
     )
+    assert res["stats"] == {"down": 2, "keep": 0, "up": 1}
     assert res["okDispatchFail"] is False
     assert res["dispatchErr"] == "DISPATCH_FAILED"
     assert res["rollbackEvents"] == ["KD:W", "MD:R", "KU:W"]
@@ -727,7 +745,13 @@ def test_handle_action_vision_hold_and_release_api_contract(tmp_path: Path) -> N
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert data["relUnsafe"] == {"ok": True, "direction": "", "attack": "", "seq": 1}
+    assert data["relUnsafe"] == {
+        "ok": True,
+        "direction": "",
+        "attack": "",
+        "seq": 1,
+        "visionAttackStats": {"down": 0, "keep": 0, "up": 0},
+    }
     assert data["relBadSeqType"] == {"ok": False, "error": "INVALID_SEQ"}
     assert data["relBadSeqBool"] == {"ok": False, "error": "INVALID_SEQ"}
     assert data["holdWhenEsc"]["ok"] is False and data["holdWhenEsc"]["error"] == "EMERGENCY_STOPPED"

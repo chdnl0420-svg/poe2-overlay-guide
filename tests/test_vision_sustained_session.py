@@ -854,7 +854,12 @@ def test_field_step_sustained_passes_raw_release_worker_and_reconciles_labels_fe
 
     assert len(env.actions.sustained_calls) == 2
     assert env.actions.step_calls == []
-    assert env.actions.sustained_calls[0]["release_worker"] is env.bot.call_worker
+    release = env.actions.sustained_calls[0]["release_worker"]
+    params = {"seq": 999}
+    before = env.bot.call_worker.call_count
+    assert release("vision_release", params) == {"ok": True, "seq": 999}
+    assert env.bot.call_worker.call_count == before + 1
+    env.bot.call_worker.assert_called_with("vision_release", params)
     assert env.actions.sustained_calls[0]["role_by_key"] == {"mouse_right": "primary"}
     assert env.actions.sustained_calls[1]["role_by_key"] == {"skill_5": "channel"}
 

@@ -231,13 +231,17 @@ def _make_run_env(
         if action not in ("status", "shutdown"):
             clock[0] += 0.004
             dispatched.append((action, params))
-        return {
+        result = {
             "ok": True,
             "pid": 999,
             "emergencyStopped": False,
             "userInputSeq": 0,
             "userMouseTouchSeq": 0,
         }
+
+        if action == "vision_hold":
+            result.update(direction=params["direction"], attack=params["attack"], seq=params["seq"])
+        return result
 
     def fake_zones(frame):
         blocked = bool(forbidden_on_frame and frame_seq[0] in forbidden_on_frame)

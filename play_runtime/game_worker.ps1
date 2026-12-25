@@ -1878,6 +1878,38 @@ public static class AgComputerUseNative
     private static int visionHeldAttackVk = 0;
     private static volatile bool visionHeldRight = false;
 
+    private static long visionAttackDown;
+    private static long visionAttackKeep;
+    private static long visionAttackUp;
+
+    public static System.Collections.Hashtable VisionAttackStats
+    {
+        get
+        {
+            lock (visionLock)
+            {
+                return new System.Collections.Hashtable
+                {
+                    { "down", visionAttackDown },
+                    { "keep", visionAttackKeep },
+                    { "up", visionAttackUp }
+                };
+            }
+        }
+    }
+
+    private static bool DispatchVisionAttackLocked(ushort vk, bool down)
+    {
+        var sent = vk == 0 ? DispatchVisionMouseRight(down) : DispatchVisionKey(vk, !down);
+        if (!sent) return false;
+        if (down)
+        {
+            if (visionAttackDown < long.MaxValue) visionAttackDown++;
+        }
+        else if (visionAttackUp < long.MaxValue) visionAttackUp++;
+        return true;
+    }
+
     public static bool VisionHeld
     {
         get { lock (visionLock) return visionActive; }
@@ -2156,14 +2188,14 @@ public static class AgComputerUseNative
             if (visionAttackIsRight)
             {
                 visionAttackIsRight = false;
-                try { DispatchVisionMouseRight(false); } catch { }
+                try { DispatchVisionAttackLocked(0, false); } catch { }
                 visionHeldRight = false;
             }
             if (visionAttackVk != 0)
             {
                 ushort atk = visionAttackVk;
                 visionAttackVk = 0;
-                try { DispatchVisionKey(atk, true); } catch { }
+                try { DispatchVisionAttackLocked(atk, false); } catch { }
                 System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
             }
             if (visionMoveVks.Count > 0)
@@ -2407,6 +2439,8 @@ public static class AgComputerUseNative
                 ushort wantVk = targetMoves[i];
                 if (!visionMoveVks.Contains(wantVk)) pressMoves.Add(wantVk);
             }
+            var keepAttack = visionActive && ((attackIsRight && visionAttackIsRight)
+                || (attackVk != 0 && attackVk == visionAttackVk));
             bool pressRight = attackIsRight && !visionAttackIsRight;
             ushort pressAttackVk = (attackVk != 0 && attackVk != visionAttackVk) ? attackVk : (ushort)0;
 
@@ -2443,7 +2477,7 @@ public static class AgComputerUseNative
 
             if (releaseRight)
             {
-                bool ok = DispatchVisionMouseRight(false);
+                bool ok = DispatchVisionAttackLocked(0, false);
                 visionAttackIsRight = false;
                 visionHeldRight = false;
                 if (!ok)
@@ -2455,7 +2489,7 @@ public static class AgComputerUseNative
             }
             if (releaseAttackVk != 0)
             {
-                bool ok = DispatchVisionKey(releaseAttackVk, true);
+                bool ok = DispatchVisionAttackLocked(releaseAttackVk, false);
                 visionAttackVk = 0;
                 System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
                 if (!ok)
@@ -2496,7 +2530,7 @@ public static class AgComputerUseNative
             if (pressRight)
             {
                 visionHeldRight = true;
-                if (!DispatchVisionMouseRight(true))
+                if (!DispatchVisionAttackLocked(0, true))
                 {
                     visionHeldRight = false;
                     ReleaseVisionHoldLocked();
@@ -2508,7 +2542,7 @@ public static class AgComputerUseNative
             if (pressAttackVk != 0)
             {
                 System.Threading.Volatile.Write(ref visionHeldAttackVk, (int)pressAttackVk);
-                if (!DispatchVisionKey(pressAttackVk, false))
+                if (!DispatchVisionAttackLocked(pressAttackVk, true))
                 {
                     System.Threading.Volatile.Write(ref visionHeldAttackVk, 0);
                     ReleaseVisionHoldLocked();
@@ -2531,6 +2565,7 @@ public static class AgComputerUseNative
                 visionPid = pid;
                 visionDir = dir;
                 visionDeadline = VisionNowTicks() + (long)(VisionTickFrequency() * effectiveLease / 1000.0);
+                if (keepAttack && visionAttackKeep < long.MaxValue) visionAttackKeep++;
             }
             else
             {
@@ -2928,7 +2963,7 @@ function Handle-Action([string]$action, $p) {
     if (-not $relOk) {
       return @{ ok = $false; error = $relErr }
     }
-    return @{ ok = $true; direction = ''; attack = ''; seq = [long]$p.seq }
+    return @{ ok = $true; direction = ''; attack = ''; seq = [long]$p.seq; visionAttackStats = [AgComputerUseNative]::VisionAttackStats }
   }
   $keepIceFlask = ($action -eq 'press_key' -and $p.keys -in '1','2' -and [AgComputerUseNative]::IceHeld)
   if (-not $keepIceFlask -and $action -in $MUTATING_ACTIONS -and $action -notin 'walk_pulse','ice_keep','ice_step','mouse_curve','mouse_move','ice_start') {
@@ -3002,6 +3037,7 @@ function Handle-Action([string]$action, $p) {
         iceHeld          = [bool][AgComputerUseNative]::IceHeld
         channelHeld      = [bool][AgComputerUseNative]::ChannelHeld
         moveHeld         = [bool][AgComputerUseNative]::MoveHeld
+        visionAttackStats = [AgComputerUseNative]::VisionAttackStats
         visionHeld       = [bool][AgComputerUseNative]::VisionHeld
         visionDirection  = [string][AgComputerUseNative]::VisionDirection
         visionAttack     = [string][AgComputerUseNative]::VisionAttack
@@ -3225,7 +3261,7 @@ function Handle-Action([string]$action, $p) {
       if (-not $ok) {
         return @{ ok = $false; error = $holdErr }
       }
-      return @{ ok = $true; direction = $dirVal; attack = $atkVal; seq = $seqVal }
+      return @{ ok = $true; direction = $dirVal; attack = $atkVal; seq = $seqVal; visionAttackStats = [AgComputerUseNative]::VisionAttackStats }
     }
     default {
       return @{ ok = $false; error = "Unknown action: $action" }

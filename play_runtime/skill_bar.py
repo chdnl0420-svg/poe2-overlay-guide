@@ -106,7 +106,7 @@ def fingerprints(patches):
     m = np.float32([cv2.resize(p, (12, 12), interpolation=cv2.INTER_AREA) for p in patches])
     m -= m.mean(axis=(1, 2), keepdims=True)
     m = m.reshape(len(patches), -1)
-    return np.packbits(cv2.gemm(m, projection(), 1, None, 0) > 0, axis=1)
+    return np.packbits(np.einsum("ik,kj->ij", m, projection()) > 0, axis=1)
 
 
 @lru_cache(maxsize=1)
@@ -147,35 +147,45 @@ def identify(frame, slot):
         return cv2.batchDistance(fingerprints(patches), templates, cv2.CV_32S,
                                  normType=cv2.NORM_HAMMING, K=2)
 
-    dist, idx = distances(crops)
-    if dist[:, 0].min() > 148:
-        bx, by = RECORDER_CENTERS[position]
+    registered = ((791, 521), (815, 521), (838, 521), (743, 556),
+                  (767, 556), (790, 556), (815, 556), (838, 556))
+
+    def add_center(center, radii):
+        bx, by = center
         cx, cy = round(w-(960-bx)*scale), round(by*scale)
         margin = min(cx, cy, w-cx, h-cy)
-        radii = sorted({round(r*scale) for r in range(9, 14)})
-        extra = [frame[cy-r:cy+r, cx-r:cx+r] for r in radii if r <= margin]
-        if extra:
-            extra_dist, extra_idx = distances(extra)
-            # Keep competing matches from both searches for the ambiguity check.
-            dist = np.vstack((dist, extra_dist))
-            idx = np.vstack((idx, extra_idx))
-            crops.extend(extra)
-    if dist[:, 0].min() > 148 and w_valid:
-        wide_crops = []
+        for r in sorted({round(radius*scale) for radius in radii}):
+            if r <= margin:
+                crops.append(frame[cy-r:cy+r, cx-r:cx+r])
+
+    add_center(RECORDER_CENTERS[position], range(9, 14))
+    split = len(crops)
+    if w_valid:
         for n in sorted({max(12, round(sz*scale)) for sz in (18, 20, 22)}):
             left, top = round(wx-n/2), round(wy-n/2)
             for dy in (-1, 0, 1):
                 for dx in (-1, 0, 1):
-                    if top+dy >= 0 and left+dx >= 0 and top+dy+n <= h and left+dx+n <= w:
-                        wide_crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
-        if wide_crops:
-            w_dist, w_idx = distances(wide_crops)
-            dist = np.vstack((dist, w_dist))
-            idx = np.vstack((idx, w_idx))
-            crops.extend(wide_crops)
+                    crops.append(frame[top+dy:top+dy+n, left+dx:left+dx+n])
+        add_center(registered[position], (9, 10, 11))
+    end = len(crops)
+    if position not in (0, 3):
+        add_center(registered[position-1], (9, 10, 11))
+        add_center(WIDE_CENTERS[position-1], (9, 10, 11))
+    boundary = len(crops)
+    if position not in (2, 7):
+        add_center(CENTERS[position+1], (10, 11))
+        add_center(RECORDER_CENTERS[position+1], range(9, 14))
+
+    dist, idx = distances(crops)
+    adjacent_standard = dist[end:boundary, 0]
+    adjacent_wide = dist[boundary:, 0]
+    dist, idx = dist[:end], idx[:end]
     i = int(dist[:, 0].argmin())
     best = int(idx[i, 0])
     if dist[i, 0] > 148:
+        return None
+    adjacent = adjacent_standard if i < split else adjacent_wide
+    if adjacent.size and adjacent.min() + 18 <= dist[i, 0]:
         return None
     rival_mask = idx != best
     rival_min = int(dist[rival_mask].min())

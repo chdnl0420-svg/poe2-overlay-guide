@@ -1568,7 +1568,8 @@ def _atomic_write_json(path, payload):
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        indent = None if path.name == _DIAG_FILENAME else 2
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8")
         os.replace(tmp, path)
         return True
     except OSError:
@@ -1931,6 +1932,10 @@ class _SessionDiag:
         self.recoveries = {}
         self.gate_reasons = {}
         self.inputs = {"total": 0, "frames": 0, "predictions": 0, "actions": {}, "drops": {}}
+        self._attack_counts = dict(down=0, keep=0, up=0, pulse=0)
+        self._attack_recent = deque(maxlen=8)
+        self._attack_worker = None
+        self._attack_last = {}
         self._pred_empty = 0
         self._pred_non_empty = 0
         self._pred_conf_n = 0
@@ -1988,7 +1993,7 @@ class _SessionDiag:
                 return
             bounded = payload
             try:
-                encoded = json.dumps(bounded, ensure_ascii=False, indent=2).encode("utf-8")
+                encoded = json.dumps(bounded, ensure_ascii=False).encode("utf-8")
                 if len(encoded) >= 4000 and isinstance(bounded.get("inputs"), dict):
                     trimmed = dict(bounded)
                     trimmed_inputs = dict(bounded["inputs"])
@@ -1997,7 +2002,7 @@ class _SessionDiag:
                         recent.pop(0)
                         trimmed_inputs["recent_actions"] = recent
                         trimmed["inputs"] = trimmed_inputs
-                        encoded = json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")
+                        encoded = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
                     bounded = trimmed
             except (TypeError, ValueError):
                 bounded = payload
@@ -2007,6 +2012,44 @@ class _SessionDiag:
 
     def _elapsed_ms_locked(self):
         return max(0, int(round((time.monotonic() - self._started_mono) * 1000.0)))
+
+    def record_attack_response(self, worker, action, params, result):
+        if (worker is None or not isinstance(result, dict) or result.get("ok") is not True
+                or result.get("error") or result.get("nativeFatal") or result.get("emergencyStopped")
+                or result.get("skipped") or result.get("cooldown")):
+            return
+        if "pid" in result and (type(result["pid"]) is not int or result["pid"] != getattr(worker, "pid", None)):
+            return
+        if action == "click":
+            if params.get("button") != "right":
+                return
+            stats = None
+        elif action in ("status", "vision_hold", "vision_release"):
+            stats = result.get("visionAttackStats")
+            if not isinstance(stats, dict) or stats.keys() != {"down", "keep", "up"}:
+                return
+            if any(type(n) is not int or not 0 <= n <= 2147483647 for n in stats.values()):
+                return
+        else:
+            return
+        with self._lock:
+            if stats is None:
+                changes = {"pulse": 1}
+            else:
+                last = self._attack_last if self._attack_worker is worker else {}
+                changes = {k: stats[k] - last.get(k, 0) for k in ("down", "keep", "up")}
+                if any(n < 0 for n in changes.values()):
+                    return
+                self._attack_worker = worker
+                self._attack_last = dict(stats)
+            if not any(changes.values()):
+                return
+            at_ms = self._elapsed_ms_locked()
+            for kind, delta in changes.items():
+                if delta:
+                    self._attack_counts[kind] += delta
+                    self._attack_recent.append({"at_ms": at_ms, "kind": kind})
+            self._state_seq += 1
 
     def set_model_id(self, raw_hash):
         model_id = _sanitize_model_id(raw_hash)
@@ -2512,6 +2555,7 @@ class _SessionDiag:
                 "actions": dict(self.inputs["actions"]),
                 "drops": dict(self.inputs["drops"]),
                 "gate_reasons": dict(self.gate_reasons),
+                "attack_events": dict(self._attack_counts, recent=list(self._attack_recent)),
                 "recent_actions": recent_actions,
                 "progress": self._build_progress_locked(),
                 "prediction_stats": prediction_stats,
@@ -3659,10 +3703,16 @@ def _play(
     target = None
     our_teardown_flags = False
 
+    def release_worker(action, params):
+        result = bot.call_worker(action, params)
+        if action == "vision_release":
+            diag.record_attack_response(getattr(session, "worker", None), action, params, result)
+        return result
+
     def release_inputs():
         if actions is not None:
             try:
-                actions.release(bot.call_worker)
+                actions.release(release_worker)
             except Exception:
                 pass
 
@@ -4520,6 +4570,7 @@ def _play(
 
         def verify_worker_and_read_seq(*, require_unchanged=True):
             info = bot.call_worker("status", timeout=.2)
+            diag.record_attack_response(getattr(session, "worker", None), "status", {}, info)
             if not isinstance(info, dict):
                 raise _Stop("입력 워커 상태 응답이 올바르지 않습니다.", code="worker_status_error", category="worker")
             if info.get("emergencyStopped") or info.get("error") == "EMERGENCY_STOPPED":
@@ -4637,6 +4688,7 @@ def _play(
                 category="worker",
             )
             info = bot.call_worker("status")
+            diag.record_attack_response(getattr(session, "worker", None), "status", {}, info)
             if not isinstance(info, dict):
                 raise _Stop("입력 워커 상태 응답이 올바르지 않습니다.", code="worker_status_error", category="worker")
             if info.get("emergencyStopped") or info.get("error") == "EMERGENCY_STOPPED":
@@ -6231,6 +6283,7 @@ def _play(
                                 worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
                                 diag.record_drop("cooldown")
                                 return result
+                            diag.record_attack_response(getattr(session, "worker", None), action, params, result)
                             try:
                                 if action == "click" and params["button"] == "left":
                                     labels = ["mouse_left"]
@@ -6274,7 +6327,7 @@ def _play(
                                 allow=allow,
                                 worker=worker,
                                 role_by_key=role_by_key,
-                                release_worker=bot.call_worker,
+                                release_worker=release_worker,
                             )
                             if not success:
                                 release_held_inputs()
