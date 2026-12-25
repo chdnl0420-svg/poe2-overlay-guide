@@ -1,7 +1,7 @@
 import pytest
 
 from play_runtime import vision_session as session
-from test_vision_sustained_session import _make_sustained_env
+from test_vision_sustained_session import _hud_frame, _make_sustained_env
 
 
 class Controller:
@@ -15,6 +15,9 @@ class Controller:
     def choose(self, frame, t, prediction, role_by_key):
         self.events.append(("choose", t, role_by_key))
         return dict(prediction, keys=self.keys)
+
+    def pre_dispatch(self, frame, t):
+        self.events.append(("pre", t, id(frame)))
 
     def ack(self, params, result, t):
         self.events.append(("ack", t, params, result))
@@ -47,14 +50,57 @@ def exercise(tmp_path, monkeypatch, keys, zone="Deshar", **kwargs):
 
 @pytest.mark.parametrize("keys", [["move_up"], ["mouse_right"], ["move_up", "mouse_right"]])
 def test_field_hold_feedback(tmp_path, monkeypatch, keys):
-    env, events = exercise(tmp_path, monkeypatch, keys)
-    assert [e[0] for e in events[:5]] == ["observe", "predict", "choose", "ack", "end"]
+    verified = []
+    env, events = exercise(
+        tmp_path, monkeypatch, keys, frame_fn=lambda *_: _hud_frame(),
+        panel_veto_fn=lambda frame, seq, idx: verified.append(frame),
+    )
+    assert [e[0] for e in events[:6]] == ["observe", "predict", "choose", "pre", "ack", "end"]
+    assert events[3][2] == id(verified[-1]) != id(verified[0])
     assert events[0][2:] == ((576, 960, 3), None, False)
-    assert events[0][1] == events[2][1] <= events[3][1]
-    assert events[4] == ("end", True)
+    assert events[0][1] == events[2][1] < events[3][1] <= events[4][1]
+    assert events[5] == ("end", True)
     assert events[-1] == ("invalidate",)
     assert env.actions.sustained_calls[0]["prediction"] == dict(keys=keys, cursor=[.5, .4], confidence=.95)
-    assert ("vision_hold", events[3][2]) in env.dispatched
+    assert ("vision_hold", events[4][2]) in env.dispatched
+    assert sum(e[0] == "pre" for e in events) == 1
+
+
+def test_recording_error_invalidates_credit(tmp_path, monkeypatch):
+    def fail(self, frame, t):
+        raise ValueError
+
+    monkeypatch.setattr(Controller, "pre_dispatch", fail)
+    env, events = exercise(tmp_path, monkeypatch, ["move_up"])
+    assert env.dispatched[0][0] == "vision_hold"
+    assert ("invalidate",) in events and ("end", False) in events
+    assert not any(e[0] == "ack" for e in events)
+
+
+def test_legacy_controller(tmp_path, monkeypatch):
+    monkeypatch.delattr(Controller, "pre_dispatch")
+    _, events = exercise(tmp_path, monkeypatch, ["move_up"])
+    assert any(e[0] == "ack" for e in events)
+    assert ("end", True) in events
+
+
+def test_slow_recording_veto(tmp_path, monkeypatch):
+    def slow(self, frame, t):
+        now = session.time.monotonic()
+        monkeypatch.setattr(session.time, "monotonic", lambda: now + .41)
+
+    monkeypatch.setattr(Controller, "pre_dispatch", slow)
+    env, events = exercise(tmp_path, monkeypatch, ["move_up"])
+    assert not env.dispatched
+    assert not any(e[0] == "ack" or e == ("end", True) for e in events)
+
+
+def test_allow_veto(tmp_path, monkeypatch):
+    env, events = exercise(tmp_path, monkeypatch, ["move_up"],
+                           panel_veto_fn=lambda frame, seq, idx: seq > 0)
+    assert any(e[0] == "choose" for e in events)
+    assert not env.dispatched
+    assert not any(e[0] in ("pre", "ack") for e in events)
 
 
 def test_substitution_veto(tmp_path, monkeypatch):
@@ -87,5 +133,5 @@ def test_channel_excluded(tmp_path, monkeypatch):
     env, events = exercise(tmp_path, monkeypatch, ["move_up"],
                            identify_fn=lambda frame, slot, seq: "Snipe")
     assert env.actions.sustained_calls[0]["prediction"]["keys"] == ["move_up", "mouse_right"]
-    assert not any(e[0] in ("choose", "ack") for e in events)
+    assert not any(e[0] in ("choose", "pre", "ack") for e in events)
     assert ("invalidate",) in events

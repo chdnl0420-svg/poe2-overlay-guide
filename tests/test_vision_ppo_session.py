@@ -220,3 +220,76 @@ def test_observation_skipped_during_hold(run):
     observe(1.12)
     observe(1.3)
     assert model.ppo.call_count == 1
+
+
+@pytest.mark.parametrize("pre,ack,reason", [
+    (.30, .31, None), (.30, .40, "original_stale"), (.05, .31, "execution_stale"),
+    (.30, .29, "order"), (None, .31, "execution_stale"), (.06, .31, None)])
+def test_dispatch_clock(run, pre, ack, reason):
+    _, observe, c, model, pred, evidence, act, frame = run
+    from types import SimpleNamespace
+    snap = SimpleNamespace(anchor=(1, 2, 3), signature="a", width=50)
+    evidence.snapshot.return_value = snap
+    observe(0.)
+    c.choose(frame, 0., pred, {"mouse_right": "primary"})
+    original = model.ppo.call_args.args[0]["obs"].copy()
+    params = dict(direction="up", attack="", owner="secret", seq=1, leaseMs=350)
+
+    def dispatch(t, end, width):
+        c.clock = lambda: t
+        evidence.snapshot.return_value = SimpleNamespace(anchor=snap.anchor, signature="a", width=width)
+        c.pre_dispatch(frame + 1, t)
+        c.clock = lambda: end
+        c.ack(params, dict(params, ok=True), end)
+        c.end_step(True)
+
+    if pre is None:
+        c.clock = lambda: ack
+        c.ack(params, dict(params, ok=True), ack)
+    else:
+        dispatch(pre, ack, 45)
+    if reason:
+        assert not c.pending
+        row = json.loads(c.path.read_text().splitlines()[-1])
+        assert row["reason"] == reason and row["original_to_ack_ms"] == round(ack * 1000)
+        assert "secret" not in c.path.read_text()
+        return
+    c.clock = lambda: .46
+    c.observe(frame, .46)
+    c.choose(frame, .46, pred, {"mouse_right": "primary"})
+    params["seq"] += 1
+    dispatch(.47, .48, 40)
+    c.clock = lambda: .6
+    c.observe(frame, .6)
+    d = model.ppo.call_args.args[0]["decisions"][0]
+    assert d["obs"] == original and d["old_logprob"] == act["old_logprob"]
+    assert d["t"] == 0 and d["ack_t"] == ack and d["policy_id"] == "v1"
+    assert evidence.infer.call_args.args[0].width == 45
+    row = json.loads(c.path.read_text().splitlines()[-1])
+    assert row["counts"]["act"] == row["counts"]["learn"] == 1
+    assert row["counts"]["ack"] == row["timing"]["latest_to_ack_ms"]["count"] == 2
+
+
+@pytest.mark.parametrize("case", ["target", "masked", "lease", "backwards", "unknown"])
+def test_dispatch_rejection(run, case):
+    _, observe, c, model, pred, evidence, _, frame = run
+    evidence.snapshot.return_value = Mock(anchor=(1, 2, 3), signature="a")
+    observe(1.)
+    c.choose(frame, 1., pred, {"mouse_right": "primary"})
+    if case == "target":
+        evidence.snapshot.return_value = Mock(anchor=(1, 2, 3), signature="b")
+    if case == "masked":
+        evidence.snapshot.return_value = None
+    c.clock = lambda: 1.1
+    c.pre_dispatch(frame, 1.05)
+    p = dict(direction="up", attack="", owner="secret", seq=1, leaseMs=350)
+    c.ack(p, dict(p, ok=True, leaseMs=349 if case == "lease" else 350), 1.1)
+    c.end_step(True)
+    if case == "unknown":
+        evidence.infer.return_value = dict(kind="none", reward=None, event_id="")
+        c.clock = lambda: 1.4
+        c.observe(frame, 1.4)
+        assert c.counts["ack_without_learn"] == 1
+    elif case == "backwards":
+        observe(1.099)
+    assert not c.pending and model.ppo.call_count == 1

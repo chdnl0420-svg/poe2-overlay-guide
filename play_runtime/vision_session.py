@@ -6362,7 +6362,24 @@ def _play(
                                 diag.record_liveness(work_snap)
                                 if not work_snap.allow_play:
                                     raise_liveness_block(work_snap)
+                                practice_hold = decision is not None and ppo_active and action == "vision_hold"
+                                if practice_hold:
+                                    if last_screen is None or not after < last_screen[1] <= time.monotonic():
+                                        interrupt_ppo()
+                                    else:
+                                        pre_dispatch = getattr(decision, "pre_dispatch", None)
+                                        if pre_dispatch is not None:
+                                            try:
+                                                pre_dispatch(*last_screen)
+                                            except Exception:
+                                                interrupt_ppo()
                                 dispatch_start = time.monotonic()
+                                if practice_hold:
+                                    _require(
+                                        0 <= dispatch_start - after < .4,
+                                        "입력 직전 프레임이 지연되어 입력을 보류합니다.",
+                                        code="action_stale", category="guard",
+                                    )
                                 result = _dispatch(
                                     bot.call_worker,
                                     lost,

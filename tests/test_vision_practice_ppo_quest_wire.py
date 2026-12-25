@@ -51,7 +51,7 @@ def test_field_quest_tail(tmp_path, monkeypatch, gap, walking):
     session.run(env.root, env.cancel, env.statuses.append, practice=True, preview=False)
     if walking:
         expected = ["observe", "invalidate"] * 2 + ["observe"]
-        expected += ["invalidate"] if gap else ["choose", "ack"]
+        expected += ["invalidate"] if gap else ["choose", "pre", "ack"]
         assert [e[0] for e in controller.events[:len(expected)]] == expected
     assert [bool(q) for q in quests] == [False] * completion + [not gap, False]
     if not gap:
