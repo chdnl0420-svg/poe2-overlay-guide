@@ -1603,6 +1603,105 @@ def test_zone_tracker_counts_new_kakao_client_deaths_and_syncs_atlas_controller(
     assert ctrl.snapshot()["deaths"] == 3
 
 
+def test_field_combat_priority_injects_attack_over_walk_and_blocks_in_hideout():
+    """In field, detected monster injects mouse_right aim over walk-only prediction; in hideout/town it never attacks."""
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime.vision_session import _inject_field_combat_priority
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    bindings = {2: "mouse_right", 87: "move_up", 68: "move_right", 32: "dodge"}
+    bot = SimpleNamespace(
+        estimate_hp_mp_ratio_bgr=lambda f: (0.95, 0.90),
+        detect_monsters_bgr=lambda f: [(152, 403, 353.0, False)],
+    )
+    walk_pred = {"keys": ["move_right"], "cursor": [0.50, 0.50], "confidence": 0.88}
+
+    # 1) In combat field -> injects mouse_right aimed at monster (152/960, 403/576)
+    out, hp, hit_t, dodge_t, flask, gate = _inject_field_combat_priority(
+        walk_pred,
+        zone_kind="combat",
+        frame=frame,
+        bot=bot,
+        bindings=bindings,
+        prev_hp_ratio=0.95,
+        last_hit_mono=-999.0,
+        last_flask_mono=-999.0,
+        last_dodge_mono=-999.0,
+        now_mono=10.0,
+    )
+    assert "mouse_right" in out["keys"]
+    assert gate == "combat_monster_attack"
+    assert flask is False
+    assert abs(out["cursor"][0] - (152 / 960.0)) < 0.01
+    assert abs(out["cursor"][1] - (403 / 576.0)) < 0.01
+
+    # 2) In hideout/town -> NEVER injects attack or flask
+    for hub in ("hideout", "town"):
+        h_out, _, _, _, h_flask, h_gate = _inject_field_combat_priority(
+            walk_pred,
+            zone_kind=hub,
+            frame=frame,
+            bot=bot,
+            bindings=bindings,
+            prev_hp_ratio=0.95,
+            last_hit_mono=-999.0,
+            last_flask_mono=-999.0,
+            last_dodge_mono=-999.0,
+            now_mono=10.0,
+        )
+        assert h_out["keys"] == ["move_right"]
+        assert "mouse_right" not in h_out["keys"]
+        assert h_flask is False
+        assert h_gate == ""
+
+
+def test_field_combat_priority_triggers_flask_dodge_and_counterattack_on_hp_drop():
+    """Sharp HP drop triggers life flask, low-HP dodge, and counterattack even if monster bar is obscured."""
+    import numpy as np
+    from types import SimpleNamespace
+    from play_runtime.vision_session import _inject_field_combat_priority
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    bindings = {2: "mouse_right", 87: "move_up", 32: "dodge"}
+    bot = SimpleNamespace(
+        estimate_hp_mp_ratio_bgr=lambda f: (0.40, 0.85),
+        detect_monsters_bgr=lambda f: [],
+    )
+    walk_pred = {"keys": ["move_up"], "cursor": [0.50, 0.50], "confidence": 0.80}
+
+    out, hp, hit_t, dodge_t, flask, gate = _inject_field_combat_priority(
+        walk_pred,
+        zone_kind="field",
+        frame=frame,
+        bot=bot,
+        bindings=bindings,
+        prev_hp_ratio=0.90,
+        last_hit_mono=-999.0,
+        last_flask_mono=-999.0,
+        last_dodge_mono=-999.0,
+        now_mono=20.0,
+    )
+    assert flask is True
+    assert "mouse_right" in out["keys"]
+    assert "dodge" in out["keys"]
+    assert gate == "combat_hit_counterattack"
+    assert abs(hp - 0.40) < 1e-6
+    assert abs(hit_t - 20.0) < 1e-6
+    assert abs(dodge_t - 20.0) < 1e-6
+
+
+def test_atlas_controller_direct_field_start_tracks_deaths(tmp_path):
+    """Starting practice directly inside a field initializes HUNTING_IN_MAP and records client deaths."""
+    ctrl = AtlasMappingController(root=tmp_path)
+    ctrl.sync_direct_field_start(now=5.0)
+    assert ctrl.state == AtlasState.HUNTING_IN_MAP
+    assert ctrl.snapshot()["last_reason"] == "direct_field_start"
+    ev = ctrl.record_death(1)
+    assert ev is not None and ev.event == "map_death_penalty"
+    assert ctrl.snapshot()["deaths"] == 1
+
+
 
 
 

@@ -511,6 +511,141 @@ def _action_stale_limit_sec(*, mouse_curve_dispatched: bool) -> float:
     return 0.85 if mouse_curve_dispatched else 0.40
 
 
+_COMBAT_ATTACK_KEYS = frozenset({"mouse_right"} | {f"skill_{i}" for i in range(1, 9)})
+
+
+def _select_primary_combat_attack_key(bindings) -> Optional[str]:
+    if not isinstance(bindings, dict):
+        return None
+    names = set(bindings.values())
+    if "mouse_right" in names:
+        return "mouse_right"
+    for idx in range(1, 9):
+        k = f"skill_{idx}"
+        if k in names:
+            return k
+    return None
+
+
+def _clamp_safe_combat_aim(u: float, v: float, frame, bot) -> tuple[float, float]:
+    """Clamp monster aim into safe playable area and step inward if overlapping forbidden zone."""
+    cu = max(0.12, min(0.88, float(u)))
+    cv = max(0.14, min(0.76, float(v)))
+    if not hasattr(frame, "shape") or len(frame.shape) < 2:
+        return round(cu, 4), round(cv, 4)
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    build_zones = getattr(bot, "build_interaction_zones_bgr", None)
+    if not callable(build_zones):
+        return round(cu, 4), round(cv, 4)
+    try:
+        zones = build_zones(frame)
+        fmask = getattr(zones, "forbidden", None)
+        if fmask is None or getattr(fmask, "shape", None) != (h, w):
+            return round(cu, 4), round(cv, 4)
+        for alpha in (1.0, 0.75, 0.50, 0.25):
+            tu = 0.50 + (cu - 0.50) * alpha
+            tv = 0.45 + (cv - 0.45) * alpha
+            px = max(13, min(w - 14, int(round(tu * w))))
+            py = max(13, min(h - 14, int(round(tv * h))))
+            patch = fmask[py - 12 : py + 13, px - 12 : px + 13]
+            if patch.shape == (25, 25) and not patch.any():
+                return round(px / float(w), 4), round(py / float(h), 4)
+    except Exception:
+        pass
+    return round(cu, 4), round(cv, 4)
+
+
+def _inject_field_combat_priority(
+    prediction,
+    *,
+    zone_kind: str,
+    frame,
+    bot,
+    bindings,
+    prev_hp_ratio: Optional[float],
+    last_hit_mono: float,
+    last_flask_mono: float,
+    last_dodge_mono: float,
+    now_mono: float,
+):
+    """Ensure combat (attack/flask/dodge) takes priority over route walking in fields, never in hub/UI."""
+    if zone_kind not in ("field", "combat") or not isinstance(prediction, dict):
+        return prediction, prev_hp_ratio, last_hit_mono, last_dodge_mono, False, ""
+    if not hasattr(frame, "shape") or len(frame.shape) < 2 or frame.shape[0] < 120 or frame.shape[1] < 160:
+        return prediction, prev_hp_ratio, last_hit_mono, last_dodge_mono, False, ""
+
+    hp_ratio = prev_hp_ratio
+    want_life_flask = False
+    hit_mono = last_hit_mono
+    dodge_mono = last_dodge_mono
+
+    est_hp_fn = getattr(bot, "estimate_hp_mp_ratio_bgr", None)
+    if callable(est_hp_fn):
+        try:
+            cur_hp, _cur_mp = est_hp_fn(frame)
+            cur_hp = float(cur_hp)
+            if 0.0 <= cur_hp <= 1.0:
+                if prev_hp_ratio is not None and (prev_hp_ratio - cur_hp) >= 0.08:
+                    hit_mono = now_mono
+                if 0.05 <= cur_hp <= 0.62 and (now_mono - last_flask_mono) >= 1.8:
+                    want_life_flask = True
+                elif prev_hp_ratio is not None and (prev_hp_ratio - cur_hp) >= 0.12 and cur_hp >= 0.05 and (now_mono - last_flask_mono) >= 1.8:
+                    want_life_flask = True
+                hp_ratio = cur_hp
+        except Exception:
+            pass
+
+    keys = list(prediction.get("keys") or []) if isinstance(prediction.get("keys"), list) else []
+    has_attack = any(k in _COMBAT_ATTACK_KEYS for k in keys)
+    if has_attack:
+        return prediction, hp_ratio, hit_mono, dodge_mono, want_life_flask, ""
+
+    attack_key = _select_primary_combat_attack_key(bindings)
+    if attack_key is None:
+        return prediction, hp_ratio, hit_mono, dodge_mono, want_life_flask, ""
+
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    target_uv = None
+    gate_reason = ""
+    detect_mobs_fn = getattr(bot, "detect_monsters_bgr", None)
+    if callable(detect_mobs_fn):
+        try:
+            mobs = detect_mobs_fn(frame)
+            if isinstance(mobs, (list, tuple)) and mobs:
+                cx, cy = float(mobs[0][0]), float(mobs[0][1])
+                target_uv = _clamp_safe_combat_aim(cx / float(fw), cy / float(fh), frame, bot)
+                gate_reason = "combat_monster_attack"
+        except Exception:
+            pass
+
+    if target_uv is None and (now_mono - hit_mono) <= 1.5:
+        target_uv = _clamp_safe_combat_aim(0.50, 0.42, frame, bot)
+        gate_reason = "combat_hit_counterattack"
+
+    if target_uv is None:
+        return prediction, hp_ratio, hit_mono, dodge_mono, want_life_flask, ""
+
+    new_keys = [k for k in keys if k in _MOVE_KEYS]
+    new_keys.append(attack_key)
+    if (
+        hp_ratio is not None
+        and 0.05 <= hp_ratio <= 0.45
+        and isinstance(bindings, dict)
+        and "dodge" in bindings.values()
+        and (now_mono - last_dodge_mono) >= 1.2
+    ):
+        new_keys.append("dodge")
+        dodge_mono = now_mono
+
+    orig_conf = prediction.get("confidence")
+    conf = max(float(orig_conf), 0.90) if isinstance(orig_conf, (int, float)) and math.isfinite(orig_conf) else 0.90
+    injected = dict(prediction)
+    injected["keys"] = new_keys
+    injected["cursor"] = [target_uv[0], target_uv[1]]
+    injected["confidence"] = conf
+    return injected, hp_ratio, hit_mono, dodge_mono, want_life_flask, gate_reason
+
+
 def _frame_visual_sig(frame):
     if not hasattr(frame, "shape") or frame.shape != (576, 960, 3):
         return None
@@ -4732,6 +4867,10 @@ def _play(
         field_explore_idx = 0
         field_explore_rot_at = 0.0
         last_revive_click_mono = 0.0
+        combat_prev_hp_ratio = None
+        combat_last_hit_mono = -999.0
+        combat_last_flask_mono = -999.0
+        combat_last_dodge_mono = -999.0
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5453,27 +5592,36 @@ def _play(
                                 diag.record_gate("atlas_hub_exclusive")
                                 continue
                         elif (pre_kind in ("field", "combat")
-                                and atlas_controller is not None
-                                and _AtlasState is not None
-                                and atlas_controller.state == _AtlasState.ENTERING_MAP
-                                and _build_atlas_obs is not None):
-                            try:
-                                _atlas_goal = (
-                                    _play_goal_mod.load_play_goal(root_path.parent)
-                                    if _play_goal_mod is not None else ""
-                                )
-                                _field_obs = _build_atlas_obs(
-                                    frame,
-                                    zone_kind=pre_kind,
-                                    goal_text=_atlas_goal,
-                                    foreground_ok=True,
-                                    esc_pressed=False,
-                                    now=after,
-                                )
-                                atlas_controller.step(_field_obs)
-                                diag.record_atlas(atlas_controller.snapshot())
-                            except Exception:
-                                pass
+                                and _AtlasMappingController is not None
+                                and _AtlasState is not None):
+                            if atlas_controller is None:
+                                try:
+                                    atlas_controller = _AtlasMappingController(root_path)
+                                    atlas_controller.sync_direct_field_start(now=after)
+                                    if zone_tracker.death_count > 0:
+                                        atlas_controller.record_death(zone_tracker.death_count)
+                                    diag.record_atlas(atlas_controller.snapshot())
+                                except Exception:
+                                    pass
+                            elif (atlas_controller.state == _AtlasState.ENTERING_MAP
+                                    and _build_atlas_obs is not None):
+                                try:
+                                    _atlas_goal = (
+                                        _play_goal_mod.load_play_goal(root_path.parent)
+                                        if _play_goal_mod is not None else ""
+                                    )
+                                    _field_obs = _build_atlas_obs(
+                                        frame,
+                                        zone_kind=pre_kind,
+                                        goal_text=_atlas_goal,
+                                        foreground_ok=True,
+                                        esc_pressed=False,
+                                        now=after,
+                                    )
+                                    atlas_controller.step(_field_obs)
+                                    diag.record_atlas(atlas_controller.snapshot())
+                                except Exception:
+                                    pass
                         if (screen_check_exc is None and live_snap.allow_play
                                 and pre_kind in ("field", "combat")
                                 and zone_tracker.log_zone_kind not in ("town", "hideout")
@@ -6285,6 +6433,41 @@ def _play(
                         mode_label=mode_label,
                     )
                     shot["client"] = rect
+                    if (
+                        zone_kind in ("field", "combat")
+                        and screen_check_exc is None
+                        and (panel_veto is None or not panel_veto(frame))
+                    ):
+                        _now_cbt = time.monotonic()
+                        (
+                            prediction,
+                            combat_prev_hp_ratio,
+                            combat_last_hit_mono,
+                            combat_last_dodge_mono,
+                            _want_life_flask,
+                            _combat_gate_reason,
+                        ) = _inject_field_combat_priority(
+                            prediction,
+                            zone_kind=zone_kind,
+                            frame=frame,
+                            bot=bot,
+                            bindings=bindings,
+                            prev_hp_ratio=combat_prev_hp_ratio,
+                            last_hit_mono=combat_last_hit_mono,
+                            last_flask_mono=combat_last_flask_mono,
+                            last_dodge_mono=combat_last_dodge_mono,
+                            now_mono=_now_cbt,
+                        )
+                        if _want_life_flask:
+                            try:
+                                _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
+                                combat_last_flask_mono = _now_cbt
+                                diag.record_input("press_key", duration_ms=45)
+                                diag.record_gate("combat_life_flask")
+                            except Exception:
+                                pass
+                        if _combat_gate_reason:
+                            diag.record_gate(_combat_gate_reason)
                     vision_ranged.clear_permit(shot)
                     ranged = ranged_gate.evaluate(
                         prediction,

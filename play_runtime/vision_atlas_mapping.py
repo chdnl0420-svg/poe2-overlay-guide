@@ -1082,6 +1082,14 @@ class AtlasMappingController:
             self._safe_max_tier = max(self._safe_max_tier, target)
             return self._safe_max_tier
 
+    def sync_direct_field_start(self, *, now: Optional[float] = None) -> None:
+        """Initialize tracking directly in HUNTING_IN_MAP when practice starts inside a combat field."""
+        ts = float(now) if now is not None else time.monotonic()
+        with self._lock:
+            if self._state == AtlasState.IDLE:
+                self._begin_cycle_state()
+                self._set_state(AtlasState.HUNTING_IN_MAP, ts, "direct_field_start")
+
     def record_death(self, total_deaths: int) -> Optional[AtlasRewardEvent]:
         """Sync verified client-log death count into Atlas deaths and safe tier cap."""
         with self._lock:
