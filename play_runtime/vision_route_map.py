@@ -62,6 +62,66 @@ def _extract_minimap_roi(frame: Any) -> np.ndarray | None:
     return frame[0:y1, x0:w]
 
 
+def _segment_from_stitcher(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Use minimap_stitcher's PoE2 color-calibrated wall & fog masks (corner + Tab map)."""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
+        return None
+    try:
+        import minimap_stitcher  # type: ignore
+
+        extract_fn = getattr(minimap_stitcher, "extract_map_wall_and_fog_masks", None)
+        if not callable(extract_fn):
+            return None
+        wall_u8, fog_u8, _is_tab = extract_fn(frame)
+    except Exception:
+        return None
+
+    if wall_u8 is None or fog_u8 is None:
+        return None
+    wall_raw_count = int((wall_u8 > 0).sum())
+    fog_raw_count = int((fog_u8 > 0).sum())
+    if wall_raw_count < _MIN_WALL_PIXELS and fog_raw_count < _MIN_WALL_PIXELS:
+        return None
+
+    # Resize to a uniform 96x96 grid for fast, consistent phase-correlation & BFS
+    if wall_u8.shape[0] != 96 or wall_u8.shape[1] != 96:
+        wall_u8 = cv2.resize(wall_u8, (96, 96), interpolation=cv2.INTER_AREA)
+        fog_u8 = cv2.resize(fog_u8, (96, 96), interpolation=cv2.INTER_AREA)
+
+    h, w = wall_u8.shape[:2]
+    cx, cy = w // 2, h // 2
+    marker_mask = np.zeros((h, w), dtype=np.bool_)
+    marker_mask[max(0, cy - 3) : min(h, cy + 4), max(0, cx - 3) : min(w, cx + 4)] = True
+
+    walls = (wall_u8 > 0) & (~marker_mask)
+    fog = (fog_u8 > 0) & (~walls) & (~marker_mask)
+
+    # Walkable interior: non-wall pixels connected to player center, excluding fog exterior
+    free_space = (~walls) & (~fog)
+    free_space[cy, cx] = True
+    walkable = np.zeros((h, w), dtype=np.bool_)
+    num_labels, labels = cv2.connectedComponents(free_space.astype(np.uint8), connectivity=4)
+    center_label = int(labels[cy, cx])
+    if center_label > 0:
+        walkable = labels == center_label
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    if fog.any():
+        near_fog = cv2.dilate(fog.astype(np.uint8), kernel, iterations=2).astype(np.bool_)
+        frontier = walkable & near_fog
+        # If fog is separated by a thin gap, pick walkable cells closest to fog
+        if not frontier.any():
+            near_fog_wide = cv2.dilate(fog.astype(np.uint8), kernel, iterations=5).astype(np.bool_)
+            frontier = walkable & near_fog_wide
+    else:
+        frontier = np.zeros((h, w), dtype=np.bool_)
+
+    conf = min(1.0, (wall_raw_count + fog_raw_count) / 120.0) if walkable.any() else 0.0
+    if conf <= 0.0:
+        return None
+    return walls, walkable, frontier, float(conf)
+
+
 def _segment_minimap(roi_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Separate walls, explored walkable interior, and fog boundary.
 
@@ -246,13 +306,16 @@ class VisionRouteMapTracker:
         timestamp_ms: float = 0.0,
         capture_gap_ms: float = 0.0,
     ) -> RouteMapObservation | None:
-        roi = _extract_minimap_roi(frame)
-        if roi is None:
-            return None
-
-        walls, walkable, frontier, conf = _segment_minimap(roi)
-        if conf <= 0.0:
-            return None
+        seg = _segment_from_stitcher(frame)
+        if seg is not None:
+            walls, walkable, frontier, conf = seg
+        else:
+            roi = _extract_minimap_roi(frame)
+            if roi is None:
+                return None
+            walls, walkable, frontier, conf = _segment_minimap(roi)
+            if conf <= 0.0:
+                return None
 
         ctx = (str(zone_id), int(pid), str(instance_seed))
         if self._context_key is not None and ctx != self._context_key:

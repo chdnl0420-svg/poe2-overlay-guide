@@ -5954,6 +5954,36 @@ def _play(
                                 reset_opportunity()
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
+                        elif (
+                            ppo_active
+                            and zone_kind in ("field", "combat")
+                            and route_runtime is not None
+                            and route_map_obs is not None
+                            and getattr(route_map_obs, "aligned", False)
+                            and not getattr(route_map_obs, "arrived", False)
+                            and getattr(route_map_obs, "directions", ())
+                            and isinstance(keys, list)
+                            and len(keys) == 0
+                            and drop in ("", "empty_keys")
+                            and ranged.permit is None
+                        ):
+                            _first_dir = str(route_map_obs.directions[0])
+                            _seed_keys = [k.strip() for k in _first_dir.split("+") if k.strip()]
+                            if _seed_keys and all(k in _MOVE_KEYS and k in bindings for k in _seed_keys):
+                                _seed_pred = dict(prediction, keys=_seed_keys)
+                                _seed_pt = _point(_seed_pred, shot, frame)
+                                _seed_pl = _plan(_seed_keys, bindings, _seed_pt) if _seed_pt else None
+                                if _seed_pt and _seed_pl:
+                                    prediction = _seed_pred
+                                    keys = list(_seed_keys)
+                                    target_pixel = _seed_pt
+                                    drop = ""
+                                    has_left = False
+                                    has_right = False
+                                    has_click = False
+                                    has_move = True
+                                    clicks.reset_pair()
+                                    reset_opportunity()
                         elif _should_field_explore_walk(
                             zone_kind=zone_kind,
                             field_empty_streak=field_empty_streak,
@@ -6209,8 +6239,18 @@ def _play(
                             interrupt_ppo(reset_quest=not (safe_move and all(k in _MOVE_KEYS for k in eff_keys)))
                         route_decision_active = False
                         if route_runtime is not None:
-                            if (safe_move and eff_keys and all(k in _MOVE_KEYS for k in eff_keys)
-                                    and route_map_obs is not None):
+                            route_safe_idle_or_move = (
+                                ppo_active and use_sustained
+                                and zone_kind in ("field", "combat") and not drop
+                                and ranged.permit is None
+                                and 0 <= time.monotonic() - after <= .25
+                                and (not eff_keys or all(k in _MOVE_KEYS for k in eff_keys))
+                            )
+                            if (route_safe_idle_or_move
+                                    and route_map_obs is not None
+                                    and getattr(route_map_obs, "aligned", False)
+                                    and not getattr(route_map_obs, "arrived", False)
+                                    and getattr(route_map_obs, "directions", ())):
                                 try:
                                     route_dec = route_runtime.decide(
                                         route_map_obs,

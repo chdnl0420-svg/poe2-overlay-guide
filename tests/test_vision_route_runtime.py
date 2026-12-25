@@ -98,6 +98,62 @@ def test_synthetic_e2e_ack_reward_prob_change_and_reload(tmp_path):
     assert reloaded.policy_id == learn["policy_id"]
 
 
+def test_empty_prediction_autonomous_move_ack_reward_learn(tmp_path):
+    """When base model predicts empty keys (stopped), RouteRuntime initiates autonomous move -> ACK -> learn."""
+    from play_runtime.vision_route_map import RouteMapObservation
+    from play_runtime.vision_route_reward import VisionRouteRewardScorer
+
+    rpc = LocalRpcAdapter(tmp_path)
+    rt = RouteRuntime(rpc, reward_scorer=VisionRouteRewardScorer())
+
+    # Base model predicted no keys (eff_keys == []), but map is aligned with 2+ legal directions
+    eff_keys = []
+    obs1 = RouteMapObservation(
+        goal_id="auto_move_goal",
+        position=(0, 0),
+        goal=(12, 0),
+        cost=12.0,
+        directions=("move_right", "move_right+move_up"),
+        arrived=False,
+        blocked=False,
+        detour=False,
+        confidence=1.0,
+        aligned=True,
+        pause_reason="",
+        zone_id="field_1",
+        frontier_new_cells=6,
+        timestamp_ms=1000.0,
+    )
+    obs2 = RouteMapObservation(
+        goal_id="auto_move_goal",
+        position=(4, 0),
+        goal=(12, 0),
+        cost=8.0,
+        directions=("move_right", "move_right+move_up"),
+        arrived=False,
+        blocked=False,
+        detour=False,
+        confidence=1.0,
+        aligned=True,
+        pause_reason="",
+        zone_id="field_1",
+        frontier_new_cells=5,
+        timestamp_ms=1300.0,
+    )
+
+    assert not eff_keys
+    dec = rt.decide(obs1, combat_active=False, evade_active=False, panel_open=False, esc_pressed=False, foreground_ok=True)
+    assert dec.active is True
+    assert dec.learnable is True
+    assert dec.direction in obs1.directions
+    assert rt.confirm_action_ack(True) is True
+
+    learn = rt.observe_and_learn(obs2)
+    assert learn is not None
+    assert learn["ok"] is True
+    assert learn["after"] > learn["before"]
+
+
 def test_goal_id_change_blocks_cross_goal_learning(tmp_path):
     rpc = LocalRpcAdapter(tmp_path)
     rt = RouteRuntime(rpc)
@@ -177,3 +233,59 @@ def test_real_tracker_scorer_runtime_worker_e2e(tmp_path):
     assert policy_path.is_file()
     reloaded = load_route_policy(policy_path, MODEL_HASH)
     assert reloaded.policy_id == learn["policy_id"]
+
+
+def test_empty_prediction_autonomous_move_ack_reward_learn(tmp_path):
+    """When base model predicts empty keys (stopped), RouteRuntime initiates autonomous move -> ACK -> learn."""
+    from play_runtime.vision_route_map import RouteMapObservation
+    from play_runtime.vision_route_reward import VisionRouteRewardScorer
+
+    rpc = LocalRpcAdapter(tmp_path)
+    rt = RouteRuntime(rpc, reward_scorer=VisionRouteRewardScorer())
+
+    # Base model predicted no keys (eff_keys == []), but map is aligned with 2+ legal directions
+    eff_keys = []
+    obs1 = RouteMapObservation(
+        goal_id="auto_move_goal",
+        position=(0, 0),
+        goal=(12, 0),
+        cost=12.0,
+        directions=("move_right", "move_right+move_up"),
+        arrived=False,
+        blocked=False,
+        detour=False,
+        confidence=1.0,
+        aligned=True,
+        pause_reason="",
+        zone_id="field_1",
+        frontier_new_cells=6,
+        timestamp_ms=1000.0,
+    )
+    obs2 = RouteMapObservation(
+        goal_id="auto_move_goal",
+        position=(4, 0),
+        goal=(12, 0),
+        cost=8.0,
+        directions=("move_right", "move_right+move_up"),
+        arrived=False,
+        blocked=False,
+        detour=False,
+        confidence=1.0,
+        aligned=True,
+        pause_reason="",
+        zone_id="field_1",
+        frontier_new_cells=5,
+        timestamp_ms=1300.0,
+    )
+
+    assert not eff_keys
+    dec = rt.decide(obs1, combat_active=False, evade_active=False, panel_open=False, esc_pressed=False, foreground_ok=True)
+    assert dec.active is True
+    assert dec.learnable is True
+    assert dec.direction in obs1.directions
+    assert rt.confirm_action_ack(True) is True
+
+    learn = rt.observe_and_learn(obs2)
+    assert learn is not None
+    assert learn["ok"] is True
+    assert learn["after"] > learn["before"]

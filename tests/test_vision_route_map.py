@@ -128,3 +128,34 @@ def test_explicit_goal_text_change_replaces_goal_id():
     obs1 = tracker.observe(f0, zone_id="map_a", pid=100, instance_seed="s1", goal_text="보스 처치", timestamp_ms=1150.0)
     assert obs0 is not None and obs1 is not None
     assert obs1.goal_id != obs0.goal_id
+
+
+def test_poe2_tab_map_colors_with_yellow_zone_text_produces_valid_route(monkeypatch):
+    """PoE2 Tab map (lavender walls + cyan fog + top-right yellow zone text) yields cost > 1.5 & 2+ directions."""
+    import numpy as np
+    import minimap_stitcher
+
+    # Provide a calibrated 96x96 PoE2 Tab map wall/fog mask pair (corridor with fog on the right)
+    wall_u8 = np.zeros((96, 96), dtype=np.uint8)
+    wall_u8[20:24, 15:85] = 255
+    wall_u8[72:76, 15:85] = 255
+    wall_u8[20:76, 15:19] = 255
+    fog_u8 = np.zeros((96, 96), dtype=np.uint8)
+    fog_u8[28:68, 76:82] = 255
+
+    monkeypatch.setattr(
+        minimap_stitcher,
+        "extract_map_wall_and_fog_masks",
+        lambda _frame: (wall_u8, fog_u8, True),
+    )
+
+    frame = np.zeros((576, 960, 3), dtype=np.uint8)
+    frame[20:60, 760:940] = (40, 200, 230)  # Top-right yellow zone text
+
+    tracker = VisionRouteMapTracker()
+    obs = tracker.observe(frame, zone_id="tab_zone", pid=1, timestamp_ms=1000.0)
+    assert obs is not None
+    assert obs.aligned is True
+    assert obs.arrived is False
+    assert obs.cost is not None and obs.cost > 1.5
+    assert len(obs.directions) >= 2
