@@ -143,6 +143,10 @@ try:
 except ImportError:
     _CurrencyCounter = None
     _parse_currency_log_line = None
+try:
+    from .vision_market_price_learner import MarketPriceLearner as _MarketPriceLearner
+except ImportError:
+    _MarketPriceLearner = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -2547,6 +2551,7 @@ class _SessionDiag:
         self._build_rl_summary = None
         self._currency_metrics_summary = None
         self._hideout_executor_summary = None
+        self._market_price_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -3163,6 +3168,12 @@ class _SessionDiag:
             return
         with self._lock:
             self._hideout_executor_summary = dict(summary)
+
+    def record_market_price(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._market_price_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3279,6 +3290,8 @@ class _SessionDiag:
             payload["currency_metrics"] = dict(self._currency_metrics_summary)
         if self._hideout_executor_summary is not None:
             payload["hideout_executor"] = dict(self._hideout_executor_summary)
+        if self._market_price_summary is not None:
+            payload["market_price_memory"] = dict(self._market_price_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5163,11 +5176,14 @@ def _play(
         build_rl = None
         currency_counter = _CurrencyCounter() if (practice is True and not preview and _CurrencyCounter is not None) else None
         hideout_executor = _HideoutExecutor(cooldown_sec=12.0) if (practice is True and not preview and _HideoutExecutor is not None) else None
+        market_price_learner = _MarketPriceLearner(root_path) if (practice is True and not preview and _MarketPriceLearner is not None) else None
         currency_prev_log_exalt = 0.0
         if currency_counter is not None:
             diag.record_currency_metrics(currency_counter.snapshot())
         if hideout_executor is not None:
             diag.record_hideout_executor(hideout_executor.snapshot())
+        if market_price_learner is not None:
+            diag.record_market_price(market_price_learner.snapshot())
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0
@@ -5996,13 +6012,23 @@ def _play(
                                     if trade_rl is not None and _TradeStateFeatures is not None:
                                         if trade_build_last_step_mono > 0:
                                             trade_rl.observe_outcome(cph_delta_norm=_curr_cph_delta_norm, profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0), loss_or_unsold_stall=False)
+                                        _craft_ev = 0.0
+                                        if market_price_learner is not None:
+                                            _mp_snap = market_price_learner.snapshot()
+                                            diag.record_market_price(_mp_snap)
+                                            _last_lk = _mp_snap.get("last_lookup")
+                                            if isinstance(_last_lk, dict) and _last_lk.get("known") and _last_lk.get("signature"):
+                                                _craft_ev = market_price_learner.compute_craft_ev_margin(
+                                                    str(_last_lk["signature"]),
+                                                    craft_cost_exalt=max(1.0, float(_last_lk.get("estimated_exalt", 0.0)) * 0.65),
+                                                )
                                         _t_state = _TradeStateFeatures(
                                             is_hideout=_in_hub,
                                             currency_count_norm=min(1.0, max(0.2, _curr_cph_norm)),
                                             currency_per_hour_norm=_curr_cph_norm,
                                             stash_sellable_norm=0.2 if _in_hub else 0.0,
                                             upgrade_gap_norm=0.2,
-                                            craft_ev_margin=0.0,
+                                            craft_ev_margin=_craft_ev,
                                             market_active=_in_hub,
                                         )
                                         _t_dec = trade_rl.decide(_t_state, esc_pressed=False, foreground_ok=True)
