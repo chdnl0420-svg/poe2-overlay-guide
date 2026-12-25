@@ -391,6 +391,111 @@ def _scan_dynamic_blue_nodes(
     ]
 
 
+def _evaluate_node_panel_at_offset(
+    bgr: Any,
+    h: int,
+    w: int,
+    *,
+    ax0: float,
+    ay0: float,
+    ax1: float,
+    ay1: float,
+    acx: float,
+    acy: float,
+    wx0: float,
+    wy0: float,
+    wx1: float,
+    wy1: float,
+    dy: float,
+    require_card_backdrop: bool,
+) -> Optional[Dict[str, Any]]:
+    a_y0, a_y1, a_cy = ay0 + dy, ay1 + dy, acy + dy
+    w_y0, w_y1 = wy0 + dy, wy1 + dy
+    if a_y0 < 0.15 or a_y1 > 0.92 or w_y0 < 0.15 or w_y1 > 0.88:
+        return None
+
+    apatch = bgr[
+        max(0, int(round(a_y0 * h))) : min(h, int(round(a_y1 * h))),
+        max(0, int(round(ax0 * w))) : min(w, int(round(ax1 * w))),
+    ]
+    if apatch.size == 0:
+        return None
+    r_m = float(apatch[:, :, 2].mean())
+    g_m = float(apatch[:, :, 1].mean())
+    b_m = float(apatch[:, :, 0].mean())
+    a_std = float(apatch.std())
+    a_max = float(apatch[:, :, 2].max())
+
+    act_enabled = False
+    act_visible = False
+    if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
+        act_enabled = True
+        act_visible = True
+    elif a_std >= 18.0 and a_max >= 120.0 and (r_m >= b_m - 12.0):
+        act_visible = True
+        act_enabled = False
+    if not act_visible:
+        return None
+
+    # Primary (top-left) slot inside 2x2 grid, inner 60%
+    psx0, psy0 = wx0, w_y0
+    psx1, psy1 = wx0 + (wx1 - wx0) * 0.5, w_y0 + (w_y1 - w_y0) * 0.5
+    ix0, iy0 = psx0 + 0.2 * (psx1 - psx0), psy0 + 0.2 * (psy1 - psy0)
+    ix1, iy1 = psx1 - 0.2 * (psx1 - psx0), psy1 - 0.2 * (psy1 - psy0)
+    ws_inner = bgr[
+        max(0, int(round(iy0 * h))) : min(h, int(round(iy1 * h))),
+        max(0, int(round(ix0 * w))) : min(w, int(round(ix1 * w))),
+    ]
+    if ws_inner.size == 0:
+        return None
+    wb = float(ws_inner[:, :, 0].mean())
+    wr = float(ws_inner[:, :, 2].mean())
+    w_mean = float(ws_inner.mean())
+    w_std = float(ws_inner.std())
+    w_max = float(ws_inner.max())
+    slot_is_empty_dark = wb < 22.0 and wr < 22.0 and abs(wb - wr) < 10.0 and w_std < 15.0
+    slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0
+    if not (slot_is_empty_dark or slot_has_item):
+        return None
+
+    # For shifted offsets (dy != 0), verify dark neutral card wings left/right of 2x2 slot
+    # so bright open Atlas terrain is never misclassified as a floating node panel.
+    card_bonus = 0.0
+    left_wing = bgr[
+        max(0, int(round(w_y0 * h))) : min(h, int(round(w_y1 * h))),
+        max(0, int(round(0.335 * w))) : min(w, int(round(0.388 * w))),
+    ]
+    right_wing = bgr[
+        max(0, int(round(w_y0 * h))) : min(h, int(round(w_y1 * h))),
+        max(0, int(round(0.478 * w))) : min(w, int(round(0.528 * w))),
+    ]
+    if left_wing.size > 0 and right_wing.size > 0:
+        l_dark = float((left_wing.max(axis=2) < 42).mean())
+        r_dark = float((right_wing.max(axis=2) < 42).mean())
+        l_ocean = float(left_wing[:, :, 0].mean() - left_wing[:, :, 2].mean())
+        r_ocean = float(right_wing[:, :, 0].mean() - right_wing[:, :, 2].mean())
+        wings_ok = (l_dark >= 0.45 and r_dark >= 0.45 and l_ocean < 14.0 and r_ocean < 14.0)
+        if require_card_backdrop and not wings_ok:
+            return None
+        if wings_ok:
+            card_bonus = 20.0 + 10.0 * (l_dark + r_dark)
+    elif require_card_backdrop:
+        return None
+
+    score = card_bonus + (35.0 if act_enabled else 20.0) + min(a_std, 40.0) * 0.5
+    if slot_is_empty_dark:
+        score += max(0.0, 22.0 - w_mean)
+    elif slot_has_item:
+        score += 18.0
+    return {
+        "dy": dy,
+        "score": score,
+        "activate_enabled": act_enabled,
+        "activate_pt": (round(acx, 4), round(a_cy, 4)) if act_enabled else None,
+        "waystone_inserted": slot_has_item,
+    }
+
+
 def build_atlas_observation_from_frame(
     frame: Any,
     *,
@@ -437,22 +542,67 @@ def build_atlas_observation_from_frame(
     top_chrome_open = top_chrome_mode is not None
     client_y = top_chrome_mode == "client"
 
-    # 2) Check activate button ('이동') for enabled (warm gold) vs disabled (neutral gray)
+    # 2) Check inventory 12x5 grid & waystone candidates (never inside equipped danger zone)
+    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc, client_y=client_y)
+
+    # 3) Dynamic node panel + 2x2 waystone slot + activate button ('이동') scan across vertical offsets
     activate_pt: Optional[Tuple[float, float]] = None
     activate_enabled = True
-    activate_visible = False
+    atlas_node_selected = False
+    waystone_inserted = False
+    panel_dy = 0.0
+
     act_bounds = atlas_ui_cfg.get("activate_button_bounds_norm")
     act_center = atlas_ui_cfg.get("activate_button_norm")
-    if (
+    if not (
         isinstance(act_bounds, (list, tuple))
         and len(act_bounds) == 4
         and isinstance(act_center, (list, tuple))
         and len(act_center) == 2
     ):
-        ax0, ay0, ax1, ay1 = [float(v) for v in act_bounds]
-        acx, acy = float(act_center[0]), float(act_center[1])
-        if client_y:
-            ay0, ay1, acy = _to_client_y(ay0), _to_client_y(ay1), _to_client_y(acy)
+        act_bounds = (0.402, 0.678, 0.462, 0.712)
+        act_center = (0.432, 0.695)
+    ax0, ay0, ax1, ay1 = [float(v) for v in act_bounds]
+    acx, acy = float(act_center[0]), float(act_center[1])
+    ws_bounds = atlas_ui_cfg.get("waystone_device_2x2_bounds_norm")
+    if not (isinstance(ws_bounds, (list, tuple)) and len(ws_bounds) == 4):
+        ws_bounds = (0.399, 0.520, 0.465, 0.638)
+    wx0, wy0, wx1, wy1 = [float(v) for v in ws_bounds]
+    if client_y:
+        ay0, ay1, acy = _to_client_y(ay0), _to_client_y(ay1), _to_client_y(acy)
+        wy0, wy1 = _to_client_y(wy0), _to_client_y(wy1)
+
+    if top_chrome_open:
+        dy_offsets = (0.0, -0.072, -0.08, -0.064, -0.056, -0.048, -0.04, -0.032, -0.024, -0.016, -0.008, 0.012, 0.024)
+        best_panel: Optional[Dict[str, Any]] = None
+        for dy in dy_offsets:
+            cand = _evaluate_node_panel_at_offset(
+                bgr,
+                h,
+                w,
+                ax0=ax0,
+                ay0=ay0,
+                ax1=ax1,
+                ay1=ay1,
+                acx=acx,
+                acy=acy,
+                wx0=wx0,
+                wy0=wy0,
+                wx1=wx1,
+                wy1=wy1,
+                dy=dy,
+                require_card_backdrop=(dy != 0.0),
+            )
+            if cand is not None and (best_panel is None or cand["score"] > best_panel["score"]):
+                best_panel = cand
+        if best_panel is not None:
+            atlas_node_selected = True
+            waystone_inserted = bool(best_panel["waystone_inserted"])
+            activate_enabled = bool(best_panel["activate_enabled"])
+            activate_pt = best_panel["activate_pt"]
+            panel_dy = float(best_panel["dy"])
+    else:
+        # Backward-compatible warm-gold activate button detection for minimal synthetic frames
         apatch = bgr[
             max(0, int(round(ay0 * h))) : min(h, int(round(ay1 * h))),
             max(0, int(round(ax0 * w))) : min(w, int(round(ax1 * w))),
@@ -461,56 +611,9 @@ def build_atlas_observation_from_frame(
             r_m = float(apatch[:, :, 2].mean())
             g_m = float(apatch[:, :, 1].mean())
             b_m = float(apatch[:, :, 0].mean())
-            a_std = float(apatch.std())
-            a_max = float(apatch[:, :, 2].max())
             if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
                 activate_pt = (round(acx, 4), round(acy, 4))
                 activate_enabled = True
-                activate_visible = True
-            elif a_std >= 18.0 and a_max >= 120.0:
-                activate_visible = True
-                activate_enabled = False
-
-    # 3) Check inventory 12x5 grid & waystone candidates (never inside equipped danger zone)
-    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc, client_y=client_y)
-
-    # 4) Check selected node panel & 2x2 primary waystone slot
-    atlas_node_selected = False
-    waystone_inserted = False
-    ws_bounds = atlas_ui_cfg.get("waystone_device_2x2_bounds_norm")
-    if not (isinstance(ws_bounds, (list, tuple)) and len(ws_bounds) == 4):
-        ws_bounds = (0.399, 0.520, 0.465, 0.638)
-    wx0, wy0, wx1, wy1 = [float(v) for v in ws_bounds]
-    nx_y0, nx_y1 = 0.362, 0.386
-    if client_y:
-        wy0, wy1 = _to_client_y(wy0), _to_client_y(wy1)
-        nx_y0, nx_y1 = _to_client_y(nx_y0), _to_client_y(nx_y1)
-    # Primary (top-left) slot inside 2x2 grid, inner 60%
-    psx0, psy0 = wx0, wy0
-    psx1, psy1 = wx0 + (wx1 - wx0) * 0.5, wy0 + (wy1 - wy0) * 0.5
-    ix0, iy0 = psx0 + 0.2 * (psx1 - psx0), psy0 + 0.2 * (psy1 - psy0)
-    ix1, iy1 = psx1 - 0.2 * (psx1 - psx0), psy1 - 0.2 * (psy1 - psy0)
-    ws_inner = bgr[
-        max(0, int(round(iy0 * h))) : min(h, int(round(iy1 * h))),
-        max(0, int(round(ix0 * w))) : min(w, int(round(ix1 * w))),
-    ]
-    nx_patch = bgr[
-        max(0, int(round(nx_y0 * h))) : min(h, int(round(nx_y1 * h))),
-        max(0, int(round(0.530 * w))) : min(w, int(round(0.544 * w))),
-    ]
-    node_x_ok = nx_patch.size > 0 and float(nx_patch.std()) >= 18.0 and float(nx_patch[:, :, 2].max()) >= 120.0
-
-    if top_chrome_open and activate_visible and ws_inner.size > 0:
-        wb = float(ws_inner[:, :, 0].mean())
-        wr = float(ws_inner[:, :, 2].mean())
-        w_mean = float(ws_inner.mean())
-        w_std = float(ws_inner.std())
-        w_max = float(ws_inner.max())
-        slot_is_empty_dark = wb < 22.0 and wr < 22.0 and abs(wb - wr) < 10.0 and w_std < 15.0
-        slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0
-        if slot_is_empty_dark or slot_has_item:
-            atlas_node_selected = True
-            waystone_inserted = slot_has_item
 
     # 5) Dynamic blue node scan (or anchor fallback for minimal synthetic test frames)
     detected_nodes: list[AtlasNodeCandidate] = []
@@ -561,8 +664,8 @@ def build_atlas_observation_from_frame(
     if client_y:
         close_y = _to_client_y(close_y)
         ws_y = _to_client_y(ws_y)
-    node_close_pt = (round(close_x, 4), round(close_y, 4))
-    waystone_slot_pt = (round(ws_x, 4), round(ws_y, 4))
+    node_close_pt = (round(close_x, 4), round(max(0.05, min(0.95, close_y + panel_dy)), 4))
+    waystone_slot_pt = (round(ws_x, 4), round(max(0.05, min(0.95, ws_y + panel_dy)), 4))
 
     map_dev_pt: Optional[Tuple[float, float]] = None
     portal_pt: Optional[Tuple[float, float]] = None

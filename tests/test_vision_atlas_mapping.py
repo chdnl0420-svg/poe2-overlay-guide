@@ -1079,6 +1079,80 @@ def test_waystone_candidates_exhausted_switches_to_next_blue_node_instead_of_sto
     assert d_retry.action == "insert_waystone" and d_retry.point == (0.697, 0.584)
 
 
+def test_dynamic_node_panel_detects_upper_daegwangjang_lower_rocky_and_rejects_empty_atlas(tmp_path):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import _to_client_y, build_atlas_observation_from_frame, load_atlas_ui_anchors
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+
+    def _base_client_atlas_frame():
+        # Ocean blue background (BGR: B=42, G=36, R=18)
+        bgra = np.full((h, w, 4), (42, 36, 18, 255), dtype=np.uint8)
+        # Client top chrome ('세계' banner + close X)
+        y0, y1 = int(0.012 * h), int(0.044 * h)
+        bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+        bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+        bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+        bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+        return bgra
+
+    # 1) Upper floating panel (Daegwangjang style, dy=-0.072) with warm-gold active '이동' button + inserted waystone
+    f_upper = _base_client_atlas_frame()
+    dy = -0.072
+    wy0, wy1 = _to_client_y(0.520) + dy, _to_client_y(0.638) + dy
+    ay0, ay1 = _to_client_y(0.678) + dy, _to_client_y(0.712) + dy
+    # Dark neutral card backdrop (including left/right wings)
+    f_upper[int(wy0 * h) : int(wy1 * h), int(0.325 * w) : int(0.538 * w), :3] = (16, 16, 16)
+    # Inserted bright waystone in primary 2x2 top-left slot
+    f_upper[int((wy0 + 0.01) * h) : int((wy0 + 0.05) * h), int(0.402 * w) : int(0.428 * w), :3] = (85, 125, 175)
+    f_upper[int((wy0 + 0.015) * h) : int((wy0 + 0.045) * h) : 2, int(0.405 * w) : int(0.425 * w) : 2, :3] = (15, 20, 25)
+    # Warm-gold active '이동' button around y ≈ 0.625
+    f_upper[int(ay0 * h) : int(ay1 * h), int(0.402 * w) : int(0.462 * w), :3] = (45, 115, 165)
+
+    obs_up = build_atlas_observation_from_frame(f_upper, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc, now=3.0)
+    assert obs_up.atlas_ui_open is True
+    assert obs_up.atlas_node_selected is True
+    assert obs_up.waystone_inserted is True
+    assert obs_up.activate_button_enabled is True
+    assert obs_up.activate_button_point is not None
+    assert abs(obs_up.activate_button_point[1] - (_to_client_y(0.695) + dy)) < 0.015
+    assert obs_up.waystone_slot_point is not None and abs(obs_up.waystone_slot_point[1] - (_to_client_y(0.549) + dy)) < 0.015
+    assert obs_up.node_panel_close_point is not None and abs(obs_up.node_panel_close_point[1] - (_to_client_y(0.373) + dy)) < 0.015
+
+    # Controller ACTIVATE_MAP uses the dynamic activate_button_point directly
+    ctrl = AtlasMappingController(root=tmp_path)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, atlas_node_selected=True, now=2.0))
+    ctrl.step(obs_up)
+    d_act = ctrl.step(obs_up)
+    assert d_act.action == "click_activate" and d_act.point == obs_up.activate_button_point
+
+    # 2) Lower panel (Rocky T6+ style, dy=0.0) with empty dark slot + disabled gray '이동' button
+    f_low = _base_client_atlas_frame()
+    lwy0, lwy1 = _to_client_y(0.520), _to_client_y(0.638)
+    lay0, lay1 = _to_client_y(0.678), _to_client_y(0.712)
+    f_low[int(lwy0 * h) : int(lwy1 * h), int(0.325 * w) : int(0.538 * w), :3] = (14, 14, 14)
+    f_low[int(lwy0 * h) : int((lwy0 + 0.055) * h), int(0.399 * w) : int(0.432 * w), :3] = (8, 8, 8)
+    f_low[int(lay0 * h) : int(lay1 * h), int(0.402 * w) : int(0.462 * w), :3] = (40, 40, 40)
+    f_low[int((lay0 + 0.008) * h) : int((lay1 - 0.008) * h) : 2, int(0.415 * w) : int(0.450 * w) : 2, :3] = (165, 165, 165)
+
+    obs_low = build_atlas_observation_from_frame(f_low, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_low.atlas_ui_open is True
+    assert obs_low.atlas_node_selected is True
+    assert obs_low.waystone_inserted is False
+    assert obs_low.activate_button_enabled is False
+
+    # 3) Empty Atlas frame with bright ocean/island terrain (no dark neutral panel card) -> MUST NOT false-positive!
+    f_empty = _base_client_atlas_frame()
+    f_empty[int(0.40 * h) : int(0.72 * h), int(0.35 * w) : int(0.52 * w), :3] = (70, 62, 35)
+    f_empty[int(0.61 * h) : int(0.64 * h), int(0.41 * w) : int(0.45 * w) : 2, :3] = (150, 140, 120)
+    obs_em = build_atlas_observation_from_frame(f_empty, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_em.atlas_ui_open is True
+    assert obs_em.atlas_node_selected is False
+    assert obs_em.waystone_inserted is False
+
+
 
 
 
