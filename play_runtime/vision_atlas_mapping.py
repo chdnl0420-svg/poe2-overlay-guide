@@ -76,23 +76,57 @@ def validate_click_point_safety(
     return True, "ok"
 
 
-def _detect_atlas_top_chrome(bgr: Any, h: int, w: int) -> bool:
-    """Detect fixed top '세계' banner + close X / endgame tab bar independent of map panning."""
-    tb = bgr[int(round(0.038 * h)) : int(round(0.068 * h)), int(round(0.43 * w)) : int(round(0.57 * w))]
+def _to_client_y(y_win: float) -> float:
+    """Convert window-normalized Y (1398px with ~29px titlebar) to client-normalized Y (1351px)."""
+    return max(0.0, min(1.0, (float(y_win) * 1398.0 - 29.0) / 1351.0))
+
+
+def _check_top_chrome_band(
+    bgr: Any,
+    h: int,
+    w: int,
+    *,
+    tb_y: Tuple[float, float],
+    cx_y: Tuple[float, float],
+    et_y: Tuple[float, float],
+) -> Tuple[bool, float]:
+    tb = bgr[int(round(tb_y[0] * h)) : int(round(tb_y[1] * h)), int(round(0.43 * w)) : int(round(0.57 * w))]
     if tb.size == 0:
-        return False
+        return False, 0.0
     tb_b = float(tb[:, :, 0].mean())
     tb_g = float(tb[:, :, 1].mean())
     tb_r = float(tb[:, :, 2].mean())
     tb_std = float(tb.std())
     top_banner_ok = tb_r >= 90.0 and tb_g >= 75.0 and (tb_r - tb_b) >= 20.0 and tb_std >= 25.0
     if not top_banner_ok:
-        return False
-    cx = bgr[int(round(0.042 * h)) : int(round(0.068 * h)), int(round(0.618 * w)) : int(round(0.635 * w))]
-    et = bgr[int(round(0.075 * h)) : int(round(0.105 * h)), int(round(0.36 * w)) : int(round(0.64 * w))]
+        return False, 0.0
+    cx = bgr[int(round(cx_y[0] * h)) : int(round(cx_y[1] * h)), int(round(0.618 * w)) : int(round(0.635 * w))]
+    et = bgr[int(round(et_y[0] * h)) : int(round(et_y[1] * h)), int(round(0.36 * w)) : int(round(0.64 * w))]
     close_x_ok = cx.size > 0 and float(cx[:, :, 2].max()) >= 140.0 and float(cx.std()) >= 18.0
     tabs_ok = et.size > 0 and float(et[:, :, 2].max()) >= 130.0 and float(et.std()) >= 15.0
-    return close_x_ok or tabs_ok
+    return (close_x_ok or tabs_ok), tb_r
+
+
+def _detect_atlas_top_chrome_mode(bgr: Any, h: int, w: int) -> Optional[str]:
+    """Detect fixed top '세계' banner + close X / endgame tabs in either window or client frame coordinates."""
+    win_ok, win_r = _check_top_chrome_band(
+        bgr, h, w, tb_y=(0.038, 0.068), cx_y=(0.042, 0.068), et_y=(0.075, 0.105)
+    )
+    cli_ok, cli_r = _check_top_chrome_band(
+        bgr, h, w, tb_y=(0.012, 0.044), cx_y=(0.015, 0.038), et_y=(0.050, 0.082)
+    )
+    if cli_ok and not win_ok:
+        return "client"
+    if win_ok and not cli_ok:
+        return "window"
+    if cli_ok and win_ok:
+        return "client" if cli_r >= win_r else "window"
+    return None
+
+
+def _detect_atlas_top_chrome(bgr: Any, h: int, w: int) -> bool:
+    """Detect fixed top '세계' banner + close X / endgame tab bar independent of map panning."""
+    return _detect_atlas_top_chrome_mode(bgr, h, w) is not None
 
 
 def _connected_components_centroids(mask: Any, min_area: int, max_area: int) -> list[Tuple[float, float, int]]:
@@ -192,6 +226,8 @@ def _scan_inventory_waystone_candidates(
     h: int,
     w: int,
     anc: Dict[str, Any],
+    *,
+    client_y: bool = False,
 ) -> Tuple[bool, list["WaystoneCandidate"]]:
     """Check if 12x5 inventory panel is open and collect occupied non-equipped slot candidates."""
     inv_cfg = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("inventory_panel", {})
@@ -199,6 +235,8 @@ def _scan_inventory_waystone_candidates(
     if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
         bounds = (0.684, 0.561, 0.987, 0.793)
     gx0, gy0, gx1, gy1 = [float(v) for v in bounds]
+    if client_y:
+        gy0, gy1 = _to_client_y(gy0), _to_client_y(gy1)
     cw = (gx1 - gx0) / 12.0
     ch = (gy1 - gy0) / 5.0
     empty_count = 0
@@ -222,7 +260,8 @@ def _scan_inventory_waystone_candidates(
             elif m >= 22.0 and s >= 18.0:
                 cx = round(gx0 + (col + 0.5) * cw, 4)
                 cy = round(gy0 + (row + 0.5) * ch, 4)
-                if not is_point_in_equipped_danger_zone(cx, cy, anc):
+                # Hard guard: never inside equipped danger zone (both window and client safety margins)
+                if not is_point_in_equipped_danger_zone(cx, cy, anc) and not (0.678 <= cx <= 0.992 and 0.105 <= cy <= 0.555):
                     occupied.append((cx, cy))
     inventory_open = empty_count >= 20
     if not inventory_open:
@@ -250,13 +289,14 @@ def _scan_dynamic_blue_nodes(
     *,
     inventory_open: bool,
     node_panel_open: bool,
+    client_y: bool = False,
 ) -> list["AtlasNodeCandidate"]:
     """Scan the Atlas viewport for glowing cyan/blue reachable incomplete nodes."""
     import numpy as np
 
     x_max_norm = 0.67 if inventory_open else 0.90
     x0, x1 = int(round(0.08 * w)), int(round(x_max_norm * w))
-    y0, y1 = int(round(0.12 * h)), int(round(0.84 * h))
+    y0, y1 = int(round(0.10 * h)), int(round(0.86 * h))
     roi = bgr[y0:y1, x0:x1]
     if roi.size == 0:
         return []
@@ -270,17 +310,19 @@ def _scan_dynamic_blue_nodes(
         mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
     except Exception:
         pass
-    comps = _connected_components_centroids(mask, min_area=20, max_area=2500)
+    comps = _connected_components_centroids(mask, min_area=14, max_area=2500)
     panel_bounds = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("selected_node_panel_bounds_norm")
     if not (isinstance(panel_bounds, (list, tuple)) and len(panel_bounds) == 4):
         panel_bounds = (0.320, 0.352, 0.545, 0.735)
     px0, py0, px1, py1 = [float(v) for v in panel_bounds]
+    if client_y:
+        py0, py1 = _to_client_y(py0), _to_client_y(py1)
 
     pts: list[Tuple[float, float]] = []
     for cx_local, cy_local, _area in comps:
         nx = round((cx_local + x0) / float(w), 4)
         ny = round((cy_local + y0) / float(h), 4)
-        if is_point_in_equipped_danger_zone(nx, ny, anc):
+        if is_point_in_equipped_danger_zone(nx, ny, anc) or (0.678 <= nx <= 0.992 and 0.105 <= ny <= 0.555):
             continue
         if node_panel_open and (px0 <= nx <= px1 and py0 <= ny <= py1):
             continue
@@ -343,7 +385,9 @@ def build_atlas_observation_from_frame(
     atlas_ui_cfg = anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}
 
     # 1) Detect Atlas UI via fixed top chrome ('세계' banner + close X / endgame tabs)
-    top_chrome_open = _detect_atlas_top_chrome(bgr, h, w)
+    top_chrome_mode = _detect_atlas_top_chrome_mode(bgr, h, w)
+    top_chrome_open = top_chrome_mode is not None
+    client_y = top_chrome_mode == "client"
 
     # 2) Check activate button ('이동') for enabled (warm gold) vs disabled (neutral gray)
     activate_pt: Optional[Tuple[float, float]] = None
@@ -358,6 +402,9 @@ def build_atlas_observation_from_frame(
         and len(act_center) == 2
     ):
         ax0, ay0, ax1, ay1 = [float(v) for v in act_bounds]
+        acx, acy = float(act_center[0]), float(act_center[1])
+        if client_y:
+            ay0, ay1, acy = _to_client_y(ay0), _to_client_y(ay1), _to_client_y(acy)
         apatch = bgr[
             max(0, int(round(ay0 * h))) : min(h, int(round(ay1 * h))),
             max(0, int(round(ax0 * w))) : min(w, int(round(ax1 * w))),
@@ -369,7 +416,7 @@ def build_atlas_observation_from_frame(
             a_std = float(apatch.std())
             a_max = float(apatch[:, :, 2].max())
             if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
-                activate_pt = (float(act_center[0]), float(act_center[1]))
+                activate_pt = (round(acx, 4), round(acy, 4))
                 activate_enabled = True
                 activate_visible = True
             elif a_std >= 18.0 and a_max >= 120.0:
@@ -377,7 +424,7 @@ def build_atlas_observation_from_frame(
                 activate_enabled = False
 
     # 3) Check inventory 12x5 grid & waystone candidates (never inside equipped danger zone)
-    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc)
+    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc, client_y=client_y)
 
     # 4) Check selected node panel & 2x2 primary waystone slot
     atlas_node_selected = False
@@ -386,6 +433,10 @@ def build_atlas_observation_from_frame(
     if not (isinstance(ws_bounds, (list, tuple)) and len(ws_bounds) == 4):
         ws_bounds = (0.399, 0.520, 0.465, 0.638)
     wx0, wy0, wx1, wy1 = [float(v) for v in ws_bounds]
+    nx_y0, nx_y1 = 0.362, 0.386
+    if client_y:
+        wy0, wy1 = _to_client_y(wy0), _to_client_y(wy1)
+        nx_y0, nx_y1 = _to_client_y(nx_y0), _to_client_y(nx_y1)
     # Primary (top-left) slot inside 2x2 grid, inner 60%
     psx0, psy0 = wx0, wy0
     psx1, psy1 = wx0 + (wx1 - wx0) * 0.5, wy0 + (wy1 - wy0) * 0.5
@@ -396,7 +447,7 @@ def build_atlas_observation_from_frame(
         max(0, int(round(ix0 * w))) : min(w, int(round(ix1 * w))),
     ]
     nx_patch = bgr[
-        max(0, int(round(0.362 * h))) : min(h, int(round(0.386 * h))),
+        max(0, int(round(nx_y0 * h))) : min(h, int(round(nx_y1 * h))),
         max(0, int(round(0.530 * w))) : min(w, int(round(0.544 * w))),
     ]
     node_x_ok = nx_patch.size > 0 and float(nx_patch.std()) >= 18.0 and float(nx_patch[:, :, 2].max()) >= 120.0
@@ -423,6 +474,7 @@ def build_atlas_observation_from_frame(
             anc,
             inventory_open=inventory_open,
             node_panel_open=atlas_node_selected,
+            client_y=client_y,
         )
     else:
         # Backward-compatible check for synthetic frames that only draw anchor blue nodes

@@ -624,6 +624,61 @@ def test_atlas_scene_log_keeps_hideout_and_allows_panel_while_blocking_chat_deat
     assert vision_session._should_allow_atlas_panel_unsafe_screen(panel_exc, zone_kind="field", atlas_controller=ctrl) is False
 
 
+def test_client_frame_960x576_atlas_top_chrome_and_y_offset_detection():
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import (
+        _to_client_y,
+        build_atlas_observation_from_frame,
+        is_point_in_equipped_danger_zone,
+        load_atlas_ui_anchors,
+    )
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+    bgra = np.full((h, w, 4), (35, 30, 12, 255), dtype=np.uint8)
+    # Client-frame top '세계' banner (y: 0.012..0.044) + close X (y: 0.015..0.038)
+    y0, y1 = int(0.012 * h), int(0.044 * h)
+    x0, x1 = int(0.43 * w), int(0.57 * w)
+    bgra[y0:y1, x0:x1, :3] = (75, 115, 145)
+    bgra[y0 + 2 : y1 - 2, x0 + 8 : x1 - 8 : 3, :3] = (180, 215, 240)
+    cy0, cy1 = int(0.015 * h), int(0.038 * h)
+    cx0, cx1 = int(0.618 * w), int(0.635 * w)
+    bgra[cy0:cy1, cx0:cx1, :3] = (15, 20, 40)
+    bgra[cy0 + 2 : cy1 - 2, cx0 + 2 : cx1 - 2, :3] = (30, 50, 210)
+    # Blue reachable node
+    bx, by = int(0.28 * w), int(0.52 * h)
+    bgra[by - 5 : by + 5, bx - 5 : bx + 5, :3] = (235, 195, 70)
+
+    # Client-shifted 12x5 inventory + waystone at slot (0,0) + dark empty primary slot + disabled gray '이동'
+    gx0, gy0, gx1, gy1 = anc["atlas_ui"]["inventory_panel"]["inventory_12x5_grid_bounds_norm"]
+    gy0, gy1 = _to_client_y(gy0), _to_client_y(gy1)
+    bgra[int(gy0 * h) : int(gy1 * h), int(gx0 * w) : int(gx1 * w), :3] = (6, 6, 6)
+    cw, ch = (gx1 - gx0) / 12.0, (gy1 - gy0) / 5.0
+    s0x0, s0y0 = int((gx0 + 0.15 * cw) * w), int((gy0 + 0.15 * ch) * h)
+    s0x1, s0y1 = int((gx0 + 0.85 * cw) * w), int((gy0 + 0.85 * ch) * h)
+    bgra[s0y0:s0y1, s0x0:s0x1, :3] = (60, 80, 95)
+    bgra[s0y0 + 2 : s0y1 - 2, s0x0 + 2 : s0x1 - 2 : 2, :3] = (190, 210, 230)
+
+    wx0, wy0, wx1, wy1 = anc["atlas_ui"]["waystone_device_2x2_bounds_norm"]
+    wy0, wy1 = _to_client_y(wy0), _to_client_y(wy1)
+    bgra[int(wy0 * h) : int(wy1 * h), int(wx0 * w) : int(wx1 * w), :3] = (7, 7, 8)
+
+    ax0, ay0, ax1, ay1 = anc["atlas_ui"]["activate_button_bounds_norm"]
+    ay0, ay1 = _to_client_y(ay0), _to_client_y(ay1)
+    bgra[int(ay0 * h) : int(ay1 * h), int(ax0 * w) : int(ax1 * w), :3] = (32, 33, 34)
+    bgra[int(ay0 * h) + 3 : int(ay1 * h) - 3, int(ax0 * w) + 8 : int(ax1 * w) - 8 : 3, :3] = (175, 175, 175)
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs.atlas_ui_open is True
+    assert obs.atlas_node_selected is True
+    assert obs.waystone_inserted is False
+    assert obs.activate_button_enabled is False
+    assert len(obs.atlas_nodes) >= 1
+    assert len(obs.candidates) == 1
+    assert not is_point_in_equipped_danger_zone(obs.candidates[0].x, obs.candidates[0].y, anc)
+
+
+
 
 
 
