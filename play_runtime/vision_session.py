@@ -511,6 +511,29 @@ def _action_stale_limit_sec(*, mouse_curve_dispatched: bool) -> float:
     return 0.85 if mouse_curve_dispatched else 0.40
 
 
+def _should_reset_capture_source(
+    code: str,
+    consecutive_recoveries: int,
+    *,
+    needs_restart: bool,
+) -> bool:
+    """Only reset WGC capture source on genuine capture/geometry failures; never tear down healthy stream on unsafe_screen."""
+    if needs_restart:
+        return True
+    if code == "unsafe_screen":
+        return False
+    if code == "capture_no_frame":
+        return int(consecutive_recoveries) >= 3
+    return code in (
+        "capture_native_fatal",
+        "capture_failed",
+        "capture_hwnd_mismatch",
+        "capture_crop_fallback",
+        "capture_invalid_stamp",
+        "frame_timeout",
+    )
+
+
 _COMBAT_ATTACK_KEYS = frozenset({"mouse_right"} | {f"skill_{i}" for i in range(1, 9)})
 
 
@@ -2328,6 +2351,7 @@ class _SessionDiag:
         self._atlas_summary = None
         self._atlas_last_error = None
         self._atlas_last_click_result = None
+        self._hud_diag = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -2896,6 +2920,12 @@ class _SessionDiag:
             return
         with self._lock:
             self._atlas_summary = dict(summary)
+
+    def record_hud_diag(self, info):
+        if not isinstance(info, dict):
+            return
+        with self._lock:
+            self._hud_diag = dict(info)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -2996,6 +3026,8 @@ class _SessionDiag:
             payload["passive_research"] = dict(self._passive_research_summary)
         if self._endgame_crafting_summary is not None:
             payload["endgame_crafting"] = dict(self._endgame_crafting_summary)
+        if self._hud_diag is not None:
+            payload["hud_diag"] = dict(self._hud_diag)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5374,6 +5406,22 @@ def _play(
                     except demo._End as exc:
                         release_held_inputs()
                         _exc_detail = getattr(exc, "detail", "")
+                        if str(exc) == "unsafe_screen":
+                            try:
+                                _diag_fn = getattr(bot, "diagnose_ingame_hud_bgr", None)
+                                _hinfo = _diag_fn(frame) if callable(_diag_fn) else {}
+                                if not isinstance(_hinfo, dict):
+                                    _hinfo = {}
+                                _hinfo["detail"] = str(_exc_detail or "")
+                                _hinfo["zone_kind"] = str(zone_tracker.log_zone_kind or "")
+                                _est_fn = getattr(bot, "estimate_hp_mp_ratio_bgr", None)
+                                if callable(_est_fn):
+                                    _hp_d, _mp_d = _est_fn(frame)
+                                    _hinfo["hp"] = round(float(_hp_d), 3)
+                                    _hinfo["mp"] = round(float(_mp_d), 3)
+                                diag.record_hud_diag(_hinfo)
+                            except Exception:
+                                pass
                         if str(exc) == "unsafe_screen" and _exc_detail == "사망 화면":
                             diag.record_gate("death_screen_blocked")
                         if (
@@ -7321,16 +7369,10 @@ def _play(
                 had_recovery = True
                 consecutive_recoveries += 1
                 needs_restart = code in _RESTART_SESSION_CODES
-                needs_source_reset = needs_restart or (
-                    code == "unsafe_screen" and consecutive_recoveries >= 6
-                ) or code in (
-                    "capture_native_fatal",
-                    "capture_failed",
-                    "capture_no_frame",
-                    "capture_hwnd_mismatch",
-                    "capture_crop_fallback",
-                    "capture_invalid_stamp",
-                    "frame_timeout",
+                needs_source_reset = _should_reset_capture_source(
+                    code,
+                    consecutive_recoveries,
+                    needs_restart=needs_restart,
                 )
                 teardown_runtime(close_session=needs_restart, close_source=needs_source_reset, release=True)
 

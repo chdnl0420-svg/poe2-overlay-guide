@@ -369,12 +369,13 @@ def check_all_modules_ready(
     return True, "ok"
 
 
-def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
-    if img_bgr is None or img_bgr.ndim != 3:
-        return False
+def diagnose_ingame_hud_bgr(img_bgr: np.ndarray) -> Dict[str, Any]:
+    """Return compact diagnostic metrics explaining why is_active_ingame_hud_bgr passed or failed."""
+    if img_bgr is None or getattr(img_bgr, "ndim", 0) != 3:
+        return {"hud": False, "reason": "invalid_frame"}
     h, w = img_bgr.shape[:2]
     if h < 120 or w < 160:
-        return False
+        return {"hud": False, "reason": "too_small", "shape": [h, w, 3]}
     bottom = img_bgr[int(h * 0.795):, :]
     skills = cv2.cvtColor(bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)], cv2.COLOR_BGR2GRAY)
     skills_ratio = (
@@ -382,8 +383,6 @@ def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
         if skills.size > 0
         else 0.0
     )
-    if skills_ratio < 0.06:
-        return False
     orb_metrics = []
     for side, channel in ((bottom[:, :int(w * 0.13)], 2), (bottom[:, int(w * 0.87):], 0)):
         core = side[int(h*0.06):int(h*0.158), int(w*0.035):int(w*0.095)]
@@ -393,38 +392,50 @@ def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
         frame = cv2.absdiff(gray[:, 1:], gray[:, :-1])
         fr_ratio = cv2.countNonZero(cv2.compare(frame, 24, cv2.CMP_GT)) / float(frame.size) if frame.size > 0 else 0.0
         dom_ratio = cv2.countNonZero(cv2.compare(dominant, 36, cv2.CMP_GE)) / float(dominant.size) if dominant.size > 0 else 0.0
-        if fr_ratio < 0.045 or dom_ratio < 0.05:
-            return False
         orb_metrics.append((fr_ratio, dom_ratio))
+    l_fr, l_dom = orb_metrics[0]
+    r_fr, r_dom = orb_metrics[1]
 
     strip = cv2.cvtColor(bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
     rows = cv2.reduce(strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
     span = cv2.reduce(strip, 0, cv2.REDUCE_MAX) - cv2.reduce(strip, 0, cv2.REDUCE_MIN)
-    strip_ok = (
-        float(np.ptp(rows)) >= 32
-        and float(rows.max()) >= 64
-        and cv2.countNonZero(cv2.inRange(span, 40, 255)) >= strip.shape[1] * 0.65
-    )
-    if strip_ok:
-        return True
+    s_ptp = float(np.ptp(rows))
+    s_rmax = float(rows.max())
+    s_span = cv2.countNonZero(cv2.inRange(span, 40, 255)) / float(strip.shape[1]) if strip.shape[1] > 0 else 0.0
 
-    # Tolerance for minor bottom-border crop drift (4~12px) or mini-overlay overlap when
-    # both HP/MP globes and the bottom-right skill bar are strongly present.
-    strong_core_hud = (
-        skills_ratio >= 0.10
-        and all(fr >= 0.06 and dom >= 0.15 for fr, dom in orb_metrics)
-    )
-    if strong_core_hud:
-        wide_strip = cv2.cvtColor(bottom[-max(10, int(h * 0.060)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
-        w_rows = cv2.reduce(wide_strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
-        w_span = cv2.reduce(wide_strip, 0, cv2.REDUCE_MAX) - cv2.reduce(wide_strip, 0, cv2.REDUCE_MIN)
-        if (
-            float(np.ptp(w_rows)) >= 20
-            and float(w_rows.max()) >= 55
-            and cv2.countNonZero(cv2.inRange(w_span, 35, 255)) >= wide_strip.shape[1] * 0.45
-        ):
-            return True
-    return False
+    wide_strip = cv2.cvtColor(bottom[-max(10, int(h * 0.060)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
+    w_rows = cv2.reduce(wide_strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+    w_span_arr = cv2.reduce(wide_strip, 0, cv2.REDUCE_MAX) - cv2.reduce(wide_strip, 0, cv2.REDUCE_MIN)
+    w_ptp = float(np.ptp(w_rows))
+    w_rmax = float(w_rows.max())
+    w_span = cv2.countNonZero(cv2.inRange(w_span_arr, 35, 255)) / float(wide_strip.shape[1]) if wide_strip.shape[1] > 0 else 0.0
+
+    # Core checks: skill bar + both orb borders + at least one colored globe (handles 0-mana combat bursts)
+    orbs_ok = (l_fr >= 0.045 and r_fr >= 0.045 and max(l_dom, r_dom) >= 0.05)
+    strip_ok = (s_ptp >= 32.0 and s_rmax >= 64.0 and s_span >= 0.65)
+    strong_core_hud = (skills_ratio >= 0.10 and l_fr >= 0.06 and r_fr >= 0.06 and max(l_dom, r_dom) >= 0.15)
+    wide_ok = (strong_core_hud and w_ptp >= 20.0 and w_rmax >= 55.0 and w_span >= 0.45)
+    hud_ok = bool(skills_ratio >= 0.06 and orbs_ok and (strip_ok or wide_ok))
+
+    return {
+        "hud": hud_ok,
+        "shape": [h, w, 3],
+        "mean": round(float(np.mean(img_bgr)), 1),
+        "skills": round(skills_ratio, 4),
+        "l_fr": round(l_fr, 4),
+        "l_dom": round(l_dom, 4),
+        "r_fr": round(r_fr, 4),
+        "r_dom": round(r_dom, 4),
+        "s_ptp": round(s_ptp, 1),
+        "s_rmax": round(s_rmax, 1),
+        "s_span": round(s_span, 3),
+        "w_ptp": round(w_ptp, 1),
+        "w_span": round(w_span, 3),
+    }
+
+
+def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
+    return bool(diagnose_ingame_hud_bgr(img_bgr).get("hud", False))
 
 
 def is_town_or_ui_safe_pause(

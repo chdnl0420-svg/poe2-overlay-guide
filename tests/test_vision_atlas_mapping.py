@@ -1745,6 +1745,53 @@ def test_is_active_ingame_hud_tolerates_bottom_strip_crop_drift_when_globes_and_
     assert bot.is_active_ingame_hud_bgr(no_globes) is False
 
 
+def test_should_reset_capture_source_never_tears_down_on_unsafe_screen():
+    """Never reset healthy WGC stream on unsafe_screen; debounce capture_no_frame until 3 consecutive retries."""
+    from play_runtime.vision_session import _should_reset_capture_source
+
+    assert _should_reset_capture_source("unsafe_screen", 1, needs_restart=False) is False
+    assert _should_reset_capture_source("unsafe_screen", 6, needs_restart=False) is False
+    assert _should_reset_capture_source("unsafe_screen", 52, needs_restart=False) is False
+    assert _should_reset_capture_source("capture_no_frame", 1, needs_restart=False) is False
+    assert _should_reset_capture_source("capture_no_frame", 2, needs_restart=False) is False
+    assert _should_reset_capture_source("capture_no_frame", 3, needs_restart=False) is True
+    assert _should_reset_capture_source("capture_native_fatal", 1, needs_restart=False) is True
+    assert _should_reset_capture_source("unsafe_screen", 1, needs_restart=True) is True
+
+
+def test_hud_stays_true_when_mana_depleted_in_combat_and_returns_diag_metrics():
+    """Depleted mana globe (0 blue fill, border still intact) during combat must not trigger hud_missing."""
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    h, w = 576, 960
+    frame = np.full((h, w, 3), 18, dtype=np.uint8)
+    bottom = frame[int(h * 0.795):, :]
+    # Left HP globe full red + border
+    left_side = bottom[:, :int(w * 0.13)]
+    left_side[:, ::2] = (20, 20, 180)
+    left_side[:, 1::2] = (10, 10, 90)
+    left_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (20, 20, 210)
+    # Right MP globe EMPTY (dark gray core, but orb border texture intact)
+    right_side = bottom[:, int(w * 0.87):]
+    right_side[:, ::2] = (120, 120, 120)
+    right_side[:, 1::2] = (30, 30, 30)
+    right_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (25, 25, 25)
+    # Skill bar + XP strip
+    skills = bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)]
+    skills[::2, :] = (160, 140, 120)
+    skills[1::2, :] = (30, 30, 30)
+    strip = bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)]
+    strip[1:4, :] = (110, 110, 110)
+    strip[4:, :] = (25, 25, 25)
+
+    diag_info = bot.diagnose_ingame_hud_bgr(frame)
+    assert diag_info["hud"] is True
+    assert diag_info["r_dom"] == 0.0
+    assert diag_info["l_dom"] >= 0.90
+    assert bot.is_active_ingame_hud_bgr(frame) is True
+
+
 
 
 
