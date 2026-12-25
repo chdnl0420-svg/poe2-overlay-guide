@@ -2,8 +2,9 @@
 
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 from tempfile import NamedTemporaryFile
 
 from .currency_rewards import (
@@ -12,7 +13,22 @@ from .currency_rewards import (
     resolve_currency_multipliers,
 )
 from .exalted_baseline import apply_baseline_gate, finalize_baseline_state, load_user_baseline
-from .vision_exam import _child
+try:
+    from .vision_exam import _child
+except ImportError:
+    def _child(parent, name):
+        if (not isinstance(name, str) or not name or name.endswith((" ", "."))
+                or any(c in name for c in '/\\:<>"|?*\0') or PureWindowsPath(name).is_reserved()):
+            raise ValueError("Unsafe exam path")
+        path = Path(parent) / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return path
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024
+                or path.resolve(strict=True) != path.parent.resolve(strict=True) / name):
+            raise ValueError("Unsafe exam path")
+        return path
 
 EXALTED_POINTS = 1000
 SCHEMA_VERSION = 1

@@ -1,5 +1,5 @@
 {
-  "version": "1.1.293",
-  "release_notes": "6등급 요구 노드 우회 시 제외된 경로석 슬롯을 초기화해 다음 일반 노드에서 바로 재시도하도록 수정하고, 병렬 빌드·MCP 경량화·초고속 payload.zip 업데이트를 통합했습니다.",
-  "notes": "v1.1.293: 노드 전환 시 경로석 제외 슬롯 초기화 및 빌드·업데이트 고속화 통합"
+  "version": "1.1.294",
+  "release_notes": "경량 Poe2GuideMCP.exe(10MB)에서 vision_exam 제외 시 exalted_rewards가 안전하게 독립 기동되도록 수정했습니다.",
+  "notes": "v1.1.294: 경량 Poe2GuideMCP.exe exalted_rewards 독립 기동 수정"
 }

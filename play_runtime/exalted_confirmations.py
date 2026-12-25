@@ -29,7 +29,7 @@ from .exalted_rewards import (
     is_exalted_orb_name,
     is_valid_digest,
 )
-from .vision_exam import _child
+from .exalted_rewards import _child
 
 
 CONFIRMATIONS_FILENAME = "exalted_user_confirmations.jsonl"
