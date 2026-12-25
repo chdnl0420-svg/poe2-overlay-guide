@@ -294,7 +294,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
                  "recording_sources.py", "full_retrain.py", "play_goal.py",
                  "vision_route_map.py", "vision_route_reward.py",
                  "vision_route_policy.py", "vision_route_runtime.py",
-                 "vision_combat_rl.py", "vision_meta_rl.py",
+                 "vision_combat_rl.py", "vision_meta_rl.py", "vision_atlas_rl.py",
                  "vision_atlas_mapping.py", "vision_trade_upgrade.py", "vision_passive_tree.py", "vision_game_knowledge.py", "vision_endgame_crafting.py",
                  "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
                  "vision_reward_guard.py", "vision_activity_exam.py", "vision_town_exam.py"):

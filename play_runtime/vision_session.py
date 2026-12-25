@@ -107,6 +107,14 @@ try:
 except ImportError:
     _MetaRLRuntime = None
     _MetaStateFeatures = None
+try:
+    from .vision_atlas_rl import (
+        AtlasRLRuntime as _AtlasRLRuntime,
+        AtlasStateFeatures as _AtlasStateFeatures,
+    )
+except ImportError:
+    _AtlasRLRuntime = None
+    _AtlasStateFeatures = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -2497,6 +2505,7 @@ class _SessionDiag:
         self._hud_diag = None
         self._combat_rl_summary = None
         self._meta_rl_summary = None
+        self._atlas_rl_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -3083,6 +3092,12 @@ class _SessionDiag:
             return
         with self._lock:
             self._meta_rl_summary = dict(summary)
+
+    def record_atlas_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._atlas_rl_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3189,6 +3204,8 @@ class _SessionDiag:
             payload["combat_rl"] = dict(self._combat_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
+        if self._atlas_rl_summary is not None:
+            payload["atlas_rl"] = dict(self._atlas_rl_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5068,13 +5085,20 @@ def _play(
         combat_prev_deaths = 0
         combat_rl = None
         meta_rl = None
+        atlas_rl = None
+        atlas_rl_pending_steps = deque()
+        atlas_rl_last_step_mono = -999.0
+        atlas_rl_prev_deaths = 0
+        atlas_rl_prev_score = 0.0
         meta_last_step_mono = -999.0
         meta_prev_atlas_score = 0.0
         meta_prev_deaths = 0
         meta_prev_route_learns = 0
         meta_prev_combat_learns = 0
+        meta_prev_atlas_rl_learns = 0
         _rl_model_hash = str(
-            getattr(diag, "_model_id", None)
+            getattr(diag, "model_id", None)
+            or getattr(diag, "_model_id", None)
             or getattr(predictor, "model_sha256", None)
             or getattr(predictor, "model_hash", None)
             or getattr(predictor, "sha256", None)
@@ -5092,6 +5116,12 @@ def _play(
                 diag.record_meta_rl(meta_rl.snapshot())
             except Exception:
                 meta_rl = None
+        if practice is True and not preview and _AtlasRLRuntime is not None:
+            try:
+                atlas_rl = _AtlasRLRuntime(root_path, model_hash=_rl_model_hash)
+                diag.record_atlas_rl(atlas_rl.snapshot())
+            except Exception:
+                atlas_rl = None
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5743,6 +5773,8 @@ def _play(
                                 _m_cbt_snap = combat_rl.snapshot() if combat_rl is not None else {}
                                 _m_route_learns = int(_m_route_snap.get("learns", 0) or 0)
                                 _m_cbt_learns = int(_m_cbt_snap.get("learns", 0) or 0)
+                                _m_arl_snap = atlas_rl.snapshot() if atlas_rl is not None else {}
+                                _m_arl_learns = int(_m_arl_snap.get("learns", 0) or 0)
                                 _m_due = (
                                     (_meta_now - meta_last_step_mono) >= 3.0
                                     or pre_changed
@@ -5750,6 +5782,7 @@ def _play(
                                     or _m_atlas_score > meta_prev_atlas_score
                                     or _m_route_learns > meta_prev_route_learns
                                     or _m_cbt_learns > meta_prev_combat_learns
+                                    or _m_arl_learns > meta_prev_atlas_rl_learns
                                 )
                                 if _m_due:
                                     _m_prog = max(0.0, _m_atlas_score - meta_prev_atlas_score)
@@ -5757,6 +5790,8 @@ def _play(
                                         _m_prog += float(_m_route_snap["last_reward"])
                                     if _m_cbt_learns > meta_prev_combat_learns and _m_cbt_snap.get("last_reward") is not None:
                                         _m_prog += float(_m_cbt_snap["last_reward"])
+                                    if _m_arl_learns > meta_prev_atlas_rl_learns and _m_arl_snap.get("last_reward") is not None:
+                                        _m_prog += float(_m_arl_snap["last_reward"])
                                     if meta_last_step_mono > 0:
                                         meta_rl.observe_outcome(
                                             currency_delta_exalted=0.0,
@@ -5783,6 +5818,71 @@ def _play(
                                     meta_prev_deaths = _m_deaths_now
                                     meta_prev_route_learns = _m_route_learns
                                     meta_prev_combat_learns = _m_cbt_learns
+                                    meta_prev_atlas_rl_learns = _m_arl_learns
+                            except Exception:
+                                pass
+                        if atlas_rl is not None and _AtlasStateFeatures is not None:
+                            try:
+                                _arl_now = time.monotonic()
+                                _arl_deaths = int(zone_tracker.death_count)
+                                _arl_deaths_delta = max(0, _arl_deaths - atlas_rl_prev_deaths)
+                                _arl_snap_ctrl = atlas_controller.snapshot() if atlas_controller is not None else {}
+                                _arl_score = float(_arl_snap_ctrl.get("total_score", 0.0) or 0.0)
+                                _arl_last_reason = str(_arl_snap_ctrl.get("last_reason") or "")
+                                _arl_tier = int(_arl_snap_ctrl.get("current_tier", 1) or 1)
+                                # Execute queued hideout stash steps safely (only in hideout, NEVER Esc)
+                                if pre_kind in ("hideout", "town") and atlas_rl_pending_steps and (_arl_now - atlas_rl_last_step_mono) >= 0.7:
+                                    _step = atlas_rl_pending_steps.popleft()
+                                    if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                        _rl_l, _rl_t, _rl_w, _rl_h = rect
+                                        _sx = int(round(_rl_l + float(_step.point[0]) * _rl_w))
+                                        _sy = int(round(_rl_t + float(_step.point[1]) * _rl_h))
+                                        _dispatch_atlas_click(
+                                            bot.call_worker,
+                                            lost,
+                                            _sx,
+                                            _sy,
+                                            button="left",
+                                            duration=55,
+                                            ctrl=(_step.action == "ctrl_click"),
+                                        )
+                                        diag.record_input("mouse_curve", duration_ms=55)
+                                        diag.record_input("click", duration_ms=40)
+                                        atlas_rl_last_step_mono = _arl_now
+                                        if not atlas_rl_pending_steps:
+                                            atlas_rl.observe_outcome(restocked_count=2)
+                                            diag.record_atlas_rl(atlas_rl.snapshot())
+                                    release_held_inputs()
+                                    diag.record_gate("atlas_stash_step")
+                                    continue
+                                if pre_kind not in ("hideout", "town") and atlas_rl_pending_steps:
+                                    atlas_rl_pending_steps.clear()
+                                _arl_due = (
+                                    _arl_deaths_delta > 0
+                                    or _arl_score > atlas_rl_prev_score
+                                    or _arl_last_reason == "no_waystone_candidates"
+                                )
+                                if _arl_due:
+                                    atlas_rl.observe_outcome(
+                                        map_entered_or_cleared=(_arl_score > atlas_rl_prev_score),
+                                        deaths_delta=_arl_deaths_delta,
+                                        no_waystone_stalled=(_arl_last_reason == "no_waystone_candidates"),
+                                    )
+                                    _arl_state = _AtlasStateFeatures(
+                                        tier_norm=min(1.0, max(0.0, _arl_tier / 16.0)),
+                                        recent_death_rate=min(1.0, _arl_deaths / 3.0),
+                                        has_waystone=(_arl_last_reason != "no_waystone_candidates"),
+                                        inventory_free_ratio=0.7,
+                                        clear_speed_norm=0.5,
+                                        currency_rate_norm=0.0,
+                                        is_hideout=(pre_kind in ("hideout", "town")),
+                                    )
+                                    _arl_dec = atlas_rl.decide(_arl_state, esc_pressed=False, foreground_ok=True)
+                                    if _arl_dec.active and _arl_dec.stash_steps and pre_kind in ("hideout", "town") and _arl_last_reason == "no_waystone_candidates":
+                                        atlas_rl_pending_steps.extend(_arl_dec.stash_steps)
+                                    diag.record_atlas_rl(atlas_rl.snapshot())
+                                    atlas_rl_prev_deaths = _arl_deaths
+                                    atlas_rl_prev_score = _arl_score
                             except Exception:
                                 pass
                         if (pre_kind in ("hideout", "town")
