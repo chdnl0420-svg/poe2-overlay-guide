@@ -261,6 +261,10 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
         "--onefile",
         "--windowed",
         "--uac-admin",
+        "--workpath",
+        str(ROOT / "build" / "Poe2GuideOverlay"),
+        "--specpath",
+        str(ROOT / "build" / "Poe2GuideOverlay"),
         "--exclude-module", "torch",
         "--exclude-module", "torchvision",
         "--exclude-module", "play_runtime.vision_policy",
@@ -339,6 +343,10 @@ def build_mcp_exe(dry_run: bool = False, clean: bool = False) -> Path:
     cmd.extend([
         "--onefile",
         "--console",
+        "--workpath",
+        str(ROOT / "build" / "Poe2GuideMCP"),
+        "--specpath",
+        str(ROOT / "build" / "Poe2GuideMCP"),
         "--name",
         "Poe2GuideMCP",
     ])
@@ -424,6 +432,10 @@ def build_setup_exe(payload_zip: Path, dry_run: bool = False, clean: bool = Fals
         "--onefile",
         "--windowed",
         "--uac-admin",
+        "--workpath",
+        str(ROOT / "build" / "Poe2GuideSetup"),
+        "--specpath",
+        str(ROOT / "build" / "Poe2GuideSetup"),
         "--name",
         "Poe2GuideSetup",
     ])

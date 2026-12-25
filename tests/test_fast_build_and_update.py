@@ -84,6 +84,70 @@ def test_create_payload_zip_stores_binaries_writes_sha256_and_skip_setup_dry_run
     mock_setup.assert_not_called()
 
 
+def test_build_release_isolates_workpath_and_specpath_per_target():
+    with patch.object(build_release.subprocess, "run") as mock_run:
+        build_release.build_overlay_exe(dry_run=False)
+        overlay_cmd = list(mock_run.call_args.args[0])
+        build_release.build_mcp_exe(dry_run=False)
+        mcp_cmd = list(mock_run.call_args.args[0])
+
+    ov_work = overlay_cmd[overlay_cmd.index("--workpath") + 1]
+    ov_spec = overlay_cmd[overlay_cmd.index("--specpath") + 1]
+    mcp_work = mcp_cmd[mcp_cmd.index("--workpath") + 1]
+    mcp_spec = mcp_cmd[mcp_cmd.index("--specpath") + 1]
+    assert ov_work != mcp_work
+    assert ov_spec != mcp_spec
+    assert ov_work.endswith("Poe2GuideOverlay")
+    assert mcp_work.endswith("Poe2GuideMCP")
+
+
+def test_main_startup_recovers_from_stale_mutex_and_logs_crash(tmp_path, monkeypatch):
+    import main as app_main
+
+    log_file = tmp_path / "startup.log"
+    monkeypatch.setattr(app_main, "_startup_log_path", lambda: log_file)
+
+    # 1) 고아 뮤텍스만 있고 실제 창·프로세스가 없으면 침묵 종료하지 않고 정상 기동 시도
+    fake_window = Mock()
+    fake_window.isVisible.return_value = True
+    fake_window.play_chat.resume_on_launch.return_value = False
+    fake_window.learning_page.resume_on_launch.return_value = False
+    fake_qapp = Mock()
+    fake_qapp.exec.return_value = 0
+
+    with (
+        patch.object(app_main, "acquire_single_instance_mutex", return_value=(None, True)),
+        patch.object(app_main, "focus_existing_controller_window", return_value=False),
+        patch.object(app_main, "_has_other_overlay_process", return_value=False),
+        patch.object(app_main.QtWidgets, "QApplication", return_value=fake_qapp),
+        patch.object(app_main, "load_app_icon", return_value=Mock()),
+        patch.object(app_main, "Poe2OverlayWindow", return_value=fake_window),
+    ):
+        rc = app_main.main()
+
+    assert rc == 0
+    fake_window.show.assert_called_once()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "stale_mutex_detected_without_overlay_process" in log_text
+    assert "window_ready" in log_text
+
+    # 2) 기동 중 예외가 발생하면 startup.log에 트레이스백을 남기고 rc=1 반환
+    with (
+        patch.object(app_main, "acquire_single_instance_mutex", return_value=(123, False)),
+        patch.object(app_main, "release_single_instance_mutex") as mock_rel,
+        patch.object(app_main.QtWidgets, "QApplication", return_value=fake_qapp),
+        patch.object(app_main, "load_app_icon", return_value=Mock()),
+        patch.object(app_main, "Poe2OverlayWindow", side_effect=RuntimeError("boom_startup")),
+    ):
+        rc_err = app_main.main()
+
+    assert rc_err == 1
+    mock_rel.assert_called_once_with(123)
+    log_text2 = log_file.read_text(encoding="utf-8")
+    assert "startup_exception:" in log_text2
+    assert "boom_startup" in log_text2
+
+
 def test_updater_check_selects_verified_fast_payload_and_applies_via_mcp_cli(tmp_path):
     release_payload = {
         "tag_name": "v1.1.293",

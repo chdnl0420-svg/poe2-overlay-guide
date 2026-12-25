@@ -1,5 +1,5 @@
 {
-  "version": "1.1.294",
-  "release_notes": "경량 Poe2GuideMCP.exe(10MB)에서 vision_exam 제외 시 exalted_rewards가 안전하게 독립 기동되도록 수정했습니다.",
-  "notes": "v1.1.294: 경량 Poe2GuideMCP.exe exalted_rewards 독립 기동 수정"
+  "version": "1.1.295",
+  "release_notes": "앱 기동 시 진단·오류 로그 기록(startup.log), 고아 단일-실행 잠금 자동 복구, 병렬 빌드 작업 폴더 격리를 추가해 기동 안정성을 강화했습니다.",
+  "notes": "v1.1.295: 오버레이 기동 진단 로그·고아 뮤텍스 복구·병렬 빌드 격리"
 }

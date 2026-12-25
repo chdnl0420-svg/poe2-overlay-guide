@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
+import os
+from pathlib import Path
+import subprocess
 import sys
+import traceback
 from typing import Optional, Tuple
 from PySide6 import QtWidgets
 
@@ -10,6 +15,59 @@ from overlay_ui import Poe2OverlayWindow, load_app_icon
 
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\Poe2GuideOverlaySingleInstance"
 _ERROR_ALREADY_EXISTS = 183
+_STARTUP_LOG_MAX_BYTES = 262144
+
+
+def _startup_log_path() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "POE2GuideOverlay" / "startup.log"
+    return Path.home() / ".poe2_guide_startup.log"
+
+
+def _append_startup_log(message: str) -> None:
+    try:
+        log_path = _startup_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > _STARTUP_LOG_MAX_BYTES:
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-32768:]
+                log_path.write_text(tail, encoding="utf-8")
+            except OSError:
+                pass
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}][pid={os.getpid()}] {message}\n")
+    except Exception:
+        pass
+
+
+def _has_other_overlay_process() -> bool:
+    """현재 프로세스(및 PyInstaller 부트로더 부모) 외에 실행 중인 Poe2GuideOverlay.exe가 있는지 확인."""
+    if sys.platform != "win32":
+        return False
+    try:
+        my_pids = {os.getpid(), os.getppid()}
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Poe2GuideOverlay.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=creationflags,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = [p.strip().strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].lower() == "poe2guideoverlay.exe":
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    continue
+                if pid not in my_pids:
+                    return True
+        return False
+    except Exception:
+        return True
 
 
 def acquire_single_instance_mutex(
@@ -88,10 +146,18 @@ def _set_windows_app_id(app_id: str) -> None:
 
 
 def main() -> int:
+    _append_startup_log(f"start executable={sys.executable} cwd={os.getcwd()}")
     mutex_handle, already_running = acquire_single_instance_mutex()
     if already_running:
-        focus_existing_controller_window()
-        return 0
+        focused = focus_existing_controller_window()
+        if focused or _has_other_overlay_process():
+            _append_startup_log(
+                f"exit_duplicate_instance focused={focused}"
+            )
+            return 0
+        _append_startup_log(
+            "stale_mutex_detected_without_overlay_process continuing_startup"
+        )
     try:
         _set_windows_app_id("POE2Guide.OverlayController.102")
         app = QtWidgets.QApplication(sys.argv)
@@ -105,7 +171,15 @@ def main() -> int:
             window.switch_page(window.stack.indexOf(window.learning_page))
         elif play_resumed:
             window.switch_page(window.stack.indexOf(window.play_chat))
-        return app.exec()
+        _append_startup_log(
+            f"window_ready visible={window.isVisible()} play_resumed={play_resumed}"
+        )
+        rc = app.exec()
+        _append_startup_log(f"exit_clean rc={rc}")
+        return rc
+    except Exception:
+        _append_startup_log("startup_exception:\n" + traceback.format_exc())
+        return 1
     finally:
         release_single_instance_mutex(mutex_handle)
 
