@@ -161,6 +161,39 @@ def test_poe2_tab_map_colors_with_yellow_zone_text_produces_valid_route(monkeypa
     assert len(obs.directions) >= 2
 
 
+def test_bgra_4channel_frame_produces_valid_route(monkeypatch):
+    """Live Windows 4-channel BGRA capture frames must be converted to BGR and produce valid routes."""
+    import numpy as np
+    import minimap_stitcher
+
+    wall_u8 = np.zeros((96, 96), dtype=np.uint8)
+    wall_u8[20:24, 15:85] = 255
+    wall_u8[72:76, 15:85] = 255
+    wall_u8[20:76, 15:19] = 255
+    fog_u8 = np.zeros((96, 96), dtype=np.uint8)
+    fog_u8[28:68, 76:82] = 255
+
+    seen_shapes = []
+
+    def fake_extract(bgr):
+        seen_shapes.append(bgr.shape)
+        return wall_u8, fog_u8, True
+
+    monkeypatch.setattr(minimap_stitcher, "extract_map_wall_and_fog_masks", fake_extract)
+
+    bgra_frame = np.zeros((576, 960, 4), dtype=np.uint8)
+    bgra_frame[:, :, 3] = 255  # Alpha channel
+
+    tracker = VisionRouteMapTracker()
+    obs = tracker.observe(bgra_frame, zone_id="bgra_zone", pid=1, timestamp_ms=1000.0)
+    assert seen_shapes == [(576, 960, 3)]
+    assert obs is not None
+    assert obs.aligned is True
+    assert obs.arrived is False
+    assert obs.cost is not None and obs.cost > 1.5
+    assert len(obs.directions) >= 2
+
+
 def test_unified_96x96_grid_avoids_resolution_changed_between_stitcher_and_fallback(monkeypatch):
     """Switching between stitcher and fallback keeps a uniform 96x96 grid with no resolution_changed pause."""
     import minimap_stitcher

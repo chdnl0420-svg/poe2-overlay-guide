@@ -1,5 +1,5 @@
 {
-  "version": "1.1.275",
-  "release_notes": "실제 VK 정수 바인딩({87: 'move_up', ...})에서 경로 이동 키 매칭이 누락되던 버그를 수정하고, route_runtime.decide 직후 실시간 route 스냅샷 기록을 보강했습니다.",
-  "notes": "v1.1.275: vision_session _binding_has_action(bindings.values() 지원) 버그 수정 및 decide 직후 route 스냅샷 기록 보강"
+  "version": "1.1.276",
+  "release_notes": "실시간 Windows BGRA 4채널 캡처 지원, 경로 AI 지연 게이트(0.40s) 전투 PPO 독립화 및 route 진단 정보 상시 기록을 보강했습니다.",
+  "notes": "v1.1.276: vision_route_map BGRA 4채널 지원, 경로 AI 0.40s 독립 실행 및 route 진단 상시 기록"
 }

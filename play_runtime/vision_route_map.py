@@ -54,22 +54,34 @@ class RouteMapObservation:
     timestamp_ms: float = 0.0
 
 
-def _extract_minimap_roi(frame: Any) -> np.ndarray | None:
-    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+def _as_bgr(frame: Any) -> np.ndarray | None:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3:
         return None
-    h, w = frame.shape[:2]
-    if h < 120 or w < 200 or frame.dtype != np.uint8:
+    if frame.shape[2] == 4:
+        return frame[:, :, :3]
+    if frame.shape[2] != 3:
+        return None
+    return frame
+
+
+def _extract_minimap_roi(frame: Any) -> np.ndarray | None:
+    bgr = _as_bgr(frame)
+    if bgr is None:
+        return None
+    h, w = bgr.shape[:2]
+    if h < 120 or w < 200 or bgr.dtype != np.uint8:
         return None
     x0 = max(0, int(round(w * 826 / 960)))
     y1 = min(h, max(32, int(round(h * 145 / 576))))
     if w - x0 < 32 or y1 < 32:
         return None
-    return frame[0:y1, x0:w]
+    return bgr[0:y1, x0:w]
 
 
 def _segment_from_stitcher(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
     """Use minimap_stitcher's PoE2 color-calibrated wall & fog masks (corner + Tab map)."""
-    if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
+    bgr = _as_bgr(frame)
+    if bgr is None:
         return None
     try:
         import minimap_stitcher  # type: ignore
@@ -77,7 +89,7 @@ def _segment_from_stitcher(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
         extract_fn = getattr(minimap_stitcher, "extract_map_wall_and_fog_masks", None)
         if not callable(extract_fn):
             return None
-        wall_u8, fog_u8, _is_tab = extract_fn(frame)
+        wall_u8, fog_u8, _is_tab = extract_fn(bgr)
     except Exception:
         return None
 
@@ -371,11 +383,14 @@ class VisionRouteMapTracker:
         timestamp_ms: float = 0.0,
         capture_gap_ms: float = 0.0,
     ) -> RouteMapObservation | None:
-        seg = _segment_from_stitcher(frame)
+        bgr = _as_bgr(frame)
+        if bgr is None:
+            return None
+        seg = _segment_from_stitcher(bgr)
         if seg is not None:
             walls, walkable, frontier, conf = seg
         else:
-            roi = _extract_minimap_roi(frame)
+            roi = _extract_minimap_roi(bgr)
             if roi is None:
                 return None
             walls, walkable, frontier, conf = _segment_minimap(roi)

@@ -3752,6 +3752,13 @@ def _play(
     route_runtime = None
     route_map_obs = None
     route_decision_active = False
+    route_diag_meta = {
+        "init_error": None,
+        "obs_error": None,
+        "obs_none": 0,
+        "frame_shape": None,
+        "last_skip_reason": None,
+    }
     ppo_active = False
     quest_tail = None
     quest_source = None
@@ -5072,19 +5079,25 @@ def _play(
                             if not pre.allow_play:
                                 raise_liveness_block(pre)
                             guard()
-                            if 0 <= time.monotonic() - after <= .16:
-                                if ppo is None:
-                                    ppo = PracticePPO(root_path, predictor)
-                                if (route_runtime is None and RouteRuntime is not None
-                                        and VisionRouteMapTracker is not None
-                                        and VisionRouteRewardScorer is not None
-                                        and hasattr(predictor, "ppo")):
-                                    try:
-                                        route_tracker = VisionRouteMapTracker()
-                                        route_scorer = VisionRouteRewardScorer()
-                                        route_runtime = RouteRuntime(predictor, route_scorer)
-                                    except Exception:
-                                        route_tracker = route_scorer = route_runtime = None
+                            if 0 <= time.monotonic() - after < .40:
+                                route_diag_meta["frame_shape"] = (
+                                    list(frame.shape) if hasattr(frame, "shape") else None
+                                )
+                                if route_runtime is None:
+                                    if (RouteRuntime is not None
+                                            and VisionRouteMapTracker is not None
+                                            and VisionRouteRewardScorer is not None
+                                            and hasattr(predictor, "ppo")):
+                                        try:
+                                            route_tracker = VisionRouteMapTracker()
+                                            route_scorer = VisionRouteRewardScorer()
+                                            route_runtime = RouteRuntime(predictor, route_scorer)
+                                            route_diag_meta["init_error"] = None
+                                        except Exception as _rexc:
+                                            route_tracker = route_scorer = route_runtime = None
+                                            route_diag_meta["init_error"] = f"{type(_rexc).__name__}: {_rexc}"
+                                    else:
+                                        route_diag_meta["last_skip_reason"] = "route_modules_unavailable"
                                 if route_tracker is not None and route_runtime is not None:
                                     try:
                                         _gtxt = (
@@ -5098,11 +5111,28 @@ def _play(
                                             goal_text=_gtxt,
                                             timestamp_ms=float(after) * 1000.0,
                                         )
-                                        if route_map_obs is not None and route_runtime.has_pending:
-                                            route_runtime.observe_and_learn(route_map_obs)
-                                            diag.record_route(route_runtime.snapshot())
-                                    except Exception:
+                                        route_diag_meta["obs_error"] = None
+                                        if route_map_obs is None:
+                                            route_diag_meta["obs_none"] += 1
+                                            route_diag_meta["last_skip_reason"] = "obs_none"
+                                        else:
+                                            route_diag_meta["last_skip_reason"] = None
+                                            if route_runtime.has_pending:
+                                                route_runtime.observe_and_learn(route_map_obs)
+                                    except Exception as _oexc:
                                         route_map_obs = None
+                                        route_diag_meta["obs_error"] = f"{type(_oexc).__name__}: {_oexc}"
+                                    diag.record_route({**route_runtime.snapshot(), **route_diag_meta})
+                                else:
+                                    diag.record_route(dict(route_diag_meta))
+                            else:
+                                route_diag_meta["last_skip_reason"] = "frame_stale_400ms"
+                                diag.record_route(
+                                    {**(route_runtime.snapshot() if route_runtime is not None else {}), **route_diag_meta}
+                                )
+                            if 0 <= time.monotonic() - after <= .16:
+                                if ppo is None:
+                                    ppo = PracticePPO(root_path, predictor)
                                 quest_path = zone_tracker.resolved_log_path
                                 quest_binding = (quest_path, pid, created)
                                 quest = None
@@ -5973,9 +6003,9 @@ def _play(
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
                         elif (
-                            ppo_active
-                            and zone_kind in ("field", "combat")
+                            zone_kind in ("field", "combat")
                             and route_runtime is not None
+                            and 0 <= time.monotonic() - after < .40
                             and route_map_obs is not None
                             and getattr(route_map_obs, "aligned", False)
                             and not getattr(route_map_obs, "arrived", False)
@@ -6258,10 +6288,10 @@ def _play(
                         route_decision_active = False
                         if route_runtime is not None:
                             route_safe_idle_or_move = (
-                                ppo_active and use_sustained
+                                use_sustained
                                 and zone_kind in ("field", "combat") and not drop
                                 and ranged.permit is None
-                                and 0 <= time.monotonic() - after <= .25
+                                and 0 <= time.monotonic() - after < .40
                                 and (not eff_keys or all(k in _MOVE_KEYS for k in eff_keys))
                             )
                             if (route_safe_idle_or_move
