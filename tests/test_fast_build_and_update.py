@@ -160,6 +160,40 @@ def test_main_startup_recovers_from_stale_mutex_and_logs_crash(tmp_path, monkeyp
     assert "startup_exception type=SystemExit:" in log_file.read_text(encoding="utf-8")
 
 
+def test_detect_external_retrain_never_reads_cmdline_of_non_python_processes():
+    from play_runtime import full_retrain
+
+    class _FakeProc:
+        def __init__(self, pid: int, name: str, cmdline_val):
+            self.info = {"pid": pid, "name": name}
+            self._cmdline = cmdline_val
+            self.cmdline_called = False
+
+        def cmdline(self):
+            self.cmdline_called = True
+            return self._cmdline
+
+    game_proc = _FakeProc(9001, "PathOfExile_KG.exe", ["PathOfExile_KG.exe"])
+    launcher_proc = _FakeProc(9002, "POE2_Launcher.exe", ["POE2_Launcher.exe"])
+    py_proc = _FakeProc(9003, "python.exe", ["python.exe", "play_runtime/full_retrain.py"])
+
+    seen_attrs = []
+
+    def _fake_iter(attrs=None):
+        seen_attrs.append(list(attrs or []))
+        return [game_proc, launcher_proc, py_proc]
+
+    fake_psutil = SimpleNamespace(process_iter=_fake_iter)
+    with patch.dict(sys.modules, {"psutil": fake_psutil}):
+        found = full_retrain.detect_external_retrain()
+
+    assert seen_attrs == [["pid", "name"]]
+    assert game_proc.cmdline_called is False
+    assert launcher_proc.cmdline_called is False
+    assert py_proc.cmdline_called is True
+    assert found is not None and found["pid"] == 9003
+
+
 def test_updater_check_selects_verified_fast_payload_and_applies_via_mcp_cli(tmp_path):
     release_payload = {
         "tag_name": "v1.1.293",

@@ -34,6 +34,32 @@ def _pid_alive(pid: Any) -> bool:
         return psutil.pid_exists(pid)
     except Exception:
         pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
+            try:
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -61,14 +87,18 @@ def detect_external_retrain() -> Optional[Dict[str, Any]]:
     my_pid = os.getpid()
     markers = ("run_bisect_retrain", "full_retrain.py", "vision_policy.py")
     try:
-        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        for proc in psutil.process_iter(["pid", "name"]):
             pid = proc.info.get("pid")
             if not pid or pid == my_pid:
                 continue
             name = str(proc.info.get("name") or "").lower()
             if "python" not in name:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or [])
+            try:
+                cmdline_parts = proc.cmdline() or []
+            except Exception:
+                continue
+            cmdline = " ".join(cmdline_parts)
             if any(m in cmdline for m in markers):
                 return {
                     "status": "running",

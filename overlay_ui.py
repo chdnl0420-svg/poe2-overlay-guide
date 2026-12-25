@@ -1121,24 +1121,41 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.currency_scan_ready.connect(self._on_currency_scan_ready)
 
         self._setup_window_flags()
+        self._startup_trace("w_step=build_ui_begin")
         self._build_ui()
+        self._startup_trace("w_step=build_ui_ok")
         if self._active_build_profile is not None:
             self._apply_build_profile_to_views(self._active_build_profile)
         self._no_wheel_filter = _NoWheelChangeFilter(self)
         self.install_no_wheel_filters()
+        self._startup_trace("w_step=tray_begin")
         self._setup_system_tray()
+        self._startup_trace("w_step=tray_ok")
         self._apply_saved_state()
         self._refresh_preset_combo()
         self._refresh_equipped_list()
         self._refresh_mcp_status()
+        self._startup_trace("w_step=log_conn_begin")
         self._init_log_connection()
         self._init_timers()
+        self._startup_trace("w_step=timers_ok")
 
         zones = self.store.get_zones()
         # 실제 로그에서 현재 구역명을 전혀 못 읽었을 때만 기본 안내용 구역으로 초기화 (미등록 구역을 강둑으로 덮어쓰지 않음!)
         if zones and not self.current_zone_name and not self.current_zone_data:
             self._apply_zone_info(zones[0]["name_ko"], zones[0], simulated=True)
         self._refresh_passive_panel()
+        self._startup_trace("w_step=init_done")
+
+    @staticmethod
+    def _startup_trace(message: str) -> None:
+        try:
+            main_mod = sys.modules.get("__main__") or sys.modules.get("main")
+            fn = getattr(main_mod, "_append_startup_log", None)
+            if callable(fn):
+                fn(message)
+        except Exception:
+            pass
 
     def install_no_wheel_filters(self) -> int:
         """앱 내 모든 스핀박스·드롭다운·슬라이더에 마우스 휠 값 변경 차단 필터를 일괄 설치합니다."""
