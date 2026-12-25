@@ -469,3 +469,13 @@ def recommend_build_focus(
         recent_death_rate=recent_death_rate,
         clear_speed_norm=clear_speed_norm,
     )
+
+
+def evaluate_passive_mods_delta(
+    base_stats: Dict[str, Any],
+    removed_mods_text: str,
+    added_mods_text: str,
+) -> Dict[str, Any]:
+    """5축 패시브 노드 교체 시 모드 텍스트 기반 전후 DPS·EHP 변화량 평가."""
+    from .poe2_build_calculator import evaluate_item_text_upgrade
+    return evaluate_item_text_upgrade(base_stats, removed_mods_text, added_mods_text, is_weapon=False)

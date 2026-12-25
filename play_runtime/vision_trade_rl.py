@@ -460,3 +460,13 @@ def score_trade_candidate_upgrade(
     """4축 거래/크래프팅 후보 장비의 DPS·생존력(EHP) 변화량을 정교하게 평가."""
     from .poe2_build_calculator import evaluate_upgrade_delta
     return evaluate_upgrade_delta(base_stats, candidate_stats)
+
+
+def score_trade_item_text_upgrade(
+    base_stats: Dict[str, Any],
+    current_item_text: str,
+    candidate_item_text: str,
+) -> Dict[str, Any]:
+    """4축 거래/크래프팅에서 실제 PoE2 Ctrl+C 한글·영문 아이템 교체 전후 DPS·EHP 평가."""
+    from .poe2_build_calculator import evaluate_item_text_upgrade
+    return evaluate_item_text_upgrade(base_stats, current_item_text, candidate_item_text)

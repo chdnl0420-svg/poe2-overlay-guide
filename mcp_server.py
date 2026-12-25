@@ -144,6 +144,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "object",
                     "description": "비교할 후보 장비/패시브 적용 후 스탯 딕셔너리 (선택)",
                 },
+                "current_item_text": {
+                    "type": "string",
+                    "description": "현재 착용 중인 아이템의 PoE2 Ctrl+C 한글/영문 텍스트 (선택)",
+                },
+                "candidate_item_text": {
+                    "type": "string",
+                    "description": "교체 후보 아이템의 PoE2 Ctrl+C 한글/영문 텍스트 (선택)",
+                },
+                "mods": {
+                    "type": "string",
+                    "description": "추가 적용할 패시브/아이템 모드 텍스트 (선택)",
+                },
                 "recent_death_rate": {
                     "type": "number",
                     "description": "최근 사망률 (0.0~1.0, 기본 0.0)",
