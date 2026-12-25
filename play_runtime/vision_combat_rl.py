@@ -1,0 +1,496 @@
+"""Isolated PPO combat reinforcement learning (ppo_combat_experiment) for POE2 field combat."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import secrets
+import tempfile
+from threading import Lock
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+COMBAT_OBS_DIM = 6
+COMBAT_ACTIONS: Tuple[str, ...] = (
+    "attack_burst",
+    "kite_attack",
+    "dodge_evade",
+    "flask_and_attack",
+    "reposition",
+)
+COMBAT_ACTION_DIM = len(COMBAT_ACTIONS)
+COMBAT_INPUT_SCHEMA = "combat_obs_v1"
+COMBAT_ACTION_SCHEMA = "combat_act5_v1"
+MAX_COMBAT_POLICY_BYTES = 65536
+
+REWARD_ENEMY_KILLED = 0.30
+REWARD_CLEAN_ATTACK = 0.08
+REWARD_SURVIVE_DEFENSE = 0.15
+PENALTY_HIT_TAKEN = -0.20
+PENALTY_DEATH = -1.00
+PENALTY_PASSIVE_HIT = -0.15
+
+
+def _require(valid: bool, msg: str = "invalid combat RL state") -> None:
+    if not valid:
+        raise ValueError(msg)
+
+
+def _finite_list(values: Sequence[Any], expected_len: int) -> List[float]:
+    _require(isinstance(values, (list, tuple)) and len(values) == expected_len, "bad vector length")
+    out: List[float] = []
+    for x in values:
+        _require(type(x) in (int, float) and math.isfinite(float(x)), "non-finite value")
+        out.append(float(x))
+    return out
+
+
+def _softmax_masked(logits: Sequence[float], mask: Sequence[bool]) -> List[float]:
+    legal = [logits[i] for i, ok in enumerate(mask) if ok]
+    _require(bool(legal), "mask must allow at least one combat action")
+    max_l = max(legal)
+    exps = [math.exp(logits[i] - max_l) if mask[i] else 0.0 for i in range(len(logits))]
+    total = sum(exps)
+    _require(total > 0.0 and math.isfinite(total), "degenerate combat softmax")
+    return [e / total for e in exps]
+
+
+def _canonical_sha256(payload: Dict[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "sha256"}
+    raw = json.dumps(body, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class CombatStateFeatures:
+    enemy_count: int
+    enemy_dist_norm: float
+    hp_ratio: float
+    hp_drop: float
+    mp_ratio: float
+    since_attack_sec: float
+
+    def to_vector(self) -> List[float]:
+        return [
+            round(min(max(0, int(self.enemy_count)), 5) / 5.0, 6),
+            round(max(0.0, min(1.0, float(self.enemy_dist_norm))), 6),
+            round(max(0.0, min(1.0, float(self.hp_ratio))), 6),
+            round(max(0.0, min(1.0, float(self.hp_drop))), 6),
+            round(max(0.0, min(1.0, float(self.mp_ratio))), 6),
+            round(min(max(0.0, float(self.since_attack_sec)), 5.0) / 5.0, 6),
+        ]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enemy_count": int(self.enemy_count),
+            "enemy_dist_norm": round(float(self.enemy_dist_norm), 4),
+            "hp_ratio": round(float(self.hp_ratio), 4),
+            "hp_drop": round(float(self.hp_drop), 4),
+            "mp_ratio": round(float(self.mp_ratio), 4),
+            "since_attack_sec": round(float(self.since_attack_sec), 3),
+        }
+
+
+@dataclass(frozen=True)
+class CombatRLDecision:
+    active: bool
+    action: Optional[str] = None
+    action_idx: int = -1
+    prob: float = 0.0
+    blocked_reason: Optional[str] = None
+
+
+def compute_combat_reward(
+    *,
+    action: str,
+    prev_state: CombatStateFeatures,
+    next_state: CombatStateFeatures,
+    deaths_delta: int = 0,
+) -> float:
+    """Compute verified objective combat reward from observed transition."""
+    reward = 0.0
+    attacked = action in ("attack_burst", "kite_attack", "flask_and_attack")
+    next_hp_drop = max(0.0, float(prev_state.hp_ratio) - float(next_state.hp_ratio))
+
+    if int(prev_state.enemy_count) > int(next_state.enemy_count) and int(deaths_delta) <= 0:
+        reward += REWARD_ENEMY_KILLED
+    if attacked and next_hp_drop < 0.08 and int(deaths_delta) <= 0:
+        reward += REWARD_CLEAN_ATTACK
+    if (
+        action in ("dodge_evade", "flask_and_attack")
+        and (prev_state.hp_ratio <= 0.65 or prev_state.hp_drop >= 0.08)
+        and int(deaths_delta) <= 0
+        and next_state.hp_ratio >= (prev_state.hp_ratio - 0.02)
+    ):
+        reward += REWARD_SURVIVE_DEFENSE
+    if next_hp_drop >= 0.08:
+        reward += PENALTY_HIT_TAKEN
+    if int(deaths_delta) > 0:
+        reward += PENALTY_DEATH
+    if int(prev_state.enemy_count) > 0 and not attacked and next_hp_drop >= 0.08:
+        reward += PENALTY_PASSIVE_HIT
+
+    return round(float(reward), 6)
+
+
+class CombatPolicyAgent:
+    """Lightweight linear actor-critic PPO policy for 5-action POE2 combat."""
+
+    def __init__(
+        self,
+        *,
+        seed: Optional[int] = None,
+        lr: float = 0.08,
+        clip_eps: float = 0.2,
+    ) -> None:
+        self.obs_dim = COMBAT_OBS_DIM
+        self.action_dim = COMBAT_ACTION_DIM
+        self.lr = float(lr)
+        self.clip_eps = float(clip_eps)
+        self.rng = random.Random(seed if seed is not None else secrets.randbits(63))
+        self.actor_weight: List[List[float]] = [
+            [0.0 for _ in range(self.obs_dim)] for _ in range(self.action_dim)
+        ]
+        # Mild aggressive combat prior: favor attacking first, then adapt via real rewards
+        self.actor_bias: List[float] = [0.35, 0.15, 0.0, 0.05, -0.10]
+        self.critic_weight: List[float] = [0.0 for _ in range(self.obs_dim)]
+        self.critic_bias: float = 0.0
+        self.policy_id: str = self._compute_policy_id()
+
+    def _compute_policy_id(self) -> str:
+        raw = json.dumps(
+            {
+                "aw": self.actor_weight,
+                "ab": self.actor_bias,
+                "cw": self.critic_weight,
+                "cb": self.critic_bias,
+            },
+            sort_keys=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _logits(self, obs: Sequence[float]) -> List[float]:
+        return [
+            self.actor_bias[a] + sum(self.actor_weight[a][i] * obs[i] for i in range(self.obs_dim))
+            for a in range(self.action_dim)
+        ]
+
+    def value(self, obs: Sequence[float]) -> float:
+        return self.critic_bias + sum(self.critic_weight[i] * obs[i] for i in range(self.obs_dim))
+
+    def probabilities(self, obs: Sequence[float], mask: Sequence[bool]) -> List[float]:
+        x = _finite_list(obs, self.obs_dim)
+        _require(len(mask) == self.action_dim, "bad combat mask length")
+        return _softmax_masked(self._logits(x), mask)
+
+    def act(
+        self,
+        obs: Sequence[float],
+        mask: Sequence[bool],
+        *,
+        greedy: bool = False,
+    ) -> Tuple[int, float, List[float]]:
+        probs = self.probabilities(obs, mask)
+        if greedy:
+            best_i = max((i for i, ok in enumerate(mask) if ok), key=lambda i: probs[i])
+            return best_i, probs[best_i], probs
+        r = self.rng.random()
+        acc = 0.0
+        chosen = next(i for i, ok in enumerate(mask) if ok)
+        for i, p in enumerate(probs):
+            if not mask[i]:
+                continue
+            acc += p
+            chosen = i
+            if r <= acc:
+                break
+        return chosen, probs[chosen], probs
+
+    def update_step(
+        self,
+        obs: Sequence[float],
+        mask: Sequence[bool],
+        action_idx: int,
+        old_prob: float,
+        reward: float,
+    ) -> Dict[str, float]:
+        x = _finite_list(obs, self.obs_dim)
+        _require(0 <= int(action_idx) < self.action_dim and mask[action_idx], "illegal combat action")
+        _require(math.isfinite(float(reward)), "non-finite combat reward")
+
+        probs_before = self.probabilities(x, mask)
+        p_before = max(1e-6, probs_before[action_idx])
+        v_pred = self.value(x)
+        adv = float(reward) - v_pred
+        # Preserve reward sign when advantage matches zero-centered initial critic
+        if abs(adv) < 1e-6 and abs(float(reward)) > 1e-6:
+            adv = float(reward)
+
+        ratio = p_before / max(1e-6, float(old_prob))
+        clipped = max(1.0 - self.clip_eps, min(1.0 + self.clip_eps, ratio))
+        eff_adv = min(ratio * adv, clipped * adv) if adv >= 0.0 else max(ratio * adv, clipped * adv)
+        policy_loss = -eff_adv * math.log(p_before)
+        value_loss = 0.5 * ((float(reward) - v_pred) ** 2)
+
+        # Policy gradient step: d log pi(a|s) / d logit_k = (1_{k==a} - pi(k|s))
+        step = self.lr * max(-2.0, min(2.0, eff_adv))
+        for k in range(self.action_dim):
+            if not mask[k]:
+                continue
+            grad_k = (1.0 if k == action_idx else 0.0) - probs_before[k]
+            self.actor_bias[k] = round(self.actor_bias[k] + step * grad_k, 8)
+            for i in range(self.obs_dim):
+                self.actor_weight[k][i] = round(self.actor_weight[k][i] + step * grad_k * x[i], 8)
+
+        # Critic MSE update
+        v_step = self.lr * 0.5 * max(-2.0, min(2.0, float(reward) - v_pred))
+        self.critic_bias = round(self.critic_bias + v_step, 8)
+        for i in range(self.obs_dim):
+            self.critic_weight[i] = round(self.critic_weight[i] + v_step * x[i], 8)
+
+        self.policy_id = self._compute_policy_id()
+        probs_after = self.probabilities(x, mask)
+        p_after = probs_after[action_idx]
+        return {
+            "prob_before": round(p_before, 6),
+            "prob_after": round(p_after, 6),
+            "policy_loss": round(policy_loss, 6),
+            "value_loss": round(value_loss, 6),
+        }
+
+    def to_payload(self, model_hash: str) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "input_schema": COMBAT_INPUT_SCHEMA,
+            "action_schema": COMBAT_ACTION_SCHEMA,
+            "model_hash": str(model_hash or "default"),
+            "policy_id": self.policy_id,
+            "actor_weight": self.actor_weight,
+            "actor_bias": self.actor_bias,
+            "critic_weight": self.critic_weight,
+            "critic_bias": self.critic_bias,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        payload["sha256"] = _canonical_sha256(payload)
+        return payload
+
+    def load_payload(self, payload: Dict[str, Any]) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("input_schema") != COMBAT_INPUT_SCHEMA or payload.get("action_schema") != COMBAT_ACTION_SCHEMA:
+            return False
+        expected_sha = str(payload.get("sha256") or "")
+        if not expected_sha or _canonical_sha256(payload) != expected_sha:
+            return False
+        aw = payload.get("actor_weight")
+        ab = payload.get("actor_bias")
+        cw = payload.get("critic_weight")
+        cb = payload.get("critic_bias")
+        if not (isinstance(aw, list) and len(aw) == self.action_dim):
+            return False
+        try:
+            new_aw = [_finite_list(row, self.obs_dim) for row in aw]
+            new_ab = _finite_list(ab, self.action_dim)
+            new_cw = _finite_list(cw, self.obs_dim)
+            _require(type(cb) in (int, float) and math.isfinite(float(cb)))
+        except ValueError:
+            return False
+        self.actor_weight = new_aw
+        self.actor_bias = new_ab
+        self.critic_weight = new_cw
+        self.critic_bias = float(cb)
+        self.policy_id = self._compute_policy_id()
+        return True
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fd, tmp_name = tempfile.mkstemp(prefix=".combat_policy_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+class CombatRLRuntime:
+    """Field-only PPO combat decision & online learning runtime."""
+
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        model_hash: str = "default",
+        seed: Optional[int] = None,
+    ) -> None:
+        self.root = Path(root)
+        safe_hash = "".join(c for c in str(model_hash or "default") if c.isalnum() or c in ("_", "-"))[:64] or "default"
+        self.model_hash = safe_hash
+        self.exp_dir = self.root / "ppo_combat_experiment"
+        self.policy_path = self.exp_dir / self.model_hash / "combat_policy.json"
+        self.session_log_path = self.exp_dir / "session.jsonl"
+        self.agent = CombatPolicyAgent(seed=seed)
+        self._initial_policy_id = self.agent.policy_id
+        self._load_existing_policy()
+        self._initial_policy_id = self.agent.policy_id
+        self._lock = Lock()
+        self._pending: Optional[Tuple[CombatStateFeatures, List[float], List[bool], int, float]] = None
+        self._decisions = 0
+        self._learns = 0
+        self._attacks = 0
+        self._dodges = 0
+        self._flasks = 0
+        self._last_action: Optional[str] = None
+        self._last_reward: Optional[float] = None
+        self._last_before_prob: Optional[float] = None
+        self._last_after_prob: Optional[float] = None
+
+    def _load_existing_policy(self) -> None:
+        try:
+            if not self.policy_path.is_file():
+                return
+            if self.policy_path.stat().st_size > MAX_COMBAT_POLICY_BYTES:
+                return
+            data = json.loads(self.policy_path.read_text(encoding="utf-8"))
+            self.agent.load_payload(data)
+        except Exception:
+            pass
+
+    def _save_policy(self) -> None:
+        try:
+            _atomic_write_json(self.policy_path, self.agent.to_payload(self.model_hash))
+        except Exception:
+            pass
+
+    def _append_log(self, entry: Dict[str, Any]) -> None:
+        try:
+            self.session_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.session_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
+
+    def decide(
+        self,
+        state: CombatStateFeatures,
+        *,
+        zone_kind: str,
+        panel_open: bool = False,
+        esc_pressed: bool = False,
+        foreground_ok: bool = True,
+        can_dodge: bool = True,
+        can_flask: bool = True,
+        greedy: bool = False,
+    ) -> CombatRLDecision:
+        """Select one of 5 combat actions ONLY in active field/combat zones with no UI panels."""
+        with self._lock:
+            if esc_pressed:
+                self._pending = None
+                return CombatRLDecision(active=False, blocked_reason="esc_pressed")
+            if not foreground_ok:
+                self._pending = None
+                return CombatRLDecision(active=False, blocked_reason="foreground_lost")
+            if panel_open:
+                self._pending = None
+                return CombatRLDecision(active=False, blocked_reason="panel_open")
+            if zone_kind not in ("field", "combat"):
+                self._pending = None
+                return CombatRLDecision(active=False, blocked_reason="non_combat_zone")
+
+            # Legal action mask
+            # 0: attack_burst, 1: kite_attack, 2: dodge_evade, 3: flask_and_attack, 4: reposition
+            low_hp_urgent = (0.05 <= state.hp_ratio <= 0.62) or (state.hp_drop >= 0.08)
+            mask = [
+                True,
+                True,
+                bool(can_dodge),
+                bool(can_flask and low_hp_urgent),
+                True,
+            ]
+            vec = state.to_vector()
+            act_idx, prob, _probs = self.agent.act(vec, mask, greedy=greedy)
+            action = COMBAT_ACTIONS[act_idx]
+            self._pending = (state, vec, mask, act_idx, prob)
+            self._decisions += 1
+            self._last_action = action
+            if action in ("attack_burst", "kite_attack", "flask_and_attack"):
+                self._attacks += 1
+            if action == "dodge_evade":
+                self._dodges += 1
+            if action == "flask_and_attack":
+                self._flasks += 1
+            return CombatRLDecision(active=True, action=action, action_idx=act_idx, prob=round(prob, 6))
+
+    def observe_outcome(
+        self,
+        next_state: CombatStateFeatures,
+        *,
+        deaths_delta: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """Evaluate previous combat decision, run PPO update, persist policy & session.jsonl."""
+        with self._lock:
+            if self._pending is None:
+                return None
+            prev_state, prev_vec, prev_mask, act_idx, old_prob = self._pending
+            self._pending = None
+            action = COMBAT_ACTIONS[act_idx]
+            reward = compute_combat_reward(
+                action=action,
+                prev_state=prev_state,
+                next_state=next_state,
+                deaths_delta=deaths_delta,
+            )
+            stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
+            self._learns += 1
+            self._last_reward = reward
+            self._last_before_prob = stats["prob_before"]
+            self._last_after_prob = stats["prob_after"]
+            self._save_policy()
+            entry = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "model_hash": self.model_hash,
+                "action": action,
+                "reward": reward,
+                "prob_before": stats["prob_before"],
+                "prob_after": stats["prob_after"],
+                "policy_loss": stats["policy_loss"],
+                "value_loss": stats["value_loss"],
+                "policy_id": self.agent.policy_id,
+                "state_features": prev_state.to_dict(),
+            }
+            self._append_log(entry)
+            return entry
+
+    def clear_pending(self) -> None:
+        with self._lock:
+            self._pending = None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "decisions": self._decisions,
+                "learns": self._learns,
+                "attacks": self._attacks,
+                "dodges": self._dodges,
+                "flasks": self._flasks,
+                "last_action": self._last_action,
+                "last_reward": self._last_reward,
+                "last_before_prob": self._last_before_prob,
+                "last_after_prob": self._last_after_prob,
+                "policy_changed": self.agent.policy_id != self._initial_policy_id,
+                "policy_id": self.agent.policy_id,
+                "policy_path": str(self.policy_path),
+            }

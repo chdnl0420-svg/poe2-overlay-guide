@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 from . import demo_recording as demo
 from .vision_ppo_quest import QuestEvidence
@@ -91,6 +91,14 @@ try:
     )
 except ImportError:
     _summarize_endgame_crafting = None
+try:
+    from .vision_combat_rl import (
+        CombatRLRuntime as _CombatRLRuntime,
+        CombatStateFeatures as _CombatStateFeatures,
+    )
+except ImportError:
+    _CombatRLRuntime = None
+    _CombatStateFeatures = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -591,6 +599,39 @@ def _clamp_safe_combat_aim(u: float, v: float, frame, bot) -> tuple[float, float
     return round(cu, 4), round(cv, 4)
 
 
+def _kite_move_keys_from_aim(u: float, v: float, bindings) -> list[str]:
+    """Choose move key(s) stepping away from monster position (u, v) relative to center (0.5, 0.45)."""
+    if not isinstance(bindings, dict):
+        return []
+    bound = set(bindings.values())
+    moves: list[str] = []
+    dx = float(u) - 0.50
+    dy = float(v) - 0.45
+    if abs(dx) >= 0.04:
+        k = "move_left" if dx > 0 else "move_right"
+        if k in bound:
+            moves.append(k)
+    if abs(dy) >= 0.04:
+        k = "move_up" if dy > 0 else "move_down"
+        if k in bound:
+            moves.append(k)
+    return moves
+
+
+def _reposition_move_keys_from_aim(u: float, v: float, bindings) -> list[str]:
+    """Choose perpendicular strafe key(s) to clear line of sight toward monster (u, v)."""
+    if not isinstance(bindings, dict):
+        return []
+    bound = set(bindings.values())
+    dx = float(u) - 0.50
+    dy = float(v) - 0.45
+    cand = ("move_up", "move_down") if abs(dx) >= abs(dy) else ("move_left", "move_right")
+    for k in cand:
+        if k in bound:
+            return [k]
+    return []
+
+
 def _inject_field_combat_priority(
     prediction,
     *,
@@ -603,14 +644,21 @@ def _inject_field_combat_priority(
     last_flask_mono: float,
     last_dodge_mono: float,
     now_mono: float,
+    combat_rl=None,
+    last_attack_mono: float = -999.0,
+    deaths_delta: int = 0,
 ):
-    """Ensure combat (attack/flask/dodge) takes priority over route walking in fields, never in hub/UI."""
+    """Ensure combat (PPO combat RL attack/kite/dodge/flask) takes priority over route walking in fields, never in hub/UI."""
     if zone_kind not in ("field", "combat") or not isinstance(prediction, dict):
+        if combat_rl is not None:
+            combat_rl.clear_pending()
         return prediction, prev_hp_ratio, last_hit_mono, last_dodge_mono, False, ""
     if not hasattr(frame, "shape") or len(frame.shape) < 2 or frame.shape[0] < 120 or frame.shape[1] < 160:
         return prediction, prev_hp_ratio, last_hit_mono, last_dodge_mono, False, ""
 
     hp_ratio = prev_hp_ratio
+    mp_ratio = 1.0
+    hp_drop = 0.0
     want_life_flask = False
     hit_mono = last_hit_mono
     dodge_mono = last_dodge_mono
@@ -618,16 +666,57 @@ def _inject_field_combat_priority(
     est_hp_fn = getattr(bot, "estimate_hp_mp_ratio_bgr", None)
     if callable(est_hp_fn):
         try:
-            cur_hp, _cur_mp = est_hp_fn(frame)
+            cur_hp, cur_mp = est_hp_fn(frame)
             cur_hp = float(cur_hp)
+            cur_mp = float(cur_mp)
+            if 0.0 <= cur_mp <= 1.0:
+                mp_ratio = cur_mp
             if 0.0 <= cur_hp <= 1.0:
-                if prev_hp_ratio is not None and (prev_hp_ratio - cur_hp) >= 0.08:
+                if prev_hp_ratio is not None:
+                    hp_drop = max(0.0, float(prev_hp_ratio) - cur_hp)
+                if hp_drop >= 0.08:
                     hit_mono = now_mono
                 if 0.05 <= cur_hp <= 0.62 and (now_mono - last_flask_mono) >= 1.8:
                     want_life_flask = True
-                elif prev_hp_ratio is not None and (prev_hp_ratio - cur_hp) >= 0.12 and cur_hp >= 0.05 and (now_mono - last_flask_mono) >= 1.8:
+                elif hp_drop >= 0.12 and cur_hp >= 0.05 and (now_mono - last_flask_mono) >= 1.8:
                     want_life_flask = True
                 hp_ratio = cur_hp
+        except Exception:
+            pass
+
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    mobs = []
+    detect_mobs_fn = getattr(bot, "detect_monsters_bgr", None)
+    if callable(detect_mobs_fn):
+        try:
+            raw_mobs = detect_mobs_fn(frame)
+            if isinstance(raw_mobs, (list, tuple)):
+                mobs = list(raw_mobs)
+        except Exception:
+            mobs = []
+
+    enemy_count = len(mobs)
+    enemy_dist_norm = 1.0
+    target_uv = None
+    if mobs:
+        cx, cy = float(mobs[0][0]), float(mobs[0][1])
+        dist_px = float(mobs[0][2]) if len(mobs[0]) >= 3 else math.hypot(cx - fw * 0.5, cy - fh * 0.5)
+        enemy_dist_norm = max(0.0, min(1.0, dist_px / max(1.0, math.hypot(fw * 0.5, fh * 0.5))))
+        target_uv = _clamp_safe_combat_aim(cx / float(fw), cy / float(fh), frame, bot)
+
+    # Observe outcome of previous combat RL decision (including death penalty)
+    state_feat = None
+    if combat_rl is not None and _CombatStateFeatures is not None:
+        state_feat = _CombatStateFeatures(
+            enemy_count=enemy_count,
+            enemy_dist_norm=enemy_dist_norm,
+            hp_ratio=float(hp_ratio if hp_ratio is not None else 1.0),
+            hp_drop=hp_drop,
+            mp_ratio=mp_ratio,
+            since_attack_sec=max(0.0, now_mono - float(last_attack_mono)) if last_attack_mono > 0 else 5.0,
+        )
+        try:
+            combat_rl.observe_outcome(state_feat, deaths_delta=int(deaths_delta))
         except Exception:
             pass
 
@@ -640,35 +729,68 @@ def _inject_field_combat_priority(
     if attack_key is None:
         return prediction, hp_ratio, hit_mono, dodge_mono, want_life_flask, ""
 
-    fh, fw = int(frame.shape[0]), int(frame.shape[1])
-    target_uv = None
     gate_reason = ""
-    detect_mobs_fn = getattr(bot, "detect_monsters_bgr", None)
-    if callable(detect_mobs_fn):
-        try:
-            mobs = detect_mobs_fn(frame)
-            if isinstance(mobs, (list, tuple)) and mobs:
-                cx, cy = float(mobs[0][0]), float(mobs[0][1])
-                target_uv = _clamp_safe_combat_aim(cx / float(fw), cy / float(fh), frame, bot)
-                gate_reason = "combat_monster_attack"
-        except Exception:
-            pass
-
-    if target_uv is None and (now_mono - hit_mono) <= 1.5:
+    if target_uv is not None:
+        gate_reason = "combat_monster_attack"
+    elif (now_mono - hit_mono) <= 1.5:
         target_uv = _clamp_safe_combat_aim(0.50, 0.42, frame, bot)
         gate_reason = "combat_hit_counterattack"
 
     if target_uv is None:
         return prediction, hp_ratio, hit_mono, dodge_mono, want_life_flask, ""
 
-    new_keys = [k for k in keys if k in _MOVE_KEYS]
-    new_keys.append(attack_key)
-    if (
-        hp_ratio is not None
-        and 0.05 <= hp_ratio <= 0.45
-        and isinstance(bindings, dict)
+    can_dodge = (
+        isinstance(bindings, dict)
         and "dodge" in bindings.values()
         and (now_mono - last_dodge_mono) >= 1.2
+    )
+    can_flask = (now_mono - last_flask_mono) >= 1.8
+
+    rl_action = None
+    if combat_rl is not None and state_feat is not None:
+        try:
+            dec = combat_rl.decide(
+                state_feat,
+                zone_kind=zone_kind,
+                panel_open=False,
+                esc_pressed=False,
+                foreground_ok=True,
+                can_dodge=can_dodge,
+                can_flask=can_flask,
+            )
+            if dec.active and dec.action:
+                rl_action = dec.action
+        except Exception:
+            rl_action = None
+
+    new_keys = [k for k in keys if k in _MOVE_KEYS]
+    if rl_action == "kite_attack":
+        kite_moves = _kite_move_keys_from_aim(target_uv[0], target_uv[1], bindings)
+        new_keys = (kite_moves if kite_moves else new_keys) + [attack_key]
+        gate_reason = "combat_rl_kite_attack"
+    elif rl_action == "dodge_evade" and can_dodge:
+        kite_moves = _kite_move_keys_from_aim(target_uv[0], target_uv[1], bindings)
+        new_keys = (kite_moves if kite_moves else new_keys) + ["dodge"]
+        dodge_mono = now_mono
+        gate_reason = "combat_rl_dodge_evade"
+    elif rl_action == "flask_and_attack":
+        want_life_flask = True
+        new_keys.append(attack_key)
+        gate_reason = "combat_rl_flask_attack"
+    elif rl_action == "reposition":
+        rep_moves = _reposition_move_keys_from_aim(target_uv[0], target_uv[1], bindings)
+        new_keys = (rep_moves if rep_moves else new_keys) + [attack_key]
+        gate_reason = "combat_rl_reposition"
+    else:
+        new_keys.append(attack_key)
+        if rl_action == "attack_burst":
+            gate_reason = "combat_rl_attack_burst"
+
+    if (
+        "dodge" not in new_keys
+        and hp_ratio is not None
+        and 0.05 <= hp_ratio <= 0.45
+        and can_dodge
     ):
         new_keys.append("dodge")
         dodge_mono = now_mono
@@ -2365,6 +2487,7 @@ class _SessionDiag:
         self._atlas_last_error = None
         self._atlas_last_click_result = None
         self._hud_diag = None
+        self._combat_rl_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -2939,6 +3062,12 @@ class _SessionDiag:
             return
         with self._lock:
             self._hud_diag = dict(info)
+
+    def record_combat_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._combat_rl_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3041,6 +3170,8 @@ class _SessionDiag:
             payload["endgame_crafting"] = dict(self._endgame_crafting_summary)
         if self._hud_diag is not None:
             payload["hud_diag"] = dict(self._hud_diag)
+        if self._combat_rl_summary is not None:
+            payload["combat_rl"] = dict(self._combat_rl_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -4916,6 +5047,21 @@ def _play(
         combat_last_hit_mono = -999.0
         combat_last_flask_mono = -999.0
         combat_last_dodge_mono = -999.0
+        combat_last_attack_mono = -999.0
+        combat_prev_deaths = 0
+        combat_rl = None
+        if practice is True and not preview and _CombatRLRuntime is not None:
+            try:
+                _cbt_hash = (
+                    getattr(predictor, "model_sha256", None)
+                    or getattr(predictor, "model_hash", None)
+                    or getattr(predictor, "sha256", None)
+                    or "default"
+                )
+                combat_rl = _CombatRLRuntime(root_path, model_hash=str(_cbt_hash))
+                diag.record_combat_rl(combat_rl.snapshot())
+            except Exception:
+                combat_rl = None
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -6499,6 +6645,9 @@ def _play(
                         mode_label=mode_label,
                     )
                     shot["client"] = rect
+                    _cur_deaths = int(zone_tracker.death_count)
+                    _deaths_delta = max(0, _cur_deaths - combat_prev_deaths)
+                    combat_prev_deaths = _cur_deaths
                     if (
                         zone_kind in ("field", "combat")
                         and screen_check_exc is None
@@ -6523,7 +6672,16 @@ def _play(
                             last_flask_mono=combat_last_flask_mono,
                             last_dodge_mono=combat_last_dodge_mono,
                             now_mono=_now_cbt,
+                            combat_rl=combat_rl,
+                            last_attack_mono=combat_last_attack_mono,
+                            deaths_delta=_deaths_delta,
                         )
+                        if isinstance(prediction, dict) and any(
+                            k in _COMBAT_ATTACK_KEYS for k in (prediction.get("keys") or [])
+                        ):
+                            combat_last_attack_mono = _now_cbt
+                        if combat_rl is not None:
+                            diag.record_combat_rl(combat_rl.snapshot())
                         if _want_life_flask:
                             try:
                                 _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
@@ -6534,6 +6692,18 @@ def _play(
                                 pass
                         if _combat_gate_reason:
                             diag.record_gate(_combat_gate_reason)
+                    elif combat_rl is not None:
+                        if _deaths_delta > 0 and _CombatStateFeatures is not None:
+                            try:
+                                combat_rl.observe_outcome(
+                                    _CombatStateFeatures(0, 1.0, 0.0, 1.0, 0.0, 5.0),
+                                    deaths_delta=_deaths_delta,
+                                )
+                                diag.record_combat_rl(combat_rl.snapshot())
+                            except Exception:
+                                pass
+                        else:
+                            combat_rl.clear_pending()
                     vision_ranged.clear_permit(shot)
                     ranged = ranged_gate.evaluate(
                         prediction,
