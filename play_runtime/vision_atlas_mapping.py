@@ -34,8 +34,11 @@ REWARD_MAP_ACTIVATED = 0.30
 REWARD_PORTAL_ENTERED_FIELD = 1.00
 REWARD_RETURNED_TO_HIDEOUT = 0.20
 REWARD_ITEMS_CLEANED_UP = 0.30
+REWARD_NEW_BEST_TIER_BONUS = 0.50
 PENALTY_RETRY_LOOP = -0.05
 PENALTY_UNSAFE_SLOT_BLOCKED = -1.00
+PENALTY_MAP_DEATH = -1.50
+MAX_WAYSTONE_TIER = 16
 
 
 def is_atlas_mapping_goal(goal_text: Optional[str]) -> bool:
@@ -83,6 +86,8 @@ class WaystoneCandidate:
     item_text: str = ""
     item_type: str = ""
     in_equipped_region: bool = False
+    tier: int = 0
+    monster_level: int = 0
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,9 @@ class AtlasObservation:
     cleanup_items: Tuple[CleanupItem, ...] = ()
     cleanup_done: bool = False
     candidates: Tuple[WaystoneCandidate, ...] = ()
+    tier: int = 0
+    monster_level: int = 0
+    deaths: int = 0
     now: Optional[float] = None
 
 
@@ -139,6 +147,7 @@ class AtlasDecision:
     blocked_reason: Optional[str] = None
     reward_event: Optional[AtlasRewardEvent] = None
     cleanup_plan: Optional[Dict[str, int]] = None
+    tier_bonus: float = 0.0
 
 
 def check_waystone_candidate_safety(
@@ -160,6 +169,46 @@ def check_waystone_candidate_safety(
     if not any(kw in blob for kw in WAYSTONE_KEYWORDS):
         return False, "not_waystone"
     return True, "ok"
+
+
+def select_preferred_waystone(
+    candidates: Tuple[WaystoneCandidate, ...] | list[WaystoneCandidate],
+    *,
+    safe_max_tier: int = MAX_WAYSTONE_TIER,
+    destroy_confirm_open: bool = False,
+) -> Optional[WaystoneCandidate]:
+    """Select the highest-tier safe waystone within safe_max_tier (preferring inventory on ties)."""
+    cap = max(1, min(MAX_WAYSTONE_TIER, int(safe_max_tier)))
+    eligible: list[WaystoneCandidate] = []
+    for cand in candidates:
+        safe, _ = check_waystone_candidate_safety(cand, destroy_confirm_open=destroy_confirm_open)
+        if not safe:
+            continue
+        if cand.tier > 0 and cand.tier > cap:
+            continue
+        eligible.append(cand)
+    if not eligible:
+        return None
+    eligible.sort(
+        key=lambda c: (int(c.tier), int(c.monster_level), 1 if c.source == "inventory" else 0),
+        reverse=True,
+    )
+    return eligible[0]
+
+
+def tier_progression_bonus(
+    tier: int,
+    deaths: int,
+    best_cleared_tier: int,
+) -> Tuple[float, bool]:
+    """Compute deathless clear tier scaling bonus and +0.50 new-best-tier bonus."""
+    if int(tier) <= 0 or int(deaths) > 0:
+        return 0.0, False
+    t = int(tier)
+    base = round(min(2.0, max(0, t - 1) * 0.10), 6)
+    is_new_best = t > int(best_cleared_tier)
+    total = round(base + (REWARD_NEW_BEST_TIER_BONUS if is_new_best else 0.0), 6)
+    return total, is_new_best
 
 
 def classify_cleanup_item(item: CleanupItem) -> CleanupAction:
@@ -237,6 +286,31 @@ class AtlasMappingController:
         self._sold_count: int = 0
         self._last_event: Optional[str] = None
         self._last_reason: Optional[str] = None
+        self._current_tier: int = 0
+        self._current_monster_level: int = 0
+        self._best_cleared_tier: int = 0
+        self._safe_max_tier: int = MAX_WAYSTONE_TIER
+        self._cycle_deaths: int = 0
+        self._death_penalized_in_cycle: bool = False
+        self._tier_bonus_awarded_in_cycle: bool = False
+
+    def _begin_cycle_state(self) -> None:
+        self._cycle_id += 1
+        self.scorer.start_cycle()
+        self._stashed_count = 0
+        self._sold_count = 0
+        self._current_tier = 0
+        self._current_monster_level = 0
+        self._cycle_deaths = 0
+        self._death_penalized_in_cycle = False
+        self._tier_bonus_awarded_in_cycle = False
+
+    def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
+        """Unlock higher-tier waystone challenges after verified gear upgrade."""
+        with self._lock:
+            target = max(1, min(MAX_WAYSTONE_TIER, int(max_tier)))
+            self._safe_max_tier = max(self._safe_max_tier, target)
+            return self._safe_max_tier
 
     @property
     def state(self) -> AtlasState:
@@ -265,6 +339,11 @@ class AtlasMappingController:
                 "sold_count": self._sold_count,
                 "completed_cycles": self._completed_cycles,
                 "safety_blocks": self._safety_blocks,
+                "current_tier": self._current_tier,
+                "monster_level": self._current_monster_level,
+                "best_cleared_tier": self._best_cleared_tier,
+                "safe_max_tier": self._safe_max_tier,
+                "deaths": self._cycle_deaths,
                 "last_reason": self._last_reason,
             }
             with log_path.open("a", encoding="utf-8") as f:
@@ -283,6 +362,11 @@ class AtlasMappingController:
                 "sold_count": self._sold_count,
                 "completed_cycles": self._completed_cycles,
                 "safety_blocks": self._safety_blocks,
+                "current_tier": self._current_tier,
+                "monster_level": self._current_monster_level,
+                "best_cleared_tier": self._best_cleared_tier,
+                "safe_max_tier": self._safe_max_tier,
+                "deaths": self._cycle_deaths,
                 "last_event": self._last_event,
                 "last_reason": self._last_reason,
             }
@@ -314,10 +398,7 @@ class AtlasMappingController:
             # 2) IDLE -> start cycle in hideout/town with an Atlas mapping goal
             if self._state == AtlasState.IDLE:
                 if obs.zone_kind in ("hideout", "town") and is_atlas_mapping_goal(obs.goal_text):
-                    self._cycle_id += 1
-                    self.scorer.start_cycle()
-                    self._stashed_count = 0
-                    self._sold_count = 0
+                    self._begin_cycle_state()
                     self._set_state(AtlasState.FIND_MAP_DEVICE, now, "cycle_started")
                 else:
                     return AtlasDecision(state=self._state, blocked_reason="not_atlas_hub_goal")
@@ -371,24 +452,35 @@ class AtlasMappingController:
 
             if self._state == AtlasState.SELECT_WAYSTONE:
                 if obs.waystone_inserted:
+                    if obs.tier > 0:
+                        self._current_tier = int(obs.tier)
+                    if obs.monster_level > 0:
+                        self._current_monster_level = int(obs.monster_level)
                     ev = self.scorer.credit_milestone("waystone_verified_inserted", REWARD_WAYSTONE_INSERTED)
                     if ev:
                         self._last_event = ev.event
                     self._set_state(AtlasState.ACTIVATE_MAP, now, "waystone_inserted")
                     return AtlasDecision(state=self._state, reward_event=ev)
-                ordered = sorted(
-                    obs.candidates,
-                    key=lambda c: 0 if c.source == "inventory" else 1 if c.source == "stash" else 2,
-                )
-                if not ordered:
+                if not obs.candidates:
                     return self._record_retry(now, "no_waystone_candidates")
-                first_unsafe: Optional[str] = None
-                for cand in ordered:
-                    safe, reason = check_waystone_candidate_safety(cand, destroy_confirm_open=obs.destroy_confirm_open)
-                    if safe:
-                        return AtlasDecision(state=self._state, action="insert_waystone", point=(cand.x, cand.y))
-                    if first_unsafe is None:
-                        first_unsafe = reason
+                preferred = select_preferred_waystone(
+                    obs.candidates,
+                    safe_max_tier=self._safe_max_tier,
+                    destroy_confirm_open=obs.destroy_confirm_open,
+                )
+                if preferred is not None:
+                    if preferred.tier > 0:
+                        self._current_tier = int(preferred.tier)
+                    if preferred.monster_level > 0:
+                        self._current_monster_level = int(preferred.monster_level)
+                    return AtlasDecision(state=self._state, action="insert_waystone", point=(preferred.x, preferred.y))
+                safe_any = [
+                    check_waystone_candidate_safety(c, destroy_confirm_open=obs.destroy_confirm_open)
+                    for c in obs.candidates
+                ]
+                first_unsafe = next((reason for ok, reason in safe_any if not ok), None)
+                if any(ok for ok, _ in safe_any):
+                    return self._record_retry(now, "waystones_exceed_safe_max_tier")
                 return self._trigger_safety_stop(now, first_unsafe or "unsafe_slot_blocked")
 
             if self._state == AtlasState.ACTIVATE_MAP:
@@ -417,6 +509,21 @@ class AtlasMappingController:
                     return AtlasDecision(state=self._state, reward_event=ev)
                 return self._record_retry(now, "awaiting_zone_transition")
 
+            death_ev: Optional[AtlasRewardEvent] = None
+            if (
+                self._state in (AtlasState.ENTERING_MAP, AtlasState.HUNTING_IN_MAP, AtlasState.RETURN_TO_HIDEOUT)
+                and int(obs.deaths) > self._cycle_deaths
+            ):
+                self._cycle_deaths = int(obs.deaths)
+                if not self._death_penalized_in_cycle:
+                    self._death_penalized_in_cycle = True
+                    death_ev = self.scorer.penalize("map_death_penalty", PENALTY_MAP_DEATH, "map_death")
+                    self._last_event = death_ev.event
+                    if self._current_tier > 1:
+                        self._safe_max_tier = max(1, min(self._safe_max_tier, self._current_tier - 1))
+                    else:
+                        self._safe_max_tier = max(1, self._safe_max_tier - 1)
+
             if self._state == AtlasState.HUNTING_IN_MAP:
                 if obs.map_completed or obs.inventory_full:
                     reason = "map_completed" if obs.map_completed else "inventory_full"
@@ -425,16 +532,32 @@ class AtlasMappingController:
                         state=self._state,
                         action="open_return_portal",
                         point=obs.return_portal_point,
+                        reward_event=death_ev,
                     )
-                return AtlasDecision(state=self._state, action="delegate_field_hunt")
+                return AtlasDecision(state=self._state, action="delegate_field_hunt", reward_event=death_ev)
 
             if self._state == AtlasState.RETURN_TO_HIDEOUT:
                 if obs.zone_kind in ("hideout", "town"):
                     ev = self.scorer.credit_milestone("returned_to_hideout", REWARD_RETURNED_TO_HIDEOUT)
                     if ev:
                         self._last_event = ev.event
+                    tier_bonus = 0.0
+                    if self._current_tier > 0 and self._cycle_deaths == 0 and not self._tier_bonus_awarded_in_cycle:
+                        bonus, is_new_best = tier_progression_bonus(
+                            self._current_tier,
+                            self._cycle_deaths,
+                            self._best_cleared_tier,
+                        )
+                        self._tier_bonus_awarded_in_cycle = True
+                        if bonus > 0.0:
+                            t_ev = self.scorer.credit_milestone("tier_progression_bonus", bonus)
+                            if t_ev:
+                                self._last_event = t_ev.event
+                                tier_bonus = bonus
+                        if is_new_best:
+                            self._best_cleared_tier = self._current_tier
                     self._set_state(AtlasState.CLEANUP_ITEMS, now, "returned_to_hideout")
-                    return AtlasDecision(state=self._state, reward_event=ev)
+                    return AtlasDecision(state=self._state, reward_event=ev, tier_bonus=tier_bonus)
                 if obs.return_portal_point is not None:
                     return AtlasDecision(state=self._state, action="click_return_portal", point=obs.return_portal_point)
                 return self._record_retry(now, "awaiting_hideout_return")
@@ -465,10 +588,7 @@ class AtlasMappingController:
                     self._completed_cycles += 1
                     self._log_cycle("completed")
                     # Automatically start next cycle in hideout/town
-                    self._cycle_id += 1
-                    self.scorer.start_cycle()
-                    self._stashed_count = 0
-                    self._sold_count = 0
+                    self._begin_cycle_state()
                     self._set_state(AtlasState.FIND_MAP_DEVICE, now, "next_cycle_ready")
                     return AtlasDecision(
                         state=self._state,

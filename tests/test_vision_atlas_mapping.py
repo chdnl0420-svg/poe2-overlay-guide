@@ -129,3 +129,127 @@ def test_protected_gear_sell_attempt_and_destroy_confirm_hard_blocked(tmp_path):
     assert d.state == AtlasState.STOPPED
     assert d.reward_event is not None and d.reward_event.reward == -1.00
     assert ctrl.snapshot()["safety_blocks"] == 1
+
+
+def _run_tiered_cycle(
+    ctrl: AtlasMappingController,
+    t0: float,
+    *,
+    candidates,
+    deaths: int = 0,
+):
+    goal = "아틀라스 지도 매핑 및 사냥"
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(480.0, 290.0), now=t0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=t0 + 1))
+    node = AtlasNodeCandidate(node_id="n1", x=420.0, y=310.0, reachable=True, completed=False)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_nodes=(node,), now=t0 + 2))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_node_selected=True, now=t0 + 3))
+
+    d_ws = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, candidates=tuple(candidates), now=t0 + 4))
+    assert d_ws.action == "insert_waystone"
+    chosen = next(c for c in candidates if (c.x, c.y) == d_ws.point)
+    ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            waystone_inserted=True,
+            tier=chosen.tier,
+            monster_level=chosen.monster_level,
+            now=t0 + 5,
+        )
+    )
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, activate_button_point=(500.0, 500.0), now=t0 + 6))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_activated=True, now=t0 + 7))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, portal_point=(450.0, 260.0), now=t0 + 8))
+    ctrl.step(AtlasObservation(zone_kind="field", goal_text=goal, entered_field_zone=True, now=t0 + 9))
+
+    # Hunt & report deaths if any
+    d_hunt = ctrl.step(AtlasObservation(zone_kind="field", goal_text=goal, deaths=deaths, now=t0 + 15))
+    d_ret = ctrl.step(
+        AtlasObservation(
+            zone_kind="field",
+            goal_text=goal,
+            deaths=deaths,
+            map_completed=True,
+            return_portal_point=(480.0, 280.0),
+            now=t0 + 30,
+        )
+    )
+    d_hide = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, deaths=deaths, now=t0 + 32))
+    d_done = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            cleanup_items=(CleanupItem("엑잘티드 오브", "Currency", "currency"),),
+            cleanup_done=True,
+            now=t0 + 35,
+        )
+    )
+    return chosen, d_hunt, d_ret, d_hide, d_done
+
+
+def test_tier_progression_deathless_bonus_death_clamp_and_gear_upgrade_unlock(tmp_path):
+    from play_runtime.vision_atlas_mapping import select_preferred_waystone
+
+    # Unit check for select_preferred_waystone
+    pool = (
+        WaystoneCandidate("inventory", 10.0, 10.0, "1등급 웨이스트스톤", "Waystone", tier=1, monster_level=65),
+        WaystoneCandidate("inventory", 20.0, 10.0, "3등급 웨이스트스톤", "Waystone", tier=3, monster_level=67),
+        WaystoneCandidate("inventory", 30.0, 10.0, "5등급 웨이스트스톤", "Waystone", tier=5, monster_level=69),
+    )
+    assert select_preferred_waystone(pool, safe_max_tier=16).tier == 5
+    assert select_preferred_waystone(pool, safe_max_tier=4).tier == 3
+
+    ctrl = AtlasMappingController(root=tmp_path)
+
+    # 1. T1 deathless clear: base 0.0 + new best (+0.50) = 2.35 + 0.50 = 2.85
+    c1 = (WaystoneCandidate("inventory", 10.0, 10.0, "1등급 웨이스트스톤", "Waystone", tier=1, monster_level=65),)
+    _run_tiered_cycle(ctrl, t0=1.0, candidates=c1, deaths=0)
+    log_path = tmp_path / "atlas_mapping_experiment" / "session.jsonl"
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["current_tier"] == 1
+    assert rows[-1]["best_cleared_tier"] == 1
+    assert rows[-1]["deaths"] == 0
+    assert rows[-1]["cycle_score"] == 2.85
+
+    # 2. T3 deathless clear: base min(2.0, (3-1)*0.10)=0.20 + new best (+0.50) => 2.35 + 0.70 = 3.05
+    c3 = (
+        WaystoneCandidate("inventory", 10.0, 10.0, "1등급 웨이스트스톤", "Waystone", tier=1, monster_level=65),
+        WaystoneCandidate("inventory", 20.0, 10.0, "3등급 웨이스트스톤", "Waystone", tier=3, monster_level=67),
+    )
+    chosen3, *_ = _run_tiered_cycle(ctrl, t0=50.0, candidates=c3, deaths=0)
+    assert chosen3.tier == 3
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["current_tier"] == 3
+    assert rows[-1]["best_cleared_tier"] == 3
+    assert rows[-1]["cycle_score"] == 3.05
+
+    # 3. T5 death -> -1.50 penalty, 0 tier bonus, safe_max_tier clamped down to 4
+    c5 = (
+        WaystoneCandidate("inventory", 20.0, 10.0, "3등급 웨이스트스톤", "Waystone", tier=3, monster_level=67),
+        WaystoneCandidate("inventory", 30.0, 10.0, "5등급 웨이스트스톤", "Waystone", tier=5, monster_level=69),
+    )
+    chosen5, d_hunt, *_ = _run_tiered_cycle(ctrl, t0=100.0, candidates=c5, deaths=1)
+    assert chosen5.tier == 5
+    assert d_hunt.reward_event is not None and d_hunt.reward_event.reward == -1.50
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["current_tier"] == 5
+    assert rows[-1]["best_cleared_tier"] == 3
+    assert rows[-1]["safe_max_tier"] == 4
+    assert rows[-1]["deaths"] == 1
+    assert rows[-1]["cycle_score"] == 0.85  # 2.35 base milestones - 1.50 death penalty, 0 tier bonus
+
+    # Next cycle before gear upgrade must pick T3 (safe_max_tier == 4 skips T5)
+    chosen_safe, *_ = _run_tiered_cycle(ctrl, t0=150.0, candidates=c5, deaths=0)
+    assert chosen_safe.tier == 3
+
+    # 4. After gear upgrade -> unlock high tier again and clear T5 deathless!
+    ctrl.notify_gear_upgraded()
+    assert ctrl.snapshot()["safe_max_tier"] == 16
+    chosen5_retry, *_ = _run_tiered_cycle(ctrl, t0=200.0, candidates=c5, deaths=0)
+    assert chosen5_retry.tier == 5
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["current_tier"] == 5
+    assert rows[-1]["best_cleared_tier"] == 5
+    assert rows[-1]["cycle_score"] == 3.25  # 2.35 + 0.40 ((5-1)*0.10) + 0.50 new best
+

@@ -215,6 +215,8 @@ def test_summarize_route_progress_and_learning_page_display(tmp_path):
     (trade_dir / "session.jsonl").write_text(
         json.dumps({"step": "upgraded_bow_equipped", "reward": 1.0, "completed": True})
         + "\n"
+        + json.dumps({"step": "market_sale_currency", "reward": 5.0, "exalted_equiv": 10.0})
+        + "\n"
         + json.dumps({"step": "unsafe_blocked", "reward": -1.0, "unsafe_blocked": True})
         + "\n",
         encoding="utf-8",
@@ -234,8 +236,9 @@ def test_summarize_route_progress_and_learning_page_display(tmp_path):
     town = summarize_town_automation_progress(training_root)
     assert town["has_data"] is True
     assert town["completed_cycles"] == 2
-    assert town["total_score"] == 1.0
+    assert town["total_score"] == 6.0
     assert town["blocked_count"] == 1
+    assert town["earned_exalted_equiv"] == 10.0
 
     from play_runtime.vision_route_policy import format_route_summary_lines
     formatted = "\n".join(format_route_summary_lines(training_root, status_path=status_file))
@@ -243,6 +246,7 @@ def test_summarize_route_progress_and_learning_page_display(tmp_path):
     assert "2.41" in formatted
     assert "승격" in formatted
     assert "마을 자동화" in formatted
+    assert "10.00엑잘" in formatted
 
     # Real Qt LearningPage check when PySide6 is available (UI Python 3.14 env)
     if importlib.util.find_spec("PySide6") is not None:

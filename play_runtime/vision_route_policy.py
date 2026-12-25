@@ -634,6 +634,7 @@ def _summarize_experiment_rows(rows: List[Dict[str, Any]], terminal_steps: froze
     completed = 0
     total_score = 0.0
     blocked = 0
+    earned_exalted_equiv = 0.0
     for row in rows:
         step = str(row.get("step") or row.get("kind") or "")
         if row.get("completed") is True or row.get("status") == "completed" or step in terminal_steps:
@@ -641,6 +642,9 @@ def _summarize_experiment_rows(rows: List[Dict[str, Any]], terminal_steps: froze
         rew = row.get("reward", row.get("score", row.get("reward_sum")))
         if _is_finite_number(rew):
             total_score += float(rew)
+        eq = row.get("exalted_equiv")
+        if _is_finite_number(eq) and float(eq) > 0.0:
+            earned_exalted_equiv += float(eq)
         is_blocked = (
             row.get("unsafe_blocked") is True
             or row.get("blocked") is True
@@ -653,6 +657,7 @@ def _summarize_experiment_rows(rows: List[Dict[str, Any]], terminal_steps: froze
         "completed_cycles": completed,
         "total_score": round(total_score, 4),
         "blocked_count": blocked,
+        "earned_exalted_equiv": round(earned_exalted_equiv, 4),
     }
 
 
@@ -673,12 +678,14 @@ def summarize_town_automation_progress(training_root: Path | str) -> Dict[str, A
     completed_cycles = sum(t["completed_cycles"] for t in tracks.values())
     total_score = round(sum(t["total_score"] for t in tracks.values()), 4)
     blocked_count = sum(t["blocked_count"] for t in tracks.values())
+    earned_exalted_equiv = round(sum(t["earned_exalted_equiv"] for t in tracks.values()), 4)
     return {
         "has_data": entries > 0,
         "entries": entries,
         "completed_cycles": completed_cycles,
         "total_score": total_score,
         "blocked_count": blocked_count,
+        "earned_exalted_equiv": earned_exalted_equiv,
         "tracks": tracks,
     }
 
@@ -709,9 +716,13 @@ def format_route_summary_lines(
 
     town = summarize_town_automation_progress(training_root)
     if town["has_data"]:
-        lines.append(
-            f"마을 자동화 완료 {town['completed_cycles']}회 · "
-            f"점수 {town['total_score']:+.2f} · 안전차단 {town['blocked_count']}회"
-        )
+        town_parts = [
+            f"마을 자동화 완료 {town['completed_cycles']}회",
+            f"점수 {town['total_score']:+.2f}",
+        ]
+        if town["earned_exalted_equiv"] > 0.0:
+            town_parts.append(f"수익 {town['earned_exalted_equiv']:.2f}엑잘")
+        town_parts.append(f"안전차단 {town['blocked_count']}회")
+        lines.append(" · ".join(town_parts))
     return lines
 
