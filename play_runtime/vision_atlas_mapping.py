@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -547,6 +548,22 @@ def build_atlas_observation_from_frame(
         activate_enabled = True
 
     # 6) Hideout dynamic map device & portal detection when Atlas UI is closed
+    raw_close = atlas_ui_cfg.get("selected_node_close_x_norm")
+    if isinstance(raw_close, (list, tuple)) and len(raw_close) == 2:
+        close_x, close_y = float(raw_close[0]), float(raw_close[1])
+    else:
+        close_x, close_y = 0.537, 0.373
+    raw_ws = atlas_ui_cfg.get("waystone_primary_slot_norm")
+    if isinstance(raw_ws, (list, tuple)) and len(raw_ws) == 2:
+        ws_x, ws_y = float(raw_ws[0]), float(raw_ws[1])
+    else:
+        ws_x, ws_y = 0.415, 0.549
+    if client_y:
+        close_y = _to_client_y(close_y)
+        ws_y = _to_client_y(ws_y)
+    node_close_pt = (round(close_x, 4), round(close_y, 4))
+    waystone_slot_pt = (round(ws_x, 4), round(ws_y, 4))
+
     map_dev_pt: Optional[Tuple[float, float]] = None
     portal_pt: Optional[Tuple[float, float]] = None
     if zone_kind in ("hideout", "town") and not atlas_ui_open:
@@ -570,6 +587,8 @@ def build_atlas_observation_from_frame(
         waystone_inserted=waystone_inserted,
         activate_button_point=activate_pt,
         activate_button_enabled=activate_enabled,
+        node_panel_close_point=node_close_pt,
+        waystone_slot_point=waystone_slot_pt,
         map_activated=(portal_pt is not None and not atlas_ui_open),
         portal_point=portal_pt,
         inventory_open=inventory_open,
@@ -693,6 +712,8 @@ class AtlasObservation:
     cleanup_items: Tuple[CleanupItem, ...] = ()
     cleanup_done: bool = False
     inventory_open: bool = True
+    node_panel_close_point: Optional[Tuple[float, float]] = None
+    waystone_slot_point: Optional[Tuple[float, float]] = None
     candidates: Tuple[WaystoneCandidate, ...] = ()
     tier: int = 0
     monster_level: int = 0
@@ -866,9 +887,11 @@ class AtlasMappingController:
         self._next_recovery_at: float = 0.0
         self._map_device_search_idx: int = 0
         self._excluded_node_ids: set[str] = set()
+        self._excluded_node_points: list[Tuple[float, float]] = []
         self._node_click_counts: Dict[str, int] = {}
         self._last_node_click_at: float = -999.0
         self._last_selected_node_id: Optional[str] = None
+        self._last_selected_node_point: Optional[Tuple[float, float]] = None
         self._excluded_waystone_ids: set[str] = set()
         self._waystone_click_counts: Dict[str, int] = {}
         self._last_waystone_click_ts: float = -999.0
@@ -902,9 +925,11 @@ class AtlasMappingController:
         self._next_recovery_at = 0.0
         self._map_device_search_idx = 0
         self._excluded_node_ids.clear()
+        self._excluded_node_points.clear()
         self._node_click_counts.clear()
         self._last_node_click_at = -999.0
         self._last_selected_node_id = None
+        self._last_selected_node_point = None
         self._excluded_waystone_ids.clear()
         self._waystone_click_counts.clear()
         self._last_waystone_click_ts = -999.0
@@ -915,6 +940,34 @@ class AtlasMappingController:
             target = max(1, min(MAX_WAYSTONE_TIER, int(max_tier)))
             self._safe_max_tier = max(self._safe_max_tier, target)
             return self._safe_max_tier
+
+    def _exclude_node(
+        self,
+        node_id: Optional[str],
+        point: Optional[Tuple[float, float]] = None,
+    ) -> None:
+        if node_id:
+            self._excluded_node_ids.add(node_id)
+        if point is not None:
+            px, py = float(point[0]), float(point[1])
+            if not any(math.hypot(px - ex, py - ey) < 0.005 for ex, ey in self._excluded_node_points):
+                self._excluded_node_points.append((px, py))
+
+    def _is_node_excluded(self, node: AtlasNodeCandidate, radius: float = 0.035) -> bool:
+        if node.node_id in self._excluded_node_ids:
+            return True
+        nx, ny = float(node.x), float(node.y)
+        return any(math.hypot(nx - ex, ny - ey) <= radius for ex, ey in self._excluded_node_points)
+
+    def _default_close_node_panel_point(self, obs: AtlasObservation) -> Tuple[float, float]:
+        if obs.node_panel_close_point is not None:
+            return obs.node_panel_close_point
+        return (0.537, round(_to_client_y(0.373), 4))
+
+    def _default_reclaim_waystone_point(self, obs: AtlasObservation) -> Tuple[float, float]:
+        if obs.waystone_slot_point is not None:
+            return obs.waystone_slot_point
+        return (0.415, round(_to_client_y(0.549), 4))
 
     @property
     def state(self) -> AtlasState:
@@ -1097,16 +1150,17 @@ class AtlasMappingController:
                 reachable = [
                     n
                     for n in obs.atlas_nodes
-                    if n.reachable and not n.completed and n.node_id not in self._excluded_node_ids
+                    if n.reachable and not n.completed and not self._is_node_excluded(n)
                 ]
                 if reachable:
                     node = reachable[0]
                     self._last_selected_node_id = node.node_id
+                    self._last_selected_node_point = (float(node.x), float(node.y))
                     self._last_node_click_at = now
                     cnt = self._node_click_counts.get(node.node_id, 0) + 1
                     self._node_click_counts[node.node_id] = cnt
                     if cnt >= 2:
-                        self._excluded_node_ids.add(node.node_id)
+                        self._exclude_node(node.node_id, self._last_selected_node_point)
                     return AtlasDecision(state=self._state, action="select_atlas_node", point=(node.x, node.y))
                 if (now - self._stage_started_at) < 2.5:
                     self._last_reason = "awaiting_atlas_nodes_fade"
@@ -1116,13 +1170,12 @@ class AtlasMappingController:
             if self._state == AtlasState.SELECT_WAYSTONE:
                 if obs.waystone_inserted:
                     if not obs.activate_button_enabled:
-                        if self._last_selected_node_id:
-                            self._excluded_node_ids.add(self._last_selected_node_id)
+                        self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                         self._last_reason = "node_activate_disabled_reclaim"
                         return AtlasDecision(
                             state=self._state,
                             action="reclaim_waystone",
-                            point=(0.415, 0.549),
+                            point=self._default_reclaim_waystone_point(obs),
                             blocked_reason="node_activate_disabled_reclaim",
                         )
                     if obs.tier > 0:
@@ -1147,7 +1200,7 @@ class AtlasMappingController:
                     return AtlasDecision(
                         state=self._state,
                         action="close_node_panel",
-                        point=(0.537, 0.373),
+                        point=self._default_close_node_panel_point(obs),
                         blocked_reason="node_activate_disabled_bypass",
                     )
                 if not obs.candidates:
@@ -1198,14 +1251,13 @@ class AtlasMappingController:
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "map_activated")
                     return AtlasDecision(state=self._state, reward_event=ev)
                 if not obs.activate_button_enabled:
-                    if self._last_selected_node_id:
-                        self._excluded_node_ids.add(self._last_selected_node_id)
+                    self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                     if obs.waystone_inserted:
                         self._last_reason = "node_activate_disabled_reclaim"
                         return AtlasDecision(
                             state=self._state,
                             action="reclaim_waystone",
-                            point=(0.415, 0.549),
+                            point=self._default_reclaim_waystone_point(obs),
                             blocked_reason="node_activate_disabled_reclaim",
                         )
                     self._excluded_waystone_ids.clear()
@@ -1215,7 +1267,7 @@ class AtlasMappingController:
                     return AtlasDecision(
                         state=self._state,
                         action="close_node_panel",
-                        point=(0.537, 0.373),
+                        point=self._default_close_node_panel_point(obs),
                         blocked_reason="node_activate_disabled_bypass",
                     )
                 if obs.activate_button_point is not None:

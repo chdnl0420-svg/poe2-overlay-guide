@@ -115,6 +115,19 @@ def _should_allow_atlas_panel_unsafe_screen(exc, *, zone_kind, atlas_controller)
     return zone_kind in ("town", "hideout") and _is_atlas_hub_controller_active(atlas_controller)
 
 
+def _should_allow_atlas_static_frozen_screen(live_snap, atlas_controller) -> bool:
+    """Allow static frozen_world reset while Atlas hub controller is actively driving static Atlas UI."""
+    if live_snap is None:
+        return False
+    state_val = getattr(live_snap.state, "value", str(live_snap.state))
+    return bool(
+        state_val == "frozen_screen"
+        and live_snap.reason_code == "frozen_world"
+        and live_snap.safe_for_window_calls
+        and _is_atlas_hub_controller_active(atlas_controller)
+    )
+
+
 def _write_atlas_worker_heartbeats(
     bot,
     sample,
@@ -5145,7 +5158,10 @@ def _play(
                                 )
                             )
                         )
-                        if in_static_wp_ui:
+                        in_static_atlas_ui = _should_allow_atlas_static_frozen_screen(
+                            live_snap, atlas_controller
+                        )
+                        if in_static_wp_ui or in_static_atlas_ui:
                             release_held_inputs()
                             liveness.reset()
                         else:
@@ -5877,13 +5893,18 @@ def _play(
                                     diag.record_liveness(allow_snap)
                                     if not allow_snap.allow_play:
                                         if (
-                                            allow_snap.state == LivenessState.FROZEN_SCREEN
-                                            and allow_snap.reason_code == "frozen_world"
-                                            and allow_snap.safe_for_window_calls
-                                            and (
-                                                is_waypoint_select
-                                                or _town_state_name(getattr(town_gate, "state", ""))
-                                                in ("awaiting_waypoint_map", "waypoint_select", "awaiting_transition")
+                                            (
+                                                allow_snap.state == LivenessState.FROZEN_SCREEN
+                                                and allow_snap.reason_code == "frozen_world"
+                                                and allow_snap.safe_for_window_calls
+                                                and (
+                                                    is_waypoint_select
+                                                    or _town_state_name(getattr(town_gate, "state", ""))
+                                                    in ("awaiting_waypoint_map", "waypoint_select", "awaiting_transition")
+                                                )
+                                            )
+                                            or _should_allow_atlas_static_frozen_screen(
+                                                allow_snap, atlas_controller
                                             )
                                         ):
                                             liveness.reset()

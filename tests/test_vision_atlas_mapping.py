@@ -937,6 +937,92 @@ def test_excluded_waystone_slots_reset_when_bypassing_locked_node_to_next_node(t
     assert d_retry.action == "insert_waystone" and d_retry.point == (0.697, 0.584)
 
 
+def test_close_node_panel_uses_client_y_and_excludes_nearby_jittered_node(tmp_path):
+    from play_runtime.vision_atlas_mapping import _to_client_y
+
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n_t6 = AtlasNodeCandidate("node_54_40", 0.545, 0.402, reachable=True, completed=False)
+    # 1~2px jittered ID/coords of the exact same T6+ node (distance ~0.008 <= 0.035)
+    n_t6_jittered = AtlasNodeCandidate("node_55_41", 0.551, 0.408, reachable=True, completed=False)
+    n_other = AtlasNodeCandidate("node_43_33", 0.432, 0.331, reachable=True, completed=False)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    d_sel = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_t6, n_other), now=2.0))
+    assert d_sel.action == "select_atlas_node" and d_sel.point == (0.545, 0.402)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.5))
+
+    # Waystone inserted on T6+ node -> activate disabled -> reclaim_waystone (client Y)
+    d_rec = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=True,
+            activate_button_enabled=False,
+            now=3.0,
+        )
+    )
+    assert d_rec.action == "reclaim_waystone"
+    assert d_rec.point == (0.415, round(_to_client_y(0.549), 4))
+
+    # After reclaim -> close_node_panel uses client Y (0.537, 0.3645)
+    d_close = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=False,
+            activate_button_enabled=False,
+            now=3.5,
+        )
+    )
+    assert d_close.action == "close_node_panel"
+    assert d_close.point == (0.537, round(_to_client_y(0.373), 4))
+    assert d_close.state == AtlasState.SELECT_ATLAS_NODE
+
+    # Next selection sees jittered ID of same T6+ node + another reachable node -> MUST skip jittered T6+ node!
+    d_next = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=(n_t6_jittered, n_other),
+            now=4.2,
+        )
+    )
+    assert d_next.action == "select_atlas_node"
+    assert d_next.point == (0.432, 0.331)
+
+
+def test_static_atlas_frozen_world_allowed_only_while_active_and_safe(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime import vision_session
+    from play_runtime.vision_liveness import LivenessState
+
+    ctrl = AtlasMappingController(root=tmp_path)
+    snap_frozen = SimpleNamespace(
+        state=LivenessState.FROZEN_SCREEN,
+        reason_code="frozen_world",
+        safe_for_window_calls=True,
+    )
+    snap_hung = SimpleNamespace(
+        state=LivenessState.FROZEN_SCREEN,
+        reason_code="game_hung",
+        safe_for_window_calls=False,
+    )
+
+    # IDLE controller must NOT bypass frozen_world
+    assert vision_session._should_allow_atlas_static_frozen_screen(snap_frozen, ctrl) is False
+
+    # Active controller in Atlas UI allows frozen_world reset, but NEVER allows game_hung
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, now=1.0))
+    assert vision_session._should_allow_atlas_static_frozen_screen(snap_frozen, ctrl) is True
+    assert vision_session._should_allow_atlas_static_frozen_screen(snap_hung, ctrl) is False
+
+
 
 
 

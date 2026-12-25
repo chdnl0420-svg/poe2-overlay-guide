@@ -1,5 +1,5 @@
 {
-  "version": "1.1.298",
-  "release_notes": "앱 기동(_build_ui → LearningPage) 중 외부 프로세스 전체 스캔(psutil.process_iter)을 완전히 제거하고, 9개 페이지 및 LearningPage 내부 세부 기동 체크포인트를 추가했습니다.",
-  "notes": "v1.1.298: LearningPage 기동 중 외부 프로세스 스캔 완전 제거 및 _build_ui 세부 체크포인트"
+  "version": "1.1.299",
+  "release_notes": "아틀라스 6등급 요구 거점 회수 후 닫기(X) 좌표 클라이언트 Y 보정, 근접 반경(±0.035) 중복 거점 재선택 차단, 아틀라스 UI 정지화면(frozen_world) 오판 방지를 적용했습니다.",
+  "notes": "v1.1.299: 아틀라스 6등급 거점 재진입 차단·닫기 Y보정·정지화면 오판 방지"
 }
