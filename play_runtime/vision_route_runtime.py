@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import inspect
 import math
+from threading import Lock
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from .vision_route_policy import ROUTE_ACTION_DIM, ROUTE_OBS_DIM
@@ -110,6 +111,53 @@ class RouteRuntime:
         self.ppo_client = ppo_client
         self.reward_scorer = reward_scorer
         self._pending: Optional[_PendingRouteStep] = None
+        self._lock = Lock()
+        self._decisions = 0
+        self._acks = 0
+        self._learns = 0
+        self._arrivals = 0
+        self._last_goal_id: Optional[str] = None
+        self._last_cost: Optional[float] = None
+        self._best_cost: Optional[float] = None
+        self._last_reward: Optional[float] = None
+        self._last_before_prob: Optional[float] = None
+        self._last_after_prob: Optional[float] = None
+        self._last_policy_id: Optional[str] = None
+        self._last_blocked_reason: Optional[str] = None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "decisions": self._decisions,
+                "acks": self._acks,
+                "learns": self._learns,
+                "arrivals": self._arrivals,
+                "last_goal_id": self._last_goal_id,
+                "last_cost": self._last_cost,
+                "best_cost": self._best_cost,
+                "last_reward": self._last_reward,
+                "last_before_prob": self._last_before_prob,
+                "last_after_prob": self._last_after_prob,
+                "last_policy_id": self._last_policy_id,
+                "last_blocked_reason": self._last_blocked_reason,
+            }
+
+    def _record_map_cost(self, map_obs: Any) -> None:
+        gid = str(getattr(map_obs, "goal_id", "") or "") or None
+        raw_cost = getattr(map_obs, "cost", None)
+        cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and math.isfinite(float(raw_cost)) else None
+        with self._lock:
+            if gid != self._last_goal_id:
+                self._last_goal_id = gid
+                self._best_cost = cost
+            elif cost is not None:
+                if self._best_cost is None or cost < self._best_cost:
+                    self._best_cost = cost
+            self._last_cost = cost
+
+    def _set_blocked(self, reason: str) -> None:
+        with self._lock:
+            self._last_blocked_reason = reason
 
     @property
     def has_pending(self) -> bool:
@@ -131,37 +179,48 @@ class RouteRuntime:
         # Safety & combat priority ALWAYS override route policy.
         if esc_pressed:
             self.clear_pending()
+            self._set_blocked("esc_pressed")
             return RouteDecision(active=False, blocked_reason="esc_pressed")
         if not foreground_ok:
             self.clear_pending()
+            self._set_blocked("foreground_lost")
             return RouteDecision(active=False, blocked_reason="foreground_lost")
         if panel_open:
             self.clear_pending()
+            self._set_blocked("panel_open")
             return RouteDecision(active=False, blocked_reason="panel_open")
         if evade_active:
             self.clear_pending()
+            self._set_blocked("evade_active")
             return RouteDecision(active=False, blocked_reason="evade_active")
         if combat_active:
             self.clear_pending()
+            self._set_blocked("combat_active")
             return RouteDecision(active=False, blocked_reason="combat_active")
 
+        self._record_map_cost(map_obs)
         pause_reason = getattr(map_obs, "pause_reason", None)
         if pause_reason:
+            self._set_blocked(f"map_paused:{pause_reason}")
             return RouteDecision(active=False, blocked_reason=f"map_paused:{pause_reason}")
         if getattr(map_obs, "arrived", False):
+            self._set_blocked("already_arrived")
             return RouteDecision(active=False, blocked_reason="already_arrived")
 
         directions = list(getattr(map_obs, "directions", ()) or ())
         if not directions:
+            self._set_blocked("no_safe_directions")
             return RouteDecision(active=False, blocked_reason="no_safe_directions")
 
         obs, mask = build_route_observation(map_obs)
         res = self.ppo_client.ppo({"op": "route_act", "obs": obs, "mask": mask})
         if not isinstance(res, dict) or res.get("ok") is not True:
+            self._set_blocked("worker_error")
             return RouteDecision(active=False, blocked_reason="worker_error")
 
         action = int(res["action"])
         if not (0 <= action < len(directions)):
+            self._set_blocked("illegal_action")
             return RouteDecision(active=False, blocked_reason="illegal_action")
 
         learnable = bool(res.get("learnable", sum(1 for m in mask if m) >= 2))
@@ -177,6 +236,10 @@ class RouteRuntime:
             prev_map_obs=map_obs,
             acked=False,
         )
+        with self._lock:
+            self._decisions += 1
+            self._last_policy_id = str(res["policy_id"])
+            self._last_blocked_reason = None
         return RouteDecision(
             active=True,
             action=action,
@@ -194,6 +257,8 @@ class RouteRuntime:
             self._pending = None
             return False
         self._pending.acked = True
+        with self._lock:
+            self._acks += 1
         return True
 
     def observe_and_learn(
@@ -201,6 +266,7 @@ class RouteRuntime:
         next_map_obs: Any,
         reward_event: Any = None,
     ) -> Optional[Dict[str, Any]]:
+        self._record_map_cost(next_map_obs)
         step = self._pending
         if step is None:
             return None
@@ -230,7 +296,16 @@ class RouteRuntime:
             return None
         if getattr(event, "protected_reason", None):
             return None
+        arrived_hit = bool(
+            getattr(next_map_obs, "arrived", False)
+            or float(getattr(event, "arrived_bonus", 0.0) or 0.0) > 0.0
+        )
+        if arrived_hit:
+            with self._lock:
+                self._arrivals += 1
         reward_val = float(getattr(event, "reward", 0.0) or 0.0)
+        with self._lock:
+            self._last_reward = reward_val
         if reward_val == 0.0:
             return None
 
@@ -249,4 +324,12 @@ class RouteRuntime:
             ],
             "rewards": [{"reward": reward_val}],
         }
-        return self.ppo_client.ppo(payload)
+        res = self.ppo_client.ppo(payload)
+        if isinstance(res, dict) and res.get("ok") is True:
+            with self._lock:
+                self._learns += 1
+                self._last_before_prob = float(res["before"]) if "before" in res else None
+                self._last_after_prob = float(res["after"]) if "after" in res else None
+                if res.get("policy_id"):
+                    self._last_policy_id = str(res["policy_id"])
+        return res

@@ -1,5 +1,5 @@
 {
-  "version": "1.1.273",
-  "release_notes": "미니맵 96x96 격자 통일·원거리 목표(d>=4~12)·어두운 바닥 통행 허용을 반영해 실제 필드·Tab 지도 정합 안정성을 100%로 보강했습니다.",
-  "notes": "v1.1.273: 미니맵 96x96 격자 통일, 원거리 목표(d>=4~12) 및 어두운 바닥 정합 보강"
+  "version": "1.1.274",
+  "release_notes": "실전 플레이 중 경로 학습·결정·ACK·비용 변화·도착 횟수를 실시간으로 확인할 수 있는 route 진단 지표(vision_session_status.json)를 연동했습니다.",
+  "notes": "v1.1.274: 실시간 경로 학습·비용·도착 진단 지표(RouteRuntime.snapshot -> vision_session_status.json) 연동"
 }

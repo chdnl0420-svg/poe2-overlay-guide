@@ -154,6 +154,39 @@ def test_empty_prediction_autonomous_move_ack_reward_learn(tmp_path):
     assert learn["after"] > learn["before"]
 
 
+def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(tmp_path):
+    rpc = LocalRpcAdapter(tmp_path)
+    rt = RouteRuntime(rpc)
+
+    obs1 = FakeMapObs(goal_id="g_snap", cost=25.0)
+    obs2 = FakeMapObs(goal_id="g_snap", cost=10.0, arrived=True)
+
+    # Blocked decision records last_blocked_reason
+    rt.decide(obs1, combat_active=True)
+    assert rt.snapshot()["last_blocked_reason"] == "combat_active"
+
+    # Active decision -> ACK -> arrival + learn
+    dec = rt.decide(obs1)
+    assert dec.active is True
+    assert rt.confirm_action_ack(True) is True
+    learn = rt.observe_and_learn(obs2, FakeRewardEvent(reward=1.5, arrived_bonus=0.5))
+    assert learn is not None and learn["ok"] is True
+
+    snap = rt.snapshot()
+    assert snap["decisions"] == 1
+    assert snap["acks"] == 1
+    assert snap["learns"] == 1
+    assert snap["arrivals"] == 1
+    assert snap["last_goal_id"] == "g_snap"
+    assert snap["last_cost"] == 10.0
+    assert snap["best_cost"] == 10.0
+    assert snap["last_reward"] == 1.5
+    assert snap["last_before_prob"] == learn["before"]
+    assert snap["last_after_prob"] == learn["after"]
+    assert snap["last_policy_id"] == learn["policy_id"]
+    assert snap["last_blocked_reason"] is None
+
+
 def test_goal_id_change_blocks_cross_goal_learning(tmp_path):
     rpc = LocalRpcAdapter(tmp_path)
     rt = RouteRuntime(rpc)
@@ -227,6 +260,39 @@ def test_real_tracker_scorer_runtime_worker_e2e(tmp_path):
     assert learn is not None
     assert learn["ok"] is True
     assert learn["after"] > learn["before"]
+
+
+def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(tmp_path):
+    rpc = LocalRpcAdapter(tmp_path)
+    rt = RouteRuntime(rpc)
+
+    obs1 = FakeMapObs(goal_id="g_snap", cost=25.0)
+    obs2 = FakeMapObs(goal_id="g_snap", cost=10.0, arrived=True)
+
+    # Blocked decision records last_blocked_reason
+    rt.decide(obs1, combat_active=True)
+    assert rt.snapshot()["last_blocked_reason"] == "combat_active"
+
+    # Active decision -> ACK -> arrival + learn
+    dec = rt.decide(obs1)
+    assert dec.active is True
+    assert rt.confirm_action_ack(True) is True
+    learn = rt.observe_and_learn(obs2, FakeRewardEvent(reward=1.5, arrived_bonus=0.5))
+    assert learn is not None and learn["ok"] is True
+
+    snap = rt.snapshot()
+    assert snap["decisions"] == 1
+    assert snap["acks"] == 1
+    assert snap["learns"] == 1
+    assert snap["arrivals"] == 1
+    assert snap["last_goal_id"] == "g_snap"
+    assert snap["last_cost"] == 10.0
+    assert snap["best_cost"] == 10.0
+    assert snap["last_reward"] == 1.5
+    assert snap["last_before_prob"] == learn["before"]
+    assert snap["last_after_prob"] == learn["after"]
+    assert snap["last_policy_id"] == learn["policy_id"]
+    assert snap["last_blocked_reason"] is None
     assert learn["policy_id"] != dec.policy_id
 
     policy_path = tmp_path / "ppo_route_experiment" / MODEL_HASH / "policy.json"
@@ -289,3 +355,36 @@ def test_empty_prediction_autonomous_move_ack_reward_learn(tmp_path):
     assert learn is not None
     assert learn["ok"] is True
     assert learn["after"] > learn["before"]
+
+
+def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(tmp_path):
+    rpc = LocalRpcAdapter(tmp_path)
+    rt = RouteRuntime(rpc)
+
+    obs1 = FakeMapObs(goal_id="g_snap", cost=25.0)
+    obs2 = FakeMapObs(goal_id="g_snap", cost=10.0, arrived=True)
+
+    # Blocked decision records last_blocked_reason
+    rt.decide(obs1, combat_active=True)
+    assert rt.snapshot()["last_blocked_reason"] == "combat_active"
+
+    # Active decision -> ACK -> arrival + learn
+    dec = rt.decide(obs1)
+    assert dec.active is True
+    assert rt.confirm_action_ack(True) is True
+    learn = rt.observe_and_learn(obs2, FakeRewardEvent(reward=1.5, arrived_bonus=0.5))
+    assert learn is not None and learn["ok"] is True
+
+    snap = rt.snapshot()
+    assert snap["decisions"] == 1
+    assert snap["acks"] == 1
+    assert snap["learns"] == 1
+    assert snap["arrivals"] == 1
+    assert snap["last_goal_id"] == "g_snap"
+    assert snap["last_cost"] == 10.0
+    assert snap["best_cost"] == 10.0
+    assert snap["last_reward"] == 1.5
+    assert snap["last_before_prob"] == learn["before"]
+    assert snap["last_after_prob"] == learn["after"]
+    assert snap["last_policy_id"] == learn["policy_id"]
+    assert snap["last_blocked_reason"] is None

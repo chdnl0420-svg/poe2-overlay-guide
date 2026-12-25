@@ -1995,6 +1995,7 @@ class _SessionDiag:
         self._liveness_recoveries_completed = 0
         self._liveness_deadlock_events = 0
         self._liveness_os_hung_hits = 0
+        self._route_summary = None
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -2548,13 +2549,20 @@ class _SessionDiag:
             "os_hung_hits": _sanitize_nonneg_int(self._liveness_os_hung_hits),
         }
 
+    def record_route(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._route_summary = dict(summary)
+            self._state_seq += 1
+
     def _build_status_payload_locked(self):
         prediction_stats = self._build_prediction_stats_locked()
         recent_actions = [
             {"at_ms": ev["at_ms"], "event": ev["event"], "kind": ev["kind"]}
             for ev in list(self._action_events)[-_STATUS_MAX_RECENT_ACTIONS:]
         ]
-        return {
+        payload = {
             "session_id": self.session_id,
             "mode": self.mode,
             "mode_label": self.mode_label,
@@ -2591,6 +2599,9 @@ class _SessionDiag:
             "updated_at": self.updated_at,
             "ended_at": self.ended_at,
         }
+        if self._route_summary is not None:
+            payload["route"] = dict(self._route_summary)
+        return payload
 
     def _build_history_payload_locked(self):
         pred_stats = self._build_prediction_stats_locked()
@@ -5083,6 +5094,7 @@ def _play(
                                         )
                                         if route_map_obs is not None and route_runtime.has_pending:
                                             route_runtime.observe_and_learn(route_map_obs)
+                                            diag.record_route(route_runtime.snapshot())
                                     except Exception:
                                         route_map_obs = None
                                 quest_path = zone_tracker.resolved_log_path
@@ -6519,6 +6531,7 @@ def _play(
                                     route_runtime.confirm_action_ack(
                                         bool(result.get("ok") is True and not _is_cooldown_result(result))
                                     )
+                                    diag.record_route(route_runtime.snapshot())
                                 elif action == "vision_release" and route_runtime is not None:
                                     route_runtime.confirm_action_ack(False)
                             except _Stop as exc:
