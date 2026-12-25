@@ -115,6 +115,16 @@ def _should_allow_atlas_panel_unsafe_screen(exc, *, zone_kind, atlas_controller)
     return zone_kind in ("town", "hideout") and _is_atlas_hub_controller_active(atlas_controller)
 
 
+def _call_demo_guard(demo_mod, atlas_controller) -> None:
+    if _is_atlas_hub_controller_active(atlas_controller):
+        try:
+            demo_mod._guard(defer_ctrl=True)
+            return
+        except TypeError:
+            pass
+    demo_mod._guard()
+
+
 def _should_allow_atlas_static_frozen_screen(live_snap, atlas_controller) -> bool:
     """Allow static frozen_world reset while Atlas hub controller is actively driving static Atlas UI."""
     if live_snap is None:
@@ -4323,7 +4333,7 @@ def _play(
                     raise _Stop(info[0], code=info[1], category=info[2], detail=info[3])
                 raise _Stop("세션 보호 상태가 변경되어 대기합니다.", code="lost_state", category="guard")
             try:
-                demo._guard()
+                _call_demo_guard(demo, atlas_controller)
             except demo._End:
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard")
@@ -4408,7 +4418,7 @@ def _play(
                         if session is not None and not session.cancelled.is_set():
                             session.stop(reason="escape")
                         return
-                    demo._guard()
+                    _call_demo_guard(demo, atlas_controller)
                 except Exception:
                     release_held_inputs()
                     if demo._down(27):
@@ -4951,7 +4961,7 @@ def _play(
             if _mouse_down() or _modifier_down():
                 raise _Stop("사용자 입력이 해제되기를 기다립니다.", code="hands_off", category="guard")
             try:
-                demo._guard()
+                _call_demo_guard(demo, atlas_controller)
             except demo._End:
                 if demo._down(27):
                     raise _Stop("Esc 키로 중지했습니다.", code="escape", category="guard", cancel_reason="escape")

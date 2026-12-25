@@ -1209,6 +1209,63 @@ def test_close_node_panel_prevents_ping_pong_and_falls_back_to_direct_next_node(
     assert d_fb.action == "select_atlas_node" and d_fb.point == (0.432, 0.331)
 
 
+def test_dark_gold_activate_button_enabled_vs_neutral_gray_disabled_and_defer_ctrl(tmp_path):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import _to_client_y, build_atlas_observation_from_frame, load_atlas_ui_anchors
+    from play_runtime import vision_session
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+
+    def _base_frame():
+        bgra = np.full((h, w, 4), (42, 36, 18, 255), dtype=np.uint8)
+        y0, y1 = int(0.012 * h), int(0.044 * h)
+        bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+        bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+        bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+        bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+        return bgra
+
+    # 1) Dark backdrop with warm-gold border & text (Naksuhyeol 2073 style: mean R~42, G~38, B~25)
+    f_en = _base_frame()
+    dy = -0.040
+    wy0, wy1 = _to_client_y(0.520) + dy, _to_client_y(0.638) + dy
+    ay0, ay1 = _to_client_y(0.678) + dy, _to_client_y(0.712) + dy
+    f_en[int(wy0 * h) : int(wy1 * h), int(0.325 * w) : int(0.538 * w), :3] = (16, 16, 16)
+    f_en[int((wy0 + 0.01) * h) : int((wy0 + 0.05) * h), int(0.402 * w) : int(0.428 * w), :3] = (85, 125, 175)
+    f_en[int((wy0 + 0.015) * h) : int((wy0 + 0.045) * h) : 2, int(0.405 * w) : int(0.425 * w) : 2, :3] = (15, 20, 25)
+    # Dark button body + gold border/text pixels (BGR=(75, 130, 175))
+    by0, by1 = int(ay0 * h), int(ay1 * h)
+    bx0, bx1 = int(0.402 * w), int(0.462 * w)
+    f_en[by0:by1, bx0:bx1, :3] = (18, 22, 26)
+    f_en[by0 : by0 + 2, bx0:bx1, :3] = (70, 125, 175)
+    f_en[by1 - 2 : by1, bx0:bx1, :3] = (70, 125, 175)
+    f_en[by0 + 5 : by1 - 5 : 2, bx0 + 10 : bx1 - 10 : 2, :3] = (80, 135, 185)
+
+    obs_en = build_atlas_observation_from_frame(f_en, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_en.atlas_node_selected is True
+    assert obs_en.waystone_inserted is True
+    assert obs_en.activate_button_enabled is True
+    assert obs_en.activate_button_point is not None
+
+    # 2) Neutral gray disabled button (mean R~38, G~37, B~37, gold_ratio=0)
+    f_dis = _base_frame()
+    f_dis[int(wy0 * h) : int(wy1 * h), int(0.325 * w) : int(0.538 * w), :3] = (16, 16, 16)
+    f_dis[int(wy0 * h) : int((wy0 + 0.05) * h), int(0.399 * w) : int(0.432 * w), :3] = (8, 8, 8)
+    f_dis[by0:by1, bx0:bx1, :3] = (25, 25, 25)
+    f_dis[by0 + 5 : by1 - 5 : 2, bx0 + 10 : bx1 - 10 : 2, :3] = (175, 175, 175)
+    obs_dis = build_atlas_observation_from_frame(f_dis, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_dis.atlas_node_selected is True
+    assert obs_dis.activate_button_enabled is False
+    assert obs_dis.activate_button_point is None
+
+    # 3) _is_atlas_hub_controller_active drives defer_ctrl=True while active, False when IDLE
+    ctrl = AtlasMappingController(root=tmp_path)
+    assert vision_session._is_atlas_hub_controller_active(ctrl) is False
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, now=1.0))
+    assert vision_session._is_atlas_hub_controller_active(ctrl) is True
+
+
 
 
 

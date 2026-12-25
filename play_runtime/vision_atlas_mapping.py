@@ -428,7 +428,21 @@ def _evaluate_node_panel_at_offset(
 
     act_enabled = False
     act_visible = False
-    if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
+    warm_gold_bright = (r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0)
+    ap_b = apatch[:, :, 0].astype("float32")
+    ap_g = apatch[:, :, 1].astype("float32")
+    ap_r = apatch[:, :, 2].astype("float32")
+    gold_ratio = float(((ap_r >= 70.0) & (ap_g >= 55.0) & ((ap_r - ap_b) >= 18.0)).mean())
+    bright_mask = ap_r >= 90.0
+    bright_rb = float((ap_r[bright_mask] - ap_b[bright_mask]).mean()) if bool(bright_mask.any()) else 0.0
+    dark_gold_enabled = (
+        a_std >= 18.0
+        and a_max >= 140.0
+        and (r_m - b_m) >= 8.0
+        and gold_ratio >= 0.05
+        and bright_rb >= 14.0
+    )
+    if warm_gold_bright or dark_gold_enabled:
         act_enabled = True
         act_visible = True
     elif a_std >= 18.0 and a_max >= 120.0 and (r_m >= b_m - 12.0):
@@ -1429,6 +1443,12 @@ class AtlasMappingController:
                     if ev:
                         self._last_event = ev.event
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "map_activated")
+                    return AtlasDecision(state=self._state, reward_event=ev)
+                if not obs.atlas_ui_open and obs.portal_point is not None:
+                    ev = self.scorer.credit_milestone("map_activated", REWARD_MAP_ACTIVATED)
+                    if ev:
+                        self._last_event = ev.event
+                    self._set_state(AtlasState.AWAITING_PORTAL, now, "atlas_closed_portal_visible")
                     return AtlasDecision(state=self._state, reward_event=ev)
                 if not obs.activate_button_enabled:
                     self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
