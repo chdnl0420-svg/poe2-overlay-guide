@@ -1545,14 +1545,23 @@ def test_action_stale_limit_expands_after_mouse_curve_for_followup_attack():
     assert abs(_action_stale_limit_sec(mouse_curve_dispatched=True) - 0.85) < 1e-6
 
 
-def test_auto_revive_click_is_always_disabled():
-    """Safety policy: death screen auto-revive click must never be allowed."""
+def test_auto_revive_click_allows_genuine_death_and_blocks_alive_or_hub():
+    """Auto-revive is enabled for genuine death screens (including hp=0 '생명력 확인 실패') and strictly blocked in hub or while alive."""
     from play_runtime.vision_session import _allow_auto_revive_click
 
-    assert _allow_auto_revive_click(practice=True, detail="사망 화면") is False
-    assert _allow_auto_revive_click(practice=True, detail="HUD 미감지") is False
-    assert _allow_auto_revive_click(practice=False, detail="사망 화면") is False
-    assert _allow_auto_revive_click(practice=False, detail="") is False
+    # Genuine death screens in field/combat (hp <= 0.05) -> ALLOWED
+    assert _allow_auto_revive_click(practice=True, detail="사망 화면", zone_kind="combat", hp_ratio=0.0) is True
+    assert _allow_auto_revive_click(practice=True, detail="생명력 확인 실패", zone_kind="combat", hp_ratio=0.0) is True
+    assert _allow_auto_revive_click(practice=True, detail="HUD 미감지", zone_kind="field", hp_ratio=0.0) is True
+    assert _allow_auto_revive_click(practice=True, detail="", zone_kind="combat", hp_ratio=0.01) is True
+
+    # Safety guards: NEVER allow while alive (hp > 0.05), in hideout/town, or on chat/panel menus
+    assert _allow_auto_revive_click(practice=True, detail="생명력 확인 실패", zone_kind="combat", hp_ratio=0.50) is False
+    assert _allow_auto_revive_click(practice=True, detail="HUD 미감지", zone_kind="combat", hp_ratio=0.95) is False
+    assert _allow_auto_revive_click(practice=True, detail="사망 화면", zone_kind="hideout", hp_ratio=0.0) is False
+    assert _allow_auto_revive_click(practice=True, detail="사망 화면", zone_kind="town", hp_ratio=0.0) is False
+    assert _allow_auto_revive_click(practice=True, detail="채팅 입력창", zone_kind="combat", hp_ratio=0.0) is False
+    assert _allow_auto_revive_click(practice=True, detail="메뉴 또는 패널", zone_kind="combat", hp_ratio=0.0) is False
 
 
 def test_zone_tracker_counts_new_kakao_client_deaths_and_syncs_atlas_controller(tmp_path):

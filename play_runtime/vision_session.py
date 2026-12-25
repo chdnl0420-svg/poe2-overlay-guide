@@ -500,10 +500,23 @@ def _is_verified_player_death(body):
     return bool(_ZONE_DEATH_KO_RE.match(text) or _ZONE_DEATH_EN_RE.match(text))
 
 
-def _allow_auto_revive_click(*, practice: bool, detail: str) -> bool:
-    """Safety policy: NEVER auto-click revive on death screen."""
-    _ = (practice, detail)
-    return False
+_REVIVE_ALLOWED_DETAILS = frozenset({"사망 화면", "생명력 확인 실패", "HUD 미감지", ""})
+
+
+def _allow_auto_revive_click(
+    *,
+    practice: bool,
+    detail: str,
+    zone_kind: str = "",
+    hp_ratio: Optional[float] = None,
+) -> bool:
+    """Allow automatic revive click only on genuine death screens in combat/field zones (never in hub or while alive)."""
+    _ = practice
+    if zone_kind in ("hideout", "town"):
+        return False
+    if hp_ratio is not None and float(hp_ratio) > 0.05:
+        return False
+    return str(detail or "") in _REVIVE_ALLOWED_DETAILS
 
 
 def _action_stale_limit_sec(*, mouse_curve_dispatched: bool) -> float:
@@ -5406,6 +5419,7 @@ def _play(
                     except demo._End as exc:
                         release_held_inputs()
                         _exc_detail = getattr(exc, "detail", "")
+                        _rev_hp_ratio = None
                         if str(exc) == "unsafe_screen":
                             try:
                                 _diag_fn = getattr(bot, "diagnose_ingame_hud_bgr", None)
@@ -5417,20 +5431,24 @@ def _play(
                                 _est_fn = getattr(bot, "estimate_hp_mp_ratio_bgr", None)
                                 if callable(_est_fn):
                                     _hp_d, _mp_d = _est_fn(frame)
-                                    _hinfo["hp"] = round(float(_hp_d), 3)
+                                    _rev_hp_ratio = float(_hp_d)
+                                    _hinfo["hp"] = round(_rev_hp_ratio, 3)
                                     _hinfo["mp"] = round(float(_mp_d), 3)
                                 diag.record_hud_diag(_hinfo)
                             except Exception:
                                 pass
-                        if str(exc) == "unsafe_screen" and _exc_detail == "사망 화면":
-                            diag.record_gate("death_screen_blocked")
+                        _cur_zone_for_revive = str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or "")
                         if (
                             str(exc) == "unsafe_screen"
-                            and _exc_detail in ("사망 화면", "HUD 미감지", "")
-                            and _allow_auto_revive_click(practice=bool(practice), detail=_exc_detail)
+                            and _allow_auto_revive_click(
+                                practice=bool(practice),
+                                detail=_exc_detail,
+                                zone_kind=_cur_zone_for_revive,
+                                hp_ratio=_rev_hp_ratio,
+                            )
                         ):
                             now_rev = time.monotonic()
-                            if (now_rev - last_revive_click_mono) >= 4.0:
+                            if (now_rev - last_revive_click_mono) >= 3.5:
                                 try:
                                     from . import poe2_checkpoint as _ckpt
                                     rev_pt = _ckpt.revive_point(frame)
