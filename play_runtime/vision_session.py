@@ -115,6 +115,22 @@ try:
 except ImportError:
     _AtlasRLRuntime = None
     _AtlasStateFeatures = None
+try:
+    from .vision_trade_rl import (
+        TradeRLRuntime as _TradeRLRuntime,
+        TradeStateFeatures as _TradeStateFeatures,
+    )
+except ImportError:
+    _TradeRLRuntime = None
+    _TradeStateFeatures = None
+try:
+    from .vision_build_rl import (
+        BuildRLRuntime as _BuildRLRuntime,
+        BuildStateFeatures as _BuildStateFeatures,
+    )
+except ImportError:
+    _BuildRLRuntime = None
+    _BuildStateFeatures = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -2506,6 +2522,8 @@ class _SessionDiag:
         self._combat_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
+        self._trade_rl_summary = None
+        self._build_rl_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -2535,11 +2553,11 @@ class _SessionDiag:
             bounded = payload
             try:
                 encoded = json.dumps(bounded, ensure_ascii=False).encode("utf-8")
-                if len(encoded) >= 8192 and isinstance(bounded.get("inputs"), dict):
+                if len(encoded) >= 16384 and isinstance(bounded.get("inputs"), dict):
                     trimmed = dict(bounded)
                     trimmed_inputs = dict(bounded["inputs"])
                     recent = list(trimmed_inputs.get("recent_actions") or [])
-                    while recent and len(encoded) >= 8192:
+                    while recent and len(encoded) >= 16384:
                         recent.pop(0)
                         trimmed_inputs["recent_actions"] = recent
                         trimmed["inputs"] = trimmed_inputs
@@ -3098,6 +3116,18 @@ class _SessionDiag:
             return
         with self._lock:
             self._atlas_rl_summary = dict(summary)
+
+    def record_trade_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._trade_rl_summary = dict(summary)
+
+    def record_build_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._build_rl_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3206,6 +3236,10 @@ class _SessionDiag:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
             payload["atlas_rl"] = dict(self._atlas_rl_summary)
+        if self._trade_rl_summary is not None:
+            payload["trade_rl"] = dict(self._trade_rl_summary)
+        if self._build_rl_summary is not None:
+            payload["build_rl"] = dict(self._build_rl_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5086,16 +5120,22 @@ def _play(
         combat_rl = None
         meta_rl = None
         atlas_rl = None
+        trade_rl = None
+        build_rl = None
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0
         atlas_rl_prev_score = 0.0
+        trade_build_last_step_mono = -999.0
+        trade_build_prev_deaths = 0
         meta_last_step_mono = -999.0
         meta_prev_atlas_score = 0.0
         meta_prev_deaths = 0
         meta_prev_route_learns = 0
         meta_prev_combat_learns = 0
         meta_prev_atlas_rl_learns = 0
+        meta_prev_trade_rl_learns = 0
+        meta_prev_build_rl_learns = 0
         _rl_model_hash = str(
             getattr(diag, "model_id", None)
             or getattr(diag, "_model_id", None)
@@ -5122,6 +5162,18 @@ def _play(
                 diag.record_atlas_rl(atlas_rl.snapshot())
             except Exception:
                 atlas_rl = None
+        if practice is True and not preview and _TradeRLRuntime is not None:
+            try:
+                trade_rl = _TradeRLRuntime(root_path, model_hash=_rl_model_hash)
+                diag.record_trade_rl(trade_rl.snapshot())
+            except Exception:
+                trade_rl = None
+        if practice is True and not preview and _BuildRLRuntime is not None:
+            try:
+                build_rl = _BuildRLRuntime(root_path, model_hash=_rl_model_hash)
+                diag.record_build_rl(build_rl.snapshot())
+            except Exception:
+                build_rl = None
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5775,6 +5827,10 @@ def _play(
                                 _m_cbt_learns = int(_m_cbt_snap.get("learns", 0) or 0)
                                 _m_arl_snap = atlas_rl.snapshot() if atlas_rl is not None else {}
                                 _m_arl_learns = int(_m_arl_snap.get("learns", 0) or 0)
+                                _m_trl_snap = trade_rl.snapshot() if trade_rl is not None else {}
+                                _m_trl_learns = int(_m_trl_snap.get("learns", 0) or 0)
+                                _m_brl_snap = build_rl.snapshot() if build_rl is not None else {}
+                                _m_brl_learns = int(_m_brl_snap.get("learns", 0) or 0)
                                 _m_due = (
                                     (_meta_now - meta_last_step_mono) >= 3.0
                                     or pre_changed
@@ -5783,6 +5839,8 @@ def _play(
                                     or _m_route_learns > meta_prev_route_learns
                                     or _m_cbt_learns > meta_prev_combat_learns
                                     or _m_arl_learns > meta_prev_atlas_rl_learns
+                                    or _m_trl_learns > meta_prev_trade_rl_learns
+                                    or _m_brl_learns > meta_prev_build_rl_learns
                                 )
                                 if _m_due:
                                     _m_prog = max(0.0, _m_atlas_score - meta_prev_atlas_score)
@@ -5792,6 +5850,10 @@ def _play(
                                         _m_prog += float(_m_cbt_snap["last_reward"])
                                     if _m_arl_learns > meta_prev_atlas_rl_learns and _m_arl_snap.get("last_reward") is not None:
                                         _m_prog += float(_m_arl_snap["last_reward"])
+                                    if _m_trl_learns > meta_prev_trade_rl_learns and _m_trl_snap.get("last_reward") is not None:
+                                        _m_prog += float(_m_trl_snap["last_reward"])
+                                    if _m_brl_learns > meta_prev_build_rl_learns and _m_brl_snap.get("last_reward") is not None:
+                                        _m_prog += float(_m_brl_snap["last_reward"])
                                     if meta_last_step_mono > 0:
                                         meta_rl.observe_outcome(
                                             currency_delta_exalted=0.0,
@@ -5819,6 +5881,50 @@ def _play(
                                     meta_prev_route_learns = _m_route_learns
                                     meta_prev_combat_learns = _m_cbt_learns
                                     meta_prev_atlas_rl_learns = _m_arl_learns
+                                    meta_prev_trade_rl_learns = _m_trl_learns
+                                    meta_prev_build_rl_learns = _m_brl_learns
+                            except Exception:
+                                pass
+                        if (trade_rl is not None or build_rl is not None):
+                            try:
+                                _tb_now = time.monotonic()
+                                _tb_deaths = int(zone_tracker.death_count)
+                                _tb_deaths_delta = max(0, _tb_deaths - trade_build_prev_deaths)
+                                if (_tb_now - trade_build_last_step_mono) >= 10.0 or pre_changed or _tb_deaths_delta > 0:
+                                    _in_hub = pre_kind in ("hideout", "town")
+                                    if trade_rl is not None and _TradeStateFeatures is not None:
+                                        if trade_build_last_step_mono > 0:
+                                            trade_rl.observe_outcome(cph_delta_norm=0.0, profitable_craft_or_upgrade=False, loss_or_unsold_stall=False)
+                                        _t_state = _TradeStateFeatures(
+                                            is_hideout=_in_hub,
+                                            currency_count_norm=0.2,
+                                            currency_per_hour_norm=0.1,
+                                            stash_sellable_norm=0.2 if _in_hub else 0.0,
+                                            upgrade_gap_norm=0.2,
+                                            craft_ev_margin=0.0,
+                                            market_active=_in_hub,
+                                        )
+                                        trade_rl.decide(_t_state, esc_pressed=False, foreground_ok=True)
+                                        diag.record_trade_rl(trade_rl.snapshot())
+                                    if build_rl is not None and _BuildStateFeatures is not None:
+                                        if trade_build_last_step_mono > 0:
+                                            build_rl.observe_outcome(
+                                                survival_delta=0.20 if (_tb_deaths_delta == 0 and not _in_hub) else 0.0,
+                                                death_rate_increased=(_tb_deaths_delta > 0),
+                                            )
+                                        _b_state = _BuildStateFeatures(
+                                            is_hideout=_in_hub,
+                                            recent_death_rate=min(1.0, _tb_deaths / 3.0),
+                                            clear_speed_norm=0.5,
+                                            tier_norm=1 / 16.0,
+                                            unspent_passive_norm=0.0,
+                                            weapon_set_gap=0.2 if _in_hub else 0.0,
+                                            respec_budget_norm=0.5 if _in_hub else 0.0,
+                                        )
+                                        build_rl.decide(_b_state, esc_pressed=False, foreground_ok=True)
+                                        diag.record_build_rl(build_rl.snapshot())
+                                    trade_build_last_step_mono = _tb_now
+                                    trade_build_prev_deaths = _tb_deaths
                             except Exception:
                                 pass
                         if atlas_rl is not None and _AtlasStateFeatures is not None:
