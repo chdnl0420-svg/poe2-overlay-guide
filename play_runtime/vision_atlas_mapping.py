@@ -828,6 +828,10 @@ class AtlasMappingRewardScorer:
         return AtlasRewardEvent(event=name, reward=penalty, confirmed=True, reason=reason or name)
 
 
+def _waystone_slot_key(cand: "WaystoneCandidate") -> str:
+    return f"{cand.source}:{round(float(cand.x), 3):.3f},{round(float(cand.y), 3):.3f}"
+
+
 class AtlasMappingController:
     """Full-loop Atlas controller: node -> waystone -> map -> hunt -> return -> cleanup -> repeat."""
 
@@ -841,6 +845,7 @@ class AtlasMappingController:
         recovery_cooldown_sec: float = 2.0,
         await_ui_min_wait_sec: float = 3.5,
         node_click_cooldown_sec: float = 0.7,
+        waystone_click_cooldown_sec: float = 0.8,
     ) -> None:
         if root is None:
             root = Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide" / "training"
@@ -851,6 +856,7 @@ class AtlasMappingController:
         self.recovery_cooldown_sec = max(0.0, float(recovery_cooldown_sec))
         self.await_ui_min_wait_sec = max(0.0, float(await_ui_min_wait_sec))
         self.node_click_cooldown_sec = max(0.0, float(node_click_cooldown_sec))
+        self.waystone_click_cooldown_sec = max(0.0, float(waystone_click_cooldown_sec))
         self.scorer = AtlasMappingRewardScorer()
         self._lock = Lock()
         self._state = AtlasState.IDLE
@@ -863,6 +869,9 @@ class AtlasMappingController:
         self._node_click_counts: Dict[str, int] = {}
         self._last_node_click_at: float = -999.0
         self._last_selected_node_id: Optional[str] = None
+        self._excluded_waystone_ids: set[str] = set()
+        self._waystone_click_counts: Dict[str, int] = {}
+        self._last_waystone_click_ts: float = -999.0
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -896,6 +905,9 @@ class AtlasMappingController:
         self._node_click_counts.clear()
         self._last_node_click_at = -999.0
         self._last_selected_node_id = None
+        self._excluded_waystone_ids.clear()
+        self._waystone_click_counts.clear()
+        self._last_waystone_click_ts = -999.0
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -995,10 +1007,10 @@ class AtlasMappingController:
                 else:
                     return AtlasDecision(state=self._state, blocked_reason="not_atlas_hub_goal")
 
-            # 3) Stage timeout check (not applied while actively hunting in map; wider window for multi-node cycling)
+            # 3) Stage timeout check (not applied while actively hunting in map; wider window for multi-node/slot cycling)
             effective_timeout = (
                 max(self.stage_timeout_sec, 25.0)
-                if self._state == AtlasState.SELECT_ATLAS_NODE
+                if self._state in (AtlasState.SELECT_ATLAS_NODE, AtlasState.SELECT_WAYSTONE)
                 else self.stage_timeout_sec
             )
             if (
@@ -1138,12 +1150,26 @@ class AtlasMappingController:
                         self._last_reason = "opening_inventory_for_waystone"
                         return AtlasDecision(state=self._state, action="open_inventory")
                     return self._record_retry(now, "no_waystone_candidates")
+                if (now - self._last_waystone_click_ts) < self.waystone_click_cooldown_sec:
+                    self._last_reason = "awaiting_waystone_insert_cooldown"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_waystone_insert_cooldown")
+                remaining_cands = tuple(
+                    c for c in obs.candidates if _waystone_slot_key(c) not in self._excluded_waystone_ids
+                )
+                if not remaining_cands:
+                    return self._record_retry(now, "no_waystone_candidates")
                 preferred = select_preferred_waystone(
-                    obs.candidates,
+                    remaining_cands,
                     safe_max_tier=self._safe_max_tier,
                     destroy_confirm_open=obs.destroy_confirm_open,
                 )
                 if preferred is not None:
+                    slot_key = _waystone_slot_key(preferred)
+                    self._last_waystone_click_ts = now
+                    w_cnt = self._waystone_click_counts.get(slot_key, 0) + 1
+                    self._waystone_click_counts[slot_key] = w_cnt
+                    if w_cnt >= 2:
+                        self._excluded_waystone_ids.add(slot_key)
                     if preferred.tier > 0:
                         self._current_tier = int(preferred.tier)
                     if preferred.monster_level > 0:
@@ -1151,7 +1177,7 @@ class AtlasMappingController:
                     return AtlasDecision(state=self._state, action="insert_waystone", point=(preferred.x, preferred.y))
                 safe_any = [
                     check_waystone_candidate_safety(c, destroy_confirm_open=obs.destroy_confirm_open)
-                    for c in obs.candidates
+                    for c in remaining_cands
                 ]
                 first_unsafe = next((reason for ok, reason in safe_any if not ok), None)
                 if any(ok for ok, _ in safe_any):

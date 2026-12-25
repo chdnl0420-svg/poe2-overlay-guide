@@ -834,6 +834,82 @@ def test_atlas_nodes_fade_in_wait_and_center_pin_priority(tmp_path):
     assert abs(d_ok.point[0] - 0.43) < 0.02
 
 
+def test_waystone_failed_slot_excluded_and_cycles_to_next_inventory_slot(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, waystone_click_cooldown_sec=0.8)
+    goal = "아틀라스 매핑"
+    r0c0_orb = WaystoneCandidate("inventory", 0.697, 0.584, "경로석 웨이스트스톤", "Waystone", tier=1)
+    r0c1_ws = WaystoneCandidate("inventory", 0.722, 0.584, "경로석 웨이스트스톤", "Waystone", tier=1)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.0))
+
+    # 1st attempt clicks r0c0 (non-waystone orb)
+    d1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            candidates=(r0c0_orb, r0c1_ws),
+            now=3.0,
+        )
+    )
+    assert d1.action == "insert_waystone" and d1.point == (0.697, 0.584)
+
+    # Within 0.8s cooldown -> waits cleanly without spamming
+    d_cool = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            candidates=(r0c0_orb, r0c1_ws),
+            now=3.4,
+        )
+    )
+    assert d_cool.action is None and d_cool.blocked_reason == "awaiting_waystone_insert_cooldown"
+
+    # 2nd attempt on r0c0 -> still not inserted -> excludes r0c0!
+    d2 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            candidates=(r0c0_orb, r0c1_ws),
+            now=3.9,
+        )
+    )
+    assert d2.action == "insert_waystone" and d2.point == (0.697, 0.584)
+
+    # Next attempt after cooldown automatically cycles to r0c1 (real waystone)!
+    d3 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            candidates=(r0c0_orb, r0c1_ws),
+            now=4.8,
+        )
+    )
+    assert d3.action == "insert_waystone" and d3.point == (0.722, 0.584)
+
+    # Waystone inserted -> advances to ACTIVATE_MAP!
+    d4 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=True,
+            now=5.2,
+        )
+    )
+    assert d4.state == AtlasState.ACTIVATE_MAP
+
+
+
 
 
 
