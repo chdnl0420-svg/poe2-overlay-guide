@@ -655,7 +655,7 @@ def build_atlas_observation_from_frame(
     if isinstance(raw_close, (list, tuple)) and len(raw_close) == 2:
         close_x, close_y = float(raw_close[0]), float(raw_close[1])
     else:
-        close_x, close_y = 0.537, 0.373
+        close_x, close_y = 0.5487, 0.371
     raw_ws = atlas_ui_cfg.get("waystone_primary_slot_norm")
     if isinstance(raw_ws, (list, tuple)) and len(raw_ws) == 2:
         ws_x, ws_y = float(raw_ws[0]), float(raw_ws[1])
@@ -999,6 +999,9 @@ class AtlasMappingController:
         self._waystone_click_counts: Dict[str, int] = {}
         self._last_waystone_click_ts: float = -999.0
         self._waystone_panel_missing_streak: int = 0
+        self._pending_panel_close: bool = False
+        self._closing_panel_until: float = -999.0
+        self._closing_panel_attempts: int = 0
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -1038,6 +1041,9 @@ class AtlasMappingController:
         self._waystone_click_counts.clear()
         self._last_waystone_click_ts = -999.0
         self._waystone_panel_missing_streak = 0
+        self._pending_panel_close = False
+        self._closing_panel_until = -999.0
+        self._closing_panel_attempts = 0
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -1067,7 +1073,28 @@ class AtlasMappingController:
     def _default_close_node_panel_point(self, obs: AtlasObservation) -> Tuple[float, float]:
         if obs.node_panel_close_point is not None:
             return obs.node_panel_close_point
-        return (0.537, round(_to_client_y(0.373), 4))
+        return (0.5487, round(_to_client_y(0.371), 4))
+
+    def _begin_close_node_panel(
+        self,
+        obs: AtlasObservation,
+        now: float,
+        reason: str,
+    ) -> AtlasDecision:
+        self._excluded_waystone_ids.clear()
+        self._waystone_click_counts.clear()
+        self._last_waystone_click_ts = -999.0
+        self._waystone_panel_missing_streak = 0
+        self._pending_panel_close = True
+        self._closing_panel_attempts = 1
+        self._closing_panel_until = now + 0.6
+        self._set_state(AtlasState.SELECT_ATLAS_NODE, now, reason)
+        return AtlasDecision(
+            state=self._state,
+            action="close_node_panel",
+            point=self._default_close_node_panel_point(obs),
+            blocked_reason=reason,
+        )
 
     def _default_reclaim_waystone_point(self, obs: AtlasObservation) -> Tuple[float, float]:
         if obs.waystone_slot_point is not None:
@@ -1240,16 +1267,37 @@ class AtlasMappingController:
                 return AtlasDecision(state=self._state, blocked_reason="awaiting_atlas_ui")
 
             if self._state == AtlasState.SELECT_ATLAS_NODE:
+                if not obs.atlas_node_selected:
+                    self._pending_panel_close = False
+                    self._closing_panel_attempts = 0
                 if obs.atlas_node_selected:
-                    self._excluded_waystone_ids.clear()
-                    self._waystone_click_counts.clear()
-                    self._last_waystone_click_ts = -999.0
-                    self._waystone_panel_missing_streak = 0
-                    ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
-                    if ev:
-                        self._last_event = ev.event
-                    self._set_state(AtlasState.SELECT_WAYSTONE, now, "atlas_node_selected")
-                    return AtlasDecision(state=self._state, reward_event=ev)
+                    if self._pending_panel_close:
+                        if now < self._closing_panel_until:
+                            self._last_reason = "awaiting_node_panel_close"
+                            return AtlasDecision(state=self._state, blocked_reason="awaiting_node_panel_close")
+                        if self._closing_panel_attempts < 2:
+                            self._closing_panel_attempts += 1
+                            self._closing_panel_until = now + 0.6
+                            self._last_reason = "retry_close_node_panel"
+                            return AtlasDecision(
+                                state=self._state,
+                                action="close_node_panel",
+                                point=self._default_close_node_panel_point(obs),
+                                blocked_reason="retry_close_node_panel",
+                            )
+                        # After 2 close attempts, fall through to click the next blue node directly
+                        self._pending_panel_close = False
+                        self._closing_panel_attempts = 0
+                    else:
+                        self._excluded_waystone_ids.clear()
+                        self._waystone_click_counts.clear()
+                        self._last_waystone_click_ts = -999.0
+                        self._waystone_panel_missing_streak = 0
+                        ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
+                        if ev:
+                            self._last_event = ev.event
+                        self._set_state(AtlasState.SELECT_WAYSTONE, now, "atlas_node_selected")
+                        return AtlasDecision(state=self._state, reward_event=ev)
                 if (now - self._last_node_click_at) < self.node_click_cooldown_sec:
                     self._last_reason = "awaiting_node_panel_cooldown"
                     return AtlasDecision(state=self._state, blocked_reason="awaiting_node_panel_cooldown")
@@ -1314,17 +1362,7 @@ class AtlasMappingController:
                     and self._last_selected_node_id is not None
                     and self._last_selected_node_id in self._excluded_node_ids
                 ):
-                    self._excluded_waystone_ids.clear()
-                    self._waystone_click_counts.clear()
-                    self._last_waystone_click_ts = -999.0
-                    self._waystone_panel_missing_streak = 0
-                    self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
-                    return AtlasDecision(
-                        state=self._state,
-                        action="close_node_panel",
-                        point=self._default_close_node_panel_point(obs),
-                        blocked_reason="node_activate_disabled_bypass",
-                    )
+                    return self._begin_close_node_panel(obs, now, "node_activate_disabled_bypass")
                 if not obs.candidates:
                     if not obs.inventory_open and (now - self._last_open_inventory_at) >= 2.5:
                         self._last_open_inventory_at = now
@@ -1345,6 +1383,8 @@ class AtlasMappingController:
                         if n.reachable and not n.completed and not self._is_node_excluded(n)
                     ]
                     if other_nodes or (obs.atlas_node_selected and self._last_selected_node_id is not None):
+                        if obs.atlas_node_selected:
+                            return self._begin_close_node_panel(obs, now, "waystone_candidates_exhausted_next_node")
                         self._excluded_waystone_ids.clear()
                         self._waystone_click_counts.clear()
                         self._last_waystone_click_ts = -999.0
@@ -1352,8 +1392,8 @@ class AtlasMappingController:
                         self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "waystone_candidates_exhausted_next_node")
                         return AtlasDecision(
                             state=self._state,
-                            action="close_node_panel" if obs.atlas_node_selected else None,
-                            point=self._default_close_node_panel_point(obs) if obs.atlas_node_selected else None,
+                            action=None,
+                            point=None,
                             blocked_reason="waystone_candidates_exhausted_next_node",
                         )
                     return self._record_retry(now, "no_waystone_candidates")
@@ -1400,16 +1440,7 @@ class AtlasMappingController:
                             point=self._default_reclaim_waystone_point(obs),
                             blocked_reason="node_activate_disabled_reclaim",
                         )
-                    self._excluded_waystone_ids.clear()
-                    self._waystone_click_counts.clear()
-                    self._last_waystone_click_ts = -999.0
-                    self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
-                    return AtlasDecision(
-                        state=self._state,
-                        action="close_node_panel",
-                        point=self._default_close_node_panel_point(obs),
-                        blocked_reason="node_activate_disabled_bypass",
-                    )
+                    return self._begin_close_node_panel(obs, now, "node_activate_disabled_bypass")
                 if obs.activate_button_point is not None:
                     return AtlasDecision(state=self._state, action="click_activate", point=obs.activate_button_point)
                 return self._record_retry(now, "activate_button_not_found")

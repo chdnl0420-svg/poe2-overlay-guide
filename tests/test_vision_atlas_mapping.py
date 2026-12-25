@@ -967,7 +967,7 @@ def test_close_node_panel_uses_client_y_and_excludes_nearby_jittered_node(tmp_pa
     assert d_rec.action == "reclaim_waystone"
     assert d_rec.point == (0.415, round(_to_client_y(0.549), 4))
 
-    # After reclaim -> close_node_panel uses client Y (0.537, 0.3645)
+    # After reclaim -> close_node_panel uses calibrated client X/Y (0.5487, 0.3625)
     d_close = ctrl.step(
         AtlasObservation(
             zone_kind="hideout",
@@ -980,7 +980,7 @@ def test_close_node_panel_uses_client_y_and_excludes_nearby_jittered_node(tmp_pa
         )
     )
     assert d_close.action == "close_node_panel"
-    assert d_close.point == (0.537, round(_to_client_y(0.373), 4))
+    assert d_close.point == (0.5487, round(_to_client_y(0.371), 4))
     assert d_close.state == AtlasState.SELECT_ATLAS_NODE
 
     # Next selection sees jittered ID of same T6+ node + another reachable node -> MUST skip jittered T6+ node!
@@ -1151,6 +1151,62 @@ def test_dynamic_node_panel_detects_upper_daegwangjang_lower_rocky_and_rejects_e
     assert obs_em.atlas_ui_open is True
     assert obs_em.atlas_node_selected is False
     assert obs_em.waystone_inserted is False
+
+
+def test_close_node_panel_prevents_ping_pong_and_falls_back_to_direct_next_node(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n_t6 = AtlasNodeCandidate("node_t6", 0.545, 0.402, reachable=True, completed=False)
+    n_next = AtlasNodeCandidate("node_next", 0.432, 0.331, reachable=True, completed=False)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_t6, n_next), now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.5))
+    # Reclaim waystone on T6+ node -> excludes n_t6
+    d_rec = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, now=3.0,
+        )
+    )
+    assert d_rec.action == "reclaim_waystone"
+    # 1st close_node_panel click -> enters SELECT_ATLAS_NODE with 0.6s grace
+    d_c1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=False, activate_button_enabled=False, atlas_nodes=(n_t6, n_next), now=3.5,
+        )
+    )
+    assert d_c1.action == "close_node_panel" and d_c1.state == AtlasState.SELECT_ATLAS_NODE
+
+    # Within 0.6s while panel is still open -> MUST stay in SELECT_ATLAS_NODE (NO ping-pong back to SELECT_WAYSTONE!)
+    d_wait = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            atlas_nodes=(n_t6, n_next), now=3.8,
+        )
+    )
+    assert d_wait.state == AtlasState.SELECT_ATLAS_NODE
+    assert d_wait.action is None and d_wait.blocked_reason == "awaiting_node_panel_close"
+
+    # After 0.6s still open -> 2nd (final) close_node_panel attempt
+    d_c2 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            atlas_nodes=(n_t6, n_next), now=4.2,
+        )
+    )
+    assert d_c2.action == "close_node_panel" and d_c2.blocked_reason == "retry_close_node_panel"
+
+    # After 2nd attempt grace expires and panel STILL open -> MUST fall back to directly clicking n_next!
+    d_fb = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            atlas_nodes=(n_t6, n_next), now=4.9,
+        )
+    )
+    assert d_fb.state == AtlasState.SELECT_ATLAS_NODE
+    assert d_fb.action == "select_atlas_node" and d_fb.point == (0.432, 0.331)
 
 
 

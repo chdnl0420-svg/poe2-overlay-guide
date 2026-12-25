@@ -44,7 +44,7 @@
       "completed": "green glowing dot/ring at node base"
     },
     "selected_node_panel_bounds_norm": [0.320, 0.352, 0.545, 0.735],
-    "selected_node_close_x_norm": [0.537, 0.373],
+    "selected_node_close_x_norm": [0.5487, 0.371],
     "waystone_device_2x2_bounds_norm": [0.399, 0.520, 0.465, 0.638],
     "waystone_primary_slot_norm": [0.415, 0.549],
     "tablet_slots_norm": [
