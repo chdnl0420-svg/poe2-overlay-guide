@@ -1266,6 +1266,64 @@ def test_dark_gold_activate_button_enabled_vs_neutral_gray_disabled_and_defer_ct
     assert vision_session._is_atlas_hub_controller_active(ctrl) is True
 
 
+def test_reclaim_waystone_opens_inventory_first_respects_cooldown_and_escapes_after_2_failures(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n_t6 = AtlasNodeCandidate("node_t6", 0.545, 0.402, reachable=True, completed=False)
+    n_next = AtlasNodeCandidate("node_next", 0.432, 0.331, reachable=True, completed=False)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_t6, n_next), now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.5))
+
+    # 1) Inventory CLOSED -> MUST press open_inventory ('I') first, NOT spam reclaim_waystone!
+    d_inv = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, inventory_open=False, now=3.0,
+        )
+    )
+    assert d_inv.action == "open_inventory" and d_inv.blocked_reason == "opening_inventory_for_reclaim"
+
+    # 2) Inventory OPEN -> 1st reclaim_waystone click
+    d_r1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, inventory_open=True, now=3.6,
+        )
+    )
+    assert d_r1.action == "reclaim_waystone"
+
+    # 3) Within 0.6s cooldown -> waits cleanly without spamming
+    d_cool = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, inventory_open=True, now=3.9,
+        )
+    )
+    assert d_cool.action is None and d_cool.blocked_reason == "awaiting_reclaim_cooldown"
+
+    # 4) After 0.6s -> 2nd reclaim_waystone click
+    d_r2 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, inventory_open=True, now=4.3,
+        )
+    )
+    assert d_r2.action == "reclaim_waystone"
+
+    # 5) After 2nd attempt + cooldown, still waystone_inserted=True -> MUST escape via close_node_panel to SELECT_ATLAS_NODE!
+    d_esc = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=False, inventory_open=True, now=5.0,
+        )
+    )
+    assert d_esc.action == "close_node_panel"
+    assert d_esc.state == AtlasState.SELECT_ATLAS_NODE
+    assert d_esc.blocked_reason == "reclaim_exhausted_close_panel"
+
+
 
 
 

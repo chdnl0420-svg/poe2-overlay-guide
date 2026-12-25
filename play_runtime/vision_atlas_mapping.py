@@ -1016,6 +1016,8 @@ class AtlasMappingController:
         self._pending_panel_close: bool = False
         self._closing_panel_until: float = -999.0
         self._closing_panel_attempts: int = 0
+        self._reclaim_attempts: int = 0
+        self._last_reclaim_at: float = -999.0
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -1058,6 +1060,8 @@ class AtlasMappingController:
         self._pending_panel_close = False
         self._closing_panel_until = -999.0
         self._closing_panel_attempts = 0
+        self._reclaim_attempts = 0
+        self._last_reclaim_at = -999.0
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -1099,6 +1103,8 @@ class AtlasMappingController:
         self._waystone_click_counts.clear()
         self._last_waystone_click_ts = -999.0
         self._waystone_panel_missing_streak = 0
+        self._reclaim_attempts = 0
+        self._last_reclaim_at = -999.0
         self._pending_panel_close = True
         self._closing_panel_attempts = 1
         self._closing_panel_until = now + 0.6
@@ -1108,6 +1114,34 @@ class AtlasMappingController:
             action="close_node_panel",
             point=self._default_close_node_panel_point(obs),
             blocked_reason=reason,
+        )
+
+    def _handle_disabled_node_reclaim(self, obs: AtlasObservation, now: float) -> AtlasDecision:
+        self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
+        if not obs.inventory_open:
+            if (now - self._last_open_inventory_at) >= 2.5:
+                self._last_open_inventory_at = now
+                self._last_reason = "opening_inventory_for_reclaim"
+                return AtlasDecision(
+                    state=self._state,
+                    action="open_inventory",
+                    blocked_reason="opening_inventory_for_reclaim",
+                )
+            self._last_reason = "awaiting_inventory_for_reclaim"
+            return AtlasDecision(state=self._state, blocked_reason="awaiting_inventory_for_reclaim")
+        if (now - self._last_reclaim_at) < 0.6:
+            self._last_reason = "awaiting_reclaim_cooldown"
+            return AtlasDecision(state=self._state, blocked_reason="awaiting_reclaim_cooldown")
+        if self._reclaim_attempts >= 2:
+            return self._begin_close_node_panel(obs, now, "reclaim_exhausted_close_panel")
+        self._reclaim_attempts += 1
+        self._last_reclaim_at = now
+        self._last_reason = "node_activate_disabled_reclaim"
+        return AtlasDecision(
+            state=self._state,
+            action="reclaim_waystone",
+            point=self._default_reclaim_waystone_point(obs),
+            blocked_reason="node_activate_disabled_reclaim",
         )
 
     def _default_reclaim_waystone_point(self, obs: AtlasObservation) -> Tuple[float, float]:
@@ -1307,6 +1341,8 @@ class AtlasMappingController:
                         self._waystone_click_counts.clear()
                         self._last_waystone_click_ts = -999.0
                         self._waystone_panel_missing_streak = 0
+                        self._reclaim_attempts = 0
+                        self._last_reclaim_at = -999.0
                         ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
                         if ev:
                             self._last_event = ev.event
@@ -1339,14 +1375,7 @@ class AtlasMappingController:
                 if obs.waystone_inserted:
                     self._waystone_panel_missing_streak = 0
                     if not obs.activate_button_enabled:
-                        self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
-                        self._last_reason = "node_activate_disabled_reclaim"
-                        return AtlasDecision(
-                            state=self._state,
-                            action="reclaim_waystone",
-                            point=self._default_reclaim_waystone_point(obs),
-                            blocked_reason="node_activate_disabled_reclaim",
-                        )
+                        return self._handle_disabled_node_reclaim(obs, now)
                     if obs.tier > 0:
                         self._current_tier = int(obs.tier)
                     if obs.monster_level > 0:
@@ -1451,15 +1480,9 @@ class AtlasMappingController:
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "atlas_closed_portal_visible")
                     return AtlasDecision(state=self._state, reward_event=ev)
                 if not obs.activate_button_enabled:
-                    self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                     if obs.waystone_inserted:
-                        self._last_reason = "node_activate_disabled_reclaim"
-                        return AtlasDecision(
-                            state=self._state,
-                            action="reclaim_waystone",
-                            point=self._default_reclaim_waystone_point(obs),
-                            blocked_reason="node_activate_disabled_reclaim",
-                        )
+                        return self._handle_disabled_node_reclaim(obs, now)
+                    self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                     return self._begin_close_node_panel(obs, now, "node_activate_disabled_bypass")
                 if obs.activate_button_point is not None:
                     return AtlasDecision(state=self._state, action="click_activate", point=obs.activate_button_point)
