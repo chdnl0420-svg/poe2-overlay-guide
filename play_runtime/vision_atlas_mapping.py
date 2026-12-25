@@ -373,9 +373,9 @@ def _scan_dynamic_blue_nodes(
             continue
         scored_pts.append((nx, ny, sat))
 
-    # Rank by blue saturation (b - r) priority + center proximity weight
+    # Rank filtered true blue pins: prefer center-nearby reachable pins over far corners
     scored_pts.sort(
-        key=lambda p: p[2] - (((p[0] - 0.50) ** 2 + (p[1] - 0.45) ** 2) ** 0.5) * 35.0,
+        key=lambda p: p[2] - (((p[0] - 0.50) ** 2 + (p[1] - 0.45) ** 2) ** 0.5) * 140.0,
         reverse=True,
     )
     return [
@@ -1093,6 +1093,9 @@ class AtlasMappingController:
                     if cnt >= 2:
                         self._excluded_node_ids.add(node.node_id)
                     return AtlasDecision(state=self._state, action="select_atlas_node", point=(node.x, node.y))
+                if (now - self._stage_started_at) < 2.5:
+                    self._last_reason = "awaiting_atlas_nodes_fade"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_atlas_nodes_fade")
                 return self._record_retry(now, "no_reachable_atlas_node")
 
             if self._state == AtlasState.SELECT_WAYSTONE:

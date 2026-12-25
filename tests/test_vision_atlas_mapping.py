@@ -791,6 +791,50 @@ def test_blue_pin_saturation_excludes_snow_mountain_and_cycles_unreactive_nodes(
     assert d3.action == "select_atlas_node" and d3.point == (0.59, 0.47)
 
 
+def test_atlas_nodes_fade_in_wait_and_center_pin_priority(tmp_path):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import build_atlas_observation_from_frame, load_atlas_ui_anchors
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+    bgra = np.full((h, w, 4), (25, 22, 12, 255), dtype=np.uint8)
+    y0, y1 = int(0.012 * h), int(0.044 * h)
+    bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+    bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+    bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+    bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+    # Corner blue pin (0.24, 0.22) vs center-nearby blue pin (0.43, 0.33) with similar saturation
+    cx1, cy1 = int(0.24 * w), int(0.22 * h)
+    bgra[cy1 - 5 : cy1 + 5, cx1 - 5 : cx1 + 5, :3] = (180, 130, 90)
+    cx2, cy2 = int(0.43 * w), int(0.33 * h)
+    bgra[cy2 - 5 : cy2 + 5, cx2 - 5 : cx2 + 5, :3] = (170, 125, 90)
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert len(obs.atlas_nodes) == 2
+    assert abs(obs.atlas_nodes[0].x - 0.43) < 0.02  # center-nearby pin ranks #1 over corner pin!
+
+    # Fade-in grace window (< 2.5s): 5 empty ticks must NOT stop the controller, then picks pin once visible
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3)
+    goal = "아틀라스 매핑"
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    for dt in (1.2, 1.4, 1.6, 2.0, 2.4):
+        d = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(), now=dt))
+        assert d.state == AtlasState.SELECT_ATLAS_NODE
+        assert d.blocked_reason == "awaiting_atlas_nodes_fade"
+    d_ok = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=obs.atlas_nodes,
+            now=2.6,
+        )
+    )
+    assert d_ok.action == "select_atlas_node"
+    assert abs(d_ok.point[0] - 0.43) < 0.02
+
+
+
 
 
 
