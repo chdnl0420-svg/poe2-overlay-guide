@@ -1702,6 +1702,49 @@ def test_atlas_controller_direct_field_start_tracks_deaths(tmp_path):
     assert ctrl.snapshot()["deaths"] == 1
 
 
+def test_is_active_ingame_hud_tolerates_bottom_strip_crop_drift_when_globes_and_skills_strong():
+    """Active HUD with strong HP/MP globes + skill bar stays True even if bottom 3.5% strip is partially occluded/cropped; loading/blank screens stay False."""
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    h, w = 576, 960
+    frame = np.full((h, w, 3), 18, dtype=np.uint8)
+    bottom = frame[int(h * 0.795):, :]
+
+    # 1) Strong left red HP globe with textured border
+    left_side = bottom[:, :int(w * 0.13)]
+    left_side[:, ::2] = (20, 20, 180)
+    left_side[:, 1::2] = (10, 10, 90)
+    left_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (20, 20, 210)
+
+    # 2) Strong right blue MP globe with textured border
+    right_side = bottom[:, int(w * 0.87):]
+    right_side[:, ::2] = (220, 110, 20)
+    right_side[:, 1::2] = (40, 15, 10)
+    right_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (210, 40, 20)
+
+    # 3) Strong bottom-right skill bar edges
+    skills = bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)]
+    skills[::2, :] = (160, 140, 120)
+    skills[1::2, :] = (30, 30, 30)
+
+    # 4) Bottom 3.5% strip has only 52% span coverage (simulating minor crop drift/mini-overlay),
+    # while the wider 6.0% bottom band retains the XP bar contrast.
+    wide_strip = bottom[-max(10, int(h * 0.060)):, int(w * 0.32):int(w * 0.68)]
+    half_w = int(wide_strip.shape[1] * 0.55)
+    wide_strip[2:6, :half_w] = (95, 95, 95)
+    wide_strip[6:10, :half_w] = (25, 25, 25)
+
+    assert bot.is_active_ingame_hud_bgr(frame) is True
+
+    # Negative controls: black loading screen, flat gray screen, and missing globes must remain False
+    assert bot.is_active_ingame_hud_bgr(np.zeros((h, w, 3), dtype=np.uint8)) is False
+    assert bot.is_active_ingame_hud_bgr(np.full((h, w, 3), 90, dtype=np.uint8)) is False
+    no_globes = frame.copy()
+    no_globes[int(h * 0.795):, :int(w * 0.13)] = 18
+    assert bot.is_active_ingame_hud_bgr(no_globes) is False
+
+
 
 
 

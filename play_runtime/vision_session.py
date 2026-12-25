@@ -7321,7 +7321,9 @@ def _play(
                 had_recovery = True
                 consecutive_recoveries += 1
                 needs_restart = code in _RESTART_SESSION_CODES
-                needs_source_reset = needs_restart or code in (
+                needs_source_reset = needs_restart or (
+                    code == "unsafe_screen" and consecutive_recoveries >= 6
+                ) or code in (
                     "capture_native_fatal",
                     "capture_failed",
                     "capture_no_frame",

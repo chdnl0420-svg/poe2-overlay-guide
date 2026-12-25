@@ -376,27 +376,55 @@ def is_active_ingame_hud_bgr(img_bgr: np.ndarray) -> bool:
     if h < 120 or w < 160:
         return False
     bottom = img_bgr[int(h * 0.795):, :]
-    strip = cv2.cvtColor(bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
-    rows = cv2.reduce(strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
-    if float(np.ptp(rows)) < 32 or float(rows.max()) < 64:
-        return False
-    span = cv2.reduce(strip, 0, cv2.REDUCE_MAX) - cv2.reduce(strip, 0, cv2.REDUCE_MIN)
-    if cv2.countNonZero(cv2.inRange(span, 40, 255)) < strip.shape[1] * 0.65:
-        return False
     skills = cv2.cvtColor(bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)], cv2.COLOR_BGR2GRAY)
-    if cv2.countNonZero(cv2.compare(cv2.absdiff(skills[1:], skills[:-1]), 24, cv2.CMP_GT)) < skills.size * 0.06:
+    skills_ratio = (
+        cv2.countNonZero(cv2.compare(cv2.absdiff(skills[1:], skills[:-1]), 24, cv2.CMP_GT)) / float(skills.size)
+        if skills.size > 0
+        else 0.0
+    )
+    if skills_ratio < 0.06:
         return False
+    orb_metrics = []
     for side, channel in ((bottom[:, :int(w * 0.13)], 2), (bottom[:, int(w * 0.87):], 0)):
         core = side[int(h*0.06):int(h*0.158), int(w*0.035):int(w*0.095)]
         channels = cv2.split(core)
         dominant = cv2.subtract(channels[channel], channels[2 - channel])
         gray = cv2.cvtColor(side, cv2.COLOR_BGR2GRAY)
         frame = cv2.absdiff(gray[:, 1:], gray[:, :-1])
-        if cv2.countNonZero(cv2.compare(frame, 24, cv2.CMP_GT)) < frame.size * 0.045:
+        fr_ratio = cv2.countNonZero(cv2.compare(frame, 24, cv2.CMP_GT)) / float(frame.size) if frame.size > 0 else 0.0
+        dom_ratio = cv2.countNonZero(cv2.compare(dominant, 36, cv2.CMP_GE)) / float(dominant.size) if dominant.size > 0 else 0.0
+        if fr_ratio < 0.045 or dom_ratio < 0.05:
             return False
-        if cv2.countNonZero(cv2.compare(dominant, 36, cv2.CMP_GE)) < dominant.size * 0.05:
-            return False
-    return True
+        orb_metrics.append((fr_ratio, dom_ratio))
+
+    strip = cv2.cvtColor(bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
+    rows = cv2.reduce(strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+    span = cv2.reduce(strip, 0, cv2.REDUCE_MAX) - cv2.reduce(strip, 0, cv2.REDUCE_MIN)
+    strip_ok = (
+        float(np.ptp(rows)) >= 32
+        and float(rows.max()) >= 64
+        and cv2.countNonZero(cv2.inRange(span, 40, 255)) >= strip.shape[1] * 0.65
+    )
+    if strip_ok:
+        return True
+
+    # Tolerance for minor bottom-border crop drift (4~12px) or mini-overlay overlap when
+    # both HP/MP globes and the bottom-right skill bar are strongly present.
+    strong_core_hud = (
+        skills_ratio >= 0.10
+        and all(fr >= 0.06 and dom >= 0.15 for fr, dom in orb_metrics)
+    )
+    if strong_core_hud:
+        wide_strip = cv2.cvtColor(bottom[-max(10, int(h * 0.060)):, int(w * 0.32):int(w * 0.68)], cv2.COLOR_BGR2GRAY)
+        w_rows = cv2.reduce(wide_strip, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+        w_span = cv2.reduce(wide_strip, 0, cv2.REDUCE_MAX) - cv2.reduce(wide_strip, 0, cv2.REDUCE_MIN)
+        if (
+            float(np.ptp(w_rows)) >= 20
+            and float(w_rows.max()) >= 55
+            and cv2.countNonZero(cv2.inRange(w_span, 35, 255)) >= wide_strip.shape[1] * 0.45
+        ):
+            return True
+    return False
 
 
 def is_town_or_ui_safe_pause(
