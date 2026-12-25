@@ -745,6 +745,53 @@ def test_dark_ocean_background_no_false_panel_or_inventory_and_open_inventory_ct
     assert calls[1] == ("click", {"button": "left", "x": 800, "y": 400, "aimed": True, "holdMs": 40, "ctrl": True})
 
 
+def test_blue_pin_saturation_excludes_snow_mountain_and_cycles_unreactive_nodes(tmp_path):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import build_atlas_observation_from_frame, load_atlas_ui_anchors
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+    bgra = np.full((h, w, 4), (25, 22, 12, 255), dtype=np.uint8)
+    # Client top chrome
+    y0, y1 = int(0.012 * h), int(0.044 * h)
+    bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+    bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+    bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+    bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+
+    # 1) Pale white snow mountain near center (0.55, 0.36): BGR=(199, 180, 163), b-r=36 -> MUST be excluded!
+    sx, sy = int(0.55 * w), int(0.36 * h)
+    bgra[sy - 6 : sy + 6, sx - 6 : sx + 6, :3] = (199, 180, 163)
+    # 2) True glowing blue pin at (0.43, 0.33): BGR=(165, 120, 88), b-r=77 -> MUST be #1!
+    px, py = int(0.43 * w), int(0.33 * h)
+    bgra[py - 5 : py + 5, px - 5 : px + 5, :3] = (165, 120, 88)
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs.atlas_ui_open is True
+    assert len(obs.atlas_nodes) == 1
+    assert abs(obs.atlas_nodes[0].x - 0.43) < 0.02 and abs(obs.atlas_nodes[0].y - 0.33) < 0.02
+
+    # Multi-candidate cycling: after 2 clicks on n1 with 0.7s cooldown and no panel, excludes n1 and clicks n2
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.7)
+    n1 = AtlasNodeCandidate("n1", 0.43, 0.33, reachable=True, completed=False)
+    n2 = AtlasNodeCandidate("n2", 0.59, 0.47, reachable=True, completed=False)
+    goal = "아틀라스 매핑"
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+
+    d1 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=2.0))
+    assert d1.action == "select_atlas_node" and d1.point == (0.43, 0.33)
+    # Within 0.7s cooldown -> waits cleanly without spamming
+    d_cool = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=2.3))
+    assert d_cool.action is None and d_cool.blocked_reason == "awaiting_node_panel_cooldown"
+    # 2nd click on n1 after cooldown
+    d2 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=2.8))
+    assert d2.action == "select_atlas_node" and d2.point == (0.43, 0.33)
+    # After 2nd unreactive click + cooldown -> n1 is excluded, automatically cycles to n2!
+    d3 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=3.6))
+    assert d3.action == "select_atlas_node" and d3.point == (0.59, 0.47)
+
+
+
 
 
 

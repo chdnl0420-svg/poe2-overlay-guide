@@ -332,7 +332,8 @@ def _scan_dynamic_blue_nodes(
     b = roi[:, :, 0].astype(np.int16)
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
-    mask = ((b >= 170) & (g >= 125) & ((b - r) >= 40)).astype(np.uint8)
+    # Strict glowing blue pin filter: exclude white/pale snow terrain (r > 140 or b - r < 48)
+    mask = ((b >= 155) & (g >= 110) & (r <= 140) & ((b - r) >= 48)).astype(np.uint8)
     try:
         import cv2  # type: ignore
 
@@ -347,19 +348,36 @@ def _scan_dynamic_blue_nodes(
     if client_y:
         py0, py1 = _to_client_y(py0), _to_client_y(py1)
 
-    pts: list[Tuple[float, float]] = []
+    scored_pts: list[Tuple[float, float, float]] = []
     for cx_local, cy_local, _area in comps:
-        nx = round((cx_local + x0) / float(w), 4)
-        ny = round((cy_local + y0) / float(h), 4)
+        gx = int(round(cx_local + x0))
+        gy = int(round(cy_local + y0))
+        nx = round(gx / float(w), 4)
+        ny = round(gy / float(h), 4)
         if is_point_in_equipped_danger_zone(nx, ny, anc) or (0.678 <= nx <= 0.992 and 0.105 <= ny <= 0.555):
             continue
         if node_panel_open and (px0 <= nx <= px1 and py0 <= ny <= py1):
             continue
-        if any(((nx - ox) ** 2 + (ny - oy) ** 2) ** 0.5 < 0.025 for ox, oy in pts):
+        patch = bgr[max(0, gy - 4) : min(h, gy + 5), max(0, gx - 4) : min(w, gx + 5)]
+        if patch.size == 0:
             continue
-        pts.append((nx, ny))
+        # Measure blue saturation (b - r) on the glowing core pixels of this cluster
+        pb = patch[:, :, 0].astype(np.float32)
+        pr = patch[:, :, 2].astype(np.float32)
+        p_diff = pb - pr
+        sat = float(np.percentile(p_diff, 85))
+        r_med = float(np.percentile(pr, 50))
+        if sat < 48.0 or r_med > 140.0:
+            continue
+        if any(((nx - ox) ** 2 + (ny - oy) ** 2) ** 0.5 < 0.025 for ox, oy, _ in scored_pts):
+            continue
+        scored_pts.append((nx, ny, sat))
 
-    pts.sort(key=lambda p: ((p[0] - 0.50) ** 2 + (p[1] - 0.45) ** 2))
+    # Rank by blue saturation (b - r) priority + center proximity weight
+    scored_pts.sort(
+        key=lambda p: p[2] - (((p[0] - 0.50) ** 2 + (p[1] - 0.45) ** 2) ** 0.5) * 35.0,
+        reverse=True,
+    )
     return [
         AtlasNodeCandidate(
             node_id=f"node_{int(round(nx * 100)):02d}_{int(round(ny * 100)):02d}",
@@ -368,7 +386,7 @@ def _scan_dynamic_blue_nodes(
             reachable=True,
             completed=False,
         )
-        for nx, ny in pts
+        for nx, ny, _sat in scored_pts
     ]
 
 
@@ -822,6 +840,7 @@ class AtlasMappingController:
         max_recovery_cycles: int = 5,
         recovery_cooldown_sec: float = 2.0,
         await_ui_min_wait_sec: float = 3.5,
+        node_click_cooldown_sec: float = 0.7,
     ) -> None:
         if root is None:
             root = Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide" / "training"
@@ -831,6 +850,7 @@ class AtlasMappingController:
         self.max_recovery_cycles = max(1, int(max_recovery_cycles))
         self.recovery_cooldown_sec = max(0.0, float(recovery_cooldown_sec))
         self.await_ui_min_wait_sec = max(0.0, float(await_ui_min_wait_sec))
+        self.node_click_cooldown_sec = max(0.0, float(node_click_cooldown_sec))
         self.scorer = AtlasMappingRewardScorer()
         self._lock = Lock()
         self._state = AtlasState.IDLE
@@ -840,6 +860,8 @@ class AtlasMappingController:
         self._next_recovery_at: float = 0.0
         self._map_device_search_idx: int = 0
         self._excluded_node_ids: set[str] = set()
+        self._node_click_counts: Dict[str, int] = {}
+        self._last_node_click_at: float = -999.0
         self._last_selected_node_id: Optional[str] = None
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
@@ -871,6 +893,8 @@ class AtlasMappingController:
         self._next_recovery_at = 0.0
         self._map_device_search_idx = 0
         self._excluded_node_ids.clear()
+        self._node_click_counts.clear()
+        self._last_node_click_at = -999.0
         self._last_selected_node_id = None
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
@@ -971,11 +995,16 @@ class AtlasMappingController:
                 else:
                     return AtlasDecision(state=self._state, blocked_reason="not_atlas_hub_goal")
 
-            # 3) Stage timeout check (not applied while actively hunting in map)
+            # 3) Stage timeout check (not applied while actively hunting in map; wider window for multi-node cycling)
+            effective_timeout = (
+                max(self.stage_timeout_sec, 25.0)
+                if self._state == AtlasState.SELECT_ATLAS_NODE
+                else self.stage_timeout_sec
+            )
             if (
                 self._state != AtlasState.HUNTING_IN_MAP
                 and self._stage_started_at > 0.0
-                and (now - self._stage_started_at) > self.stage_timeout_sec
+                and (now - self._stage_started_at) > effective_timeout
             ):
                 ev = self.scorer.penalize("retry_loop", PENALTY_RETRY_LOOP, "stage_timeout")
                 self._last_event = ev.event
@@ -1047,6 +1076,9 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_WAYSTONE, now, "atlas_node_selected")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if (now - self._last_node_click_at) < self.node_click_cooldown_sec:
+                    self._last_reason = "awaiting_node_panel_cooldown"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_node_panel_cooldown")
                 reachable = [
                     n
                     for n in obs.atlas_nodes
@@ -1055,6 +1087,11 @@ class AtlasMappingController:
                 if reachable:
                     node = reachable[0]
                     self._last_selected_node_id = node.node_id
+                    self._last_node_click_at = now
+                    cnt = self._node_click_counts.get(node.node_id, 0) + 1
+                    self._node_click_counts[node.node_id] = cnt
+                    if cnt >= 2:
+                        self._excluded_node_ids.add(node.node_id)
                     return AtlasDecision(state=self._state, action="select_atlas_node", point=(node.x, node.y))
                 return self._record_retry(now, "no_reachable_atlas_node")
 
