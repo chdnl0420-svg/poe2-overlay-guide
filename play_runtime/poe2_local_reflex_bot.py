@@ -411,9 +411,9 @@ def diagnose_ingame_hud_bgr(img_bgr: np.ndarray) -> Dict[str, Any]:
     w_span = cv2.countNonZero(cv2.inRange(w_span_arr, 35, 255)) / float(wide_strip.shape[1]) if wide_strip.shape[1] > 0 else 0.0
 
     # Core checks: skill bar + both orb borders + at least one colored globe (handles 0-mana combat bursts)
-    orbs_ok = (l_fr >= 0.045 and r_fr >= 0.045 and max(l_dom, r_dom) >= 0.05)
-    strip_ok = (s_ptp >= 32.0 and s_rmax >= 64.0 and s_span >= 0.65)
-    strong_core_hud = (skills_ratio >= 0.10 and l_fr >= 0.06 and r_fr >= 0.06 and max(l_dom, r_dom) >= 0.15)
+    orbs_ok = (l_fr >= 0.04 and r_fr >= 0.04 and max(l_dom, r_dom) >= 0.05)
+    strip_ok = (s_ptp >= 32.0 and s_rmax >= 64.0 and s_span >= 0.55)
+    strong_core_hud = (skills_ratio >= 0.08 and l_fr >= 0.04 and r_fr >= 0.04 and max(l_dom, r_dom) >= 0.15)
     wide_ok = (strong_core_hud and w_ptp >= 20.0 and w_rmax >= 55.0 and w_span >= 0.45)
     hud_ok = bool(skills_ratio >= 0.06 and orbs_ok and (strip_ok or wide_ok))
 

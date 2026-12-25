@@ -1792,6 +1792,63 @@ def test_hud_stays_true_when_mana_depleted_in_combat_and_returns_diag_metrics():
     assert bot.is_active_ingame_hud_bgr(frame) is True
 
 
+def test_hud_passes_real_plaza_measured_margins_and_blocks_loading_or_dark_death():
+    """Reproduce v1.1.310 live MapPlaza margins (l_fr~0.05, s_span~0.60, l_dom~0.93, r_dom~0.84, skills~0.10, w_span~0.90)."""
+    import numpy as np
+    from play_runtime import poe2_local_reflex_bot as bot
+
+    h, w = 576, 960
+    frame = np.full((h, w, 3), 18, dtype=np.uint8)
+    bottom = frame[int(h * 0.795):, :]
+
+    # Left HP globe: full red core (l_dom >= 0.92), subtle border edges (~5% of side region -> l_fr ~ 0.05)
+    left_side = bottom[:, :int(w * 0.13)]
+    left_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (15, 15, 210)
+    # Add ~5% vertical contrast columns at the rim of the globe (matching live l_fr ~ 0.050)
+    left_side[:, 4:7] = (140, 140, 140)
+    left_side[:, 7:10] = (20, 20, 20)
+    left_side[:, 10:13] = (140, 140, 140)
+    left_side[:, 13:16] = (20, 20, 20)
+    left_side[:, 16:19] = (140, 140, 140)
+
+    # Right MP globe: full blue core (r_dom >= 0.84) + rim contrast (~5% -> r_fr ~ 0.050)
+    right_side = bottom[:, int(w * 0.87):]
+    right_side[int(h * 0.06):int(h * 0.158), int(w * 0.035):int(w * 0.095)] = (210, 40, 15)
+    right_side[:, 4:7] = (140, 140, 140)
+    right_side[:, 7:10] = (20, 20, 20)
+    right_side[:, 10:13] = (140, 140, 140)
+    right_side[:, 13:16] = (20, 20, 20)
+    right_side[:, 16:19] = (140, 140, 140)
+
+    # Skill bar (~10% vertical edges)
+    skills = bottom[int(h * 0.08):int(h * 0.18), int(w * 0.735):int(w * 0.865)]
+    skills[::8, :] = (160, 140, 120)
+    skills[1::8, :] = (25, 25, 25)
+
+    # Bottom 3.5% strip with 60% span (0.603 in live Plaza) and wider 6% strip with 90% span
+    wide_strip = bottom[-max(10, int(h * 0.060)):, int(w * 0.32):int(w * 0.68)]
+    w90 = int(wide_strip.shape[1] * 0.90)
+    wide_strip[2:6, :w90] = (100, 100, 100)
+    wide_strip[6:10, :w90] = (25, 25, 25)
+    strip = bottom[-max(6, int(h * 0.035)):, int(w * 0.32):int(w * 0.68)]
+    s60 = int(strip.shape[1] * 0.60)
+    strip[2:6, :s60] = (105, 105, 105)
+    strip[6:10, :s60] = (20, 20, 20)
+
+    d = bot.diagnose_ingame_hud_bgr(frame)
+    assert d["hud"] is True, f"Expected HUD=True for live Plaza margins, got {d}"
+    assert 0.04 <= d["l_fr"] <= 0.08
+    assert 0.55 <= d["s_span"] <= 0.65
+
+    # Safety negative controls: black loading, flat gray, dark death/no-color-globes, main menu
+    assert bot.is_active_ingame_hud_bgr(np.zeros((h, w, 3), dtype=np.uint8)) is False
+    assert bot.is_active_ingame_hud_bgr(np.full((h, w, 3), 85, dtype=np.uint8)) is False
+    dark_death = frame.copy()
+    dark_death[int(h * 0.795):, :int(w * 0.13)] = 15
+    dark_death[int(h * 0.795):, int(w * 0.87):] = 15
+    assert bot.is_active_ingame_hud_bgr(dark_death) is False
+
+
 
 
 
