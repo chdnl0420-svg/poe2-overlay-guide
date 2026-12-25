@@ -12,6 +12,20 @@ from threading import Lock
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import uuid
 
+try:
+    from .vision_game_knowledge import GameKnowledgeBase
+except Exception:  # pragma: no cover
+    GameKnowledgeBase = None  # type: ignore
+
+
+class CraftEconomicAction(StrEnum):
+    CRAFT_CHEAPER_THAN_MARKET = "craft_cheaper_than_market"
+    BUY_FROM_MARKET = "buy_from_market"
+    CRAFT_UNAVAILABLE_UPGRADE = "craft_unavailable_upgrade"
+    PROFIT_CRAFT_FOR_SALE = "profit_craft_for_sale"
+    HOLD_OR_SKIP = "hold_or_skip"
+    BLOCKED = "blocked"
+
 
 class EndgameContentType(StrEnum):
     ATLAS_STANDARD = "atlas_standard"
@@ -59,6 +73,26 @@ class CraftTargetItem:
     base_value: float
     equipped: bool = False
     in_equipped_region: bool = False
+    base_name: Optional[str] = None
+    slot: str = ""
+    ilvl: int = 81
+
+
+@dataclass(frozen=True)
+class CraftingEconomicDecision:
+    decision: CraftEconomicAction
+    recommended: bool
+    reason: str
+    market_price_ex: Optional[float]
+    market_supply: int
+    expected_craft_cost_ex: float
+    base_opportunity_cost_ex: float
+    expected_sale_price_ex: float
+    net_expected_profit_ex: float
+    craft_roi: float
+    high_value_base: bool
+    blocked_reason: Optional[str] = None
+    knowledge_source: str = "offline_fallback"
 
 
 @dataclass(frozen=True)
@@ -261,12 +295,308 @@ class EndgameContentAdvisor:
 class CraftingUpgradePlanner:
     """Autonomous crafting & gear upgrade researcher optimizing net currency value & currency/hour."""
 
-    def __init__(self, root: Optional[Path | str] = None) -> None:
+    def __init__(
+        self,
+        root: Optional[Path | str] = None,
+        *,
+        knowledge_base: Optional[Any] = None,
+    ) -> None:
         if root is None:
             root = Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide" / "training"
         self.root = Path(root)
+        self.knowledge_base = knowledge_base if knowledge_base is not None else (
+            GameKnowledgeBase() if GameKnowledgeBase is not None else None
+        )
         self._lock = Lock()
         self._recipe_stats: Dict[str, Dict[str, float]] = {}
+
+    def decide_craft_or_buy(
+        self,
+        *,
+        target_item: CraftTargetItem,
+        available_currency: float,
+        market_price_ex: Optional[float] = None,
+        market_supply: int = 1,
+        orb_counts: Optional[Dict[str, float]] = None,
+        expected_craft_cost_ex: Optional[float] = None,
+        expected_sale_price_ex: Optional[float] = None,
+        purpose: str = "upgrade",  # "upgrade" | "profit"
+        for_sale: bool = False,
+        min_flip_roi: float = 0.35,
+        target_tier: str = "T2",
+        action: str = "craft",
+        destroy_confirm_open: bool = False,
+        log_decision: bool = False,
+    ) -> CraftingEconomicDecision:
+        """Apply the 3 crafting opportunity-cost principles: buy vs craft, craft if no supply, profit craft high-value base."""
+        kb = self.knowledge_base
+        base_query = target_item.base_name or target_item.name
+        base_eval = (
+            kb.evaluate_base_item(base_query, ilvl=target_item.ilvl, slot=target_item.slot or None)
+            if kb is not None
+            else None
+        )
+        high_val_base = bool(base_eval.is_high_value_base) if base_eval is not None else False
+        base_opp_cost = (
+            float(target_item.base_value)
+            if float(target_item.base_value) > 0.0
+            else (float(base_eval.base_opportunity_cost_ex) if base_eval is not None else 0.0)
+        )
+        craft_cost = (
+            float(expected_craft_cost_ex)
+            if isinstance(expected_craft_cost_ex, (int, float)) and expected_craft_cost_ex >= 0.0
+            else (
+                kb.estimate_craft_expected_cost(orb_counts, target_tier=target_tier, ilvl=target_item.ilvl)
+                if kb is not None
+                else 2.0
+            )
+        )
+        sale_est = (
+            float(expected_sale_price_ex)
+            if isinstance(expected_sale_price_ex, (int, float)) and expected_sale_price_ex >= 0.0
+            else (float(base_eval.expected_good_craft_value_ex) if base_eval is not None else 0.0)
+        )
+        rate_source = kb.get_rate_snapshot().source if kb is not None else "manual"
+
+        def _finish(dec: CraftingEconomicDecision) -> CraftingEconomicDecision:
+            if log_decision:
+                try:
+                    _atomic_append_jsonl(
+                        self.log_path,
+                        {
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "kind": "economic_decision",
+                            "item_id": target_item.item_id,
+                            "item_name": target_item.name,
+                            "decision": str(dec.decision),
+                            "recommended": dec.recommended,
+                            "market_price_ex": dec.market_price_ex,
+                            "market_supply": dec.market_supply,
+                            "expected_craft_cost_ex": dec.expected_craft_cost_ex,
+                            "base_opportunity_cost_ex": dec.base_opportunity_cost_ex,
+                            "expected_sale_price_ex": dec.expected_sale_price_ex,
+                            "net_expected_profit_ex": dec.net_expected_profit_ex,
+                            "craft_roi": dec.craft_roi,
+                            "high_value_base": dec.high_value_base,
+                            "blocked_reason": dec.blocked_reason,
+                            "reason": dec.reason,
+                        },
+                    )
+                except Exception:
+                    pass
+            return dec
+
+        safe, safe_reason = check_crafting_item_safety(
+            target_item,
+            action=action,
+            destroy_confirm_open=destroy_confirm_open,
+        )
+        if not safe:
+            return _finish(
+                CraftingEconomicDecision(
+                    decision=CraftEconomicAction.BLOCKED,
+                    recommended=False,
+                    reason=safe_reason,
+                    market_price_ex=market_price_ex,
+                    market_supply=int(market_supply),
+                    expected_craft_cost_ex=round(craft_cost, 4),
+                    base_opportunity_cost_ex=round(base_opp_cost, 4),
+                    expected_sale_price_ex=round(sale_est, 4),
+                    net_expected_profit_ex=0.0,
+                    craft_roi=0.0,
+                    high_value_base=high_val_base,
+                    blocked_reason=safe_reason,
+                    knowledge_source=rate_source,
+                )
+            )
+
+        is_profit_mode = for_sale or str(purpose or "").strip().lower() == "profit"
+        net_flip_profit = round(sale_est - craft_cost - base_opp_cost, 4)
+        craft_roi = round(net_flip_profit / max(0.01, craft_cost), 4)
+
+        # Principle 3: High-value base small-craft for profit flip
+        if is_profit_mode:
+            if not high_val_base:
+                return _finish(
+                    CraftingEconomicDecision(
+                        decision=CraftEconomicAction.HOLD_OR_SKIP,
+                        recommended=False,
+                        reason="base_not_high_value_for_profit_craft",
+                        market_price_ex=market_price_ex,
+                        market_supply=int(market_supply),
+                        expected_craft_cost_ex=round(craft_cost, 4),
+                        base_opportunity_cost_ex=round(base_opp_cost, 4),
+                        expected_sale_price_ex=round(sale_est, 4),
+                        net_expected_profit_ex=net_flip_profit,
+                        craft_roi=craft_roi,
+                        high_value_base=False,
+                        knowledge_source=rate_source,
+                    )
+                )
+            if float(available_currency) < craft_cost:
+                return _finish(
+                    CraftingEconomicDecision(
+                        decision=CraftEconomicAction.BLOCKED,
+                        recommended=False,
+                        reason="insufficient_currency",
+                        market_price_ex=market_price_ex,
+                        market_supply=int(market_supply),
+                        expected_craft_cost_ex=round(craft_cost, 4),
+                        base_opportunity_cost_ex=round(base_opp_cost, 4),
+                        expected_sale_price_ex=round(sale_est, 4),
+                        net_expected_profit_ex=net_flip_profit,
+                        craft_roi=craft_roi,
+                        high_value_base=True,
+                        blocked_reason="insufficient_currency",
+                        knowledge_source=rate_source,
+                    )
+                )
+            if net_flip_profit > 0.0 and craft_roi >= float(min_flip_roi):
+                return _finish(
+                    CraftingEconomicDecision(
+                        decision=CraftEconomicAction.PROFIT_CRAFT_FOR_SALE,
+                        recommended=True,
+                        reason="high_roi_profit_craft_on_good_base",
+                        market_price_ex=market_price_ex,
+                        market_supply=int(market_supply),
+                        expected_craft_cost_ex=round(craft_cost, 4),
+                        base_opportunity_cost_ex=round(base_opp_cost, 4),
+                        expected_sale_price_ex=round(sale_est, 4),
+                        net_expected_profit_ex=net_flip_profit,
+                        craft_roi=craft_roi,
+                        high_value_base=True,
+                        knowledge_source=rate_source,
+                    )
+                )
+            return _finish(
+                CraftingEconomicDecision(
+                    decision=CraftEconomicAction.HOLD_OR_SKIP,
+                    recommended=False,
+                    reason="insufficient_profit_roi",
+                    market_price_ex=market_price_ex,
+                    market_supply=int(market_supply),
+                    expected_craft_cost_ex=round(craft_cost, 4),
+                    base_opportunity_cost_ex=round(base_opp_cost, 4),
+                    expected_sale_price_ex=round(sale_est, 4),
+                    net_expected_profit_ex=net_flip_profit,
+                    craft_roi=craft_roi,
+                    high_value_base=True,
+                    knowledge_source=rate_source,
+                )
+            )
+
+        # Principle 2: Zero market supply -> craft unavailable upgrade directly
+        supply = max(0, int(market_supply))
+        if supply == 0 or market_price_ex is None:
+            if float(available_currency) < craft_cost:
+                return _finish(
+                    CraftingEconomicDecision(
+                        decision=CraftEconomicAction.BLOCKED,
+                        recommended=False,
+                        reason="insufficient_currency",
+                        market_price_ex=market_price_ex,
+                        market_supply=supply,
+                        expected_craft_cost_ex=round(craft_cost, 4),
+                        base_opportunity_cost_ex=round(base_opp_cost, 4),
+                        expected_sale_price_ex=round(sale_est, 4),
+                        net_expected_profit_ex=net_flip_profit,
+                        craft_roi=craft_roi,
+                        high_value_base=high_val_base,
+                        blocked_reason="insufficient_currency",
+                        knowledge_source=rate_source,
+                    )
+                )
+            return _finish(
+                CraftingEconomicDecision(
+                    decision=CraftEconomicAction.CRAFT_UNAVAILABLE_UPGRADE,
+                    recommended=True,
+                    reason="no_market_supply_craft_directly",
+                    market_price_ex=market_price_ex,
+                    market_supply=supply,
+                    expected_craft_cost_ex=round(craft_cost, 4),
+                    base_opportunity_cost_ex=round(base_opp_cost, 4),
+                    expected_sale_price_ex=round(sale_est, 4),
+                    net_expected_profit_ex=net_flip_profit,
+                    craft_roi=craft_roi,
+                    high_value_base=high_val_base,
+                    knowledge_source=rate_source,
+                )
+            )
+
+        # Principle 1: Opportunity-cost comparison (market price vs expected crafting cost)
+        mkt_px = float(market_price_ex)
+        if mkt_px > craft_cost:
+            if float(available_currency) < craft_cost:
+                return _finish(
+                    CraftingEconomicDecision(
+                        decision=CraftEconomicAction.BLOCKED,
+                        recommended=False,
+                        reason="insufficient_currency",
+                        market_price_ex=mkt_px,
+                        market_supply=supply,
+                        expected_craft_cost_ex=round(craft_cost, 4),
+                        base_opportunity_cost_ex=round(base_opp_cost, 4),
+                        expected_sale_price_ex=round(sale_est, 4),
+                        net_expected_profit_ex=round(mkt_px - craft_cost, 4),
+                        craft_roi=round((mkt_px - craft_cost) / max(0.01, craft_cost), 4),
+                        high_value_base=high_val_base,
+                        blocked_reason="insufficient_currency",
+                        knowledge_source=rate_source,
+                    )
+                )
+            savings = round(mkt_px - craft_cost, 4)
+            return _finish(
+                CraftingEconomicDecision(
+                    decision=CraftEconomicAction.CRAFT_CHEAPER_THAN_MARKET,
+                    recommended=True,
+                    reason="market_price_exceeds_expected_craft_cost",
+                    market_price_ex=mkt_px,
+                    market_supply=supply,
+                    expected_craft_cost_ex=round(craft_cost, 4),
+                    base_opportunity_cost_ex=round(base_opp_cost, 4),
+                    expected_sale_price_ex=round(sale_est, 4),
+                    net_expected_profit_ex=savings,
+                    craft_roi=round(savings / max(0.01, craft_cost), 4),
+                    high_value_base=high_val_base,
+                    knowledge_source=rate_source,
+                )
+            )
+
+        # Market purchase is cheaper than crafting expected cost
+        if float(available_currency) < mkt_px:
+            return _finish(
+                CraftingEconomicDecision(
+                    decision=CraftEconomicAction.BLOCKED,
+                    recommended=False,
+                    reason="insufficient_currency",
+                    market_price_ex=mkt_px,
+                    market_supply=supply,
+                    expected_craft_cost_ex=round(craft_cost, 4),
+                    base_opportunity_cost_ex=round(base_opp_cost, 4),
+                    expected_sale_price_ex=round(sale_est, 4),
+                    net_expected_profit_ex=round(craft_cost - mkt_px, 4),
+                    craft_roi=0.0,
+                    high_value_base=high_val_base,
+                    blocked_reason="insufficient_currency",
+                    knowledge_source=rate_source,
+                )
+            )
+        return _finish(
+            CraftingEconomicDecision(
+                decision=CraftEconomicAction.BUY_FROM_MARKET,
+                recommended=True,
+                reason="market_purchase_cheaper_than_crafting",
+                market_price_ex=mkt_px,
+                market_supply=supply,
+                expected_craft_cost_ex=round(craft_cost, 4),
+                base_opportunity_cost_ex=round(base_opp_cost, 4),
+                expected_sale_price_ex=round(sale_est, 4),
+                net_expected_profit_ex=round(craft_cost - mkt_px, 4),
+                craft_roi=0.0,
+                high_value_base=high_val_base,
+                knowledge_source=rate_source,
+            )
+        )
 
     @property
     def log_path(self) -> Path:
@@ -398,6 +728,9 @@ def summarize_endgame_crafting_progress(root: Path | str) -> Dict[str, Any]:
         "overall_currency_per_hour": 0.0,
         "best_content": None,
         "best_content_cph": 0.0,
+        "economic_decisions": 0,
+        "buy_from_market_count": 0,
+        "profit_craft_count": 0,
     }
     if not log_path.is_file():
         return out
@@ -429,6 +762,13 @@ def summarize_endgame_crafting_progress(root: Path | str) -> Dict[str, Any]:
                 out["net_craft_profit"] = round(
                     float(out["net_craft_profit"]) + float(row.get("net_currency_profit") or 0.0), 4
                 )
+            elif kind == "economic_decision":
+                out["economic_decisions"] += 1
+                dec = str(row.get("decision") or "")
+                if dec == str(CraftEconomicAction.BUY_FROM_MARKET):
+                    out["buy_from_market_count"] += 1
+                elif dec == str(CraftEconomicAction.PROFIT_CRAFT_FOR_SALE):
+                    out["profit_craft_count"] += 1
     except Exception:
         pass
 
@@ -452,7 +792,7 @@ def summarize_endgame_crafting_progress(root: Path | str) -> Dict[str, Any]:
 def format_endgame_crafting_summary_line(root: Path | str) -> str:
     """Return a concise 1-line Korean summary highlighting net currency/hour (empty if no data)."""
     s = summarize_endgame_crafting_progress(root)
-    if s["content_runs"] <= 0 and s["craft_attempts"] <= 0:
+    if s["content_runs"] <= 0 and s["craft_attempts"] <= 0 and s["economic_decisions"] <= 0:
         return ""
     parts: List[str] = []
     if s["content_runs"] > 0:
@@ -460,4 +800,8 @@ def format_endgame_crafting_summary_line(root: Path | str) -> str:
         parts.append(f"시간당 커런시 {s['overall_currency_per_hour']:.1f}/h (최고 {best_ko} {s['best_content_cph']:.1f}/h)")
     if s["craft_attempts"] > 0:
         parts.append(f"크래프팅 {s['craft_wins']}/{s['craft_attempts']}승 (순이익 {s['net_craft_profit']:+.1f})")
+    if s["economic_decisions"] > 0:
+        parts.append(
+            f"경제판단 {s['economic_decisions']}건 (시장구매 {s['buy_from_market_count']} · 베이스장사 {s['profit_craft_count']})"
+        )
     return "엔드게임·크래프팅: " + " · ".join(parts)

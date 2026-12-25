@@ -2,6 +2,7 @@ import json
 
 from play_runtime.vision_endgame_crafting import (
     ContentRunRecord,
+    CraftEconomicAction,
     CraftTargetItem,
     CraftingUpgradePlanner,
     EndgameContentAdvisor,
@@ -11,6 +12,7 @@ from play_runtime.vision_endgame_crafting import (
     format_endgame_crafting_summary_line,
     summarize_endgame_crafting_progress,
 )
+from play_runtime.vision_game_knowledge import GameKnowledgeBase
 
 
 def test_endgame_content_advisor_optimizes_net_currency_per_hour(tmp_path):
@@ -142,3 +144,96 @@ def test_endgame_crafting_summary_and_session_wiring(tmp_path):
     with diag._lock:
         payload = diag._build_status_payload_locked()
     assert payload["endgame_crafting"]["best_content"] == "breach"
+
+
+def test_crafting_three_economic_opportunity_cost_principles(tmp_path):
+    kb = GameKnowledgeBase(data_dir=tmp_path / "no_data", cache_path=tmp_path / "rates.json")
+    planner = CraftingUpgradePlanner(root=tmp_path, knowledge_base=kb)
+
+    stash_bow = CraftTargetItem("bow_base_1", "쌍줄 활", base_value=2.0, slot="bow", ilvl=81)
+
+    # Principle 1a: market_price_ex > expected_craft_cost_ex -> craft cheaper than market
+    d_craft = planner.decide_craft_or_buy(
+        target_item=stash_bow,
+        available_currency=30.0,
+        market_price_ex=18.0,
+        market_supply=5,
+        orb_counts={"alchemy": 1, "exalted": 3},
+        target_tier="T2",
+        log_decision=True,
+    )
+    assert d_craft.decision == CraftEconomicAction.CRAFT_CHEAPER_THAN_MARKET
+    assert d_craft.recommended is True
+    assert d_craft.market_price_ex > d_craft.expected_craft_cost_ex
+    assert d_craft.net_expected_profit_ex > 0.0
+
+    # Principle 1b: market_price_ex <= expected_craft_cost_ex -> buy from market
+    d_buy = planner.decide_craft_or_buy(
+        target_item=stash_bow,
+        available_currency=30.0,
+        market_price_ex=4.0,
+        market_supply=8,
+        expected_craft_cost_ex=9.0,
+        log_decision=True,
+    )
+    assert d_buy.decision == CraftEconomicAction.BUY_FROM_MARKET
+    assert d_buy.recommended is True
+
+    # Principle 2: market_supply == 0 -> craft unavailable upgrade directly
+    d_no_supply = planner.decide_craft_or_buy(
+        target_item=stash_bow,
+        available_currency=30.0,
+        market_price_ex=None,
+        market_supply=0,
+        expected_craft_cost_ex=6.0,
+        log_decision=True,
+    )
+    assert d_no_supply.decision == CraftEconomicAction.CRAFT_UNAVAILABLE_UPGRADE
+    assert d_no_supply.recommended is True
+
+    # Principle 3a: High-value base small-craft for profit -> profit_craft_for_sale
+    ring_base = CraftTargetItem("ring_good", "자수정 반지", base_value=1.0, slot="ring", ilvl=80)
+    d_profit = planner.decide_craft_or_buy(
+        target_item=ring_base,
+        available_currency=15.0,
+        orb_counts={"alchemy": 1, "exalted": 2},
+        target_tier="T3",
+        purpose="profit",
+        expected_sale_price_ex=12.0,
+        log_decision=True,
+    )
+    assert d_profit.decision == CraftEconomicAction.PROFIT_CRAFT_FOR_SALE
+    assert d_profit.recommended is True
+    assert d_profit.high_value_base is True
+    assert d_profit.craft_roi >= 0.35
+
+    # Principle 3b: Low-value base rejected for profit craft flip -> hold_or_skip
+    bad_base = CraftTargetItem("bow_bad", "조잡한 활", base_value=0.5, slot="bow", ilvl=81)
+    d_skip = planner.decide_craft_or_buy(
+        target_item=bad_base,
+        available_currency=15.0,
+        expected_craft_cost_ex=2.0,
+        purpose="profit",
+        expected_sale_price_ex=10.0,
+    )
+    assert d_skip.decision == CraftEconomicAction.HOLD_OR_SKIP
+    assert d_skip.recommended is False
+    assert d_skip.high_value_base is False
+
+    # Safety hard-block still applies in economic decision planner
+    equipped_bow = CraftTargetItem("eq_1", "과부우박", base_value=50.0, equipped=True)
+    d_blk = planner.decide_craft_or_buy(
+        target_item=equipped_bow,
+        available_currency=100.0,
+        market_supply=0,
+        expected_craft_cost_ex=2.0,
+    )
+    assert d_blk.decision == CraftEconomicAction.BLOCKED
+    assert d_blk.blocked_reason == "equipped_item_protected"
+
+    summary = summarize_endgame_crafting_progress(tmp_path)
+    assert summary["economic_decisions"] == 4
+    assert summary["buy_from_market_count"] == 1
+    assert summary["profit_craft_count"] == 1
+    line = format_endgame_crafting_summary_line(tmp_path)
+    assert "경제판단 4건" in line
