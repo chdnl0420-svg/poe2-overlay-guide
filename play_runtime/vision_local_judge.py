@@ -16,9 +16,8 @@ from .vision_reward_guard import guarded_reward
 _LOCK = threading.Lock()
 _LOCAL_LEDGER = "vision_local_judge.json"
 _MIN_HP_DROP_PX = 4
-_SHIELD_DROP_RATIO = 0.15
+_LIFE_DROP_RATIO = 0.15
 _STAGNANT_MAD = 1.5
-_MOVED_MAD = 3.0
 _CLOCK_RESET_DROP_SEC = 60.0
 
 
@@ -37,14 +36,15 @@ def _death_detected(frame: np.ndarray) -> bool:
         return False
 
 
-def _shield_ratio(frame: np.ndarray) -> float:
-    # Right-bottom globe region (unmasked in vision_pending frames)
-    globe = frame[494:549, 869:922].astype(np.int16)
-    if globe.size == 0:
-        return 0.0
-    # Cyan/blue ES or mana fill pixels
-    blue_dom = (globe[:, :, 0] - globe[:, :, 2]) >= 36
-    return float(blue_dom.mean())
+def _life_ratio(frame: np.ndarray) -> float | None:
+    core = frame[478:548, 42:74].astype(np.int16)
+    if not core.size:
+        return None
+    blue, green, red = cv2.split(core)
+    filled = ((red >= 70) & (red - np.maximum(blue, green) >= 36)).mean(axis=1) > 0.5
+    if not filled[-1] or np.any(filled[:-1] & ~filled[1:]):
+        return None
+    return float(filled.mean())
 
 
 def _playfield_mad(before: np.ndarray, after: np.ndarray) -> float:
@@ -77,16 +77,19 @@ def judge_pair_local(
     strength = 1
 
     died = _death_detected(after_bgr)
-    shield_drop = _shield_ratio(before_bgr) - _shield_ratio(after_bgr)
-    took_hit = died or shield_drop >= _SHIELD_DROP_RATIO
+    before_life = _life_ratio(before_bgr)
+    after_life = _life_ratio(after_bgr)
+    took_hit = died or (
+        before_life is not None and after_life is not None
+        and before_life - after_life >= _LIFE_DROP_RATIO
+    )
 
-    if category in _vj._OPPORTUNITIES:
-        # Never assign positive reward for inaction.
+    if took_hit:
+        outcome = "failure"
+        strength = 3 if died else 2
+    elif category in _vj._OPPORTUNITIES:
         evasion = None
-        if category == "idle_evade" and took_hit:
-            outcome = "failure"
-            strength = 3 if died else 2
-        elif category == "idle_attack" and before_bar is not None and after_bar is not None:
+        if category == "idle_attack" and before_bar is not None and after_bar is not None:
             if before_bar[0] == after_bar[0] and abs(before_bar[2] - after_bar[2]) < 2:
                 outcome = "failure"
                 strength = 1
@@ -95,10 +98,7 @@ def judge_pair_local(
                 outcome = "failure"
                 strength = 1
     elif category in ("attack", "skill"):
-        if died:
-            outcome = "failure"
-            strength = 3
-        elif (
+        if (
             before_bar is not None
             and after_bar is not None
             and before_bar[0] == after_bar[0]
@@ -108,14 +108,6 @@ def judge_pair_local(
             drop = before_bar[2] - after_bar[2]
             outcome = "success"
             strength = 1 if drop < 12 else (2 if drop < 28 else 3)
-    else:
-        # Evasion / movement categories (never assign positive reward for plain movement)
-        if took_hit:
-            outcome = "failure"
-            strength = 3 if died else 2
-        elif category in ("dodge", "escape_shot") and _playfield_mad(before_bgr, after_bgr) >= _MOVED_MAD:
-            outcome = "success"
-            strength = 1
 
     if outcome == "unknown":
         return dict(

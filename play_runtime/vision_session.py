@@ -1,5 +1,6 @@
 """One explicit screen-policy session. Never start the legacy play loop."""
 from collections import deque
+from copy import deepcopy
 import configparser
 import ctypes
 from contextlib import ExitStack
@@ -20,6 +21,12 @@ import time
 from typing import Callable
 
 from . import demo_recording as demo
+from .vision_ppo_quest import QuestEvidence
+
+try:
+    from .vision_ppo_session import PracticePPO
+except ImportError:
+    PracticePPO = None
 
 _lock = threading.Lock()
 _current_diag = threading.local()
@@ -3702,14 +3709,33 @@ def _play(
     town_gate = None
     target = None
     our_teardown_flags = False
+    ppo = None
+    ppo_active = False
+    quest_tail = None
+    quest_source = None
+    quest_time = None
+    credited_quests = set()
+
+    def interrupt_ppo(*, reset_quest=True):
+        nonlocal ppo_active, quest_tail
+        if reset_quest:
+            quest_tail = None
+        if ppo_active:
+            ppo_active = False
+            try:
+                ppo.invalidate()
+            except Exception:
+                pass
 
     def release_worker(action, params):
+        interrupt_ppo()
         result = bot.call_worker(action, params)
         if action == "vision_release":
             diag.record_attack_response(getattr(session, "worker", None), action, params, result)
         return result
 
     def release_inputs():
+        interrupt_ppo()
         if actions is not None:
             try:
                 actions.release(release_worker)
@@ -3717,6 +3743,7 @@ def _play(
                 pass
 
     def release_held_inputs():
+        interrupt_ppo()
         if _actions_holding(actions):
             release_inputs()
 
@@ -4508,6 +4535,7 @@ def _play(
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
             nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
+            interrupt_ppo()
             reset_opportunity()
             if release:
                 release_inputs()
@@ -4985,6 +5013,46 @@ def _play(
                         stop_label=stop_label,
                         mode_label=mode_label,
                     )
+                    pre_changed = False
+                    if practice is True and not preview and PracticePPO is not None:
+                        pre_kind, pre_changed = zone_tracker.poll(force=True)
+                        if pre_changed:
+                            interrupt_ppo()
+                        if (screen_check_exc is None and live_snap.allow_play
+                                and pre_kind in ("field", "combat")
+                                and zone_tracker.log_zone_kind not in ("town", "hideout")
+                                and (town_gate is None or _town_state_name(getattr(town_gate, "state", "")) in ("", "idle"))):
+                            _require(
+                                panel_veto is None or not panel_veto(frame),
+                                "안전 패널 감지로 대기합니다.", code="panel_veto", category="guard",
+                            )
+                            pre = preflight_window_safe(hwnd, pid, created)
+                            if not pre.allow_play:
+                                raise_liveness_block(pre)
+                            guard()
+                            if 0 <= time.monotonic() - after <= .16:
+                                if ppo is None:
+                                    ppo = PracticePPO(root_path, predictor)
+                                quest_path = zone_tracker.resolved_log_path
+                                quest_binding = (quest_path, pid, created)
+                                quest = None
+                                if (quest_tail is None or quest_binding != quest_source
+                                        or not 0 < after - quest_time <= .8):
+                                    quest_tail = QuestEvidence(quest_path, pid) if quest_path else None
+                                    quest_source = quest_binding
+                                else:
+                                    quest = quest_tail.poll(after)
+                                quest_time = after
+                                ppo_active = True
+                                if quest and quest["quest_id"] not in credited_quests:
+                                    credited_quests.add(quest["quest_id"])
+                                    ppo.observe(frame, after, quest=quest)
+                                else:
+                                    ppo.observe(frame, after)
+                            else:
+                                interrupt_ppo()
+                        else:
+                            interrupt_ppo()
                     if screen_check_exc is None:
                         prediction = _predict(predictor, frame)
                         diag.record_prediction(prediction)
@@ -5006,9 +5074,9 @@ def _play(
                         else ""
                     )
                     zone_kind, zone_changed = zone_tracker.poll(
-                        force=(town_state_before == "awaiting_transition")
+                        force=(ppo_active or town_state_before == "awaiting_transition")
                     )
-                    if zone_changed:
+                    if zone_changed or pre_changed:
                         release_held_inputs()
                         clicks.on_zone_change()
                         hub_empty_streak = 0
@@ -6057,6 +6125,36 @@ def _play(
                                 role_by_key = pre_role_by_key
                             else:
                                 role_by_key = _resolve_role_by_key(frame, eff_keys, slots)
+                        decision = None
+                        safe_move = (
+                            ppo_active and use_sustained and eff_prediction is prediction
+                            and zone_kind in ("field", "combat") and not drop
+                            and ranged.permit is None and has_move
+                            and 0 <= time.monotonic() - after <= .25
+                        )
+                        if (safe_move and has_right and role_by_key.get("mouse_right") == "primary"
+                                and all(k in _MOVE_KEYS or k == "mouse_right" for k in eff_keys)):
+                            decision = ppo
+                            chosen = decision.choose(frame, after, deepcopy(prediction), dict(role_by_key))
+                            subset = chosen.get("keys") if isinstance(chosen, dict) else None
+                            moves = [k for k in eff_keys if k in _MOVE_KEYS]
+                            if (subset not in (eff_keys, moves, ["mouse_right"])
+                                    or chosen != dict(prediction, keys=subset)
+                                    or not ppo_active or not 0 <= time.monotonic() - after <= .25):
+                                release_held_inputs()
+                                continue
+                            if subset != eff_keys:
+                                eff_keys = list(subset)
+                                eff_prediction = dict(prediction, keys=eff_keys)
+                                eff_target_pixel = _point(eff_prediction, shot, frame)
+                                eff_plan = _plan(eff_keys, bindings, eff_target_pixel) if eff_target_pixel else None
+                                role_by_key = _resolve_role_by_key(frame, eff_keys, slots)
+                                if (not eff_plan or eff_target_pixel != target_pixel
+                                        or ("mouse_right" in eff_keys and role_by_key.get("mouse_right") != "primary")):
+                                    release_held_inputs()
+                                    continue
+                        else:
+                            interrupt_ppo(reset_quest=not (safe_move and all(k in _MOVE_KEYS for k in eff_keys)))
                         walk_only = callable(_is_walk_only) and (_is_walk_only(eff_keys) is True)
                         plan_walk_only = (
                             not isinstance(eff_plan, (list, tuple))
@@ -6240,6 +6338,14 @@ def _play(
                                     _clear_aim(bot, last_screen[0], aim)
                                 if action == "vision_hold":
                                     _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_roles)
+                                    if decision is not None:
+                                        _require(
+                                            ppo_active and sorted(_vision_hold_labels(params, bindings)) == sorted(eff_keys),
+                                            "선택한 홀드와 달라 입력을 보류했습니다.",
+                                            code="unverified_attack_slot", category="guard",
+                                        )
+                                elif action == "vision_release":
+                                    interrupt_ppo()
                                 if action == "click" or (
                                     action == "vision_hold"
                                     and isinstance(params, dict)
@@ -6264,7 +6370,11 @@ def _play(
                                     params,
                                     allow_own_right=_actions_holding_right(actions),
                                 )
-                                dispatch_ms = max(0.0, (time.monotonic() - dispatch_start) * 1000.0)
+                                dispatch_end = time.monotonic()
+                                dispatch_ms = max(0.0, (dispatch_end - dispatch_start) * 1000.0)
+                                if (decision is not None and ppo_active and action == "vision_hold"
+                                        and result.get("ok") is True and not _is_cooldown_result(result)):
+                                    decision.ack(dict(params), dict(result), dispatch_end)
                             except _Stop as exc:
                                 release_held_inputs()
                                 if exc.code in _PER_ACTION_VETO_CODES:
@@ -6319,16 +6429,23 @@ def _play(
                             return result
 
                         if use_sustained:
-                            success = sustained_step(
-                                eff_prediction,
-                                shot=shot,
-                                frame=frame,
-                                bindings=bindings,
-                                allow=allow,
-                                worker=worker,
-                                role_by_key=role_by_key,
-                                release_worker=release_worker,
-                            )
+                            success = False
+                            try:
+                                success = sustained_step(
+                                    eff_prediction,
+                                    shot=shot,
+                                    frame=frame,
+                                    bindings=bindings,
+                                    allow=allow,
+                                    worker=worker,
+                                    role_by_key=role_by_key,
+                                    release_worker=release_worker,
+                                )
+                            finally:
+                                if decision is not None:
+                                    decision.end_step(success is True and ppo_active)
+                                    if success is not True:
+                                        interrupt_ppo()
                             if not success:
                                 release_held_inputs()
                         else:

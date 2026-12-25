@@ -125,7 +125,7 @@ def test_click_gate_allows_free_play_without_over_gating():
     assert gate.evaluate("mouse_left", (520, 320), frame_sig=sig) == (True, "")
 
 
-def test_local_judge_scores_dodge_not_plain_move_and_feeds_live_trainer(tmp_path: Path):
+def test_local_judge_scores_hits_not_unverified_evasion_and_feeds_live_trainer(tmp_path: Path):
     root = tmp_path
     (root / "vision_auto.enabled").write_text("", encoding="ascii")
 
@@ -135,12 +135,19 @@ def test_local_judge_scores_dodge_not_plain_move_and_feeds_live_trainer(tmp_path
     after_moved = _dummy_frame(90)
     after_same = _dummy_frame(40)
 
+
+    def target(step):
+        frame = _dummy_frame(0)
+        frame[16:24, 381:421] = 255
+        frame[32:40, 317:573 - 16 * step] = (0, 0, 240)
+        return frame
+
     batch_a_rows = [
-        ({"t": 200.0 + i * 4.0, "segment": 2, "actions": ["dodge"], "cursor": [0.6, 0.5]}, before, after_moved)
+        ({"t": 200.0 + i * 4.0, "segment": 2, "actions": ["attack"], "cursor": [0.6, 0.5]}, target(i + 4), target(i + 5))
         for i in range(4)
     ]
     batch_z_rows = [
-        ({"t": 100.0 + i * 4.0, "segment": 1, "actions": ["dodge"], "cursor": [0.4, 0.5]}, before, after_moved)
+        ({"t": 100.0 + i * 4.0, "segment": 1, "actions": ["attack"], "cursor": [0.4, 0.5]}, target(i), target(i + 1))
         for i in range(4)
     ]
     batch_plain_move_rows = [
@@ -148,8 +155,13 @@ def test_local_judge_scores_dodge_not_plain_move_and_feeds_live_trainer(tmp_path
         for i in range(2)
     ]
     batch_stagnant_rows = [
-        ({"t": 350.0, "segment": 4, "actions": ["dodge"], "cursor": [0.5, 0.4]}, before, after_same)
+        ({"t": 350.0, "segment": 4, "actions": ["dodge"], "cursor": [0.5, 0.4]}, before, after_same),
+        ({"t": 354.0, "segment": 4, "actions": ["dodge"], "cursor": [0.5, 0.4]}, before, after_moved),
     ]
+    for row, first, last in batch_plain_move_rows + batch_stagnant_rows:
+        result = vision_local_judge.judge_pair_local(first, last, row, {})
+        assert result["outcome"] == "unknown"
+        assert result["reward"] is None
 
     _write_pending_batch(root, "aaa_later", batch_a_rows)
     _write_pending_batch(root, "zzz_earlier", batch_z_rows)
@@ -158,10 +170,9 @@ def test_local_judge_scores_dodge_not_plain_move_and_feeds_live_trainer(tmp_path
 
     cancel = threading.Event()
     res = vision_local_judge.judge_pending_local(root, cancel)
-    assert res["judged"] == 11
-    # Only the 8 dodge samples with movement are accepted; plain move_right and stagnant dodge are NOT rewarded
+    assert res["judged"] == 12
     assert res["accepted"] == 8
-    assert res["uncertain"] == 3
+    assert res["uncertain"] == 4
 
     # Verify LiveTrainer._training_snapshot sees the newly published local feedback samples
     snapshot = vision_live_training._training_snapshot(root, min_samples=8, cancel=cancel)

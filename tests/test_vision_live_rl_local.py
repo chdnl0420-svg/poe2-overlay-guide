@@ -12,7 +12,7 @@ from play_runtime import vision_live_training as vlt
 from play_runtime import vision_local_judge as vlj
 
 
-def _make_frame(bar_width=140, shield_fill=0.8, playfield_val=40):
+def _make_frame(bar_width=140, mana_fill=0.8, playfield_val=40):
     frame = np.zeros((576, 960, 3), dtype=np.uint8)
     # Playfield
     frame[96:448, 448:704] = playfield_val
@@ -20,9 +20,8 @@ def _make_frame(bar_width=140, shield_fill=0.8, playfield_val=40):
     if bar_width > 0:
         frame[32:40, 269 + 48 : 269 + 48 + bar_width] = (0, 0, 240)
         frame[16:24, 269 + 112 : 269 + 152] = (255, 255, 255)
-    # Right-bottom shield/mana globe [494:549, 869:922]
-    if shield_fill > 0:
-        h = int((549 - 494) * shield_fill)
+    if mana_fill > 0:
+        h = int((549 - 494) * mana_fill)
         frame[549 - h : 549, 869:922] = (220, 120, 20)
     return frame
 
@@ -50,38 +49,45 @@ def _write_pending_batch(root: Path, batch_name: str, pairs: list[tuple[dict, np
     return folder
 
 
-def test_local_judge_offense_hit_shield_drop_idle_and_uncertain(tmp_path):
+def test_local_judge_offense_hit_mana_drop_idle_and_uncertain(tmp_path):
     root = tmp_path / "training"
     root.mkdir()
     (root / "vision_auto.enabled").write_text("", encoding="utf8")
 
     # 1) Attack reduces enemy HP bar -> positive reward
-    b1 = _make_frame(bar_width=140, shield_fill=0.8)
-    a1 = _make_frame(bar_width=100, shield_fill=0.8)
+    b1 = _make_frame(bar_width=140, mana_fill=0.8)
+    a1 = _make_frame(bar_width=100, mana_fill=0.8)
     r1 = dict(segment=0, t=1.0, actions=["attack"], cursor=[0.5, 0.5])
 
-    # 2) Dodge fails (shield drops sharply) -> negative reward
-    b2 = _make_frame(bar_width=100, shield_fill=0.8)
-    a2 = _make_frame(bar_width=100, shield_fill=0.4)
+    b2 = _make_frame(bar_width=100, mana_fill=0.8)
+    a2 = _make_frame(bar_width=100, mana_fill=0.4)
     r2 = dict(segment=0, t=5.0, actions=["dodge"], cursor=[0.5, 0.5])
 
-    # 3) Idle evade fails (shield drops sharply) -> negative reward (never positive)
-    b3 = _make_frame(bar_width=100, shield_fill=0.8)
-    a3 = _make_frame(bar_width=100, shield_fill=0.4)
+    b3 = _make_frame(bar_width=100, mana_fill=0.8)
+    a3 = _make_frame(bar_width=100, mana_fill=0.4)
     r3 = dict(segment=0, t=10.0, actions=[], cursor=None, opportunity="idle_evade")
 
     # 4) Ambiguous attack (no HP drop) -> uncertain (not published)
-    b4 = _make_frame(bar_width=100, shield_fill=0.8)
-    a4 = _make_frame(bar_width=100, shield_fill=0.8)
+    b4 = _make_frame(bar_width=100, mana_fill=0.8)
+    a4 = _make_frame(bar_width=100, mana_fill=0.8)
     r4 = dict(segment=0, t=15.0, actions=["attack"], cursor=[0.5, 0.5])
 
-    _write_pending_batch(root, "a" * 32, [(r1, b1, a1), (r2, b2, a2), (r3, b3, a3), (r4, b4, a4)])
+    for row in (r2, r3):
+        result = vlj.judge_pair_local(b2, a2, row, {})
+        assert result["outcome"] == "unknown"
+        assert result["reward"] is None
+
+    death = b2.copy()
+    death[:16, :16] = 255
+    _write_pending_batch(root, "a" * 32, [(r1, b1, a1), (r2, b2, a2), (r3, b3, a3), (r4, b4, a4),
+        (dict(r2, t=20.0), b2, death), (dict(r3, t=25.0), b3, death)])
 
     cancel = threading.Event()
-    counts = vlj.judge_pending_local(root, cancel)
-    assert counts["judged"] == 4
+    with patch.object(vlj, "_death_detected", side_effect=lambda frame: bool(frame[4, 4, 0] > 240)):
+        counts = vlj.judge_pending_local(root, cancel)
+    assert counts["judged"] == 6
     assert counts["accepted"] == 3
-    assert counts["uncertain"] == 1
+    assert counts["uncertain"] == 3
     assert counts["failed"] == 0
 
     manifest = root / "vision_feedback" / ("local_" + "a" * 32) / "manifest.jsonl"
@@ -144,8 +150,8 @@ def test_live_trainer_runs_local_judge_and_training_without_api_consent(tmp_path
     (policy_dir / "candidate.pt").write_bytes(b"model")
     (policy_dir / "metrics.json").write_text("{}", encoding="utf8")
 
-    b1 = _make_frame(bar_width=140, shield_fill=0.8)
-    a1 = _make_frame(bar_width=100, shield_fill=0.8)
+    b1 = _make_frame(bar_width=140, mana_fill=0.8)
+    a1 = _make_frame(bar_width=100, mana_fill=0.8)
     r1 = dict(segment=0, t=1.0, actions=["attack"], cursor=[0.5, 0.5])
     _write_pending_batch(root, "b" * 32, [(r1, b1, a1)])
 
@@ -188,8 +194,8 @@ def test_live_trainer_falls_back_to_local_judge_when_api_judge_returns_zero(tmp_
     (policy_dir / "candidate.pt").write_bytes(b"model")
     (policy_dir / "metrics.json").write_text("{}", encoding="utf8")
 
-    b1 = _make_frame(bar_width=140, shield_fill=0.8)
-    a1 = _make_frame(bar_width=100, shield_fill=0.8)
+    b1 = _make_frame(bar_width=140, mana_fill=0.8)
+    a1 = _make_frame(bar_width=100, mana_fill=0.8)
     r1 = dict(segment=0, t=1.0, actions=["attack"], cursor=[0.5, 0.5])
     _write_pending_batch(root, "c" * 32, [(r1, b1, a1)])
 

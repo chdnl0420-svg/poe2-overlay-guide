@@ -283,6 +283,101 @@ def _wait_commit(commit, keepalive, timeout=15):
             return False
 
 
+def _ppo_payload(request):
+    if not isinstance(request, dict):
+        raise ValueError()
+    if request.get("op") == "act" and request.keys() == {"op", "obs", "mask"}:
+        obs, mask = request["obs"], request["mask"]
+        if not (isinstance(obs, list) and len(obs) == 12
+                and all(type(x) in (int, float) for x in obs)
+                and isinstance(mask, list) and len(mask) == 3 and any(mask)
+                and all(type(x) is bool for x in mask)):
+            raise ValueError()
+    elif request.get("op") == "learn" and request.keys() == {"op", "decisions", "rewards"}:
+        for key in ("decisions", "rewards"):
+            rows = request[key]
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError()
+        if not request["decisions"]:
+            raise ValueError()
+    else:
+        raise ValueError()
+    data = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
+    if len(data) > 1048576:
+        raise ValueError()
+    return data
+
+
+def _ppo_result(request, result):
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return {"ok": False}
+    if not isinstance(result.get("policy_id"), str) or not result["policy_id"].strip():
+        raise ValueError()
+    def number(x):
+        return type(x) in (int, float) and math.isfinite(x)
+    if request["op"] == "act":
+        a, p = result["action"], result["probabilities"]
+        if not (type(a) is int and 0 <= a < 3 and request["mask"][a]
+                and isinstance(p, list) and len(p) == 3
+                and all(number(x) and 0 <= x <= 1 for x in p)
+                and number(result["old_logprob"])):
+            raise ValueError()
+        fields = ("action", "probabilities", "old_logprob")
+    else:
+        fields = ("before", "after", "policy_loss", "value_loss")
+        if not (all(number(result[k]) for k in fields)
+                and 0 <= result["before"] <= 1 and 0 <= result["after"] <= 1):
+            raise ValueError()
+    return {k: result[k] for k in ("ok", "policy_id", *fields)}
+
+
+def _load_ppo(script, digest):
+    import importlib.util
+    import types
+    root = Path(script).resolve().parent.parent
+    for package, names in (("tools", ("poe2_rollout", "poe2_ppo")),
+                           ("play_runtime", ("vision_ppo_worker",))):
+        parent = types.ModuleType(package)
+        parent.__path__ = []
+        sys.modules[package] = parent
+        for name in names:
+            path = root / package / (name + ".py")
+            if path.resolve() != path or not path.is_file():
+                raise ValueError()
+            spec = importlib.util.spec_from_file_location(package + "." + name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            setattr(parent, name, module)
+            exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    return module.Worker(Path.cwd() / "training", digest)
+
+
+class _PpoRpc:
+    def __init__(self, script, digest):
+        self.script = script
+        self.digest = digest
+        self.worker = None
+
+    def read(self, stream):
+        size, = struct.unpack("!I", stream.read(4))
+        if size > 1048576:
+            raise ValueError()
+        data = stream.read(size)
+        if len(data) != size:
+            raise EOFError()
+        try:
+            request = json.loads(data)
+            _ppo_payload(request)
+            if self.worker is None:
+                self.worker = _load_ppo(self.script, self.digest)
+            result = _ppo_result(request, self.worker.request(request))
+            if len(json.dumps(result, allow_nan=False)) <= 1048576:
+                return result
+        except Exception:
+            pass
+        return {"ok": False}
+
+
 def _child_main():
     import ctypes, os, sys, socket, json, struct, tempfile, hashlib, shutil
     from pathlib import Path
@@ -376,7 +471,9 @@ def _child_main():
         model = policy['VisionPolicy'](io.BytesIO(raw), 'cuda')
         model.predict(np.zeros((576, 960, 3), dtype=np.uint8))
         model.reset()
-        send(hashlib.sha256(raw).hexdigest())
+        digest = hashlib.sha256(raw).hexdigest()
+        send(digest)
+        rpc = _PpoRpc(script, digest)
         del raw
         with s.makefile('rb') as stream:
             while True:
@@ -384,6 +481,8 @@ def _child_main():
                 if op == b'R':
                     model.reset()
                     send(True)
+                elif op == b'L':
+                    send(rpc.read(stream))
                 elif op == b'P':
                     frame = np.frombuffer(stream.read(576*960*3), np.uint8).reshape(576,960,3)
                     send(model.predict(frame))
@@ -1168,6 +1267,13 @@ class Predictor:
         except BaseException:
             self.close()
             raise
+
+    def ppo(self, request: dict) -> dict:
+        try:
+            data = _ppo_payload(request)
+            return _ppo_result(request, self._request(b"L" + struct.pack("!I", len(data)) + data))
+        except Exception:
+            return {"ok": False}
 
     def predict(self, frame_bgr_960x576):
         frame = frame_bgr_960x576
