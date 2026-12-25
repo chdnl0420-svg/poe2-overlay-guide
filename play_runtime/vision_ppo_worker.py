@@ -13,6 +13,7 @@ import torch
 
 from tools.poe2_ppo import Agent
 from tools.poe2_rollout import build_rollout
+from play_runtime.vision_route_policy import RoutePolicyWorker
 
 
 def _require(valid):
@@ -65,10 +66,13 @@ class Worker:
         self.root = root
         self.key = model_hash
         self.agent = None
+        self.route_worker = RoutePolicyWorker(root, model_hash)
         self.pending = deque(maxlen=64)
         self.lock = Lock()
 
     def request(self, request):
+        if isinstance(request, dict) and request.get("op") in ("route_act", "route_learn"):
+            return self.route_worker.request(request)
         with self.lock:
             try:
                 _require(re.fullmatch("[0-9a-f]{64}", self.key))

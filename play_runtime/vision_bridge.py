@@ -293,7 +293,14 @@ def _ppo_payload(request):
                 and isinstance(mask, list) and len(mask) == 3 and any(mask)
                 and all(type(x) is bool for x in mask)):
             raise ValueError()
-    elif request.get("op") == "learn" and request.keys() == {"op", "decisions", "rewards"}:
+    elif request.get("op") == "route_act" and request.keys() == {"op", "obs", "mask"}:
+        obs, mask = request["obs"], request["mask"]
+        if not (isinstance(obs, list) and len(obs) == 12
+                and all(type(x) in (int, float) for x in obs)
+                and isinstance(mask, list) and len(mask) == 8 and any(mask)
+                and all(type(x) is bool for x in mask)):
+            raise ValueError()
+    elif request.get("op") in ("learn", "route_learn") and request.keys() == {"op", "decisions", "rewards"}:
         for key in ("decisions", "rewards"):
             rows = request[key]
             if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -323,6 +330,16 @@ def _ppo_result(request, result):
                 and number(result["old_logprob"])):
             raise ValueError()
         fields = ("action", "probabilities", "old_logprob")
+    elif request["op"] == "route_act":
+        a, p = result["action"], result["probabilities"]
+        if not (type(a) is int and 0 <= a < 8 and request["mask"][a]
+                and isinstance(p, list) and len(p) == 8
+                and all(number(x) and 0 <= x <= 1 for x in p)
+                and number(result["old_logprob"])
+                and type(result.get("learnable")) is bool
+                and type(result.get("legal_count")) is int):
+            raise ValueError()
+        fields = ("action", "probabilities", "old_logprob", "learnable", "legal_count")
     else:
         fields = ("before", "after", "policy_loss", "value_loss")
         if not (all(number(result[k]) for k in fields)
@@ -336,12 +353,14 @@ def _load_ppo(script, digest):
     import types
     root = Path(script).resolve().parent.parent
     for package, names in (("tools", ("poe2_rollout", "poe2_ppo")),
-                           ("play_runtime", ("vision_ppo_worker",))):
+                           ("play_runtime", ("vision_route_policy", "vision_ppo_worker"))):
         parent = types.ModuleType(package)
         parent.__path__ = []
         sys.modules[package] = parent
         for name in names:
             path = root / package / (name + ".py")
+            if name == "vision_route_policy" and not path.exists():
+                continue
             if path.resolve() != path or not path.is_file():
                 raise ValueError()
             spec = importlib.util.spec_from_file_location(package + "." + name, path)

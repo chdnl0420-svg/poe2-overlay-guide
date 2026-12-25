@@ -1,0 +1,377 @@
+"""Minimap/overlay-map alignment, occupancy graph, and fixed-goal routing (§6A)."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+
+_CELL_SIZE = 4
+_MIN_WALL_PIXELS = 18
+_MAX_CAPTURE_GAP_MS = 600.0
+_MAX_JUMP_PIXELS = 36.0
+_MAX_ALIGN_RESIDUAL = 0.65
+_ARRIVAL_COST_CELLS = 1.5
+_MIN_BLOCKED_STREAK = 3
+
+# 8-way cell offsets mapped to PoE2 WASD action names
+_DIRS_8 = (
+    (1, 0, "move_right"),
+    (-1, 0, "move_left"),
+    (0, 1, "move_down"),
+    (0, -1, "move_up"),
+    (1, -1, "move_right+move_up"),
+    (1, 1, "move_right+move_down"),
+    (-1, -1, "move_left+move_up"),
+    (-1, 1, "move_left+move_down"),
+)
+
+
+@dataclass(frozen=True)
+class RouteMapObservation:
+    goal_id: str
+    position: tuple[int, int] | None
+    goal: tuple[int, int] | None
+    cost: float | None
+    directions: tuple[str, ...]
+    arrived: bool
+    blocked: bool
+    detour: bool
+    confidence: float
+    aligned: bool = True
+    pause_reason: str = ""
+    zone_id: str = ""
+    frontier_new_cells: int = 0
+    timestamp_ms: float = 0.0
+
+
+def _extract_minimap_roi(frame: Any) -> np.ndarray | None:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+    h, w = frame.shape[:2]
+    if h < 120 or w < 200 or frame.dtype != np.uint8:
+        return None
+    x0 = max(0, int(round(w * 826 / 960)))
+    y1 = min(h, max(32, int(round(h * 145 / 576))))
+    if w - x0 < 32 or y1 < 32:
+        return None
+    return frame[0:y1, x0:w]
+
+
+def _segment_minimap(roi_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Separate walls, explored walkable interior, and fog boundary.
+
+    Unbordered black void is NEVER marked walkable.
+    """
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    cx, cy = w // 2, h // 2
+
+    # Mask out static player cross marker at minimap center (5x5)
+    marker_mask = np.zeros((h, w), dtype=np.bool_)
+    marker_mask[max(0, cy - 3) : min(h, cy + 4), max(0, cx - 3) : min(w, cx + 4)] = True
+
+    # Walls: bright minimap outlines (excluding center player marker)
+    walls = (gray >= 155) & (~marker_mask)
+    wall_count = int(walls.sum())
+    if wall_count < _MIN_WALL_PIXELS:
+        empty = np.zeros((h, w), dtype=np.bool_)
+        return walls, empty, empty, 0.0
+
+    # Explored interior: dim non-black pixels (gray in [18, 154]) plus center marker area
+    interior_cand = ((gray >= 18) & (gray < 155)) | marker_mask
+    interior_cand = interior_cand & (~walls)
+
+    # Flood-fill from player center to keep only connected traversable interior
+    walkable = np.zeros((h, w), dtype=np.bool_)
+    if interior_cand[cy, cx]:
+        num_labels, labels = cv2.connectedComponents(interior_cand.astype(np.uint8), connectivity=4)
+        center_label = int(labels[cy, cx])
+        if center_label > 0:
+            walkable = labels == center_label
+
+    # Fog / unexplored frontier: walkable pixels adjacent to pure-black unexplored void (not wall)
+    void_mask = (gray < 18) & (~walls) & (~marker_mask)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    near_void = cv2.dilate(void_mask.astype(np.uint8), kernel, iterations=1).astype(np.bool_)
+    frontier = walkable & near_void
+
+    conf = min(1.0, wall_count / 120.0) if walkable.any() else 0.0
+    return walls, walkable, frontier, float(conf)
+
+
+def _estimate_shift(prev_walls: np.ndarray, curr_walls: np.ndarray) -> tuple[float, float, float]:
+    """Estimate world-space pixel displacement (dx, dy) via phase correlation on wall masks."""
+    if prev_walls.shape != curr_walls.shape:
+        return 0.0, 0.0, 1.0
+    a = prev_walls.astype(np.float32)
+    b = curr_walls.astype(np.float32)
+    if a.sum() < _MIN_WALL_PIXELS or b.sum() < _MIN_WALL_PIXELS:
+        return 0.0, 0.0, 1.0
+    (shift_x, shift_y), response = cv2.phaseCorrelate(a, b)
+    # Minimap shifts by (-dx, -dy) when player moves (+dx, +dy)
+    dx = -float(shift_x)
+    dy = -float(shift_y)
+    residual = max(0.0, 1.0 - float(response))
+    return dx, dy, residual
+
+
+def _bfs_shortest_path(
+    start: tuple[int, int],
+    goal: tuple[int, int],
+    walkable_cells: set[tuple[int, int]],
+    wall_cells: set[tuple[int, int]],
+) -> tuple[float | None, tuple[str, ...]]:
+    """Compute shortest-path cost and ordered first-step directions on the fixed grid."""
+    if start == goal:
+        return 0.0, ()
+    if goal in wall_cells:
+        return None, ()
+
+    # BFS from goal to compute exact distance-to-goal for start and all neighbors
+    dist: dict[tuple[int, int], float] = {goal: 0.0}
+    q = deque([goal])
+    allowed = walkable_cells | {start, goal}
+    while q:
+        cx, cy = q.popleft()
+        cd = dist[(cx, cy)]
+        for ox, oy, _ in _DIRS_8:
+            nx, ny = cx + ox, cy + oy
+            nxt = (nx, ny)
+            if nxt in wall_cells or nxt not in allowed:
+                continue
+            step = 1.4142 if (ox != 0 and oy != 0) else 1.0
+            nd = cd + step
+            if nd < dist.get(nxt, float("inf")):
+                dist[nxt] = nd
+                q.append(nxt)
+
+    if start not in dist:
+        return None, ()
+
+    start_cost = dist[start]
+    candidates: list[tuple[float, str]] = []
+    sx, sy = start
+    for ox, oy, name in _DIRS_8:
+        nxt = (sx + ox, sy + oy)
+        if nxt in dist and nxt not in wall_cells:
+            step = 1.4142 if (ox != 0 and oy != 0) else 1.0
+            score = dist[nxt] + step
+            if dist[nxt] < start_cost + 0.5:
+                candidates.append((score, name))
+    candidates.sort(key=lambda item: item[0])
+    ordered = tuple(name for _, name in candidates)
+    return float(start_cost), ordered
+
+
+class VisionRouteMapTracker:
+    """Tracks aligned world position, persistent walkable graph, and fixed exploration goals."""
+
+    def __init__(self, *, cell_size: int = _CELL_SIZE):
+        self._cell_size = max(2, int(cell_size))
+        self.reset("init")
+
+    def reset(self, reason: str = "") -> None:
+        self._context_key: tuple[str, int, str] | None = None
+        self._goal_text: str = ""
+        self._prev_walls: np.ndarray | None = None
+        self._world_px: tuple[float, float] = (0.0, 0.0)
+        self._walkable_cells: set[tuple[int, int]] = set()
+        self._wall_cells: set[tuple[int, int]] = set()
+        self._frontier_cells: set[tuple[int, int]] = set()
+        self._goal_id: str = ""
+        self._goal_cell: tuple[int, int] | None = None
+        self._goal_seq: int = 0
+        self._blocked_streak: int = 0
+        self._last_cost: float | None = None
+        self._best_cost_by_goal: dict[str, float] = {}
+        self._last_reset_reason: str = reason
+
+    def _issue_goal(self, pos: tuple[int, int], zone_id: str, instance_seed: str, goal_text: str) -> None:
+        # Pick the nearest unexplored frontier cell inside the aligned connected walkable component
+        candidates = [c for c in self._frontier_cells if c in self._walkable_cells and c != pos]
+        if not candidates:
+            candidates = [c for c in self._walkable_cells if c != pos]
+        if not candidates:
+            self._goal_cell = None
+            self._goal_id = ""
+            return
+        candidates.sort(key=lambda c: ((c[0] - pos[0]) ** 2 + (c[1] - pos[1]) ** 2, c))
+        # Prefer a frontier cell that is at least 2 cells away if available
+        far = [c for c in candidates if (c[0] - pos[0]) ** 2 + (c[1] - pos[1]) ** 2 >= 4]
+        chosen = far[0] if far else candidates[0]
+        self._goal_seq += 1
+        raw = f"{zone_id}|{instance_seed}|{goal_text}|{chosen[0]},{chosen[1]}|{self._goal_seq}"
+        self._goal_id = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        self._goal_cell = chosen
+        self._blocked_streak = 0
+
+    def _stamp_roi(self, walls: np.ndarray, walkable: np.ndarray, frontier: np.ndarray) -> int:
+        h, w = walls.shape
+        cx, cy = w // 2, h // 2
+        wx0, wy0 = self._world_px
+        cs = self._cell_size
+        before_frontier = len(self._walkable_cells)
+
+        for mask, target_set in (
+            (walls, self._wall_cells),
+            (walkable, self._walkable_cells),
+            (frontier, self._frontier_cells),
+        ):
+            ys, xs = np.nonzero(mask)
+            if ys.size == 0:
+                continue
+            gx = np.floor((wx0 + (xs - cx)) / cs).astype(np.int32)
+            gy = np.floor((wy0 + (ys - cy)) / cs).astype(np.int32)
+            for cell in zip(gx.tolist(), gy.tolist()):
+                target_set.add(cell)
+
+        # Keep walkable and walls disjoint (walls win)
+        self._walkable_cells.difference_update(self._wall_cells)
+        self._frontier_cells.intersection_update(self._walkable_cells)
+        return max(0, len(self._walkable_cells) - before_frontier)
+
+    def observe(
+        self,
+        frame: Any,
+        *,
+        zone_id: str = "",
+        pid: int = 0,
+        instance_seed: str = "",
+        goal_text: str = "",
+        timestamp_ms: float = 0.0,
+        capture_gap_ms: float = 0.0,
+    ) -> RouteMapObservation | None:
+        roi = _extract_minimap_roi(frame)
+        if roi is None:
+            return None
+
+        walls, walkable, frontier, conf = _segment_minimap(roi)
+        if conf <= 0.0:
+            return None
+
+        ctx = (str(zone_id), int(pid), str(instance_seed))
+        if self._context_key is not None and ctx != self._context_key:
+            self.reset("instance_changed")
+        self._context_key = ctx
+
+        explicit_goal_changed = bool(self._goal_text and goal_text and goal_text != self._goal_text)
+        if goal_text:
+            self._goal_text = goal_text
+
+        # Pause scoring on large capture gap
+        if capture_gap_ms > _MAX_CAPTURE_GAP_MS:
+            self._prev_walls = walls
+            pos = (
+                int(math.floor(self._world_px[0] / self._cell_size)),
+                int(math.floor(self._world_px[1] / self._cell_size)),
+            )
+            return RouteMapObservation(
+                goal_id=self._goal_id,
+                position=pos,
+                goal=self._goal_cell,
+                cost=self._last_cost,
+                directions=(),
+                arrived=False,
+                blocked=False,
+                detour=False,
+                confidence=conf,
+                aligned=False,
+                pause_reason="capture_gap",
+                zone_id=zone_id,
+                frontier_new_cells=0,
+                timestamp_ms=timestamp_ms,
+            )
+
+        aligned = True
+        pause_reason = ""
+        if self._prev_walls is not None:
+            if self._prev_walls.shape != walls.shape:
+                aligned = False
+                pause_reason = "resolution_changed"
+            else:
+                dx, dy, residual = _estimate_shift(self._prev_walls, walls)
+                jump = math.hypot(dx, dy)
+                if residual > _MAX_ALIGN_RESIDUAL:
+                    aligned = False
+                    pause_reason = "alignment_lost"
+                elif jump > _MAX_JUMP_PIXELS:
+                    aligned = False
+                    pause_reason = "sudden_jump"
+                else:
+                    self._world_px = (self._world_px[0] + dx, self._world_px[1] + dy)
+        self._prev_walls = walls
+
+        pos = (
+            int(math.floor(self._world_px[0] / self._cell_size)),
+            int(math.floor(self._world_px[1] / self._cell_size)),
+        )
+        if not aligned:
+            return RouteMapObservation(
+                goal_id=self._goal_id,
+                position=pos,
+                goal=self._goal_cell,
+                cost=self._last_cost,
+                directions=(),
+                arrived=False,
+                blocked=False,
+                detour=False,
+                confidence=conf,
+                aligned=False,
+                pause_reason=pause_reason,
+                zone_id=zone_id,
+                frontier_new_cells=0,
+                timestamp_ms=timestamp_ms,
+            )
+
+        new_cells = self._stamp_roi(walls, walkable, frontier)
+        self._walkable_cells.add(pos)
+
+        if explicit_goal_changed or self._goal_cell is None or not self._goal_id:
+            self._issue_goal(pos, zone_id, instance_seed, self._goal_text)
+
+        if self._goal_cell is None:
+            return None
+
+        cost, directions = _bfs_shortest_path(pos, self._goal_cell, self._walkable_cells, self._wall_cells)
+        blocked = cost is None
+        detour = False
+        if blocked:
+            self._blocked_streak += 1
+            if self._blocked_streak >= _MIN_BLOCKED_STREAK:
+                self._issue_goal(pos, zone_id, instance_seed, self._goal_text)
+                if self._goal_cell is not None:
+                    cost, directions = _bfs_shortest_path(pos, self._goal_cell, self._walkable_cells, self._wall_cells)
+                    blocked = cost is None
+        else:
+            self._blocked_streak = 0
+            if self._last_cost is not None and cost is not None and cost > self._last_cost + 0.5:
+                detour = True
+
+        arrived = bool(cost is not None and cost <= _ARRIVAL_COST_CELLS)
+        if cost is not None:
+            self._last_cost = cost
+            prev_best = self._best_cost_by_goal.get(self._goal_id)
+            if prev_best is None or cost < prev_best:
+                self._best_cost_by_goal[self._goal_id] = cost
+
+        return RouteMapObservation(
+            goal_id=self._goal_id,
+            position=pos,
+            goal=self._goal_cell,
+            cost=cost,
+            directions=directions,
+            arrived=arrived,
+            blocked=blocked,
+            detour=detour,
+            confidence=conf,
+            aligned=True,
+            pause_reason="",
+            zone_id=zone_id,
+            frontier_new_cells=new_cells,
+            timestamp_ms=timestamp_ms,
+        )

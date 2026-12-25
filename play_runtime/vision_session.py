@@ -28,6 +28,26 @@ try:
 except ImportError:
     PracticePPO = None
 
+try:
+    from .vision_route_runtime import RouteRuntime
+except ImportError:
+    RouteRuntime = None
+
+try:
+    from .vision_route_map import VisionRouteMapTracker
+except ImportError:
+    VisionRouteMapTracker = None
+
+try:
+    from .vision_route_reward import VisionRouteRewardScorer
+except ImportError:
+    VisionRouteRewardScorer = None
+
+try:
+    from . import play_goal as _play_goal_mod
+except ImportError:
+    _play_goal_mod = None
+
 _lock = threading.Lock()
 _current_diag = threading.local()
 _MOUSE_KEYS = (1, 2, 4, 5, 6)
@@ -3710,6 +3730,11 @@ def _play(
     target = None
     our_teardown_flags = False
     ppo = None
+    route_tracker = None
+    route_scorer = None
+    route_runtime = None
+    route_map_obs = None
+    route_decision_active = False
     ppo_active = False
     quest_tail = None
     quest_source = None
@@ -5033,6 +5058,33 @@ def _play(
                             if 0 <= time.monotonic() - after <= .16:
                                 if ppo is None:
                                     ppo = PracticePPO(root_path, predictor)
+                                if (route_runtime is None and RouteRuntime is not None
+                                        and VisionRouteMapTracker is not None
+                                        and VisionRouteRewardScorer is not None
+                                        and hasattr(predictor, "ppo")):
+                                    try:
+                                        route_tracker = VisionRouteMapTracker()
+                                        route_scorer = VisionRouteRewardScorer()
+                                        route_runtime = RouteRuntime(predictor, route_scorer)
+                                    except Exception:
+                                        route_tracker = route_scorer = route_runtime = None
+                                if route_tracker is not None and route_runtime is not None:
+                                    try:
+                                        _gtxt = (
+                                            _play_goal_mod.load_play_goal(root_path.parent)
+                                            if _play_goal_mod is not None else ""
+                                        )
+                                        route_map_obs = route_tracker.observe(
+                                            frame,
+                                            zone_id=str(getattr(zone_tracker, "zone_name", "") or ""),
+                                            pid=int(pid),
+                                            goal_text=_gtxt,
+                                            timestamp_ms=float(after) * 1000.0,
+                                        )
+                                        if route_map_obs is not None and route_runtime.has_pending:
+                                            route_runtime.observe_and_learn(route_map_obs)
+                                    except Exception:
+                                        route_map_obs = None
                                 quest_path = zone_tracker.resolved_log_path
                                 quest_binding = (quest_path, pid, created)
                                 quest = None
@@ -6155,6 +6207,37 @@ def _play(
                                     continue
                         else:
                             interrupt_ppo(reset_quest=not (safe_move and all(k in _MOVE_KEYS for k in eff_keys)))
+                        route_decision_active = False
+                        if route_runtime is not None:
+                            if (safe_move and eff_keys and all(k in _MOVE_KEYS for k in eff_keys)
+                                    and route_map_obs is not None):
+                                try:
+                                    route_dec = route_runtime.decide(
+                                        route_map_obs,
+                                        combat_active=False,
+                                        evade_active=False,
+                                        panel_open=False,
+                                        esc_pressed=False,
+                                        foreground_ok=True,
+                                    )
+                                    if route_dec.active and route_dec.direction:
+                                        dir_keys = [
+                                            k.strip() for k in str(route_dec.direction).split("+") if k.strip()
+                                        ]
+                                        if dir_keys and all(k in _MOVE_KEYS and k in bindings for k in dir_keys):
+                                            cand_pred = dict(prediction, keys=dir_keys)
+                                            cand_pt = _point(cand_pred, shot, frame)
+                                            cand_plan = _plan(dir_keys, bindings, cand_pt) if cand_pt else None
+                                            if cand_plan:
+                                                eff_keys = list(dir_keys)
+                                                eff_prediction = cand_pred
+                                                eff_target_pixel = cand_pt
+                                                eff_plan = cand_plan
+                                                route_decision_active = True
+                                except Exception:
+                                    route_runtime.clear_pending()
+                            else:
+                                route_runtime.clear_pending()
                         walk_only = callable(_is_walk_only) and (_is_walk_only(eff_keys) is True)
                         plan_walk_only = (
                             not isinstance(eff_plan, (list, tuple))
@@ -6392,7 +6475,15 @@ def _play(
                                 if (decision is not None and ppo_active and action == "vision_hold"
                                         and result.get("ok") is True and not _is_cooldown_result(result)):
                                     decision.ack(dict(params), dict(result), dispatch_end)
+                                if route_decision_active and route_runtime is not None and action == "vision_hold":
+                                    route_runtime.confirm_action_ack(
+                                        bool(result.get("ok") is True and not _is_cooldown_result(result))
+                                    )
+                                elif action == "vision_release" and route_runtime is not None:
+                                    route_runtime.confirm_action_ack(False)
                             except _Stop as exc:
+                                if route_runtime is not None:
+                                    route_runtime.confirm_action_ack(False)
                                 release_held_inputs()
                                 if exc.code in _PER_ACTION_VETO_CODES:
                                     veto_hit = True
@@ -6512,6 +6603,8 @@ def _play(
                         if not no_frame_gap_hit:
                             after = latest
                     finally:
+                        if route_decision_active and route_runtime is not None and locals().get("success") is not True:
+                            route_runtime.confirm_action_ack(False)
                         vision_ranged.clear_permit(shot)
             except (_Stop, demo._End) as exc:
                 release_held_inputs()
