@@ -451,3 +451,12 @@ class TradeRLRuntime:
                 "policy_id": self.agent.policy_id,
                 "policy_path": str(self.policy_path),
             }
+
+
+def score_trade_candidate_upgrade(
+    base_stats: Dict[str, Any],
+    candidate_stats: Dict[str, Any],
+) -> Dict[str, Any]:
+    """4축 거래/크래프팅 후보 장비의 DPS·생존력(EHP) 변화량을 정교하게 평가."""
+    from .poe2_build_calculator import evaluate_upgrade_delta
+    return evaluate_upgrade_delta(base_stats, candidate_stats)

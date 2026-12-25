@@ -454,3 +454,18 @@ class BuildRLRuntime:
                 "policy_id": self.agent.policy_id,
                 "policy_path": str(self.policy_path),
             }
+
+
+def recommend_build_focus(
+    stats: Dict[str, Any],
+    *,
+    recent_death_rate: float = 0.0,
+    clear_speed_norm: float = 0.5,
+) -> Dict[str, Any]:
+    """5축 패시브·무기세트 빌드 연구가 화력 vs 생존 우선순위를 정교하게 진단."""
+    from .poe2_build_calculator import diagnose_offense_vs_defense
+    return diagnose_offense_vs_defense(
+        stats,
+        recent_death_rate=recent_death_rate,
+        clear_speed_norm=clear_speed_norm,
+    )

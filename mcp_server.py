@@ -36,6 +36,7 @@ from updater import (
     wait_for_pid_exit,
 )
 from play_runtime import state, guide_control, economy_confirm_control
+from play_runtime.poe2_build_calculator import calculate_build_metrics_tool
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "poe2-guide"
@@ -126,6 +127,35 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["title", "body"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "calculate_build_metrics",
+        "description": "POE2 정교한 DPS(합연산·곱연산·치명타·명중률·관통/저항)와 생존력(EHP: 체력·에쉴·PoE2 방어도 공식·원소/카오스 저항·회피/막기·초당 회복)을 계산하고, 후보 장비/패시브 비교(upgrade/sidegrade/downgrade) 및 화력 vs 생존 진단 반환",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stats": {
+                    "type": "object",
+                    "description": "현재 캐릭터 공격/방어 스탯 딕셔너리",
+                },
+                "candidate_stats": {
+                    "type": "object",
+                    "description": "비교할 후보 장비/패시브 적용 후 스탯 딕셔너리 (선택)",
+                },
+                "recent_death_rate": {
+                    "type": "number",
+                    "description": "최근 사망률 (0.0~1.0, 기본 0.0)",
+                    "default": 0.0,
+                },
+                "clear_speed_norm": {
+                    "type": "number",
+                    "description": "최근 맵 클리어 속도 정규화 값 (0.0~1.0, 기본 0.5)",
+                    "default": 0.5,
+                },
+            },
+            "required": ["stats"],
             "additionalProperties": False,
         },
     },
@@ -357,6 +387,11 @@ class Poe2GuideMCPServer:
 
     # ---------- Tool Implementations ----------
 
+    def tool_calculate_build_metrics(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(arguments, dict) or not isinstance(arguments.get("stats"), dict):
+            raise ValueError("stats 딕셔너리가 필요합니다.")
+        return calculate_build_metrics_tool(arguments)
+
     def tool_get_build_status(self) -> Dict[str, Any]:
         user_state = self._load_json(self.base_dir / "user_state.json", {})
         checked_nodes = user_state.get("checked_nodes") or {}
@@ -564,6 +599,8 @@ class Poe2GuideMCPServer:
                         title=str(args["title"]),
                         body=str(args["body"]),
                     )
+                elif tool_name == "calculate_build_metrics":
+                    payload = self.tool_calculate_build_metrics(args)
                 else:
                     return {
                         "jsonrpc": "2.0",

@@ -92,6 +92,12 @@ try:
 except ImportError:
     _summarize_endgame_crafting = None
 try:
+    from .poe2_build_calculator import (
+        calculate_build_metrics_tool as _calculate_build_metrics_tool,
+    )
+except ImportError:
+    _calculate_build_metrics_tool = None
+try:
     from .vision_combat_rl import (
         CombatRLRuntime as _CombatRLRuntime,
         CombatStateFeatures as _CombatStateFeatures,
@@ -2552,6 +2558,7 @@ class _SessionDiag:
         self._currency_metrics_summary = None
         self._hideout_executor_summary = None
         self._market_price_summary = None
+        self._build_metrics_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -3176,6 +3183,13 @@ class _SessionDiag:
             self._market_price_summary = dict(summary)
             self._state_seq += 1
 
+    def record_build_metrics(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._build_metrics_summary = dict(summary)
+            self._state_seq += 1
+
     def record_atlas_error(self, error_text):
         text = str(error_text or "").strip()[:200]
         if not text:
@@ -3292,6 +3306,8 @@ class _SessionDiag:
             payload["hideout_executor"] = dict(self._hideout_executor_summary)
         if self._market_price_summary is not None:
             payload["market_price_memory"] = dict(self._market_price_summary)
+        if self._build_metrics_summary is not None:
+            payload["build_metrics"] = dict(self._build_metrics_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5184,6 +5200,8 @@ def _play(
             diag.record_hideout_executor(hideout_executor.snapshot())
         if market_price_learner is not None:
             diag.record_market_price(market_price_learner.snapshot())
+        if _calculate_build_metrics_tool is not None and practice is True and not preview:
+            diag.record_build_metrics({"tool_ready": True, "tool_name": "calculate_build_metrics"})
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0

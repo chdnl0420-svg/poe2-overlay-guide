@@ -297,6 +297,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
                  "vision_combat_rl.py", "vision_meta_rl.py", "vision_atlas_rl.py",
                  "vision_trade_rl.py", "vision_build_rl.py",
                  "vision_hideout_executor.py", "vision_currency_counter.py", "vision_market_price_learner.py",
+                 "poe2_build_calculator.py",
                  "vision_atlas_mapping.py", "vision_trade_upgrade.py", "vision_passive_tree.py", "vision_game_knowledge.py", "vision_endgame_crafting.py",
                  "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
                  "vision_reward_guard.py", "vision_activity_exam.py", "vision_town_exam.py"):
@@ -366,6 +367,8 @@ def build_mcp_exe(dry_run: bool = False, clean: bool = False) -> Path:
         "trade_price",
         "--hidden-import",
         "updater",
+        "--hidden-import",
+        "play_runtime.poe2_build_calculator",
         str(ROOT / "mcp_server.py"),
     ])
     _run(cmd, dry_run=dry_run)
