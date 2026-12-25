@@ -466,3 +466,252 @@ def evaluate_route_candidate(
         reject_reasons=tuple(reasons),
         deltas=deltas,
     )
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _read_jsonl_dicts(path: Path) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            rows.append(item)
+    return rows
+
+
+def _find_latest_route_policy(
+    exp_dir: Path,
+    preferred_hash: str = "",
+) -> Tuple[Optional[Path], str]:
+    if preferred_hash and re.fullmatch(r"[0-9a-f]{64}", preferred_hash):
+        cand = exp_dir / preferred_hash / "policy.json"
+        if cand.is_file():
+            return cand, preferred_hash
+    if not exp_dir.is_dir():
+        return None, ""
+    best: Optional[Tuple[float, Path, str]] = None
+    try:
+        for child in exp_dir.iterdir():
+            if not child.is_dir() or not re.fullmatch(r"[0-9a-f]{64}", child.name):
+                continue
+            pol = child / "policy.json"
+            if not pol.is_file():
+                continue
+            mtime = pol.stat().st_mtime
+            if best is None or mtime > best[0]:
+                best = (mtime, pol, child.name)
+    except OSError:
+        return None, ""
+    return (best[1], best[2]) if best is not None else (None, "")
+
+
+def summarize_route_progress(
+    training_root: Path | str,
+    status_path: Path | str | None = None,
+    *,
+    recent_window: int = 20,
+    min_eval_samples: int = 20,
+) -> Dict[str, Any]:
+    """Read isolated route PPO logs, policy integrity, and best route progress."""
+    root = Path(training_root)
+    exp_dir = root / "ppo_route_experiment"
+    rows = _read_jsonl_dicts(exp_dir / "session.jsonl")
+    total_learns = len(rows)
+
+    recent = rows[-max(1, int(recent_window)):] if rows else []
+    positive_count = 0
+    penalty_count = 0
+    prob_deltas: List[float] = []
+    for row in recent:
+        rew = row.get("reward_sum", row.get("reward"))
+        if _is_finite_number(rew):
+            if float(rew) > 0.0:
+                positive_count += 1
+            elif float(rew) < 0.0:
+                penalty_count += 1
+        before = row.get("before")
+        after = row.get("after")
+        if _is_finite_number(before) and _is_finite_number(after):
+            prob_deltas.append(float(after) - float(before))
+
+    recent_n = len(recent)
+    positive_ratio = (positive_count / recent_n) if recent_n else 0.0
+    penalty_ratio = (penalty_count / recent_n) if recent_n else 0.0
+    avg_prob_delta = (sum(prob_deltas) / len(prob_deltas)) if prob_deltas else 0.0
+
+    last_row = rows[-1] if rows else {}
+    latest_hash = str(last_row.get("model_hash") or "")
+    latest_policy_id = str(last_row.get("policy_id") or "")
+
+    pol_path, pol_hash = _find_latest_route_policy(exp_dir, preferred_hash=latest_hash)
+    policy_exists = pol_path is not None and pol_path.is_file()
+    policy_valid = False
+    if policy_exists and pol_path is not None and pol_hash:
+        try:
+            loaded = load_route_policy(pol_path, pol_hash)
+            policy_valid = True
+            if not latest_policy_id:
+                latest_policy_id = loaded.policy_id
+        except Exception:
+            policy_valid = False
+
+    stat_file = Path(status_path) if status_path is not None else (root / "vision_session_status.json")
+    route_snap: Dict[str, Any] = {}
+    if stat_file.is_file():
+        try:
+            raw_stat = json.loads(stat_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_stat, dict) and isinstance(raw_stat.get("route"), dict):
+                route_snap = raw_stat["route"]
+        except (OSError, ValueError):
+            route_snap = {}
+
+    best_cost_val = route_snap.get("best_cost")
+    best_cost = float(best_cost_val) if _is_finite_number(best_cost_val) else None
+    arrivals_val = route_snap.get("arrivals")
+    arrivals = int(arrivals_val) if isinstance(arrivals_val, int) and not isinstance(arrivals_val, bool) else 0
+    decisions_val = route_snap.get("decisions")
+    decisions = int(decisions_val) if isinstance(decisions_val, int) and not isinstance(decisions_val, bool) else 0
+    if not latest_policy_id and isinstance(route_snap.get("last_policy_id"), str):
+        latest_policy_id = route_snap["last_policy_id"]
+
+    promotion_status = "표본 부족 대기"
+    reject_reasons: List[str] = []
+    eval_file = exp_dir / "candidate_eval.json"
+    if eval_file.is_file():
+        try:
+            eval_data = json.loads(eval_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(eval_data, dict):
+                if eval_data.get("promoted") is True:
+                    promotion_status = "통과"
+                elif eval_data.get("promoted") is False:
+                    promotion_status = "거부"
+                    raw_reasons = eval_data.get("reject_reasons")
+                    if isinstance(raw_reasons, list):
+                        reject_reasons = [str(r) for r in raw_reasons]
+        except (OSError, ValueError):
+            pass
+    elif total_learns >= int(min_eval_samples):
+        promotion_status = "평가 대기"
+
+    has_data = bool(total_learns > 0 or policy_exists or decisions > 0 or best_cost is not None)
+    return {
+        "has_data": has_data,
+        "total_learns": total_learns,
+        "recent_count": recent_n,
+        "positive_ratio": positive_ratio,
+        "penalty_ratio": penalty_ratio,
+        "avg_prob_delta": avg_prob_delta,
+        "latest_policy_id": latest_policy_id,
+        "policy_exists": policy_exists,
+        "policy_valid": policy_valid,
+        "best_cost": best_cost,
+        "arrivals": arrivals,
+        "decisions": decisions,
+        "promotion_status": promotion_status,
+        "reject_reasons": reject_reasons,
+    }
+
+
+def _summarize_experiment_rows(rows: List[Dict[str, Any]], terminal_steps: frozenset[str]) -> Dict[str, Any]:
+    completed = 0
+    total_score = 0.0
+    blocked = 0
+    for row in rows:
+        step = str(row.get("step") or row.get("kind") or "")
+        if row.get("completed") is True or row.get("status") == "completed" or step in terminal_steps:
+            completed += 1
+        rew = row.get("reward", row.get("score", row.get("reward_sum")))
+        if _is_finite_number(rew):
+            total_score += float(rew)
+        is_blocked = (
+            row.get("unsafe_blocked") is True
+            or row.get("blocked") is True
+            or step == "unsafe_blocked"
+        )
+        if is_blocked:
+            blocked += 1
+    return {
+        "entries": len(rows),
+        "completed_cycles": completed,
+        "total_score": round(total_score, 4),
+        "blocked_count": blocked,
+    }
+
+
+def summarize_town_automation_progress(training_root: Path | str) -> Dict[str, Any]:
+    """Read isolated atlas mapping and trade upgrade experiment logs."""
+    root = Path(training_root)
+    tracks = {
+        "atlas": _summarize_experiment_rows(
+            _read_jsonl_dicts(root / "atlas_mapping_experiment" / "session.jsonl"),
+            frozenset({"cycle_complete", "map_activated", "map_opened", "atlas_cycle_done"}),
+        ),
+        "trade": _summarize_experiment_rows(
+            _read_jsonl_dicts(root / "trade_upgrade_experiment" / "session.jsonl"),
+            frozenset({"cycle_complete", "upgraded_bow_equipped"}),
+        ),
+    }
+    entries = sum(t["entries"] for t in tracks.values())
+    completed_cycles = sum(t["completed_cycles"] for t in tracks.values())
+    total_score = round(sum(t["total_score"] for t in tracks.values()), 4)
+    blocked_count = sum(t["blocked_count"] for t in tracks.values())
+    return {
+        "has_data": entries > 0,
+        "entries": entries,
+        "completed_cycles": completed_cycles,
+        "total_score": total_score,
+        "blocked_count": blocked_count,
+        "tracks": tracks,
+    }
+
+
+def format_route_summary_lines(
+    training_root: Path | str,
+    status_path: Path | str | None = None,
+) -> List[str]:
+    """Format human-readable Korean summary lines for LearningPage.exam_summary."""
+    lines: List[str] = []
+    route = summarize_route_progress(training_root, status_path=status_path)
+    if route["has_data"]:
+        pos_pct = round(route["positive_ratio"] * 100.0)
+        pen_pct = round(route["penalty_ratio"] * 100.0)
+        cost_txt = f"{route['best_cost']:.2f}" if route["best_cost"] is not None else "—"
+        segments = [
+            f"길찾기 학습 {route['total_learns']}회",
+            f"+보상 {pos_pct}% / 감점 {pen_pct}%",
+            f"확률 {route['avg_prob_delta']:+.4f}",
+            f"최고비용 {cost_txt}",
+        ]
+        if route["arrivals"] > 0:
+            segments.append(f"도착 {route['arrivals']}회")
+        if route["policy_exists"]:
+            segments.append("정책 정상" if route["policy_valid"] else "정책 오류")
+        segments.append(f"승격 {route['promotion_status']}")
+        lines.append(" · ".join(segments))
+
+    town = summarize_town_automation_progress(training_root)
+    if town["has_data"]:
+        lines.append(
+            f"마을 자동화 완료 {town['completed_cycles']}회 · "
+            f"점수 {town['total_score']:+.2f} · 안전차단 {town['blocked_count']}회"
+        )
+    return lines
+

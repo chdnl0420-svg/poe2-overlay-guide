@@ -14,6 +14,7 @@ from typing import Callable
 from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
 from . import vision_companions
+from .vision_route_policy import format_route_summary_lines
 from .demo_speed import SpeedTimers
 
 _PLAYBACK = ("vision_play",)
@@ -2242,6 +2243,7 @@ class LearningPage(QtWidgets.QWidget):
                         parts.append(f"새 시험 회피 {expected}/{required}회 ({remaining}회 더 필요)")
 
         parts.extend(vision_companions.format_companion_lines(self.root))
+        parts.extend(format_route_summary_lines(self.root))
 
         summary = "\n".join(parts)
         self.exam_summary.setText(summary)

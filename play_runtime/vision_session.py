@@ -48,6 +48,15 @@ try:
 except ImportError:
     _play_goal_mod = None
 
+try:
+    from .vision_atlas_mapping import (
+        AtlasMappingController as _AtlasMappingController,
+        is_atlas_mapping_goal as _is_atlas_mapping_goal,
+    )
+except ImportError:
+    _AtlasMappingController = None
+    _is_atlas_mapping_goal = None
+
 
 def _binding_has_action(bindings, action_name):
     if not isinstance(bindings, dict):
@@ -2019,6 +2028,7 @@ class _SessionDiag:
         self._liveness_deadlock_events = 0
         self._liveness_os_hung_hits = 0
         self._route_summary = None
+        self._atlas_summary = None
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -2579,6 +2589,13 @@ class _SessionDiag:
             self._route_summary = dict(summary)
             self._state_seq += 1
 
+    def record_atlas(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._atlas_summary = dict(summary)
+            self._state_seq += 1
+
     def _build_status_payload_locked(self):
         prediction_stats = self._build_prediction_stats_locked()
         recent_actions = [
@@ -2624,6 +2641,8 @@ class _SessionDiag:
         }
         if self._route_summary is not None:
             payload["route"] = dict(self._route_summary)
+        if self._atlas_summary is not None:
+            payload["atlas_mapping"] = dict(self._atlas_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -3769,6 +3788,7 @@ def _play(
     route_runtime = None
     route_map_obs = None
     route_decision_active = False
+    atlas_controller = None
     route_diag_meta = {
         "init_error": None,
         "obs_error": None,
@@ -5084,6 +5104,20 @@ def _play(
                         pre_kind, pre_changed = zone_tracker.poll(force=True)
                         if pre_changed:
                             interrupt_ppo()
+                        if (pre_kind in ("hideout", "town")
+                                and _AtlasMappingController is not None
+                                and _is_atlas_mapping_goal is not None):
+                            try:
+                                _atlas_goal = (
+                                    _play_goal_mod.load_play_goal(root_path.parent)
+                                    if _play_goal_mod is not None else ""
+                                )
+                                if _is_atlas_mapping_goal(_atlas_goal):
+                                    if atlas_controller is None:
+                                        atlas_controller = _AtlasMappingController(root_path)
+                                    diag.record_atlas(atlas_controller.snapshot())
+                            except Exception:
+                                pass
                         if (screen_check_exc is None and live_snap.allow_play
                                 and pre_kind in ("field", "combat")
                                 and zone_tracker.log_zone_kind not in ("town", "hideout")

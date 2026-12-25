@@ -1,5 +1,5 @@
 {
-  "version": "1.1.277",
-  "release_notes": "빈 예측(empty_keys) 시 유효한 안전 커서 좌표([0.50, 0.35])를 경로 시드에 주입해 45초 대기 없이 즉시 경로 AI가 출발하도록 수정했습니다.",
-  "notes": "v1.1.277: _route_walk_prediction 안전 커서 주입으로 초반 45초 empty_keys 대기 제거 및 즉시 경로 출발"
+  "version": "1.1.278",
+  "release_notes": "아틀라스 반복 매핑 루프·객관 점수 기준(vision_atlas_mapping), 학습 성장 지표 UI(learning_page), 거래소·활 교체 안전/점수 기준(vision_trade_upgrade)을 통합 배포했습니다.",
+  "notes": "v1.1.278: 아틀라스 반복 매핑 루프·점수 기준, 성장 지표 UI, 거래소·활 교체 안전/점수 기준 통합"
 }

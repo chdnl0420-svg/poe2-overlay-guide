@@ -10,6 +10,8 @@ from play_runtime.vision_route_policy import (
     RoutePolicyWorker,
     evaluate_route_candidate,
     load_route_policy,
+    summarize_route_progress,
+    summarize_town_automation_progress,
 )
 
 MODEL_HASH = "a" * 64
@@ -154,3 +156,121 @@ def test_evaluate_route_candidate_enforces_safety_and_sample_gates():
     assert bad.promoted is False
     for expected in ("insufficient_samples", "safety_regression", "death_increase", "input_guard_failure"):
         assert expected in bad.reject_reasons
+
+
+def test_summarize_route_progress_and_learning_page_display(tmp_path):
+    import importlib.util
+    import sys
+    from unittest.mock import Mock, patch
+
+    training_root = tmp_path / "training"
+    model_dir = tmp_path / "vision-policy"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "candidate.pt").touch()
+
+    # Empty state returns has_data=False and keeps exam_summary hidden/empty
+    empty_summary = summarize_route_progress(training_root)
+    assert empty_summary["has_data"] is False
+    assert empty_summary["total_learns"] == 0
+    assert empty_summary["promotion_status"] == "표본 부족 대기"
+
+    # Generate 2 real learns (1 positive reward, 1 negative reward)
+    worker = RoutePolicyWorker(training_root, MODEL_HASH)
+    mask = _mask(0, 2, 5)
+    act1 = worker.request({"op": "route_act", "obs": _obs(0.3), "mask": mask})
+    l1 = worker.request({
+        "op": "route_learn",
+        "decisions": [{"obs": _obs(0.3), "mask": mask, "next_obs": _obs(0.4), "action": act1["action"], "old_logprob": act1["old_logprob"], "policy_id": act1["policy_id"]}],
+        "rewards": [{"reward": 0.5}],
+    })
+    act2 = worker.request({"op": "route_act", "obs": _obs(0.6), "mask": mask})
+    l2 = worker.request({
+        "op": "route_learn",
+        "decisions": [{"obs": _obs(0.6), "mask": mask, "next_obs": _obs(0.5), "action": act2["action"], "old_logprob": act2["old_logprob"], "policy_id": act2["policy_id"]}],
+        "rewards": [{"reward": -0.2}],
+    })
+    assert l1["ok"] and l2["ok"]
+
+    status_file = training_root / "vision_session_status.json"
+    status_file.write_text(json.dumps({
+        "route": {
+            "decisions": 20,
+            "acks": 18,
+            "learns": 2,
+            "arrivals": 1,
+            "best_cost": 2.4142,
+            "last_policy_id": l2["policy_id"],
+        }
+    }), encoding="utf-8")
+
+    # Add town automation logs (atlas + trade)
+    atlas_dir = training_root / "atlas_mapping_experiment"
+    atlas_dir.mkdir(parents=True, exist_ok=True)
+    (atlas_dir / "session.jsonl").write_text(
+        json.dumps({"completed": True, "reward": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    trade_dir = training_root / "trade_upgrade_experiment"
+    trade_dir.mkdir(parents=True, exist_ok=True)
+    (trade_dir / "session.jsonl").write_text(
+        json.dumps({"step": "upgraded_bow_equipped", "reward": 1.0, "completed": True})
+        + "\n"
+        + json.dumps({"step": "unsafe_blocked", "reward": -1.0, "unsafe_blocked": True})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = summarize_route_progress(training_root, status_path=status_file)
+    assert summary["has_data"] is True
+    assert summary["total_learns"] == 2
+    assert summary["positive_ratio"] == 0.5
+    assert summary["penalty_ratio"] == 0.5
+    assert summary["policy_valid"] is True
+    assert summary["latest_policy_id"] == l2["policy_id"]
+    assert summary["best_cost"] == 2.4142
+    assert summary["arrivals"] == 1
+    assert summary["promotion_status"] == "표본 부족 대기"
+
+    town = summarize_town_automation_progress(training_root)
+    assert town["has_data"] is True
+    assert town["completed_cycles"] == 2
+    assert town["total_score"] == 1.0
+    assert town["blocked_count"] == 1
+
+    from play_runtime.vision_route_policy import format_route_summary_lines
+    formatted = "\n".join(format_route_summary_lines(training_root, status_path=status_file))
+    assert "길찾기 학습 2회" in formatted
+    assert "2.41" in formatted
+    assert "승격" in formatted
+    assert "마을 자동화" in formatted
+
+    # Real Qt LearningPage check when PySide6 is available (UI Python 3.14 env)
+    if importlib.util.find_spec("PySide6") is not None:
+        from PySide6.QtWidgets import QApplication
+        from play_runtime.learning_page import LearningPage
+
+        app = QApplication.instance() or QApplication(["route-summary", "-platform", "offscreen"])
+        api = Mock()
+        api.bridge.available.return_value = True
+        api.bridge.model_ready.return_value = False
+        with patch.dict(sys.modules, {
+            "play_runtime.vision_bridge": api.bridge,
+            "play_runtime.vision_teacher": api.teacher,
+            "play_runtime.vision_judge": api.judge,
+            "play_runtime.vision_session": api.session,
+        }):
+            page = LearningPage(lambda: False, training_root)
+            try:
+                page._refresh_exam_summary()
+                app.processEvents()
+                txt = page.exam_summary.text()
+                assert "길찾기 학습 2회" in txt
+                assert "2.41" in txt
+                assert "승격" in txt
+                assert "마을 자동화" in txt
+            finally:
+                page.shutdown()
+                page.close()
+                page.deleteLater()
+                app.processEvents()
+
