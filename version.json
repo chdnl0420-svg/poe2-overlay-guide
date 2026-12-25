@@ -1,5 +1,5 @@
 {
-  "version": "1.1.276",
-  "release_notes": "실시간 Windows BGRA 4채널 캡처 지원, 경로 AI 지연 게이트(0.40s) 전투 PPO 독립화 및 route 진단 정보 상시 기록을 보강했습니다.",
-  "notes": "v1.1.276: vision_route_map BGRA 4채널 지원, 경로 AI 0.40s 독립 실행 및 route 진단 상시 기록"
+  "version": "1.1.277",
+  "release_notes": "빈 예측(empty_keys) 시 유효한 안전 커서 좌표([0.50, 0.35])를 경로 시드에 주입해 45초 대기 없이 즉시 경로 AI가 출발하도록 수정했습니다.",
+  "notes": "v1.1.277: _route_walk_prediction 안전 커서 주입으로 초반 45초 empty_keys 대기 제거 및 즉시 경로 출발"
 }

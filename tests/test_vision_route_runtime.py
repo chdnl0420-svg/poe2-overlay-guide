@@ -205,6 +205,26 @@ def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
     assert _binding_has_action(mock_bindings, "move_left") is False
 
 
+def test_route_walk_prediction_supplies_safe_cursor_for_empty_prediction():
+    from play_runtime.vision_session import _route_walk_prediction
+
+    # Empty prediction with no cursor or out-of-bounds cursor must still get a valid safe cursor
+    p1 = _route_walk_prediction({"keys": []}, ["move_right"])
+    assert p1["keys"] == ["move_right"]
+    assert p1["cursor"] == [0.50, 0.35]
+    assert p1["confidence"] >= 0.90
+
+    p2 = _route_walk_prediction({"keys": [], "cursor": [0.0, 0.0], "confidence": 0.1}, ["move_left", "move_up"])
+    assert p2["keys"] == ["move_left", "move_up"]
+    assert p2["cursor"] == [0.50, 0.35]
+    assert p2["confidence"] >= 0.90
+
+    # Valid cursor is preserved
+    p3 = _route_walk_prediction({"keys": [], "cursor": [0.42, 0.58], "confidence": 0.95}, ["move_down"])
+    assert p3["cursor"] == [0.42, 0.58]
+    assert p3["confidence"] == 0.95
+
+
 def test_goal_id_change_blocks_cross_goal_learning(tmp_path):
     rpc = LocalRpcAdapter(tmp_path)
     rt = RouteRuntime(rpc)
@@ -329,6 +349,26 @@ def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
     mock_bindings = {"move_up": 87, "move_right": 68}
     assert _binding_has_action(mock_bindings, "move_up") is True
     assert _binding_has_action(mock_bindings, "move_left") is False
+
+
+def test_route_walk_prediction_supplies_safe_cursor_for_empty_prediction():
+    from play_runtime.vision_session import _route_walk_prediction
+
+    # Empty prediction with no cursor or out-of-bounds cursor must still get a valid safe cursor
+    p1 = _route_walk_prediction({"keys": []}, ["move_right"])
+    assert p1["keys"] == ["move_right"]
+    assert p1["cursor"] == [0.50, 0.35]
+    assert p1["confidence"] >= 0.90
+
+    p2 = _route_walk_prediction({"keys": [], "cursor": [0.0, 0.0], "confidence": 0.1}, ["move_left", "move_up"])
+    assert p2["keys"] == ["move_left", "move_up"]
+    assert p2["cursor"] == [0.50, 0.35]
+    assert p2["confidence"] >= 0.90
+
+    # Valid cursor is preserved
+    p3 = _route_walk_prediction({"keys": [], "cursor": [0.42, 0.58], "confidence": 0.95}, ["move_down"])
+    assert p3["cursor"] == [0.42, 0.58]
+    assert p3["confidence"] == 0.95
     assert learn["policy_id"] != dec.policy_id
 
     policy_path = tmp_path / "ppo_route_experiment" / MODEL_HASH / "policy.json"
@@ -442,3 +482,23 @@ def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
     mock_bindings = {"move_up": 87, "move_right": 68}
     assert _binding_has_action(mock_bindings, "move_up") is True
     assert _binding_has_action(mock_bindings, "move_left") is False
+
+
+def test_route_walk_prediction_supplies_safe_cursor_for_empty_prediction():
+    from play_runtime.vision_session import _route_walk_prediction
+
+    # Empty prediction with no cursor or out-of-bounds cursor must still get a valid safe cursor
+    p1 = _route_walk_prediction({"keys": []}, ["move_right"])
+    assert p1["keys"] == ["move_right"]
+    assert p1["cursor"] == [0.50, 0.35]
+    assert p1["confidence"] >= 0.90
+
+    p2 = _route_walk_prediction({"keys": [], "cursor": [0.0, 0.0], "confidence": 0.1}, ["move_left", "move_up"])
+    assert p2["keys"] == ["move_left", "move_up"]
+    assert p2["cursor"] == [0.50, 0.35]
+    assert p2["confidence"] >= 0.90
+
+    # Valid cursor is preserved
+    p3 = _route_walk_prediction({"keys": [], "cursor": [0.42, 0.58], "confidence": 0.95}, ["move_down"])
+    assert p3["cursor"] == [0.42, 0.58]
+    assert p3["confidence"] == 0.95

@@ -54,6 +54,23 @@ def _binding_has_action(bindings, action_name):
         return False
     return action_name in bindings or action_name in bindings.values()
 
+
+def _route_walk_prediction(prediction, move_keys) -> dict:
+    base = dict(prediction) if isinstance(prediction, dict) else {}
+    cur = base.get("cursor")
+    valid_cur = (
+        isinstance(cur, (list, tuple))
+        and len(cur) == 2
+        and all(type(v) in (int, float) and math.isfinite(float(v)) and 0.05 <= float(v) <= 0.95 for v in cur)
+    )
+    conf_raw = base.get("confidence")
+    conf = float(conf_raw) if type(conf_raw) in (int, float) and math.isfinite(float(conf_raw)) else 0.0
+    return {
+        "keys": list(move_keys),
+        "cursor": [float(cur[0]), float(cur[1])] if valid_cur else [0.50, 0.35],
+        "confidence": max(0.90, conf),
+    }
+
 _lock = threading.Lock()
 _current_diag = threading.local()
 _MOUSE_KEYS = (1, 2, 4, 5, 6)
@@ -6018,7 +6035,7 @@ def _play(
                             _first_dir = str(route_map_obs.directions[0])
                             _seed_keys = [k.strip() for k in _first_dir.split("+") if k.strip()]
                             if _seed_keys and all(k in _MOVE_KEYS and _binding_has_action(bindings, k) for k in _seed_keys):
-                                _seed_pred = dict(prediction, keys=_seed_keys)
+                                _seed_pred = _route_walk_prediction(prediction, _seed_keys)
                                 _seed_pt = _point(_seed_pred, shot, frame)
                                 _seed_pl = _plan(_seed_keys, bindings, _seed_pt) if _seed_pt else None
                                 if _seed_pt and _seed_pl:
@@ -6314,7 +6331,7 @@ def _play(
                                             k.strip() for k in str(route_dec.direction).split("+") if k.strip()
                                         ]
                                         if dir_keys and all(k in _MOVE_KEYS and _binding_has_action(bindings, k) for k in dir_keys):
-                                            cand_pred = dict(prediction, keys=dir_keys)
+                                            cand_pred = _route_walk_prediction(prediction, dir_keys)
                                             cand_pt = _point(cand_pred, shot, frame)
                                             cand_plan = _plan(dir_keys, bindings, cand_pt) if cand_pt else None
                                             if cand_plan:
