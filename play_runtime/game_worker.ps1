@@ -1508,6 +1508,21 @@ public static class AgComputerUseNative
         }
     }
 
+    public static void CtrlMouseClick(int x, int y, bool hasPos, string button, int clicks, int holdMs)
+    {
+        SendVkVerified(0x11, false);
+        try
+        {
+            Thread.Sleep(15);
+            MouseClick(x, y, hasPos, button, clicks, holdMs);
+            Thread.Sleep(15);
+        }
+        finally
+        {
+            SendVkVerified(0x11, true);
+        }
+    }
+
     private static bool IsExtendedVirtualKey(ushort vk)
     {
         return vk == 0x21 || vk == 0x22 || vk == 0x23 || vk == 0x24
@@ -3173,6 +3188,10 @@ function Handle-Action([string]$action, $p) {
         $ok = [AgComputerUseNative]::ClickAimed($x,$y,$holdMs,$GameHwnd,$GamePid,$StateDir)
         if (-not $ok) { return @{ ok = $false; error = 'AIM_CHANGED' } }
         return @{ ok = $true; rightDownMs = [AgComputerUseNative]::LastRightDownMs }
+      }
+      if (($p.PSObject.Properties.Name -contains 'ctrl') -and $p.ctrl) {
+        [AgComputerUseNative]::CtrlMouseClick($x, $y, $hasPos, $btn, $clicks, $holdMs)
+        return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs; ctrl = $true }
       }
       [AgComputerUseNative]::MouseClick($x, $y, $hasPos, $btn, $clicks, $holdMs)
       if ($btn -eq 'right') { return @{ ok = $true; button = $btn; clicks = $clicks; holdMs = $holdMs; rightDownMs = [AgComputerUseNative]::LastRightDownMs } }

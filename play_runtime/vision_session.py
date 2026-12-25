@@ -151,23 +151,21 @@ def _write_atlas_worker_heartbeats(
     return now_hb
 
 
-def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55):
-    """Move cursor smoothly to (x, y) via mouse_curve, then dispatch strict-contract aimed click."""
+def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55, ctrl=False):
+    """Move cursor smoothly to (x, y) via mouse_curve, then dispatch strict-contract aimed click (optional Ctrl)."""
     sx, sy = int(round(x)), int(round(y))
     btn = button if button in ("left", "right") else "left"
     _dispatch(call, lost, "mouse_curve", {"x": sx, "y": sy, "duration": int(duration)})
-    return _dispatch(
-        call,
-        lost,
-        "click",
-        {
-            "button": btn,
-            "x": sx,
-            "y": sy,
-            "aimed": True,
-            "holdMs": 40,
-        },
-    )
+    params = {
+        "button": btn,
+        "x": sx,
+        "y": sy,
+        "aimed": True,
+        "holdMs": 40,
+    }
+    if ctrl:
+        params["ctrl"] = True
+    return _dispatch(call, lost, "click", params)
 
 
 def _binding_has_action(bindings, action_name):
@@ -3507,10 +3505,14 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
         _hands_off(allow_right=allow_own_right)
         if action == "click":
             _require(
-                set(params) == {"button", "x", "y", "aimed", "holdMs"}
+                set(params) in (
+                    {"button", "x", "y", "aimed", "holdMs"},
+                    {"button", "x", "y", "aimed", "holdMs", "ctrl"},
+                )
                 and params["button"] in ("left", "right")
                 and params["aimed"] is True
                 and params["holdMs"] == 40
+                and ("ctrl" not in params or params["ctrl"] is True)
                 and type(params["x"]) is type(params["y"]) is int,
                 "클릭 매개변수 검증에 실패했습니다.",
                 code="dispatch_invalid_click",
@@ -5300,7 +5302,15 @@ def _play(
                                             now=after,
                                         )
                                         _atlas_dec = atlas_controller.step(_atlas_obs)
-                                        if (
+                                        if _atlas_dec.action == "open_inventory":
+                                            _dispatch(
+                                                bot.call_worker,
+                                                lost,
+                                                "press_key",
+                                                {"keys": "i", "holdMs": 45},
+                                            )
+                                            diag.record_input("press_key", duration_ms=45)
+                                        elif (
                                             _atlas_dec.action in (
                                                 "click_map_device",
                                                 "select_atlas_node",
@@ -5319,6 +5329,7 @@ def _play(
                                                 _rl, _rt, _rw, _rh = rect
                                                 _sx = int(round(_rl + _nx * _rw))
                                                 _sy = int(round(_rt + _ny * _rh))
+                                                _use_ctrl = _atlas_dec.action in ("insert_waystone", "reclaim_waystone")
                                                 _click_res = _dispatch_atlas_click(
                                                     bot.call_worker,
                                                     lost,
@@ -5326,6 +5337,7 @@ def _play(
                                                     _sy,
                                                     button="left",
                                                     duration=55,
+                                                    ctrl=_use_ctrl,
                                                 )
                                                 diag.record_input("mouse_curve", duration_ms=55)
                                                 diag.record_input("click", duration_ms=40)

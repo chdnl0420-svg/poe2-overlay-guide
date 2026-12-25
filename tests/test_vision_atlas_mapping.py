@@ -417,8 +417,13 @@ def test_panned_atlas_top_chrome_and_dynamic_blue_nodes_and_waystone_panel():
     assert obs_atlas.atlas_node_selected is False
     assert any(abs(n.x - 0.22) < 0.02 and abs(n.y - 0.65) < 0.02 for n in obs_atlas.atlas_nodes)
 
-    # 2) Selected node panel + 12x5 inventory with 1 waystone at slot (0,0) + disabled gray '이동' button
+    # 2) Selected node panel + 12x5 inventory with '소지품창' header + 1 waystone at slot (0,0) + disabled gray '이동'
     panel = bgra.copy()
+    # '소지품창' warm header banner + close X
+    panel[int(0.068 * h) : int(0.100 * h), int(0.77 * w) : int(0.90 * w), :3] = (85, 130, 155)
+    panel[int(0.072 * h) : int(0.096 * h), int(0.78 * w) : int(0.89 * w) : 3, :3] = (190, 220, 245)
+    panel[int(0.070 * h) : int(0.098 * h), int(0.972 * w) : int(0.990 * w), :3] = (15, 20, 40)
+    panel[int(0.075 * h) : int(0.093 * h), int(0.976 * w) : int(0.986 * w), :3] = (30, 50, 210)
     # Dark 12x5 inventory grid
     gx0, gy0, gx1, gy1 = anc["atlas_ui"]["inventory_panel"]["inventory_12x5_grid_bounds_norm"]
     panel[int(gy0 * h) : int(gy1 * h), int(gx0 * w) : int(gx1 * w), :3] = (6, 6, 6)
@@ -649,6 +654,13 @@ def test_client_frame_960x576_atlas_top_chrome_and_y_offset_detection():
     bx, by = int(0.28 * w), int(0.52 * h)
     bgra[by - 5 : by + 5, bx - 5 : bx + 5, :3] = (235, 195, 70)
 
+    # Client-shifted '소지품창' header + close X
+    ihy0, ihy1 = _to_client_y(0.068), _to_client_y(0.100)
+    ixy0, ixy1 = _to_client_y(0.070), _to_client_y(0.098)
+    bgra[int(ihy0 * h) : int(ihy1 * h), int(0.77 * w) : int(0.90 * w), :3] = (85, 130, 155)
+    bgra[int(ihy0 * h) + 2 : int(ihy1 * h) - 2, int(0.78 * w) : int(0.89 * w) : 3, :3] = (190, 220, 245)
+    bgra[int(ixy0 * h) : int(ixy1 * h), int(0.972 * w) : int(0.990 * w), :3] = (15, 20, 40)
+    bgra[int(ixy0 * h) + 2 : int(ixy1 * h) - 2, int(0.976 * w) : int(0.986 * w), :3] = (30, 50, 210)
     # Client-shifted 12x5 inventory + waystone at slot (0,0) + dark empty primary slot + disabled gray '이동'
     gx0, gy0, gx1, gy1 = anc["atlas_ui"]["inventory_panel"]["inventory_12x5_grid_bounds_norm"]
     gy0, gy1 = _to_client_y(gy0), _to_client_y(gy1)
@@ -676,6 +688,62 @@ def test_client_frame_960x576_atlas_top_chrome_and_y_offset_detection():
     assert len(obs.atlas_nodes) >= 1
     assert len(obs.candidates) == 1
     assert not is_point_in_equipped_danger_zone(obs.candidates[0].x, obs.candidates[0].y, anc)
+
+
+def test_dark_ocean_background_no_false_panel_or_inventory_and_open_inventory_ctrl_click(tmp_path):
+    import numpy as np
+    import threading
+    from unittest.mock import patch
+    from play_runtime import vision_session
+    from play_runtime.vision_atlas_mapping import (
+        build_atlas_observation_from_frame,
+        load_atlas_ui_anchors,
+    )
+
+    anc = load_atlas_ui_anchors()
+    h, w = 576, 960
+    # Dark ocean Atlas background (no '이동' button, no '소지품창' header), with bright cliff artifact in bottom-right
+    bgra = np.full((h, w, 4), (10, 10, 8, 255), dtype=np.uint8)
+    y0, y1 = int(0.012 * h), int(0.044 * h)
+    bgra[y0:y1, int(0.43 * w) : int(0.57 * w), :3] = (75, 115, 145)
+    bgra[y0 + 2 : y1 - 2, int(0.44 * w) : int(0.56 * w) : 3, :3] = (180, 215, 240)
+    bgra[int(0.015 * h) : int(0.038 * h), int(0.618 * w) : int(0.635 * w), :3] = (15, 20, 40)
+    bgra[int(0.019 * h) : int(0.034 * h), int(0.622 * w) : int(0.631 * w), :3] = (30, 50, 210)
+    # Bright map icon inside 2x2 slot area and cliff in bottom-right inventory area
+    bgra[int(0.52 * h) : int(0.56 * h), int(0.40 * w) : int(0.43 * w), :3] = (170, 170, 170)
+    bgra[int(0.74 * h) : int(0.78 * h), int(0.93 * w) : int(0.96 * w), :3] = (180, 180, 180)
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs.atlas_ui_open is True
+    assert obs.atlas_node_selected is False
+    assert obs.waystone_inserted is False
+    assert obs.inventory_open is False
+    assert obs.candidates == ()
+
+    # Controller in SELECT_WAYSTONE with closed inventory -> emits 'open_inventory' (I key)
+    ctrl = AtlasMappingController(root=tmp_path)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, atlas_node_selected=True, now=2.0))
+    dec = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=True, atlas_node_selected=True, inventory_open=False, candidates=(), now=3.0))
+    assert dec.action == "open_inventory"
+
+    # Ctrl+Click dispatch for insert_waystone passes strict _dispatch validation
+    calls = []
+    pos = [0, 0]
+
+    def fake_worker(action, params):
+        calls.append((action, dict(params)))
+        if action == "mouse_curve":
+            pos[0], pos[1] = params["x"], params["y"]
+        return {"ok": True}
+
+    with patch.object(vision_session, "_hands_off", return_value=None), patch.object(
+        vision_session, "_cursor_position", side_effect=lambda: (pos[0], pos[1])
+    ):
+        res = vision_session._dispatch_atlas_click(fake_worker, threading.Event(), 800, 400, ctrl=True)
+    assert res == {"ok": True}
+    assert calls[1] == ("click", {"button": "left", "x": 800, "y": 400, "aimed": True, "holdMs": 40, "ctrl": True})
+
 
 
 

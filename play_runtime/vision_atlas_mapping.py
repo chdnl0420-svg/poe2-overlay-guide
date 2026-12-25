@@ -221,6 +221,33 @@ def _detect_portal_point(bgr: Any, h: int, w: int) -> Optional[Tuple[float, floa
     return (round((cx_local + x0) / float(w), 4), round((cy_local + y0) / float(h), 4))
 
 
+def _detect_inventory_panel_header(bgr: Any, h: int, w: int, *, client_y: bool = False) -> bool:
+    """Detect the '소지품창' top header banner and close X on the right side of the screen."""
+    hy0, hy1 = (0.068, 0.100)
+    xy0, xy1 = (0.070, 0.098)
+    if client_y:
+        hy0, hy1 = _to_client_y(hy0), _to_client_y(hy1)
+        xy0, xy1 = _to_client_y(xy0), _to_client_y(xy1)
+    hdr = bgr[
+        max(0, int(round(hy0 * h))) : min(h, int(round(hy1 * h))),
+        max(0, int(round(0.77 * w))) : min(w, int(round(0.90 * w))),
+    ]
+    if hdr.size == 0:
+        return False
+    hb = float(hdr[:, :, 0].mean())
+    hg = float(hdr[:, :, 1].mean())
+    hr = float(hdr[:, :, 2].mean())
+    h_std = float(hdr.std())
+    hdr_ok = hr >= 90.0 and hg >= 75.0 and (hr - hb) >= 20.0 and h_std >= 25.0
+    if not hdr_ok:
+        return False
+    cx = bgr[
+        max(0, int(round(xy0 * h))) : min(h, int(round(xy1 * h))),
+        max(0, int(round(0.972 * w))) : min(w, int(round(0.990 * w))),
+    ]
+    return cx.size > 0 and float(cx[:, :, 2].max()) >= 140.0 and float(cx.std()) >= 18.0
+
+
 def _scan_inventory_waystone_candidates(
     bgr: Any,
     h: int,
@@ -229,7 +256,9 @@ def _scan_inventory_waystone_candidates(
     *,
     client_y: bool = False,
 ) -> Tuple[bool, list["WaystoneCandidate"]]:
-    """Check if 12x5 inventory panel is open and collect occupied non-equipped slot candidates."""
+    """Check if 12x5 inventory panel is open (verified by '소지품창' header) and collect safe slot candidates."""
+    if not _detect_inventory_panel_header(bgr, h, w, client_y=client_y):
+        return False, []
     inv_cfg = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("inventory_panel", {})
     bounds = inv_cfg.get("inventory_12x5_grid_bounds_norm")
     if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
@@ -263,7 +292,7 @@ def _scan_inventory_waystone_candidates(
                 # Hard guard: never inside equipped danger zone (both window and client safety margins)
                 if not is_point_in_equipped_danger_zone(cx, cy, anc) and not (0.678 <= cx <= 0.992 and 0.105 <= cy <= 0.555):
                     occupied.append((cx, cy))
-    inventory_open = empty_count >= 20
+    inventory_open = (empty_count + len(occupied)) >= 20
     if not inventory_open:
         return False, []
     cands = [
@@ -452,7 +481,7 @@ def build_atlas_observation_from_frame(
     ]
     node_x_ok = nx_patch.size > 0 and float(nx_patch.std()) >= 18.0 and float(nx_patch[:, :, 2].max()) >= 120.0
 
-    if top_chrome_open and ws_inner.size > 0:
+    if top_chrome_open and activate_visible and ws_inner.size > 0:
         wb = float(ws_inner[:, :, 0].mean())
         wr = float(ws_inner[:, :, 2].mean())
         w_mean = float(ws_inner.mean())
@@ -460,7 +489,7 @@ def build_atlas_observation_from_frame(
         w_max = float(ws_inner.max())
         slot_is_empty_dark = wb < 22.0 and wr < 22.0 and abs(wb - wr) < 10.0 and w_std < 15.0
         slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0
-        if (slot_is_empty_dark or slot_has_item) and (activate_visible or node_x_ok or inventory_open):
+        if slot_is_empty_dark or slot_has_item:
             atlas_node_selected = True
             waystone_inserted = slot_has_item
 
@@ -525,7 +554,8 @@ def build_atlas_observation_from_frame(
         activate_button_enabled=activate_enabled,
         map_activated=(portal_pt is not None and not atlas_ui_open),
         portal_point=portal_pt,
-        candidates=tuple(waystone_cands) if atlas_ui_open else (),
+        inventory_open=inventory_open,
+        candidates=tuple(waystone_cands) if (atlas_ui_open and inventory_open) else (),
         entered_field_zone=(zone_kind in ("field", "combat")),
         now=now,
     )
@@ -644,6 +674,7 @@ class AtlasObservation:
     return_portal_point: Optional[Tuple[float, float]] = None
     cleanup_items: Tuple[CleanupItem, ...] = ()
     cleanup_done: bool = False
+    inventory_open: bool = True
     candidates: Tuple[WaystoneCandidate, ...] = ()
     tier: int = 0
     monster_level: int = 0
@@ -810,6 +841,7 @@ class AtlasMappingController:
         self._map_device_search_idx: int = 0
         self._excluded_node_ids: set[str] = set()
         self._last_selected_node_id: Optional[str] = None
+        self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
         self._safety_blocks: int = 0
@@ -1061,6 +1093,10 @@ class AtlasMappingController:
                         blocked_reason="node_activate_disabled_bypass",
                     )
                 if not obs.candidates:
+                    if not obs.inventory_open and (now - self._last_open_inventory_at) >= 2.5:
+                        self._last_open_inventory_at = now
+                        self._last_reason = "opening_inventory_for_waystone"
+                        return AtlasDecision(state=self._state, action="open_inventory")
                     return self._record_retry(now, "no_waystone_candidates")
                 preferred = select_preferred_waystone(
                     obs.candidates,
