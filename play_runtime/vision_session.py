@@ -100,6 +100,25 @@ def _is_atlas_hub_controller_active(atlas_controller) -> bool:
     return atlas_controller.state not in (_AtlasState.IDLE, _AtlasState.STOPPED)
 
 
+def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55):
+    """Move cursor smoothly to (x, y) via mouse_curve, then dispatch strict-contract aimed click."""
+    sx, sy = int(round(x)), int(round(y))
+    btn = button if button in ("left", "right") else "left"
+    _dispatch(call, lost, "mouse_curve", {"x": sx, "y": sy, "duration": int(duration)})
+    return _dispatch(
+        call,
+        lost,
+        "click",
+        {
+            "button": btn,
+            "x": sx,
+            "y": sy,
+            "aimed": True,
+            "holdMs": 40,
+        },
+    )
+
+
 def _binding_has_action(bindings, action_name):
     if not isinstance(bindings, dict):
         return False
@@ -5219,16 +5238,18 @@ def _play(
                                             _safe_ok, _ = _validate_atlas_click_safety(_nx, _ny, _atlas_anchors)
                                             if _safe_ok and isinstance(rect, (list, tuple)) and len(rect) == 4:
                                                 _rl, _rt, _rw, _rh = rect
-                                                _dispatch(
+                                                _sx = int(round(_rl + _nx * _rw))
+                                                _sy = int(round(_rt + _ny * _rh))
+                                                _dispatch_atlas_click(
                                                     bot.call_worker,
                                                     lost,
-                                                    "click",
-                                                    {
-                                                        "button": "left",
-                                                        "x": int(round(_rl + _nx * _rw)),
-                                                        "y": int(round(_rt + _ny * _rh)),
-                                                    },
+                                                    _sx,
+                                                    _sy,
+                                                    button="left",
+                                                    duration=55,
                                                 )
+                                                diag.record_action("mouse_curve")
+                                                diag.record_action("click")
                                     diag.record_atlas(atlas_controller.snapshot())
                                     if _summarize_passive_research is not None:
                                         diag.record_passive_research(_summarize_passive_research(root_path))
@@ -5253,8 +5274,12 @@ def _play(
                                                 "cleanup_plan": getattr(_atlas_dec, "cleanup_plan", None),
                                             }
                                         )
-                            except Exception:
-                                pass
+                            except Exception as _atlas_exc:
+                                _err_code = getattr(_atlas_exc, "code", None) or type(_atlas_exc).__name__
+                                diag.record_drop(f"atlas_error:{_err_code}")
+                                _snap = atlas_controller.snapshot() if atlas_controller is not None else {}
+                                _snap["atlas_last_error"] = f"{_err_code}: {_atlas_exc}"[:200]
+                                diag.record_atlas(_snap)
                         elif (pre_kind in ("field", "combat")
                                 and atlas_controller is not None
                                 and _AtlasState is not None

@@ -1,5 +1,5 @@
 {
-  "version": "1.1.283",
-  "release_notes": "통합 게임 지식 백과사전(vision_game_knowledge)과 크래프팅 기회비용 3원칙(시세 비교·완제품 구매 vs 제작·순이익 극대화)을 반영했습니다.",
-  "notes": "v1.1.283: 통합 게임 지식 백과사전 및 크래프팅 기회비용 3원칙 통합"
+  "version": "1.1.284",
+  "release_notes": "아틀라스 지도장치 클릭 시 mouse_curve 선이동 후 aimed/holdMs 엄격 규격으로 클릭하도록 수정하고, 아틀라스 예외를 진단 JSON에 기록하도록 보강했습니다.",
+  "notes": "v1.1.284: 아틀라스 클릭 디스패치 규격 수정(mouse_curve→aimed click) 및 예외 진단 기록"
 }

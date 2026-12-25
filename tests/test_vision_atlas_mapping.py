@@ -505,3 +505,30 @@ def test_high_tier_locked_node_bypass_reclaims_waystone_and_picks_other_node(tmp
     assert d_next.point == (0.59, 0.47)
 
 
+def test_dispatch_atlas_click_strict_contract_mouse_curve_then_aimed_click():
+    import threading
+    from unittest.mock import patch
+    from play_runtime import vision_session
+
+    calls = []
+    cur_pos = [0, 0]
+
+    def fake_worker(action, params):
+        calls.append((action, dict(params)))
+        if action == "mouse_curve":
+            cur_pos[0], cur_pos[1] = params["x"], params["y"]
+        return {"ok": True}
+
+    lost = threading.Event()
+    with patch.object(vision_session, "_hands_off", return_value=None), patch.object(
+        vision_session, "_cursor_position", side_effect=lambda: (cur_pos[0], cur_pos[1])
+    ):
+        res = vision_session._dispatch_atlas_click(fake_worker, lost, 1118.4, 200.6, button="left", duration=55)
+
+    assert res == {"ok": True}
+    assert len(calls) == 2
+    assert calls[0] == ("mouse_curve", {"x": 1118, "y": 201, "duration": 55})
+    assert calls[1] == ("click", {"button": "left", "x": 1118, "y": 201, "aimed": True, "holdMs": 40})
+
+
+
