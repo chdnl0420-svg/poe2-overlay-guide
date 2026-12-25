@@ -159,3 +159,89 @@ def test_poe2_tab_map_colors_with_yellow_zone_text_produces_valid_route(monkeypa
     assert obs.arrived is False
     assert obs.cost is not None and obs.cost > 1.5
     assert len(obs.directions) >= 2
+
+
+def test_unified_96x96_grid_avoids_resolution_changed_between_stitcher_and_fallback(monkeypatch):
+    """Switching between stitcher and fallback keeps a uniform 96x96 grid with no resolution_changed pause."""
+    import minimap_stitcher
+
+    wall_u8 = np.zeros((96, 96), dtype=np.uint8)
+    wall_u8[20:24, 15:85] = 255
+    wall_u8[72:76, 15:85] = 255
+    fog_u8 = np.zeros((96, 96), dtype=np.uint8)
+
+    use_stitcher = [True]
+
+    def fake_extract(_frame):
+        if use_stitcher[0]:
+            return (wall_u8, fog_u8, False)
+        return (np.zeros((96, 96), dtype=np.uint8), np.zeros((96, 96), dtype=np.uint8), False)
+
+    monkeypatch.setattr(minimap_stitcher, "extract_map_wall_and_fog_masks", fake_extract)
+
+    tracker = VisionRouteMapTracker()
+    f = _make_minimap_frame(shift_x=0)
+    obs0 = tracker.observe(f, zone_id="mix", pid=1, timestamp_ms=1000.0)
+    assert obs0 is not None and obs0.aligned is True
+
+    use_stitcher[0] = False
+    obs1 = tracker.observe(f, zone_id="mix", pid=1, timestamp_ms=1100.0)
+    assert obs1 is not None
+    assert obs1.pause_reason != "resolution_changed"
+
+
+def test_no_fog_goal_picks_6_to_12_cells_and_stitcher_accepts_12px_walls(monkeypatch):
+    """When fog is absent, stitcher accepts >=12px walls and goal is >=6 cells away (not 1-step arrived)."""
+    import minimap_stitcher
+
+    wall_u8 = np.zeros((96, 96), dtype=np.uint8)
+    # 14px wall strip far enough not to block interior
+    wall_u8[16:18, 20:27] = 255  # 2*7 = 14px >= 12px
+    fog_u8 = np.zeros((96, 96), dtype=np.uint8)
+
+    monkeypatch.setattr(
+        minimap_stitcher,
+        "extract_map_wall_and_fog_masks",
+        lambda _frame: (wall_u8, fog_u8, False),
+    )
+
+    tracker = VisionRouteMapTracker()
+    obs = tracker.observe(np.zeros((576, 960, 3), dtype=np.uint8), zone_id="nofog", pid=1, timestamp_ms=1000.0)
+    assert obs is not None
+    assert obs.arrived is False
+    assert obs.cost is not None and 6.0 <= obs.cost <= 13.0
+    assert len(obs.directions) >= 2
+
+
+def test_dark_floor_inside_walls_expands_while_unbordered_black_void_remains_blocked(monkeypatch):
+    """Dark floor (<18) inside real walls expands past the 7x7 marker, while unbordered black void stays blocked."""
+    import minimap_stitcher
+
+    monkeypatch.setattr(
+        minimap_stitcher,
+        "extract_map_wall_and_fog_masks",
+        lambda _frame: (np.zeros((96, 96), dtype=np.uint8), np.zeros((96, 96), dtype=np.uint8), False),
+    )
+
+    # 1) Real-like dark interior (gray ~8 inside walls, darker void outside)
+    frame_dark = np.zeros((576, 960, 3), dtype=np.uint8)
+    x0, y1 = int(round(960 * 826 / 960)), int(round(576 * 145 / 576))
+    mini = np.zeros((y1, 960 - x0, 3), dtype=np.uint8)
+    mini[20:120, 20:115] = (8, 8, 8)
+    mini[20:22, 20:115] = (210, 210, 210)
+    mini[118:120, 20:115] = (210, 210, 210)
+    mini[20:120, 20:22] = (210, 210, 210)
+    frame_dark[0:y1, x0:960] = mini
+
+    tracker = VisionRouteMapTracker()
+    obs_dark = tracker.observe(frame_dark, zone_id="dark_map", pid=1, timestamp_ms=1000.0)
+    assert obs_dark is not None
+    assert obs_dark.arrived is False
+    assert obs_dark.cost is not None and obs_dark.cost > 1.5
+    assert len(obs_dark.directions) >= 2
+
+    # 2) Unbordered pure black void around center with stray edge wall -> must NOT mark void walkable
+    frame_void = np.zeros((576, 960, 3), dtype=np.uint8)
+    frame_void[0:2, x0 + 10 : x0 + 40] = (220, 220, 220)
+    tracker2 = VisionRouteMapTracker()
+    assert tracker2.observe(frame_void, zone_id="void_map", pid=1, timestamp_ms=1000.0) is None

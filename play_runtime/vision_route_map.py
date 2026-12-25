@@ -11,12 +11,17 @@ import cv2
 import numpy as np
 
 _CELL_SIZE = 4
+_GRID_SIZE = 96
 _MIN_WALL_PIXELS = 18
+_MIN_STITCHER_WALL_PIXELS = 12
 _MAX_CAPTURE_GAP_MS = 600.0
 _MAX_JUMP_PIXELS = 36.0
 _MAX_ALIGN_RESIDUAL = 0.65
 _ARRIVAL_COST_CELLS = 1.5
 _MIN_BLOCKED_STREAK = 3
+_MIN_FRONTIER_GOAL_CELLS = 4.0
+_MIN_WALK_GOAL_CELLS = 6.0
+_MAX_WALK_GOAL_CELLS = 12.0
 
 # 8-way cell offsets mapped to PoE2 WASD action names
 _DIRS_8 = (
@@ -80,13 +85,13 @@ def _segment_from_stitcher(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
         return None
     wall_raw_count = int((wall_u8 > 0).sum())
     fog_raw_count = int((fog_u8 > 0).sum())
-    if wall_raw_count < _MIN_WALL_PIXELS and fog_raw_count < _MIN_WALL_PIXELS:
+    if wall_raw_count < _MIN_STITCHER_WALL_PIXELS and fog_raw_count < _MIN_WALL_PIXELS:
         return None
 
     # Resize to a uniform 96x96 grid for fast, consistent phase-correlation & BFS
-    if wall_u8.shape[0] != 96 or wall_u8.shape[1] != 96:
-        wall_u8 = cv2.resize(wall_u8, (96, 96), interpolation=cv2.INTER_AREA)
-        fog_u8 = cv2.resize(fog_u8, (96, 96), interpolation=cv2.INTER_AREA)
+    if wall_u8.shape[0] != _GRID_SIZE or wall_u8.shape[1] != _GRID_SIZE:
+        wall_u8 = cv2.resize(wall_u8, (_GRID_SIZE, _GRID_SIZE), interpolation=cv2.INTER_AREA)
+        fog_u8 = cv2.resize(fog_u8, (_GRID_SIZE, _GRID_SIZE), interpolation=cv2.INTER_AREA)
 
     h, w = wall_u8.shape[:2]
     cx, cy = w // 2, h // 2
@@ -122,40 +127,86 @@ def _segment_from_stitcher(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
     return walls, walkable, frontier, float(conf)
 
 
+def _center_component(mask: np.ndarray, cx: int, cy: int) -> np.ndarray:
+    if not mask[cy, cx]:
+        return np.zeros_like(mask, dtype=np.bool_)
+    _, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=4)
+    center_label = int(labels[cy, cx])
+    if center_label <= 0:
+        return np.zeros_like(mask, dtype=np.bool_)
+    return labels == center_label
+
+
+def _enclosed_by_walls(walls: np.ndarray) -> np.ndarray:
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    closed_walls = cv2.dilate(walls.astype(np.uint8), kernel, iterations=1) > 0
+    free_mask = (~closed_walls).astype(np.uint8)
+    _, labels = cv2.connectedComponents(free_mask, connectivity=4)
+    border_labels = (
+        set(labels[0, :].tolist())
+        | set(labels[-1, :].tolist())
+        | set(labels[:, 0].tolist())
+        | set(labels[:, -1].tolist())
+    )
+    border_labels.discard(0)
+    if not border_labels:
+        return labels > 0
+    return (labels > 0) & (~np.isin(labels, list(border_labels)))
+
+
 def _segment_minimap(roi_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Separate walls, explored walkable interior, and fog boundary.
+    """Separate walls, explored walkable interior, and fog boundary on a uniform 96x96 grid.
 
     Unbordered black void is NEVER marked walkable.
     """
-    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    cx, cy = w // 2, h // 2
+    gray_raw = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    rh, rw = gray_raw.shape
+    rcx, rcy = rw // 2, rh // 2
 
-    # Mask out static player cross marker at minimap center (5x5)
-    marker_mask = np.zeros((h, w), dtype=np.bool_)
-    marker_mask[max(0, cy - 3) : min(h, cy + 4), max(0, cx - 3) : min(w, cx + 4)] = True
-
-    # Walls: bright minimap outlines (excluding center player marker)
-    walls = (gray >= 155) & (~marker_mask)
-    wall_count = int(walls.sum())
+    raw_marker = np.zeros((rh, rw), dtype=np.bool_)
+    raw_marker[max(0, rcy - 3) : min(rh, rcy + 4), max(0, rcx - 3) : min(rw, rcx + 4)] = True
+    walls_raw = (gray_raw >= 155) & (~raw_marker)
+    wall_count = int(walls_raw.sum())
+    empty = np.zeros((_GRID_SIZE, _GRID_SIZE), dtype=np.bool_)
     if wall_count < _MIN_WALL_PIXELS:
-        empty = np.zeros((h, w), dtype=np.bool_)
-        return walls, empty, empty, 0.0
+        return empty, empty.copy(), empty.copy(), 0.0
+
+    # Normalize fallback ROI to the same 96x96 grid as _segment_from_stitcher
+    walls_u8 = cv2.resize(walls_raw.astype(np.uint8) * 255, (_GRID_SIZE, _GRID_SIZE), interpolation=cv2.INTER_AREA)
+    gray = cv2.resize(gray_raw, (_GRID_SIZE, _GRID_SIZE), interpolation=cv2.INTER_AREA)
+    h = w = _GRID_SIZE
+    cx = cy = _GRID_SIZE // 2
+
+    marker_mask = np.zeros((h, w), dtype=np.bool_)
+    marker_mask[cy - 3 : cy + 4, cx - 3 : cx + 4] = True
+    walls = (walls_u8 > 32) & (~marker_mask)
+    if int(walls.sum()) < 8:
+        return empty, empty.copy(), empty.copy(), 0.0
 
     # Explored interior: dim non-black pixels (gray in [18, 154]) plus center marker area
-    interior_cand = ((gray >= 18) & (gray < 155)) | marker_mask
-    interior_cand = interior_cand & (~walls)
+    interior_cand = (((gray >= 18) & (gray < 155)) | marker_mask) & (~walls)
+    walkable = _center_component(interior_cand, cx, cy)
 
-    # Flood-fill from player center to keep only connected traversable interior
-    walkable = np.zeros((h, w), dtype=np.bool_)
-    if interior_cand[cy, cx]:
-        num_labels, labels = cv2.connectedComponents(interior_cand.astype(np.uint8), connectivity=4)
-        center_label = int(labels[cy, cx])
-        if center_label > 0:
-            walkable = labels == center_label
+    # When walls exist but dark floor (<18) traps flood-fill inside the center marker,
+    # expand through wall-enclosed interior or dim real floor while still blocking pure black void (gray == 0).
+    used_dark_floor = False
+    if int((walkable & (~marker_mask)).sum()) < 48:
+        enclosed = _enclosed_by_walls(walls)
+        yy, xx = np.ogrid[:h, :w]
+        center_bridge = (((xx - cx) ** 2 + (yy - cy) ** 2) <= 144) & (gray >= 1)
+        dim_floor = (gray >= 2) & (~walls)
+        has_dark_context = bool(enclosed[cy, cx] or gray[cy, cx] >= 1)
+        if has_dark_context:
+            used_dark_floor = True
+            expanded = (interior_cand | enclosed | dim_floor | center_bridge) & (~walls)
+            expanded[cy, cx] = True
+            walkable = _center_component(expanded, cx, cy)
+    if int((walkable & (~marker_mask)).sum()) == 0:
+        walkable = np.zeros((h, w), dtype=np.bool_)
 
-    # Fog / unexplored frontier: walkable pixels adjacent to pure-black unexplored void (not wall)
-    void_mask = (gray < 18) & (~walls) & (~marker_mask)
+    # Fog / unexplored frontier: walkable pixels adjacent to unexplored void (not wall)
+    void_thr = 4 if used_dark_floor else 18
+    void_mask = (gray < void_thr) & (~walls) & (~marker_mask)
     kernel = np.ones((3, 3), dtype=np.uint8)
     near_void = cv2.dilate(void_mask.astype(np.uint8), kernel, iterations=1).astype(np.bool_)
     frontier = walkable & near_void
@@ -170,7 +221,7 @@ def _estimate_shift(prev_walls: np.ndarray, curr_walls: np.ndarray) -> tuple[flo
         return 0.0, 0.0, 1.0
     a = prev_walls.astype(np.float32)
     b = curr_walls.astype(np.float32)
-    if a.sum() < _MIN_WALL_PIXELS or b.sum() < _MIN_WALL_PIXELS:
+    if a.sum() < _MIN_STITCHER_WALL_PIXELS or b.sum() < _MIN_STITCHER_WALL_PIXELS:
         return 0.0, 0.0, 1.0
     (shift_x, shift_y), response = cv2.phaseCorrelate(a, b)
     # Minimap shifts by (-dx, -dy) when player moves (+dx, +dy)
@@ -252,18 +303,32 @@ class VisionRouteMapTracker:
         self._last_reset_reason: str = reason
 
     def _issue_goal(self, pos: tuple[int, int], zone_id: str, instance_seed: str, goal_text: str) -> None:
-        # Pick the nearest unexplored frontier cell inside the aligned connected walkable component
-        candidates = [c for c in self._frontier_cells if c in self._walkable_cells and c != pos]
-        if not candidates:
-            candidates = [c for c in self._walkable_cells if c != pos]
-        if not candidates:
-            self._goal_cell = None
-            self._goal_id = ""
-            return
-        candidates.sort(key=lambda c: ((c[0] - pos[0]) ** 2 + (c[1] - pos[1]) ** 2, c))
-        # Prefer a frontier cell that is at least 2 cells away if available
-        far = [c for c in candidates if (c[0] - pos[0]) ** 2 + (c[1] - pos[1]) ** 2 >= 4]
-        chosen = far[0] if far else candidates[0]
+        def dist(cell: tuple[int, int]) -> float:
+            return math.hypot(cell[0] - pos[0], cell[1] - pos[1])
+
+        frontier_cands = [c for c in self._frontier_cells if c in self._walkable_cells and c != pos]
+        if frontier_cands:
+            far = [c for c in frontier_cands if dist(c) >= _MIN_FRONTIER_GOAL_CELLS]
+            if far:
+                far.sort(key=lambda c: (dist(c), c))
+                chosen = far[0]
+            else:
+                frontier_cands.sort(key=lambda c: (-dist(c), c))
+                chosen = frontier_cands[0]
+        else:
+            walk_cands = [c for c in self._walkable_cells if c != pos]
+            if not walk_cands:
+                self._goal_cell = None
+                self._goal_id = ""
+                return
+            mid = [c for c in walk_cands if _MIN_WALK_GOAL_CELLS <= dist(c) <= _MAX_WALK_GOAL_CELLS]
+            if mid:
+                mid.sort(key=lambda c: (dist(c), c))
+                chosen = mid[0]
+            else:
+                walk_cands.sort(key=lambda c: (-dist(c), c))
+                chosen = walk_cands[0]
+
         self._goal_seq += 1
         raw = f"{zone_id}|{instance_seed}|{goal_text}|{chosen[0]},{chosen[1]}|{self._goal_seq}"
         self._goal_id = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
