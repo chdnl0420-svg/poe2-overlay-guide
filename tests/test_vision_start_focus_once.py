@@ -8,7 +8,7 @@ from test_vision_liveness_session import _make_liveness_env
 _activate = session._activate_game
 
 
-def launch(tmp_path, monkeypatch, *, delay=0, denied=False, preview=False, busy=None, practice=True):
+def launch(tmp_path, monkeypatch, *, delay=0, denied=False, preview=False, busy=None, practice=True, lose_focus=False):
     log = tmp_path / "mock.log"
     log.touch()
     env = _make_liveness_env(
@@ -23,10 +23,21 @@ def launch(tmp_path, monkeypatch, *, delay=0, denied=False, preview=False, busy=
     monkeypatch.setattr(session.demo, "_activate", Mock(side_effect=session.demo._End("focus_failed")))
     env.focus_restore.return_value = not denied and not delay
     polls = []
+    predictor = session._bridge().Predictor
+    order = []
+
+    def load_model(folder):
+        order.append(env.focus_restore.call_count)
+        env.advance_clock(9.0)
+        assert not env.worker_starts[0]
+        return predictor.return_value
+
+    predictor.side_effect = load_model
+    env.load_order = order
 
     def foreground(target):
         polls.append(target)
-        if denied or len(polls) <= delay:
+        if denied or (lose_focus and order) or len(polls) <= delay:
             assert not env.worker_starts[0]
             return None
         return target
@@ -42,6 +53,14 @@ def test_explicit_start_waits_for_confirmation(tmp_path, monkeypatch, practice, 
     env.focus_restore.assert_called_once()
     assert env.focus_restore.call_args.args[2].value == 777
     assert env.worker_starts[0]
+    assert env.load_order == [1]
+
+
+def test_focus_lost_during_load_stays_passive(tmp_path, monkeypatch):
+    env = launch(tmp_path, monkeypatch, lose_focus=True)
+    assert env.load_order == [1]
+    env.focus_restore.assert_called_once()
+    assert not env.worker_starts[0] and not env.dispatched
 
 
 def test_denial_is_passive(tmp_path, monkeypatch):

@@ -2689,7 +2689,7 @@ def _require_idle_keyboard():
     )
 
 
-def _activate_game(controller, target):
+def _activate_game(controller, target, *, cancel=None):
     hwnd, pid, created = target
     if created is None or controller.game_target() != (hwnd, pid):
         raise demo._End("target_changed")
@@ -2697,6 +2697,8 @@ def _activate_game(controller, target):
     demo._guard()
     _hands_off()
     _require_idle_keyboard()
+    if cancel is not None and cancel.is_set():
+        return False
     try:
         return bool(
             controller.FocusRecovery.restore(
@@ -3655,7 +3657,6 @@ def _play(
     live_trainer = None
     town_gate = None
     target = None
-    startup_activate_done = False
     our_teardown_flags = False
 
     def release_inputs():
@@ -3912,7 +3913,7 @@ def _play(
             nonlocal target
             game = controller.game_target()
             if not game:
-                if allow_initial_no_game and target is None and not startup_activate_done:
+                if allow_initial_no_game and target is None:
                     raise demo._End("no_game")
                 raise _Stop(
                     "게임 창이 일시적으로 준비 중이어서 복귀를 기다립니다.",
@@ -4076,6 +4077,33 @@ def _play(
             watch_thread.join(timeout=1.0)
 
         stack.callback(stop_watch)
+
+        if not preview:
+            diag.stage("focus", "게임 창 전환 확인")
+            accepted = None
+            focus_detail = "이미 활성"
+            try:
+                found = demo._foreground_game()
+                if found is None:
+                    game = reconcile_game_target(allow_initial_no_game=True)
+                    found = (*game, _process_create_time(game[1]))
+                    if found[2] is None:
+                        raise demo._End("target_changed")
+                    target = found
+                    preflight_window_safe(*found)
+                    check()
+                    accepted = _activate_game(controller, found, cancel=cancel)
+                    focus_detail = "전환 요청 수락" if accepted else "전환 요청 미확인"
+                else:
+                    target = found
+                    preflight_window_safe(*found)
+            except (_Stop, demo._End) as exc:
+                code = exc.code if isinstance(exc, _Stop) else _end_message_and_category(exc)[0]
+                if code in _STICKY_STOP_CODES or code in _FATAL_CODES:
+                    raise
+                focus_detail = "전환 생략"
+            check_fatal(deep=False)
+            diag.stage("focus", "게임 창 전환 확인", detail=focus_detail)
 
         diag.stage("model", "모델 초기화")
         try:
@@ -4522,27 +4550,15 @@ def _play(
             return seq
 
         def wait_for_focus_initial():
-            nonlocal target, startup_activate_done
-            diag.stage("focus", "게임 창 전환 및 마우스 해제 대기")
-            found = demo._foreground_game()
-            activated = False
-            if found is None:
-                game = reconcile_game_target(allow_initial_no_game=True)
-                found = (*game, _process_create_time(game[1]))
-                startup_activate_done = True
-                preflight_window_safe(*found)
-                if found[2] is None:
-                    raise demo._End("target_changed")
-                target = found
-                check()
-                activated = _activate_game(controller, found)
-                if not activated and not check_target_foreground(found):
+            reconcile_game_target(allow_initial_no_game=False)
+            found = target
+            preflight_window_safe(*found)
+            foreground_now = check_target_foreground(found)
+            if not foreground_now:
+                diag.stage("focus", "게임 창 전환 대기", detail=f"{focus_detail} · 전경 대기")
+                if accepted is False:
                     raise _Stop("POE2 게임 창 전환을 기다립니다.", code="focus_waiting_unrelated", category="focus")
-            else:
-                startup_activate_done = True
-                preflight_window_safe(*found)
-            target = found
-            if not check_target_foreground(found) or _mouse_down():
+            if not foreground_now or _mouse_down():
                 emitter.emit(f"{mode_label} 게임 창 전환과 마우스 해제를 기다립니다.", kind="system", force=True)
             deadline = time.monotonic() + 10
             while True:
@@ -4553,7 +4569,6 @@ def _play(
                     preflight_window_safe(*found)
                     check()
                     _require_idle_keyboard()
-                    diag.stage_ok("focus", detail="자동 전환" if activated else "이미 활성")
                     return
                 if time.monotonic() >= deadline:
                     if not is_fg:
@@ -4670,14 +4685,20 @@ def _play(
         liveness_was_recovering = False
         ranged_gate = vision_ranged.RightAttackGate()
 
+        initial_wait = target is not None
+        focus_confirmed = False
         while not cancel.is_set():
             try:
                 clear_transient_lost()
                 check_fatal(deep=had_recovery)
-                if not startup_activate_done:
+                if initial_wait:
+                    initial_wait = False
                     wait_for_focus_initial()
                 else:
                     wait_for_focus_passive()
+                if not focus_confirmed:
+                    diag.stage_ok("focus", detail=f"{focus_detail} · 전경 확인")
+                    focus_confirmed = True
 
                 hwnd, pid, created = target
                 zone_tracker.bind_target(pid, created)

@@ -385,7 +385,7 @@ def test_app_focus_activates_once_and_waits_for_foreground_and_mouse_release(tmp
 
     assert "중지" in result
     assert h.activate.call_count == 1
-    assert h.events.index("predictor_reset") < h.events.index("activate") < h.events.index("start_worker")
+    assert h.events.index("activate") < h.events.index("predictor_reset") < h.events.index("start_worker")
     assert len(h.dispatched) == 1
     assert h.status_path.is_file()
     diag = json.loads(h.status_path.read_text(encoding="utf-8"))
