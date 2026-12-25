@@ -505,7 +505,7 @@ def test_high_tier_locked_node_bypass_reclaims_waystone_and_picks_other_node(tmp
     assert d_next.point == (0.59, 0.47)
 
 
-def test_dispatch_atlas_click_strict_contract_mouse_curve_then_aimed_click():
+def test_dispatch_atlas_click_strict_contract_mouse_curve_then_aimed_click(tmp_path):
     import threading
     from unittest.mock import patch
     from play_runtime import vision_session
@@ -520,15 +520,47 @@ def test_dispatch_atlas_click_strict_contract_mouse_curve_then_aimed_click():
         return {"ok": True}
 
     lost = threading.Event()
+    diag = vision_session._SessionDiag(tmp_path, preview=False, practice=True)
     with patch.object(vision_session, "_hands_off", return_value=None), patch.object(
         vision_session, "_cursor_position", side_effect=lambda: (cur_pos[0], cur_pos[1])
     ):
         res = vision_session._dispatch_atlas_click(fake_worker, lost, 1118.4, 200.6, button="left", duration=55)
+        diag.record_input("mouse_curve", duration_ms=55)
+        diag.record_input("click", duration_ms=40)
+        diag.record_atlas_click_result(action="click_map_device", x=1118, y=201, ok=True, reason="ok")
 
     assert res == {"ok": True}
     assert len(calls) == 2
     assert calls[0] == ("mouse_curve", {"x": 1118, "y": 201, "duration": 55})
     assert calls[1] == ("click", {"button": "left", "x": 1118, "y": 201, "aimed": True, "holdMs": 40})
+
+    # Real _SessionDiag: atlas_last_error & last_click_result MUST survive subsequent record_atlas() calls,
+    # and drop token 'atlas_click_exc' must NOT be masked as 'redacted'!
+    diag.record_drop("atlas_click_exc")
+    diag.record_atlas_error("cursor_mismatch: test")
+    diag.record_atlas({"state": "awaiting_atlas_ui", "cycle_id": 1})
+    with diag._lock:
+        payload = diag._build_status_payload_locked()
+    assert payload["inputs"]["actions"]["mouse_curve"] == 1
+    assert payload["inputs"]["actions"]["click"] == 1
+    assert payload["inputs"]["drops"].get("atlas_click_exc") == 1
+    assert "redacted" not in payload["inputs"]["drops"]
+    assert payload["atlas_mapping"]["atlas_last_error"] == "cursor_mismatch: test"
+    assert payload["atlas_mapping"]["last_click_result"] == {
+        "action": "click_map_device",
+        "x": 1118,
+        "y": 201,
+        "ok": True,
+        "reason": "ok",
+    }
+
+    # Verify hideout PPO/walk yield when Atlas controller is active
+    ctrl = AtlasMappingController(root=tmp_path)
+    assert vision_session._should_yield_to_atlas_hub("hideout", ctrl) is False
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", map_device_point=(0.35, 0.49), now=1.0))
+    assert vision_session._should_yield_to_atlas_hub("hideout", ctrl) is True
+    assert vision_session._should_yield_to_atlas_hub("field", ctrl) is False
+
 
 
 

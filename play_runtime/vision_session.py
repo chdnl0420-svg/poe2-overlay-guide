@@ -100,6 +100,11 @@ def _is_atlas_hub_controller_active(atlas_controller) -> bool:
     return atlas_controller.state not in (_AtlasState.IDLE, _AtlasState.STOPPED)
 
 
+def _should_yield_to_atlas_hub(zone_kind, atlas_controller) -> bool:
+    """Return True when hideout/town general PPO/walk inputs must yield to AtlasMappingController."""
+    return zone_kind in ("hideout", "town") and _is_atlas_hub_controller_active(atlas_controller)
+
+
 def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55):
     """Move cursor smoothly to (x, y) via mouse_curve, then dispatch strict-contract aimed click."""
     sx, sy = int(round(x)), int(round(y))
@@ -2090,6 +2095,8 @@ class _SessionDiag:
         self._liveness_os_hung_hits = 0
         self._route_summary = None
         self._atlas_summary = None
+        self._atlas_last_error = None
+        self._atlas_last_click_result = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -2660,6 +2667,25 @@ class _SessionDiag:
             self._atlas_summary = dict(summary)
             self._state_seq += 1
 
+    def record_atlas_error(self, error_text):
+        text = str(error_text or "").strip()[:200]
+        if not text:
+            return
+        with self._lock:
+            self._atlas_last_error = text
+            self._state_seq += 1
+
+    def record_atlas_click_result(self, *, action, x, y, ok, reason="ok"):
+        with self._lock:
+            self._atlas_last_click_result = {
+                "action": str(action),
+                "x": int(x),
+                "y": int(y),
+                "ok": bool(ok),
+                "reason": str(reason or "ok")[:80],
+            }
+            self._state_seq += 1
+
     def record_trade(self, summary):
         if not isinstance(summary, dict):
             return
@@ -2727,7 +2753,12 @@ class _SessionDiag:
         if self._route_summary is not None:
             payload["route"] = dict(self._route_summary)
         if self._atlas_summary is not None:
-            payload["atlas_mapping"] = dict(self._atlas_summary)
+            atlas_payload = dict(self._atlas_summary)
+            if self._atlas_last_error is not None:
+                atlas_payload["atlas_last_error"] = self._atlas_last_error
+            if self._atlas_last_click_result is not None:
+                atlas_payload["last_click_result"] = dict(self._atlas_last_click_result)
+            payload["atlas_mapping"] = atlas_payload
         if self._trade_summary is not None:
             payload["trade_upgrade"] = dict(self._trade_summary)
         if self._passive_research_summary is not None:
@@ -5240,7 +5271,7 @@ def _play(
                                                 _rl, _rt, _rw, _rh = rect
                                                 _sx = int(round(_rl + _nx * _rw))
                                                 _sy = int(round(_rt + _ny * _rh))
-                                                _dispatch_atlas_click(
+                                                _click_res = _dispatch_atlas_click(
                                                     bot.call_worker,
                                                     lost,
                                                     _sx,
@@ -5248,8 +5279,15 @@ def _play(
                                                     button="left",
                                                     duration=55,
                                                 )
-                                                diag.record_action("mouse_curve")
-                                                diag.record_action("click")
+                                                diag.record_input("mouse_curve", duration_ms=55)
+                                                diag.record_input("click", duration_ms=40)
+                                                diag.record_atlas_click_result(
+                                                    action=str(_atlas_dec.action),
+                                                    x=_sx,
+                                                    y=_sy,
+                                                    ok=bool(isinstance(_click_res, dict) and _click_res.get("ok", True)),
+                                                    reason=str((_click_res or {}).get("error") or "ok") if isinstance(_click_res, dict) else "ok",
+                                                )
                                     diag.record_atlas(atlas_controller.snapshot())
                                     if _summarize_passive_research is not None:
                                         diag.record_passive_research(_summarize_passive_research(root_path))
@@ -5276,10 +5314,14 @@ def _play(
                                         )
                             except Exception as _atlas_exc:
                                 _err_code = getattr(_atlas_exc, "code", None) or type(_atlas_exc).__name__
-                                diag.record_drop(f"atlas_error:{_err_code}")
-                                _snap = atlas_controller.snapshot() if atlas_controller is not None else {}
-                                _snap["atlas_last_error"] = f"{_err_code}: {_atlas_exc}"[:200]
-                                diag.record_atlas(_snap)
+                                diag.record_drop("atlas_click_exc")
+                                diag.record_atlas_error(f"{_err_code}: {_atlas_exc}")
+                                if atlas_controller is not None:
+                                    diag.record_atlas(atlas_controller.snapshot())
+                            if _should_yield_to_atlas_hub(pre_kind, atlas_controller):
+                                release_held_inputs()
+                                diag.record_gate("atlas_hub_exclusive")
+                                continue
                         elif (pre_kind in ("field", "combat")
                                 and atlas_controller is not None
                                 and _AtlasState is not None
