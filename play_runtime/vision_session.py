@@ -99,6 +99,14 @@ try:
 except ImportError:
     _CombatRLRuntime = None
     _CombatStateFeatures = None
+try:
+    from .vision_meta_rl import (
+        MetaRLRuntime as _MetaRLRuntime,
+        MetaStateFeatures as _MetaStateFeatures,
+    )
+except ImportError:
+    _MetaRLRuntime = None
+    _MetaStateFeatures = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -2488,6 +2496,7 @@ class _SessionDiag:
         self._atlas_last_click_result = None
         self._hud_diag = None
         self._combat_rl_summary = None
+        self._meta_rl_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -2517,11 +2526,11 @@ class _SessionDiag:
             bounded = payload
             try:
                 encoded = json.dumps(bounded, ensure_ascii=False).encode("utf-8")
-                if len(encoded) >= 4000 and isinstance(bounded.get("inputs"), dict):
+                if len(encoded) >= 8192 and isinstance(bounded.get("inputs"), dict):
                     trimmed = dict(bounded)
                     trimmed_inputs = dict(bounded["inputs"])
                     recent = list(trimmed_inputs.get("recent_actions") or [])
-                    while recent and len(encoded) >= 4000:
+                    while recent and len(encoded) >= 8192:
                         recent.pop(0)
                         trimmed_inputs["recent_actions"] = recent
                         trimmed["inputs"] = trimmed_inputs
@@ -3068,6 +3077,12 @@ class _SessionDiag:
             return
         with self._lock:
             self._combat_rl_summary = dict(summary)
+
+    def record_meta_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._meta_rl_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3172,6 +3187,8 @@ class _SessionDiag:
             payload["hud_diag"] = dict(self._hud_diag)
         if self._combat_rl_summary is not None:
             payload["combat_rl"] = dict(self._combat_rl_summary)
+        if self._meta_rl_summary is not None:
+            payload["meta_rl"] = dict(self._meta_rl_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5050,18 +5067,31 @@ def _play(
         combat_last_attack_mono = -999.0
         combat_prev_deaths = 0
         combat_rl = None
+        meta_rl = None
+        meta_last_step_mono = -999.0
+        meta_prev_atlas_score = 0.0
+        meta_prev_deaths = 0
+        meta_prev_route_learns = 0
+        meta_prev_combat_learns = 0
+        _rl_model_hash = str(
+            getattr(diag, "_model_id", None)
+            or getattr(predictor, "model_sha256", None)
+            or getattr(predictor, "model_hash", None)
+            or getattr(predictor, "sha256", None)
+            or "default"
+        )
         if practice is True and not preview and _CombatRLRuntime is not None:
             try:
-                _cbt_hash = (
-                    getattr(predictor, "model_sha256", None)
-                    or getattr(predictor, "model_hash", None)
-                    or getattr(predictor, "sha256", None)
-                    or "default"
-                )
-                combat_rl = _CombatRLRuntime(root_path, model_hash=str(_cbt_hash))
+                combat_rl = _CombatRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_combat_rl(combat_rl.snapshot())
             except Exception:
                 combat_rl = None
+        if practice is True and not preview and _MetaRLRuntime is not None:
+            try:
+                meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
+                diag.record_meta_rl(meta_rl.snapshot())
+            except Exception:
+                meta_rl = None
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5700,6 +5730,61 @@ def _play(
                                 pass
                         if pre_changed:
                             interrupt_ppo()
+                        if meta_rl is not None and _MetaStateFeatures is not None:
+                            try:
+                                _meta_now = time.monotonic()
+                                _m_deaths_now = int(zone_tracker.death_count)
+                                _m_deaths_delta = max(0, _m_deaths_now - meta_prev_deaths)
+                                _m_atlas_score = (
+                                    float(atlas_controller.snapshot().get("total_score", 0.0))
+                                    if atlas_controller is not None else 0.0
+                                )
+                                _m_route_snap = route_runtime.snapshot() if route_runtime is not None else {}
+                                _m_cbt_snap = combat_rl.snapshot() if combat_rl is not None else {}
+                                _m_route_learns = int(_m_route_snap.get("learns", 0) or 0)
+                                _m_cbt_learns = int(_m_cbt_snap.get("learns", 0) or 0)
+                                _m_due = (
+                                    (_meta_now - meta_last_step_mono) >= 3.0
+                                    or pre_changed
+                                    or _m_deaths_delta > 0
+                                    or _m_atlas_score > meta_prev_atlas_score
+                                    or _m_route_learns > meta_prev_route_learns
+                                    or _m_cbt_learns > meta_prev_combat_learns
+                                )
+                                if _m_due:
+                                    _m_prog = max(0.0, _m_atlas_score - meta_prev_atlas_score)
+                                    if _m_route_learns > meta_prev_route_learns and _m_route_snap.get("last_reward") is not None:
+                                        _m_prog += float(_m_route_snap["last_reward"])
+                                    if _m_cbt_learns > meta_prev_combat_learns and _m_cbt_snap.get("last_reward") is not None:
+                                        _m_prog += float(_m_cbt_snap["last_reward"])
+                                    if meta_last_step_mono > 0:
+                                        meta_rl.observe_outcome(
+                                            currency_delta_exalted=0.0,
+                                            progress_reward=_m_prog,
+                                            deaths_delta=_m_deaths_delta,
+                                            stalled=(_m_prog == 0.0 and _m_deaths_delta == 0 and int(getattr(diag, "_static_streak", 0) or 0) >= 8),
+                                        )
+                                    _m_hp = float(combat_prev_hp_ratio if combat_prev_hp_ratio is not None else 1.0)
+                                    _m_state = _MetaStateFeatures(
+                                        is_hideout=(pre_kind in ("hideout", "town")),
+                                        is_field=(pre_kind in ("field", "combat")),
+                                        enemy_count_norm=0.2 if (_m_cbt_learns > meta_prev_combat_learns) else 0.0,
+                                        hp_ratio=_m_hp,
+                                        recent_death_rate=min(1.0, _m_deaths_now / 3.0),
+                                        has_waystone=True,
+                                        inventory_free_ratio=0.7,
+                                        currency_rate_norm=0.0,
+                                        last_axis_reward=float(meta_rl.snapshot().get("last_reward") or 0.0),
+                                    )
+                                    meta_rl.decide(_m_state, esc_pressed=False, foreground_ok=True)
+                                    diag.record_meta_rl(meta_rl.snapshot())
+                                    meta_last_step_mono = _meta_now
+                                    meta_prev_atlas_score = _m_atlas_score
+                                    meta_prev_deaths = _m_deaths_now
+                                    meta_prev_route_learns = _m_route_learns
+                                    meta_prev_combat_learns = _m_cbt_learns
+                            except Exception:
+                                pass
                         if (pre_kind in ("hideout", "town")
                                 and _AtlasMappingController is not None
                                 and _is_atlas_mapping_goal is not None):
