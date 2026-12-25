@@ -105,6 +105,42 @@ def _should_yield_to_atlas_hub(zone_kind, atlas_controller) -> bool:
     return zone_kind in ("hideout", "town") and _is_atlas_hub_controller_active(atlas_controller)
 
 
+def _write_atlas_worker_heartbeats(
+    bot,
+    sample,
+    cancel,
+    *,
+    stop_label,
+    mode_label,
+    now=None,
+):
+    """Keep both reflex_bot_status.json (updatedAt) and continuous_stream_status.json (ts) fresh for game_worker.ps1 CanMove()."""
+    now_hb = float(time.time() if now is None else now)
+    _write_json_retry(
+        bot,
+        bot.STATUS_FILE,
+        dict(sample, updatedAt=now_hb),
+        cancel,
+        code="status_write_failed",
+        message="상태 파일 갱신에 실패해 복구합니다.",
+        category="worker",
+        stop_label=stop_label,
+        mode_label=mode_label,
+    )
+    _write_json_retry(
+        bot,
+        bot.STREAM_STATUS_FILE,
+        dict(sample, ts=now_hb),
+        cancel,
+        code="stream_status_write_failed",
+        message="스트림 상태 파일 갱신에 실패해 복구합니다.",
+        category="worker",
+        stop_label=stop_label,
+        mode_label=mode_label,
+    )
+    return now_hb
+
+
 def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55):
     """Move cursor smoothly to (x, y) via mouse_curve, then dispatch strict-contract aimed click."""
     sx, sy = int(round(x)), int(round(y))
@@ -5213,14 +5249,10 @@ def _play(
                     verify_worker_and_read_seq(require_unchanged=True)
                     if screen_check_exc is None and 0 <= time.monotonic() - after <= .16:
                         feedback.offer(frame, after)
-                    _write_json_retry(
+                    _write_atlas_worker_heartbeats(
                         bot,
-                        bot.STREAM_STATUS_FILE,
-                        dict(sample, ts=time.time()),
+                        sample,
                         cancel,
-                        code="stream_status_write_failed",
-                        message="스트림 상태 파일 갱신에 실패해 복구합니다.",
-                        category="worker",
                         stop_label=stop_label,
                         mode_label=mode_label,
                     )

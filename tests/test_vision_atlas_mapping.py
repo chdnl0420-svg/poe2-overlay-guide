@@ -562,5 +562,40 @@ def test_dispatch_atlas_click_strict_contract_mouse_curve_then_aimed_click(tmp_p
     assert vision_session._should_yield_to_atlas_hub("field", ctrl) is False
 
 
+def test_atlas_worker_heartbeats_updates_both_status_and_stream_files(tmp_path):
+    import threading
+    from types import SimpleNamespace
+    from play_runtime import vision_session
+
+    status_file = tmp_path / "reflex_bot_status.json"
+    stream_file = tmp_path / "continuous_stream_status.json"
+
+    def write_json_safe(path, data):
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return True
+
+    fake_bot = SimpleNamespace(
+        STATUS_FILE=status_file,
+        STREAM_STATUS_FILE=stream_file,
+        write_json_safe=write_json_safe,
+    )
+    cancel = threading.Event()
+    sample = {"pid": 1234, "running": True, "mode": "vision", "frameId": 42}
+    ts = vision_session._write_atlas_worker_heartbeats(
+        fake_bot,
+        sample,
+        cancel,
+        stop_label="정지",
+        mode_label="연습",
+        now=1700000123.5,
+    )
+    assert ts == 1700000123.5
+    s_data = json.loads(status_file.read_text(encoding="utf-8"))
+    st_data = json.loads(stream_file.read_text(encoding="utf-8"))
+    assert s_data["updatedAt"] == 1700000123.5 and s_data["running"] is True
+    assert st_data["ts"] == 1700000123.5 and st_data["frameId"] == 42
+
+
+
 
 
