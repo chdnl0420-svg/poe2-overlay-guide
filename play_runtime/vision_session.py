@@ -5164,6 +5164,8 @@ def _play(
                                                 "click_map_device",
                                                 "select_atlas_node",
                                                 "insert_waystone",
+                                                "reclaim_waystone",
+                                                "close_node_panel",
                                                 "click_activate",
                                                 "click_portal",
                                             )

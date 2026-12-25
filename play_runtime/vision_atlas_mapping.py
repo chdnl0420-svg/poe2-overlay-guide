@@ -76,6 +76,228 @@ def validate_click_point_safety(
     return True, "ok"
 
 
+def _detect_atlas_top_chrome(bgr: Any, h: int, w: int) -> bool:
+    """Detect fixed top '세계' banner + close X / endgame tab bar independent of map panning."""
+    tb = bgr[int(round(0.038 * h)) : int(round(0.068 * h)), int(round(0.43 * w)) : int(round(0.57 * w))]
+    if tb.size == 0:
+        return False
+    tb_b = float(tb[:, :, 0].mean())
+    tb_g = float(tb[:, :, 1].mean())
+    tb_r = float(tb[:, :, 2].mean())
+    tb_std = float(tb.std())
+    top_banner_ok = tb_r >= 90.0 and tb_g >= 75.0 and (tb_r - tb_b) >= 20.0 and tb_std >= 25.0
+    if not top_banner_ok:
+        return False
+    cx = bgr[int(round(0.042 * h)) : int(round(0.068 * h)), int(round(0.618 * w)) : int(round(0.635 * w))]
+    et = bgr[int(round(0.075 * h)) : int(round(0.105 * h)), int(round(0.36 * w)) : int(round(0.64 * w))]
+    close_x_ok = cx.size > 0 and float(cx[:, :, 2].max()) >= 140.0 and float(cx.std()) >= 18.0
+    tabs_ok = et.size > 0 and float(et[:, :, 2].max()) >= 130.0 and float(et.std()) >= 15.0
+    return close_x_ok or tabs_ok
+
+
+def _connected_components_centroids(mask: Any, min_area: int, max_area: int) -> list[Tuple[float, float, int]]:
+    """Find connected component centroids (x, y, area) in a binary uint8 mask using cv2 or numpy fallback."""
+    try:
+        import cv2  # type: ignore
+
+        num, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        out: list[Tuple[float, float, int]] = []
+        for idx in range(1, int(num)):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if min_area <= area <= max_area:
+                out.append((float(centroids[idx][0]), float(centroids[idx][1]), area))
+        return out
+    except Exception:
+        import numpy as np
+
+        ys, xs = np.where(mask > 0)
+        if xs.size < min_area:
+            return []
+        return [(float(xs.mean()), float(ys.mean()), int(xs.size))]
+
+
+def _detect_dynamic_map_device(bgr: Any, h: int, w: int) -> Optional[Tuple[float, float]]:
+    """Dynamically locate the Map Device emblem + nameplate in hideout world ROI."""
+    import numpy as np
+
+    x0, x1 = int(round(0.12 * w)), int(round(0.82 * w))
+    y0, y1 = int(round(0.08 * h)), int(round(0.76 * h))
+    roi = bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    mask = ((r >= 205) & (g >= 185) & (b >= 120) & ((r - b) >= 10)).astype(np.uint8)
+    try:
+        import cv2  # type: ignore
+
+        mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+    except Exception:
+        pass
+    comps = _connected_components_centroids(mask, min_area=12, max_area=2500)
+    if not comps:
+        return None
+    best_pt: Optional[Tuple[float, float]] = None
+    best_score = -1.0
+    for cx_local, cy_local, area in comps:
+        nx = (cx_local + x0) / float(w)
+        ny = (cy_local + y0) / float(h)
+        # Skip top-right minimap area if overlapping
+        if nx >= 0.78 and ny <= 0.34:
+            continue
+        # Target slightly below glowing emblem (nameplate / pedestal center)
+        ty = min(0.76, ny + 0.028)
+        # Prefer larger glowing emblem near central world area
+        dist_center = ((nx - 0.45) ** 2 + (ny - 0.42) ** 2) ** 0.5
+        score = float(area) - dist_center * 40.0
+        if score > best_score:
+            best_score = score
+            best_pt = (round(nx, 4), round(ty, 4))
+    return best_pt
+
+
+def _detect_portal_point(bgr: Any, h: int, w: int) -> Optional[Tuple[float, float]]:
+    """Detect a bright glowing cyan/blue/purple map portal in hideout world ROI."""
+    import numpy as np
+
+    x0, x1 = int(round(0.14 * w)), int(round(0.82 * w))
+    y0, y1 = int(round(0.08 * h)), int(round(0.74 * h))
+    roi = bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    mask = ((b >= 175) & (g >= 145) & ((b - r) >= 35)).astype(np.uint8)
+    try:
+        import cv2  # type: ignore
+
+        mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+    except Exception:
+        pass
+    comps = _connected_components_centroids(mask, min_area=350, max_area=40000)
+    if not comps:
+        return None
+    comps.sort(key=lambda item: item[2], reverse=True)
+    cx_local, cy_local, _area = comps[0]
+    return (round((cx_local + x0) / float(w), 4), round((cy_local + y0) / float(h), 4))
+
+
+def _scan_inventory_waystone_candidates(
+    bgr: Any,
+    h: int,
+    w: int,
+    anc: Dict[str, Any],
+) -> Tuple[bool, list["WaystoneCandidate"]]:
+    """Check if 12x5 inventory panel is open and collect occupied non-equipped slot candidates."""
+    inv_cfg = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("inventory_panel", {})
+    bounds = inv_cfg.get("inventory_12x5_grid_bounds_norm")
+    if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
+        bounds = (0.684, 0.561, 0.987, 0.793)
+    gx0, gy0, gx1, gy1 = [float(v) for v in bounds]
+    cw = (gx1 - gx0) / 12.0
+    ch = (gy1 - gy0) / 5.0
+    empty_count = 0
+    occupied: list[Tuple[float, float]] = []
+    for row in range(5):
+        for col in range(12):
+            cx0 = gx0 + (col + 0.18) * cw
+            cy0 = gy0 + (row + 0.18) * ch
+            cx1 = gx0 + (col + 0.82) * cw
+            cy1 = gy0 + (row + 0.82) * ch
+            cell = bgr[
+                max(0, int(round(cy0 * h))) : min(h, int(round(cy1 * h))),
+                max(0, int(round(cx0 * w))) : min(w, int(round(cx1 * w))),
+            ]
+            if cell.size == 0:
+                continue
+            m = float(cell.mean())
+            s = float(cell.std())
+            if m < 15.0 and s < 8.0:
+                empty_count += 1
+            elif m >= 22.0 and s >= 18.0:
+                cx = round(gx0 + (col + 0.5) * cw, 4)
+                cy = round(gy0 + (row + 0.5) * ch, 4)
+                if not is_point_in_equipped_danger_zone(cx, cy, anc):
+                    occupied.append((cx, cy))
+    inventory_open = empty_count >= 20
+    if not inventory_open:
+        return False, []
+    cands = [
+        WaystoneCandidate(
+            source="inventory",
+            x=cx,
+            y=cy,
+            item_text="경로석 웨이스트스톤",
+            item_type="Waystone",
+            in_equipped_region=False,
+            tier=1,
+        )
+        for cx, cy in occupied
+    ]
+    return True, cands
+
+
+def _scan_dynamic_blue_nodes(
+    bgr: Any,
+    h: int,
+    w: int,
+    anc: Dict[str, Any],
+    *,
+    inventory_open: bool,
+    node_panel_open: bool,
+) -> list["AtlasNodeCandidate"]:
+    """Scan the Atlas viewport for glowing cyan/blue reachable incomplete nodes."""
+    import numpy as np
+
+    x_max_norm = 0.67 if inventory_open else 0.90
+    x0, x1 = int(round(0.08 * w)), int(round(x_max_norm * w))
+    y0, y1 = int(round(0.12 * h)), int(round(0.84 * h))
+    roi = bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return []
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    mask = ((b >= 170) & (g >= 125) & ((b - r) >= 40)).astype(np.uint8)
+    try:
+        import cv2  # type: ignore
+
+        mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
+    except Exception:
+        pass
+    comps = _connected_components_centroids(mask, min_area=20, max_area=2500)
+    panel_bounds = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("selected_node_panel_bounds_norm")
+    if not (isinstance(panel_bounds, (list, tuple)) and len(panel_bounds) == 4):
+        panel_bounds = (0.320, 0.352, 0.545, 0.735)
+    px0, py0, px1, py1 = [float(v) for v in panel_bounds]
+
+    pts: list[Tuple[float, float]] = []
+    for cx_local, cy_local, _area in comps:
+        nx = round((cx_local + x0) / float(w), 4)
+        ny = round((cy_local + y0) / float(h), 4)
+        if is_point_in_equipped_danger_zone(nx, ny, anc):
+            continue
+        if node_panel_open and (px0 <= nx <= px1 and py0 <= ny <= py1):
+            continue
+        if any(((nx - ox) ** 2 + (ny - oy) ** 2) ** 0.5 < 0.025 for ox, oy in pts):
+            continue
+        pts.append((nx, ny))
+
+    pts.sort(key=lambda p: ((p[0] - 0.50) ** 2 + (p[1] - 0.45) ** 2))
+    return [
+        AtlasNodeCandidate(
+            node_id=f"node_{int(round(nx * 100)):02d}_{int(round(ny * 100)):02d}",
+            x=nx,
+            y=ny,
+            reachable=True,
+            completed=False,
+        )
+        for nx, ny in pts
+    ]
+
+
 def build_atlas_observation_from_frame(
     frame: Any,
     *,
@@ -86,7 +308,7 @@ def build_atlas_observation_from_frame(
     esc_pressed: bool = False,
     now: Optional[float] = None,
 ) -> "AtlasObservation":
-    """Conservatively derive AtlasObservation from a BGR/BGRA frame using calibrated UI anchors."""
+    """Derive AtlasObservation from a BGR/BGRA frame using fixed UI chrome + dynamic detection."""
     anc = anchors if isinstance(anchors, dict) else load_atlas_ui_anchors()
     if frame is None or not hasattr(frame, "shape") or len(frame.shape) != 3:
         return AtlasObservation(
@@ -116,27 +338,14 @@ def build_atlas_observation_from_frame(
         )
 
     atlas_ui_cfg = anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}
-    nodes_cfg = atlas_ui_cfg.get("reachable_blue_nodes_norm") or []
-    detected_nodes: list[AtlasNodeCandidate] = []
-    for idx, pt in enumerate(nodes_cfg):
-        if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
-            continue
-        nx, ny = float(pt[0]), float(pt[1])
-        px, py = int(round(nx * w)), int(round(ny * h))
-        patch = bgr[max(0, py - 6) : min(h, py + 7), max(0, px - 6) : min(w, px + 7)]
-        if patch.size == 0:
-            continue
-        # Cyan/blue glowing node base: high B & G relative to R
-        b_mean = float(patch[:, :, 0].mean())
-        g_mean = float(patch[:, :, 1].mean())
-        r_mean = float(patch[:, :, 2].mean())
-        if b_mean >= 130.0 and g_mean >= 110.0 and (b_mean - r_mean) >= 35.0:
-            detected_nodes.append(
-                AtlasNodeCandidate(node_id=f"anchor_node_{idx}", x=nx, y=ny, reachable=True, completed=False)
-            )
 
-    atlas_ui_open = len(detected_nodes) > 0
+    # 1) Detect Atlas UI via fixed top chrome ('세계' banner + close X / endgame tabs)
+    top_chrome_open = _detect_atlas_top_chrome(bgr, h, w)
+
+    # 2) Check activate button ('이동') for enabled (warm gold) vs disabled (neutral gray)
     activate_pt: Optional[Tuple[float, float]] = None
+    activate_enabled = True
+    activate_visible = False
     act_bounds = atlas_ui_cfg.get("activate_button_bounds_norm")
     act_center = atlas_ui_cfg.get("activate_button_norm")
     if (
@@ -151,20 +360,101 @@ def build_atlas_observation_from_frame(
             max(0, int(round(ax0 * w))) : min(w, int(round(ax1 * w))),
         ]
         if apatch.size > 0:
-            # Bright gold/amber activate button check
             r_m = float(apatch[:, :, 2].mean())
             g_m = float(apatch[:, :, 1].mean())
             b_m = float(apatch[:, :, 0].mean())
-            if r_m >= 120.0 and g_m >= 90.0 and r_m > b_m + 20.0:
+            a_std = float(apatch.std())
+            a_max = float(apatch[:, :, 2].max())
+            if r_m >= 100.0 and g_m >= 75.0 and r_m > b_m + 18.0:
                 activate_pt = (float(act_center[0]), float(act_center[1]))
-                atlas_ui_open = True
+                activate_enabled = True
+                activate_visible = True
+            elif a_std >= 18.0 and a_max >= 120.0:
+                activate_visible = True
+                activate_enabled = False
 
+    # 3) Check inventory 12x5 grid & waystone candidates (never inside equipped danger zone)
+    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc)
+
+    # 4) Check selected node panel & 2x2 primary waystone slot
+    atlas_node_selected = False
+    waystone_inserted = False
+    ws_bounds = atlas_ui_cfg.get("waystone_device_2x2_bounds_norm")
+    if not (isinstance(ws_bounds, (list, tuple)) and len(ws_bounds) == 4):
+        ws_bounds = (0.399, 0.520, 0.465, 0.638)
+    wx0, wy0, wx1, wy1 = [float(v) for v in ws_bounds]
+    # Primary (top-left) slot inside 2x2 grid, inner 60%
+    psx0, psy0 = wx0, wy0
+    psx1, psy1 = wx0 + (wx1 - wx0) * 0.5, wy0 + (wy1 - wy0) * 0.5
+    ix0, iy0 = psx0 + 0.2 * (psx1 - psx0), psy0 + 0.2 * (psy1 - psy0)
+    ix1, iy1 = psx1 - 0.2 * (psx1 - psx0), psy1 - 0.2 * (psy1 - psy0)
+    ws_inner = bgr[
+        max(0, int(round(iy0 * h))) : min(h, int(round(iy1 * h))),
+        max(0, int(round(ix0 * w))) : min(w, int(round(ix1 * w))),
+    ]
+    nx_patch = bgr[
+        max(0, int(round(0.362 * h))) : min(h, int(round(0.386 * h))),
+        max(0, int(round(0.530 * w))) : min(w, int(round(0.544 * w))),
+    ]
+    node_x_ok = nx_patch.size > 0 and float(nx_patch.std()) >= 18.0 and float(nx_patch[:, :, 2].max()) >= 120.0
+
+    if top_chrome_open and ws_inner.size > 0:
+        wb = float(ws_inner[:, :, 0].mean())
+        wr = float(ws_inner[:, :, 2].mean())
+        w_mean = float(ws_inner.mean())
+        w_std = float(ws_inner.std())
+        w_max = float(ws_inner.max())
+        slot_is_empty_dark = wb < 22.0 and wr < 22.0 and abs(wb - wr) < 10.0 and w_std < 15.0
+        slot_has_item = w_mean >= 35.0 and w_std >= 25.0 and w_max >= 140.0
+        if (slot_is_empty_dark or slot_has_item) and (activate_visible or node_x_ok or inventory_open):
+            atlas_node_selected = True
+            waystone_inserted = slot_has_item
+
+    # 5) Dynamic blue node scan (or anchor fallback for minimal synthetic test frames)
+    detected_nodes: list[AtlasNodeCandidate] = []
+    if top_chrome_open:
+        detected_nodes = _scan_dynamic_blue_nodes(
+            bgr,
+            h,
+            w,
+            anc,
+            inventory_open=inventory_open,
+            node_panel_open=atlas_node_selected,
+        )
+    else:
+        # Backward-compatible check for synthetic frames that only draw anchor blue nodes
+        nodes_cfg = atlas_ui_cfg.get("reachable_blue_nodes_norm") or []
+        for idx, pt in enumerate(nodes_cfg):
+            if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
+                continue
+            nx, ny = float(pt[0]), float(pt[1])
+            px, py = int(round(nx * w)), int(round(ny * h))
+            patch = bgr[max(0, py - 6) : min(h, py + 7), max(0, px - 6) : min(w, px + 7)]
+            if patch.size == 0:
+                continue
+            b_mean = float(patch[:, :, 0].mean())
+            g_mean = float(patch[:, :, 1].mean())
+            r_mean = float(patch[:, :, 2].mean())
+            if b_mean >= 130.0 and g_mean >= 110.0 and (b_mean - r_mean) >= 35.0:
+                detected_nodes.append(
+                    AtlasNodeCandidate(node_id=f"anchor_node_{idx}", x=nx, y=ny, reachable=True, completed=False)
+                )
+
+    atlas_ui_open = top_chrome_open or len(detected_nodes) > 0 or (activate_pt is not None)
+    if not atlas_node_selected:
+        activate_enabled = True
+
+    # 6) Hideout dynamic map device & portal detection when Atlas UI is closed
     map_dev_pt: Optional[Tuple[float, float]] = None
+    portal_pt: Optional[Tuple[float, float]] = None
     if zone_kind in ("hideout", "town") and not atlas_ui_open:
-        md = (anc.get("hideout", {}) if isinstance(anc, dict) else {}).get("map_device", {})
-        raw_md = md.get("world_norm_from_north_hall")
-        if isinstance(raw_md, (list, tuple)) and len(raw_md) == 2:
-            map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
+        map_dev_pt = _detect_dynamic_map_device(bgr, h, w)
+        if map_dev_pt is None:
+            md = (anc.get("hideout", {}) if isinstance(anc, dict) else {}).get("map_device", {})
+            raw_md = md.get("world_norm_from_north_hall")
+            if isinstance(raw_md, (list, tuple)) and len(raw_md) == 2:
+                map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
+        portal_pt = _detect_portal_point(bgr, h, w)
 
     return AtlasObservation(
         zone_kind=zone_kind,
@@ -174,7 +464,13 @@ def build_atlas_observation_from_frame(
         map_device_point=map_dev_pt,
         atlas_ui_open=atlas_ui_open,
         atlas_nodes=tuple(detected_nodes),
+        atlas_node_selected=atlas_node_selected,
+        waystone_inserted=waystone_inserted,
         activate_button_point=activate_pt,
+        activate_button_enabled=activate_enabled,
+        map_activated=(portal_pt is not None and not atlas_ui_open),
+        portal_point=portal_pt,
+        candidates=tuple(waystone_cands) if atlas_ui_open else (),
         entered_field_zone=(zone_kind in ("field", "combat")),
         now=now,
     )
@@ -187,7 +483,7 @@ PROTECTED_GEAR_NAMES: Tuple[str, ...] = (
     "밤의 방랑자",
     "검은 심장",
 )
-WAYSTONE_KEYWORDS: Tuple[str, ...] = ("waystone", "웨이스트스톤", "지도")
+WAYSTONE_KEYWORDS: Tuple[str, ...] = ("waystone", "웨이스트스톤", "경로석", "지도")
 FLASK_CHARM_KEYWORDS: Tuple[str, ...] = ("flask", "플라스크", "charm", "부적", "호신부")
 UNIQUE_KEYWORDS: Tuple[str, ...] = ("unique", "고유", "유니크")
 CURRENCY_KEYWORDS: Tuple[str, ...] = (
@@ -284,6 +580,7 @@ class AtlasObservation:
     atlas_node_selected: bool = False
     waystone_inserted: bool = False
     activate_button_point: Optional[Tuple[float, float]] = None
+    activate_button_enabled: bool = True
     map_activated: bool = False
     portal_point: Optional[Tuple[float, float]] = None
     entered_field_zone: bool = False
@@ -436,17 +733,26 @@ class AtlasMappingController:
         *,
         stage_timeout_sec: float = 15.0,
         max_retries: int = 3,
+        max_recovery_cycles: int = 5,
+        recovery_cooldown_sec: float = 2.0,
     ) -> None:
         if root is None:
             root = Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide" / "training"
         self.root = Path(root)
         self.stage_timeout_sec = float(stage_timeout_sec)
         self.max_retries = max(1, int(max_retries))
+        self.max_recovery_cycles = max(1, int(max_recovery_cycles))
+        self.recovery_cooldown_sec = max(0.0, float(recovery_cooldown_sec))
         self.scorer = AtlasMappingRewardScorer()
         self._lock = Lock()
         self._state = AtlasState.IDLE
         self._stage_started_at: float = 0.0
         self._stage_retries: int = 0
+        self._recovery_cycles: int = 0
+        self._next_recovery_at: float = 0.0
+        self._map_device_search_idx: int = 0
+        self._excluded_node_ids: set[str] = set()
+        self._last_selected_node_id: Optional[str] = None
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
         self._safety_blocks: int = 0
@@ -472,6 +778,11 @@ class AtlasMappingController:
         self._cycle_deaths = 0
         self._death_penalized_in_cycle = False
         self._tier_bonus_awarded_in_cycle = False
+        self._recovery_cycles = 0
+        self._next_recovery_at = 0.0
+        self._map_device_search_idx = 0
+        self._excluded_node_ids.clear()
+        self._last_selected_node_id = None
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -586,24 +897,56 @@ class AtlasMappingController:
             # 4) State transitions
             if self._state == AtlasState.FIND_MAP_DEVICE:
                 if obs.atlas_ui_open:
+                    self._recovery_cycles = 0
                     ev = self.scorer.credit_milestone("map_device_opened", REWARD_MAP_DEVICE_OPENED)
                     if ev:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "atlas_ui_already_open")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if now < self._next_recovery_at:
+                    return AtlasDecision(state=self._state, blocked_reason="map_device_recovery_cooldown")
                 if obs.map_device_point is not None:
+                    click_pt = obs.map_device_point
+                    # On recovery retries, rotate hideout search points instead of spamming one fixed miss
+                    if self._recovery_cycles > 0 and abs(click_pt[0] - 0.502) < 0.01 and abs(click_pt[1] - 0.123) < 0.01:
+                        fallback_pts = (
+                            (0.365, 0.485),
+                            (0.502, 0.180),
+                            (0.500, 0.350),
+                            (0.502, 0.123),
+                        )
+                        click_pt = fallback_pts[self._map_device_search_idx % len(fallback_pts)]
+                        self._map_device_search_idx += 1
                     self._set_state(AtlasState.AWAITING_ATLAS_UI, now, "clicked_map_device")
-                    return AtlasDecision(state=self._state, action="click_map_device", point=obs.map_device_point)
+                    return AtlasDecision(state=self._state, action="click_map_device", point=click_pt)
                 return self._record_retry(now, "map_device_not_found")
 
             if self._state == AtlasState.AWAITING_ATLAS_UI:
                 if obs.atlas_ui_open:
+                    self._recovery_cycles = 0
                     ev = self.scorer.credit_milestone("map_device_opened", REWARD_MAP_DEVICE_OPENED)
                     if ev:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "atlas_ui_opened")
                     return AtlasDecision(state=self._state, reward_event=ev)
-                return self._record_retry(now, "awaiting_atlas_ui")
+                self._stage_retries += 1
+                self._last_reason = "awaiting_atlas_ui"
+                if self._stage_retries >= self.max_retries:
+                    self._recovery_cycles += 1
+                    if self._recovery_cycles >= self.max_recovery_cycles:
+                        ev = self.scorer.penalize("retry_loop", PENALTY_RETRY_LOOP, "awaiting_atlas_ui_deadlock")
+                        self._last_event = ev.event
+                        self._set_state(AtlasState.STOPPED, now, "max_recovery_cycles:awaiting_atlas_ui")
+                        self._log_cycle("retry_stopped")
+                        return AtlasDecision(
+                            state=self._state,
+                            blocked_reason="max_recovery_cycles:awaiting_atlas_ui",
+                            reward_event=ev,
+                        )
+                    self._next_recovery_at = now + self.recovery_cooldown_sec
+                    self._set_state(AtlasState.FIND_MAP_DEVICE, now, "retrying_find_map_device")
+                    return AtlasDecision(state=self._state, blocked_reason="retrying_find_map_device")
+                return AtlasDecision(state=self._state, blocked_reason="awaiting_atlas_ui")
 
             if self._state == AtlasState.SELECT_ATLAS_NODE:
                 if obs.atlas_node_selected:
@@ -612,14 +955,29 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_WAYSTONE, now, "atlas_node_selected")
                     return AtlasDecision(state=self._state, reward_event=ev)
-                reachable = [n for n in obs.atlas_nodes if n.reachable and not n.completed]
+                reachable = [
+                    n
+                    for n in obs.atlas_nodes
+                    if n.reachable and not n.completed and n.node_id not in self._excluded_node_ids
+                ]
                 if reachable:
                     node = reachable[0]
+                    self._last_selected_node_id = node.node_id
                     return AtlasDecision(state=self._state, action="select_atlas_node", point=(node.x, node.y))
                 return self._record_retry(now, "no_reachable_atlas_node")
 
             if self._state == AtlasState.SELECT_WAYSTONE:
                 if obs.waystone_inserted:
+                    if not obs.activate_button_enabled:
+                        if self._last_selected_node_id:
+                            self._excluded_node_ids.add(self._last_selected_node_id)
+                        self._last_reason = "node_activate_disabled_reclaim"
+                        return AtlasDecision(
+                            state=self._state,
+                            action="reclaim_waystone",
+                            point=(0.415, 0.549),
+                            blocked_reason="node_activate_disabled_reclaim",
+                        )
                     if obs.tier > 0:
                         self._current_tier = int(obs.tier)
                     if obs.monster_level > 0:
@@ -629,6 +987,19 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.ACTIVATE_MAP, now, "waystone_inserted")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if (
+                    obs.atlas_node_selected
+                    and not obs.activate_button_enabled
+                    and self._last_selected_node_id is not None
+                    and self._last_selected_node_id in self._excluded_node_ids
+                ):
+                    self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
+                    return AtlasDecision(
+                        state=self._state,
+                        action="close_node_panel",
+                        point=(0.537, 0.373),
+                        blocked_reason="node_activate_disabled_bypass",
+                    )
                 if not obs.candidates:
                     return self._record_retry(now, "no_waystone_candidates")
                 preferred = select_preferred_waystone(
@@ -658,6 +1029,24 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "map_activated")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if not obs.activate_button_enabled:
+                    if self._last_selected_node_id:
+                        self._excluded_node_ids.add(self._last_selected_node_id)
+                    if obs.waystone_inserted:
+                        self._last_reason = "node_activate_disabled_reclaim"
+                        return AtlasDecision(
+                            state=self._state,
+                            action="reclaim_waystone",
+                            point=(0.415, 0.549),
+                            blocked_reason="node_activate_disabled_reclaim",
+                        )
+                    self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
+                    return AtlasDecision(
+                        state=self._state,
+                        action="close_node_panel",
+                        point=(0.537, 0.373),
+                        blocked_reason="node_activate_disabled_bypass",
+                    )
                 if obs.activate_button_point is not None:
                     return AtlasDecision(state=self._state, action="click_activate", point=obs.activate_button_point)
                 return self._record_retry(now, "activate_button_not_found")

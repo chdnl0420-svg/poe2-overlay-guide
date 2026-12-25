@@ -326,3 +326,163 @@ def test_tier_progression_deathless_bonus_death_clamp_and_gear_upgrade_unlock(tm
     assert rows[-1]["best_cleared_tier"] == 5
     assert rows[-1]["cycle_score"] == 3.25  # 2.35 + 0.40 ((5-1)*0.10) + 0.50 new best
 
+
+def _make_synthetic_atlas_top_chrome(bgra):
+    """Draw fixed top '세계' warm banner + red close X on a synthetic BGRA frame."""
+    h, w = bgra.shape[:2]
+    # Top '세계' banner with realistic variance (std >= 25, R >= 90, G >= 75, R - B >= 20)
+    y0, y1 = int(0.038 * h), int(0.068 * h)
+    x0, x1 = int(0.43 * w), int(0.57 * w)
+    bgra[y0:y1, x0:x1, :3] = (75, 120, 150)
+    bgra[y0 + 3 : y1 - 3, x0 + 10 : x1 - 10 : 3, :3] = (180, 215, 240)
+    # Close X button
+    cy0, cy1 = int(0.042 * h), int(0.068 * h)
+    cx0, cx1 = int(0.618 * w), int(0.635 * w)
+    bgra[cy0:cy1, cx0:cx1, :3] = (15, 20, 40)
+    bgra[cy0 + 4 : cy1 - 4, cx0 + 4 : cx1 - 4, :3] = (30, 50, 210)
+
+
+def test_dynamic_map_device_detection_and_resilient_recovery(tmp_path):
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import build_atlas_observation_from_frame, load_atlas_ui_anchors
+
+    anc = load_atlas_ui_anchors()
+    # Hideout frame where Map Device emblem is dynamically located at (0.35, 0.46) instead of fixed (0.502, 0.123)
+    bgra = np.full((694, 1280, 4), (25, 28, 45, 255), dtype=np.uint8)
+    ex, ey = int(0.35 * 1280), int(0.46 * 694)
+    bgra[ey - 8 : ey + 8, ex - 8 : ex + 8, :3] = (180, 235, 250)  # warm glowing emblem
+
+    obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs.atlas_ui_open is False
+    assert obs.map_device_point is not None
+    assert abs(obs.map_device_point[0] - 0.35) < 0.03
+    assert abs(obs.map_device_point[1] - 0.488) < 0.04
+
+    # Controller must NOT permanently STOPPED after 3 awaiting ticks; it recovers to FIND_MAP_DEVICE after cooldown
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3, max_recovery_cycles=4, recovery_cooldown_sec=2.0)
+    goal = "아틀라스 매핑"
+    d0 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=1.0))
+    assert d0.state == AtlasState.AWAITING_ATLAS_UI and d0.action == "click_map_device"
+    for dt in (1.5, 2.0, 2.5):
+        d = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, now=dt))
+    # After 3 retries, transitions back to FIND_MAP_DEVICE (NOT STOPPED!)
+    assert d.state == AtlasState.FIND_MAP_DEVICE
+    # During cooldown, waits cleanly
+    d_cool = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=3.5))
+    assert d_cool.state == AtlasState.FIND_MAP_DEVICE and d_cool.blocked_reason == "map_device_recovery_cooldown"
+    # After cooldown, clicks rotated fallback point instead of spamming (0.502, 0.123)
+    d_retry = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=5.0))
+    assert d_retry.state == AtlasState.AWAITING_ATLAS_UI
+    assert d_retry.action == "click_map_device"
+    assert d_retry.point != (0.502, 0.123)
+
+
+def test_panned_atlas_top_chrome_and_dynamic_blue_nodes_and_waystone_panel():
+    import numpy as np
+    from play_runtime.vision_atlas_mapping import (
+        build_atlas_observation_from_frame,
+        is_point_in_equipped_danger_zone,
+        load_atlas_ui_anchors,
+    )
+
+    anc = load_atlas_ui_anchors()
+    h, w = 694, 1280
+    # 1) Panned Atlas UI: top chrome open, blue node at arbitrary panned coordinates (0.22, 0.65)
+    bgra = np.full((h, w, 4), (35, 30, 12, 255), dtype=np.uint8)
+    _make_synthetic_atlas_top_chrome(bgra)
+    bx, by = int(0.22 * w), int(0.65 * h)
+    bgra[by - 6 : by + 6, bx - 6 : bx + 6, :3] = (235, 195, 70)
+
+    obs_atlas = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_atlas.atlas_ui_open is True
+    assert obs_atlas.atlas_node_selected is False
+    assert any(abs(n.x - 0.22) < 0.02 and abs(n.y - 0.65) < 0.02 for n in obs_atlas.atlas_nodes)
+
+    # 2) Selected node panel + 12x5 inventory with 1 waystone at slot (0,0) + disabled gray '이동' button
+    panel = bgra.copy()
+    # Dark 12x5 inventory grid
+    gx0, gy0, gx1, gy1 = anc["atlas_ui"]["inventory_panel"]["inventory_12x5_grid_bounds_norm"]
+    panel[int(gy0 * h) : int(gy1 * h), int(gx0 * w) : int(gx1 * w), :3] = (6, 6, 6)
+    # Place waystone in slot (0, 0)
+    cw, ch = (gx1 - gx0) / 12.0, (gy1 - gy0) / 5.0
+    s0x0, s0y0 = int((gx0 + 0.15 * cw) * w), int((gy0 + 0.15 * ch) * h)
+    s0x1, s0y1 = int((gx0 + 0.85 * cw) * w), int((gy0 + 0.85 * ch) * h)
+    panel[s0y0:s0y1, s0x0:s0x1, :3] = (60, 80, 95)
+    panel[s0y0 + 3 : s0y1 - 3, s0x0 + 3 : s0x1 - 3 : 2, :3] = (190, 210, 230)
+    # Dark empty primary waystone slot
+    wx0, wy0, wx1, wy1 = anc["atlas_ui"]["waystone_device_2x2_bounds_norm"]
+    panel[int(wy0 * h) : int(wy1 * h), int(wx0 * w) : int(wx1 * w), :3] = (7, 7, 8)
+    # Disabled gray '이동' button (neutral gray, high contrast text, NOT warm gold)
+    ax0, ay0, ax1, ay1 = anc["atlas_ui"]["activate_button_bounds_norm"]
+    panel[int(ay0 * h) : int(ay1 * h), int(ax0 * w) : int(ax1 * w), :3] = (32, 33, 34)
+    panel[int(ay0 * h) + 5 : int(ay1 * h) - 5, int(ax0 * w) + 12 : int(ax1 * w) - 12 : 3, :3] = (175, 175, 175)
+
+    obs_panel = build_atlas_observation_from_frame(panel, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
+    assert obs_panel.atlas_ui_open is True
+    assert obs_panel.atlas_node_selected is True
+    assert obs_panel.waystone_inserted is False
+    assert obs_panel.activate_button_enabled is False
+    assert obs_panel.activate_button_point is None
+    assert len(obs_panel.candidates) == 1
+    assert not is_point_in_equipped_danger_zone(obs_panel.candidates[0].x, obs_panel.candidates[0].y, anc)
+
+
+def test_high_tier_locked_node_bypass_reclaims_waystone_and_picks_other_node(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path)
+    goal = "아틀라스 지도 매핑"
+    n_locked = AtlasNodeCandidate(node_id="node_40_45", x=0.40, y=0.45, reachable=True, completed=False)
+    n_alt = AtlasNodeCandidate(node_id="node_59_47", x=0.59, y=0.47, reachable=True, completed=False)
+    ws = WaystoneCandidate("inventory", 0.697, 0.584, "1등급 경로석", "Waystone", tier=1)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    d1 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n_locked, n_alt), now=2.0))
+    assert d1.action == "select_atlas_node" and d1.point == (0.40, 0.45)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=3.0))
+    d_ins = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, candidates=(ws,), now=4.0))
+    assert d_ins.action == "insert_waystone"
+
+    # Waystone inserted, but node requires Tier 6+ so activate button is DISABLED -> reclaim waystone first
+    d_reclaim = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=True,
+            activate_button_enabled=False,
+            now=5.0,
+        )
+    )
+    assert d_reclaim.action == "reclaim_waystone"
+
+    # After reclaim (waystone_inserted=False), close node panel and return to SELECT_ATLAS_NODE
+    d_close = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=True,
+            waystone_inserted=False,
+            activate_button_enabled=False,
+            now=6.0,
+        )
+    )
+    assert d_close.action == "close_node_panel"
+    assert d_close.state == AtlasState.SELECT_ATLAS_NODE
+
+    # Next tick selects the OTHER reachable blue node (n_locked is excluded!)
+    d_next = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_node_selected=False,
+            atlas_nodes=(n_locked, n_alt),
+            now=7.0,
+        )
+    )
+    assert d_next.action == "select_atlas_node"
+    assert d_next.point == (0.59, 0.47)
+
+
