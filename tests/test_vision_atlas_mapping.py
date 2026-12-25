@@ -1537,6 +1537,72 @@ def test_close_node_panel_two_failures_fallback_and_escape_without_loop(tmp_path
     assert d_stay.action != "close_node_panel"
 
 
+def test_action_stale_limit_expands_after_mouse_curve_for_followup_attack():
+    """After an in-step mouse_curve succeeds, follow-up attack dispatch gets 0.85s stale budget (0.40s before)."""
+    from play_runtime.vision_session import _action_stale_limit_sec
+
+    assert abs(_action_stale_limit_sec(mouse_curve_dispatched=False) - 0.40) < 1e-6
+    assert abs(_action_stale_limit_sec(mouse_curve_dispatched=True) - 0.85) < 1e-6
+
+
+def test_auto_revive_click_is_always_disabled():
+    """Safety policy: death screen auto-revive click must never be allowed."""
+    from play_runtime.vision_session import _allow_auto_revive_click
+
+    assert _allow_auto_revive_click(practice=True, detail="사망 화면") is False
+    assert _allow_auto_revive_click(practice=True, detail="HUD 미감지") is False
+    assert _allow_auto_revive_click(practice=False, detail="사망 화면") is False
+    assert _allow_auto_revive_click(practice=False, detail="") is False
+
+
+def test_zone_tracker_counts_new_kakao_client_deaths_and_syncs_atlas_controller(tmp_path):
+    """New Korean/English death lines in KakaoClient.txt increment death_count and sync into AtlasMappingController."""
+    from datetime import datetime
+    from play_runtime.vision_session import _ZoneTracker
+
+    log_file = tmp_path / "KakaoClient.txt"
+    now_str = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    # Pre-existing death before session start MUST NOT be counted on initial tail scan
+    pad = f"{now_str} 0999 abc [INFO Client 12345] " + ("x" * 240) + "\n"
+    log_file.write_text(
+        pad
+        + f'{now_str} 1000 abc [DEBUG Client 12345] Generating level 65 area "MapCaldera" with seed 1\n'
+        + f"{now_str} 1001 abc [INFO Client 12345] : OldChar 님이 사망했습니다.\n",
+        encoding="utf-8",
+    )
+    tracker = _ZoneTracker(log_path=log_file)
+    tracker.bind_target(12345)
+    kind, _ = tracker.poll(force=True)
+    assert kind == "combat"
+    assert tracker.death_count == 0
+
+    # Append 2 live deaths (Korean + English) after session started
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"{now_str} 1002 abc [INFO Client 12345] : ConquerorsRangerIceShot 님이 사망했습니다.\n")
+        fh.write(f"{now_str} 1003 abc [INFO Client 12345] : ConquerorsRangerIceShot has been slain.\n")
+
+    tracker.poll(force=True)
+    assert tracker.death_count == 2
+
+    ctrl = AtlasMappingController(root=tmp_path)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", atlas_ui_open=False, portal_point=(0.5, 0.3), now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="field", goal_text="아틀라스 매핑", entered_field_zone=True, now=2.0))
+    assert ctrl.state == AtlasState.HUNTING_IN_MAP
+    assert ctrl.snapshot()["deaths"] == 0
+    before_cap = ctrl.snapshot()["safe_max_tier"]
+
+    ev = ctrl.record_death(tracker.death_count)
+    assert ev is not None and ev.event == "map_death_penalty"
+    snap = ctrl.snapshot()
+    assert snap["deaths"] == 2
+    assert snap["safe_max_tier"] == before_cap - 1
+
+    # Additional death updates deaths count to 3 without double-penalizing the same cycle
+    ev2 = ctrl.record_death(3)
+    assert ev2 is None
+    assert ctrl.snapshot()["deaths"] == 3
+
+
 
 
 

@@ -1082,6 +1082,24 @@ class AtlasMappingController:
             self._safe_max_tier = max(self._safe_max_tier, target)
             return self._safe_max_tier
 
+    def record_death(self, total_deaths: int) -> Optional[AtlasRewardEvent]:
+        """Sync verified client-log death count into Atlas deaths and safe tier cap."""
+        with self._lock:
+            deaths_int = max(0, int(total_deaths))
+            if deaths_int <= self._cycle_deaths:
+                return None
+            self._cycle_deaths = deaths_int
+            if not self._death_penalized_in_cycle:
+                self._death_penalized_in_cycle = True
+                death_ev = self.scorer.penalize("map_death_penalty", PENALTY_MAP_DEATH, "map_death")
+                self._last_event = death_ev.event
+                if self._current_tier > 1:
+                    self._safe_max_tier = max(1, min(self._safe_max_tier, self._current_tier - 1))
+                else:
+                    self._safe_max_tier = max(1, self._safe_max_tier - 1)
+                return death_ev
+            return None
+
     def _exclude_node(
         self,
         node_id: Optional[str],

@@ -489,6 +489,26 @@ _ZONE_ENTER_EN_RE = re.compile(
     r"^:\s*You have entered\s+([^:@#%$<>\r\n]{1,96}?)\.?\s*$",
     re.IGNORECASE,
 )
+_ZONE_DEATH_KO_RE = re.compile(r"^:\s*.+?\s*님이\s*사망했습니다\.?\s*$")
+_ZONE_DEATH_EN_RE = re.compile(r"^:\s*.+?\s+has\s+been\s+slain\.?\s*$", re.IGNORECASE)
+
+
+def _is_verified_player_death(body):
+    if not isinstance(body, str):
+        return False
+    text = body.strip()
+    return bool(_ZONE_DEATH_KO_RE.match(text) or _ZONE_DEATH_EN_RE.match(text))
+
+
+def _allow_auto_revive_click(*, practice: bool, detail: str) -> bool:
+    """Safety policy: NEVER auto-click revive on death screen."""
+    _ = (practice, detail)
+    return False
+
+
+def _action_stale_limit_sec(*, mouse_curve_dispatched: bool) -> float:
+    """Allow follow-up attack dispatch after an in-step mouse_curve without false action_stale drops."""
+    return 0.85 if mouse_curve_dispatched else 0.40
 
 
 def _frame_visual_sig(frame):
@@ -680,6 +700,11 @@ class _ZoneTracker:
         self._last_kind = "unknown"
         self._last_key = ""
         self._last_zone_name = ""
+        self._death_count = 0
+
+    @property
+    def death_count(self):
+        return self._death_count
 
     @property
     def zone_kind(self):
@@ -788,7 +813,7 @@ class _ZoneTracker:
         self._resolved_log_path = _resolve_client_log_path(root=self._root, controller=self._controller)
         return self._resolved_log_path
 
-    def _consume_log_chunk(self, chunk):
+    def _consume_log_chunk(self, chunk, *, track_deaths=True):
         if not chunk:
             return
         combined = self._carry + chunk
@@ -818,7 +843,11 @@ class _ZoneTracker:
                 continue
             if event_epoch > (wall_now + _ZONE_MAX_FUTURE_SKEW_SEC):
                 continue
-            extracted = _extract_verified_area_transition(match.group("body"))
+            body = match.group("body")
+            if track_deaths and _is_verified_player_death(body):
+                self._death_count += 1
+                continue
+            extracted = _extract_verified_area_transition(body)
             if extracted is None:
                 continue
             kind, norm_key = _classify_zone(extracted)
@@ -856,7 +885,7 @@ class _ZoneTracker:
                     if start > 0:
                         nl = chunk.find(b"\n")
                         chunk = chunk[nl + 1 :] if nl != -1 else b""
-                    self._consume_log_chunk(chunk)
+                    self._consume_log_chunk(chunk, track_deaths=False)
                     if not self._log_zone_name and file_size > _ZONE_LOG_INITIAL_TAIL_BYTES:
                         self._carry = b""
                         exp_start = max(0, file_size - _ZONE_LOG_EXPANDED_TAIL_BYTES)
@@ -866,7 +895,7 @@ class _ZoneTracker:
                         if exp_start > 0:
                             nl = exp_chunk.find(b"\n")
                             exp_chunk = exp_chunk[nl + 1 :] if nl != -1 else b""
-                        self._consume_log_chunk(exp_chunk)
+                        self._consume_log_chunk(exp_chunk, track_deaths=False)
                 else:
                     rolled = (
                         file_id != self._file_id
@@ -888,7 +917,7 @@ class _ZoneTracker:
                         if start > 0:
                             nl = chunk.find(b"\n")
                             chunk = chunk[nl + 1 :] if nl != -1 else b""
-                        self._consume_log_chunk(chunk)
+                        self._consume_log_chunk(chunk, track_deaths=False)
                     elif file_size > self._offset:
                         pending = file_size - self._offset
                         if pending > _ZONE_LOG_MAX_READ_BYTES:
@@ -917,9 +946,9 @@ class _ZoneTracker:
         ):
             return self._last_kind, False
         self._last_poll_mono = mono_now
+        self._poll_log(mono_now)
         kind, key, zname = self._read_controller_zone()
         if kind == "unknown":
-            self._poll_log(mono_now)
             kind, key, zname = self._log_zone_kind, self._log_zone_key, self._log_zone_name
         if kind == "unknown":
             kind, key, zname = self._read_fresh_user_state_zone()
@@ -5205,7 +5234,14 @@ def _play(
                         demo._check_screen(bot, frame)
                     except demo._End as exc:
                         release_held_inputs()
-                        if str(exc) == "unsafe_screen" and getattr(exc, "detail", "") in ("사망 화면", "HUD 미감지", ""):
+                        _exc_detail = getattr(exc, "detail", "")
+                        if str(exc) == "unsafe_screen" and _exc_detail == "사망 화면":
+                            diag.record_gate("death_screen_blocked")
+                        if (
+                            str(exc) == "unsafe_screen"
+                            and _exc_detail in ("사망 화면", "HUD 미감지", "")
+                            and _allow_auto_revive_click(practice=bool(practice), detail=_exc_detail)
+                        ):
                             now_rev = time.monotonic()
                             if (now_rev - last_revive_click_mono) >= 4.0:
                                 try:
@@ -5303,6 +5339,14 @@ def _play(
                     pre_changed = False
                     if practice is True and not preview and PracticePPO is not None:
                         pre_kind, pre_changed = zone_tracker.poll(force=True)
+                        if atlas_controller is not None and zone_tracker.death_count > 0:
+                            try:
+                                if atlas_controller.record_death(zone_tracker.death_count) is not None:
+                                    diag.record_atlas(atlas_controller.snapshot())
+                                elif atlas_controller.snapshot().get("deaths", 0) != zone_tracker.death_count:
+                                    diag.record_atlas(atlas_controller.snapshot())
+                            except Exception:
+                                pass
                         if pre_changed:
                             interrupt_ppo()
                         if (pre_kind in ("hideout", "town")
@@ -6712,6 +6756,7 @@ def _play(
                         last_screen = None
                         completed = None
                         aim_checked = False
+                        mouse_curve_dispatched = False
                         veto_hit = False
                         cooldown_hit = False
                         no_frame_gap_hit = False
@@ -6831,8 +6876,9 @@ def _play(
                                     code="client_rect_changed",
                                     category="focus",
                                 )
+                                _stale_limit = _action_stale_limit_sec(mouse_curve_dispatched=mouse_curve_dispatched)
                                 _require(
-                                    0 <= time.monotonic() - after < .4,
+                                    0 <= time.monotonic() - after < _stale_limit,
                                     "입력 직전 프레임이 지연되어 입력을 보류합니다.",
                                     code="action_stale",
                                     category="guard",
@@ -6861,7 +6907,7 @@ def _play(
                                 raise
 
                         def worker(action, params):
-                            nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until
+                            nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until, mouse_curve_dispatched
                             try:
                                 needs_aim = (
                                     action not in ("walk_pulse", "vision_release")
@@ -6918,8 +6964,9 @@ def _play(
                                                 interrupt_ppo()
                                 dispatch_start = time.monotonic()
                                 if practice_hold:
+                                    _stale_limit = _action_stale_limit_sec(mouse_curve_dispatched=mouse_curve_dispatched)
                                     _require(
-                                        0 <= dispatch_start - after < .4,
+                                        0 <= dispatch_start - after < _stale_limit,
                                         "입력 직전 프레임이 지연되어 입력을 보류합니다.",
                                         code="action_stale", category="guard",
                                     )
@@ -6930,6 +6977,8 @@ def _play(
                                     params,
                                     allow_own_right=_actions_holding_right(actions),
                                 )
+                                if action == "mouse_curve" and isinstance(result, dict) and result.get("ok") is True:
+                                    mouse_curve_dispatched = True
                                 dispatch_end = time.monotonic()
                                 dispatch_ms = max(0.0, (dispatch_end - dispatch_start) * 1000.0)
                                 if (decision is not None and ppo_active and action == "vision_hold"
