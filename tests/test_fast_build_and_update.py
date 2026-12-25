@@ -194,6 +194,22 @@ def test_detect_external_retrain_never_reads_cmdline_of_non_python_processes():
     assert found is not None and found["pid"] == 9003
 
 
+def test_learning_page_init_does_not_scan_system_processes(tmp_path):
+    from PySide6 import QtWidgets
+    from play_runtime import full_retrain
+    from play_runtime.learning_page import LearningPage
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    with patch.object(full_retrain, "detect_external_retrain", side_effect=AssertionError("must not scan on init")):
+        page = LearningPage(lambda: False, root=tmp_path / "training")
+        try:
+            page._refresh_full_retrain_progress()
+        finally:
+            page.shutdown()
+            page.close()
+            app.processEvents()
+
+
 def test_updater_check_selects_verified_fast_payload_and_applies_via_mcp_cli(tmp_path):
     release_payload = {
         "tag_name": "v1.1.293",

@@ -842,6 +842,7 @@ class LearningPage(QtWidgets.QWidget):
         self._build_hidden_controls()
         self._history_ui(layout)
 
+        self._startup_trace("lp_step=auto_log")
         self._auto_log()
         self._auto_timer = QtCore.QTimer(self)
         self._auto_timer.timeout.connect(self._auto_tick)
@@ -851,6 +852,7 @@ class LearningPage(QtWidgets.QWidget):
         self._retrain_timer.timeout.connect(self._refresh_full_retrain_progress)
         self._retrain_timer.start(3000)
 
+        self._startup_trace("lp_step=refresh_exam")
         self._refresh_exam()
         self._escape_timer = QtCore.QTimer(self)
         self._escape_timer.timeout.connect(self._check_escape)
@@ -861,7 +863,19 @@ class LearningPage(QtWidgets.QWidget):
         self._run_finished.connect(self._on_run_finished)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self._startup_trace("lp_step=sync")
         self._sync()
+        self._startup_trace("lp_step=done")
+
+    @staticmethod
+    def _startup_trace(message: str) -> None:
+        try:
+            main_mod = sys.modules.get("__main__") or sys.modules.get("main")
+            fn = getattr(main_mod, "_append_startup_log", None)
+            if callable(fn):
+                fn(message)
+        except Exception:
+            pass
 
     def _plain_label(self, text, object_name=None, wrap=True):
         widget = QtWidgets.QLabel(text)
@@ -2133,14 +2147,14 @@ class LearningPage(QtWidgets.QWidget):
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "목표 저장 실패", str(exc))
 
-    def _refresh_full_retrain_progress(self):
+    def _refresh_full_retrain_progress(self, *, check_external: bool = False):
         if not hasattr(self, "_full_retrain_box"):
             return
         try:
             from . import full_retrain
         except Exception:
             return
-        info = full_retrain.read_retrain_progress(self._policy_dir(), check_external=True)
+        info = full_retrain.read_retrain_progress(self._policy_dir(), check_external=check_external)
         text, pct, active = full_retrain.format_retrain_status(info)
         if not info or not text:
             self._full_retrain_box.hide()

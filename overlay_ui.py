@@ -1278,13 +1278,21 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         body_row.addWidget(sidebar)
 
         self.stack = QtWidgets.QStackedWidget(self.root)
+        self._startup_trace("b_step=dashboard")
         self.stack.addWidget(self._build_dashboard_page())
+        self._startup_trace("b_step=skill")
         self.stack.addWidget(self._build_skill_page())
+        self._startup_trace("b_step=passive")
         self.stack.addWidget(self._build_passive_page())
+        self._startup_trace("b_step=item")
         self.stack.addWidget(self._build_item_page())
+        self._startup_trace("b_step=quest")
         self.stack.addWidget(self._build_quest_page())
+        self._startup_trace("b_step=roadmap")
         self.stack.addWidget(self._build_roadmap_page())
+        self._startup_trace("b_step=mcp_update")
         self.stack.addWidget(self._build_mcp_update_page())
+        self._startup_trace("b_step=play_chat")
         self.play_chat = PlayChat()
         self.play_chat.decisionPending.connect(
             lambda pending: self.nav_buttons[7].setText("● 로컬 선택 요청" if pending else "✦ 로컬 자동 진행"))
@@ -1296,7 +1304,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.play_fade.setDuration(170)
         self.play_fade.setStartValue(.3)
         self.play_fade.setEndValue(1.)
+        self._startup_trace("b_step=learning_page")
         self.learning_page = LearningPage(self.play_chat.blocks_recording)
+        self._startup_trace("b_step=learning_page_ok")
         self.play_chat.recording_active = self.learning_page.is_recording
         self.watcher.on_live_line = self.learning_page.speed_line
         self.stack.addWidget(self.learning_page)
