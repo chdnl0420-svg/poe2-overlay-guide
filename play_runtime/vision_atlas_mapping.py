@@ -895,6 +895,7 @@ class AtlasMappingController:
         self._excluded_waystone_ids: set[str] = set()
         self._waystone_click_counts: Dict[str, int] = {}
         self._last_waystone_click_ts: float = -999.0
+        self._waystone_panel_missing_streak: int = 0
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -933,6 +934,7 @@ class AtlasMappingController:
         self._excluded_waystone_ids.clear()
         self._waystone_click_counts.clear()
         self._last_waystone_click_ts = -999.0
+        self._waystone_panel_missing_streak = 0
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -1139,6 +1141,7 @@ class AtlasMappingController:
                     self._excluded_waystone_ids.clear()
                     self._waystone_click_counts.clear()
                     self._last_waystone_click_ts = -999.0
+                    self._waystone_panel_missing_streak = 0
                     ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
                     if ev:
                         self._last_event = ev.event
@@ -1169,6 +1172,7 @@ class AtlasMappingController:
 
             if self._state == AtlasState.SELECT_WAYSTONE:
                 if obs.waystone_inserted:
+                    self._waystone_panel_missing_streak = 0
                     if not obs.activate_button_enabled:
                         self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                         self._last_reason = "node_activate_disabled_reclaim"
@@ -1187,6 +1191,20 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.ACTIVATE_MAP, now, "waystone_inserted")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if obs.atlas_ui_open and not obs.atlas_node_selected:
+                    self._waystone_panel_missing_streak += 1
+                    if self._waystone_panel_missing_streak < 2:
+                        self._last_reason = "awaiting_node_panel_open"
+                        return AtlasDecision(state=self._state, blocked_reason="awaiting_node_panel_open")
+                    self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
+                    self._excluded_waystone_ids.clear()
+                    self._waystone_click_counts.clear()
+                    self._last_waystone_click_ts = -999.0
+                    self._waystone_panel_missing_streak = 0
+                    self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_panel_not_open_reselect")
+                    return AtlasDecision(state=self._state, blocked_reason="node_panel_not_open_reselect")
+                if obs.atlas_node_selected:
+                    self._waystone_panel_missing_streak = 0
                 if (
                     obs.atlas_node_selected
                     and not obs.activate_button_enabled
@@ -1196,6 +1214,7 @@ class AtlasMappingController:
                     self._excluded_waystone_ids.clear()
                     self._waystone_click_counts.clear()
                     self._last_waystone_click_ts = -999.0
+                    self._waystone_panel_missing_streak = 0
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "node_activate_disabled_bypass")
                     return AtlasDecision(
                         state=self._state,
@@ -1216,6 +1235,24 @@ class AtlasMappingController:
                     c for c in obs.candidates if _waystone_slot_key(c) not in self._excluded_waystone_ids
                 )
                 if not remaining_cands:
+                    self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
+                    other_nodes = [
+                        n
+                        for n in obs.atlas_nodes
+                        if n.reachable and not n.completed and not self._is_node_excluded(n)
+                    ]
+                    if other_nodes or (obs.atlas_node_selected and self._last_selected_node_id is not None):
+                        self._excluded_waystone_ids.clear()
+                        self._waystone_click_counts.clear()
+                        self._last_waystone_click_ts = -999.0
+                        self._waystone_panel_missing_streak = 0
+                        self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "waystone_candidates_exhausted_next_node")
+                        return AtlasDecision(
+                            state=self._state,
+                            action="close_node_panel" if obs.atlas_node_selected else None,
+                            point=self._default_close_node_panel_point(obs) if obs.atlas_node_selected else None,
+                            blocked_reason="waystone_candidates_exhausted_next_node",
+                        )
                     return self._record_retry(now, "no_waystone_candidates")
                 preferred = select_preferred_waystone(
                     remaining_cands,

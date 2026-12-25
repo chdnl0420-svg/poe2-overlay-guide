@@ -1023,6 +1023,62 @@ def test_static_atlas_frozen_world_allowed_only_while_active_and_safe(tmp_path):
     assert vision_session._should_allow_atlas_static_frozen_screen(snap_hung, ctrl) is False
 
 
+def test_select_waystone_returns_to_node_select_when_panel_not_open(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5, waystone_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n1 = AtlasNodeCandidate("node_1", 0.24, 0.22, reachable=True, completed=False)
+    n2 = AtlasNodeCandidate("node_2", 0.43, 0.33, reachable=True, completed=False)
+    ws = WaystoneCandidate("inventory", 0.697, 0.584, "1등급 경로석", "Waystone", tier=1)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.5))
+    assert ctrl.state == AtlasState.SELECT_WAYSTONE
+
+    # Panel closed / not actually open: 1st tick waits grace without wasting Ctrl+Click, 2nd tick returns to SELECT_ATLAS_NODE & excludes n1
+    d1 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=False, atlas_nodes=(n1, n2), candidates=(ws,), now=3.0))
+    assert d1.action is None and d1.blocked_reason == "awaiting_node_panel_open"
+    d2 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=False, atlas_nodes=(n1, n2), candidates=(ws,), now=3.2))
+    assert d2.action is None and d2.state == AtlasState.SELECT_ATLAS_NODE and d2.blocked_reason == "node_panel_not_open_reselect"
+
+    # Next tick immediately picks n2 (n1 excluded!)
+    d3 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=3.8))
+    assert d3.action == "select_atlas_node" and d3.point == (0.43, 0.33)
+
+
+def test_waystone_candidates_exhausted_switches_to_next_blue_node_instead_of_stopping(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, node_click_cooldown_sec=0.5, waystone_click_cooldown_sec=0.5)
+    goal = "아틀라스 매핑"
+    n1 = AtlasNodeCandidate("node_bad", 0.54, 0.40, reachable=True, completed=False)
+    n2 = AtlasNodeCandidate("node_good", 0.43, 0.33, reachable=True, completed=False)
+    r0c0 = WaystoneCandidate("inventory", 0.697, 0.584, "1등급 경로석", "Waystone", tier=1)
+    r1c0 = WaystoneCandidate("inventory", 0.697, 0.630, "1등급 경로석", "Waystone", tier=1)
+
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.5))
+
+    # Exhaust both inventory slots on n1 (2 attempts each)
+    t = 3.0
+    for _ in range(4):
+        d = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, atlas_nodes=(n1, n2), candidates=(r0c0, r1c0), now=t))
+        assert d.action == "insert_waystone"
+        t += 0.6
+
+    # Next tick: remaining_cands is empty -> MUST close panel, exclude n1, clear excluded waystones, and switch to SELECT_ATLAS_NODE (NOT stopped!)
+    d_switch = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, atlas_nodes=(n1, n2), candidates=(r0c0, r1c0), now=t))
+    assert d_switch.state == AtlasState.SELECT_ATLAS_NODE
+    assert d_switch.action == "close_node_panel"
+    assert d_switch.blocked_reason == "waystone_candidates_exhausted_next_node"
+
+    # Immediately selects n2 and retries r0c0 on n2!
+    d_n2 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=(n1, n2), now=t + 0.6))
+    assert d_n2.action == "select_atlas_node" and d_n2.point == (0.43, 0.33)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=t + 1.0))
+    d_retry = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, candidates=(r0c0, r1c0), now=t + 1.6))
+    assert d_retry.action == "insert_waystone" and d_retry.point == (0.697, 0.584)
+
+
 
 
 
