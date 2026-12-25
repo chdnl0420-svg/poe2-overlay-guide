@@ -1368,6 +1368,175 @@ def test_activate_click_then_atlas_closes_waits_for_portal_and_enters_map(tmp_pa
     assert d_hunt.state == AtlasState.HUNTING_IN_MAP
 
 
+def test_find_map_device_enters_existing_hideout_portal_immediately(tmp_path):
+    """When hideout already has open portals, FIND_MAP_DEVICE enters portal directly instead of reopening map device."""
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3)
+    goal = "아틀라스 매핑"
+    d1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=False,
+            map_device_point=(0.47, 0.28),
+            portal_point=(0.542, 0.231),
+            now=1.0,
+        )
+    )
+    assert d1.state == AtlasState.ENTERING_MAP
+    assert d1.action == "click_portal"
+    assert d1.point == (0.542, 0.231)
+    assert d1.reward_event is not None and d1.reward_event.event == "map_activated"
+
+    d2 = ctrl.step(
+        AtlasObservation(zone_kind="field", goal_text=goal, entered_field_zone=True, now=3.0)
+    )
+    assert d2.state == AtlasState.HUNTING_IN_MAP
+
+
+def test_direct_hideout_portal_timeout_falls_back_to_find_map_device(tmp_path):
+    """If direct portal entry fails to transition zone for 6s, fall back to FIND_MAP_DEVICE and click map device."""
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3)
+    goal = "아틀라스 매핑"
+    d1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=False,
+            map_device_point=(0.47, 0.28),
+            portal_point=(0.542, 0.231),
+            now=1.0,
+        )
+    )
+    assert d1.state == AtlasState.ENTERING_MAP and d1.action == "click_portal"
+
+    # After 6.2s still in hideout -> fall back to FIND_MAP_DEVICE (not STOPPED)
+    d_fb = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=False,
+            map_device_point=(0.47, 0.28),
+            portal_point=(0.542, 0.231),
+            now=7.2,
+        )
+    )
+    assert d_fb.state == AtlasState.FIND_MAP_DEVICE
+    assert d_fb.blocked_reason == "direct_portal_entry_timeout_fallback"
+
+    # Next tick clicks map device instead of looping on the broken portal
+    d_md = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=False,
+            map_device_point=(0.47, 0.28),
+            portal_point=(0.542, 0.231),
+            now=7.5,
+        )
+    )
+    assert d_md.action == "click_map_device"
+    assert d_md.state == AtlasState.AWAITING_ATLAS_UI
+
+
+def test_close_node_panel_two_failures_fallback_and_escape_without_loop(tmp_path):
+    """If close_node_panel misses twice (e.g., shifted dy=-0.072), retry at default height then click next blue node without bouncing back."""
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3, node_click_cooldown_sec=0.7)
+    goal = "아틀라스 매핑"
+    nodes = (
+        AtlasNodeCandidate(node_id="node_bad", x=0.40, y=0.38, reachable=True),
+        AtlasNodeCandidate(node_id="node_next", x=0.52, y=0.44, reachable=True),
+    )
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=nodes, now=1.0))
+    d_sel = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=nodes, now=1.2))
+    assert d_sel.action == "select_atlas_node" and d_sel.point == (0.40, 0.38)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_nodes=nodes, atlas_node_selected=True, now=2.0))
+    assert ctrl.state == AtlasState.SELECT_WAYSTONE
+
+    # Exhaust candidates -> triggers close_node_panel #1 at shifted point (0.5487, 0.307)
+    d_c1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=nodes,
+            atlas_node_selected=True,
+            activate_button_enabled=False,
+            waystone_inserted=False,
+            node_panel_close_point=(0.5487, 0.307),
+            candidates=(),
+            inventory_open=True,
+            now=2.5,
+        )
+    )
+    # No candidates in SELECT_WAYSTONE retries unless disabled; let's force disabled bypass via reclaim exhaustion
+    assert d_c1.state == AtlasState.SELECT_WAYSTONE or d_c1.action == "close_node_panel"
+
+    # Trigger disabled reclaim -> 2 failures -> _begin_close_node_panel #1 at shifted point
+    ctrl._reclaim_attempts = 2
+    d_close1 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=nodes,
+            atlas_node_selected=True,
+            activate_button_enabled=False,
+            waystone_inserted=True,
+            node_panel_close_point=(0.5487, 0.307),
+            inventory_open=True,
+            now=3.5,
+        )
+    )
+    assert d_close1.action == "close_node_panel" and d_close1.point == (0.5487, 0.307)
+
+    # After 0.6s still open -> attempt #2 uses default fallback height (not 0.307)
+    d_close2 = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=nodes,
+            atlas_node_selected=True,
+            node_panel_close_point=(0.5487, 0.307),
+            now=4.2,
+        )
+    )
+    assert d_close2.action == "close_node_panel"
+    assert d_close2.point[0] == 0.5487
+    assert abs(d_close2.point[1] - 0.307) >= 0.04
+
+    # After 2nd failure (0.6s later) -> MUST click next blue node directly, NOT close_node_panel!
+    d_next = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=nodes,
+            atlas_node_selected=True,
+            node_panel_close_point=(0.5487, 0.307),
+            now=4.9,
+        )
+    )
+    assert d_next.action == "select_atlas_node"
+    assert d_next.point == (0.52, 0.44)
+    assert d_next.state == AtlasState.SELECT_ATLAS_NODE
+
+    # Next tick 0.2s later while panel is still transitioning -> MUST NOT bounce back to SELECT_WAYSTONE!
+    d_stay = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout",
+            goal_text=goal,
+            atlas_ui_open=True,
+            atlas_nodes=nodes,
+            atlas_node_selected=True,
+            node_panel_close_point=(0.5487, 0.307),
+            now=5.1,
+        )
+    )
+    assert d_stay.state == AtlasState.SELECT_ATLAS_NODE
+    assert d_stay.action != "close_node_panel"
+
+
 
 
 

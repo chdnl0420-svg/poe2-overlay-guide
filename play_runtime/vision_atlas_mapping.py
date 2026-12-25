@@ -1016,11 +1016,14 @@ class AtlasMappingController:
         self._pending_panel_close: bool = False
         self._closing_panel_until: float = -999.0
         self._closing_panel_attempts: int = 0
+        self._suppress_reenter_waystone_until: float = -999.0
         self._reclaim_attempts: int = 0
         self._last_reclaim_at: float = -999.0
         self._activate_clicked: bool = False
         self._portal_fallback_idx: int = 0
         self._last_portal_click_at: float = -999.0
+        self._direct_portal_entry_active: bool = False
+        self._direct_portal_entry_failed: bool = False
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -1063,11 +1066,14 @@ class AtlasMappingController:
         self._pending_panel_close = False
         self._closing_panel_until = -999.0
         self._closing_panel_attempts = 0
+        self._suppress_reenter_waystone_until = -999.0
         self._reclaim_attempts = 0
         self._last_reclaim_at = -999.0
         self._activate_clicked = False
         self._portal_fallback_idx = 0
         self._last_portal_click_at = -999.0
+        self._direct_portal_entry_active = False
+        self._direct_portal_entry_failed = False
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -1094,10 +1100,13 @@ class AtlasMappingController:
         nx, ny = float(node.x), float(node.y)
         return any(math.hypot(nx - ex, ny - ey) <= radius for ex, ey in self._excluded_node_points)
 
+    def _fallback_default_close_node_panel_point(self) -> Tuple[float, float]:
+        return (0.5487, round(_to_client_y(0.371), 4))
+
     def _default_close_node_panel_point(self, obs: AtlasObservation) -> Tuple[float, float]:
         if obs.node_panel_close_point is not None:
             return obs.node_panel_close_point
-        return (0.5487, round(_to_client_y(0.371), 4))
+        return self._fallback_default_close_node_panel_point()
 
     def _begin_close_node_panel(
         self,
@@ -1273,6 +1282,20 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "atlas_ui_already_open")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if not obs.atlas_ui_open and obs.portal_point is not None and not self._direct_portal_entry_failed:
+                    self._recovery_cycles = 0
+                    ev = self.scorer.credit_milestone("map_activated", REWARD_MAP_ACTIVATED)
+                    if ev:
+                        self._last_event = ev.event
+                    self._direct_portal_entry_active = True
+                    self._last_portal_click_at = now
+                    self._set_state(AtlasState.ENTERING_MAP, now, "entering_existing_hideout_portal")
+                    return AtlasDecision(
+                        state=self._state,
+                        action="click_portal",
+                        point=obs.portal_point,
+                        reward_event=ev,
+                    )
                 if now < self._next_recovery_at:
                     return AtlasDecision(state=self._state, blocked_reason="map_device_recovery_cooldown")
                 if obs.map_device_point is not None:
@@ -1325,6 +1348,7 @@ class AtlasMappingController:
                 if not obs.atlas_node_selected:
                     self._pending_panel_close = False
                     self._closing_panel_attempts = 0
+                    self._suppress_reenter_waystone_until = -999.0
                 if obs.atlas_node_selected:
                     if self._pending_panel_close:
                         if now < self._closing_panel_until:
@@ -1334,15 +1358,23 @@ class AtlasMappingController:
                             self._closing_panel_attempts += 1
                             self._closing_panel_until = now + 0.6
                             self._last_reason = "retry_close_node_panel"
+                            default_pt = self._fallback_default_close_node_panel_point()
+                            cur_pt = self._default_close_node_panel_point(obs)
+                            retry_pt = default_pt if abs(cur_pt[1] - default_pt[1]) >= 0.015 else cur_pt
                             return AtlasDecision(
                                 state=self._state,
                                 action="close_node_panel",
-                                point=self._default_close_node_panel_point(obs),
+                                point=retry_pt,
                                 blocked_reason="retry_close_node_panel",
                             )
-                        # After 2 close attempts, fall through to click the next blue node directly
+                        # After 2 close attempts, suppress immediate re-entry into SELECT_WAYSTONE
+                        # and fall through to click the next reachable blue node directly
                         self._pending_panel_close = False
                         self._closing_panel_attempts = 0
+                        self._suppress_reenter_waystone_until = now + max(self.node_click_cooldown_sec, 1.5)
+                    elif now < self._suppress_reenter_waystone_until:
+                        # Still switching away from an unclosed panel: do not bounce back to SELECT_WAYSTONE
+                        pass
                     else:
                         self._excluded_waystone_ids.clear()
                         self._waystone_click_counts.clear()
@@ -1521,6 +1553,8 @@ class AtlasMappingController:
 
             if self._state == AtlasState.ENTERING_MAP:
                 if obs.entered_field_zone or obs.zone_kind in ("field", "combat"):
+                    self._direct_portal_entry_active = False
+                    self._direct_portal_entry_failed = False
                     ev = self.scorer.credit_milestone("portal_entered_field", REWARD_PORTAL_ENTERED_FIELD)
                     if ev:
                         self._last_event = ev.event
@@ -1534,6 +1568,11 @@ class AtlasMappingController:
                         return AtlasDecision(state=self._state, action="click_portal", point=obs.portal_point, blocked_reason="retry_click_portal")
                     self._last_reason = "awaiting_zone_transition"
                     return AtlasDecision(state=self._state, blocked_reason="awaiting_zone_transition")
+                if self._direct_portal_entry_active:
+                    self._direct_portal_entry_active = False
+                    self._direct_portal_entry_failed = True
+                    self._set_state(AtlasState.FIND_MAP_DEVICE, now, "direct_portal_entry_timeout_fallback")
+                    return AtlasDecision(state=self._state, blocked_reason="direct_portal_entry_timeout_fallback")
                 return self._record_retry(now, "awaiting_zone_transition")
 
             death_ev: Optional[AtlasRewardEvent] = None
