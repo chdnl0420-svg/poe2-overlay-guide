@@ -1,0 +1,105 @@
+{
+  "captured_at_kst": "2026-12-25T21:46:30+09:00",
+  "zone_name": "성소 은신처",
+  "window": {
+    "title": "Path of Exile 2",
+    "hwnd": 38341688,
+    "rect": { "x": -9, "y": -9, "width": 2578, "height": 1398 },
+    "monitor_0": { "width": 2560, "height": 1440 }
+  },
+  "passive_tree": {
+    "hotkey": "p",
+    "header_title_text": "패시브 스킬",
+    "header_title_monitor_norm": [0.5000, 0.0556],
+    "close_x_monitor_px": [1601, 66],
+    "close_x_monitor_norm": [0.6254, 0.0458],
+    "close_x_window_norm": [0.6245, 0.0536],
+    "unused_points_indicator": {
+      "label": "스킬 포인트",
+      "observed_value": 0,
+      "center_monitor_px": [2396, 72],
+      "center_monitor_norm": [0.9359, 0.0500],
+      "center_window_norm": [0.9329, 0.0565],
+      "bounds_monitor_norm": [0.8800, 0.0360, 0.9920, 0.0640]
+    },
+    "weapon_set_1_toggle": {
+      "label": "I 무기 세트: 4 (24)",
+      "toggle_arrow_monitor_px": [2284, 120],
+      "toggle_arrow_monitor_norm": [0.8922, 0.0833],
+      "toggle_arrow_window_norm": [0.8894, 0.0923],
+      "row_bounds_monitor_norm": [0.8800, 0.0730, 0.9920, 0.0960],
+      "active_banner_text": "무기 세트 I의 포인트 할당",
+      "active_banner_monitor_norm": [0.5000, 0.0910]
+    },
+    "weapon_set_2_toggle": {
+      "label": "II 무기 세트: 2 (24)",
+      "toggle_arrow_monitor_px": [2284, 172],
+      "toggle_arrow_monitor_norm": [0.8922, 0.1194],
+      "toggle_arrow_window_norm": [0.8894, 0.1295],
+      "row_bounds_monitor_norm": [0.8800, 0.1090, 0.9920, 0.1320],
+      "zero_points_tooltip": "무기 세트 포인트로 할당할 스킬 포인트 없음"
+    },
+    "ascendancy_points_indicator": {
+      "label": "전직 포인트",
+      "observed_value": 0,
+      "center_monitor_px": [2396, 224],
+      "center_monitor_norm": [0.9359, 0.1556],
+      "center_window_norm": [0.9329, 0.1667]
+    },
+    "search_box": {
+      "label": "검색창",
+      "center_monitor_px": [2385, 296],
+      "center_monitor_norm": [0.9316, 0.2056],
+      "center_window_norm": [0.9286, 0.2182],
+      "clear_x_monitor_px": [2510, 296],
+      "clear_x_monitor_norm": [0.9805, 0.2056],
+      "clear_x_window_norm": [0.9771, 0.2182],
+      "bounds_monitor_norm": [0.8850, 0.1940, 0.9880, 0.2170]
+    },
+    "apply_cancel_buttons": {
+      "visible_when_unallocated_zero": false,
+      "note": "미사용/미확정 변경 포인트가 0일 때는 적용·취소 버튼이 렌더링되지 않음(노드 변경 후 표시)"
+    }
+  },
+  "refund_npc": {
+    "hooded_one_present_in_hideout": false,
+    "actual_hideout_refund_npc": "도리아니",
+    "note": "성소 은신처에는 '두건 쓴 자' 대신 엔드게임 NPC '도리아니'가 상주하며 동일한 '패시브 스킬 반환' 메뉴를 제공함",
+    "dialogue_menu": {
+      "passive_refund_option_label": "패시브 스킬 반환",
+      "passive_refund_option_monitor_px": [1613, 1123],
+      "passive_refund_option_monitor_norm": [0.6301, 0.7799],
+      "passive_refund_option_window_norm": [0.6292, 0.8097],
+      "leave_option_label": "떠나기",
+      "leave_option_monitor_px": [1613, 1271],
+      "leave_option_monitor_norm": [0.6301, 0.8826],
+      "leave_option_window_norm": [0.6292, 0.9156]
+    },
+    "refund_tree_ui": {
+      "header_title_text": "패시브 스킬 반환",
+      "gold_row_label": "골드",
+      "observed_gold": 161004,
+      "gold_row_monitor_norm": [0.9359, 0.1930],
+      "gold_row_window_norm": [0.9329, 0.2053],
+      "search_box_shifted_monitor_px": [2385, 346],
+      "search_box_shifted_monitor_norm": [0.9316, 0.2403],
+      "search_box_shifted_window_norm": [0.9286, 0.2539],
+      "close_x_monitor_norm": [0.6254, 0.0458],
+      "close_x_window_norm": [0.6245, 0.0536]
+    }
+  },
+  "recording_session": {
+    "session_id": "d543f4acdf1f4b0fa4c1276c422000a4",
+    "frames": 2891,
+    "events": 28,
+    "activity_frames": 2892,
+    "recorded_seconds": 217.61,
+    "passive_points_modified": false
+  },
+  "screenshots": {
+    "passive_tree": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_11_passive_tree.jpg",
+    "weapon_set_1_toggle": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_12_passive_weapon_set.jpg",
+    "doriani_dialogue_menu": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_13_doriani_menu.jpg",
+    "passive_refund_mode": "C:\\Users\\NX3GAMES\\.gemini\\antigravity\\brain\\4f659f31-bff0-49e8-86b0-a14104f083e6\\scratch\\poe2_14_passive_refund_mode.jpg"
+  }
+}

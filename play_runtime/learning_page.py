@@ -15,6 +15,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from . import learning_history
 from . import vision_companions
 from .vision_route_policy import format_route_summary_lines
+try:
+    from .vision_passive_tree import format_passive_research_summary_line
+except ImportError:
+    def format_passive_research_summary_line(_root):
+        return ""
+try:
+    from .vision_endgame_crafting import format_endgame_crafting_summary_line
+except ImportError:
+    def format_endgame_crafting_summary_line(_root):
+        return ""
 from .demo_speed import SpeedTimers
 
 _PLAYBACK = ("vision_play",)
@@ -2244,6 +2254,12 @@ class LearningPage(QtWidgets.QWidget):
 
         parts.extend(vision_companions.format_companion_lines(self.root))
         parts.extend(format_route_summary_lines(self.root))
+        passive_line = format_passive_research_summary_line(self.root)
+        if passive_line:
+            parts.append(passive_line)
+        endgame_line = format_endgame_crafting_summary_line(self.root)
+        if endgame_line:
+            parts.append(endgame_line)
 
         summary = "\n".join(parts)
         self.exam_summary.setText(summary)

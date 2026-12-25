@@ -146,6 +146,9 @@ def _detect_dynamic_map_device(bgr: Any, h: int, w: int) -> Optional[Tuple[float
         # Skip top-right minimap area if overlapping
         if nx >= 0.78 and ny <= 0.34:
             continue
+        # Skip center character body / wings cosmetic glow mask
+        if 0.44 <= nx <= 0.57 and 0.34 <= ny <= 0.64:
+            continue
         # Target slightly below glowing emblem (nameplate / pedestal center)
         ty = min(0.76, ny + 0.028)
         # Prefer larger glowing emblem near central world area
@@ -735,6 +738,7 @@ class AtlasMappingController:
         max_retries: int = 3,
         max_recovery_cycles: int = 5,
         recovery_cooldown_sec: float = 2.0,
+        await_ui_min_wait_sec: float = 3.5,
     ) -> None:
         if root is None:
             root = Path(os.environ.get("LOCALAPPDATA", "")) / "Poe2Guide" / "training"
@@ -743,6 +747,7 @@ class AtlasMappingController:
         self.max_retries = max(1, int(max_retries))
         self.max_recovery_cycles = max(1, int(max_recovery_cycles))
         self.recovery_cooldown_sec = max(0.0, float(recovery_cooldown_sec))
+        self.await_ui_min_wait_sec = max(0.0, float(await_ui_min_wait_sec))
         self.scorer = AtlasMappingRewardScorer()
         self._lock = Lock()
         self._state = AtlasState.IDLE
@@ -929,6 +934,9 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.SELECT_ATLAS_NODE, now, "atlas_ui_opened")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                if (now - self._stage_started_at) < self.await_ui_min_wait_sec:
+                    self._last_reason = "awaiting_atlas_ui_walk"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_atlas_ui_walk")
                 self._stage_retries += 1
                 self._last_reason = "awaiting_atlas_ui"
                 if self._stage_retries >= self.max_retries:

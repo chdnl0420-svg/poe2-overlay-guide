@@ -345,12 +345,15 @@ def _make_synthetic_atlas_top_chrome(bgra):
 def test_dynamic_map_device_detection_and_resilient_recovery(tmp_path):
     import numpy as np
     from play_runtime.vision_atlas_mapping import build_atlas_observation_from_frame, load_atlas_ui_anchors
+    from play_runtime import vision_session
 
     anc = load_atlas_ui_anchors()
-    # Hideout frame where Map Device emblem is dynamically located at (0.35, 0.46) instead of fixed (0.502, 0.123)
+    # Hideout frame with bright center character wings at (0.50, 0.45) AND real Map Device at (0.35, 0.46)
     bgra = np.full((694, 1280, 4), (25, 28, 45, 255), dtype=np.uint8)
+    wx, wy = int(0.50 * 1280), int(0.45 * 694)
+    bgra[wy - 14 : wy + 14, wx - 14 : wx + 14, :3] = (190, 240, 255)  # center character wings (must be masked!)
     ex, ey = int(0.35 * 1280), int(0.46 * 694)
-    bgra[ey - 8 : ey + 8, ex - 8 : ex + 8, :3] = (180, 235, 250)  # warm glowing emblem
+    bgra[ey - 8 : ey + 8, ex - 8 : ex + 8, :3] = (180, 235, 250)  # real glowing map device emblem
 
     obs = build_atlas_observation_from_frame(bgra, zone_kind="hideout", goal_text="아틀라스 매핑", anchors=anc)
     assert obs.atlas_ui_open is False
@@ -358,20 +361,36 @@ def test_dynamic_map_device_detection_and_resilient_recovery(tmp_path):
     assert abs(obs.map_device_point[0] - 0.35) < 0.03
     assert abs(obs.map_device_point[1] - 0.488) < 0.04
 
-    # Controller must NOT permanently STOPPED after 3 awaiting ticks; it recovers to FIND_MAP_DEVICE after cooldown
-    ctrl = AtlasMappingController(root=tmp_path, max_retries=3, max_recovery_cycles=4, recovery_cooldown_sec=2.0)
+    # Controller waits at least await_ui_min_wait_sec (3.5s) for walking before counting retries, then recovers cleanly
+    ctrl = AtlasMappingController(
+        root=tmp_path,
+        max_retries=3,
+        max_recovery_cycles=4,
+        recovery_cooldown_sec=2.0,
+        await_ui_min_wait_sec=3.5,
+    )
+    assert vision_session._is_atlas_hub_controller_active(ctrl) is False  # IDLE
     goal = "아틀라스 매핑"
     d0 = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=1.0))
     assert d0.state == AtlasState.AWAITING_ATLAS_UI and d0.action == "click_map_device"
-    for dt in (1.5, 2.0, 2.5):
+    # Active in hideout -> hub_explore_walk_recovery must yield!
+    assert vision_session._is_atlas_hub_controller_active(ctrl) is True
+
+    # During < 3.5s walk window (1.5..4.0), stays in AWAITING_ATLAS_UI without burning retries
+    for dt in (1.5, 2.0, 2.5, 3.5, 4.0):
+        d_walk = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, now=dt))
+        assert d_walk.state == AtlasState.AWAITING_ATLAS_UI
+        assert d_walk.blocked_reason == "awaiting_atlas_ui_walk"
+
+    # After 3.5s walk window + 3 retries -> recovers back to FIND_MAP_DEVICE (NOT permanently STOPPED!)
+    for dt in (4.6, 5.0, 5.4):
         d = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, now=dt))
-    # After 3 retries, transitions back to FIND_MAP_DEVICE (NOT STOPPED!)
     assert d.state == AtlasState.FIND_MAP_DEVICE
     # During cooldown, waits cleanly
-    d_cool = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=3.5))
+    d_cool = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=6.0))
     assert d_cool.state == AtlasState.FIND_MAP_DEVICE and d_cool.blocked_reason == "map_device_recovery_cooldown"
     # After cooldown, clicks rotated fallback point instead of spamming (0.502, 0.123)
-    d_retry = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=5.0))
+    d_retry = ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, map_device_point=(0.502, 0.123), now=7.6))
     assert d_retry.state == AtlasState.AWAITING_ATLAS_UI
     assert d_retry.action == "click_map_device"
     assert d_retry.point != (0.502, 0.123)

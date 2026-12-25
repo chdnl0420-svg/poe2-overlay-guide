@@ -76,6 +76,29 @@ except ImportError:
     _load_atlas_ui_anchors = None
     _validate_atlas_click_safety = None
 
+try:
+    from .vision_passive_tree import (
+        PassiveBuildResearcher as _PassiveBuildResearcher,
+        summarize_passive_research_progress as _summarize_passive_research,
+    )
+except ImportError:
+    _PassiveBuildResearcher = None
+    _summarize_passive_research = None
+
+try:
+    from .vision_endgame_crafting import (
+        summarize_endgame_crafting_progress as _summarize_endgame_crafting,
+    )
+except ImportError:
+    _summarize_endgame_crafting = None
+
+
+def _is_atlas_hub_controller_active(atlas_controller) -> bool:
+    """Return True when AtlasMappingController is actively driving hideout/town map-device flow."""
+    if atlas_controller is None or _AtlasState is None:
+        return False
+    return atlas_controller.state not in (_AtlasState.IDLE, _AtlasState.STOPPED)
+
 
 def _binding_has_action(bindings, action_name):
     if not isinstance(bindings, dict):
@@ -2049,6 +2072,8 @@ class _SessionDiag:
         self._route_summary = None
         self._atlas_summary = None
         self._trade_summary = None
+        self._passive_research_summary = None
+        self._endgame_crafting_summary = None
         self.started_at = _now_iso()
         self.updated_at = self.started_at
         self.ended_at = ""
@@ -2623,6 +2648,20 @@ class _SessionDiag:
             self._trade_summary = dict(summary)
             self._state_seq += 1
 
+    def record_passive_research(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._passive_research_summary = dict(summary)
+            self._state_seq += 1
+
+    def record_endgame_crafting(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._endgame_crafting_summary = dict(summary)
+            self._state_seq += 1
+
     def _build_status_payload_locked(self):
         prediction_stats = self._build_prediction_stats_locked()
         recent_actions = [
@@ -2672,6 +2711,10 @@ class _SessionDiag:
             payload["atlas_mapping"] = dict(self._atlas_summary)
         if self._trade_summary is not None:
             payload["trade_upgrade"] = dict(self._trade_summary)
+        if self._passive_research_summary is not None:
+            payload["passive_research"] = dict(self._passive_research_summary)
+        if self._endgame_crafting_summary is not None:
+            payload["endgame_crafting"] = dict(self._endgame_crafting_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5187,6 +5230,10 @@ def _play(
                                                     },
                                                 )
                                     diag.record_atlas(atlas_controller.snapshot())
+                                    if _summarize_passive_research is not None:
+                                        diag.record_passive_research(_summarize_passive_research(root_path))
+                                    if _summarize_endgame_crafting is not None:
+                                        diag.record_endgame_crafting(_summarize_endgame_crafting(root_path))
                                     if (
                                         _AtlasState is not None
                                         and atlas_controller.state == _AtlasState.CLEANUP_ITEMS
@@ -6130,14 +6177,17 @@ def _play(
 
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         hub_oscillations = _count_move_oscillations(hub_recent_moves)
-                        if _should_hub_explore_walk(
-                            zone_kind=zone_kind,
-                            has_active_town_goal=has_active_town_goal,
-                            hub_empty_streak=hub_empty_streak,
-                            static_streak=cur_static,
-                            hub_explore_active=hub_explore_active,
-                            scan_frames=hub_scan_frames,
-                            oscillations=hub_oscillations,
+                        if (
+                            not _is_atlas_hub_controller_active(atlas_controller)
+                            and _should_hub_explore_walk(
+                                zone_kind=zone_kind,
+                                has_active_town_goal=has_active_town_goal,
+                                hub_empty_streak=hub_empty_streak,
+                                static_streak=cur_static,
+                                hub_explore_active=hub_explore_active,
+                                scan_frames=hub_scan_frames,
+                                oscillations=hub_oscillations,
+                            )
                         ):
                             hub_explore_active = True
                             now_exp = time.monotonic()
