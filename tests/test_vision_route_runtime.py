@@ -187,6 +187,24 @@ def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(t
     assert snap["last_blocked_reason"] is None
 
 
+def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
+    from play_runtime.vision_session import _binding_has_action
+
+    vk_bindings = {87: "move_up", 83: "move_down", 65: "move_left", 68: "move_right"}
+    for action in ("move_up", "move_down", "move_left", "move_right"):
+        assert _binding_has_action(vk_bindings, action) is True
+    assert _binding_has_action(vk_bindings, "mouse_right") is False
+
+    # Composite direction string split matches all keys in VK bindings
+    dir_keys = [k.strip() for k in "move_right+move_up".split("+") if k.strip()]
+    assert all(_binding_has_action(vk_bindings, k) for k in dir_keys)
+
+    # Also supports mock action-keyed bindings dict
+    mock_bindings = {"move_up": 87, "move_right": 68}
+    assert _binding_has_action(mock_bindings, "move_up") is True
+    assert _binding_has_action(mock_bindings, "move_left") is False
+
+
 def test_goal_id_change_blocks_cross_goal_learning(tmp_path):
     rpc = LocalRpcAdapter(tmp_path)
     rt = RouteRuntime(rpc)
@@ -293,6 +311,24 @@ def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(t
     assert snap["last_after_prob"] == learn["after"]
     assert snap["last_policy_id"] == learn["policy_id"]
     assert snap["last_blocked_reason"] is None
+
+
+def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
+    from play_runtime.vision_session import _binding_has_action
+
+    vk_bindings = {87: "move_up", 83: "move_down", 65: "move_left", 68: "move_right"}
+    for action in ("move_up", "move_down", "move_left", "move_right"):
+        assert _binding_has_action(vk_bindings, action) is True
+    assert _binding_has_action(vk_bindings, "mouse_right") is False
+
+    # Composite direction string split matches all keys in VK bindings
+    dir_keys = [k.strip() for k in "move_right+move_up".split("+") if k.strip()]
+    assert all(_binding_has_action(vk_bindings, k) for k in dir_keys)
+
+    # Also supports mock action-keyed bindings dict
+    mock_bindings = {"move_up": 87, "move_right": 68}
+    assert _binding_has_action(mock_bindings, "move_up") is True
+    assert _binding_has_action(mock_bindings, "move_left") is False
     assert learn["policy_id"] != dec.policy_id
 
     policy_path = tmp_path / "ppo_route_experiment" / MODEL_HASH / "policy.json"
@@ -388,3 +424,21 @@ def test_route_runtime_snapshot_tracks_decisions_acks_learns_cost_and_arrivals(t
     assert snap["last_after_prob"] == learn["after"]
     assert snap["last_policy_id"] == learn["policy_id"]
     assert snap["last_blocked_reason"] is None
+
+
+def test_binding_has_action_supports_vk_int_dict_and_action_key_dict():
+    from play_runtime.vision_session import _binding_has_action
+
+    vk_bindings = {87: "move_up", 83: "move_down", 65: "move_left", 68: "move_right"}
+    for action in ("move_up", "move_down", "move_left", "move_right"):
+        assert _binding_has_action(vk_bindings, action) is True
+    assert _binding_has_action(vk_bindings, "mouse_right") is False
+
+    # Composite direction string split matches all keys in VK bindings
+    dir_keys = [k.strip() for k in "move_right+move_up".split("+") if k.strip()]
+    assert all(_binding_has_action(vk_bindings, k) for k in dir_keys)
+
+    # Also supports mock action-keyed bindings dict
+    mock_bindings = {"move_up": 87, "move_right": 68}
+    assert _binding_has_action(mock_bindings, "move_up") is True
+    assert _binding_has_action(mock_bindings, "move_left") is False

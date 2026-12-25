@@ -48,6 +48,12 @@ try:
 except ImportError:
     _play_goal_mod = None
 
+
+def _binding_has_action(bindings, action_name):
+    if not isinstance(bindings, dict):
+        return False
+    return action_name in bindings or action_name in bindings.values()
+
 _lock = threading.Lock()
 _current_diag = threading.local()
 _MOUSE_KEYS = (1, 2, 4, 5, 6)
@@ -5981,7 +5987,7 @@ def _play(
                         ):
                             _first_dir = str(route_map_obs.directions[0])
                             _seed_keys = [k.strip() for k in _first_dir.split("+") if k.strip()]
-                            if _seed_keys and all(k in _MOVE_KEYS and k in bindings for k in _seed_keys):
+                            if _seed_keys and all(k in _MOVE_KEYS and _binding_has_action(bindings, k) for k in _seed_keys):
                                 _seed_pred = dict(prediction, keys=_seed_keys)
                                 _seed_pt = _point(_seed_pred, shot, frame)
                                 _seed_pl = _plan(_seed_keys, bindings, _seed_pt) if _seed_pt else None
@@ -6272,11 +6278,12 @@ def _play(
                                         esc_pressed=False,
                                         foreground_ok=True,
                                     )
+                                    diag.record_route(route_runtime.snapshot())
                                     if route_dec.active and route_dec.direction:
                                         dir_keys = [
                                             k.strip() for k in str(route_dec.direction).split("+") if k.strip()
                                         ]
-                                        if dir_keys and all(k in _MOVE_KEYS and k in bindings for k in dir_keys):
+                                        if dir_keys and all(k in _MOVE_KEYS and _binding_has_action(bindings, k) for k in dir_keys):
                                             cand_pred = dict(prediction, keys=dir_keys)
                                             cand_pt = _point(cand_pred, shot, frame)
                                             cand_plan = _plan(dir_keys, bindings, cand_pt) if cand_pt else None

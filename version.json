@@ -1,5 +1,5 @@
 {
-  "version": "1.1.274",
-  "release_notes": "실전 플레이 중 경로 학습·결정·ACK·비용 변화·도착 횟수를 실시간으로 확인할 수 있는 route 진단 지표(vision_session_status.json)를 연동했습니다.",
-  "notes": "v1.1.274: 실시간 경로 학습·비용·도착 진단 지표(RouteRuntime.snapshot -> vision_session_status.json) 연동"
+  "version": "1.1.275",
+  "release_notes": "실제 VK 정수 바인딩({87: 'move_up', ...})에서 경로 이동 키 매칭이 누락되던 버그를 수정하고, route_runtime.decide 직후 실시간 route 스냅샷 기록을 보강했습니다.",
+  "notes": "v1.1.275: vision_session _binding_has_action(bindings.values() 지원) 버그 수정 및 decide 직후 route 스냅샷 기록 보강"
 }
