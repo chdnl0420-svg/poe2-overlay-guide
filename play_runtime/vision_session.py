@@ -131,6 +131,18 @@ try:
 except ImportError:
     _BuildRLRuntime = None
     _BuildStateFeatures = None
+try:
+    from .vision_hideout_executor import HideoutExecutor as _HideoutExecutor
+except ImportError:
+    _HideoutExecutor = None
+try:
+    from .vision_currency_counter import (
+        CurrencyCounter as _CurrencyCounter,
+        parse_currency_exalt_from_log_line as _parse_currency_log_line,
+    )
+except ImportError:
+    _CurrencyCounter = None
+    _parse_currency_log_line = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -1026,10 +1038,15 @@ class _ZoneTracker:
         self._last_key = ""
         self._last_zone_name = ""
         self._death_count = 0
+        self._currency_exalt_gained = 0.0
 
     @property
     def death_count(self):
         return self._death_count
+
+    @property
+    def currency_exalt_gained(self):
+        return self._currency_exalt_gained
 
     @property
     def zone_kind(self):
@@ -1172,6 +1189,10 @@ class _ZoneTracker:
             if track_deaths and _is_verified_player_death(body):
                 self._death_count += 1
                 continue
+            if track_deaths and _parse_currency_log_line is not None:
+                _cgain = _parse_currency_log_line(body)
+                if _cgain > 0.0:
+                    self._currency_exalt_gained = round(self._currency_exalt_gained + _cgain, 4)
             extracted = _extract_verified_area_transition(body)
             if extracted is None:
                 continue
@@ -2524,6 +2545,8 @@ class _SessionDiag:
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
         self._build_rl_summary = None
+        self._currency_metrics_summary = None
+        self._hideout_executor_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -3128,6 +3151,18 @@ class _SessionDiag:
             return
         with self._lock:
             self._build_rl_summary = dict(summary)
+
+    def record_currency_metrics(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._currency_metrics_summary = dict(summary)
+
+    def record_hideout_executor(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._hideout_executor_summary = dict(summary)
             self._state_seq += 1
 
     def record_atlas_error(self, error_text):
@@ -3240,6 +3275,10 @@ class _SessionDiag:
             payload["trade_rl"] = dict(self._trade_rl_summary)
         if self._build_rl_summary is not None:
             payload["build_rl"] = dict(self._build_rl_summary)
+        if self._currency_metrics_summary is not None:
+            payload["currency_metrics"] = dict(self._currency_metrics_summary)
+        if self._hideout_executor_summary is not None:
+            payload["hideout_executor"] = dict(self._hideout_executor_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5122,6 +5161,13 @@ def _play(
         atlas_rl = None
         trade_rl = None
         build_rl = None
+        currency_counter = _CurrencyCounter() if (practice is True and not preview and _CurrencyCounter is not None) else None
+        hideout_executor = _HideoutExecutor(cooldown_sec=12.0) if (practice is True and not preview and _HideoutExecutor is not None) else None
+        currency_prev_log_exalt = 0.0
+        if currency_counter is not None:
+            diag.record_currency_metrics(currency_counter.snapshot())
+        if hideout_executor is not None:
+            diag.record_hideout_executor(hideout_executor.snapshot())
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0
@@ -5812,6 +5858,59 @@ def _play(
                                 pass
                         if pre_changed:
                             interrupt_ppo()
+                        _curr_delta_exalt = 0.0
+                        _curr_cph_delta_norm = 0.0
+                        _curr_cph_norm = 0.0
+                        if currency_counter is not None:
+                            try:
+                                _log_ex = float(zone_tracker.currency_exalt_gained)
+                                if _log_ex > currency_prev_log_exalt:
+                                    currency_counter.record_direct_gain(_log_ex - currency_prev_log_exalt, source="client_log")
+                                    currency_prev_log_exalt = _log_ex
+                                _c_snap = currency_counter.snapshot()
+                                _curr_cph_norm = min(1.0, float(_c_snap.get("currency_per_hour", 0.0)) / 100.0)
+                                diag.record_currency_metrics(_c_snap)
+                            except Exception:
+                                pass
+                        if hideout_executor is not None:
+                            try:
+                                _in_hub_exec = pre_kind in ("hideout", "town")
+                                _h_step, _h_done, _h_axis, _h_action = hideout_executor.pop_ready_step(is_hideout=_in_hub_exec)
+                                if _h_step is not None and _in_hub_exec:
+                                    if _h_step.kind == "press_key" and _h_step.key:
+                                        _dispatch(bot.call_worker, lost, "press_key", {"keys": _h_step.key, "holdMs": 45})
+                                        diag.record_input("press_key", duration_ms=45)
+                                    elif _h_step.kind in ("click", "ctrl_click") and _h_step.point is not None and isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                        _hl, _ht, _hw, _hh = rect
+                                        _hsx = int(round(_hl + float(_h_step.point[0]) * _hw))
+                                        _hsy = int(round(_ht + float(_h_step.point[1]) * _hh))
+                                        _dispatch_atlas_click(
+                                            bot.call_worker,
+                                            lost,
+                                            _hsx,
+                                            _hsy,
+                                            button="left",
+                                            duration=55,
+                                            ctrl=(_h_step.kind == "ctrl_click"),
+                                        )
+                                        diag.record_input("mouse_curve", duration_ms=55)
+                                        diag.record_input("click", duration_ms=40)
+                                    diag.record_hideout_executor(hideout_executor.snapshot())
+                                    if _h_done:
+                                        if _h_axis == "atlas_rl" and atlas_rl is not None:
+                                            atlas_rl.observe_outcome(restocked_count=2 if _h_action == "restock_waystones" else 0, stashed_count=1 if _h_action == "stash_loot" else 0)
+                                            diag.record_atlas_rl(atlas_rl.snapshot())
+                                        elif _h_axis == "trade_rl" and trade_rl is not None:
+                                            trade_rl.observe_outcome(cph_delta_norm=_curr_cph_delta_norm, profitable_craft_or_upgrade=True)
+                                            diag.record_trade_rl(trade_rl.snapshot())
+                                        elif _h_axis == "build_rl" and build_rl is not None:
+                                            build_rl.observe_outcome(clear_speed_delta=0.10, survival_delta=0.10)
+                                            diag.record_build_rl(build_rl.snapshot())
+                                    release_held_inputs()
+                                    diag.record_gate("hideout_executor_step")
+                                    continue
+                            except Exception:
+                                pass
                         if meta_rl is not None and _MetaStateFeatures is not None:
                             try:
                                 _meta_now = time.monotonic()
@@ -5855,8 +5954,10 @@ def _play(
                                     if _m_brl_learns > meta_prev_build_rl_learns and _m_brl_snap.get("last_reward") is not None:
                                         _m_prog += float(_m_brl_snap["last_reward"])
                                     if meta_last_step_mono > 0:
+                                        if currency_counter is not None:
+                                            _curr_delta_exalt, _curr_cph_delta_norm = currency_counter.consume_reward_deltas()
                                         meta_rl.observe_outcome(
-                                            currency_delta_exalted=0.0,
+                                            currency_delta_exalted=_curr_delta_exalt,
                                             progress_reward=_m_prog,
                                             deaths_delta=_m_deaths_delta,
                                             stalled=(_m_prog == 0.0 and _m_deaths_delta == 0 and int(getattr(diag, "_static_streak", 0) or 0) >= 8),
@@ -5870,7 +5971,7 @@ def _play(
                                         recent_death_rate=min(1.0, _m_deaths_now / 3.0),
                                         has_waystone=True,
                                         inventory_free_ratio=0.7,
-                                        currency_rate_norm=0.0,
+                                        currency_rate_norm=_curr_cph_norm,
                                         last_axis_reward=float(meta_rl.snapshot().get("last_reward") or 0.0),
                                     )
                                     meta_rl.decide(_m_state, esc_pressed=False, foreground_ok=True)
@@ -5894,22 +5995,26 @@ def _play(
                                     _in_hub = pre_kind in ("hideout", "town")
                                     if trade_rl is not None and _TradeStateFeatures is not None:
                                         if trade_build_last_step_mono > 0:
-                                            trade_rl.observe_outcome(cph_delta_norm=0.0, profitable_craft_or_upgrade=False, loss_or_unsold_stall=False)
+                                            trade_rl.observe_outcome(cph_delta_norm=_curr_cph_delta_norm, profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0), loss_or_unsold_stall=False)
                                         _t_state = _TradeStateFeatures(
                                             is_hideout=_in_hub,
-                                            currency_count_norm=0.2,
-                                            currency_per_hour_norm=0.1,
+                                            currency_count_norm=min(1.0, max(0.2, _curr_cph_norm)),
+                                            currency_per_hour_norm=_curr_cph_norm,
                                             stash_sellable_norm=0.2 if _in_hub else 0.0,
                                             upgrade_gap_norm=0.2,
                                             craft_ev_margin=0.0,
                                             market_active=_in_hub,
                                         )
-                                        trade_rl.decide(_t_state, esc_pressed=False, foreground_ok=True)
+                                        _t_dec = trade_rl.decide(_t_state, esc_pressed=False, foreground_ok=True)
+                                        if hideout_executor is not None and _in_hub and _t_dec.active and _t_dec.action in ("search_trade_upgrade", "list_on_angie_market"):
+                                            hideout_executor.enqueue("trade_rl", _t_dec.action, is_hideout=True)
+                                            diag.record_hideout_executor(hideout_executor.snapshot())
                                         diag.record_trade_rl(trade_rl.snapshot())
                                     if build_rl is not None and _BuildStateFeatures is not None:
                                         if trade_build_last_step_mono > 0:
                                             build_rl.observe_outcome(
                                                 survival_delta=0.20 if (_tb_deaths_delta == 0 and not _in_hub) else 0.0,
+                                                currency_rate_delta=_curr_cph_delta_norm,
                                                 death_rate_increased=(_tb_deaths_delta > 0),
                                             )
                                         _b_state = _BuildStateFeatures(
@@ -5921,7 +6026,10 @@ def _play(
                                             weapon_set_gap=0.2 if _in_hub else 0.0,
                                             respec_budget_norm=0.5 if _in_hub else 0.0,
                                         )
-                                        build_rl.decide(_b_state, esc_pressed=False, foreground_ok=True)
+                                        _b_dec = build_rl.decide(_b_state, esc_pressed=False, foreground_ok=True)
+                                        if hideout_executor is not None and _in_hub and _b_dec.active and _b_dec.action in ("invest_offense_passive", "invest_defense_passive", "tune_weapon_set_split"):
+                                            hideout_executor.enqueue("build_rl", _b_dec.action, is_hideout=True)
+                                            diag.record_hideout_executor(hideout_executor.snapshot())
                                         diag.record_build_rl(build_rl.snapshot())
                                     trade_build_last_step_mono = _tb_now
                                     trade_build_prev_deaths = _tb_deaths
