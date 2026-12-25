@@ -144,8 +144,20 @@ def test_main_startup_recovers_from_stale_mutex_and_logs_crash(tmp_path, monkeyp
     assert rc_err == 1
     mock_rel.assert_called_once_with(123)
     log_text2 = log_file.read_text(encoding="utf-8")
-    assert "startup_exception:" in log_text2
+    assert "startup_exception type=RuntimeError:" in log_text2
     assert "boom_startup" in log_text2
+    assert "step=window_init_begin" in log_text2
+
+    # 3) SystemExit(BaseException)도 놓치지 않고 startup.log에 기록
+    with (
+        patch.object(app_main, "acquire_single_instance_mutex", return_value=(456, False)),
+        patch.object(app_main, "release_single_instance_mutex") as mock_rel2,
+        patch.object(app_main.QtWidgets, "QApplication", side_effect=SystemExit(7)),
+    ):
+        rc_sys = app_main.main()
+    assert rc_sys == 7
+    mock_rel2.assert_called_once_with(456)
+    assert "startup_exception type=SystemExit:" in log_file.read_text(encoding="utf-8")
 
 
 def test_updater_check_selects_verified_fast_payload_and_applies_via_mcp_cli(tmp_path):
