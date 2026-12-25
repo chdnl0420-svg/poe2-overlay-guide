@@ -105,6 +105,16 @@ def _should_yield_to_atlas_hub(zone_kind, atlas_controller) -> bool:
     return zone_kind in ("hideout", "town") and _is_atlas_hub_controller_active(atlas_controller)
 
 
+def _should_allow_atlas_panel_unsafe_screen(exc, *, zone_kind, atlas_controller) -> bool:
+    """Allow '메뉴 또는 패널' unsafe_screen while Atlas controller is active in hideout/town; block chat/death."""
+    if str(exc) != "unsafe_screen":
+        return False
+    detail = str(getattr(exc, "detail", "") or "")
+    if detail in ("채팅 입력창", "사망 화면"):
+        return False
+    return zone_kind in ("town", "hideout") and _is_atlas_hub_controller_active(atlas_controller)
+
+
 def _write_atlas_worker_heartbeats(
     bot,
     sample,
@@ -432,7 +442,7 @@ _POE2_TOWN_ZONES = (
     "the ziggurat refuge",
 )
 _ZONE_NON_AREA_RE = re.compile(
-    r"^(?:\([^)]*\)|null|none|unknown|\d+장|act\s*\d+|엔드게임|endgame|world|loading|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인|로딩)$",
+    r"^(?:\([^)]*\)|null|none|unknown|\d+장|act\s*\d+|엔드게임|endgame|아틀라스|atlas|world|loading|login|title|credits|select|character(?:\s*select(?:ion)?)?|캐릭터\s*선택|로그인|로딩)$",
     re.IGNORECASE,
 )
 _ZONE_HUB_CODE_RE = re.compile(
@@ -5217,7 +5227,13 @@ def _play(
                                     diag.record_gate("revive_click")
                                     emitter.emit(f"{mode_label} · 체크포인트에서 부활 시도", kind="action", force=True)
                                     continue
-                        if (
+                        if _should_allow_atlas_panel_unsafe_screen(
+                            exc,
+                            zone_kind=zone_tracker.log_zone_kind,
+                            atlas_controller=atlas_controller,
+                        ):
+                            screen_check_exc = exc
+                        elif (
                             str(exc) == "unsafe_screen"
                             and town_gate is not None
                             and not getattr(town_gate, "is_stopped", False)

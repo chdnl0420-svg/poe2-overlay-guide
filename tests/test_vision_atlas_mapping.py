@@ -596,6 +596,35 @@ def test_atlas_worker_heartbeats_updates_both_status_and_stream_files(tmp_path):
     assert st_data["ts"] == 1700000123.5 and st_data["frameId"] == 42
 
 
+def test_atlas_scene_log_keeps_hideout_and_allows_panel_while_blocking_chat_death(tmp_path):
+    from types import SimpleNamespace
+    from play_runtime import vision_session
+
+    # 1) [SCENE] Set Source [아틀라스] / [Atlas] must be treated as non-area scene, keeping hideout
+    assert vision_session._ZONE_NON_AREA_RE.match("아틀라스") is not None
+    assert vision_session._ZONE_NON_AREA_RE.match("Atlas") is not None
+    assert vision_session._ZONE_NON_AREA_RE.match("엔드게임") is not None
+
+    # 2) While Atlas controller is active in hideout, '메뉴 또는 패널' passes, but chat/death remain hard-blocked
+    ctrl = AtlasMappingController(root=tmp_path)
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text="아틀라스 매핑", map_device_point=(0.35, 0.49), now=1.0))
+
+    class FakeEnd(Exception):
+        def __init__(self, msg, detail=""):
+            super().__init__(msg)
+            self.detail = detail
+
+    panel_exc = FakeEnd("unsafe_screen", detail="메뉴 또는 패널")
+    chat_exc = FakeEnd("unsafe_screen", detail="채팅 입력창")
+    death_exc = FakeEnd("unsafe_screen", detail="사망 화면")
+
+    assert vision_session._should_allow_atlas_panel_unsafe_screen(panel_exc, zone_kind="hideout", atlas_controller=ctrl) is True
+    assert vision_session._should_allow_atlas_panel_unsafe_screen(chat_exc, zone_kind="hideout", atlas_controller=ctrl) is False
+    assert vision_session._should_allow_atlas_panel_unsafe_screen(death_exc, zone_kind="hideout", atlas_controller=ctrl) is False
+    assert vision_session._should_allow_atlas_panel_unsafe_screen(panel_exc, zone_kind="field", atlas_controller=ctrl) is False
+
+
+
 
 
 
