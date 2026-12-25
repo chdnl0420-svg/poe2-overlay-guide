@@ -200,21 +200,21 @@ def _detect_portal_point(bgr: Any, h: int, w: int) -> Optional[Tuple[float, floa
     import numpy as np
 
     x0, x1 = int(round(0.14 * w)), int(round(0.82 * w))
-    y0, y1 = int(round(0.08 * h)), int(round(0.74 * h))
+    y0, y1 = int(round(0.08 * h)), int(round(0.70 * h))
     roi = bgr[y0:y1, x0:x1]
     if roi.size == 0:
         return None
     b = roi[:, :, 0].astype(np.int16)
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
-    mask = ((b >= 175) & (g >= 145) & ((b - r) >= 35)).astype(np.uint8)
+    mask = ((b >= 155) & (g >= 120) & ((b - r) >= 30)).astype(np.uint8)
     try:
         import cv2  # type: ignore
 
         mask = cv2.dilate(mask, np.ones((5, 5), np.uint8))
     except Exception:
         pass
-    comps = _connected_components_centroids(mask, min_area=350, max_area=40000)
+    comps = _connected_components_centroids(mask, min_area=250, max_area=40000)
     if not comps:
         return None
     comps.sort(key=lambda item: item[2], reverse=True)
@@ -1018,6 +1018,9 @@ class AtlasMappingController:
         self._closing_panel_attempts: int = 0
         self._reclaim_attempts: int = 0
         self._last_reclaim_at: float = -999.0
+        self._activate_clicked: bool = False
+        self._portal_fallback_idx: int = 0
+        self._last_portal_click_at: float = -999.0
         self._last_open_inventory_at: float = -999.0
         self._cycle_id: int = 0
         self._completed_cycles: int = 0
@@ -1062,6 +1065,9 @@ class AtlasMappingController:
         self._closing_panel_attempts = 0
         self._reclaim_attempts = 0
         self._last_reclaim_at = -999.0
+        self._activate_clicked = False
+        self._portal_fallback_idx = 0
+        self._last_portal_click_at = -999.0
 
     def notify_gear_upgraded(self, *, max_tier: int = MAX_WAYSTONE_TIER) -> int:
         """Unlock higher-tier waystone challenges after verified gear upgrade."""
@@ -1105,6 +1111,7 @@ class AtlasMappingController:
         self._waystone_panel_missing_streak = 0
         self._reclaim_attempts = 0
         self._last_reclaim_at = -999.0
+        self._activate_clicked = False
         self._pending_panel_close = True
         self._closing_panel_attempts = 1
         self._closing_panel_until = now + 0.6
@@ -1343,6 +1350,7 @@ class AtlasMappingController:
                         self._waystone_panel_missing_streak = 0
                         self._reclaim_attempts = 0
                         self._last_reclaim_at = -999.0
+                        self._activate_clicked = False
                         ev = self.scorer.credit_milestone("atlas_node_selected", REWARD_ATLAS_NODE_SELECTED)
                         if ev:
                             self._last_event = ev.event
@@ -1467,16 +1475,20 @@ class AtlasMappingController:
                 return self._trigger_safety_stop(now, first_unsafe or "unsafe_slot_blocked")
 
             if self._state == AtlasState.ACTIVATE_MAP:
-                if obs.map_activated:
+                if obs.map_activated or (self._activate_clicked and not obs.atlas_ui_open):
                     ev = self.scorer.credit_milestone("map_activated", REWARD_MAP_ACTIVATED)
                     if ev:
                         self._last_event = ev.event
+                    self._portal_fallback_idx = 0
+                    self._last_portal_click_at = -999.0
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "map_activated")
                     return AtlasDecision(state=self._state, reward_event=ev)
                 if not obs.atlas_ui_open and obs.portal_point is not None:
                     ev = self.scorer.credit_milestone("map_activated", REWARD_MAP_ACTIVATED)
                     if ev:
                         self._last_event = ev.event
+                    self._portal_fallback_idx = 0
+                    self._last_portal_click_at = -999.0
                     self._set_state(AtlasState.AWAITING_PORTAL, now, "atlas_closed_portal_visible")
                     return AtlasDecision(state=self._state, reward_event=ev)
                 if not obs.activate_button_enabled:
@@ -1485,13 +1497,26 @@ class AtlasMappingController:
                     self._exclude_node(self._last_selected_node_id, self._last_selected_node_point)
                     return self._begin_close_node_panel(obs, now, "node_activate_disabled_bypass")
                 if obs.activate_button_point is not None:
+                    self._activate_clicked = True
                     return AtlasDecision(state=self._state, action="click_activate", point=obs.activate_button_point)
                 return self._record_retry(now, "activate_button_not_found")
 
             if self._state == AtlasState.AWAITING_PORTAL:
                 if obs.portal_point is not None:
+                    self._last_portal_click_at = now
                     self._set_state(AtlasState.ENTERING_MAP, now, "clicked_portal")
                     return AtlasDecision(state=self._state, action="click_portal", point=obs.portal_point)
+                elapsed_wait = now - self._stage_started_at
+                if elapsed_wait < 8.0:
+                    if elapsed_wait >= 3.0 and (now - self._last_portal_click_at) >= 1.2:
+                        fallback_portals = ((0.50, 0.36), (0.42, 0.38), (0.58, 0.38))
+                        fb_pt = fallback_portals[self._portal_fallback_idx % len(fallback_portals)]
+                        self._portal_fallback_idx += 1
+                        self._last_portal_click_at = now
+                        self._last_reason = "click_portal_fallback"
+                        return AtlasDecision(state=self._state, action="click_portal", point=fb_pt, blocked_reason="click_portal_fallback")
+                    self._last_reason = "awaiting_portal_spawn"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_portal_spawn")
                 return self._record_retry(now, "portal_not_found")
 
             if self._state == AtlasState.ENTERING_MAP:
@@ -1501,6 +1526,14 @@ class AtlasMappingController:
                         self._last_event = ev.event
                     self._set_state(AtlasState.HUNTING_IN_MAP, now, "entered_field_zone")
                     return AtlasDecision(state=self._state, reward_event=ev)
+                elapsed_enter = now - self._stage_started_at
+                if elapsed_enter < 6.0:
+                    if elapsed_enter >= 2.5 and obs.portal_point is not None and (now - self._last_portal_click_at) >= 1.5:
+                        self._last_portal_click_at = now
+                        self._last_reason = "retry_click_portal"
+                        return AtlasDecision(state=self._state, action="click_portal", point=obs.portal_point, blocked_reason="retry_click_portal")
+                    self._last_reason = "awaiting_zone_transition"
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_zone_transition")
                 return self._record_retry(now, "awaiting_zone_transition")
 
             death_ev: Optional[AtlasRewardEvent] = None

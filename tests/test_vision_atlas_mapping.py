@@ -1324,6 +1324,50 @@ def test_reclaim_waystone_opens_inventory_first_respects_cooldown_and_escapes_af
     assert d_esc.blocked_reason == "reclaim_exhausted_close_panel"
 
 
+def test_activate_click_then_atlas_closes_waits_for_portal_and_enters_map(tmp_path):
+    ctrl = AtlasMappingController(root=tmp_path, max_retries=3)
+    goal = "아틀라스 매핑"
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, now=1.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, now=2.0))
+    ctrl.step(AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True, waystone_inserted=True, activate_button_enabled=True, now=3.0))
+    assert ctrl.state == AtlasState.ACTIVATE_MAP
+
+    # 1) Click activate ('이동')
+    d_act = ctrl.step(
+        AtlasObservation(
+            zone_kind="hideout", goal_text=goal, atlas_ui_open=True, atlas_node_selected=True,
+            waystone_inserted=True, activate_button_enabled=True, activate_button_point=(0.432, 0.658), now=3.5,
+        )
+    )
+    assert d_act.action == "click_activate" and d_act.point == (0.432, 0.658)
+
+    # 2) Atlas closes immediately while portals are still spawning (portal_point=None for 4 frames) -> MUST transition to AWAITING_PORTAL, NOT STOPPED!
+    d_closed = ctrl.step(
+        AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, portal_point=None, now=4.0)
+    )
+    assert d_closed.state == AtlasState.AWAITING_PORTAL
+    for t in (4.3, 4.6, 5.0, 5.4):
+        d_wait = ctrl.step(
+            AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, portal_point=None, now=t)
+        )
+        assert d_wait.state == AtlasState.AWAITING_PORTAL
+        assert d_wait.blocked_reason == "awaiting_portal_spawn"
+
+    # 3) Portal appears -> clicks portal -> ENTERING_MAP -> waits smoothly -> enters HUNTING_IN_MAP!
+    d_p = ctrl.step(
+        AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, portal_point=(0.48, 0.35), now=5.8)
+    )
+    assert d_p.action == "click_portal" and d_p.point == (0.48, 0.35) and d_p.state == AtlasState.ENTERING_MAP
+    d_walk = ctrl.step(
+        AtlasObservation(zone_kind="hideout", goal_text=goal, atlas_ui_open=False, portal_point=(0.48, 0.35), now=6.4)
+    )
+    assert d_walk.state == AtlasState.ENTERING_MAP
+    d_hunt = ctrl.step(
+        AtlasObservation(zone_kind="field", goal_text=goal, entered_field_zone=True, now=7.5)
+    )
+    assert d_hunt.state == AtlasState.HUNTING_IN_MAP
+
+
 
 
 
