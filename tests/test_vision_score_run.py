@@ -530,6 +530,26 @@ def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     run.close()
 
 
+def test_keeping_confirmed_movement_only_rechecks_full_bar_for_a_new_choice(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"roles")
+    calls=[]
+    def take(t):
+        def controls():
+            calls.append(t)
+            return ("move_up",)
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("field",life=1.),
+                         captured=t,zone="MapA:1",kind="combat",atlas=True,deaths=0,bound=controls)
+    monkeypatch.setattr(run.policy,"choose",lambda *a:2)
+    first=take(1.)
+    assert first.action.duration==1.6
+    run.ack(first,True,1.12)
+    assert take(1.3) is None
+    assert take(2.) is None
+    assert take(2.8) is not None
+    assert calls==[1.,2.8]
+    run.close()
+
+
 def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     run=ScoreRun(tmp_path,FakeEncoder(),"opportunity")

@@ -44,11 +44,27 @@ class DistanceValue:
         self.samples += 1
         self.weights = np.linalg.solve(self.gram,self.cross).reshape(3,4)
 
-    def values(self, state, actions):
+    def values(self, state, actions, recent=(), visual_width=0):
         if state[-3] != 1.:
             return np.zeros(len(actions))
         offset,keys = self._inputs(state,actions)
         predicted = keys @ (offset @ self.weights)
+        if recent and self.duration is not None and visual_width:
+            before, chosen, _, after, _ = zip(*recent)
+            before,chosen,after = np.stack(before),np.stack(chosen),np.stack(after)
+            moved=np.linalg.norm(before[:,-2:]-after[:,-2:],axis=1)
+            valid=(before[:,-3]==1.) & (after[:,-3]==1.) & (moved<=90/160.)
+            valid &= chosen[:,self.movement].any(axis=1) & (chosen[:,self.duration]>0)
+            if valid.any():
+                src,dst,act=before[valid],after[valid],chosen[valid]
+                similarity=np.clip(2*(src[:,:visual_width] @ state[:visual_width]) - 1.,0.,1.)
+                distance=np.linalg.norm(src[:,-2:]-state[-2:],axis=1)*160.
+                weight=np.exp(-.5*(distance/18.)**2)*similarity**2
+                same=np.all(actions[:,None,self.movement]==act[None,:,self.movement],axis=2)
+                ratio=actions[:,self.duration,None]/act[None,:,self.duration]
+                weights=same*weight[None,:]/np.maximum(1.,ratio)
+                gain=np.linalg.norm(src[:,-2:],axis=1)-np.linalg.norm(dst[:,-2:],axis=1)
+                predicted=(.5*predicted+(weights*ratio)@gain)/(.5+weights.sum(axis=1))
         return np.clip(predicted*160./50., -1., 1.)
 
 
@@ -67,6 +83,7 @@ class ScorePolicy:
         self.slow_weights = self.weights.copy()
         self.updates = 0
         self.replay = deque(maxlen=2048)
+        self.area_start = self.visual_width = 0
         if self.path.exists():
             self._restore(previous_dim,previous_action_dim)
 
@@ -74,12 +91,18 @@ class ScorePolicy:
     def _hidden(x, encoder):
         return np.column_stack((np.tanh(x @ encoder) * .25, np.ones(len(x), np.float32)))
 
+    def begin_area(self, visual_width):
+        self.area_start = self.updates
+        self.visual_width = visual_width
+
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
         a = _matrix(actions, self.action_dim)
         q = a @ (self._hidden(x, self.encoder) @ self.weights)[0]
         if self.distance is not None:
-            q += self.distance.values(x[0], a)
+            count=min(160,len(self.replay),self.updates-self.area_start) if self.visual_width else 0
+            recent=[self.replay[-i-1] for i in range(count)]
+            q += self.distance.values(x[0], a, recent, self.visual_width)
         return q
 
     def probabilities(self, state, actions):

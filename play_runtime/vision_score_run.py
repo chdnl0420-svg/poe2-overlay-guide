@@ -462,6 +462,7 @@ class ScoreRun:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/supply" if supply else zone
         if key != self.landmark_key:
+            self.policy.begin_area(96 if atlas else 0)
             self.landmark = Landmark()
             self.landmark_key = key
             self.landmark.best = self.book.closest.get(key)
@@ -591,7 +592,7 @@ class ScoreRun:
         if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
                 and not changed and captured - self.ack_time < previous.action.duration):
             return None
-        choices = options(scene, bound)
+        choices = options(scene, bound() if callable(bound) else bound)
         embedding = self.encoder.encode(frame)
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         if previous:

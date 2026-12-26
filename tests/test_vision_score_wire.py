@@ -113,6 +113,23 @@ def test_waypoint_can_drift_inside_label_but_cannot_switch_to_stash_or_another_l
         assert not session._score_ui(offer, shot, lambda:Scene("town",(candidate,)), send)
 
 
+def test_same_moving_hub_label_can_be_verified_locally_only_when_unambiguous():
+    from play_runtime.vision_score_scene import tracked_point
+    rng=np.random.default_rng(71)
+    a=rng.integers(0,160,(576,960,3),np.uint8)
+    b=rng.integers(0,160,(576,960,3),np.uint8)
+    b[259:272,608:633]=a[289:302,441:466]
+    t=Target("stash",(620,265))
+    current=Scene("hideout",(t,),inventory_closed=True)
+    action=Option("click",point=(453,295),label="stash")
+    assert tracked_point(action,a,b,current)==t.point
+    assert tracked_point(action,a,b,Scene("hideout",(t,t),inventory_closed=True)) is None
+    assert tracked_point(action,a,b,Scene("hideout",(t,))) is None
+    assert tracked_point(action,a,b,Scene("stash",(t,),inventory_closed=True)) is None
+    assert tracked_point(action,a,a,current) is None
+    assert tracked_point(Option("transfer",point=action.point,label="stash"),a,b,current) is None
+
+
 def test_moving_landmark_requires_matching_camera_motion_and_unique_name():
     from play_runtime.vision_score_scene import tracked_point
     rng=np.random.default_rng(324)

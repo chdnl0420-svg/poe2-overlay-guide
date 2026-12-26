@@ -5233,7 +5233,7 @@ def _score_ui(offer, shot, view, send, *, frames=None):
                                for c in current):
                 point = tracked
                 return True
-        radius = {"ring": 12, "waypoint": 5, "device": 5, "hideout": 4, "revive": 4, "close": 3}.get(action.label)
+        radius = {"ring": 12, "waypoint": 5, "device": 5, "stash": 3, "hideout": 4, "revive": 4, "close": 3}.get(action.label)
         if action.kind != "click" or radius is None:
             return False
         return any(item.kind == action.kind and item.label == action.label
@@ -6838,18 +6838,20 @@ def _play(
                         diag.record_gate("score_unverified_screen")
                         return
                     scene = score_run.verify_insertion(scene, zone_tracker.instance_key, after)
-                    bound = set(bindings.values())
-                    if scene.screen == "field":
-                        verified = _resolve_role_by_key(frame, list(slots), slots)
-                        bound.difference_update(k for k in slots if verified.get(k) not in
-                                                ("primary", "area", "channel", "retreat"))
-                        if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
-                            bound.add("flask")
+                    def available_controls():
+                        bound = set(bindings.values())
+                        if scene.screen == "field":
+                            verified = _resolve_role_by_key(frame, list(slots), slots)
+                            bound.difference_update(k for k in slots if verified.get(k) not in
+                                                    ("primary", "area", "channel", "retreat"))
+                            if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
+                                bound.add("flask")
+                        return bound
                     zone_id = zone_tracker.instance_key
                     had_clear = zone_id in score_run.book.cleared
                     decision = score_run.offer(
                         frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
-                        atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=bound,
+                        atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                     )
                     if perf_events is not None:
                         new_clear = not had_clear and zone_id in score_run.book.cleared

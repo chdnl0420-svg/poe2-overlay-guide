@@ -172,6 +172,31 @@ def test_new_aim_measurement_starts_neutral_and_does_not_change_saved_actions(tm
         ScorePolicy(tmp_path,3,6,previous_action_dim=5)
 
 
+def test_local_progress_calibrates_repeated_failures_only_in_same_place_and_scene(tmp_path):
+    p=ScorePolicy(tmp_path,5,5,movement=slice(0,4),duration=4,seed=8)
+    a=np.array([[0,0,0,1,.29],[0,0,1,0,.29],[0,0,0,1,.8]],np.float32)
+    x=np.array([1.,0.,1.,.7,-.15],np.float32)
+    for i in range(60):
+        p.update(x,a[0],0.,x-[0,0,0,.14,0],a)
+    p.begin_area(2)
+    initial=p.values(x,a)
+    assert initial[0]>.2
+    for _ in range(4):
+        p.update(x,a[0],0.,x,a)
+    blocked=p.values(x,a)
+    assert blocked[0]<initial[0]*.3 and blocked[2]<initial[2]*.55
+    assert abs(blocked[1]-initial[1])<1.e-6
+    other=x.copy()
+    other[:2]=[0.,1.]
+    assert p.values(other,a)[0]>blocked[0]*2
+    far=x.copy()
+    far[-2]=1.9
+    assert p.values(far,a)[0]>blocked[0]*2
+    p.begin_area(2)
+    assert p.values(x,a)[0]>blocked[0]*2
+    assert len(p.replay)==64 and sum(row[2]for row in p.replay)==0.
+
+
 def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
     p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
     actions=np.eye(4,dtype=np.float32)
