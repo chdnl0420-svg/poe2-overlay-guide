@@ -625,6 +625,8 @@ class VisionLiveness:
         self._last_motion_mono: float | None = None
         self._unchanged_world_since_mono: float | None = None
         self._last_world_sample: np.ndarray | None = None
+        self._interval_sample: np.ndarray | None = None
+        self._interval_start = 0.
         self._last_world_hash: bytes | None = None
         self._last_world_changed_ratio: float = 0.0
         self._last_world_mean_diff: float = 0.0
@@ -972,6 +974,8 @@ class VisionLiveness:
         )
 
         if not has_prev_world:
+            self._interval_sample = world_sample
+            self._interval_start = mono_now
             self._last_world_sample = world_sample
             self._last_world_hash = world_hash
             self._last_world_changed_ratio = 0.0
@@ -1016,6 +1020,15 @@ class VisionLiveness:
         )
 
         if not is_stale_delivery:
+            if mono_now - self._interval_start >= min(1., self.config.frozen_screen_sec / 2.):
+                prior = self._interval_sample
+                if (prior is not None and prior.shape == world_sample.shape and hash_changed
+                        and not self._log.deadlock_active and self._os_probe_result.os_hung is False):
+                    diff = np.abs(world_sample.astype(np.int16) - prior.astype(np.int16))
+                    if (diff >= self.config.world_change_abs_diff).mean() >= self.config.world_motion_changed_ratio:
+                        world_has_motion = True
+                self._interval_sample = world_sample
+                self._interval_start = mono_now
             self._last_world_sample = world_sample
             self._last_world_hash = world_hash
 

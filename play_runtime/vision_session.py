@@ -5202,28 +5202,36 @@ def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_role
         )
 
 
-def _score_ui(offer, shot, view, send):
-    from .vision_score_scene import options
+def _score_ui(offer, shot, view, send, *, frames=None):
+    from .vision_score_scene import options, tracked_point
     action = offer.action
+    point = action.point
 
-    def visible():
+    def visible(*, before_aim=False):
+        nonlocal point
         scene = view()
         if scene is None or scene.screen != offer.screen:
             return False
         current = options(scene, ())
-        if action in current:
+        if point == action.point and action in current:
             return True
+        if before_aim and frames is not None:
+            tracked = tracked_point(action, *frames(), scene)
+            if tracked and any(c.label == action.label and c.kind == action.kind and c.point == tracked
+                               for c in current):
+                point = tracked
+                return True
         radius = {"ring": 12, "waypoint": 5, "device": 5, "hideout": 4, "revive": 4, "close": 3}.get(action.label)
         if action.kind != "click" or radius is None:
             return False
         return any(item.kind == action.kind and item.label == action.label
-                   and math.dist(item.point, action.point) <= radius for item in current)
+                   and math.dist(item.point, point) <= radius for item in current)
 
-    if action.kind not in ("click", "hover", "transfer") or not visible():
+    if action.kind not in ("click", "hover", "transfer") or not visible(before_aim=True):
         return False
     l, t, w, h = shot["client"]
-    x = l + round(w * action.point[0] / 960)
-    y = t + round(h * action.point[1] / 576)
+    x = l + round(w * point[0] / 960)
+    y = t + round(h * point[1] / 576)
     if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
         return False
     if action.kind == "hover":
@@ -6947,7 +6955,7 @@ def _play(
                             if choice.kind == "wait":
                                 acked = not _actions_holding(actions)
                             else:
-                                acked = _score_ui(selected, shot, view, send)
+                                acked = _score_ui(selected, shot, view, send, frames=lambda: (frame,last_frame))
                                 if acked and choice.label == "ring" and scene.screen == "hideout":
                                     perf_hideout_portal_acked = True
                         elif choice.keys == ("flask",):

@@ -92,3 +92,17 @@ def test_waypoint_can_drift_inside_label_but_cannot_switch_to_stash_or_another_l
     assert session._score_ui(offer, shot, lambda:visible, send)
     for candidate in [Target("waypoint", (436,322)),Target("stash",(434,339)),Target("ring",(434,339))]:
         assert not session._score_ui(offer, shot, lambda:Scene("town",(candidate,)), send)
+
+
+def test_moving_landmark_requires_matching_camera_motion_and_unique_name():
+    from play_runtime.vision_score_scene import tracked_point
+    rng=np.random.default_rng(324)
+    a=rng.integers(0,210,(576,960,3),np.uint8)
+    b=np.roll(a,31,axis=1)
+    action=Option("click",point=(435,289),label="device")
+    fresh=Scene("hideout",(Target("device",(466,289)),))
+    assert tracked_point(action,a,b,fresh)==(466,289)
+    assert tracked_point(action,a,a,fresh) is None
+    assert tracked_point(action,a,b,Scene("hideout", (Target("stash",(466,289)),))) is None
+    assert tracked_point(action,a,b,Scene("hideout", fresh.targets*2)) is None
+    assert tracked_point(Option("transfer",point=(435,289),label="stone"),a,b,fresh) is None

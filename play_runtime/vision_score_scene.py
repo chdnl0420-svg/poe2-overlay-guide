@@ -153,6 +153,25 @@ def _action_vector(frame, option):
             *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
 
 
+def tracked_point(action, before, after, scene):
+    if action.kind != "click" or action.label not in ("device","waypoint","ring"):
+        return None
+    same = [target.point for target in scene.targets if target.name == action.label]
+    if len(same) != 1:
+        return None
+    delta = np.subtract(same[0],action.point)
+    if not 4 < np.linalg.norm(delta) < 90:
+        return None
+    x,y = action.point
+    x0,y0 = max(0,min(x-152,656)),max(0,min(y-104,368))
+    def tile(image):
+        return cv2.cvtColor(image[y0:y0+208,x0:x0+304],cv2.COLOR_BGR2GRAY).astype(np.float32)
+    shift,confidence = cv2.phaseCorrelate(tile(before),tile(after),cv2.createHanningWindow((304,208),cv2.CV_32F))
+    if confidence >= .24 and np.linalg.norm(np.subtract(shift,delta)) <= 4.:
+        return same[0]
+    return None
+
+
 ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
 STATE_DIM = PRE_MAP_STATE_DIM + 3
@@ -186,11 +205,20 @@ def map_complete(lines):
 
 def waystone_tier(lines):
     tiers = set()
+    levels = set()
+    modified = False
     for text in lines:
-        match = re.fullmatch(r"(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))",
-                             "".join(text.lower().split()))
+        text = "".join(text.lower().split())
+        level = re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：](\d{2})", text)
+        if level:
+            levels.add(int(level[1]))
+        match = re.fullmatch(r"(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))"
+                             r"([-–—][가-힣a-z]{1,32})?", text)
         if match:
             tiers.add(int(match[1] or match[2]))
+            modified |= bool(match[3])
+    if tiers == {1} and (levels or modified) and levels != {65}:
+        return 0
     return next(iter(tiers)) if len(tiers) == 1 and 1 <= min(tiers) <= 16 else 0
 
 

@@ -408,6 +408,21 @@ def test_unchanged_world_becomes_frozen_screen_even_with_new_capture_ids_and_hud
     assert frozen_snap.counters["transitions_frozen_screen"] == 1
 
 
+def test_slow_map_glow_needs_cumulative_change_and_stops_without_it():
+    mono = _FakeClock(1000.)
+    gate = VisionLiveness(hwnd=777,pid=17904,config=LivenessConfig(frozen_screen_sec=2.),
+                          log_path_resolver=lambda:None,mono_clock=mono,win32_probe=_FakeWin32Probe())
+    for i in range(140):
+        frame = np.full((576,960,3),40,np.uint8)
+        frame[160:320,320:625] = 40 + i
+        snap = gate.observe(frame, i, mono.advance(.05))
+        assert snap.allow_play
+    for i in range(140,225):
+        snap = gate.observe(frame, i, mono.advance(.05))
+    assert snap.state == LivenessState.FROZEN_SCREEN
+    assert not snap.allow_play
+
+
 def test_stale_duplicate_capture_id_or_time_becomes_frozen_screen():
     mono = _FakeClock(1000.0)
     probe = _FakeWin32Probe(hung=False)

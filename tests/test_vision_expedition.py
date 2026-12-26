@@ -204,6 +204,11 @@ def test_map_signal_recognizes_objective_not_remaining_text_or_gold():
     for text in ["지도 미완료", "지도를 완료하세요", "지도 완료 보상", "미완료", "지도 장치", "100%"]:
         assert not map_complete([text])
     assert waystone_tier(["경로석 (2등급)", "아이템 레벨: 80"]) == 2
+    assert waystone_tier(["경로석 (1등급) - 장애물","몬스터 레벨: 65"]) == 1
+    assert waystone_tier(["경로석 (1등급) - 불타는 땅","몬스터 레벨: 65"]) == 1
+    assert not waystone_tier(["경로석 (1등급) - 장애물", "몬스터 레벨: 74"])
+    assert not waystone_tier(["경로석 (1등급) - 상위 필요"])
+    assert not waystone_tier(["경로석 (1등급) - 장애물","경로석 (2등급)", "몬스터 레벨: 65"])
     for text in ["경로석 (6등급) 이상", "경로석", "지도의 보상", "경로석 (0등급)"]:
         assert not waystone_tier([text])
     assert not waystone_tier(["경로석 (1등급)", "경로석 (7등급)"])
