@@ -9,22 +9,13 @@ from play_runtime import vision_hideout_executor as vhe
 from play_runtime import vision_session as vs
 
 
-def test_pick_nearest_ground_loot_point_and_clear_aim_allow_ground_label() -> None:
+def test_clear_aim_allow_ground_label() -> None:
     frame = np.zeros((576, 960, 3), dtype=np.uint8)
-    # Draw two realistic text-textured ground loot labels on dark background inside allowed region
-    # Label 1: nearer to center (480, 270) -> x=420..476, y=252..257 (dark border above/below, alternating glyph strokes)
     for x in range(422, 474):
         if x % 3 != 0:
             frame[252:257, x] = (220, 220, 220)
-    # Label 2: farther -> x=200..260, y=182..187
-    for x in range(202, 258):
-        if x % 3 != 0:
-            frame[182:187, x] = (220, 220, 220)
-
-    zones = bot.build_interaction_zones_bgr(frame)
-    pt = bot.pick_nearest_ground_loot_point(frame, zones)
-    assert pt is not None
-    assert abs(pt[0] - 447) <= 12 and abs(pt[1] - 254) <= 8
+    pt = (447, 254)
+    assert not hasattr(bot, "pick_nearest_ground_loot_point")
 
     # Default _clear_aim blocks ground label, allow_ground_label=True permits picking it up
     blocked = False

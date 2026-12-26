@@ -176,7 +176,7 @@ def test_real_hud_detector_positive_on_synthetic_hud_and_negative_on_login_black
 
 
 def test_screen_safe_rejects_chat_pause_close_buttons_headers_death_vendor_waypoint_veto(monkeypatch):
-    from play_runtime import inventory, panels, poe2_checkpoint
+    from play_runtime import inventory, panels, vision_io_core as poe2_checkpoint
     import ui_header_detector
 
     hud = _make_hud_frame()
@@ -716,7 +716,7 @@ def _make_session_env(
 
     for name, module in (
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         ("vision_actions", vision_actions),
         (
             "vision_feedback",

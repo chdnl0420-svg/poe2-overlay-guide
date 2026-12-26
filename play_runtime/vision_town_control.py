@@ -1152,7 +1152,7 @@ def _default_prohibited_ui(frame_bgr: np.ndarray) -> tuple[str, ...]:
     except Exception:
         detected.append("dialog_check_error")
     try:
-        cp_mod = importlib.import_module("play_runtime.poe2_checkpoint")
+        cp_mod = importlib.import_module("play_runtime.vision_io_core")
         if cp_mod._button_point(frame_bgr) is not None:
             detected.append("checkpoint")
     except Exception:

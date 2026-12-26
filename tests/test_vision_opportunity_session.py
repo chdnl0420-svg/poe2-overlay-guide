@@ -579,7 +579,7 @@ def _setup_env(
 
     modules = [
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         ("vision_actions", va_module),
         (
             "vision_feedback",

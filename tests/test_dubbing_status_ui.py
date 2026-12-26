@@ -135,7 +135,7 @@ def isolated_overlay(qapp, monkeypatch, tmp_path):
         def shutdown(self) -> None:
             return None
 
-    class _StubPlayChat(QtWidgets.QWidget):
+    class _StubUnusedWidget(QtWidgets.QWidget):
         decisionPending = QtCore.Signal(bool)
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -200,8 +200,7 @@ def isolated_overlay(qapp, monkeypatch, tmp_path):
             patch.object(overlay_ui, "AiDirectionOverlay", return_value=fake_nav_overlay),
             patch.object(overlay_ui, "MinimapStitcher", return_value=fake_stitcher),
             patch.object(overlay_ui, "LearningPage", _StubLearningPage),
-            patch.object(overlay_ui, "PlayChat", _StubPlayChat),
-            patch.object(overlay_ui.Poe2OverlayWindow, "_init_timers", lambda self: None),
+                        patch.object(overlay_ui.Poe2OverlayWindow, "_init_timers", lambda self: None),
             patch.object(overlay_ui.Poe2OverlayWindow, "_init_log_connection", lambda self: None),
             patch.object(overlay_ui.Poe2OverlayWindow, "_setup_system_tray", lambda self: None),
             patch.object(overlay_ui.Poe2OverlayWindow, "_refresh_mcp_status", lambda self: None),

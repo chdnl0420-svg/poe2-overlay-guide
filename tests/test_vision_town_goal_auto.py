@@ -890,7 +890,7 @@ def test_should_field_explore_walk_requires_10_empty_frames_and_only_in_field():
 
 def test_revive_point_from_overlay_detects_death_banner_and_button(monkeypatch):
     import numpy as np
-    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+    from play_runtime import panels, vision_io_core as ckpt, vision_io_core as bot
 
     frame = np.full((576, 960, 3), 20, dtype=np.uint8)
     # Red death banner inside [384:410, 423:539]
@@ -925,7 +925,7 @@ def test_revive_branch_uses_rev_sample_not_unbound_sample():
 
 def test_revive_point_from_overlay_falls_back_below_death_banner_when_button_ocr_mangled(monkeypatch):
     import numpy as np
-    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+    from play_runtime import panels, vision_io_core as ckpt, vision_io_core as bot
 
     frame = np.full((576, 960, 3), 20, dtype=np.uint8)
     frame[388:404, 440:520] = (10, 10, 200)
@@ -946,7 +946,7 @@ def test_revive_point_from_overlay_falls_back_below_death_banner_when_button_ocr
 
 def test_revive_point_from_overlay_scales_to_input_image_resolution(monkeypatch):
     import numpy as np
-    from play_runtime import panels, poe2_checkpoint as ckpt, poe2_local_reflex_bot as bot
+    from play_runtime import panels, vision_io_core as ckpt, vision_io_core as bot
 
     # 2x resolution image (1920x1152) should return coordinates in 1920x1152 space (matching _button_point)
     frame = np.full((1152, 1920, 3), 20, dtype=np.uint8)

@@ -110,6 +110,14 @@ except ImportError:
     _CombatRLRuntime = None
     _CombatStateFeatures = None
 try:
+    from .vision_move_rl import (
+        VisionMovePolicyRL as _VisionMovePolicyRL,
+        measure_frame_motion_mag as _measure_frame_motion_mag,
+    )
+except ImportError:
+    _VisionMovePolicyRL = None
+    _measure_frame_motion_mag = None
+try:
     from .vision_meta_rl import (
         MetaRLRuntime as _MetaRLRuntime,
         MetaStateFeatures as _MetaStateFeatures,
@@ -1359,6 +1367,9 @@ def _count_move_oscillations(recent_moves) -> int:
     return flips
 
 
+DEFAULT_PURE_VISION_AI = True
+
+
 def _should_hub_explore_walk(
     *,
     zone_kind: str,
@@ -1368,7 +1379,10 @@ def _should_hub_explore_walk(
     hub_explore_active: bool = False,
     scan_frames: int = 0,
     oscillations: int = 0,
+    pure_vision_ai: bool = DEFAULT_PURE_VISION_AI,
 ) -> bool:
+    if pure_vision_ai:
+        return False
     if not (zone_kind in ("hideout", "town") and has_active_town_goal):
         return False
     if hub_explore_active:
@@ -1379,9 +1393,6 @@ def _should_hub_explore_walk(
         or oscillations >= 4
         or scan_frames >= 10
     )
-
-
-DEFAULT_PURE_VISION_AI = True
 
 
 def _allow_local_combat_override(*, pure_vision_ai: bool = DEFAULT_PURE_VISION_AI) -> bool:
@@ -2666,6 +2677,7 @@ class _SessionDiag:
         self._atlas_last_click_result = None
         self._hud_diag = None
         self._combat_rl_summary = None
+        self._vision_move_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
@@ -3256,6 +3268,12 @@ class _SessionDiag:
         with self._lock:
             self._combat_rl_summary = dict(summary)
 
+    def record_vision_move_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._vision_move_rl_summary = dict(summary)
+
     def record_meta_rl(self, summary):
         if not isinstance(summary, dict):
             return
@@ -3416,6 +3434,8 @@ class _SessionDiag:
             payload["hud_diag"] = dict(self._hud_diag)
         if self._combat_rl_summary is not None:
             payload["combat_rl"] = dict(self._combat_rl_summary)
+        if self._vision_move_rl_summary is not None:
+            payload["vision_move_rl"] = dict(self._vision_move_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
@@ -5511,6 +5531,15 @@ def _play(
                 diag.record_combat_rl(combat_rl.snapshot())
             except Exception:
                 combat_rl = None
+        vision_move_rl = None
+        move_rl_prev_frame = None
+        move_rl_last_flow = (0.0, 0.0, 0.0)
+        if practice is True and not preview and _VisionMovePolicyRL is not None:
+            try:
+                vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
+                diag.record_vision_move_rl(vision_move_rl.snapshot())
+            except Exception:
+                vision_move_rl = None
         if practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
@@ -7668,6 +7697,16 @@ def _play(
                                 hub_recent_moves.append(cur_moves)
 
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                        if vision_move_rl is not None and _measure_frame_motion_mag is not None and screen_check_exc is None:
+                            try:
+                                if move_rl_prev_frame is not None:
+                                    _mdx, _mdy, _mmag = _measure_frame_motion_mag(move_rl_prev_frame, frame)
+                                    move_rl_last_flow = (_mdx, _mdy, _mmag)
+                                    if vision_move_rl.observe_outcome(_mmag, static_streak=cur_static) is not None:
+                                        diag.record_vision_move_rl(vision_move_rl.snapshot())
+                                move_rl_prev_frame = frame.copy()
+                            except Exception:
+                                pass
                         hub_oscillations = _count_move_oscillations(hub_recent_moves)
                         if (
                             not _is_atlas_hub_controller_active(atlas_controller)
@@ -7679,6 +7718,7 @@ def _play(
                                 hub_explore_active=hub_explore_active,
                                 scan_frames=hub_scan_frames,
                                 oscillations=hub_oscillations,
+                                pure_vision_ai=pure_vision_ai,
                             )
                         ):
                             hub_explore_active = True
@@ -7708,7 +7748,44 @@ def _play(
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
                         elif (
-                            zone_kind in ("field", "combat")
+                            pure_vision_ai
+                            and vision_move_rl is not None
+                            and zone_kind in ("field", "combat")
+                            and 0 <= time.monotonic() - after < .40
+                            and ranged.permit is None
+                            and (
+                                (isinstance(keys, list) and len(keys) == 0 and drop in ("", "empty_keys"))
+                                or (cur_static >= 3 and (not keys or all(k in _MOVE_KEYS for k in keys)))
+                            )
+                        ):
+                            _allowed_move = {k for k in _MOVE_KEYS if _binding_has_action(bindings, k)}
+                            if _allowed_move:
+                                _mdec = vision_move_rl.decide(
+                                    frame,
+                                    flow_dx=move_rl_last_flow[0],
+                                    flow_dy=move_rl_last_flow[1],
+                                    static_streak=cur_static,
+                                    allowed_keys=_allowed_move,
+                                )
+                                _rl_pred = _route_walk_prediction(prediction, _mdec.keys)
+                                _rl_pt = _point(_rl_pred, shot, frame)
+                                _rl_pl = _plan(_mdec.keys, bindings, _rl_pt) if _rl_pt else None
+                                if _rl_pt and _rl_pl:
+                                    prediction = _rl_pred
+                                    keys = list(_mdec.keys)
+                                    target_pixel = _rl_pt
+                                    drop = ""
+                                    has_left = False
+                                    has_right = False
+                                    has_click = False
+                                    has_move = True
+                                    clicks.reset_pair()
+                                    reset_opportunity()
+                                    diag.record_prediction(prediction)
+                                    diag.record_vision_move_rl(vision_move_rl.snapshot())
+                        elif (
+                            not pure_vision_ai
+                            and zone_kind in ("field", "combat")
                             and route_runtime is not None
                             and 0 <= time.monotonic() - after < .40
                             and route_map_obs is not None
@@ -7769,35 +7846,6 @@ def _play(
                                 diag.record_drop("field_empty_walk_recovery")
                                 diag.record_gate("field_exploring")
 
-                        if (
-                            _should_attempt_ground_loot_pickup(
-                                pre_kind=pre_kind,
-                                combat_active=bool(combat_last_attack_mono > 0 and (after - combat_last_attack_mono) < 1.5),
-                                now_mono=after,
-                                last_pickup_mono=last_loot_pickup_mono,
-                                cooldown_sec=1.5,
-                                pure_vision_ai=pure_vision_ai,
-                            )
-                            and callable(getattr(bot, "pick_nearest_ground_loot_point", None))
-                        ):
-                            try:
-                                _loot_zones = bot.build_interaction_zones_bgr(frame)
-                                _loot_pt = bot.pick_nearest_ground_loot_point(frame, _loot_zones)
-                                if _loot_pt is not None:
-                                    _clear_aim(bot, frame, _loot_pt, allow_ground_label=True)
-                                    if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                                        _rl, _rt, _rw, _rh = rect
-                                        _fh, _fw = frame.shape[:2]
-                                        _lx = int(round(_rl + (_loot_pt[0] / float(_fw)) * _rw))
-                                        _ly = int(round(_rt + (_loot_pt[1] / float(_fh)) * _rh))
-                                        _dispatch_atlas_click(bot.call_worker, lost, _lx, _ly, button="left", duration=55)
-                                        diag.record_input("mouse_curve", duration_ms=55)
-                                        diag.record_input("click", duration_ms=40)
-                                        diag.record_gate("ground_loot_pickup")
-                                        last_loot_pickup_mono = after
-                                        continue
-                            except Exception:
-                                pass
                         if isinstance(keys, list) and len(keys) == 0:
                             release_held_inputs()
                             if _is_valid_idle_prediction(prediction):
@@ -8025,7 +8073,7 @@ def _play(
                         else:
                             interrupt_ppo(reset_quest=not (safe_move and all(k in _MOVE_KEYS for k in eff_keys)))
                         route_decision_active = False
-                        if route_runtime is not None:
+                        if route_runtime is not None and not pure_vision_ai:
                             route_safe_idle_or_move = (
                                 use_sustained
                                 and zone_kind in ("field", "combat") and not drop

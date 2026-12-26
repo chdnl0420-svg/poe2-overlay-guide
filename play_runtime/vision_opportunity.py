@@ -323,28 +323,7 @@ def _extract_safe_hp_boxes(
     zones: Any,
     ignore_mask: np.ndarray,
 ) -> tuple[int | None, list[dict[str, Any]]]:
-    try:
-        detect_fn = getattr(bot, "detect_monsters_with_boxes_bgr", None)
-        if not callable(detect_fn):
-            return None, []
-        res = detect_fn(frame, ignore_mask=ignore_mask)
-        if not isinstance(res, (tuple, list)) or len(res) != 2:
-            return None, []
-        _, boxes = res
-        if not isinstance(boxes, (list, tuple)):
-            return None, []
-        safe: list[dict[str, Any]] = []
-        for box in boxes:
-            if not isinstance(box, dict):
-                continue
-            pt = _to_int_point((box.get("aimX"), box.get("aimY")))
-            if pt is None:
-                continue
-            if _point_safe(frame, bot, zones, pt, include_attack_mask=True, patch_radius=12):
-                safe.append(box)
-        return len(boxes), safe
-    except Exception:
-        return None, []
+    return 0, []
 
 
 def _confirm_moving_enemy(

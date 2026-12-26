@@ -653,7 +653,7 @@ def _make_sustained_env(
     monkeypatch.setitem(sys.modules, "play_runtime.controller", controller_mock)
     monkeypatch.setattr(play_runtime, "controller", controller_mock, raising=False)
     monkeypatch.setitem(sys.modules, "play_runtime.vision_io_core", bot_mock)
-    monkeypatch.setattr(play_runtime, "poe2_local_reflex_bot", bot_mock, raising=False)
+    monkeypatch.setattr(play_runtime, "vision_io_core", bot_mock, raising=False)
     monkeypatch.setitem(
         sys.modules,
         "play_runtime.vision_feedback",

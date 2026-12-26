@@ -1,5 +1,5 @@
 {
-  "version": "1.1.334",
-  "release_notes": "구 몬스터 디버그 오버레이(--play-overlay) 프로세스 의존을 완전히 제거하고 순수 비전 AI 자체 하트비트(_SelfOverlayHeartbeat)로 전환해 overlay_dead 회귀를 근본 해결했습니다.",
-  "notes": "v1.1.334: Replace legacy --play-overlay subprocess with in-process _SelfOverlayHeartbeat"
+  "version": "1.1.335",
+  "release_notes": "잔존 구 모듈 참조와 규칙 대리 이동(route 덮어쓰기·_should_hub_explore_walk)을 완전 제거하고, 순수 시각 특징 기반 온라인 강화학습 이동 정책(VisionMovePolicyRL)으로 빈 키 정체와 난간 막힘을 스스로 탈출하도록 전환했습니다.",
+  "notes": "v1.1.335: Remove residual legacy refs/route-override and add pure vision online RL movement policy (VisionMovePolicyRL)"
 }

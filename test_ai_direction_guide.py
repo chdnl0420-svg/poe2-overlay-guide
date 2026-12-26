@@ -147,7 +147,7 @@ class TestAiDirectionGuide(unittest.TestCase):
         for used,blocked in ((True,["E"]),(False,[])):
             results=[]
             engine=AiDirectionEngine(enabled=True,on_result=results.append)
-            with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",return_value=(2,"E",1,0,{"renderInfo":{"usedTabRidge":used}})):
+            with patch("play_runtime.vision_io_core.choose_bfs_frontier_direction_from_map_bgr",return_value=(2,"E",1,0,{"renderInfo":{"usedTabRidge":used}})):
                 self.assertTrue(engine.request_judge(self._make_dummy_bgr(),blocked_directions=blocked))
                 self.assertTrue(engine.wait_until_idle())
                 self.assertEqual(results[0].direction,"NONE")
@@ -198,7 +198,7 @@ class TestAiDirectionGuide(unittest.TestCase):
             on_status=statuses.append,
         )
 
-        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",side_effect=_local):
+        with patch("play_runtime.vision_io_core.choose_bfs_frontier_direction_from_map_bgr",side_effect=_local):
             # 1) 최초 판단 -> API 1회 호출, 화살표 NE 표시
             self.assertTrue(engine.request_judge(base_bgr, "클리어펠", force=False))
             self.assertTrue(engine.wait_until_idle(timeout_sec=3.0))
@@ -346,7 +346,7 @@ class TestAiDirectionGuide(unittest.TestCase):
 
         # request_judge() 호출 시 last_search_target이 자동 갱신됨
         bgr = self._make_dummy_bgr(1280, 720)
-        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr",return_value=None):
+        with patch("play_runtime.vision_io_core.choose_bfs_frontier_direction_from_map_bgr",return_value=None):
             ok = engine.request_judge(
                 bgr,
                 "오감 농지",
@@ -593,7 +593,7 @@ class TestAiDirectionGuide(unittest.TestCase):
             arrival_recall_sec=5,
         )
         bgr = self._make_dummy_bgr(1280, 720)
-        with patch("play_runtime.poe2_local_reflex_bot.choose_bfs_frontier_direction_from_map_bgr", side_effect=_fake_call):
+        with patch("play_runtime.vision_io_core.choose_bfs_frontier_direction_from_map_bgr", side_effect=_fake_call):
             eng._last_req_ts = 100.0
             # 3초 경과 -> 차단
             self.assertFalse(eng.request_judge(bgr, "오검 농지", near_target=True, now=103.0))

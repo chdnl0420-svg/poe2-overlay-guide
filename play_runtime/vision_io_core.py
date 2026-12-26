@@ -1712,33 +1712,6 @@ def detect_ground_loot_label_candidates_bgr(
     return found
 
 
-def pick_nearest_ground_loot_point(
-    img_bgr: np.ndarray,
-    zones: Optional[InteractionZones] = None,
-) -> Optional[Tuple[int, int]]:
-    """비금지 안전 영역 내 화면 중앙에서 가장 가까운 바닥 전리품 이름표 중심 좌표 (cx, cy) 반환."""
-    cands = detect_ground_loot_label_candidates_bgr(img_bgr, zones)
-    if not cands:
-        return None
-    h, w = img_bgr.shape[:2]
-    cx0, cy0 = w * 0.50, h * 0.47
-    best_pt: Optional[Tuple[int, int]] = None
-    best_dist = float("inf")
-    for x, y, bw, bh in cands:
-        cx = int(round(x + bw * 0.5))
-        cy = int(round(y + bh * 0.5))
-        if zones is not None:
-            fy = min(h - 1, max(0, cy))
-            fx = min(w - 1, max(0, cx))
-            if zones.forbidden[fy, fx] or zones.waypoint_mask[fy, fx]:
-                continue
-        d = math.hypot(cx - cx0, cy - cy0)
-        if d < best_dist:
-            best_dist = d
-            best_pt = (cx, cy)
-    return best_pt
-
-
 def ground_label_gray(frame, point):
     if frame is None or point is None or frame.size == 0:
         return None

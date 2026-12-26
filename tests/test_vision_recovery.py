@@ -411,7 +411,7 @@ def _build_env(
 
     for name, module in (
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         (
             "vision_actions",
             SimpleNamespace(

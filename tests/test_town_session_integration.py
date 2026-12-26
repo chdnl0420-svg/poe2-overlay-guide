@@ -572,7 +572,7 @@ def _make_town_env(
 
     for name, module in (
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         ("vision_actions", actions_mod),
         ("vision_feedback", SimpleNamespace(Feedback=Mock(return_value=feedback_inst), executed=fake_executed)),
         ("legacy_safety", SimpleNamespace(load_veto=Mock(return_value=panel_veto))),

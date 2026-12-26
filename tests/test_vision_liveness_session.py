@@ -535,7 +535,7 @@ def _make_liveness_env(
 
     for name, module in (
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         ("vision_actions", vision_actions),
         ("vision_feedback", SimpleNamespace(Feedback=Mock(return_value=feedback_inst), executed=fake_executed)),
         ("legacy_safety", SimpleNamespace(load_veto=Mock(return_value=Mock(return_value=False)))),

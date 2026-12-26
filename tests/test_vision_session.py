@@ -455,7 +455,7 @@ def test_practice_play_keeps_guard_feedback_veto_and_stop(tmp_path, monkeypatch)
 
     for name, module in (
         ("controller", controller_mock),
-        ("poe2_local_reflex_bot", bot_mock),
+        ("vision_io_core", bot_mock),
         ("vision_actions", SimpleNamespace(
             VisionActions=Mock(return_value=actions_inst),
             _point=Mock(return_value={"x": 480, "y": 230}),

@@ -284,7 +284,7 @@ def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatc
     assert call("get_play_log", source="../user_state")["isError"]
     assert call("get_play_log", limit=50000)["isError"]
     assert call("get_play_screenshot")["isError"]
-    assert "error" in server.handle_request(dict(id=8, method="tools/call", params=dict(name="start_local_play", arguments=dict(command="anything"))))
+    assert "error" in server.handle_request(dict(id=8, method="tools/call", params=dict(name="removed_legacy_cmd", arguments=dict(command="anything"))))
 
 
 def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(tmp_path):
@@ -333,8 +333,8 @@ def test_gui_routes_mcp_controls_to_existing_handlers():
     state = SimpleNamespace(_update_downloading=False, _quitting=False,
                             btn_check_update=Mock(), _start_update_check=Mock())
     invoke = lambda name: Poe2OverlayWindow._handle_play_command(state, name)
-    assert "error" in invoke("start_local_play")
-    assert "error" in invoke("stop_local_play")
+    assert "error" in invoke("removed_legacy_cmd")
+    assert "error" in invoke("removed_legacy_stop")
     assert invoke("update_guide")["state"] == "checking"
     state._start_update_check.assert_called_once_with(silent=False)
     assert state._mcp_update_requested

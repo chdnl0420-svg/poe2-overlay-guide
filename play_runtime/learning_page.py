@@ -3434,8 +3434,6 @@ class LearningPage(QtWidgets.QWidget):
             stage, reason = "busy", "qualified_play_active"
         elif self._job:
             stage, reason = "busy", "job_active"
-        elif self.block_play():
-            stage, reason = "busy", "local_play_active"
         elif not available:
             stage, reason = "idle", "runtime_unavailable"
         elif not candidate:
