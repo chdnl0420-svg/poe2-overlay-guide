@@ -35,9 +35,27 @@ def _pair_avg(d: Dict[str, Any], min_key: str, max_key: str, flat_key: Optional[
     return 0.0
 
 
+SKILL_PRESETS: Dict[str, Dict[str, Any]] = {
+    "ice_shot": {
+        "phys_to_cold_pct": 70.0,
+        "skill_tags": ["attack", "projectile", "bow", "cold"],
+    },
+}
+
+
+def _apply_skill_preset(stats: Dict[str, Any]) -> Dict[str, Any]:
+    s = dict(stats) if isinstance(stats, dict) else {}
+    preset_name = str(s.get("skill_preset") or "").strip().lower()
+    if preset_name in SKILL_PRESETS:
+        for k, v in SKILL_PRESETS[preset_name].items():
+            if k not in s or s[k] is None:
+                s[k] = v
+    return s
+
+
 def compute_poe2_dps(stats: Dict[str, Any]) -> Dict[str, Any]:
     """Compute PoE2 full-mod hit DPS, ailment DoT DPS, per-type DPS, and total effective DPS."""
-    s = stats if isinstance(stats, dict) else {}
+    s = _apply_skill_preset(stats)
 
     # 1) Local weapon base damage + local weapon increased% vs global added flat damage
     local_phys_inc = max(-90.0, _f(s, "local_phys_inc_pct", 0.0))
@@ -416,12 +434,28 @@ def detect_item_slot(text: str = "", explicit_slot: Optional[str] = None) -> str
     return "general"
 
 
-def _mana_recovery_score(stats: Dict[str, Any]) -> float:
+def _mana_on_kill_score(stats: Dict[str, Any]) -> float:
+    """Quiver-only auxiliary score: ONLY Mana Gained on Kill (regen/leech excluded)."""
     s = stats if isinstance(stats, dict) else {}
-    regen_pct = max(0.0, _f(s, "mana_regen_pct", 0.0))
-    on_kill = max(0.0, _f(s, "mana_on_kill", 0.0))
-    leech_pct = max(0.0, _f(s, "mana_leech_pct", 0.0))
-    return regen_pct * 0.06 + on_kill * 0.20 + leech_pct * 1.20
+    return max(0.0, _f(s, "mana_on_kill", 0.0)) * 0.20
+
+
+def _bow_projectile_utility_mult(stats: Dict[str, Any]) -> float:
+    """Bow-specific clear/overlap multiplier from fork, additional arrows, and chains."""
+    s = stats if isinstance(stats, dict) else {}
+    add_arrows = max(0.0, _f(s, "additional_arrows", 0.0))
+    fork = 1.0 if _f(s, "projectile_fork", 0.0) > 0.0 else 0.0
+    chains = max(0.0, _f(s, "projectile_chains", 0.0))
+    return (1.0 + add_arrows * 0.18) * (1.0 + fork * 0.22) * (1.0 + chains * 0.12)
+
+
+def _bow_phys_effective_dps(stats: Dict[str, Any]) -> float:
+    """Ultimate Ice Shot effective DPS for bows: full Ice Shot DPS (phys->cold, APS, skill level, crit) x arrow fork/additional/chain."""
+    s = _apply_skill_preset(stats)
+    if "phys_to_cold_pct" not in s and "skill_preset" not in s:
+        s["phys_to_cold_pct"] = 70.0
+    full_dps = compute_poe2_dps(s)
+    return float(full_dps["total_dps"]) * _bow_projectile_utility_mult(s)
 
 
 def evaluate_upgrade_delta(
@@ -434,15 +468,20 @@ def evaluate_upgrade_delta(
 ) -> Dict[str, Any]:
     """Compare before/after gear, passive, or crafting candidate on DPS & EHP with slot-specific rules.
 
-    - bow / quiver: DPS 100% + modest mana recovery bonus only (`slot_policy="dps_plus_mana_recovery"`, no EHP drop penalty/guard).
+    - bow: physical DPS + attack speed + skill level + arrow fork/additional/chain ONLY (`slot_policy="bow_phys_dps_only"`, EHP 0%, mana 0%).
+    - quiver: DPS + Mana Gained on Kill ONLY (`slot_policy="quiver_dps_plus_mana_on_kill"`, EHP 0%, mana regen/leech 0%).
     - body_armour / helmet / gloves / boots / belt / shield: defense-priority + glass-cannon guard.
     - ring / amulet / general: balanced + glass-cannon guard.
     """
     resolved_slot = detect_item_slot("", slot)
-    if resolved_slot in DPS_ONLY_SLOTS:
+    if resolved_slot == "bow":
         eff_dps_w = 1.0 if dps_weight is None else float(dps_weight)
         eff_ehp_w = 0.0 if ehp_weight is None else float(ehp_weight)
-        slot_policy = "dps_plus_mana_recovery"
+        slot_policy = "bow_phys_dps_only"
+    elif resolved_slot == "quiver":
+        eff_dps_w = 1.0 if dps_weight is None else float(dps_weight)
+        eff_ehp_w = 0.0 if ehp_weight is None else float(ehp_weight)
+        slot_policy = "quiver_dps_plus_mana_on_kill"
     elif resolved_slot in ARMOUR_SLOTS:
         eff_dps_w = 0.30 if dps_weight is None else float(dps_weight)
         eff_ehp_w = 0.70 if ehp_weight is None else float(ehp_weight)
@@ -465,12 +504,24 @@ def evaluate_upgrade_delta(
     c_ehp = float(cand_surv["overall_ehp"])
     ehp_delta_pct = round(((c_ehp - b_ehp) / b_ehp) * 100.0, 2)
 
-    mana_recovery_bonus = 0.0
-    if slot_policy == "dps_plus_mana_recovery":
-        raw_mana_delta = _mana_recovery_score(candidate_stats) - _mana_recovery_score(base_stats)
-        # Modest tie-breaker bonus (clamped to [-3.0, +4.0]): helps when DPS is similar, never overrides major DPS loss
-        mana_recovery_bonus = round(max(-3.0, min(4.0, raw_mana_delta)), 2)
-        combined = round(eff_dps_w * dps_delta_pct + mana_recovery_bonus, 2)
+    mana_on_kill_bonus = 0.0
+    bow_phys_delta_pct = None
+    if slot_policy == "bow_phys_dps_only":
+        b_bow = max(1e-6, _bow_phys_effective_dps(base_stats))
+        c_bow = _bow_phys_effective_dps(candidate_stats)
+        bow_phys_delta_pct = round(((c_bow - b_bow) / b_bow) * 100.0, 2)
+        combined = round(eff_dps_w * bow_phys_delta_pct, 2)
+        if combined >= 1.5:
+            recommend = "upgrade"
+        elif combined <= -1.5:
+            recommend = "downgrade"
+        else:
+            recommend = "sidegrade"
+    elif slot_policy == "quiver_dps_plus_mana_on_kill":
+        raw_mok_delta = _mana_on_kill_score(candidate_stats) - _mana_on_kill_score(base_stats)
+        # Quiver ONLY allows Mana Gained on Kill as modest tie-breaker (clamped [-3.0, +4.0])
+        mana_on_kill_bonus = round(max(-3.0, min(4.0, raw_mok_delta)), 2)
+        combined = round(eff_dps_w * dps_delta_pct + mana_on_kill_bonus, 2)
         if dps_delta_pct <= -5.0:
             recommend = "downgrade"
         elif combined >= 1.5:
@@ -490,17 +541,20 @@ def evaluate_upgrade_delta(
         else:
             recommend = "sidegrade"
 
-    return {
+    out = {
         "slot": resolved_slot,
         "slot_policy": slot_policy,
         "dps_delta_pct": dps_delta_pct,
         "ehp_delta_pct": ehp_delta_pct,
-        "mana_recovery_bonus": mana_recovery_bonus,
+        "mana_on_kill_bonus": mana_on_kill_bonus,
         "combined_score_delta": combined,
         "recommend": recommend,
         "before": {"total_dps": base_dps["total_dps"], "overall_ehp": base_surv["overall_ehp"]},
         "after": {"total_dps": cand_dps["total_dps"], "overall_ehp": cand_surv["overall_ehp"]},
     }
+    if bow_phys_delta_pct is not None:
+        out["bow_phys_delta_pct"] = bow_phys_delta_pct
+    return out
 
 
 def diagnose_offense_vs_defense(
@@ -839,6 +893,27 @@ def parse_poe2_mods_text(text: str, *, is_weapon: Optional[bool] = None) -> Dict
             m = re.search(r"(\d+(?:\.\d+)?)%.*?leeched\s+as\s+mana", line, re.IGNORECASE)
             if m:
                 _add("mana_leech_pct", float(m.group(1)))
+                matched = True
+
+        # 11) Bow projectile utility mods (KR/EN): fork, additional arrows, chain
+        if not matched:
+            if re.search(r"(?:화살|투사체).*?갈라짐|projectiles?\s+fork", line, re.IGNORECASE):
+                _add("projectile_fork", 1.0)
+                matched = True
+        if not matched:
+            m = re.search(r"추가\s*(?:화살|투사체)\s*(?:발사\s*)?\+?(\d+)", line)
+            if m:
+                _add("additional_arrows", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"fires?\s+(?:an|\+?(\d+))\s+additional\s+arrows?", line, re.IGNORECASE)
+            if m:
+                _add("additional_arrows", float(m.group(1) or 1.0))
+                matched = True
+        if not matched:
+            m = re.search(r"(?:화살|투사체)\s*연쇄\s*\+?(\d+)|chains?\s*\+(\d+)\s*times?", line, re.IGNORECASE)
+            if m:
+                _add("projectile_chains", float(m.group(1) or m.group(2) or 1.0))
                 matched = True
 
         if matched:

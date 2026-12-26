@@ -291,7 +291,7 @@ Adds 15 to 30 Cold Damage
     assert body["item_text_upgrade"]["recommend"] == "upgrade"
     assert body["item_text_upgrade"]["dps_delta_pct"] > 50.0
     assert body["item_text_upgrade"]["slot"] == "bow"
-    assert body["item_text_upgrade"]["slot_policy"] == "dps_plus_mana_recovery"
+    assert body["item_text_upgrade"]["slot_policy"] == "bow_phys_dps_only"
 
 
 def test_bow_and_quiver_dps_only_vs_armour_ehp_guard() -> None:
@@ -313,21 +313,43 @@ def test_bow_and_quiver_dps_only_vs_armour_ehp_guard() -> None:
         "life": 2200, "armour": 3000,
         "fire_res_pct": 75, "cold_res_pct": 75, "lightning_res_pct": 75,
     }
-    # Drops life & lightning res heavily (>20% EHP drop), but raises DPS by +25%
+    # 1) Bow: drops life & lightning res (>20% EHP drop), raises phys DPS -> UPGRADE
     high_dps_low_ehp = {
         **base,
         "local_phys_inc_pct": 150.0,
         "life": 1600,
         "lightning_res_pct": 40,
     }
-
     bow_eval = evaluate_upgrade_delta(base, high_dps_low_ehp, slot="bow")
     assert bow_eval["slot"] == "bow"
-    assert bow_eval["slot_policy"] == "dps_plus_mana_recovery"
+    assert bow_eval["slot_policy"] == "bow_phys_dps_only"
     assert bow_eval["ehp_delta_pct"] <= -20.0
-    assert bow_eval["dps_delta_pct"] >= 20.0
+    assert bow_eval["bow_phys_delta_pct"] >= 20.0
+    assert bow_eval["mana_on_kill_bonus"] == 0.0
     assert bow_eval["recommend"] == "upgrade"
 
+    # Bow: mana on kill / mana regen MUST give 0% bonus on bow!
+    bow_mana_only = evaluate_item_text_upgrade(
+        base,
+        "아이템 종류: 활\n물리 피해 100% 증가\n",
+        "아이템 종류: 활\n물리 피해 100% 증가\n처치 시 마나 30 획득\n마나 재생 속도 50% 증가\n",
+    )
+    assert bow_mana_only["slot_policy"] == "bow_phys_dps_only"
+    assert bow_mana_only["mana_on_kill_bonus"] == 0.0
+    assert bow_mana_only["combined_score_delta"] == 0.0
+    assert bow_mana_only["recommend"] == "sidegrade"
+
+    # Bow: arrow fork + additional arrow + skill level + attack speed -> big UPGRADE
+    bow_fork_eval = evaluate_item_text_upgrade(
+        base,
+        "아이템 종류: 활\n물리 피해 100% 증가\n",
+        "아이템 종류: 활\n물리 피해 110% 증가\n공격 속도 15% 증가\n모든 투사체 스킬의 레벨 +2\n화살 갈라짐\n추가 화살 발사 +1\n",
+    )
+    assert bow_fork_eval["slot_policy"] == "bow_phys_dps_only"
+    assert bow_fork_eval["bow_phys_delta_pct"] > 80.0
+    assert bow_fork_eval["recommend"] == "upgrade"
+
+    # 2) Quiver: EHP drop ignored, DPS + ONLY mana_on_kill counts!
     quiver_cur = """아이템 종류: 화살통
 최대 생명력 +120
 번개 저항 +40%
@@ -341,30 +363,30 @@ def test_bow_and_quiver_dps_only_vs_armour_ehp_guard() -> None:
 """
     q_eval = evaluate_item_text_upgrade(base, quiver_cur, quiver_cand)
     assert q_eval["slot"] == "quiver"
-    assert q_eval["slot_policy"] == "dps_plus_mana_recovery"
+    assert q_eval["slot_policy"] == "quiver_dps_plus_mana_on_kill"
     assert q_eval["ehp_delta_pct"] < -15.0
     assert q_eval["dps_delta_pct"] > 30.0
-    assert q_eval["mana_recovery_bonus"] > 0.0
+    assert q_eval["mana_on_kill_bonus"] > 0.0
     assert q_eval["recommend"] == "upgrade"
 
-    # Mana recovery acts as tie-breaker when DPS is equal, but NEVER overrides major DPS loss
-    mana_tie = evaluate_item_text_upgrade(
+    # Quiver: mana_on_kill tie-breaker works, but mana_regen / mana_leech give 0.0 bonus!
+    q_mok_tie = evaluate_item_text_upgrade(
         base,
         "아이템 종류: 화살통\n투사체 피해 20% 증가\n",
-        "아이템 종류: 화살통\n투사체 피해 20% 증가\n마나 재생 속도 45% 증가\n처치 시 마나 20 획득\n",
+        "아이템 종류: 화살통\n투사체 피해 20% 증가\n처치 시 마나 20 획득\n",
     )
-    assert mana_tie["mana_recovery_bonus"] > 1.5
-    assert mana_tie["recommend"] == "upgrade"
+    assert q_mok_tie["mana_on_kill_bonus"] >= 3.0
+    assert q_mok_tie["recommend"] == "upgrade"
 
-    mana_cannot_save_dps_drop = evaluate_upgrade_delta(
+    q_regen_ignored = evaluate_item_text_upgrade(
         base,
-        {**base, "local_phys_inc_pct": 60.0, "mana_regen_pct": 100.0, "mana_on_kill": 50.0, "mana_leech_pct": 5.0},
-        slot="bow",
+        "아이템 종류: 화살통\n투사체 피해 20% 증가\n",
+        "아이템 종류: 화살통\n투사체 피해 20% 증가\n마나 재생 속도 60% 증가\n공격 피해의 2%를 마나로 흡수\n",
     )
-    assert mana_cannot_save_dps_drop["dps_delta_pct"] < -10.0
-    assert mana_cannot_save_dps_drop["recommend"] == "downgrade"
+    assert q_regen_ignored["mana_on_kill_bonus"] == 0.0
+    assert q_regen_ignored["recommend"] == "sidegrade"
 
-    # Same EHP drop on body_armour MUST be blocked as downgrade!
+    # 3) Same EHP drop on body_armour MUST be blocked as downgrade!
     armour_eval = evaluate_upgrade_delta(base, high_dps_low_ehp, slot="body_armour")
     assert armour_eval["slot"] == "body_armour"
     assert armour_eval["slot_policy"] == "defense_priority"
