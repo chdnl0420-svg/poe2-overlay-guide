@@ -53,6 +53,15 @@ def test_generated_area_kind_wins_over_unknown_translated_names():
     assert not tracker.is_atlas_map
 
 
+def test_localized_hideout_keeps_generated_key_and_ignores_scene_tabs():
+    tracker = _ZoneTracker()
+    tracker.bind_target(36)
+    feed(tracker, 'Generating level 65 area "HideoutFelled" with seed 1',
+         '[SCENE] Set Source [벌채된 은신처]', '[SCENE] Set Source [6장]')
+    assert tracker.log_zone_kind == "hideout"
+    assert tracker.instance_key == "HideoutFelled:1"
+
+
 def test_silence_and_elapsed_time_are_never_completion_proof():
     for elapsed, idle in [(10, 26), (241, 0), (7200, 600)]:
         obs = build_atlas_observation_from_frame(

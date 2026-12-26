@@ -256,7 +256,7 @@ class Reader:
             self.ocr.close()
             self.ocr = None
 
-    def read(self, frame, kind, detail, cursor, atlas, poll_banner):
+    def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False):
         if detail == "채팅 입력창":
             return None
         if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지") and kind in ("combat", "field")
@@ -276,12 +276,20 @@ class Reader:
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             if _detect_atlas_top_chrome(frame, 576, 960):
-                if kind == "town":
+                title = "".join("".join(row["text"].split()).lower()
+                                for row in self.region(frame, (420,1,540,36), 4.))
+                if title in ("순간이동", "waypoint", "teleport"):
                     return self.waypoint(frame, cursor)
+                if title not in ("세계", "world", "atlas") or kind != "hideout" or not private_hub:
+                    return None
                 obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                 return self.atlas(frame, obs, cursor)
             if detail or any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
                 return None
+            if kind == "hideout" and not private_hub:
+                waypoint = _waypoint(frame, self.region)
+                points = (Target("waypoint",waypoint),) if waypoint else ()
+                return Scene("hideout",points,inventory_closed=True)
             return replace(self.hub(frame, kind),inventory_closed=True)
         if detail or kind not in ("field", "combat"):
             return None
@@ -299,15 +307,15 @@ class Reader:
         for x,y,w,h,area in cv2.connectedComponentsWithStats(mask)[2][1:]:
             if 8 <= w <= 36 and 8 <= h <= 39 and area > 39:
                 cx,cy = 885 + int(x + w//2), 69 + int(y + h//2)
-                if 903 <= cx <= 947 and 84 <= cy <= 443:
+                if 927 <= cx <= 947 and 84 <= cy <= 401:
                     centers.append((cx,cy))
         targets = []
         for x,y in centers:
             label = "unread"
             if cursor and abs(cursor[0]-x) < 10 and abs(cursor[1]-y) < 11:
-                rows = self.region(frame,(635,y-65,959,y+65),3.)
+                rows = self.region(frame,(635,y-22,959,y+22),3.)
                 text = "".join("".join(r["text"].lower().split()) for r in rows)
-                if ("은신처" in text or "hideout" in text) and "선택" not in text:
+                if re.fullmatch(r"(?:클릭하(?:면|여)(?:내|개인|자신의)?은신처로이동(?:합니다)?|clicktotraveltoyourhideout)[.!]?", text):
                     label = "hideout"
             targets.append(Target(label, (x,y)))
         return Scene("waypoint",tuple(targets))

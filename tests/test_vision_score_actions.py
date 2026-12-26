@@ -198,8 +198,26 @@ def test_waypoint_sidebar_can_only_hover_until_verified_hideout(monkeypatch):
     monkeypatch.setattr(reader,"read_text",lambda *args: [{"text":"클릭하여 은신처로 이동"}])
     proposed = options(reader.waypoint(frame, (935,170)), ())
     assert any(a.kind == "click" and a.label == "hideout" for a in proposed)
+    for text in ("클릭하면 길드 은신처로 이동합니다", "클릭하면 길드은신처로 이동합니다.",
+                 "Click to travel to your Guild Hideout", "클릭하면 길드 은신처를 선택합니다.",
+                 "클릭하면 영혼의 우물로 이동합니다.", "은신처"):
+        monkeypatch.setattr(reader,"read_text",lambda *a: [{"text":text}])
+        assert not any(a.kind == "click" for a in options(reader.waypoint(frame,(935,170)),()))
     monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *args,**kwargs: True)
     assert reader.waypoint(frame,(935,170)) is None
+
+
+def test_hideout_waypoint_is_not_an_atlas_even_with_matching_top_chrome(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    from play_runtime import vision_atlas_mapping as atlas
+    frame = np.ones((576,960,3),np.uint8)
+    reader = Reader()
+    monkeypatch.setattr(atlas,"_detect_atlas_top_chrome",lambda *args:True)
+    monkeypatch.setattr(reader,"read_text",lambda *args: [{"text":"순간이동"}])
+    scene = reader.read(frame,"hideout","메뉴 또는 패널",None,False,False)
+    assert scene.screen == "waypoint" and not scene.signals
+    monkeypatch.setattr(reader,"read_text",lambda *args: [])
+    assert reader.read(frame,"hideout","메뉴 또는 패널",None,False,False) is None
 
 
 def test_safe_right_motion_remains_in_ai_aim_options_during_movement():

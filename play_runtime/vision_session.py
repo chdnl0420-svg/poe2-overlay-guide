@@ -1607,7 +1607,7 @@ class _ZoneTracker:
                 source = self._instance_key.partition(":")[0].lower()
                 if norm_key == self._log_zone_key:
                     kind = self._log_zone_kind
-                elif self._log_zone_key == source and kind == "combat":
+                elif self._log_zone_key == source and kind in ("combat", self._log_zone_kind):
                     kind = self._log_zone_kind
                 else:
                     self._instance_key = ""
@@ -6795,8 +6795,10 @@ def _play(
                             round((meta["cursorX"] - rect[0]) * 960 / rect[2]),
                             round((meta["cursorY"] - rect[1]) * 576 / rect[3]),
                         )
-                        return score_run.reader.read(pixels, pre_kind, detail, cursor,
-                                                     zone_tracker.is_atlas_map, banner)
+                        return score_run.reader.read(
+                            pixels, pre_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
+                            private_hub=score_run.private_hub(zone_tracker.instance_key, after),
+                        )
 
                     banner = after >= score_run.next_banner
                     if banner:

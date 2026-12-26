@@ -73,6 +73,7 @@ class ScoreRun:
         self.next_banner = 0.
         self.was_open = set()
         self.activation = None
+        self.destination = None
         self.last_attack = -10.
         self.xp_floor = None
         self.xp_confirm = None
@@ -134,6 +135,21 @@ class ScoreRun:
     def arm_verification(self, offer, now):
         if offer.screen == "atlas" and offer.action.label == "activate":
             self.activation = (offer.zone, now, 0)
+        if offer.screen == "waypoint" and offer.action.label == "hideout":
+            self.destination = offer.zone, now
+
+    def private_hub(self, zone, now):
+        if not zone or not zone.lower().startswith("hideout"):
+            return False
+        if self.destination:
+            source, at = self.destination
+            if not 0 <= now - at <= 20.:
+                self.destination = None
+            elif source and zone != source:
+                self.book.private_hub = zone
+                self.book.save()
+                self.destination = None
+        return self.book.private_hub == zone
 
     def activation_confirmed(self, scene, zone, now):
         if self.activation is None:
@@ -219,6 +235,8 @@ class ScoreRun:
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
         signals = set(scene.signals)
+        if kind == "hideout" and not self.private_hub(zone, captured):
+            signals.add("unverified_hub")
         if (scene.screen == "field" and self.pending and self.pending.zone == zone
                 and self.pending.action.label == "button" and "ring" in visible - self.was_open):
             signals.add("new_portal")

@@ -120,6 +120,7 @@ class Expedition:
         self.portals = set(data.get("portals", ()))
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
+        self.private_hub = data.get("private_hub", "")
         self.streak = 0
 
     def save(self):
@@ -127,7 +128,8 @@ class Expedition:
         tmp = self.path.with_suffix(".tmp")
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages),
-                    portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear)
+                    portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
+                    private_hub=self.private_hub)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
@@ -157,7 +159,7 @@ class Expedition:
                 self.cleared.add(zone)
                 self.last_clear = zone
                 reward["clear"] = 5.
-        elif kind == "hideout":
+        elif kind == "hideout" and "unverified_hub" not in signals:
             if changed and not deaths:
                 if self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear:
                     self.returned.add(self.last_clear)

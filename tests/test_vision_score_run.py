@@ -133,6 +133,22 @@ def test_staying_on_same_hub_stage_costs_time_not_button_count(tmp_path):
     run.close()
 
 
+def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path, FakeEncoder(), "guild")
+    assert not run.private_hub("HideoutFelled:1", 1.)
+    assert not run.private_hub("HideoutShrine:1", 1.5)
+    request = SimpleNamespace(screen="waypoint",zone="HideoutFelled:1",action=Option("click",label="hideout"))
+    run.arm_verification(request,2.)
+    assert not run.private_hub("HideoutFelled:1", 2.1)
+    assert run.private_hub("HideoutShrine:1",4.1)
+    run.close()
+    restored = ScoreRun(tmp_path,FakeEncoder(),"next")
+    assert restored.private_hub("HideoutShrine:1", 8.)
+    assert not restored.private_hub("HideoutFelled:1", 10.)
+    restored.close()
+
+
 def test_verified_portal_arrival_after_loading_rewards_original_decision(tmp_path, monkeypatch):
     run = ScoreRun(tmp_path, FakeEncoder(), "load")
     monkeypatch.setattr(run.policy, "choose", lambda s, a: 1)
