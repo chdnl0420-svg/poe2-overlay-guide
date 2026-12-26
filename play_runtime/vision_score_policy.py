@@ -212,6 +212,7 @@ class ScorePolicy:
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.group_by = group_by
+        self.chosen_probability = 0.
         self.targets = targets
         self.distance = DistanceValue(movement,duration) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
@@ -268,7 +269,9 @@ class ScorePolicy:
 
     def choose(self, state, actions, advantage=None, context_weight=0.):
         p = self.probabilities(state, actions, advantage, context_weight)
-        return int(self.rng.choice(len(p), p=p))
+        index=int(self.rng.choice(len(p),p=p))
+        self.chosen_probability=float(p[index])
+        return index
 
     def update(self, state, action, reward, next_state, next_actions):
         x = _matrix([state], self.state_dim)[0]

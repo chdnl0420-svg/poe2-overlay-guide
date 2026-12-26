@@ -6832,7 +6832,12 @@ def _play(
                     if banner:
                         score_run.next_banner = after + .45
                     reading = time.monotonic()
-                    scene = read_scene(frame, shot, raw_detail, banner)
+                    encoded = None
+                    if pre_kind in ("combat","field") and not raw_detail:
+                        scene,encoded=score_run.read_parallel(
+                            frame,after,lambda:read_scene(frame,shot,raw_detail,banner))
+                    else:
+                        scene = read_scene(frame, shot, raw_detail, banner)
                     if scene is None:
                         release_held_inputs()
                         score_run.unverified(after, zone_tracker.instance_key, _perf_deaths_delta)
@@ -6854,6 +6859,7 @@ def _play(
                     decision = score_run.offer(
                         frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
+                        encoded=encoded,
                     )
                     stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
                                   policy=round((time.monotonic()-planning)*1000),worker=0)

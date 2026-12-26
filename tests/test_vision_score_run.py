@@ -22,7 +22,7 @@ def test_learned_combat_choice_uses_only_confirmed_outcomes_and_reverses_with_sc
         (path/"decisions.previous.jsonl").write_text("".join(json.dumps(x)+"\n" for x in records))
         (path/"decisions.jsonl").write_text('{"event":')
         run=ScoreRun(folder,FakeEncoder(),"check")
-        run.policy.choose=lambda *args:0
+        run.policy.rng=SimpleNamespace(choice=lambda count,p:0)
         def wait_probability(bars):
             scene=Scene("field",life=.8,bars=bars)
             choice=run.offer(frame,scene=scene,captured=3. if bars else 4.,zone="MapNew:5",kind="combat",
@@ -68,6 +68,38 @@ def step(run, t, scene=None, deaths=0):
     scene = scene or Scene("field", life=.8)
     return run.offer(np.full((576,960,3), 25, np.uint8), scene=scene, captured=t, zone="G6_4:2",
                      kind="combat", atlas=False, deaths=deaths, bound=("move_up", "move_left", "mouse_right"))
+
+
+def test_same_frame_encoding_overlaps_read_and_policy_is_evaluated_once(tmp_path,monkeypatch):
+    from threading import Event
+    started,scanned=Event(),Event()
+    f=np.zeros((576,960,3),np.uint8)
+    calls=[]
+    class Encoder:
+        def encode(self,frame):
+            assert frame is f
+            started.set()
+            assert scanned.wait(2.)
+            return [.03]*96
+    run=ScoreRun(tmp_path,Encoder(),"parallel")
+    def read():
+        assert started.wait(2.)
+        scanned.set()
+        return Scene("field",life=1.)
+    probability=run.policy.probabilities
+    def count(*args):
+        calls.append(1)
+        return probability(*args)
+    monkeypatch.setattr(run.policy,"probabilities",count)
+    scene,embedding=run.read_parallel(f,1.,read)
+    p=run.offer(f,scene=scene,captured=1.,zone="A",kind="combat",atlas=False,deaths=0,
+                bound=("move_up",),encoded=embedding)
+    assert len(calls)==1 and np.isclose(p.state[0],.03)
+    run.ack(p,True,1.06)
+    started.clear()
+    assert run.read_parallel(f,1.13,lambda:scene)==(scene,None)
+    assert not started.is_set()
+    run.close()
 
 
 def test_one_owner_rejected_or_outdated_worker_never_updates(tmp_path):

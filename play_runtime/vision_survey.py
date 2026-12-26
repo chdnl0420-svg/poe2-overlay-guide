@@ -17,12 +17,14 @@ def wall_observation(raw):
         raw=np.zeros((1351,2560,3),np.uint8)
         size=min(width//2,1280)
         raw[:,1280-size:1280+size]=middle[:,width//2-size:width//2+size]
-    hsv=cv2.cvtColor(raw[100:1236],cv2.COLOR_BGR2HSV)
+    hsv=cv2.cvtColor(raw,cv2.COLOR_BGR2HSV)
     ink=cv2.inRange(hsv,(110,27,80),(134,105,214))
     ink-=cv2.morphologyEx(ink,cv2.MORPH_OPEN,np.ones((5,5),np.uint8))
-    binary=(cv2.resize(ink,(640,284),interpolation=cv2.INTER_AREA)>=25).astype(np.uint8)
-    binary[:62,:157]=0
-    binary[181:,:200]=0
+    ink=cv2.copyMakeBorder(ink,0,1,0,0,cv2.BORDER_CONSTANT)
+    binary=(cv2.resize(ink,(640,338),interpolation=cv2.INTER_AREA)>=25).astype(np.uint8)
+    binary[:87,:157]=0
+    binary[256:,:97]=0
+    binary[272:,448:]=0
     binary[:,549:]=0
     _,labels,stats,_=cv2.connectedComponentsWithStats(binary)
     good=(stats[:,4]>=12)&(stats[:,4]<12000)
@@ -132,7 +134,7 @@ class Survey:
         self.pending=None
         self.pair=()
 
-    def _open(self, zone):
+    def _open(self, zone, shape):
         self.zone=zone
         self.pending=None
         self.pair=()
@@ -144,7 +146,9 @@ class Survey:
                     return
                 masks=np.unpackbits(saved["masks"],axis=2)
                 points=saved["points"]
-                if (masks.shape!=(2,284,640) or points.shape!=(2,2) or
+                if masks.shape==(2,284,640) and shape==(338,640):
+                    masks=np.pad(masks,((0,0),(25,29),(0,0)))
+                if (masks.shape!=(2,*shape) or points.shape!=(2,2) or
                         not np.isfinite(points).all() or np.any(np.abs(points)>(1200,652))):
                     return
                 self.pair=tuple((a,tuple(map(int,b))) for a,b in zip(masks,points))
@@ -164,7 +168,8 @@ class Survey:
         if not zone or mask is None:
             return visible
         if zone!=self.zone:
-            self._open(zone)
+            self._open(zone,mask.shape)
+        origin=(320,164 if mask.shape[0]==338 else 139)
         if visible is not None:
             if self.pending is None:
                 self.pending=mask,visible
@@ -180,7 +185,7 @@ class Survey:
                     self.pair=self.pending,(mask,visible)
                     self._save()
                 self.pending=mask,visible
-            self.cost=cost_surface(mask,(320,139),(320+visible[0]/4,139+visible[1]/4))
+            self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
             return visible
         if not self.pair:
             return None
@@ -202,6 +207,6 @@ class Survey:
         for (ref,point),projection in zip(self.pair,projections):
             ix,iy=(projection-point)//4
             canvas[t+iy:t+iy+h,l+ix:l+ix+w]|=ref
-        origin=(l+320,t+139)
+        origin=(l+origin[0],t+origin[1])
         self.cost=cost_surface(canvas,origin,(origin[0]+x/4,origin[1]+y/4))
         return x,y

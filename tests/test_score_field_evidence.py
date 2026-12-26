@@ -139,6 +139,24 @@ def test_partial_hud_cover_and_bright_background_do_not_destroy_the_health_obser
     assert len(overhead_bars(raw))==1
 
 
+def test_enemy_observation_does_not_scan_or_forget_a_tracked_gate(monkeypatch):
+    from play_runtime import vision_score_scene as scene
+    f=np.zeros((576,960,3),np.uint8)
+    r=scene.Reader()
+    r.bind(f,f)
+    r.frontier=(65,19)
+    monkeypatch.setattr(r,"life_ratio",lambda *args: .92)
+    monkeypatch.setattr(r,"field",lambda *args:scene.Scene("field",signals=("complete",)))
+    monkeypatch.setattr(scene,"overhead_bars",lambda raw:((450,220,49),))
+    called=[]
+    monkeypatch.setattr(scene,"frontier_offsets",lambda raw:called.append(True) or ((67,19),))
+    combat=r.read(f,"combat","",None,True,True)
+    assert combat.bars and combat.signals==("complete",) and combat.offset is None
+    assert r.frontier==(65,19) and not called
+    monkeypatch.setattr(scene,"overhead_bars",lambda raw:())
+    assert r.read(f,"combat","",None,True,False).offset==(67,19) and len(called)==1
+
+
 def test_bars_require_structured_background_and_have_no_power_to_choose_actions():
     raw=sample()
     raw[390:394,1200:1242]=(30,37,180)

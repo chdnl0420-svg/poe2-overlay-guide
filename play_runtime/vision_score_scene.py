@@ -779,8 +779,10 @@ class Reader:
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
-        points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
         bars=overhead_bars(self.original) if frame is self.frame else ()
+        if bars:
+            return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,bars=bars)
+        points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
                      offset=self.track_frontier(points),bars=bars,frontiers=points)
 

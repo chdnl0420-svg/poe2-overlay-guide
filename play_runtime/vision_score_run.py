@@ -1,4 +1,5 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -69,6 +70,7 @@ class ScoreRun:
         folder = Path(root) / "score_rl"
         self.session = session
         self.encoder = encoder
+        self.encode_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
                                   previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE,
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
@@ -434,7 +436,18 @@ class ScoreRun:
         self.activation = (source, start, count) if count < 2 else None
         return count == 2
 
+    def read_parallel(self,frame,captured,read):
+        if self.pending and captured-self.ack_time<self.pending.action.duration:
+            return read(),None
+        task=self.encode_pool.submit(self.encoder.encode,frame)
+        try:
+            scene=read()
+        finally:
+            encoded=task.result()
+        return scene,encoded
+
     def close(self):
+        self.encode_pool.shutdown(wait=True)
         self.reader.close()
         self.policy.save()
 
@@ -608,7 +621,7 @@ class ScoreRun:
         scores=self.book.observe(zone, kind, atlas, deaths, signals)
         return scene,self._credit_milestones(scores,captured)
 
-    def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound):
+    def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound, encoded=None):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
             return None
         if self.deferred is not None:
@@ -660,7 +673,7 @@ class ScoreRun:
         if holding and not recovered:
             return None
         choices = options(scene, bound() if callable(bound) else bound)
-        embedding = self.encoder.encode(frame)
+        embedding = self.encoder.encode(frame) if encoded is None else encoded
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         for offer,event,amount in recovered:
             terminal = bool(deaths or scene.screen == "death" or offer.zone != zone)
@@ -722,7 +735,7 @@ class ScoreRun:
                                                  (self._name(c) for c in choices))
         index = self.policy.choose(state, vectors, *adjustment)
         self.proposal = Offer(captured, state, choices[index], vectors[index],
-                              float(self.policy.probabilities(state, vectors, *adjustment)[index]), len(choices),
+                              self.policy.chosen_probability, len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
                               scene.mana, scene.life, scene.bars, self.xp,scene.remaining,
                               float(adjustment[0][index]) if len(adjustment)==1 else None,

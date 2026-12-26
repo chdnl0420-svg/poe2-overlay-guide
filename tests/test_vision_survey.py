@@ -4,6 +4,21 @@ import numpy as np
 from play_runtime.vision_survey import Survey, registration
 
 
+def test_tab_wall_path_survives_lower_left_bend_and_bottom_gate(tmp_path):
+    from play_runtime.vision_survey import wall_observation
+    raw=np.zeros((1351,2560,3),np.uint8)
+    path=np.array([(1310,610),(584,610),(584,1040),(1090,1040),(1090,1310),
+                   (1240,1310),(1240,898),(736,898),(736,742),(1310,742)],np.int32)
+    cv2.polylines(raw,[path],True,(158,131,131),2)
+    cv2.line(raw,(55,1110),(272,1272),(158,131,131),2)
+    wall=wall_observation(raw)
+    m=Survey(tmp_path)
+    m.observe("MapA:4",wall,(-120,625))
+    assert m.cost is not None and m.cost.distance>1350
+    assert m.cost.gain((-32,0))>15 and m.cost.gain((0,120))==0
+    assert not wall[-60:,:80].any()
+
+
 def walls():
     image=np.zeros((284,640),np.uint8)
     rng=np.random.default_rng(33)
