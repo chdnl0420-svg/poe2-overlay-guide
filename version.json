@@ -1,5 +1,5 @@
 {
-  "version": "1.1.339",
-  "release_notes": "체력이 72% 미만일 때 피격(hp_drop)이나 움직이는 적 없이도 engaged=True가 유지되어 빈 허공에 얼음화살을 난사하던 버그를 제거하고, 비전투 저체력 시에는 공격 없이 물약만 마시도록 분리했습니다.",
-  "notes": "v1.1.339: Remove low-HP (hp_ratio < 0.72) from combat engaged condition so empty-air attacks never fire without actual hit/motion"
+  "version": "1.1.340",
+  "release_notes": "체크리스트 2-1: 사냥터 Tab 반투명 전체맵 자동 유지(15초 쿨다운), 순수 시각 새 구역 탐험 보상(+0.30)/재방문 감점(-0.22) 연결, Tab 파란 지형선 전투 오탐 억제를 추가했습니다.",
+  "notes": "v1.1.340: Checklist 2-1 - Tab overlay map auto-maintain, pure-visual novelty exploration reward vs revisit penalty, and Tab blue line combat FP suppression"
 }

@@ -137,8 +137,10 @@ def extract_visual_combat_signal(
         h, w = curr_bgr.shape[:2]
         y0, y1 = int(h * 0.14), int(h * 0.74)
         x0, x1 = int(w * 0.14), int(w * 0.86)
-        a = cv2.resize(cv2.cvtColor(prev_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (120, 72), interpolation=cv2.INTER_AREA)
-        b = cv2.resize(cv2.cvtColor(curr_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY), (120, 72), interpolation=cv2.INTER_AREA)
+        a_bgr = cv2.resize(prev_bgr[y0:y1, x0:x1], (120, 72), interpolation=cv2.INTER_AREA)
+        b_bgr = cv2.resize(curr_bgr[y0:y1, x0:x1], (120, 72), interpolation=cv2.INTER_AREA)
+        a = cv2.cvtColor(a_bgr, cv2.COLOR_BGR2GRAY)
+        b = cv2.cvtColor(b_bgr, cv2.COLOR_BGR2GRAY)
         try:
             (dx, dy), resp = cv2.phaseCorrelate(a.astype(np.float32), b.astype(np.float32))
             if not (math.isfinite(dx) and math.isfinite(dy) and resp > 0.08):
@@ -149,7 +151,12 @@ def extract_visual_combat_signal(
         dy = max(-18.0, min(18.0, float(dy)))
         mat = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
         warped_a = cv2.warpAffine(a, mat, (120, 72), borderMode=cv2.BORDER_REPLICATE)
+        warped_a_bgr = cv2.warpAffine(a_bgr, mat, (120, 72), borderMode=cv2.BORDER_REPLICATE)
         diff = cv2.absdiff(warped_a, b)
+        # Suppress translucent blue/cyan Tab overlay map lines so moving with Tab map open never causes empty-air attacks
+        tab_blue_a = (warped_a_bgr[:, :, 0].astype(np.int16) - warped_a_bgr[:, :, 2].astype(np.int16) >= 22) & (warped_a_bgr[:, :, 0] >= 95)
+        tab_blue_b = (b_bgr[:, :, 0].astype(np.int16) - b_bgr[:, :, 2].astype(np.int16) >= 22) & (b_bgr[:, :, 0] >= 95)
+        diff[tab_blue_a | tab_blue_b] = 0
         # Ignore warped borders
         diff[:8, :] = 0
         diff[-8:, :] = 0

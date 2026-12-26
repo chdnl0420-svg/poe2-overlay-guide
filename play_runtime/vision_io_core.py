@@ -1151,6 +1151,25 @@ def extract_tab_minimap_walls_bgr(
     return _join_aligned_walls(walls, max(16, round((full_w or roi_bgr.shape[1])*0.021)))
 
 
+def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 120) -> bool:
+    """중앙 시야에 PoE2 Tab 반투명 전체맵(파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
+    if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    if h < 160 or w < 240:
+        return False
+    y0, y1 = int(h * 0.12), int(h * 0.76)
+    x0, x1 = int(w * 0.16), int(w * 0.84)
+    roi = frame_bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return False
+    try:
+        _mask, px_count = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
+        return int(px_count) >= int(min_wall_pixels)
+    except Exception:
+        return False
+
+
 def _corridor_kernels():
     kernels = []
     for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):

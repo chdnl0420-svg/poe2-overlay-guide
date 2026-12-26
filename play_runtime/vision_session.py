@@ -5548,6 +5548,7 @@ def _play(
         )
         combat_prev_xp_fill = None
         combat_prev_hp_drop = 0.0
+        tab_map_last_toggle_mono = 0.0
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
                 vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
@@ -7855,13 +7856,29 @@ def _play(
                             if cur_moves:
                                 hub_recent_moves.append(cur_moves)
 
+                        if (
+                            pure_vision_ai
+                            and zone_kind in ("field", "combat")
+                            and screen_check_exc is None
+                            and (panel_veto is None or not panel_veto(frame))
+                            and callable(getattr(bot, "is_tab_overlay_map_open_bgr", None))
+                            and (after - tab_map_last_toggle_mono) >= 15.0
+                        ):
+                            try:
+                                if not bot.is_tab_overlay_map_open_bgr(frame):
+                                    _dispatch(bot.call_worker, lost, "press_key", {"keys": "tab", "holdMs": 45})
+                                    tab_map_last_toggle_mono = after
+                                    diag.record_input("press_key", duration_ms=45)
+                                    diag.record_gate("tab_overlay_map_open")
+                            except Exception:
+                                pass
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         if vision_move_rl is not None and _measure_frame_motion_mag is not None and screen_check_exc is None:
                             try:
                                 if move_rl_prev_frame is not None:
                                     _mdx, _mdy, _mmag = _measure_frame_motion_mag(move_rl_prev_frame, frame)
                                     move_rl_last_flow = (_mdx, _mdy, _mmag)
-                                    if vision_move_rl.observe_outcome(_mmag, static_streak=cur_static) is not None:
+                                    if vision_move_rl.observe_outcome(_mmag, static_streak=cur_static, frame_bgr=frame) is not None:
                                         diag.record_vision_move_rl(vision_move_rl.snapshot())
                                 move_rl_prev_frame = frame.copy()
                             except Exception:

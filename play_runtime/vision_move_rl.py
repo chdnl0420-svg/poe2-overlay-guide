@@ -133,26 +133,49 @@ def measure_frame_motion_mag(prev_bgr: Optional[np.ndarray], curr_bgr: Optional[
     return float(dx), float(dy), float(effective_mag)
 
 
+def extract_scene_fingerprint(frame_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """중앙 시야(HUD·Tab 반투명 파란선 제외)에서 16x10 저해상도 정규화 시각 지문을 추출한다."""
+    if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
+        return None
+    h, w = frame_bgr.shape[:2]
+    if h < 120 or w < 200:
+        return None
+    roi = frame_bgr[int(h * 0.16) : int(h * 0.74), int(w * 0.16) : int(w * 0.84)]
+    if roi.size == 0:
+        return None
+    small = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (16, 10), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return (small / 255.0).ravel()
+
+
 def compute_move_reward(
     motion_mag: float,
     *,
     was_static: bool = False,
     static_streak: int = 0,
     repeated_blocked_action: bool = False,
+    novelty_dist: Optional[float] = None,
 ) -> float:
-    """환경 시각 변화 실측 기반 순수 강화학습 보상."""
+    """환경 시각 변화 실측 + 새 구역 탐험/재방문 판별 기반 순수 강화학습 보상."""
     if motion_mag >= 4.0:
-        # 벽/난간 정지 상태에서 탈출해 실제로 크게 이동하면 강한 양의 보상
-        return 0.75 if was_static else 0.40
-    if motion_mag >= 2.0:
-        return 0.35 if was_static else 0.20
-    # 화면이 거의 움직이지 않음(난간/벽 막힘) -> 명확한 음의 보상
-    penalty = -0.45
-    if repeated_blocked_action:
-        penalty -= 0.25
-    if static_streak >= 4:
-        penalty -= 0.10
-    return max(-1.0, penalty)
+        base = 0.75 if was_static else 0.40
+    elif motion_mag >= 2.0:
+        base = 0.35 if was_static else 0.20
+    else:
+        penalty = -0.45
+        if repeated_blocked_action:
+            penalty -= 0.25
+        if static_streak >= 4:
+            penalty -= 0.10
+        return max(-1.0, penalty)
+
+    if novelty_dist is not None:
+        if novelty_dist >= 0.13:
+            # 새로 열린 안 가본 구역 진입 -> 탐험 보상 가점
+            base += 0.30
+        elif novelty_dist <= 0.065:
+            # 최근 이미 방문한 똑같은 빈 방 맴돌기 -> 재방문 감점
+            base -= 0.22
+    return max(-1.0, min(1.0, round(float(base), 4)))
 
 
 def _softmax(logits: List[float], temperature: float = 1.0) -> List[float]:
@@ -210,6 +233,9 @@ class VisionMovePolicyRL:
         self.decisions: int = 0
         self.learns: int = 0
         self.escape_successes: int = 0
+        self.novelty_discoveries: int = 0
+        self.revisit_penalties: int = 0
+        self.last_novelty: float = 0.0
         self.policy_changed: bool = False
         self.last_action: str = ""
         self.last_reward: float = 0.0
@@ -221,6 +247,7 @@ class VisionMovePolicyRL:
         self._last_action_idx: int = -1
         self._last_blocked: bool = False
         self._recent_blocked_counts: List[int] = [0] * NUM_MOVE_ACTIONS
+        self._visited_fingerprints: List[np.ndarray] = []
         self._policy_sha: str = ""
 
         self._load()
@@ -368,11 +395,27 @@ class VisionMovePolicyRL:
         self.last_probs = [round(p, 4) for p in probs]
         return dec
 
+    def _score_novelty(self, frame_bgr: Optional[np.ndarray]) -> Optional[float]:
+        fp = extract_scene_fingerprint(frame_bgr)
+        if fp is None:
+            return None
+        if not self._visited_fingerprints:
+            self._visited_fingerprints.append(fp)
+            return None
+        min_dist = min(float(np.abs(fp - prev).mean()) for prev in self._visited_fingerprints)
+        # Only append sufficiently distinct snapshots to keep rolling memory of 30 recent scenes
+        if min_dist >= 0.075:
+            self._visited_fingerprints.append(fp)
+            if len(self._visited_fingerprints) > 30:
+                self._visited_fingerprints.pop(0)
+        return round(min_dist, 4)
+
     def observe_outcome(
         self,
         motion_mag: float,
         *,
         static_streak: int = 0,
+        frame_bgr: Optional[np.ndarray] = None,
     ) -> Optional[float]:
         dec = self._pending
         if dec is None:
@@ -382,11 +425,19 @@ class VisionMovePolicyRL:
         obs = dec.obs
         was_blocked = motion_mag < 2.0
         repeated_blocked = was_blocked and (self._last_action_idx == a_idx and self._last_blocked)
+        novelty_dist = self._score_novelty(frame_bgr) if (frame_bgr is not None and not was_blocked) else None
+        if novelty_dist is not None:
+            self.last_novelty = novelty_dist
+            if novelty_dist >= 0.13:
+                self.novelty_discoveries += 1
+            elif novelty_dist <= 0.065:
+                self.revisit_penalties += 1
         reward = compute_move_reward(
             motion_mag,
             was_static=self._pending_was_static,
             static_streak=static_streak,
             repeated_blocked_action=repeated_blocked,
+            novelty_dist=novelty_dist,
         )
         if was_blocked:
             self._recent_blocked_counts[a_idx] = min(6, self._recent_blocked_counts[a_idx] + 1)
@@ -458,6 +509,9 @@ class VisionMovePolicyRL:
             "decisions": self.decisions,
             "learns": self.learns,
             "escape_successes": self.escape_successes,
+            "novelty_discoveries": self.novelty_discoveries,
+            "revisit_penalties": self.revisit_penalties,
+            "last_novelty": self.last_novelty,
             "last_action": self.last_action,
             "last_reward": self.last_reward,
             "last_motion_mag": self.last_motion_mag,

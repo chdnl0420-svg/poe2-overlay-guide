@@ -1,0 +1,60 @@
+import cv2
+import numpy as np
+
+from play_runtime.vision_combat_rl import extract_visual_combat_signal
+from play_runtime.vision_io_core import is_tab_overlay_map_open_bgr
+from play_runtime.vision_move_rl import VisionMovePolicyRL, compute_move_reward
+
+
+def test_is_tab_overlay_map_open_detects_translucent_blue_lines():
+    # Dark scene without Tab map -> False
+    no_tab = np.full((576, 960, 3), 30, dtype=np.uint8)
+    assert is_tab_overlay_map_open_bgr(no_tab) is False
+
+    # Scene with PoE2 Tab overlay translucent blue/cyan map lines -> True
+    with_tab = no_tab.copy()
+    for y in range(120, 400, 18):
+        cv2.line(with_tab, (220, y), (720, y + 10), (195, 130, 50), 2)
+    for x in range(240, 700, 32):
+        cv2.line(with_tab, (x, 120), (x + 8, 390), (195, 130, 50), 2)
+    assert is_tab_overlay_map_open_bgr(with_tab) is True
+
+
+def test_tab_overlay_blue_lines_moving_do_not_trigger_combat_false_positive():
+    base = np.full((576, 960, 3), 35, dtype=np.uint8)
+    f1 = base.copy()
+    f2 = base.copy()
+    # Translucent blue Tab map lines shifting across frames as character walks
+    cv2.line(f1, (260, 150), (360, 260), (210, 150, 60), 3)
+    cv2.line(f2, (280, 150), (380, 260), (210, 150, 60), 3)
+    sig = extract_visual_combat_signal(f1, f2, hp_ratio=1.0, mp_ratio=1.0, prev_hp_ratio=1.0, since_attack_sec=5.0)
+    assert sig["engaged"] is False
+    assert sig["strong_localized_motion"] is False
+
+
+def test_vision_move_rl_rewards_novel_area_and_penalizes_revisit(tmp_path):
+    assert compute_move_reward(5.0, novelty_dist=0.22) > compute_move_reward(5.0, novelty_dist=0.04)
+
+    mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
+    rl = VisionMovePolicyRL(tmp_path, model_hash=mh, seed=5)
+    room_a = np.full((576, 960, 3), 40, dtype=np.uint8)
+    room_b = np.full((576, 960, 3), 185, dtype=np.uint8)
+
+    # First move establishes baseline scene A
+    rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_base = rl.observe_outcome(5.0, frame_bgr=room_a)
+    assert r_base is not None
+
+    # Moving back into same room A -> revisit penalty
+    rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_revisit = rl.observe_outcome(5.0, frame_bgr=room_a)
+    assert r_revisit is not None and r_revisit < r_base
+
+    # Moving into brand-new room B -> novelty exploration bonus
+    rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_novel = rl.observe_outcome(5.0, frame_bgr=room_b)
+    assert r_novel is not None and r_novel > r_base
+
+    snap = rl.snapshot()
+    assert snap["novelty_discoveries"] >= 1
+    assert snap["revisit_penalties"] >= 1
