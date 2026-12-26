@@ -221,6 +221,42 @@ def _pixel(point):
     return round(point[0] * 960), round(point[1] * 576)
 
 
+def _grid_axis(profile, start, pitch, count):
+    strength = np.maximum(0., profile - .5 * (np.roll(profile,2) + np.roll(profile,-2)))
+    centers = np.arange(round(start-.45*pitch),round(start+.45*pitch))
+    steps = np.linspace(pitch*.96, pitch*1.04, 49)
+    probes = np.rint(centers[:,None,None] + steps[None,:,None] * np.arange(count+1)).astype(int)
+    samples = strength[probes.clip(0,len(profile)-1)]
+    quality = np.minimum(samples,42.).mean(axis=-1)
+    i,j = np.unravel_index(np.argmax(quality),quality.shape)
+    if (samples[i,j] > 8.).sum() < count*.7:
+        return None
+    return probes[i,j]
+
+
+def stamped_cells(raw):
+    if raw is None:
+        return ()
+    h,w = raw.shape[:2]
+    pitch = h * .0486
+    area = cv2.cvtColor(raw,cv2.COLOR_BGR2GRAY)
+    xs = _grid_axis(area[round(h*.57):round(h*.78)].mean(axis=0), w*.683, pitch, 12)
+    ys = _grid_axis(area[:,round(w*.696):round(w*.98)].mean(axis=1), h*.55, pitch, 5)
+    if xs is None or ys is None or xs[-1] > w or ys[-1] > h:
+        return ()
+    points = []
+    for row in range(5):
+        for col in range(10):
+            x,y = xs[col+1],ys[row+1]
+            tile = raw[y-round(.40*pitch):y-2,x-round(.30*pitch):x-2]
+            mask = cv2.inRange(cv2.cvtColor(tile,cv2.COLOR_BGR2HSV),(0,0,144),(180,78,255))
+            marks = cv2.connectedComponentsWithStats(mask)[2][1:]
+            if any(ww <= .085*pitch and .145*pitch <= hh <= .30*pitch
+                   and hh >= 3*ww and count >= .75*hh for _,_,ww,hh,count in marks):
+                points.append((round(float(x+xs[col])*480/w),round(float(y+ys[row])*288/h)))
+    return tuple(points)
+
+
 def _close_button(frame, bounds):
     x1,y1,x2,y2 = bounds
     pixels = [(x,y) for x in range(x1,x2) for y in range(y1,y2)
@@ -420,6 +456,21 @@ class Reader:
                 targets.append(Target("tab",(x,y)))
         return Scene("stash",tuple(targets))
 
+    def item_tier(self, frame, cursor):
+        x,y = cursor
+        band = frame[8:y-8,max(0,x-68):x+68].max(axis=2).astype(np.float32)
+        candidates = np.flatnonzero((band.mean(axis=1)>45) & (band.std(axis=1)<16))
+        for line in candidates:
+            if line+17 >= len(band):
+                continue
+            body = band[line+4:line+19]
+            if (body>105).sum() < 16 or (body<65).mean() < .38:
+                continue
+            top = int(line)+8
+            rows = self.region(frame, (max(0,x-137),top-3,min(959,x+137),min(top+46,y)),4.)
+            return waystone_tier(row["text"] for row in rows)
+        return 0
+
     def atlas(self, frame, obs, cursor):
         targets = []
         signals = ["atlas"]
@@ -430,14 +481,14 @@ class Reader:
                 if obs.activate_button_enabled and obs.activate_button_point:
                     targets.append(Target("activate", _pixel(obs.activate_button_point)))
             elif obs.inventory_open:
-                for xy in obs.unidentified_slots:
-                    x, y = _pixel(xy)
+                stamps = stamped_cells(self.original) if self.frame is frame else ()
+                points = stamps or tuple(_pixel(p) for p in obs.unidentified_slots)
+                for x,y in points:
                     if not 650 <= x < 906 or not 316 <= y < 463:
                         continue
                     tier = 0
                     if cursor and abs(cursor[0] - x) < 8 and abs(cursor[1] - y) < 8:
-                        rows = self.region(frame, (488,26,957,y), 3.)
-                        tier = waystone_tier(r["text"] for r in rows)
+                        tier = self.item_tier(frame,(x,y))
                     targets.append(Target("stone" if tier == 1 else "unread", (x, y)))
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes

@@ -72,3 +72,36 @@ def test_typo_with_verified_inventory_header_can_only_close_and_never_transfer(m
     assert reader.stash(frame,None) is None
     frame[:,:480]=0
     assert reader.stash(frame,None).targets == (Target("close",(943,35)),)
+
+
+def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
+    r = Reader()
+    f = np.zeros((576,960,3),np.uint8)
+    def local(crop, scale):
+        assert crop.shape[0] < 75 and crop.shape[1] <= 280
+        return [{"text":"경로석 (1등급)"}]
+    monkeypatch.setattr(r,"read_text",local)
+    assert r.item_tier(f,(669,390)) == 0
+    f[162:164,560:779] = (63,116,133)
+    f[174:183,630:715:2] = (177,193,225)
+    assert r.item_tier(f,(669,390)) == 1
+    monkeypatch.setattr(r,"read_text",lambda *a:[{"text":"엑잘티드 오브"}])
+    assert r.item_tier(f,(669,390)) == 0
+
+
+def test_inventory_grid_and_tier_stamp_only_offer_hover_not_transfer():
+    from play_runtime.vision_score_scene import stamped_cells
+    raw = np.zeros((1351,2560,3),np.uint8)
+    assert not stamped_cells(raw)
+    for i in range(6):
+        raw[738+i*66,1748:2541] = 95
+    for i in range(13):
+        raw[738:1069,1748+i*66] = 118
+    raw[914:927,1806:1808] = 207
+    raw[914:927,1806+11*66:1808+11*66] = 207
+    points = stamped_cells(raw)
+    assert len(points) == 1
+    x,y = points[0]
+    assert abs(x-668)<2 and abs(y-385)<2
+    raw[913:929,1790:1812] = 192
+    assert not stamped_cells(raw)

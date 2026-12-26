@@ -46,6 +46,8 @@ def test_reading_occupied_bag_square_only_allows_hover_until_its_tooltip_verifie
     obs = AtlasObservation(zone_kind="hideout", atlas_ui_open=True, inventory_open=True,
                            atlas_node_selected=True, unidentified_slots=((.72,.68),))
     frame = np.full((576, 960, 3), 32, np.uint8)
+    frame[180:182,590:790] = (100,120,155)
+    frame[188:197,653:732:2] = 171
     reader = scene.Reader()
     monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [{"text": "경로석 (1등급)"}])
     assert reader.atlas(frame, obs, None).targets == (Target("unread", (691, 392)),)
