@@ -35,6 +35,27 @@ def test_gold_name_and_shield_stripe_do_not_hide_health_or_split_the_fill():
     assert health_bar(frame) is None
 
 
+def test_empty_and_first_pixels_need_anchored_hud_and_no_floating_color():
+    raw=sample()
+    raw[-12:-9,722:730]=(119,163,185)
+    assert experience_edge(raw) is None
+    raw[-20,722:1838]=85
+    raw[-18,722:1838]=34
+    raw[-7,722:1838]=43
+    raw[-5,722:1838]=20
+    assert experience_edge(raw)==8/1116
+    raw[-12:-9,722:730]=48
+    assert experience_edge(raw)==0.
+    raw[-12:-9,722]=(119,163,185)
+    assert experience_edge(raw)==1/1116
+    raw[-12:-9,731:735]=(119,163,185)
+    assert experience_edge(raw) is None
+    raw[-12:-9,722:1838]=(119,163,185)
+    assert experience_edge(raw)==1.
+    raw[-12:-9,1837]=48
+    assert experience_edge(raw)==1115/1116
+
+
 def test_original_bar_edge_detects_tiny_gain_without_skill_icons_or_background_noise():
     raw=sample()
     assert experience_edge(raw) is None

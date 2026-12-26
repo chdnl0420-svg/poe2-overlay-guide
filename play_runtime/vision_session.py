@@ -1428,6 +1428,7 @@ class _ZoneTracker:
         self._log_zone_name = ""
         self._instance_key = ""
         self.instance_started_at = None
+        self.last_atlas = None
         self._last_kind = "unknown"
         self._last_key = ""
         self._last_zone_name = ""
@@ -1487,6 +1488,7 @@ class _ZoneTracker:
         self._log_zone_name = ""
         self._instance_key = ""
         self.instance_started_at = None
+        self.last_atlas = None
 
     def _read_controller_zone(self):
         ctrl = self._controller
@@ -1617,6 +1619,8 @@ class _ZoneTracker:
             self._log_zone_kind = kind
             self._log_zone_key = norm_key
             self._log_zone_name = extracted.strip()
+            if self.is_atlas_map and not generated and self._log_zone_name != self._instance_key.partition(":")[0]:
+                self.last_atlas = self._instance_key,self._log_zone_name
 
     def _poll_log(self, mono_now):
         if self._target_pid is None or self._target_pid <= 0:
@@ -6802,6 +6806,8 @@ def _play(
 
                 def _play_score_frame():
                     nonlocal after, perf_hideout_portal_acked
+                    prior = zone_tracker.last_atlas
+                    score_run.reader.return_label = prior[1] if prior and prior[0]==score_run.book.unfinished else ""
                     raw_detail = str(getattr(screen_check_exc, "detail", "") or "")
                     def read_scene(pixels, meta, detail, banner=False):
                         cursor = (

@@ -69,6 +69,30 @@ def test_waypoint_is_not_a_portal_or_a_map_device(monkeypatch):
     assert [t.name for t in options.targets] == ["waypoint"]
 
 
+def test_edge_on_portal_requires_matching_hub_destination_before_offering_safe_caption(monkeypatch):
+    import cv2
+    from play_runtime.vision_score_scene import Reader,options
+    reader=Reader()
+    im=np.zeros((576,960,3),np.uint8)
+    cv2.ellipse(im,(596,490),(15,48),-5,0,360,(249,185,90),9)
+    def caption(f,box,scale):
+        return [dict(x=604-box[0]-12,y=424-box[1]-4,w=24,h=8,text="실험 해안")]
+    monkeypatch.setattr(reader,"region",caption)
+    reader.return_label="다른 지도"
+    assert not reader.hub(im,"hideout").targets
+    reader.return_label="실험 해안"
+    scene=reader.hub(im,"hideout")
+    assert scene.targets==(Target("ring",(604,424)),)
+    assert not reader.hub(im,"town").targets
+    assert not any(p.point==(596,490) for p in options(scene,()))
+    im[:]=0
+    assert not reader.hub(im,"hideout").targets
+    cv2.line(im,(590,440),(610,536),(247,192,112),10)
+    assert reader.hub(im,"hideout").targets==(Target("ring",(604,424)),)
+    reader.return_label="다른 지도"
+    assert not reader.hub(im,"hideout").targets
+
+
 def test_ring_requires_hollow_portal_not_a_glowing_spot():
     import cv2
     from play_runtime.vision_score_scene import rings

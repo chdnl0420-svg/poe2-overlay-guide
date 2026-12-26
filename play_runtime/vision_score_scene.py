@@ -85,10 +85,16 @@ def experience_edge(raw):
     blue,green,red = bar.mean(axis=0).T
     filled = (red>112) & (red-green>=8) & (red-blue>32)
     empty = (red>=22) & (red<100) & (np.abs(red-blue)<20)
-    if filled[:20].mean()<.72 or empty[-20:].mean()<.72:
+    marks = np.flatnonzero(filled)
+    index = int(marks[-1])+1 if len(marks) else 0
+    if index<20 or index>len(red)-20:
+        rim = raw[h-np.rint(np.array([20,18,7,5])*scale).astype(int),
+                  w//2-half:w//2+half].mean(axis=(1,2))
+        if rim[0]-rim[1]<24 or rim[2]-rim[3]<12 or (index<20 and not filled[:index].all()):
+            return None
+    elif filled[:20].mean()<.72 or empty[-20:].mean()<.72:
         return None
-    index = np.flatnonzero(filled)[-1] + 1
-    if filled[:index].mean()<.86 or empty[index:].mean()<.86:
+    if (index and filled[:index].mean()<.86) or (index<len(red) and empty[index:].mean()<.86):
         return None
     return float(index / len(red))
 
@@ -497,7 +503,7 @@ def stash_border_only(frame, close):
     return True
 
 
-def rings(frame):
+def rings(frame,caption=None):
     b, g, r = cv2.split(frame)
     blue = (b.astype(np.int16) - r > 28) & (b > 183)
     bright = ((b > 200) & (g > 105) & (blue | ((r > 188) & (g > 215)))).astype(np.uint8)
@@ -518,6 +524,15 @@ def rings(frame):
         cv2.ellipse(band, ((x,y), (w+8,h+8), angle), 1, 9)
         if bright[band > 0].mean() >= .6 and blue[band > 0].mean() >= .25:
             locations.append((round(x), round(y)))
+    if caption and not locations:
+        for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:]:
+            if not (60<h<175 and 8<w<.66*h and n>.12*w*h and y>=42):
+                continue
+            if np.count_nonzero(blue[y:y+h,x:x+w])<.18*n:
+                continue
+            point=caption(int(x+w//2),int(y))
+            if point and point not in locations:
+                locations.append(point)
     return locations
 
 
@@ -555,6 +570,7 @@ class Reader:
         self.frontier = None
         self.frontier_misses = 0
         self.last_life = None
+        self.return_label = ""
 
     def life_ratio(self, frame, estimate):
         rows = self.region(frame,(15,425,110,452),4.)
@@ -813,13 +829,27 @@ class Reader:
                 yield Target("stash",(x,y))
 
     def hub(self, frame, kind):
+        def caption(x,y):
+            left,top=max(0,x-72),max(0,y-44)
+            rows=self.region(frame,(left,top,min(960,x+72),y+32),2.)
+            match=[]
+            for row in rows:
+                if "".join(row["text"].split())!="".join(self.return_label.split()):
+                    continue
+                px=left+round(row["x"]+row["w"]/2)
+                py=top+round(row["y"]+row["h"]/2)
+                if abs(px-x)<32 and -24<=y-py<40 and 65<=px<895 and 60<=py<435:
+                    match.append((px,py))
+            return match[0] if len(match)==1 else None
+
         targets = []
         waypoint = _waypoint(frame, self.region)
         if kind == "hideout":
             targets.extend(self._landmark_targets(frame))
         if waypoint:
             targets.append(Target("waypoint", waypoint))
-        targets.extend(Target("ring", point) for point in rings(frame)
+        matcher=caption if kind=="hideout" and self.return_label else None
+        targets.extend(Target("ring", point) for point in rings(frame,matcher)
                        if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)
         return Scene(kind, tuple(targets))
 

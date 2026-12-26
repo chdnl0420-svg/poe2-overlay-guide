@@ -62,6 +62,16 @@ def test_localized_hideout_keeps_generated_key_and_ignores_scene_tabs():
     assert tracker.instance_key == "HideoutFelled:1"
 
 
+def test_prior_map_caption_is_linked_to_instance_and_reset_with_process():
+    tracker=_ZoneTracker()
+    tracker.bind_target(36)
+    feed(tracker,'Generating level 65 area "MapTrial" with seed 7','[SCENE] Set Source [실험 해안]',
+         'Generating level 65 area "HideoutShrine" with seed 1','[SCENE] Set Source [성소 은신처]')
+    assert tracker.last_atlas==("MapTrial:7","실험 해안")
+    tracker.bind_target(71)
+    assert tracker.last_atlas is None
+
+
 def test_silence_and_elapsed_time_are_never_completion_proof():
     for elapsed, idle in [(10, 26), (241, 0), (7200, 600)]:
         obs = build_atlas_observation_from_frame(
