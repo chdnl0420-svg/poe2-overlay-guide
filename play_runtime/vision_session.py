@@ -5860,7 +5860,45 @@ def _play(
             diag.stage_ok("worker")
 
             diag.stage("overlay", "오버레이 연결")
-            overlay = session.spawn(controller.command("overlay"))
+
+            class _SelfOverlayHeartbeat:
+                """구 몬스터 디버그 오버레이(--play-overlay) 없이 순수 AI 자체 하트비트를 유지한다."""
+
+                def __init__(self, _bot_mod, _cancel_ev):
+                    self.pid = os.getpid()
+                    self._bot = _bot_mod
+                    self._stop = threading.Event()
+                    self._cancel = _cancel_ev
+                    self._write_once()
+                    self._thread = threading.Thread(target=self._loop, daemon=True, name="vision-self-heartbeat")
+                    self._thread.start()
+
+                def _write_once(self):
+                    try:
+                        self._bot.write_json_safe(
+                            self._bot.OVERLAY_HEARTBEAT_FILE,
+                            {"running": True, "pid": self.pid, "ts": time.time(), "mode": "pure_vision_ai"},
+                        )
+                    except Exception:
+                        pass
+
+                def _loop(self):
+                    while not self._stop.is_set() and not self._cancel.is_set():
+                        self._write_once()
+                        self._stop.wait(0.35)
+
+                def poll(self):
+                    return None if (not self._stop.is_set() and self._thread.is_alive()) else 0
+
+                def terminate(self):
+                    self._stop.set()
+
+                def wait(self, timeout=None):
+                    self._stop.set()
+                    self._thread.join(timeout=timeout)
+                    return 0
+
+            overlay = _SelfOverlayHeartbeat(bot, cancel)
             session.children.append(overlay)
             deadline = time.monotonic() + 5
             while not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0):
