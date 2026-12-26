@@ -1381,12 +1381,23 @@ def _should_hub_explore_walk(
     )
 
 
+DEFAULT_PURE_VISION_AI = True
+
+
+def _allow_local_combat_override(*, pure_vision_ai: bool = DEFAULT_PURE_VISION_AI) -> bool:
+    """In pure vision AI mode, neural model (candidate.pt + PracticePPO) decides combat directly without OpenCV monster override."""
+    return not bool(pure_vision_ai)
+
+
 def _should_field_explore_walk(
     *,
     zone_kind: str,
     field_empty_streak: int,
     static_streak: int = 0,
+    pure_vision_ai: bool = False,
 ) -> bool:
+    if pure_vision_ai:
+        return False
     return bool(zone_kind not in ("hideout", "town") and (field_empty_streak >= 10 or static_streak >= 14))
 
 
@@ -2594,6 +2605,7 @@ class _SessionDiag:
         self.model_id = ""
         self.mode = "preview" if preview else ("practice" if practice else "regular")
         self.mode_label = "미리보기" if preview else ("연습 AI" if practice else "가이드 AI")
+        self.pure_vision_ai = bool(DEFAULT_PURE_VISION_AI and practice and not preview)
         self.running = True
         self.state = "starting"
         self.current_stage = "preflight"
@@ -3351,6 +3363,7 @@ class _SessionDiag:
             "session_id": self.session_id,
             "mode": self.mode,
             "mode_label": self.mode_label,
+            "pure_vision_ai": self.pure_vision_ai,
             "running": self.running,
             "state": self.state,
             "stage": self.current_stage,
@@ -4267,8 +4280,11 @@ def _should_attempt_ground_loot_pickup(
     now_mono: float,
     last_pickup_mono: float,
     cooldown_sec: float = 1.5,
+    pure_vision_ai: bool = False,
 ) -> bool:
     """Attempt safe ground loot pickup in field/combat whenever not actively fighting and cooldown elapsed."""
+    if pure_vision_ai:
+        return False
     if pre_kind not in ("field", "combat"):
         return False
     if combat_active:
@@ -5390,6 +5406,7 @@ def _play(
         field_explore_idx = 0
         field_explore_rot_at = 0.0
         last_revive_click_mono = 0.0
+        pure_vision_ai = bool(DEFAULT_PURE_VISION_AI and practice is True and not preview)
         last_hud_diag_refresh_mono = -999.0
         last_loot_pickup_mono = -999.0
         hunt_started_mono = 0.0
@@ -7449,7 +7466,8 @@ def _play(
                     _deaths_delta = max(0, _cur_deaths - combat_prev_deaths)
                     combat_prev_deaths = _cur_deaths
                     if (
-                        zone_kind in ("field", "combat")
+                        _allow_local_combat_override(pure_vision_ai=pure_vision_ai)
+                        and zone_kind in ("field", "combat")
                         and screen_check_exc is None
                         and (panel_veto is None or not panel_veto(frame))
                     ):
@@ -7685,6 +7703,7 @@ def _play(
                             zone_kind=zone_kind,
                             field_empty_streak=field_empty_streak,
                             static_streak=cur_static,
+                            pure_vision_ai=pure_vision_ai,
                         ):
                             now_exp = time.monotonic()
                             field_explore_idx, field_explore_rot_at = _advance_hub_explore_dir(
@@ -7719,6 +7738,7 @@ def _play(
                                 now_mono=after,
                                 last_pickup_mono=last_loot_pickup_mono,
                                 cooldown_sec=1.5,
+                                pure_vision_ai=pure_vision_ai,
                             )
                             and callable(getattr(bot, "pick_nearest_ground_loot_point", None))
                         ):
