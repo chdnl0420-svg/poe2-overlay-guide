@@ -249,6 +249,65 @@ def _detect_inventory_panel_header(bgr: Any, h: int, w: int, *, client_y: bool =
     return cx.size > 0 and float(cx[:, :, 2].max()) >= 140.0 and float(cx.std()) >= 18.0
 
 
+def scan_inventory_slots_summary(
+    frame: Any,
+    anchors: Optional[Dict[str, Any]] = None,
+    *,
+    client_y: bool = False,
+) -> Dict[str, Any]:
+    """Scan 12x5 inventory grid and return inventory_open, empty_count, and safe_loot_points (equipped zone excluded)."""
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) != 3:
+        return {"inventory_open": False, "empty_count": 60, "occupied_count": 0, "safe_loot_points": ()}
+    bgr = frame[:, :, :3] if frame.shape[2] == 4 else frame
+    if bgr.shape[2] != 3:
+        return {"inventory_open": False, "empty_count": 60, "occupied_count": 0, "safe_loot_points": ()}
+    h, w = int(bgr.shape[0]), int(bgr.shape[1])
+    anc = anchors if isinstance(anchors, dict) else load_atlas_ui_anchors()
+    if not _detect_inventory_panel_header(bgr, h, w, client_y=client_y):
+        return {"inventory_open": False, "empty_count": 60, "occupied_count": 0, "safe_loot_points": ()}
+    inv_cfg = (anc.get("atlas_ui", {}) if isinstance(anc, dict) else {}).get("inventory_panel", {})
+    bounds = inv_cfg.get("inventory_12x5_grid_bounds_norm")
+    if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
+        bounds = (0.684, 0.561, 0.987, 0.793)
+    gx0, gy0, gx1, gy1 = [float(v) for v in bounds]
+    if client_y:
+        gy0, gy1 = _to_client_y(gy0), _to_client_y(gy1)
+    cw = (gx1 - gx0) / 12.0
+    ch = (gy1 - gy0) / 5.0
+    empty_count = 0
+    occupied: list[Tuple[float, float]] = []
+    for row in range(5):
+        for col in range(12):
+            cx0 = gx0 + (col + 0.18) * cw
+            cy0 = gy0 + (row + 0.18) * ch
+            cx1 = gx0 + (col + 0.82) * cw
+            cy1 = gy0 + (row + 0.82) * ch
+            cell = bgr[
+                max(0, int(round(cy0 * h))) : min(h, int(round(cy1 * h))),
+                max(0, int(round(cx0 * w))) : min(w, int(round(cx1 * w))),
+            ]
+            if cell.size == 0:
+                continue
+            m = float(cell.mean())
+            s = float(cell.std())
+            if m < 15.0 and s < 8.0:
+                empty_count += 1
+            elif m >= 22.0 and s >= 18.0:
+                cx = round(gx0 + (col + 0.5) * cw, 4)
+                cy = round(gy0 + (row + 0.5) * ch, 4)
+                if not is_point_in_equipped_danger_zone(cx, cy, anc) and not (0.678 <= cx <= 0.992 and 0.105 <= cy <= 0.555):
+                    occupied.append((cx, cy))
+    inv_open = (empty_count + len(occupied)) >= 20
+    if not inv_open:
+        return {"inventory_open": False, "empty_count": 60, "occupied_count": 0, "safe_loot_points": ()}
+    return {
+        "inventory_open": True,
+        "empty_count": int(empty_count),
+        "occupied_count": int(len(occupied)),
+        "safe_loot_points": tuple(occupied),
+    }
+
+
 def _scan_inventory_waystone_candidates(
     bgr: Any,
     h: int,
@@ -519,6 +578,9 @@ def build_atlas_observation_from_frame(
     foreground_ok: bool = True,
     esc_pressed: bool = False,
     now: Optional[float] = None,
+    hunt_elapsed_sec: float = 0.0,
+    no_enemy_no_frontier_sec: float = 0.0,
+    cleanup_steps_done: bool = False,
 ) -> "AtlasObservation":
     """Derive AtlasObservation from a BGR/BGRA frame using fixed UI chrome + dynamic detection."""
     anc = anchors if isinstance(anchors, dict) else load_atlas_ui_anchors()
@@ -557,7 +619,21 @@ def build_atlas_observation_from_frame(
     client_y = top_chrome_mode == "client"
 
     # 2) Check inventory 12x5 grid & waystone candidates (never inside equipped danger zone)
-    inventory_open, waystone_cands = _scan_inventory_waystone_candidates(bgr, h, w, anc, client_y=client_y)
+    inv_summary = scan_inventory_slots_summary(bgr, anc, client_y=client_y)
+    inventory_open = bool(inv_summary["inventory_open"])
+    empty_count = int(inv_summary["empty_count"])
+    waystone_cands = [
+        WaystoneCandidate(
+            source="inventory",
+            x=cx,
+            y=cy,
+            item_text="경로석 웨이스트스톤",
+            item_type="Waystone",
+            in_equipped_region=False,
+            tier=1,
+        )
+        for cx, cy in inv_summary["safe_loot_points"]
+    ] if inventory_open else []
 
     # 3) Dynamic node panel + 2x2 waystone slot + activate button ('이동') scan across vertical offsets
     activate_pt: Optional[Tuple[float, float]] = None
@@ -692,6 +768,8 @@ def build_atlas_observation_from_frame(
                 map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
         portal_pt = _detect_portal_point(bgr, h, w)
 
+    inv_full = bool(inventory_open and empty_count <= 6)
+    map_done = bool(float(no_enemy_no_frontier_sec) >= 25.0 or float(hunt_elapsed_sec) >= 240.0)
     return AtlasObservation(
         zone_kind=zone_kind,
         goal_text=goal_text,
@@ -708,7 +786,11 @@ def build_atlas_observation_from_frame(
         waystone_slot_point=waystone_slot_pt,
         map_activated=(portal_pt is not None and not atlas_ui_open),
         portal_point=portal_pt,
+        return_portal_point=portal_pt if zone_kind in ("field", "combat") else None,
         inventory_open=inventory_open,
+        inventory_full=inv_full,
+        map_completed=map_done,
+        cleanup_done=bool(cleanup_steps_done),
         candidates=tuple(waystone_cands) if (atlas_ui_open and inventory_open) else (),
         entered_field_zone=(zone_kind in ("field", "combat")),
         now=now,

@@ -72,7 +72,7 @@ def build_hideout_action_steps(
             for st in build_stash_restock_steps(max_items=2):
                 raw_steps.append(HideoutInputStep(st.action, st.label, point=st.point, delay_sec=0.65))
         elif action == "stash_loot" and safe_loot_points:
-            for st in build_stash_loot_steps(safe_loot_points):
+            for st in build_stash_loot_steps(tuple(safe_loot_points)[:12]):
                 raw_steps.append(HideoutInputStep(st.action, st.label, point=st.point, delay_sec=0.55))
 
     # 4th axis: Trade / Crafting

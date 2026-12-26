@@ -66,6 +66,7 @@ try:
         build_atlas_observation_from_frame as _build_atlas_obs,
         is_atlas_mapping_goal as _is_atlas_mapping_goal,
         load_atlas_ui_anchors as _load_atlas_ui_anchors,
+        scan_inventory_slots_summary as _scan_inventory_slots_summary,
         validate_click_point_safety as _validate_atlas_click_safety,
     )
 except ImportError:
@@ -74,6 +75,7 @@ except ImportError:
     _build_atlas_obs = None
     _is_atlas_mapping_goal = None
     _load_atlas_ui_anchors = None
+    _scan_inventory_slots_summary = None
     _validate_atlas_click_safety = None
 
 try:
@@ -4227,7 +4229,7 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
         raise
 
 
-def _clear_aim(bot, frame, point):
+def _clear_aim(bot, frame, point, *, allow_ground_label=False):
     zones = bot.build_interaction_zones_bgr(frame)
     x, y = point
     for name, mask in (("aim_forbidden_zone", zones.forbidden), ("aim_waypoint_zone", zones.waypoint_mask)):
@@ -4250,12 +4252,13 @@ def _clear_aim(bot, frame, point):
             code=name,
             category="guard",
         )
-    _require(
-        bot.ground_label_at(frame, point) is False,
-        "바닥 아이템 이름표 조준이 차단되었습니다.",
-        code="aim_ground_label",
-        category="guard",
-    )
+    if not allow_ground_label:
+        _require(
+            bot.ground_label_at(frame, point) is False,
+            "바닥 아이템 이름표 조준이 차단되었습니다.",
+            code="aim_ground_label",
+            category="guard",
+        )
     _require(
         bot.waypoint_destination(frame, point) is False,
         "웨이포인트 목적지 조준이 차단되었습니다.",
@@ -5333,6 +5336,12 @@ def _play(
         field_explore_rot_at = 0.0
         last_revive_click_mono = 0.0
         last_hud_diag_refresh_mono = -999.0
+        last_loot_pickup_mono = -999.0
+        hunt_started_mono = 0.0
+        last_enemy_or_frontier_mono = 0.0
+        cleanup_steps_done = False
+        cleanup_stash_enqueued = False
+        cleanup_inv_open_sent_mono = -999.0
         combat_prev_hp_ratio = None
         combat_last_hit_mono = -999.0
         combat_last_flask_mono = -999.0
@@ -6376,6 +6385,43 @@ def _play(
                                         atlas_controller = _AtlasMappingController(root_path)
                                     if _build_atlas_obs is not None:
                                         _atlas_anchors = _load_atlas_ui_anchors() if _load_atlas_ui_anchors is not None else None
+                                        _inv_summary_hub = (
+                                            _scan_inventory_slots_summary(frame, _atlas_anchors)
+                                            if _scan_inventory_slots_summary is not None
+                                            else {"inventory_open": False, "empty_count": 60, "safe_loot_points": ()}
+                                        )
+                                        if currency_counter is not None and _inv_summary_hub.get("inventory_open"):
+                                            try:
+                                                currency_counter.observe_inventory_frame(frame, inventory_open=True)
+                                                diag.record_currency_metrics(currency_counter.snapshot())
+                                            except Exception:
+                                                pass
+                                        if _AtlasState is not None and atlas_controller.state == _AtlasState.CLEANUP_ITEMS:
+                                            if not _inv_summary_hub.get("inventory_open"):
+                                                if (after - cleanup_inv_open_sent_mono) >= 1.5:
+                                                    _dispatch(bot.call_worker, lost, "press_key", {"keys": "i", "holdMs": 45})
+                                                    diag.record_input("press_key", duration_ms=45)
+                                                    cleanup_inv_open_sent_mono = after
+                                            elif not cleanup_stash_enqueued:
+                                                _safe_pts = tuple(_inv_summary_hub.get("safe_loot_points") or ())
+                                                if hideout_executor is not None and _safe_pts:
+                                                    hideout_executor.enqueue(
+                                                        "atlas_rl",
+                                                        "stash_loot",
+                                                        is_hideout=True,
+                                                        safe_loot_points=_safe_pts,
+                                                    )
+                                                    diag.record_hideout_executor(hideout_executor.snapshot())
+                                                    cleanup_stash_enqueued = True
+                                                else:
+                                                    cleanup_steps_done = True
+                                            elif hideout_executor is None or not hideout_executor.has_pending():
+                                                cleanup_steps_done = True
+                                        else:
+                                            cleanup_steps_done = False
+                                            cleanup_stash_enqueued = False
+                                        hunt_started_mono = 0.0
+                                        last_enemy_or_frontier_mono = 0.0
                                         _atlas_obs = _build_atlas_obs(
                                             frame,
                                             zone_kind=pre_kind,
@@ -6384,6 +6430,7 @@ def _play(
                                             foreground_ok=True,
                                             esc_pressed=False,
                                             now=after,
+                                            cleanup_steps_done=cleanup_steps_done,
                                         )
                                         _atlas_dec = atlas_controller.step(_atlas_obs)
                                         if _atlas_dec.action == "open_inventory":
@@ -6478,13 +6525,22 @@ def _play(
                                     diag.record_atlas(atlas_controller.snapshot())
                                 except Exception:
                                     pass
-                            elif (atlas_controller.state == _AtlasState.ENTERING_MAP
+                            elif (atlas_controller.state in (
+                                        _AtlasState.ENTERING_MAP,
+                                        _AtlasState.HUNTING_IN_MAP,
+                                        _AtlasState.RETURN_TO_HIDEOUT,
+                                    )
                                     and _build_atlas_obs is not None):
                                 try:
+                                    if hunt_started_mono <= 0.0:
+                                        hunt_started_mono = after
+                                        last_enemy_or_frontier_mono = after
                                     _atlas_goal = (
                                         _play_goal_mod.load_play_goal(root_path.parent)
                                         if _play_goal_mod is not None else ""
                                     )
+                                    _hunt_elapsed = max(0.0, after - hunt_started_mono)
+                                    _idle_elapsed = max(0.0, after - last_enemy_or_frontier_mono)
                                     _field_obs = _build_atlas_obs(
                                         frame,
                                         zone_kind=pre_kind,
@@ -6492,8 +6548,29 @@ def _play(
                                         foreground_ok=True,
                                         esc_pressed=False,
                                         now=after,
+                                        hunt_elapsed_sec=_hunt_elapsed,
+                                        no_enemy_no_frontier_sec=_idle_elapsed,
                                     )
-                                    atlas_controller.step(_field_obs)
+                                    if currency_counter is not None and getattr(_field_obs, "inventory_open", False):
+                                        try:
+                                            currency_counter.observe_inventory_frame(frame, inventory_open=True)
+                                            diag.record_currency_metrics(currency_counter.snapshot())
+                                        except Exception:
+                                            pass
+                                    _field_dec = atlas_controller.step(_field_obs)
+                                    if _field_dec.action == "open_return_portal":
+                                        _dispatch(bot.call_worker, lost, "press_key", {"keys": "t", "holdMs": 55})
+                                        diag.record_input("press_key", duration_ms=55)
+                                        diag.record_gate("open_return_portal")
+                                    elif _field_dec.action == "click_return_portal" and _field_dec.point is not None:
+                                        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                            _rl, _rt, _rw, _rh = rect
+                                            _rx = int(round(_rl + float(_field_dec.point[0]) * _rw))
+                                            _ry = int(round(_rt + float(_field_dec.point[1]) * _rh))
+                                            _dispatch_atlas_click(bot.call_worker, lost, _rx, _ry, button="left", duration=55)
+                                            diag.record_input("mouse_curve", duration_ms=55)
+                                            diag.record_input("click", duration_ms=40)
+                                            diag.record_gate("click_return_portal")
                                     diag.record_atlas(atlas_controller.snapshot())
                                 except Exception:
                                     pass
@@ -7355,6 +7432,7 @@ def _play(
                                 pass
                         if _combat_gate_reason:
                             diag.record_gate(_combat_gate_reason)
+                            last_enemy_or_frontier_mono = after
                         if balance_tracker is not None:
                             try:
                                 diag.record_build_metrics(
@@ -7575,6 +7653,30 @@ def _play(
                                 diag.record_gate("field_exploring")
 
                         if isinstance(keys, list) and len(keys) == 0:
+                            # Non-combat ground loot pickup (1.2s cooldown, safe non-forbidden zone only)
+                            if (
+                                pre_kind in ("field", "combat")
+                                and (after - last_loot_pickup_mono) >= 1.2
+                                and callable(getattr(bot, "pick_nearest_ground_loot_point", None))
+                            ):
+                                try:
+                                    _loot_zones = bot.build_interaction_zones_bgr(frame)
+                                    _loot_pt = bot.pick_nearest_ground_loot_point(frame, _loot_zones)
+                                    if _loot_pt is not None:
+                                        _clear_aim(bot, frame, _loot_pt, allow_ground_label=True)
+                                        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                            _rl, _rt, _rw, _rh = rect
+                                            _fh, _fw = frame.shape[:2]
+                                            _lx = int(round(_rl + (_loot_pt[0] / float(_fw)) * _rw))
+                                            _ly = int(round(_rt + (_loot_pt[1] / float(_fh)) * _rh))
+                                            _dispatch_atlas_click(bot.call_worker, lost, _lx, _ly, button="left", duration=55)
+                                            diag.record_input("mouse_curve", duration_ms=55)
+                                            diag.record_input("click", duration_ms=40)
+                                            diag.record_gate("ground_loot_pickup")
+                                            last_loot_pickup_mono = after
+                                            continue
+                                except Exception:
+                                    pass
                             release_held_inputs()
                             if _is_valid_idle_prediction(prediction):
                                 if clicks.observe_no_click(fresh=True):
