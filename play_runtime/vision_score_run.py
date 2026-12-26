@@ -54,7 +54,7 @@ class ScoreRun:
         folder = Path(root) / "score_rl"
         self.session = session
         self.encoder = encoder
-        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM)
+        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_width=ACTION_DIM - 6)
         self.book = Expedition(folder)
         self.log_path = folder / "decisions.jsonl"
         self.reader = Reader()
@@ -85,6 +85,7 @@ class ScoreRun:
         self.deferred = None
         self.interrupted_death = False
         self.resolved = None
+        self.shot = self.shot_result = None
 
     def unverified(self, captured, zone, deaths):
         pending = self.pending or self.deferred
@@ -101,6 +102,17 @@ class ScoreRun:
 
     def attack_confirmed(self, at):
         self.last_attack = at
+        self.shot = self.pending
+        self.shot_result = None
+
+    def combat_reward(self, kind, amount, now):
+        if not self.shot or self.shot.zone != self.zone or not 0 < now - self.last_attack <= 2.2:
+            return
+        if self.shot is self.pending:
+            self.rewards[kind] += amount
+        elif self.shot_result is not None and self.policy.credit(*self.shot_result, amount):
+            self.totals[kind] += amount
+            self._log(self.shot, "delayed_result", True, {kind:amount})
 
     def resolve_combat(self, enemy, xp, now, deaths):
         if deaths or xp is None or not 0 <= now - self.last_attack <= 2.2:
@@ -152,7 +164,7 @@ class ScoreRun:
         self.xp_floor = self.xp_confirm = None
         self.was_open.clear()
 
-    def _observe_enemy(self, frame):
+    def _observe_enemy(self, frame, now):
         bar = health_bar(frame)
         if bar is None:
             self.last_enemy = None
@@ -162,7 +174,7 @@ class ScoreRun:
             old, marker, lowest = self.last_enemy
             if old == anchor and marker.shape == name.shape and np.count_nonzero(name != marker) < max(6, name.sum() * .18):
                 if lowest - width >= 4:
-                    self.rewards["damage"] += min(.65, (lowest - width) / 260.)
+                    self.combat_reward("damage", min(.65, (lowest - width) / 260.), now)
                     self.last_enemy = anchor, name, width
                 return width / 422.
         self.last_enemy = anchor, name, width
@@ -188,12 +200,12 @@ class ScoreRun:
             vitality = self.vitality.observe(scene.life)
             if vitality:
                 self.rewards["life"] += vitality
-            enemy = self._observe_enemy(frame)
+            enemy = self._observe_enemy(frame, captured)
             self.enemy = enemy
             self.xp = estimate_xp_bar_fill_bgr(frame)
             self.killed = self.resolve_combat(enemy, self.xp, captured, deaths)
             if self.killed:
-                self.rewards["kill"] += 1.
+                self.combat_reward("kill", 1., captured)
             if vitality < 0 or enemy or (self.pending and "dodge" in self.pending.action.keys):
                 self.last_danger = captured
             movement = self.exploration.observe(frame, dt, danger=captured - self.last_danger < 2.)
@@ -266,6 +278,8 @@ class ScoreRun:
                 self.policy.update(previous.state, previous.vector, sum(self.rewards.values()),
                                    None if terminal else state, None if terminal else vectors)
                 self.resolved = None if terminal else (previous, *self.policy.replay[-1][:2])
+                if previous is self.shot and not terminal:
+                    self.shot_result = self.policy.replay[-1][:2]
                 self.totals.update(self.rewards)
                 self.last_rewards = dict(self.rewards)
                 self._log(previous, "result", True, self.last_rewards)
@@ -292,10 +306,10 @@ class ScoreRun:
         self.approved += 1
         self.resolved = None
         self.ack_time = at
+        self.pending = proposal
         if any(k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):
             self.attack_confirmed(at)
         self.arm_verification(proposal, at)
-        self.pending = proposal
         self.last_action = self._name(proposal.action)
 
     @staticmethod

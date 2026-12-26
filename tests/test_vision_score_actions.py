@@ -187,3 +187,32 @@ def test_waypoint_sidebar_can_only_hover_until_verified_hideout(monkeypatch):
     assert any(a.kind == "click" and a.label == "hideout" for a in proposed)
     monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *args,**kwargs: True)
     assert reader.waypoint(frame,(935,170)) is None
+
+
+def test_safe_right_motion_remains_in_ai_aim_options_during_movement():
+    scene = Scene("field",motion=((640,285),(930,178),(840,447)))
+    choices = options(scene,("move_left","move_up","mouse_right"))
+    combos = [c for c in choices if set(c.keys) == {"mouse_right","move_left"}]
+    assert any(item.point == (640,285) for item in combos)
+    assert all(item.point not in ((930,178),(840,447)) for item in choices)
+
+
+def test_right_aim_only_usable_with_current_ui_permit(monkeypatch):
+    from play_runtime import vision_ranged as gate
+    from play_runtime.vision_actions import _resolve_point
+    from play_runtime.vision_score_scene import Option
+    frame = np.zeros((576,960,3), np.uint8)
+    sample = Option("play", ("move_left","mouse_right"),(640,285))
+    prediction = {"keys":list(sample.keys),"cursor":[640/960,285/576],"confidence":.015}
+    shot = dict(ok=True,cropFallback=False,frameId=76,captureStart=3.,gameHwnd=901,
+                client=(0,0,960,576))
+    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] is None
+    monkeypatch.setattr(gate,"check_screen_safe",lambda *args, **kw:(True,""))
+    monkeypatch.setattr(gate,"check_target_safe",lambda *args, **kw:(True,""))
+    permit = gate.RightAttackGate().evaluate(prediction,shot=shot,frame=frame,bot=object(),now=3.01,
+                    bindings={65:"move_left",2:"mouse_right"},sampled=sample)
+    assert permit.permit
+    assert gate.attach_permit(shot,permit.permit)
+    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] == {"x":640,"y":285}
+    shot["frameId"] = 77
+    assert _resolve_point(prediction,shot,frame,sampled=sample)[0] is None

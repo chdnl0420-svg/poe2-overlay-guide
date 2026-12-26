@@ -79,3 +79,16 @@ def test_guard_failure_reaches_session_with_original_reason():
             bindings={87:"move_up"}, sampled=choice, allow=reject,
             worker=lambda *a: {"ok":True})
     assert err.value.code == "capture_no_frame"
+
+
+def test_waypoint_can_drift_inside_label_but_cannot_switch_to_stash_or_another_label():
+    choice = Option("click",point=(434,339),label="waypoint")
+    offer = SimpleNamespace(action=choice,screen="town")
+    shot = {"client": (0,0,960,576)}
+    def send(action,params):
+        assert params["x"] == 434 and params["y"] == 339
+        return {"ok":True}
+    visible = Scene("town",(Target("waypoint",(436,337)),))
+    assert session._score_ui(offer, shot, lambda:visible, send)
+    for candidate in [Target("waypoint", (436,322)),Target("stash",(434,339)),Target("ring",(434,339))]:
+        assert not session._score_ui(offer, shot, lambda:Scene("town",(candidate,)), send)

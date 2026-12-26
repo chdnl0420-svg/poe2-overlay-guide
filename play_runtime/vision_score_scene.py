@@ -76,19 +76,19 @@ def options(scene, bound):
     choices.extend(Option("play", m) for m in moves if m)
     if scene.screen == "field":
         aim = [(x, y) for x, y in scene.motion
-               if 110 <= x <= 585 and 90 <= y <= 442 and (x >= 440 or y < 240)]
-        aim = tuple(dict.fromkeys(aim[:4] + [(480, 175), (352, 200), (575, 236), (480, 357)]))
+               if 110 <= x <= 755 and 90 <= y <= 442 and (x >= 440 or y < 240)]
+        aim = tuple(dict.fromkeys(aim[:6] + [(480, 175), (352, 200), (575, 236), (480, 357),
+                                            (672, 267), (638, 361)]))
         for key in _KEYS[4:]:
             if key not in bound:
                 continue
             if key == "mouse_right":
-                for i, move in enumerate(moves):
-                    points = aim if not move else (aim[i % len(aim)],)
-                    choices.extend(Option("play", move + (key,), p) for p in points)
+                for move in moves:
+                    choices.extend(Option("play", move + (key,), p) for p in aim)
             elif key in ("dodge", "flask"):
                 choices.append(Option("play", (key,)))
             else:
-                choices.extend(Option("play", (key,), p) for p in aim[:2])
+                choices.extend(Option("play", (key,), p) for p in aim if p[0] < 590)
     return choices
 
 

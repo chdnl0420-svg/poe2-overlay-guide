@@ -139,6 +139,8 @@ def right_field_point(
     prediction: Any,
     shot: Any,
     frame: Any,
+    *,
+    sampled=None,
 ) -> tuple[dict[str, int] | None, tuple[int, int] | None, str]:
     if not valid_frame(frame):
         return None, None, "invalid_frame"
@@ -149,7 +151,13 @@ def right_field_point(
     confidence = prediction["confidence"]
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not (0 <= confidence <= 1):
         return None, None, "invalid_confidence"
-    if confidence < MIN_CONFIDENCE:
+    if sampled is not None:
+        from .vision_score_scene import Option
+        if (not isinstance(sampled, Option) or sampled.kind != "play" or not sampled.point or
+                confidence <= 0 or prediction.get("keys") != list(sampled.keys)
+                or prediction.get("cursor") != [sampled.point[0]/960, sampled.point[1]/576]):
+            return None, None, "invalid_sample"
+    elif confidence < MIN_CONFIDENCE:
         return None, None, "low_confidence"
     ok_keys, key_reason = valid_right_keys(prediction.get("keys"))
     if not ok_keys:
@@ -357,6 +365,8 @@ def validate_permit(
     prediction: Any,
     frame: Any,
     bindings: Any = None,
+    *,
+    sampled=None,
 ) -> tuple[dict[str, int] | None, str]:
     if not isinstance(shot, dict):
         return None, "invalid_client"
@@ -381,7 +391,7 @@ def validate_permit(
         ok_keys, key_reason = valid_right_keys(prediction.get("keys") if isinstance(prediction, dict) else None, bindings)
         if not ok_keys:
             return None, key_reason
-    point, aim, reason = right_field_point(prediction, shot, frame)
+    point, aim, reason = right_field_point(prediction, shot, frame, sampled=sampled)
     if point is None:
         return None, reason
     if aim != permit.aim:
@@ -418,6 +428,7 @@ class RightAttackGate:
         now: float,
         panel_veto: Any = None,
         expected_hwnd: int | None = None,
+        sampled=None,
     ) -> GateOutcome:
         if not is_right_side_cursor(prediction, shot):
             self.reset()
@@ -429,7 +440,7 @@ class RightAttackGate:
         if not ok_keys:
             self.reset()
             return GateOutcome(None, False, None, key_reason, False)
-        point, aim, pt_reason = right_field_point(prediction, shot, frame)
+        point, aim, pt_reason = right_field_point(prediction, shot, frame, sampled=sampled)
         if point is None or aim is None:
             self.reset()
             return GateOutcome(None, False, None, pt_reason, False)

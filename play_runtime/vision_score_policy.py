@@ -14,11 +14,12 @@ def _matrix(value, width):
 
 
 class ScorePolicy:
-    def __init__(self, folder, state_dim, action_dim, *, seed=None):
+    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_width=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
+        self.group_width = group_width
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()
@@ -40,7 +41,13 @@ class ScorePolicy:
     def probabilities(self, state, actions):
         values = self.values(state, actions)
         exp = np.exp((values - values.max()) / .24)
-        return .96 * exp / exp.sum() + .04 / len(values)
+        prior = np.ones_like(exp)
+        if self.group_width:
+            _, ids, sizes = np.unique(np.asarray(actions)[:, :self.group_width], axis=0,
+                                      return_inverse=True, return_counts=True)
+            prior /= sizes[ids.reshape(-1)]
+        exp *= prior
+        return .96 * exp / exp.sum() + .04 * prior / prior.sum()
 
     def choose(self, state, actions):
         p = self.probabilities(state, actions)
@@ -98,6 +105,18 @@ class ScorePolicy:
         self.replay[-1] = corrected
         self._train([corrected])
         return True
+
+    def credit(self, state, action, amount):
+        for offset in range(1, min(len(self.replay), 12) + 1):
+            x, a, reward, nx, options = self.replay[-offset]
+            if not len(options):
+                break
+            if state is x and action is a:
+                row = x, a, min(5., reward + amount), nx, options
+                self.replay[-offset] = row
+                self._train([row])
+                return True
+        return False
 
     def save(self):
         if not self.replay:

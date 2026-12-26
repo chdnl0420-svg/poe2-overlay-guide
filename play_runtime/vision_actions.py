@@ -237,13 +237,13 @@ def _resolve_point(prediction, shot, frame, *, sampled=None):
             return {"x": x+dx, "y": y+dy}, "", False
         if not walk_only:
             if dx*100 >= 62*w:
-                permitted, _ = vision_ranged.validate_permit(shot, prediction, frame)
+                permitted, _ = vision_ranged.validate_permit(shot, prediction, frame, sampled=sampled)
                 if permitted is not None:
                     return permitted, "", True
             return None, "cursor_masked", False
     elif not walk_only:
         if u >= .62:
-            permitted, _ = vision_ranged.validate_permit(shot, prediction, frame)
+            permitted, _ = vision_ranged.validate_permit(shot, prediction, frame, sampled=sampled)
             if permitted is not None:
                 return permitted, "", True
         return None, "cursor_bounds", False

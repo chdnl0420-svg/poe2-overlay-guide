@@ -73,3 +73,16 @@ def test_visual_context_changes_best_action_and_propagates_delayed_reward(tmp_pa
     assert policy.values(s, a)[0] > .35
     assert np.argmax(policy.values(s, a[:2])) == 0
     assert np.argmax(policy.values(-s, a[:2])) == 1
+
+
+def test_more_aim_points_do_not_automatically_give_an_action_more_probability(tmp_path):
+    policy = ScorePolicy(tmp_path, 3, 3, seed=4, group_width=2)
+    s, _ = inputs()
+    options = np.array([[1,0,0],[0,1,1],[0,1,.8],[0,1,.4]],np.float32)
+    before = policy.probabilities(s,options)
+    assert before[0] == pytest.approx(.5)
+    assert sum(before[1:]) == pytest.approx(.5)
+    for _ in range(16):
+        policy.update(s,options[1],1.,None,None)
+    after = policy.probabilities(s,options)
+    assert after[1] > after[2] > after[3] and sum(after[1:]) > sum(before[1:])

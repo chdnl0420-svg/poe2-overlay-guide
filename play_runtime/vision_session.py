@@ -5210,10 +5210,11 @@ def _score_ui(offer, shot, view, send):
         current = options(scene, ())
         if action in current:
             return True
-        if action.kind != "click" or action.label != "ring":
+        radius = {"ring": 12, "waypoint": 5, "device": 5, "hideout": 4, "revive": 4}.get(action.label)
+        if action.kind != "click" or radius is None:
             return False
         return any(item.kind == action.kind and item.label == action.label
-                   and math.dist(item.point, action.point) <= 12 for item in current)
+                   and math.dist(item.point, action.point) <= radius for item in current)
 
     if action.kind not in ("click", "hover", "transfer") or not visible():
         return False
@@ -6883,11 +6884,18 @@ def _play(
                         return read_scene(last_frame, current, detail)
 
                     def allow():
+                        nonlocal rejection
                         if fresh() is None:
                             return False
                         demo._check_screen(bot, last_frame)
                         if choice.point:
                             _clear_aim(bot, last_frame, choice.point)
+                            if vision_ranged.is_right_side_cursor(prediction, shot):
+                                ok, why = vision_ranged.verify_before_execution(
+                                    last_frame, bot, choice.point, panel_veto=panel_veto)
+                                if not ok:
+                                    rejection = why
+                                    return False
                         return True
 
                     def send(command, params):
@@ -6939,6 +6947,15 @@ def _play(
                             if allow():
                                 acked = send("press_key", dict(keys="1", holdMs=45)).get("ok") is True
                         else:
+                            if vision_ranged.is_right_side_cursor(prediction, shot):
+                                result = ranged_gate.evaluate(
+                                    prediction, shot=shot, frame=frame, bindings=bindings, bot=bot,
+                                    now=time.monotonic(), panel_veto=panel_veto, expected_hwnd=hwnd,
+                                    sampled=choice,
+                                )
+                                if not result.permit or not vision_ranged.attach_permit(shot, result.permit):
+                                    rejection = result.reason or "right_exec_veto"
+                                    return
                             if wire is not None:
                                 wire.begin(frame, zone_id, pre_kind, start, prediction, source="score_policy")
                             roles = _verify_attacks(frame, prediction["keys"], slots)
@@ -6964,6 +6981,7 @@ def _play(
                             raise
                         diag.record_veto(exc.code, str(exc), exc.detail)
                     finally:
+                        vision_ranged.clear_permit(shot)
                         if decision is not None:
                             score_run.ack(decision, acked, time.monotonic(), reason=rejection)
                             if acked and score_run.enemy and choice.point and choice.keys and perf_events is not None:

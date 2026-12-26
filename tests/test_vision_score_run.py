@@ -78,6 +78,28 @@ def test_starting_on_death_screen_cannot_penalize_next_revive(tmp_path):
     run.close()
 
 
+def test_delayed_arrow_reward_updates_the_confirmed_shot_not_the_following_walk(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path, FakeEncoder(), "delayed")
+    first = step(run, 1.)
+    first = replace(first, action=Option("play",("mouse_right",),(480,175)))
+    run.proposal = first
+    run.ack(first,True,1.1)
+    walk = step(run, 1.9)
+    walk = replace(walk, action=Option("play",("move_up",)))
+    run.proposal = walk
+    run.ack(walk,True,2.01)
+    run.combat_reward("damage", .31, 2.4)
+    assert run.policy.replay[0][2] == .31
+    assert run.totals["damage"] == .31
+    assert "damage" not in run.rewards
+    run.combat_reward("damage", .1, 9.)
+    assert run.policy.replay[0][2] == .31
+    assert "damage" not in run.rewards
+    run.close()
+
+
 def test_verified_portal_arrival_after_loading_rewards_original_decision(tmp_path, monkeypatch):
     run = ScoreRun(tmp_path, FakeEncoder(), "load")
     monkeypatch.setattr(run.policy, "choose", lambda s, a: 1)
@@ -150,15 +172,18 @@ def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path):
         return frame
     f = bar(37)
     assert health_bar(f)[2] == 37
-    assert run._observe_enemy(f) > 0
-    run._observe_enemy(bar(9, 2))
+    first = step(run,1.)
+    run.ack(first,True,1.1)
+    run.attack_confirmed(1.1)
+    assert run._observe_enemy(f, 1.2) > 0
+    run._observe_enemy(bar(9, 2), 1.3)
     assert not run.rewards["damage"]
-    run._observe_enemy(bar(37))
-    run._observe_enemy(bar(9))
+    run._observe_enemy(bar(37), 1.4)
+    run._observe_enemy(bar(9), 1.5)
     assert run.rewards["damage"] > 0
     prev = run.rewards["damage"]
-    run._observe_enemy(bar(37))
-    run._observe_enemy(bar(9))
+    run._observe_enemy(bar(37), 1.6)
+    run._observe_enemy(bar(9), 1.7)
     assert run.rewards["damage"] == prev
     f[12:26,420:545] = 22
     assert health_bar(f) is None
