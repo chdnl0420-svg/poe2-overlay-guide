@@ -83,6 +83,26 @@ def landmark_offset(raw, label):
     return x-375,y-264
 
 
+_TRAVEL = _glyph(18, "0 400 64f8 1480 94f8 95fc 1420 64d8 488 470 0 0")
+
+
+def activation_point(frame, slot):
+    x,y = slot
+    roi = frame[y+66:y+144, x-25:x+59, 2]
+    if roi.shape != (78,84):
+        return None
+    text = cv2.threshold(roi,117,255,cv2.THRESH_BINARY)[1]
+    _,confidence,_,(dx,dy) = cv2.minMaxLoc(cv2.matchTemplate(text,_TRAVEL,cv2.TM_CCOEFF_NORMED))
+    if confidence < .56:
+        return None
+    cx,cy = x-25+dx+9,y+66+dy+6
+    button = frame[cy-8:cy+8,cx-22:cx+22]
+    b,g,r = button.mean(axis=(0,1))
+    if r > b+9 and g > b+6 and np.max(button[:,:,2]) > 150:
+        return cx,cy
+    return None
+
+
 _SCREENS = ("field", "town", "hideout", "atlas", "death", "waypoint", "stash")
 _TARGETS = ("button", "ring", "revive", "waypoint", "hideout", "device", "node", "unread",
             "stone", "activate", "close", "stash", "tab", "ladder", "loot", "inventory")
@@ -577,8 +597,9 @@ class Reader:
                     if cursor and abs(cursor[0]-x) <= 8 and abs(cursor[1]-y) <= 8:
                         if self.item_tier(frame,(x,y)) == 1:
                             signals.append("slot_tier_one")
-                if obs.activate_button_enabled and obs.activate_button_point:
-                    targets.append(Target("activate", _pixel(obs.activate_button_point)))
+                    button = activation_point(frame,(x,y))
+                    if button:
+                        targets.append(Target("activate", button))
             elif obs.inventory_open:
                 stamps = stamped_cells(self.original) if self.frame is frame else ()
                 points = stamps or tuple(_pixel(p) for p in obs.unidentified_slots)
@@ -591,7 +612,7 @@ class Reader:
                     targets.append(Target("stone" if tier == 1 else "unread", (x, y)))
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
-                           if n.reachable and not n.completed)
+                           if n.reachable and not n.completed and .12 < n.y < .79)
         close = _close_button(frame,(592,8,616,26))
         if close:
             targets.append(Target("close",close))

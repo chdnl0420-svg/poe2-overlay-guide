@@ -108,6 +108,29 @@ def test_portal_eye_is_not_lost_when_outer_halo_merges_with_ice():
     assert not rings(image)
 
 
+def test_globe_and_lower_item_tray_do_not_become_atlas_nodes():
+    from play_runtime.vision_score_scene import Reader
+    from play_runtime.vision_atlas_mapping import AtlasObservation, AtlasNodeCandidate
+    im = np.zeros((576,960,3), np.uint8)
+    pts=[(79,493), (561,488), (410,188)]
+    obs=AtlasObservation("hideout",atlas_ui_open=True,
+                         atlas_nodes=tuple(AtlasNodeCandidate(str(x),x/960,y/576) for x,y in pts))
+    assert Reader().atlas(im,obs,None).targets == (Target("node",(410,188)),)
+
+
+def test_activate_requires_the_label_and_gold_background_at_its_real_position():
+    from play_runtime.vision_score_scene import activation_point,_TRAVEL
+    for x,y in [(410,429),(401,389)]:
+        frame = np.zeros((576,960,3),np.uint8)
+        frame[y-10:y+10,x-24:x+24] = (20,43,53)
+        assert activation_point(frame,(398,y-97)) is None
+        region = frame[y-6:y+6,x-9:x+9]
+        region[_TRAVEL>0] = (114,211,225)
+        assert activation_point(frame,(398,y-97)) == (x,y)
+        frame[:] = frame[:,:,2,None]
+        assert activation_point(frame,(398,y-97)) is None
+
+
 def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
     from play_runtime.vision_actions import _resolve_point
     frame = np.zeros((576,960,3), np.uint8)

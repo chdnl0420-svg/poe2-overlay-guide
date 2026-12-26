@@ -160,6 +160,12 @@ def test_only_loss_of_a_verified_open_goal_is_penalized(tmp_path):
     assert run.lost_stage(offer(("activate","close")),Scene("hideout")) < run.lost_stage(offer(("node",)),Scene("hideout"))
     assert run.lost_stage(offer(("activate","close"),"activate"),Scene("hideout")) == 0
     assert not run.lost_stage(offer(("stone",)),Scene("atlas",(Target("close",(600,15)),)))
+    panel = offer(("unread","close"))
+    panel.signals = ("atlas","selected","occupied")
+    assert run.lost_stage(panel,Scene("hideout")) == 0.
+    run.book.stages.add("inserted")
+    assert run.lost_stage(panel,Scene("hideout")) < 0.
+    assert not run.lost_stage(panel,Scene("atlas"))
     run.close()
 
 

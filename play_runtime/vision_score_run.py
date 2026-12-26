@@ -49,6 +49,7 @@ class Offer:
     screen: str
     zone: str
     targets: tuple
+    signals: tuple
 
 
 class ScoreRun:
@@ -197,6 +198,8 @@ class ScoreRun:
             return 0.
         if "activate" in previous.targets:
             return -1.25
+        if "inserted" in self.book.stages and "occupied" in getattr(previous,"signals",()):
+            return -.65
         if "stone" in previous.targets:
             return -.65
         if "node" in previous.targets and scene.screen == "hideout":
@@ -447,7 +450,7 @@ class ScoreRun:
         index = self.policy.choose(state, vectors)
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               float(self.policy.probabilities(state, vectors)[index]), len(choices),
-                              scene.screen, zone, tuple(t.name for t in scene.targets))
+                              scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals))
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason=""):
@@ -480,7 +483,7 @@ class ScoreRun:
                       captured=offer.captured, screen=offer.screen, instance=offer.zone,
                       visual=hashlib.sha256(offer.state[:96].tobytes()).hexdigest()[:16],
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
-                      labels=offer.targets, probability=round(offer.probability, 6),
+                      labels=offer.targets, signals=offer.signals, probability=round(offer.probability, 6),
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
