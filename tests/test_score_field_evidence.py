@@ -79,6 +79,29 @@ def test_flat_drop_plate_does_not_hide_a_menu_and_only_verified_currency_reaches
     assert not check("엑잘티드 오브 팝니다")
 
 
+def test_antialiased_currency_frame_is_separate_from_panel_title():
+    from play_runtime.vision_io_core import detect_any_ui_panel_open_bgr
+    f=np.full((576,960,3),23,np.uint8)
+    f[39:57,736:801]=(92,173,239)
+    f[39,736:801]=(84,158,216)
+    f[39:57,736]=(84,158,216)
+    f[44:53,742:795:4]=75
+    assert not detect_any_ui_panel_open_bgr(f)
+    f[39:57,736:801]=(92,173,239)
+    assert detect_any_ui_panel_open_bgr(f)
+
+
+def test_even_a_matching_gray_template_needs_a_non_drop_header():
+    import cv2
+    from ui_header_detector import detect_ui_headers
+    image=np.full((576,960,3),21,np.uint8)
+    image[22:40,818:884]=(79,134,231)
+    image[25:36,826:879:4]=35
+    template=cv2.cvtColor(image[20:42,814:888],cv2.COLOR_BGR2GRAY)
+    state=detect_ui_headers(image,templates={"gem_cutting":template},threshold=.70)
+    assert not state.visible_panels
+
+
 def test_inventory_header_veto_still_wins_with_a_currency_label(monkeypatch):
     from play_runtime import vision_io_core as core,vision_atlas_mapping as atlas
     f=np.full((576,960,3),23,np.uint8)

@@ -27,6 +27,7 @@ import zipfile
 
 import cv2
 import numpy as np
+from ui_header_detector import flat_drop_plates
 
 from .poe2_quest_goal_matcher import (
     _label_features,
@@ -402,21 +403,6 @@ def build_overlay_ignore_mask(
         cv2.rectangle(mask, (bx0, 0), (bx1, min(h - 1, 62)), 255, -1)
 
     return mask
-
-
-def flat_drop_plates(hsv):
-    h,w=hsv.shape[:2]
-    gold=cv2.inRange(hsv,(8,105,172),(34,220,255))
-    for left,top,width,height,count in cv2.connectedComponentsWithStats(gold)[2][1:]:
-        if not (.021*h<=height<=.04*h and .04*w<=width<=.20*w and count>=width*height*.65):
-            continue
-        patch=hsv[top:top+height,left:left+width]
-        background=np.median(patch.reshape(-1,3),axis=0)
-        even=np.max(np.abs(patch-background),axis=2)<12
-        if even.mean()<.59 or np.count_nonzero(patch[:,:,2]<55)<12:
-            continue
-        if sum(side.mean()>=.7 for side in (even[:2],even[-2:],even[:,:2],even[:,-2:]))>=3:
-            yield tuple(map(int,(left,top,width,height)))
 
 
 def _has_panel_title(hsv: np.ndarray, x: float, y: float) -> bool:

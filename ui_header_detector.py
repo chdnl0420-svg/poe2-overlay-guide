@@ -181,6 +181,23 @@ def _get_scaled_template(
     return full, coarse
 
 
+def flat_drop_plates(hsv,frame_height=None):
+    h,w=hsv.shape[:2]
+    h=frame_height or h
+    gold=cv2.inRange(hsv,(8,105,172),(34,220,255))
+    for left,top,width,height,count in cv2.connectedComponentsWithStats(gold)[2][1:]:
+        if not (.021*h<=height<=.04*h and .04*w<=width<=.20*w and count>=width*height*.65):
+            continue
+        patch=hsv[top:top+height,left:left+width]
+        background=np.median(patch.reshape(-1,3),axis=0)
+        even=np.max(np.abs(patch-background),axis=2)<12
+        if even.mean()<.59 or np.count_nonzero(patch[:,:,2]<background[2]*.44)<12:
+            continue
+        if min(even[:2].mean(1).max(),even[-2:].mean(1).max(),
+               even[:,:2].mean(0).max(),even[:,-2:].mean(0).max())>=.8:
+            yield tuple(map(int,(left,top,width,height)))
+
+
 def _gold_banner_ratio(strip_hsv: Optional[np.ndarray], key: str, box: Tuple[int, int, int, int]) -> float:
     """매칭 박스 내 금색 배너 바 영역에서 실제 금색(HSV H 10~42, S>=45, V>=115) 픽셀 비율을 반환합니다."""
     if strip_hsv is None:
@@ -321,6 +338,8 @@ def detect_ui_headers(
 
     # 빠른 사전 컷: 컬러 프레임 상단 스트립 전체에 금색 픽셀 자체가 거의 없으면(예: 흰 타이틀바 + 어두운 빈 화면) 즉시 종료
     if strip_hsv is not None:
+        for x,y,width,height in flat_drop_plates(strip_hsv,fh):
+            strip_hsv[y:y+height,x:x+width]=0
         any_gold = cv2.inRange(
             strip_hsv,
             np.array([10, 45, 115], dtype=np.uint8),
