@@ -382,11 +382,11 @@ def waystone_tier(lines):
         level = re.fullmatch(r"(?:몬스터레벨|monsterlevel)[:：](\d{2})", text)
         if level:
             levels.add(int(level[1]))
-        match = re.fullmatch(r"(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))"
+        match = re.fullmatch(r"([가-힣a-z]{1,24})?(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))"
                              r"([-–—][가-힣a-z]{1,32})?", text)
         if match:
-            tiers.add(int(match[1] or match[2]))
-            modified |= bool(match[3])
+            tiers.add(int(match[2] or match[3]))
+            modified |= bool(match[1] or match[4])
     if tiers == {1} and (levels or modified) and levels != {65}:
         return 0
     return next(iter(tiers)) if len(tiers) == 1 and 1 <= min(tiers) <= 16 else 0
@@ -502,11 +502,14 @@ def stash_border_only(frame, close):
     if np.any(strong+285 > grid_end+8):
         return False
     outer = close[0]+14-16
-    if outer >= edges.shape[1]-12 or np.any((np.abs(edges[strong,outer:])>12).mean(axis=1) > .40):
+    if outer >= edges.shape[1]-12:
+        return False
+    connected = (np.abs(edges[:,outer:outer+12])>5).mean(axis=1) >= .25
+    if np.any(connected[strong] & ((np.abs(edges[strong,outer:])>12).mean(axis=1) > .40)):
         return False
     for direction in (1,-1):
         step = edges * direction > 5
-        for i in np.flatnonzero((step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
+        for i in np.flatnonzero(connected & (step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
             inner=np.median(direction*edges[i,:outer])
             outside=np.median(direction*edges[i,outer:])
             bevel=(i>0 and i in strong and i-1 in strong and
@@ -795,7 +798,8 @@ class Reader:
 
     def item_tier(self, frame, cursor):
         x,y = cursor
-        band = frame[8:y-8,max(0,x-68):x+68].max(axis=2).astype(np.float32)
+        center = min(max(x,137),frame.shape[1]-137)
+        band = frame[8:y-8,center-68:center+68].max(axis=2).astype(np.float32)
         candidates = np.flatnonzero((band.mean(axis=1)>45) & (band.std(axis=1)<16))
         for line in candidates:
             if line+17 >= len(band):
@@ -804,7 +808,7 @@ class Reader:
             if (body>105).sum() < 16 or (body<65).mean() < .38:
                 continue
             top = int(line)+8
-            rows = self.region(frame, (max(0,x-137),top-3,min(959,x+137),min(top+46,y)),4.)
+            rows = self.region(frame, (center-137,top-3,center+137,min(top+46,y)),4.)
             return waystone_tier(row["text"] for row in rows)
         return 0
 

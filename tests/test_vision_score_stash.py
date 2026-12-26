@@ -74,6 +74,24 @@ def test_typo_with_verified_inventory_header_can_only_close_and_never_transfer(m
     assert reader.stash(frame,None).targets == (Target("close",(943,35)),)
 
 
+def test_edge_tooltip_must_include_whole_prefixed_name_and_matching_monster_level(monkeypatch):
+    from play_runtime.vision_score_scene import waystone_tier
+    f=stash_frame()
+    f[96,15:312]=(113,97,96)
+    f[100:110,108:223:2]=(158,144,115)
+    reader=Reader()
+    def read(frame,box,scale):
+        if box[0]>105 or box[2]<225:
+            return [{"text":"동상 걸린 경로석"}]
+        return [{"text":"동상 걸린 경로석 (1등급) - 완충"},{"text":"몬스터 레벨: 65"}]
+    monkeypatch.setattr(reader,"region",read)
+    assert reader.item_tier(f,(31,247))==1
+    assert reader.item_tier(f,(54,247))==1
+    assert not waystone_tier(["동상 걸린 경로석 (1등급) - 완충"])
+    assert not waystone_tier(["동상 걸린 경로석 (1등급) - 완충","몬스터 레벨: 66"])
+    assert not waystone_tier(["동상 걸린 경로석 (1등급) - 완충","몬스터 레벨: 65","경로석 (2등급)"])
+
+
 def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
     r = Reader()
     f = np.zeros((576,960,3),np.uint8)
@@ -155,6 +173,23 @@ def test_stash_bevel_with_separate_dim_sidebar_does_not_match_a_chat_box():
     f[394:396,310:344]=34
     assert stash_border_only(f,(294,35))
     f[394:416,16:348]=34
+    assert not stash_border_only(f,(294,35))
+
+
+def test_disjoint_tab_highlight_is_not_a_continuous_chat_border():
+    from play_runtime.vision_score_scene import stash_border_only
+    f=stash_frame()
+    for y in range(286,365,26):
+        f[y,16:304]=49
+    f[339:355,322:348]=27
+    assert stash_border_only(f,(294,35))
+    f[339:355,322:348]=0
+    f[338,322:348]=30
+    assert stash_border_only(f,(294,35))
+    f[338,304:322]=30
+    assert not stash_border_only(f,(294,35))
+    f[338,304:322]=0
+    f[420:435,16:348]=15
     assert not stash_border_only(f,(294,35))
 
 
