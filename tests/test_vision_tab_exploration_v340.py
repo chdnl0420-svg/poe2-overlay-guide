@@ -93,3 +93,37 @@ def test_game_worker_test_skill_binding_allows_tab_key():
     cmd = f"{func_def}\nWrite-Output ((Test-SkillBinding 'tab' $false).ToString() + ',' + (Test-SkillBinding 'Tab' $false).ToString() + ',' + (Test-SkillBinding 'tab' $true).ToString())"
     out = subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd], text=True).strip()
     assert out == "True,True,False"
+
+
+def test_tab_call_worker_uses_dict_params_signature():
+    import inspect
+    from pathlib import Path
+    from play_runtime import vision_io_core as io_core
+
+    sig = inspect.signature(io_core.call_worker)
+    bound = sig.bind("press_key", {"keys": "tab", "holdMs": 45})
+    assert bound.arguments["action"] == "press_key"
+    assert bound.arguments["params"] == {"keys": "tab", "holdMs": 45}
+    src = (Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py").read_text(encoding="utf-8")
+    assert 'bot.call_worker("press_key", {"keys": "tab", "holdMs": 45})' in src
+    assert 'bot.call_worker("press_key", keys="tab"' not in src
+
+
+def test_dead_end_escape_exempts_revisit_penalty(tmp_path):
+    # Regular revisit penalty is softened to -0.12
+    assert round(compute_move_reward(5.0, novelty_dist=0.02) - compute_move_reward(5.0), 4) == -0.12
+    # Right after escaping a wall block, backtracking onto visited floor is exempt (0.0 penalty)
+    assert compute_move_reward(5.0, novelty_dist=0.02, just_escaped_block=True) == compute_move_reward(5.0)
+
+    mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
+    rl = VisionMovePolicyRL(tmp_path, model_hash=mh, seed=11)
+    balcony = np.full((576, 960, 3), 55, dtype=np.uint8)
+    # Visit balcony -> get blocked at wall -> escape back onto balcony without revisit penalty
+    rl.decide(balcony, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    rl.observe_outcome(5.0, frame_bgr=balcony)
+    rl.decide(balcony, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    rl.observe_outcome(0.2, frame_bgr=balcony)  # blocked
+    rl.decide(balcony, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_esc = rl.observe_outcome(5.0, frame_bgr=balcony)
+    assert r_esc == compute_move_reward(5.0)
+    assert rl.snapshot()["revisit_penalties"] == 0

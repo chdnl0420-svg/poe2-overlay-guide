@@ -156,6 +156,7 @@ def compute_move_reward(
     novelty_dist: Optional[float] = None,
     combat_engaged: bool = False,
     map_completed: bool = False,
+    just_escaped_block: bool = False,
 ) -> float:
     """환경 시각 변화 실측 + 새 구역 탐험/재방문 판별 기반 순수 강화학습 보상."""
     if motion_mag >= 4.0:
@@ -175,9 +176,9 @@ def compute_move_reward(
         if novelty_dist >= 0.13:
             # 새로 열린 안 가본 구역 진입 -> 탐험 보상 가점
             base += 0.30
-        elif novelty_dist <= 0.065:
-            # 최근 이미 방문한 똑같은 빈 방 맴돌기 -> 재방문 감점
-            base -= 0.22
+        elif novelty_dist <= 0.065 and not just_escaped_block and not was_static:
+            # 막다른 길 탈출 직후 뒤돌아 나올 때는 감점 면제; 일반 빈 방 맴돌기만 -0.12 완화 감점
+            base -= 0.12
     return max(-1.0, min(1.0, round(float(base), 4)))
 
 
@@ -429,6 +430,7 @@ class VisionMovePolicyRL:
         a_idx = dec.action_idx
         obs = dec.obs
         was_blocked = motion_mag < 2.0
+        just_escaped_block = (not was_blocked) and bool(self._last_blocked or self._pending_was_static)
         repeated_blocked = was_blocked and (self._last_action_idx == a_idx and self._last_blocked)
         exploration_allowed = (not combat_engaged) and (not map_completed)
         novelty_dist = (
@@ -440,7 +442,7 @@ class VisionMovePolicyRL:
             self.last_novelty = novelty_dist
             if novelty_dist >= 0.13:
                 self.novelty_discoveries += 1
-            elif novelty_dist <= 0.065:
+            elif novelty_dist <= 0.065 and not just_escaped_block:
                 self.revisit_penalties += 1
         reward = compute_move_reward(
             motion_mag,
@@ -450,6 +452,7 @@ class VisionMovePolicyRL:
             novelty_dist=novelty_dist,
             combat_engaged=combat_engaged,
             map_completed=map_completed,
+            just_escaped_block=just_escaped_block,
         )
         if was_blocked:
             self._recent_blocked_counts[a_idx] = min(6, self._recent_blocked_counts[a_idx] + 1)

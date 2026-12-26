@@ -1,5 +1,5 @@
 {
-  "version": "1.1.341",
-  "release_notes": "game_worker.ps1 Test-SkillBinding에 tab 키를 정식 허용하고 Tab 토글의 lost_state 오염을 차단했으며, 교전·보스 중 및 지도 완료 시 탐험 보상·재방문 감점을 0으로 중지하도록 반영했습니다.",
-  "notes": "v1.1.341: Allow 'tab' in game_worker Test-SkillBinding (fix lost_state loop) and pause exploration bonus/penalty during combat or after map completion"
+  "version": "1.1.342",
+  "release_notes": "Tab 반투명 전체맵 호출 시 call_worker 딕셔너리 인자 시그니처 불일치(TypeError 무음 실패)를 수정하고, 막다른 길 탈출 직후 되돌아 나올 때 재방문 감점을 면제(일반 재방문 감점도 -0.12로 완화)했습니다.",
+  "notes": "v1.1.342: Fix call_worker dict params signature for Tab map toggle and exempt revisit penalty immediately after dead-end block escape"
 }

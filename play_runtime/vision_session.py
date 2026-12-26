@@ -7868,8 +7868,8 @@ def _play(
                         ):
                             try:
                                 if not bot.is_tab_overlay_map_open_bgr(frame):
-                                    # Tab 토글 실패가 세션 전체 lost.set()을 오염시키지 않도록 직접 안전 호출
-                                    tab_res = bot.call_worker("press_key", keys="tab", holdMs=45)
+                                    # Tab 토글 실패가 세션 전체 lost.set()을 오염시키지 않도록 딕셔너리 params 시그니처로 직접 안전 호출
+                                    tab_res = bot.call_worker("press_key", {"keys": "tab", "holdMs": 45})
                                     tab_map_last_toggle_mono = after
                                     if isinstance(tab_res, dict) and tab_res.get("ok"):
                                         diag.record_input("press_key", duration_ms=45)
