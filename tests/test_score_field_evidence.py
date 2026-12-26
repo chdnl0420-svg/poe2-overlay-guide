@@ -1,0 +1,46 @@
+import numpy as np
+
+from play_runtime.vision_score_scene import experience_edge, overhead_bars, options, Scene, features
+
+
+def sample():
+    return np.full((1351,2560,3),38,np.uint8)
+
+
+def test_original_bar_edge_detects_tiny_gain_without_skill_icons_or_background_noise():
+    raw=sample()
+    assert experience_edge(raw) is None
+    raw[-12:-9,722:1212]=(124,171,200)
+    raw[-12:-9,772:1838:56]=40
+    raw[-12:-9,100:700]=(0,180,255)
+    first=experience_edge(raw)
+    assert first==490/1116
+    raw[-12:-9,1212:1213]=(125,170,202)
+    assert experience_edge(raw)==491/1116
+    raw[-12:-9,1440:1490]=(110,160,190)
+    assert experience_edge(raw) is None
+    assert experience_edge(None) is None
+
+
+def test_bars_require_structured_background_and_have_no_power_to_choose_actions():
+    raw=sample()
+    raw[390:394,1200:1242]=(30,37,180)
+    assert not overhead_bars(raw)
+    for x,n in ((700,1),(1020,43),(1512,70)):
+        raw[495:504,x-2:x+72]=(10,13,25)
+        raw[496:503,x:x+70]=(15,21,42)
+        raw[498:501,x:x+n]=(30,40,186)
+    raw[496:498,700:770]=(180,188,148)
+    raw[501:503,700:770]=(173,178,134)
+    raw[498:501,700]=(60,65,180)
+    bars=overhead_bars(raw)
+    assert len(bars)==3
+    assert sorted(v for x,y,v in bars)==[1,43,70]
+    scene=Scene("field",bars=bars)
+    pool=options(scene,("move_right","mouse_right","skill_6"))
+    assert any(p.kind=="wait" for p in pool)
+    assert any(p.keys==("move_right",) for p in pool)
+    assert any(p.keys==("mouse_right",) and p.point[0]==396 for p in pool)
+    _,vectors=features(np.zeros((576,960,3),np.uint8),scene,pool,[.0]*96,None)
+    assert any(v[-1]>0 for v in vectors)
+    assert all(not v[-1] for p,v in zip(pool,vectors) if not p.point)

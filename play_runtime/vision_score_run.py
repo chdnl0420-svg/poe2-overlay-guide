@@ -11,11 +11,11 @@ import cv2
 import numpy as np
 
 from . import vision_judge
-from .vision_combat_rl import estimate_xp_bar_fill_bgr
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import ScorePolicy
-from .vision_score_scene import ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, MOVEMENT_SLICE, Option, Reader, action_groups, features, options
+from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
+                                 Option, Reader, action_groups, features, options, experience_edge)
 
 
 def health_bar(frame):
@@ -52,6 +52,8 @@ class Offer:
     signals: tuple
     mana: float
     life: float
+    bars: tuple = ()
+    xp: float | None = None
 
 
 class ScoreRun:
@@ -60,7 +62,8 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
-                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, duration=-4)
+                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE,
+                                  duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.log_path = folder / "decisions.jsonl"
@@ -92,6 +95,9 @@ class ScoreRun:
         self.xp_confirm = None
         self.xp_high = 0.
         self.xp = None
+        self.edge_once = self.edge_peak = None
+        self.edge_shot = None
+        self.enemy_seen = -10.
         self.enemy = 0.
         self.killed = False
         self.dead = False
@@ -148,6 +154,20 @@ class ScoreRun:
         else:
             self.xp_confirm = None
         return False
+
+    def experience_progress(self,now):
+        if self.enemy:
+            self.enemy_seen = now
+        old, self.edge_once = self.edge_once, self.xp
+        shot = self.edge_shot
+        self.edge_shot = self.shot if now-self.enemy_seen <= 2.2 and 0 < now-self.last_attack <= 2.2 else None
+        if self.xp is None or old is None or self.xp < old:
+            return
+        peak = self.edge_peak
+        self.edge_peak = max(peak or 0.,old)
+        if (peak is not None and 0 < old-peak <= .03 and not self.killed
+                and shot is not None and shot is self.shot):
+            self.combat_reward("xp_progress",min(.65,(old-peak)*145),now)
 
     def arm_verification(self, offer, now):
         stage = {"stone":"inserted", "node":"selected", "activate":"activated",
@@ -314,6 +334,8 @@ class ScoreRun:
         self.last_enemy = None
         self.last_attack = -10.
         self.xp_floor = self.xp_confirm = None
+        self.edge_once = None
+        self.enemy_seen = -10.
         self.was_open.clear()
 
     def _observe_enemy(self, frame, now):
@@ -344,6 +366,8 @@ class ScoreRun:
             self.last_attack = -10.
             self.xp_floor = self.xp_confirm = None
             self.xp_high = 0.
+            self.edge_once = self.edge_peak = None
+            self.enemy_seen = -10.
             self.was_open.clear()
         dt = captured - self.last_frame
         self.last_frame = captured
@@ -356,9 +380,11 @@ class ScoreRun:
             if vitality:
                 self.rewards["life"] += vitality
             enemy = self._observe_enemy(frame, captured)
+            enemy = max(enemy,max((v/70. for _,_,v in scene.bars),default=0.))
             self.enemy = enemy
-            self.xp = estimate_xp_bar_fill_bgr(frame)
+            self.xp = experience_edge(self.reader.original) if frame is self.reader.frame else None
             self.killed = self.resolve_combat(enemy, self.xp, captured, deaths)
+            self.experience_progress(captured)
             if self.killed:
                 self.combat_reward("kill", 1., captured)
             if vitality < 0 or enemy or (self.pending and "dodge" in self.pending.action.keys):
@@ -372,6 +398,11 @@ class ScoreRun:
                 scene = replace(scene,offset=None)
         else:
             self.exploration.interrupt()
+            self.edge_once = None
+            self.enemy_seen = -10.
+            if deaths:
+                self.xp_high = 0.
+                self.edge_peak = None
             self.vitality.observe(None)
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
@@ -500,7 +531,7 @@ class ScoreRun:
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               float(self.policy.probabilities(state, vectors)[index]), len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
-                              scene.mana, scene.life)
+                              scene.mana, scene.life, scene.bars, self.xp)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason=""):
@@ -537,6 +568,8 @@ class ScoreRun:
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
                       labels=offer.targets, signals=offer.signals, probability=round(offer.probability, 6),
                       life=round(offer.life,4), mana=round(offer.mana,4),
+                      bars=offer.bars, aim_on_bar=bool(offer.vector[-1]), xp_before=offer.xp,
+                      xp_after=self.xp if ack and event != "decision" and offer.zone == self.zone else None,
                       start_offset=np.rint(offer.state[-2:]*160).astype(int).tolist() if offer.state[-3] else None,
                       end_offset=self.landmark.previous if event == "result" and offer.zone == self.zone else None,
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,

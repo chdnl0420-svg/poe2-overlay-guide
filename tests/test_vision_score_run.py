@@ -76,7 +76,9 @@ def test_recovery_considers_a_short_frame_loss_but_not_revive_or_zone_change(tmp
     assert run.totals["life"] == -1.
     run.ack(p,True,3.45)
     run.unverified(3.7,"G6_4:2",0)
-    step(run,4.2,Scene("field",life=1.))
+    if step(run,4.2,Scene("field",life=1.)) is None:
+        assert p.action.duration>4.2-3.45
+        step(run,5.2,Scene("field",life=1.))
     assert run.totals["life"] == -.5
     run.close()
 
@@ -194,13 +196,13 @@ def test_costs_measure_stall_and_resource_loss_not_a_specific_key_or_evade(tmp_p
                          kind="combat",atlas=True,deaths=0,bound=("move_down","flask"))
     step1=take(1.,1.)
     run.ack(step1,True,1.01)
-    step2=take(2.,.73)
+    step2=take(2.8,.73)
     assert run.totals["mana"] < 0
     assert run.totals["delay"] < 0
     before = run.totals.copy()
-    run.last_danger=2.1
-    run.ack(step2,True,2.05)
-    take(4.,.5)
+    run.last_danger=2.9
+    run.ack(step2,True,2.85)
+    take(4.7,.5)
     assert run.totals["delay"]==before["delay"] and run.totals["mana"]==before["mana"]
     run.close()
 
@@ -492,6 +494,49 @@ def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     run.book.stages.add("inserted")
     assert not run.verify_insertion(raw,key,2.3).targets
     assert run.verify_insertion(seen,key,2.5).targets == (item,)
+    run.close()
+
+
+def test_experience_credit_requires_repeated_real_gain_enemy_and_accepted_shot(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"small_gain")
+    def see(t,edge,bars=()):
+        frame=np.full((576,960,3),25,np.uint8)
+        raw=np.full((1351,2560,3),38,np.uint8)
+        raw[-12:-9,722:722+edge]=(124,171,200)
+        run.reader.bind(frame,raw)
+        scene=Scene("field",life=1.,bars=bars)
+        return run.offer(frame,scene=scene,captured=t,zone="MapTrial:5",
+                         kind="combat",atlas=True,deaths=0,bound=("mouse_right",))
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    p=see(1.,490)
+    run.ack(p,True,1.01)
+    see(1.1,490)
+    see(1.2,491)
+    p=see(1.9,491,((460,150,65),))
+    assert not run.totals["xp_progress"]
+    assert run.enemy>0
+    run.ack(p,True,1.94)
+    see(2.1,493)
+    assert not run.rewards["xp_progress"]
+    see(2.2,491)
+    see(2.4,492)
+    p=see(2.7,492)
+    assert run.totals["xp_progress"]>0
+    record=json.loads(run.log_path.read_text(encoding="utf8").splitlines()[-1])
+    assert record["bars"]==[[460,150,65]] and record["aim_on_bar"]
+    assert record["xp_after"]>record["xp_before"]
+    assert not run.totals["kill"]
+    assert not run.killed
+    credit=run.totals["xp_progress"]
+    run.ack(p,True,2.8)
+    see(3.1,491,((440,145,50),))
+    see(3.2,492)
+    p=see(3.6,492)
+    assert run.totals["xp_progress"]==credit
+    run.ack(p,False,3.7)
+    see(5.3,498,((440,145,50),))
+    see(5.8,498)
+    assert run.totals["xp_progress"]==credit
     run.close()
 
 

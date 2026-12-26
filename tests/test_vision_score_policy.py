@@ -148,6 +148,30 @@ def test_duration_and_heading_predict_only_measured_progress_and_preserve_legacy
     np.testing.assert_allclose(restored().distance.values(x,actions),q)
 
 
+def test_new_aim_measurement_starts_neutral_and_does_not_change_saved_actions(tmp_path):
+    x,a=inputs()
+    original=ScorePolicy(tmp_path,3,3,seed=12)
+    original.update(x,a[0],.75,x,a)
+    original.save()
+    wider=ScorePolicy(tmp_path,3,4,previous_action_dim=3)
+    padded=np.pad(a,((0,0),(0,1)))
+    np.testing.assert_allclose(original.values(x,a),wider.values(x,padded))
+    np.testing.assert_array_equal(wider.replay[-1][4],padded)
+    np.testing.assert_array_equal(wider.replay[-1][1],padded[0])
+    assert not wider.weights[:,-1].any()
+    paired=np.stack([padded[0],padded[0]])
+    paired[1,-1]=1.
+    np.testing.assert_allclose(wider.probabilities(x,paired),[.5,.5])
+    for _ in range(8):
+        wider.update(x,paired[1],.6,None,None)
+    assert wider.probabilities(x,paired)[1]>.5
+    wider.save()
+    again=ScorePolicy(tmp_path,3,4,previous_action_dim=3)
+    np.testing.assert_array_equal(again.weights,wider.weights)
+    with pytest.raises(ValueError):
+        ScorePolicy(tmp_path,3,6,previous_action_dim=5)
+
+
 def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
     p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
     actions=np.eye(4,dtype=np.float32)

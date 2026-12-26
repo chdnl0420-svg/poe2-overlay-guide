@@ -28,6 +28,7 @@ class Scene:
     motion: tuple = ()
     inventory_closed: bool = False
     offset: tuple | None = None
+    bars: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,63 @@ def _overlay_crop(raw,half_width=375,half_height=264):
     if not 12 <= cv2.countNonZero(orange) <= 55:
         return None
     return crop,hsv
+
+
+def experience_edge(raw):
+    if raw is None or raw.ndim != 3:
+        return None
+    h,w = raw.shape[:2]
+    scale = h / 1351.
+    half = round(558*scale)
+    if h < 960 or w < 2*half:
+        return None
+    bar = raw[h-round(12*scale):h-round(9*scale),w//2-half:w//2+half]
+    blue,green,red = bar.mean(axis=0).T
+    filled = (red>112) & (red-green>=8) & (red-blue>32)
+    empty = (red>=22) & (red<100) & (np.abs(red-blue)<20)
+    if filled[:20].mean()<.72 or empty[-20:].mean()<.72:
+        return None
+    index = np.flatnonzero(filled)[-1] + 1
+    if filled[:index].mean()<.86 or empty[index:].mean()<.86:
+        return None
+    return float(index / len(red))
+
+
+def overhead_bars(raw):
+    if raw is None or raw.ndim != 3:
+        return ()
+    h,w = raw.shape[:2]
+    scale = h/1351.
+    if h < 960:
+        return ()
+    top = int(.08*h)
+    area = raw[top:int(.82*h)]
+    mask = cv2.inRange(area,(0,5,125),(103,109,235))
+    mask &= cv2.threshold(cv2.subtract(area[:,:,2],area[:,:,1]),81,255,cv2.THRESH_BINARY)[1]
+    bars = []
+    width = round(70*scale)
+    for x,y,dx,dy,count in cv2.connectedComponentsWithStats(mask)[2][1:]:
+        if not (1<=dx<=width+2 and 2<=dy<=round(6*scale) and count>=dx*dy*.61):
+            continue
+        cx,cy = int(x)+width//2,top+int(y)+int(dy)//2
+        if not 2<x<w-width-3 or not .07*w<cx<.90*w:
+            continue
+        stripe = raw[cy-1:cy+2,x:x+width].mean(axis=0)
+        blue,green,red = stripe.T
+        empty = (red>23)&(red<81)&(green<83)&(blue<84)
+        if dx<width-2 and empty[dx:].mean()<.88:
+            continue
+        edge = raw[cy,x-2:x+width+2,2]
+        if max(int(edge[1]),int(edge[-2]))>72 or max(int(edge[0]),int(edge[-1]))>52:
+            continue
+        if dx<width-2 and (np.std(red[dx:])>12 or np.mean(red[dx:]-blue[dx:]) < 4.):
+            continue
+        bounds=raw[cy-round(5*scale):cy+round(5*scale)+1,x:x+width]
+        border = np.mean(bounds.max(axis=-1)<78,axis=1)
+        if min(border[:2].max(),border[-2:].max())<.85:
+            continue
+        bars.append((round(cx*960/w),round(cy*576/h),round(min(dx,width)*70/width)))
+    return tuple(bars)
 
 
 def frontier_offsets(raw):
@@ -188,7 +246,8 @@ def options(scene, bound):
     if scene.screen == "field":
         choices.extend(Option("play", m, duration=1.6) for m in moves if m)
         aim = []
-        for x,y in scene.motion:
+        visible = tuple((x,y+24) for x,y,_ in scene.bars)
+        for x,y in visible + scene.motion:
             if not 80 < x < 775 or not 70 < y < 510:
                 continue
             if x<440 and y>=240:
@@ -240,9 +299,10 @@ def tracked_point(action, before, after, scene):
     return None
 
 
-ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
+PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
+ACTION_DIM = PRE_BAR_ACTION_DIM + 1
 MOVEMENT_SLICE = slice(len(_TYPES),len(_TYPES)+4)
-PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
+PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
 STATE_DIM = PRE_MAP_STATE_DIM + 3
 
 
@@ -260,10 +320,16 @@ def features(frame, scene, choices, embedding, previous):
                       scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
                       np.clip(scene.shift.real / 48., -1., 1.), np.clip(scene.shift.imag / 48., -1., 1.),
                       float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
-                      *(previous if previous is not None else np.zeros(ACTION_DIM)),
+                      *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       float(scene.offset is not None),
                       *(np.clip(np.asarray(scene.offset or (0.,0.))/160., -2., 2.))], np.float32)
-    actions = np.array([_action_vector(frame, opt) for opt in choices], np.float32)
+    def aligned(opt):
+        if opt.kind != "play" or not opt.point:
+            return False
+        px,py=opt.point
+        return any(abs(px-x)<14 and 8<=py-y<=42 for x,y,_ in scene.bars)
+
+    actions = np.array([_action_vector(frame, opt) + [float(aligned(opt))] for opt in choices], np.float32)
     return state, actions
 
 
@@ -579,8 +645,9 @@ class Reader:
             hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
         points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
+        bars=overhead_bars(self.original) if frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
-                     offset=self.track_frontier(points))
+                     offset=self.track_frontier(points),bars=bars)
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header
