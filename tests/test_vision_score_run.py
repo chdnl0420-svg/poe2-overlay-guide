@@ -68,6 +68,43 @@ def test_pending_death_survives_bad_frame_and_is_not_doubled_by_delayed_log(tmp_
     run.close()
 
 
+def test_recovery_considers_a_short_frame_loss_but_not_revive_or_zone_change(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"recovery")
+    p=step(run,1.,Scene("field",life=1.))
+    run.ack(p,True,1.03)
+    p=step(run,3.4,Scene("field",life=.5))
+    assert run.totals["life"] == -1.
+    run.ack(p,True,3.45)
+    run.unverified(3.7,"G6_4:2",0)
+    step(run,4.2,Scene("field",life=1.))
+    assert run.totals["life"] == -.5
+    run.close()
+
+
+def test_repeated_portal_in_healthy_unfinished_map_is_a_cost_not_a_farming_reward(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"repeat_portal")
+    key="MapOpen:1"
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    def frame(t,life=1.):
+        scene=Scene("field",(Target("button",(752,523)),Target("ring",(512,226))),life=life)
+        return run.offer(np.full((576,960,3),25,np.uint8),scene=scene,captured=t,zone=key,
+                         kind="combat",atlas=True,deaths=0,bound=("move_right",))
+    a=frame(1.)
+    run.ack(a,True,1.01)
+    b=frame(2.)
+    assert run.totals['redundant_portal'] < 0
+    baseline=run.totals['redundant_portal']
+    run.ack(b,True,2.01)
+    run.book.cleared.add(key)
+    c=frame(3.)
+    assert run.totals["redundant_portal"]==baseline
+    run.ack(c,True,3.01)
+    run.book.cleared.clear()
+    frame(4.,.27)
+    assert run.totals["redundant_portal"]==baseline
+    run.close()
+
+
 def test_starting_on_death_screen_cannot_penalize_next_revive(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "old_death")
     dead = Scene("death", targets=(Target("revive",(480,420)),))
@@ -145,6 +182,26 @@ def test_empty_panel_round_trip_has_cost_no_rewards_for_reopening(tmp_path):
         run.ack(proposal,True,1.06+i*3)
     assert not run.totals.get("atlas")
     assert run.totals["delay"] < 0
+    run.close()
+
+
+def test_costs_measure_stall_and_resource_loss_not_a_specific_key_or_evade(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"stall")
+    zone="MapTrial:1"
+    def take(t,mp):
+        return run.offer(np.full((576,960,3),25,np.uint8),
+                         scene=Scene("field",life=1.,mana=mp),captured=t,zone=zone,
+                         kind="combat",atlas=True,deaths=0,bound=("move_down","flask"))
+    step1=take(1.,1.)
+    run.ack(step1,True,1.01)
+    step2=take(2.,.73)
+    assert run.totals["mana"] < 0
+    assert run.totals["delay"] < 0
+    before = run.totals.copy()
+    run.last_danger=2.1
+    run.ack(step2,True,2.05)
+    take(4.,.5)
+    assert run.totals["delay"]==before["delay"] and run.totals["mana"]==before["mana"]
     run.close()
 
 

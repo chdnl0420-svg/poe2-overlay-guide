@@ -273,6 +273,22 @@ def test_waypoint_caption_does_not_include_the_icon_in_text(monkeypatch):
     assert any(t.name == "hideout" for t in r.waypoint(frame,(941,187)).targets)
 
 
+def test_life_text_beats_orb_area_and_single_ocr_failure_is_not_healing(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    f = np.zeros((576,960,3),np.uint8)
+    r=Reader()
+    lines=["생명력","300/1,426"]
+    monkeypatch.setattr(r,"region",lambda *a:[{"text":s} for s in lines])
+    assert r.life_ratio(f,.043) == pytest.approx(300/1426)
+    for bad in ("마나 303/710","생명력 1820/1426","생명력 9/14","생명력 300,fl국26","생명력 300/126"):
+        lines[:]=[bad]
+        assert r.life_ratio(f,.51) == pytest.approx(300/1426)
+    lines[:]=["생명력 1,426/1,426"]
+    assert r.life_ratio(f,.971)==1.
+    lines[:]=["생명력 300/1,426"]
+    assert r.life_ratio(f,.043)==pytest.approx(300/1426)
+
+
 def test_waypoint_close_is_a_choice_only_when_red_x_is_present():
     from play_runtime.vision_score_scene import Reader
     r = Reader()

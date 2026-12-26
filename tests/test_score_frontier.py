@@ -33,6 +33,14 @@ def test_reject_spell_glow_within_player_map():
     assert not frontier_offsets(raw)
 
 
+def test_wide_frontier_beyond_center_crop_is_not_dropped():
+    raw,(x,y)=sample()
+    cv2.ellipse(raw,(x,y+192),(138,92),0,45,135,(180,139,68),3)
+    for dx in (-98,98):
+        cv2.line(raw,(x+dx,y+257),(x+dx,y+219),(158,131,131),2)
+    assert any(240<py<320 for _,py in frontier_offsets(raw))
+
+
 def test_sustained_frontier_is_an_observation_and_not_a_force_command():
     from play_runtime.vision_score_scene import Reader
     reader=Reader()
@@ -42,3 +50,12 @@ def test_sustained_frontier_is_an_observation_and_not_a_force_command():
     assert reader.track_frontier(((-32,-11),(30,48))) == (30,48)
     assert reader.track_frontier(((-168,-80),)) is None
     assert reader.track_frontier(((-170,-81),)) == (-170,-81)
+
+
+def test_lower_left_direction_can_be_aimed_without_entering_chat_and_hold_is_chosen():
+    f=Scene("field",motion=((312,465),))
+    pool=options(f,("move_down","mouse_right"))
+    assert len({p.duration for p in pool if p.keys==("move_down",)}) > 1
+    shots=[p.point for p in pool if p.keys==("mouse_right",)]
+    assert not any(x<435 and y>=245 for x,y in shots)
+    assert any(437<=x<472 and y>257 for x,y in shots)

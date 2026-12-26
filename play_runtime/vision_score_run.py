@@ -50,6 +50,8 @@ class Offer:
     zone: str
     targets: tuple
     signals: tuple
+    mana: float
+    life: float
 
 
 class ScoreRun:
@@ -94,6 +96,7 @@ class ScoreRun:
         self.deaths = 0
         self.deferred = None
         self.interrupted_death = False
+        self.held_life = None
         self.resolved = None
         self.shot = self.shot_result = None
 
@@ -101,6 +104,7 @@ class ScoreRun:
         pending = self.pending or self.deferred
         resolved = self.resolved
         previous_death = self.interrupted_death or bool(deaths)
+        life = self.held_life or (self.vitality.previous, self.vitality.debt, self.rewards.get("life",0.))
         self.interrupt()
         if resolved and resolved[0].zone == zone and 0 < captured - resolved[0].captured <= 6.:
             self.resolved = resolved
@@ -109,6 +113,8 @@ class ScoreRun:
                 0 < captured - self.ack_time <= (20. if travel else 6.)):
             self.deferred = pending
             self.interrupted_death = previous_death
+            if not previous_death and pending.screen == "field":
+                self.held_life = life
 
     def attack_confirmed(self, at):
         self.last_attack = at
@@ -295,6 +301,7 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.held_life = None
         self.landmark.observe(None)
         self.resolved = None
         self.deferred = None
@@ -397,6 +404,12 @@ class ScoreRun:
             return None
         if self.deferred is not None:
             elapsed = captured - self.ack_time
+            if (self.held_life is not None and scene.screen == "field" and not deaths
+                    and self.deferred.zone == zone and 0. < elapsed <= 1.25):
+                self.pending = self.deferred
+                self.vitality.previous, self.vitality.debt, accumulated = self.held_life
+                if accumulated:
+                    self.rewards["life"] = accumulated
             if (elapsed <= 20. and self.deferred.zone != zone and zone and self.deferred.action.label
                     in ("ring", "hideout")) or (self.deferred.zone == zone and elapsed <= 6.
                     and (scene.screen == "death" or self.interrupted_death)):
@@ -414,6 +427,7 @@ class ScoreRun:
             self.dead = True
         self.deferred = None
         self.interrupted_death = False
+        self.held_life = None
         scene = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
         self.capture_evidence(frame,scene,captured)
         previous = self.pending
@@ -435,6 +449,19 @@ class ScoreRun:
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and previous.action.label == "button" and "ring" in previous.targets
+                    and zone not in self.book.cleared and not self.rewards.get("clear")
+                    and min(previous.life,scene.life) >= .75 and captured-self.last_danger >= 2.
+                    and any(t.name=="ring" for t in scene.targets)):
+                self.rewards["redundant_portal"] = -.35
+            if (not terminal and scene.screen == previous.screen == "field" and atlas
+                    and captured - self.last_danger >= 2. and not self.rewards
+                    and previous.offered > 1 and abs(scene.shift) < 2.):
+                self.rewards["delay"] = -.065 * min(2., captured - self.ack_time)
+                used = previous.mana - scene.mana
+                if .04 <= used <= .5:
+                    self.rewards["mana"] = -.24 * used
             if not terminal and not self.rewards:
                 loss = self.lost_stage(previous,scene)
                 if loss:
@@ -463,7 +490,8 @@ class ScoreRun:
         index = self.policy.choose(state, vectors)
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               float(self.policy.probabilities(state, vectors)[index]), len(choices),
-                              scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals))
+                              scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
+                              scene.mana, scene.life)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason=""):
@@ -497,6 +525,7 @@ class ScoreRun:
                       visual=hashlib.sha256(offer.state[:96].tobytes()).hexdigest()[:16],
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
                       labels=offer.targets, signals=offer.signals, probability=round(offer.probability, 6),
+                      life=round(offer.life,4), mana=round(offer.mana,4),
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)

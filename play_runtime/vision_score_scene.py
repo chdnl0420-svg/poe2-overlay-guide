@@ -1,4 +1,5 @@
 import re
+import time
 from dataclasses import dataclass, replace
 
 import cv2
@@ -51,7 +52,7 @@ _TEXT = {
 }
 
 
-def _overlay_crop(raw):
+def _overlay_crop(raw,half_width=375,half_height=264):
     if raw is None:
         return None
     h,w = raw.shape[:2]
@@ -59,17 +60,20 @@ def _overlay_crop(raw):
     if w < 960 or h < 576:
         return None
     cx,cy = w//2, round(.485*h)
-    dx,dy = round(375/scale),round(264/scale)
-    crop = cv2.resize(raw[cy-dy:cy+dy,cx-dx:cx+dx],(750,528))
+    dx,dy = round(half_width/scale),round(half_height/scale)
+    if cx<dx or cy<dy:
+        return None
+    crop = cv2.resize(raw[cy-dy:cy+dy,cx-dx:cx+dx],(2*half_width,2*half_height))
     hsv = cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
-    orange = cv2.inRange(hsv[260:268,370:380],(3,155,146),(27,255,255))
+    orange = cv2.inRange(hsv[half_height-4:half_height+4,half_width-5:half_width+5],
+                         (3,155,146),(27,255,255))
     if not 12 <= cv2.countNonZero(orange) <= 55:
         return None
     return crop,hsv
 
 
 def frontier_offsets(raw):
-    overlay = _overlay_crop(raw)
+    overlay = _overlay_crop(raw,570,460)
     if overlay is None:
         return ()
     _,hsv = overlay
@@ -88,11 +92,11 @@ def frontier_offsets(raw):
         if not (36 < length < 275 and height < length*.51 and 1.1 < cv2.contourArea(component)/length < 5.9):
             continue
         ends = [curve[np.argmin(uv[:,0])],curve[np.argmax(uv[:,0])]]
-        if not all(12<x<738 and 12<y<516 and
+        if not all(12<x<edges.shape[1]-12 and 12<y<edges.shape[0]-12 and
                    cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
                    for x,y in ends):
             continue
-        points.append(tuple(map(int,np.rint(center-(375,264)))))
+        points.append(tuple(map(int,np.rint(center-(570,460)))))
     return tuple(points)
 
 
@@ -182,10 +186,18 @@ def options(scene, bound):
     moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
     choices.extend(Option("play", m) for m in moves if m)
     if scene.screen == "field":
-        aim = [(x, y) for x, y in scene.motion
-               if 110 <= x <= 755 and 90 <= y <= 442 and (x >= 440 or y < 240)]
+        choices.extend(Option("play", m, duration=1.6) for m in moves if m)
+        aim = []
+        for x,y in scene.motion:
+            if not 80 < x < 775 or not 70 < y < 510:
+                continue
+            if x<440 and y>=240:
+                factor=40./(480-x)
+                x,y=440,round(245+(y-245)*factor)
+            if 110 <= x <= 755 and 90 <= y <= 442:
+                aim.append((x,y))
         aim = tuple(dict.fromkeys(aim[:6] + [(480, 175), (352, 200), (575, 236), (480, 357),
-                                            (672, 267), (638, 361)]))
+                                            (672, 267), (638, 361), (441,290)]))
         for key in _KEYS[4:]:
             if key not in bound:
                 continue
@@ -455,6 +467,23 @@ class Reader:
         self.frame = self.original = None
         self.frontier = None
         self.frontier_misses = 0
+        self.last_life = None
+
+    def life_ratio(self, frame, estimate):
+        rows = self.region(frame,(15,425,110,452),4.)
+        label = "".join("".join(row["text"].split()) for row in rows)
+        match = re.search(r"생명력[^\d/]{0,3}(\d{1,3}(?:,\d{3})?|\d{4,6})/(\d{1,3}(?:,\d{3})?|\d{4,6})(?!\d)",label)
+        now = time.monotonic()
+        if match:
+            value,maximum = (int(v.replace(",","")) for v in match.groups())
+            comparable = not self.last_life or now - self.last_life[0] > 2. or (
+                .75 <= maximum / self.last_life[2] <= 1.25)
+            if comparable and 0 < value <= maximum and abs(value/maximum - estimate) < .24:
+                self.last_life = (now, value/maximum, maximum)
+                return value/maximum
+        if self.last_life and now - self.last_life[0] < 1.25:
+            return self.last_life[1]
+        return estimate
 
     def track_frontier(self, points):
         if self.frontier is not None:
@@ -546,6 +575,8 @@ class Reader:
         if detail or kind not in ("field", "combat"):
             return None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
+        if frame is self.frame:
+            hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
         points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
