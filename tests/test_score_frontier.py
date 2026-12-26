@@ -41,6 +41,20 @@ def test_wide_frontier_beyond_center_crop_is_not_dropped():
     assert any(240<py<320 for _,py in frontier_offsets(raw))
 
 
+def test_distant_survey_keeps_true_distance_and_does_not_follow_dark_projectiles():
+    from play_runtime.vision_score_scene import features
+    raw,(x,y)=sample()
+    for dy,color in ((514,(180,139,68)),(405,(116,91,50)),(624,(180,139,68))):
+        cv2.line(raw,(x-70,y+dy),(x+70,y+dy),color,3)
+        for dx in (-70,70):
+            cv2.line(raw,(x+dx,y+dy),(x+dx,y+dy-31),(158,131,131),2)
+    observed=frontier_offsets(raw)
+    assert sorted(y for _,y in observed)==[514,624]
+    scene=Scene("field",offset=observed[0])
+    vector,_=features(cv2.resize(raw,(960,576)),scene,options(scene,()),[0.]*96,None)
+    assert abs(vector[-1]*160-observed[0][1])<4
+
+
 def test_tiny_gap_across_a_verified_frontier_does_not_destroy_the_observation():
     raw,(x,y)=sample()
     cv2.line(raw,(x-82,y+80),(x+82,y+80),(180,139,68),3)

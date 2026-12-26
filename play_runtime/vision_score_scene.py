@@ -115,14 +115,17 @@ def overhead_bars(raw):
         stripe = raw[cy-1:cy+2,x:x+width].mean(axis=0)
         blue,green,red = stripe.T
         empty = (red>23)&(red<81)&(green<83)&(blue<84)
+        end = width
         if dx<width-2 and empty[dx:].mean()<.88:
-            continue
+            end = int(dx)+int(np.argmax(~empty[dx:]))
+            if end<.56*width or end-dx<.13*width or dx<.12*width:
+                continue
         edge = raw[cy,x-2:x+width+2,2]
-        if max(int(edge[1]),int(edge[-2]))>72 or max(int(edge[0]),int(edge[-1]))>52:
+        if edge[1]>72 or (end==width and edge[-2]>72) or min(int(edge[0]),int(edge[-1]))>52:
             continue
-        if dx<width-2 and (np.std(red[dx:])>12 or np.mean(red[dx:]-blue[dx:]) < 4.):
+        if dx<width-2 and (np.std(red[dx:end])>12 or np.mean(red[dx:end]-blue[dx:end]) < 4.):
             continue
-        bounds=raw[cy-round(5*scale):cy+round(5*scale)+1,x:x+width]
+        bounds=raw[cy-round(5*scale):cy+round(5*scale)+1,x:x+end]
         border = np.mean(bounds.max(axis=-1)<78,axis=1)
         if min(border[:2].max(),border[-2:].max())<.85:
             continue
@@ -131,7 +134,8 @@ def overhead_bars(raw):
 
 
 def frontier_offsets(raw):
-    overlay = _overlay_crop(raw,570,460)
+    half_width,half_height = 760,652
+    overlay = _overlay_crop(raw,half_width,half_height)
     if overlay is None:
         return ()
     _,hsv = overlay
@@ -143,6 +147,8 @@ def frontier_offsets(raw):
         if not 75 <= len(component) <= 640:
             continue
         curve = component[:,0,:].astype(np.float32)
+        if np.median(hsv[component[:,0,1],component[:,0,0],2]) < 140:
+            continue
         center = curve.mean(axis=0)
         _,_,axes = np.linalg.svd(curve-center,full_matrices=False)
         uv = (curve-center) @ axes.T
@@ -154,7 +160,7 @@ def frontier_offsets(raw):
                    cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
                    for x,y in ends):
             continue
-        points.append(tuple(map(int,np.rint(center-(570,460)))))
+        points.append(tuple(map(int,np.rint(center-(half_width,half_height)))))
     return tuple(points)
 
 
@@ -322,7 +328,7 @@ def features(frame, scene, choices, embedding, previous):
                       float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       float(scene.offset is not None),
-                      *(np.clip(np.asarray(scene.offset or (0.,0.))/160., -2., 2.))], np.float32)
+                      *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
     def aligned(opt):
         if opt.kind != "play" or not opt.point:
             return False

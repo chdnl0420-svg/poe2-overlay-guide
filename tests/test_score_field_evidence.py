@@ -22,6 +22,19 @@ def test_original_bar_edge_detects_tiny_gain_without_skill_icons_or_background_n
     assert experience_edge(None) is None
 
 
+def test_partial_hud_cover_and_bright_background_do_not_destroy_the_health_observation():
+    raw=sample()
+    for x in (775,1390):
+        raw[495:504,x-2:x+72]=(12,14,29)
+        raw[496:503,x:x+70]=(15,21,42)
+        raw[498:501,x:x+24]=(30,40,186)
+    raw[491:510,820:870]=(222,220,210)
+    raw[491:510,1461:1501]=(213,200,209)
+    assert len(overhead_bars(raw))==2
+    raw[491:510,802:870]=(221,221,220)
+    assert len(overhead_bars(raw))==1
+
+
 def test_bars_require_structured_background_and_have_no_power_to_choose_actions():
     raw=sample()
     raw[390:394,1200:1242]=(30,37,180)
