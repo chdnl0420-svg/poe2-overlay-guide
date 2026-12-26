@@ -5206,6 +5206,14 @@ def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_role
         )
 
 
+def _score_aim_safe(bot,frame,point,right,panel_veto):
+    if right:
+        from . import vision_ranged
+        return vision_ranged.verify_before_execution(frame,bot,point,panel_veto=panel_veto)
+    _clear_aim(bot,frame,point)
+    return True,""
+
+
 def _score_ui(offer, shot, view, send, *, frames=None):
     from .vision_score_scene import options, tracked_point
     action = offer.action
@@ -6911,13 +6919,11 @@ def _play(
                             return False
                         demo._check_screen(bot, last_frame)
                         if choice.point:
-                            _clear_aim(bot, last_frame, choice.point)
-                            if vision_ranged.is_right_side_cursor(prediction, shot):
-                                ok, why = vision_ranged.verify_before_execution(
-                                    last_frame, bot, choice.point, panel_veto=panel_veto)
-                                if not ok:
-                                    rejection = why
-                                    return False
+                            ok,why=_score_aim_safe(bot,last_frame,choice.point,
+                                                   vision_ranged.is_right_side_cursor(prediction,shot),panel_veto)
+                            if not ok:
+                                rejection=why
+                                return False
                         return True
 
                     def send(command, params):

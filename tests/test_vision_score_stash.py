@@ -107,6 +107,45 @@ def test_inventory_grid_and_tier_stamp_only_offer_hover_not_transfer():
     assert not stamped_cells(raw)
 
 
+def test_empty_bag_is_confirmed_by_visible_grid_not_by_closing_inventory(monkeypatch):
+    import play_runtime.vision_score_scene as mod
+    from types import SimpleNamespace
+    reader=Reader()
+    frame=stash_frame()
+    reader.bind(frame,frame)
+    atlas=SimpleNamespace(atlas_node_selected=True,waystone_inserted=False,inventory_open=True,
+                          unidentified_slots=())
+    monkeypatch.setattr(mod,"stamped_cells",lambda raw: None)
+    reader.atlas(frame,atlas,None)
+    assert not reader.missing_mark
+    monkeypatch.setattr(mod,"stamped_cells",lambda raw: ())
+    reader.atlas(frame,atlas,None)
+    assert not reader.missing_mark
+    reader.atlas(frame.copy(),atlas,None)
+    assert not reader.missing_mark
+    next_frame=frame.copy()
+    reader.bind(next_frame,next_frame)
+    reader.atlas(next_frame,atlas,None)
+    assert reader.missing_mark
+    monkeypatch.setattr(mod,"stamped_cells",lambda raw: ((668,385),))
+    reader.atlas(next_frame,atlas,None)
+    assert not reader.missing_mark
+
+
+def test_tab_stash_observation_requires_marker_and_never_becomes_a_click():
+    from play_runtime.vision_score_scene import _TEXT,landmark_offset,Scene
+    a=np.zeros((1351,2560,3),np.uint8)
+    x,y=1280,round(.485*1351)
+    a[y-2:y+3,x-3:x+3]=(0,130,213)
+    icon=_TEXT["stash"]
+    a[y+110:y+110+len(icon),x:x+icon.shape[1]]=icon[:,:,None]
+    assert landmark_offset(a,"stash") is None
+    a[y+123:y+129,x+8:x+19]=(77,99,137)
+    point=landmark_offset(a,"stash")
+    assert point and abs(point[0]-15)<2 and abs(point[1]-115)<2
+    assert not any(choice.label=="stash" for choice in options(Scene("hideout",offset=point),()))
+
+
 def test_chat_veto_kept_if_a_real_second_border_extends_past_stash():
     from play_runtime.vision_score_scene import stash_border_only
     frame = stash_frame()

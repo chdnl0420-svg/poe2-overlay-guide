@@ -29,6 +29,7 @@ class Scene:
     inventory_closed: bool = False
     offset: tuple | None = None
     bars: tuple = ()
+    supply_offset: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ def _glyph(width, rows):
 
 
 _TEXT = {
+    "stash": _glyph(30, "40 7d846 1867dbfe 1fe058e7 1fe35d16 18631996 feff8e6 30218fc 1fe210fe 3ff3f086 bf8fc"),
     "waypoint": _glyph(27, "0 0 0 19f60 7d9f60 d84e0 98ee0 1f9b60 119120 618fe0 c18c60 18c60 8fe0 0 0 0"),
     "device": _glyph(47, "0 0 0 18fc1f6118 7f9fe1f67d8 119800477d8 119800e6198 199fe1b6198 "
                          "398fc116398 6d8300fc6d8 479fe084478 1bff084018 80007c008 0 0 0 0"),
@@ -193,6 +195,8 @@ def landmark_offset(raw, label):
         return None
     band = hsv[y+5:y+39,x-14:x+14]
     bounds = ((91,85,110),(130,255,255)) if label == "waypoint" else ((12,110,110),(38,255,255))
+    if label=="stash":
+        bounds=((4,32,93),(24,134,215))
     if cv2.countNonZero(cv2.inRange(band,*bounds)) < 12:
         return None
     return x-375,y-264
@@ -245,7 +249,7 @@ def aim_point(x,y):
 
 
 def aim_relation(option,bars):
-    if option.kind!="play" or not option.point:
+    if option.kind!="play" or not option.point or "dodge" in option.keys:
         return ""
     px,py=option.point
     if any(abs(px-x)<14 and 8<=py-y<=42 for x,y,_ in bars):
@@ -295,7 +299,11 @@ def options(scene, bound):
             if key == "mouse_right":
                 for move in moves:
                     choices.extend(Option("play", move + (key,), p) for p in aim)
-            elif key in ("dodge", "flask"):
+            elif key=="dodge":
+                choices.extend(Option("play",(key,),p) for p in (
+                    (480,151),(550,175),(580,244),(550,315),
+                    (480,339),(440,285),(380,244),(410,175)))
+            elif key=="flask":
                 choices.append(Option("play", (key,)))
             else:
                 choices.extend(Option("play", (key,), p) for p in aim if p[0] < 590)
@@ -571,6 +579,21 @@ class Reader:
         self.frontier_misses = 0
         self.last_life = None
         self.return_label = ""
+        self.missing_mark = False
+        self.empty_frame = None
+
+    def observe_marks(self,frame,points):
+        if frame is not self.frame:
+            return
+        if points is None:
+            self.empty_frame = None
+        elif points:
+            self.missing_mark = False
+            self.empty_frame = None
+        else:
+            if self.empty_frame is not None and self.empty_frame is not frame:
+                self.missing_mark = True
+            self.empty_frame = frame
 
     def life_ratio(self, frame, estimate):
         rows = self.region(frame,(15,425,110,452),4.)
@@ -674,7 +697,11 @@ class Reader:
                 waypoint = _waypoint(frame, self.region)
                 points = (Target("waypoint",waypoint),) if waypoint else ()
                 return Scene("hideout",points,inventory_closed=True,offset=offset)
-            return replace(self.hub(frame, kind),inventory_closed=True,offset=offset)
+            hub = self.hub(frame,kind)
+            if private_hub and kind=="hideout" and self.missing_mark:
+                supply = landmark_offset(self.original,"stash") if frame is self.frame else None
+                hub = replace(hub,signals=("bag_unmarked",),supply_offset=supply)
+            return replace(hub,inventory_closed=True,offset=offset)
         if detail or kind not in ("field", "combat"):
             return None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
@@ -739,6 +766,7 @@ class Reader:
         targets = [Target("close",close)]
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
+            self.observe_marks(frame,bag_stones)
             if bag_stones is None or bag_stones:
                 return Scene("stash",tuple(targets))
             stock = stock_cells(self.original)
@@ -779,6 +807,8 @@ class Reader:
         if obs.atlas_node_selected:
             signals.append("selected")
             if obs.waystone_inserted:
+                self.missing_mark = False
+                self.empty_frame = None
                 signals.append("occupied")
                 if obs.waystone_slot_point:
                     x,y = _pixel(obs.waystone_slot_point)
@@ -791,6 +821,7 @@ class Reader:
                         targets.append(Target("activate", button))
             elif obs.inventory_open:
                 stamps = stamped_cells(self.original) if self.frame is frame else ()
+                self.observe_marks(frame,stamps)
                 points = stamps or tuple(_pixel(p) for p in obs.unidentified_slots)
                 for x,y in points:
                     if not 650 <= x < 906 or not 316 <= y < 463:

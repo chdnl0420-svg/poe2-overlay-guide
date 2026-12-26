@@ -526,6 +526,30 @@ def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_p
     run.close()
 
 
+def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"resource")
+    zone="HideoutA:1"
+    run.book.private_hub=zone
+    run.book.closest[zone]=7.
+    monkeypatch.setattr(run.policy,"choose",lambda *a:0)
+    def offer(t,stock):
+        s=Scene("hideout",targets=(Target("device",(440,170)),),offset=(0,7),
+                signals=("bag_unmarked",) if stock else (),supply_offset=stock)
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=s,zone=zone,kind="hideout",
+                         atlas=False,deaths=0,captured=t,bound=("move_up","move_down"))
+    p=offer(1.,(6,135))
+    assert p.action.kind=="wait" and "device" in p.targets and "stash" not in p.targets
+    run.ack(p,True,1.03)
+    p=offer(1.8,(6,93))
+    assert run.totals["approach"]>0 and run.book.closest[zone]==7.
+    before=run.totals["approach"]
+    run.ack(p,True,1.9)
+    p=offer(2.9,None)
+    assert run.totals["approach"]==before
+    assert run.landmark.previous==(0,7)
+    run.close()
+
+
 def test_dodge_by_itself_cannot_hide_the_goal_or_remove_time_costs(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"roll")
     monkeypatch.setattr(run.policy,"choose",lambda *a:1)

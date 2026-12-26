@@ -93,6 +93,21 @@ def test_edge_on_portal_requires_matching_hub_destination_before_offering_safe_c
     assert not reader.hub(im,"hideout").targets
 
 
+def test_dodge_direction_is_an_ai_choice_and_is_not_attack_evidence():
+    from play_runtime.vision_score_scene import aim_relation
+    from play_runtime.vision_actions import _resolve_point
+    scene=Scene("field",bars=((480,176,50),))
+    choices=options(scene,("dodge",))
+    rolls=[c for c in choices if c.keys==("dodge",)]
+    assert len(set(p.point for p in rolls))>=8
+    frame=np.zeros((576,960,3),np.uint8)
+    for c in rolls:
+        x,y=c.point
+        assert not aim_relation(c,scene.bars)
+        prediction={"keys":["dodge"],"confidence":.25,"cursor":[x/960,y/576]}
+        assert _resolve_point(prediction,{"client":(0,0,960,576)},frame,sampled=c)[0]=={"x":x,"y":y}
+
+
 def test_ring_requires_hollow_portal_not_a_glowing_spot():
     import cv2
     from play_runtime.vision_score_scene import rings

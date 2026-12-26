@@ -6,6 +6,25 @@ from play_runtime import vision_session as session
 from play_runtime.vision_score_scene import Scene, Target, Option
 
 
+def test_each_aim_frame_has_one_full_safety_pass_and_never_reuses_a_previous_result(monkeypatch):
+    from play_runtime import vision_ranged
+    frames=[]
+    im=np.zeros((576,960,3),np.uint8)
+    def zones(frame):
+        frames.append(frame)
+        mask=frame[:,:,0]
+        return SimpleNamespace(forbidden=mask,waypoint_mask=mask,attack_mask=mask)
+    bot=SimpleNamespace(build_interaction_zones_bgr=zones,ground_label_at=lambda *_:False,
+                        waypoint_destination=lambda *_:False)
+    monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(True,""))
+    assert session._score_aim_safe(bot,im,(646,259),True,None)==(True,"")
+    im[260,647,0]=1
+    assert session._score_aim_safe(bot,im,(646,259),True,None)==(False,"aim_forbidden_zone")
+    im[260,647,0]=0
+    assert session._score_aim_safe(bot,im,(488,246),False,None)==(True,"")
+    assert len(frames)==3
+
+
 def test_no_action_on_wait_or_when_point_disappeared():
     calls = []
     action = Option("click",point=(720,522),label="button")

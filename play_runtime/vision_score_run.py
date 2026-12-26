@@ -69,6 +69,7 @@ class ScoreRun:
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)
         self.landmark = Landmark()
+        self.landmark_key = ""
         self.log_path = folder / "decisions.jsonl"
         self.reader = Reader()
         self.exploration = Exploration()
@@ -391,8 +392,6 @@ class ScoreRun:
     def _observe(self, frame, scene, captured, zone, kind, atlas, deaths):
         if zone != self.zone:
             self.exploration = Exploration()
-            self.landmark = Landmark()
-            self.landmark.best = self.book.closest.get(zone)
             self.vitality = Vitality()
             self.zone = zone
             self.reader.frontier = None
@@ -406,6 +405,15 @@ class ScoreRun:
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
+        supply = (scene.screen=="hideout" and zone==self.book.private_hub and "bag_unmarked" in scene.signals
+                  and "ring" not in visible)
+        if supply:
+            scene = replace(scene,offset=scene.supply_offset)
+        key = zone+"/supply" if supply else zone
+        if key != self.landmark_key:
+            self.landmark = Landmark()
+            self.landmark_key = key
+            self.landmark.best = self.book.closest.get(key)
         self.enemy = 0.
         self.xp = None
         self.killed = False
@@ -453,7 +461,7 @@ class ScoreRun:
         progress = self.landmark.observe(scene.offset)
         if (progress and zone and self.pending and self.pending.zone == zone
                 and scene.screen == self.pending.screen and (field or scene.screen in ("town","hideout"))):
-            self.book.closest[zone] = self.landmark.best
+            self.book.closest[self.landmark_key] = self.landmark.best
             self.book.save()
             self.rewards["approach"] += progress
         if kind == "hideout" and not self.private_hub(zone, captured):
