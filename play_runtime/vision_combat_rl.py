@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import shutil
 import tempfile
 from threading import Lock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -116,10 +117,17 @@ def compute_combat_reward(
     attacked = action in ("attack_burst", "kite_attack", "flask_and_attack")
     next_hp_drop = max(0.0, float(prev_state.hp_ratio) - float(next_state.hp_ratio))
 
-    if int(prev_state.enemy_count) > int(next_state.enemy_count) and int(deaths_delta) <= 0:
+    if attacked and int(prev_state.enemy_count) > int(next_state.enemy_count) and int(deaths_delta) <= 0:
         reward += REWARD_ENEMY_KILLED
     if attacked and next_hp_drop < 0.08 and int(deaths_delta) <= 0:
         reward += REWARD_CLEAN_ATTACK
+    if (
+        action == "dodge_evade"
+        and prev_state.hp_ratio > 0.72
+        and prev_state.hp_drop <= 0.02
+        and prev_state.enemy_dist_norm > 0.45
+    ):
+        reward -= 0.08
     if (
         action in ("dodge_evade", "flask_and_attack")
         and (prev_state.hp_ratio <= 0.65 or prev_state.hp_drop >= 0.08)
@@ -266,6 +274,7 @@ class CombatPolicyAgent:
 
     def to_payload(self, model_hash: str) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
+            "policy_version": 2,
             "input_schema": COMBAT_INPUT_SCHEMA,
             "action_schema": COMBAT_ACTION_SCHEMA,
             "model_hash": str(model_hash or "default"),
@@ -365,6 +374,21 @@ class CombatRLRuntime:
             if self.policy_path.stat().st_size > MAX_COMBAT_POLICY_BYTES:
                 return
             data = json.loads(self.policy_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and int(data.get("policy_version", 1) or 1) < 2:
+                # Back up contaminated legacy v1 policy and soft-realign to v2 attack-first prior
+                bak_path = self.policy_path.with_suffix(".json.v1.bak")
+                if not bak_path.exists():
+                    try:
+                        shutil.copy2(self.policy_path, bak_path)
+                    except OSError:
+                        pass
+                self.agent.actor_weight = [[0.0 for _ in range(self.agent.obs_dim)] for _ in range(self.agent.action_dim)]
+                self.agent.actor_bias = [0.35, 0.15, 0.0, 0.05, -0.10]
+                self.agent.critic_weight = [0.0 for _ in range(self.agent.obs_dim)]
+                self.agent.critic_bias = 0.0
+                self.agent.policy_id = self.agent._compute_policy_id()
+                self._save_policy()
+                return
             self.agent.load_payload(data)
         except Exception:
             pass
@@ -413,10 +437,11 @@ class CombatRLRuntime:
             # Legal action mask
             # 0: attack_burst, 1: kite_attack, 2: dodge_evade, 3: flask_and_attack, 4: reposition
             low_hp_urgent = (0.05 <= state.hp_ratio <= 0.62) or (state.hp_drop >= 0.08)
+            safe_ranged = (state.hp_ratio > 0.72 and state.hp_drop <= 0.02 and state.enemy_dist_norm > 0.45)
             mask = [
                 True,
                 True,
-                bool(can_dodge),
+                bool(can_dodge and not safe_ranged),
                 bool(can_flask and low_hp_urgent),
                 True,
             ]
