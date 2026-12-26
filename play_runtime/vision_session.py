@@ -130,6 +130,12 @@ try:
 except ImportError:
     _VisionLootPolicyRL = None
 try:
+    from .vision_portal_rl import (
+        VisionPortalPolicyRL as _VisionPortalPolicyRL,
+    )
+except ImportError:
+    _VisionPortalPolicyRL = None
+try:
     from .vision_meta_rl import (
         MetaRLRuntime as _MetaRLRuntime,
         MetaStateFeatures as _MetaStateFeatures,
@@ -2691,6 +2697,7 @@ class _SessionDiag:
         self._combat_rl_summary = None
         self._vision_move_rl_summary = None
         self._vision_loot_rl_summary = None
+        self._vision_portal_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
@@ -3293,6 +3300,12 @@ class _SessionDiag:
         with self._lock:
             self._vision_loot_rl_summary = dict(summary)
 
+    def record_vision_portal_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._vision_portal_rl_summary = dict(summary)
+
     def record_meta_rl(self, summary):
         if not isinstance(summary, dict):
             return
@@ -3457,6 +3470,8 @@ class _SessionDiag:
             payload["vision_move_rl"] = dict(self._vision_move_rl_summary)
         if self._vision_loot_rl_summary is not None:
             payload["vision_loot_rl"] = dict(self._vision_loot_rl_summary)
+        if self._vision_portal_rl_summary is not None:
+            payload["vision_portal_rl"] = dict(self._vision_portal_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
@@ -5554,6 +5569,7 @@ def _play(
                 combat_rl = None
         vision_move_rl = None
         vision_loot_rl = None
+        vision_portal_rl = None
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
         combat_rl_prev_frame = None
@@ -5583,6 +5599,12 @@ def _play(
                 diag.record_vision_loot_rl(vision_loot_rl.snapshot())
             except Exception:
                 vision_loot_rl = None
+        if practice is True and not preview and _VisionPortalPolicyRL is not None:
+            try:
+                vision_portal_rl = _VisionPortalPolicyRL(root_path, model_hash=_rl_model_hash)
+                diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+            except Exception:
+                vision_portal_rl = None
         if practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
@@ -7909,14 +7931,23 @@ def _play(
                             except Exception:
                                 pass
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                        if vision_portal_rl is not None:
+                            try:
+                                if vision_portal_rl.observe_outcome(zone_kind=zone_kind) is not None:
+                                    diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+                            except Exception:
+                                pass
                         _atlas_map_done = bool(
-                            atlas_controller is not None
-                            and _AtlasState is not None
-                            and getattr(atlas_controller, "state", None)
-                            in (
-                                getattr(_AtlasState, "RETURN_TO_HIDEOUT", None),
-                                getattr(_AtlasState, "CLEANUP_ITEMS", None),
+                            (
+                                atlas_controller is not None
+                                and _AtlasState is not None
+                                and getattr(atlas_controller, "state", None)
+                                in (
+                                    getattr(_AtlasState, "RETURN_TO_HIDEOUT", None),
+                                    getattr(_AtlasState, "CLEANUP_ITEMS", None),
+                                )
                             )
+                            or (vision_portal_rl is not None and bool(getattr(vision_portal_rl, "return_requested", False)))
                         )
                         if vision_move_rl is not None and _measure_frame_motion_mag is not None and screen_check_exc is None:
                             try:
@@ -7940,9 +7971,69 @@ def _play(
                                     diag.record_vision_loot_rl(vision_loot_rl.snapshot())
                             except Exception:
                                 pass
-                        _loot_rl_handled = False
+                        _portal_rl_handled = False
                         if (
                             pure_vision_ai
+                            and vision_portal_rl is not None
+                            and not combat_rl_engaged_now
+                            and screen_check_exc is None
+                            and zone_kind in ("field", "combat")
+                            and 0 <= time.monotonic() - after < .40
+                            and ranged.permit is None
+                        ):
+                            try:
+                                _inv_full_sig = bool(
+                                    vision_loot_rl is not None
+                                    and int(getattr(vision_loot_rl, "consecutive_fails", 0)) >= 4
+                                )
+                                _pdec = vision_portal_rl.decide(
+                                    frame,
+                                    zone_kind=zone_kind,
+                                    combat_engaged=bool(combat_rl_engaged_now),
+                                    map_completed=_atlas_map_done,
+                                    inventory_full=_inv_full_sig,
+                                )
+                                if _pdec is not None:
+                                    diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+                                    if _pdec.action_type == "open_portal":
+                                        bot.call_worker("press_key", {"keys": str(_pdec.portal_key or "t"), "holdMs": 55})
+                                        diag.record_input("press_key", duration_ms=55)
+                                        diag.record_gate("vision_portal_rl_open")
+                                        _portal_rl_handled = True
+                                    elif (
+                                        _pdec.action_type == "click_portal"
+                                        and _pdec.target_cx is not None
+                                        and _pdec.target_cy is not None
+                                        and _binding_has_action(bindings, "mouse_left")
+                                    ):
+                                        _portal_pred = {
+                                            "keys": ["mouse_left"],
+                                            "cursor": [float(_pdec.target_cx), float(_pdec.target_cy)],
+                                            "confidence": 0.9,
+                                        }
+                                        _portal_pt = _point(_portal_pred, shot, frame)
+                                        _portal_pl = _plan(["mouse_left"], bindings, _portal_pt) if _portal_pt else None
+                                        if _portal_pt and _portal_pl:
+                                            prediction = _portal_pred
+                                            keys = ["mouse_left"]
+                                            target_pixel = _portal_pt
+                                            drop = ""
+                                            has_left = True
+                                            has_right = False
+                                            has_click = True
+                                            has_move = False
+                                            left_only_click_streak = 0
+                                            _portal_rl_handled = True
+                                            clicks.reset_pair()
+                                            reset_opportunity()
+                                            diag.record_gate("vision_portal_rl_click")
+                                            diag.record_prediction(prediction)
+                            except Exception:
+                                pass
+                        _loot_rl_handled = False
+                        if (
+                            not _portal_rl_handled
+                            and pure_vision_ai
                             and vision_loot_rl is not None
                             and not combat_rl_engaged_now
                             and screen_check_exc is None
@@ -8033,7 +8124,8 @@ def _play(
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
                         elif (
-                            not _loot_rl_handled
+                            not _portal_rl_handled
+                            and not _loot_rl_handled
                             and pure_vision_ai
                             and vision_move_rl is not None
                             and zone_kind in ("field", "combat")

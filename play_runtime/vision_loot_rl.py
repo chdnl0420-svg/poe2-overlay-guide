@@ -237,8 +237,10 @@ class VisionLootPolicyRL:
         self.root_path = Path(root_path)
         clean_hash = (str(model_hash or "default").strip() or "default")[:16]
         self.model_hash = clean_hash
-        self.policy_dir = self.root_path / "training" / "ppo_vision_loot" / clean_hash
+        _base_dir = self.root_path if self.root_path.name.lower() == "training" else (self.root_path / "training")
+        self.policy_dir = _base_dir / "ppo_vision_loot" / clean_hash
         self.policy_path = self.policy_dir / "loot_policy.json"
+        self._legacy_dup_policy_path = self.root_path / "training" / "ppo_vision_loot" / clean_hash / "loot_policy.json"
         self.lr_actor = float(lr_actor)
         self.lr_critic = float(lr_critic)
         self.entropy_coef = float(entropy_coef)
@@ -263,6 +265,7 @@ class VisionLootPolicyRL:
         self.last_reward: float = 0.0
         self.last_action: str = ""
         self.policy_changed: bool = False
+        self.consecutive_fails: int = 0
 
         self._pending: Optional[Dict[str, object]] = None
         self._spot_fails: Dict[Tuple[int, int], int] = {}
@@ -369,12 +372,14 @@ class VisionLootPolicyRL:
         key = self._spot_key(cx, cy)
         if not still_present:
             self.pickups += 1
+            self.consecutive_fails = 0
             self._spot_fails.pop(key, None)
             self._spot_cooldown_until.pop(key, None)
             reward = REWARD_PICKUP_SUCCESS
         else:
             fails = self._spot_fails.get(key, 0) + 1
             self._spot_fails[key] = fails
+            self.consecutive_fails += 1
             if fails >= self.fail_cooldown_trigger:
                 self._spot_cooldown_until[key] = now + self.fail_cooldown_sec
             reward = REWARD_PICKUP_FAIL
@@ -462,10 +467,13 @@ class VisionLootPolicyRL:
         }
 
     def _load(self) -> None:
-        if not self.policy_path.is_file():
+        src = self.policy_path
+        if not src.is_file() and getattr(self, "_legacy_dup_policy_path", None) is not None and self._legacy_dup_policy_path.is_file():
+            src = self._legacy_dup_policy_path
+        if not src.is_file():
             return
         try:
-            raw = json.loads(self.policy_path.read_text(encoding="utf-8"))
+            raw = json.loads(src.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return
             if int(raw.get("policy_version", 0)) != POLICY_VERSION:
