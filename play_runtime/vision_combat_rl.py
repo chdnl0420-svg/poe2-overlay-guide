@@ -105,6 +105,75 @@ class CombatRLDecision:
     blocked_reason: Optional[str] = None
 
 
+def detect_enemy_healthbar_cluster_bgr(frame_bgr: Any) -> Optional[Tuple[float, float, int]]:
+    """하단 HUD/구슬·상단 버프바를 제외한 플레이 영역에서 적 체력바(어두운 배경 위 붉은/주황 가로 바) 군집 중심을 순수 시각으로 추출한다."""
+    import cv2
+    import numpy as np
+
+    if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
+        return None
+    h0, w0 = frame_bgr.shape[:2]
+    if h0 < 160 or w0 < 240:
+        return None
+    img = (
+        cv2.resize(frame_bgr, (960, 576), interpolation=cv2.INTER_AREA)
+        if (h0, w0) != (576, 960)
+        else frame_bgr
+    )
+    h, w = img.shape[:2]
+    # 상단 버프/타이틀(y<0.10), 하단 내 생명력·마나 구슬·스킬바 HUD(y>0.74), 좌우 가장자리 제외
+    y0, y1 = int(h * 0.10), int(h * 0.74)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    roi = img[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    # 적 체력바: 선명한 붉은/주황 게이지 (R >= 135, R - G >= 55, R - B >= 65)
+    red_bar = ((r >= 135) & ((r - g) >= 55) & ((r - b) >= 65)).astype(np.uint8) * 255
+    # 가로로 연결된 얇은 바 형태만 유지
+    red_bar = cv2.morphologyEx(red_bar, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    num, _labels, stats, centroids = cv2.connectedComponentsWithStats(red_bar)
+    rh, rw = roi.shape[:2]
+    bars: List[Tuple[float, float, float]] = []
+    for i in range(1, num):
+        bx = int(stats[i, cv2.CC_STAT_LEFT])
+        by = int(stats[i, cv2.CC_STAT_TOP])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        # 적 체력바 크기: 가로 12..110px, 세로 2..9px, 가로/세로 >= 2.2, 직사각 채움률 >= 0.55
+        if not (12 <= bw <= 110 and 2 <= bh <= 9) or bw < bh * 2.2:
+            continue
+        if area / float(bw * bh) < 0.55:
+            continue
+        # 체력바 위/아래 2px에 어두운 테두리/배경이 있는지 확인 (바닥 붉은 이펙트·불꽃 오탐 배제)
+        top_strip = gray[max(0, by - 3) : max(1, by), bx : bx + bw]
+        bot_strip = gray[min(rh - 1, by + bh) : min(rh, by + bh + 3), bx : bx + bw]
+        if top_strip.size == 0 or bot_strip.size == 0:
+            continue
+        if float(top_strip.mean()) > 95.0 or float(bot_strip.mean()) > 95.0:
+            continue
+        cx = (x0 + float(centroids[i][0])) / float(w)
+        # 체력바는 몬스터 머리 위에 뜨므로 실제 조준점은 약간 아래(+0.035) 몬스터 몸통
+        cy = min(0.72, (y0 + float(centroids[i][1])) / float(h) + 0.035)
+        dist = math.hypot(cx - 0.50, cy - 0.47)
+        # 캐릭터 바로 중심 위(0.05 이내)는 제외
+        if dist < 0.05:
+            continue
+        bars.append((cx, cy, max(1.0, float(area)) / (0.25 + dist)))
+    if not bars:
+        return None
+    total_w = sum(item[2] for item in bars) or 1.0
+    aim_x = sum(item[0] * item[2] for item in bars) / total_w
+    aim_y = sum(item[1] * item[2] for item in bars) / total_w
+    aim_x = max(0.14, min(0.86, aim_x))
+    aim_y = max(0.14, min(0.72, aim_y))
+    return (round(float(aim_x), 4), round(float(aim_y), 4), len(bars))
+
+
 def extract_visual_combat_signal(
     prev_bgr: Any,
     curr_bgr: Any,
@@ -115,7 +184,7 @@ def extract_visual_combat_signal(
     since_attack_sec: float = 5.0,
     model_attack_intent: bool = False,
 ) -> Dict[str, Any]:
-    """구 몬스터 탐지기 없이 중앙 캐릭터/날개 제외 잔차 움직임 + 피격/HP + 신경망 의도로 순수 전투 신호를 추출한다."""
+    """구 몬스터 탐지기 없이 적 체력바 군집 + 중앙 캐릭터/날개 제외 잔차 움직임 + 피격/HP로 순수 전투 신호와 조준 좌표를 추출한다."""
     import cv2
     import numpy as np
 
@@ -123,10 +192,19 @@ def extract_visual_combat_signal(
     mp_val = max(0.0, min(1.0, float(mp_ratio)))
     hp_drop = max(0.0, float(prev_hp_ratio) - hp_val) if prev_hp_ratio is not None else 0.0
     aim_x, aim_y = 0.56, 0.44
+    aim_source = "default"
     active_cells = 0
     peak_diff = 0.0
     bg_median = 0.0
     dist_norm = 0.55
+    hbar_count = 0
+
+    # 1) 순수 시각 적 체력바 군집 우선 조준 (HUD 금지 구역 제외)
+    hbar_hit = detect_enemy_healthbar_cluster_bgr(curr_bgr)
+    if hbar_hit is not None:
+        aim_x, aim_y, hbar_count = hbar_hit
+        aim_source = "enemy_healthbar_cluster"
+        dist_norm = max(0.12, min(1.0, math.hypot(aim_x - 0.50, aim_y - 0.47) / 0.45))
 
     if (
         prev_bgr is not None
@@ -180,10 +258,20 @@ def extract_visual_combat_signal(
                     best_score = score
                     best_rc = (r, c)
         peak_diff = best_score
-        if best_score >= 62.0:
+        if best_score >= 62.0 and hbar_hit is None:
             br, bc = best_rc
-            aim_x = max(0.20, min(0.80, 0.14 + ((bc + 0.5) / cols) * 0.72))
-            aim_y = max(0.20, min(0.68, 0.14 + ((br + 0.5) / rows) * 0.60))
+            # 해당 셀 내부의 강한 변화 픽셀 가중 중심으로 정밀 조준
+            sub = diff[br * ch : (br + 1) * ch, bc * cw : (bc + 1) * cw]
+            ys, xs = np.where(sub >= max(45.0, best_score * 0.65))
+            if len(xs) > 0:
+                cx_local = (bc * cw + float(xs.mean())) / 120.0
+                cy_local = (br * ch + float(ys.mean())) / 72.0
+            else:
+                cx_local = (bc + 0.5) / cols
+                cy_local = (br + 0.5) / rows
+            aim_x = max(0.16, min(0.84, 0.14 + cx_local * 0.72))
+            aim_y = max(0.16, min(0.70, 0.14 + cy_local * 0.60))
+            aim_source = "visual_motion_cluster"
             dist_norm = max(0.15, min(1.0, math.hypot(aim_x - 0.50, aim_y - 0.47) / 0.45))
 
     # Suppress self-projectile VFX feedback loop right after our own attack
@@ -192,10 +280,11 @@ def extract_visual_combat_signal(
     strong_localized_motion = (not self_vfx_window) and (1 <= active_cells <= 3) and (peak_diff >= 62.0) and (peak_diff >= bg_median * 6.0)
     engaged = bool(
         hp_drop >= 0.015
+        or hbar_count > 0
         or bool(model_attack_intent)
         or strong_localized_motion
     )
-    eff_count = active_cells if strong_localized_motion else (1 if engaged else 0)
+    eff_count = max(hbar_count, active_cells if strong_localized_motion else (1 if engaged else 0))
     features = CombatStateFeatures(
         enemy_count=min(5, eff_count),
         enemy_dist_norm=round(float(dist_norm), 4),
@@ -209,6 +298,8 @@ def extract_visual_combat_signal(
         "features": features,
         "aim_x": round(float(aim_x), 4),
         "aim_y": round(float(aim_y), 4),
+        "aim_source": aim_source,
+        "healthbar_count": int(hbar_count),
         "peak_diff": round(float(peak_diff), 3),
         "bg_median": round(float(bg_median), 3),
         "active_cells": int(active_cells),
@@ -314,9 +405,13 @@ def compute_combat_reward(
         reward -= 0.08
     if (
         action in ("dodge_evade", "flask_and_attack")
-        and (prev_state.hp_ratio <= 0.65 or prev_state.hp_drop >= 0.08)
+        and (
+            prev_state.hp_ratio <= 0.72
+            or prev_state.hp_drop >= 0.025
+            or (action == "dodge_evade" and prev_state.enemy_dist_norm <= 0.38)
+        )
         and int(deaths_delta) <= 0
-        and next_state.hp_ratio >= (prev_state.hp_ratio - 0.02)
+        and next_state.hp_ratio >= (prev_state.hp_ratio - 0.025)
     ):
         reward += REWARD_SURVIVE_DEFENSE
     if next_hp_drop >= 0.08:
@@ -368,10 +463,25 @@ class CombatPolicyAgent:
         return hashlib.sha256(raw).hexdigest()[:16]
 
     def _logits(self, obs: Sequence[float]) -> List[float]:
-        return [
+        base = [
             self.actor_bias[a] + sum(self.actor_weight[a][i] * obs[i] for i in range(self.obs_dim))
             for a in range(self.action_dim)
         ]
+        # 피격(hp_drop >= 0.025) 또는 적 초근접 압박(enemy_dist_norm <= 0.36) 시 dodge_evade(idx=2) 회피 보정
+        # obs = [enemy_count/5, enemy_dist_norm, hp_ratio, hp_drop, mp_ratio, since_attack/5]
+        if len(obs) >= 4 and self.action_dim > 2:
+            enemy_cnt = float(obs[0])
+            dist_n = float(obs[1])
+            hp_r = float(obs[2])
+            hp_d = float(obs[3])
+            dodge_boost = 0.0
+            if hp_d >= 0.025:
+                dodge_boost += 0.95 + min(0.60, hp_d * 4.0)
+            if enemy_cnt > 0.0 and dist_n <= 0.36 and hp_r <= 0.88:
+                dodge_boost += 0.85
+            if dodge_boost > 0.0:
+                base[2] += dodge_boost
+        return base
 
     def value(self, obs: Sequence[float]) -> float:
         return self.critic_bias + sum(self.critic_weight[i] * obs[i] for i in range(self.obs_dim))

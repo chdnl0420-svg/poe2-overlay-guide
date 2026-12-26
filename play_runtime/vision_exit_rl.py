@@ -151,11 +151,16 @@ def detect_zone_exit_labels_bgr(
             )
             return results
 
-    # 2차: 범용 보라/분홍 안개 출구 보조 감지 (다른 맵 계단·문·입구 대응)
+    # 2차: 범용 보라/분홍/청록 안개 출구 보조 감지 (다른 맵 계단·문·입구 대응)
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
     rh, rw = roi.shape[:2]
+    b_ch = roi[:, :, 0].astype(np.int16)
+    g_ch = roi[:, :, 1].astype(np.int16)
+    r_ch = roi[:, :, 2].astype(np.int16)
+    chroma = np.maximum(np.maximum(b_ch, g_ch), r_ch) - np.minimum(np.minimum(b_ch, g_ch), r_ch)
     dark = (gray <= 36).astype(np.uint8) * 255
-    bright = (gray >= 130).astype(np.uint8) * 255
+    # 무채색 흰 UI 글자만 허용 (파란 Tab 지도선·노란/보라 날개 오라 제외)
+    bright = ((gray >= 135) & (chroma <= 40)).astype(np.uint8) * 255
     text_zone = cv2.dilate(bright, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 11)))
     box_mask = cv2.morphologyEx(
         cv2.bitwise_and(dark, text_zone),
@@ -174,37 +179,46 @@ def detect_zone_exit_labels_bgr(
             continue
         if (area / float(bw * bh)) < 0.85:
             continue
+        cx = (x0 + bx + bw * 0.5) / float(w)
+        cy = (y0 + by + bh * 0.5) / float(h)
+        dist = math.hypot(cx - 0.50, cy - 0.48)
+        # 캐릭터 중심·날개·무기 이펙트 근접 반경(dist < 0.18 또는 캐릭터 주변 박스) 제외
+        if dist < 0.18 or (0.38 <= cx <= 0.66 and 0.36 <= cy <= 0.60):
+            continue
         inner = gray[by + 2 : max(by + 3, by + bh - 2), bx + 2 : max(bx + 3, bx + bw - 2)]
+        inner_bright = bright[by + 2 : max(by + 3, by + bh - 2), bx + 2 : max(bx + 3, bx + bw - 2)]
         if inner.size == 0:
             continue
-        if float((inner >= 130).mean()) < 0.05 or float((inner <= 42).mean()) < 0.55:
+        if float((inner_bright > 0).mean()) < 0.05 or float((inner <= 42).mean()) < 0.55:
             continue
-        # 4면 컬러 테두리 바닥 아이템(경로석·커런시) 배제
+        # 실제 직사각형 UI 이름표 상·하단 경계 대비 확인 (4면 컬러 테두리 바닥 아이템은 배제)
         top_e = float(gy[max(0, by - 2) : min(rh, by + 2), bx : bx + bw].max(axis=0).mean())
         bot_e = float(gy[max(0, by + bh - 2) : min(rh, by + bh + 2), bx : bx + bw].max(axis=0).mean())
-        if min(top_e, bot_e) >= 220.0:
+        if min(top_e, bot_e) < 25.0 or min(top_e, bot_e) >= 220.0:
             continue
         # 파란 체크포인트 횃불 배제
         cp_z = roi[max(0, by - 14) : min(rh, by + bh + 24), max(0, bx - 8) : min(rw, bx + bw + 8)]
         cb, cr = cp_z[:, :, 0].astype(np.float32), cp_z[:, :, 2].astype(np.float32)
         if float(((cb - cr >= 22.0) & (cb >= 100.0)).mean()) >= 0.03:
             continue
-        # 아래/옆에 선명한 보라·분홍 출구 안개 발광 확인
+        # 비갈색 출구 안개 발광 확인: 갈색 나무 바닥(R > G > B) 배제!
+        # 실제 출구 안개는 보라/마젠타(B >= G + 8 & R >= G + 6) 또는 청록(B >= R + 12 & G >= R + 6) 발광
         glow = roi[min(rh, by + bh) : min(rh, by + bh + 68), max(0, bx - 15) : min(rw, bx + bw + 55)]
         if glow.size == 0:
             continue
-        gb, gg, gr = glow[:, :, 0].astype(np.float32), glow[:, :, 1].astype(np.float32), glow[:, :, 2].astype(np.float32)
-        warm_mist = float(((gr - gg >= 7.0) & (gr >= 58.0) & (gr >= gb - 6.0)).mean())
-        if warm_mist < 0.25:
+        gb = glow[:, :, 0].astype(np.float32)
+        gg = glow[:, :, 1].astype(np.float32)
+        gr = glow[:, :, 2].astype(np.float32)
+        magenta_mist = (gb - gg >= 8.0) & (gr - gg >= 6.0) & (gr >= 65.0) & (gb >= 65.0)
+        cyan_mist = (gb - gr >= 12.0) & (gg - gr >= 6.0) & (gb >= 90.0) & (gg >= 75.0)
+        doorway_mist = float((magenta_mist | cyan_mist).mean())
+        if doorway_mist < 0.16:
             continue
-        cx = (x0 + bx + bw * 0.5) / float(w)
-        cy = (y0 + by + bh * 0.5) / float(h)
-        dist = math.hypot(cx - 0.50, cy - 0.48)
         results.append(
             ZoneExitLabel(
                 cx=round(cx, 4),
                 cy=round(cy, 4),
-                confidence=round(min(0.92, 0.60 + warm_mist * 0.6), 4),
+                confidence=round(min(0.92, 0.62 + doorway_mist * 0.6), 4),
                 dist_from_center=round(dist, 4),
                 source="glow_doorway",
             )

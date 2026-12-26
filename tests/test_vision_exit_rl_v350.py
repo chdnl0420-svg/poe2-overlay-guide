@@ -47,6 +47,7 @@ class TestVisionExitRLV350(unittest.TestCase):
                 self.assertAlmostEqual(found[0].cy, exp_y, delta=0.04)
 
         negatives = [
+            Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\v350_exit_hit_357.jpg"),
             Path(r"C:\Users\NX3GAMES\AppData\Local\Temp\v344_f449.jpg"),
             Path(r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\mon_v345_3.jpg"),
             Path(r"C:\Users\NX3GAMES\.gemini\antigravity\brain\4f659f31-bff0-49e8-86b0-a14104f083e6\scratch\mon_v349_1.jpg"),
