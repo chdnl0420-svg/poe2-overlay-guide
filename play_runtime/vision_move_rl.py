@@ -422,6 +422,12 @@ class VisionMovePolicyRL:
         self.last_probs = [round(p, 4) for p in probs]
         return dec
 
+    def reset_exploration_memory(self) -> None:
+        """구역/층 전환 성공 시 이전 층의 방문 시각 지문과 재방문 카운트를 초기화한다."""
+        self._visited_fingerprints.clear()
+        self.revisit_penalties = 0
+        self.last_novelty = 0.0
+
     def _score_novelty(self, frame_bgr: Optional[np.ndarray]) -> Optional[float]:
         fp = extract_scene_fingerprint(frame_bgr)
         if fp is None:

@@ -295,7 +295,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
                  "vision_route_map.py", "vision_route_reward.py",
                  "vision_route_policy.py", "vision_route_runtime.py",
                  "vision_combat_rl.py", "vision_meta_rl.py", "vision_atlas_rl.py",
-                 "vision_trade_rl.py", "vision_build_rl.py", "vision_move_rl.py", "vision_loot_rl.py", "vision_portal_rl.py", "vision_hideout_rl.py",
+                 "vision_trade_rl.py", "vision_build_rl.py", "vision_move_rl.py", "vision_loot_rl.py", "vision_portal_rl.py", "vision_hideout_rl.py", "vision_exit_rl.py",
                  "vision_hideout_executor.py", "vision_currency_counter.py", "vision_market_price_learner.py",
                  "poe2_build_calculator.py",
                  "vision_atlas_mapping.py", "vision_trade_upgrade.py", "vision_passive_tree.py", "vision_game_knowledge.py", "vision_endgame_crafting.py",

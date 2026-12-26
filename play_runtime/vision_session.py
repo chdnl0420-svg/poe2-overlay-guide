@@ -142,6 +142,12 @@ try:
 except ImportError:
     _VisionHideoutPolicyRL = None
 try:
+    from .vision_exit_rl import (
+        VisionExitPolicyRL as _VisionExitPolicyRL,
+    )
+except ImportError:
+    _VisionExitPolicyRL = None
+try:
     from .vision_meta_rl import (
         MetaRLRuntime as _MetaRLRuntime,
         MetaStateFeatures as _MetaStateFeatures,
@@ -2705,6 +2711,7 @@ class _SessionDiag:
         self._vision_loot_rl_summary = None
         self._vision_portal_rl_summary = None
         self._vision_hideout_rl_summary = None
+        self._vision_exit_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
@@ -3319,6 +3326,12 @@ class _SessionDiag:
         with self._lock:
             self._vision_hideout_rl_summary = dict(summary)
 
+    def record_vision_exit_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._vision_exit_rl_summary = dict(summary)
+
     def record_meta_rl(self, summary):
         if not isinstance(summary, dict):
             return
@@ -3487,6 +3500,8 @@ class _SessionDiag:
             payload["vision_portal_rl"] = dict(self._vision_portal_rl_summary)
         if self._vision_hideout_rl_summary is not None:
             payload["vision_hideout_rl"] = dict(self._vision_hideout_rl_summary)
+        if self._vision_exit_rl_summary is not None:
+            payload["vision_exit_rl"] = dict(self._vision_exit_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
@@ -5586,6 +5601,8 @@ def _play(
         vision_loot_rl = None
         vision_portal_rl = None
         vision_hideout_rl = None
+        vision_exit_rl = None
+        last_combat_engaged_mono = time.monotonic()
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
         combat_rl_prev_frame = None
@@ -5627,6 +5644,12 @@ def _play(
                 diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
             except Exception:
                 vision_hideout_rl = None
+        if practice is True and not preview and _VisionExitPolicyRL is not None:
+            try:
+                vision_exit_rl = _VisionExitPolicyRL(root_path, model_hash=_rl_model_hash)
+                diag.record_vision_exit_rl(vision_exit_rl.snapshot())
+            except Exception:
+                vision_exit_rl = None
         if practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
@@ -8191,6 +8214,72 @@ def _play(
                                             diag.record_prediction(prediction)
                             except Exception:
                                 pass
+                        if combat_rl_engaged_now:
+                            last_combat_engaged_mono = time.monotonic()
+                        if vision_exit_rl is not None and zone_kind in ("field", "combat"):
+                            try:
+                                _ex_rew, _ex_reset = vision_exit_rl.observe_outcome(
+                                    frame if screen_check_exc is None else None,
+                                    loading_screen_seen=(screen_check_exc is not None and getattr(screen_check_exc, "code", "") == "loading_screen"),
+                                )
+                                if _ex_rew is not None:
+                                    diag.record_vision_exit_rl(vision_exit_rl.snapshot())
+                                if _ex_reset and vision_move_rl is not None and hasattr(vision_move_rl, "reset_exploration_memory"):
+                                    vision_move_rl.reset_exploration_memory()
+                                    last_combat_engaged_mono = time.monotonic()
+                                    diag.record_vision_move_rl(vision_move_rl.snapshot())
+                            except Exception:
+                                pass
+                        _exit_rl_handled = False
+                        if (
+                            not _portal_rl_handled
+                            and not _loot_rl_handled
+                            and pure_vision_ai
+                            and vision_exit_rl is not None
+                            and not combat_rl_engaged_now
+                            and screen_check_exc is None
+                            and zone_kind in ("field", "combat")
+                            and 0 <= time.monotonic() - after < .40
+                            and ranged.permit is None
+                            and _binding_has_action(bindings, "mouse_left")
+                        ):
+                            try:
+                                _idle_c_sec = max(0.0, time.monotonic() - last_combat_engaged_mono)
+                                _revisit_cnt = int(getattr(vision_move_rl, "revisit_penalties", 0) or 0) if vision_move_rl is not None else 0
+                                _edec = vision_exit_rl.decide(
+                                    frame,
+                                    zone_kind=zone_kind,
+                                    combat_engaged=bool(combat_rl_engaged_now),
+                                    idle_combat_sec=_idle_c_sec,
+                                    revisit_penalties=_revisit_cnt,
+                                )
+                                if _edec is not None:
+                                    diag.record_vision_exit_rl(vision_exit_rl.snapshot())
+                                    if _edec.action_name == "click_exit":
+                                        _exit_pred = {
+                                            "keys": ["mouse_left"],
+                                            "cursor": [float(_edec.target_cx), float(_edec.target_cy)],
+                                            "confidence": float(_edec.label.confidence),
+                                        }
+                                        _exit_pt = _point(_exit_pred, shot, frame)
+                                        _exit_pl = _plan(["mouse_left"], bindings, _exit_pt) if _exit_pt else None
+                                        if _exit_pt and _exit_pl:
+                                            prediction = _exit_pred
+                                            keys = ["mouse_left"]
+                                            target_pixel = _exit_pt
+                                            drop = ""
+                                            has_left = True
+                                            has_right = False
+                                            has_click = True
+                                            has_move = False
+                                            left_only_click_streak = 0
+                                            _exit_rl_handled = True
+                                            clicks.reset_pair()
+                                            reset_opportunity()
+                                            diag.record_gate("vision_exit_rl_click")
+                                            diag.record_prediction(prediction)
+                            except Exception:
+                                pass
                         _shift_mag_now = math.hypot(move_rl_last_flow[0], move_rl_last_flow[1])
                         if (
                             pure_vision_ai
@@ -8246,6 +8335,7 @@ def _play(
                         elif (
                             not _portal_rl_handled
                             and not _loot_rl_handled
+                            and not _exit_rl_handled
                             and pure_vision_ai
                             and vision_move_rl is not None
                             and zone_kind in ("field", "combat")
