@@ -146,6 +146,18 @@ def test_tab_stash_observation_requires_marker_and_never_becomes_a_click():
     assert not any(choice.label=="stash" for choice in options(Scene("hideout",offset=point),()))
 
 
+def test_stash_bevel_with_separate_dim_sidebar_does_not_match_a_chat_box():
+    from play_runtime.vision_score_scene import stash_border_only
+    f=stash_frame()
+    f[285:472,16:348]=42
+    f[393,16:306]=94
+    f[394:396,16:306]=67
+    f[394:396,310:344]=34
+    assert stash_border_only(f,(294,35))
+    f[394:416,16:348]=34
+    assert not stash_border_only(f,(294,35))
+
+
 def test_chat_veto_kept_if_a_real_second_border_extends_past_stash():
     from play_runtime.vision_score_scene import stash_border_only
     frame = stash_frame()

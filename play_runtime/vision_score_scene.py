@@ -506,8 +506,13 @@ def stash_border_only(frame, close):
         return False
     for direction in (1,-1):
         step = edges * direction > 5
-        if np.any((step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
-            return False
+        for i in np.flatnonzero((step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
+            inner=np.median(direction*edges[i,:outer])
+            outside=np.median(direction*edges[i,outer:])
+            bevel=(i>0 and i in strong and i-1 in strong and
+                   np.median(-direction*edges[i-1,:outer])>18 and inner>2*outside)
+            if not bevel:
+                return False
     return True
 
 
@@ -767,8 +772,10 @@ class Reader:
         if self.frame is frame:
             bag_stones = stamped_cells(self.original)
             self.observe_marks(frame,bag_stones)
-            if bag_stones is None or bag_stones:
+            if bag_stones is None:
                 return Scene("stash",tuple(targets))
+            if bag_stones:
+                return Scene("stash",tuple(targets),signals=("personal","bag_marked"))
             stock = stock_cells(self.original)
             if stock:
                 for x,y in stock:
@@ -776,7 +783,7 @@ class Reader:
                     if cursor and abs(cursor[0]-x) < 8 and abs(cursor[1]-y) < 8:
                         tier = self.item_tier(frame,(x,y))
                     targets.append(Target("stone" if tier == 1 else "unread",(x,y)))
-                return Scene("stash",tuple(targets))
+                return Scene("stash",tuple(targets),signals=("personal","bag_unmarked","stock"))
         left = close[0]+25
         tabs = self.region(frame,(left,46,left+63,124),4.)
         for row in tabs:
@@ -784,7 +791,7 @@ class Reader:
                 x = left + round(row["x"] + row["w"]/2)
                 y = 46 + round(row["y"] + row["h"]/2)
                 targets.append(Target("tab",(x,y)))
-        return Scene("stash",tuple(targets))
+        return Scene("stash",tuple(targets),signals=("personal","bag_unmarked"))
 
     def item_tier(self, frame, cursor):
         x,y = cursor
@@ -836,6 +843,8 @@ class Reader:
         close = _close_button(frame,(592,8,616,26))
         if close:
             targets.append(Target("close",close))
+        if self.missing_mark and "occupied" not in signals:
+            signals.append("bag_unmarked")
         return Scene("atlas", tuple(targets), signals=tuple(signals))
 
     def _landmark_targets(self, frame):

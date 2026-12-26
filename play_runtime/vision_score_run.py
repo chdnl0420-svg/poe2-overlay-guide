@@ -92,6 +92,7 @@ class ScoreRun:
         self.activation = None
         self.destination = None
         self.insertion = None
+        self.refill_seen = 0
         self.selection = None
         self.ui_actions = {}
         self.last_attack = -10.
@@ -206,6 +207,10 @@ class ScoreRun:
                  "device":"atlas", "hideout":"hideout", "waypoint":"waypoint"}.get(offer.action.label)
         if stage and (stage != "inserted" or offer.screen == "atlas"):
             self.ui_actions[stage] = (offer,now,None)
+        if (offer.screen=="stash" and offer.action.kind=="transfer" and offer.action.label=="stone"
+                and {"personal","bag_unmarked","stock"}.issubset(offer.signals)):
+            self.ui_actions["supplied"] = (offer,now,None)
+            self.refill_seen = 0
         if offer.action.label == "ring" and offer.screen == "field":
             self.ui_actions["early_exit"] = (offer,now,None)
         if offer.action.label == "ring" and offer.screen == "hideout":
@@ -257,6 +262,11 @@ class ScoreRun:
             self._log(offer,"delayed_result",True,{kind:amount})
 
     def lost_stage(self, previous, scene):
+        if (previous.screen=="stash" and previous.action.label=="close" and scene.screen=="hideout"
+                and {"personal","bag_unmarked","stock"}.issubset(previous.signals)):
+            return -.35
+        if previous.screen=="atlas" and "bag_unmarked" in getattr(previous,"signals",()):
+            return 0.
         if (previous.screen != "atlas" or scene.screen not in ("hideout","stash")
                 or previous.action.label != "close" or self.activation is not None):
             return 0.
@@ -451,6 +461,16 @@ class ScoreRun:
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
         signals = set(scene.signals)
+        refill=self.ui_actions.get("supplied")
+        if refill:
+            if (scene.screen!="stash" or zone!=refill[0].zone or zone!=self.book.private_hub
+                    or captured-refill[1]>6. or self.book.supplied):
+                self.ui_actions.pop("supplied",None)
+            elif captured>refill[1]:
+                confirmed={"personal","bag_marked"}.issubset(signals)
+                self.refill_seen=self.refill_seen+1 if confirmed else 0
+                if self.refill_seen>=2:
+                    signals.add("supplied")
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
         if field and self.pending and self.pending.zone == zone and self.pending.screen == scene.screen:
             old = self.landmark.previous

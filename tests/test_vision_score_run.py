@@ -550,6 +550,48 @@ def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_
     run.close()
 
 
+def test_supply_requires_verified_transfer_and_does_not_pay_again_before_clear(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"stock")
+    key="HideoutA:1"
+    run.book.private_hub=key
+    run.book.unfinished="MapD:1"
+    def take(t,signals,points=()):
+        monkeypatch.setattr(run.policy,"choose",lambda *a:int(bool(points)))
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("stash",points,signals=signals),
+                         zone=key,kind="hideout",atlas=False,deaths=0,captured=t,bound=())
+    stocked=("personal","bag_unmarked","stock")
+    full=("personal","bag_marked")
+    item=(Target("stone",(54,221)),)
+    for start in (1.,6.):
+        move=take(start,stocked,item)
+        assert move.action.kind=="transfer"
+        run.ack(move,True,start+.05)
+        take(start+.31,full)
+        assert not run.rewards["supplied"]
+        take(start+1.,full)
+        assert run.totals["supplied"]==(1. if start==1. else 0.)
+        assert run.book.supplied
+        assert not run.totals["entered"]
+        run.close()
+        run=ScoreRun(tmp_path,FakeEncoder(),"stock_again")
+    assert run.book.unfinished=="MapD:1"
+    run.close()
+
+
+def test_no_reward_for_wrong_storage_and_no_penalty_for_leaving_an_unusable_atlas(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"unused")
+    panel=SimpleNamespace(screen="atlas",action=SimpleNamespace(label="close"),
+                          targets=("node","close"),signals=("atlas","bag_unmarked"))
+    assert run.lost_stage(panel,Scene("hideout"))==0.
+    panel.screen="stash"
+    panel.targets=("close","stone")
+    panel.signals=("personal","bag_unmarked","stock")
+    assert run.lost_stage(panel,Scene("hideout"))<0
+    panel.signals=("personal","bag_marked")
+    assert run.lost_stage(panel,Scene("hideout"))==0.
+    run.close()
+
+
 def test_dodge_by_itself_cannot_hide_the_goal_or_remove_time_costs(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"roll")
     monkeypatch.setattr(run.policy,"choose",lambda *a:1)

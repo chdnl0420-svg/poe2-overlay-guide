@@ -137,6 +137,7 @@ class Expedition:
         self.cleared = set(data.get("cleared", ()))
         self.returned = set(data.get("returned", ()))
         self.stages = set(data.get("stages", ()))
+        self.supplied = data.get("supplied",False)
         self.portals = set(data.get("portals", ()))
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
@@ -149,7 +150,7 @@ class Expedition:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
-                    returned=sorted(self.returned), stages=sorted(self.stages),
+                    returned=sorted(self.returned), stages=sorted(self.stages), supplied=self.supplied,
                     portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
                     private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
@@ -181,11 +182,15 @@ class Expedition:
                 self.unfinished = zone
             if self.streak >= 2 and zone not in self.cleared:
                 self.cleared.add(zone)
+                self.supplied = False
                 self.unfinished = ""
                 self.stages.clear()
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
+            if zone==self.private_hub and not self.supplied and "supplied" in signals:
+                reward["supplied"]=1.
+                self.supplied=True
             if changed and not deaths:
                 if self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear:
                     self.returned.add(self.last_clear)
