@@ -281,6 +281,10 @@ class Poe2GuideMCPServer:
         bot = state.read(root / "reflex_bot_status.json")
         stream_file = root / "continuous_stream_status.json"
         stream = state.read(stream_file)
+        vision_status = state.read(root / "vision_session_status.json")
+        rest_sched = vision_status.get("rest_schedule") if isinstance(vision_status, dict) else None
+        if not isinstance(rest_sched, dict):
+            rest_sched = {}
         live = stream.get("live") or {}
         overlay = state.read(root / "overlay_heartbeat.json")
         now = time.time()
@@ -293,12 +297,17 @@ class Poe2GuideMCPServer:
                 "lastMpRatio", "detectedMonsters", "stuckCount", "lastAction", "skills", "skillUses", "escapeSkills",
                 "goalText", "questAudit", "combatAudit")
         result = {k: bot.get(k) for k in keys}
+        resting_val = bool(rest_sched.get("resting")) if "resting" in rest_sched else bool(stream.get("resting", False))
+        rest_rem_val = int(rest_sched.get("rest_remaining_sec", 0) or 0) if "rest_remaining_sec" in rest_sched else int(stream.get("restRemainingSec", 0) or 0)
+        next_rest_val = int(rest_sched.get("next_rest_in_sec", 0) or 0) if "next_rest_in_sec" in rest_sched else int(stream.get("nextRestInSec", 0) or 0)
         result.update(version=load_version_config(self.base_dir)["version"], running=running,
                       modulesReady=ready, connected=running and live.get("state") == "local",
                       frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file(),
-                      resting=bool(stream.get("resting", False)),
-                      restRemainingSec=int(stream.get("restRemainingSec", 0) or 0),
-                      nextRestInSec=int(stream.get("nextRestInSec", 0) or 0),
+                      resting=resting_val,
+                      restRemainingSec=rest_rem_val,
+                      nextRestInSec=next_rest_val,
+                      restCycleCount=int(rest_sched.get("rest_cycle_count", 0) or 0),
+                      learningDuringRest=bool(rest_sched.get("learning_during_rest", False)),
                       farmingFallback=bool(stream.get("farmingFallback", False)),
                       fallbackZone=str(stream.get("fallbackZone") or ""),
                       originZone=str(stream.get("originZone") or ""),

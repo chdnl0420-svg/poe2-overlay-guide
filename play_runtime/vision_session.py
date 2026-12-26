@@ -2481,6 +2481,103 @@ class _HistoryWriter:
                 return
 
 
+class RestLearningScheduler:
+    """50~70min random play -> 5~10min random rest + background auto-learning scheduler."""
+
+    def __init__(
+        self,
+        *,
+        min_play_sec: int = 3000,
+        max_play_sec: int = 4200,
+        min_rest_sec: int = 300,
+        max_rest_sec: int = 600,
+        grace_sec: int = 180,
+        now: Optional[float] = None,
+        rng: Optional[object] = None,
+        on_rest_start: Optional[object] = None,
+        on_rest_end: Optional[object] = None,
+    ) -> None:
+        import random as _random
+
+        self.min_play_sec = max(1, int(min_play_sec))
+        self.max_play_sec = max(self.min_play_sec, int(max_play_sec))
+        self.min_rest_sec = max(1, int(min_rest_sec))
+        self.max_rest_sec = max(self.min_rest_sec, int(max_rest_sec))
+        self.grace_sec = max(0, int(grace_sec))
+        self._rng = rng if rng is not None else _random.Random()
+        self._on_rest_start = on_rest_start
+        self._on_rest_end = on_rest_end
+
+        t = time.monotonic() if now is None else float(now)
+        self.resting = False
+        self.learning_during_rest = False
+        self.rest_cycle_count = 0
+        self.grace_waiting = False
+        self.play_window_sec = int(self._rng.randint(self.min_play_sec, self.max_play_sec))
+        self.rest_window_sec = 0
+        self._next_rest_at = t + self.play_window_sec
+        self._rest_end_at = 0.0
+
+    def snapshot(self, now: Optional[float] = None) -> dict:
+        t = time.monotonic() if now is None else float(now)
+        if self.resting:
+            rest_rem = max(0, int(round(self._rest_end_at - t)))
+            next_in = 0
+        else:
+            rest_rem = 0
+            next_in = max(0, int(round(self._next_rest_at - t)))
+        return {
+            "resting": bool(self.resting),
+            "rest_remaining_sec": rest_rem,
+            "next_rest_in_sec": next_in,
+            "rest_cycle_count": int(self.rest_cycle_count),
+            "learning_during_rest": bool(self.learning_during_rest),
+            "play_window_sec": int(self.play_window_sec),
+            "rest_window_sec": int(self.rest_window_sec),
+            "grace_waiting": bool(self.grace_waiting),
+        }
+
+    def tick(self, now: Optional[float] = None, *, safe_to_rest: bool = True) -> dict:
+        t = time.monotonic() if now is None else float(now)
+        if self.resting:
+            if t >= self._rest_end_at:
+                self.resting = False
+                self.learning_during_rest = False
+                self.grace_waiting = False
+                self.play_window_sec = int(self._rng.randint(self.min_play_sec, self.max_play_sec))
+                self._next_rest_at = t + self.play_window_sec
+                self._rest_end_at = 0.0
+                snap = self.snapshot(t)
+                if callable(self._on_rest_end):
+                    try:
+                        self._on_rest_end(snap)
+                    except Exception:
+                        pass
+                return snap
+            return self.snapshot(t)
+
+        if t >= self._next_rest_at:
+            overdue = t - self._next_rest_at
+            if safe_to_rest or overdue >= self.grace_sec:
+                self.resting = True
+                self.learning_during_rest = True
+                self.grace_waiting = False
+                self.rest_cycle_count += 1
+                self.rest_window_sec = int(self._rng.randint(self.min_rest_sec, self.max_rest_sec))
+                self._rest_end_at = t + self.rest_window_sec
+                snap = self.snapshot(t)
+                if callable(self._on_rest_start):
+                    try:
+                        self._on_rest_start(snap)
+                    except Exception:
+                        pass
+                return snap
+            self.grace_waiting = True
+        else:
+            self.grace_waiting = False
+        return self.snapshot(t)
+
+
 class _SessionDiag:
     _MAX_DROP_REASONS = _HISTORY_MAX_DROP_REASONS
 
@@ -2561,6 +2658,7 @@ class _SessionDiag:
         self._hideout_executor_summary = None
         self._market_price_summary = None
         self._build_metrics_summary = None
+        self._rest_schedule_summary = None
         self._trade_summary = None
         self._passive_research_summary = None
         self._endgame_crafting_summary = None
@@ -3192,6 +3290,13 @@ class _SessionDiag:
             self._build_metrics_summary = dict(summary)
             self._state_seq += 1
 
+    def record_rest_schedule(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._rest_schedule_summary = dict(summary)
+            self._state_seq += 1
+
     def record_atlas_error(self, error_text):
         text = str(error_text or "").strip()[:200]
         if not text:
@@ -3310,6 +3415,8 @@ class _SessionDiag:
             payload["market_price_memory"] = dict(self._market_price_summary)
         if self._build_metrics_summary is not None:
             payload["build_metrics"] = dict(self._build_metrics_summary)
+        if self._rest_schedule_summary is not None:
+            payload["rest_schedule"] = dict(self._rest_schedule_summary)
         return payload
 
     def _build_history_payload_locked(self):
@@ -5207,6 +5314,49 @@ def _play(
             diag.record_build_metrics(balance_tracker.snapshot())
         elif _calculate_build_metrics_tool is not None and practice is True and not preview:
             diag.record_build_metrics({"tool_ready": True, "tool_name": "calculate_build_metrics"})
+
+        def _on_rest_start(snap):
+            try:
+                _atomic_write_json(
+                    root_path / "rest_learning_trigger.json",
+                    {"active": True, "cycle": snap.get("rest_cycle_count", 1), "rest_sec": snap.get("rest_window_sec", 300), "at": _now_iso()},
+                )
+            except Exception:
+                pass
+            emitter.emit(
+                f"자동 휴식 시작 ({snap.get('rest_window_sec', 300) // 60}분간 휴식하며 자동 학습 진행)",
+                kind="system",
+                force=True,
+            )
+
+        def _on_rest_end(snap):
+            try:
+                _atomic_write_json(
+                    root_path / "rest_learning_trigger.json",
+                    {"active": False, "cycle": snap.get("rest_cycle_count", 0), "next_play_sec": snap.get("play_window_sec", 3600), "at": _now_iso()},
+                )
+            except Exception:
+                pass
+            emitter.emit(
+                f"자동 휴식 및 학습 완료 — 다음 {snap.get('play_window_sec', 3600) // 60}분 플레이 자동 재개",
+                kind="system",
+                force=True,
+            )
+
+        rest_scheduler = (
+            RestLearningScheduler(
+                min_play_sec=3000,
+                max_play_sec=4200,
+                min_rest_sec=300,
+                max_rest_sec=600,
+                on_rest_start=_on_rest_start,
+                on_rest_end=_on_rest_end,
+            )
+            if (practice is True and not preview)
+            else None
+        )
+        if rest_scheduler is not None:
+            diag.record_rest_schedule(rest_scheduler.snapshot())
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0
@@ -5667,6 +5817,18 @@ def _play(
 
                 while not cancel.is_set():
                     guard()
+                    if rest_scheduler is not None:
+                        _cur_zone_kind_rest = str(getattr(zone_tracker, "zone_kind", "") or "")
+                        _safe_rest_now = _cur_zone_kind_rest in ("hideout", "town", "")
+                        _rest_snap = rest_scheduler.tick(safe_to_rest=_safe_rest_now)
+                        diag.record_rest_schedule(_rest_snap)
+                        if _rest_snap.get("resting"):
+                            try:
+                                _dispatch(bot.call_worker, lost, "vision_release", {})
+                            except Exception:
+                                pass
+                            wait_cancellable(1.0)
+                            continue
                     if not liveness.snapshot().safe_for_window_calls:
                         preflight_window_safe(hwnd, pid, created)
                     rect = demo._client(hwnd)
