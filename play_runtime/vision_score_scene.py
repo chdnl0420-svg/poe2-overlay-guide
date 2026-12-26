@@ -974,6 +974,17 @@ class Reader:
 
     def field(self, frame, atlas, poll_banner):
         targets = []
+        for left,top,w,h in vision_io_core.flat_drop_plates(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)):
+            x,y=left+w//2,top+h//2
+            if not (90<x<733 and 72<y<433) or (x<435 and y>=245):
+                continue
+            from .economy_evidence import classify_currency_name
+            rows=self.region(frame,(left,top,left+w,top+h),3.)
+            if len(rows)!=1:
+                continue
+            title=re.sub(r"^(상위|완벽한)\s+","",rows[0]["text"].strip())
+            if classify_currency_name(title) not in (None,"scroll"):
+                targets.append(Target("loot",(x,y)))
         button = portal_button(frame)
         if button:
             targets.append(Target("button", button))

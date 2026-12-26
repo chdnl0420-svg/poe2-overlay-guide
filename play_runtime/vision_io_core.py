@@ -404,10 +404,32 @@ def build_overlay_ignore_mask(
     return mask
 
 
+def flat_drop_plates(hsv):
+    h,w=hsv.shape[:2]
+    gold=cv2.inRange(hsv,(8,105,172),(34,220,255))
+    for left,top,width,height,count in cv2.connectedComponentsWithStats(gold)[2][1:]:
+        if not (.021*h<=height<=.04*h and .04*w<=width<=.20*w and count>=width*height*.65):
+            continue
+        patch=hsv[top:top+height,left:left+width]
+        background=np.median(patch.reshape(-1,3),axis=0)
+        even=np.max(np.abs(patch-background),axis=2)<12
+        if even.mean()<.59 or np.count_nonzero(patch[:,:,2]<55)<12:
+            continue
+        if sum(side.mean()>=.7 for side in (even[:2],even[-2:],even[:,:2],even[:,-2:]))>=3:
+            yield tuple(map(int,(left,top,width,height)))
+
+
 def _has_panel_title(hsv: np.ndarray, x: float, y: float) -> bool:
     h, w = hsv.shape[:2]
     area = hsv[int(h*(y-0.013)):int(h*(y+0.013)), int(w*(x-0.055)):int(w*(x+0.055))]
     gold = cv2.inRange(area, (10, 35, 172), (36, 255, 255))
+    if cv2.countNonZero(gold)<=gold.size*.38:
+        return False
+    ox,oy=int(w*(x-.055)),int(h*(y-.013))
+    for left,top,width,height in flat_drop_plates(hsv):
+        x1,y1=left-ox,top-oy
+        if x1+width>0 and y1+height>0:
+            gold[max(0,y1):y1+height,max(0,x1):x1+width]=0
     return cv2.countNonZero(gold) > gold.size * 0.38
 
 
@@ -433,6 +455,9 @@ def detect_any_ui_panel_open_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     h,w = img_bgr.shape[:2]
     if (h,w)==(576,960):
+        from .vision_atlas_mapping import _detect_inventory_panel_header
+        if any(_detect_inventory_panel_header(img_bgr,h,w,client_y=v) for v in (True,False)):
+            return True
         area=cv2.cvtColor(img_bgr[270:550,260:850],cv2.COLOR_BGR2GRAY)
         _,score,_,(dx,dy)=cv2.minMaxLoc(cv2.matchTemplate(area,_label_features()["dialogexit"],cv2.TM_CCOEFF_NORMED))
         if score>.80 and hsv[dy+205:dy+284,dx+25:dx+185,2].mean()<60:

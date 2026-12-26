@@ -56,6 +56,38 @@ def test_empty_and_first_pixels_need_anchored_hud_and_no_floating_color():
     assert experience_edge(raw)==1115/1116
 
 
+def test_flat_drop_plate_does_not_hide_a_menu_and_only_verified_currency_reaches_choices(monkeypatch):
+    from play_runtime import vision_io_core as core
+    from play_runtime.vision_score_scene import Reader
+    f=np.full((576,960,3),23,np.uint8)
+    f[39:57,736:801]=(92,173,239)
+    f[44:53,742:795:4]=4
+    assert not core.detect_any_ui_panel_open_bgr(f)
+    f[42:60,130:212]=(86,151,219)
+    assert core.detect_any_ui_panel_open_bgr(f)
+    f[42:60,130:212]=23
+    f[149:167,465:530]=(92,173,239)
+    f[154:163,471:524:4]=4
+    r=Reader()
+    def check(label):
+        monkeypatch.setattr(r,"region",lambda *a:[{"text":label}])
+        return [o for o in options(r.field(f,True,False),()) if o.label=="loot"]
+    assert check("엑잘티드 오브")
+    assert check("상위 확장의 오브")
+    assert not check("마법 플라스크")
+    assert not check("체크포인트")
+    assert not check("엑잘티드 오브 팝니다")
+
+
+def test_inventory_header_veto_still_wins_with_a_currency_label(monkeypatch):
+    from play_runtime import vision_io_core as core,vision_atlas_mapping as atlas
+    f=np.full((576,960,3),23,np.uint8)
+    f[39:57,736:801]=(92,173,239)
+    f[44:53,742:795:4]=4
+    monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda f,h,w,client_y:client_y)
+    assert core.detect_any_ui_panel_open_bgr(f)
+
+
 def test_original_bar_edge_detects_tiny_gain_without_skill_icons_or_background_noise():
     raw=sample()
     assert experience_edge(raw) is None
