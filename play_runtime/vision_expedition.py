@@ -7,6 +7,26 @@ import cv2
 import numpy as np
 
 
+class Landmark:
+    def __init__(self):
+        self.previous = None
+        self.best = None
+
+    def observe(self, offset):
+        old, self.previous = self.previous, offset
+        if offset is None:
+            return 0.
+        distance = math.hypot(*offset)
+        if old is None or math.dist(old, offset) > 65:
+            self.best = min(distance, self.best if self.best is not None else distance)
+            return 0.
+        progress = self.best - distance
+        if progress < 4.:
+            return 0.
+        self.best = distance
+        return min(.3, progress / 120.)
+
+
 class Exploration:
     def __init__(self):
         self.previous = None
@@ -121,6 +141,7 @@ class Expedition:
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
+        self.closest = data.get("closest", {})
         self.streak = 0
 
     def save(self):
@@ -129,7 +150,7 @@ class Expedition:
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages),
                     portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
-                    private_hub=self.private_hub)
+                    private_hub=self.private_hub, closest=self.closest)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 

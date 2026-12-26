@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 import numpy as np
@@ -11,9 +12,9 @@ import numpy as np
 from . import vision_judge
 from .vision_combat_rl import estimate_xp_bar_fill_bgr
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
-from .vision_expedition import Expedition, Exploration, Vitality
+from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import ScorePolicy
-from .vision_score_scene import ACTION_DIM, STATE_DIM, Option, Reader, action_groups, features, options
+from .vision_score_scene import ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, Option, Reader, action_groups, features, options
 
 
 def health_bar(frame):
@@ -54,8 +55,10 @@ class ScoreRun:
         folder = Path(root) / "score_rl"
         self.session = session
         self.encoder = encoder
-        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups)
+        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
+                                  previous_dim=PRE_MAP_STATE_DIM)
         self.book = Expedition(folder)
+        self.landmark = Landmark()
         self.log_path = folder / "decisions.jsonl"
         self.reader = Reader()
         self.exploration = Exploration()
@@ -143,13 +146,46 @@ class ScoreRun:
             return False
         if self.destination:
             source, at = self.destination
-            if not 0 <= now - at <= 20.:
+            if now <= at:
+                return False
+            if now - at > 20.:
                 self.destination = None
             elif source and zone != source:
                 self.book.private_hub = zone
                 self.book.save()
                 self.destination = None
         return self.book.private_hub == zone
+
+    def restore_arrival(self, zone, started):
+        if not zone.lower().startswith("hideout") or not started:
+            return False
+        if self.book.private_hub == zone:
+            return True
+        try:
+            with self.log_path.open("rb") as stream:
+                stream.seek(max(0, self.log_path.stat().st_size - 2_097_152))
+                lines = stream.read().splitlines()
+            for line in reversed(lines):
+                if b"click/hideout" not in line:
+                    continue
+                row = json.loads(line)
+                sid = row.get("session", "")
+                if (not re.fullmatch(r"session_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}", sid)
+                        or row.get("source") != "score_policy" or row.get("event") != "decision"
+                        or row.get("screen") != "waypoint" or row.get("action") != "click/hideout"
+                        or row.get("ack") is not True or not row.get("instance")
+                        or row["instance"] == zone or not -1 < started - row["t"] <= 20.):
+                    continue
+                record = self.log_path.parent.parent / "vision_session_history" / (sid + ".json")
+                history = json.loads(record.read_text(encoding="utf8"))
+                version = tuple(map(int, history["app_version"].split(".")))
+                if history.get("session_id") == sid and version >= (1, 1, 364):
+                    self.book.private_hub = zone
+                    self.book.save()
+                    return True
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        return False
 
     def activation_confirmed(self, scene, zone, now):
         if self.activation is None:
@@ -169,6 +205,7 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.landmark.observe(None)
         self.resolved = None
         self.deferred = None
         self.interrupted_death = False
@@ -199,6 +236,8 @@ class ScoreRun:
     def _observe(self, frame, scene, captured, zone, kind, atlas, deaths):
         if zone != self.zone:
             self.exploration = Exploration()
+            self.landmark = Landmark()
+            self.landmark.best = self.book.closest.get(zone)
             self.vitality = Vitality()
             self.zone = zone
             self.last_enemy = None
@@ -235,6 +274,12 @@ class ScoreRun:
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
         signals = set(scene.signals)
+        progress = self.landmark.observe(scene.offset)
+        if (progress and zone and self.pending and self.pending.zone == zone
+                and scene.screen == self.pending.screen and scene.screen in ("town","hideout")):
+            self.book.closest[zone] = self.landmark.best
+            self.book.save()
+            self.rewards["approach"] += progress
         if kind == "hideout" and not self.private_hub(zone, captured):
             signals.add("unverified_hub")
         if (scene.screen == "field" and self.pending and self.pending.zone == zone
@@ -355,6 +400,7 @@ class ScoreRun:
 
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates,
+                    landmark_offset=self.landmark.previous, closest=self.landmark.best,
                     ocr_size=list(self.reader.original.shape[1::-1]) if self.reader.original is not None else [],
                     approved=self.approved, rejected=self.rejected, action=self.last_action, deaths=self.deaths,
                     last_rewards=self.last_rewards, totals=dict(self.totals), instance=self.zone,

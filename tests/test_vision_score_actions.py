@@ -232,6 +232,17 @@ def test_waypoint_caption_does_not_include_the_icon_in_text(monkeypatch):
     assert any(t.name == "hideout" for t in r.waypoint(frame,(941,187)).targets)
 
 
+def test_waypoint_close_is_a_choice_only_when_red_x_is_present():
+    from play_runtime.vision_score_scene import Reader
+    r = Reader()
+    frame = np.zeros((576,960,3), np.uint8)
+    assert not any(c.label == "close" for c in options(r.waypoint(frame,None),()))
+    frame[9:22,594:607] = (18,33,199)
+    offered = options(r.waypoint(frame,None),())
+    assert any(c.kind == "click" and c.label == "close" and c.point == (600,15) for c in offered)
+    assert any(c.kind == "wait" for c in offered)
+
+
 def test_safe_right_motion_remains_in_ai_aim_options_during_movement():
     scene = Scene("field",motion=((640,285),(930,178),(840,447)))
     choices = options(scene,("move_left","move_up","mouse_right"))
@@ -275,3 +286,20 @@ def test_town_waypoint_does_not_run_full_screen_ocr_or_override_inventory_guard(
     assert any(a.label == "waypoint" for a in options(scene,()))
     monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *a,**kw: True)
     assert r.read(frame,"town","",None,False,False) is None
+
+
+def test_tab_observation_is_not_a_click_target_and_needs_center_and_icon():
+    from play_runtime.vision_score_scene import landmark_offset, _TEXT, options
+    frame = np.zeros((1351,2560,3), np.uint8)
+    cy, cx = round(1351*.485),1280
+    glyph = _TEXT["waypoint"]
+    x,y = cx+150,cy-88
+    frame[y:y+glyph.shape[0],x:x+glyph.shape[1]] = glyph[:,:,None]
+    assert landmark_offset(frame,"waypoint") is None
+    frame[cy-3:cy+3,cx-3:cx+3] = (0,160,220)
+    assert landmark_offset(frame,"waypoint") is None
+    frame[y+24:y+31,x+12:x+20] = (250,116,70)
+    offset = landmark_offset(frame,"waypoint")
+    assert offset and 150 < offset[0] < 180 and -87 < offset[1] < -56
+    assert not any(o.point for o in options(Scene("town",offset=offset),("move_left",)))
+    assert landmark_offset(frame,"device") is None

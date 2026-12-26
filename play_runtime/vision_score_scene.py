@@ -26,6 +26,7 @@ class Scene:
     signals: tuple = ()
     motion: tuple = ()
     inventory_closed: bool = False
+    offset: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,51 @@ class Option:
     point: tuple = ()
     label: str = ""
     duration: float = .58
+
+
+def _glyph(width, rows):
+    data = np.array([int(row,16) for row in rows.split()], np.uint64)
+    cols = np.arange(width, dtype=np.uint64)[::-1]
+    return ((data[:,None] >> cols) & 1).astype(np.uint8) * 255
+
+
+_TEXT = {
+    "waypoint": _glyph(27, "0 0 0 19f60 7d9f60 d84e0 98ee0 1f9b60 119120 618fe0 c18c60 18c60 8fe0 0 0 0"),
+    "device": _glyph(47, "0 0 0 18fc1f6118 7f9fe1f67d8 119800477d8 119800e6198 199fe1b6198 "
+                         "398fc116398 6d8300fc6d8 479fe084478 1bff084018 80007c008 0 0 0 0"),
+}
+
+
+def landmark_offset(raw, label):
+    if raw is None or label not in _TEXT:
+        return None
+    h,w = raw.shape[:2]
+    scale = 1351 / h
+    if w < 960 or h < 576:
+        return None
+    cx,cy = w//2, round(.485*h)
+    dx,dy = round(375/scale),round(264/scale)
+    crop = cv2.resize(raw[cy-dy:cy+dy,cx-dx:cx+dx],(750,528))
+    hsv = cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
+    orange = cv2.inRange(hsv[260:268,370:380],(3,155,146),(27,255,255))
+    if not 12 <= cv2.countNonZero(orange) <= 55:
+        return None
+    gray = cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+    glyph = _TEXT[label]
+    response = cv2.matchTemplate(cv2.threshold(gray,129,255,cv2.THRESH_BINARY)[1],
+                                 glyph,cv2.TM_CCOEFF_NORMED)
+    _,s,_,(x,y) = cv2.minMaxLoc(response)
+    if s < .72:
+        return None
+    x += glyph.shape[1]//2
+    y += glyph.shape[0]//2
+    if not 15 < x < 735 or y > 495:
+        return None
+    band = hsv[y+5:y+39,x-14:x+14]
+    bounds = ((91,85,110),(130,255,255)) if label == "waypoint" else ((12,110,110),(38,255,255))
+    if cv2.countNonZero(cv2.inRange(band,*bounds)) < 12:
+        return None
+    return x-375,y-264
 
 
 _SCREENS = ("field", "town", "hideout", "atlas", "death", "waypoint", "stash")
@@ -107,7 +153,8 @@ def _action_vector(frame, option):
 
 
 ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
-STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
+PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
+STATE_DIM = PRE_MAP_STATE_DIM + 3
 
 
 def action_groups(vectors):
@@ -124,7 +171,9 @@ def features(frame, scene, choices, embedding, previous):
                       scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
                       np.clip(scene.shift.real / 48., -1., 1.), np.clip(scene.shift.imag / 48., -1., 1.),
                       float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
-                      *(previous if previous is not None else np.zeros(ACTION_DIM))], np.float32)
+                      *(previous if previous is not None else np.zeros(ACTION_DIM)),
+                      float(scene.offset is not None),
+                      *(np.clip(np.asarray(scene.offset or (0.,0.))/160., -2., 2.))], np.float32)
     actions = np.array([_action_vector(frame, opt) for opt in choices], np.float32)
     return state, actions
 
@@ -286,11 +335,12 @@ class Reader:
                 return self.atlas(frame, obs, cursor)
             if detail or any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
                 return None
+            offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
             if kind == "hideout" and not private_hub:
                 waypoint = _waypoint(frame, self.region)
                 points = (Target("waypoint",waypoint),) if waypoint else ()
-                return Scene("hideout",points,inventory_closed=True)
-            return replace(self.hub(frame, kind),inventory_closed=True)
+                return Scene("hideout",points,inventory_closed=True,offset=offset)
+            return replace(self.hub(frame, kind),inventory_closed=True,offset=offset)
         if detail or kind not in ("field", "combat"):
             return None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
@@ -322,6 +372,10 @@ class Reader:
                         label = "hideout"
                         break
             targets.append(Target(label, (x,y)))
+        red = [(x,y) for x in range(592,616) for y in range(8,26)
+               if panels._is_red_close_at(frame, x, y, min_y=6)]
+        if red:
+            targets.append(Target("close",tuple(map(int,np.median(red,axis=0).round()))))
         return Scene("waypoint",tuple(targets))
 
     def atlas(self, frame, obs, cursor):

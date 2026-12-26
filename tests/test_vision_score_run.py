@@ -140,6 +140,7 @@ def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tm
     assert not run.private_hub("HideoutShrine:1", 1.5)
     request = SimpleNamespace(screen="waypoint",zone="HideoutFelled:1",action=Option("click",label="hideout"))
     run.arm_verification(request,2.)
+    assert not run.private_hub("HideoutFelled:1",1.94)
     assert not run.private_hub("HideoutFelled:1", 2.1)
     assert run.private_hub("HideoutShrine:1",4.1)
     run.close()
@@ -147,6 +148,30 @@ def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tm
     assert restored.private_hub("HideoutShrine:1", 8.)
     assert not restored.private_hub("HideoutFelled:1", 10.)
     restored.close()
+
+
+def test_restart_recovers_verified_destination_only_with_matching_evidence(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "restart")
+    history = tmp_path / "vision_session_history"
+    history.mkdir()
+    sid = "session_20261226T164451Z_000001_34fdd7"
+    log = {"source":"score_policy","screen":"waypoint","action":"click/hideout",
+           "session":sid, "ack":True,"event":"decision","instance":"HideoutA:3","t":100.2}
+    version = {"app_version":"1.1.362","session_id":sid,"mode":"practice"}
+    run.log_path.parent.mkdir()
+    run.log_path.write_text(json.dumps(log)+"\n")
+    record = history/(sid+".json")
+    record.write_text(json.dumps(version))
+    assert not run.restore_arrival("HideoutB:4",101.)
+    record.write_text(json.dumps(dict(version,app_version="1.1.364")))
+    assert not run.restore_arrival("HideoutB:4",290.)
+    assert not run.restore_arrival("HideoutA:3",101.)
+    assert not run.restore_arrival("MapTest:33",101.)
+    assert run.restore_arrival("HideoutB:4",101.)
+    assert run.private_hub("HideoutB:4",76.)
+    assert "hideout" not in run.book.stages
+    assert not run.totals
+    run.close()
 
 
 def test_verified_portal_arrival_after_loading_rewards_original_decision(tmp_path, monkeypatch):

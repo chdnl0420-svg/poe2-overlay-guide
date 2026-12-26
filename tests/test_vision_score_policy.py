@@ -86,3 +86,20 @@ def test_more_aim_points_do_not_automatically_give_an_action_more_probability(tm
         policy.update(s,options[1],1.,None,None)
     after = policy.probabilities(s,options)
     assert after[1] > after[2] > after[3] and sum(after[1:]) > sum(before[1:])
+
+
+def test_adding_observation_dimensions_retains_weights_and_old_experiences(tmp_path):
+    s, a = inputs()
+    original = ScorePolicy(tmp_path, 3, 3, seed=11)
+    original.update(s,a[0],.7,s,a)
+    original.save()
+    grown = ScorePolicy(tmp_path, 6, 3, seed=1, previous_dim=3)
+    assert grown.updates == 1
+    np.testing.assert_allclose(grown.values(np.r_[s,[0.,0.,0.]],a), original.values(s,a), atol=1.e-6)
+    assert grown.replay[0][0].shape == grown.replay[0][3].shape == (6,)
+    assert not grown.replay[0][0][-3:].any()
+    grown.save()
+    again = ScorePolicy(tmp_path,6,3,previous_dim=3)
+    np.testing.assert_allclose(again.weights,grown.weights)
+    with pytest.raises(ValueError):
+        ScorePolicy(tmp_path,9,3,previous_dim=4)

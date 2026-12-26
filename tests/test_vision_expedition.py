@@ -181,6 +181,22 @@ def test_no_score_farming_by_looping_town_and_campaign_or_opening_same_portal(tm
     assert book.observe("MapPlaza:2","combat",True,0,set())["entered"] > 0
 
 
+def test_landmark_approach_only_scores_verified_new_best_and_no_backtrack_farming():
+    from play_runtime.vision_expedition import Landmark
+    mark = Landmark()
+    assert mark.observe(None) == 0.
+    assert mark.observe((245,0)) == 0.
+    assert mark.observe((210,0)) > 0.
+    assert mark.observe((212,0)) == 0.
+    assert mark.observe((246,0)) == 0.
+    assert mark.observe((210,0)) == 0.
+    assert mark.observe(None) == 0.
+    assert mark.observe((185,0)) == 0.
+    assert mark.observe((160,0)) > 0.
+    assert mark.observe((-190,200)) == 0.
+    assert mark.observe((135,0)) == 0.
+
+
 def test_map_signal_recognizes_objective_not_remaining_text_or_gold():
     from play_runtime.vision_score_scene import map_complete, waystone_tier, portal_button
     assert map_complete(["지도 완료!"])

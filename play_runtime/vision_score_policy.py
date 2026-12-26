@@ -14,7 +14,7 @@ def _matrix(value, width):
 
 
 class ScorePolicy:
-    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None):
+    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
@@ -27,7 +27,7 @@ class ScorePolicy:
         self.updates = 0
         self.replay = deque(maxlen=2048)
         if self.path.exists():
-            self._restore()
+            self._restore(previous_dim)
 
     @staticmethod
     def _hidden(x, encoder):
@@ -135,10 +135,19 @@ class ScorePolicy:
                 f.close()
                 tmp.unlink(missing_ok=True)
 
-    def _restore(self):
+    def _restore(self, previous_dim):
         with np.load(self.path, allow_pickle=False) as data:
+            width = data["arr_0"].shape[0]
+            if width not in (self.state_dim,previous_dim) or width > self.state_dim:
+                raise ValueError("incompatible policy")
+            def states(key):
+                matrix = _matrix(data[key],width)
+                return np.pad(matrix,((0,0),(0,self.state_dim-width)))
+
             for i, dest in enumerate(self._parameters()):
                 value = data[f"arr_{i}"]
+                if i in (0,2) and width != self.state_dim:
+                    dest = dest[:width]
                 if value.shape != dest.shape or not np.isfinite(value).all():
                     raise ValueError("incompatible policy")
                 dest[:] = value
@@ -149,7 +158,7 @@ class ScorePolicy:
                     or not np.isfinite(choices).all()):
                 raise ValueError("incompatible actions")
             self.replay.extend(zip(
-                _matrix(data["states"], self.state_dim), _matrix(data["actions"], self.action_dim),
-                _matrix(data["rewards"][:, None], 1)[:, 0], _matrix(data["following"], self.state_dim),
+                states("states"), _matrix(data["actions"], self.action_dim),
+                _matrix(data["rewards"][:, None], 1)[:, 0], states("following"),
                 np.split(choices, np.cumsum(sizes[:-1])), strict=True,
             ))

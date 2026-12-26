@@ -1427,6 +1427,7 @@ class _ZoneTracker:
         self._log_zone_key = ""
         self._log_zone_name = ""
         self._instance_key = ""
+        self.instance_started_at = None
         self._last_kind = "unknown"
         self._last_key = ""
         self._last_zone_name = ""
@@ -1485,6 +1486,7 @@ class _ZoneTracker:
         self._log_zone_key = ""
         self._log_zone_name = ""
         self._instance_key = ""
+        self.instance_started_at = None
 
     def _read_controller_zone(self):
         ctrl = self._controller
@@ -1603,6 +1605,7 @@ class _ZoneTracker:
             generated = _ZONE_AREA_GEN_RE.match(body)
             if generated:
                 self._instance_key = f"{generated[1]}:{generated[2]}"
+                self.instance_started_at = event_epoch
             elif self._instance_key:
                 source = self._instance_key.partition(":")[0].lower()
                 if norm_key == self._log_zone_key:
@@ -5210,7 +5213,7 @@ def _score_ui(offer, shot, view, send):
         current = options(scene, ())
         if action in current:
             return True
-        radius = {"ring": 12, "waypoint": 5, "device": 5, "hideout": 4, "revive": 4}.get(action.label)
+        radius = {"ring": 12, "waypoint": 5, "device": 5, "hideout": 4, "revive": 4, "close": 3}.get(action.label)
         if action.kind != "click" or radius is None:
             return False
         return any(item.kind == action.kind and item.label == action.label
@@ -6764,6 +6767,8 @@ def _play(
                 hwnd, pid, created = target
                 zone_tracker.bind_target(pid, created)
                 zone_tracker.poll(force=True)
+                if score_run is not None and not had_recovery:
+                    score_run.restore_arrival(zone_tracker.instance_key, zone_tracker.instance_started_at)
 
                 def foreground():
                     if not cancel.is_set() and not lost.is_set():
