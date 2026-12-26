@@ -144,7 +144,7 @@ def frontier_offsets(raw):
     joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((7,7),np.uint8))
     points = []
     for component in cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
-        if not 75 <= len(component) <= 640:
+        if len(component)<75:
             continue
         curve = component[:,0,:].astype(np.float32)
         if np.median(hsv[component[:,0,1],component[:,0,0],2]) < 140:
@@ -152,14 +152,19 @@ def frontier_offsets(raw):
         center = curve.mean(axis=0)
         _,_,axes = np.linalg.svd(curve-center,full_matrices=False)
         uv = (curve-center) @ axes.T
-        length, height = np.ptp(uv,axis=0)
-        if not (36 < length < 275 and height < length*.51 and 1.1 < cv2.contourArea(component)/length < 5.9):
+        length = np.ptp(uv[:,0])
+        if not (36 < length and 1.1 < 2*cv2.contourArea(component)/cv2.arcLength(component,True) < 5.9):
             continue
         ends = [curve[np.argmin(uv[:,0])],curve[np.argmax(uv[:,0])]]
-        if not all(12<x<edges.shape[1]-12 and 12<y<edges.shape[0]-12 and
-                   cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
-                   for x,y in ends):
-            continue
+        connected = sum(12<x<edges.shape[1]-12 and 12<y<edges.shape[0]-12 and
+                        cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
+                        for x,y in ends)
+        if connected < 2:
+            if connected != 1 or length<70 or not any(y>=edges.shape[0]-4 or y<4 for x,y in ends):
+                continue
+            hue = hsv[component[:,0,1],component[:,0,0],0]
+            if np.mean((hue>=99)&(hue<=105)) < .88:
+                continue
         points.append(tuple(map(int,np.rint(center-(half_width,half_height)))))
     return tuple(points)
 

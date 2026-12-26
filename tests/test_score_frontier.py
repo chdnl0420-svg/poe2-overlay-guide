@@ -55,6 +55,27 @@ def test_distant_survey_keeps_true_distance_and_does_not_follow_dark_projectiles
     assert abs(vector[-1]*160-observed[0][1])<4
 
 
+def test_only_a_clipped_consistent_arc_with_a_real_wall_at_the_other_end_is_retained():
+    raw,(x,y)=sample()
+    cv2.line(raw,(x+13,y+663),(x+128,y+587),(180,139,68),3)
+    assert not frontier_offsets(raw)
+    cv2.line(raw,(x+128,y+587),(x+128,y+530),(158,131,131),2)
+    points=frontier_offsets(raw)
+    assert len(points)==1 and points[0][1]>580
+    raw[y+630:]=0
+    assert not frontier_offsets(raw)
+
+
+def test_long_curved_edge_is_verified_by_width_and_both_ends_instead_of_total_length():
+    raw,(x,y)=sample()
+    cv2.ellipse(raw,(x,y+456),(171,125),0,0,180,(180,139,68),3)
+    for dx in (-171,171):
+        cv2.line(raw,(x+dx,y+456),(x+dx,y+408),(158,131,131),2)
+    assert len(frontier_offsets(raw))==1
+    cv2.ellipse(raw,(x,y+456),(171,125),0,0,180,(180,139,68),15)
+    assert not frontier_offsets(raw)
+
+
 def test_tiny_gap_across_a_verified_frontier_does_not_destroy_the_observation():
     raw,(x,y)=sample()
     cv2.line(raw,(x-82,y+80),(x+82,y+80),(180,139,68),3)

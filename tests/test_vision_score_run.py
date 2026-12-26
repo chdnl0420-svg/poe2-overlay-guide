@@ -497,6 +497,45 @@ def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     run.close()
 
 
+def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    run=ScoreRun(tmp_path,FakeEncoder(),"opportunity")
+    scene=Scene("field",life=1.,offset=(23,149))
+    idx=next(i for i,p in enumerate(options(scene,("move_up","move_left","mouse_right"))) if p.duration==1.6)
+    monkeypatch.setattr(run.policy,"choose",lambda *a:idx)
+    walk=step(run,1.,scene)
+    run.ack(walk,True,1.11)
+    assert step(run,1.3,scene) is None
+    monkeypatch.setattr(run.policy,"choose",lambda *a:0)
+    monster=Scene("field",life=1.,bars=((480,145,70),))
+    choice=step(run,1.5,monster)
+    assert choice is not None and choice.action.kind=="wait"
+    start,finish=map(json.loads,run.log_path.read_text(encoding="utf8").splitlines())
+    assert start["capture_to_ack_ms"]==110
+    assert finish["decision_interval_ms"]==500 and finish["reassessed"]
+    run.ack(choice,True,1.55)
+    assert step(run,1.82,monster) is None
+    hit=step(run,1.92,Scene("field",life=.70,bars=monster.bars))
+    assert hit is not None and hit.action.kind=="wait"
+    assert run.last_rewards["life"]<0
+    run.close()
+
+
+def test_dodge_by_itself_cannot_hide_the_goal_or_remove_time_costs(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"roll")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    def take(t):
+        return run.offer(np.full((576,960,3),25,np.uint8),scene=Scene("field",life=1.,offset=(0,210)),
+                         captured=t,zone="MapTrial:5",kind="combat",atlas=True,deaths=0,bound=("dodge",))
+    roll=take(1.)
+    assert roll.action.keys==("dodge",)
+    run.ack(roll,True,1.05)
+    after=take(2.)
+    assert after.state[-3]==1.
+    assert run.last_rewards["delay"]<0
+    run.close()
+
+
 def test_experience_credit_requires_repeated_real_gain_enemy_and_accepted_shot(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"small_gain")
     def see(t,edge,bars=()):

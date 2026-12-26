@@ -387,7 +387,7 @@ class ScoreRun:
             self.experience_progress(captured)
             if self.killed:
                 self.combat_reward("kill", 1., captured)
-            if vitality < 0 or enemy or (self.pending and "dodge" in self.pending.action.keys):
+            if vitality < 0 or enemy:
                 self.last_danger = captured
             movement = self.exploration.observe(frame, dt, danger=captured - self.last_danger < 2.)
             if movement:
@@ -481,8 +481,10 @@ class ScoreRun:
                 self.last_rewards = penalty
                 self._log(last, "terminal_correction", True, penalty)
                 self.policy.save()
+        changed = (previous and scene.screen=="field" and
+                   ((scene.bars and not previous.bars) or scene.life < previous.life-.06))
         if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
-                and captured - self.ack_time < previous.action.duration):
+                and not changed and captured - self.ack_time < previous.action.duration):
             return None
         choices = options(scene, bound)
         embedding = self.encoder.encode(frame)
@@ -522,7 +524,9 @@ class ScoreRun:
                     self.shot_result = self.policy.replay[-1][:2]
                 self.totals.update(self.rewards)
                 self.last_rewards = dict(self.rewards)
-                self._log(previous, "result", True, self.last_rewards)
+                self._log(previous, "result", True, self.last_rewards,
+                          decision_interval_ms=round((captured-previous.captured)*1000),
+                          reassessed=bool(changed and captured-self.ack_time<previous.action.duration))
                 if self.policy.updates % 96 == 0 or terminal:
                     self.policy.save()
         self.pending = None
@@ -540,7 +544,8 @@ class ScoreRun:
         self.proposal = None
         if not 0 <= at - proposal.captured < .85:
             approved, reason = False, "late_ack"
-        self._log(proposal, "decision", approved, {}, reason="" if approved else reason)
+        self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
+                  capture_to_ack_ms=round((at-proposal.captured)*1000))
         if not approved:
             self.rejected += 1
             return
@@ -561,8 +566,9 @@ class ScoreRun:
             return "+".join(action.keys)
         return action.kind + ("/" + action.label if action.label else "")
 
-    def _log(self, offer, event, ack, rewards, reason=""):
+    def _log(self, offer, event, ack, rewards, reason="", **timing):
         record = dict(t=time.time(), session=self.session, source="score_policy", event=event,
+                      **timing,
                       captured=offer.captured, screen=offer.screen, instance=offer.zone,
                       visual=hashlib.sha256(offer.state[:96].tobytes()).hexdigest()[:16],
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
