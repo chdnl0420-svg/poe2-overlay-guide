@@ -13,13 +13,42 @@ def _matrix(value, width):
     return x
 
 
+class DistanceValue:
+    def __init__(self, movement):
+        self.movement = movement
+        self.gram = np.eye(12) * 3.5
+        self.cross = np.zeros(12)
+        self.samples = 0
+        self.weights = np.zeros((3,4))
+
+    def observe(self, state, action, following):
+        if state[-3] != 1. or following[-3] != 1.:
+            return
+        keys = action[self.movement]
+        if not np.any(keys) or np.linalg.norm(state[-2:] - following[-2:]) > 90/160.:
+            return
+        change = np.linalg.norm(state[-2:]) - np.linalg.norm(following[-2:])
+        features = np.outer(state[-3:], keys).ravel()
+        self.gram += np.outer(features,features)
+        self.cross += features * change
+        self.samples += 1
+        self.weights = np.linalg.solve(self.gram,self.cross).reshape(3,4)
+
+    def values(self, state, actions):
+        if state[-3] != 1.:
+            return np.zeros(len(actions))
+        predicted = actions[:, self.movement] @ (state[-3:] @ self.weights)
+        return np.clip(predicted*160./50., -1., 1.)
+
+
 class ScorePolicy:
-    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None):
+    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None, movement=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.group_by = group_by
+        self.distance = DistanceValue(movement) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()
@@ -36,7 +65,10 @@ class ScorePolicy:
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)
         a = _matrix(actions, self.action_dim)
-        return a @ (self._hidden(x, self.encoder) @ self.weights)[0]
+        q = a @ (self._hidden(x, self.encoder) @ self.weights)[0]
+        if self.distance is not None:
+            q += self.distance.values(x[0], a)
+        return q
 
     def probabilities(self, state, actions):
         values = self.values(state, actions)
@@ -66,6 +98,8 @@ class ScorePolicy:
             na = _matrix(next_actions, self.action_dim)
         transition = x, a, float(np.clip(reward, -5, 5)), nx, na
         self.replay.append(transition)
+        if self.distance is not None:
+            self.distance.observe(x,a,nx)
         self._train([transition])
         if len(self.replay) >= 12:
             indices = self.rng.integers(len(self.replay), size=12)
@@ -126,7 +160,9 @@ class ScorePolicy:
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
             tmp = Path(f.name)
             try:
-                np.savez_compressed(f, *self._parameters(), updates=self.updates,
+                progress = {} if self.distance is None else dict(
+                    gram=self.distance.gram, cross=self.distance.cross, samples=self.distance.samples)
+                np.savez_compressed(f, *self._parameters(), updates=self.updates, **progress,
                                     states=x, actions=a, rewards=rewards, following=nx,
                                     sizes=[len(o) for o in options], choices=np.concatenate(options))
                 f.close()
@@ -162,3 +198,16 @@ class ScorePolicy:
                 _matrix(data["rewards"][:, None], 1)[:, 0], states("following"),
                 np.split(choices, np.cumsum(sizes[:-1])), strict=True,
             ))
+            if self.distance is not None:
+                if "gram" in data:
+                    gram, cross = data["gram"], data["cross"]
+                    if (gram.shape != (12,12) or cross.shape != (12,)
+                            or not np.isfinite(gram).all() or not np.isfinite(cross).all()):
+                        raise ValueError("invalid progress model")
+                    self.distance.gram = gram
+                    self.distance.cross = cross
+                    self.distance.samples = int(data["samples"])
+                    self.distance.weights = np.linalg.solve(gram,cross).reshape(3,4)
+                else:
+                    for x,a,_,nx,_ in self.replay:
+                        self.distance.observe(x,a,nx)

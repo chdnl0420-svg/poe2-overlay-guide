@@ -103,3 +103,37 @@ def test_adding_observation_dimensions_retains_weights_and_old_experiences(tmp_p
     np.testing.assert_allclose(again.weights,grown.weights)
     with pytest.raises(ValueError):
         ScorePolicy(tmp_path,9,3,previous_dim=4)
+
+
+def test_learned_distance_values_follow_measured_results_not_a_fixed_key(tmp_path):
+    from play_runtime.vision_score_policy import DistanceValue
+    head = DistanceValue(slice(0,4))
+    actions=np.eye(4,dtype=np.float32)
+    def state(x,y):
+        return np.array([1.,x/160.,y/160.],np.float32)
+    np.testing.assert_allclose(head.values(state(100,0),actions),0.)
+    for _ in range(40):
+        for ix,dx in enumerate((24,-24)):
+            for start in (-120,120):
+                s, t=state(start,0),state(start+dx,0)
+                head.observe(s,actions[ix],t)
+    assert np.argmax(head.values(state(100,0),actions))==1
+    assert np.argmax(head.values(state(-100,0),actions))==0
+    assert not head.values(np.zeros(3),actions).any()
+    count=head.samples
+    head.observe(state(60,80),actions[0],state(-130,-110))
+    head.observe(state(60,80),actions[1],np.zeros(3))
+    assert head.samples==count
+
+
+def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
+    p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
+    actions=np.eye(4,dtype=np.float32)
+    for i in range(40):
+        p.update([1.,.8,0.],actions[1],0.,[1.,.6,0.],actions)
+        p.update([1.,.6,0.],actions[0],0.,[1.,.8,0.],actions)
+    assert sum(row[2] for row in p.replay)==0.
+    p.save()
+    q=ScorePolicy(tmp_path,3,4,seed=1,movement=slice(0,4))
+    np.testing.assert_allclose(p.probabilities([1.,.7,0.],actions),q.probabilities([1.,.7,0.],actions))
+    assert q.distance.samples == p.distance.samples == 80

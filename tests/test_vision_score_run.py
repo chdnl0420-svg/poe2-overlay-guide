@@ -148,6 +148,21 @@ def test_empty_panel_round_trip_has_cost_no_rewards_for_reopening(tmp_path):
     run.close()
 
 
+def test_only_loss_of_a_verified_open_goal_is_penalized(tmp_path):
+    from play_runtime.vision_score_scene import Option, Target
+    from types import SimpleNamespace
+    run=ScoreRun(tmp_path,FakeEncoder(),"drop")
+    def offer(labels, action="close"):
+        return SimpleNamespace(screen="atlas",zone="HideoutX:1",targets=labels,action=Option("click",label=action))
+    assert run.lost_stage(offer(("close",)), Scene("hideout")) == 0
+    assert run.lost_stage(offer(("unread","close")), Scene("stash")) == 0
+    assert run.lost_stage(offer(("node","close")),Scene("hideout")) < 0
+    assert run.lost_stage(offer(("activate","close")),Scene("hideout")) < run.lost_stage(offer(("node",)),Scene("hideout"))
+    assert run.lost_stage(offer(("activate","close"),"activate"),Scene("hideout")) == 0
+    assert not run.lost_stage(offer(("stone",)),Scene("atlas",(Target("close",(600,15)),)))
+    run.close()
+
+
 def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tmp_path):
     from play_runtime.vision_score_scene import Option
     run = ScoreRun(tmp_path, FakeEncoder(), "guild")
@@ -163,6 +178,43 @@ def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tm
     assert restored.private_hub("HideoutShrine:1", 8.)
     assert not restored.private_hub("HideoutFelled:1", 10.)
     restored.close()
+
+
+def test_confirmed_insertion_after_frame_gap_credits_transfer_not_next_wait(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"slot_delay")
+    zone="HideoutTest:1"
+    run.book.private_hub=zone
+    run.book.stages.update(("atlas","selected"))
+    def observe(t,targets=(),signals=()):
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=Scene("atlas",targets,signals=signals),
+                         captured=t,zone=zone,kind="hideout",atlas=False,deaths=0,bound=())
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    stone=observe(1.,(Target("stone",(667,385)),))
+    run.ack(stone,True,1.3)
+    run.unverified(1.46,zone,0)
+    monkeypatch.setattr(run.policy,"choose",lambda *a:0)
+    wait=observe(1.8,(Target("close",(600,16)),))
+    run.ack(wait,True,1.91)
+    observe(3.,(Target("activate",(420,375)),),("inserted",))
+    assert run.totals["inserted"] == 1.25
+    assert any(np.array_equal(x[1],stone.vector) and x[2] == 1.25 for x in run.policy.replay)
+    assert not any(np.array_equal(x[1],wait.vector) and x[2]>0 for x in run.policy.replay)
+    run.close()
+
+
+def test_visual_proof_is_local_bounded_and_redacted_without_mutating_frames(tmp_path):
+    import cv2
+    run=ScoreRun(tmp_path,FakeEncoder(),"proof")
+    f=np.full((576,960,3),150,np.uint8)
+    scene=Scene("atlas",signals=("atlas","selected","occupied","inserted"))
+    run.capture_evidence(f,scene,1.)
+    run.capture_evidence(f,scene,1.5)
+    files=list((tmp_path/"score_rl"/"evidence").glob("*.jpg"))
+    assert len(files)==1
+    recorded=cv2.imread(str(files[0]))
+    assert recorded[300:524,10:320].max()==0 and recorded[120,600,0]>120
+    assert f.min()==150
+    run.close()
 
 
 def test_restart_recovers_verified_destination_only_with_matching_evidence(tmp_path):
@@ -324,6 +376,24 @@ def test_selection_must_follow_node_click_and_survive_a_second_frame(tmp_path):
     run.arm_verification(SimpleNamespace(screen="atlas",zone=key, action=Option("click",label="node")),1.2)
     assert "selected" not in run.verify_insertion(panel,key,1.4).signals
     assert "selected" in run.verify_insertion(panel,key,1.7).signals
+    run.close()
+
+
+def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run=ScoreRun(tmp_path,FakeEncoder(),"reopen")
+    key="HideoutA:1"
+    run.book.private_hub=key
+    item=Target("activate",(402,362))
+    raw=Scene("atlas",targets=(item,),signals=("atlas","selected","occupied"))
+    run.arm_verification(SimpleNamespace(screen="atlas",zone=key,action=Option("click",label="node")),1.)
+    run.verify_insertion(raw,key,1.2)
+    assert not run.verify_insertion(raw,key,1.5).targets
+    seen=Scene("atlas",targets=(item,),signals=raw.signals+("slot_tier_one",))
+    assert not run.verify_insertion(seen,key,2.).targets
+    run.book.stages.add("inserted")
+    assert not run.verify_insertion(raw,key,2.3).targets
+    assert run.verify_insertion(seen,key,2.5).targets == (item,)
     run.close()
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import time
 
+import cv2
 import numpy as np
 
 from . import vision_judge
@@ -14,7 +15,7 @@ from .vision_combat_rl import estimate_xp_bar_fill_bgr
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import ScorePolicy
-from .vision_score_scene import ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, Option, Reader, action_groups, features, options
+from .vision_score_scene import ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, MOVEMENT_SLICE, Option, Reader, action_groups, features, options
 
 
 def health_bar(frame):
@@ -56,7 +57,7 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
-                                  previous_dim=PRE_MAP_STATE_DIM)
+                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE)
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.log_path = folder / "decisions.jsonl"
@@ -70,6 +71,7 @@ class ScoreRun:
         self.totals = Counter()
         self.last_rewards = {}
         self.last_action = ""
+        self.captures = {}
         self.last_enemy = None
         self.last_danger = -100.
         self.approved = self.rejected = 0
@@ -79,6 +81,7 @@ class ScoreRun:
         self.destination = None
         self.insertion = None
         self.selection = None
+        self.ui_actions = {}
         self.last_attack = -10.
         self.xp_floor = None
         self.xp_confirm = None
@@ -138,6 +141,10 @@ class ScoreRun:
         return False
 
     def arm_verification(self, offer, now):
+        stage = {"stone":"inserted", "node":"selected", "activate":"activated",
+                 "device":"atlas", "hideout":"hideout", "waypoint":"waypoint"}.get(offer.action.label)
+        if stage and (stage != "inserted" or offer.screen == "atlas"):
+            self.ui_actions[stage] = (offer,now,None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self.activation = (offer.zone, now, 0)
         if offer.screen == "atlas" and offer.action.label in ("close", "node"):
@@ -164,7 +171,41 @@ class ScoreRun:
                 self.destination = None
         return self.book.private_hub == zone
 
+    def _credit_milestones(self, scores, now):
+        for kind, amount in scores.items():
+            link = self.ui_actions.pop(kind,None)
+            if link is None:
+                if kind not in ("selected","inserted","activated"):
+                    self.rewards[kind] += amount
+                continue
+            offer, stamp, row = link
+            if not 0 < now - stamp <= 20.:
+                continue
+            if offer is self.pending:
+                self.rewards[kind] += amount
+                continue
+            if row is None:
+                self.policy.update(offer.state, offer.vector, amount, None, None)
+            elif not self.policy.credit(*row, amount):
+                continue
+            self.totals[kind] += amount
+            self._log(offer,"delayed_result",True,{kind:amount})
+
+    def lost_stage(self, previous, scene):
+        if (previous.screen != "atlas" or scene.screen not in ("hideout","stash")
+                or previous.action.label != "close" or self.activation is not None):
+            return 0.
+        if "activate" in previous.targets:
+            return -1.25
+        if "stone" in previous.targets:
+            return -.65
+        if "node" in previous.targets and scene.screen == "hideout":
+            return -.25
+        return 0.
+
     def verify_insertion(self, scene, zone, captured):
+        if (scene.screen == "stash" and "inserted" in self.book.stages and "activated" not in self.book.stages):
+            scene = replace(scene,targets=tuple(t for t in scene.targets if t.name == "close"))
         if scene.screen != "atlas":
             self.insertion = None
             self.selection = None
@@ -181,6 +222,10 @@ class ScoreRun:
         if not ready:
             scene = replace(scene, signals=tuple(t for t in scene.signals if t != "selected"),
                             targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
+        elif ("slot_tier_one" in scene.signals and "occupied" in scene.signals
+              and self.book.private_hub == zone and "inserted" in self.book.stages):
+            self.insertion = (zone,captured,2)
+            return scene
         if self.insertion:
             source, at, seen = self.insertion
             if source != zone or (captured - at > 10. and seen < 2):
@@ -328,7 +373,7 @@ class ScoreRun:
         self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
-        self.rewards.update(self.book.observe(zone, kind, atlas, deaths, signals))
+        self._credit_milestones(self.book.observe(zone, kind, atlas, deaths, signals),captured)
         return scene
 
     def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound):
@@ -354,6 +399,7 @@ class ScoreRun:
         self.deferred = None
         self.interrupted_death = False
         scene = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
+        self.capture_evidence(frame,scene,captured)
         previous = self.pending
         if deaths and not previous and self.resolved:
             last, x, a = self.resolved
@@ -373,6 +419,10 @@ class ScoreRun:
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
+            if not terminal and not self.rewards:
+                loss = self.lost_stage(previous,scene)
+                if loss:
+                    self.rewards["lost_stage"] = loss
             if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
                     and not self.rewards and previous.offered > 1):
                 self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
@@ -382,6 +432,9 @@ class ScoreRun:
                 self.policy.update(previous.state, previous.vector, sum(self.rewards.values()),
                                    None if terminal else state, None if terminal else vectors)
                 self.resolved = None if terminal else (previous, *self.policy.replay[-1][:2])
+                for stage,(offer,stamp,row) in self.ui_actions.items():
+                    if offer is previous:
+                        self.ui_actions[stage] = (offer,stamp,self.policy.replay[-1][:2])
                 if previous is self.shot and not terminal:
                     self.shot_result = self.policy.replay[-1][:2]
                 self.totals.update(self.rewards)
@@ -439,8 +492,40 @@ class ScoreRun:
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates,
                     landmark_offset=self.landmark.previous, closest=self.landmark.best,
+                    distance_samples=self.policy.distance.samples,
                     ocr_size=list(self.reader.original.shape[1::-1]) if self.reader.original is not None else [],
                     approved=self.approved, rejected=self.rejected, action=self.last_action, deaths=self.deaths,
                     last_rewards=self.last_rewards, totals=dict(self.totals), instance=self.zone,
                     discoveries=len(self.exploration.anchors) - 1, maps=len(self.book.seen),
                     cleared=len(self.book.cleared), returned=len(self.book.returned), cycles=self.book.cycles)
+
+    def capture_evidence(self, frame, scene, now):
+        labels = set(scene.signals) | {t.name for t in scene.targets}
+        if scene.screen == "atlas":
+            stage = next((s for s in ("activate","inserted","occupied","stone","selected","node") if s in labels),None)
+        elif scene.screen in ("stash","death"):
+            stage = scene.screen
+        elif "ring" in labels and scene.screen == "hideout":
+            stage = "entry"
+        elif scene.screen == "field" and "complete" in labels:
+            stage = "complete"
+        elif scene.screen == "field" and self.killed:
+            stage = "kill"
+        else:
+            return
+        if not stage or now - self.captures.get(stage,-5.) < 1.:
+            return
+        self.captures[stage] = now
+        view = frame.copy()
+        mask_right = 376 if scene.screen == "atlas" else 435
+        view[245:,:mask_right] = 0
+        path = self.log_path.parent / "evidence" / (stage + ".jpg")
+        try:
+            ok, data = cv2.imencode(".jpg",view,[cv2.IMWRITE_JPEG_QUALITY,92])
+            if ok:
+                path.parent.mkdir(parents=True,exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(data.tobytes())
+                os.replace(tmp,path)
+        except (OSError,cv2.error):
+            self.captures.pop(stage,None)

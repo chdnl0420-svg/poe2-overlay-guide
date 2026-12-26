@@ -173,6 +173,7 @@ def tracked_point(action, before, after, scene):
 
 
 ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
+MOVEMENT_SLICE = slice(len(_TYPES),len(_TYPES)+4)
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
 STATE_DIM = PRE_MAP_STATE_DIM + 3
 
@@ -570,6 +571,12 @@ class Reader:
             signals.append("selected")
             if obs.waystone_inserted:
                 signals.append("occupied")
+                if obs.waystone_slot_point:
+                    x,y = _pixel(obs.waystone_slot_point)
+                    targets.append(Target("unread",(x,y)))
+                    if cursor and abs(cursor[0]-x) <= 8 and abs(cursor[1]-y) <= 8:
+                        if self.item_tier(frame,(x,y)) == 1:
+                            signals.append("slot_tier_one")
                 if obs.activate_button_enabled and obs.activate_button_point:
                     targets.append(Target("activate", _pixel(obs.activate_button_point)))
             elif obs.inventory_open:
