@@ -5549,7 +5549,11 @@ def _play(
         combat_prev_xp_fill = None
         combat_prev_hp_drop = 0.0
         combat_rl_engaged_now = False
-        tab_map_last_toggle_mono = 0.0
+        tab_map_guard = (
+            bot.TabOverlayMapGuard(min_wall_pixels=28, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
+            if hasattr(bot, "TabOverlayMapGuard")
+            else None
+        )
         left_only_click_streak = 0
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
@@ -7864,19 +7868,24 @@ def _play(
                             and zone_kind in ("field", "combat")
                             and screen_check_exc is None
                             and (panel_veto is None or not panel_veto(frame))
-                            and callable(getattr(bot, "is_tab_overlay_map_open_bgr", None))
-                            and (after - tab_map_last_toggle_mono) >= 15.0
+                            and tab_map_guard is not None
+                            and callable(getattr(bot, "count_tab_overlay_wall_pixels_bgr", None))
                         ):
                             try:
-                                if not bot.is_tab_overlay_map_open_bgr(frame):
+                                _tab_px = bot.count_tab_overlay_wall_pixels_bgr(frame)
+                                _tab_action = tab_map_guard.evaluate(_tab_px, after)
+                                if _tab_action in ("open", "restore"):
                                     # Tab 토글 실패가 세션 전체 lost.set()을 오염시키지 않도록 딕셔너리 params 시그니처로 직접 안전 호출
                                     tab_res = bot.call_worker("press_key", {"keys": "tab", "holdMs": 45})
-                                    tab_map_last_toggle_mono = after
                                     if isinstance(tab_res, dict) and tab_res.get("ok"):
                                         diag.record_input("press_key", duration_ms=45)
-                                        diag.record_gate("tab_overlay_map_open")
+                                        diag.record_gate(
+                                            "tab_overlay_map_restore"
+                                            if _tab_action == "restore"
+                                            else "tab_overlay_map_open"
+                                        )
                             except Exception:
-                                tab_map_last_toggle_mono = after
+                                pass
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         _atlas_map_done = bool(
                             atlas_controller is not None

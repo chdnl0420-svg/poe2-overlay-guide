@@ -1151,23 +1151,89 @@ def extract_tab_minimap_walls_bgr(
     return _join_aligned_walls(walls, max(16, round((full_w or roi_bgr.shape[1])*0.021)))
 
 
-def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 28) -> bool:
-    """중앙 시야에 PoE2 Tab 반투명 전체맵(파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
+def count_tab_overlay_wall_pixels_bgr(frame_bgr: np.ndarray) -> int:
+    """중앙 시야의 PoE2 Tab 반투명 전체맵 파란/청록 지형선 픽셀 수를 반환한다."""
     if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
-        return False
+        return 0
     h, w = frame_bgr.shape[:2]
     if h < 160 or w < 240:
-        return False
+        return 0
     y0, y1 = int(h * 0.12), int(h * 0.76)
     x0, x1 = int(w * 0.16), int(w * 0.84)
     roi = frame_bgr[y0:y1, x0:x1]
     if roi.size == 0:
-        return False
+        return 0
     try:
         _mask, px_count = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
-        return int(px_count) >= int(min_wall_pixels)
+        return int(px_count)
     except Exception:
-        return False
+        return 0
+
+
+def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 28) -> bool:
+    """중앙 시야에 PoE2 Tab 반투명 전체맵(파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
+    return count_tab_overlay_wall_pixels_bgr(frame_bgr) >= int(min_wall_pixels)
+
+
+class TabOverlayMapGuard:
+    """밝은 바닥/구석에서 켜진 Tab 지도를 잘못 끄지 않도록 다중 프레임 연속 미검출 + 토글 전후 픽셀 증감 자기복원 가드."""
+
+    def __init__(
+        self,
+        *,
+        min_wall_pixels: int = 28,
+        required_closed_frames: int = 5,
+        cooldown_sec: float = 45.0,
+        restore_cooldown_sec: float = 60.0,
+    ) -> None:
+        self.min_wall_pixels = int(min_wall_pixels)
+        self.required_closed_frames = max(2, int(required_closed_frames))
+        self.cooldown_sec = float(cooldown_sec)
+        self.restore_cooldown_sec = float(restore_cooldown_sec)
+        self._closed_streak: int = 0
+        self._last_toggle_mono: float = -999.0
+        self._pending_verify_before_px: Optional[int] = None
+        self._pending_verify_at_mono: float = 0.0
+        self._restored_once: bool = False
+
+    def reset_for_zone(self) -> None:
+        self._closed_streak = 0
+        self._pending_verify_before_px = None
+        self._restored_once = False
+        self._last_toggle_mono = -999.0
+
+    def evaluate(self, wall_px: int, now_mono: float) -> Optional[str]:
+        """'open' (켜기), 'restore' (잘못 끈 맵 1회 복원), 또는 None(누르지 않음)을 반환한다."""
+        px = int(wall_px)
+        # 1. 직전 Tab 토글 후 0.35초 이상 경과 시 픽셀 증감 자기검증
+        if self._pending_verify_before_px is not None and (now_mono - self._pending_verify_at_mono) >= 0.35:
+            before_px = self._pending_verify_before_px
+            self._pending_verify_before_px = None
+            # 방금 눌렀는데 파란 지형선이 오히려 크게 줄었다면 켜진 지도를 꺼버린 것 -> 1회만 즉시 복원 후 60초 쿨다운
+            if before_px >= 10 and px < max(6, int(before_px * 0.5)) and not self._restored_once:
+                self._restored_once = True
+                self._closed_streak = 0
+                self._last_toggle_mono = now_mono + max(0.0, self.restore_cooldown_sec - self.cooldown_sec)
+                return "restore"
+            # 정상적으로 켜졌다면 복원 플래그 초기화
+            if px >= self.min_wall_pixels:
+                self._restored_once = False
+
+        if px >= self.min_wall_pixels:
+            self._closed_streak = 0
+            return None
+
+        self._closed_streak += 1
+        if self._closed_streak < self.required_closed_frames:
+            return None
+        if (now_mono - self._last_toggle_mono) < self.cooldown_sec:
+            return None
+
+        self._closed_streak = 0
+        self._last_toggle_mono = now_mono
+        self._pending_verify_before_px = px
+        self._pending_verify_at_mono = now_mono
+        return "open"
 
 
 def _corridor_kernels():

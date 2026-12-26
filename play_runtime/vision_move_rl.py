@@ -134,7 +134,7 @@ def measure_frame_motion_mag(prev_bgr: Optional[np.ndarray], curr_bgr: Optional[
 
 
 def extract_scene_fingerprint(frame_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
-    """중앙 시야(HUD·Tab 반투명 파란선 제외)에서 16x10 저해상도 정규화 시각 지문을 추출한다."""
+    """중앙 시야에서 16x10 저해상도 대비-정규화 시각 지문을 추출한다 (어두운 맵에서도 새 구역 변화를 민감하게 포착)."""
     if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
         return None
     h, w = frame_bgr.shape[:2]
@@ -144,7 +144,13 @@ def extract_scene_fingerprint(frame_bgr: Optional[np.ndarray]) -> Optional[np.nd
     if roi.size == 0:
         return None
     small = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (16, 10), interpolation=cv2.INTER_AREA).astype(np.float32)
-    return (small / 255.0).ravel()
+    flat = (small / 255.0).ravel()
+    # Combine absolute luminance (50%) + contrast-normalized structure (50%) so dark maps still distinguish new areas cleanly
+    std = float(flat.std())
+    if std > 0.015:
+        norm = np.clip((flat - float(flat.mean())) / (std * 3.0) + 0.5, 0.0, 1.0)
+        return (0.5 * flat + 0.5 * norm).astype(np.float32)
+    return flat
 
 
 def compute_move_reward(
@@ -173,10 +179,10 @@ def compute_move_reward(
 
     # 교전·보스 중이거나 지도 완료 상태에서는 탐험 보상·재방문 감점을 0으로 중지한다.
     if novelty_dist is not None and not combat_engaged and not map_completed:
-        if novelty_dist >= 0.13:
+        if novelty_dist >= 0.095:
             # 새로 열린 안 가본 구역 진입 -> 탐험 보상 가점
             base += 0.30
-        elif novelty_dist <= 0.065 and not just_escaped_block and not was_static:
+        elif novelty_dist <= 0.048 and not just_escaped_block and not was_static:
             # 막다른 길 탈출 직후 뒤돌아 나올 때는 감점 면제; 일반 빈 방 맴돌기만 -0.12 완화 감점
             base -= 0.12
     return max(-1.0, min(1.0, round(float(base), 4)))
@@ -252,6 +258,9 @@ class VisionMovePolicyRL:
         self._last_blocked: bool = False
         self._recent_blocked_counts: List[int] = [0] * NUM_MOVE_ACTIONS
         self._visited_fingerprints: List[np.ndarray] = []
+        self._hold_action_idx: int = -1
+        self._hold_until_mono: float = 0.0
+        self._hold_duration_sec: float = 1.25
         self._policy_sha: str = ""
 
         self._load()
@@ -374,14 +383,28 @@ class VisionMovePolicyRL:
             if s > 0.0:
                 probs = [p / s for p in masked]
         entropy = -sum(p * math.log(max(p, 1e-9)) for p in probs if p > 0.0)
-        r = self._rng.random()
-        acc = 0.0
-        chosen = NUM_MOVE_ACTIONS - 1
-        for idx, p in enumerate(probs):
-            acc += p
-            if r <= acc:
-                chosen = idx
-                break
+        now_m = time.monotonic()
+        # Standard RL action-repeat momentum: keep pushing in the AI-chosen direction for ~1.25s unless blocked/static
+        can_keep_hold = (
+            0 <= self._hold_action_idx < NUM_MOVE_ACTIONS
+            and now_m < self._hold_until_mono
+            and not self._last_blocked
+            and static_streak < 2
+            and probs[self._hold_action_idx] > 0.0
+        )
+        if can_keep_hold:
+            chosen = self._hold_action_idx
+        else:
+            r = self._rng.random()
+            acc = 0.0
+            chosen = NUM_MOVE_ACTIONS - 1
+            for idx, p in enumerate(probs):
+                acc += p
+                if r <= acc:
+                    chosen = idx
+                    break
+            self._hold_action_idx = chosen
+            self._hold_until_mono = now_m + self._hold_duration_sec
         action_name = VISION_MOVE_ACTIONS[chosen]
         keys = action_name.split("+")
         dec = VisionMoveDecision(
@@ -440,9 +463,9 @@ class VisionMovePolicyRL:
         )
         if novelty_dist is not None:
             self.last_novelty = novelty_dist
-            if novelty_dist >= 0.13:
+            if novelty_dist >= 0.095:
                 self.novelty_discoveries += 1
-            elif novelty_dist <= 0.065 and not just_escaped_block:
+            elif novelty_dist <= 0.048 and not just_escaped_block:
                 self.revisit_penalties += 1
         reward = compute_move_reward(
             motion_mag,
@@ -456,6 +479,8 @@ class VisionMovePolicyRL:
         )
         if was_blocked:
             self._recent_blocked_counts[a_idx] = min(6, self._recent_blocked_counts[a_idx] + 1)
+            # Break action-repeat momentum immediately when blocked by a wall
+            self._hold_until_mono = 0.0
         else:
             # Successful movement clears short-term local wall blocks and counts as escape if previously static
             self._recent_blocked_counts = [max(0, c - 1) for c in self._recent_blocked_counts]

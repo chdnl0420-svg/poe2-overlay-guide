@@ -145,3 +145,38 @@ def test_left_only_click_stall_hooks_vision_move_rl():
     src = (Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py").read_text(encoding="utf-8")
     assert "left_only_click_streak >= 3" in src
     assert "vision_move_rl_left_click_stall_escape" in src
+
+
+def test_tab_overlay_map_guard_requires_consecutive_closed_frames_and_restores_accidental_close():
+    from play_runtime.vision_io_core import TabOverlayMapGuard
+
+    guard = TabOverlayMapGuard(min_wall_pixels=28, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
+    # 1~4 frames of faint map on bright deck must NOT toggle Tab
+    for i in range(4):
+        assert guard.evaluate(15, 100.0 + i * 0.2) is None
+    # Back to visible -> resets streak
+    assert guard.evaluate(55, 101.0) is None
+
+    # 5 consecutive closed frames (px=18, accidentally faint-open) -> triggers 'open' on 5th frame
+    res = [guard.evaluate(18, 110.0 + i * 0.2) for i in range(5)]
+    assert res == [None, None, None, None, "open"]
+
+    # After 0.5s, pixels dropped sharply (18 -> 2): accidental toggle OFF detected -> single 'restore'
+    assert guard.evaluate(2, 111.5) == "restore"
+    # Cooldown prevents flickering loop even if still low
+    for i in range(6):
+        assert guard.evaluate(2, 112.0 + i * 0.2) is None
+
+
+def test_vision_move_rl_momentum_holds_direction_and_breaks_on_wall(tmp_path):
+    mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
+    rl = VisionMovePolicyRL(tmp_path, model_hash=mh, seed=42)
+    scene = np.full((576, 960, 3), 50, dtype=np.uint8)
+    d1 = rl.decide(scene, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    rl.observe_outcome(5.5, frame_bgr=scene)
+    # Within momentum window (~1.25s) and unblocked -> holds same direction (no zigzag)
+    d2 = rl.decide(scene, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    assert d2.action_idx == d1.action_idx
+    # Wall block breaks momentum immediately
+    rl.observe_outcome(0.2, frame_bgr=scene)
+    assert rl._hold_until_mono == 0.0
