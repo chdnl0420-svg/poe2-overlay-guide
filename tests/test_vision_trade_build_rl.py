@@ -107,7 +107,7 @@ def test_full_six_axis_hierarchy_snapshots_share_model_hash_and_learn_coherently
     meta.observe_outcome(currency_delta_exalted=0.5, progress_reward=0.25)
 
     combat.decide(CombatStateFeatures(1, 0.3, 0.9, 0.0, 0.9, 0.5), zone_kind="combat")
-    combat.observe_outcome(CombatStateFeatures(0, 1.0, 0.9, 0.0, 0.85, 0.1))
+    combat.observe_outcome(CombatStateFeatures(0, 1.0, 0.7, 0.2, 0.85, 0.1))
 
     atlas.decide(AtlasStateFeatures(0.1, 0.0, False, 0.8, 0.5, 0.2, True))
     atlas.observe_outcome(restocked_count=2)

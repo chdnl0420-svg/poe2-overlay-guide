@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from play_runtime import poe2_local_reflex_bot as bot
+from play_runtime import vision_io_core as bot
 from play_runtime import vision_atlas_mapping as vam
 from play_runtime import vision_currency_counter as vcc
 from play_runtime import vision_hideout_executor as vhe

@@ -668,7 +668,7 @@ class AiDirectionEngine:
         def _worker() -> None:
             t0 = time.monotonic()
             try:
-                from play_runtime.poe2_local_reflex_bot import choose_bfs_frontier_direction_from_map_bgr, DIR_NAMES
+                from play_runtime.vision_io_core import choose_bfs_frontier_direction_from_map_bgr, DIR_NAMES
                 blocked={i:t0+1 for i,name in enumerate(DIR_NAMES) if name in (blocked_directions or [])}
                 current=DIR_NAMES.index(self._last_direction) if self._last_direction in DIR_NAMES else 0
                 route=choose_bfs_frontier_direction_from_map_bgr(frame_copy,current,blocked,t0,return_debug=True,

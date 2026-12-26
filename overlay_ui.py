@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Optional
 import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
-from local_play import PlayChat
 from play_runtime.learning_page import LearningPage
 
 import build_importer
@@ -1250,7 +1249,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             "📜 퀘스트 가이드",
             "📈 성장 로드맵",
             "⚙️ MCP · 업데이트",
-            "✦ 로컬 자동 진행",
             "학습",
         ]
         for idx, text in enumerate(nav_items):
@@ -1261,10 +1259,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             sb_lay.addWidget(btn)
             self.nav_buttons.append(btn)
 
-        market = QtWidgets.QPushButton("거래소 검색")
-        market.setProperty("class", "NavBtn")
-        market.clicked.connect(self._market_dialog)
-        sb_lay.addWidget(market)
         sb_lay.addStretch(1)
 
         self.lbl_poe_dot = QtWidgets.QLabel("● POE2 창 대기")
@@ -1292,22 +1286,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.stack.addWidget(self._build_roadmap_page())
         self._startup_trace("b_step=mcp_update")
         self.stack.addWidget(self._build_mcp_update_page())
-        self._startup_trace("b_step=play_chat")
-        self.play_chat = PlayChat()
-        self.play_chat.decisionPending.connect(
-            lambda pending: self.nav_buttons[7].setText("● 로컬 선택 요청" if pending else "✦ 로컬 자동 진행"))
-        self.stack.addWidget(self.play_chat)
-        self.play_effect = QtWidgets.QGraphicsOpacityEffect(self.play_chat)
-        self.play_effect.setOpacity(1)
-        self.play_chat.setGraphicsEffect(self.play_effect)
-        self.play_fade = QtCore.QPropertyAnimation(self.play_effect, b"opacity", self)
-        self.play_fade.setDuration(170)
-        self.play_fade.setStartValue(.3)
-        self.play_fade.setEndValue(1.)
         self._startup_trace("b_step=learning_page")
-        self.learning_page = LearningPage(self.play_chat.blocks_recording)
+        self.learning_page = LearningPage(lambda: False)
         self._startup_trace("b_step=learning_page_ok")
-        self.play_chat.recording_active = self.learning_page.is_recording
         self.watcher.on_live_line = self.learning_page.speed_line
         self.stack.addWidget(self.learning_page)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.learning_page.shutdown)
@@ -1322,69 +1303,13 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
         root_layout.addLayout(body_row, 1)
 
-    def _market_dialog(self):
-        if hasattr(self, "_market_window"):
-            self._market_window.show()
-            self._market_window.raise_()
-            return
-        dialog = self._market_window = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("거래소 검색")
-        layout = QtWidgets.QVBoxLayout(dialog)
-        field = QtWidgets.QLineEdit()
-        field.setPlaceholderText("아이템 이름 (한글, 영문, 숫자, 공백 64자 이내)")
-        status = QtWidgets.QLabel("검색만 합니다. 구매는 아이템별 승인이 필요합니다.")
-        status.setWordWrap(True)
-        search = QtWidgets.QPushButton("검색")
-        resume = QtWidgets.QPushButton("거래소 닫고 자동 진행 재개")
-        for button in (search, resume):
-            button.setAutoDefault(False)
-        for widget in (field, search, resume, status):
-            layout.addWidget(widget)
-        dialog.resize(380, 190)
-        timer = QtCore.QTimer(dialog)
-
-        def request(query):
-            session = self.play_chat.session
-            if (not session or not session.is_alive() or not session.live.connected
-                    or self.play_chat.recording_active()):
-                status.setText("녹화를 종료하고 로컬 자동 진행을 시작하세요.")
-                return
-            job = session.live.market_search
-            error = job.request(query)
-            if error:
-                status.setText(error)
-                return
-            dialog.pending_session = session
-            status.setText("게임 화면 확인 중…")
-            search.setEnabled(False)
-            resume.setEnabled(False)
-            timer.start(150)
-
-        def poll():
-            session = dialog.pending_session
-            job = session.live.market_search
-            if session.is_alive() and job.pending:
-                return
-            timer.stop()
-            status.setText(job.status if session.is_alive() else "세션이 종료되었습니다.")
-            search.setEnabled(True)
-            resume.setEnabled(True)
-
-        timer.timeout.connect(poll)
-        search.clicked.connect(lambda: request(field.text()))
-        field.returnPressed.connect(search.click)
-        resume.clicked.connect(lambda: request(None))
-        dialog.show()
-
     def switch_page(self, index: int, manual: bool = True) -> None:
         if 0 <= index < self.stack.count():
             if manual:
                 # 사용자가 직접 사이드바 등으로 탭을 고르면 자동 복귀 플래그를 해제해 수동 선택을 존중합니다.
                 self._auto_switched_from_key = None
             self.stack.setCurrentIndex(index)
-            if self.stack.currentWidget() is self.play_chat:
-                self.play_fade.start()
-            elif self.stack.currentWidget() is self.learning_page:
+            if self.stack.currentWidget() is self.learning_page:
                 self.learning_fade.start()
             for i, btn in enumerate(self.nav_buttons):
                 btn.setProperty("selected", "true" if i == index else "false")
@@ -2575,7 +2500,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return page.recording_status()
             if action == "start_recording":
                 btn_check = getattr(self, "btn_check_update", None)
-                play_chat = getattr(self, "play_chat", None)
                 def _is_update_busy():
                     return bool(
                         getattr(self, "_update_downloading", False)
@@ -2587,11 +2511,9 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                         )
                     )
                 def _is_play_busy():
-                    session = getattr(play_chat, "session", None)
                     return bool(
-                        session is not None
-                        and callable(getattr(session, "is_alive", None))
-                        and session.is_alive() is True
+                        callable(getattr(page, "is_playing", None))
+                        and page.is_playing() is True
                     )
                 return page.start_recording_mcp(
                     args,
@@ -2606,37 +2528,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
                 return {"error": "학습 화면이 준비되지 않았습니다."}
             from play_runtime.economy_confirm_control import handle_economy_confirm_command
             return handle_economy_confirm_command(self, page, action, args)
-        session = self.play_chat.session
-        active = bool(session and session.is_alive())
-        if action=="send_local_task":
-            msg=args.get("message") if isinstance(args,dict) and set(args)=={"message"} else None
-            if not isinstance(msg,str) or not 0<len(msg.strip())<=600 or msg.strip() in ("실행","정지","상태","진행 상황"):
-                return {"error":"유효한 로컬 요청이 필요합니다."}
-            if not active or not session.live.connected:
-                return {"error":"로컬 진행을 실행한 뒤 다시 시도하세요."}
-            stripped = msg.strip()
-            passive_match = re.fullmatch(r"패시브\s+([가-힣A-Za-z0-9%+\- ]{2,40})", stripped)
-            passive_ok = bool(passive_match and passive_match[1].strip() not in ("변경", "초기화", "환불"))
-            if stripped not in ("가방 정리","인벤토리 정리","정리","보관","마우스 이동으로 변경") and not re.fullmatch(r"골드 목표 ([0-9]{1,9}|취소)", stripped) and not passive_ok:
-                return {"error":"가방 정리, 골드 목표, 패시브 또는 ‘마우스 이동으로 변경’만 지원합니다."}
-            self.play_chat.send(stripped)
-            return {"state":"queued"}
-        if action == "game_panel":
-            if not active or not isinstance(args, dict):
-                return {"error": "실행 중인 로컬 세션이 필요합니다."}
-            return session.live.computer.control(args.get("action"), args.get("x"), args.get("y"))
-        if action == "start_local_play":
-            if self.play_chat.recording_active():
-                return {"error": "학습 화면에서 녹화를 먼저 정지하세요."}
-            if active:
-                return {"state": "active"}
-            self.play_chat.start_session()
-            if not self.play_chat.session or not self.play_chat.session.is_alive():
-                return {"error": "로컬 진행을 시작하지 못했습니다. 게임 창을 확인하세요."}
-            return {"state": "starting"}
-        if action == "stop_local_play":
-            self.play_chat.send("정지")
-            return {"state": "stopping" if active else "stopped"}
         if action == "update_guide":
             if self._update_downloading:
                 return {"state": "downloading"}
@@ -2685,12 +2576,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             page = getattr(self, "learning_page", None)
             if page is None or not (page.is_recording() or page.is_training()):
                 self._start_update_check(silent=False)
-        session=self.play_chat.session
-        if (self.auto_update_enabled and session and session.is_alive() and not session.stop_event.is_set()
-                and session.live.policy_update.is_set() and not self._quitting and not self._update_downloading
-                and self.btn_check_update.isEnabled()):
-            session.live.policy_update.clear()
-            self.btn_check_update.click()
         if not self._mcp_cmd_path.is_file():
             return
         try:
@@ -3549,8 +3434,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.ai_direction_overlay.set_live_angle(angle_deg, dir8, self.minimap_stitcher._target_conf)
 
     def _poll_ai_direction(self, force: bool = False) -> None:
-        if getattr(getattr(self,"play_chat",None),"session",None) and self.play_chat.session.is_alive():
-            return
         info = self._last_poe_rect
         if (
             (not force and not self.ai_nav_enabled)
@@ -3789,8 +3672,7 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             is_train = bool(page.is_training()) if callable(getattr(page, "is_training", None)) else False
             if is_play or (is_rec and not is_train):
                 return True
-        session = getattr(getattr(self, "play_chat", None), "session", None)
-        return bool(session is not None and callable(getattr(session, "is_alive", None)) and session.is_alive())
+        return False
 
     def _stat_log_file(self, log_path: Optional[Path]) -> Optional[Tuple[str, int, int]]:
         if log_path is None:
@@ -4235,9 +4117,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         events = self.watcher.poll()
         if events:
             self._process_log_events(events, emit_tutorial=True)
-            session=self.play_chat.session
-            if session and session.is_alive() and not session.stop_event.is_set():
-                session.live.passive_events(events)
 
     def _process_log_events(self, events: List[Any], emit_tutorial: bool = True) -> None:
         last_zone = None
@@ -4366,9 +4245,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
 
     def _set_level(self, level: int) -> None:
         self.current_level = max(1, min(100, level))
-        self.play_chat.character_level=self.current_level
-        if self.play_chat.session:
-            self.play_chat.session.live.computer.level=self.current_level
         self.spn_sim_lv.blockSignals(True)
         self.spn_sim_lv.setValue(self.current_level)
         self.spn_sim_lv.blockSignals(False)
@@ -5628,25 +5504,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self._return_to_dashboard_if_auto_switched(("P", "I"))
         elif key == "F9":
             self.toggle_visibility()
-        elif key == "F10":
-            self.toggle_debug_overlay_visibility(from_hotkey=True)
-
-    def toggle_debug_overlay_visibility(self, from_hotkey: bool = False) -> bool:
-        from play_runtime.poe2_monster_debug_overlay import (
-            DEBUG_OVERLAY_VISIBLE_FILE,
-            toggle_debug_overlay_visible,
-        )
-
-        vis_path = (
-            self.play_chat._debug_visible_path()
-            if hasattr(self, "play_chat") and hasattr(self.play_chat, "_debug_visible_path")
-            else DEBUG_OVERLAY_VISIBLE_FILE
-        )
-        new_vis = toggle_debug_overlay_visible(vis_path, debounce_sec=0.30 if from_hotkey else 0.0)
-        if hasattr(self, "play_chat") and hasattr(self.play_chat, "_sync_debug_view_button"):
-            self.play_chat._sync_debug_view_button()
-        self._sync_tray_menu_states()
-        return new_vis
 
     def toggle_passive_canvas(self) -> None:
         if self.passive_canvas.isVisible():
@@ -5709,11 +5566,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
         self.act_preview_tut = self.tray_menu.addAction("🔔 지역 튜토리얼 미리보기")
         self.act_preview_tut.triggered.connect(self.preview_zone_tutorial)
 
-        self.act_debug_overlay_vis = self.tray_menu.addAction("👁️ 디버그 화면 표시 (F10)")
-        self.act_debug_overlay_vis.setCheckable(True)
-        self.act_debug_overlay_vis.setChecked(True)
-        self.act_debug_overlay_vis.triggered.connect(lambda _=False: self.toggle_debug_overlay_visibility(from_hotkey=False))
-
         self.tray_menu.addSeparator()
 
         self.act_quit = self.tray_menu.addAction("종료")
@@ -5730,20 +5582,6 @@ class Poe2OverlayWindow(QtWidgets.QWidget):
             self.act_guide_active.blockSignals(True)
             self.act_guide_active.setChecked(self.guide_active)
             self.act_guide_active.blockSignals(False)
-        if hasattr(self, "act_debug_overlay_vis"):
-            from play_runtime.poe2_monster_debug_overlay import (
-                DEBUG_OVERLAY_VISIBLE_FILE,
-                read_debug_overlay_visible,
-            )
-
-            vis_path = (
-                self.play_chat._debug_visible_path()
-                if hasattr(self, "play_chat") and hasattr(self.play_chat, "_debug_visible_path")
-                else DEBUG_OVERLAY_VISIBLE_FILE
-            )
-            self.act_debug_overlay_vis.blockSignals(True)
-            self.act_debug_overlay_vis.setChecked(read_debug_overlay_visible(vis_path))
-            self.act_debug_overlay_vis.blockSignals(False)
 
     def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

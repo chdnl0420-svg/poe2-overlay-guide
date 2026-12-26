@@ -1714,7 +1714,7 @@ def test_atlas_controller_direct_field_start_tracks_deaths(tmp_path):
 def test_is_active_ingame_hud_tolerates_bottom_strip_crop_drift_when_globes_and_skills_strong():
     """Active HUD with strong HP/MP globes + skill bar stays True even if bottom 3.5% strip is partially occluded/cropped; loading/blank screens stay False."""
     import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import vision_io_core as bot
 
     h, w = 576, 960
     frame = np.full((h, w, 3), 18, dtype=np.uint8)
@@ -1771,7 +1771,7 @@ def test_should_reset_capture_source_never_tears_down_on_unsafe_screen():
 def test_hud_stays_true_when_mana_depleted_in_combat_and_returns_diag_metrics():
     """Depleted mana globe (0 blue fill, border still intact) during combat must not trigger hud_missing."""
     import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import vision_io_core as bot
 
     h, w = 576, 960
     frame = np.full((h, w, 3), 18, dtype=np.uint8)
@@ -1804,7 +1804,7 @@ def test_hud_stays_true_when_mana_depleted_in_combat_and_returns_diag_metrics():
 def test_hud_passes_real_plaza_measured_margins_and_blocks_loading_or_dark_death():
     """Reproduce v1.1.310 live MapPlaza margins (l_fr~0.05, s_span~0.60, l_dom~0.93, r_dom~0.84, skills~0.10, w_span~0.90)."""
     import numpy as np
-    from play_runtime import poe2_local_reflex_bot as bot
+    from play_runtime import vision_io_core as bot
 
     h, w = 576, 960
     frame = np.full((h, w, 3), 18, dtype=np.uint8)

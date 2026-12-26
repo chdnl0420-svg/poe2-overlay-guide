@@ -30,7 +30,7 @@ def _safe_bar(frame: np.ndarray):
 
 def _death_detected(frame: np.ndarray) -> bool:
     try:
-        from .poe2_checkpoint import death_banner
+        from .vision_io_core import death_banner
         return bool(death_banner(frame))
     except Exception:
         return False

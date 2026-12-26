@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from play_runtime import demo_recording as demo
-from play_runtime import poe2_checkpoint as cp
+from play_runtime import vision_io_core as cp
 
 
 class HumanContinuity(unittest.TestCase):
@@ -28,7 +28,7 @@ class HumanContinuity(unittest.TestCase):
 
     @patch.object(cp, "_life_lines", return_value=[])
     def test_checkpoint_without_zero_blocks_as_menu(self, lines):
-        from play_runtime.poe2_checkpoint import _button
+        from play_runtime.vision_io_core import _button
         text = _button()[:, 26:-26]
         h, w = text.shape
         self.frame[415:415+h, 342:342+w] = text[:, :, None]
@@ -42,7 +42,7 @@ class HumanContinuity(unittest.TestCase):
         self.assertEqual(demo._rearm_count(0, set()), 1)
         self.assertEqual(demo._rearm_count(1, set()), 2)
 
-    @patch.object(cp.bot, "estimate_hp_mp_ratio_bgr", return_value=(0., .6))
+    @patch.object(cp, "estimate_hp_mp_ratio_bgr", return_value=(0., .6))
     @patch.object(cp, "_life_lines", return_value=["생명력 0/911"])
     def test_confirmed_zero_overrides_positive_ratio_without_button(self, lines, ratio):
         with self.assertRaises(demo._End) as stopped:
@@ -65,6 +65,6 @@ class HumanContinuity(unittest.TestCase):
         path = Path(r"C:\Users\NX3GAMES\.gemini\antigravity\computer-use\screenshots\screen_1797988460630.png")
         if not path.exists():
             self.skipTest("Local capture unavailable")
-        from play_runtime import poe2_local_reflex_bot as bot
+        from play_runtime import vision_io_core as bot
         frame = cv2.resize(cv2.imread(str(path))[45:-11, 11:-11], (960, 576))
         self.assertEqual(demo._human_screen(bot, frame), [])

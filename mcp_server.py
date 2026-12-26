@@ -183,15 +183,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 
 PLAY_TOOLS = {
-    "send_local_task": "실행 중인 앱에 가방 정리 요청을 전달합니다. 좌표나 키 입력은 받지 않습니다.",
-    "game_panel": "Codex 직접 사용 금지. 사용자 게임 요청은 send_local_task를 이용합니다. hold로 입력을 멈추고 패널을 조작합니다. 좌표는 960px 게임 캡처 기준입니다.",
-    "get_play_status": "가이드 버전과 로컬 연결, 플레이 모드, 입력 횟수, 하트비트, 자동 재개 상태를 확인합니다.",
-    "get_play_log": "최근 이동·전투 또는 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
-    "get_play_screenshot": "현재 실행 중인 자동 진행에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
-    "start_local_play": "열린 PoE2Guide에서 로컬 자동 진행을 시작합니다. 화면을 이 PC에서 분석합니다.",
-    "stop_local_play": "열린 PoE2Guide에서 로컬 진행과 재실행 시 자동 재개를 중지합니다.",
+    "get_play_status": "가이드 버전과 순수 시각 AI 플레이 상태, 휴식·자동 학습 스케줄을 확인합니다.",
+    "get_play_log": "최근 세션·부활 기록을 읽습니다. 파일 경로를 받지 않습니다.",
+    "get_play_screenshot": "현재 실행 중인 AI 플레이에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
-    "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작되며 진행 중인 로컬 세션은 자동으로 재개됩니다.",
+    "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작됩니다.",
     "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계 및 카운터를 조회합니다.",
     "start_vision_practice": "명시적 확인(confirmed=true)과 get_vision_practice_status로 조회한 현재 후보 model_sha256을 검증해 실행 중인 PoE2Guide의 시각 AI 연습 플레이를 시작합니다.",
     "stop_vision_practice": "실행 중인 PoE2Guide의 시각 AI 연습 플레이만 명시적으로 중지합니다.",
@@ -206,11 +202,6 @@ PLAY_TOOLS = {
 for name, description in PLAY_TOOLS.items():
     properties = {}
     required = None
-    if name=="send_local_task":
-        properties={"message":{"type":"string","minLength":1,"maxLength":600}}
-    if name == "game_panel":
-        properties = {"action": {"type": "string", "enum": list(guide_control.PANEL_ACTIONS)},
-                      "x": {"type": "integer"}, "y": {"type": "integer"}}
     if name == "get_play_log":
         properties = {"source": {"type": "string", "enum": ["agent", "session"], "default": "agent"},
                       "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}
@@ -278,54 +269,31 @@ class Poe2GuideMCPServer:
 
     def _play_status(self):
         root = state.ROOT
-        bot = state.read(root / "reflex_bot_status.json")
-        stream_file = root / "continuous_stream_status.json"
-        stream = state.read(stream_file)
         local_train_status = Path(os.environ.get("LOCALAPPDATA") or "") / "Poe2Guide" / "training" / "vision_session_status.json"
         vision_status = state.read(local_train_status) if local_train_status.is_file() else state.read(root / "vision_session_status.json")
-        rest_sched = vision_status.get("rest_schedule") if isinstance(vision_status, dict) else None
+        if not isinstance(vision_status, dict):
+            vision_status = {}
+        rest_sched = vision_status.get("rest_schedule")
         if not isinstance(rest_sched, dict):
             rest_sched = {}
-        live = stream.get("live") or {}
-        overlay = state.read(root / "overlay_heartbeat.json")
-        now = time.time()
-        def fresh(ts):
-            return isinstance(ts, (int, float)) and -.1 <= now-ts < 1.25
-        running = bool(stream.get("running") and stream_file.exists() and fresh(stream_file.stat().st_mtime))
-        ready = bool(running and bot.get("running") and fresh(bot.get("updatedAt"))
-                     and overlay.get("running") and fresh(overlay.get("ts")))
-        keys = ("mode", "currentZone", "moves", "attacks", "dodges", "deaths", "lastHpRatio",
-                "lastMpRatio", "detectedMonsters", "stuckCount", "lastAction", "skills", "skillUses", "escapeSkills",
-                "goalText", "questAudit", "combatAudit")
-        result = {k: bot.get(k) for k in keys}
-        resting_val = bool(rest_sched.get("resting")) if "resting" in rest_sched else bool(stream.get("resting", False))
-        rest_rem_val = int(rest_sched.get("rest_remaining_sec", 0) or 0) if "rest_remaining_sec" in rest_sched else int(stream.get("restRemainingSec", 0) or 0)
-        next_rest_val = int(rest_sched.get("next_rest_in_sec", 0) or 0) if "next_rest_in_sec" in rest_sched else int(stream.get("nextRestInSec", 0) or 0)
-        result.update(version=load_version_config(self.base_dir)["version"], running=running,
-                      modulesReady=ready, connected=running and live.get("state") == "local",
-                      frames=live.get("frames", 0), resumeOnLaunch=(root / "resume_play.flag").is_file(),
-                      resting=resting_val,
-                      restRemainingSec=rest_rem_val,
-                      nextRestInSec=next_rest_val,
-                      restCycleCount=int(rest_sched.get("rest_cycle_count", 0) or 0),
-                      learningDuringRest=bool(rest_sched.get("learning_during_rest", False)),
-                      farmingFallback=bool(stream.get("farmingFallback", False)),
-                      fallbackZone=str(stream.get("fallbackZone") or ""),
-                      originZone=str(stream.get("originZone") or ""),
-                      zoneDeaths=int(stream.get("zoneDeaths", 0) or 0),
-                      instanceResets=int(stream.get("instanceResets", 0) or 0),
-                      instanceResetNeeded=bool(stream.get("instanceResetNeeded", False)))
-        return result
+        active = bool(vision_status.get("active", False))
+        return {
+            "version": load_version_config(self.base_dir)["version"],
+            "running": active,
+            "pureVisionAi": bool(vision_status.get("pure_vision_ai", True)),
+            "mode": str(vision_status.get("mode") or ("vision_practice" if active else "idle")),
+            "stage": str(vision_status.get("stage") or ""),
+            "currentZone": str(vision_status.get("zone") or ""),
+            "frames": int(vision_status.get("frames", 0) or 0),
+            "deaths": int(vision_status.get("deaths", 0) or 0),
+            "resting": bool(rest_sched.get("resting", False)),
+            "restRemainingSec": int(rest_sched.get("rest_remaining_sec", 0) or 0),
+            "nextRestInSec": int(rest_sched.get("next_rest_in_sec", 0) or 0),
+            "restCycleCount": int(rest_sched.get("rest_cycle_count", 0) or 0),
+            "learningDuringRest": bool(rest_sched.get("learning_during_rest", False)),
+        }
 
     def _play_tool(self, name, args):
-        if name=="send_local_task":
-            if not isinstance(args,dict) or set(args)!={"message"} or not isinstance(args["message"],str) or not 0<len(args["message"].strip())<=600:
-                raise ValueError("게임 목표를 한 문장으로 전달하세요.")
-            return guide_control.request(self.base_dir,name,args=args)
-        if name == "game_panel":
-            if not isinstance(args, dict) or set(args)-{"action","x","y"} or args.get("action") not in guide_control.PANEL_ACTIONS:
-                raise ValueError("지원하지 않는 패널 작업입니다.")
-            return guide_control.request(self.base_dir, name, args=args)
         if name == "start_vision_practice":
             if not isinstance(args, dict) or set(args) != {"confirmed", "model_sha256"}:
                 raise ValueError("confirmed=true와 현재 후보 model_sha256이 필요합니다.")

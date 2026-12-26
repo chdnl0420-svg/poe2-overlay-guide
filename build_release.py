@@ -289,7 +289,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
     ])
     for name in ("__init__.py", "game_worker.ps1", "poe2_label_features.npz", "skill_features.npz",
                  "checkpoint_button.png", "poe2_play_lessons.txt", "reflex_tuning.json",
-                 "panels.py", "poe2_quest_goal_matcher.py", "vision_policy.py", "vision_exam.py",
+                 "panels.py", "poe2_quest_goal_matcher.py", "vision_io_core.py", "vision_policy.py", "vision_exam.py",
                  "vision_exam_v2.py", "vision_bridge.py", "vision_companions.py", "vision_ppo_worker.py",
                  "recording_sources.py", "full_retrain.py", "play_goal.py",
                  "vision_route_map.py", "vision_route_reward.py",

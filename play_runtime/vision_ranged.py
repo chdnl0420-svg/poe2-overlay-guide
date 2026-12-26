@@ -242,7 +242,7 @@ def check_screen_safe(frame: Any, bot: Any, *, panel_veto: Any = None) -> tuple[
         from . import demo_recording as _demo
         from . import inventory as _inventory
         from . import panels as _panels
-        from . import poe2_checkpoint as _checkpoint
+        from . import vision_io_core as _checkpoint
         from ui_header_detector import detect_ui_headers
 
         if _demo._chat(frame) is not False:
@@ -261,7 +261,7 @@ def check_screen_safe(frame: Any, bot: Any, *, panel_veto: Any = None) -> tuple[
         panel_fn = getattr(bot, "detect_any_ui_panel_open_bgr", None)
         if not callable(panel_fn):
             return False, "right_ui_open"
-        from . import poe2_local_reflex_bot as _real_bot
+        from . import vision_io_core as _real_bot
         if panel_fn is _real_bot.detect_any_ui_panel_open_bgr:
             # Avoid false positives from coarse _has_panel_title HSV heuristic during combat;
             # real panels are already gated by detect_ui_headers, _CLOSE_POINTS, _pause_menu,

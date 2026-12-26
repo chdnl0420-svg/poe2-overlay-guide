@@ -3,8 +3,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from play_runtime import poe2_checkpoint as cp
-from play_runtime import poe2_local_reflex_bot as bot
+from play_runtime import vision_io_core as cp
+from play_runtime import vision_io_core as bot
 
 
 def test_hp_globe_top_vignette_noise_returns_zero_and_revive_point() -> None:

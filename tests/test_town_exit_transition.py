@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
-from play_runtime import poe2_local_reflex_bot as bot
+from play_runtime import vision_io_core as bot
 from play_runtime.poe2_quest_goal_matcher import read_world_signs, verified_world_signs
 
 

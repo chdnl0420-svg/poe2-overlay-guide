@@ -4625,7 +4625,7 @@ def _play(
 ):
     import psutil
     from . import controller, skill_bar
-    from . import poe2_local_reflex_bot as bot
+    from . import vision_io_core as bot
 
     root_path = Path(root)
     folder = files[0].parent
@@ -5388,7 +5388,7 @@ def _play(
         _attach_town_permit = getattr(_vision_actions, "attach_town_permit", None)
         _clear_town_permit = getattr(_vision_actions, "clear_town_permit", None)
         from .vision_feedback import Feedback, executed
-        from .legacy_safety import load_veto
+        from .vision_io_core import load_veto
         from .vision_live_training import LiveTrainer
 
         panel_veto = load_veto()
@@ -6081,7 +6081,7 @@ def _play(
                             now_rev = time.monotonic()
                             if (now_rev - last_revive_click_mono) >= 3.5:
                                 try:
-                                    from . import poe2_checkpoint as _ckpt
+                                    from . import vision_io_core as _ckpt
                                     rev_pt = _ckpt.revive_point(frame)
                                 except Exception:
                                     rev_pt = None

@@ -233,7 +233,7 @@ def _marker(sample):
 
 
 def _crop(root, sample):
-    from . import poe2_local_reflex_bot as bot
+    from . import vision_io_core as bot
     path, digest = sample[1:3]
     if (path.resolve(strict=True) != path or path.parents[2] != root / "sessions"
             or path.parent.name != "frames" or not re.fullmatch(r"frame_[0-9]{8}\.jpg", path.name)

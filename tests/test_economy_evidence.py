@@ -570,7 +570,7 @@ def test_demo_recorder_integrates_readonly_evidence_and_guards_device_and_networ
             patch.object(demo, "EconomyEvidenceCollector", side_effect=make_collector), \
             patch.object(urllib.request, "urlopen", side_effect=AssertionError("no network")), \
             patch.object(socket, "create_connection", side_effect=AssertionError("no socket")), \
-            patch("play_runtime.poe2_local_reflex_bot.call_worker", side_effect=AssertionError("no device input")):
+            patch("play_runtime.vision_io_core.call_worker", side_effect=AssertionError("no device input")):
         original_publish = rec._publish
 
         def stop_on_pause(stage, reason="", *args, **kwargs):

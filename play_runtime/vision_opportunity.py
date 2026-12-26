@@ -11,9 +11,7 @@ import numpy as np
 from . import demo_recording as _demo
 from . import inventory as _inventory
 from . import panels as _panels
-from . import poe2_boss_patterns as _boss_patterns
-from . import poe2_monster_detector as _monster_detector
-from . import scenery as _scenery
+from . import vision_io_core as _io_core
 from . import vision_ranged as _vision_ranged
 
 
@@ -176,7 +174,7 @@ def _point_safe(
     if not (12 <= x <= w - 13 and 12 <= y <= h - 13):
         return False
     try:
-        if _monster_detector._is_in_hud_mask(x / float(w), y / float(h)):
+        if _io_core._is_in_hud_mask(x / float(w), y / float(h)):
             return False
         masks = [zones.forbidden, zones.waypoint_mask]
         if include_attack_mask and getattr(zones, "attack_mask", None) is not None:
@@ -381,11 +379,6 @@ def _confirm_moving_enemy(
         m_pt = _to_int_point((m_box.get("aimX"), m_box.get("aimY")))
         if m_pt is None or not _point_safe(frame, bot, zones, m_pt, include_attack_mask=True, patch_radius=12):
             continue
-        try:
-            if _scenery.anchored_scenery(prev_frame, frame, m_box, (shift[0], shift[1])):
-                continue
-        except Exception:
-            continue
         bbox = _hazard_bbox(m_box) or _hazard_bbox(matched)
         if bbox is not None and not _roi_changed(prev_frame, frame, bbox, (shift[0], shift[1])):
             continue
@@ -444,47 +437,6 @@ def _extract_hazards(
         hitting.append({"bbox": bbox, "dynamic": kind == "predicted"})
 
     cues: list[Any] = []
-    try:
-        cues = _boss_patterns.detect_attack_cues(hsv, ignore=ignore_mask)
-        if cues:
-            predicted = _boss_patterns.predict_attacks(
-                cues,
-                prev_cues,
-                dt if dt > 0 else 0.0,
-                FRAME_SHAPE[1],
-                FRAME_SHAPE[0],
-                shift=shift,
-            )
-            for cue in cues:
-                area = cue.area
-                hits = (
-                    cue.eta is not None
-                    and cue.eta <= 0.45
-                    and (
-                        cue.eta == 0.0
-                        or cue.velocity is not None
-                        or cue.kind == "expanding"
-                        or cue.forecast is not None
-                    )
-                )
-                if not hits:
-                    continue
-                center = _to_int_point(cue.center)
-                if center is None or not _point_safe(frame, bot, zones, center, include_attack_mask=False, patch_radius=6):
-                    continue
-                x, y, bw, bh = cv2.boundingRect(area)
-                if bw <= 0 or bh <= 0:
-                    continue
-                dynamic = bool(
-                    cue.velocity is not None
-                    or cue.kind == "expanding"
-                    or cue.forecast is not None
-                    or (predicted is cue and cue.eta is not None and cue.eta > 0.0)
-                )
-                hitting.append({"bbox": (int(x), int(y), int(x + bw), int(y + bh)), "dynamic": dynamic})
-    except Exception:
-        cues = []
-
     return hitting, proj_centers, cues
 
 

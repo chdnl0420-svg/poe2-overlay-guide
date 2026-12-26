@@ -11,11 +11,31 @@ import time
 
 import psutil
 
-from . import poe2_local_reflex_bot as bot
-from .live import Live
-from .poe2_checkpoint import DeathRecap, recover
+from . import vision_io_core as bot
+from .vision_io_core import DeathRecap
 from .poe2_quest_goal_matcher import read_latest_zone_from_log, find_poe2_log_path
 from .state import ROOT, ASSETS, read, initialize, log_event
+
+
+class _NullComputer:
+    manual = False
+    level = None
+
+
+class _NullLive:
+    def __init__(self, *_args, **_kwargs):
+        self.computer = _NullComputer()
+        self.connection_issue = None
+
+    def is_alive(self):
+        return False
+
+    def join(self, *_args, **_kwargs):
+        return None
+
+
+def _noop_recover(*_args, **_kwargs):
+    return False
 
 
 SAFE_TOWN_KEYWORDS = ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout")
@@ -528,7 +548,7 @@ class Session(threading.Thread):
         self.events = events
         self.cancelled = threading.Event()
         self.stop_event = threading.Event()
-        self.live = Live(ROOT, self.stop_event, events)
+        self.live = _NullLive(ROOT, self.stop_event, events)
         self._stale_panel_hold = (bool(self.live.computer.manual) and read(ROOT/"boot_order.json").get("stage") not in ("buy_sent","bought","swap_sent","equipped","storage_pending"))
         self.rest = RestScheduler()
         self.farm = FallbackFarmTracker()
@@ -639,7 +659,7 @@ class Session(threading.Thread):
                     break
                 level=self.live.computer.level
                 self.stop_event=threading.Event()
-                self.live=Live(ROOT,self.stop_event,self.events)
+                self.live=_NullLive(ROOT,self.stop_event,self.events)
                 self.live.computer.level=level
                 self.resuming=True
                 self._stale_panel_hold=False
@@ -789,7 +809,7 @@ class Session(threading.Thread):
                 stream, live=dict(stream["live"], guard=True, phase=phase)))
             return reply
 
-        revived = recover(call, hwnd, processes, recap)
+        revived = _noop_recover(call, hwnd, processes, recap)
         if not current():
             return None
         if revived:

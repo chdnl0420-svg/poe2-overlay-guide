@@ -680,7 +680,7 @@ class DemoActivityHookTests(unittest.TestCase):
         bot.is_active_ingame_hud_bgr.return_value = True
         bot.estimate_hp_mp_ratio_bgr.return_value = (0.9, 0.8)
         frame = _solid_frame(140)
-        with patch("play_runtime.poe2_checkpoint.death_banner", return_value=False), \
+        with patch("play_runtime.vision_io_core.death_banner", return_value=False), \
                 patch("ui_header_detector.detect_ui_headers") as headers:
             for panel in ("waypoint", "passive", "skills", "world", "options", "social"):
                 headers.return_value.visible_panels = {panel}

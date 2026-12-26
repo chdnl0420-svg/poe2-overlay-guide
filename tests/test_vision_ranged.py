@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from play_runtime import poe2_local_reflex_bot as real_bot
+from play_runtime import vision_io_core as real_bot
 from play_runtime import vision_actions
 from play_runtime import vision_ranged
 from play_runtime import vision_session as session

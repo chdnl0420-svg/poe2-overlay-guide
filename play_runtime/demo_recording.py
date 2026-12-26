@@ -396,7 +396,7 @@ def _stash_grid_chat_override(frame, panels):
 
 
 def _human_screen(bot, frame):
-    from .poe2_checkpoint import death_banner
+    from .vision_io_core import death_banner
     from ui_header_detector import detect_ui_headers
     panels = set(detect_ui_headers(frame).visible_panels)
     stash_grid_chat = False
@@ -428,7 +428,7 @@ def _human_screen(bot, frame):
     if bot.detect_any_ui_panel_open_bgr(frame):
         raise _End("unsafe_screen", "UI 패널 감지", "ui_panel")
     # A checkpoint button alone blocks recording without proving death.
-    from .poe2_checkpoint import _button
+    from .vision_io_core import _button
     button = _button()
     if button is not None:
         row = cv2.cvtColor(frame[415:445, 342:650], cv2.COLOR_BGR2GRAY)
@@ -446,7 +446,7 @@ def _human_screen(bot, frame):
 
 
 def _check_screen(bot, frame):
-    from .poe2_checkpoint import death_banner
+    from .vision_io_core import death_banner
     from ui_header_detector import detect_ui_headers
     if _chat(frame):
         raise _End("unsafe_screen", "채팅 입력창")
@@ -1154,7 +1154,7 @@ class DemoRecorder:
             stage = "imports"
             try:
                 from . import controller
-                from . import poe2_local_reflex_bot as bot
+                from . import vision_io_core as bot
                 stage = "stop_flags"
                 paths = (bot.STOP_FLAG, bot.OVERLAY_STOP_FLAG, bot.STREAM_STOP_FLAG)
                 baseline = _flags(paths)

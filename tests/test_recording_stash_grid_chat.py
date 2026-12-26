@@ -100,7 +100,7 @@ class StashGridChatRecordingTests(unittest.TestCase):
             else {"return_value": selected_tab_return}
         )
         with patch("ui_header_detector.detect_ui_headers") as headers, \
-                patch("play_runtime.poe2_checkpoint.death_banner", return_value=death), \
+                patch("play_runtime.vision_io_core.death_banner", return_value=death), \
                 patch.object(demo, "_pause_menu", return_value=pause_menu), \
                 patch("play_runtime.inventory.vendor_open", **vendor_kwargs), \
                 patch("play_runtime.panels.stash_title", **title_kwargs), \
@@ -151,7 +151,7 @@ class StashGridChatRecordingTests(unittest.TestCase):
         frame = _make_stash_grid_frame()
         self.assertTrue(demo._chat(frame))
         with patch("ui_header_detector.detect_ui_headers") as headers, \
-                patch("play_runtime.poe2_checkpoint.death_banner", return_value=False):
+                patch("play_runtime.vision_io_core.death_banner", return_value=False):
             headers.return_value.visible_panels = set()
             with self.assertRaisesRegex(demo._End, "unsafe_screen"):
                 demo._check_screen(self.bot, frame)

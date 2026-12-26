@@ -64,7 +64,7 @@ class FutureRecordingTests(unittest.TestCase):
         self.frame[-20::2, 307:652] = 0
         self.assertTrue(demo._panel_hud(self.frame))
         with patch("ui_header_detector.detect_ui_headers") as detect, \
-                patch("play_runtime.poe2_checkpoint.death_banner", return_value=False):
+                patch("play_runtime.vision_io_core.death_banner", return_value=False):
             detect.return_value.visible_panels = {"inventory", "options"}
             with self.assertRaises(demo._End):
                 demo._check_screen(self.bot, self.frame)

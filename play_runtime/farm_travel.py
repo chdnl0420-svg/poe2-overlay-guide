@@ -4,7 +4,7 @@ import time
 import cv2
 
 from ui_header_detector import detect_ui_headers
-from . import poe2_local_reflex_bot as bot
+from . import vision_io_core as bot
 from .panels import close_point, marsh_camp, passive_text, service_label
 from .poe2_quest_goal_matcher import normalize_ko_text, _match_local_labels
 from .state import read,log_event
@@ -159,7 +159,9 @@ def step(app,action,x=None,y=None,*,trade_target=None,death_info=None):
     agent=read(app.root/"reflex_bot_status.json")
     zone=agent.get("currentZone") or ""
     reservation=getattr(app,"death_portal_wait",None) if death_info else None
-    from .computer import town
+    def town(z):
+        low = (z or "").strip().lower()
+        return not low or any(k in low for k in ("아르두라", "아르듀라", "야영지", "은신처", "encampment", "caravan", "hideout"))
     def map_open(v):
         return v is not None and detect_ui_headers(v).visible_panels=={"waypoint"} and close_point(v,612,32)
     def field(v):

@@ -79,8 +79,8 @@ class TestMCPServer(unittest.TestCase):
                 "evaluate_item",
                 "lookup_trade_price",
                 "send_tutorial_command",
-                "get_play_status", "get_play_log", "get_play_screenshot", "game_panel", "send_local_task",
-                "start_local_play", "stop_local_play",
+                "calculate_build_metrics",
+                "get_play_status", "get_play_log", "get_play_screenshot",
                 "get_vision_practice_status", "start_vision_practice", "stop_vision_practice",
                 "get_learning_status", "stop_learning", "get_recording_status", "start_recording", "stop_recording",
                 "get_pending_exalted_observations", "confirm_exalted_change",
@@ -266,25 +266,25 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 def test_codex_reads_only_public_play_status_and_recent_log(tmp_path, monkeypatch):
-    import time
     from play_runtime import state
     monkeypatch.setattr(state, "ROOT", tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     server = Poe2GuideMCPServer(base_dir=tmp_path)
     def call(name, **args):
         return server.handle_request(dict(id=7, method="tools/call", params=dict(name=name, arguments=args)))["result"]
-    (tmp_path/"reflex_bot_status.json").write_text(json.dumps(dict(running=True, updatedAt=time.time(),
-        currentZone="습지", moves=42, token="secret", apiKey="secret")))
-    (tmp_path/"continuous_stream_status.json").write_text(json.dumps(dict(running=True, live=dict(state="local", frames=65))))
+    (tmp_path/"vision_session_status.json").write_text(json.dumps(dict(active=True, pure_vision_ai=True,
+        zone="습지", frames=65, deaths=0, token="secret", apiKey="secret")))
     (tmp_path/"agent.jsonl").write_text('{"event":"hold"}\n{"event":"input"}\n', encoding="utf-8")
     status = call("get_play_status")
     assert not status["isError"] and "secret" not in str(status)
-    assert json.loads(status["content"][0]["text"])["moves"] == 42
+    payload = json.loads(status["content"][0]["text"])
+    assert payload["running"] is True and payload["pureVisionAi"] is True and payload["frames"] == 65
     rows = json.loads(call("get_play_log", source="agent", limit=1)["content"][0]["text"])
     assert rows == [{"event":"input"}]
     assert call("get_play_log", source="../user_state")["isError"]
     assert call("get_play_log", limit=50000)["isError"]
     assert call("get_play_screenshot")["isError"]
-    assert call("start_local_play", command="anything")["isError"]
+    assert "error" in server.handle_request(dict(id=8, method="tools/call", params=dict(name="start_local_play", arguments=dict(command="anything"))))
 
 
 def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(tmp_path):
@@ -294,17 +294,17 @@ def test_codex_controls_are_acknowledged_once_and_stale_commands_are_discarded(t
     called = []
     def handle(action):
         called.append(action)
-        return {"state": "starting"}
+        return {"state": "checking"}
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(guide_control.request, tmp_path, "start_local_play")
+        job = pool.submit(guide_control.request, tmp_path, "update_guide")
         for _ in range(100):
             guide_control.dispatch(tmp_path, handle)
             if job.done():
                 break
             time.sleep(.02)
-        assert job.result()["state"] == "starting"
+        assert job.result()["state"] == "checking"
     guide_control.dispatch(tmp_path, handle)
-    assert called == ["start_local_play"]
+    assert called == ["update_guide"]
     assert not list(tmp_path.rglob("*.request"))
     assert not list(tmp_path.rglob("*.reply"))
 
@@ -314,14 +314,14 @@ def test_control_does_not_replay_expired_requests_or_accept_an_arbitrary_command
     import time
     folder = tmp_path / "mcp_control"
     folder.mkdir()
-    for name, data in [("old", {"action": "start_local_play", "expires": time.time()-10}),
+    for name, data in [("old", {"action": "update_guide", "expires": time.time()-10}),
                        ("bad", {"action": "arbitrary", "expires": time.time()+3})]:
         (folder / (name + ".request")).write_text(json.dumps(data))
     called = []
     guide_control.dispatch(tmp_path, called.append)
     assert not called and not list(folder.iterdir())
     with unittest.TestCase().assertRaises(TimeoutError):
-        guide_control.request(tmp_path, "start_local_play", timeout=.01)
+        guide_control.request(tmp_path, "update_guide", timeout=.01)
     guide_control.dispatch(tmp_path, called.append)
     assert not called
 
@@ -330,20 +330,11 @@ def test_gui_routes_mcp_controls_to_existing_handlers():
     from overlay_ui import Poe2OverlayWindow
     from types import SimpleNamespace
     from unittest.mock import Mock
-    state = SimpleNamespace(play_chat=Mock(session=None), _update_downloading=False, _quitting=False,
+    state = SimpleNamespace(_update_downloading=False, _quitting=False,
                             btn_check_update=Mock(), _start_update_check=Mock())
-    state.play_chat.recording_active.return_value = True
-    state.play_chat.start_session.side_effect = lambda: setattr(state.play_chat, "session", Mock(is_alive=lambda: True))
     invoke = lambda name: Poe2OverlayWindow._handle_play_command(state, name)
-    blocked = invoke("start_local_play")
-    assert "error" in blocked and "녹화" in blocked["error"]
-    state.play_chat.start_session.assert_not_called()
-    state.play_chat.recording_active.return_value = False
-    assert invoke("start_local_play")["state"] == "starting"
-    assert invoke("start_local_play")["state"] == "active"
-    state.play_chat.start_session.assert_called_once()
-    assert invoke("stop_local_play")["state"] == "stopping"
-    state.play_chat.send.assert_called_once_with("정지")
+    assert "error" in invoke("start_local_play")
+    assert "error" in invoke("stop_local_play")
     assert invoke("update_guide")["state"] == "checking"
     state._start_update_check.assert_called_once_with(silent=False)
     assert state._mcp_update_requested
@@ -368,21 +359,9 @@ def test_automatic_update_checks_at_startup_and_every_five_minutes(monkeypatch):
     window._start_update_check.assert_called_with(silent=True)
 
 
-def test_local_task_is_allowlisted(monkeypatch,tmp_path):
+def test_legacy_local_commands_are_rejected():
     from overlay_ui import Poe2OverlayWindow
     from types import SimpleNamespace
-    from unittest.mock import Mock
-    from play_runtime import guide_control
-    import time
-    chat=Mock()
-    chat.session.is_alive.return_value=True
-    chat.session.live.connected=True
-    owner=SimpleNamespace(_quitting=False,play_chat=chat)
-    msg={"message":"가방 정리"}
-    folder=tmp_path/"mcp_control"
-    folder.mkdir()
-    (folder/"1.request").write_text(json.dumps(dict(action="send_local_task",args=msg,expires=time.time()+3)))
-    guide_control.dispatch(tmp_path,lambda a,p:Poe2OverlayWindow._handle_play_command(owner,a,p))
-    chat.send.assert_called_once_with(msg["message"])
-    chat.session.live.computer.control.assert_not_called()
-    assert "error" in Poe2OverlayWindow._handle_play_command(owner,"send_local_task",{"message":"정지"})
+    owner = SimpleNamespace(_quitting=False)
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner, "send_local_task", {"message": "가방 정리"})
+    assert "error" in Poe2OverlayWindow._handle_play_command(owner, "game_panel", {"action": "hold"})

@@ -271,7 +271,7 @@ class RecordingActivityStatusTests(unittest.TestCase):
                 patch.object(rec, "_run", side_effect=fake_run), \
                 patch.dict("sys.modules", {
                     "play_runtime.controller": fake_ctrl,
-                    "play_runtime.poe2_local_reflex_bot": fake_bot,
+                    "play_runtime.vision_io_core": fake_bot,
                 }):
             rec.start()
             rec.shutdown()

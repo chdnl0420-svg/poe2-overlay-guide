@@ -111,8 +111,8 @@ def _atomic(path, data):
 
 
 def _panel(frame):
-    from . import poe2_local_reflex_bot as bot
-    from .poe2_checkpoint import death_banner
+    from . import vision_io_core as bot
+    from .vision_io_core import death_banner
     return bot.detect_any_ui_panel_open_bgr(frame) or death_banner(frame)
 
 

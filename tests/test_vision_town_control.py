@@ -188,7 +188,7 @@ def test_lazy_imports_and_no_ui_model_or_bot_dependency():
     forbidden = {
         "play_runtime.vision_ui_exam",
         "play_runtime.vision_policy",
-        "play_runtime.poe2_local_reflex_bot",
+        "play_runtime.vision_io_core",
     }
     source = Path(vtc.__file__).read_text(encoding="utf-8")
     for mod in forbidden:

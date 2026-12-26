@@ -394,8 +394,7 @@ def _stationary_run(samples, now):
 
 class TabAtlas:
     def __init__(self):
-        from .loot_return import LootReturn
-        self.loot_return = LootReturn()
+        self.loot_return = None
         self.encounter=None
         self.boss_missing = None
         self.boss_search_until = 0
@@ -438,8 +437,7 @@ class TabAtlas:
         self.pending=None
         self.blocks=[]
         self.move_samples=[]
-        from .branch_stack import BranchStack
-        self.branches = BranchStack()
+        self.branches = None
         self.cache_restore = False
         self.no_route_since = None
         self.review=None

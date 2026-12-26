@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from play_runtime import poe2_local_reflex_bot as bot
+from play_runtime import vision_io_core as bot
 
 
 def story(zone):

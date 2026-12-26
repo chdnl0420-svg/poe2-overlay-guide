@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from play_runtime import poe2_checkpoint as checkpoint
+from play_runtime import vision_io_core as checkpoint
 
 
 class ZeroLifeTests(unittest.TestCase):

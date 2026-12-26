@@ -16,7 +16,7 @@ class ChatScreenTests(unittest.TestCase):
         self.bot.is_active_ingame_hud_bgr.return_value = True
         self.bot.estimate_hp_mp_ratio_bgr.return_value = (.8, .6)
 
-    @patch("play_runtime.poe2_checkpoint.death_banner", return_value=False)
+    @patch("play_runtime.vision_io_core.death_banner", return_value=False)
     @patch("ui_header_detector.detect_ui_headers")
     def test_dark_ground_before_and_after_chat(self, headers, death):
         headers.return_value.visible_panels = set()

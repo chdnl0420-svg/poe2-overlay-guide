@@ -243,14 +243,10 @@ def main() -> int:
         _append_startup_log("step=window_show_ok")
         window.apply_native_icon()
         _append_startup_log("step=apply_icon_ok")
-        play_resumed = window.play_chat.resume_on_launch()
-        _append_startup_log(f"step=resume_play_ok resumed={play_resumed}")
-        if window.learning_page.resume_on_launch(play_resumed):
+        if window.learning_page.resume_on_launch(False):
             window.switch_page(window.stack.indexOf(window.learning_page))
-        elif play_resumed:
-            window.switch_page(window.stack.indexOf(window.play_chat))
         _append_startup_log(
-            f"window_ready visible={window.isVisible()} play_resumed={play_resumed}"
+            f"window_ready visible={window.isVisible()} play_resumed=False"
         )
         rc = app.exec()
         _append_startup_log(f"exit_clean rc={rc}")
@@ -267,12 +263,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if "--play-bot" in sys.argv:
-        from play_runtime.poe2_local_reflex_bot import main as run_bot
-        run_bot()
-        raise SystemExit(0)
-    if "--play-overlay" in sys.argv:
-        from play_runtime.poe2_monster_debug_overlay import main as run_overlay
-        run_overlay()
-        raise SystemExit(0)
     raise SystemExit(main())

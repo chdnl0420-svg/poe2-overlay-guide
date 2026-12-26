@@ -652,7 +652,7 @@ def _make_sustained_env(
     monkeypatch.setattr(play_runtime, "vision_actions", va_mod, raising=False)
     monkeypatch.setitem(sys.modules, "play_runtime.controller", controller_mock)
     monkeypatch.setattr(play_runtime, "controller", controller_mock, raising=False)
-    monkeypatch.setitem(sys.modules, "play_runtime.poe2_local_reflex_bot", bot_mock)
+    monkeypatch.setitem(sys.modules, "play_runtime.vision_io_core", bot_mock)
     monkeypatch.setattr(play_runtime, "poe2_local_reflex_bot", bot_mock, raising=False)
     monkeypatch.setitem(
         sys.modules,
@@ -672,7 +672,7 @@ def _make_sustained_env(
     )
     monkeypatch.setitem(
         sys.modules,
-        "play_runtime.legacy_safety",
+        "play_runtime.vision_io_core",
         SimpleNamespace(load_veto=lambda: panel_veto),
     )
     monkeypatch.setitem(

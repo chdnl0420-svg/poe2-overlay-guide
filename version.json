@@ -1,5 +1,5 @@
 {
-  "version": "1.1.332",
-  "release_notes": "이동 버튼 클릭 후 아틀라스 창이 닫히면 포탈 소환 전이라도 즉시 AWAITING_PORTAL로 전환하고, 8초 포탈 소환 대기·폴백 클릭 및 6초 구역 전환 유예를 추가했습니다.",
-  "notes": "v1.1.305: click_activate 후 AWAITING_PORTAL 즉시 전환 및 포탈 소환·진입 대기 보강"
+  "version": "1.1.333",
+  "release_notes": "AI 학습 이전 구 로컬 자동 진행 도구(로컬 봇·디버그 오버레이·로컬 자동 진행 탭·구 MCP 명령 등 131개 파일)를 완전 제거하고, 순수 비전 AI 공용 안전/입출력 코어(vision_io_core.py)로 독립 전환했습니다.",
+  "notes": "v1.1.333: Remove legacy pre-AI local automation tools and run pure vision AI independently"
 }

@@ -28,7 +28,7 @@ class HumanMenu(unittest.TestCase):
         self.bot.is_active_ingame_hud_bgr.return_value = True
         self.bot.estimate_hp_mp_ratio_bgr.return_value = (.91, .6)
 
-    @patch("play_runtime.poe2_checkpoint.death_banner", return_value=False)
+    @patch("play_runtime.vision_io_core.death_banner", return_value=False)
     def test_alternating_terrain_and_overlaid_buttons(self, death):
         edges = np.diff(self.menu.max(axis=2).astype(np.int16), axis=0)
         lines = np.flatnonzero((np.abs(edges) > 12).mean(axis=1) > .65)
@@ -50,7 +50,7 @@ class HumanMenu(unittest.TestCase):
         self.menu[65:85, 20:120:3] = 170
         self.assertTrue(demo._pause_menu(self.frame))
 
-    @patch("play_runtime.poe2_checkpoint.death_banner", return_value=False)
+    @patch("play_runtime.vision_io_core.death_banner", return_value=False)
     @patch("ui_header_detector.detect_ui_headers")
     def test_map_headers_and_generic_panel_still_block(self, headers, death):
         for name in ("world", "waypoint"):
