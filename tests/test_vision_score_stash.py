@@ -47,3 +47,28 @@ def test_atlas_can_be_closed_even_if_no_identified_stones(monkeypatch):
     choices = options(reader.atlas(frame,obs,None),())
     assert {c.label for c in choices} == {"","close"}
     assert all(c.kind != "transfer" for c in choices)
+
+
+def test_inventory_left_open_after_atlas_has_only_a_verified_close_button(monkeypatch):
+    frame = stash_frame()
+    frame[:, :480] = 0
+    reader = Reader()
+    monkeypatch.setattr(reader,"region",lambda *a: [{"text":"소지품창"}])
+    scene = reader.stash(frame, None)
+    assert scene and scene.targets == (Target("close",(943,35)),)
+    assert {o.kind for o in options(scene,())} == {"wait","click"}
+    assert all(not o.point or o.point[1] < 60 for o in options(scene,()))
+    monkeypatch.setattr(reader,"region",lambda *a: [{"text":"설정"}])
+    assert reader.stash(frame,None) is None
+
+
+def test_typo_with_verified_inventory_header_can_only_close_and_never_transfer(monkeypatch):
+    from play_runtime import vision_atlas_mapping as atlas
+    reader=Reader()
+    frame=stash_frame()
+    monkeypatch.setattr(reader,"region",lambda *a: [{"text":"소지품상"}])
+    assert reader.stash(frame,None) is None
+    monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *a, **kw: True)
+    assert reader.stash(frame,None) is None
+    frame[:,:480]=0
+    assert reader.stash(frame,None).targets == (Target("close",(943,35)),)

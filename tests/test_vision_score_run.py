@@ -280,6 +280,38 @@ def test_ack_of_activate_does_not_become_activation_until_visible(tmp_path):
     run.close()
 
 
+def test_atlas_pixels_cannot_activate_or_credit_an_unexecuted_waystone(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path,FakeEncoder(),"slot")
+    key = "HideoutA:1"
+    obs = Scene("atlas",(Target("activate",(417,382)),),signals=("atlas","selected","occupied"))
+    for t in range(8):
+        checked = run.verify_insertion(obs,key,float(t))
+        assert not checked.targets
+        assert "inserted" not in checked.signals
+    run.arm_verification(SimpleNamespace(screen="atlas",zone=key,action=Option("click",label="node")),7.5)
+    assert "inserted" not in run.verify_insertion(obs,key,8.).signals
+    run.arm_verification(SimpleNamespace(screen="atlas",zone=key,action=Option("transfer",label="stone")),9.)
+    assert not run.verify_insertion(obs,key,9.1).targets
+    good = run.verify_insertion(obs,key,9.3)
+    assert "inserted" in good.signals and good.targets == obs.targets
+    run.verify_insertion(Scene("hideout"),key,10.)
+    assert not run.verify_insertion(obs,key,10.2).targets
+    run.close()
+
+
+def test_selection_must_follow_node_click_and_survive_a_second_frame(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run=ScoreRun(tmp_path,FakeEncoder(),"selected")
+    panel = Scene("atlas",signals=("atlas","selected"))
+    key="HideoutA:1"
+    assert "selected" not in run.verify_insertion(panel,key,1.).signals
+    run.arm_verification(SimpleNamespace(screen="atlas",zone=key, action=Option("click",label="node")),1.2)
+    assert "selected" not in run.verify_insertion(panel,key,1.4).signals
+    assert "selected" in run.verify_insertion(panel,key,1.7).signals
+    run.close()
+
+
 def test_damage_and_kill_rewards_require_independent_progress_not_just_click_or_lost_target(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "score_kill")
     run.attack_confirmed(.9)

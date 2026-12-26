@@ -77,6 +77,8 @@ class ScoreRun:
         self.was_open = set()
         self.activation = None
         self.destination = None
+        self.insertion = None
+        self.selection = None
         self.last_attack = -10.
         self.xp_floor = None
         self.xp_confirm = None
@@ -138,6 +140,12 @@ class ScoreRun:
     def arm_verification(self, offer, now):
         if offer.screen == "atlas" and offer.action.label == "activate":
             self.activation = (offer.zone, now, 0)
+        if offer.screen == "atlas" and offer.action.label in ("close", "node"):
+            self.insertion = None
+            self.selection = (offer.zone, now, 0) if offer.action.label == "node" else None
+        if (offer.screen == "atlas" and offer.action.kind == "transfer"
+                and offer.action.label == "stone"):
+            self.insertion = (offer.zone, now, 0)
         if offer.screen == "waypoint" and offer.action.label == "hideout":
             self.destination = offer.zone, now
 
@@ -155,6 +163,36 @@ class ScoreRun:
                 self.book.save()
                 self.destination = None
         return self.book.private_hub == zone
+
+    def verify_insertion(self, scene, zone, captured):
+        if scene.screen != "atlas":
+            self.insertion = None
+            self.selection = None
+            return scene
+        ready = False
+        if self.selection:
+            source, at, seen = self.selection
+            if source != zone or (captured - at > 10. and seen < 2):
+                self.selection = None
+            elif captured > at:
+                seen = min(2,seen+1) if "selected" in scene.signals else 0
+                self.selection = (source,at,seen)
+                ready = seen == 2
+        if not ready:
+            scene = replace(scene, signals=tuple(t for t in scene.signals if t != "selected"),
+                            targets=tuple(t for t in scene.targets if t.name not in ("stone","activate")))
+        if self.insertion:
+            source, at, seen = self.insertion
+            if source != zone or (captured - at > 10. and seen < 2):
+                self.insertion = None
+            elif captured > at:
+                if "selected" in scene.signals and "occupied" in scene.signals:
+                    self.insertion = (source, at, min(2, seen+1))
+                    if seen >= 1:
+                        return replace(scene, signals=scene.signals + ("inserted",))
+                elif seen:
+                    self.insertion = None
+        return replace(scene, targets=tuple(t for t in scene.targets if t.name != "activate"))
 
     def restore_arrival(self, zone, started):
         if not zone.lower().startswith("hideout") or not started:

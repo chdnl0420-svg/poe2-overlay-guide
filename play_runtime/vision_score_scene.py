@@ -114,7 +114,8 @@ def options(scene, bound):
         landmark = (scene.inventory_closed and scene.screen in ("hideout","town")
                     and t.name in ("waypoint","device","ring","stash")
                     and 65 <= x < 895 and 60 <= y < 435)
-        if not (sidebar or landmark or validate_click_point_safety(x / 960., y / 576.)[0]):
+        inventory_close = scene.screen == "stash" and t.name == "close" and 929 <= x < 953 and 23 <= y < 54
+        if not (sidebar or landmark or inventory_close or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -391,14 +392,24 @@ class Reader:
         return Scene("waypoint",tuple(targets))
 
     def stash(self,frame,cursor):
+        from .vision_atlas_mapping import _detect_inventory_panel_header
         close = _close_button(frame, (311,23,344,54))
-        if not close or not _close_button(frame, (929,23,953,54)):
+        inventory_close = _close_button(frame, (929,23,953,54))
+        if not inventory_close:
             return None
+        for area in ((754,21,856,53), (763,20,852,51), (730,17,916,59)):
+            bag = self.region(frame,area,4.)
+            if bag and "".join(bag[0]["text"].split()) == "소지품창":
+                break
+            if (bag and not close and re.fullmatch(r"\W*소지품상\W*",bag[0]["text"])
+                    and _detect_inventory_panel_header(frame,576,960,client_y=True)):
+                return Scene("stash",(Target("close",inventory_close),))
+        else:
+            return None
+        if not close:
+            return Scene("stash",(Target("close",inventory_close),))
         titles = self.region(frame,(98,18,248,53),4.)
         if not titles or "".join(titles[0]["text"].split()) != "보관함":
-            return None
-        bag = self.region(frame,(730,17,916,59),4.)
-        if not bag or "".join(bag[0]["text"].split()) != "소지품창":
             return None
         targets = [Target("close",close)]
         tabs = self.region(frame,(359,46,417,124),4.)
@@ -415,7 +426,7 @@ class Reader:
         if obs.atlas_node_selected:
             signals.append("selected")
             if obs.waystone_inserted:
-                signals.append("inserted")
+                signals.append("occupied")
                 if obs.activate_button_enabled and obs.activate_button_point:
                     targets.append(Target("activate", _pixel(obs.activate_button_point)))
             elif obs.inventory_open:

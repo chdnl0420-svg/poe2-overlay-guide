@@ -6814,6 +6814,7 @@ def _play(
                         score_run.unverified(after, zone_tracker.instance_key, _perf_deaths_delta)
                         diag.record_gate("score_unverified_screen")
                         return
+                    scene = score_run.verify_insertion(scene, zone_tracker.instance_key, after)
                     bound = set(bindings.values())
                     if scene.screen == "field":
                         verified = _resolve_role_by_key(frame, list(slots), slots)
