@@ -133,11 +133,15 @@ class Survey:
         self.zone=""
         self.pending=None
         self.pair=()
+        self.goals=[]
+        self.pair_id=self.goal=None
 
     def _open(self, zone, shape):
         self.zone=zone
         self.pending=None
         self.pair=()
+        self.goals=[]
+        self.pair_id=self.goal=None
         if not self.path.exists():
             return
         try:
@@ -152,6 +156,12 @@ class Survey:
                         not np.isfinite(points).all() or np.any(np.abs(points)>(1200,652))):
                     return
                 self.pair=tuple((a,tuple(map(int,b))) for a,b in zip(masks,points))
+                goals=saved.get("goals",np.zeros((1,2)))
+                index=int(saved.get("pair_id",0))
+                if (goals.ndim==2 and goals.shape[1]==2 and np.isfinite(goals).all()
+                        and 0<=index<len(goals)):
+                    self.goals=goals.tolist()
+                    self.pair_id=index
         except (OSError,ValueError,KeyError,IndexError):
             self.pair=()
 
@@ -160,31 +170,59 @@ class Survey:
         temp=self.path.with_suffix(".tmp")
         masks,points=zip(*self.pair)
         with temp.open("wb") as out:
-            np.savez_compressed(out,zone=self.zone,masks=np.packbits(masks,axis=2),points=points)
+            np.savez_compressed(out,zone=self.zone,masks=np.packbits(masks,axis=2),points=points,
+                                goals=self.goals,pair_id=self.pair_id)
         temp.replace(self.path)
+
+    def _identify(self,mask,visible):
+        if self.pair_id is None:
+            self.goals=[[0,0]]
+            return 0
+        if self.pending is self.pair[-1]:
+            return self.pair_id
+        anchor,old=self.pair[-1]
+        delta=registration(anchor,mask)
+        if delta is None:
+            return None
+        point=np.add(self.goals[self.pair_id],np.subtract(visible,np.add(old,delta)))
+        distances=[math.dist(point,g) for g in self.goals]
+        if min(distances)<48:
+            return distances.index(min(distances))
+        self.goals.append(point.tolist())
+        return len(self.goals)-1
 
     def observe(self,zone,mask,visible,candidates=()):
         self.cost=None
+        self.goal=None
         if not zone or mask is None:
             return visible
         if zone!=self.zone:
             self._open(zone,mask.shape)
         origin=(320,164 if mask.shape[0]==338 else 139)
+        shift=None
+        if self.pending is not None and (visible is None and candidates or
+                                         visible is not None and math.dist(self.pending[1],visible)>=24):
+            shift=registration(self.pending[0],mask)
+            if shift and candidates:
+                expected=np.add(self.pending[1],shift)
+                nearest=min(candidates,key=lambda pt:math.dist(expected,pt))
+                if math.dist(nearest,expected)<=12:
+                    visible=nearest
         if visible is not None:
             if self.pending is None:
                 self.pending=mask,visible
             elif math.dist(self.pending[1],visible)>=24:
-                shift=registration(self.pending[0],mask)
-                if shift and candidates:
-                    expected=np.add(self.pending[1],shift)
-                    nearest=min(candidates,key=lambda pt:math.dist(expected,pt))
-                    if math.dist(nearest,expected)<=12:
-                        visible=nearest
+                current=mask,visible
                 if (shift and math.hypot(*shift)>=20 and
                         math.dist(np.add(self.pending[1],shift),visible)<=12):
-                    self.pair=self.pending,(mask,visible)
-                    self._save()
-                self.pending=mask,visible
+                    index=self._identify(mask,visible)
+                    if index is not None:
+                        self.pair_id=index
+                        self.pair=self.pending,current
+                        self._save()
+                self.pending=current
+            if self.pair and self.pending is self.pair[-1]:
+                self.goal=self.pair_id
             self.cost=cost_surface(mask,origin,(origin[0]+visible[0]/4,origin[1]+visible[1]/4))
             return visible
         if not self.pair:
@@ -200,6 +238,7 @@ class Survey:
         x,y=map(int,np.rint(np.mean(projections,axis=0)))
         if abs(x)<730 and abs(y)<625:
             return None
+        self.goal=self.pair_id
         h,w=mask.shape
         canvas=np.zeros((h*2,w*2),np.uint8)
         l,t=w//2,h//2

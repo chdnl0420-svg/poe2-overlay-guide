@@ -339,6 +339,32 @@ def test_costs_measure_stall_and_resource_loss_not_a_specific_key_or_evade(tmp_p
     run.close()
 
 
+def test_separate_verified_frontiers_earn_only_first_progress_per_gate(tmp_path):
+    zone="MapSand:3"
+    def observe(run,t,i,y):
+        run.offer(np.zeros((576,960,3),np.uint8),
+                  scene=Scene("field",life=1.,offset=(0,y),remaining=y,goal_id=i),
+                  captured=t,zone=zone,kind="combat",atlas=True,deaths=0,bound=("move_down",))
+        run.ack(run.proposal,True,t+.01)
+    run=ScoreRun(tmp_path,FakeEncoder(),"path")
+    observe(run,1.,0,80)
+    observe(run,3.,0,40)
+    before=run.totals["approach"]
+    assert before>0.
+    observe(run,5.,1,480)
+    assert run.totals["approach"]==before
+    observe(run,7.,1,440)
+    assert run.totals["approach"]>before
+    run.close()
+    run=ScoreRun(tmp_path,FakeEncoder(),"retrace")
+    observe(run,11.,0,80)
+    observe(run,13.,0,40)
+    observe(run,15.,1,480)
+    observe(run,17.,1,440)
+    assert not run.totals["approach"]
+    run.close()
+
+
 def test_map_walk_scored_over_entire_hold_and_retracing_cannot_farm_it(tmp_path,monkeypatch):
     from play_runtime.vision_score_scene import options
     def take(run,t,point):

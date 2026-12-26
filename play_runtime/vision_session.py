@@ -5206,12 +5206,32 @@ def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_role
         )
 
 
-def _score_aim_safe(bot,frame,point,right,panel_veto):
-    if right:
-        from . import vision_ranged
-        return vision_ranged.verify_before_execution(frame,bot,point,panel_veto=panel_veto)
-    _clear_aim(bot,frame,point)
-    return True,""
+def _score_frame_barrier(previous,now,completed):
+    return max(previous,completed,now-.016)
+
+
+def _score_aim_safe(bot,frame,point,right,panel_veto,*,pool=None,check=None):
+    from . import vision_ranged
+    from concurrent.futures import wait
+    from ui_header_detector import frame_headers
+    def target():
+        if right:
+            return vision_ranged.check_target_safe(frame,bot,point)
+        _clear_aim(bot,frame,point)
+        return True,""
+    task=pool.submit(target) if pool else None
+    try:
+        with frame_headers(frame):
+            if check:
+                check(frame)
+            if right:
+                ok,reason=vision_ranged.check_screen_safe(frame,bot,panel_veto=panel_veto)
+                if not ok:
+                    return False,reason
+        return task.result() if task else target()
+    finally:
+        if task and not task.done():
+            wait((task,))
 
 
 def _score_ui(offer, shot, view, send, *, frames=None):
@@ -6893,6 +6913,7 @@ def _play(
                     start = after
                     rejection = "target_shifted"
                     last_frame = frame
+                    completed_command = start
                     sent = []
                     wire = getattr(diag, "_walk_wire", None)
                     def fresh():
@@ -6901,11 +6922,12 @@ def _play(
                         if rect != demo._client(hwnd) or time.monotonic() - start > .70:
                             rejection = "geometry_or_stale"
                             return None
-                        current, pixels = source.read(timeout=.12, after=max(after, time.monotonic()))
+                        barrier=_score_frame_barrier(after,time.monotonic(),completed_command)
+                        current, pixels = source.read(timeout=.12, after=barrier)
                         if _is_short_no_frame(current):
                             rejection = "capture_no_frame"
                             return None
-                        _capture_ok(current, hwnd, after)
+                        _capture_ok(current, hwnd, barrier)
                         after = current["captureStart"]
                         last_frame, _ = demo._crop(current, pixels, rect, native=True)
                         score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect))
@@ -6928,21 +6950,20 @@ def _play(
 
                     def allow():
                         nonlocal rejection
-                        from ui_header_detector import frame_headers
                         if fresh() is None:
                             return False
-                        with frame_headers(last_frame):
+                        if not choice.point:
                             demo._check_screen(bot, last_frame)
-                            if choice.point:
-                                ok,why=_score_aim_safe(bot,last_frame,choice.point,
-                                                       vision_ranged.is_right_side_cursor(prediction,shot),panel_veto)
-                                if not ok:
-                                    rejection=why
-                                    return False
-                        return True
+                            return True
+                        ok,why=_score_aim_safe(bot,last_frame,choice.point,
+                                               vision_ranged.is_right_side_cursor(prediction,shot),panel_veto,
+                                               pool=score_run.encode_pool,check=lambda f:demo._check_screen(bot,f))
+                        if not ok:
+                            rejection=why
+                        return ok
 
                     def send(command, params):
-                        nonlocal rejection
+                        nonlocal rejection, completed_command
                         guard()
                         if (rect != demo._client(hwnd) or time.monotonic() - after >= .40
                                 or time.monotonic() - start >= .80 or zone_tracker.instance_key != zone_id):
@@ -6958,6 +6979,7 @@ def _play(
                         result = _dispatch(bot.call_worker, lost, command, params,
                                            allow_own_right=_actions_holding_right(actions))
                         at = time.monotonic()
+                        completed_command = at
                         stages["worker"] += round((at-begin)*1000)
                         if wire is not None:
                             wire.record(command, params, result, at)

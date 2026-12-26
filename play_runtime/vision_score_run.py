@@ -63,6 +63,7 @@ class Offer:
     remaining: float | None = None
     combat_value: float | None = None
     context_weight: float = 0.
+    goal_id: int | None = None
 
 
 class ScoreRun:
@@ -521,11 +522,6 @@ class ScoreRun:
         if supply:
             scene = replace(scene,offset=scene.supply_offset)
         key = zone+"/supply" if supply else zone
-        if key != self.landmark_key:
-            self.policy.begin_area(96 if atlas else 0)
-            self.landmark = Landmark()
-            self.landmark_key = key
-            self.landmark.best = self.book.closest.get(key)
         self.enemy = 0.
         self.xp = None
         self.killed = False
@@ -559,13 +555,14 @@ class ScoreRun:
                     cost=self.survey.cost
                     self.policy.set_surface(cost)
                     remaining=cost.distance if cost is not None else None
-                    if scene.offset is not None:
+                    if scene.offset is not None or (observed is not None and observed in scene.frontiers):
                         self.reader.frontier=observed
+                        self.reader.frontier_misses=0
                         if remaining is None:
                             remaining=remaining_distance(overlay[1],observed)
-                        scene=replace(scene,offset=observed,remaining=remaining)
+                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal)
                     elif observed is not None:
-                        scene=replace(scene,offset=observed,remaining=remaining,
+                        scene=replace(scene,offset=observed,remaining=remaining,goal_id=self.survey.goal,
                                       signals=scene.signals+("registered_frontier",))
         else:
             self.exploration.interrupt()
@@ -590,13 +587,26 @@ class ScoreRun:
                 if self.refill_seen>=2:
                     signals.add("supplied")
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
+        if field and scene.goal_id is not None:
+            key=f"{zone}/frontier/{scene.goal_id}"
+        elif field and self.landmark_key.startswith(zone+"/frontier/"):
+            key=self.landmark_key
+        if key != self.landmark_key:
+            if not self.landmark_key or self.landmark_key.split("/")[0]!=zone:
+                self.policy.begin_area(96 if atlas else 0)
+            self.landmark = Landmark()
+            self.landmark_key = key
+            self.landmark.best = self.book.closest.get(key)
         if field and self.pending and self.pending.zone == zone and self.pending.screen == scene.screen:
             old = self.landmark.previous
             if ((old and scene.offset and 5 <= np.linalg.norm(np.subtract(old,scene.offset)) < 64)
                     or (self.exploration.verified >= 2 and abs(self.exploration.position-self.start_position) >= 12)):
                 self.moved = True
                 self.rewards.pop("stall",None)
-        progress = self.landmark.observe(scene.offset,scene.remaining)
+        if field and scene.goal_id is None and key!=zone:
+            progress=self.landmark.observe(None)
+        else:
+            progress=self.landmark.observe(scene.offset,scene.remaining)
         if (progress and zone and self.pending and self.pending.zone == zone
                 and scene.screen == self.pending.screen and (field or scene.screen in ("town","hideout"))):
             self.book.closest[self.landmark_key] = self.landmark.best
@@ -739,7 +749,7 @@ class ScoreRun:
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
                               scene.mana, scene.life, scene.bars, self.xp,scene.remaining,
                               float(adjustment[0][index]) if len(adjustment)==1 else None,
-                              float(adjustment[1]) if len(adjustment)==2 else 0.)
+                              float(adjustment[1]) if len(adjustment)==2 else 0.,scene.goal_id)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason="", stages_ms=None):
@@ -785,6 +795,7 @@ class ScoreRun:
                       start_offset=np.rint(offer.state[-2:]*160).astype(int).tolist() if offer.state[-3] else None,
                       end_offset=self.landmark.previous if event == "result" and offer.zone == self.zone else None,
                       route_before=offer.remaining,
+                      goal_id=offer.goal_id,
                       route_after=self.landmark.remaining if event=="result" and offer.zone==self.zone else None,
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")

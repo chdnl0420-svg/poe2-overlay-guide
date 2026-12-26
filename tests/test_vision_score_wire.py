@@ -25,6 +25,41 @@ def test_each_aim_frame_has_one_full_safety_pass_and_never_reuses_a_previous_res
     assert len(frames)==3
 
 
+def test_fresh_aim_overlaps_independent_checks_and_requires_both(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from play_runtime import vision_ranged
+    frame=np.zeros((576,960,3),np.uint8)
+    start,checked=threading.Event(),threading.Event()
+    mask=np.zeros(frame.shape[:2],np.uint8)
+    def zones(f):
+        assert f is frame
+        start.set()
+        assert checked.wait(2.)
+        return SimpleNamespace(forbidden=mask,waypoint_mask=mask,attack_mask=mask)
+    def inspect(f):
+        assert f is frame and start.wait(2.)
+        checked.set()
+    bot=SimpleNamespace(build_interaction_zones_bgr=zones,ground_label_at=lambda *_:False,
+                        waypoint_destination=lambda *_:False)
+    monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(True,""))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def run():
+            return session._score_aim_safe(bot,frame,(646,259),True,None,pool=pool,check=inspect)
+        assert run()==(True,"")
+        mask[259,646]=255
+        assert run()==(False,"aim_forbidden_zone")
+        mask.fill(0)
+        monkeypatch.setattr(vision_ranged,"check_screen_safe",lambda *a,**kw:(False,"right_chat_open"))
+        assert run()==(False,"right_chat_open")
+
+
+def test_score_fresh_camera_barrier_rejects_old_and_pre_mouse_frames():
+    assert session._score_frame_barrier(5.,6.,0.)>=5.98
+    assert session._score_frame_barrier(5.999,6.,0.)==5.999
+    assert session._score_frame_barrier(5.,6.,5.9999)==5.9999
+
+
 def test_no_action_on_wait_or_when_point_disappeared():
     calls = []
     action = Option("click",point=(720,522),label="button")

@@ -19,6 +19,36 @@ def test_tab_wall_path_survives_lower_left_bend_and_bottom_gate(tmp_path):
     assert not wall[-60:,:80].any()
 
 
+def test_fast_pan_reassociates_a_visible_gate_before_a_nearer_candidate(tmp_path):
+    a=walls()
+    b=np.roll(a,-35,axis=1)
+    m=Survey(tmp_path)
+    m.observe("MapA:2",a,(280,20))
+    assert m.observe("MapA:2",b,None,((2,17),(140,20)))==(140,20)
+    assert m.goal is not None
+    assert m.observe("MapA:2",b,None,((2,17),)) is None
+
+
+def test_new_frontier_reuses_identity_after_pan_back_and_restart(tmp_path):
+    a=walls()
+    b=np.roll(a,-18,axis=1)
+    m=Survey(tmp_path)
+    m.observe("MapA:1",a,(155,80))
+    m.observe("MapA:1",b,(83,80))
+    first=m.goal
+    assert first is not None
+    m.observe("MapA:1",b,(-180,190))
+    assert m.goal is None
+    m.observe("MapA:1",a,(-108,190))
+    assert m.goal is not None and m.goal!=first
+    m=Survey(tmp_path)
+    m.observe("MapA:1",a,(155,80))
+    m.observe("MapA:1",b,(83,80))
+    assert m.goal==first
+    m.observe("MapA:2",a,(155,80))
+    assert m.goal is None
+
+
 def walls():
     image=np.zeros((284,640),np.uint8)
     rng=np.random.default_rng(33)
