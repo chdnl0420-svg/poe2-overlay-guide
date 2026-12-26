@@ -212,12 +212,13 @@ class ScoreRun:
                               scene.screen, zone, tuple(t.name for t in scene.targets))
         return self.proposal
 
-    def ack(self, proposal, approved, at):
+    def ack(self, proposal, approved, at, *, reason=""):
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
-        approved = bool(approved and 0 <= at - proposal.captured < .85)
-        self._log(proposal, "decision", approved, {})
+        if not 0 <= at - proposal.captured < .85:
+            approved, reason = False, "late_ack"
+        self._log(proposal, "decision", approved, {}, reason="" if approved else reason)
         if not approved:
             self.rejected += 1
             return
@@ -235,13 +236,14 @@ class ScoreRun:
             return "+".join(action.keys)
         return action.kind + ("/" + action.label if action.label else "")
 
-    def _log(self, offer, event, ack, rewards):
+    def _log(self, offer, event, ack, rewards, reason=""):
         record = dict(t=time.time(), session=self.session, source="score_policy", event=event,
                       captured=offer.captured, screen=offer.screen, instance=offer.zone,
                       visual=hashlib.sha256(offer.state[:96].tobytes()).hexdigest()[:16],
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
                       labels=offer.targets, probability=round(offer.probability, 6),
-                      offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates)
+                      offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
+                      reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         if self.log_path.exists() and self.log_path.stat().st_size >= 16 * 1024 * 1024:
             os.replace(self.log_path, self.log_path.with_suffix(".previous.jsonl"))

@@ -48,3 +48,34 @@ def test_pure_score_route_is_exclusive_and_blocks_legacy_input():
     assert "_play_score_frame(" in program[gate:legacy]
     assert "continue" in program[gate:legacy]
     assert "if score_run is None" in program[program.index("feedback = Feedback"):program.index("town_gate = _build_town_gate")]
+
+
+def test_ring_animation_keeps_the_same_safe_click_but_never_retargets():
+    choice = Option("click", point=(483,198),label="ring")
+    offer = SimpleNamespace(action=choice,screen="field")
+    calls = []
+    def send(command,params):
+        calls.append((command,params))
+        return {"ok":True}
+    frames = iter([Scene("field",(Target("ring", (481,202)),)), Scene("field",(Target("ring", (484,200)),))])
+    assert session._score_ui(offer,{"client":(0,0,960,576)},lambda:next(frames),send)
+    assert (calls[-1][1]["x"],calls[-1][1]["y"]) == (483,198)
+    calls.clear()
+    for target in (Target("ring",(610,143)),Target("button",(483,198)),Target("waypoint",(483,198))):
+        assert not session._score_ui(offer,{"client":(0,0,960,576)},lambda:Scene("field",(target,)),send)
+    assert not calls
+
+
+def test_guard_failure_reaches_session_with_original_reason():
+    import pytest
+    from play_runtime.vision_actions import VisionActions
+    choice = Option("play", keys=("move_up",))
+    def reject():
+        raise session._Stop("대상 없음", code="capture_no_frame", category="guard")
+    with pytest.raises(session._Stop) as err:
+        VisionActions().step_sustained(
+            {"keys": ["move_up"], "confidence": .05, "cursor": [480/960, 200/576]},
+            shot={"client":(0,0,960,576)}, frame=np.zeros((576,960,3),np.uint8),
+            bindings={87:"move_up"}, sampled=choice, allow=reject,
+            worker=lambda *a: {"ok":True})
+    assert err.value.code == "capture_no_frame"

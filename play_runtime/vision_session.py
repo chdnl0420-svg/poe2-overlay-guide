@@ -4086,7 +4086,38 @@ def _require_idle_keyboard():
     )
 
 
-def _activate_game(controller, target, *, cancel=None):
+def _desktop_idle_seconds():
+    class LastInput(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("ticks", ctypes.c_uint32)]
+    value = LastInput()
+    value.size = ctypes.sizeof(value)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(value)):
+        return 0.
+    return ((ctypes.windll.kernel32.GetTickCount() - value.ticks) & 0xffffffff) / 1000.
+
+
+class FocusRetry:
+    def __init__(self):
+        self.next_try = 0.
+        self.attempts = 0
+
+    def recover(self, now, idle, cancel, attempt, check_foreground):
+        if cancel.is_set():
+            return False
+        if not check_foreground():
+            if idle < 3. or now < self.next_try:
+                return False
+            self.attempts += 1
+            self.next_try = now + min(15., 2. * self.attempts)
+            attempt()
+            if cancel.is_set() or not check_foreground():
+                return False
+        self.next_try = 0.
+        self.attempts = 0
+        return True
+
+
+def _activate_game(controller, target, *, cancel=None, retry=False):
     hwnd, pid, created = target
     if created is None or controller.game_target() != (hwnd, pid):
         raise demo._End("target_changed")
@@ -4097,13 +4128,32 @@ def _activate_game(controller, target, *, cancel=None):
     if cancel is not None and cancel.is_set():
         return False
     try:
-        return bool(
-            controller.FocusRecovery.restore(
-                ctypes.windll.user32,
-                ctypes.windll.kernel32.GetCurrentThreadId(),
-                ctypes.wintypes.HWND(hwnd),
-            )
-        )
+        if controller.FocusRecovery.restore(
+            ctypes.windll.user32,
+            ctypes.windll.kernel32.GetCurrentThreadId(),
+            ctypes.wintypes.HWND(hwnd),
+        ):
+            return True
+        if not retry or _desktop_idle_seconds() < 3. or (cancel is not None and cancel.is_set()):
+            return False
+        import pythoncom
+        from win32com.client import Dispatch
+        pythoncom.CoInitialize()
+        try:
+            app = Dispatch("WScript.Shell")
+            if controller.game_target() != (hwnd, pid) or (cancel is not None and cancel.is_set()):
+                return False
+            demo._verify(target)
+            demo._guard()
+            _hands_off()
+            _require_idle_keyboard()
+            if _desktop_idle_seconds() >= 3.:
+                app.AppActivate(int(pid))
+            return demo._target(target) == target
+        finally:
+            pythoncom.CoUninitialize()
+    except (demo._End, _Stop):
+        raise
     except Exception:
         return False
 
@@ -5146,7 +5196,15 @@ def _score_ui(offer, shot, view, send):
 
     def visible():
         scene = view()
-        return scene is not None and scene.screen == offer.screen and action in options(scene, ())
+        if scene is None or scene.screen != offer.screen:
+            return False
+        current = options(scene, ())
+        if action in current:
+            return True
+        if action.kind != "click" or action.label != "ring":
+            return False
+        return any(item.kind == action.kind and item.label == action.label
+                   and math.dist(item.point, action.point) <= 12 for item in current)
 
     if action.kind not in ("click", "hover", "transfer") or not visible():
         return False
@@ -6526,12 +6584,23 @@ def _play(
                     )
                 cancel.wait(.05)
 
+        focus_retry = FocusRetry()
+
         def wait_for_focus_passive():
             nonlocal target
             reconcile_game_target(allow_initial_no_game=False)
             if target is not None:
                 preflight_window_safe(target[0], target[1], target[2])
-                if not check_target_foreground(target):
+                def request_focus():
+                    check()
+                    diag.record_gate("focus_retry")
+                    if _activate_game(controller, target, cancel=cancel, retry=True):
+                        diag.record_gate("focus_restored")
+                    else:
+                        diag.record_gate("focus_request_unconfirmed")
+
+                if not focus_retry.recover(time.monotonic(), _desktop_idle_seconds(), cancel,
+                                           request_focus, lambda: check_target_foreground(target)):
                     raise _Stop("게임 창 포커스 복귀를 기다립니다.", code="focus_lost", category="focus")
             else:
                 fg = demo._foreground_game()
@@ -6768,16 +6837,19 @@ def _play(
                         diag.record_prediction(prediction)
                     acked = False
                     start = after
+                    rejection = "target_shifted"
                     last_frame = frame
                     sent = []
                     wire = getattr(diag, "_walk_wire", None)
                     def fresh():
-                        nonlocal after, last_frame
+                        nonlocal after, last_frame, rejection
                         guard()
                         if rect != demo._client(hwnd) or time.monotonic() - start > .70:
+                            rejection = "geometry_or_stale"
                             return None
                         current, pixels = source.read(timeout=.12, after=max(after, time.monotonic()))
                         if _is_short_no_frame(current):
+                            rejection = "capture_no_frame"
                             return None
                         _capture_ok(current, hwnd, after)
                         after = current["captureStart"]
@@ -6808,9 +6880,11 @@ def _play(
                         return True
 
                     def send(command, params):
+                        nonlocal rejection
                         guard()
                         if (rect != demo._client(hwnd) or time.monotonic() - after >= .40
                                 or time.monotonic() - start >= .80 or zone_tracker.instance_key != zone_id):
+                            rejection = "stale"
                             return {"ok": False, "vetoed": "stale"}
                         verify_worker_and_read_seq(require_unchanged=True)
                         if command == "vision_hold":
@@ -6825,6 +6899,7 @@ def _play(
                         diag.record_attack_response(getattr(session, "worker", None), command, params, result)
                         if _is_cooldown_result(result) or any(result.get(k) for k in (
                                 "error", "skipped", "redirected", "vetoed", "dropped", "stale", "interrupted")):
+                            rejection = "worker_rejected"
                             return {"ok": False, "vetoed": "worker_rejected"}
                         labels = (_vision_hold_labels(params, bindings) if command == "vision_hold" else
                                   ["mouse_left"] if command == "click" else
@@ -6837,6 +6912,7 @@ def _play(
                     try:
                         if not 0 <= time.monotonic() - start < .40:
                             release_held_inputs()
+                            rejection = "prediction_stale"
                             diag.record_veto("prediction_stale", "화면 갱신 후 다시 선택합니다.")
                             return
                         if choice.kind != "play":
@@ -6861,17 +6937,20 @@ def _play(
                             )
                             acked = bool(success and (set(sent) == set(choice.keys) or
                                          (actions.last_hold_was_keep and not sent)))
+                            if not acked and rejection == "target_shifted":
+                                rejection = actions.last_drop_reason or "ack_mismatch"
                             if wire is not None:
                                 wire.finish(actions, prediction, None, acked)
                             if acked and sent and decision:
                                 feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
                     except _Stop as exc:
+                        rejection = exc.code
                         if exc.code not in _PER_ACTION_VETO_CODES:
                             raise
                         diag.record_veto(exc.code, str(exc), exc.detail)
                     finally:
                         if decision is not None:
-                            score_run.ack(decision, acked, time.monotonic())
+                            score_run.ack(decision, acked, time.monotonic(), reason=rejection)
                             if acked and score_run.enemy and choice.point and choice.keys and perf_events is not None:
                                 perf_events.note_combat_action_acked(
                                     action="attack_burst", zone_key=_perf_z_name, zone_kind=pre_kind,
@@ -6882,7 +6961,7 @@ def _play(
                             release_held_inputs()
                             if not decision:
                                 score_run.interrupt()
-                            diag.record_drop(getattr(actions, "last_drop_reason", "") or "worker_rejected")
+                            diag.record_drop(rejection)
 
                 ensure_session_and_overlay(hwnd, pid, guard)
                 if had_recovery:

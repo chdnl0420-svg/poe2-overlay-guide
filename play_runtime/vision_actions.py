@@ -893,6 +893,8 @@ class VisionActions:
             if self.holding or hold_attempted:
                 self._release_hold(raw_release, force=True)
             self.last_drop_reason = "worker_error" if dispatching else "invalid_input"
+            if sampled is not None:
+                raise
             return False
 
     def step(self, prediction, *, shot, frame, bindings, allow, worker):

@@ -69,6 +69,17 @@ def test_ai_decision_survives_no_legacy_override_even_with_portal_offered(tmp_pa
     assert events[0]["offered"] >= 2
 
 
+def test_rejection_reason_does_not_train_or_leak_raw_data(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "capture")
+    first = step(run, 1.)
+    run.ack(first, False, 1.3, reason="target_shifted")
+    event = json.loads(run.log_path.read_text(encoding="utf8").splitlines()[-1])
+    assert event["reason"] == "target_shifted"
+    assert not event["ack"]
+    assert not run.policy.updates
+    run.close()
+
+
 def test_ack_of_activate_does_not_become_activation_until_visible(tmp_path):
     from play_runtime.vision_score_scene import Option
     run = ScoreRun(tmp_path, FakeEncoder(), "history")
