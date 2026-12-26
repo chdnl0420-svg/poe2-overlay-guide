@@ -136,6 +136,12 @@ try:
 except ImportError:
     _VisionPortalPolicyRL = None
 try:
+    from .vision_hideout_rl import (
+        VisionHideoutPolicyRL as _VisionHideoutPolicyRL,
+    )
+except ImportError:
+    _VisionHideoutPolicyRL = None
+try:
     from .vision_meta_rl import (
         MetaRLRuntime as _MetaRLRuntime,
         MetaStateFeatures as _MetaStateFeatures,
@@ -2698,6 +2704,7 @@ class _SessionDiag:
         self._vision_move_rl_summary = None
         self._vision_loot_rl_summary = None
         self._vision_portal_rl_summary = None
+        self._vision_hideout_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
@@ -3306,6 +3313,12 @@ class _SessionDiag:
         with self._lock:
             self._vision_portal_rl_summary = dict(summary)
 
+    def record_vision_hideout_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._vision_hideout_rl_summary = dict(summary)
+
     def record_meta_rl(self, summary):
         if not isinstance(summary, dict):
             return
@@ -3472,6 +3485,8 @@ class _SessionDiag:
             payload["vision_loot_rl"] = dict(self._vision_loot_rl_summary)
         if self._vision_portal_rl_summary is not None:
             payload["vision_portal_rl"] = dict(self._vision_portal_rl_summary)
+        if self._vision_hideout_rl_summary is not None:
+            payload["vision_hideout_rl"] = dict(self._vision_hideout_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
@@ -5570,6 +5585,7 @@ def _play(
         vision_move_rl = None
         vision_loot_rl = None
         vision_portal_rl = None
+        vision_hideout_rl = None
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
         combat_rl_prev_frame = None
@@ -5605,6 +5621,12 @@ def _play(
                 diag.record_vision_portal_rl(vision_portal_rl.snapshot())
             except Exception:
                 vision_portal_rl = None
+        if practice is True and not preview and _VisionHideoutPolicyRL is not None:
+            try:
+                vision_hideout_rl = _VisionHideoutPolicyRL(root_path, model_hash=_rl_model_hash)
+                diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
+            except Exception:
+                vision_hideout_rl = None
         if practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
@@ -7935,6 +7957,51 @@ def _play(
                             try:
                                 if vision_portal_rl.observe_outcome(zone_kind=zone_kind) is not None:
                                     diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+                            except Exception:
+                                pass
+                        if vision_hideout_rl is not None:
+                            try:
+                                if vision_hideout_rl.observe_outcome(zone_kind=zone_kind) is not None:
+                                    diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
+                            except Exception:
+                                pass
+                        if (
+                            pure_vision_ai
+                            and vision_hideout_rl is not None
+                            and screen_check_exc is None
+                            and zone_kind in ("hideout", "town", "hub")
+                            and 0 <= time.monotonic() - after < .40
+                        ):
+                            try:
+                                _hdec = vision_hideout_rl.decide(frame, zone_kind=zone_kind)
+                                if _hdec is not None:
+                                    diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
+                                    if _hdec.action_type == "close_stash":
+                                        bot.call_worker("press_key", {"keys": "esc", "holdMs": 45})
+                                        diag.record_input("press_key", duration_ms=45)
+                                        diag.record_gate("vision_hideout_rl_close_stash")
+                                    elif (
+                                        _hdec.action_type in ("ctrl_click_stash", "insert_waystone", "click_activate", "enter_portal")
+                                        and _hdec.target_cx is not None
+                                        and _hdec.target_cy is not None
+                                        and isinstance(rect, (list, tuple))
+                                        and len(rect) == 4
+                                    ):
+                                        _hl, _ht, _hw, _hh = rect
+                                        _hx = int(round(_hl + float(_hdec.target_cx) * _hw))
+                                        _hy = int(round(_ht + float(_hdec.target_cy) * _hh))
+                                        _use_ctrl = _hdec.action_type in ("ctrl_click_stash", "insert_waystone")
+                                        _dispatch_atlas_click(
+                                            bot.call_worker,
+                                            lost,
+                                            _hx,
+                                            _hy,
+                                            button="left",
+                                            duration=55,
+                                            ctrl=_use_ctrl,
+                                        )
+                                        diag.record_input("ctrl_click" if _use_ctrl else "click", duration_ms=55)
+                                        diag.record_gate(f"vision_hideout_rl_{_hdec.action_type}")
                             except Exception:
                                 pass
                         _atlas_map_done = bool(

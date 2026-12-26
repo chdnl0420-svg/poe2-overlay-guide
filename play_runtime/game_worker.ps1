@@ -2776,7 +2776,7 @@ function Test-VisionSkillKey([string]$Key, [string]$ConfigPath = '') {
   return $boundSkill
 }
 function Test-SkillBinding([string]$Key, [bool]$Dodge = $false) {
-  if (-not $Dodge -and ($Key -cin @('1','2','Space') -or $Key -ieq 'tab' -or $Key -ieq 't')) { return $true }
+  if (-not $Dodge -and ($Key -cin @('1','2','Space') -or $Key -ieq 'tab' -or $Key -ieq 't' -or $Key -ieq 'esc')) { return $true }
   if ($Dodge -and $Key -cnotmatch '^(Space|[A-Z])$') { return $false }
   if ($Key -ceq 'Space') { $code = 32 } else {
   if ($Key -cnotmatch '^(?:(Ctrl|Shift)\+)?([A-Z0-9]|F(?:[1-9]|1[0-2]))$') { return $false }
