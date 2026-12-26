@@ -747,7 +747,15 @@ def estimate_hp_mp_ratio_bgr(img_bgr: np.ndarray) -> Tuple[float, float]:
         row_red = ((core_red > 0) & (core_es == 0)).sum(axis=1)
         usable = row_valid > 0
         if np.any(usable):
-            hp_ratio = float(np.mean((row_red[usable] / row_valid[usable]) > 0.25))
+            row_filled = (row_red[usable] / row_valid[usable]) > 0.25
+            # Life globe fills bottom-up: if bottom 30% has <8% filled rows, top red is death vignette noise -> hp=0.0
+            n_rows = len(row_filled)
+            bot_start = int(n_rows * 0.70)
+            bottom_red_ratio = float(np.mean(row_filled[bot_start:])) if bot_start < n_rows else 0.0
+            if bottom_red_ratio < 0.08:
+                hp_ratio = 0.0
+            else:
+                hp_ratio = float(np.mean(row_filled))
         else:
             hp_ratio = 0.0
     else:
@@ -1409,7 +1417,7 @@ def detect_zone_portal_exits_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
 
     if hsv is None:
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (6, 160, 150), (22, 255, 255))
+    mask = cv2.inRange(hsv, (8, 185, 170), (20, 255, 255))
 
     mask[:int(h * 0.08), :] = 0
     mask[int(h * 0.80):, :] = 0
@@ -1419,10 +1427,10 @@ def detect_zone_portal_exits_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    min_area = max(12.0, w * h * 0.00003)
-    max_area = max(240.0, w * h * 0.0008)
-    max_bw = max(20, int(w * 0.032))
-    max_bh = max(24, int(h * 0.048))
+    min_area = max(14.0, w * h * 0.000035)
+    max_area = max(240.0, w * h * 0.00075)
+    max_bw = max(20, int(w * 0.030))
+    max_bh = max(24, int(h * 0.045))
 
     exits: List[Tuple[int, int]] = []
     for c in cnts:
@@ -1435,8 +1443,18 @@ def detect_zone_portal_exits_bgr(img_bgr: np.ndarray, hsv: Optional[np.ndarray] 
         aspect = bw / float(max(1, bh))
         if aspect < 0.35 or aspect > 1.30:
             continue
-        if (area / float(max(1, bw * bh))) < 0.32:
+        if (area / float(max(1, bw * bh))) < 0.35:
             continue
+        # Reject diffuse warm lanterns / glowing floor tiles: surrounding ring should not also be warm orange-yellow glow
+        pad = max(6, min(14, max(bw, bh)))
+        ry0, ry1 = max(0, y - pad), min(h, y + bh + pad)
+        rx0, rx1 = max(0, x - pad), min(w, x + bw + pad)
+        ring = hsv[ry0:ry1, rx0:rx1]
+        if ring.size > 0:
+            warm_halo = cv2.inRange(ring, (5, 90, 120), (30, 255, 255))
+            halo_ratio = (float(cv2.countNonZero(warm_halo)) - area) / max(1.0, float(ring.shape[0] * ring.shape[1]) - area)
+            if halo_ratio > 0.32:
+                continue
         if not _is_in_hud_mask((x+bw//2)/w, (y+bh//2)/h):
             exits.append((int(x + bw // 2), int(y + bh // 2)))
     return exits
@@ -1836,23 +1854,31 @@ def build_interaction_zones_bgr(
     for nx,ny in camp_npcs:
         cv2.rectangle(forbidden,(nx-43,ny-12),(nx+43,ny+105),255,-1)
     cx, cy = w * 0.5, h * 0.47
-    radius = math.ceil(w * 0.18)
+    radius = math.ceil(w * 0.10)
+    exit_forbidden = np.zeros((h, w), np.uint8)
     for x, y in exits:
         dx, dy = x - cx, y - cy
         dist = math.hypot(dx, dy)
-        cv2.circle(forbidden, (x, y), radius, 255, -1)
+        cv2.circle(exit_forbidden, (x, y), radius, 255, -1)
         if dist > radius:
             cv2.circle(transit, (x, y), radius, 255, -1)
         elif dist > 0:
             cv2.circle(transit, (x, y), max(1, int(dist) - 1), 255, -1)
-        if 0 < dist <= w * 0.30:
+        if 0 < dist <= w * 0.24 and len(exits) <= 2:
             angle = math.atan2(dy, dx)
             triangle = np.int32([(round(cx), round(cy))] + [
                 (round(cx + 2*w*math.cos(a)), round(cy + 2*w*math.sin(a)))
-                for a in (angle - math.radians(38), angle + math.radians(38))
+                for a in (angle - math.radians(28), angle + math.radians(28))
             ])
-            cv2.fillConvexPoly(forbidden, triangle, 255)
-            cv2.ellipse(transit, (round(cx), round(cy)), (round(w*0.065),)*2, math.degrees(angle), -38, 38, 255, -1)
+            cv2.fillConvexPoly(exit_forbidden, triangle, 255)
+            cv2.ellipse(transit, (round(cx), round(cy)), (round(w*0.065),)*2, math.degrees(angle), -28, 28, 255, -1)
+    # Cap portal/exit forbidden coverage so lantern/floor false positives can never lock out the combat screen
+    if float(np.mean(exit_forbidden > 0)) > 0.28:
+        exit_forbidden.fill(0)
+        small_r = max(18, math.ceil(w * 0.055))
+        for x, y in exits:
+            cv2.circle(exit_forbidden, (x, y), small_r, 255, -1)
+    forbidden = cv2.bitwise_or(forbidden, exit_forbidden)
     forbidden = cv2.dilate(forbidden, np.ones((3, 3), np.uint8))
     if exits and all(math.hypot(x-cx, y-cy) > radius+2 for x, y in exits):
         root = np.s_[round(cy)-1:round(cy)+2, round(cx)-1:round(cx)+2]

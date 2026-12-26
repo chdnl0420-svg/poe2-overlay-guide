@@ -281,7 +281,8 @@ class Poe2GuideMCPServer:
         bot = state.read(root / "reflex_bot_status.json")
         stream_file = root / "continuous_stream_status.json"
         stream = state.read(stream_file)
-        vision_status = state.read(root / "vision_session_status.json")
+        local_train_status = Path(os.environ.get("LOCALAPPDATA") or "") / "Poe2Guide" / "training" / "vision_session_status.json"
+        vision_status = state.read(local_train_status) if local_train_status.is_file() else state.read(root / "vision_session_status.json")
         rest_sched = vision_status.get("rest_schedule") if isinstance(vision_status, dict) else None
         if not isinstance(rest_sched, dict):
             rest_sched = {}

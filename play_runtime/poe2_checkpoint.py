@@ -119,29 +119,32 @@ def revive_point(image, *, recap=False):
 
 
 def revive_point_from_overlay(image):
-    """Fallback death-screen detector using red '사망했습니다' banner + center revive button OCR."""
+    """Fallback death-screen detector using red '사망했습니다' banner + center revive button OCR/fallback."""
     if image is None or getattr(image, "ndim", 0) != 3 or image.shape[2] != 3:
         return None
     frame = cv2.resize(image, (960, 576)) if image.shape[:2] != (576, 960) else image
-    if bot.estimate_hp_mp_ratio_bgr(frame)[0] > 0.05:
+    hp_ratio = float(bot.estimate_hp_mp_ratio_bgr(frame)[0])
+    if hp_ratio > 0.18:
         return None
     if not _banner_visible(frame):
         return None
+    rows = []
     try:
         from . import panels as _panels
         crop = frame[375:455, 410:560]
-        rows = _panels.passive_text(crop)
+        rows = _panels.passive_text(crop) or []
     except Exception:
-        return None
+        rows = []
     has_death = False
     death_row = None
     revive_pt = None
     for row in rows:
         txt = str(row.get("text") or "")
-        if "사망" in txt:
+        low = txt.lower()
+        if any(k in txt for k in ("사망", "죽었")) or any(k in low for k in ("died", "dead")):
             has_death = True
             death_row = row
-        if "부활" in txt:
+        if any(k in txt for k in ("부활", "체크", "은신처", "마을")) or any(k in low for k in ("revive", "checkpoint", "resurrect")):
             rx = 410 + int(round(float(row["x"]) + float(row["w"]) * 0.5))
             ry = 375 + int(round(float(row["y"]) + float(row["h"]) * 0.5))
             revive_pt = (rx, ry)
@@ -150,7 +153,11 @@ def revive_point_from_overlay(image):
         rx = max(430, min(530, 410 + int(round(float(death_row["x"]) + float(death_row["w"]) * 0.5)) + 10))
         ry = max(418, min(442, 375 + int(round(float(death_row["y"]) + float(death_row["h"]))) + 26))
         revive_pt = (rx, ry)
-    if has_death and revive_pt is not None:
+    # If HP is definitively 0.0 and red death banner is visible, fall back to center revive button even if OCR mangles Korean glyphs
+    if revive_pt is None and hp_ratio <= 0.02:
+        revive_pt = (480, 430)
+        has_death = True
+    if (has_death or hp_ratio <= 0.02) and revive_pt is not None:
         ih, iw = image.shape[:2]
         return (
             round(revive_pt[0] * iw / 960),
