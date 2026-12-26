@@ -142,6 +142,7 @@ class Expedition:
         self.last_clear = data.get("last_clear", "")
         self.private_hub = data.get("private_hub", "")
         self.closest = data.get("closest", {})
+        self.unfinished = data.get("unfinished", self.zone if self.zone in self.seen - self.cleared else "")
         self.streak = 0
 
     def save(self):
@@ -150,7 +151,7 @@ class Expedition:
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages),
                     portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear,
-                    private_hub=self.private_hub, closest=self.closest)
+                    private_hub=self.private_hub, closest=self.closest, unfinished=self.unfinished)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
@@ -168,7 +169,7 @@ class Expedition:
             self.streak = self.streak + 1 if "complete" in signals else 0
         if atlas:
             if changed and zone not in self.seen:
-                if self.kind == "hideout" and not deaths:
+                if self.kind == "hideout" and not deaths and not self.unfinished:
                     reward["entered"] = 2.
                     if self.last_clear in self.returned and "activated" in self.stages:
                         self.cycles += 1
@@ -176,8 +177,12 @@ class Expedition:
                         reward["cycle"] = 3.
                 self.seen.add(zone)
                 self.stages.clear()
+            if zone not in self.cleared:
+                self.unfinished = zone
             if self.streak >= 2 and zone not in self.cleared:
                 self.cleared.add(zone)
+                self.unfinished = ""
+                self.stages.clear()
                 self.last_clear = zone
                 reward["clear"] = 5.
         elif kind == "hideout" and "unverified_hub" not in signals:
@@ -188,8 +193,10 @@ class Expedition:
                 elif self.zone and not self.seen and "hideout" not in self.stages:
                     reward["hideout"] = 1.5
                     self.stages.add("hideout")
+                elif self.zone and self.zone == self.unfinished and "voluntary_return" in signals:
+                    reward["early_exit"] = -2.25
             for index, name in enumerate(self.hub_events):
-                if (name in signals and name not in self.stages
+                if (not self.unfinished and name in signals and name not in self.stages
                         and (not index or self.hub_events[index - 1] in self.stages)):
                     reward[name] = self.points[name]
                     self.stages.add(name)

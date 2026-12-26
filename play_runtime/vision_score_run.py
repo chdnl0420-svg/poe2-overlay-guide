@@ -146,6 +146,10 @@ class ScoreRun:
                  "device":"atlas", "hideout":"hideout", "waypoint":"waypoint"}.get(offer.action.label)
         if stage and (stage != "inserted" or offer.screen == "atlas"):
             self.ui_actions[stage] = (offer,now,None)
+        if offer.action.label == "ring" and offer.screen == "field":
+            self.ui_actions["early_exit"] = (offer,now,None)
+        if offer.action.label == "ring" and offer.screen == "hideout":
+            self.ui_actions["entered"] = (offer,now,None)
         if offer.screen == "atlas" and offer.action.label == "activate":
             self.activation = (offer.zone, now, 0)
         if offer.screen == "atlas" and offer.action.label in ("close", "node"):
@@ -326,6 +330,7 @@ class ScoreRun:
             self.landmark.best = self.book.closest.get(zone)
             self.vitality = Vitality()
             self.zone = zone
+            self.reader.frontier = None
             self.last_enemy = None
             self.last_attack = -10.
             self.xp_floor = self.xp_confirm = None
@@ -354,6 +359,8 @@ class ScoreRun:
                 self.rewards["explore" if movement > 0 else "stall"] += movement
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
+            if captured-self.last_danger < 2. or self.book.last_clear == zone:
+                scene = replace(scene,offset=None)
         else:
             self.exploration.interrupt()
             self.vitality.observe(None)
@@ -368,6 +375,12 @@ class ScoreRun:
             self.rewards["approach"] += progress
         if kind == "hideout" and not self.private_hub(zone, captured):
             signals.add("unverified_hub")
+        transit = self.ui_actions.get("early_exit")
+        if (transit and transit[0].zone == self.book.zone
+                and 0 < captured - transit[1] <= 20. and not deaths and kind == "hideout"):
+            signals.add("voluntary_return")
+        if deaths:
+            self.ui_actions.pop("early_exit",None)
         if (scene.screen == "field" and self.pending and self.pending.zone == zone
                 and self.pending.action.label == "button" and "ring" in visible - self.was_open):
             signals.add("new_portal")

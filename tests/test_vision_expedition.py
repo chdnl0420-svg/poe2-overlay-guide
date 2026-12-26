@@ -197,6 +197,21 @@ def test_landmark_approach_only_scores_verified_new_best_and_no_backtrack_farmin
     assert mark.observe((135,0)) == 0.
 
 
+def test_premature_return_has_no_reopening_reward_and_is_not_a_completion(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book=Expedition(tmp_path)
+    book.observe("HideoutA:1","hideout",False,0,set())
+    assert book.observe("MapD:2","combat",True,0,set())["entered"]>0
+    returned=book.observe("HideoutA:1","hideout",False,0,{"voluntary_return"})
+    assert returned["early_exit"]<0 and "return" not in returned
+    assert not book.observe("HideoutA:1","hideout",False,0,{"atlas","selected"})
+    reloaded=Expedition(tmp_path)
+    assert not reloaded.observe("MapD:2","combat",True,0,set())
+    assert not reloaded.observe("HideoutA:1","hideout",False,0,set())
+    assert not reloaded.observe("MapE:3","combat",True,0,set())
+    assert reloaded.cycles == 0 and not reloaded.cleared
+
+
 def test_map_signal_recognizes_objective_not_remaining_text_or_gold():
     from play_runtime.vision_score_scene import map_complete, waystone_tier, portal_button
     assert map_complete(["지도 완료!"])

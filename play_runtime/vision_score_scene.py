@@ -51,8 +51,8 @@ _TEXT = {
 }
 
 
-def landmark_offset(raw, label):
-    if raw is None or label not in _TEXT:
+def _overlay_crop(raw):
+    if raw is None:
         return None
     h,w = raw.shape[:2]
     scale = 1351 / h
@@ -65,6 +65,42 @@ def landmark_offset(raw, label):
     orange = cv2.inRange(hsv[260:268,370:380],(3,155,146),(27,255,255))
     if not 12 <= cv2.countNonZero(orange) <= 55:
         return None
+    return crop,hsv
+
+
+def frontier_offsets(raw):
+    overlay = _overlay_crop(raw)
+    if overlay is None:
+        return ()
+    _,hsv = overlay
+    fog = cv2.inRange(hsv,(94,80,108),(106,216,245))
+    edges = cv2.inRange(hsv,(107,14,70),(149,103,225))
+    joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    points = []
+    for component in cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
+        if not 75 <= len(component) <= 640:
+            continue
+        curve = component[:,0,:].astype(np.float32)
+        center = curve.mean(axis=0)
+        _,_,axes = np.linalg.svd(curve-center,full_matrices=False)
+        uv = (curve-center) @ axes.T
+        length, height = np.ptp(uv,axis=0)
+        if not (36 < length < 275 and height < length*.51 and 1.1 < cv2.contourArea(component)/length < 5.9):
+            continue
+        ends = [curve[np.argmin(uv[:,0])],curve[np.argmax(uv[:,0])]]
+        if not all(12<x<738 and 12<y<516 and
+                   cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
+                   for x,y in ends):
+            continue
+        points.append(tuple(map(int,np.rint(center-(375,264)))))
+    return tuple(points)
+
+
+def landmark_offset(raw, label):
+    overlay = _overlay_crop(raw)
+    if overlay is None or label not in _TEXT:
+        return None
+    crop,hsv = overlay
     gray = cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
     glyph = _TEXT[label]
     response = cv2.matchTemplate(cv2.threshold(gray,129,255,cv2.THRESH_BINARY)[1],
@@ -417,6 +453,22 @@ class Reader:
     def __init__(self):
         self.ocr = None
         self.frame = self.original = None
+        self.frontier = None
+        self.frontier_misses = 0
+
+    def track_frontier(self, points):
+        if self.frontier is not None:
+            match = min(points,key=lambda p:np.linalg.norm(np.subtract(self.frontier,p)),default=None)
+            if match is not None and np.linalg.norm(np.subtract(self.frontier,match)) < 64:
+                self.frontier = match
+                self.frontier_misses = 0
+                return match
+            self.frontier_misses += 1
+            if self.frontier_misses < 2:
+                return None
+        self.frontier = min(points,key=lambda p:np.linalg.norm(p),default=None)
+        self.frontier_misses = 0
+        return self.frontier
 
     def bind(self, frame, original):
         self.frame = frame
@@ -495,7 +547,9 @@ class Reader:
             return None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
         field = self.field(frame, atlas, poll_banner)
-        return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals)
+        points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
+        return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
+                     offset=self.track_frontier(points))
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header
