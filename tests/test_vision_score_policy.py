@@ -126,6 +126,28 @@ def test_learned_distance_values_follow_measured_results_not_a_fixed_key(tmp_pat
     assert head.samples==count
 
 
+def test_duration_and_heading_predict_only_measured_progress_and_preserve_legacy_replay(tmp_path):
+    actions=np.array([[0,1,0,0,.29],[0,1,0,0,.8],[1,0,0,0,.29],[1,0,0,0,.8]],np.float32)
+    x=np.array([1.,0.,1.],np.float32)
+    policy=ScorePolicy(tmp_path,3,5,movement=slice(0,4),seed=17)
+    for _ in range(8):
+        for start in (x,x*[1.,1.,-1.]):
+            for row,change in zip(actions,(.11,.30,-.11,-.30)):
+                policy.update(start,row,0.,start-[0.,0.,change],actions)
+    policy.save()
+    def restored():
+        return ScorePolicy(tmp_path,3,5,movement=slice(0,4),duration=4)
+    full=restored()
+    assert full.updates==policy.updates==full.distance.samples
+    np.testing.assert_array_equal(policy.weights,full.weights)
+    q=full.distance.values(x,actions)
+    assert q[1]>q[0]*1.9>0>q[2]*1.9>q[3]
+    np.testing.assert_allclose(full.distance.values(x*.0,actions),0.)
+    assert np.argmax(full.distance.values([1.,0.,-.5],actions))==3
+    full.save()
+    np.testing.assert_allclose(restored().distance.values(x,actions),q)
+
+
 def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
     p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
     actions=np.eye(4,dtype=np.float32)

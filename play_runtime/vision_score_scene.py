@@ -79,7 +79,7 @@ def frontier_offsets(raw):
     _,hsv = overlay
     fog = cv2.inRange(hsv,(94,80,108),(106,216,245))
     edges = cv2.inRange(hsv,(107,14,70),(149,103,225))
-    joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((7,7),np.uint8))
     points = []
     for component in cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
         if not 75 <= len(component) <= 640:

@@ -205,6 +205,41 @@ def test_costs_measure_stall_and_resource_loss_not_a_specific_key_or_evade(tmp_p
     run.close()
 
 
+def test_map_walk_scored_over_entire_hold_and_retracing_cannot_farm_it(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    def take(run,t,point):
+        scene=Scene("field",life=1.,offset=point)
+        pool=options(scene,("move_down",))
+        monkeypatch.setattr(run.policy,"choose",lambda *a:next(i for i,c in enumerate(pool) if c.duration==1.6))
+        return run.offer(np.full((576,960,3),25,np.uint8),scene=scene,captured=t,zone="MapWalk:5",
+                         kind="combat",atlas=True,deaths=0,bound=("move_down",))
+    run=ScoreRun(tmp_path,FakeEncoder(),"walk")
+    p=take(run,1.,(53,182))
+    run.ack(p,True,1.01)
+    assert take(run,1.6,(51,150)) is None
+    assert take(run,2.1,(48,117)) is None
+    p=take(run,2.8,(48,117))
+    assert run.last_rewards.get("approach",0)>0
+    assert "delay" not in run.last_rewards and "stall" not in run.last_rewards
+    before=run.totals["approach"]
+    run.ack(p,True,2.81)
+    take(run,3.6,(52,152))
+    p=take(run,4.6,(53,182))
+    assert "delay" not in run.last_rewards
+    run.ack(p,True,4.61)
+    take(run,5.3,(51,150))
+    take(run,6.4,(48,117))
+    assert run.totals["approach"] == before
+    run.close()
+    again=ScoreRun(tmp_path,FakeEncoder(),"rejoin")
+    p=take(again,8.,(53,182))
+    again.ack(p,True,8.1)
+    take(again,8.8,(51,150))
+    take(again,9.8,(48,117))
+    assert not again.totals["approach"]
+    again.close()
+
+
 def test_only_loss_of_a_verified_open_goal_is_penalized(tmp_path):
     from play_runtime.vision_score_scene import Option, Target
     from types import SimpleNamespace

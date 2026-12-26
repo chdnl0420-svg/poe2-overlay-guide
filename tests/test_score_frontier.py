@@ -41,6 +41,17 @@ def test_wide_frontier_beyond_center_crop_is_not_dropped():
     assert any(240<py<320 for _,py in frontier_offsets(raw))
 
 
+def test_tiny_gap_across_a_verified_frontier_does_not_destroy_the_observation():
+    raw,(x,y)=sample()
+    cv2.line(raw,(x-82,y+80),(x+82,y+80),(180,139,68),3)
+    for dx in (-82,82):
+        cv2.line(raw,(x+dx,y+80),(x+dx,y+47),(158,131,131),2)
+    raw[y+75:y+86,x-2:x+3]=0
+    assert len(frontier_offsets(raw)) == 1
+    raw[y+75:y+86,x-26:x+31]=0
+    assert not frontier_offsets(raw)
+
+
 def test_sustained_frontier_is_an_observation_and_not_a_force_command():
     from play_runtime.vision_score_scene import Reader
     reader=Reader()

@@ -60,7 +60,7 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
-                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE)
+                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, duration=-4)
         self.book = Expedition(folder)
         self.landmark = Landmark()
         self.log_path = folder / "decisions.jsonl"
@@ -77,6 +77,8 @@ class ScoreRun:
         self.captures = {}
         self.last_enemy = None
         self.last_danger = -100.
+        self.moved = False
+        self.start_position = 0j
         self.approved = self.rejected = 0
         self.next_banner = 0.
         self.was_open = set()
@@ -363,7 +365,7 @@ class ScoreRun:
                 self.last_danger = captured
             movement = self.exploration.observe(frame, dt, danger=captured - self.last_danger < 2.)
             if movement:
-                self.rewards["explore" if movement > 0 else "stall"] += movement
+                self.rewards["explore" if movement > 0 else "stall" if self.exploration.stalled else "loop"] += movement
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
             if captured-self.last_danger < 2. or self.book.last_clear == zone:
@@ -374,9 +376,16 @@ class ScoreRun:
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
         signals = set(scene.signals)
+        field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
+        if field and self.pending and self.pending.zone == zone and self.pending.screen == scene.screen:
+            old = self.landmark.previous
+            if ((old and scene.offset and 5 <= np.linalg.norm(np.subtract(old,scene.offset)) < 64)
+                    or (self.exploration.verified >= 2 and abs(self.exploration.position-self.start_position) >= 12)):
+                self.moved = True
+                self.rewards.pop("stall",None)
         progress = self.landmark.observe(scene.offset)
         if (progress and zone and self.pending and self.pending.zone == zone
-                and scene.screen == self.pending.screen and scene.screen in ("town","hideout")):
+                and scene.screen == self.pending.screen and (field or scene.screen in ("town","hideout"))):
             self.book.closest[zone] = self.landmark.best
             self.book.save()
             self.rewards["approach"] += progress
@@ -457,7 +466,7 @@ class ScoreRun:
                 self.rewards["redundant_portal"] = -.35
             if (not terminal and scene.screen == previous.screen == "field" and atlas
                     and captured - self.last_danger >= 2. and not self.rewards
-                    and previous.offered > 1 and abs(scene.shift) < 2.):
+                    and previous.offered > 1 and not self.moved and abs(scene.shift) < 2.):
                 self.rewards["delay"] = -.065 * min(2., captured - self.ack_time)
                 used = previous.mana - scene.mana
                 if .04 <= used <= .5:
@@ -508,6 +517,8 @@ class ScoreRun:
         self.resolved = None
         self.ack_time = at
         self.pending = proposal
+        self.moved = False
+        self.start_position = self.exploration.position
         if any(k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):
             self.attack_confirmed(at)
         self.arm_verification(proposal, at)
@@ -526,6 +537,8 @@ class ScoreRun:
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
                       labels=offer.targets, signals=offer.signals, probability=round(offer.probability, 6),
                       life=round(offer.life,4), mana=round(offer.mana,4),
+                      start_offset=np.rint(offer.state[-2:]*160).astype(int).tolist() if offer.state[-3] else None,
+                      end_offset=self.landmark.previous if event == "result" and offer.zone == self.zone else None,
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
