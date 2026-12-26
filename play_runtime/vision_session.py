@@ -209,6 +209,10 @@ try:
 except ImportError:
     _VisionPerformanceEventCollector = None
     _make_perf_evidence_id = None
+try:
+    from .vision_performance_walk import WalkExam as _WalkExam
+except ImportError:
+    _WalkExam = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -4454,6 +4458,84 @@ def _valid_vision_hold_attack(attack):
     return attack.startswith("channel:") and len(attack) == 9 and attack[8] in _APPROVED_CHANNEL_KEYS
 
 
+class _WalkWire:
+    def __init__(self, exam):
+        self.exam = exam
+        self.last_seq = {}
+        self.source = None
+        self.frame = None
+
+    def interrupt(self):
+        self.frame = None
+        try:
+            self.exam.interrupt()
+        except Exception:
+            pass
+
+    def begin(self, frame, zone_key, zone_kind, after, base, source=None):
+        if self.source != source:
+            self.interrupt()
+            self.source = source
+        self.frame = frame
+        self.zone = dict(zone_key=zone_key, zone_kind=zone_kind)
+        self.after = after
+        self.base = base
+        self.keys = list(base.get("keys") or [])
+        self.calls = []
+        try:
+            self.exam.observe(frame, **self.zone, now=after)
+        except Exception:
+            self.interrupt()
+
+    def record(self, action, params, result, now):
+        if self.frame is not None:
+            self.calls.append((action, params, result, now))
+
+    def finish(self, actions, pred, candidate, approved):
+        if self.frame is None:
+            return
+        try:
+            if not approved:
+                self.interrupt()
+                return
+            if getattr(actions, "last_hold_was_keep", False) and not self.calls:
+                return
+            if len(self.calls) != 1:
+                self.interrupt()
+                return
+            action, params, result, now = self.calls[0]
+            keys = pred["keys"]
+            if candidate is None:
+                matched = pred is self.base and keys == self.keys
+            else:
+                matched = (pred is candidate["pred"] and keys == candidate["keys"]
+                           and params.get("direction") == candidate["dir"])
+            owner = actions.owner
+            seq = params.get("seq")
+            if not (
+                matched and all(k in _MOVE_KEYS for k in self.keys)
+                and action == "vision_hold" and _valid_vision_hold_params(params)
+                and params["direction"] and params["attack"] == ""
+                and params["owner"] == owner and seq > self.last_seq.get(owner, 0)
+                and sorted(keys) == sorted(_vision_hold_labels(params, {}))
+                and isinstance(result, dict) and result.get("ok") is True
+                and result.get("owner", owner) == owner
+                and type(result.get("seq")) is int and result["seq"] == seq
+                and result.get("direction") == params["direction"] and result.get("attack") == ""
+                and not _is_cooldown_result(result)
+                and not any(result.get(k) for k in ("error", "skipped", "vetoed", "dropped", "redirected", "stale", "cooldown", "interrupted"))
+                and 0 <= now - self.after < _action_stale_limit_sec(mouse_curve_dispatched=False)
+            ):
+                self.interrupt()
+                return
+            self.last_seq[owner] = seq
+            self.exam.ack(self.frame, direction=params["direction"], **self.zone, seq=seq, now=now)
+        except Exception:
+            self.interrupt()
+        finally:
+            self.frame = None
+
+
 def _valid_vision_hold_params(params):
     if not isinstance(params, dict):
         return False
@@ -5116,7 +5198,14 @@ def _play(
             except Exception:
                 pass
 
+    diag._walk_wire = None
+
+    def interrupt_walk():
+        if getattr(diag, "_walk_wire", None) is not None:
+            diag._walk_wire.interrupt()
+
     def release_worker(action, params):
+        interrupt_walk()
         interrupt_ppo()
         result = bot.call_worker(action, params)
         if action == "vision_release":
@@ -5124,6 +5213,7 @@ def _play(
         return result
 
     def release_inputs():
+        interrupt_walk()
         interrupt_ppo()
         if actions is not None:
             try:
@@ -5132,6 +5222,7 @@ def _play(
                 pass
 
     def release_held_inputs():
+        interrupt_walk()
         interrupt_ppo()
         if _actions_holding(actions):
             release_inputs()
@@ -6097,6 +6188,11 @@ def _play(
                 )
             except Exception:
                 perf_events = None
+        if perf_events is not None and _WalkExam is not None:
+            try:
+                diag._walk_wire = _WalkWire(_WalkExam(perf_events))
+            except Exception:
+                diag._walk_wire = None
         perf_prev_deaths = _policy_baselines["combat_prev_deaths"]
         perf_prev_zone_kind = "unknown"
         perf_prev_zone_key = ""
@@ -6228,6 +6324,7 @@ def _play(
                 opp_no_evidence_streak = min(opp_no_evidence_streak + 1, 4)
 
         def teardown_runtime(*, close_session=False, close_source=False, release=True):
+            interrupt_walk()
             nonlocal session, escape_thread, overlay, source, user_seq, our_teardown_flags
             interrupt_ppo()
             reset_opportunity()
@@ -6814,6 +6911,7 @@ def _play(
                         stop_label=stop_label,
                         mode_label=mode_label,
                     )
+                    pre_kind = "unknown"
                     pre_changed = False
                     if practice is True and not preview and PracticePPO is not None:
                         pre_kind, pre_changed = zone_tracker.poll(force=True)
@@ -6822,6 +6920,8 @@ def _play(
                         perf_prev_deaths = _perf_deaths_now
                         _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
                         _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
+                        if pre_changed or _perf_deaths_delta or pre_kind not in ("field", "combat") or screen_check_exc is not None:
+                            interrupt_walk()
                         if _trusted_pre_changed:
                             perf_zone_transition_seq += 1
                             if perf_exit_click_acked and _make_perf_evidence_id is not None:
@@ -7558,6 +7658,7 @@ def _play(
                         diag.record_veto("prediction_stale", "예측 지연으로 해당 프레임을 건너뜁니다.")
                         continue
                     consecutive_recoveries = 0
+                    _walk_base = prediction
                     town_state_before = (
                         _town_state_name(getattr(town_gate, "state", ""))
                         if town_gate is not None
@@ -8852,6 +8953,25 @@ def _play(
                             )
                             or (vision_portal_rl is not None and bool(getattr(vision_portal_rl, "return_requested", False)))
                         )
+                        if getattr(diag, "_walk_wire", None) is not None:
+                            _walk_zone = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
+                            if (
+                                screen_check_exc is None and not pre_changed and not zone_changed
+                                and zone_kind in ("field", "combat") and zone_kind == pre_kind
+                                and _walk_zone == _perf_z_name and _walk_zone not in ("", "unknown")
+                                and not (_deaths_delta or _perf_deaths_delta or _atlas_map_done)
+                                and not combat_rl_engaged_now and combat_last_flask_mono < after
+                                and prediction is _walk_base and isinstance(prediction, dict)
+                                and ranged.permit is None and drop in ("", "empty_keys")
+                                and isinstance(keys, list) and all(k in _MOVE_KEYS for k in keys)
+                                and 0 <= time.monotonic() - after < .4
+                            ):
+                                diag._walk_wire.begin(
+                                    frame, _walk_zone, zone_kind, after, prediction,
+                                    (target, getattr(getattr(session, "worker", None), "pid", None)),
+                                )
+                            else:
+                                interrupt_walk()
                         if vision_move_rl is not None:
                             _move_ack_state = getattr(vision_move_rl, "_session_move_ack", None)
                             _move_zone_key = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown")
@@ -8916,7 +9036,7 @@ def _play(
                                     move_rl_prev_frame = frame.copy()
                                 except Exception:
                                     setattr(vision_move_rl, "_session_move_ack", None)
-                            if perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
+                            if getattr(diag, "_walk_wire", None) is None and perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
                                 try:
                                     perf_events.observe_move_outcome(
                                         zone_key=_move_zone_key,
@@ -8989,6 +9109,8 @@ def _play(
                                     if _pdec.action_type == "open_portal":
                                         if not lost.is_set() and 0 <= time.monotonic() - after < .40:
                                             _pkey = str(_pdec.portal_key or "t")
+                                            if getattr(diag, "_walk_wire", None) is not None:
+                                                diag._walk_wire.interrupt()
                                             _p_res = bot.call_worker("press_key", {"keys": _pkey, "holdMs": 55})
                                             if _is_cooldown_result(_p_res):
                                                 worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
@@ -9137,7 +9259,7 @@ def _play(
                                     if hasattr(vision_move_rl, "clear_pending"):
                                         vision_move_rl.clear_pending()
                                     setattr(vision_move_rl, "_session_move_ack", None)
-                                    if perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
+                                    if getattr(diag, "_walk_wire", None) is None and perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
                                         try:
                                             perf_events.observe_move_outcome(
                                                 zone_key=str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown"),
@@ -9889,6 +10011,8 @@ def _play(
                                 if action == "mouse_curve" and isinstance(result, dict) and result.get("ok") is True:
                                     mouse_curve_dispatched = True
                                 dispatch_end = time.monotonic()
+                                if getattr(diag, "_walk_wire", None) is not None:
+                                    diag._walk_wire.record(action, params, result, dispatch_end)
                                 dispatch_ms = max(0.0, (dispatch_end - dispatch_start) * 1000.0)
                                 if (decision is not None and ppo_active and action == "vision_hold"
                                         and result.get("ok") is True and not _is_cooldown_result(result)):
@@ -10080,6 +10204,12 @@ def _play(
                                 worker=worker,
                             )
                         guard()
+                        if getattr(diag, "_walk_wire", None) is not None:
+                            diag._walk_wire.finish(
+                                actions, eff_prediction, _move_rl_candidate,
+                                use_sustained and success is True and not drop
+                                and not (veto_hit or cooldown_hit or no_frame_gap_hit),
+                            )
                         if veto_hit and ranged.permit is not None:
                             ranged_gate.reset()
                             clicks.reset_pair()
@@ -10113,7 +10243,7 @@ def _play(
                                         "seq": _move_rl_candidate.get("ack_seq"),
                                     },
                                 )
-                                if perf_events is not None and hasattr(perf_events, "note_move_action_acked"):
+                                if getattr(diag, "_walk_wire", None) is None and perf_events is not None and hasattr(perf_events, "note_move_action_acked"):
                                     try:
                                         perf_events.note_move_action_acked(
                                             direction=_move_rl_candidate["dir"],
