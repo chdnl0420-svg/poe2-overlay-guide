@@ -343,6 +343,11 @@ class BuildRLRuntime:
         self._decisions = 0
         self._learns = 0
         self._last_action: Optional[str] = None
+        self._recommended_focus: str = "balanced"
+        self._next_passive_goal: str = "balanced_bow_evasion_nodes"
+        self._upgrade_action: str = "maintain_balanced_keep_quiver"
+        self._bow_rule: str = "ice_shot_dps_only"
+        self._quiver_locked: bool = True
         self._last_reward: Optional[float] = None
         self._last_before_prob: Optional[float] = None
         self._last_after_prob: Optional[float] = None
@@ -441,6 +446,44 @@ class BuildRLRuntime:
             self._append_log(entry)
             return entry
 
+    def update_live_guidance(
+        self,
+        *,
+        deaths_count: int = 0,
+        recent_death_rate: float = 0.0,
+        flask_uses: int = 0,
+        attacks: int = 0,
+        dodges: int = 0,
+        hp_ratio: float = 1.0,
+        clear_speed_norm: float = 0.5,
+        dps_weight: float = 0.5,
+        ehp_weight: float = 0.5,
+    ) -> Dict[str, Any]:
+        """실시간 전투·생존 지표로 DPS vs EHP 우선순위 및 패시브/장비 목표를 갱신한다.
+
+        사용자 빌드 원칙:
+        - 활(bow): 얼음화살(Ice Shot) DPS 상승(물리DPS·스킬레벨·화살갈라짐·공격속도) 중심.
+        - 화살통(quiver): 교체 금지(quiver_locked=True), 마나 획득은 화살통에서만 허용.
+        """
+        guidance = evaluate_live_build_strategy(
+            deaths_count=deaths_count,
+            recent_death_rate=recent_death_rate,
+            flask_uses=flask_uses,
+            attacks=attacks,
+            dodges=dodges,
+            hp_ratio=hp_ratio,
+            clear_speed_norm=clear_speed_norm,
+            dps_weight=dps_weight,
+            ehp_weight=ehp_weight,
+        )
+        with self._lock:
+            self._recommended_focus = str(guidance["recommended_focus"])
+            self._next_passive_goal = str(guidance["next_passive_goal"])
+            self._upgrade_action = str(guidance["upgrade_action"])
+            self._bow_rule = str(guidance["bow_rule"])
+            self._quiver_locked = True
+        return guidance
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -450,10 +493,66 @@ class BuildRLRuntime:
                 "last_reward": self._last_reward,
                 "last_before_prob": self._last_before_prob,
                 "last_after_prob": self._last_after_prob,
+                "recommended_focus": self._recommended_focus,
+                "next_passive_goal": self._next_passive_goal,
+                "upgrade_action": self._upgrade_action,
+                "bow_rule": self._bow_rule,
+                "quiver_locked": self._quiver_locked,
                 "policy_changed": self.agent.policy_id != self._initial_policy_id,
                 "policy_id": self.agent.policy_id,
                 "policy_path": str(self.policy_path),
             }
+
+
+def evaluate_live_build_strategy(
+    *,
+    deaths_count: int = 0,
+    recent_death_rate: float = 0.0,
+    flask_uses: int = 0,
+    attacks: int = 0,
+    dodges: int = 0,
+    hp_ratio: float = 1.0,
+    clear_speed_norm: float = 0.5,
+    dps_weight: float = 0.5,
+    ehp_weight: float = 0.5,
+) -> Dict[str, Any]:
+    """전투 실측 기반 DPS↔EHP 트레이드오프 및 패시브/장비 전략 판단 (화살통 고정·얼음화살 DPS 원칙)."""
+    deaths = max(0, int(deaths_count))
+    death_rate = max(0.0, min(1.0, float(recent_death_rate)))
+    hp = max(0.0, min(1.0, float(hp_ratio)))
+    clear_spd = max(0.0, min(1.0, float(clear_speed_norm)))
+    survival_pressure = (
+        deaths >= 2
+        or death_rate >= 0.35
+        or (int(flask_uses) >= 3 and hp < 0.65)
+        or (float(ehp_weight) >= 0.60 and (deaths >= 1 or hp < 0.72))
+    )
+    offense_needed = (
+        deaths == 0
+        and death_rate < 0.15
+        and hp >= 0.70
+        and (clear_spd < 0.60 or float(dps_weight) >= 0.56 or (int(attacks) >= 4 and int(dodges) <= 1))
+    )
+    if survival_pressure:
+        focus = "ehp"
+        passive_goal = "life_evasion_res_nodes"
+        upgrade_action = "upgrade_armor_ehp_keep_quiver"
+    elif offense_needed:
+        focus = "dps"
+        passive_goal = "ice_shot_cold_bow_dps_nodes"
+        upgrade_action = "upgrade_bow_ice_shot_dps_keep_quiver"
+    else:
+        focus = "balanced"
+        passive_goal = "balanced_bow_evasion_nodes"
+        upgrade_action = "maintain_balanced_keep_quiver"
+    return {
+        "recommended_focus": focus,
+        "next_passive_goal": passive_goal,
+        "upgrade_action": upgrade_action,
+        "bow_rule": "ice_shot_dps_only",
+        "quiver_locked": True,
+        "mana_on_kill_slot": "quiver_only",
+    }
 
 
 def recommend_build_focus(

@@ -6518,26 +6518,52 @@ def _play(
                                             diag.record_hideout_executor(hideout_executor.snapshot())
                                         diag.record_trade_rl(trade_rl.snapshot())
                                     if build_rl is not None and _BuildStateFeatures is not None:
+                                        _c_snap = combat_rl.snapshot() if combat_rl is not None else {}
+                                        _b_bal = balance_tracker.snapshot() if balance_tracker is not None else {}
+                                        _revive_deaths = int(diag.gate_reasons.get("revive_click", 0))
+                                        _eff_deaths = max(int(_tb_deaths), _revive_deaths)
+                                        _eff_death_rate = min(1.0, _eff_deaths / 3.0)
+                                        _c_attacks = int(_c_snap.get("attacks", 0) or 0)
+                                        _c_dodges = int(_c_snap.get("dodges", 0) or 0)
+                                        _c_flasks = int(_c_snap.get("flasks", 0) or 0)
+                                        _clear_spd = min(1.0, max(0.25, 0.45 + 0.05 * min(10, _c_attacks) - 0.15 * _eff_deaths))
+                                        _hp_est = float((diag._hud_diag or {}).get("l_dom", 0.90) or 0.90) if isinstance(getattr(diag, "_hud_diag", None), dict) else 0.90
                                         if trade_build_last_step_mono > 0:
                                             build_rl.observe_outcome(
                                                 survival_delta=0.20 if (_tb_deaths_delta == 0 and not _in_hub) else 0.0,
                                                 currency_rate_delta=_curr_cph_delta_norm,
                                                 death_rate_increased=(_tb_deaths_delta > 0),
                                             )
+                                        _cur_atlas_tier = int((atlas_rl.snapshot().get("target_tier", 1) if atlas_rl is not None else 1) or 1)
                                         _b_state = _BuildStateFeatures(
                                             is_hideout=_in_hub,
-                                            recent_death_rate=min(1.0, _tb_deaths / 3.0),
-                                            clear_speed_norm=0.5,
-                                            tier_norm=1 / 16.0,
+                                            recent_death_rate=_eff_death_rate,
+                                            clear_speed_norm=_clear_spd,
+                                            tier_norm=min(1.0, max(0.0, _cur_atlas_tier / 16.0)),
                                             unspent_passive_norm=0.0,
                                             weapon_set_gap=0.2 if _in_hub else 0.0,
                                             respec_budget_norm=0.5 if _in_hub else 0.0,
                                         )
                                         _b_dec = build_rl.decide(_b_state, esc_pressed=False, foreground_ok=True)
+                                        _b_guidance = build_rl.update_live_guidance(
+                                            deaths_count=_eff_deaths,
+                                            recent_death_rate=_eff_death_rate,
+                                            flask_uses=_c_flasks,
+                                            attacks=_c_attacks,
+                                            dodges=_c_dodges,
+                                            hp_ratio=min(1.0, max(0.0, _hp_est)),
+                                            clear_speed_norm=_clear_spd,
+                                            dps_weight=float(_b_bal.get("dps_weight", 0.5) or 0.5),
+                                            ehp_weight=float(_b_bal.get("ehp_weight", 0.5) or 0.5),
+                                        )
                                         if hideout_executor is not None and _in_hub and _b_dec.active and _b_dec.action in ("invest_offense_passive", "invest_defense_passive", "tune_weapon_set_split"):
                                             hideout_executor.enqueue("build_rl", _b_dec.action, is_hideout=True)
                                             diag.record_hideout_executor(hideout_executor.snapshot())
                                         diag.record_build_rl(build_rl.snapshot())
+                                        if isinstance(_b_bal, dict):
+                                            _merged_metrics = dict(_b_bal)
+                                            _merged_metrics.update(_b_guidance)
+                                            diag.record_build_metrics(_merged_metrics)
                                     trade_build_last_step_mono = _tb_now
                                     trade_build_prev_deaths = _tb_deaths
                             except Exception:
@@ -6582,28 +6608,55 @@ def _play(
                                     _arl_deaths_delta > 0
                                     or _arl_score > atlas_rl_prev_score
                                     or _arl_last_reason == "no_waystone_candidates"
+                                    or (_arl_now - atlas_rl_last_step_mono) >= 15.0
                                 )
                                 if _arl_due:
+                                    _arl_revive_deaths = int(diag.gate_reasons.get("revive_click", 0))
+                                    _arl_eff_deaths = max(_arl_deaths, _arl_revive_deaths)
+                                    _arl_pickups = int(getattr(vision_loot_rl, "pickups", 0) or 0) if vision_loot_rl is not None else 0
+                                    _arl_c_snap = combat_rl.snapshot() if combat_rl is not None else {}
+                                    _arl_attacks = int(_arl_c_snap.get("attacks", 0) or 0)
+                                    _arl_clear_spd = min(1.0, max(0.25, 0.45 + 0.05 * min(10, _arl_attacks) - 0.15 * _arl_eff_deaths))
+                                    _arl_cph = float((diag._currency_metrics_summary or {}).get("currency_per_hour", 0.0) or 0.0) if isinstance(getattr(diag, "_currency_metrics_summary", None), dict) else 0.0
+                                    _arl_cph_norm = min(1.0, max(0.0, (_arl_cph + _arl_pickups * 5.0) / 100.0))
                                     atlas_rl.observe_outcome(
                                         map_entered_or_cleared=(_arl_score > atlas_rl_prev_score),
+                                        higher_tier_survived=(_arl_deaths_delta == 0 and _arl_eff_deaths == 0 and _arl_attacks >= 2),
+                                        currency_delta_exalted=float(_arl_pickups) * 0.5,
                                         deaths_delta=_arl_deaths_delta,
                                         no_waystone_stalled=(_arl_last_reason == "no_waystone_candidates"),
                                     )
                                     _arl_state = _AtlasStateFeatures(
                                         tier_norm=min(1.0, max(0.0, _arl_tier / 16.0)),
-                                        recent_death_rate=min(1.0, _arl_deaths / 3.0),
+                                        recent_death_rate=min(1.0, _arl_eff_deaths / 3.0),
                                         has_waystone=(_arl_last_reason != "no_waystone_candidates"),
                                         inventory_free_ratio=0.7,
-                                        clear_speed_norm=0.5,
-                                        currency_rate_norm=0.0,
+                                        clear_speed_norm=_arl_clear_spd,
+                                        currency_rate_norm=_arl_cph_norm,
                                         is_hideout=(pre_kind in ("hideout", "town")),
                                     )
                                     _arl_dec = atlas_rl.decide(_arl_state, esc_pressed=False, foreground_ok=True)
+                                    _arl_plan = atlas_rl.update_live_strategy(
+                                        current_tier=_arl_tier,
+                                        deaths_count=_arl_eff_deaths,
+                                        recent_death_rate=min(1.0, _arl_eff_deaths / 3.0),
+                                        clear_speed_norm=_arl_clear_spd,
+                                        pickups=_arl_pickups,
+                                        currency_per_hour=_arl_cph,
+                                        rl_action=_arl_dec.action if _arl_dec.active else None,
+                                    )
+                                    if vision_hideout_rl is not None:
+                                        vision_hideout_rl.set_next_map_plan(
+                                            target_tier=int(_arl_plan["target_tier"]),
+                                            selected_content=str(_arl_plan["selected_content"]),
+                                        )
+                                        diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
                                     if _arl_dec.active and _arl_dec.stash_steps and pre_kind in ("hideout", "town") and _arl_last_reason == "no_waystone_candidates":
                                         atlas_rl_pending_steps.extend(_arl_dec.stash_steps)
                                     diag.record_atlas_rl(atlas_rl.snapshot())
                                     atlas_rl_prev_deaths = _arl_deaths
                                     atlas_rl_prev_score = _arl_score
+                                    atlas_rl_last_step_mono = _arl_now
                             except Exception:
                                 pass
                         if (pre_kind in ("hideout", "town")

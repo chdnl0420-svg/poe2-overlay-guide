@@ -433,6 +433,10 @@ class AtlasRLRuntime:
         self._decisions = 0
         self._learns = 0
         self._last_action: Optional[str] = None
+        self._selected_content: str = "ritual_standard"
+        self._target_tier: int = 1
+        self._tier_action: str = "hold"
+        self._failure_strategy: str = "none"
         self._last_reward: Optional[float] = None
         self._last_before_prob: Optional[float] = None
         self._last_after_prob: Optional[float] = None
@@ -551,6 +555,34 @@ class AtlasRLRuntime:
             self._append_log(entry)
             return entry
 
+    def update_live_strategy(
+        self,
+        *,
+        current_tier: int = 1,
+        deaths_count: int = 0,
+        recent_death_rate: float = 0.0,
+        clear_speed_norm: float = 0.5,
+        pickups: int = 0,
+        currency_per_hour: float = 0.0,
+        rl_action: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """생존·수익 실측 기반으로 고수익 아틀라스 컨텐츠와 목표 티어(up/hold/down)를 갱신한다."""
+        plan = select_atlas_tier_and_content(
+            current_tier=current_tier,
+            deaths_count=deaths_count,
+            recent_death_rate=recent_death_rate,
+            clear_speed_norm=clear_speed_norm,
+            pickups=pickups,
+            currency_per_hour=currency_per_hour,
+            rl_action=rl_action or self._last_action,
+        )
+        with self._lock:
+            self._selected_content = str(plan["selected_content"])
+            self._target_tier = int(plan["target_tier"])
+            self._tier_action = str(plan["tier_action"])
+            self._failure_strategy = str(plan["failure_strategy"])
+        return plan
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -560,7 +592,70 @@ class AtlasRLRuntime:
                 "last_reward": self._last_reward,
                 "last_before_prob": self._last_before_prob,
                 "last_after_prob": self._last_after_prob,
+                "selected_content": self._selected_content,
+                "target_tier": self._target_tier,
+                "tier_action": self._tier_action,
+                "failure_strategy": self._failure_strategy,
                 "policy_changed": self.agent.policy_id != self._initial_policy_id,
                 "policy_id": self.agent.policy_id,
                 "policy_path": str(self.policy_path),
             }
+
+
+def select_atlas_tier_and_content(
+    *,
+    current_tier: int = 1,
+    deaths_count: int = 0,
+    recent_death_rate: float = 0.0,
+    clear_speed_norm: float = 0.5,
+    pickups: int = 0,
+    currency_per_hour: float = 0.0,
+    rl_action: Optional[str] = None,
+) -> Dict[str, Any]:
+    """생존(사망률)과 파밍 수익(줍기·시간당 커런시)을 결합해 아틀라스 목표 티어와 고수익 컨텐츠를 결정."""
+    tier = max(1, min(16, int(current_tier or 1)))
+    deaths = max(0, int(deaths_count))
+    death_rate = max(0.0, min(1.0, float(recent_death_rate)))
+    clear_spd = max(0.0, min(1.0, float(clear_speed_norm)))
+    cph = max(0.0, float(currency_per_hour))
+    act = str(rl_action or "")
+
+    high_risk = deaths >= 2 or death_rate >= 0.35 or act == "step_down_tier"
+    stable_profit = (
+        deaths == 0
+        and death_rate < 0.10
+        and clear_spd >= 0.55
+        and (int(pickups) >= 1 or cph >= 15.0 or act == "step_up_tier")
+    )
+
+    if high_risk:
+        if tier > 1:
+            return {
+                "tier_action": "down",
+                "target_tier": max(1, tier - 1),
+                "selected_content": "safe_standard_mapping",
+                "failure_strategy": "lower_tier_and_boost_ehp",
+            }
+        return {
+            "tier_action": "hold",
+            "target_tier": 1,
+            "selected_content": "safe_standard_mapping",
+            "failure_strategy": "boost_ehp_at_t1",
+        }
+
+    if stable_profit:
+        next_tier = min(16, tier + 1)
+        content = "breach_delirium" if (cph >= 40.0 or next_tier >= 10) else "ritual_expedition"
+        return {
+            "tier_action": "up" if next_tier > tier else "hold",
+            "target_tier": next_tier,
+            "selected_content": content,
+            "failure_strategy": "none",
+        }
+
+    return {
+        "tier_action": "hold",
+        "target_tier": tier,
+        "selected_content": "ritual_standard",
+        "failure_strategy": "none",
+    }

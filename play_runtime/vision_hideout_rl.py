@@ -245,6 +245,8 @@ class VisionHideoutPolicyRL:
         self.last_reward: float = 0.0
         self.last_action: str = ""
         self.policy_changed: bool = False
+        self.target_tier: int = 1
+        self.selected_content: str = "ritual_standard"
 
         self._last_action_mono: float = -999.0
         self._last_portal_click_mono: float = -999.0
@@ -517,6 +519,11 @@ class VisionHideoutPolicyRL:
 
         return None
 
+    def set_next_map_plan(self, *, target_tier: int, selected_content: str) -> None:
+        """atlas_rl이 결정한 다음 맵 티어와 고수익 컨텐츠 계획을 은신처 재진입 단계에 반영한다."""
+        self.target_tier = max(1, min(16, int(target_tier or 1)))
+        self.selected_content = str(selected_content or "ritual_standard")
+
     def snapshot(self) -> Dict[str, object]:
         return {
             "active": True,
@@ -526,6 +533,8 @@ class VisionHideoutPolicyRL:
             "stash_deposits": int(self.stash_deposits),
             "maps_opened": int(self.maps_opened),
             "reentries": int(self.reentries),
+            "target_tier": int(self.target_tier),
+            "selected_content": str(self.selected_content),
             "last_reward": round(float(self.last_reward), 4),
             "last_action": str(self.last_action),
             "policy_changed": bool(self.policy_changed),
