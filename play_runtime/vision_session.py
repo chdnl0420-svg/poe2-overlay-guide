@@ -3532,17 +3532,53 @@ def _predict(predictor, frame):
     return predictor.predict(pixels)
 
 
-def _healthy(read, path, pid, stamp="ts"):
+def _healthy(read, path, pid, stamp="ts", max_age=1.25):
     data = read(path)
     now = time.time()
+    limit = float(max_age)
     if not (data.get("pid") == pid and data.get("running") is True
-            and -0.1 <= now - data.get(stamp, 0) < 1.25):
+            and -0.1 <= now - data.get(stamp, 0) < limit):
         return False
     try:
         mtime = path.stat().st_mtime
     except OSError:
         return False
-    return -0.1 <= now - mtime < 1.25
+    return -0.1 <= now - mtime < limit
+
+
+def _maybe_refresh_healthy_hud_diag(
+    diag,
+    bot,
+    frame,
+    *,
+    zone_kind="",
+    now_mono=None,
+    last_refresh_mono=-999.0,
+    interval_sec=1.5,
+):
+    """Overwrite stale unsafe_screen hud_diag once healthy ingame HUD frames resume."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    prev = getattr(diag, "_hud_diag", None)
+    was_unhealthy = isinstance(prev, dict) and (prev.get("hud") is False or bool(prev.get("detail")))
+    if not was_unhealthy and (now - float(last_refresh_mono)) < float(interval_sec):
+        return float(last_refresh_mono)
+    try:
+        diag_fn = getattr(bot, "diagnose_ingame_hud_bgr", None)
+        info = diag_fn(frame) if callable(diag_fn) else {}
+        if not isinstance(info, dict):
+            info = {}
+        info["hud"] = True
+        info["detail"] = ""
+        info["zone_kind"] = str(zone_kind or "")
+        est_fn = getattr(bot, "estimate_hp_mp_ratio_bgr", None)
+        if callable(est_fn):
+            hp_d, mp_d = est_fn(frame)
+            info["hp"] = round(float(hp_d), 3)
+            info["mp"] = round(float(mp_d), 3)
+        diag.record_hud_diag(info)
+        return now
+    except Exception:
+        return float(last_refresh_mono)
 
 
 def _file_snapshot(paths):
@@ -5189,6 +5225,14 @@ def _play(
                         preview_guard()
                         _require(rect == demo._client(hwnd), "게임 창 크기가 변경되었습니다.", code="client_rect_changed", category="focus")
                         diag.record_frame()
+                    if screen_check_exc is None:
+                        last_hud_diag_refresh_mono = _maybe_refresh_healthy_hud_diag(
+                            diag,
+                            bot,
+                            frame,
+                            zone_kind=str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or ""),
+                            last_refresh_mono=last_hud_diag_refresh_mono,
+                        )
                         prediction = _predict(predictor, frame)
                         diag.record_prediction(prediction)
                         preview_guard()
@@ -5288,6 +5332,7 @@ def _play(
         field_explore_idx = 0
         field_explore_rot_at = 0.0
         last_revive_click_mono = 0.0
+        last_hud_diag_refresh_mono = -999.0
         combat_prev_hp_ratio = None
         combat_last_hit_mono = -999.0
         combat_last_flask_mono = -999.0
@@ -5462,7 +5507,7 @@ def _play(
             if _actions_in_cooldown(actions, now_mono) or now_mono < worker_cooldown_until:
                 reset_opportunity()
                 return
-            if overlay is None or not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid):
+            if overlay is None or not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0):
                 reset_opportunity()
                 return
             if panel_veto is not None:
@@ -5683,7 +5728,7 @@ def _play(
                 else:
                     guard_fn()
                     _require(
-                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0),
                         "오버레이 하트비트가 끊겨 복구합니다.",
                         code="overlay_unhealthy",
                         category="overlay",
@@ -5737,7 +5782,7 @@ def _play(
             overlay = session.spawn(controller.command("overlay"))
             session.children.append(overlay)
             deadline = time.monotonic() + 5
-            while not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid):
+            while not _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0):
                 guard_fn()
                 _require(
                     time.monotonic() < deadline,
@@ -6031,6 +6076,14 @@ def _play(
                         category="focus",
                     )
                     diag.record_frame()
+                    if screen_check_exc is None:
+                        last_hud_diag_refresh_mono = _maybe_refresh_healthy_hud_diag(
+                            diag,
+                            bot,
+                            frame,
+                            zone_kind=str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or ""),
+                            last_refresh_mono=last_hud_diag_refresh_mono,
+                        )
                     frame_sig = _frame_visual_sig(frame)
                     diag.record_frame_progress(frame_sig)
                     if clicks.observe_frame(frame_sig):
@@ -6697,7 +6750,7 @@ def _play(
                                     if hover_pt is not None:
                                         guard()
                                         _require(
-                                            _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                            _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0),
                                             "오버레이 하트비트가 끊겨 복구합니다.",
                                             code="overlay_unhealthy",
                                             category="overlay",
@@ -6983,7 +7036,7 @@ def _play(
                                         )
                                         return False
                                     _require(
-                                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                        _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0),
                                         "오버레이 하트비트가 끊겨 복구합니다.",
                                         code="overlay_unhealthy",
                                         category="overlay",
@@ -7889,7 +7942,7 @@ def _play(
                                                 detail=f"{rkey}:{verified_roles.get(rkey) or 'unknown'}",
                                             )
                                 _require(
-                                    _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid),
+                                    _healthy(read, bot.OVERLAY_HEARTBEAT_FILE, overlay.pid, max_age=3.0),
                                     "오버레이 하트비트가 끊겨 복구합니다.",
                                     code="overlay_unhealthy",
                                     category="overlay",

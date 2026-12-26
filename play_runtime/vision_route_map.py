@@ -310,6 +310,7 @@ class VisionRouteMapTracker:
         self._goal_cell: tuple[int, int] | None = None
         self._goal_seq: int = 0
         self._blocked_streak: int = 0
+        self._align_lost_streak: int = 0
         self._last_cost: float | None = None
         self._best_cost_by_goal: dict[str, float] = {}
         self._last_reset_reason: str = reason
@@ -318,28 +319,30 @@ class VisionRouteMapTracker:
         def dist(cell: tuple[int, int]) -> float:
             return math.hypot(cell[0] - pos[0], cell[1] - pos[1])
 
+        def _pick_reachable(ordered_cands: list[tuple[int, int]]) -> tuple[int, int] | None:
+            for cand in ordered_cands[:40]:
+                cost, dirs = _bfs_shortest_path(pos, cand, self._walkable_cells, self._wall_cells)
+                if cost is not None and dirs:
+                    return cand
+            return None
+
+        chosen: tuple[int, int] | None = None
         frontier_cands = [c for c in self._frontier_cells if c in self._walkable_cells and c != pos]
         if frontier_cands:
-            far = [c for c in frontier_cands if dist(c) >= _MIN_FRONTIER_GOAL_CELLS]
-            if far:
-                far.sort(key=lambda c: (dist(c), c))
-                chosen = far[0]
-            else:
-                frontier_cands.sort(key=lambda c: (-dist(c), c))
-                chosen = frontier_cands[0]
-        else:
+            far = sorted([c for c in frontier_cands if dist(c) >= _MIN_FRONTIER_GOAL_CELLS], key=lambda c: (dist(c), c))
+            near = sorted([c for c in frontier_cands if dist(c) < _MIN_FRONTIER_GOAL_CELLS], key=lambda c: (-dist(c), c))
+            ordered_frontier = far + near
+            chosen = _pick_reachable(ordered_frontier) or (ordered_frontier[0] if ordered_frontier else None)
+        if chosen is None:
             walk_cands = [c for c in self._walkable_cells if c != pos]
             if not walk_cands:
                 self._goal_cell = None
                 self._goal_id = ""
                 return
-            mid = [c for c in walk_cands if _MIN_WALK_GOAL_CELLS <= dist(c) <= _MAX_WALK_GOAL_CELLS]
-            if mid:
-                mid.sort(key=lambda c: (dist(c), c))
-                chosen = mid[0]
-            else:
-                walk_cands.sort(key=lambda c: (-dist(c), c))
-                chosen = walk_cands[0]
+            mid = sorted([c for c in walk_cands if _MIN_WALK_GOAL_CELLS <= dist(c) <= _MAX_WALK_GOAL_CELLS], key=lambda c: (dist(c), c))
+            rest = sorted([c for c in walk_cands if not (_MIN_WALK_GOAL_CELLS <= dist(c) <= _MAX_WALK_GOAL_CELLS)], key=lambda c: (-dist(c), c))
+            ordered_walk = mid + rest
+            chosen = _pick_reachable(ordered_walk) or ordered_walk[0]
 
         self._goal_seq += 1
         raw = f"{zone_id}|{instance_seed}|{goal_text}|{chosen[0]},{chosen[1]}|{self._goal_seq}"
@@ -354,20 +357,28 @@ class VisionRouteMapTracker:
         cs = self._cell_size
         before_frontier = len(self._walkable_cells)
 
-        for mask, target_set in (
-            (walls, self._wall_cells),
-            (walkable, self._walkable_cells),
-            (frontier, self._frontier_cells),
-        ):
+        def _extract_cells(mask: np.ndarray) -> set[tuple[int, int]]:
             ys, xs = np.nonzero(mask)
             if ys.size == 0:
-                continue
+                return set()
             gx = np.floor((wx0 + (xs - cx)) / cs).astype(np.int32)
             gy = np.floor((wy0 + (ys - cy)) / cs).astype(np.int32)
-            for cell in zip(gx.tolist(), gy.tolist()):
-                target_set.add(cell)
+            return set(zip(gx.tolist(), gy.tolist()))
 
-        # Keep walkable and walls disjoint (walls win)
+        frame_walls = _extract_cells(walls)
+        frame_walk = _extract_cells(walkable)
+        frame_frontier = _extract_cells(frontier)
+
+        # Clear stale wall cells that are now observed as clearly walkable (and not walls in this frame)
+        newly_open = frame_walk - frame_walls
+        if newly_open:
+            self._wall_cells.difference_update(newly_open)
+
+        self._wall_cells.update(frame_walls)
+        self._walkable_cells.update(frame_walk)
+        self._frontier_cells.update(frame_frontier)
+
+        # Keep walkable and walls disjoint (current-frame walls win)
         self._walkable_cells.difference_update(self._wall_cells)
         self._frontier_cells.intersection_update(self._walkable_cells)
         return max(0, len(self._walkable_cells) - before_frontier)
@@ -454,22 +465,32 @@ class VisionRouteMapTracker:
             int(math.floor(self._world_px[1] / self._cell_size)),
         )
         if not aligned:
-            return RouteMapObservation(
-                goal_id=self._goal_id,
-                position=pos,
-                goal=self._goal_cell,
-                cost=self._last_cost,
-                directions=(),
-                arrived=False,
-                blocked=False,
-                detour=False,
-                confidence=conf,
-                aligned=False,
-                pause_reason=pause_reason,
-                zone_id=zone_id,
-                frontier_new_cells=0,
-                timestamp_ms=timestamp_ms,
-            )
+            self._align_lost_streak += 1
+            if self._align_lost_streak >= 3 and pause_reason in ("alignment_lost", "resolution_changed", "sudden_jump"):
+                # Re-anchor on current extractor after repeated alignment failures to prevent permanent route freeze
+                self._wall_cells.clear()
+                self._align_lost_streak = 0
+                aligned = True
+                pause_reason = ""
+            else:
+                return RouteMapObservation(
+                    goal_id=self._goal_id,
+                    position=pos,
+                    goal=self._goal_cell,
+                    cost=self._last_cost,
+                    directions=(),
+                    arrived=False,
+                    blocked=False,
+                    detour=False,
+                    confidence=conf,
+                    aligned=False,
+                    pause_reason=pause_reason,
+                    zone_id=zone_id,
+                    frontier_new_cells=0,
+                    timestamp_ms=timestamp_ms,
+                )
+        else:
+            self._align_lost_streak = 0
 
         new_cells = self._stamp_roi(walls, walkable, frontier)
         self._walkable_cells.add(pos)
@@ -490,6 +511,15 @@ class VisionRouteMapTracker:
                 if self._goal_cell is not None:
                     cost, directions = _bfs_shortest_path(pos, self._goal_cell, self._walkable_cells, self._wall_cells)
                     blocked = cost is None
+                if blocked:
+                    # Prune stale accumulated walls and re-stamp current frame so route never freezes with directions=()
+                    self._wall_cells.clear()
+                    self._stamp_roi(walls, walkable, frontier)
+                    self._walkable_cells.add(pos)
+                    self._issue_goal(pos, zone_id, instance_seed, self._goal_text)
+                    if self._goal_cell is not None:
+                        cost, directions = _bfs_shortest_path(pos, self._goal_cell, self._walkable_cells, self._wall_cells)
+                        blocked = cost is None
         else:
             self._blocked_streak = 0
             if self._last_cost is not None and cost is not None and cost > self._last_cost + 0.5:
