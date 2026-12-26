@@ -56,6 +56,38 @@ def test_same_observed_edge_is_retained_if_a_different_gate_is_slightly_nearer(t
     assert m.observe("MapA:5",np.roll(a,60,axis=1),None)==(880,90)
 
 
+def test_scoring_surface_distinguishes_progress_from_the_wrong_side_of_a_barrier():
+    from play_runtime.vision_survey import cost_surface
+    mask=np.zeros((284,640),np.uint8)
+    poly=np.array([(270,123),(335,123),(335,207),(392,207),
+                   (392,120),(437,120),(437,237),(270,237)],np.int32)
+    cv2.polylines(mask,[poly],True,1,2)
+    cost=cost_surface(mask,(320,139),(413,139))
+    assert cost is not None and cost.distance>680
+    assert cost.gain((0.,36.))>24
+    assert cost.gain((0.,-36.)) < -24
+    assert cost.gain((92.,0.))==0.
+    assert cost.gain((368.,0.))==0.
+    assert not cost_surface(np.zeros_like(mask),(320,139),(413,139))
+
+
+def test_offscreen_target_uses_two_verified_masks_to_measure_a_corridor(tmp_path):
+    a=np.zeros((284,640),np.uint8)
+    cv2.rectangle(a,(87,112),(488,174),1,2)
+    cv2.circle(a,(241,141),15,1,2)
+    cv2.circle(a,(385,126),10,1,2)
+    b=np.roll(a,-20,axis=1)
+    current=np.roll(a,60,axis=1)
+    mem=Survey(tmp_path)
+    mem.observe("MapA:1",a,(640,0))
+    mem.observe("MapA:1",b,(560,0))
+    assert mem.observe("MapA:1",current,None)==(880,0)
+    assert 865<mem.cost.distance<975
+    assert mem.cost.gain((28.,0.))>0
+    assert mem.observe("MapA:2",current,None) is None
+    assert mem.cost is None
+
+
 def test_visible_frontier_beats_old_projection_and_unrelated_frames_do_not_create_a_goal(tmp_path):
     a=walls()
     b=np.roll(a,-20,axis=1)

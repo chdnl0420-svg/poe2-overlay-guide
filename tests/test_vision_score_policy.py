@@ -197,6 +197,27 @@ def test_local_progress_calibrates_repeated_failures_only_in_same_place_and_scen
     assert len(p.replay)==64 and sum(row[2]for row in p.replay)==0.
 
 
+def test_travel_cost_values_learn_which_input_explains_progress_not_a_key_table(tmp_path):
+    a=np.array([[1,0,0,0,.29],[0,1,0,0,.29],[0,0,1,0,.29]],np.float32)
+    class Measured:
+        def gain(self,delta):
+            return delta[1]
+    x=np.array([1.,1.,.9,0.],np.float32)
+    for sign in (1,-1):
+        p=ScorePolicy(tmp_path,4,5,seed=7,movement=slice(0,4),duration=4)
+        p.set_surface(Measured())
+        np.testing.assert_allclose(p.probabilities(x,a),np.full(3,1/3),atol=1e-5)
+        for _ in range(20):
+            for j,d in enumerate([sign,-sign]):
+                p.update(x,a[j],0.,x-[0,0,0,d*.15],a)
+        p.set_surface(Measured())
+        result=p.probabilities(x,a)
+        assert result[int(sign<0)]>result[int(sign>0)] and result[int(sign<0)]>.5
+        assert all(t[2]==0 for t in p.replay)
+        p.set_surface(None)
+        np.testing.assert_allclose(*p.probabilities(x,a)[:2],atol=.01)
+
+
 def test_position_head_is_cumulative_without_extra_replay_rewards(tmp_path):
     p=ScorePolicy(tmp_path,3,4,seed=3,movement=slice(0,4))
     actions=np.eye(4,dtype=np.float32)

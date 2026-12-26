@@ -33,6 +33,14 @@ def test_reject_spell_glow_within_player_map():
     assert not frontier_offsets(raw)
 
 
+def test_transition_from_offscreen_memory_to_visible_edge_has_no_horizontal_blind_band():
+    raw,(x,y)=sample()
+    cv2.line(raw,(x+805,y-40),(x+805,y+61),(180,139,68),3)
+    for dy in (-40,61):
+        cv2.line(raw,(x+805,y+dy),(x+780,y+dy),(158,131,131),2)
+    assert any(abs(px-805)<4 for px,_ in frontier_offsets(raw))
+
+
 def test_wide_frontier_beyond_center_crop_is_not_dropped():
     raw,(x,y)=sample()
     cv2.ellipse(raw,(x,y+192),(138,92),0,45,135,(180,139,68),3)

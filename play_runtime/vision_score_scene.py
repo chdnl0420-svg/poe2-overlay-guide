@@ -161,7 +161,10 @@ def _narrow_corridor(edges,ends):
 
 
 def frontier_offsets(raw):
-    half_width,half_height = 760,652
+    if raw is None or raw.shape[0]<576 or raw.shape[1]<960:
+        return ()
+    half_width=min(1200,int((raw.shape[1]//2-1)*1351/raw.shape[0]))
+    half_height=652
     overlay = _overlay_crop(raw,half_width,half_height)
     if overlay is None:
         return ()

@@ -21,6 +21,9 @@ class DistanceValue:
         self.cross = np.zeros(12)
         self.samples = 0
         self.weights = np.zeros((3,4))
+        self.surface = None
+        self.motion = np.zeros((4,2))
+        self.fit_at = -16
 
     def _inputs(self, state, actions):
         offset = np.array(state[-3:],dtype=np.float32)
@@ -30,6 +33,18 @@ class DistanceValue:
             lengths = np.maximum(1.,np.linalg.norm(keys,axis=-1))
             keys = keys * np.expand_dims(actions[...,self.duration] / (.29 * lengths),axis=-1)
         return offset, keys
+
+    def fit_motion(self,replay,at):
+        if self.duration is None or not replay or at-self.fit_at<16:
+            return
+        before,chosen,_,after,_=zip(*replay)
+        before,chosen,after=np.stack(before),np.stack(chosen),np.stack(after)
+        delta=(before[:,-2:]-after[:,-2:])*160.
+        valid=(before[:,-3]==1.) & (after[:,-3]==1.) & (np.linalg.norm(delta,axis=1)<=90.)
+        valid &= chosen[:,self.movement].any(axis=1) & (chosen[:,self.duration]>0)
+        _,inputs=self._inputs(before[0],chosen[valid])
+        self.motion=np.linalg.solve(inputs.T@inputs+np.eye(4)*2.,inputs.T@delta[valid])
+        self.fit_at=at
 
     def observe(self, state, action, following):
         if state[-3] != 1. or following[-3] != 1.:
@@ -49,6 +64,10 @@ class DistanceValue:
             return np.zeros(len(actions))
         offset,keys = self._inputs(state,actions)
         predicted = keys @ (offset @ self.weights)
+        if self.surface is not None:
+            unique,inverse=np.unique(keys,axis=0,return_inverse=True)
+            scores=np.array([self.surface.gain(move)/160. for move in unique@self.motion])
+            predicted=scores[inverse.reshape(-1)]
         if recent and self.duration is not None and visual_width:
             before, chosen, _, after, _ = zip(*recent)
             before,chosen,after = np.stack(before),np.stack(chosen),np.stack(after)
@@ -64,6 +83,9 @@ class DistanceValue:
                 ratio=actions[:,self.duration,None]/act[None,:,self.duration]
                 weights=same*weight[None,:]/np.maximum(1.,ratio)
                 gain=np.linalg.norm(src[:,-2:],axis=1)-np.linalg.norm(dst[:,-2:],axis=1)
+                if self.surface is not None:
+                    gain=np.array([self.surface.gain((s[-2:]-n[-2:])*160.)/160.
+                                   for s,n in zip(src,dst)])
                 predicted=(.5*predicted+(weights*ratio)@gain)/(.5+weights.sum(axis=1))
         return np.clip(predicted*160./50., -1., 1.)
 
@@ -94,6 +116,12 @@ class ScorePolicy:
     def begin_area(self, visual_width):
         self.area_start = self.updates
         self.visual_width = visual_width
+
+    def set_surface(self,cost):
+        if self.distance is not None:
+            self.distance.surface=cost
+            if cost is not None:
+                self.distance.fit_motion(self.replay,self.updates)
 
     def values(self, state, actions):
         x = _matrix([state], self.state_dim)

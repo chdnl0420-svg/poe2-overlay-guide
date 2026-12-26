@@ -467,6 +467,7 @@ class ScoreRun:
             self.edge_once = self.edge_peak = None
             self.enemy_seen = -10.
             self.was_open.clear()
+        self.policy.set_surface(None)
         dt = captured - self.last_frame
         self.last_frame = captured
         visible = {t.name for t in scene.targets}
@@ -510,11 +511,17 @@ class ScoreRun:
                 overlay=_overlay_crop(raw,760,652)
                 if overlay is not None:
                     observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
+                    cost=self.survey.cost
+                    self.policy.set_surface(cost)
+                    remaining=cost.distance if cost is not None else None
                     if scene.offset is not None:
                         self.reader.frontier=observed
-                        scene=replace(scene,offset=observed,remaining=remaining_distance(overlay[1],observed))
+                        if remaining is None:
+                            remaining=remaining_distance(overlay[1],observed)
+                        scene=replace(scene,offset=observed,remaining=remaining)
                     elif observed is not None:
-                        scene=replace(scene,offset=observed,signals=scene.signals+("registered_frontier",))
+                        scene=replace(scene,offset=observed,remaining=remaining,
+                                      signals=scene.signals+("registered_frontier",))
         else:
             self.exploration.interrupt()
             self.target_trace = None

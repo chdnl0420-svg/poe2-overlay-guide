@@ -54,25 +54,57 @@ def remaining_distance(hsv,offset):
 def reach_distance(mask,offset):
     cell=cv2.resize(mask[4:-4,4:-4],(378,324),interpolation=cv2.INTER_AREA)
     walls=cv2.morphologyEx((cell>=32).astype('uint8'),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
-    _,labels,stats,_=cv2.connectedComponentsWithStats(1-walls,connectivity=4)
-    x,y=189,162
-    key=labels[y,x]
-    sizes=stats[:,4]
-    def valid(group):
-        return group>0 and 95<sizes[group]<cell.size*.55
-    if not valid(key):
-        point=labels[y-3:y+4,x-3:x+4]
-        others=[i for i in np.unique(point) if valid(i)]
-        if len(others)!=1:return None
-        key=others[0]
-        py,px=np.nonzero(point==key)
-        best=np.argmin((py-3)**2+(px-3)**2)
-        y+=int(py[best])-3;x+=int(px[best])-3
+    cost=_surface(1-walls,(189,162),(189+offset[0]/4,162+offset[1]/4),3)
+    return cost.distance if cost else None
+
+
+class TravelCost:
+    def __init__(self,dist,x,y):
+        self.dist=dist
+        self.x=x
+        self.y=y
+        self.distance=float(dist[y,x])
+
+    def gain(self,delta):
+        dx,dy=delta
+        steps=math.ceil(max(abs(dx),abs(dy))/4)
+        if not 0<steps<=32:
+            return 0.
+        for i in range(1,steps+1):
+            x=self.x+round(float(dx)*i/(4*steps))
+            y=self.y+round(float(dy)*i/(4*steps))
+            if not (0<=x<self.dist.shape[1] and 0<=y<self.dist.shape[0] and self.dist[y,x]<1e4):
+                return 0.
+        return self.distance-float(self.dist[y,x])
+
+
+def cost_surface(lines,origin,target):
+    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(13,13))
+    expanded=cv2.dilate(lines,kernel)
+    cv2.floodFill(expanded,None,(0,0),2)
+    hull=cv2.erode((expanded!=2).astype(np.uint8),kernel)
+    return _surface(hull&(1-lines),origin,target,8)
+
+
+def _surface(reach,origin,target,radius):
+    _,labels,stats,_=cv2.connectedComponentsWithStats(reach,connectivity=4)
+    x,y=origin
+    valid=(stats[:,4]>95)&(stats[:,4]<reach.size*.55)
+    valid[0]=False
+    near=labels[y-radius:y+radius+1,x-radius:x+radius+1]
+    candidates=[labels[y,x]] if valid[labels[y,x]] else np.unique(near[valid[near]])
+    if len(candidates)!=1:
+        return None
+    key=candidates[0]
+    iy,ix=np.nonzero(near==key)
+    j=np.argmin((iy-radius)**2+(ix-radius)**2)
+    x+=int(ix[j])-radius
+    y+=int(iy[j])-radius
     l,t,w,h,_=stats[key]
     region=labels[t:t+h,l:l+w]==key
-    xx,yy=np.nonzero(region)[::-1]
-    gx,gy=offset
-    d2=(gx-4*(xx+l-189))**2+(gy-4*(yy+t-162))**2
+    yy,xx=np.nonzero(region)
+    gx,gy=target
+    d2=16*((xx+l-gx)**2+(yy+t-gy)**2)
     if d2.min()>72**2:return None
     seed=d2<=(np.sqrt(d2.min())+4.5)**2
     dist=np.full(region.shape,1.e4,np.float32)
@@ -81,19 +113,21 @@ def reach_distance(mask,offset):
     full=np.ones((3,3),np.uint8)
     blocked=~region
     py,px=y-t,x-l
-    for _ in range(330):
+    for _ in range(min(1024,w+h)):
         val=np.minimum(cv2.erode(dist,cross)+4.,cv2.erode(dist,full)+5.657)
         val[blocked]=1.e4
-        prev=dist[py,px]
+        if np.min(val-dist)>=0:
+            break
         np.minimum(val,dist,out=dist)
-        if prev<1.e4 and dist[py,px]==prev:
-            return float(prev)
+    if dist[py,px]<1.e4:
+        return TravelCost(dist,int(px),int(py))
     return None
 
 
 class Survey:
     def __init__(self, folder):
         self.path=Path(folder)/"survey_v1.npz"
+        self.cost=None
         self.zone=""
         self.pending=None
         self.pair=()
@@ -111,7 +145,7 @@ class Survey:
                 masks=np.unpackbits(saved["masks"],axis=2)
                 points=saved["points"]
                 if (masks.shape!=(2,284,640) or points.shape!=(2,2) or
-                        not np.isfinite(points).all() or np.any(np.abs(points)>760)):
+                        not np.isfinite(points).all() or np.any(np.abs(points)>(1200,652))):
                     return
                 self.pair=tuple((a,tuple(map(int,b))) for a,b in zip(masks,points))
         except (OSError,ValueError,KeyError,IndexError):
@@ -126,6 +160,7 @@ class Survey:
         temp.replace(self.path)
 
     def observe(self,zone,mask,visible,candidates=()):
+        self.cost=None
         if not zone or mask is None:
             return visible
         if zone!=self.zone:
@@ -145,6 +180,7 @@ class Survey:
                     self.pair=self.pending,(mask,visible)
                     self._save()
                 self.pending=mask,visible
+            self.cost=cost_surface(mask,(320,139),(320+visible[0]/4,139+visible[1]/4))
             return visible
         if not self.pair:
             return None
@@ -159,4 +195,13 @@ class Survey:
         x,y=map(int,np.rint(np.mean(projections,axis=0)))
         if abs(x)<730 and abs(y)<625:
             return None
+        h,w=mask.shape
+        canvas=np.zeros((h*2,w*2),np.uint8)
+        l,t=w//2,h//2
+        canvas[t:t+h,l:l+w]=mask
+        for (ref,point),projection in zip(self.pair,projections):
+            ix,iy=(projection-point)//4
+            canvas[t+iy:t+iy+h,l+ix:l+ix+w]|=ref
+        origin=(l+320,t+139)
+        self.cost=cost_surface(canvas,origin,(origin[0]+x/4,origin[1]+y/4))
         return x,y
