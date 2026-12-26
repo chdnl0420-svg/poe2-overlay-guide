@@ -759,13 +759,14 @@ def build_atlas_observation_from_frame(
 
     map_dev_pt: Optional[Tuple[float, float]] = None
     portal_pt: Optional[Tuple[float, float]] = None
-    if zone_kind in ("hideout", "town") and not atlas_ui_open:
-        map_dev_pt = _detect_dynamic_map_device(bgr, h, w)
-        if map_dev_pt is None:
-            md = (anc.get("hideout", {}) if isinstance(anc, dict) else {}).get("map_device", {})
-            raw_md = md.get("world_norm_from_north_hall")
-            if isinstance(raw_md, (list, tuple)) and len(raw_md) == 2:
-                map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
+    if not atlas_ui_open:
+        if zone_kind in ("hideout", "town"):
+            map_dev_pt = _detect_dynamic_map_device(bgr, h, w)
+            if map_dev_pt is None:
+                md = (anc.get("hideout", {}) if isinstance(anc, dict) else {}).get("map_device", {})
+                raw_md = md.get("world_norm_from_north_hall")
+                if isinstance(raw_md, (list, tuple)) and len(raw_md) == 2:
+                    map_dev_pt = (float(raw_md[0]), float(raw_md[1]))
         portal_pt = _detect_portal_point(bgr, h, w)
 
     inv_full = bool(inventory_open and empty_count <= 6)
@@ -784,7 +785,7 @@ def build_atlas_observation_from_frame(
         activate_button_enabled=activate_enabled,
         node_panel_close_point=node_close_pt,
         waystone_slot_point=waystone_slot_pt,
-        map_activated=(portal_pt is not None and not atlas_ui_open),
+        map_activated=(zone_kind in ("hideout", "town") and portal_pt is not None and not atlas_ui_open),
         portal_point=portal_pt,
         return_portal_point=portal_pt if zone_kind in ("field", "combat") else None,
         inventory_open=inventory_open,
@@ -1139,6 +1140,7 @@ class AtlasMappingController:
         self._excluded_node_points.clear()
         self._node_click_counts.clear()
         self._last_node_click_at = -999.0
+        self._last_return_retry_at = -999.0
         self._last_selected_node_id = None
         self._last_selected_node_point = None
         self._excluded_waystone_ids.clear()
@@ -1734,6 +1736,12 @@ class AtlasMappingController:
                     return AtlasDecision(state=self._state, reward_event=ev, tier_bonus=tier_bonus)
                 if obs.return_portal_point is not None:
                     return AtlasDecision(state=self._state, action="click_return_portal", point=obs.return_portal_point)
+                if (now - self._stage_started_at) < 5.0:
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_return_portal_spawn")
+                last_ret = float(getattr(self, "_last_return_retry_at", -999.0))
+                if (now - last_ret) < 1.0:
+                    return AtlasDecision(state=self._state, blocked_reason="awaiting_return_portal_spawn")
+                self._last_return_retry_at = now
                 return self._record_retry(now, "awaiting_hideout_return")
 
             if self._state == AtlasState.CLEANUP_ITEMS:

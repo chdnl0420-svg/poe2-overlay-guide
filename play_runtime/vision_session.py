@@ -4229,6 +4229,38 @@ def _dispatch(call, lost, action, params, *, allow_own_right=False):
         raise
 
 
+def _should_trigger_atlas_hunt_return(atlas_controller) -> bool:
+    """Allow automatic map-completion return portal only when entered via Atlas map device, not campaign direct_field_start."""
+    if atlas_controller is None:
+        return False
+    last_reason = str(getattr(atlas_controller, "_last_reason", "") or "")
+    if last_reason == "direct_field_start":
+        return False
+    try:
+        snap = atlas_controller.snapshot()
+        if isinstance(snap, dict) and str(snap.get("last_reason") or "") == "direct_field_start":
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _should_attempt_ground_loot_pickup(
+    *,
+    pre_kind: str,
+    combat_active: bool,
+    now_mono: float,
+    last_pickup_mono: float,
+    cooldown_sec: float = 1.5,
+) -> bool:
+    """Attempt safe ground loot pickup in field/combat whenever not actively fighting and cooldown elapsed."""
+    if pre_kind not in ("field", "combat"):
+        return False
+    if combat_active:
+        return False
+    return (float(now_mono) - float(last_pickup_mono)) >= float(cooldown_sec)
+
+
 def _clear_aim(bot, frame, point, *, allow_ground_label=False):
     zones = bot.build_interaction_zones_bgr(frame)
     x, y = point
@@ -5236,6 +5268,14 @@ def _play(
                             zone_kind=str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or ""),
                             last_refresh_mono=last_hud_diag_refresh_mono,
                         )
+                        if currency_counter is not None and _scan_inventory_slots_summary is not None:
+                            try:
+                                _inv_s = _scan_inventory_slots_summary(frame)
+                                if _inv_s.get("inventory_open"):
+                                    currency_counter.observe_inventory_frame(frame, inventory_open=True)
+                                    diag.record_currency_metrics(currency_counter.snapshot())
+                            except Exception:
+                                pass
                         prediction = _predict(predictor, frame)
                         diag.record_prediction(prediction)
                         preview_guard()
@@ -6093,6 +6133,14 @@ def _play(
                             zone_kind=str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or ""),
                             last_refresh_mono=last_hud_diag_refresh_mono,
                         )
+                        if currency_counter is not None and _scan_inventory_slots_summary is not None:
+                            try:
+                                _inv_s = _scan_inventory_slots_summary(frame)
+                                if _inv_s.get("inventory_open"):
+                                    currency_counter.observe_inventory_frame(frame, inventory_open=True)
+                                    diag.record_currency_metrics(currency_counter.snapshot())
+                            except Exception:
+                                pass
                     frame_sig = _frame_visual_sig(frame)
                     diag.record_frame_progress(frame_sig)
                     if clicks.observe_frame(frame_sig):
@@ -6539,8 +6587,9 @@ def _play(
                                         _play_goal_mod.load_play_goal(root_path.parent)
                                         if _play_goal_mod is not None else ""
                                     )
-                                    _hunt_elapsed = max(0.0, after - hunt_started_mono)
-                                    _idle_elapsed = max(0.0, after - last_enemy_or_frontier_mono)
+                                    _allow_auto_ret = _should_trigger_atlas_hunt_return(atlas_controller)
+                                    _hunt_elapsed = max(0.0, after - hunt_started_mono) if _allow_auto_ret else 0.0
+                                    _idle_elapsed = max(0.0, after - last_enemy_or_frontier_mono) if _allow_auto_ret else 0.0
                                     _field_obs = _build_atlas_obs(
                                         frame,
                                         zone_kind=pre_kind,
@@ -6551,12 +6600,6 @@ def _play(
                                         hunt_elapsed_sec=_hunt_elapsed,
                                         no_enemy_no_frontier_sec=_idle_elapsed,
                                     )
-                                    if currency_counter is not None and getattr(_field_obs, "inventory_open", False):
-                                        try:
-                                            currency_counter.observe_inventory_frame(frame, inventory_open=True)
-                                            diag.record_currency_metrics(currency_counter.snapshot())
-                                        except Exception:
-                                            pass
                                     _field_dec = atlas_controller.step(_field_obs)
                                     if _field_dec.action == "open_return_portal":
                                         _dispatch(bot.call_worker, lost, "press_key", {"keys": "t", "holdMs": 55})
@@ -6626,6 +6669,8 @@ def _play(
                                             route_diag_meta["last_skip_reason"] = None
                                             if route_runtime.has_pending:
                                                 route_runtime.observe_and_learn(route_map_obs)
+                                        if getattr(route_map_obs, "frontier_new_cells", 0) > 0 or getattr(route_map_obs, "arrived", False):
+                                            last_enemy_or_frontier_mono = after
                                     except Exception as _oexc:
                                         route_map_obs = None
                                         route_diag_meta["obs_error"] = f"{type(_oexc).__name__}: {_oexc}"
@@ -7652,31 +7697,35 @@ def _play(
                                 diag.record_drop("field_empty_walk_recovery")
                                 diag.record_gate("field_exploring")
 
+                        if (
+                            _should_attempt_ground_loot_pickup(
+                                pre_kind=pre_kind,
+                                combat_active=bool(combat_last_attack_mono > 0 and (after - combat_last_attack_mono) < 1.5),
+                                now_mono=after,
+                                last_pickup_mono=last_loot_pickup_mono,
+                                cooldown_sec=1.5,
+                            )
+                            and callable(getattr(bot, "pick_nearest_ground_loot_point", None))
+                        ):
+                            try:
+                                _loot_zones = bot.build_interaction_zones_bgr(frame)
+                                _loot_pt = bot.pick_nearest_ground_loot_point(frame, _loot_zones)
+                                if _loot_pt is not None:
+                                    _clear_aim(bot, frame, _loot_pt, allow_ground_label=True)
+                                    if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                                        _rl, _rt, _rw, _rh = rect
+                                        _fh, _fw = frame.shape[:2]
+                                        _lx = int(round(_rl + (_loot_pt[0] / float(_fw)) * _rw))
+                                        _ly = int(round(_rt + (_loot_pt[1] / float(_fh)) * _rh))
+                                        _dispatch_atlas_click(bot.call_worker, lost, _lx, _ly, button="left", duration=55)
+                                        diag.record_input("mouse_curve", duration_ms=55)
+                                        diag.record_input("click", duration_ms=40)
+                                        diag.record_gate("ground_loot_pickup")
+                                        last_loot_pickup_mono = after
+                                        continue
+                            except Exception:
+                                pass
                         if isinstance(keys, list) and len(keys) == 0:
-                            # Non-combat ground loot pickup (1.2s cooldown, safe non-forbidden zone only)
-                            if (
-                                pre_kind in ("field", "combat")
-                                and (after - last_loot_pickup_mono) >= 1.2
-                                and callable(getattr(bot, "pick_nearest_ground_loot_point", None))
-                            ):
-                                try:
-                                    _loot_zones = bot.build_interaction_zones_bgr(frame)
-                                    _loot_pt = bot.pick_nearest_ground_loot_point(frame, _loot_zones)
-                                    if _loot_pt is not None:
-                                        _clear_aim(bot, frame, _loot_pt, allow_ground_label=True)
-                                        if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                                            _rl, _rt, _rw, _rh = rect
-                                            _fh, _fw = frame.shape[:2]
-                                            _lx = int(round(_rl + (_loot_pt[0] / float(_fw)) * _rw))
-                                            _ly = int(round(_rt + (_loot_pt[1] / float(_fh)) * _rh))
-                                            _dispatch_atlas_click(bot.call_worker, lost, _lx, _ly, button="left", duration=55)
-                                            diag.record_input("mouse_curve", duration_ms=55)
-                                            diag.record_input("click", duration_ms=40)
-                                            diag.record_gate("ground_loot_pickup")
-                                            last_loot_pickup_mono = after
-                                            continue
-                                except Exception:
-                                    pass
                             release_held_inputs()
                             if _is_valid_idle_prediction(prediction):
                                 if clicks.observe_no_click(fresh=True):
