@@ -7604,6 +7604,8 @@ def _play(
                             _hp_now, _mp_now = bot.estimate_hp_mp_ratio_bgr(frame)
                         except Exception:
                             _hp_now, _mp_now = 1.0, 1.0
+                        _orig_keys = list(prediction.get("keys") or []) if isinstance(prediction, dict) else []
+                        _model_atk_intent = any(k in _COMBAT_ATTACK_KEYS or k == "dodge" for k in _orig_keys)
                         _sig = _extract_visual_combat_signal(
                             combat_rl_prev_frame,
                             frame,
@@ -7611,6 +7613,7 @@ def _play(
                             mp_ratio=_mp_now,
                             prev_hp_ratio=combat_prev_hp_ratio,
                             since_attack_sec=(_now_cbt - combat_last_attack_mono) if combat_last_attack_mono > 0 else 5.0,
+                            model_attack_intent=_model_atk_intent,
                         )
                         combat_rl_prev_frame = frame.copy()
                         combat_prev_hp_ratio = _hp_now
@@ -7631,7 +7634,7 @@ def _play(
                                 )
                             except Exception:
                                 pass
-                        # 2. Decide pure-visual combat action only when engaged (dynamic visual activity or HP drop/low HP)
+                        # 2. Decide pure-visual combat action only when engaged (dynamic visual activity or HP drop/low HP or model intent)
                         if _sig["engaged"] and _deaths_delta <= 0:
                             _post_dodge = bool(
                                 combat_last_dodge_mono > 0
@@ -7646,28 +7649,31 @@ def _play(
                             if _cdec.active and _cdec.action:
                                 _cur_keys = list(prediction.get("keys") or []) if isinstance(prediction, dict) else []
                                 _cur_moves = [k for k in _cur_keys if k in _MOVE_KEYS]
+                                _orig_conf = float((prediction or {}).get("confidence", 0.0) or 0.0) if isinstance(prediction, dict) else 0.0
+                                _cbt_conf = max(0.90, _orig_conf)
+                                _cbt_cursor = [float(_sig["aim_x"]), float(_sig["aim_y"])]
                                 _want_flask = False
                                 if _cdec.action == "flask_and_attack":
                                     if (_now_cbt - combat_last_flask_mono) >= 1.6 and _hp_now < 0.75:
                                         _want_flask = True
                                     _new_keys = _cur_moves + ["mouse_right"] if _cur_moves else ["mouse_right"]
-                                    prediction = dict(prediction or {}, keys=_new_keys, x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    prediction = dict(prediction or {}, keys=_new_keys, cursor=_cbt_cursor, confidence=_cbt_conf)
                                     combat_last_attack_mono = _now_cbt
                                     diag.record_prediction(prediction)
                                     diag.record_gate("pure_visual_combat_flask_attack")
                                 elif _cdec.action == "kite_attack":
                                     _new_keys = (_cur_moves if _cur_moves else ["move_up"]) + ["mouse_right"]
-                                    prediction = dict(prediction or {}, keys=_new_keys, x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    prediction = dict(prediction or {}, keys=_new_keys, cursor=_cbt_cursor, confidence=_cbt_conf)
                                     combat_last_attack_mono = _now_cbt
                                     diag.record_prediction(prediction)
                                     diag.record_gate("pure_visual_combat_kite_attack")
                                 elif _cdec.action == "attack_burst":
-                                    prediction = dict(prediction or {}, keys=["mouse_right"], x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    prediction = dict(prediction or {}, keys=["mouse_right"], cursor=_cbt_cursor, confidence=_cbt_conf)
                                     combat_last_attack_mono = _now_cbt
                                     diag.record_prediction(prediction)
                                     diag.record_gate("pure_visual_combat_attack_burst")
                                 elif _cdec.action == "dodge_evade":
-                                    prediction = dict(prediction or {}, keys=["dodge"], x=_sig["aim_x"], y=_sig["aim_y"], conf=max(0.85, float((prediction or {}).get("conf", 0.0) or 0.0)))
+                                    prediction = dict(prediction or {}, keys=["dodge"], cursor=_cbt_cursor, confidence=_cbt_conf)
                                     combat_last_dodge_mono = _now_cbt
                                     diag.record_prediction(prediction)
                                     diag.record_gate("pure_visual_combat_dodge")

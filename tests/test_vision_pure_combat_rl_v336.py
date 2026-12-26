@@ -26,6 +26,16 @@ def test_extract_visual_combat_signal_idle_vs_dynamic_and_hit():
     assert sig_hit["engaged"] is True
     assert sig_hit["hp_drop"] >= 0.19
 
+    # Center player body/wing flutter inside masked ellipse must NOT trigger false combat engagement
+    wing = base.copy()
+    wing[240:330, 420:540] = 245
+    sig_wing = extract_visual_combat_signal(base, wing, hp_ratio=1.0, mp_ratio=1.0, prev_hp_ratio=1.0, since_attack_sec=5.0)
+    assert sig_wing["engaged"] is False
+
+    # Right after our own attack (since_attack_sec < 1.2), residual projectile VFX must NOT loop-trigger
+    sig_vfx = extract_visual_combat_signal(base, moved, hp_ratio=1.0, mp_ratio=0.9, prev_hp_ratio=1.0, since_attack_sec=0.3)
+    assert sig_vfx["engaged"] is False
+
 
 def test_pure_visual_combat_rl_decides_and_learns_without_legacy_detector(tmp_path):
     mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"

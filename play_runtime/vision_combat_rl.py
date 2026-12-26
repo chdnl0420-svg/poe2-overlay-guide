@@ -112,9 +112,10 @@ def extract_visual_combat_signal(
     hp_ratio: float,
     mp_ratio: float,
     prev_hp_ratio: Optional[float] = None,
-    since_attack_sec: float = 0.0,
+    since_attack_sec: float = 5.0,
+    model_attack_intent: bool = False,
 ) -> Dict[str, Any]:
-    """구 몬스터 탐지기 없이 두 프레임 간 카메라 보상 잔차 시각 움직임 + HP/MP 변화로 순수 전투 시각 신호를 추출한다."""
+    """구 몬스터 탐지기 없이 중앙 캐릭터/날개 제외 잔차 움직임 + 피격/HP + 신경망 의도로 순수 전투 신호를 추출한다."""
     import cv2
     import numpy as np
 
@@ -124,6 +125,7 @@ def extract_visual_combat_signal(
     aim_x, aim_y = 0.56, 0.44
     active_cells = 0
     peak_diff = 0.0
+    bg_median = 0.0
     dist_norm = 0.55
 
     if (
@@ -148,12 +150,15 @@ def extract_visual_combat_signal(
         mat = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
         warped_a = cv2.warpAffine(a, mat, (120, 72), borderMode=cv2.BORDER_REPLICATE)
         diff = cv2.absdiff(warped_a, b)
-        # Ignore warped border margin
-        diff[:6, :] = 0
-        diff[-6:, :] = 0
-        diff[:, :8] = 0
-        diff[:, -8:] = 0
+        # Ignore warped borders
+        diff[:8, :] = 0
+        diff[-8:, :] = 0
+        diff[:, :10] = 0
+        diff[:, -10:] = 0
+        # Mask out central player body, wings, footsteps, and immediate cast VFX ellipse
+        cv2.ellipse(diff, (60, 38), (24, 22), 0, 0, 360, 0, -1)
 
+        bg_median = float(np.median(diff[8:-8, 10:-10]))
         rows, cols = 3, 4
         ch, cw = 72 // rows, 120 // cols
         best_score = 0.0
@@ -161,21 +166,30 @@ def extract_visual_combat_signal(
         for r in range(rows):
             for c in range(cols):
                 cell = diff[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
-                score = float(np.percentile(cell, 90))
-                if score >= 18.0:
+                score = float(np.percentile(cell, 92))
+                if score >= 62.0 and score >= max(62.0, bg_median * 6.0):
                     active_cells += 1
                 if score > best_score:
                     best_score = score
                     best_rc = (r, c)
         peak_diff = best_score
-        if best_score >= 18.0:
+        if best_score >= 62.0:
             br, bc = best_rc
-            aim_x = max(0.18, min(0.82, 0.14 + ((bc + 0.5) / cols) * 0.72))
-            aim_y = max(0.18, min(0.70, 0.14 + ((br + 0.5) / rows) * 0.60))
-            dist_norm = max(0.08, min(1.0, math.hypot(aim_x - 0.50, aim_y - 0.47) / 0.45))
+            aim_x = max(0.20, min(0.80, 0.14 + ((bc + 0.5) / cols) * 0.72))
+            aim_y = max(0.20, min(0.68, 0.14 + ((br + 0.5) / rows) * 0.60))
+            dist_norm = max(0.15, min(1.0, math.hypot(aim_x - 0.50, aim_y - 0.47) / 0.45))
 
-    engaged = bool(active_cells >= 1 or hp_drop >= 0.015 or hp_val < 0.72)
-    eff_count = active_cells if active_cells > 0 else (1 if (hp_drop >= 0.015 or hp_val < 0.68) else 0)
+    # Suppress self-projectile VFX feedback loop right after our own attack
+    self_vfx_window = float(since_attack_sec) < 1.2
+    # Localized strong motion (1..3 cells, not global camera parallax shaking >= 4 cells)
+    strong_localized_motion = (not self_vfx_window) and (1 <= active_cells <= 3) and (peak_diff >= 62.0) and (peak_diff >= bg_median * 6.0)
+    engaged = bool(
+        hp_drop >= 0.015
+        or hp_val < 0.72
+        or bool(model_attack_intent)
+        or strong_localized_motion
+    )
+    eff_count = active_cells if strong_localized_motion else (1 if engaged else 0)
     features = CombatStateFeatures(
         enemy_count=min(5, eff_count),
         enemy_dist_norm=round(float(dist_norm), 4),
@@ -190,8 +204,10 @@ def extract_visual_combat_signal(
         "aim_x": round(float(aim_x), 4),
         "aim_y": round(float(aim_y), 4),
         "peak_diff": round(float(peak_diff), 3),
+        "bg_median": round(float(bg_median), 3),
         "active_cells": int(active_cells),
         "hp_drop": round(hp_drop, 4),
+        "strong_localized_motion": bool(strong_localized_motion),
     }
 
 
@@ -210,7 +226,17 @@ def compute_combat_reward(
     if attacked and int(prev_state.enemy_count) > int(next_state.enemy_count) and int(deaths_delta) <= 0:
         reward += REWARD_ENEMY_KILLED
     if attacked and next_hp_drop < 0.08 and int(deaths_delta) <= 0:
-        reward += REWARD_CLEAN_ATTACK
+        # Penalize wasting mana firing into empty air when no threat/hit exists and enemy_count did not decrease
+        mana_spent = float(prev_state.mp_ratio) - float(next_state.mp_ratio)
+        if (
+            int(prev_state.enemy_count) <= int(next_state.enemy_count)
+            and prev_state.hp_drop < 0.015
+            and next_hp_drop < 0.015
+            and mana_spent > 0.01
+        ):
+            reward -= 0.12
+        else:
+            reward += REWARD_CLEAN_ATTACK
     if (
         action == "dodge_evade"
         and prev_state.hp_ratio > 0.72
