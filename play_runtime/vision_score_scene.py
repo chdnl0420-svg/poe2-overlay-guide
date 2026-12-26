@@ -801,33 +801,39 @@ class Reader:
         center = min(max(x,137),frame.shape[1]-137)
         band = frame[8:y-8,center-68:center+68].max(axis=2).astype(np.float32)
         candidates = np.flatnonzero((band.mean(axis=1)>45) & (band.std(axis=1)<16))
+        ranked=[]
         for line in candidates:
             if line+17 >= len(band):
                 continue
             body = band[line+4:line+19]
-            if (body>105).sum() < 16 or (body<65).mean() < .38:
+            ink = np.count_nonzero(body>105)
+            if ink < 16 or (body<65).mean() < .38:
                 continue
-            top = int(line)+8
-            rows = self.region(frame, (center-137,top-3,center+137,min(top+46,y)),4.)
-            titles = [r for r in rows if re.search(r"(경로석|waystone)\s*\(",r["text"],re.I)]
-            if not titles:
-                continue
-            lines = [row["text"] for row in rows]
-            tier = waystone_tier(lines)
-            if tier or frame is not self.frame or len(titles)!=1:
-                return tier
-            header=titles[0]
-            cx=center-137+header["x"]+round(header["w"]/2)
-            cy=top-3+header["y"]+round(header["h"]/2)
-            raw=self.original
-            sx,sy=raw.shape[1]/960.,raw.shape[0]/576.
-            if cy+30>=y or cx<77 or cx+77>=960:
-                return 0
-            level=raw[round((cy+8)*sy):round((cy+30)*sy),round((cx-77)*sx):round((cx+77)*sx)]
-            mask=cv2.inRange(level,(83,83,83),(255,255,255))
-            text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
-            return waystone_tier(lines+[row["text"] for row in text])
-        return 0
+            contrast = band[line].mean()-np.median(body)
+            if contrast>0:
+                ranked.append((ink*contrast,int(line)))
+        if not ranked:
+            return 0
+        top = max(ranked)[1]+8
+        rows = self.region(frame, (center-137,top-3,center+137,min(top+46,y)),4.)
+        titles = [r for r in rows if re.search(r"(경로석|waystone)\s*\(",r["text"],re.I)]
+        if len(titles)!=1:
+            return 0
+        lines = [row["text"] for row in rows]
+        tier = waystone_tier(lines)
+        if tier or frame is not self.frame:
+            return tier
+        header=titles[0]
+        cx=center-137+header["x"]+round(header["w"]/2)
+        cy=top-3+header["y"]+round(header["h"]/2)
+        raw=self.original
+        sx,sy=raw.shape[1]/960.,raw.shape[0]/576.
+        if cy+30>=y or cx<77 or cx+77>=960:
+            return 0
+        level=raw[round((cy+8)*sy):round((cy+30)*sy),round((cx-77)*sx):round((cx+77)*sx)]
+        mask=cv2.inRange(level,(83,83,83),(255,255,255))
+        text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
+        return waystone_tier(lines+[row["text"] for row in text])
 
     def atlas(self, frame, obs, cursor):
         targets = []

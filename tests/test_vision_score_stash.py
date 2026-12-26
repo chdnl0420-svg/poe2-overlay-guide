@@ -92,6 +92,24 @@ def test_edge_tooltip_must_include_whole_prefixed_name_and_matching_monster_leve
     assert not waystone_tier(["동상 걸린 경로석 (1등급) - 완충","몬스터 레벨: 65","경로석 (2등급)"])
 
 
+def test_tier_reader_ranks_title_before_tab_lines_and_does_not_run_ocr_per_row(monkeypatch):
+    reader=Reader()
+    f=stash_frame()
+    f[65:70,12:262]=105
+    f[75:80,126:154]=145
+    f[151:165,12:262]=50
+    f[168:175,118:139]=143
+    f[203:205,12:252]=82
+    f[208:216,86:154:2]=178
+    seen=[]
+    def scan(frame,box,scale):
+        seen.append(box)
+        return [{"text":"경로석 (1등급)"},{"text":"몬스터 레벨: 65"}] if box[1]>195 else []
+    monkeypatch.setattr(reader,"region",scan)
+    assert reader.item_tier(f,(31,299))==1
+    assert len(seen)==1
+
+
 def test_waystone_secondary_text_is_read_from_title_and_rejects_ambiguous_tiers(monkeypatch):
     reader=Reader()
     frame=stash_frame()
