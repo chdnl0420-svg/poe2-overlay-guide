@@ -172,6 +172,11 @@ def frontier_offsets(raw):
     fog = cv2.inRange(hsv,(94,80,108),(106,216,245))
     edges = cv2.inRange(hsv,(107,14,70),(149,103,225))
     joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((7,7),np.uint8))
+    globe_top=half_height+round((.75-.485)*1351)
+    half_span=round(raw.shape[1]*.34*1351/raw.shape[0])
+    if half_span<half_width:
+        joined[globe_top:,:half_width-half_span]=0
+        joined[globe_top:,half_width+half_span:]=0
     narrow_edges = None
     points = []
     for component in cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
@@ -534,16 +539,19 @@ def _stash_close(frame):
 def stash_border_only(frame, close):
     if not close:
         return False
+    return _stash_border(frame,close[0]+12,close[1])
+
+
+def _stash_border(frame,panel_width,top):
     gray = cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16)
     edges = np.diff(gray,axis=0)
     strong = np.flatnonzero((np.abs(edges)>18).mean(axis=1) > .72)
     if not len(strong):
         return False
-    panel_width = close[0]+12
-    grid_end = close[1] + round(panel_width * frame.shape[0] / frame.shape[1] * 2.05)
+    grid_end = top + round(panel_width * frame.shape[0] / frame.shape[1] * 2.05)
     if np.any(strong+285 > grid_end+8):
         return False
-    outer = close[0]+14-16
+    outer = panel_width-14
     if outer >= edges.shape[1]-12:
         return False
     connected = (np.abs(edges[:,outer:outer+12])>5).mean(axis=1) >= .25
@@ -706,10 +714,14 @@ class Reader:
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False):
         if detail == "채팅 입력창":
-            if kind == "hideout" and private_hub and stash_border_only(frame,_stash_close(frame)):
+            if kind == "hideout" and private_hub:
                 from .vision_atlas_mapping import _detect_inventory_panel_header
                 if _detect_inventory_panel_header(frame,576,960,client_y=True):
-                    return self.stash(frame,cursor)
+                    close = _stash_close(frame)
+                    if not close:
+                        return self.covered_stash(frame)
+                    if stash_border_only(frame,close):
+                        return self.stash(frame,cursor)
             return None
         if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지","메뉴 또는 패널") and kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
@@ -798,6 +810,22 @@ class Reader:
         if close:
             targets.append(Target("close",close))
         return Scene("waypoint",tuple(targets))
+
+    def covered_stash(self,frame):
+        right = _close_button(frame,(929,23,953,54))
+        if not right:
+            return None
+        gray = cv2.cvtColor(frame[150:381,291:336],cv2.COLOR_BGR2GRAY).astype(np.int16)
+        borders = np.flatnonzero((np.abs(np.diff(gray,axis=1))>10).mean(axis=0)>.9)
+        if not len(borders) or not _stash_border(frame,int(borders[0])+292,right[1]):
+            return None
+        title = self.region(frame,(754,21,856,53),4.)
+        if not title or "".join(title[0]["text"].split())!="소지품창":
+            return None
+        for row in self.region(frame,(30,435,290,483),4.):
+            if "".join(row["text"].split()).rstrip(".")=="아이템강조하기키워드를입력하십시오":
+                point = 30+round(row["x"]+row["w"]/2),435+round(row["y"]+row["h"]/2)
+                return Scene("stash",(Target("unread",point),),signals=("covered",))
 
     def stash(self,frame,cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header

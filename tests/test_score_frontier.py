@@ -33,6 +33,16 @@ def test_reject_spell_glow_within_player_map():
     assert not frontier_offsets(raw)
 
 
+def test_fog_colored_arc_in_globe_never_becomes_a_map_goal():
+    raw,(x,y)=sample()
+    for dx,dy in ((1124,462),(118,-149)):
+        cv2.line(raw,(x+dx-47,y+dy),(x+dx+47,y+dy),(180,139,68),3)
+        for end in (-47,47):
+            cv2.line(raw,(x+dx+end,y+dy),(x+dx+end,y+dy-32),(158,131,131),2)
+    found=frontier_offsets(raw)
+    assert len(found)==1 and abs(found[0][0]-118)<3
+
+
 def test_transition_from_offscreen_memory_to_visible_edge_has_no_horizontal_blind_band():
     raw,(x,y)=sample()
     cv2.line(raw,(x+805,y-40),(x+805,y+61),(180,139,68),3)

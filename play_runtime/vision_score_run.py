@@ -13,7 +13,7 @@ import numpy as np
 from . import vision_judge
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
-from .vision_score_policy import ScorePolicy
+from .vision_score_policy import CombatValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_distance
 from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
@@ -60,6 +60,7 @@ class Offer:
     bars: tuple = ()
     xp: float | None = None
     remaining: float | None = None
+    combat_value: float | None = None
 
 
 class ScoreRun:
@@ -74,6 +75,7 @@ class ScoreRun:
         self.landmark = Landmark()
         self.landmark_key = ""
         self.log_path = folder / "decisions.jsonl"
+        self.combat = CombatValue(self.log_path)
         self.reader = Reader()
         self.survey = Survey(folder)
         self.exploration = Exploration()
@@ -668,11 +670,15 @@ class ScoreRun:
                     self.policy.save()
         self.pending = None
         self.rewards.clear()
-        index = self.policy.choose(state, vectors)
+        adjustment = ()
+        if scene.screen == "field" and scene.bars and self.combat.samples:
+            adjustment = (self.combat.values(self._name(c) for c in choices),)
+        index = self.policy.choose(state, vectors, *adjustment)
         self.proposal = Offer(captured, state, choices[index], vectors[index],
-                              float(self.policy.probabilities(state, vectors)[index]), len(choices),
+                              float(self.policy.probabilities(state, vectors, *adjustment)[index]), len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
-                              scene.mana, scene.life, scene.bars, self.xp,scene.remaining)
+                              scene.mana, scene.life, scene.bars, self.xp,scene.remaining,
+                              float(adjustment[0][index]) if adjustment else None)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason=""):
@@ -721,6 +727,9 @@ class ScoreRun:
                       route_after=self.landmark.remaining if event=="result" and offer.zone==self.zone else None,
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
+        if offer.combat_value is not None:
+            record["combat_value"] = round(offer.combat_value, 6)
+        self.combat.observe(record)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         if self.log_path.exists() and self.log_path.stat().st_size >= 16 * 1024 * 1024:
             os.replace(self.log_path, self.log_path.with_suffix(".previous.jsonl"))
@@ -729,6 +738,7 @@ class ScoreRun:
 
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates,
+                    combat_samples=self.combat.samples,
                     landmark_offset=self.landmark.previous, closest=self.landmark.best,
                     distance_samples=self.policy.distance.samples,
                     ocr_size=list(self.reader.original.shape[1::-1]) if self.reader.original is not None else [],

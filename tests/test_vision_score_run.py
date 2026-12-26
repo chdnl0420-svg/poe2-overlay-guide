@@ -6,6 +6,56 @@ from play_runtime.vision_score_scene import Scene, Target
 from play_runtime.vision_score_run import ScoreRun
 
 
+def test_learned_combat_choice_uses_only_confirmed_outcomes_and_reverses_with_score(tmp_path):
+    frame = np.full((576,960,3),25,np.uint8)
+    def result(folder,sign):
+        path=folder/"score_rl"
+        path.mkdir(parents=True)
+        records=[]
+        for i in range(18):
+            for j,name in enumerate(("mouse_right","wait")):
+                row=dict(source="score_policy",event="result",ack=True,captured=i*2+j,
+                         session="train",action=name,screen="field",bars=[[510,198,48]],scores={})
+                records.extend([row,dict(row,event="delayed_result",scores={"xp_progress":sign*(1-2*j)*.2}),
+                                dict(row,captured=100.+2*i+j,ack=False,scores={"life":-sign}),
+                                dict(row,captured=200.+2*i+j,bars=[],scores={"life":-sign})])
+        (path/"decisions.previous.jsonl").write_text("".join(json.dumps(x)+"\n" for x in records))
+        (path/"decisions.jsonl").write_text('{"event":')
+        run=ScoreRun(folder,FakeEncoder(),"check")
+        run.policy.choose=lambda *args:0
+        def wait_probability(bars):
+            scene=Scene("field",life=.8,bars=bars)
+            choice=run.offer(frame,scene=scene,captured=3. if bars else 4.,zone="MapNew:5",kind="combat",
+                             atlas=False,deaths=0,bound=("mouse_right",))
+            assert choice.action.kind=="wait"
+            return choice.probability
+        measured=wait_probability(((510,198,48),)),wait_probability(())
+        assert run.policy.updates==0
+        run.close()
+        return measured
+    good,clear=result(tmp_path/"good",1)
+    bad,after=result(tmp_path/"bad",-1)
+    assert .25<good<.30 and .70<bad<.75
+    assert clear==after
+
+
+def test_combat_correction_revises_one_outcome_without_recounting_it(tmp_path):
+    from play_runtime.vision_score_policy import CombatValue
+    memory=CombatValue(tmp_path/"decisions.jsonl")
+    row=dict(source="score_policy",event="result",ack=True,captured=1.,session="test",
+             action="move_up+mouse_right",screen="field",bars=[[490,181,28]],scores={"damage":.2})
+    memory.observe(row)
+    memory.observe(row)
+    memory.observe(dict(row,captured=2.,action="wait",scores={}))
+    a,b=memory.values(["mouse_right","wait"])
+    assert a>b
+    memory.observe(dict(row,event="terminal_correction",scores={"death":-4.}))
+    a,b=memory.values(["move_left+mouse_right","wait"])
+    assert a<b and memory.samples==2
+    memory.observe(dict(row,event="delayed_result",captured=3.,scores={"kill":1.}))
+    assert memory.samples==2
+
+
 class FakeEncoder:
     def encode(self, frame):
         return [.02] * 96

@@ -206,6 +206,36 @@ def test_tab_stash_observation_requires_marker_and_never_becomes_a_click():
     assert not any(choice.label=="stash" for choice in options(Scene("hideout",offset=point),()))
 
 
+def test_covered_stash_title_only_exposes_hover_after_inventory_search_and_border_agree(monkeypatch):
+    from play_runtime import vision_atlas_mapping as atlas
+    monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *a,**kw: True)
+    f=stash_frame()
+    f[:,:480]=0
+    f[120:403,304:306]=115
+    f[403:405,7:306]=95
+    reader=Reader()
+    text="아이템 강조하기 키워드를 입력하십시오."
+    def region(frame,box,scale):
+        if box[0]>690:
+            return [{"text":"소지품창"}]
+        if box[1]>400:
+            return [dict(text=text,x=107,y=38,w=136,h=9)]
+        return [{"text":"보관右"}]
+    monkeypatch.setattr(reader,"region",region)
+    def read(private=True):
+        return reader.read(f,"hideout","채팅 입력창",None,False,False,private_hub=private)
+    assert read(False) is None
+    scene=read()
+    assert scene is not None and scene.screen=="stash" and "personal" not in scene.signals
+    assert {o.kind for o in options(scene,("move_up","mouse_right"))}=={"hover","wait"}
+    assert scene.targets[0].point[1]>435
+    f[420:422,10:346]=155
+    assert read() is None
+    f[420:422]=0
+    text="채팅 입력창"
+    assert read() is None
+
+
 def test_stash_bevel_with_separate_dim_sidebar_does_not_match_a_chat_box():
     from play_runtime.vision_score_scene import stash_border_only
     f=stash_frame()

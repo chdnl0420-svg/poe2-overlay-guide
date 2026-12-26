@@ -1,4 +1,5 @@
-from collections import deque
+from collections import Counter, deque
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -90,6 +91,66 @@ class DistanceValue:
         return np.clip(predicted*160./50., -1., 1.)
 
 
+class CombatValue:
+    def __init__(self, path):
+        self.results = {}
+        self.counts = Counter()
+        self.sums = Counter()
+        for file in (path.with_suffix(".previous.jsonl"), path):
+            if not file.is_file():
+                continue
+            with file.open("rb") as stream:
+                for line in stream:
+                    if b'"bars"' not in line or b'"bars": []' in line:
+                        continue
+                    try:
+                        self.observe(json.loads(line))
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        continue
+
+    @property
+    def samples(self):
+        return len(self.results)
+
+    @staticmethod
+    def group(name):
+        key = name.split("+")[-1]
+        return "move" if key.startswith("move_") else key
+
+    def observe(self, row):
+        if (row.get("source") != "score_policy" or row.get("ack") is not True
+                or row.get("screen") != "field" or not row.get("bars")
+                or row.get("event") not in ("result", "delayed_result", "terminal_correction")):
+            return
+        key = row["session"], row["captured"]
+        group = self.group(row["action"])
+        reward = sum(row["scores"].values())
+        if not np.isfinite(reward):
+            return
+        if row["event"] == "result":
+            if key in self.results:
+                return
+            if self.samples >= 2048:
+                old, value = self.results.pop(next(iter(self.results)))
+                self.sums[old] -= np.tanh(5 * value)
+                self.counts[old] -= 1
+            self.counts[group] += 1
+        else:
+            if key not in self.results or self.results[key][0] != group:
+                return
+            original = self.results[key][1]
+            self.sums[group] -= np.tanh(5 * original)
+            reward += original
+        self.results[key] = group, reward
+        self.sums[group] += np.tanh(5 * reward)
+
+    def values(self, names):
+        mean = sum(self.sums.values()) / max(1, self.samples)
+        groups = [self.group(name) for name in names]
+        return np.array([(self.sums[g] - self.counts[g] * mean) / (self.counts[g] + 8.)
+                         for g in groups], np.float32)
+
+
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
                  movement=None, duration=None, previous_action_dim=None):
@@ -133,7 +194,7 @@ class ScorePolicy:
             q += self.distance.values(x[0], a, recent, self.visual_width)
         return q
 
-    def probabilities(self, state, actions):
+    def probabilities(self, state, actions, advantage=None):
         values = self.values(state, actions)
         exp = np.exp((values - values.max()) / .24)
         prior = np.ones_like(exp)
@@ -142,10 +203,14 @@ class ScorePolicy:
                                       return_inverse=True, return_counts=True)
             prior /= sizes[ids.reshape(-1)]
         exp *= prior
-        return .96 * exp / exp.sum() + .04 * prior / prior.sum()
+        learned = exp / exp.sum()
+        if advantage is not None:
+            adjusted = learned * np.exp(advantage / .24)
+            learned = .5 * (learned + adjusted / adjusted.sum())
+        return .96 * learned + .04 * prior / prior.sum()
 
-    def choose(self, state, actions):
-        p = self.probabilities(state, actions)
+    def choose(self, state, actions, advantage=None):
+        p = self.probabilities(state, actions, advantage)
         return int(self.rng.choice(len(p), p=p))
 
     def update(self, state, action, reward, next_state, next_actions):

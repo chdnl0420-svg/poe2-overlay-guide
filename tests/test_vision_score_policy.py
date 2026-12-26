@@ -24,6 +24,17 @@ def inputs():
     return np.array([.45, -.3, .1], np.float32), np.eye(3, dtype=np.float32)
 
 
+def test_short_term_advantage_cannot_erase_long_term_policy(tmp_path):
+    state, actions = inputs()
+    p = ScorePolicy(tmp_path, 3, 3, seed=8)
+    baseline = p.probabilities(state, actions)
+    biased = p.probabilities(state, actions, np.array([1., -1., 0.]))
+    assert biased[0] > baseline[0] > biased[1]
+    assert np.all(biased >= baseline * .5)
+    assert np.isclose(biased.sum(), 1.)
+    np.testing.assert_allclose(p.probabilities(state, actions), baseline)
+
+
 def test_only_outcome_rewards_change_likelihood_in_same_scene(tmp_path):
     s, a = inputs()
     policies = [ScorePolicy(tmp_path / k, 3, 3, seed=8) for k in ['plus', 'minus', 'none']]
