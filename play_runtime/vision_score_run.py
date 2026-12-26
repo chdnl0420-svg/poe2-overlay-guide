@@ -14,6 +14,8 @@ from . import vision_judge
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import ScorePolicy
+from .vision_survey import Survey,wall_observation,remaining_distance
+from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
                                  Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
@@ -57,6 +59,7 @@ class Offer:
     life: float
     bars: tuple = ()
     xp: float | None = None
+    remaining: float | None = None
 
 
 class ScoreRun:
@@ -72,6 +75,7 @@ class ScoreRun:
         self.landmark_key = ""
         self.log_path = folder / "decisions.jsonl"
         self.reader = Reader()
+        self.survey = Survey(folder)
         self.exploration = Exploration()
         self.vitality = Vitality()
         self.zone = ""
@@ -500,7 +504,17 @@ class ScoreRun:
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
             if captured-self.last_danger < 2. or self.book.last_clear == zone:
-                scene = replace(scene,offset=None)
+                scene = replace(scene,offset=None,remaining=None)
+            elif atlas and frame is self.reader.frame:
+                raw=self.reader.original
+                overlay=_overlay_crop(raw,760,652)
+                if overlay is not None:
+                    observed=self.survey.observe(zone,wall_observation(raw),scene.offset,scene.frontiers)
+                    if scene.offset is not None:
+                        self.reader.frontier=observed
+                        scene=replace(scene,offset=observed,remaining=remaining_distance(overlay[1],observed))
+                    elif observed is not None:
+                        scene=replace(scene,offset=observed,signals=scene.signals+("registered_frontier",))
         else:
             self.exploration.interrupt()
             self.target_trace = None
@@ -530,7 +544,7 @@ class ScoreRun:
                     or (self.exploration.verified >= 2 and abs(self.exploration.position-self.start_position) >= 12)):
                 self.moved = True
                 self.rewards.pop("stall",None)
-        progress = self.landmark.observe(scene.offset)
+        progress = self.landmark.observe(scene.offset,scene.remaining)
         if (progress and zone and self.pending and self.pending.zone == zone
                 and scene.screen == self.pending.screen and (field or scene.screen in ("town","hideout"))):
             self.book.closest[self.landmark_key] = self.landmark.best
@@ -651,7 +665,7 @@ class ScoreRun:
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               float(self.policy.probabilities(state, vectors)[index]), len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
-                              scene.mana, scene.life, scene.bars, self.xp)
+                              scene.mana, scene.life, scene.bars, self.xp,scene.remaining)
         return self.proposal
 
     def ack(self, proposal, approved, at, *, reason=""):
@@ -696,6 +710,8 @@ class ScoreRun:
                       xp_after=self.xp if ack and event != "decision" and offer.zone == self.zone else None,
                       start_offset=np.rint(offer.state[-2:]*160).astype(int).tolist() if offer.state[-3] else None,
                       end_offset=self.landmark.previous if event == "result" and offer.zone == self.zone else None,
+                      route_before=offer.remaining,
+                      route_after=self.landmark.remaining if event=="result" and offer.zone==self.zone else None,
                       offered=offer.offered, ack=ack, scores=rewards, updates=self.policy.updates,
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)

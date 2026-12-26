@@ -30,6 +30,8 @@ class Scene:
     offset: tuple | None = None
     bars: tuple = ()
     supply_offset: tuple | None = None
+    remaining: float | None = None
+    frontiers: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -762,7 +764,7 @@ class Reader:
         points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
         bars=overhead_bars(self.original) if frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
-                     offset=self.track_frontier(points),bars=bars)
+                     offset=self.track_frontier(points),bars=bars,frontiers=points)
 
     def waypoint(self, frame, cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header

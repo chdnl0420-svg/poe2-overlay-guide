@@ -594,6 +594,26 @@ def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_p
     run.close()
 
 
+def test_measured_route_shortening_is_credited_once_even_when_direct_distance_increases(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"curved")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    def take(t,offset,cost):
+        return run.offer(np.full((576,960,3),25,np.uint8),scene=Scene("field",life=1.,offset=offset,remaining=cost),
+                         zone="MapGate:5",kind="combat",atlas=True,deaths=0,captured=t,bound=("move_down",))
+    a=take(1.,(205,0),520.)
+    run.ack(a,True,1.05)
+    b=take(2.,(205,-45),478.)
+    assert run.last_rewards["approach"]>0
+    total=run.totals["approach"]
+    run.ack(b,True,2.04)
+    c=take(3.,(205,0),520.)
+    assert not run.last_rewards.get("delay") and run.totals["approach"]==total
+    run.ack(c,True,3.05)
+    take(4.,(205,-45),478.)
+    assert run.totals["approach"]==total
+    run.close()
+
+
 def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"resource")
     zone="HideoutA:1"

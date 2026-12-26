@@ -10,15 +10,20 @@ import numpy as np
 class Landmark:
     def __init__(self):
         self.previous = None
+        self.remaining = None
         self.best = None
 
-    def observe(self, offset):
+    def observe(self, offset, remaining=None):
         old, self.previous = self.previous, offset
+        before,self.remaining=self.remaining,remaining
         if offset is None:
             return 0.
-        distance = math.hypot(*offset)
-        if old is None or math.dist(old, offset) > 65:
+        distance = math.hypot(*offset) if remaining is None else remaining
+        if (old is None or math.dist(old,offset)>65 or (before is None)!=(remaining is None)
+                or (remaining is not None and abs(remaining-before)>85)):
             self.best = min(distance, self.best if self.best is not None else distance)
+            return 0.
+        if remaining is not None and (math.dist(old,offset)<3 or remaining>=before):
             return 0.
         progress = self.best - distance
         if progress < 4.:
