@@ -389,8 +389,10 @@ def tracked_point(action, before, after, scene):
 PRE_BAR_ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 ACTION_DIM = PRE_BAR_ACTION_DIM + 1
 MOVEMENT_SLICE = slice(len(_TYPES),len(_TYPES)+4)
+TARGET_SLICE = slice(len(_TYPES)+len(_KEYS),len(_TYPES)+len(_KEYS)+len(_TARGETS))
 PRE_MAP_STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + PRE_BAR_ACTION_DIM
-STATE_DIM = PRE_MAP_STATE_DIM + 3
+_SUPPLY_SIGNALS = ("bag_unmarked", "bag_marked", "personal", "stock", "occupied")
+STATE_DIM = PRE_MAP_STATE_DIM + len(_SUPPLY_SIGNALS) + 3
 
 
 def action_groups(vectors):
@@ -408,6 +410,7 @@ def features(frame, scene, choices, embedding, previous):
                       np.clip(scene.shift.real / 48., -1., 1.), np.clip(scene.shift.imag / 48., -1., 1.),
                       float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
+                      *(float(flag in scene.signals) for flag in _SUPPLY_SIGNALS),
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
     actions = np.array([_action_vector(frame, opt) + [float(bool(aim_relation(opt,scene.bars)))]

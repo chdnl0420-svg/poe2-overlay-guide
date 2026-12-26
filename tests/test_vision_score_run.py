@@ -664,6 +664,59 @@ def test_measured_route_shortening_is_credited_once_even_when_direct_distance_in
     run.close()
 
 
+def test_prioritizing_ui_target_identity_keeps_other_click_available(tmp_path):
+    from play_runtime.vision_score_scene import options, features
+    run=ScoreRun(tmp_path,FakeEncoder(),"target")
+    p=run.policy
+    p.encoder.fill(.01)
+    p.slow_encoder[:]=p.encoder
+    s=Scene("stash",(Target("close",(294,35)),Target("tab",(342,68))),signals=("personal","bag_unmarked"))
+    items=options(s,())
+    x,a=features(np.full((576,960,3),25,np.uint8),s,items,[.02]*96,None)
+    first=next(i for i,c in enumerate(items)if c.label=="close")
+    last=next(i for i,c in enumerate(items)if c.label=="tab")
+    before=p.probabilities(x,a)
+    for _ in range(4):
+        p.update(x,a[first],-.35,None,None)
+    after=p.probabilities(x,a)
+    assert after[first] < before[first] and after[last] > before[last]
+    assert abs(p.values(x,a)[last]) < .2 * abs(p.values(x,a)[first])
+    run.close()
+
+
+def test_missing_supply_visible_to_neural_policy_and_earlier_maps_keep_coordinates(tmp_path):
+    from play_runtime.vision_score_scene import (ACTION_DIM, PRE_MAP_STATE_DIM, STATE_DIM,
+                                                features, options, action_groups)
+    from play_runtime.vision_score_policy import ScorePolicy
+    frame = np.full((576,960,3),25,np.uint8)
+    def encode(signals):
+        s = Scene("hideout",(Target("device",(454,235)),),signals=signals,offset=(40,-20))
+        return features(frame,s,options(s,("move_up",)),[.03]*96,None)
+    x,a = encode(())
+    missing,other = encode(("bag_unmarked",))
+    assert not np.array_equal(missing,x)
+    np.testing.assert_array_equal(a,other)
+    np.testing.assert_array_equal(x[-3:],missing[-3:])
+    assert x.shape==(STATE_DIM,)
+    old=ScorePolicy(tmp_path/"score_rl",PRE_MAP_STATE_DIM+3,ACTION_DIM,seed=9,group_by=action_groups)
+    before=np.r_[x[:PRE_MAP_STATE_DIM],x[-3:]]
+    next_state=before.copy()
+    next_state[-2]=.08
+    old.update(before,a[0],-.2,next_state,a)
+    old.save()
+    run=ScoreRun(tmp_path,FakeEncoder(),"migrate")
+    policy=run.policy
+    assert policy.updates==1
+    np.testing.assert_array_equal(policy.replay[0][0],x)
+    np.testing.assert_array_equal(policy.replay[0][3][-3:],next_state[-3:])
+    np.testing.assert_allclose(policy.values(x,a),old.values(before,a),atol=1.e-6)
+    np.testing.assert_allclose(policy.values(missing,a),policy.values(x,a),atol=1.e-6)
+    run.close()
+    restored=ScoreRun(tmp_path,FakeEncoder(),"restored")
+    np.testing.assert_array_equal(restored.policy.replay[0][0],x)
+    restored.close()
+
+
 def test_only_observed_supply_advance_counts_and_does_not_force_a_hub_input(tmp_path,monkeypatch):
     run=ScoreRun(tmp_path,FakeEncoder(),"resource")
     zone="HideoutA:1"
@@ -726,6 +779,15 @@ def test_no_reward_for_wrong_storage_and_no_penalty_for_leaving_an_unusable_atla
     panel.signals=("personal","bag_unmarked","stock")
     assert run.lost_stage(panel,Scene("hideout"))<0
     panel.signals=("personal","bag_marked")
+    assert run.lost_stage(panel,Scene("hideout"))==0.
+    panel.targets=("close","tab")
+    panel.signals=("personal","bag_unmarked")
+    assert run.lost_stage(panel,Scene("hideout"))<0.
+    assert run.lost_stage(panel,Scene("stash"))==0.
+    panel.signals=("bag_unmarked",)
+    assert run.lost_stage(panel,Scene("hideout"))==0.
+    panel.signals=("personal","bag_unmarked")
+    panel.targets=("close",)
     assert run.lost_stage(panel,Scene("hideout"))==0.
     run.close()
 

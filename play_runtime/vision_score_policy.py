@@ -153,12 +153,13 @@ class CombatValue:
 
 class ScorePolicy:
     def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None, previous_dim=None,
-                 movement=None, duration=None, previous_action_dim=None):
+                 movement=None, duration=None, previous_action_dim=None, targets=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.group_by = group_by
+        self.targets = targets
         self.distance = DistanceValue(movement,duration) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
@@ -246,8 +247,12 @@ class ScorePolicy:
         h = self._hidden(x, self.encoder)
         expected = np.clip(np.asarray(rewards, np.float32) + .94 * future, -8, 8)
         error = expected - ((h @ self.weights) * a).sum(axis=1)
-        norm = np.maximum(1., (a * a).sum(axis=1) * (h * h).sum(axis=1))
-        delta = (.19 / len(rows)) * a * (np.clip(error, -1., 1.) / norm)[:, None]
+        credit = a
+        if self.targets is not None:
+            credit = a.copy()
+            credit[:, self.targets] *= 16.
+        norm = np.maximum(1., (a * credit).sum(axis=1) * (h * h).sum(axis=1))
+        delta = (.19 / len(rows)) * credit * (np.clip(error, -1., 1.) / norm)[:, None]
         hidden_grad = (delta @ self.weights[:-1].T) * .25 * (1. - (h[:, :-1] * 4.) ** 2)
         self.encoder += x.T @ hidden_grad
         self.weights += h.T @ delta
@@ -303,7 +308,9 @@ class ScorePolicy:
     def _restore(self, previous_dim, previous_action_dim):
         with np.load(self.path, allow_pickle=False) as data:
             width = data["arr_0"].shape[0]
-            if width not in (self.state_dim,previous_dim) or width > self.state_dim:
+            add_context = (previous_dim is not None and self.distance is not None and
+                           width == previous_dim + 3 and width < self.state_dim)
+            if (not add_context and width not in (self.state_dim,previous_dim)) or width > self.state_dim:
                 raise ValueError("incompatible policy")
             action_width = data["arr_1"].shape[1]
             if action_width not in (self.action_dim,previous_action_dim) or action_width > self.action_dim:
@@ -313,12 +320,20 @@ class ScorePolicy:
 
             def states(key):
                 matrix = _matrix(data[key],width)
+                if add_context:
+                    context = np.zeros((len(matrix),self.state_dim-width),np.float32)
+                    return np.column_stack((matrix[:,:-3],context,matrix[:,-3:]))
                 return np.pad(matrix,((0,0),(0,self.state_dim-width)))
 
             for i, dest in enumerate(self._parameters()):
                 value = data[f"arr_{i}"]
                 if i in (0,2) and width != self.state_dim:
-                    dest = dest[:width]
+                    if add_context:
+                        if value.shape != (width,dest.shape[1]):
+                            raise ValueError("incompatible spatial encoder")
+                        value = np.vstack((value[:-3],np.zeros_like(dest[width-3:-3]),value[-3:]))
+                    else:
+                        dest = dest[:width]
                 if i in (1,3):
                     dest = dest[:,:action_width]
                 if value.shape != dest.shape or not np.isfinite(value).all():

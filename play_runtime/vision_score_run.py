@@ -17,7 +17,7 @@ from .vision_score_policy import CombatValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_distance
 from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
-                                 Option, Reader, action_groups, features, options, experience_edge, aim_relation)
+                                 TARGET_SLICE, Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
 
 def health_bar(frame):
@@ -69,7 +69,7 @@ class ScoreRun:
         self.session = session
         self.encoder = encoder
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
-                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE,
+                                  previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE,
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
         self.book = Expedition(folder)
         self.landmark = Landmark()
@@ -278,7 +278,8 @@ class ScoreRun:
 
     def lost_stage(self, previous, scene):
         if (previous.screen=="stash" and previous.action.label=="close" and scene.screen=="hideout"
-                and {"personal","bag_unmarked","stock"}.issubset(previous.signals)):
+                and {"personal","bag_unmarked"}.issubset(previous.signals)
+                and ("stock" in previous.signals or "tab" in previous.targets)):
             return -.35
         if previous.screen=="atlas" and "bag_unmarked" in getattr(previous,"signals",()):
             return 0.
