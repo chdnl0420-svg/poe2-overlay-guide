@@ -118,3 +118,37 @@ def test_chat_veto_kept_if_a_real_second_border_extends_past_stash():
     frame[402:404,305:348] = 99
     assert not stash_border_only(frame,(295,35))
     assert not stash_border_only(np.zeros_like(frame),(295,35))
+
+
+def test_map_and_currency_tab_interior_borders_are_not_the_outer_chat_box():
+    from play_runtime.vision_score_scene import stash_border_only
+    f=stash_frame()
+    f[392:394,12:299] = (0,92,89)
+    f[402:404,12:305] = 90
+    assert stash_border_only(f,(295,35))
+    f[418:438,16:345] = 13
+    assert not stash_border_only(f,(295,35))
+
+
+def test_map_stash_stock_not_offered_if_bag_already_has_one(monkeypatch):
+    from play_runtime import vision_score_scene as mod
+    reader = Reader()
+    frame = stash_frame()
+    reader.bind(frame, frame)
+    def region(frame,box,scale):
+        if box[0] < 200:
+            return [{"text":"보관함"}]
+        if box[0] > 690:
+            return [{"text":"소지품창"}]
+        return [{"text":"지도","x":12,"y":14,"w":16,"h":8}]
+    monkeypatch.setattr(reader,"region",region)
+    monkeypatch.setattr(mod,"stamped_cells",lambda raw: ((668,385),))
+    monkeypatch.setattr(mod,"stock_cells",lambda raw: ((32,260),(53,212)))
+    s=reader.stash(frame,(32,260))
+    assert [t.name for t in s.targets] == ["close"]
+    monkeypatch.setattr(mod,"stamped_cells",lambda raw: ())
+    monkeypatch.setattr(reader,"item_tier",lambda f,p: 1)
+    assert Target("stone",(32,260)) in reader.stash(frame,(32,260)).targets
+    assert Target("stone",(32,260)) not in reader.stash(frame,None).targets
+    monkeypatch.setattr(reader,"item_tier",lambda f,p: 2)
+    assert Target("stone",(32,260)) not in reader.stash(frame,(32,260)).targets

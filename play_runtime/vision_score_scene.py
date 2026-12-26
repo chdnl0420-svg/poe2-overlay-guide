@@ -270,11 +270,25 @@ def stamped_cells(raw):
     area = cv2.cvtColor(raw,cv2.COLOR_BGR2GRAY)
     xs = _grid_axis(area[round(h*.57):round(h*.78)].mean(axis=0), w*.683, pitch, 12)
     ys = _grid_axis(area[:,round(w*.696):round(w*.98)].mean(axis=1), h*.55, pitch, 5)
+    return _tier_marks(raw,xs,ys,pitch,10)
+
+
+def stock_cells(raw):
+    h,w = raw.shape[:2]
+    pitch = h * .0452
+    gray = cv2.cvtColor(raw,cv2.COLOR_BGR2GRAY)
+    xs = _grid_axis(gray[round(h*.34):round(h*.66)].mean(axis=0), w*.02, pitch, 12)
+    ys = _grid_axis(gray[:,round(w*.02):round(w*.306)].mean(axis=1), h*.317, pitch, 8)
+    return _tier_marks(raw,xs,ys,pitch,12)
+
+
+def _tier_marks(raw,xs,ys,pitch,cols):
+    h,w = raw.shape[:2]
     if xs is None or ys is None or xs[-1] > w or ys[-1] > h:
-        return ()
+        return None
     points = []
-    for row in range(5):
-        for col in range(10):
+    for row in range(len(ys)-1):
+        for col in range(cols):
             x,y = xs[col+1],ys[row+1]
             tile = raw[y-round(.40*pitch):y-2,x-round(.30*pitch):x-2]
             mask = cv2.inRange(cv2.cvtColor(tile,cv2.COLOR_BGR2HSV),(0,0,144),(180,78,255))
@@ -313,15 +327,18 @@ def stash_border_only(frame, close):
     strong = np.flatnonzero((np.abs(edges)>18).mean(axis=1) > .72)
     if not len(strong):
         return False
-    expected = close[1] + 368
-    if any(abs(int(y)+285-expected) > 7 for y in strong):
+    panel_width = close[0]+12
+    grid_end = close[1] + round(panel_width * frame.shape[0] / frame.shape[1] * 2.05)
+    if np.any(strong+285 > grid_end+8):
         return False
     outer = close[0]+14-16
     if outer >= edges.shape[1]-12 or np.any((np.abs(edges[strong,outer:])>12).mean(axis=1) > .40):
         return False
-    down = np.flatnonzero((edges < -5).mean(axis=1) > .65)
-    up = (edges > 5).mean(axis=1) > .65
-    return not any(up[y+10:y+37].any() for y in down if y+285 >= 380)
+    for direction in (1,-1):
+        step = edges * direction > 5
+        if np.any((step.mean(axis=1) > .65) & (step[:,outer:].mean(axis=1) > .62)):
+            return False
+    return True
 
 
 def rings(frame):
@@ -510,6 +527,18 @@ class Reader:
         if not titles or "".join(titles[0]["text"].split()) != "보관함":
             return None
         targets = [Target("close",close)]
+        if self.frame is frame:
+            bag_stones = stamped_cells(self.original)
+            if bag_stones is None or bag_stones:
+                return Scene("stash",tuple(targets))
+            stock = stock_cells(self.original)
+            if stock:
+                for x,y in stock:
+                    tier = 0
+                    if cursor and abs(cursor[0]-x) < 8 and abs(cursor[1]-y) < 8:
+                        tier = self.item_tier(frame,(x,y))
+                    targets.append(Target("stone" if tier == 1 else "unread",(x,y)))
+                return Scene("stash",tuple(targets))
         left = close[0]+25
         tabs = self.region(frame,(left,46,left+63,124),4.)
         for row in tabs:
