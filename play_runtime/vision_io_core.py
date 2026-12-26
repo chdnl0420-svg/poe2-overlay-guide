@@ -1151,7 +1151,7 @@ def extract_tab_minimap_walls_bgr(
     return _join_aligned_walls(walls, max(16, round((full_w or roi_bgr.shape[1])*0.021)))
 
 
-def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 120) -> bool:
+def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 28) -> bool:
     """중앙 시야에 PoE2 Tab 반투명 전체맵(파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
     if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
         return False

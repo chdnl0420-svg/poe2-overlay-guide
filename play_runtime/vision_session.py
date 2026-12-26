@@ -5550,6 +5550,7 @@ def _play(
         combat_prev_hp_drop = 0.0
         combat_rl_engaged_now = False
         tab_map_last_toggle_mono = 0.0
+        left_only_click_streak = 0
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
                 vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
@@ -7902,6 +7903,18 @@ def _play(
                                 move_rl_prev_frame = frame.copy()
                             except Exception:
                                 pass
+                        _shift_mag_now = math.hypot(move_rl_last_flow[0], move_rl_last_flow[1])
+                        if (
+                            pure_vision_ai
+                            and zone_kind in ("field", "combat")
+                            and isinstance(keys, list)
+                            and ("mouse_left" in keys)
+                            and not any(k in _MOVE_KEYS for k in keys)
+                            and _shift_mag_now < 2.0
+                        ):
+                            left_only_click_streak += 1
+                        else:
+                            left_only_click_streak = 0
                         hub_oscillations = _count_move_oscillations(hub_recent_moves)
                         if (
                             not _is_atlas_hub_controller_active(atlas_controller)
@@ -7951,6 +7964,7 @@ def _play(
                             and (
                                 (isinstance(keys, list) and len(keys) == 0 and drop in ("", "empty_keys"))
                                 or (cur_static >= 3 and (not keys or all(k in _MOVE_KEYS for k in keys)))
+                                or (left_only_click_streak >= 3)
                             )
                         ):
                             _allowed_move = {k for k in _MOVE_KEYS if _binding_has_action(bindings, k)}
@@ -7959,7 +7973,7 @@ def _play(
                                     frame,
                                     flow_dx=move_rl_last_flow[0],
                                     flow_dy=move_rl_last_flow[1],
-                                    static_streak=cur_static,
+                                    static_streak=max(cur_static, left_only_click_streak),
                                     allowed_keys=_allowed_move,
                                 )
                                 _rl_pred = _route_walk_prediction(prediction, _mdec.keys)
@@ -7974,6 +7988,9 @@ def _play(
                                     has_right = False
                                     has_click = False
                                     has_move = True
+                                    if left_only_click_streak >= 3:
+                                        diag.record_gate("vision_move_rl_left_click_stall_escape")
+                                        left_only_click_streak = 0
                                     clicks.reset_pair()
                                     reset_opportunity()
                                     diag.record_prediction(prediction)

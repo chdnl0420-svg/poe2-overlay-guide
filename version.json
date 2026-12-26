@@ -1,5 +1,5 @@
 {
-  "version": "1.1.342",
-  "release_notes": "Tab 반투명 전체맵 호출 시 call_worker 딕셔너리 인자 시그니처 불일치(TypeError 무음 실패)를 수정하고, 막다른 길 탈출 직후 되돌아 나올 때 재방문 감점을 면제(일반 재방문 감점도 -0.12로 완화)했습니다.",
-  "notes": "v1.1.342: Fix call_worker dict params signature for Tab map toggle and exempt revisit penalty immediately after dead-end block escape"
+  "version": "1.1.343",
+  "release_notes": "is_tab_overlay_map_open_bgr 임계값을 실측(켜짐 57~78px vs 꺼짐 5~6px) 기준으로 28px로 보정해 Tab 지도 깜빡임을 완전 제거하고, WASD 없이 제자리 mouse_left 클릭만 3회 이상 반복되면 VisionMovePolicyRL이 스스로 이동해 탈출하도록 연결했습니다.",
+  "notes": "v1.1.343: Calibrate is_tab_overlay_map_open_bgr threshold to 28px (100% accuracy on v341/v342 audit frames) and escape mouse_left-only stall via VisionMovePolicyRL"
 }

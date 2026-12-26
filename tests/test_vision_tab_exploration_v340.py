@@ -127,3 +127,21 @@ def test_dead_end_escape_exempts_revisit_penalty(tmp_path):
     r_esc = rl.observe_outcome(5.0, frame_bgr=balcony)
     assert r_esc == compute_move_reward(5.0)
     assert rl.snapshot()["revisit_penalties"] == 0
+
+
+def test_tab_map_threshold_distinguishes_sparse_tab_lines_from_off_state(monkeypatch):
+    # Calibrated threshold (28px): real audit ON frames had 57~78px, OFF frames had 5~6px
+    from play_runtime import vision_io_core as io_core
+
+    dummy = np.zeros((576, 960, 3), dtype=np.uint8)
+    monkeypatch.setattr(io_core, "extract_tab_minimap_walls_bgr", lambda *a, **kw: (None, 57))
+    assert io_core.is_tab_overlay_map_open_bgr(dummy) is True
+    monkeypatch.setattr(io_core, "extract_tab_minimap_walls_bgr", lambda *a, **kw: (None, 6))
+    assert io_core.is_tab_overlay_map_open_bgr(dummy) is False
+
+
+def test_left_only_click_stall_hooks_vision_move_rl():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py").read_text(encoding="utf-8")
+    assert "left_only_click_streak >= 3" in src
+    assert "vision_move_rl_left_click_stall_escape" in src
