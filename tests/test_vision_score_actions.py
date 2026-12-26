@@ -220,6 +220,18 @@ def test_hideout_waypoint_is_not_an_atlas_even_with_matching_top_chrome(monkeypa
     assert reader.read(frame,"hideout","메뉴 또는 패널",None,False,False) is None
 
 
+def test_waypoint_caption_does_not_include_the_icon_in_text(monkeypatch):
+    import cv2
+    from play_runtime.vision_score_scene import Reader
+    r = Reader()
+    frame = np.zeros((576,960,3),np.uint8)
+    cv2.circle(frame,(941,187),11,(147,178,201),2)
+    def read(image,scale):
+        return [{"text": "클릭하면 은신처로 이동합니다" + (" 十" if image.any() else "")}]
+    monkeypatch.setattr(r, "read_text", read)
+    assert any(t.name == "hideout" for t in r.waypoint(frame,(941,187)).targets)
+
+
 def test_safe_right_motion_remains_in_ai_aim_options_during_movement():
     scene = Scene("field",motion=((640,285),(930,178),(840,447)))
     choices = options(scene,("move_left","move_up","mouse_right"))

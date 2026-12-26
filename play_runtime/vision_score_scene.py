@@ -313,10 +313,14 @@ class Reader:
         for x,y in centers:
             label = "unread"
             if cursor and abs(cursor[0]-x) < 10 and abs(cursor[1]-y) < 11:
-                rows = self.region(frame,(635,y-22,959,y+22),3.)
-                text = "".join("".join(r["text"].lower().split()) for r in rows)
-                if re.fullmatch(r"(?:클릭하(?:면|여)(?:내|개인|자신의)?은신처로이동(?:합니다)?|clicktotraveltoyourhideout)[.!]?", text):
-                    label = "hideout"
+                for margin in (14, 11):
+                    rows = self.region(frame,(620,y-margin,x-14,y+margin),4.)
+                    text = "".join("".join(r["text"].lower().split()) for r in rows)
+                    if "길드" in text or "guild" in text:
+                        break
+                    if re.fullmatch(r"(?:클릭하(?:면|여)(?:내|개인|자신의)?은신처로이동(?:합니다)?|clicktotraveltoyourhideout)[.!]?", text):
+                        label = "hideout"
+                        break
             targets.append(Target(label, (x,y)))
         return Scene("waypoint",tuple(targets))
 
