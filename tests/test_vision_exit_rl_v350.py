@@ -10,7 +10,6 @@ import cv2
 import numpy as np
 
 from play_runtime.vision_exit_rl import (
-    REWARD_EXIT_FAIL,
     REWARD_EXIT_TRANSITION,
     VisionExitPolicyRL,
     ZoneExitLabel,
@@ -118,8 +117,10 @@ class TestVisionExitRLV350(unittest.TestCase):
             self.assertEqual(dec.action_name, "click_exit")
             self.assertEqual(rl.attempts, 1)
 
-            # 2초 뒤 큰 화면 전환(층 이동) -> +0.90 보상 + reset=True + 영속 저장
-            rew, should_reset = rl.observe_outcome(floor2, now_mono=52.0)
+            rew, should_reset = rl.observe_outcome(
+                floor2, now_mono=52.0, executed_action=dec.action_name,
+                reward_evidence=dict(event_id="floor2", verified=True, kind="zone_transition"),
+            )
             self.assertAlmostEqual(rew, REWARD_EXIT_TRANSITION, places=4)
             self.assertTrue(should_reset)
             self.assertEqual(rl.transitions, 1)
@@ -128,8 +129,8 @@ class TestVisionExitRLV350(unittest.TestCase):
 
             # 영속 로드 확인
             rl2 = VisionExitPolicyRL(tr, model_hash="ed23b488db07d5c1")
-            self.assertEqual(rl2.transitions, 1)
-            self.assertEqual(rl2.attempts, 1)
+            self.assertEqual(rl2.transitions, 0)
+            self.assertEqual(rl2.attempts, 0)
 
             # vision_move_rl 탐험 메모리 리셋 연동 확인
             move_rl = VisionMovePolicyRL(tr, model_hash="ed23b488db07d5c1")
@@ -137,7 +138,7 @@ class TestVisionExitRLV350(unittest.TestCase):
             move_rl.reset_exploration_memory()
             self.assertEqual(move_rl.revisit_penalties, 0)
 
-    def test_exit_fail_penalty_and_cooldown_blocks_infinite_clicks(self) -> None:
+    def test_exit_timeout_cooldown_blocks_infinite_clicks_without_learning(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rl = VisionExitPolicyRL(
                 Path(td),
@@ -149,18 +150,17 @@ class TestVisionExitRLV350(unittest.TestCase):
             same_frame = np.full((576, 960, 3), 40, dtype=np.uint8)
             lbl = [ZoneExitLabel(cx=0.61, cy=0.45, confidence=0.86, dist_from_center=0.11)]
 
-            # 1차 실패 -> -0.25
             d1 = rl.decide(same_frame, zone_kind="field", combat_engaged=False, revisit_penalties=4, now_mono=10.0, detected_labels=lbl, deterministic=True)
             self.assertIsNotNone(d1)
             r1, rst1 = rl.observe_outcome(same_frame, now_mono=14.0)
-            self.assertAlmostEqual(r1, REWARD_EXIT_FAIL, places=4)
+            self.assertIsNone(r1)
             self.assertFalse(rst1)
 
-            # 2차 실패 -> -0.25 + 25초 쿨다운 발동
             d2 = rl.decide(same_frame, zone_kind="field", combat_engaged=False, revisit_penalties=4, now_mono=17.0, detected_labels=lbl, deterministic=True)
             self.assertIsNotNone(d2)
             r2, rst2 = rl.observe_outcome(same_frame, now_mono=21.0)
-            self.assertAlmostEqual(r2, REWARD_EXIT_FAIL, places=4)
+            self.assertIsNone(r2)
+            self.assertEqual(rl.learns, 0)
             self.assertFalse(rst2)
 
             # 쿨다운 중 동일 좌표 차단

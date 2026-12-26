@@ -357,6 +357,13 @@ def estimate_xp_bar_fill_bgr(frame_bgr: Any) -> Optional[float]:
     return round(float(lit.mean()), 5)
 
 
+def _verified_event_id(evidence: Any) -> Optional[str]:
+    if not isinstance(evidence, dict) or evidence.get("verified") is not True:
+        return None
+    event_id = evidence.get("event_id")
+    return event_id if isinstance(event_id, str) and event_id.strip() else None
+
+
 def compute_combat_reward(
     *,
     action: str,
@@ -365,55 +372,27 @@ def compute_combat_reward(
     deaths_delta: int = 0,
     verified_combat: bool = True,
     xp_gained: bool = False,
+    executed_action: Optional[str] = None,
+    reward_evidence: Optional[Dict[str, Any]] = None,
 ) -> float:
     """Compute verified objective combat reward from observed transition."""
     reward = 0.0
     attacked = action in ("attack_burst", "kite_attack", "flask_and_attack")
     next_hp_drop = max(0.0, float(prev_state.hp_ratio) - float(next_state.hp_ratio))
-    mana_spent = float(prev_state.mp_ratio) - float(next_state.mp_ratio)
-
-    if not verified_combat:
-        # Pure vision safety: NEVER award fake +0.30/+0.08 kill reward when a transient shimmer disappears
-        # without any real combat evidence (HP hit or XP gain).
-        if attacked and int(deaths_delta) <= 0:
-            reward -= 0.15
-        if int(deaths_delta) > 0:
-            reward += PENALTY_DEATH
-        return round(float(reward), 6)
-
-    if attacked and int(deaths_delta) <= 0 and (
-        xp_gained or int(prev_state.enemy_count) > int(next_state.enemy_count)
+    # Selection, XP and disappearing targets cannot establish an effect.
+    if (
+        verified_combat is True and deaths_delta == 0
+        and prev_state.enemy_count > 0 and next_hp_drop < 0.08
+        and 0 < prev_state.hp_ratio <= 1 and 0 < next_state.hp_ratio <= 1
+        and executed_action == action and _verified_event_id(reward_evidence)
     ):
-        reward += REWARD_ENEMY_KILLED
-    if attacked and next_hp_drop < 0.08 and int(deaths_delta) <= 0:
-        if (
-            not xp_gained
-            and int(prev_state.enemy_count) <= int(next_state.enemy_count)
-            and prev_state.hp_drop < 0.015
-            and next_hp_drop < 0.015
-            and mana_spent > 0.01
-        ):
-            reward -= 0.15
-        else:
+        kind = reward_evidence.get("kind")
+        if attacked and kind == "enemy_kill":
+            reward += REWARD_ENEMY_KILLED
+        elif attacked and kind == "enemy_damage":
             reward += REWARD_CLEAN_ATTACK
-    if (
-        action == "dodge_evade"
-        and prev_state.hp_ratio > 0.72
-        and prev_state.hp_drop <= 0.02
-        and prev_state.enemy_dist_norm > 0.45
-    ):
-        reward -= 0.08
-    if (
-        action in ("dodge_evade", "flask_and_attack")
-        and (
-            prev_state.hp_ratio <= 0.72
-            or prev_state.hp_drop >= 0.025
-            or (action == "dodge_evade" and prev_state.enemy_dist_norm <= 0.38)
-        )
-        and int(deaths_delta) <= 0
-        and next_state.hp_ratio >= (prev_state.hp_ratio - 0.025)
-    ):
-        reward += REWARD_SURVIVE_DEFENSE
+        elif action == "dodge_evade" and kind == "verified_dodge" and next_hp_drop <= 0.025:
+            reward += REWARD_SURVIVE_DEFENSE
     if next_hp_drop >= 0.08:
         reward += PENALTY_HIT_TAKEN
     if int(deaths_delta) > 0:
@@ -650,6 +629,7 @@ class CombatRLRuntime:
         self._load_existing_policy()
         self._initial_policy_id = self.agent.policy_id
         self._lock = Lock()
+        self._seen_events: set[bytes] = set()
         self._pending: Optional[Tuple[CombatStateFeatures, List[float], List[bool], int, float]] = None
         self._decisions = 0
         self._learns = 0
@@ -761,9 +741,20 @@ class CombatRLRuntime:
         deaths_delta: int = 0,
         verified_combat: bool = True,
         xp_gained: bool = False,
+        executed_action: Optional[str] = None,
+        reward_evidence: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Evaluate previous combat decision, run PPO update, persist policy & session.jsonl."""
         with self._lock:
+            # Retire even orphaned or mismatched events before a later decision.
+            # Bound memory and fail closed on saturation, never evict replay IDs.
+            event_id = _verified_event_id(reward_evidence)
+            if event_id:
+                key = hashlib.sha256(event_id.encode("utf-8", "surrogatepass")).digest()
+                if key in self._seen_events or len(self._seen_events) >= 65536:
+                    reward_evidence = None
+                else:
+                    self._seen_events.add(key)
             if self._pending is None:
                 return None
             prev_state, prev_vec, prev_mask, act_idx, old_prob = self._pending
@@ -776,7 +767,11 @@ class CombatRLRuntime:
                 deaths_delta=deaths_delta,
                 verified_combat=verified_combat,
                 xp_gained=xp_gained,
+                executed_action=executed_action,
+                reward_evidence=reward_evidence,
             )
+            if reward == 0:
+                return None
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1
             self._last_reward = reward

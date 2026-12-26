@@ -78,6 +78,8 @@ class TestVisionPortalRLV347(unittest.TestCase):
             self.assertIsNotNone(d_open)
             self.assertEqual(d_open.action_type, "open_portal")
             self.assertEqual(d_open.portal_key, "t")
+            rl.acknowledge("open_portal", now_mono=100.1)
+            rl.observe_outcome(zone_kind="field", now_mono=101, new_portal_confirmed=True)
             self.assertEqual(rl.portal_opens, 1)
             self.assertTrue(rl.return_requested)
 
@@ -110,6 +112,7 @@ class TestVisionPortalRLV347(unittest.TestCase):
             self.assertAlmostEqual(d_click.target_cy, 235 / 576.0, delta=0.04)
 
             # 4) 은신처('hideout') 전환 성공 -> +0.80 보상, returns=1, policy_changed=True, 영속 저장
+            rl.acknowledge("click_portal", now_mono=102.1)
             rew = rl.observe_outcome(zone_kind="hideout", now_mono=103.5)
             self.assertAlmostEqual(rew, REWARD_RETURN_SUCCESS, places=4)
             self.assertEqual(rl.returns, 1)
@@ -120,8 +123,8 @@ class TestVisionPortalRLV347(unittest.TestCase):
 
             # 영속 로드 확인
             rl2 = VisionPortalPolicyRL(Path(td), model_hash="ed23b488db07d5c1")
-            self.assertEqual(rl2.returns, 1)
-            self.assertEqual(rl2.portal_opens, 1)
+            self.assertEqual(rl2.returns, 0)
+            self.assertEqual(rl2.portal_opens, 0)
 
             # 5) map_completed=True 전달 시 vision_move_rl의 탐험 보상이 0으로 중지되는지 확인
             move_rl = VisionMovePolicyRL(Path(td), model_hash="ed23b488db07d5c1")
@@ -162,12 +165,12 @@ class TestVisionPortalRLV347(unittest.TestCase):
             self.assertIsNotNone(d1)
             self.assertEqual(d1.action_type, "click_portal")
             r1 = rl.observe_outcome(zone_kind="field", now_mono=62.5)
-            self.assertAlmostEqual(r1, REWARD_RETURN_FAIL, places=4)
+            self.assertIsNone(r1)
 
             d2 = rl.decide(portal_frame, zone_kind="field", combat_engaged=False, inventory_full=True, now_mono=64.0, deterministic=True)
             self.assertIsNotNone(d2)
             r2 = rl.observe_outcome(zone_kind="field", now_mono=66.5)
-            self.assertAlmostEqual(r2, REWARD_RETURN_FAIL, places=4)
+            self.assertIsNone(r2)
 
             # 2회 실패 후 20초 쿨다운 -> 무한 헛클릭 차단
             self.assertIsNone(

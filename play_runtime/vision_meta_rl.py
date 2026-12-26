@@ -385,6 +385,7 @@ class MetaRLRuntime:
         self._pending: Optional[Tuple[MetaStateFeatures, List[float], List[bool], Tuple[str, ...], int, float, Dict[str, float]]] = None
         self._decisions = 0
         self._learns = 0
+        self._credited_events: set[str] = set()
         self._selected_axis: Optional[str] = None
         self._allowed_axes: Tuple[str, ...] = ()
         self._learning_priority: Dict[str, float] = {ax: round(1.0 / META_ACTION_DIM, 6) for ax in META_AXES}
@@ -463,6 +464,8 @@ class MetaRLRuntime:
         progress_reward: float = 0.0,
         deaths_delta: int = 0,
         stalled: bool = False,
+        credited_axis: Optional[str] = None,
+        event_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Update meta PPO policy from observed sub-axis outcome and persist meta_policy.json + session.jsonl."""
         with self._lock:
@@ -471,12 +474,20 @@ class MetaRLRuntime:
             prev_state, prev_vec, prev_mask, allowed, act_idx, old_prob, priority = self._pending
             self._pending = None
             selected = META_AXES[act_idx]
-            reward = compute_meta_reward(
-                currency_delta_exalted=currency_delta_exalted,
-                progress_reward=progress_reward,
-                deaths_delta=deaths_delta,
-                stalled=stalled,
-            )
+            event_id = event_id.strip() if type(event_id) is str else ""
+            if (
+                credited_axis != selected or selected == "route_rl"
+                or not event_id or event_id in self._credited_events
+                or type(progress_reward) not in (float, int)
+                or not math.isfinite(progress_reward)
+                or type(deaths_delta) is not int or deaths_delta not in (0, 1)
+            ):
+                return None
+            reward = compute_meta_reward(progress_reward=0 if deaths_delta else progress_reward,
+                                         deaths_delta=deaths_delta)
+            if not reward:
+                return None
+            self._credited_events.add(event_id)
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1
             self._last_reward = reward
@@ -490,6 +501,7 @@ class MetaRLRuntime:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "model_hash": self.model_hash,
                 "selected_axis": selected,
+                "event_id": event_id,
                 "allowed_axes": list(allowed),
                 "learning_priority": dict(self._learning_priority),
                 "reward": reward,

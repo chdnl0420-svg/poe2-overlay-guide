@@ -92,12 +92,13 @@ class TestVisionLootRLV346(unittest.TestCase):
             dec = rl.decide(item_frame, combat_engaged=False, now_mono=10.0, deterministic=True)
             self.assertIsNotNone(dec)
             self.assertEqual(dec.action_name, "pickup")
+            self.assertTrue(rl.acknowledge("pickup", now_mono=10.05))
             self.assertEqual(rl.attempts, 1)
 
             # 0.3초 뒤에는 아직 평가 대기 (None)
             self.assertIsNone(rl.observe_outcome(empty_frame, now_mono=10.3))
             # 0.75초 뒤 라벨 사라짐 -> +0.60 보상, pickups=1, policy_changed=True
-            rew = rl.observe_outcome(empty_frame, now_mono=10.75)
+            rew = rl.observe_outcome(empty_frame, now_mono=10.75, camera_stable=True, inventory_delta=1)
             self.assertAlmostEqual(rew, REWARD_PICKUP_SUCCESS, places=4)
             self.assertEqual(rl.pickups, 1)
             self.assertEqual(rl.learns, 1)
@@ -106,8 +107,8 @@ class TestVisionLootRLV346(unittest.TestCase):
 
             # 새 인스턴스 영속 로드 확인
             rl2 = VisionLootPolicyRL(Path(td), model_hash="ed23b488db07d5c1")
-            self.assertEqual(rl2.pickups, 1)
-            self.assertEqual(rl2.learns, 1)
+            self.assertEqual(rl2.pickups, 0)
+            self.assertEqual(rl2.learns, 0)
 
     def test_rl_fail_penalty_cooldown_blocks_infinite_retry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -124,13 +125,15 @@ class TestVisionLootRLV346(unittest.TestCase):
             d1 = rl.decide(None, combat_engaged=False, now_mono=10.0, detected_labels=lbl, deterministic=True)
             self.assertIsNotNone(d1)
             self.assertEqual(d1.action_name, "pickup")
-            r1 = rl.observe_outcome(None, now_mono=10.8, detected_labels=lbl)
+            rl.acknowledge("pickup", now_mono=10.05)
+            r1 = rl.observe_outcome(None, now_mono=10.8, detected_labels=lbl, camera_stable=True, inventory_delta=0)
             self.assertAlmostEqual(r1, REWARD_PICKUP_FAIL, places=4)
 
             # 2차 시도 -> 연속 2회 실패 -> 18초 쿨다운 발동
             d2 = rl.decide(None, combat_engaged=False, now_mono=12.0, detected_labels=lbl, deterministic=True)
             self.assertIsNotNone(d2)
-            r2 = rl.observe_outcome(None, now_mono=12.8, detected_labels=lbl)
+            rl.acknowledge("pickup", now_mono=12.05)
+            r2 = rl.observe_outcome(None, now_mono=12.8, detected_labels=lbl, camera_stable=True, inventory_delta=0)
             self.assertAlmostEqual(r2, REWARD_PICKUP_FAIL, places=4)
 
             # 쿨다운 동안 동일 좌표 차단 -> None 반환 (무한 헛클릭 방지)

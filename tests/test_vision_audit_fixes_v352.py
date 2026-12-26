@@ -36,10 +36,11 @@ class TestVisionAuditFixesV352(unittest.TestCase):
             2.0,
         )
 
-    def test_build_and_trade_rl_actually_update_actor_weights_with_field_planning(self) -> None:
+    def test_build_and_trade_rl_do_not_update_actor_weights_with_field_planning(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             build_rl = BuildRLRuntime(root, model_hash="ed23b488db07d5c1", seed=11)
+            b_initial_policy_id = build_rl.agent.policy_id
             b_state = BuildStateFeatures(
                 is_hideout=False,
                 recent_death_rate=0.33,
@@ -51,14 +52,20 @@ class TestVisionAuditFixesV352(unittest.TestCase):
             )
             dec = build_rl.decide(b_state, esc_pressed=False, foreground_ok=True, allow_planning_in_field=True)
             self.assertTrue(dec.active)
-            self.assertLess(dec.prob, 0.999)  # 다중 허용 행동이므로 prob != 1.0
-            build_rl.observe_outcome(clear_speed_delta=0.20, survival_delta=0.15)
-            # actor_weight가 실제로 0이 아닌 값으로 갱신되었는지 검증
+            self.assertGreater(len(dec.allowed_actions), 1)
+            self.assertLess(dec.prob, 0.999)
+            b_entry = build_rl.observe_outcome(clear_speed_delta=0.20, survival_delta=0.15)
+            self.assertTrue(b_entry is None or float(b_entry.get("reward", 0.0)) <= 0.0)
+            b_snap = build_rl.snapshot()
+            self.assertTrue(b_snap["last_reward"] is None or float(b_snap["last_reward"]) <= 0.0)
             max_abs_w = max(abs(w) for row in build_rl.agent.actor_weight for w in row)
-            self.assertGreater(max_abs_w, 0.0)
-            self.assertTrue(build_rl.snapshot()["policy_changed"])
+            self.assertEqual(max_abs_w, 0.0)
+            self.assertEqual(build_rl.agent.policy_id, b_initial_policy_id)
+            self.assertEqual(b_snap["learns"], 0)
+            self.assertFalse(b_snap["policy_changed"])
 
             trade_rl = TradeRLRuntime(root, model_hash="ed23b488db07d5c1", seed=11)
+            t_initial_policy_id = trade_rl.agent.policy_id
             t_state = TradeStateFeatures(
                 is_hideout=False,
                 currency_count_norm=0.3,
@@ -70,11 +77,17 @@ class TestVisionAuditFixesV352(unittest.TestCase):
             )
             t_dec = trade_rl.decide(t_state, esc_pressed=False, foreground_ok=True, allow_planning_in_field=True)
             self.assertTrue(t_dec.active)
+            self.assertGreater(len(t_dec.allowed_actions), 1)
             self.assertLess(t_dec.prob, 0.999)
-            trade_rl.observe_outcome(cph_delta_norm=0.25, profitable_craft_or_upgrade=True)
+            t_entry = trade_rl.observe_outcome(cph_delta_norm=0.25, profitable_craft_or_upgrade=True)
+            self.assertTrue(t_entry is None or float(t_entry.get("reward", 0.0)) <= 0.0)
+            t_snap = trade_rl.snapshot()
+            self.assertTrue(t_snap["last_reward"] is None or float(t_snap["last_reward"]) <= 0.0)
             max_abs_tw = max(abs(w) for row in trade_rl.agent.actor_weight for w in row)
-            self.assertGreater(max_abs_tw, 0.0)
-            self.assertTrue(trade_rl.snapshot()["policy_changed"])
+            self.assertEqual(max_abs_tw, 0.0)
+            self.assertEqual(trade_rl.agent.policy_id, t_initial_policy_id)
+            self.assertEqual(t_snap["learns"], 0)
+            self.assertFalse(t_snap["policy_changed"])
 
     def test_meta_rl_excludes_legacy_route_rl_in_pure_vision_mode(self) -> None:
         field_state = MetaStateFeatures(
@@ -101,14 +114,25 @@ class TestVisionAuditFixesV352(unittest.TestCase):
     def test_rest_loop_checks_rest_before_guard_and_clears_lost_and_atlas_uses_delta_pickups(self) -> None:
         vs_path = Path(__file__).resolve().parent.parent / "play_runtime" / "vision_session.py"
         src = vs_path.read_text(encoding="utf-8")
-        # 휴식 중 lost_state/no_frame 오복구 차단 코드 확인
         rest_idx = src.rindex("if rest_scheduler is not None:")
         guard_after_rest = src.index("guard()", rest_idx)
         self.assertGreater(guard_after_rest, rest_idx)
         self.assertIn("lost.clear()", src[rest_idx:guard_after_rest])
-        # atlas_rl이 순증가분(_arl_delta_pickups)만 사용하는지 확인
         self.assertIn("_arl_delta_pickups = max(0, _arl_pickups - atlas_rl_prev_pickups)", src)
-        self.assertIn("currency_delta_exalted=float(_arl_delta_pickups) * 0.5", src)
+        fabricated_evidence_patterns = (
+            "currency_delta_exalted=float(_arl_delta_pickups) * 0.5",
+            "restocked_count=2",
+            'stashed_count=1 if _h_action == "stash_loot" else 0',
+            "profitable_craft_or_upgrade=True",
+            "profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0 or _tb_delta_pickups > 0)",
+            "clear_speed_delta=0.10, survival_delta=0.10",
+            "min(0.5, _tb_delta_pickups * 0.15)",
+        )
+        for pattern in fabricated_evidence_patterns:
+            self.assertFalse(
+                pattern in src,
+                f"Fabricated evidence pattern still present in vision_session.py: {pattern}",
+            )
 
 
 if __name__ == "__main__":

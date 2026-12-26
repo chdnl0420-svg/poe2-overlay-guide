@@ -37,21 +37,34 @@ def test_vision_move_rl_rewards_novel_area_and_penalizes_revisit(tmp_path):
 
     mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
     rl = VisionMovePolicyRL(tmp_path, model_hash=mh, seed=5)
-    room_a = np.full((576, 960, 3), 40, dtype=np.uint8)
-    room_b = np.full((576, 960, 3), 185, dtype=np.uint8)
+    rng = np.random.default_rng(340)
+    world = np.full((900, 1800, 3), 32, dtype=np.uint8)
+    for i in range(260):
+        x = int(rng.integers(0, 1650))
+        y = int(rng.integers(0, 760))
+        rw = int(rng.integers(36, 130))
+        rh = int(rng.integers(36, 130))
+        c = tuple(int(v) for v in rng.integers(50, 230, size=3))
+        if i % 2 == 0:
+            cv2.rectangle(world, (x, y), (x + rw, y + rh), c, -1)
+        else:
+            cv2.circle(world, (x + rw // 2, y + rh // 2), max(16, min(rw, rh) // 2), c, -1)
+    room_a = world[150:726, 100:1060].copy()
+    room_mid = world[150:726, 152:1112].copy()
+    room_b = world[150:726, 204:1164].copy()
 
-    # First move establishes baseline scene A
     rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
     r_base = rl.observe_outcome(5.0, frame_bgr=room_a)
-    assert r_base is not None
+    assert r_base is not None and r_base == 0.0
 
-    # Moving back into same room A -> revisit penalty
     rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
     r_revisit = rl.observe_outcome(5.0, frame_bgr=room_a)
     assert r_revisit is not None and r_revisit < r_base
 
-    # Moving into brand-new room B -> novelty exploration bonus
     rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_step1 = rl.observe_outcome(5.0, frame_bgr=room_mid)
+    assert r_step1 is not None and r_step1 <= 0.0
+    rl.decide(room_mid, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
     r_novel = rl.observe_outcome(5.0, frame_bgr=room_b)
     assert r_novel is not None and r_novel > r_base
 

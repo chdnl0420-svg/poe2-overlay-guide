@@ -16,7 +16,7 @@ from play_runtime.vision_session import _inject_field_combat_priority
 
 
 def test_combat_rl_enemy_kill_increases_attack_prob_and_persists_sha256_policy(tmp_path):
-    """Killing an enemy rewards attack_burst (+0.38), raises prob_after > prob_before, and persists verified policy JSON."""
+    """Killing an enemy rewards attack_burst (+0.30), raises prob_after > prob_before, and persists verified policy JSON."""
     rt = CombatRLRuntime(tmp_path, model_hash="test_model_sha", seed=42)
     s0 = CombatStateFeatures(
         enemy_count=2,
@@ -38,10 +38,10 @@ def test_combat_rl_enemy_kill_increases_attack_prob_and_persists_sha256_policy(t
         mp_ratio=0.85,
         since_attack_sec=0.2,
     )
-    entry = rt.observe_outcome(s1, deaths_delta=0)
+    entry = rt.observe_outcome(s1, executed_action="attack_burst", reward_evidence=dict(event_id="e1", kind="enemy_kill", verified=True))
     assert entry is not None
     assert entry["action"] == "attack_burst"
-    assert abs(entry["reward"] - 0.38) < 1e-6
+    assert abs(entry["reward"] - 0.30) < 1e-6
     assert entry["prob_after"] > entry["prob_before"]
 
     # Policy file saved atomically with valid sha256 and reloads identically
@@ -74,10 +74,10 @@ def test_combat_rl_defense_survival_reward_and_death_penalty_learning(tmp_path):
     """Low-HP dodge/flask survival gets +0.15; passive hit gets -0.35; death gets -1.0 and reduces action prob."""
     s_low = CombatStateFeatures(2, 0.25, 0.45, 0.15, 0.80, 0.5)
     s_safe = CombatStateFeatures(2, 0.40, 0.55, 0.0, 0.80, 0.6)
-    r_flask = compute_combat_reward(action="flask_and_attack", prev_state=s_low, next_state=s_safe, deaths_delta=0)
-    assert abs(r_flask - 0.23) < 1e-6  # +0.08 clean attack + 0.15 survive defense
+    r_flask = compute_combat_reward(action="flask_and_attack", prev_state=s_low, next_state=s_safe, executed_action="flask_and_attack", reward_evidence=dict(event_id="e1", kind="enemy_damage", verified=True))
+    assert abs(r_flask - 0.08) < 1e-6
 
-    r_dodge = compute_combat_reward(action="dodge_evade", prev_state=s_low, next_state=s_safe, deaths_delta=0)
+    r_dodge = compute_combat_reward(action="dodge_evade", prev_state=s_low, next_state=s_safe, executed_action="dodge_evade", reward_evidence=dict(event_id="e1", kind="verified_dodge", verified=True))
     assert abs(r_dodge - 0.15) < 1e-6
 
     s_hit = CombatStateFeatures(2, 0.20, 0.25, 0.20, 0.80, 1.0)
@@ -117,8 +117,8 @@ def test_combat_rl_blocked_in_hideout_town_and_panels(tmp_path):
     assert rt.snapshot()["decisions"] == 0
 
 
-def test_inject_field_combat_priority_integrates_combat_rl_and_learns_online(tmp_path):
-    """_inject_field_combat_priority uses CombatRLRuntime in field, learns on next frame, and stays blocked in hideout."""
+def test_inject_field_combat_priority_integrates_combat_rl_without_unverified_learning(tmp_path):
+    """_inject_field_combat_priority uses CombatRLRuntime in field, skips unsupported rewards, and stays blocked in hideout."""
     rt = CombatRLRuntime(tmp_path, model_hash="session_hook", seed=3)
     frame = np.zeros((576, 960, 3), dtype=np.uint8)
     bindings = {2: "mouse_right", 87: "move_up", 83: "move_down", 65: "move_left", 68: "move_right", 32: "dodge"}
@@ -148,7 +148,7 @@ def test_inject_field_combat_priority_integrates_combat_rl_and_learns_online(tmp
     assert gate1.startswith("combat_rl_")
     assert any(k in ("mouse_right", "dodge") for k in out1["keys"])
 
-    # Frame 2: 1 monster killed -> combat_rl observes outcome and performs online PPO update
+    # Frame 2: count loss alone is inconclusive
     bot2 = SimpleNamespace(
         estimate_hp_mp_ratio_bgr=lambda f: (0.95, 0.85),
         detect_monsters_bgr=lambda f: [(700, 300, 300.0, False)],
@@ -169,9 +169,9 @@ def test_inject_field_combat_priority_integrates_combat_rl_and_learns_online(tmp
         deaths_delta=0,
     )
     snap = rt.snapshot()
-    assert snap["learns"] == 1
-    assert snap["policy_changed"] is True
-    assert snap["last_reward"] is not None
+    assert snap["learns"] == 0
+    assert snap["policy_changed"] is False
+    assert snap["last_reward"] is None
 
     # Hideout safety: never decides or injects
     h_out, _, _, _, h_flask, h_gate = _inject_field_combat_priority(

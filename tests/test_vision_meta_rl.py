@@ -72,8 +72,7 @@ def test_meta_rl_hard_safety_action_masks(tmp_path):
         assert d_cbt.active is True and d_cbt.selected_axis in allowed_combat
 
 
-def test_meta_rl_positive_currency_progress_raises_prob_and_death_lowers_prob(tmp_path):
-    """Positive currency+progress reward raises selected axis prob; death penalty lowers prob; policy persists with SHA256."""
+def test_meta_rl_attributed_progress_raises_prob_and_death_lowers_prob(tmp_path):
     rt = MetaRLRuntime(tmp_path, model_hash="meta_model_sha", seed=42)
     s_field = MetaStateFeatures(
         is_hideout=False,
@@ -89,9 +88,10 @@ def test_meta_rl_positive_currency_progress_raises_prob_and_death_lowers_prob(tm
     dec1 = rt.decide(s_field, greedy=True)
     assert dec1.active is True and dec1.selected_axis == "combat_rl"
 
-    entry_pos = rt.observe_outcome(currency_delta_exalted=1.0, progress_reward=0.35, deaths_delta=0, stalled=False)
+    entry_pos = rt.observe_outcome(currency_delta_exalted=1.0, progress_reward=0.35,
+                                   credited_axis=dec1.selected_axis, event_id="combat1")
     assert entry_pos is not None
-    assert abs(entry_pos["reward"] - 0.85) < 1e-6
+    assert abs(entry_pos["reward"] - 0.35) < 1e-6
     assert entry_pos["prob_after"] > entry_pos["prob_before"]
 
     # Atomic policy JSON persisted with valid SHA256 and reloads identically
@@ -110,7 +110,7 @@ def test_meta_rl_positive_currency_progress_raises_prob_and_death_lowers_prob(tm
     # Death penalty lowers selected axis probability
     dec2 = rt.decide(s_field, greedy=True)
     assert dec2.active is True
-    entry_neg = rt.observe_outcome(currency_delta_exalted=0.0, progress_reward=0.0, deaths_delta=1, stalled=False)
+    entry_neg = rt.observe_outcome(deaths_delta=1, credited_axis=dec2.selected_axis, event_id="death1")
     assert entry_neg is not None
     assert entry_neg["reward"] <= -1.0
     assert entry_neg["prob_after"] < entry_neg["prob_before"]

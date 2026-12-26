@@ -5,8 +5,8 @@
   [출구 클릭(click_exit) / 지나치기(skip)]을 선택·학습한다.
 - 4면 컬러 테두리가 있는 바닥 드랍 아이템(`경로석`)과 파란 횃불이 있는 `체크포인트`, 안개 없는 `상자`는
   오탐 0건으로 배제한다.
-- 클릭 후 1.5~3.5초 내 큰 화면 전환(시각 지문 급변 >= 0.22 또는 로딩 화면 통과) 시 `+0.90` 보상 및
-  `vision_move_rl` 탐험 메모리 리셋을 유도하고, 전환 실패 시 `-0.25` 감점 및 동일 좌표 2회 연속 실패 시
+- 실제 클릭과 구역 전환이 함께 확인될 때만 `+0.90` 보상을 학습한다.
+  화면 급변과 로딩은 탐험 메모리 리셋에 사용하고 동일 좌표 2회 연속 실패 시
   25초 쿨다운으로 무한 헛클릭을 원천 차단한다.
 """
 from __future__ import annotations
@@ -298,6 +298,7 @@ class VisionExitPolicyRL:
         self._spot_fails: Dict[Tuple[int, int], int] = {}
         self._spot_cooldown_until: Dict[Tuple[int, int], float] = {}
         self._last_attempt_mono: float = -999.0
+        self._credited_events: set[str] = set()
 
         self._load()
         self._initial_fp = _policy_fingerprint(self.W, self.b, self.V, self.vb)
@@ -377,8 +378,10 @@ class VisionExitPolicyRL:
         *,
         loading_screen_seen: bool = False,
         now_mono: Optional[float] = None,
+        executed_action: Optional[str] = None,
+        reward_evidence: Optional[Dict[str, object]] = None,
     ) -> Tuple[Optional[float], bool]:
-        """출구 클릭 후 1.5~3.5초 내 큰 화면 전환 여부를 평가해 보상(+0.90 / -0.25)과 탐험 리셋 여부를 반환."""
+        """탐험 리셋 신호와 검증된 출구 보상을 별도로 반환한다."""
         if self._pending is None:
             return None, False
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -392,9 +395,19 @@ class VisionExitPolicyRL:
             scene_shift = float(np.mean(np.abs(curr_fp - before_fp)))  # type: ignore[operator]
 
         transitioned = bool(loading_screen_seen or scene_shift >= self.scene_shift_threshold)
-        if not transitioned and elapsed < self.verify_min_sec:
-            return None, False
-        if not transitioned and elapsed < self.verify_max_sec:
+        evidence = reward_evidence if type(reward_evidence) is dict else {}
+        raw_id = evidence.get("event_id")
+        event_id = raw_id.strip() if type(raw_id) is str else ""
+        verified = (
+            executed_action == "click_exit"
+            and 0 <= elapsed <= self.verify_max_sec
+            and evidence.keys() == {"event_id", "verified", "kind"}
+            and evidence["verified"] is True
+            and evidence["kind"] == "zone_transition"
+            and bool(event_id)
+            and event_id not in self._credited_events
+        )
+        if not verified and not transitioned and elapsed < self.verify_max_sec:
             return None, False
 
         pending = self._pending
@@ -405,10 +418,13 @@ class VisionExitPolicyRL:
         action_idx = int(pending["action_idx"])
         key = self._spot_key(cx, cy)
 
-        if transitioned:
-            self.transitions += 1
+        if transitioned or verified:
             self._spot_fails.pop(key, None)
             self._spot_cooldown_until.pop(key, None)
+            if not verified:
+                return None, True
+            self._credited_events.add(event_id)
+            self.transitions += 1
             self._update(obs, action_idx, REWARD_EXIT_TRANSITION)
             return REWARD_EXIT_TRANSITION, True
 
@@ -416,8 +432,7 @@ class VisionExitPolicyRL:
         self._spot_fails[key] = fails
         if fails >= self.fail_cooldown_trigger:
             self._spot_cooldown_until[key] = now + self.fail_cooldown_sec
-        self._update(obs, action_idx, REWARD_EXIT_FAIL)
-        return REWARD_EXIT_FAIL, False
+        return None, False
 
     def decide(
         self,
@@ -477,7 +492,6 @@ class VisionExitPolicyRL:
             }
         else:
             self.skips += 1
-            self._update(obs, action_idx, REWARD_EXIT_SKIP)
 
         return VisionExitDecision(
             action_idx=action_idx,
@@ -527,13 +541,6 @@ class VisionExitPolicyRL:
                 self.b = [float(x) for x in b]
                 self.V = [float(x) for x in V]
                 self.vb = float(vb)
-                self.decisions = int(raw.get("decisions", 0))
-                self.learns = int(raw.get("learns", 0))
-                self.attempts = int(raw.get("attempts", 0))
-                self.transitions = int(raw.get("transitions", 0))
-                self.skips = int(raw.get("skips", 0))
-                self.last_reward = float(raw.get("last_reward", 0.0))
-                self.last_action = str(raw.get("last_action", ""))
         except Exception:
             pass
 

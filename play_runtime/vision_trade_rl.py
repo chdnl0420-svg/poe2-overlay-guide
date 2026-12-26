@@ -1,6 +1,7 @@
 """4th-axis Trade & Crafting Currency Reinforcement Learning (ppo_trade_experiment)."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -117,20 +118,33 @@ def compute_trade_reward(
     cph_delta_norm: float = 0.0,
     profitable_craft_or_upgrade: bool = False,
     loss_or_unsold_stall: bool = False,
+    executed_action: Optional[str] = None,
+    reward_evidence: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Objective currency-first reward for trade & crafting actions."""
-    reward = 0.0
-    if float(cph_delta_norm) > 0.0:
-        reward += max(0.10, min(0.80, float(cph_delta_norm) * 0.80))
-    if profitable_craft_or_upgrade and action in (
-        "craft_upgrade_or_profit",
-        "search_trade_upgrade",
-        "list_on_angie_market",
-    ):
-        reward += 0.35
-    if loss_or_unsold_stall:
-        reward -= 0.15
-    return round(float(reward), 6)
+    if type(action) is not str or type(executed_action) is not str or executed_action != action:
+        return 0.0
+    if not isinstance(reward_evidence, dict) or reward_evidence.get("verified") is not True:
+        return 0.0
+    event_id = reward_evidence.get("event_id")
+    if type(event_id) is not str or not event_id.strip() or len(event_id) > 256:
+        return 0.0
+    expected = {
+        "list_on_angie_market": "trade_completed",
+        "search_trade_upgrade": "trade_completed",
+        "craft_upgrade_or_profit": "craft_completed",
+    }.get(action)
+    if not expected or reward_evidence.get("kind") != expected:
+        return 0.0
+    profit = reward_evidence.get("net_profit")
+    values = (profit, cph_delta_norm)
+    try:
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+            return 0.0
+    except OverflowError:
+        return 0.0
+    if not profit:
+        return 0.0
+    return 0.6 if profit > 0 else -0.15
 
 
 @dataclass(frozen=True)
@@ -346,6 +360,7 @@ class TradeRLRuntime:
         self._load_existing_policy()
         self._initial_policy_id = self.agent.policy_id
         self._lock = Lock()
+        self._seen_events = deque(maxlen=512)
         self._pending: Optional[Tuple[TradeStateFeatures, List[float], List[bool], int, float]] = None
         self._decisions = 0
         self._learns = 0
@@ -411,6 +426,8 @@ class TradeRLRuntime:
         cph_delta_norm: float = 0.0,
         profitable_craft_or_upgrade: bool = False,
         loss_or_unsold_stall: bool = False,
+        executed_action: Optional[str] = None,
+        reward_evidence: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             if self._pending is None:
@@ -418,12 +435,22 @@ class TradeRLRuntime:
             prev_state, prev_vec, prev_mask, act_idx, old_prob = self._pending
             self._pending = None
             action = TRADE_ACTIONS[act_idx]
+            if prev_state.is_hideout is not True or not all(map(math.isfinite, prev_vec)):
+                return None
             reward = compute_trade_reward(
+                executed_action=executed_action,
+                reward_evidence=reward_evidence,
                 action=action,
                 cph_delta_norm=cph_delta_norm,
                 profitable_craft_or_upgrade=profitable_craft_or_upgrade,
                 loss_or_unsold_stall=loss_or_unsold_stall,
             )
+            if not reward or reward_evidence is None:
+                return None
+            event_id = reward_evidence["event_id"].strip()
+            if event_id in self._seen_events:
+                return None
+            self._seen_events.append(event_id)
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1
             self._last_reward = reward
@@ -434,6 +461,8 @@ class TradeRLRuntime:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "model_hash": self.model_hash,
                 "action": action,
+                "event_id": event_id,
+                "kind": reward_evidence["kind"],
                 "reward": reward,
                 "prob_before": stats["prob_before"],
                 "prob_after": stats["prob_after"],

@@ -272,6 +272,7 @@ class VisionLootPolicyRL:
         self._spot_cooldown_until: Dict[Tuple[int, int], float] = {}
         self._last_attempt_mono: float = -999.0
 
+        self._prior_counts = dict.fromkeys(("decisions", "learns", "pickups", "attempts", "skips"), 0)
         self._load()
         self._initial_fp = _policy_fingerprint(self.W, self.b, self.V, self.vb)
 
@@ -341,18 +342,30 @@ class VisionLootPolicyRL:
         self.policy_changed = _policy_fingerprint(self.W, self.b, self.V, self.vb) != self._initial_fp
         self._save()
 
+    def acknowledge(self, action: str, *, now_mono: float) -> bool:
+        pending = self._pending
+        if not pending or action != pending.get("action", "pickup") or "ack" in pending:
+            return False
+        if not 0 <= now_mono - pending["at"] < self.verify_max_sec:
+            return False
+        pending["ack"] = now_mono
+        self.decisions += 1
+        self.attempts += 1
+        return True
+
     def observe_outcome(
         self,
         frame_bgr: Optional[np.ndarray],
         *,
         now_mono: Optional[float] = None,
         detected_labels: Optional[List[GroundLootLabel]] = None,
+        camera_stable: bool = False,
+        inventory_delta: Optional[int] = None,
     ) -> Optional[float]:
-        """직전 줍기 시도 후 0.6~1.0초 뒤 해당 위치의 라벨이 사라졌는지 평가해 보상을 반영한다."""
         if self._pending is None:
             return None
         now = time.monotonic() if now_mono is None else float(now_mono)
-        sent_at = float(self._pending["at"])
+        sent_at = float(self._pending.get("ack", self._pending["at"]))
         elapsed = now - sent_at
         if elapsed < self.verify_min_sec:
             return None
@@ -364,11 +377,18 @@ class VisionLootPolicyRL:
         obs = list(pending["obs"])  # type: ignore[arg-type]
         action_idx = int(pending["action_idx"])
 
-        if elapsed > self.verify_max_sec:
+        if "ack" not in pending or not self.verify_min_sec <= elapsed <= self.verify_max_sec:
+            return None
+        if camera_stable is not True or type(inventory_delta) is not int:
+            return None
+        if detected_labels is None and (frame_bgr is None or frame_bgr.ndim != 3
+                                        or frame_bgr.shape[0] < 160 or frame_bgr.shape[1] < 240):
             return None
 
         labels = detected_labels if detected_labels is not None else detect_ground_loot_labels_bgr(frame_bgr)
         still_present = has_ground_loot_near(labels, cx, cy, radius=self.same_spot_radius)
+        if inventory_delta != (0 if still_present else 1):
+            return None
         key = self._spot_key(cx, cy)
         if not still_present:
             self.pickups += 1
@@ -422,11 +442,9 @@ class VisionLootPolicyRL:
             action_idx = 0 if self._rng.random() < probs[0] else 1
 
         action_name = LOOT_ACTIONS[action_idx]
-        self.decisions += 1
         self.last_action = action_name
 
         if action_name == "pickup":
-            self.attempts += 1
             self._last_attempt_mono = now
             self._pending = {
                 "at": now,
@@ -436,9 +454,7 @@ class VisionLootPolicyRL:
                 "action_idx": action_idx,
             }
         else:
-            self.skips += 1
             self._last_attempt_mono = now
-            self._update(obs, action_idx, REWARD_SKIP_NEUTRAL)
 
         return VisionLootDecision(
             action_idx=action_idx,
@@ -496,13 +512,10 @@ class VisionLootPolicyRL:
                 self.b = [float(x) for x in b]
                 self.V = [float(x) for x in V]
                 self.vb = float(vb)
-                self.decisions = int(raw.get("decisions", 0))
-                self.learns = int(raw.get("learns", 0))
-                self.pickups = int(raw.get("pickups", 0))
-                self.attempts = int(raw.get("attempts", 0))
-                self.skips = int(raw.get("skips", 0))
-                self.last_reward = float(raw.get("last_reward", 0.0))
-                self.last_action = str(raw.get("last_action", ""))
+                for key in self._prior_counts:
+                    value = raw.get(key)
+                    if type(value) is int and value >= 0:
+                        self._prior_counts[key] = value
         except Exception:
             pass
 
@@ -525,6 +538,8 @@ class VisionLootPolicyRL:
                 "last_action": str(self.last_action),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            for key, prior in self._prior_counts.items():
+                payload[key] += prior
             fd, tmp = tempfile.mkstemp(prefix="loot_pol_", suffix=".tmp", dir=str(self.policy_dir))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:

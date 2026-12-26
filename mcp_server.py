@@ -188,7 +188,7 @@ PLAY_TOOLS = {
     "get_play_screenshot": "현재 실행 중인 AI 플레이에서 최근 캡처한 게임 화면 한 장을 읽습니다.",
     "check_update": "GitHub에서 가이드의 새 버전을 조회합니다. 다운로드하거나 설치하지 않습니다.",
     "update_guide": "열린 가이드에서 공식 업데이트 확인 및 설치를 요청합니다. 앱이 재시작됩니다.",
-    "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계 및 카운터를 조회합니다.",
+    "get_vision_practice_status": "실행 중인 PoE2Guide의 시각 AI 연습 플레이 상태, 후보 모델 해시, 준비 여부, 단계, 카운터와 5종목 실제 성과(performance_exam)를 조회합니다. 미채점 점수는 null입니다.",
     "start_vision_practice": "명시적 확인(confirmed=true)과 get_vision_practice_status로 조회한 현재 후보 model_sha256을 검증해 실행 중인 PoE2Guide의 시각 AI 연습 플레이를 시작합니다.",
     "stop_vision_practice": "실행 중인 PoE2Guide의 시각 AI 연습 플레이만 명시적으로 중지합니다.",
     "get_learning_status": "실행 중인 PoE2Guide의 시각 AI 학습 상태, 단계, 진행률, 자동 학습 보류 여부, 오류 및 마지막 중지 결과를 조회합니다.",

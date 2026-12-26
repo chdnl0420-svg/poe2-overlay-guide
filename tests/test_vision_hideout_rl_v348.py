@@ -91,6 +91,8 @@ class TestVisionHideoutRLV348(unittest.TestCase):
             )
             self.assertIsNotNone(d1)
             self.assertEqual(d1.action_type, "ctrl_click_stash")
+            rl.acknowledge("ctrl_click_stash", now_mono=10.1)
+            rl.observe_outcome(zone_kind="hideout", now_mono=11, deposited_slot=(0.65, 0.52))
             self.assertEqual(rl.stash_deposits, 1)
 
             d2 = rl.decide(
@@ -128,6 +130,8 @@ class TestVisionHideoutRLV348(unittest.TestCase):
             )
             self.assertIsNotNone(d4)
             self.assertEqual(d4.action_type, "click_activate")
+            rl.acknowledge("click_activate", now_mono=16.1)
+            rl.observe_outcome(zone_kind="hideout", now_mono=17, new_portal_confirmed=True)
             self.assertEqual(rl.maps_opened, 1)
 
             # 3) 은신처 포탈 재진입 -> 사냥터('field') 전환 시 +1.00 보상 + 영속 저장
@@ -143,6 +147,7 @@ class TestVisionHideoutRLV348(unittest.TestCase):
             self.assertIsNotNone(d5)
             self.assertEqual(d5.action_type, "enter_portal")
 
+            rl.acknowledge("enter_portal", now_mono=20.1)
             rew = rl.observe_outcome(zone_kind="field", now_mono=21.5)
             self.assertAlmostEqual(rew, REWARD_MAP_REENTRY_SUCCESS, places=4)
             self.assertEqual(rl.reentries, 1)
@@ -151,11 +156,11 @@ class TestVisionHideoutRLV348(unittest.TestCase):
 
             # 영속 로드 확인
             rl2 = VisionHideoutPolicyRL(tr, model_hash="ed23b488db07d5c1")
-            self.assertEqual(rl2.reentries, 1)
-            self.assertEqual(rl2.stash_deposits, 1)
-            self.assertEqual(rl2.maps_opened, 1)
+            self.assertEqual(rl2.reentries, 0)
+            self.assertEqual(rl2.stash_deposits, 0)
+            self.assertEqual(rl2.maps_opened, 0)
 
-    def test_reentry_fail_penalty_and_cooldown_and_activate_button_detect(self) -> None:
+    def test_reentry_timeout_and_cooldown_and_activate_button_detect(self) -> None:
         # 금빛 활성화 버튼 감지 확인
         btn_frame = np.full((576, 960, 3), 25, dtype=np.uint8)
         cv2.rectangle(btn_frame, (400, 365), (480, 390), (45, 175, 225), -1)
@@ -176,12 +181,12 @@ class TestVisionHideoutRLV348(unittest.TestCase):
             d1 = rl.decide(None, zone_kind="hideout", now_mono=10.0, stash_open=False, detected_portal=portal, deterministic=True)
             self.assertIsNotNone(d1)
             r1 = rl.observe_outcome(zone_kind="hideout", now_mono=12.5)
-            self.assertAlmostEqual(r1, REWARD_HIDEOUT_ACTION_FAIL, places=4)
+            self.assertIsNone(r1)
 
             d2 = rl.decide(None, zone_kind="hideout", now_mono=14.0, stash_open=False, detected_portal=portal, deterministic=True)
             self.assertIsNotNone(d2)
             r2 = rl.observe_outcome(zone_kind="hideout", now_mono=16.5)
-            self.assertAlmostEqual(r2, REWARD_HIDEOUT_ACTION_FAIL, places=4)
+            self.assertIsNone(r2)
 
             # 2회 연속 실패 후 20초 쿨다운 -> 무한 헛클릭 차단
             self.assertIsNone(

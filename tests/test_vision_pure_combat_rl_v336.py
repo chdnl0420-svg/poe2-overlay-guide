@@ -43,7 +43,7 @@ def test_extract_visual_combat_signal_idle_vs_dynamic_and_hit():
     assert sig_vfx["engaged"] is False
 
 
-def test_pure_visual_combat_rl_decides_and_learns_without_legacy_detector(tmp_path):
+def test_pure_visual_combat_rl_decides_and_skips_unknown_without_legacy_detector(tmp_path):
     mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
     rt = CombatRLRuntime(tmp_path, model_hash=mh, seed=3)
     rng = np.random.default_rng(11)
@@ -56,14 +56,14 @@ def test_pure_visual_combat_rl_decides_and_learns_without_legacy_detector(tmp_pa
     assert dec.active is True
     assert dec.action is not None
 
-    # Next frame: threat cleared cleanly without HP drop -> positive reward & policy updated
+    # Next frame: threat cleared cleanly without HP drop is inconclusive
     sig2 = extract_visual_combat_signal(f2, f2.copy(), hp_ratio=0.9, mp_ratio=0.85, prev_hp_ratio=0.9)
     reward = rt.observe_outcome(sig2["features"], deaths_delta=0)
-    assert reward is not None
+    assert reward is None
     snap = rt.snapshot()
     assert snap["decisions"] == 1
-    assert snap["learns"] == 1
-    assert snap["policy_changed"] is True
+    assert snap["learns"] == 0
+    assert snap["policy_changed"] is False
 
 
 def test_updater_web_redirect_fallback_populates_fast_payload_zip():
@@ -93,12 +93,12 @@ def test_temporal_persistence_blocks_single_frame_wave_shimmer():
 def test_fake_kill_reward_blocked_without_verified_combat():
     prev_s = CombatStateFeatures(enemy_count=1, enemy_dist_norm=0.4, hp_ratio=1.0, hp_drop=0.0, mp_ratio=1.0, since_attack_sec=2.0)
     next_s = CombatStateFeatures(enemy_count=0, enemy_dist_norm=0.5, hp_ratio=1.0, hp_drop=0.0, mp_ratio=0.95, since_attack_sec=0.2)
-    # Transient shimmer vanishing (1 -> 0) with verified_combat=False must NEVER grant +0.38; must penalize (-0.15)
+    # Transient shimmer vanishing (1 -> 0) with verified_combat=False is inconclusive
     r_fake = compute_combat_reward(action="kite_attack", prev_state=prev_s, next_state=next_s, verified_combat=False, xp_gained=False)
-    assert r_fake <= -0.10
-    # Real combat with XP gain grants positive kill reward
+    assert r_fake == 0
+    # Generic XP cannot establish a kill
     r_real = compute_combat_reward(action="kite_attack", prev_state=prev_s, next_state=next_s, verified_combat=True, xp_gained=True)
-    assert r_real >= 0.30
+    assert r_real == 0
 
 
 def test_low_hp_without_hit_or_motion_never_triggers_empty_air_attack():

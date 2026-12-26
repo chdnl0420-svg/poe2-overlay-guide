@@ -253,8 +253,9 @@ class VisionHideoutPolicyRL:
         self._pending_reentry: Optional[Dict[str, object]] = None
         self._consecutive_fails: int = 0
         self._fail_cooldown_until: float = 0.0
-        self._deposited_in_stash_visit: int = 0
 
+        self._offer = None
+        self._prior_counts = dict.fromkeys(("decisions", "learns", "stash_deposits", "maps_opened", "reentries"), 0)
         self._load()
         self._initial_fp = _policy_fingerprint(self.W, self.b, self.V, self.vb)
 
@@ -304,29 +305,55 @@ class VisionHideoutPolicyRL:
         self.policy_changed = _policy_fingerprint(self.W, self.b, self.V, self.vb) != self._initial_fp
         self._save()
 
+    def acknowledge(self, action: str, *, now_mono: float) -> bool:
+        pending = self._pending_reentry if action == "enter_portal" else self._offer
+        if not pending or action != pending.get("action", "enter_portal") or "ack" in pending:
+            return False
+        if not 0 <= now_mono - pending["at"] < self.verify_timeout_sec:
+            return False
+        pending["ack"] = now_mono
+        self.decisions += 1
+        return True
+
     def observe_outcome(
         self,
         *,
         zone_kind: str,
         now_mono: Optional[float] = None,
+        new_portal_confirmed: bool = False,
+        deposited_slot: Optional[Tuple[float, float]] = None,
     ) -> Optional[float]:
-        """포탈 재진입 클릭 후 사냥터(`field`/`combat`) 전환 여부로 보상(+1.00 / -0.25)을 학습한다."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         zk = str(zone_kind or "").strip().lower()
+        offer = self._offer
+        if offer:
+            age = now - offer.get("ack", offer["at"])
+            if zk not in HUB_ZONE_KINDS or not 0 <= age < self.verify_timeout_sec:
+                self._offer = None
+            elif "ack" in offer and age > 0:
+                if offer["action"] == "click_activate" and new_portal_confirmed is True:
+                    self._offer = None
+                    self.maps_opened += 1
+                elif deposited_slot is not None and deposited_slot == offer.get("slot"):
+                    self._offer = None
+                    self.stash_deposits += 1
+                    self._update(offer["obs"], 0, REWARD_STASH_CLEANUP_DONE)
+                    return REWARD_STASH_CLEANUP_DONE
         if zk in FIELD_ZONE_KINDS:
             self.phase = "IDLE"
-            self._deposited_in_stash_visit = 0
 
         if self._pending_reentry is None:
             return None
 
         pending = self._pending_reentry
-        elapsed = now - float(pending["at"])
+        elapsed = now - float(pending.get("ack", pending["at"]))
         obs = list(pending["obs"])  # type: ignore[arg-type]
         action_idx = int(pending["action_idx"])
 
         if zk in FIELD_ZONE_KINDS:
             self._pending_reentry = None
+            if "ack" not in pending or not 0 < elapsed < self.verify_timeout_sec:
+                return None
             self.reentries += 1
             self._consecutive_fails = 0
             self._fail_cooldown_until = 0.0
@@ -338,8 +365,6 @@ class VisionHideoutPolicyRL:
             self._consecutive_fails += 1
             if self._consecutive_fails >= self.fail_cooldown_trigger:
                 self._fail_cooldown_until = now + self.fail_cooldown_sec
-            self._update(obs, action_idx, REWARD_HIDEOUT_ACTION_FAIL)
-            return REWARD_HIDEOUT_ACTION_FAIL
         return None
 
     def decide(
@@ -398,11 +423,9 @@ class VisionHideoutPolicyRL:
                 return None
             self.phase = "STASH_CLEANUP"
             action_idx = (0 if probs[0] >= probs[1] else 1) if deterministic else (0 if self._rng.random() < probs[0] else 1)
-            self.decisions += 1
             self._last_action_mono = now
             if action_idx == 1:
                 self.last_action = "wait"
-                self._update(obs, 1, REWARD_WAIT_NEUTRAL)
                 return VisionHideoutDecision(
                     action_type="wait",
                     phase="STASH_CLEANUP",
@@ -412,8 +435,7 @@ class VisionHideoutPolicyRL:
                 )
             if slots:
                 tx, ty = slots[0]
-                self.stash_deposits += 1
-                self._deposited_in_stash_visit += 1
+                self._offer = {"action": "ctrl_click_stash", "at": now, "obs": obs, "slot": (tx, ty)}
                 self.last_action = "ctrl_click_stash"
                 return VisionHideoutDecision(
                     action_type="ctrl_click_stash",
@@ -426,10 +448,8 @@ class VisionHideoutPolicyRL:
                     reason="deposit_loot",
                 )
             # 넣을 아이템이 모두 정리됐으면 Esc로 보관함 닫기 + 정리 완료 보상(+0.40)
+            self._offer = None
             self.last_action = "close_stash"
-            if self._deposited_in_stash_visit > 0:
-                self._update(obs, 0, REWARD_STASH_CLEANUP_DONE)
-                self._deposited_in_stash_visit = 0
             self.phase = "MAP_OPEN"
             return VisionHideoutDecision(
                 action_type="close_stash",
@@ -447,11 +467,9 @@ class VisionHideoutPolicyRL:
                 return None
             self.phase = "MAP_OPEN"
             action_idx = (0 if probs[0] >= probs[1] else 1) if deterministic else (0 if self._rng.random() < probs[0] else 1)
-            self.decisions += 1
             self._last_action_mono = now
             if action_idx == 1:
                 self.last_action = "wait"
-                self._update(obs, 1, REWARD_WAIT_NEUTRAL)
                 return VisionHideoutDecision(
                     action_type="wait",
                     phase="MAP_OPEN",
@@ -460,7 +478,7 @@ class VisionHideoutPolicyRL:
                     obs=tuple(obs),
                 )
             if act_pt is not None:
-                self.maps_opened += 1
+                self._offer = {"action": "click_activate", "at": now}
                 self.last_action = "click_activate"
                 self.phase = "ENTER_PORTAL"
                 return VisionHideoutDecision(
@@ -474,6 +492,7 @@ class VisionHideoutPolicyRL:
                     reason="activate_atlas_map",
                 )
             wx, wy = waystone_slot_pt  # type: ignore[misc]
+            self._offer = None
             self.last_action = "insert_waystone"
             return VisionHideoutDecision(
                 action_type="insert_waystone",
@@ -492,10 +511,10 @@ class VisionHideoutPolicyRL:
                 return None
             self.phase = "ENTER_PORTAL"
             action_idx = (0 if probs[0] >= probs[1] else 1) if deterministic else (0 if self._rng.random() < probs[0] else 1)
-            self.decisions += 1
             self._last_portal_click_mono = now
             if action_idx == 0:
                 self.last_action = "enter_portal"
+                self._offer = None
                 self._pending_reentry = {"at": now, "obs": obs, "action_idx": 0}
                 return VisionHideoutDecision(
                     action_type="enter_portal",
@@ -508,7 +527,6 @@ class VisionHideoutPolicyRL:
                     reason="reenter_map_portal",
                 )
             self.last_action = "wait"
-            self._update(obs, 1, REWARD_WAIT_NEUTRAL)
             return VisionHideoutDecision(
                 action_type="wait",
                 phase="ENTER_PORTAL",
@@ -564,13 +582,10 @@ class VisionHideoutPolicyRL:
                 self.b = [float(x) for x in b]
                 self.V = [float(x) for x in V]
                 self.vb = float(vb)
-                self.decisions = int(raw.get("decisions", 0))
-                self.learns = int(raw.get("learns", 0))
-                self.stash_deposits = int(raw.get("stash_deposits", 0))
-                self.maps_opened = int(raw.get("maps_opened", 0))
-                self.reentries = int(raw.get("reentries", 0))
-                self.last_reward = float(raw.get("last_reward", 0.0))
-                self.last_action = str(raw.get("last_action", ""))
+                for key in self._prior_counts:
+                    value = raw.get(key)
+                    if type(value) is int and value >= 0:
+                        self._prior_counts[key] = value
         except Exception:
             pass
 
@@ -593,6 +608,8 @@ class VisionHideoutPolicyRL:
                 "last_action": str(self.last_action),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            for key, prior in self._prior_counts.items():
+                payload[key] += prior
             fd, tmp = tempfile.mkstemp(prefix="hideout_pol_", suffix=".tmp", dir=str(self.policy_dir))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:

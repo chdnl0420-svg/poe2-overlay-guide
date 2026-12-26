@@ -132,15 +132,21 @@ except ImportError:
 try:
     from .vision_portal_rl import (
         VisionPortalPolicyRL as _VisionPortalPolicyRL,
+        detect_map_completed_banner_bgr as _detect_map_completed_banner_bgr,
     )
 except ImportError:
     _VisionPortalPolicyRL = None
+    _detect_map_completed_banner_bgr = None
 try:
     from .vision_hideout_rl import (
         VisionHideoutPolicyRL as _VisionHideoutPolicyRL,
     )
 except ImportError:
     _VisionHideoutPolicyRL = None
+try:
+    from .vision_aux_evidence import AuxEvidence as _AuxEvidence
+except ImportError:
+    _AuxEvidence = None
 try:
     from .vision_exit_rl import (
         VisionExitPolicyRL as _VisionExitPolicyRL,
@@ -195,6 +201,14 @@ try:
     from .vision_market_price_learner import MarketPriceLearner as _MarketPriceLearner
 except ImportError:
     _MarketPriceLearner = None
+try:
+    from .vision_performance_events import (
+        VisionPerformanceEventCollector as _VisionPerformanceEventCollector,
+        make_evidence_id as _make_perf_evidence_id,
+    )
+except ImportError:
+    _VisionPerformanceEventCollector = None
+    _make_perf_evidence_id = None
 
 
 def _is_atlas_hub_controller_active(atlas_controller) -> bool:
@@ -207,6 +221,82 @@ def _is_atlas_hub_controller_active(atlas_controller) -> bool:
 def _should_yield_to_atlas_hub(zone_kind, atlas_controller) -> bool:
     """Return True when hideout/town general PPO/walk inputs must yield to AtlasMappingController."""
     return zone_kind in ("hideout", "town") and _is_atlas_hub_controller_active(atlas_controller)
+
+
+def _is_valid_aux_slot(value) -> bool:
+    if not isinstance(value, tuple) or len(value) != 2:
+        return False
+    sx, sy = value
+    if type(sx) is bool or type(sy) is bool:
+        return False
+    if not isinstance(sx, (int, float)) or not isinstance(sy, (int, float)):
+        return False
+    fx = float(sx)
+    fy = float(sy)
+    return math.isfinite(fx) and math.isfinite(fy) and 0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0
+
+
+def _validate_aux_evidence_kwargs(kind: str, raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("unsafe") is True or raw.get("ambiguous") is True:
+        return {}
+    out = {}
+    if kind == "loot":
+        if "camera_stable" in raw and type(raw["camera_stable"]) is bool:
+            out["camera_stable"] = raw["camera_stable"]
+        if "inventory_delta" in raw and type(raw["inventory_delta"]) is int and raw["inventory_delta"] >= 0:
+            out["inventory_delta"] = raw["inventory_delta"]
+    elif kind == "hideout":
+        if "deposited_slot" in raw and _is_valid_aux_slot(raw["deposited_slot"]):
+            sx, sy = raw["deposited_slot"]
+            out["deposited_slot"] = (float(sx), float(sy))
+        if "new_portal_confirmed" in raw and type(raw["new_portal_confirmed"]) is bool:
+            out["new_portal_confirmed"] = raw["new_portal_confirmed"]
+    elif kind == "portal":
+        if "new_portal_confirmed" in raw and type(raw["new_portal_confirmed"]) is bool:
+            out["new_portal_confirmed"] = raw["new_portal_confirmed"]
+    return out
+
+
+def _aux_evidence_observe_kwargs(evidence, kind: str, frame_bgr, *, now_mono, zone_kind, safe: bool = True) -> dict:
+    if not safe or evidence is None or frame_bgr is None:
+        return {}
+    obs_fn = getattr(evidence, "observe", None)
+    if not callable(obs_fn):
+        return {}
+    try:
+        raw = obs_fn(frame_bgr, now_mono=float(now_mono), zone_kind=str(zone_kind or ""))
+    except Exception:
+        return {}
+    return _validate_aux_evidence_kwargs(kind, raw)
+
+
+def _aux_evidence_acknowledge(evidence, action, frame_bgr, *, now_mono, slot=None) -> bool:
+    if evidence is None or frame_bgr is None:
+        return False
+    ack_fn = getattr(evidence, "acknowledge", None)
+    if not callable(ack_fn):
+        return False
+    try:
+        ack_fn(action, frame_bgr, now_mono=float(now_mono), slot=slot)
+        return True
+    except Exception:
+        return False
+
+
+def _reset_aux_evidence_instances(instances) -> None:
+    if not instances:
+        return
+    for ev in instances:
+        if ev is None:
+            continue
+        reset_fn = getattr(ev, "reset", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
 
 
 def _should_allow_atlas_panel_unsafe_screen(exc, *, zone_kind, atlas_controller) -> bool:
@@ -276,6 +366,250 @@ def _write_atlas_worker_heartbeats(
         mode_label=mode_label,
     )
     return now_hb
+
+
+def _safe_getattr(obj, name: str):
+    if obj is None:
+        return None
+    try:
+        return getattr(obj, name, None)
+    except Exception:
+        return None
+
+
+def _safe_runtime_snapshot(runtime):
+    if runtime is None:
+        return {}
+    snap_fn = _safe_getattr(runtime, "snapshot")
+    if not callable(snap_fn):
+        return {}
+    try:
+        snap = snap_fn()
+    except Exception:
+        return {}
+    return snap if isinstance(snap, dict) else {}
+
+
+def _coerce_nonneg_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        num = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(0, int(num))
+
+
+def _coerce_finite_float(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        num = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _read_snapshot_int(runtime, key: str) -> int:
+    snap = _safe_runtime_snapshot(runtime)
+    val = _coerce_nonneg_int(snap.get(key))
+    if val is not None:
+        return val
+    attr_val = _coerce_nonneg_int(_safe_getattr(runtime, key))
+    return 0 if attr_val is None else attr_val
+
+
+def _read_snapshot_float(runtime, key: str, default: float = 0.0) -> float:
+    snap = _safe_runtime_snapshot(runtime)
+    if key in snap:
+        val = _coerce_finite_float(snap.get(key))
+        if val is not None:
+            return val
+    attr_val = _coerce_finite_float(_safe_getattr(runtime, key))
+    return default if attr_val is None else attr_val
+
+
+def _read_attr_or_snapshot_int(runtime, attr: str, key: Optional[str] = None) -> int:
+    if runtime is None:
+        return 0
+    snap_key = attr if key is None else key
+    attr_val = _coerce_nonneg_int(_safe_getattr(runtime, attr))
+    snap_val = _coerce_nonneg_int(_safe_runtime_snapshot(runtime).get(snap_key))
+    if attr_val is not None and snap_val is not None:
+        return max(attr_val, snap_val)
+    if attr_val is not None:
+        return attr_val
+    if snap_val is not None:
+        return snap_val
+    return 0
+
+
+def _seed_session_policy_baselines(
+    *,
+    atlas_controller=None,
+    route_runtime=None,
+    combat_rl=None,
+    atlas_rl=None,
+    trade_rl=None,
+    build_rl=None,
+    vision_loot_rl=None,
+    vision_hideout_rl=None,
+    vision_exit_rl=None,
+    zone_tracker=None,
+) -> dict:
+    atlas_score = _read_snapshot_float(atlas_controller, "total_score", 0.0)
+    deaths = _read_attr_or_snapshot_int(zone_tracker, "death_count")
+    parsed_exalt = _coerce_finite_float(_safe_getattr(zone_tracker, "currency_exalt_gained"))
+    log_exalt = max(0.0, parsed_exalt) if parsed_exalt is not None else 0.0
+    route_learns = _read_snapshot_int(route_runtime, "learns")
+    combat_learns = _read_snapshot_int(combat_rl, "learns")
+    atlas_rl_learns = _read_snapshot_int(atlas_rl, "learns")
+    trade_rl_learns = _read_snapshot_int(trade_rl, "learns")
+    build_rl_learns = _read_snapshot_int(build_rl, "learns")
+    pickups = _read_attr_or_snapshot_int(vision_loot_rl, "pickups")
+    reentries = _read_attr_or_snapshot_int(vision_hideout_rl, "reentries")
+    transitions = _read_attr_or_snapshot_int(vision_exit_rl, "transitions")
+    attacks = _read_snapshot_int(combat_rl, "attacks")
+    clear_spd = (
+        min(1.0, max(0.25, 0.45 + 0.05 * min(10, attacks) - 0.15 * deaths))
+        if (attacks > 0 or deaths > 0)
+        else 0.5
+    )
+    return {
+        "meta_prev_atlas_score": atlas_score,
+        "meta_prev_deaths": deaths,
+        "meta_prev_route_learns": route_learns,
+        "meta_prev_combat_learns": combat_learns,
+        "meta_prev_atlas_rl_learns": atlas_rl_learns,
+        "meta_prev_trade_rl_learns": trade_rl_learns,
+        "meta_prev_build_rl_learns": build_rl_learns,
+        "atlas_rl_prev_deaths": deaths,
+        "atlas_rl_prev_score": atlas_score,
+        "atlas_rl_prev_pickups": pickups,
+        "atlas_rl_prev_reentries": reentries,
+        "atlas_rl_prev_transitions": transitions,
+        "atlas_rl_prev_attacks": attacks,
+        "trade_build_prev_clear_spd": clear_spd,
+        "trade_build_prev_pickups": pickups,
+        "trade_build_prev_deaths": deaths,
+        "combat_prev_deaths": deaths,
+        "currency_prev_log_exalt": log_exalt,
+    }
+
+
+_META_CREDIT_SUCCESS_EVIDENCE = {
+    "combat_rl": frozenset({"kill", "evade"}),
+    "atlas_loop_rl": frozenset({"quest", "map_clear"}),
+    "trade_craft_rl": frozenset({"settled", "crafted"}),
+    "build_research_rl": frozenset({"upgrade"}),
+}
+_META_CREDIT_FAILURE_EVIDENCE = frozenset({"death", "timeout", "stuck", "loss", "regression"})
+
+
+def _read_verified_terminal_events(perf_events):
+    if perf_events is None or not bool(getattr(perf_events, "enabled", False)):
+        return 0, []
+    lock = getattr(perf_events, "_lock", None)
+    if lock is not None:
+        with lock:
+            seq = int(getattr(perf_events, "_verified_terminal_seq", 0) or 0)
+            queue = list(getattr(perf_events, "_verified_terminal_queue", ()) or ())
+            return seq, queue
+    seq = int(getattr(perf_events, "_verified_terminal_seq", 0) or 0)
+    queue = list(getattr(perf_events, "_verified_terminal_queue", ()) or ())
+    return seq, queue
+
+
+def _record_meta_selection(perf_events, decision, credit_state: dict) -> dict:
+    seq, _ = _read_verified_terminal_events(perf_events)
+    active = bool(getattr(decision, "active", False))
+    selected = getattr(decision, "selected_axis", None)
+    if not active or type(selected) is not str or selected not in _META_CREDIT_SUCCESS_EVIDENCE:
+        selected = None
+    credit_state["selected_axis"] = selected
+    credit_state["cursor_seq"] = seq
+    credit_state["collector_id"] = id(perf_events) if perf_events is not None else None
+    credit_state["session_id"] = getattr(perf_events, "session_id", None) if perf_events is not None else None
+    credit_state.setdefault("credited_event_ids", set())
+    return credit_state
+
+
+def _credit_meta_rl_from_verified_events(meta_rl, perf_events, credit_state: dict):
+    if meta_rl is None or perf_events is None or not isinstance(credit_state, dict):
+        return None
+    selected_axis = credit_state.get("selected_axis")
+    if type(selected_axis) is not str or selected_axis not in _META_CREDIT_SUCCESS_EVIDENCE:
+        return None
+    if credit_state.get("collector_id") != id(perf_events):
+        return None
+    expected_session_id = credit_state.get("session_id")
+    cursor_seq = credit_state.get("cursor_seq")
+    if type(cursor_seq) is not int or cursor_seq < 0:
+        return None
+    credited_ids = credit_state.setdefault("credited_event_ids", set())
+    _, queue = _read_verified_terminal_events(perf_events)
+    if not queue:
+        return None
+    allowed_success = _META_CREDIT_SUCCESS_EVIDENCE[selected_axis]
+    matched_row = None
+    matched_death_row = None
+    for item in queue:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        seq, row = item
+        if type(seq) is not int or seq <= cursor_seq or not isinstance(row, dict):
+            continue
+        if row.get("version") != 1:
+            continue
+        if expected_session_id is not None and row.get("session_id") != expected_session_id:
+            continue
+        if row.get("axis") != selected_axis:
+            continue
+        tid = row.get("trial_id")
+        ev_id = row.get("evidence_id")
+        if type(tid) is not str or not tid.strip() or type(ev_id) is not str:
+            continue
+        ev_id_clean = ev_id.strip()
+        if not ev_id_clean or ev_id_clean in credited_ids:
+            continue
+        outcome = row.get("outcome")
+        evidence = row.get("evidence")
+        if outcome == "success":
+            if evidence not in allowed_success:
+                continue
+        elif outcome == "failure":
+            if evidence not in _META_CREDIT_FAILURE_EVIDENCE:
+                continue
+        else:
+            continue
+        matched_row = row
+        if outcome == "failure" and evidence == "death":
+            matched_death_row = row
+    chosen = matched_death_row if matched_death_row is not None else matched_row
+    if chosen is None:
+        return None
+    ev_id_clean = chosen["evidence_id"].strip()
+    if chosen["outcome"] == "success":
+        progress_reward = 1.0
+        deaths_delta = 0
+    elif chosen["evidence"] == "death":
+        progress_reward = 0.0
+        deaths_delta = 1
+    else:
+        progress_reward = -0.5
+        deaths_delta = 0
+    credit_state["selected_axis"] = None
+    credited_ids.add(ev_id_clean)
+    return meta_rl.observe_outcome(
+        progress_reward=progress_reward,
+        deaths_delta=deaths_delta,
+        credited_axis=selected_axis,
+        event_id=ev_id_clean,
+    )
 
 
 def _dispatch_atlas_click(call, lost, x, y, *, button="left", duration=55, ctrl=False):
@@ -4875,11 +5209,21 @@ def _play(
     lost = threading.Event()
     lost_info = [None]
     sticky_stop = [None]
+    vision_loot_evidence = None
+    vision_portal_evidence = None
+    vision_hideout_evidence = None
+
+    def reset_aux_evidence():
+        _reset_aux_evidence_instances(
+            (vision_loot_evidence, vision_portal_evidence, vision_hideout_evidence)
+        )
+
     stop_label = "연습 AI를 중지했습니다." if practice else "가이드 AI를 중지했습니다."
     mode_label = "미리보기" if preview else ("연습 AI" if practice else "가이드 AI")
 
     def record_lost(message, code, category, detail=""):
         release_held_inputs()
+        reset_aux_evidence()
         if lost_info[0] is None:
             lost_info[0] = (message, code, category, detail)
         lost.set()
@@ -5638,20 +5982,38 @@ def _play(
             try:
                 vision_loot_rl = _VisionLootPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_loot_rl(vision_loot_rl.snapshot())
+                if _AuxEvidence is not None:
+                    try:
+                        vision_loot_evidence = _AuxEvidence()
+                    except Exception:
+                        vision_loot_evidence = None
             except Exception:
                 vision_loot_rl = None
+                vision_loot_evidence = None
         if practice is True and not preview and _VisionPortalPolicyRL is not None:
             try:
                 vision_portal_rl = _VisionPortalPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+                if _AuxEvidence is not None:
+                    try:
+                        vision_portal_evidence = _AuxEvidence()
+                    except Exception:
+                        vision_portal_evidence = None
             except Exception:
                 vision_portal_rl = None
+                vision_portal_evidence = None
         if practice is True and not preview and _VisionHideoutPolicyRL is not None:
             try:
                 vision_hideout_rl = _VisionHideoutPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
+                if _AuxEvidence is not None:
+                    try:
+                        vision_hideout_evidence = _AuxEvidence()
+                    except Exception:
+                        vision_hideout_evidence = None
             except Exception:
                 vision_hideout_rl = None
+                vision_hideout_evidence = None
         if practice is True and not preview and _VisionExitPolicyRL is not None:
             try:
                 vision_exit_rl = _VisionExitPolicyRL(root_path, model_hash=_rl_model_hash)
@@ -5682,6 +6044,75 @@ def _play(
                 diag.record_build_rl(build_rl.snapshot())
             except Exception:
                 build_rl = None
+        _policy_baselines = _seed_session_policy_baselines(
+            atlas_controller=atlas_controller,
+            route_runtime=route_runtime,
+            combat_rl=combat_rl,
+            atlas_rl=atlas_rl,
+            trade_rl=trade_rl,
+            build_rl=build_rl,
+            vision_loot_rl=vision_loot_rl,
+            vision_hideout_rl=vision_hideout_rl,
+            vision_exit_rl=vision_exit_rl,
+            zone_tracker=zone_tracker,
+        )
+        meta_prev_atlas_score = _policy_baselines["meta_prev_atlas_score"]
+        meta_prev_deaths = _policy_baselines["meta_prev_deaths"]
+        meta_prev_route_learns = _policy_baselines["meta_prev_route_learns"]
+        meta_prev_combat_learns = _policy_baselines["meta_prev_combat_learns"]
+        meta_prev_atlas_rl_learns = _policy_baselines["meta_prev_atlas_rl_learns"]
+        meta_prev_trade_rl_learns = _policy_baselines["meta_prev_trade_rl_learns"]
+        meta_prev_build_rl_learns = _policy_baselines["meta_prev_build_rl_learns"]
+        atlas_rl_prev_deaths = _policy_baselines["atlas_rl_prev_deaths"]
+        atlas_rl_prev_score = _policy_baselines["atlas_rl_prev_score"]
+        atlas_rl_prev_pickups = _policy_baselines["atlas_rl_prev_pickups"]
+        atlas_rl_prev_reentries = _policy_baselines["atlas_rl_prev_reentries"]
+        atlas_rl_prev_transitions = _policy_baselines["atlas_rl_prev_transitions"]
+        atlas_rl_prev_attacks = _policy_baselines["atlas_rl_prev_attacks"]
+        trade_build_prev_clear_spd = _policy_baselines["trade_build_prev_clear_spd"]
+        trade_build_prev_pickups = _policy_baselines["trade_build_prev_pickups"]
+        trade_build_prev_deaths = _policy_baselines["trade_build_prev_deaths"]
+        combat_prev_deaths = _policy_baselines["combat_prev_deaths"]
+        currency_prev_log_exalt = _policy_baselines["currency_prev_log_exalt"]
+        perf_events = None
+        if pure_vision_ai and _VisionPerformanceEventCollector is not None:
+            try:
+                _perf_pol_fp = _VisionPerformanceEventCollector.build_policy_fingerprint(
+                    axis_runtimes=(combat_rl, atlas_rl, trade_rl, build_rl, meta_rl),
+                    move_runtime=vision_move_rl,
+                    exit_runtime=vision_exit_rl,
+                )
+
+                def _perf_condition_context():
+                    return _safe_runtime_snapshot(atlas_controller)
+
+                perf_events = _VisionPerformanceEventCollector(
+                    root_path,
+                    session_id=diag.session_id,
+                    pure_vision_ai=pure_vision_ai,
+                    active=True,
+                    model_id=_rl_model_hash,
+                    policy_fingerprint=_perf_pol_fp,
+                    condition_context=_perf_condition_context,
+                )
+            except Exception:
+                perf_events = None
+        perf_prev_deaths = _policy_baselines["combat_prev_deaths"]
+        perf_prev_zone_kind = "unknown"
+        perf_prev_zone_key = ""
+        perf_zone_transition_seq = 0
+        perf_exit_click_acked = False
+        perf_exit_trusted_evidence = None
+        perf_hideout_portal_acked = False
+        perf_atlas_entry_evidence = None
+        perf_atlas_last_exec_action = None
+        perf_map_banner_streak = 0
+        combat_pending_action = None
+        combat_pending_acked = False
+        combat_pending_target_xy = None
+        combat_pending_had_hbar = False
+        combat_pending_enemy_cnt = 0
+        combat_pending_start_xp = None
         feedback = Feedback(root_path, bot)
         live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
@@ -5693,6 +6124,8 @@ def _play(
         opp_last_hwnd = None
         opp_last_worker_pid = None
         worker_cooldown_until = 0.0
+        if perf_events is not None:
+            stack.callback(perf_events.end_session)
         stack.callback(live_trainer.finish)
         stack.callback(feedback.close)
         stack.callback(_finish_health, bot, read)
@@ -6384,6 +6817,69 @@ def _play(
                     pre_changed = False
                     if practice is True and not preview and PracticePPO is not None:
                         pre_kind, pre_changed = zone_tracker.poll(force=True)
+                        _perf_deaths_now = int(zone_tracker.death_count)
+                        _perf_deaths_delta = max(0, _perf_deaths_now - perf_prev_deaths)
+                        perf_prev_deaths = _perf_deaths_now
+                        _perf_z_name = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "")
+                        _trusted_pre_changed = bool(pre_changed and _perf_z_name and pre_kind != "unknown")
+                        if _trusted_pre_changed:
+                            perf_zone_transition_seq += 1
+                            if perf_exit_click_acked and _make_perf_evidence_id is not None:
+                                perf_exit_trusted_evidence = {
+                                    "event_id": _make_perf_evidence_id(
+                                        diag.session_id,
+                                        "exit_zone",
+                                        perf_zone_transition_seq,
+                                        perf_prev_zone_key,
+                                        _perf_z_name,
+                                    ),
+                                    "verified": True,
+                                    "kind": "zone_transition",
+                                }
+                            if (
+                                perf_hideout_portal_acked
+                                and perf_prev_zone_kind in ("hideout", "town", "hub")
+                                and pre_kind in ("field", "combat")
+                            ):
+                                if _make_perf_evidence_id is not None:
+                                    perf_atlas_entry_evidence = {
+                                        "event_id": _make_perf_evidence_id(
+                                            diag.session_id,
+                                            "atlas_map_entry",
+                                            perf_zone_transition_seq,
+                                            _perf_z_name,
+                                        ),
+                                        "verified": True,
+                                        "kind": "map_entered",
+                                    }
+                                if perf_events is not None:
+                                    try:
+                                        perf_events.note_map_entry_confirmed(
+                                            from_zone_kind=perf_prev_zone_kind,
+                                            to_zone_key=_perf_z_name,
+                                            to_zone_kind=pre_kind,
+                                            trusted_transition=True,
+                                            committed_portal_entry=True,
+                                            entry_key=f"seq_{perf_zone_transition_seq}",
+                                        )
+                                    except Exception:
+                                        pass
+                                perf_hideout_portal_acked = False
+                                perf_map_banner_streak = 0
+                        if perf_events is not None:
+                            try:
+                                perf_events.observe_zone_state(
+                                    zone_key=_perf_z_name,
+                                    zone_kind=pre_kind,
+                                    trusted_transition=_trusted_pre_changed,
+                                    deaths_delta=_perf_deaths_delta,
+                                    transition_seq=perf_zone_transition_seq,
+                                )
+                                perf_events.maybe_schedule_evaluate()
+                            except Exception:
+                                pass
+                        perf_prev_zone_kind = pre_kind
+                        perf_prev_zone_key = _perf_z_name
                         if atlas_controller is not None and zone_tracker.death_count > 0:
                             try:
                                 if atlas_controller.record_death(zone_tracker.death_count) is not None:
@@ -6413,14 +6909,15 @@ def _play(
                                 _in_hub_exec = pre_kind in ("hideout", "town")
                                 _h_step, _h_done, _h_axis, _h_action = hideout_executor.pop_ready_step(is_hideout=_in_hub_exec)
                                 if _h_step is not None and _in_hub_exec:
+                                    _h_dispatch_res = None
                                     if _h_step.kind == "press_key" and _h_step.key:
-                                        _dispatch(bot.call_worker, lost, "press_key", {"keys": _h_step.key, "holdMs": 45})
+                                        _h_dispatch_res = _dispatch(bot.call_worker, lost, "press_key", {"keys": _h_step.key, "holdMs": 45})
                                         diag.record_input("press_key", duration_ms=45)
                                     elif _h_step.kind in ("click", "ctrl_click") and _h_step.point is not None and isinstance(rect, (list, tuple)) and len(rect) == 4:
                                         _hl, _ht, _hw, _hh = rect
                                         _hsx = int(round(_hl + float(_h_step.point[0]) * _hw))
                                         _hsy = int(round(_ht + float(_h_step.point[1]) * _hh))
-                                        _dispatch_atlas_click(
+                                        _h_dispatch_res = _dispatch_atlas_click(
                                             bot.call_worker,
                                             lost,
                                             _hsx,
@@ -6431,16 +6928,37 @@ def _play(
                                         )
                                         diag.record_input("mouse_curve", duration_ms=55)
                                         diag.record_input("click", duration_ms=40)
+                                    _h_acked = (
+                                        isinstance(_h_dispatch_res, dict)
+                                        and _h_dispatch_res.get("ok") is True
+                                        and not _is_cooldown_result(_h_dispatch_res)
+                                        and not _h_dispatch_res.get("error")
+                                    )
                                     diag.record_hideout_executor(hideout_executor.snapshot())
+                                    if _h_acked and perf_events is not None:
+                                        _h_zone_key = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown")
+                                        if _h_axis == "trade_rl" and trade_rl is not None:
+                                            perf_events.note_trade_craft_attempt_acked(
+                                                action=_h_action,
+                                                step_label=_h_step.label,
+                                                acked=True,
+                                                zone_key=_h_zone_key,
+                                                zone_kind=pre_kind,
+                                            )
+                                        elif _h_axis == "build_rl" and build_rl is not None:
+                                            perf_events.note_build_research_attempt_acked(
+                                                action=_h_action,
+                                                step_label=_h_step.label,
+                                                acked=True,
+                                                zone_key=_h_zone_key,
+                                                zone_kind=pre_kind,
+                                            )
                                     if _h_done:
                                         if _h_axis == "atlas_rl" and atlas_rl is not None:
-                                            atlas_rl.observe_outcome(restocked_count=2 if _h_action == "restock_waystones" else 0, stashed_count=1 if _h_action == "stash_loot" else 0)
                                             diag.record_atlas_rl(atlas_rl.snapshot())
                                         elif _h_axis == "trade_rl" and trade_rl is not None:
-                                            trade_rl.observe_outcome(cph_delta_norm=_curr_cph_delta_norm, profitable_craft_or_upgrade=True)
                                             diag.record_trade_rl(trade_rl.snapshot())
                                         elif _h_axis == "build_rl" and build_rl is not None:
-                                            build_rl.observe_outcome(clear_speed_delta=0.10, survival_delta=0.10)
                                             diag.record_build_rl(build_rl.snapshot())
                                     release_held_inputs()
                                     diag.record_gate("hideout_executor_step")
@@ -6478,25 +6996,15 @@ def _play(
                                     or _m_brl_learns > meta_prev_build_rl_learns
                                 )
                                 if _m_due:
-                                    _m_prog = max(0.0, _m_atlas_score - meta_prev_atlas_score)
-                                    if _m_route_learns > meta_prev_route_learns and _m_route_snap.get("last_reward") is not None:
-                                        _m_prog += float(_m_route_snap["last_reward"])
-                                    if _m_cbt_learns > meta_prev_combat_learns and _m_cbt_snap.get("last_reward") is not None:
-                                        _m_prog += float(_m_cbt_snap["last_reward"])
-                                    if _m_arl_learns > meta_prev_atlas_rl_learns and _m_arl_snap.get("last_reward") is not None:
-                                        _m_prog += float(_m_arl_snap["last_reward"])
-                                    if _m_trl_learns > meta_prev_trade_rl_learns and _m_trl_snap.get("last_reward") is not None:
-                                        _m_prog += float(_m_trl_snap["last_reward"])
-                                    if _m_brl_learns > meta_prev_build_rl_learns and _m_brl_snap.get("last_reward") is not None:
-                                        _m_prog += float(_m_brl_snap["last_reward"])
-                                    if meta_last_step_mono > 0:
+                                    if meta_last_step_mono <= 0:
+                                        _meta_credit_state = {}
+                                    else:
                                         if currency_counter is not None:
                                             _curr_delta_exalt, _curr_cph_delta_norm = currency_counter.consume_reward_deltas()
-                                        meta_rl.observe_outcome(
-                                            currency_delta_exalted=_curr_delta_exalt,
-                                            progress_reward=_m_prog,
-                                            deaths_delta=_m_deaths_delta,
-                                            stalled=(_m_prog == 0.0 and _m_deaths_delta == 0 and int(getattr(diag, "_static_streak", 0) or 0) >= 8),
+                                        _credit_meta_rl_from_verified_events(
+                                            meta_rl,
+                                            perf_events,
+                                            _meta_credit_state,
                                         )
                                     _m_hp = float(combat_prev_hp_ratio if combat_prev_hp_ratio is not None else 1.0)
                                     _m_loot_fails = int(getattr(vision_loot_rl, "consecutive_fails", 0) or 0) if vision_loot_rl is not None else 0
@@ -6513,12 +7021,13 @@ def _play(
                                         currency_rate_norm=_curr_cph_norm,
                                         last_axis_reward=float(meta_rl.snapshot().get("last_reward") or 0.0),
                                     )
-                                    meta_rl.decide(
+                                    _m_dec = meta_rl.decide(
                                         _m_state,
                                         esc_pressed=False,
                                         foreground_ok=True,
                                         exclude_legacy_route=bool(pure_vision_ai),
                                     )
+                                    _record_meta_selection(perf_events, _m_dec, _meta_credit_state)
                                     diag.record_meta_rl(meta_rl.snapshot())
                                     meta_last_step_mono = _meta_now
                                     meta_prev_atlas_score = _m_atlas_score
@@ -6544,17 +7053,6 @@ def _play(
                                     else:
                                         trade_idle_ticks = 0
                                     if trade_rl is not None and _TradeStateFeatures is not None:
-                                        _t_has_signal = (
-                                            _curr_delta_exalt > 0.0
-                                            or _tb_delta_pickups > 0
-                                            or (_in_hub and trade_idle_ticks >= 3)
-                                        )
-                                        if trade_build_last_step_mono > 0 and _t_has_signal:
-                                            trade_rl.observe_outcome(
-                                                cph_delta_norm=max(_curr_cph_delta_norm, min(0.5, _tb_delta_pickups * 0.15)),
-                                                profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0 or _tb_delta_pickups > 0),
-                                                loss_or_unsold_stall=(_in_hub and _curr_delta_exalt <= 0.0 and trade_idle_ticks >= 3),
-                                            )
                                         _craft_ev = 0.0
                                         if market_price_learner is not None:
                                             _mp_snap = market_price_learner.snapshot()
@@ -6594,22 +7092,7 @@ def _play(
                                         _c_dodges = int(_c_snap.get("dodges", 0) or 0)
                                         _c_flasks = int(_c_snap.get("flasks", 0) or 0)
                                         _clear_spd = min(1.0, max(0.25, 0.45 + 0.05 * min(10, _c_attacks) - 0.15 * _eff_deaths))
-                                        _clear_spd_delta = round(_clear_spd - trade_build_prev_clear_spd, 4)
                                         _hp_est = float((diag._hud_diag or {}).get("l_dom", 0.90) or 0.90) if isinstance(getattr(diag, "_hud_diag", None), dict) else 0.90
-                                        _b_has_signal = (
-                                            _tb_deaths_delta > 0
-                                            or abs(_clear_spd_delta) >= 0.04
-                                            or _curr_delta_exalt > 0.0
-                                            or _tb_delta_pickups > 0
-                                        )
-                                        if trade_build_last_step_mono > 0 and _b_has_signal:
-                                            build_rl.observe_outcome(
-                                                clear_speed_delta=max(0.0, _clear_spd_delta),
-                                                survival_delta=0.15 if (_tb_deaths_delta == 0 and _clear_spd_delta > 0.0) else 0.0,
-                                                currency_rate_delta=max(_curr_cph_delta_norm, min(0.5, _tb_delta_pickups * 0.15)),
-                                                death_rate_increased=(_tb_deaths_delta > 0),
-                                                clear_speed_regressed=(_clear_spd_delta <= -0.08),
-                                            )
                                         _cur_atlas_tier = int((atlas_rl.snapshot().get("target_tier", 1) if atlas_rl is not None else 1) or 1)
                                         _b_state = _BuildStateFeatures(
                                             is_hideout=_in_hub,
@@ -6680,7 +7163,6 @@ def _play(
                                         diag.record_input("click", duration_ms=40)
                                         atlas_rl_last_step_mono = _arl_now
                                         if not atlas_rl_pending_steps:
-                                            atlas_rl.observe_outcome(restocked_count=2)
                                             diag.record_atlas_rl(atlas_rl.snapshot())
                                     release_held_inputs()
                                     diag.record_gate("atlas_stash_step")
@@ -6710,24 +7192,21 @@ def _play(
                                     _arl_cph_norm = min(1.0, max(0.0, (_arl_cph + _arl_delta_pickups * 5.0) / 100.0))
                                     _arl_loot_fails = int(getattr(vision_loot_rl, "consecutive_fails", 0) or 0) if vision_loot_rl is not None else 0
                                     _arl_inv_free = max(0.1, round(1.0 - 0.2 * _arl_loot_fails, 2))
-                                    _arl_map_prog = (
-                                        _arl_delta_reentries > 0
-                                        or _arl_delta_transitions > 0
-                                        or _arl_score > atlas_rl_prev_score
-                                    )
-                                    _arl_has_signal = (
-                                        _arl_deaths_delta > 0
-                                        or _arl_delta_pickups > 0
-                                        or _arl_map_prog
-                                        or _arl_last_reason == "no_waystone_candidates"
-                                    )
-                                    if _arl_has_signal:
+                                    if (
+                                        perf_atlas_entry_evidence is not None
+                                        and perf_atlas_last_exec_action in ("run_same_tier", "step_up_tier", "step_down_tier")
+                                    ):
                                         atlas_rl.observe_outcome(
-                                            map_entered_or_cleared=_arl_map_prog,
-                                            higher_tier_survived=(_arl_deaths_delta == 0 and _arl_delta_attacks >= 2 and (_arl_delta_transitions > 0 or _arl_delta_pickups > 0)),
-                                            currency_delta_exalted=float(_arl_delta_pickups) * 0.5,
+                                            map_entered_or_cleared=True,
                                             deaths_delta=_arl_deaths_delta,
-                                            no_waystone_stalled=(_arl_last_reason == "no_waystone_candidates"),
+                                            executed_action=perf_atlas_last_exec_action,
+                                            reward_evidence=perf_atlas_entry_evidence,
+                                        )
+                                        perf_atlas_entry_evidence = None
+                                    elif _arl_deaths_delta > 0 and perf_atlas_last_exec_action:
+                                        atlas_rl.observe_outcome(
+                                            deaths_delta=_arl_deaths_delta,
+                                            executed_action=perf_atlas_last_exec_action,
                                         )
                                     _arl_state = _AtlasStateFeatures(
                                         tier_norm=min(1.0, max(0.0, _arl_tier / 16.0)),
@@ -6739,6 +7218,8 @@ def _play(
                                         is_hideout=(pre_kind in ("hideout", "town")),
                                     )
                                     _arl_dec = atlas_rl.decide(_arl_state, esc_pressed=False, foreground_ok=True)
+                                    if _arl_dec.active and _arl_dec.action in ("run_same_tier", "step_up_tier", "step_down_tier"):
+                                        perf_atlas_last_exec_action = _arl_dec.action
                                     _arl_plan = atlas_rl.update_live_strategy(
                                         current_tier=_arl_tier,
                                         deaths_count=_arl_eff_deaths,
@@ -6873,6 +7354,8 @@ def _play(
                                                     ok=bool(isinstance(_click_res, dict) and _click_res.get("ok", True)),
                                                     reason=str((_click_res or {}).get("error") or "ok") if isinstance(_click_res, dict) else "ok",
                                                 )
+                                                if _atlas_dec.action == "click_portal" and isinstance(_click_res, dict) and _click_res.get("ok", True):
+                                                    perf_hideout_portal_acked = True
                                     diag.record_atlas(atlas_controller.snapshot())
                                     if _summarize_passive_research is not None:
                                         diag.record_passive_research(_summarize_passive_research(root_path))
@@ -7041,6 +7524,15 @@ def _play(
                                 else:
                                     quest = quest_tail.poll(after)
                                 quest_time = after
+                                if perf_events is not None:
+                                    try:
+                                        perf_events.observe_quest_state(
+                                            active_quest_id=getattr(quest_tail, "_active", None) if quest_tail is not None else None,
+                                            completed_quest=quest,
+                                            zone_key=str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown"),
+                                        )
+                                    except Exception:
+                                        pass
                                 ppo_active = True
                                 if quest and quest["quest_id"] not in credited_quests:
                                     credited_quests.add(quest["quest_id"])
@@ -7779,6 +8271,8 @@ def _play(
                     _cur_deaths = int(zone_tracker.death_count)
                     _deaths_delta = max(0, _cur_deaths - combat_prev_deaths)
                     combat_prev_deaths = _cur_deaths
+                    combat_step_candidate = None
+                    combat_flask_acked = False
                     if (
                         _allow_local_combat_override(pure_vision_ai=pure_vision_ai)
                         and zone_kind in ("field", "combat")
@@ -7905,20 +8399,70 @@ def _play(
                                 pass
                         if _hp_drop >= 0.015:
                             combat_last_hit_mono = _now_cbt
-                        # 1. Learn from previous pure-visual combat decision outcome (block fake +0.38 kill reward without real hit/XP)
-                        _verified_combat = bool(
-                            combat_prev_hp_drop >= 0.015
-                            or _hp_drop >= 0.015
-                            or _xp_gained
-                            or _deaths_delta > 0
-                        )
-                        if combat_rl.observe_outcome(
-                            _feat,
-                            deaths_delta=_deaths_delta,
-                            verified_combat=_verified_combat,
-                            xp_gained=_xp_gained,
-                        ) is not None:
-                            diag.record_combat_rl(combat_rl.snapshot())
+                        _cur_z_key = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown")
+                        _hbar_cnt = int(_sig.get("healthbar_count", 0) or 0)
+                        _sig_xy = (float(_sig["aim_x"]), float(_sig["aim_y"])) if (_hbar_cnt > 0 or _feat.enemy_count > 0) else None
+                        if perf_events is not None:
+                            try:
+                                perf_events.observe_combat_state(
+                                    zone_key=_cur_z_key,
+                                    zone_kind=zone_kind,
+                                    enemy_count=int(_feat.enemy_count),
+                                    healthbar_count=_hbar_cnt,
+                                    target_xy=_sig_xy,
+                                    xp_fill=_cur_xp_fill,
+                                    deaths_delta=_deaths_delta,
+                                )
+                            except Exception:
+                                pass
+                        _combat_kill_ev = None
+                        if (
+                            combat_pending_acked
+                            and combat_pending_action in ("attack_burst", "kite_attack", "flask_and_attack")
+                            and _deaths_delta <= 0
+                            and combat_pending_start_xp is not None
+                            and _cur_xp_fill is not None
+                            and 0.004 <= (_cur_xp_fill - combat_pending_start_xp) <= 0.25
+                        ):
+                            _same_dead = (
+                                (_hbar_cnt == 0)
+                                if combat_pending_had_hbar
+                                else (int(_feat.enemy_count) < combat_pending_enemy_cnt)
+                            )
+                            if _same_dead and _make_perf_evidence_id is not None:
+                                _combat_kill_ev = {
+                                    "event_id": _make_perf_evidence_id(
+                                        diag.session_id,
+                                        "combat_kill",
+                                        combat_pending_action,
+                                        round(float(_cur_xp_fill), 5),
+                                        int(diag.inputs["frames"]),
+                                    ),
+                                    "verified": True,
+                                    "kind": "enemy_kill",
+                                }
+                        if _combat_kill_ev is not None:
+                            if combat_rl.observe_outcome(
+                                _feat,
+                                deaths_delta=0,
+                                verified_combat=True,
+                                xp_gained=True,
+                                executed_action=combat_pending_action,
+                                reward_evidence=_combat_kill_ev,
+                            ) is not None:
+                                diag.record_combat_rl(combat_rl.snapshot())
+                        elif _deaths_delta > 0 or _hp_drop >= 0.08:
+                            if combat_rl.observe_outcome(
+                                _feat,
+                                deaths_delta=_deaths_delta,
+                                verified_combat=False,
+                                xp_gained=False,
+                            ) is not None:
+                                diag.record_combat_rl(combat_rl.snapshot())
+                        else:
+                            combat_rl.clear_pending()
+                        combat_pending_acked = False
+                        combat_pending_action = None
                         combat_prev_hp_drop = _hp_drop
                         if balance_tracker is not None and (_deaths_delta > 0 or _hp_drop >= 0.015):
                             try:
@@ -7930,7 +8474,6 @@ def _play(
                                 )
                             except Exception:
                                 pass
-                        # 2. Decide pure-visual combat action only when engaged (persistent >=3f motion, HP drop/low HP, or model intent)
                         if _engaged_now and _deaths_delta <= 0:
                             _post_dodge = bool(
                                 combat_last_dodge_mono > 0
@@ -7948,6 +8491,14 @@ def _play(
                                 _orig_conf = float((prediction or {}).get("confidence", 0.0) or 0.0) if isinstance(prediction, dict) else 0.0
                                 _cbt_conf = max(0.90, _orig_conf)
                                 _cbt_cursor = [float(_sig["aim_x"]), float(_sig["aim_y"])]
+                                combat_step_candidate = (
+                                    _cdec.action,
+                                    (float(_cbt_cursor[0]), float(_cbt_cursor[1])),
+                                    _hbar_cnt,
+                                    int(_feat.enemy_count),
+                                    float(_hp_now),
+                                    _cur_xp_fill,
+                                )
                                 _want_flask = False
                                 if _cdec.action == "flask_and_attack":
                                     if (_now_cbt - combat_last_flask_mono) >= 1.6 and _hp_now < 0.75:
@@ -7975,12 +8526,33 @@ def _play(
                                     diag.record_gate("pure_visual_combat_dodge")
                                 if _want_flask:
                                     try:
-                                        _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
+                                        _f_res = _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
+                                        if isinstance(_f_res, dict) and _f_res.get("ok") is True:
+                                            combat_flask_acked = True
                                         combat_last_flask_mono = _now_cbt
                                         diag.record_input("press_key", duration_ms=45)
                                         diag.record_gate("pure_visual_life_flask")
                                     except Exception:
                                         pass
+                        if (
+                            perf_events is not None
+                            and _detect_map_completed_banner_bgr is not None
+                            and _deaths_delta <= 0
+                        ):
+                            try:
+                                if _detect_map_completed_banner_bgr(frame):
+                                    perf_map_banner_streak += 1
+                                    if perf_map_banner_streak >= 2:
+                                        perf_events.observe_map_run_state(
+                                            zone_key=_cur_z_key,
+                                            zone_kind=zone_kind,
+                                            map_clear_verified=True,
+                                            clear_event_key=f"{_cur_z_key}_{perf_zone_transition_seq}",
+                                        )
+                                else:
+                                    perf_map_banner_streak = 0
+                            except Exception:
+                                pass
                     elif combat_rl is not None:
                         if _deaths_delta > 0 and _CombatStateFeatures is not None:
                             try:
@@ -8021,6 +8593,7 @@ def _play(
                         release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
+                        reset_aux_evidence()
                         diag.record_veto(ranged.reason, "오른쪽 조준 보호 구역이 차단되었습니다.")
                         diag.record_gate("ranged_veto")
                         emit_idle_reason("ranged_veto")
@@ -8029,6 +8602,7 @@ def _play(
                         release_held_inputs()
                         clicks.reset_pair()
                         reset_opportunity()
+                        reset_aux_evidence()
                         diag.record_drop(ranged.reason)
                         diag.record_gate("ranged_blocked")
                         emit_idle_reason("ranged_blocked")
@@ -8115,21 +8689,60 @@ def _play(
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
                         if vision_portal_rl is not None:
                             try:
-                                if vision_portal_rl.observe_outcome(zone_kind=zone_kind) is not None:
+                                _pobs_fn = globals().get("_aux_evidence_observe_kwargs")
+                                _pobs_now = time.monotonic()
+                                _pobs_kwargs = (
+                                    _pobs_fn(
+                                        locals().get("vision_portal_evidence"),
+                                        "portal",
+                                        frame,
+                                        now_mono=_pobs_now,
+                                        zone_kind=zone_kind,
+                                        safe=screen_check_exc is None and not lost.is_set() and 0.0 <= _pobs_now - after < 0.40,
+                                    )
+                                    if callable(_pobs_fn)
+                                    else {}
+                                )
+                                if vision_portal_rl.observe_outcome(zone_kind=zone_kind, **_pobs_kwargs) is not None:
                                     diag.record_vision_portal_rl(vision_portal_rl.snapshot())
                             except Exception:
                                 pass
                         if vision_hideout_rl is not None:
                             try:
-                                if vision_hideout_rl.observe_outcome(zone_kind=zone_kind) is not None:
+                                _hobs_fn = globals().get("_aux_evidence_observe_kwargs")
+                                _hobs_now = time.monotonic()
+                                _hobs_kwargs = (
+                                    _hobs_fn(
+                                        locals().get("vision_hideout_evidence"),
+                                        "hideout",
+                                        frame,
+                                        now_mono=_hobs_now,
+                                        zone_kind=zone_kind,
+                                        safe=screen_check_exc is None and not lost.is_set() and 0.0 <= _hobs_now - after < 0.40,
+                                    )
+                                    if callable(_hobs_fn)
+                                    else {}
+                                )
+                                if vision_hideout_rl.observe_outcome(zone_kind=zone_kind, **_hobs_kwargs) is not None:
                                     diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
                             except Exception:
                                 pass
+                        _aux_ev_instances = (
+                            locals().get("vision_loot_evidence"),
+                            locals().get("vision_portal_evidence"),
+                            locals().get("vision_hideout_evidence"),
+                        )
+                        if screen_check_exc is not None or lost.is_set():
+                            _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                            if callable(_aux_reset_fn):
+                                _aux_reset_fn(_aux_ev_instances)
                         if (
                             pure_vision_ai
                             and vision_hideout_rl is not None
                             and screen_check_exc is None
                             and zone_kind in ("hideout", "town", "hub")
+                            and not lost.is_set()
+                            and time.monotonic() >= worker_cooldown_until
                             and 0 <= time.monotonic() - after < .40
                         ):
                             try:
@@ -8137,9 +8750,23 @@ def _play(
                                 if _hdec is not None:
                                     diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
                                     if _hdec.action_type == "close_stash":
-                                        bot.call_worker("press_key", {"keys": "esc", "holdMs": 45})
-                                        diag.record_input("press_key", duration_ms=45)
-                                        diag.record_gate("vision_hideout_rl_close_stash")
+                                        if not lost.is_set() and 0 <= time.monotonic() - after < .40:
+                                            _h_res = bot.call_worker("press_key", {"keys": "esc", "holdMs": 45})
+                                            if _is_cooldown_result(_h_res):
+                                                worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
+                                            elif isinstance(_h_res, dict) and _h_res.get("vetoed") not in (None, "", False):
+                                                _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                                if callable(_aux_reset_fn):
+                                                    _aux_reset_fn(_aux_ev_instances)
+                                            elif (
+                                                isinstance(_h_res, dict)
+                                                and _h_res.get("ok") is True
+                                                and not _h_res.get("error")
+                                                and _h_res.get("skipped") in (None, "", False)
+                                                and _h_res.get("vetoed") in (None, "", False)
+                                            ):
+                                                diag.record_input("press_key", duration_ms=45)
+                                                diag.record_gate("vision_hideout_rl_close_stash")
                                     elif (
                                         _hdec.action_type in ("ctrl_click_stash", "insert_waystone", "click_activate", "enter_portal")
                                         and _hdec.target_cx is not None
@@ -8148,22 +8775,71 @@ def _play(
                                         and len(rect) == 4
                                     ):
                                         _hl, _ht, _hw, _hh = rect
-                                        _hx = int(round(_hl + float(_hdec.target_cx) * _hw))
-                                        _hy = int(round(_ht + float(_hdec.target_cy) * _hh))
-                                        _use_ctrl = _hdec.action_type in ("ctrl_click_stash", "insert_waystone")
-                                        _dispatch_atlas_click(
-                                            bot.call_worker,
-                                            lost,
-                                            _hx,
-                                            _hy,
-                                            button="left",
-                                            duration=55,
-                                            ctrl=_use_ctrl,
-                                        )
-                                        diag.record_input("ctrl_click" if _use_ctrl else "click", duration_ms=55)
-                                        diag.record_gate(f"vision_hideout_rl_{_hdec.action_type}")
+                                        _hcx = float(_hdec.target_cx)
+                                        _hcy = float(_hdec.target_cy)
+                                        if (
+                                            _hw > 0
+                                            and _hh > 0
+                                            and math.isfinite(_hcx)
+                                            and math.isfinite(_hcy)
+                                            and 0.0 <= _hcx <= 1.0
+                                            and 0.0 <= _hcy <= 1.0
+                                            and not lost.is_set()
+                                            and 0 <= time.monotonic() - after < .40
+                                        ):
+                                            _hx = int(round(_hl + _hcx * _hw))
+                                            _hy = int(round(_ht + _hcy * _hh))
+                                            _use_ctrl = _hdec.action_type in ("ctrl_click_stash", "insert_waystone")
+                                            _h_res = _dispatch_atlas_click(
+                                                bot.call_worker,
+                                                lost,
+                                                _hx,
+                                                _hy,
+                                                button="left",
+                                                duration=55,
+                                                ctrl=_use_ctrl,
+                                            )
+                                            if _is_cooldown_result(_h_res):
+                                                worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
+                                            elif isinstance(_h_res, dict) and _h_res.get("vetoed") not in (None, "", False):
+                                                _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                                if callable(_aux_reset_fn):
+                                                    _aux_reset_fn(_aux_ev_instances)
+                                            elif (
+                                                isinstance(_h_res, dict)
+                                                and _h_res.get("ok") is True
+                                                and not _h_res.get("error")
+                                                and _h_res.get("skipped") in (None, "", False)
+                                                and _h_res.get("vetoed") in (None, "", False)
+                                                and ("x" not in _h_res or (type(_h_res.get("x")) is int and _h_res.get("x") == _hx))
+                                                and ("y" not in _h_res or (type(_h_res.get("y")) is int and _h_res.get("y") == _hy))
+                                                and ("button" not in _h_res or _h_res.get("button") == "left")
+                                                and ("ctrl" not in _h_res or bool(_h_res.get("ctrl")) is _use_ctrl)
+                                            ):
+                                                diag.record_input("ctrl_click" if _use_ctrl else "click", duration_ms=55)
+                                                diag.record_gate(f"vision_hideout_rl_{_hdec.action_type}")
+                                                if _hdec.action_type in ("ctrl_click_stash", "click_activate", "enter_portal"):
+                                                    _hack_now = time.monotonic()
+                                                    if hasattr(vision_hideout_rl, "acknowledge") and vision_hideout_rl.acknowledge(
+                                                        _hdec.action_type, now_mono=_hack_now
+                                                    ):
+                                                        diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
+                                                        _aux_ack_fn = globals().get("_aux_evidence_acknowledge")
+                                                        if callable(_aux_ack_fn):
+                                                            _aux_ack_fn(
+                                                                locals().get("vision_hideout_evidence"),
+                                                                _hdec.action_type,
+                                                                frame,
+                                                                now_mono=_hack_now,
+                                                                slot=(_hcx, _hcy) if _hdec.action_type == "ctrl_click_stash" else None,
+                                                            )
+                                                    if _hdec.action_type == "enter_portal":
+                                                        perf_hideout_portal_acked = True
                             except Exception:
-                                pass
+                                if lost.is_set():
+                                    _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                    if callable(_aux_reset_fn):
+                                        _aux_reset_fn(_aux_ev_instances)
                         _atlas_map_done = bool(
                             (
                                 atlas_controller is not None
@@ -8176,28 +8852,114 @@ def _play(
                             )
                             or (vision_portal_rl is not None and bool(getattr(vision_portal_rl, "return_requested", False)))
                         )
-                        if vision_move_rl is not None and _measure_frame_motion_mag is not None and screen_check_exc is None:
-                            try:
-                                if move_rl_prev_frame is not None:
-                                    _mdx, _mdy, _mmag = _measure_frame_motion_mag(move_rl_prev_frame, frame)
-                                    move_rl_last_flow = (_mdx, _mdy, _mmag)
-                                    if vision_move_rl.observe_outcome(
-                                        _mmag,
-                                        static_streak=cur_static,
-                                        frame_bgr=frame,
+                        if vision_move_rl is not None:
+                            _move_ack_state = getattr(vision_move_rl, "_session_move_ack", None)
+                            _move_zone_key = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown")
+                            _move_reloaded = bool(
+                                screen_check_exc is not None
+                                and getattr(screen_check_exc, "code", "") == "loading_screen"
+                            )
+                            _move_z_changed = bool(
+                                pre_changed
+                                or zone_changed
+                                or (
+                                    isinstance(_move_ack_state, dict)
+                                    and (
+                                        _move_ack_state.get("zone_key") != _move_zone_key
+                                        or _move_ack_state.get("transition_seq") != perf_zone_transition_seq
+                                    )
+                                )
+                            )
+                            _move_interrupted = bool(
+                                screen_check_exc is not None
+                                or _move_z_changed
+                                or zone_kind not in ("field", "combat")
+                                or combat_rl_engaged_now
+                                or _atlas_map_done
+                            )
+                            _pending_now = getattr(vision_move_rl, "_pending", None)
+                            _acked_dec = _move_ack_state.get("decision") if isinstance(_move_ack_state, dict) else None
+                            _has_valid_pending_ack = bool(
+                                _pending_now is not None
+                                and _acked_dec is not None
+                                and _pending_now is _acked_dec
+                                and not _move_interrupted
+                                and move_rl_prev_frame is not None
+                            )
+                            if _pending_now is not None and not _has_valid_pending_ack:
+                                try:
+                                    if hasattr(vision_move_rl, "clear_pending"):
+                                        vision_move_rl.clear_pending()
+                                    else:
+                                        vision_move_rl._pending = None
+                                except Exception:
+                                    pass
+                                setattr(vision_move_rl, "_session_move_ack", None)
+                            _move_observed = False
+                            if _measure_frame_motion_mag is not None and screen_check_exc is None:
+                                try:
+                                    if move_rl_prev_frame is not None:
+                                        _mdx, _mdy, _mmag = _measure_frame_motion_mag(move_rl_prev_frame, frame)
+                                        move_rl_last_flow = (_mdx, _mdy, _mmag)
+                                        if _has_valid_pending_ack:
+                                            _move_obs_res = vision_move_rl.observe_outcome(
+                                                _mmag,
+                                                static_streak=cur_static,
+                                                frame_bgr=frame,
+                                                combat_engaged=bool(combat_rl_engaged_now),
+                                                map_completed=_atlas_map_done,
+                                            )
+                                            setattr(vision_move_rl, "_session_move_ack", None)
+                                            if _move_obs_res is not None:
+                                                _move_observed = True
+                                                diag.record_vision_move_rl(vision_move_rl.snapshot())
+                                    move_rl_prev_frame = frame.copy()
+                                except Exception:
+                                    setattr(vision_move_rl, "_session_move_ack", None)
+                            if perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
+                                try:
+                                    perf_events.observe_move_outcome(
+                                        zone_key=_move_zone_key,
+                                        zone_kind=zone_kind,
+                                        outcome_observed=_move_observed,
+                                        reward_reason=(
+                                            getattr(vision_move_rl, "last_reward_reason", "")
+                                            if _move_observed
+                                            else ""
+                                        ),
+                                        novelty_discoveries=int(
+                                            getattr(vision_move_rl, "novelty_discoveries", 0) or 0
+                                        ),
                                         combat_engaged=bool(combat_rl_engaged_now),
-                                        map_completed=_atlas_map_done,
-                                    ) is not None:
-                                        diag.record_vision_move_rl(vision_move_rl.snapshot())
-                                move_rl_prev_frame = frame.copy()
-                            except Exception:
-                                pass
+                                        map_completed=bool(_atlas_map_done),
+                                        interrupted=_move_interrupted,
+                                        reloaded=_move_reloaded,
+                                        zone_changed=_move_z_changed,
+                                        deaths_delta=int(locals().get("_perf_deaths_delta", 0) or 0),
+                                    )
+                                except Exception:
+                                    pass
                         if vision_loot_rl is not None and screen_check_exc is None and zone_kind in ("field", "combat"):
                             try:
-                                if vision_loot_rl.observe_outcome(frame) is not None:
+                                _lobs_fn = globals().get("_aux_evidence_observe_kwargs")
+                                _lobs_now = time.monotonic()
+                                _lobs_kwargs = (
+                                    _lobs_fn(
+                                        locals().get("vision_loot_evidence"),
+                                        "loot",
+                                        frame,
+                                        now_mono=_lobs_now,
+                                        zone_kind=zone_kind,
+                                        safe=not lost.is_set() and 0.0 <= _lobs_now - after < 0.40,
+                                    )
+                                    if callable(_lobs_fn)
+                                    else {}
+                                )
+                                if vision_loot_rl.observe_outcome(frame, **_lobs_kwargs) is not None:
                                     diag.record_vision_loot_rl(vision_loot_rl.snapshot())
                             except Exception:
                                 pass
+                        _aux_click_ack = None
                         _portal_rl_handled = False
                         if (
                             pure_vision_ai
@@ -8205,6 +8967,8 @@ def _play(
                             and not combat_rl_engaged_now
                             and screen_check_exc is None
                             and zone_kind in ("field", "combat")
+                            and not lost.is_set()
+                            and time.monotonic() >= worker_cooldown_until
                             and 0 <= time.monotonic() - after < .40
                             and ranged.permit is None
                         ):
@@ -8223,10 +8987,42 @@ def _play(
                                 if _pdec is not None:
                                     diag.record_vision_portal_rl(vision_portal_rl.snapshot())
                                     if _pdec.action_type == "open_portal":
-                                        bot.call_worker("press_key", {"keys": str(_pdec.portal_key or "t"), "holdMs": 55})
-                                        diag.record_input("press_key", duration_ms=55)
-                                        diag.record_gate("vision_portal_rl_open")
-                                        _portal_rl_handled = True
+                                        if not lost.is_set() and 0 <= time.monotonic() - after < .40:
+                                            _pkey = str(_pdec.portal_key or "t")
+                                            _p_res = bot.call_worker("press_key", {"keys": _pkey, "holdMs": 55})
+                                            if _is_cooldown_result(_p_res):
+                                                worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
+                                            elif isinstance(_p_res, dict) and _p_res.get("vetoed") not in (None, "", False):
+                                                _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                                if callable(_aux_reset_fn):
+                                                    _aux_reset_fn(_aux_ev_instances)
+                                            elif (
+                                                isinstance(_p_res, dict)
+                                                and _p_res.get("ok") is True
+                                                and not _p_res.get("error")
+                                                and _p_res.get("skipped") in (None, "", False)
+                                                and _p_res.get("vetoed") in (None, "", False)
+                                                and (
+                                                    "keys" not in _p_res
+                                                    or str(_p_res.get("keys") or "").strip().lower() == _pkey.strip().lower()
+                                                )
+                                            ):
+                                                diag.record_input("press_key", duration_ms=55)
+                                                diag.record_gate("vision_portal_rl_open")
+                                                _pack_now = time.monotonic()
+                                                if hasattr(vision_portal_rl, "acknowledge") and vision_portal_rl.acknowledge(
+                                                    "open_portal", now_mono=_pack_now
+                                                ):
+                                                    diag.record_vision_portal_rl(vision_portal_rl.snapshot())
+                                                    _aux_ack_fn = globals().get("_aux_evidence_acknowledge")
+                                                    if callable(_aux_ack_fn):
+                                                        _aux_ack_fn(
+                                                            locals().get("vision_portal_evidence"),
+                                                            "open_portal",
+                                                            frame,
+                                                            now_mono=_pack_now,
+                                                        )
+                                                _portal_rl_handled = True
                                     elif (
                                         _pdec.action_type == "click_portal"
                                         and _pdec.target_cx is not None
@@ -8251,12 +9047,24 @@ def _play(
                                             has_move = False
                                             left_only_click_streak = 0
                                             _portal_rl_handled = True
+                                            _aux_click_ack = (
+                                                vision_portal_rl,
+                                                "click_portal",
+                                                _portal_pred,
+                                                int(_portal_pt["x"]),
+                                                int(_portal_pt["y"]),
+                                                diag.record_vision_portal_rl,
+                                                locals().get("vision_portal_evidence"),
+                                            )
                                             clicks.reset_pair()
                                             reset_opportunity()
                                             diag.record_gate("vision_portal_rl_click")
                                             diag.record_prediction(prediction)
                             except Exception:
-                                pass
+                                if lost.is_set():
+                                    _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                    if callable(_aux_reset_fn):
+                                        _aux_reset_fn(_aux_ev_instances)
                         _loot_rl_handled = False
                         if (
                             not _portal_rl_handled
@@ -8265,6 +9073,8 @@ def _play(
                             and not combat_rl_engaged_now
                             and screen_check_exc is None
                             and zone_kind in ("field", "combat")
+                            and not lost.is_set()
+                            and time.monotonic() >= worker_cooldown_until
                             and 0 <= time.monotonic() - after < .40
                             and ranged.permit is None
                             and _binding_has_action(bindings, "mouse_left")
@@ -8292,6 +9102,15 @@ def _play(
                                             has_move = False
                                             left_only_click_streak = 0
                                             _loot_rl_handled = True
+                                            _aux_click_ack = (
+                                                vision_loot_rl,
+                                                "pickup",
+                                                _loot_pred,
+                                                int(_loot_pt["x"]),
+                                                int(_loot_pt["y"]),
+                                                diag.record_vision_loot_rl,
+                                                locals().get("vision_loot_evidence"),
+                                            )
                                             clicks.reset_pair()
                                             reset_opportunity()
                                             diag.record_gate("vision_loot_rl_pickup")
@@ -8305,11 +9124,33 @@ def _play(
                                 _ex_rew, _ex_reset = vision_exit_rl.observe_outcome(
                                     frame if screen_check_exc is None else None,
                                     loading_screen_seen=(screen_check_exc is not None and getattr(screen_check_exc, "code", "") == "loading_screen"),
+                                    executed_action="click_exit" if perf_exit_click_acked else None,
+                                    reward_evidence=perf_exit_trusted_evidence,
                                 )
+                                if _ex_rew is not None or _ex_reset:
+                                    perf_exit_click_acked = False
+                                    perf_exit_trusted_evidence = None
                                 if _ex_rew is not None:
                                     diag.record_vision_exit_rl(vision_exit_rl.snapshot())
                                 if _ex_reset and vision_move_rl is not None and hasattr(vision_move_rl, "reset_exploration_memory"):
                                     vision_move_rl.reset_exploration_memory()
+                                    if hasattr(vision_move_rl, "clear_pending"):
+                                        vision_move_rl.clear_pending()
+                                    setattr(vision_move_rl, "_session_move_ack", None)
+                                    if perf_events is not None and hasattr(perf_events, "observe_move_outcome"):
+                                        try:
+                                            perf_events.observe_move_outcome(
+                                                zone_key=str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown"),
+                                                zone_kind=zone_kind,
+                                                outcome_observed=False,
+                                                reward_reason="",
+                                                novelty_discoveries=int(getattr(vision_move_rl, "novelty_discoveries", 0) or 0),
+                                                interrupted=True,
+                                                reloaded=True,
+                                                zone_changed=True,
+                                            )
+                                        except Exception:
+                                            pass
                                     last_combat_engaged_mono = time.monotonic()
                                     diag.record_vision_move_rl(vision_move_rl.snapshot())
                             except Exception:
@@ -8377,6 +9218,8 @@ def _play(
                         else:
                             left_only_click_streak = 0
                         hub_oscillations = _count_move_oscillations(hub_recent_moves)
+                        _move_rl_candidate = None
+                        setattr(diag, "_move_rl_step_cand", None)
                         if (
                             not _is_atlas_hub_controller_active(atlas_controller)
                             and _should_hub_explore_walk(
@@ -8440,10 +9283,12 @@ def _play(
                                     static_streak=max(cur_static, left_only_click_streak),
                                     allowed_keys=_allowed_move,
                                 )
+                                setattr(vision_move_rl, "_session_move_ack", None)
                                 _rl_pred = _route_walk_prediction(prediction, _mdec.keys)
                                 _rl_pt = _point(_rl_pred, shot, frame)
                                 _rl_pl = _plan(_mdec.keys, bindings, _rl_pt) if _rl_pt else None
-                                if _rl_pt and _rl_pl:
+                                _m_dir = "+".join(k[5:] for k in _mdec.keys if k.startswith("move_"))
+                                if _rl_pt and _rl_pl and _m_dir and all(k in _MOVE_KEYS for k in _mdec.keys):
                                     prediction = _rl_pred
                                     keys = list(_mdec.keys)
                                     target_pixel = _rl_pt
@@ -8452,6 +9297,17 @@ def _play(
                                     has_right = False
                                     has_click = False
                                     has_move = True
+                                    _move_rl_candidate = {
+                                        "dec": _mdec,
+                                        "pred": _rl_pred,
+                                        "keys": list(_mdec.keys),
+                                        "dir": _m_dir,
+                                        "disc": int(getattr(vision_move_rl, "novelty_discoveries", 0) or 0),
+                                        "hold_acked": False,
+                                        "nonmove_hit": False,
+                                        "ack_seq": None,
+                                    }
+                                    setattr(diag, "_move_rl_step_cand", _move_rl_candidate)
                                     if left_only_click_streak >= 3:
                                         diag.record_gate("vision_move_rl_left_click_stall_escape")
                                         left_only_click_streak = 0
@@ -8459,6 +9315,10 @@ def _play(
                                     reset_opportunity()
                                     diag.record_prediction(prediction)
                                     diag.record_vision_move_rl(vision_move_rl.snapshot())
+                                else:
+                                    if hasattr(vision_move_rl, "clear_pending"):
+                                        vision_move_rl.clear_pending()
+                                    setattr(vision_move_rl, "_session_move_ack", None)
                         elif (
                             not pure_vision_ai
                             and zone_kind in ("field", "combat")
@@ -8937,6 +9797,7 @@ def _play(
                                 release_held_inputs()
                                 if exc.code in _PER_ACTION_VETO_CODES:
                                     veto_hit = True
+                                    reset_aux_evidence()
                                     diag.record_veto(exc.code, str(exc), exc.detail)
                                     return False
                                 if exc.code in _STICKY_STOP_CODES:
@@ -8955,7 +9816,7 @@ def _play(
                                 raise
 
                         def worker(action, params):
-                            nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until, mouse_curve_dispatched
+                            nonlocal before, completed, veto_hit, cooldown_hit, worker_cooldown_until, mouse_curve_dispatched, _aux_click_ack
                             try:
                                 needs_aim = (
                                     action not in ("walk_pulse", "vision_release")
@@ -9040,6 +9901,10 @@ def _play(
                                 elif action == "vision_release" and route_runtime is not None:
                                     route_runtime.confirm_action_ack(False)
                             except _Stop as exc:
+                                _aux_click_ack = None
+                                _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                if callable(_aux_reset_fn):
+                                    _aux_reset_fn(_aux_ev_instances)
                                 if route_runtime is not None:
                                     route_runtime.confirm_action_ack(False)
                                 release_held_inputs()
@@ -9059,6 +9924,97 @@ def _play(
                                 worker_cooldown_until = max(worker_cooldown_until, time.monotonic() + 0.5)
                                 diag.record_drop("cooldown")
                                 return result
+                            if isinstance(result, dict) and result.get("vetoed") not in (None, "", False):
+                                _aux_click_ack = None
+                                _aux_reset_fn = globals().get("_reset_aux_evidence_instances")
+                                if callable(_aux_reset_fn):
+                                    _aux_reset_fn(_aux_ev_instances)
+                            if action == "click" and _aux_click_ack is not None:
+                                _ack_policy, _ack_action, _ack_pred, _ack_x, _ack_y, _ack_record = _aux_click_ack[:6]
+                                _ack_evidence = _aux_click_ack[6] if len(_aux_click_ack) > 6 else None
+                                _aux_click_ack = None
+                                _aux_stale_limit = _action_stale_limit_sec(mouse_curve_dispatched=mouse_curve_dispatched)
+                                if (
+                                    isinstance(params, dict)
+                                    and params.get("button") == "left"
+                                    and type(params.get("x")) is int
+                                    and type(params.get("y")) is int
+                                    and params.get("x") == _ack_x
+                                    and params.get("y") == _ack_y
+                                    and eff_prediction is _ack_pred
+                                    and isinstance(eff_target_pixel, dict)
+                                    and eff_target_pixel.get("x") == _ack_x
+                                    and eff_target_pixel.get("y") == _ack_y
+                                    and isinstance(result, dict)
+                                    and result.get("ok") is True
+                                    and not result.get("error")
+                                    and not _is_cooldown_result(result)
+                                    and result.get("skipped") in (None, "", False)
+                                    and result.get("vetoed") in (None, "", False)
+                                    and ("x" not in result or (type(result.get("x")) is int and result.get("x") == _ack_x))
+                                    and ("y" not in result or (type(result.get("y")) is int and result.get("y") == _ack_y))
+                                    and ("button" not in result or result.get("button") == "left")
+                                    and 0 <= dispatch_start - after < _aux_stale_limit
+                                ):
+                                    try:
+                                        _ack_now = time.monotonic()
+                                        if hasattr(_ack_policy, "acknowledge") and _ack_policy.acknowledge(
+                                            _ack_action, now_mono=_ack_now
+                                        ):
+                                            _ack_record(_ack_policy.snapshot())
+                                            _ack_frame = (
+                                                last_screen[0]
+                                                if (isinstance(last_screen, tuple) and len(last_screen) >= 1 and last_screen[0] is not None)
+                                                else frame
+                                            )
+                                            _aux_ack_fn = globals().get("_aux_evidence_acknowledge")
+                                            if callable(_aux_ack_fn):
+                                                _aux_ack_fn(
+                                                    _ack_evidence,
+                                                    _ack_action,
+                                                    _ack_frame,
+                                                    now_mono=_ack_now,
+                                                )
+                                    except Exception:
+                                        pass
+                            _mc = getattr(diag, "_move_rl_step_cand", None)
+                            if isinstance(_mc, dict):
+                                if action == "vision_hold":
+                                    _mc_stale_limit = _action_stale_limit_sec(mouse_curve_dispatched=False)
+                                    _mc_p_seq = params.get("seq") if isinstance(params, dict) else None
+                                    if (
+                                        pure_vision_ai
+                                        and not combat_rl_engaged_now
+                                        and not mouse_curve_dispatched
+                                        and not _mc.get("nonmove_hit")
+                                        and eff_prediction is _mc.get("pred")
+                                        and list(eff_keys) == _mc.get("keys")
+                                        and isinstance(params, dict)
+                                        and params.get("attack") in ("", None)
+                                        and params.get("direction") == _mc.get("dir")
+                                        and sorted(_vision_hold_labels(params, bindings)) == sorted(_mc.get("keys") or ())
+                                        and isinstance(result, dict)
+                                        and result.get("ok") is True
+                                        and not result.get("error")
+                                        and not _is_cooldown_result(result)
+                                        and result.get("skipped") in (None, "", False)
+                                        and result.get("vetoed") in (None, "", False)
+                                        and result.get("direction") == _mc.get("dir")
+                                        and result.get("attack") in ("", None)
+                                        and (
+                                            _mc_p_seq is None
+                                            or (type(result.get("seq")) is int and result.get("seq") == _mc_p_seq)
+                                        )
+                                        and 0 <= dispatch_start - after < _mc_stale_limit
+                                    ):
+                                        _mc["hold_acked"] = True
+                                        _mc["ack_seq"] = _mc_p_seq
+                                    else:
+                                        _mc["hold_acked"] = False
+                                        _mc["nonmove_hit"] = True
+                                else:
+                                    _mc["hold_acked"] = False
+                                    _mc["nonmove_hit"] = True
                             diag.record_attack_response(getattr(session, "worker", None), action, params, result)
                             try:
                                 if action == "click" and params["button"] == "left":
@@ -9131,10 +10087,100 @@ def _play(
                         if not success and not cooldown_hit and not veto_hit and not no_frame_gap_hit:
                             step_reason = getattr(actions, "last_drop_reason", "")
                             diag.record_drop(step_reason if isinstance(step_reason, str) and step_reason else "cooldown")
+                        setattr(diag, "_move_rl_step_cand", None)
+                        if _move_rl_candidate is not None:
+                            _move_rl_committed = bool(
+                                use_sustained
+                                and _move_rl_candidate.get("hold_acked")
+                                and not _move_rl_candidate.get("nonmove_hit")
+                                and success is True
+                                and not veto_hit
+                                and not cooldown_hit
+                                and not no_frame_gap_hit
+                                and not combat_rl_engaged_now
+                                and (not sent or all(lbl in _MOVE_KEYS for lbl in sent))
+                            )
+                            if _move_rl_committed:
+                                _mc_zone_key = str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown")
+                                setattr(
+                                    vision_move_rl,
+                                    "_session_move_ack",
+                                    {
+                                        "decision": _move_rl_candidate["dec"],
+                                        "direction": _move_rl_candidate["dir"],
+                                        "zone_key": _mc_zone_key,
+                                        "transition_seq": perf_zone_transition_seq,
+                                        "seq": _move_rl_candidate.get("ack_seq"),
+                                    },
+                                )
+                                if perf_events is not None and hasattr(perf_events, "note_move_action_acked"):
+                                    try:
+                                        perf_events.note_move_action_acked(
+                                            direction=_move_rl_candidate["dir"],
+                                            zone_key=_mc_zone_key,
+                                            zone_kind=zone_kind,
+                                            novelty_discoveries=_move_rl_candidate["disc"],
+                                            worker_action="vision_hold",
+                                            attack="",
+                                            acked=True,
+                                            fresh=True,
+                                            vetoed=False,
+                                            dropped=False,
+                                            redirected=False,
+                                            combat_engaged=False,
+                                            interrupted=False,
+                                            reloaded=False,
+                                        )
+                                    except Exception:
+                                        pass
+                            else:
+                                if hasattr(vision_move_rl, "clear_pending"):
+                                    vision_move_rl.clear_pending()
+                                setattr(vision_move_rl, "_session_move_ack", None)
                         if sent:
                             clicks.clear_left_rollback()
                             if clicks.observe_dispatched_action(sent):
                                 diag.record_gate("left_action_unlocked")
+                            if combat_step_candidate is not None:
+                                _c_act, _c_xy, _c_hbar, _c_cnt, _c_hp, _c_xp = combat_step_candidate
+                                _c_matched = (
+                                    ("dodge" in sent)
+                                    if _c_act == "dodge_evade"
+                                    else ("mouse_right" in sent or (_c_act == "flask_and_attack" and combat_flask_acked))
+                                )
+                                if _c_matched:
+                                    combat_pending_acked = True
+                                    combat_pending_action = _c_act
+                                    combat_pending_target_xy = _c_xy
+                                    combat_pending_had_hbar = bool(_c_hbar > 0)
+                                    combat_pending_enemy_cnt = int(_c_cnt)
+                                    combat_pending_start_xp = _c_xp
+                                    if perf_events is not None:
+                                        try:
+                                            perf_events.note_combat_action_acked(
+                                                action=_c_act,
+                                                zone_key=str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown"),
+                                                zone_kind=zone_kind,
+                                                target_xy=_c_xy,
+                                                had_target=bool(_c_cnt > 0 or _c_hbar > 0),
+                                                had_healthbar=bool(_c_hbar > 0),
+                                                enemy_count=max(int(_c_cnt), int(_c_hbar)),
+                                                hp_ratio=float(_c_hp),
+                                                xp_fill=_c_xp,
+                                            )
+                                        except Exception:
+                                            pass
+                            if _exit_rl_handled and "mouse_left" in sent:
+                                perf_exit_click_acked = True
+                                perf_exit_trusted_evidence = None
+                                if perf_events is not None:
+                                    try:
+                                        perf_events.note_exit_attempt_acked(
+                                            from_zone_key=str(zone_tracker.log_zone_name or zone_tracker.zone_name or "unknown"),
+                                            from_zone_kind=zone_kind,
+                                        )
+                                    except Exception:
+                                        pass
                             emitter.emit(f"{mode_label} · {_summarize_action_ko(sent)}", kind="action")
                         elif use_sustained and success and _actions_holding(actions):
                             clicks.rollback_undispatched_left()
@@ -9169,6 +10215,7 @@ def _play(
                 ranged_gate.reset()
                 clicks.reset_pair()
                 reset_opportunity()
+                reset_aux_evidence()
                 if isinstance(exc, _Stop):
                     code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
                 else:

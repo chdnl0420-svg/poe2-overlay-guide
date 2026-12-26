@@ -70,8 +70,7 @@ def test_hideout_executor_sequences_no_esc_no_equipped_and_enforces_cooldown():
     assert len(ex.enqueue("build_rl", "tune_weapon_set_split", is_hideout=True, now_mono=113.0)) >= 2
 
 
-def test_currency_counter_computes_cph_and_feeds_0_3_4_5_rl_rewards(tmp_path):
-    """CurrencyCounter parses client log + inventory gold density, computes currency_per_hour, and rewards 0/3/4/5 RL axes."""
+def test_currency_counter_computes_cph_without_unverified_policy_updates(tmp_path):
     assert parse_currency_exalt_from_log_line("엑잘티드 오브 x3 획득했습니다.") == 3.0
     assert parse_currency_exalt_from_log_line("Divine Orb received") == 100.0
     assert parse_currency_exalt_from_log_line("일반 채팅 메시지 엑잘티드 오브") == 0.0
@@ -94,24 +93,37 @@ def test_currency_counter_computes_cph_and_feeds_0_3_4_5_rl_rewards(tmp_path):
     gained_delta, cph_delta_norm = cc.consume_reward_deltas(now_mono=160.0)
     assert gained_delta > 2.0 and cph_delta_norm > 0.0
 
-    # Feed directly into 0th, 3rd, 4th, 5th RL axes -> all probabilities increase!
     mh = "ed23b488_curr"
     meta = MetaRLRuntime(tmp_path, model_hash=mh, seed=1)
     meta.decide(MetaStateFeatures(True, False, 0.0, 1.0, 0.0, True, 0.8, 0.5, 0.0), greedy=True)
     e0 = meta.observe_outcome(currency_delta_exalted=gained_delta, progress_reward=0.2)
-    assert e0 is not None and e0["prob_after"] > e0["prob_before"]
+    assert e0 is None
 
     atlas = AtlasRLRuntime(tmp_path, model_hash=mh, seed=2)
     atlas.decide(AtlasStateFeatures(0.1, 0.0, True, 0.8, 0.5, 0.5, True), greedy=True)
     e3 = atlas.observe_outcome(map_entered_or_cleared=True, currency_delta_exalted=gained_delta)
-    assert e3 is not None and e3["prob_after"] > e3["prob_before"]
+    assert e3 is None
 
     trade = TradeRLRuntime(tmp_path, model_hash=mh, seed=3)
     trade.decide(TradeStateFeatures(True, 0.8, 0.5, 0.6, 0.6, 0.4, True), greedy=True)
     e4 = trade.observe_outcome(cph_delta_norm=cph_delta_norm, profitable_craft_or_upgrade=True)
-    assert e4 is not None and e4["prob_after"] > e4["prob_before"]
+    assert e4 is None
 
     build = BuildRLRuntime(tmp_path, model_hash=mh, seed=4)
     build.decide(BuildStateFeatures(True, 0.1, 0.6, 0.2, 0.5, 0.4, 0.6), greedy=True)
     e5 = build.observe_outcome(currency_rate_delta=cph_delta_norm)
-    assert e5 is not None and e5["prob_after"] > e5["prob_before"]
+    assert e5 is None
+
+    for runtime in (meta, atlas, trade, build):
+        snapshot = runtime.snapshot()
+        assert snapshot["decisions"] == 1
+        assert snapshot["learns"] == 0
+        assert snapshot["policy_changed"] is False
+
+    selected = meta.decide(MetaStateFeatures(True, False, 0.0, 1.0, 0.0, True, 0.8, 0.5, 0.0), greedy=True)
+    assert selected.selected_axis == "atlas_loop_rl"
+    assert meta.observe_outcome(
+        credited_axis=selected.selected_axis, event_id="currency-only", currency_delta_exalted=gained_delta
+    ) is None
+    assert meta.snapshot()["learns"] == 0
+    assert meta.snapshot()["policy_changed"] is False

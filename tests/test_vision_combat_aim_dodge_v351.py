@@ -75,7 +75,7 @@ class TestVisionCombatAimDodgeV351(unittest.TestCase):
             self.assertEqual(dec.action, "dodge_evade")
             self.assertEqual(rt.snapshot()["dodges"], 1)
 
-            # 2) 회피 후 후속 피격 없이 생존 -> +REWARD_SURVIVE_DEFENSE (+0.25) 보상 및 정책 갱신
+            # Verified dodge evidence permits the defensive reward.
             next_safe = CombatStateFeatures(
                 enemy_count=2,
                 enemy_dist_norm=0.48,
@@ -84,7 +84,9 @@ class TestVisionCombatAimDodgeV351(unittest.TestCase):
                 mp_ratio=0.80,
                 since_attack_sec=1.0,
             )
+            proof = dict(executed_action="dodge_evade", reward_evidence=dict(event_id="e1", kind="verified_dodge", verified=True))
             rew = compute_combat_reward(
+                **proof,
                 action="dodge_evade",
                 prev_state=threat_state,
                 next_state=next_safe,
@@ -92,7 +94,7 @@ class TestVisionCombatAimDodgeV351(unittest.TestCase):
                 verified_combat=True,
             )
             self.assertGreaterEqual(rew, REWARD_SURVIVE_DEFENSE)
-            entry = rt.observe_outcome(next_safe, deaths_delta=0, verified_combat=True)
+            entry = rt.observe_outcome(next_safe, **proof)
             self.assertIsNotNone(entry)
             self.assertTrue(rt.snapshot()["policy_changed"])
 

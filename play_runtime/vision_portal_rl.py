@@ -256,6 +256,8 @@ class VisionPortalPolicyRL:
         self._consecutive_fails: int = 0
         self._fail_cooldown_until: float = 0.0
 
+        self._offer = None
+        self._prior_counts = dict.fromkeys(("decisions", "learns", "portal_opens", "returns"), 0)
         self._load()
         self._initial_fp = _policy_fingerprint(self.W, self.b, self.V, self.vb)
 
@@ -304,15 +306,34 @@ class VisionPortalPolicyRL:
         self.policy_changed = _policy_fingerprint(self.W, self.b, self.V, self.vb) != self._initial_fp
         self._save()
 
+    def acknowledge(self, action: str, *, now_mono: float) -> bool:
+        pending = self._pending_return if action == "click_portal" else self._offer
+        if not pending or action != pending.get("action", "click_portal") or "ack" in pending:
+            return False
+        if not 0 <= now_mono - pending["at"] < self.verify_timeout_sec:
+            return False
+        pending["ack"] = now_mono
+        self.decisions += 1
+        return True
+
     def observe_outcome(
         self,
         *,
         zone_kind: str,
         now_mono: Optional[float] = None,
+        new_portal_confirmed: bool = False,
     ) -> Optional[float]:
-        """포탈 클릭 후 은신처(`hideout`/`town`/`hub`) 전환 여부로 보상(+0.80 / -0.25)을 학습한다."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         zk = str(zone_kind or "").strip().lower()
+        offer = self._offer
+        if offer:
+            age = now - offer.get("ack", offer["at"])
+            if zk not in ("field", "combat") or not 0 <= age < self.verify_timeout_sec:
+                self._offer = None
+            elif "ack" in offer and age > 0:
+                if offer["action"] == "open_portal" and new_portal_confirmed is True:
+                    self._offer = None
+                    self.portal_opens += 1
         if zk in HUB_ZONE_KINDS:
             self.return_requested = False
             self._before_open_frame = None
@@ -320,12 +341,14 @@ class VisionPortalPolicyRL:
             return None
 
         pending = self._pending_return
-        elapsed = now - float(pending["at"])
+        elapsed = now - float(pending.get("ack", pending["at"]))
         obs = list(pending["obs"])  # type: ignore[arg-type]
         action_idx = int(pending["action_idx"])
 
         if zk in HUB_ZONE_KINDS:
             self._pending_return = None
+            if "ack" not in pending or not 0 < elapsed < self.verify_timeout_sec:
+                return None
             self.returns += 1
             self._consecutive_fails = 0
             self._fail_cooldown_until = 0.0
@@ -337,8 +360,6 @@ class VisionPortalPolicyRL:
             self._consecutive_fails += 1
             if self._consecutive_fails >= self.fail_cooldown_trigger:
                 self._fail_cooldown_until = now + self.fail_cooldown_sec
-            self._update(obs, action_idx, REWARD_RETURN_FAIL)
-            return REWARD_RETURN_FAIL
         return None
 
     def decide(
@@ -394,10 +415,10 @@ class VisionPortalPolicyRL:
             if (now - self._last_click_mono) < self.click_cooldown_sec:
                 return None
             action_idx = (0 if probs[0] >= probs[1] else 1) if deterministic else (0 if self._rng.random() < probs[0] else 1)
-            self.decisions += 1
             if action_idx == 0:
                 self._last_click_mono = now
                 self.last_action = "click_portal"
+                self._offer = None
                 self._pending_return = {"at": now, "obs": obs, "action_idx": action_idx}
                 return VisionPortalDecision(
                     action_type="click_portal",
@@ -411,7 +432,6 @@ class VisionPortalPolicyRL:
                 )
             self.last_action = "wait"
             self._last_click_mono = now
-            self._update(obs, 1, REWARD_WAIT_NEUTRAL)
             return VisionPortalDecision(
                 action_type="wait",
                 portal_key=self.portal_key,
@@ -424,11 +444,10 @@ class VisionPortalPolicyRL:
         if (now - self._last_open_mono) < self.open_cooldown_sec:
             return None
         action_idx = (0 if probs[0] >= probs[1] else 1) if deterministic else (0 if self._rng.random() < probs[0] else 1)
-        self.decisions += 1
         if action_idx == 0:
-            self.portal_opens += 1
             self._last_open_mono = now
             self._before_open_frame = frame_bgr.copy() if frame_bgr is not None else None
+            self._offer = {"action": "open_portal", "at": now}
             self.last_action = "open_portal"
             return VisionPortalDecision(
                 action_type="open_portal",
@@ -440,7 +459,6 @@ class VisionPortalPolicyRL:
             )
         self.last_action = "wait"
         self._last_open_mono = now
-        self._update(obs, 1, REWARD_WAIT_NEUTRAL)
         return VisionPortalDecision(
             action_type="wait",
             portal_key=self.portal_key,
@@ -486,12 +504,10 @@ class VisionPortalPolicyRL:
                 self.b = [float(x) for x in b]
                 self.V = [float(x) for x in V]
                 self.vb = float(vb)
-                self.decisions = int(raw.get("decisions", 0))
-                self.learns = int(raw.get("learns", 0))
-                self.portal_opens = int(raw.get("portal_opens", 0))
-                self.returns = int(raw.get("returns", 0))
-                self.last_reward = float(raw.get("last_reward", 0.0))
-                self.last_action = str(raw.get("last_action", ""))
+                for key in self._prior_counts:
+                    value = raw.get(key)
+                    if type(value) is int and value >= 0:
+                        self._prior_counts[key] = value
         except Exception:
             pass
 
@@ -513,6 +529,8 @@ class VisionPortalPolicyRL:
                 "last_action": str(self.last_action),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            for key, prior in self._prior_counts.items():
+                payload[key] += prior
             fd, tmp = tempfile.mkstemp(prefix="portal_pol_", suffix=".tmp", dir=str(self.policy_dir))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:

@@ -1,6 +1,7 @@
 """5th-axis Passive Tree & Weapon Set I/II Build Research RL (ppo_build_experiment)."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -120,16 +121,35 @@ def compute_build_reward(
     currency_rate_delta: float = 0.0,
     death_rate_increased: bool = False,
     clear_speed_regressed: bool = False,
+    executed_action: Optional[str] = None,
+    reward_evidence: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Objective reward for passive tree & weapon set I/II build research."""
-    _ = action
-    reward = 0.0
-    pos = max(0.0, float(clear_speed_delta)) + max(0.0, float(survival_delta)) + max(0.0, float(currency_rate_delta))
-    if pos > 0.0:
-        reward += max(0.20, min(0.60, pos))
-    if death_rate_increased or clear_speed_regressed:
-        reward -= 0.35
-    return round(float(reward), 6)
+    if type(action) is not str or type(executed_action) is not str or executed_action != action:
+        return 0.0
+    if not isinstance(reward_evidence, dict) or reward_evidence.get("verified") is not True:
+        return 0.0
+    event_id = reward_evidence.get("event_id")
+    if type(event_id) is not str or not event_id.strip() or len(event_id) > 256:
+        return 0.0
+    expected = {
+        "invest_offense_passive": "passive_allocated",
+        "invest_defense_passive": "passive_allocated",
+        "refund_and_respec": "passive_allocated",
+        "tune_weapon_set_split": "build_equipped",
+    }.get(action)
+    if not expected or reward_evidence.get("kind") != expected:
+        return 0.0
+    values = (clear_speed_delta, survival_delta, currency_rate_delta)
+    try:
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+            return 0.0
+    except OverflowError:
+        return 0.0
+    if min(clear_speed_delta, survival_delta) < 0:
+        return -0.35
+    if not (clear_speed_delta or survival_delta) or death_rate_increased or clear_speed_regressed:
+        return 0.0
+    return round(max(0.2, min(0.6, clear_speed_delta + survival_delta)), 6)
 
 
 @dataclass(frozen=True)
@@ -345,6 +365,7 @@ class BuildRLRuntime:
         self._load_existing_policy()
         self._initial_policy_id = self.agent.policy_id
         self._lock = Lock()
+        self._seen_events = deque(maxlen=512)
         self._pending: Optional[Tuple[BuildStateFeatures, List[float], List[bool], int, float]] = None
         self._decisions = 0
         self._learns = 0
@@ -417,6 +438,8 @@ class BuildRLRuntime:
         currency_rate_delta: float = 0.0,
         death_rate_increased: bool = False,
         clear_speed_regressed: bool = False,
+        executed_action: Optional[str] = None,
+        reward_evidence: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             if self._pending is None:
@@ -424,7 +447,11 @@ class BuildRLRuntime:
             prev_state, prev_vec, prev_mask, act_idx, old_prob = self._pending
             self._pending = None
             action = BUILD_ACTIONS[act_idx]
+            if prev_state.is_hideout is not True or not all(map(math.isfinite, prev_vec)):
+                return None
             reward = compute_build_reward(
+                executed_action=executed_action,
+                reward_evidence=reward_evidence,
                 action=action,
                 clear_speed_delta=clear_speed_delta,
                 survival_delta=survival_delta,
@@ -432,6 +459,12 @@ class BuildRLRuntime:
                 death_rate_increased=death_rate_increased,
                 clear_speed_regressed=clear_speed_regressed,
             )
+            if not reward or reward_evidence is None:
+                return None
+            event_id = reward_evidence["event_id"].strip()
+            if event_id in self._seen_events:
+                return None
+            self._seen_events.append(event_id)
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1
             self._last_reward = reward
@@ -442,6 +475,8 @@ class BuildRLRuntime:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "model_hash": self.model_hash,
                 "action": action,
+                "event_id": event_id,
+                "kind": reward_evidence["kind"],
                 "reward": reward,
                 "prob_before": stats["prob_before"],
                 "prob_after": stats["prob_after"],

@@ -129,8 +129,8 @@ class TestVisionTier4BuildAtlasV349(unittest.TestCase):
             b_guide = build_rl.update_live_guidance(deaths_count=0, hp_ratio=0.92, clear_speed_norm=0.5)
             b_snap = build_rl.snapshot()
             self.assertEqual(b_snap["recommended_focus"], "dps")
-            self.assertEqual(b_snap["learns"], 1)
-            self.assertTrue(b_snap["policy_changed"])
+            self.assertEqual(b_snap["learns"], 0)
+            self.assertFalse(b_snap["policy_changed"])
             self.assertTrue(b_snap["quiver_locked"])
 
             # atlas_rl: 결정 + 학습 + 고수익 티어/컨텐츠 갱신 -> hideout_rl 전달
@@ -143,8 +143,9 @@ class TestVisionTier4BuildAtlasV349(unittest.TestCase):
                 currency_rate_norm=0.6,
                 is_hideout=False,
             )
-            atlas_rl.decide(a_state, esc_pressed=False, foreground_ok=True)
-            atlas_rl.observe_outcome(map_entered_or_cleared=True, higher_tier_survived=True, currency_delta_exalted=2.0)
+            decision = atlas_rl.decide(a_state, esc_pressed=False, foreground_ok=True)
+            atlas_rl.observe_outcome(map_entered_or_cleared=True, executed_action=decision.action,
+                                     reward_evidence=dict(event_id="m1", verified=True, kind="map_cleared"))
             a_plan = atlas_rl.update_live_strategy(
                 current_tier=5,
                 deaths_count=0,

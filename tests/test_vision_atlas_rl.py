@@ -39,7 +39,8 @@ def test_atlas_rl_restock_waystones_on_empty_and_raises_prob_with_sha256_policy(
     assert dec.stash_steps[5].label == "close_stash_x" and dec.stash_steps[5].point == (0.313, 0.087)
     assert all("esc" not in st.label.lower() and "esc" not in st.action.lower() for st in dec.stash_steps)
 
-    entry = rt.observe_outcome(restocked_count=2)
+    entry = rt.observe_outcome(restocked_count=2, executed_action=dec.action,
+                               reward_evidence=dict(event_id="r1", verified=True, kind="waystone_restocked"))
     assert entry is not None
     assert abs(entry["reward"] - 0.20) < 1e-6
     assert entry["prob_after"] > entry["prob_before"]
@@ -80,7 +81,7 @@ def test_atlas_rl_death_triggers_step_down_tier_and_penalty_learning(tmp_path):
 
     dec = rt.decide(s_dying, greedy=True)
     assert dec.active is True
-    entry = rt.observe_outcome(deaths_delta=1)
+    entry = rt.observe_outcome(deaths_delta=1, executed_action=dec.action)
     assert entry is not None
     assert abs(entry["reward"] - (-0.60)) < 1e-6
     assert entry["prob_after"] < entry["prob_before"]

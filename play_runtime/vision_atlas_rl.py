@@ -193,24 +193,32 @@ def compute_atlas_reward(
     stashed_count: int = 0,
     deaths_delta: int = 0,
     no_waystone_stalled: bool = False,
+    executed_action: Optional[str] = None,
+    reward_evidence: Optional[Dict[str, Any]] = None,
 ) -> float:
     """Compute verified objective reward for Atlas & stash loop actions."""
-    reward = 0.0
-    if map_entered_or_cleared and int(deaths_delta) <= 0:
-        reward += REWARD_MAP_ENTER_OR_CLEAR
-    if higher_tier_survived and int(deaths_delta) <= 0:
-        reward += REWARD_HIGHER_TIER_SURVIVE
-    if float(currency_delta_exalted) > 0.0:
-        reward += min(0.50, float(currency_delta_exalted) * 0.25)
-    if action == "restock_waystones" and int(restocked_count) > 0:
-        reward += REWARD_RESTOCK_SUCCESS
-    if action == "stash_loot" and int(stashed_count) > 0:
-        reward += REWARD_STASH_LOOT_SUCCESS
-    if int(deaths_delta) > 0:
-        reward += PENALTY_ATLAS_DEATH * int(deaths_delta)
-    if no_waystone_stalled:
-        reward += PENALTY_NO_WAYSTONE_STALL
-    return round(float(reward), 6)
+    if action not in ATLAS_ACTIONS or executed_action != action:
+        return 0.0
+    if type(deaths_delta) is not int or not 0 <= deaths_delta <= 2**53:
+        return 0.0
+    if deaths_delta:
+        return round(PENALTY_ATLAS_DEATH * deaths_delta, 6)
+    if not isinstance(reward_evidence, dict) or reward_evidence.get("verified") is not True:
+        return 0.0
+    event_id = reward_evidence.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        return 0.0
+    kind = reward_evidence.get("kind")
+    if action in ("run_same_tier", "step_up_tier", "step_down_tier"):
+        if kind in ("map_entered", "map_cleared") and map_entered_or_cleared is True:
+            return REWARD_MAP_ENTER_OR_CLEAR
+    elif action == "restock_waystones" and kind == "waystone_restocked":
+        if type(restocked_count) is int and restocked_count > 0:
+            return REWARD_RESTOCK_SUCCESS
+    elif action == "stash_loot" and kind == "stash_deposited":
+        if type(stashed_count) is int and stashed_count > 0:
+            return REWARD_STASH_LOOT_SUCCESS
+    return 0.0
 
 
 @dataclass(frozen=True)
@@ -438,6 +446,7 @@ class AtlasRLRuntime:
         self._tier_action: str = "hold"
         self._failure_strategy: str = "none"
         self._last_reward: Optional[float] = None
+        self._reward_events: set[str] = set()
         self._last_before_prob: Optional[float] = None
         self._last_after_prob: Optional[float] = None
 
@@ -517,6 +526,8 @@ class AtlasRLRuntime:
         stashed_count: int = 0,
         deaths_delta: int = 0,
         no_waystone_stalled: bool = False,
+        executed_action: Optional[str] = None,
+        reward_evidence: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             if self._pending is None:
@@ -533,7 +544,16 @@ class AtlasRLRuntime:
                 stashed_count=stashed_count,
                 deaths_delta=deaths_delta,
                 no_waystone_stalled=no_waystone_stalled,
+                executed_action=executed_action,
+                reward_evidence=reward_evidence,
             )
+            if not reward:
+                return None
+            if reward > 0:
+                event_id = reward_evidence["event_id"].strip()
+                if event_id in self._reward_events:
+                    return None
+                self._reward_events.add(event_id)
             stats = self.agent.update_step(prev_vec, prev_mask, act_idx, old_prob, reward)
             self._learns += 1
             self._last_reward = reward

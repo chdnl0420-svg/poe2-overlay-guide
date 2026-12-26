@@ -62,6 +62,9 @@ OVERLAY_HIDDEN_IMPORTS: List[str] = [
     "poe2_full_tree",
     "currency_stash_scanner",
     "play_runtime.vision_reward_guard",
+    "play_runtime.vision_performance_exam",
+    "play_runtime.vision_performance_events",
+    "play_runtime.learning_page",
     "play_runtime.vision_ppo_session",
     "play_runtime.vision_ppo_evidence",
     "play_runtime.vision_town_recording",
@@ -300,6 +303,7 @@ def build_overlay_exe(dry_run: bool = False, clean: bool = False) -> Path:
                  "poe2_build_calculator.py",
                  "vision_atlas_mapping.py", "vision_trade_upgrade.py", "vision_passive_tree.py", "vision_game_knowledge.py", "vision_endgame_crafting.py",
                  "vision_ui_exam.py", "vision_nav_exam.py", "vision_quest_exam.py",
+                 "vision_performance_exam.py", "vision_performance_events.py",
                  "vision_reward_guard.py", "vision_activity_exam.py", "vision_town_exam.py"):
         target = ROOT / "play_runtime" / name
         if target.is_symlink() or not target.resolve(strict=False).is_relative_to(ROOT.resolve()):

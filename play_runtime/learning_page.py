@@ -1,4 +1,6 @@
 import hashlib
+from copy import deepcopy
+from datetime import datetime
 import importlib
 import inspect
 import json
@@ -351,6 +353,86 @@ class _CollapsibleSection(QtWidgets.QFrame):
 
     def stop_animation(self):
         self._anim.stop()
+
+
+_PERFORMANCE_AXES = {
+    "route_rl": "경로·탐험", "combat_rl": "전투·생존",
+    "atlas_loop_rl": "맵·퀘스트 순환", "trade_craft_rl": "거래·제작",
+    "build_research_rl": "빌드 연구",
+}
+_VERDICTS = {
+    "insufficient": "표본 부족", "baseline": "첫 평가", "improved": "향상",
+    "regressed": "하락", "inconclusive": "판단 보류",
+}
+
+
+def _performance_metadata(raw, *, axis=False):
+    result = {}
+    for key in (("conditions_id", "policy_id") if axis else ("exam_id", "conditions_id", "policy_id")):
+        value = raw.get(key)
+        if axis:
+            if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{16,64}", value):
+                result[key] = value
+            continue
+        if (isinstance(value, str) and len(value) <= 128
+                and re.fullmatch(r"(?:(?:exam|cond|conditions|policy|sha256)[_:-][a-zA-Z0-9_-]+|[a-fA-F0-9-]+)", value)
+                and not re.search(r"secret|password|token|api[_-]?key|sk-|gh[pousr]_|github_pat_|AIza|AKIA|bearer", value, re.I)):
+            result[key] = value
+    for key in (("compared_at",) if axis else ("evaluated_at", "compared_at")):
+        value = raw.get(key)
+        if value is None and key == "compared_at" and key in raw:
+            result[key] = None
+        elif isinstance(value, str) and re.fullmatch(r"[0-9T Z:+.-]{16,40}", value):
+            try:
+                datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            result[key] = value
+    return result
+
+
+def _performance_summary(raw):
+    if (not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1
+            or raw.get("minimum_samples") != 20 or not isinstance(raw.get("axes"), dict)):
+        return {}
+    result = dict(version=1, minimum_samples=20, axes={}, **_performance_metadata(raw))
+    for axis in _PERFORMANCE_AXES:
+        source = raw["axes"].get(axis)
+        if not isinstance(source, dict):
+            continue
+        row = {k: source.get(k) for k in ("samples", "successes", "failures", "unknown", "pending")}
+        if any(type(n) is not int or not 0 <= n < 2**63 for n in row.values()):
+            continue
+        confirmed = row["successes"] + row["failures"]
+        if row["samples"] != confirmed + row["unknown"] + row["pending"]:
+            continue
+        verdict = source.get("verdict")
+        if not isinstance(verdict, str) or verdict not in _VERDICTS:
+            verdict = "inconclusive"
+        for key in ("score", "ci_low", "ci_high", "delta", "score_min", "score_max"):
+            n = source.get(key)
+            lower = -100 if key == "delta" else 0
+            row[key] = n if type(n) in (int, float) and lower <= n <= 100 else None
+        if not confirmed or row["score"] is None:
+            row.update(score=None, ci_low=None, ci_high=None, score_min=None, score_max=None)
+        for lower, upper in (("ci_low", "ci_high"), ("score_min", "score_max")):
+            if (row[lower] is None or row[upper] is None
+                    or not row[lower] <= row["score"] <= row[upper]):
+                row[lower] = row[upper] = None
+        if confirmed < 20 or row["score"] is None or verdict == "insufficient":
+            row["delta"] = None
+            verdict = "insufficient"
+        elif verdict == "baseline":
+            row["delta"] = None
+        elif verdict in ("improved", "regressed") and (
+                row["delta"] is None or row["delta"] * (1 if verdict == "improved" else -1) <= 0):
+            verdict = "inconclusive"
+        if verdict == "improved" and (row["unknown"] or row["pending"]):
+            verdict = "inconclusive"
+        row.update(_performance_metadata(source, axis=True))
+        row["verdict"] = verdict
+        result["axes"][axis] = row
+    return result
 
 
 class LearningPage(QtWidgets.QWidget):
@@ -839,6 +921,7 @@ class LearningPage(QtWidgets.QWidget):
 
         self._build_header(layout)
         self._build_controls_card(layout)
+        self._build_performance_panel(layout)
         self._build_hidden_controls()
         self._history_ui(layout)
 
@@ -903,6 +986,75 @@ class LearningPage(QtWidgets.QWidget):
         top.addWidget(self._plain_label("학습", "Title", wrap=False))
         top.addStretch()
         layout.addLayout(top)
+
+    def _build_performance_panel(self, layout):
+        panel = self._performance_panel = QtWidgets.QFrame()
+        panel.setObjectName("DashCard")
+        grid = QtWidgets.QGridLayout(panel)
+        grid.setContentsMargins(14, 8, 14, 8)
+        grid.setVerticalSpacing(3)
+        grid.setHorizontalSpacing(9)
+        self._performance_rows = {}
+        for i, (key, name) in enumerate([("", "실전 점수"), *_PERFORMANCE_AXES.items()]):
+            cells = []
+            for col, title in enumerate((name, "점수", "성공/확정", "전체", "미확인", "대기", "확정 95% 신뢰구간", "이전 대비")):
+                label = self._plain_label(title if not i or not col else "", "", wrap=False)
+                label.setStyleSheet("color:#65e6ff;font-weight:600;" if col == 1 or not (i or col)
+                                    else "color:#dce8fa;" if i else "color:#a5b8cd;")
+                grid.addWidget(label, i, col)
+                if col:
+                    cells.append(label)
+            if i:
+                self._performance_rows[key] = cells
+        self._performance_meta = self._plain_label("", "MutedNote", wrap=False)
+        grid.addWidget(self._performance_meta, grid.rowCount(), 0, 1, 8)
+        layout.addWidget(panel)
+        self._refresh_performance()
+        self._performance_timer = QtCore.QTimer(self)
+        self._performance_timer.timeout.connect(self._refresh_performance)
+        self._performance_timer.start(10000)
+
+    def _refresh_performance(self):
+        try:
+            reader = importlib.import_module(".vision_performance_exam", __package__)
+            summary = _performance_summary(reader.read_summary(self.root))
+        except Exception:
+            summary = {}
+        self._performance_exam = summary
+        stamp = summary.get("evaluated_at")
+        when = "데이터 대기"
+        if stamp and any(row["samples"] for row in summary["axes"].values()):
+            when = "평가 " + datetime.fromisoformat(stamp).isoformat(" ", timespec="minutes")
+        self._performance_meta.setText(f"{when}  ·  항목별 확정 20건부터 평가")
+        self._performance_panel.setToolTip("  ·  ".join(
+            f"{title} {summary[key][:limit]}" for key, title, limit in (
+                ("evaluated_at", "평가", 40), ("compared_at", "비교", 40),
+                ("conditions_id", "조건", 12), ("policy_id", "정책", 12))
+            if summary.get(key)))
+        for key, cells in self._performance_rows.items():
+            row = summary.get("axes", {}).get(key, {})
+            score, delta = row.get("score"), row.get("delta")
+            low, high = row.get("ci_low"), row.get("ci_high")
+            bounds = row.get("score_min"), row.get("score_max")
+            tip = ""
+            if None not in bounds and (row["unknown"] or row["pending"]):
+                tip = f"미확인·대기 포함 점수 범위 {bounds[0]:.1f}~{bounds[1]:.1f}"
+            identity = " · ".join(
+                f"{title} {row[field][:size]}" for field, title, size in (
+                    ("conditions_id", "조건", 8), ("policy_id", "정책", 8), ("compared_at", "비교", 10))
+                if row.get(field))
+            cells[0].setToolTip("\n".join(filter(None, (tip, identity))))
+            change = f"{delta:+.1f}점 " if delta is not None else ""
+            values = (
+                f"{score:.1f}/100" if score is not None else "표본 부족",
+                f"{row['successes']}/{row['successes'] + row['failures']}" if row else "—",
+                str(row.get("samples", "—")),
+                str(row.get("unknown", "—")), str(row.get("pending", "—")),
+                f"{low:.1f}~{high:.1f}" if None not in (low, high) else "—",
+                change + _VERDICTS[row["verdict"]] if score is not None else "—",
+            )
+            for label, value in zip(cells, values):
+                label.setText(value)
 
     def _build_controls_card(self, layout):
         card = QtWidgets.QFrame()
@@ -3455,6 +3607,7 @@ class LearningPage(QtWidgets.QWidget):
         return {
             "active": active,
             "practice_ready": practice_ready,
+            "performance_exam": deepcopy(getattr(self, "_performance_exam", {})),
             "model_sha256": model_sha256,
             "recording": recording,
             "training": training,

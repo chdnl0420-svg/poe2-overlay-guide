@@ -35,7 +35,10 @@ def test_trade_rl_masks_field_and_negative_ev_craft_and_persists_sha256_policy(t
     rt = TradeRLRuntime(tmp_path, model_hash="ed23b488_trade", seed=42)
     dec = rt.decide(s_pos_craft, greedy=True)
     assert dec.active is True and dec.action == "craft_upgrade_or_profit"
-    entry = rt.observe_outcome(cph_delta_norm=0.5, profitable_craft_or_upgrade=True)
+    entry = rt.observe_outcome(
+        executed_action=dec.action,
+        reward_evidence=dict(event_id="38", verified=True, kind="craft_completed", net_profit=2),
+    )
     assert entry is not None and entry["reward"] > 0.5
     assert entry["prob_after"] > entry["prob_before"]
 
@@ -51,7 +54,10 @@ def test_trade_rl_masks_field_and_negative_ev_craft_and_persists_sha256_policy(t
 
     # Loss lowers probability
     rt.decide(s_pos_craft, greedy=True)
-    entry_loss = rt.observe_outcome(cph_delta_norm=0.0, loss_or_unsold_stall=True)
+    entry_loss = rt.observe_outcome(
+        executed_action=dec.action,
+        reward_evidence=dict(event_id="54", verified=True, kind="craft_completed", net_profit=-1),
+    )
     assert entry_loss is not None and entry_loss["reward"] < 0
     assert entry_loss["prob_after"] < entry_loss["prob_before"]
     assert len(TRADE_ACTIONS) == 5
@@ -73,7 +79,10 @@ def test_build_rl_masks_field_and_no_budget_respec_and_persists_sha256_policy(tm
     rt = BuildRLRuntime(tmp_path, model_hash="ed23b488_build", seed=42)
     dec = rt.decide(s_hub, greedy=True)
     assert dec.active is True and dec.action == "invest_defense_passive"
-    entry = rt.observe_outcome(clear_speed_delta=0.20, survival_delta=0.25, currency_rate_delta=0.10)
+    entry = rt.observe_outcome(
+        executed_action=dec.action, survival_delta=0.5,
+        reward_evidence=dict(event_id="76", verified=True, kind="passive_allocated"),
+    )
     assert entry is not None and entry["reward"] >= 0.50
     assert entry["prob_after"] > entry["prob_before"]
 
@@ -88,7 +97,10 @@ def test_build_rl_masks_field_and_no_budget_respec_and_persists_sha256_policy(tm
 
     # Regression lowers probability
     rt.decide(s_hub, greedy=True)
-    entry_bad = rt.observe_outcome(death_rate_increased=True)
+    entry_bad = rt.observe_outcome(
+        executed_action=dec.action, survival_delta=-0.2,
+        reward_evidence=dict(event_id="91", verified=True, kind="passive_allocated"),
+    )
     assert entry_bad is not None and entry_bad["reward"] == -0.35
     assert entry_bad["prob_after"] < entry_bad["prob_before"]
     assert len(BUILD_ACTIONS) == 5
@@ -103,24 +115,31 @@ def test_full_six_axis_hierarchy_snapshots_share_model_hash_and_learn_coherently
     trade = TradeRLRuntime(tmp_path, model_hash=mh, seed=4)
     build = BuildRLRuntime(tmp_path, model_hash=mh, seed=5)
 
-    meta.decide(MetaStateFeatures(True, False, 0.0, 1.0, 0.0, True, 0.8, 0.2, 0.0))
-    meta.observe_outcome(currency_delta_exalted=0.5, progress_reward=0.25)
+    selected = meta.decide(MetaStateFeatures(True, False, 0.0, 1.0, 0.0, False, 0.8, 0.2, 0.0), greedy=True)
+    assert selected.selected_axis == "atlas_loop_rl"
 
     combat.decide(CombatStateFeatures(1, 0.3, 0.9, 0.0, 0.9, 0.5), zone_kind="combat")
-    combat.observe_outcome(CombatStateFeatures(0, 1.0, 0.7, 0.2, 0.85, 0.1))
+    assert combat.observe_outcome(CombatStateFeatures(0, 1.0, 0.9, 0.0, 0.85, 0.1)) is None
 
-    atlas.decide(AtlasStateFeatures(0.1, 0.0, False, 0.8, 0.5, 0.2, True))
-    atlas.observe_outcome(restocked_count=2)
+    decision = atlas.decide(AtlasStateFeatures(0.1, 0.0, False, 0.8, 0.5, 0.2, True), greedy=True)
+    assert decision.action == "restock_waystones"
+    evidence = dict(event_id="r1", verified=True, kind="waystone_restocked")
+    result = atlas.observe_outcome(restocked_count=2, executed_action=decision.action, reward_evidence=evidence)
+    assert result is not None and result["reward"] > 0
+    credit = meta.observe_outcome(credited_axis="atlas_loop_rl", event_id=evidence["event_id"],
+                                  progress_reward=result["reward"])
+    assert credit is not None and credit["reward"] > 0
 
     trade.decide(TradeStateFeatures(True, 0.6, 0.3, 0.5, 0.5, 0.3, True))
-    trade.observe_outcome(cph_delta_norm=0.4, profitable_craft_or_upgrade=True)
+    assert trade.observe_outcome(cph_delta_norm=0.4, profitable_craft_or_upgrade=True) is None
 
     build.decide(BuildStateFeatures(True, 0.2, 0.5, 0.1, 0.3, 0.3, 0.5))
-    build.observe_outcome(survival_delta=0.3)
+    assert build.observe_outcome(survival_delta=0.3) is None
 
     for rt in (meta, combat, atlas, trade, build):
         snap = rt.snapshot()
         assert snap["decisions"] == 1
-        assert snap["learns"] == 1
-        assert snap["policy_changed"] is True
+        expected = rt in (meta, atlas)
+        assert snap["learns"] == int(expected)
+        assert snap["policy_changed"] is expected
         assert mh in snap["policy_path"]
