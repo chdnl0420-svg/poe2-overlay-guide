@@ -7023,10 +7023,10 @@ def _play(
                                 )
                         if not acked:
                             release_held_inputs()
-                            if rejection == "unsafe_screen":
+                            if not decision:
+                                score_run.hold_failed(after,zone_id,rejection)
+                            elif rejection == "unsafe_screen":
                                 score_run.unverified(after, zone_id, 0)
-                            elif not decision:
-                                score_run.interrupt()
                             diag.record_drop(rejection)
 
                 ensure_session_and_overlay(hwnd, pid, guard)

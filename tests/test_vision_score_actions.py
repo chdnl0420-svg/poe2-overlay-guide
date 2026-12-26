@@ -226,6 +226,28 @@ def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failur
     assert reader.read(frame,"combat","사망 화면",None,False,False) is None
 
 
+def test_ambiguous_header_needs_numeric_zero_and_both_death_controls(monkeypatch):
+    from play_runtime import vision_score_scene as mod
+    reader=mod.Reader()
+    f=np.zeros((576,960,3),np.uint8)
+    f[388:397,451:520,2]=195
+    reader.bind(f,f)
+    hp=[{"text":"생명력"},{"text":"0/1,426"}]
+    modal=[{"text":"사망했습니다","x":25,"y":10,"w":91,"h":18},
+           {"text":"체크포인트에서 부활","x":48,"y":50,"w":66,"h":8}]
+    monkeypatch.setattr(reader,"region",lambda frame,box,scale:hp if box[0]==15 else modal)
+    monkeypatch.setattr(mod.vision_io_core,"estimate_hp_mp_ratio_bgr",lambda f:(0.,.9))
+    def verify():
+        return reader.read(f,"combat","메뉴 또는 패널",None,True,False)
+    assert verify().targets==(Target("revive",(491,429)),)
+    assert reader.read(f,"combat","채팅 입력창",None,True,False) is None
+    hp[1]["text"]="1/1,426"
+    assert verify() is None
+    hp[1]["text"]="0/1,426"
+    modal.pop()
+    assert verify() is None
+
+
 def test_original_client_region_is_used_for_ocr_and_is_bound_to_same_frame(monkeypatch):
     from play_runtime.vision_score_scene import Reader
     from play_runtime import demo_recording

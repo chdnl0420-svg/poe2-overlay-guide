@@ -68,6 +68,26 @@ def test_pending_death_survives_bad_frame_and_is_not_doubled_by_delayed_log(tmp_
     run.close()
 
 
+def test_failed_keep_and_rejected_replacement_preserve_only_the_acknowledged_action(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"broken_hold")
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    start=step(run,1.,Scene("field",life=.42))
+    run.ack(start,True,1.1)
+    run.hold_failed(1.3,"G6_4:2","aim_forbidden_zone")
+    failed=step(run,1.9,Scene("field",life=.19))
+    run.ack(failed,False,2.1,reason="aim_forbidden_zone")
+    next_choice=step(run,2.2,Scene("field",life=.19))
+    run.ack(next_choice,False,2.3,reason="aim_forbidden_zone")
+    dead=Scene("death",(Target("revive",(480,420)),))
+    step(run,3.5,dead)
+    assert run.deaths==1 and run.totals["death"]==-4.
+    assert len(run.policy.replay)==1 and run.policy.replay[-1][2]<-4.
+    events=[json.loads(v)for v in run.log_path.read_text().splitlines()]
+    assert [e["captured"]for e in events if e["scores"].get("death")]==[1.]
+    assert len([e for e in events if e["event"]=="keep_failed"])==1
+    run.close()
+
+
 def test_recovery_considers_a_short_frame_loss_but_not_revive_or_zone_change(tmp_path):
     run=ScoreRun(tmp_path,FakeEncoder(),"recovery")
     p=step(run,1.,Scene("field",life=1.))

@@ -110,15 +110,23 @@ class ScoreRun:
         self.deferred = None
         self.interrupted_death = False
         self.held_life = None
+        self.cut_short = False
         self.resolved = None
         self.shot = self.shot_result = None
         self.target_trace = self.observed_hit = None
+
+    def hold_failed(self,captured,zone,reason):
+        if self.pending:
+            self._log(self.pending,"keep_failed",False,{},reason=reason)
+        self.unverified(captured,zone,0)
+        self.cut_short = self.deferred is not None
 
     def unverified(self, captured, zone, deaths):
         pending = self.pending or self.deferred
         resolved = self.resolved
         previous_death = self.interrupted_death or bool(deaths)
-        life = self.held_life or (self.vitality.previous, self.vitality.debt, self.rewards.get("life",0.))
+        life = self.held_life or (self.vitality.previous,self.vitality.debt,dict(self.rewards))
+        interrupted = self.cut_short
         self.interrupt()
         if resolved and resolved[0].zone == zone and 0 < captured - resolved[0].captured <= 6.:
             self.resolved = resolved
@@ -126,6 +134,7 @@ class ScoreRun:
         if pending and ((pending.screen == "field" and zone == pending.zone) or travel) and (
                 0 < captured - self.ack_time <= (20. if travel else 6.)):
             self.deferred = pending
+            self.cut_short = interrupted
             self.interrupted_death = previous_death
             if not previous_death and pending.screen == "field":
                 self.held_life = life
@@ -406,6 +415,7 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.cut_short = False
         self.target_trace = None
         self.held_life = None
         self.landmark.observe(None)
@@ -554,8 +564,7 @@ class ScoreRun:
                     and self.deferred.zone == zone and 0. < elapsed <= 1.25):
                 self.pending = self.deferred
                 self.vitality.previous, self.vitality.debt, accumulated = self.held_life
-                if accumulated:
-                    self.rewards["life"] = accumulated
+                self.rewards.update(accumulated)
             if (elapsed <= 20. and self.deferred.zone != zone and zone and self.deferred.action.label
                     in ("ring", "hideout")) or (self.deferred.zone == zone and elapsed <= 6.
                     and (scene.screen == "death" or self.interrupted_death)):
@@ -590,8 +599,9 @@ class ScoreRun:
         changed = (previous and scene.screen=="field" and
                    ((scene.bars and not previous.bars) or scene.life < previous.life-.06))
         if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
-                and not changed and captured - self.ack_time < previous.action.duration):
+                and not changed and not self.cut_short and captured - self.ack_time < previous.action.duration):
             return None
+        self.cut_short = False
         choices = options(scene, bound() if callable(bound) else bound)
         embedding = self.encoder.encode(frame)
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)

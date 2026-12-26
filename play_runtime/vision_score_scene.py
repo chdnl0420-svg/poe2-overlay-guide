@@ -141,6 +141,23 @@ def overhead_bars(raw):
     return tuple(bars)
 
 
+def _narrow_corridor(edges,ends):
+    axis=ends[1]-ends[0]
+    axis/=np.linalg.norm(axis)
+    normal=np.array([-axis[1],axis[0]])
+    for direction in (-1,1):
+        support=[]
+        for end in ends:
+            grid=(end+direction*normal*np.arange(6,23)[:,None,None]+axis*np.arange(-8,9)[None,:,None])
+            x,y=np.rint(grid).astype(int).transpose(2,0,1)
+            if x.min()<0 or y.min()<0 or x.max()>=edges.shape[1] or y.max()>=edges.shape[0]:break
+            pixels=edges[y,x]>0
+            support.append((int(pixels.any(axis=1).sum()),int(pixels.sum())))
+        if len(support)==2 and all(n>=9 and 13<=v<=86 for n,v in support):
+            return True
+    return False
+
+
 def frontier_offsets(raw):
     half_width,half_height = 760,652
     overlay = _overlay_crop(raw,half_width,half_height)
@@ -150,9 +167,10 @@ def frontier_offsets(raw):
     fog = cv2.inRange(hsv,(94,80,108),(106,216,245))
     edges = cv2.inRange(hsv,(107,14,70),(149,103,225))
     joined = cv2.morphologyEx(fog,cv2.MORPH_CLOSE,np.ones((7,7),np.uint8))
+    narrow_edges = None
     points = []
     for component in cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)[0]:
-        if len(component)<75:
+        if len(component)<30:
             continue
         curve = component[:,0,:].astype(np.float32)
         if np.median(hsv[component[:,0,1],component[:,0,0],2]) < 140:
@@ -161,12 +179,23 @@ def frontier_offsets(raw):
         _,_,axes = np.linalg.svd(curve-center,full_matrices=False)
         uv = (curve-center) @ axes.T
         length = np.ptp(uv[:,0])
-        if not (36 < length and 1.1 < 2*cv2.contourArea(component)/cv2.arcLength(component,True) < 5.9):
+        if not (15 < length and 1.1 < 2*cv2.contourArea(component)/cv2.arcLength(component,True) < 5.9):
             continue
         ends = [curve[np.argmin(uv[:,0])],curve[np.argmax(uv[:,0])]]
         connected = sum(12<x<edges.shape[1]-12 and 12<y<edges.shape[0]-12 and
                         cv2.countNonZero(edges[int(y)-11:int(y)+12,int(x)-11:int(x)+12]) >= 13
                         for x,y in ends)
+        if length<=36 or len(component)<75:
+            sx,sy=np.rint(center).astype(int)
+            hue=hsv[component[:,0,1],component[:,0,0],0]
+            patch=hsv[max(0,sy-28):sy+29,max(0,sx-28):sx+29,2]
+            if (connected!=2 or np.mean(patch>230)>.18 or np.ptp(uv[:,1])>.42*length
+                    or np.mean((hue>=99)&(hue<=105))<.8):
+                continue
+            if narrow_edges is None:
+                narrow_edges=cv2.inRange(hsv,(112,18,75),(138,110,230))
+            if not _narrow_corridor(narrow_edges,ends):
+                continue
         if connected < 2:
             if connected != 1 or length<70 or not any(y>=edges.shape[0]-4 or y<4 for x,y in ends):
                 continue
@@ -677,9 +706,15 @@ class Reader:
                 if _detect_inventory_panel_header(frame,576,960,client_y=True):
                     return self.stash(frame,cursor)
             return None
-        if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지") and kind in ("combat", "field")
+        if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지","메뉴 또는 패널") and kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
+            if detail=="메뉴 또는 패널":
+                if frame is not self.frame:
+                    return None
+                hp="".join("".join(r["text"].split()) for r in self.region(frame,(15,425,110,452),4.))
+                if not re.fullmatch(r"생명력[:：]?0/[1-9][0-9,]*",hp):
+                    return None
             rows = self.region(frame, (410,375,560,455), 4.)
             matched = any("사망했습니다" in "".join(r["text"].split()) or
                           "you died" in r["text"].lower() for r in rows if r["y"] < 38)

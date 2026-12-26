@@ -66,6 +66,19 @@ def test_only_a_clipped_consistent_arc_with_a_real_wall_at_the_other_end_is_reta
     assert not frontier_offsets(raw)
 
 
+def test_small_gate_needs_parallel_banks_and_is_not_a_portal_flash():
+    raw,(x,y)=sample()
+    cv2.line(raw,(x+72,y+60),(x+95,y+60),(180,139,68),3)
+    for dx in (72,95):
+        cv2.line(raw,(x+dx,y+60),(x+dx,y+26),(158,131,131),2)
+    assert len(frontier_offsets(raw))==1
+    missing=raw.copy()
+    missing[y+24:y+55,x+91:x+99]=0
+    assert not frontier_offsets(missing)
+    raw[y+65:y+90,x+60:x+116]=(245,248,255)
+    assert not frontier_offsets(raw)
+
+
 def test_long_curved_edge_is_verified_by_width_and_both_ends_instead_of_total_length():
     raw,(x,y)=sample()
     cv2.ellipse(raw,(x,y+456),(171,125),0,0,180,(180,139,68),3)
