@@ -1,5 +1,5 @@
 {
-  "version": "1.1.338",
-  "release_notes": "3프레임 시간 일관성 필터로 1프레임 파도 반짝임 오탐을 0%로 제거하고, 피격·경험치 근거 없는 가짜 처치 보상(+0.38)을 원천 차단(허공 공격 -0.15 페널티 및 v3 정책 정화)했습니다.",
-  "notes": "v1.1.338: Add 3-frame temporal persistence filter (0% wave shimmer FP) and block fake +0.38 kill reward without hit/XP evidence"
+  "version": "1.1.339",
+  "release_notes": "체력이 72% 미만일 때 피격(hp_drop)이나 움직이는 적 없이도 engaged=True가 유지되어 빈 허공에 얼음화살을 난사하던 버그를 제거하고, 비전투 저체력 시에는 공격 없이 물약만 마시도록 분리했습니다.",
+  "notes": "v1.1.339: Remove low-HP (hp_ratio < 0.72) from combat engaged condition so empty-air attacks never fire without actual hit/motion"
 }

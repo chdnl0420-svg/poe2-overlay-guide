@@ -185,7 +185,6 @@ def extract_visual_combat_signal(
     strong_localized_motion = (not self_vfx_window) and (1 <= active_cells <= 3) and (peak_diff >= 62.0) and (peak_diff >= bg_median * 6.0)
     engaged = bool(
         hp_drop >= 0.015
-        or hp_val < 0.72
         or bool(model_attack_intent)
         or strong_localized_motion
     )

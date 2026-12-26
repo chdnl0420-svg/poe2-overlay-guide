@@ -99,3 +99,20 @@ def test_fake_kill_reward_blocked_without_verified_combat():
     # Real combat with XP gain grants positive kill reward
     r_real = compute_combat_reward(action="kite_attack", prev_state=prev_s, next_state=next_s, verified_combat=True, xp_gained=True)
     assert r_real >= 0.30
+
+
+def test_low_hp_without_hit_or_motion_never_triggers_empty_air_attack():
+    rng = np.random.default_rng(19)
+    empty_bridge = rng.integers(30, 120, size=(576, 960, 3), dtype=np.uint8)
+    for hp_val in (0.25, 0.43, 0.68):
+        sig = extract_visual_combat_signal(
+            empty_bridge,
+            empty_bridge.copy(),
+            hp_ratio=hp_val,
+            mp_ratio=0.5,
+            prev_hp_ratio=hp_val,
+            since_attack_sec=5.0,
+            model_attack_intent=False,
+        )
+        assert sig["engaged"] is False
+        assert sig["hp_drop"] == 0.0

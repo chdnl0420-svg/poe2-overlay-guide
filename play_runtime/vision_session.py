@@ -7653,10 +7653,22 @@ def _play(
                         )
                         _engaged_now = bool(
                             _hp_drop >= 0.015
-                            or _hp_now < 0.72
                             or _model_atk_intent
                             or _persistent_motion
                         )
+                        if (
+                            not _engaged_now
+                            and _deaths_delta <= 0
+                            and 0.05 <= _hp_now < 0.55
+                            and (_now_cbt - combat_last_flask_mono) >= 2.5
+                        ):
+                            try:
+                                _dispatch(bot.call_worker, lost, "press_key", {"keys": "1", "holdMs": 45})
+                                combat_last_flask_mono = _now_cbt
+                                diag.record_input("press_key", duration_ms=45)
+                                diag.record_gate("pure_visual_noncombat_life_flask")
+                            except Exception:
+                                pass
                         if _hp_drop >= 0.015:
                             combat_last_hit_mono = _now_cbt
                         # 1. Learn from previous pure-visual combat decision outcome (block fake +0.38 kill reward without real hit/XP)
