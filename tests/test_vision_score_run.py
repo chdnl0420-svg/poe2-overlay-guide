@@ -133,6 +133,21 @@ def test_staying_on_same_hub_stage_costs_time_not_button_count(tmp_path):
     run.close()
 
 
+def test_empty_panel_round_trip_has_cost_no_rewards_for_reopening(tmp_path):
+    run = ScoreRun(tmp_path,FakeEncoder(),"round_trip")
+    run.book.private_hub = "HideoutA:1"
+    run.book.stages.add("atlas")
+    for i,screen in enumerate(["hideout","atlas","hideout","atlas","hideout"]):
+        scene=Scene(screen,targets=(Target("close",(600,16)),) if screen == "atlas" else (),
+                    signals=("atlas",) if screen == "atlas" else ())
+        proposal=run.offer(np.full((576,960,3),25,np.uint8),scene=scene,captured=1.+i*3,
+                           zone="HideoutA:1",kind="hideout",atlas=False,deaths=0,bound=("move_up",))
+        run.ack(proposal,True,1.06+i*3)
+    assert not run.totals.get("atlas")
+    assert run.totals["delay"] < 0
+    run.close()
+
+
 def test_unconfirmed_hideout_cannot_earn_personal_arrival_or_move_stash_items(tmp_path):
     from play_runtime.vision_score_scene import Option
     run = ScoreRun(tmp_path, FakeEncoder(), "guild")

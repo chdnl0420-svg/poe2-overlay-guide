@@ -105,3 +105,16 @@ def test_inventory_grid_and_tier_stamp_only_offer_hover_not_transfer():
     assert abs(x-668)<2 and abs(y-385)<2
     raw[913:929,1790:1812] = 192
     assert not stamped_cells(raw)
+
+
+def test_chat_veto_kept_if_a_real_second_border_extends_past_stash():
+    from play_runtime.vision_score_scene import stash_border_only
+    frame = stash_frame()
+    frame[402:404,12:305] = 99
+    assert stash_border_only(frame, (295,35))
+    frame[418:420,15:347] = 126
+    assert not stash_border_only(frame,(295,35))
+    frame[418:420] = 0
+    frame[402:404,305:348] = 99
+    assert not stash_border_only(frame,(295,35))
+    assert not stash_border_only(np.zeros_like(frame),(295,35))

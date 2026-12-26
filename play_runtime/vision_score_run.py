@@ -374,7 +374,7 @@ class ScoreRun:
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
             if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
-                    and scene.screen == previous.screen and not self.rewards and previous.offered > 1):
+                    and not self.rewards and previous.offered > 1):
                 self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()

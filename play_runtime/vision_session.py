@@ -7235,8 +7235,10 @@ def _play(
                                     diag.record_gate("revive_click")
                                     emitter.emit(f"{mode_label} · 체크포인트에서 부활 시도", kind="action", force=True)
                                     continue
-                        if (score_run is not None and str(exc) == "unsafe_screen"
-                                and _exc_detail in ("메뉴 또는 패널", "사망 화면", "HUD 미감지", "생명력 확인 실패")):
+                        if (score_run is not None and str(exc) == "unsafe_screen" and (
+                                _exc_detail in ("메뉴 또는 패널", "사망 화면", "HUD 미감지", "생명력 확인 실패")
+                                or (_exc_detail == "채팅 입력창" and zone_tracker.log_zone_kind == "hideout"
+                                    and score_run.private_hub(zone_tracker.instance_key, after)))):
                             screen_check_exc = exc
                         elif _should_allow_atlas_panel_unsafe_screen(
                             exc,

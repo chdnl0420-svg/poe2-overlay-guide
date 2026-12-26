@@ -294,6 +294,36 @@ def _close_button(frame, bounds):
     return None
 
 
+def _stash_close(frame):
+    for left, right in ((282,306), (310,344)):
+        point = _close_button(frame, (left,23,right,54))
+        if point:
+            x,y = point
+            patch = frame[y-7:y+8,x-7:x+8].astype(np.int16)
+            if np.count_nonzero(patch[:,:,2] - patch[:,:,1] > 60) >= 18:
+                return point
+    return None
+
+
+def stash_border_only(frame, close):
+    if not close:
+        return False
+    gray = cv2.cvtColor(frame[285:472,16:348],cv2.COLOR_BGR2GRAY).astype(np.int16)
+    edges = np.diff(gray,axis=0)
+    strong = np.flatnonzero((np.abs(edges)>18).mean(axis=1) > .72)
+    if not len(strong):
+        return False
+    expected = close[1] + 368
+    if any(abs(int(y)+285-expected) > 7 for y in strong):
+        return False
+    outer = close[0]+14-16
+    if outer >= edges.shape[1]-12 or np.any((np.abs(edges[strong,outer:])>12).mean(axis=1) > .40):
+        return False
+    down = np.flatnonzero((edges < -5).mean(axis=1) > .65)
+    up = (edges > 5).mean(axis=1) > .65
+    return not any(up[y+10:y+37].any() for y in down if y+285 >= 380)
+
+
 def rings(frame):
     b, g, r = cv2.split(frame)
     blue = (b.astype(np.int16) - r > 28) & (b > 183)
@@ -381,6 +411,10 @@ class Reader:
 
     def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False):
         if detail == "채팅 입력창":
+            if kind == "hideout" and private_hub and stash_border_only(frame,_stash_close(frame)):
+                from .vision_atlas_mapping import _detect_inventory_panel_header
+                if _detect_inventory_panel_header(frame,576,960,client_y=True):
+                    return self.stash(frame,cursor)
             return None
         if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지") and kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
@@ -457,7 +491,7 @@ class Reader:
 
     def stash(self,frame,cursor):
         from .vision_atlas_mapping import _detect_inventory_panel_header
-        close = _close_button(frame, (311,23,344,54))
+        close = _stash_close(frame)
         inventory_close = _close_button(frame, (929,23,953,54))
         if not inventory_close:
             return None
@@ -476,10 +510,11 @@ class Reader:
         if not titles or "".join(titles[0]["text"].split()) != "보관함":
             return None
         targets = [Target("close",close)]
-        tabs = self.region(frame,(359,46,417,124),4.)
+        left = close[0]+25
+        tabs = self.region(frame,(left,46,left+63,124),4.)
         for row in tabs:
             if re.fullmatch(r"\W*(?:지도|경로석)\W*",row["text"]):
-                x = 359 + round(row["x"] + row["w"]/2)
+                x = left + round(row["x"] + row["w"]/2)
                 y = 46 + round(row["y"] + row["h"]/2)
                 targets.append(Target("tab",(x,y)))
         return Scene("stash",tuple(targets))
