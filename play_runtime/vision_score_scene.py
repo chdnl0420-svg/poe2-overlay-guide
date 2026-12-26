@@ -194,6 +194,25 @@ def _waypoint(frame):
 class Reader:
     def __init__(self):
         self.ocr = None
+        self.frame = self.original = None
+
+    def bind(self, frame, original):
+        self.frame = frame
+        self.original = original
+
+    def warmup(self):
+        self.read_text(np.zeros((36, 96, 3), np.uint8), 1.)
+
+    def region(self, frame, box, scale):
+        raw = self.original if frame is self.frame else frame
+        sx, sy = raw.shape[1] / 960., raw.shape[0] / 576.
+        x, y, x2, y2 = box
+        patch = raw[round(y * sy):round(y2 * sy), round(x * sx):round(x2 * sx)]
+        rows = self.read_text(patch, max(1., scale / 2 if sx >= 2. else scale / sx))
+        if raw is frame:
+            return rows
+        return [dict(row, x=round(row["x"]/sx), y=round(row["y"]/sy),
+                     w=round(row["w"]/sx), h=round(row["h"]/sy)) for row in rows]
 
     def read_text(self, image, upscale=2.5):
         if self.ocr is None:
@@ -212,7 +231,7 @@ class Reader:
         if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지") and kind in ("combat", "field")
                 and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
                 and vision_io_core._banner_visible(frame)):
-            rows = self.read_text(frame[375:455,410:560], 4.)
+            rows = self.region(frame, (410,375,560,455), 4.)
             matched = any("사망했습니다" in "".join(r["text"].split()) or
                           "you died" in r["text"].lower() for r in rows if r["y"] < 38)
             if matched:
@@ -228,7 +247,7 @@ class Reader:
             if _detect_atlas_top_chrome(frame, 576, 960):
                 if kind == "town":
                     targets = []
-                    for row in self.read_text(frame[:468, :], 2.):
+                    for row in self.region(frame, (0,0,960,468), 2.):
                         if "".join(row["text"].split()) == "은신처":
                             point = round(row["x"] + row["w"]/2), round(row["y"] + row["h"]/2)
                             targets.append(Target("hideout", point))
@@ -260,7 +279,7 @@ class Reader:
                         continue
                     tier = 0
                     if cursor and abs(cursor[0] - x) < 8 and abs(cursor[1] - y) < 8:
-                        rows = self.read_text(frame[26:y, 488:957], 3.)
+                        rows = self.region(frame, (488,26,957,y), 3.)
                         tier = waystone_tier(r["text"] for r in rows)
                     targets.append(Target("stone" if tier == 1 else "unread", (x, y)))
         else:
@@ -271,7 +290,7 @@ class Reader:
     def hub(self, frame, kind):
         targets = []
         words = {"지도장치": "device", "거점": "waypoint", "보관함": "stash", "은신처": "hideout"}
-        for row in self.read_text(frame[:451, :875], 2.):
+        for row in self.region(frame, (0,0,875,451), 2.):
             name = words.get("".join(row["text"].split()))
             if name and 5 <= row["h"] <= 22:
                 p = round(row["x"] + row["w"] / 2), round(row["y"] + row["h"] / 2)
@@ -296,7 +315,7 @@ class Reader:
             targets.extend(Target("ring", p) for p in rings(frame))
         signals = ("not_sampled",) if atlas and not poll_banner else ()
         if atlas and poll_banner:
-            lines = self.read_text(frame[40:226, 250:710], 2.)
+            lines = self.region(frame, (250,40,710,226), 2.)
             if map_complete(row["text"] for row in lines):
                 signals = ("complete",)
         return Scene("field", tuple(targets), signals=signals)

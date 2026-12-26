@@ -6047,6 +6047,7 @@ def _play(
             from .vision_score_run import ScoreRun
             score_run = ScoreRun(root_path, predictor, diag.session_id)
             stack.callback(score_run.close)
+            score_run.reader.warmup()
             diag.pure_vision_ai = True
             diag.score_snapshot = score_run.snapshot()
         last_hud_diag_refresh_mono = -999.0
@@ -6853,7 +6854,8 @@ def _play(
                             return None
                         _capture_ok(current, hwnd, after)
                         after = current["captureStart"]
-                        last_frame, _ = demo._crop(current, pixels, rect)
+                        last_frame, _ = demo._crop(current, pixels, rect, native=True)
+                        score_run.reader.bind(last_frame, demo.client_view(current, pixels, rect))
                         guard()
                         verify_worker_and_read_seq(require_unchanged=True)
                         return current
@@ -6975,7 +6977,7 @@ def _play(
 
                 preflight_window_safe(hwnd, pid, created)
                 if source is None:
-                    source = demo.GameFrames(foreground, frame_id_gen)
+                    source = demo.GameFrames(foreground, frame_id_gen, native=score_run is not None)
                     source.start()
 
                 diag.stage("running", "플레이 실행")
@@ -7043,7 +7045,9 @@ def _play(
                     no_frame_streak = 0
                     no_frame_started = None
                     after = shot["captureStart"]
-                    frame, _ = demo._crop(shot, image, rect)
+                    frame, _ = demo._crop(shot, image, rect, native=score_run is not None)
+                    if score_run is not None:
+                        score_run.reader.bind(frame, demo.client_view(shot, image, rect))
                     _require(
                         frame.shape == (576, 960, 3) and frame.dtype == "uint8",
                         "게임 화면 프레임 형식이 올바르지 않습니다.",

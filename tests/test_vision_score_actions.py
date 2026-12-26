@@ -116,3 +116,40 @@ def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failur
     assert reader.read(frame,"combat","생명력 확인 실패",None,False,False) is None
     monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(.01,.4))
     assert reader.read(frame,"combat","사망 화면",None,False,False) is None
+
+
+def test_original_client_region_is_used_for_ocr_and_is_bound_to_same_frame(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    from play_runtime import demo_recording
+    reader = Reader()
+    raw = np.zeros((1398,2578,3),np.uint8)
+    raw[38:1389,9:2569] = 67
+    shot = dict(cropWidth=2578,cropHeight=1398,cropX=-9,cropY=-9,cursorX=0,cursorY=30)
+    rect = (0,29,2560,1351)
+    original = demo_recording.client_view(shot, raw, rect)
+    assert original.shape == (1351,2560,3)
+    assert original.min() == 67 and np.shares_memory(raw,original)
+    frame = np.zeros((576,960,3), np.uint8)
+    sizes = []
+    def read(patch,scale):
+        sizes.append(patch.shape[:2])
+        return [{"x":40,"w":160,"y":117,"h":20,"text":"부활"}]
+    monkeypatch.setattr(reader, "read_text",read)
+    reader.bind(frame, original)
+    result = reader.region(frame,(410,375,560,455),4.)
+    assert sizes[-1] == (187,400)
+    assert abs(result[0]["y"] - 50) <= 1
+    reader.region(frame.copy(),(410,375,560,455),4.)
+    assert sizes[-1] == (80,150)
+    with pytest.raises(demo_recording._End):
+        demo_recording.client_view(shot,raw[:-1],rect)
+
+
+def test_reader_warmup_does_not_require_or_publish_a_live_frame(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    calls = []
+    reader = Reader()
+    monkeypatch.setattr(reader, "read_text", lambda image, scale: calls.append(image.max()))
+    reader.warmup()
+    assert calls == [0]
+    assert reader.frame is None and reader.original is None

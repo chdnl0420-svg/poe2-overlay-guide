@@ -287,6 +287,7 @@ class ScoreRun:
 
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates,
+                    ocr_size=list(self.reader.original.shape[1::-1]) if self.reader.original is not None else [],
                     approved=self.approved, rejected=self.rejected, action=self.last_action, deaths=self.deaths,
                     last_rewards=self.last_rewards, totals=dict(self.totals), instance=self.zone,
                     discoveries=len(self.exploration.anchors) - 1, maps=len(self.book.seen),

@@ -136,7 +136,7 @@ def _client(hwnd):
     return point.x, point.y, rect.right, rect.bottom
 
 
-def _crop(shot, image, rect, *, native=False):
+def client_view(shot, image, rect, *, native=True):
     x, y, w, h = rect
     dx, dy = x - shot["cropX"], y - shot["cropY"]
     cw, ch = shot["cropWidth"], shot["cropHeight"]
@@ -145,8 +145,13 @@ def _crop(shot, image, rect, *, native=False):
     if native and (image is None or image.shape != (ch, cw, 3)):
         raise _End("geometry")
     ih, iw = image.shape[:2]
-    region = image[(dy*ih+ch-1)//ch:(dy+h)*ih//ch,
-                   (dx*iw+cw-1)//cw:(dx+w)*iw//cw]
+    return image[(dy*ih+ch-1)//ch:(dy+h)*ih//ch,
+                 (dx*iw+cw-1)//cw:(dx+w)*iw//cw]
+
+
+def _crop(shot, image, rect, *, native=False):
+    region = client_view(shot, image, rect, native=native)
+    x, y, w, h = rect
     u, v = (shot["cursorX"]-x)/w, (shot["cursorY"]-y)/h
     cursor = [u, v] if 0 <= u < 1 and 0 <= v < 1 else None
     return cv2.resize(region, (960, 576)), cursor
