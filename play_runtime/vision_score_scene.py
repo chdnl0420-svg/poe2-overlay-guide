@@ -220,6 +220,15 @@ def _pixel(point):
     return round(point[0] * 960), round(point[1] * 576)
 
 
+def _close_button(frame, bounds):
+    x1,y1,x2,y2 = bounds
+    pixels = [(x,y) for x in range(x1,x2) for y in range(y1,y2)
+              if panels._is_red_close_at(frame,x,y,min_y=6)]
+    if pixels:
+        return tuple(map(int,np.median(pixels,axis=0).round()))
+    return None
+
+
 def rings(frame):
     b, g, r = cv2.split(frame)
     blue = (b.astype(np.int16) - r > 28) & (b > 183)
@@ -333,7 +342,11 @@ class Reader:
                     return None
                 obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                 return self.atlas(frame, obs, cursor)
-            if detail or any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
+            if any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
+                if private_hub and kind == "hideout" and detail in ("메뉴 또는 패널",""):
+                    return self.stash(frame,cursor)
+                return None
+            if detail:
                 return None
             offset = landmark_offset(self.original, "device" if private_hub else "waypoint") if frame is self.frame else None
             if kind == "hideout" and not private_hub:
@@ -372,11 +385,29 @@ class Reader:
                         label = "hideout"
                         break
             targets.append(Target(label, (x,y)))
-        red = [(x,y) for x in range(592,616) for y in range(8,26)
-               if panels._is_red_close_at(frame, x, y, min_y=6)]
-        if red:
-            targets.append(Target("close",tuple(map(int,np.median(red,axis=0).round()))))
+        close = _close_button(frame, (592,8,616,26))
+        if close:
+            targets.append(Target("close",close))
         return Scene("waypoint",tuple(targets))
+
+    def stash(self,frame,cursor):
+        close = _close_button(frame, (311,23,344,54))
+        if not close or not _close_button(frame, (929,23,953,54)):
+            return None
+        titles = self.region(frame,(98,18,248,53),4.)
+        if not titles or "".join(titles[0]["text"].split()) != "보관함":
+            return None
+        bag = self.region(frame,(730,17,916,59),4.)
+        if not bag or "".join(bag[0]["text"].split()) != "소지품창":
+            return None
+        targets = [Target("close",close)]
+        tabs = self.region(frame,(359,46,417,124),4.)
+        for row in tabs:
+            if re.fullmatch(r"\W*(?:지도|경로석)\W*",row["text"]):
+                x = 359 + round(row["x"] + row["w"]/2)
+                y = 46 + round(row["y"] + row["h"]/2)
+                targets.append(Target("tab",(x,y)))
+        return Scene("stash",tuple(targets))
 
     def atlas(self, frame, obs, cursor):
         targets = []
@@ -400,20 +431,38 @@ class Reader:
         else:
             targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
                            if n.reachable and not n.completed)
+        close = _close_button(frame,(592,8,616,26))
+        if close:
+            targets.append(Target("close",close))
         return Scene("atlas", tuple(targets), signals=tuple(signals))
+
+    def _landmark_targets(self, frame):
+        area = frame[32:448,25:890]
+        gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+        ink = cv2.inRange(cv2.cvtColor(area, cv2.COLOR_BGR2HSV), (0,0,104), (180,98,255))
+        blobs = cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((3,5),np.uint8))
+        for l,t,w,h,n in cv2.connectedComponentsWithStats(blobs)[2][1:]:
+            if not (4 <= l <= 830 and t >= 4 and 20 <= w <= 35 and 7 <= h <= 10 and n > .48*w*h):
+                continue
+            patch = gray[t-3:t+h+4,l-4:l+w+4]
+            if (patch < 60).mean() < .54 or (patch > 120).sum() < 16:
+                continue
+            x,y = int(l + w//2 + 25), int(t + h//2 + 32)
+            if not 38 < y < 433:
+                continue
+            rows = self.region(frame,(x-25,y-10,x+25,y+10),4.)
+            text = "".join("".join(r["text"].split()) for r in rows)
+            if re.fullmatch(r"\W*지도장치\W*", text):
+                yield Target("device",(x,y))
+            if re.fullmatch(r"\W*보관함\W*", text) and w <= 24:
+                yield Target("stash",(x,y))
 
     def hub(self, frame, kind):
         targets = []
-        words = {"지도장치": "device", "거점": "waypoint", "보관함": "stash", "은신처": "hideout"}
         waypoint = _waypoint(frame, self.region)
-        rows = [] if kind == "town" else self.region(frame, (0,0,875,451), 2.)
-        for row in rows:
-            name = words.get("".join(row["text"].split()))
-            if name and 5 <= row["h"] <= 22:
-                p = round(row["x"] + row["w"] / 2), round(row["y"] + row["h"] / 2)
-                if 38 <= p[1] <= 433:
-                    targets.append(Target(name, p))
-        if waypoint and not any(t.name == "waypoint" for t in targets):
+        if kind == "hideout":
+            targets.extend(self._landmark_targets(frame))
+        if waypoint:
             targets.append(Target("waypoint", waypoint))
         targets.extend(Target("ring", point) for point in rings(frame)
                        if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)

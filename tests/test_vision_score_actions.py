@@ -58,7 +58,8 @@ def test_waypoint_is_not_a_portal_or_a_map_device(monkeypatch):
     from play_runtime import vision_score_scene as scene
     reader = scene.Reader()
     frame = np.zeros((576,960,3), np.uint8)
-    frame[140:180, 440:482, 0] = 230
+    frame[110:198,419:510] = (235,165,90)
+    frame[147:160,452:477] = 12
     monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [
         {"text":"두건 쓴 자","x": 300,"y": 120,"w": 50,"h": 14},
         {"text":"거점","x": 452,"y": 146,"w": 24,"h": 14}])
@@ -75,6 +76,21 @@ def test_ring_requires_hollow_portal_not_a_glowing_spot():
     cv2.ellipse(image, (520,210), (44,56), 0,0,360, (247,195,104), 11)
     assert len(rings(image)) == 1
     assert abs(rings(image)[0][0] - 520) <= 5
+
+
+def test_device_caption_is_read_locally_without_scanning_names_or_map_text(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    frame = np.full((576,960,3), 21, np.uint8)
+    frame[90:98,245:275:2] = 185
+    frame[260:264,330:352] = 210
+    reader = Reader()
+    def read(image, scale):
+        assert image.shape == (20,50,3)
+        return [{"text":"지도 장치"}]
+    monkeypatch.setattr(reader,"read_text",read)
+    assert reader.hub(frame,"hideout").targets == (Target("device",(259,94)),)
+    monkeypatch.setattr(reader,"read_text",lambda *a:[{"text":"길드 보관함"}])
+    assert reader.hub(frame,"hideout").targets == ()
 
 
 def test_portal_eye_is_not_lost_when_outer_halo_merges_with_ice():
