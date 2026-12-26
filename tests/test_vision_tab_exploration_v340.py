@@ -58,3 +58,38 @@ def test_vision_move_rl_rewards_novel_area_and_penalizes_revisit(tmp_path):
     snap = rl.snapshot()
     assert snap["novelty_discoveries"] >= 1
     assert snap["revisit_penalties"] >= 1
+
+
+def test_exploration_reward_and_penalty_stop_during_combat_or_map_complete(tmp_path):
+    # During combat or after map completion, novelty bonus and revisit penalty must be 0
+    base_r = compute_move_reward(5.0)
+    assert compute_move_reward(5.0, novelty_dist=0.25, combat_engaged=True) == base_r
+    assert compute_move_reward(5.0, novelty_dist=0.02, combat_engaged=True) == base_r
+    assert compute_move_reward(5.0, novelty_dist=0.25, map_completed=True) == base_r
+    assert compute_move_reward(5.0, novelty_dist=0.02, map_completed=True) == base_r
+
+    mh = "ed23b488db07d5c1c93eb2bb819ae4c7d29900b38ded8f832412cee8621ee4ef"
+    rl = VisionMovePolicyRL(tmp_path, model_hash=mh, seed=9)
+    room_a = np.full((576, 960, 3), 40, dtype=np.uint8)
+    room_b = np.full((576, 960, 3), 185, dtype=np.uint8)
+    rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    rl.observe_outcome(5.0, frame_bgr=room_a)
+    rl.decide(room_a, allowed_keys={"move_up", "move_down", "move_left", "move_right"})
+    r_cbt = rl.observe_outcome(5.0, frame_bgr=room_b, combat_engaged=True)
+    assert r_cbt == base_r
+    assert rl.snapshot()["novelty_discoveries"] == 0
+
+
+def test_game_worker_test_skill_binding_allows_tab_key():
+    from pathlib import Path
+    import subprocess
+
+    worker_ps1 = Path(__file__).resolve().parent.parent / "play_runtime" / "game_worker.ps1"
+    src = worker_ps1.read_text(encoding="utf-8")
+    # Extract Test-SkillBinding function and invoke directly in PowerShell
+    start = src.index("function Test-SkillBinding(")
+    end = src.index("\n}\n", start) + 3
+    func_def = src[start:end]
+    cmd = f"{func_def}\nWrite-Output ((Test-SkillBinding 'tab' $false).ToString() + ',' + (Test-SkillBinding 'Tab' $false).ToString() + ',' + (Test-SkillBinding 'tab' $true).ToString())"
+    out = subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd], text=True).strip()
+    assert out == "True,True,False"

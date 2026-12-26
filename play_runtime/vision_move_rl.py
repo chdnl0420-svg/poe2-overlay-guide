@@ -154,6 +154,8 @@ def compute_move_reward(
     static_streak: int = 0,
     repeated_blocked_action: bool = False,
     novelty_dist: Optional[float] = None,
+    combat_engaged: bool = False,
+    map_completed: bool = False,
 ) -> float:
     """환경 시각 변화 실측 + 새 구역 탐험/재방문 판별 기반 순수 강화학습 보상."""
     if motion_mag >= 4.0:
@@ -168,7 +170,8 @@ def compute_move_reward(
             penalty -= 0.10
         return max(-1.0, penalty)
 
-    if novelty_dist is not None:
+    # 교전·보스 중이거나 지도 완료 상태에서는 탐험 보상·재방문 감점을 0으로 중지한다.
+    if novelty_dist is not None and not combat_engaged and not map_completed:
         if novelty_dist >= 0.13:
             # 새로 열린 안 가본 구역 진입 -> 탐험 보상 가점
             base += 0.30
@@ -416,6 +419,8 @@ class VisionMovePolicyRL:
         *,
         static_streak: int = 0,
         frame_bgr: Optional[np.ndarray] = None,
+        combat_engaged: bool = False,
+        map_completed: bool = False,
     ) -> Optional[float]:
         dec = self._pending
         if dec is None:
@@ -425,7 +430,12 @@ class VisionMovePolicyRL:
         obs = dec.obs
         was_blocked = motion_mag < 2.0
         repeated_blocked = was_blocked and (self._last_action_idx == a_idx and self._last_blocked)
-        novelty_dist = self._score_novelty(frame_bgr) if (frame_bgr is not None and not was_blocked) else None
+        exploration_allowed = (not combat_engaged) and (not map_completed)
+        novelty_dist = (
+            self._score_novelty(frame_bgr)
+            if (exploration_allowed and frame_bgr is not None and not was_blocked)
+            else None
+        )
         if novelty_dist is not None:
             self.last_novelty = novelty_dist
             if novelty_dist >= 0.13:
@@ -438,6 +448,8 @@ class VisionMovePolicyRL:
             static_streak=static_streak,
             repeated_blocked_action=repeated_blocked,
             novelty_dist=novelty_dist,
+            combat_engaged=combat_engaged,
+            map_completed=map_completed,
         )
         if was_blocked:
             self._recent_blocked_counts[a_idx] = min(6, self._recent_blocked_counts[a_idx] + 1)

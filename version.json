@@ -1,5 +1,5 @@
 {
-  "version": "1.1.340",
-  "release_notes": "체크리스트 2-1: 사냥터 Tab 반투명 전체맵 자동 유지(15초 쿨다운), 순수 시각 새 구역 탐험 보상(+0.30)/재방문 감점(-0.22) 연결, Tab 파란 지형선 전투 오탐 억제를 추가했습니다.",
-  "notes": "v1.1.340: Checklist 2-1 - Tab overlay map auto-maintain, pure-visual novelty exploration reward vs revisit penalty, and Tab blue line combat FP suppression"
+  "version": "1.1.341",
+  "release_notes": "game_worker.ps1 Test-SkillBinding에 tab 키를 정식 허용하고 Tab 토글의 lost_state 오염을 차단했으며, 교전·보스 중 및 지도 완료 시 탐험 보상·재방문 감점을 0으로 중지하도록 반영했습니다.",
+  "notes": "v1.1.341: Allow 'tab' in game_worker Test-SkillBinding (fix lost_state loop) and pause exploration bonus/penalty during combat or after map completion"
 }

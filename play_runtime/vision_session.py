@@ -5548,6 +5548,7 @@ def _play(
         )
         combat_prev_xp_fill = None
         combat_prev_hp_drop = 0.0
+        combat_rl_engaged_now = False
         tab_map_last_toggle_mono = 0.0
         if practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
@@ -7657,6 +7658,7 @@ def _play(
                             or _model_atk_intent
                             or _persistent_motion
                         )
+                        combat_rl_engaged_now = _engaged_now
                         if (
                             not _engaged_now
                             and _deaths_delta <= 0
@@ -7866,19 +7868,36 @@ def _play(
                         ):
                             try:
                                 if not bot.is_tab_overlay_map_open_bgr(frame):
-                                    _dispatch(bot.call_worker, lost, "press_key", {"keys": "tab", "holdMs": 45})
+                                    # Tab 토글 실패가 세션 전체 lost.set()을 오염시키지 않도록 직접 안전 호출
+                                    tab_res = bot.call_worker("press_key", keys="tab", holdMs=45)
                                     tab_map_last_toggle_mono = after
-                                    diag.record_input("press_key", duration_ms=45)
-                                    diag.record_gate("tab_overlay_map_open")
+                                    if isinstance(tab_res, dict) and tab_res.get("ok"):
+                                        diag.record_input("press_key", duration_ms=45)
+                                        diag.record_gate("tab_overlay_map_open")
                             except Exception:
-                                pass
+                                tab_map_last_toggle_mono = after
                         cur_static = int(getattr(diag, "_static_streak", 0) or 0)
+                        _atlas_map_done = bool(
+                            atlas_controller is not None
+                            and _AtlasState is not None
+                            and getattr(atlas_controller, "state", None)
+                            in (
+                                getattr(_AtlasState, "RETURN_TO_HIDEOUT", None),
+                                getattr(_AtlasState, "CLEANUP_ITEMS", None),
+                            )
+                        )
                         if vision_move_rl is not None and _measure_frame_motion_mag is not None and screen_check_exc is None:
                             try:
                                 if move_rl_prev_frame is not None:
                                     _mdx, _mdy, _mmag = _measure_frame_motion_mag(move_rl_prev_frame, frame)
                                     move_rl_last_flow = (_mdx, _mdy, _mmag)
-                                    if vision_move_rl.observe_outcome(_mmag, static_streak=cur_static, frame_bgr=frame) is not None:
+                                    if vision_move_rl.observe_outcome(
+                                        _mmag,
+                                        static_streak=cur_static,
+                                        frame_bgr=frame,
+                                        combat_engaged=bool(combat_rl_engaged_now),
+                                        map_completed=_atlas_map_done,
+                                    ) is not None:
                                         diag.record_vision_move_rl(vision_move_rl.snapshot())
                                 move_rl_prev_frame = frame.copy()
                             except Exception:
