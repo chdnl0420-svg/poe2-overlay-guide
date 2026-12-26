@@ -6793,7 +6793,7 @@ def _play(
                     scene = read_scene(frame, shot, raw_detail, banner)
                     if scene is None:
                         release_held_inputs()
-                        score_run.interrupt()
+                        score_run.unverified(after, zone_tracker.instance_key, _perf_deaths_delta)
                         diag.record_gate("score_unverified_screen")
                         return
                     bound = set(bindings.values())

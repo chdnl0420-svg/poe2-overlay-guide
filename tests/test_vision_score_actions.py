@@ -98,3 +98,21 @@ def test_unsafe_field_never_routes_to_random_play(detail):
     from play_runtime.vision_score_scene import Reader
     frame = np.zeros((576,960,3), np.uint8)
     assert Reader().read(frame, "combat", detail, None, False, False) is None
+
+
+def test_zero_hp_with_verified_death_and_revive_text_survives_numeric_ocr_failure(monkeypatch):
+    from play_runtime import vision_score_scene as mod
+    reader = mod.Reader()
+    frame = np.zeros((576,960,3), np.uint8)
+    frame[388:397,451:520,2] = 195
+    rows = [{"text":"사망했습니다", "x":25,"y":10,"w":91,"h":18},
+            {"text":"개그표언黛이서부활", "x":48,"y":50,"w":66,"h":8}]
+    monkeypatch.setattr(reader, "read_text",lambda *a: rows)
+    monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(0.,.4))
+    found = reader.read(frame,"combat","생명력 확인 실패",None,False,False)
+    assert found.screen == "death" and found.targets == (Target("revive",(491,429)),)
+    assert reader.read(frame,"combat","채팅 입력창",None,False,False) is None
+    rows.pop()
+    assert reader.read(frame,"combat","생명력 확인 실패",None,False,False) is None
+    monkeypatch.setattr(mod.vision_io_core, "estimate_hp_mp_ratio_bgr",lambda f:(.01,.4))
+    assert reader.read(frame,"combat","사망 화면",None,False,False) is None

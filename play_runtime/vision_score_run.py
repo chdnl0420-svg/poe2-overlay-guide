@@ -61,6 +61,20 @@ class ScoreRun:
         self.xp = None
         self.enemy = 0.
         self.killed = False
+        self.dead = False
+        self.deaths = 0
+        self.deferred = None
+        self.interrupted_death = False
+
+    def unverified(self, captured, zone, deaths):
+        pending = self.pending or self.deferred
+        previous_death = self.interrupted_death or bool(deaths)
+        self.interrupt()
+        travel = pending and pending.action.label in ("ring", "revive", "hideout", "activate")
+        if pending and ((pending.screen == "field" and zone == pending.zone) or travel) and (
+                0 < captured - self.ack_time <= (20. if travel else 6.)):
+            self.deferred = pending
+            self.interrupted_death = previous_death
 
     def attack_confirmed(self, at):
         self.last_attack = at
@@ -104,6 +118,8 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.deferred = None
+        self.interrupted_death = False
         self.rewards.clear()
         self.exploration.interrupt()
         self.vitality.observe(None)
@@ -184,6 +200,25 @@ class ScoreRun:
     def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
             return None
+        if self.deferred is not None:
+            elapsed = captured - self.ack_time
+            if (elapsed <= 20. and self.deferred.zone != zone and zone and self.deferred.action.label
+                    in ("ring", "hideout")) or (self.deferred.zone == zone and elapsed <= 6.
+                    and (scene.screen == "death" or self.interrupted_death)):
+                self.pending = self.deferred
+                deaths = max(deaths, int(self.interrupted_death))
+        if scene.screen == "death":
+            deaths = int(not self.dead)
+            self.deaths += deaths
+            self.dead = True
+        elif self.dead:
+            deaths = 0
+            self.dead = False
+        elif deaths:
+            self.deaths += deaths
+            self.dead = True
+        self.deferred = None
+        self.interrupted_death = False
         scene = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
         previous = self.pending
         if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
@@ -252,7 +287,7 @@ class ScoreRun:
 
     def snapshot(self):
         return dict(source="score_policy", updates=self.policy.updates,
-                    approved=self.approved, rejected=self.rejected, action=self.last_action,
+                    approved=self.approved, rejected=self.rejected, action=self.last_action, deaths=self.deaths,
                     last_rewards=self.last_rewards, totals=dict(self.totals), instance=self.zone,
                     discoveries=len(self.exploration.anchors) - 1, maps=len(self.book.seen),
                     cleared=len(self.book.cleared), returned=len(self.book.returned), cycles=self.book.cycles)

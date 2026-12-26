@@ -52,6 +52,46 @@ def test_danger_death_penalized_once_and_session_resumes(tmp_path):
     run2.close()
 
 
+def test_pending_death_survives_bad_frame_and_is_not_doubled_by_delayed_log(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "death_gap")
+    first = step(run, 1.)
+    run.ack(first, True, 1.05)
+    run.unverified(1.33, "G6_4:2", 1)
+    run.unverified(1.82, "G6_4:2", 0)
+    dead = Scene("death", targets=(Target("revive",(480,420)),))
+    decision = step(run, 2., dead)
+    assert run.snapshot()["totals"]["death"] == -4.
+    run.ack(decision, True, 2.12)
+    step(run, 5., dead, deaths=1)
+    assert run.snapshot()["totals"]["death"] == -4.
+    assert run.snapshot()["deaths"] == 1
+    run.close()
+
+
+def test_starting_on_death_screen_cannot_penalize_next_revive(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "old_death")
+    dead = Scene("death", targets=(Target("revive",(480,420)),))
+    decision = step(run, 1., dead)
+    run.ack(decision, True, 1.05)
+    step(run, 3.5, dead)
+    assert not run.snapshot()["totals"].get("death")
+    run.close()
+
+
+def test_verified_portal_arrival_after_loading_rewards_original_decision(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "load")
+    monkeypatch.setattr(run.policy, "choose", lambda s, a: 1)
+    decision = step(run,1., Scene("field", targets=(Target("ring",(450,215)),)))
+    run.ack(decision, True, 1.2)
+    run.unverified(3., "G6_4:2", 0)
+    run.unverified(6., "G6_town:1", 0)
+    run.offer(np.full((576,960,3),25,np.uint8),scene=Scene("town"),captured=8.,zone="G6_town:1",
+              kind="town",atlas=False,deaths=0,bound=("move_up",))
+    assert run.policy.updates == 1
+    assert run.snapshot()["totals"]["town"] > 0
+    run.close()
+
+
 def test_ai_decision_survives_no_legacy_override_even_with_portal_offered(tmp_path, monkeypatch):
     run = ScoreRun(tmp_path, FakeEncoder(), "capture")
     monkeypatch.setattr(run.policy, "choose", lambda s, a: 0)

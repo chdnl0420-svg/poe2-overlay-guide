@@ -209,10 +209,19 @@ class Reader:
     def read(self, frame, kind, detail, cursor, atlas, poll_banner):
         if detail == "채팅 입력창":
             return None
-        if detail == "사망 화면":
-            p = vision_io_core.revive_point(frame)
-            if p and kind in ("combat", "field"):
-                return Scene("death", (Target("revive", tuple(map(int, p))),))
+        if (detail in ("사망 화면", "생명력 확인 실패", "HUD 미감지") and kind in ("combat", "field")
+                and vision_io_core.estimate_hp_mp_ratio_bgr(frame)[0] == 0.
+                and vision_io_core._banner_visible(frame)):
+            rows = self.read_text(frame[375:455,410:560], 4.)
+            matched = any("사망했습니다" in "".join(r["text"].split()) or
+                          "you died" in r["text"].lower() for r in rows if r["y"] < 38)
+            if matched:
+                for row in rows:
+                    if row["y"] < 40 or not re.search(r"부활|체크포인트|revive|resurrect", row["text"], re.I):
+                        continue
+                    p = 410 + round(row["x"] + row["w"]/2), 375 + round(row["y"] + row["h"]/2)
+                    if 430 < p[0] < 542 and 414 < p[1] < 445:
+                        return Scene("death", (Target("revive", p),))
             return None
         if kind in ("town", "hideout"):
             from .vision_atlas_mapping import _detect_atlas_top_chrome
