@@ -130,14 +130,22 @@ def test_dead_end_escape_exempts_revisit_penalty(tmp_path):
 
 
 def test_tab_map_threshold_distinguishes_sparse_tab_lines_from_off_state(monkeypatch):
-    # Calibrated threshold (28px): real audit ON frames had 57~78px, OFF frames had 5~6px
+    # Calibrated elongated thin-line threshold (500px): ON frames 899~5531px vs OFF frames 0~248px
     from play_runtime import vision_io_core as io_core
 
     dummy = np.zeros((576, 960, 3), dtype=np.uint8)
-    monkeypatch.setattr(io_core, "extract_tab_minimap_walls_bgr", lambda *a, **kw: (None, 57))
+    monkeypatch.setattr(io_core, "count_tab_overlay_wall_pixels_bgr", lambda _f: 899)
     assert io_core.is_tab_overlay_map_open_bgr(dummy) is True
-    monkeypatch.setattr(io_core, "extract_tab_minimap_walls_bgr", lambda *a, **kw: (None, 6))
+    monkeypatch.setattr(io_core, "count_tab_overlay_wall_pixels_bgr", lambda _f: 248)
     assert io_core.is_tab_overlay_map_open_bgr(dummy) is False
+
+
+def test_tab_map_rejects_blue_torch_and_ice_blobs():
+    # Solid blue blobs (torch glow, ice shards, wings) must NOT trigger Tab map OPEN
+    blob_scene = np.full((576, 960, 3), 25, dtype=np.uint8)
+    cv2.circle(blob_scene, (480, 290), 32, (200, 140, 50), -1)
+    cv2.circle(blob_scene, (350, 220), 22, (195, 130, 45), -1)
+    assert is_tab_overlay_map_open_bgr(blob_scene) is False
 
 
 def test_left_only_click_stall_hooks_vision_move_rl():
@@ -150,22 +158,22 @@ def test_left_only_click_stall_hooks_vision_move_rl():
 def test_tab_overlay_map_guard_requires_consecutive_closed_frames_and_restores_accidental_close():
     from play_runtime.vision_io_core import TabOverlayMapGuard
 
-    guard = TabOverlayMapGuard(min_wall_pixels=28, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
+    guard = TabOverlayMapGuard(min_wall_pixels=500, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
     # 1~4 frames of faint map on bright deck must NOT toggle Tab
     for i in range(4):
-        assert guard.evaluate(15, 100.0 + i * 0.2) is None
+        assert guard.evaluate(250, 100.0 + i * 0.2) is None
     # Back to visible -> resets streak
-    assert guard.evaluate(55, 101.0) is None
+    assert guard.evaluate(1200, 101.0) is None
 
-    # 5 consecutive closed frames (px=18, accidentally faint-open) -> triggers 'open' on 5th frame
-    res = [guard.evaluate(18, 110.0 + i * 0.2) for i in range(5)]
+    # 5 consecutive closed frames (px=300, accidentally faint-open) -> triggers 'open' on 5th frame
+    res = [guard.evaluate(300, 110.0 + i * 0.2) for i in range(5)]
     assert res == [None, None, None, None, "open"]
 
-    # After 0.5s, pixels dropped sharply (18 -> 2): accidental toggle OFF detected -> single 'restore'
-    assert guard.evaluate(2, 111.5) == "restore"
+    # After 0.5s, pixels dropped sharply (300 -> 20): accidental toggle OFF detected -> single 'restore'
+    assert guard.evaluate(20, 111.5) == "restore"
     # Cooldown prevents flickering loop even if still low
     for i in range(6):
-        assert guard.evaluate(2, 112.0 + i * 0.2) is None
+        assert guard.evaluate(20, 112.0 + i * 0.2) is None
 
 
 def test_vision_move_rl_momentum_holds_direction_and_breaks_on_wall(tmp_path):

@@ -1152,26 +1152,50 @@ def extract_tab_minimap_walls_bgr(
 
 
 def count_tab_overlay_wall_pixels_bgr(frame_bgr: np.ndarray) -> int:
-    """중앙 시야의 PoE2 Tab 반투명 전체맵 파란/청록 지형선 픽셀 수를 반환한다."""
+    """중앙 시야의 PoE2 Tab 반투명 전체맵 '얇고 긴 지형선 세그먼트' 픽셀 수를 반환한다.
+
+    파란 날개·얼음 파편·체크포인트 횃불 같은 뭉툭한 파란 덩어리(blob)를 제외하고,
+    국소 채움률 < 0.38인 얇은 선분 중 대각선 길이 >= 16px인 연결 성분 픽셀만 합산한다.
+    """
     if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
         return 0
     h, w = frame_bgr.shape[:2]
     if h < 160 or w < 240:
         return 0
+    if (h, w) != (576, 960):
+        frame_bgr = cv2.resize(frame_bgr, (960, 576), interpolation=cv2.INTER_AREA)
+        h, w = 576, 960
     y0, y1 = int(h * 0.12), int(h * 0.76)
     x0, x1 = int(w * 0.16), int(w * 0.84)
     roi = frame_bgr[y0:y1, x0:x1]
     if roi.size == 0:
         return 0
     try:
-        _mask, px_count = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
-        return int(px_count)
+        mask, _px_count = extract_tab_minimap_walls_bgr(roi, x0, y0, w, h)
+        if mask is None or mask.size == 0:
+            return 0
+        local_fill = cv2.blur((mask > 0).astype(np.float32), (9, 9))
+        thin_mask = ((mask > 0) & (local_fill < 0.38)).astype(np.uint8) * 255
+        num, _labels, stats, _ = cv2.connectedComponentsWithStats(thin_mask)
+        elongated_px = 0
+        for i in range(1, num):
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < 12:
+                continue
+            diag = math.hypot(bw, bh)
+            fill = area / max(1.0, float(bw * bh))
+            aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
+            if diag >= 16.0 and (fill < 0.38 or aspect >= 3.5):
+                elongated_px += area
+        return int(elongated_px)
     except Exception:
         return 0
 
 
-def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 28) -> bool:
-    """중앙 시야에 PoE2 Tab 반투명 전체맵(파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
+def is_tab_overlay_map_open_bgr(frame_bgr: np.ndarray, min_wall_pixels: int = 500) -> bool:
+    """중앙 시야에 PoE2 Tab 반투명 전체맵(얇고 긴 파란/청록 지형선)이 켜져 있는지 순수 시각으로 판별한다."""
     return count_tab_overlay_wall_pixels_bgr(frame_bgr) >= int(min_wall_pixels)
 
 
@@ -1181,7 +1205,7 @@ class TabOverlayMapGuard:
     def __init__(
         self,
         *,
-        min_wall_pixels: int = 28,
+        min_wall_pixels: int = 500,
         required_closed_frames: int = 5,
         cooldown_sec: float = 45.0,
         restore_cooldown_sec: float = 60.0,
@@ -1209,13 +1233,12 @@ class TabOverlayMapGuard:
         if self._pending_verify_before_px is not None and (now_mono - self._pending_verify_at_mono) >= 0.35:
             before_px = self._pending_verify_before_px
             self._pending_verify_before_px = None
-            # 방금 눌렀는데 파란 지형선이 오히려 크게 줄었다면 켜진 지도를 꺼버린 것 -> 1회만 즉시 복원 후 60초 쿨다운
-            if before_px >= 10 and px < max(6, int(before_px * 0.5)) and not self._restored_once:
+            # 방금 눌렀는데 얇은 지형선 픽셀이 오히려 절반 미만으로 급감했다면 켜진 지도를 꺼버린 것 -> 1회만 즉시 복원 후 60초 쿨다운
+            if before_px >= 100 and px < max(40, int(before_px * 0.5)) and not self._restored_once:
                 self._restored_once = True
                 self._closed_streak = 0
                 self._last_toggle_mono = now_mono + max(0.0, self.restore_cooldown_sec - self.cooldown_sec)
                 return "restore"
-            # 정상적으로 켜졌다면 복원 플래그 초기화
             if px >= self.min_wall_pixels:
                 self._restored_once = False
 

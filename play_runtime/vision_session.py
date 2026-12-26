@@ -5550,7 +5550,7 @@ def _play(
         combat_prev_hp_drop = 0.0
         combat_rl_engaged_now = False
         tab_map_guard = (
-            bot.TabOverlayMapGuard(min_wall_pixels=28, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
+            bot.TabOverlayMapGuard(min_wall_pixels=500, required_closed_frames=5, cooldown_sec=45.0, restore_cooldown_sec=60.0)
             if hasattr(bot, "TabOverlayMapGuard")
             else None
         )

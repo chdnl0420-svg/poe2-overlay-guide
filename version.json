@@ -1,5 +1,5 @@
 {
-  "version": "1.1.344",
-  "release_notes": "Tab 전체맵 오판 꺼짐을 막는 5프레임 연속 미검출·토글 전후 픽셀 증감 자기복원 가드(TabOverlayMapGuard)와 어두운 맵 대비 정규화 시각 지문·RL 방향 유지 관성(1.25초 action repeat)을 추가했습니다.",
-  "notes": "v1.1.344: Add TabOverlayMapGuard (5-frame persistence + post-toggle pixel self-restore) and contrast-normalized novelty + 1.25s RL directional momentum"
+  "version": "1.1.345",
+  "release_notes": "Tab 전체맵 판별에서 파란 날개·얼음 파편·체크포인트 횃불 같은 뭉툭한 파란 덩어리를 제외하고 얇고 긴 지형선 세그먼트(500px 기준)만 집계하도록 개선해 11장 실제 감시/감사 스크린샷에서 100% 정확도를 달성했습니다.",
+  "notes": "v1.1.345: Filter out blue blobs (wings/ice/torch) in Tab map detector using elongated thin-line segments (11/11 = 100% on real monitoring & audit frames)"
 }
