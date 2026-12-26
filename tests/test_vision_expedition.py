@@ -207,6 +207,24 @@ def test_landmark_approach_only_scores_verified_new_best_and_no_backtrack_farmin
     assert mark.observe((135,0)) == 0.
 
 
+def test_failed_map_does_not_erase_verified_device_steps_or_pay_for_making_a_retry(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    e=Expedition(tmp_path)
+    hub="HideoutA:1"
+    e.private_hub=hub
+    e.unfinished="MapFailed:3"
+    e.zone=hub
+    e.kind="hideout"
+    for stage in ("atlas","selected","inserted"):
+        assert not e.observe(hub,"hideout",False,0,{stage})
+    e=Expedition(tmp_path)
+    assert "inserted" in e.stages
+    assert not e.observe(hub,"hideout",False,0,{"activated"})
+    assert "activated" in e.stages
+    assert not e.observe("MapNew:7","combat",True,0,set())
+    assert not e.stages and not e.cycles and not e.cleared
+
+
 def test_premature_return_has_no_reopening_reward_and_is_not_a_completion(tmp_path):
     from play_runtime.vision_expedition import Expedition
     book=Expedition(tmp_path)

@@ -484,6 +484,34 @@ def test_selection_must_follow_node_click_and_survive_a_second_frame(tmp_path):
     run.close()
 
 
+def test_existing_insertion_can_recover_only_from_confirmed_current_zone_history(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"next")
+    key="HideoutA:1"
+    run.book.private_hub=run.book.zone=key
+    run.book.unfinished="MapTrial:8"
+    sid="session_20261226T200111Z_000001_abcd01"
+    history=tmp_path/"vision_session_history"
+    history.mkdir()
+    (history/(sid+".json")).write_text(json.dumps(dict(session_id=sid,mode="practice",app_version="1.1.386")))
+    run.log_path.parent.mkdir(exist_ok=True)
+    ack=dict(t=10.,session=sid,source="score_policy",event="decision",screen="atlas",instance=key,
+             action="transfer/stone",ack=True,labels=["stone","close"],signals=["atlas","selected"])
+    seen=dict(ack,t=11.,action="wait",signals=["atlas","selected","occupied","inserted","slot_tier_one"])
+    def log(*events):
+        run.log_path.write_text("".join(json.dumps(e)+"\n" for e in events))
+    for receipt in (dict(ack,ack=False),dict(ack,screen="stash"),dict(ack,instance="HideoutX:4")):
+        log(receipt,seen)
+        assert not run.restore_insertion(key,1.)
+    log(ack,seen,dict(ack,t=12.,action="click/activate"))
+    assert not run.restore_insertion(key,1.)
+    log(ack,seen)
+    assert not run.restore_insertion(key,13.)
+    assert run.restore_insertion(key,1.)
+    assert run.book.stages=={"atlas","selected","inserted"}
+    assert not run.totals and not run.book.cycles
+    run.close()
+
+
 def test_stone_in_reopened_panel_needs_old_receipt_and_current_tier(tmp_path):
     from play_runtime.vision_score_scene import Option
     run=ScoreRun(tmp_path,FakeEncoder(),"reopen")

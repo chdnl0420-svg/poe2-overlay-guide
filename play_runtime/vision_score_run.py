@@ -347,6 +347,47 @@ class ScoreRun:
             return False
         return False
 
+    def restore_insertion(self, zone, started):
+        if (not started or not zone or zone!=self.book.private_hub or zone!=self.book.zone
+                or not self.book.unfinished or self.book.stages.intersection(("inserted","activated"))):
+            return False
+        proof = None
+        try:
+            with self.log_path.open("rb") as source:
+                source.seek(max(0, self.log_path.stat().st_size-2_097_152))
+                lines=source.read().splitlines()
+            for line in reversed(lines):
+                if b'"decision"' not in line:
+                    continue
+                row=json.loads(line)
+                if row.get("source")!="score_policy" or row.get("ack") is not True:
+                    continue
+                if row["t"]<started or row["instance"]!=zone or row["action"]=="click/activate":
+                    return False
+                if row.get("screen")!="atlas":
+                    continue
+                signals=set(row.get("signals",()))
+                if {"atlas","selected","occupied","inserted","slot_tier_one"}<=signals:
+                    proof=row
+                if row["action"]!="transfer/stone":
+                    continue
+                sid=row["session"]
+                if (not proof or proof["session"]!=sid or not 0<proof["t"]-row["t"]<=10.
+                        or not {"atlas","selected"}<=signals or "stone" not in row["labels"]
+                        or not re.fullmatch(r"session_\d{8}T\d{6}Z_\d{6}_[0-9a-f]{6}",sid)):
+                    return False
+                path=self.log_path.parent.parent/"vision_session_history"/(sid+".json")
+                history=json.loads(path.read_text(encoding="utf8"))
+                if (history.get("session_id")!=sid or history.get("mode")!="practice"
+                        or tuple(map(int,history["app_version"].split(".")))<(1,1,375)):
+                    return False
+                self.book.stages.update(("atlas","selected","inserted"))
+                self.book.save()
+                return True
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        return False
+
     def activation_confirmed(self, scene, zone, now):
         if self.activation is None:
             return False

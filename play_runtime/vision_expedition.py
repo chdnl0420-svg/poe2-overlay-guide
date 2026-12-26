@@ -164,6 +164,7 @@ class Expedition:
             self.streak = 0
             return reward
         changed = self.zone != zone
+        stage_changed = False
         if deaths or changed or not atlas:
             self.streak = 0
         elif "not_sampled" not in signals:
@@ -201,10 +202,12 @@ class Expedition:
                 elif self.zone and self.zone == self.unfinished and "voluntary_return" in signals:
                     reward["early_exit"] = -2.25
             for index, name in enumerate(self.hub_events):
-                if (not self.unfinished and name in signals and name not in self.stages
+                if (name in signals and name not in self.stages
                         and (not index or self.hub_events[index - 1] in self.stages)):
-                    reward[name] = self.points[name]
                     self.stages.add(name)
+                    stage_changed = True
+                    if not self.unfinished:
+                        reward[name] = self.points[name]
         elif (kind == "town" and changed and self.kind == "combat" and not self.seen
               and not deaths and "town" not in self.stages):
             reward["town"] = 1.
@@ -220,6 +223,6 @@ class Expedition:
             reward["portal_visible"] = .35
             self.portals.add(zone)
         self.zone, self.kind = zone, kind
-        if changed or reward:
+        if changed or reward or stage_changed:
             self.save()
         return reward

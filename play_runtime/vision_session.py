@@ -6789,6 +6789,7 @@ def _play(
                 zone_tracker.poll(force=True)
                 if score_run is not None and not had_recovery:
                     score_run.restore_arrival(zone_tracker.instance_key, zone_tracker.instance_started_at)
+                    score_run.restore_insertion(zone_tracker.instance_key, zone_tracker.instance_started_at)
 
                 def foreground():
                     if not cancel.is_set() and not lost.is_set():
