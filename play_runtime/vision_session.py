@@ -124,6 +124,12 @@ except ImportError:
     _VisionMovePolicyRL = None
     _measure_frame_motion_mag = None
 try:
+    from .vision_loot_rl import (
+        VisionLootPolicyRL as _VisionLootPolicyRL,
+    )
+except ImportError:
+    _VisionLootPolicyRL = None
+try:
     from .vision_meta_rl import (
         MetaRLRuntime as _MetaRLRuntime,
         MetaStateFeatures as _MetaStateFeatures,
@@ -2684,6 +2690,7 @@ class _SessionDiag:
         self._hud_diag = None
         self._combat_rl_summary = None
         self._vision_move_rl_summary = None
+        self._vision_loot_rl_summary = None
         self._meta_rl_summary = None
         self._atlas_rl_summary = None
         self._trade_rl_summary = None
@@ -3280,6 +3287,12 @@ class _SessionDiag:
         with self._lock:
             self._vision_move_rl_summary = dict(summary)
 
+    def record_vision_loot_rl(self, summary):
+        if not isinstance(summary, dict):
+            return
+        with self._lock:
+            self._vision_loot_rl_summary = dict(summary)
+
     def record_meta_rl(self, summary):
         if not isinstance(summary, dict):
             return
@@ -3442,6 +3455,8 @@ class _SessionDiag:
             payload["combat_rl"] = dict(self._combat_rl_summary)
         if self._vision_move_rl_summary is not None:
             payload["vision_move_rl"] = dict(self._vision_move_rl_summary)
+        if self._vision_loot_rl_summary is not None:
+            payload["vision_loot_rl"] = dict(self._vision_loot_rl_summary)
         if self._meta_rl_summary is not None:
             payload["meta_rl"] = dict(self._meta_rl_summary)
         if self._atlas_rl_summary is not None:
@@ -5538,6 +5553,7 @@ def _play(
             except Exception:
                 combat_rl = None
         vision_move_rl = None
+        vision_loot_rl = None
         move_rl_prev_frame = None
         move_rl_last_flow = (0.0, 0.0, 0.0)
         combat_rl_prev_frame = None
@@ -5561,6 +5577,12 @@ def _play(
                 diag.record_vision_move_rl(vision_move_rl.snapshot())
             except Exception:
                 vision_move_rl = None
+        if practice is True and not preview and _VisionLootPolicyRL is not None:
+            try:
+                vision_loot_rl = _VisionLootPolicyRL(root_path, model_hash=_rl_model_hash)
+                diag.record_vision_loot_rl(vision_loot_rl.snapshot())
+            except Exception:
+                vision_loot_rl = None
         if practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
@@ -7912,6 +7934,52 @@ def _play(
                                 move_rl_prev_frame = frame.copy()
                             except Exception:
                                 pass
+                        if vision_loot_rl is not None and screen_check_exc is None and zone_kind in ("field", "combat"):
+                            try:
+                                if vision_loot_rl.observe_outcome(frame) is not None:
+                                    diag.record_vision_loot_rl(vision_loot_rl.snapshot())
+                            except Exception:
+                                pass
+                        _loot_rl_handled = False
+                        if (
+                            pure_vision_ai
+                            and vision_loot_rl is not None
+                            and not combat_rl_engaged_now
+                            and screen_check_exc is None
+                            and zone_kind in ("field", "combat")
+                            and 0 <= time.monotonic() - after < .40
+                            and ranged.permit is None
+                            and _binding_has_action(bindings, "mouse_left")
+                        ):
+                            try:
+                                _ldec = vision_loot_rl.decide(frame, combat_engaged=bool(combat_rl_engaged_now))
+                                if _ldec is not None:
+                                    diag.record_vision_loot_rl(vision_loot_rl.snapshot())
+                                    if _ldec.action_name == "pickup":
+                                        _loot_pred = {
+                                            "keys": ["mouse_left"],
+                                            "cursor": [float(_ldec.target_cx), float(_ldec.target_cy)],
+                                            "confidence": float(_ldec.label.confidence),
+                                        }
+                                        _loot_pt = _point(_loot_pred, shot, frame)
+                                        _loot_pl = _plan(["mouse_left"], bindings, _loot_pt) if _loot_pt else None
+                                        if _loot_pt and _loot_pl:
+                                            prediction = _loot_pred
+                                            keys = ["mouse_left"]
+                                            target_pixel = _loot_pt
+                                            drop = ""
+                                            has_left = True
+                                            has_right = False
+                                            has_click = True
+                                            has_move = False
+                                            left_only_click_streak = 0
+                                            _loot_rl_handled = True
+                                            clicks.reset_pair()
+                                            reset_opportunity()
+                                            diag.record_gate("vision_loot_rl_pickup")
+                                            diag.record_prediction(prediction)
+                            except Exception:
+                                pass
                         _shift_mag_now = math.hypot(move_rl_last_flow[0], move_rl_last_flow[1])
                         if (
                             pure_vision_ai
@@ -7965,7 +8033,8 @@ def _play(
                                 diag.record_drop("hub_explore_walk_recovery")
                                 diag.record_gate("hub_waypoint_exploring")
                         elif (
-                            pure_vision_ai
+                            not _loot_rl_handled
+                            and pure_vision_ai
                             and vision_move_rl is not None
                             and zone_kind in ("field", "combat")
                             and 0 <= time.monotonic() - after < .40

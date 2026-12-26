@@ -1,5 +1,5 @@
 {
-  "version": "1.1.345",
+  "version": "1.1.346",
   "release_notes": "Tab 전체맵 판별에서 파란 날개·얼음 파편·체크포인트 횃불 같은 뭉툭한 파란 덩어리를 제외하고 얇고 긴 지형선 세그먼트(500px 기준)만 집계하도록 개선해 11장 실제 감시/감사 스크린샷에서 100% 정확도를 달성했습니다.",
   "notes": "v1.1.345: Filter out blue blobs (wings/ice/torch) in Tab map detector using elongated thin-line segments (11/11 = 100% on real monitoring & audit frames)"
 }
