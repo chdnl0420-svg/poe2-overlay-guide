@@ -232,6 +232,23 @@ _ALLOWED = {
 }
 
 
+def aim_point(x,y):
+    if x<440 and y>=240:
+        return 440,round(245+(y-245)*40./(480-x))
+    return x,y
+
+
+def aim_relation(option,bars):
+    if option.kind!="play" or not option.point:
+        return ""
+    px,py=option.point
+    if any(abs(px-x)<14 and 8<=py-y<=42 for x,y,_ in bars):
+        return "direct"
+    if any(aim_point(x,y+24)==option.point for x,y,_ in bars):
+        return "projected"
+    return ""
+
+
 def options(scene, bound):
     choices = [Option("wait")]
     for t in scene.targets:
@@ -261,9 +278,7 @@ def options(scene, bound):
         for x,y in visible + scene.motion:
             if not 80 < x < 775 or not 70 < y < 510:
                 continue
-            if x<440 and y>=240:
-                factor=40./(480-x)
-                x,y=440,round(245+(y-245)*factor)
+            x,y=aim_point(x,y)
             if 110 <= x <= 755 and 90 <= y <= 442:
                 aim.append((x,y))
         aim = tuple(dict.fromkeys(aim[:6] + [(480, 175), (352, 200), (575, 236), (480, 357),
@@ -334,13 +349,8 @@ def features(frame, scene, choices, embedding, previous):
                       *(previous[:PRE_BAR_ACTION_DIM] if previous is not None else np.zeros(PRE_BAR_ACTION_DIM)),
                       float(scene.offset is not None),
                       *(np.asarray(scene.offset or (0.,0.))/160.)], np.float32)
-    def aligned(opt):
-        if opt.kind != "play" or not opt.point:
-            return False
-        px,py=opt.point
-        return any(abs(px-x)<14 and 8<=py-y<=42 for x,y,_ in scene.bars)
-
-    actions = np.array([_action_vector(frame, opt) + [float(aligned(opt))] for opt in choices], np.float32)
+    actions = np.array([_action_vector(frame, opt) + [float(bool(aim_relation(opt,scene.bars)))]
+                        for opt in choices], np.float32)
     return state, actions
 
 

@@ -15,17 +15,20 @@ from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import ScorePolicy
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
-                                 Option, Reader, action_groups, features, options, experience_edge)
+                                 Option, Reader, action_groups, features, options, experience_edge, aim_relation)
 
 
 def health_bar(frame):
     pixels = frame[13:24, 395:565].astype(np.int16)
     blue, green, red = pixels.transpose(2, 0, 1)
     text = (pixels.min(axis=2) >= 84) & (pixels.max(axis=2) - pixels.min(axis=2) < 72)
-    filled = (red >= 55) & (red > 2 * green) & (red > 2 * blue)
+    text |= (red>=139) & (green>=80) & (red>blue+62) & (green>blue+26)
+    text[:3] = False
+    filled = (red >= 55) & (red > green+22) & (red > blue+18)
+    rim = frame[9:13,395:565].mean(axis=(1,2))
     if (16 <= text[:, 22:148].sum() <= 580 and (pixels.mean(axis=2) < 78).mean() > .62
-            and np.mean(frame[11, 395:565]) > np.mean(frame[12, 395:565]) + 5):
-        supported = (filled | text).sum(axis=0) >= 5
+            and (rim[2] > rim[3]+5 or rim[0] > rim[1]+15)):
+        supported = ((filled | text).sum(axis=0) >= 5) | (filled[1] & filled[2])
         start = np.flatnonzero(supported[:5])
         if start.size:
             end = np.flatnonzero(~supported[start[0]:])
@@ -107,6 +110,7 @@ class ScoreRun:
         self.held_life = None
         self.resolved = None
         self.shot = self.shot_result = None
+        self.target_trace = self.observed_hit = None
 
     def unverified(self, captured, zone, deaths):
         pending = self.pending or self.deferred
@@ -128,6 +132,33 @@ class ScoreRun:
         self.last_attack = at
         self.shot = self.pending
         self.shot_result = None
+        self.target_trace = self.observed_hit = None
+        if self.shot:
+            aimed = [bar for bar in self.shot.bars if aim_relation(self.shot.action,(bar,))]
+            if len(aimed)==1:
+                x,y,width=aimed[0]
+                self.target_trace=(complex(x,y),width,width,self.shot.captured)
+
+    def track_hit(self,bars,now):
+        trace,self.target_trace=self.target_trace,None
+        if not trace or self.observed_hit or self.zone!=self.shot.zone or now-self.last_attack>2.2:
+            return
+        last,initial,previous,at=trace
+        if not 0<now-at<=.75:
+            return
+        radius=min(65,16+(now-at)*100)
+        expected=last-self.exploration.shift
+        matches=[(complex(x,y),width) for x,y,width in bars if abs(complex(x,y)-expected)<radius]
+        if len(matches)!=1:
+            return
+        pos,width=matches[0]
+        if width>previous+2:
+            return
+        if initial-max(width,previous)>=4:
+            self.observed_hit=(initial,max(width,previous))
+            self.combat_reward("damage",.65*(initial-max(width,previous))/70.,now)
+        else:
+            self.target_trace=(pos,initial,width,now)
 
     def combat_reward(self, kind, amount, now):
         if not self.shot or self.shot.zone != self.zone or not 0 < now - self.last_attack <= 2.2:
@@ -323,6 +354,7 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.target_trace = None
         self.held_life = None
         self.landmark.observe(None)
         self.resolved = None
@@ -348,7 +380,9 @@ class ScoreRun:
             old, marker, lowest = self.last_enemy
             if old == anchor and marker.shape == name.shape and np.count_nonzero(name != marker) < max(6, name.sum() * .18):
                 if lowest - width >= 4:
-                    self.combat_reward("damage", min(.65, (lowest - width) / 260.), now)
+                    if not self.observed_hit:
+                        self.observed_hit=(lowest,width)
+                        self.combat_reward("damage", min(.65, (lowest - width) / 260.), now)
                     self.last_enemy = anchor, name, width
                 return width / 422.
         self.last_enemy = anchor, name, width
@@ -390,6 +424,7 @@ class ScoreRun:
             if vitality < 0 or enemy:
                 self.last_danger = captured
             movement = self.exploration.observe(frame, dt, danger=captured - self.last_danger < 2.)
+            self.track_hit(scene.bars,captured)
             if movement:
                 self.rewards["explore" if movement > 0 else "stall" if self.exploration.stalled else "loop"] += movement
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
@@ -398,6 +433,7 @@ class ScoreRun:
                 scene = replace(scene,offset=None)
         else:
             self.exploration.interrupt()
+            self.target_trace = None
             self.edge_once = None
             self.enemy_seen = -10.
             if deaths:
@@ -567,6 +603,7 @@ class ScoreRun:
         return action.kind + ("/" + action.label if action.label else "")
 
     def _log(self, offer, event, ack, rewards, reason="", **timing):
+        relation=aim_relation(offer.action,offer.bars)
         record = dict(t=time.time(), session=self.session, source="score_policy", event=event,
                       **timing,
                       captured=offer.captured, screen=offer.screen, instance=offer.zone,
@@ -574,7 +611,8 @@ class ScoreRun:
                       action=self._name(offer.action), point=offer.action.point, duration=offer.action.duration,
                       labels=offer.targets, signals=offer.signals, probability=round(offer.probability, 6),
                       life=round(offer.life,4), mana=round(offer.mana,4),
-                      bars=offer.bars, aim_on_bar=bool(offer.vector[-1]), xp_before=offer.xp,
+                      bars=offer.bars, aim_on_bar=relation=="direct", aim_relation=relation, xp_before=offer.xp,
+                      hit_widths=self.observed_hit if "damage" in rewards else None,
                       xp_after=self.xp if ack and event != "decision" and offer.zone == self.zone else None,
                       start_offset=np.rint(offer.state[-2:]*160).astype(int).tolist() if offer.state[-3] else None,
                       end_offset=self.landmark.previous if event == "result" and offer.zone == self.zone else None,

@@ -7,6 +7,34 @@ def sample():
     return np.full((1351,2560,3),38,np.uint8)
 
 
+def test_clipped_aim_preserves_line_of_fire_evidence_without_marking_a_direct_hit():
+    from play_runtime.vision_score_scene import aim_relation
+    scene=Scene("field",bars=((414,373,26),(354,456,19)))
+    pool=options(scene,("mouse_right",))
+    arrow=next(p for p in pool if p.point==(440,337))
+    assert aim_relation(arrow,scene.bars)=="projected"
+    assert not any(p.point==(414,397) for p in pool)
+    _,a=features(np.zeros((576,960,3),np.uint8),scene,pool,[0.]*96,None)
+    assert a[pool.index(arrow),-1]==1.
+    assert not aim_relation(arrow,((490,180,70),))
+    assert aim_relation(arrow,((440,313,23),))=="direct"
+
+
+def test_gold_name_and_shield_stripe_do_not_hide_health_or_split_the_fill():
+    from play_runtime.vision_score_run import health_bar
+    frame=np.zeros((576,960,3),np.uint8)
+    frame[9:29,394:566]=25
+    frame[9,394:566]=65
+    frame[12:14,395:530]=(125,105,79)
+    frame[14:25,395:534]=(54,45,123)
+    frame[16:23,451:511:3]=(42,152,187)
+    frame[16:22,452:512:3]=9
+    result=health_bar(frame)
+    assert result is not None and abs(result[2]-139)<=1
+    frame[16:23,451:511:3]=20
+    assert health_bar(frame) is None
+
+
 def test_original_bar_edge_detects_tiny_gain_without_skill_icons_or_background_noise():
     raw=sample()
     assert experience_edge(raw) is None

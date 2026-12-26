@@ -426,6 +426,11 @@ def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path):
     run._observe_enemy(bar(37), 1.6)
     run._observe_enemy(bar(9), 1.7)
     assert run.rewards["damage"] == prev
+    run._observe_enemy(bar(4), 1.75)
+    assert run.last_enemy[2]==4
+    run.attack_confirmed(1.8)
+    run._observe_enemy(bar(4),1.9)
+    assert run.rewards["damage"]==prev
     f[12:26,420:545] = 22
     assert health_bar(f) is None
     run.close()
@@ -577,6 +582,38 @@ def test_experience_credit_requires_repeated_real_gain_enemy_and_accepted_shot(t
     see(5.8,498)
     assert run.totals["xp_progress"]==credit
     run.close()
+
+
+def test_tracked_damage_requires_aim_and_a_unique_continuous_confirmed_width_loss(tmp_path,monkeypatch):
+    from play_runtime.vision_score_scene import options
+    for case in ("clean","crowd","missing","rebound","late","unrelated"):
+        run=ScoreRun(tmp_path/case,FakeEncoder(),case)
+        scene=Scene("field",life=1.,bars=((447,329,61),))
+        pool=options(scene,("mouse_right",))
+        px=(480,175) if case=="unrelated" else (447,353)
+        idx=next(i for i,c in enumerate(pool) if c.point==px)
+        monkeypatch.setattr(run.policy,"choose",lambda *args:idx)
+        def take(t,bars):
+            return run.offer(np.full((576,960,3),25,np.uint8),scene=Scene("field",life=1.,bars=bars),
+                             zone="MapTest:8",kind="combat",atlas=True,deaths=0,captured=t,bound=("mouse_right",))
+        p=take(1.,scene.bars)
+        run.ack(p,True,1.16)
+        monkeypatch.setattr(run.policy,"choose",lambda *args:0)
+        bars=((446,338,20),)
+        if case=="crowd":
+            bars+=((456,337,48),)
+        if case=="missing":
+            bars=()
+        t=2.19 if case=="late" else 1.36
+        take(t,bars)
+        assert not run.rewards["damage"]
+        take(t+.23,((440,344,61 if case=="rebound" else 20),))
+        take(t+.52,((438,351,20),))
+        if case=="clean":
+            assert 0.3<run.totals["damage"]<.5
+        else:
+            assert not run.totals["damage"]
+        run.close()
 
 
 def test_damage_and_kill_rewards_require_independent_progress_not_just_click_or_lost_target(tmp_path):
