@@ -5573,6 +5573,14 @@ def _play(
         atlas_rl_last_step_mono = -999.0
         atlas_rl_prev_deaths = 0
         atlas_rl_prev_score = 0.0
+        atlas_rl_prev_pickups = 0
+        atlas_rl_prev_reentries = 0
+        atlas_rl_prev_transitions = 0
+        atlas_rl_prev_attacks = 0
+        trade_build_prev_clear_spd = 0.5
+        trade_build_prev_pickups = 0
+        trade_idle_ticks = 0
+        rest_released_inputs = False
         trade_build_last_step_mono = -999.0
         trade_build_prev_deaths = 0
         meta_last_step_mono = -999.0
@@ -6119,19 +6127,27 @@ def _play(
                 no_frame_started = None
 
                 while not cancel.is_set():
-                    guard()
                     if rest_scheduler is not None:
                         _cur_zone_kind_rest = str(getattr(zone_tracker, "zone_kind", "") or "")
                         _safe_rest_now = _cur_zone_kind_rest in ("hideout", "town", "")
                         _rest_snap = rest_scheduler.tick(safe_to_rest=_safe_rest_now)
                         diag.record_rest_schedule(_rest_snap)
                         if _rest_snap.get("resting"):
-                            try:
-                                _dispatch(bot.call_worker, lost, "vision_release", {})
-                            except Exception:
-                                pass
+                            if not rest_released_inputs:
+                                try:
+                                    bot.call_worker("vision_release", {})
+                                except Exception:
+                                    pass
+                                rest_released_inputs = True
+                            # 휴식 중에는 입력/프레임 중단이 정상 상태이므로 lost_state / no_frame 오복구 루프를 차단
+                            lost.clear()
+                            no_frame_streak = 0
+                            no_frame_started = None
+                            after = None
                             wait_cancellable(1.0)
                             continue
+                        rest_released_inputs = False
+                    guard()
                     if not liveness.snapshot().safe_for_window_calls:
                         preflight_window_safe(hwnd, pid, created)
                     rect = demo._client(hwnd)
@@ -6483,18 +6499,26 @@ def _play(
                                             stalled=(_m_prog == 0.0 and _m_deaths_delta == 0 and int(getattr(diag, "_static_streak", 0) or 0) >= 8),
                                         )
                                     _m_hp = float(combat_prev_hp_ratio if combat_prev_hp_ratio is not None else 1.0)
+                                    _m_loot_fails = int(getattr(vision_loot_rl, "consecutive_fails", 0) or 0) if vision_loot_rl is not None else 0
+                                    _m_inv_free = max(0.1, round(1.0 - 0.2 * _m_loot_fails, 2))
+                                    _m_atlas_reason = str((atlas_controller.snapshot() if atlas_controller is not None else {}).get("last_reason") or "")
                                     _m_state = _MetaStateFeatures(
                                         is_hideout=(pre_kind in ("hideout", "town")),
                                         is_field=(pre_kind in ("field", "combat")),
                                         enemy_count_norm=0.2 if (_m_cbt_learns > meta_prev_combat_learns) else 0.0,
                                         hp_ratio=_m_hp,
                                         recent_death_rate=min(1.0, _m_deaths_now / 3.0),
-                                        has_waystone=True,
-                                        inventory_free_ratio=0.7,
+                                        has_waystone=(_m_atlas_reason != "no_waystone_candidates"),
+                                        inventory_free_ratio=_m_inv_free,
                                         currency_rate_norm=_curr_cph_norm,
                                         last_axis_reward=float(meta_rl.snapshot().get("last_reward") or 0.0),
                                     )
-                                    meta_rl.decide(_m_state, esc_pressed=False, foreground_ok=True)
+                                    meta_rl.decide(
+                                        _m_state,
+                                        esc_pressed=False,
+                                        foreground_ok=True,
+                                        exclude_legacy_route=bool(pure_vision_ai),
+                                    )
                                     diag.record_meta_rl(meta_rl.snapshot())
                                     meta_last_step_mono = _meta_now
                                     meta_prev_atlas_score = _m_atlas_score
@@ -6513,9 +6537,24 @@ def _play(
                                 _tb_deaths_delta = max(0, _tb_deaths - trade_build_prev_deaths)
                                 if (_tb_now - trade_build_last_step_mono) >= 10.0 or pre_changed or _tb_deaths_delta > 0:
                                     _in_hub = pre_kind in ("hideout", "town")
+                                    _tb_pickups_now = int(getattr(vision_loot_rl, "pickups", 0) or 0) if vision_loot_rl is not None else 0
+                                    _tb_delta_pickups = max(0, _tb_pickups_now - trade_build_prev_pickups)
+                                    if _curr_delta_exalt <= 0.0 and _tb_delta_pickups == 0:
+                                        trade_idle_ticks += 1
+                                    else:
+                                        trade_idle_ticks = 0
                                     if trade_rl is not None and _TradeStateFeatures is not None:
-                                        if trade_build_last_step_mono > 0:
-                                            trade_rl.observe_outcome(cph_delta_norm=_curr_cph_delta_norm, profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0), loss_or_unsold_stall=False)
+                                        _t_has_signal = (
+                                            _curr_delta_exalt > 0.0
+                                            or _tb_delta_pickups > 0
+                                            or (_in_hub and trade_idle_ticks >= 3)
+                                        )
+                                        if trade_build_last_step_mono > 0 and _t_has_signal:
+                                            trade_rl.observe_outcome(
+                                                cph_delta_norm=max(_curr_cph_delta_norm, min(0.5, _tb_delta_pickups * 0.15)),
+                                                profitable_craft_or_upgrade=(_curr_delta_exalt > 0.0 or _tb_delta_pickups > 0),
+                                                loss_or_unsold_stall=(_in_hub and _curr_delta_exalt <= 0.0 and trade_idle_ticks >= 3),
+                                            )
                                         _craft_ev = 0.0
                                         if market_price_learner is not None:
                                             _mp_snap = market_price_learner.snapshot()
@@ -6528,14 +6567,19 @@ def _play(
                                                 )
                                         _t_state = _TradeStateFeatures(
                                             is_hideout=_in_hub,
-                                            currency_count_norm=min(1.0, max(0.2, _curr_cph_norm)),
+                                            currency_count_norm=min(1.0, max(0.05, _curr_cph_norm + _tb_pickups_now * 0.05)),
                                             currency_per_hour_norm=_curr_cph_norm,
-                                            stash_sellable_norm=0.2 if _in_hub else 0.0,
-                                            upgrade_gap_norm=0.2,
+                                            stash_sellable_norm=min(1.0, 0.15 + _tb_pickups_now * 0.10) if _in_hub else 0.0,
+                                            upgrade_gap_norm=0.25 if _tb_deaths > 0 else 0.15,
                                             craft_ev_margin=_craft_ev,
                                             market_active=_in_hub,
                                         )
-                                        _t_dec = trade_rl.decide(_t_state, esc_pressed=False, foreground_ok=True)
+                                        _t_dec = trade_rl.decide(
+                                            _t_state,
+                                            esc_pressed=False,
+                                            foreground_ok=True,
+                                            allow_planning_in_field=bool(pure_vision_ai),
+                                        )
                                         if hideout_executor is not None and _in_hub and _t_dec.active and _t_dec.action in ("search_trade_upgrade", "list_on_angie_market"):
                                             hideout_executor.enqueue("trade_rl", _t_dec.action, is_hideout=True)
                                             diag.record_hideout_executor(hideout_executor.snapshot())
@@ -6550,12 +6594,21 @@ def _play(
                                         _c_dodges = int(_c_snap.get("dodges", 0) or 0)
                                         _c_flasks = int(_c_snap.get("flasks", 0) or 0)
                                         _clear_spd = min(1.0, max(0.25, 0.45 + 0.05 * min(10, _c_attacks) - 0.15 * _eff_deaths))
+                                        _clear_spd_delta = round(_clear_spd - trade_build_prev_clear_spd, 4)
                                         _hp_est = float((diag._hud_diag or {}).get("l_dom", 0.90) or 0.90) if isinstance(getattr(diag, "_hud_diag", None), dict) else 0.90
-                                        if trade_build_last_step_mono > 0:
+                                        _b_has_signal = (
+                                            _tb_deaths_delta > 0
+                                            or abs(_clear_spd_delta) >= 0.04
+                                            or _curr_delta_exalt > 0.0
+                                            or _tb_delta_pickups > 0
+                                        )
+                                        if trade_build_last_step_mono > 0 and _b_has_signal:
                                             build_rl.observe_outcome(
-                                                survival_delta=0.20 if (_tb_deaths_delta == 0 and not _in_hub) else 0.0,
-                                                currency_rate_delta=_curr_cph_delta_norm,
+                                                clear_speed_delta=max(0.0, _clear_spd_delta),
+                                                survival_delta=0.15 if (_tb_deaths_delta == 0 and _clear_spd_delta > 0.0) else 0.0,
+                                                currency_rate_delta=max(_curr_cph_delta_norm, min(0.5, _tb_delta_pickups * 0.15)),
                                                 death_rate_increased=(_tb_deaths_delta > 0),
+                                                clear_speed_regressed=(_clear_spd_delta <= -0.08),
                                             )
                                         _cur_atlas_tier = int((atlas_rl.snapshot().get("target_tier", 1) if atlas_rl is not None else 1) or 1)
                                         _b_state = _BuildStateFeatures(
@@ -6563,11 +6616,16 @@ def _play(
                                             recent_death_rate=_eff_death_rate,
                                             clear_speed_norm=_clear_spd,
                                             tier_norm=min(1.0, max(0.0, _cur_atlas_tier / 16.0)),
-                                            unspent_passive_norm=0.0,
+                                            unspent_passive_norm=0.2 if (_in_hub and _eff_deaths > 0) else 0.0,
                                             weapon_set_gap=0.2 if _in_hub else 0.0,
                                             respec_budget_norm=0.5 if _in_hub else 0.0,
                                         )
-                                        _b_dec = build_rl.decide(_b_state, esc_pressed=False, foreground_ok=True)
+                                        _b_dec = build_rl.decide(
+                                            _b_state,
+                                            esc_pressed=False,
+                                            foreground_ok=True,
+                                            allow_planning_in_field=bool(pure_vision_ai),
+                                        )
                                         _b_guidance = build_rl.update_live_guidance(
                                             deaths_count=_eff_deaths,
                                             recent_death_rate=_eff_death_rate,
@@ -6587,6 +6645,8 @@ def _play(
                                             _merged_metrics = dict(_b_bal)
                                             _merged_metrics.update(_b_guidance)
                                             diag.record_build_metrics(_merged_metrics)
+                                        trade_build_prev_clear_spd = _clear_spd
+                                    trade_build_prev_pickups = _tb_pickups_now
                                     trade_build_last_step_mono = _tb_now
                                     trade_build_prev_deaths = _tb_deaths
                             except Exception:
@@ -6637,23 +6697,43 @@ def _play(
                                     _arl_revive_deaths = int(diag.gate_reasons.get("revive_click", 0))
                                     _arl_eff_deaths = max(_arl_deaths, _arl_revive_deaths)
                                     _arl_pickups = int(getattr(vision_loot_rl, "pickups", 0) or 0) if vision_loot_rl is not None else 0
+                                    _arl_delta_pickups = max(0, _arl_pickups - atlas_rl_prev_pickups)
+                                    _arl_reentries = int(getattr(vision_hideout_rl, "reentries", 0) or 0) if vision_hideout_rl is not None else 0
+                                    _arl_delta_reentries = max(0, _arl_reentries - atlas_rl_prev_reentries)
+                                    _arl_transitions = int(getattr(vision_exit_rl, "transitions", 0) or 0) if vision_exit_rl is not None else 0
+                                    _arl_delta_transitions = max(0, _arl_transitions - atlas_rl_prev_transitions)
                                     _arl_c_snap = combat_rl.snapshot() if combat_rl is not None else {}
                                     _arl_attacks = int(_arl_c_snap.get("attacks", 0) or 0)
+                                    _arl_delta_attacks = max(0, _arl_attacks - atlas_rl_prev_attacks)
                                     _arl_clear_spd = min(1.0, max(0.25, 0.45 + 0.05 * min(10, _arl_attacks) - 0.15 * _arl_eff_deaths))
                                     _arl_cph = float((diag._currency_metrics_summary or {}).get("currency_per_hour", 0.0) or 0.0) if isinstance(getattr(diag, "_currency_metrics_summary", None), dict) else 0.0
-                                    _arl_cph_norm = min(1.0, max(0.0, (_arl_cph + _arl_pickups * 5.0) / 100.0))
-                                    atlas_rl.observe_outcome(
-                                        map_entered_or_cleared=(_arl_score > atlas_rl_prev_score),
-                                        higher_tier_survived=(_arl_deaths_delta == 0 and _arl_eff_deaths == 0 and _arl_attacks >= 2),
-                                        currency_delta_exalted=float(_arl_pickups) * 0.5,
-                                        deaths_delta=_arl_deaths_delta,
-                                        no_waystone_stalled=(_arl_last_reason == "no_waystone_candidates"),
+                                    _arl_cph_norm = min(1.0, max(0.0, (_arl_cph + _arl_delta_pickups * 5.0) / 100.0))
+                                    _arl_loot_fails = int(getattr(vision_loot_rl, "consecutive_fails", 0) or 0) if vision_loot_rl is not None else 0
+                                    _arl_inv_free = max(0.1, round(1.0 - 0.2 * _arl_loot_fails, 2))
+                                    _arl_map_prog = (
+                                        _arl_delta_reentries > 0
+                                        or _arl_delta_transitions > 0
+                                        or _arl_score > atlas_rl_prev_score
                                     )
+                                    _arl_has_signal = (
+                                        _arl_deaths_delta > 0
+                                        or _arl_delta_pickups > 0
+                                        or _arl_map_prog
+                                        or _arl_last_reason == "no_waystone_candidates"
+                                    )
+                                    if _arl_has_signal:
+                                        atlas_rl.observe_outcome(
+                                            map_entered_or_cleared=_arl_map_prog,
+                                            higher_tier_survived=(_arl_deaths_delta == 0 and _arl_delta_attacks >= 2 and (_arl_delta_transitions > 0 or _arl_delta_pickups > 0)),
+                                            currency_delta_exalted=float(_arl_delta_pickups) * 0.5,
+                                            deaths_delta=_arl_deaths_delta,
+                                            no_waystone_stalled=(_arl_last_reason == "no_waystone_candidates"),
+                                        )
                                     _arl_state = _AtlasStateFeatures(
                                         tier_norm=min(1.0, max(0.0, _arl_tier / 16.0)),
                                         recent_death_rate=min(1.0, _arl_eff_deaths / 3.0),
                                         has_waystone=(_arl_last_reason != "no_waystone_candidates"),
-                                        inventory_free_ratio=0.7,
+                                        inventory_free_ratio=_arl_inv_free,
                                         clear_speed_norm=_arl_clear_spd,
                                         currency_rate_norm=_arl_cph_norm,
                                         is_hideout=(pre_kind in ("hideout", "town")),
@@ -6664,7 +6744,7 @@ def _play(
                                         deaths_count=_arl_eff_deaths,
                                         recent_death_rate=min(1.0, _arl_eff_deaths / 3.0),
                                         clear_speed_norm=_arl_clear_spd,
-                                        pickups=_arl_pickups,
+                                        pickups=_arl_delta_pickups,
                                         currency_per_hour=_arl_cph,
                                         rl_action=_arl_dec.action if _arl_dec.active else None,
                                     )
@@ -6679,6 +6759,10 @@ def _play(
                                     diag.record_atlas_rl(atlas_rl.snapshot())
                                     atlas_rl_prev_deaths = _arl_deaths
                                     atlas_rl_prev_score = _arl_score
+                                    atlas_rl_prev_pickups = _arl_pickups
+                                    atlas_rl_prev_reentries = _arl_reentries
+                                    atlas_rl_prev_transitions = _arl_transitions
+                                    atlas_rl_prev_attacks = _arl_attacks
                                     atlas_rl_last_step_mono = _arl_now
                             except Exception:
                                 pass

@@ -91,9 +91,15 @@ class TradeStateFeatures:
         }
 
 
-def allowed_trade_actions_for_state(state: TradeStateFeatures) -> Tuple[str, ...]:
-    """Hard safety mask: 100% block trade/craft in combat fields; block negative-EV crafting."""
+def allowed_trade_actions_for_state(
+    state: TradeStateFeatures,
+    *,
+    allow_planning_in_field: bool = False,
+) -> Tuple[str, ...]:
+    """Hard safety mask: 100% block trade/craft clicks in combat fields; optionally allow non-click strategy planning."""
     if not state.is_hideout:
+        if allow_planning_in_field:
+            return ("hold_currency", "skip_trade")
         return ("skip_trade",)
     allowed: List[str] = ["hold_currency", "skip_trade"]
     if state.stash_sellable_norm > 0.0:
@@ -378,6 +384,7 @@ class TradeRLRuntime:
         esc_pressed: bool = False,
         foreground_ok: bool = True,
         greedy: bool = False,
+        allow_planning_in_field: bool = False,
     ) -> TradeRLDecision:
         with self._lock:
             if esc_pressed:
@@ -387,7 +394,7 @@ class TradeRLRuntime:
                 self._pending = None
                 return TradeRLDecision(active=False, blocked_reason="foreground_lost")
 
-            allowed = allowed_trade_actions_for_state(state)
+            allowed = allowed_trade_actions_for_state(state, allow_planning_in_field=allow_planning_in_field)
             allowed_set = set(allowed)
             mask = [ax in allowed_set for ax in TRADE_ACTIONS]
             vec = state.to_vector()

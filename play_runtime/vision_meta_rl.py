@@ -97,14 +97,24 @@ class MetaStateFeatures:
         }
 
 
-def allowed_axes_for_state(state: MetaStateFeatures) -> Tuple[str, ...]:
+def allowed_axes_for_state(
+    state: MetaStateFeatures,
+    *,
+    exclude_legacy_route: bool = False,
+) -> Tuple[str, ...]:
     """Hard safety action mask: never allow combat in hideout/town or trade/build in combat."""
     if state.is_hideout:
         return ("atlas_loop_rl", "trade_craft_rl", "build_research_rl")
     if state.is_field:
+        if exclude_legacy_route:
+            if state.enemy_count_norm > 0.0 or state.hp_ratio < 0.70:
+                return ("combat_rl", "build_research_rl")
+            return ("combat_rl", "atlas_loop_rl", "build_research_rl")
         if state.enemy_count_norm > 0.0 or state.hp_ratio < 0.70:
             return ("combat_rl", "route_rl")
         return ("route_rl", "combat_rl", "atlas_loop_rl")
+    if exclude_legacy_route:
+        return ("atlas_loop_rl", "combat_rl")
     return ("atlas_loop_rl", "route_rl")
 
 
@@ -414,6 +424,7 @@ class MetaRLRuntime:
         esc_pressed: bool = False,
         foreground_ok: bool = True,
         greedy: bool = False,
+        exclude_legacy_route: bool = False,
     ) -> MetaRLDecision:
         """Choose which sub-RL axis to run under hard safety masks and compute learning_priority."""
         with self._lock:
@@ -424,7 +435,7 @@ class MetaRLRuntime:
                 self._pending = None
                 return MetaRLDecision(active=False, blocked_reason="foreground_lost")
 
-            allowed = allowed_axes_for_state(state)
+            allowed = allowed_axes_for_state(state, exclude_legacy_route=exclude_legacy_route)
             mask = _mask_from_axes(allowed)
             vec = state.to_vector()
             act_idx, prob, _masked_probs = self.agent.act(vec, mask, greedy=greedy)

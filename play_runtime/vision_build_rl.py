@@ -91,9 +91,15 @@ class BuildStateFeatures:
         }
 
 
-def allowed_build_actions_for_state(state: BuildStateFeatures) -> Tuple[str, ...]:
-    """Hard safety mask: 100% block passive/respec in combat fields; block respec without gold budget."""
+def allowed_build_actions_for_state(
+    state: BuildStateFeatures,
+    *,
+    allow_planning_in_field: bool = False,
+) -> Tuple[str, ...]:
+    """Hard safety mask: 100% block passive/respec clicks in combat fields; optionally allow non-click strategy planning."""
     if not state.is_hideout:
+        if allow_planning_in_field:
+            return ("keep_current_build", "invest_offense_passive", "invest_defense_passive")
         return ("keep_current_build",)
     allowed: List[str] = ["keep_current_build"]
     if state.unspent_passive_norm > 0.0:
@@ -382,6 +388,7 @@ class BuildRLRuntime:
         esc_pressed: bool = False,
         foreground_ok: bool = True,
         greedy: bool = False,
+        allow_planning_in_field: bool = False,
     ) -> BuildRLDecision:
         with self._lock:
             if esc_pressed:
@@ -391,7 +398,7 @@ class BuildRLRuntime:
                 self._pending = None
                 return BuildRLDecision(active=False, blocked_reason="foreground_lost")
 
-            allowed = allowed_build_actions_for_state(state)
+            allowed = allowed_build_actions_for_state(state, allow_planning_in_field=allow_planning_in_field)
             allowed_set = set(allowed)
             mask = [ax in allowed_set for ax in BUILD_ACTIONS]
             vec = state.to_vector()
