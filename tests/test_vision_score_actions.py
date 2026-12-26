@@ -77,6 +77,19 @@ def test_ring_requires_hollow_portal_not_a_glowing_spot():
     assert abs(rings(image)[0][0] - 520) <= 5
 
 
+def test_portal_eye_is_not_lost_when_outer_halo_merges_with_ice():
+    import cv2
+    from play_runtime.vision_score_scene import rings
+    image = np.zeros((576,960,3),np.uint8)
+    cv2.rectangle(image,(230,240),(467,372),(233,201,135),-1)
+    cv2.ellipse(image,(500,214),(38,46),17,0,360,(253,230,128),12)
+    detected = rings(image)
+    assert len(detected) == 1 and abs(detected[0][0]-500) <= 3
+    image[:] = 0
+    cv2.ellipse(image,(500,214),(38,46),17,0,360,(201,198,194),12)
+    assert not rings(image)
+
+
 def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
     from play_runtime.vision_actions import _resolve_point
     frame = np.zeros((576,960,3), np.uint8)
@@ -216,3 +229,19 @@ def test_right_aim_only_usable_with_current_ui_permit(monkeypatch):
     assert _resolve_point(prediction,shot,frame,sampled=sample)[0] == {"x":640,"y":285}
     shot["frameId"] = 77
     assert _resolve_point(prediction,shot,frame,sampled=sample)[0] is None
+
+
+def test_town_waypoint_does_not_run_full_screen_ocr_or_override_inventory_guard(monkeypatch):
+    from play_runtime import vision_score_scene as mod
+    from play_runtime import vision_atlas_mapping as atlas
+    frame = np.zeros((576,960,3),np.uint8)
+    r = mod.Reader()
+    monkeypatch.setattr(mod,"_waypoint",lambda *a:None)
+    monkeypatch.setattr(r,"read_text",lambda *a: pytest.fail("whole scene was scanned"))
+    assert not r.hub(frame,"town").targets
+    monkeypatch.setattr(mod,"_waypoint",lambda *a:(765,164))
+    assert not any(a.label == "waypoint" for a in options(Scene("town",(Target("waypoint",(765,164)),)),()))
+    scene = r.read(frame,"town","",None,False,False)
+    assert any(a.label == "waypoint" for a in options(scene,()))
+    monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *a,**kw: True)
+    assert r.read(frame,"town","",None,False,False) is None

@@ -13,7 +13,7 @@ from .vision_combat_rl import estimate_xp_bar_fill_bgr
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Vitality
 from .vision_score_policy import ScorePolicy
-from .vision_score_scene import ACTION_DIM, STATE_DIM, Option, Reader, features, options
+from .vision_score_scene import ACTION_DIM, STATE_DIM, Option, Reader, action_groups, features, options
 
 
 def health_bar(frame):
@@ -54,7 +54,7 @@ class ScoreRun:
         folder = Path(root) / "score_rl"
         self.session = session
         self.encoder = encoder
-        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_width=ACTION_DIM - 6)
+        self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups)
         self.book = Expedition(folder)
         self.log_path = folder / "decisions.jsonl"
         self.reader = Reader()
@@ -272,6 +272,9 @@ class ScoreRun:
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
+            if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
+                    and scene.screen == previous.screen and not self.rewards and previous.offered > 1):
+                self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
             else:

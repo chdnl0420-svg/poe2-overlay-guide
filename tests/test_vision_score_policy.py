@@ -76,7 +76,7 @@ def test_visual_context_changes_best_action_and_propagates_delayed_reward(tmp_pa
 
 
 def test_more_aim_points_do_not_automatically_give_an_action_more_probability(tmp_path):
-    policy = ScorePolicy(tmp_path, 3, 3, seed=4, group_width=2)
+    policy = ScorePolicy(tmp_path, 3, 3, seed=4, group_by=lambda rows: rows[:, :2])
     s, _ = inputs()
     options = np.array([[1,0,0],[0,1,1],[0,1,.8],[0,1,.4]],np.float32)
     before = policy.probabilities(s,options)

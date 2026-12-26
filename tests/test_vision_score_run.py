@@ -100,6 +100,39 @@ def test_delayed_arrow_reward_updates_the_confirmed_shot_not_the_following_walk(
     run.close()
 
 
+def test_eight_directions_do_not_outvote_other_actions_on_untrained_screen(tmp_path):
+    from play_runtime.vision_score_scene import features, options
+    run = ScoreRun(tmp_path, FakeEncoder(), "fair")
+    scene = Scene("town", targets=(Target("waypoint",(380,181)),))
+    choices = options(scene, ("move_up","move_down","move_left","move_right"))
+    x, a = features(np.full((576,960,3),25,np.uint8),scene,choices,[0.]*96,None)
+    probs = run.policy.probabilities(x,a)
+    mass = lambda kind: sum(p for p,c in zip(probs,choices) if c.kind == kind)
+    assert abs(mass("play")-mass("click")) < 1e-6
+    assert abs(mass("wait")-mass("click")) < 1e-6
+    for _ in range(15):
+        run.policy.update(x,a[-1],1.,None,None)
+    after = run.policy.probabilities(x,a)
+    assert after[-1] > probs[-1] and after[-1] > after[-2]
+    run.close()
+
+
+def test_staying_on_same_hub_stage_costs_time_not_button_count(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "slow")
+    def observe(t, screen):
+        return run.offer(np.full((576,960,3),20,np.uint8),scene=Scene(screen),captured=t,zone="G6_town:1",
+                         kind="town",atlas=False,deaths=0,bound=("move_up",))
+    first = observe(1.,"town")
+    run.ack(first, True,1.02)
+    second = observe(3.5,"town")
+    assert run.last_rewards["delay"] < 0
+    run.ack(second,True,3.55)
+    observe(4.6,"waypoint")
+    assert run.last_rewards["waypoint"] > 0
+    assert not run.last_rewards.get("delay")
+    run.close()
+
+
 def test_verified_portal_arrival_after_loading_rewards_original_decision(tmp_path, monkeypatch):
     run = ScoreRun(tmp_path, FakeEncoder(), "load")
     monkeypatch.setattr(run.policy, "choose", lambda s, a: 1)

@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -25,6 +25,7 @@ class Scene:
     shift: complex = 0j
     signals: tuple = ()
     motion: tuple = ()
+    inventory_closed: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,10 @@ def options(scene, bound):
             continue
         sidebar = (scene.screen == "waypoint" and t.name in ("hideout", "unread")
                    and 903 <= x <= 947 and 84 <= y <= 443)
-        if not sidebar and not validate_click_point_safety(x / 960., y / 576.)[0]:
+        landmark = (scene.inventory_closed and scene.screen in ("hideout","town")
+                    and t.name in ("waypoint","device","ring","stash")
+                    and 65 <= x < 895 and 60 <= y < 435)
+        if not (sidebar or landmark or validate_click_point_safety(x / 960., y / 576.)[0]):
             continue
         kind = {"stone": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -104,6 +108,13 @@ def _action_vector(frame, option):
 
 ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
 STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
+
+
+def action_groups(vectors):
+    categorical = vectors[:, :len(_TYPES)+len(_KEYS)+len(_TARGETS)].copy()
+    movement = categorical[:, len(_TYPES):len(_TYPES)+4]
+    movement[:] = movement.max(axis=1, keepdims=True)
+    return categorical
 
 
 def features(frame, scene, choices, embedding, previous):
@@ -161,22 +172,26 @@ def _pixel(point):
 
 
 def rings(frame):
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    bright = cv2.inRange(hsv, (85, 18, 170), (139, 255, 255))
-    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    b, g, r = cv2.split(frame)
+    blue = (b.astype(np.int16) - r > 28) & (b > 183)
+    bright = ((b > 200) & (g > 105) & (blue | ((r > 188) & (g > 215)))).astype(np.uint8)
+    mask = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    contours, tree = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     locations = []
-    for contour in cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-        x, y, w, h = cv2.boundingRect(contour)
-        if not (48 <= w <= 190 and 60 <= h <= 198 and .46 < w/h < 1.14
-                and 42 <= y and y+h < 470 and x > 25 and x+w < 923):
+    for i, contour in enumerate(contours):
+        if tree[0,i,3] < 0 or len(contour) < 5:
             continue
-        roi = bright[y:y+h, x:x+w] > 0
-        sides = roi[h//3:2*h//3]
-        if (sides[:, :w//3].mean() > .18 and sides[:, 2*w//3:].mean() > .18
-                and sides[:, w//3:2*w//3].mean() < .16
-                and roi[:h//4, w//3:2*w//3].mean() > .14
-                and roi[3*h//4:, w//3:2*w//3].mean() > .12):
-            locations.append((x + w//2, y + h//2))
+        area = cv2.contourArea(contour)
+        if area < 1250:
+            continue
+        (x,y),(w,h),angle = cv2.fitEllipse(contour)
+        if not (32 < w < 115 and 48 < h < 145 and w/h > .42 and
+                35 < x < 925 and 44 < y < 449 and .86 < area * 4 / (np.pi * w * h) < 1.12):
+            continue
+        band = np.zeros_like(mask)
+        cv2.ellipse(band, ((x,y), (w+8,h+8), angle), 1, 9)
+        if bright[band > 0].mean() >= .6 and blue[band > 0].mean() >= .25:
+            locations.append((round(x), round(y)))
     return locations
 
 
@@ -184,7 +199,7 @@ def _waypoint(frame, read_region):
     from .poe2_quest_goal_matcher import _label_features
     template = _label_features()["waypoint"]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    ink = cv2.morphologyEx((gray < 68).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3,4),np.uint8))
+    ink = cv2.morphologyEx((gray < 55).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3,4),np.uint8))
     for left, top, w, h, area in cv2.connectedComponentsWithStats(ink)[2][1:]:
         if not (20 <= w <= 33 and 10 <= h <= 18 and area > .70 * w * h):
             continue
@@ -259,15 +274,15 @@ class Reader:
                         return Scene("death", (Target("revive", p),))
             return None
         if kind in ("town", "hideout"):
-            from .vision_atlas_mapping import _detect_atlas_top_chrome
+            from .vision_atlas_mapping import _detect_atlas_top_chrome, _detect_inventory_panel_header
             if _detect_atlas_top_chrome(frame, 576, 960):
                 if kind == "town":
                     return self.waypoint(frame, cursor)
                 obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                 return self.atlas(frame, obs, cursor)
-            if detail:
+            if detail or any(_detect_inventory_panel_header(frame,576,960,client_y=m) for m in (False,True)):
                 return None
-            return self.hub(frame, kind)
+            return replace(self.hub(frame, kind),inventory_closed=True)
         if detail or kind not in ("field", "combat"):
             return None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
@@ -325,7 +340,7 @@ class Reader:
         targets = []
         words = {"지도장치": "device", "거점": "waypoint", "보관함": "stash", "은신처": "hideout"}
         waypoint = _waypoint(frame, self.region)
-        rows = [] if kind == "town" and waypoint else self.region(frame, (0,0,875,451), 2.)
+        rows = [] if kind == "town" else self.region(frame, (0,0,875,451), 2.)
         for row in rows:
             name = words.get("".join(row["text"].split()))
             if name and 5 <= row["h"] <= 22:

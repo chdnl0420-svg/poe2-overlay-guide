@@ -14,12 +14,12 @@ def _matrix(value, width):
 
 
 class ScorePolicy:
-    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_width=None):
+    def __init__(self, folder, state_dim, action_dim, *, seed=None, group_by=None):
         self.path = Path(folder) / "score_policy_v1.npz"
         self.rng = np.random.default_rng(seed)
         self.state_dim = state_dim
         self.action_dim = action_dim
-        self.group_width = group_width
+        self.group_by = group_by
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
         self.weights = np.zeros((65, action_dim), np.float32)
         self.slow_encoder = self.encoder.copy()
@@ -42,8 +42,8 @@ class ScorePolicy:
         values = self.values(state, actions)
         exp = np.exp((values - values.max()) / .24)
         prior = np.ones_like(exp)
-        if self.group_width:
-            _, ids, sizes = np.unique(np.asarray(actions)[:, :self.group_width], axis=0,
+        if self.group_by is not None:
+            _, ids, sizes = np.unique(self.group_by(np.asarray(actions)), axis=0,
                                       return_inverse=True, return_counts=True)
             prior /= sizes[ids.reshape(-1)]
         exp *= prior
