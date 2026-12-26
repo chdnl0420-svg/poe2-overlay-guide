@@ -121,7 +121,7 @@ def overhead_bars(raw):
         if not (1<=dx<=width+2 and 2<=dy<=round(6*scale) and count>=dx*dy*.61):
             continue
         cx,cy = int(x)+width//2,top+int(y)+int(dy)//2
-        if not 2<x<w-width-3 or not .07*w<cx<.90*w:
+        if not 2<x<w-width-3:
             continue
         stripe = raw[cy-1:cy+2,x:x+width].mean(axis=0)
         blue,green,red = stripe.T
@@ -150,13 +150,19 @@ def _narrow_corridor(edges,ends):
     normal=np.array([-axis[1],axis[0]])
     for direction in (-1,1):
         support=[]
-        for end in ends:
-            grid=(end+direction*normal*np.arange(6,23)[:,None,None]+axis*np.arange(-8,9)[None,:,None])
-            x,y=np.rint(grid).astype(int).transpose(2,0,1)
-            if x.min()<0 or y.min()<0 or x.max()>=edges.shape[1] or y.max()>=edges.shape[0]:break
-            pixels=edges[y,x]>0
-            support.append((int(pixels.any(axis=1).sum()),int(pixels.sum())))
-        if len(support)==2 and all(n>=9 and 13<=v<=86 for n,v in support):
+        for side,end in zip((-1,1),ends):
+            for slope in (0.,.5,1.):
+                along=(direction*normal+side*slope*axis)/np.hypot(1.,slope)
+                across=np.array([-along[1],along[0]])
+                grid=end+along*np.arange(6,23)[:,None,None]+across*np.arange(-8,9)[None,:,None]
+                x,y=np.rint(grid).astype(int).transpose(2,0,1)
+                if x.min()<0 or y.min()<0 or x.max()>=edges.shape[1] or y.max()>=edges.shape[0]:
+                    continue
+                pixels=edges[y,x]>0
+                if pixels.any(axis=1).sum()>=9 and 13<=pixels.sum()<=86:
+                    support.append(slope)
+                    break
+        if len(support)==2 and 0. in support:
             return True
     return False
 
@@ -285,6 +291,11 @@ _ALLOWED = {
 def aim_point(x,y):
     if x<440 and y>=240:
         return 440,round(245+(y-245)*40./(480-x))
+    if x>755:
+        return 580,round(245+(y-245)*100./(x-480))
+    if x<110 or y<90 or y>442:
+        scale=100./max(abs(x-480),abs(y-245))
+        return round(480+(x-480)*scale),round(245+(y-245)*scale)
     return x,y
 
 
@@ -324,11 +335,9 @@ def options(scene, bound):
     if scene.screen == "field":
         choices.extend(Option("play", m, duration=1.6) for m in moves if m)
         aim = []
-        visible = tuple((x,y+24) for x,y,_ in scene.bars)
-        for x,y in visible + scene.motion:
-            if not 80 < x < 775 or not 70 < y < 510:
-                continue
-            x,y=aim_point(x,y)
+        visible = tuple(aim_point(x,y+24) for x,y,_ in scene.bars)
+        moving = tuple(aim_point(x,y) for x,y in scene.motion if 80<x<775 and 70<y<510)
+        for x,y in visible + moving:
             if 110 <= x <= 755 and 90 <= y <= 442:
                 aim.append((x,y))
         aim = tuple(dict.fromkeys(aim[:6] + [(480, 175), (352, 200), (575, 236), (480, 357),

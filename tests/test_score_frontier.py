@@ -11,6 +11,20 @@ def sample():
     return raw,(cx,cy)
 
 
+def test_narrow_turn_with_one_flared_wall_needs_independent_support_on_both_sides():
+    from play_runtime.vision_score_scene import _narrow_corridor
+    edges=np.zeros((100,100),np.uint8)
+    ends=[np.array([61.,56.]),np.array([56.,38.])]
+    cv2.line(edges,(56,38),(28,46),255,2)
+    cv2.line(edges,(61,56),(44,80),255,2)
+    assert _narrow_corridor(edges,ends)
+    empty=np.zeros_like(edges)
+    cv2.line(empty,(56,38),(28,46),255,2)
+    assert not _narrow_corridor(empty,ends)
+    cv2.line(empty,(61,56),(79,76),255,2)
+    assert not _narrow_corridor(empty,ends)
+
+
 def test_only_measured_map_edges_can_supply_direction_not_input():
     raw,(x,y)=sample()
     cv2.ellipse(raw,(x,y+14),(84,75),0,45,135,(180,139,68),3)

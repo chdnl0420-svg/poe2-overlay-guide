@@ -66,6 +66,21 @@ def test_ui_outcome_memory_only_matches_confirmed_choices_in_same_context(tmp_pa
     assert p.probabilities(x,a,v2,w2)[1]<after[1]
 
 
+def test_combat_credit_for_aim_direction_reverses_with_measured_score(tmp_path):
+    from play_runtime.vision_score_policy import CombatValue
+    for sign in (1,-1):
+        m=CombatValue(tmp_path/"decisions.jsonl")
+        names=["move_up+mouse_right","move_up+mouse_right"]
+        for n in range(30):
+            for i,key in enumerate(names):
+                m.observe(dict(source="score_policy",event="result",ack=True,session="run",
+                               captured=n*2+i,screen="field",bars=[[420,245,66]],action=key,
+                               aim_relation="projected" if i else "",scores={"life":sign*(2*i-1)*.25}))
+        a,b=m.values(names,aligned=[False,True])
+        assert sign*(b-a)>.6
+        assert m.samples==60
+
+
 def test_short_term_advantage_cannot_erase_long_term_policy(tmp_path):
     state, actions = inputs()
     p = ScorePolicy(tmp_path, 3, 3, seed=8)

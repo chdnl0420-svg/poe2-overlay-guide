@@ -7,6 +7,24 @@ def sample():
     return np.full((1351,2560,3),38,np.uint8)
 
 
+def test_fully_visible_side_bar_can_be_aimed_without_touching_quest_sidebar():
+    from play_runtime.vision_score_scene import aim_relation
+    raw=sample()
+    raw[447:456,2279:2353]=(10,13,25)
+    raw[448:455,2281:2351]=(15,21,42)
+    raw[450:453,2281:2337]=(30,40,186)
+    bars=overhead_bars(raw)
+    assert len(bars)==1 and bars[0][0]==868
+    pool=options(Scene("field",bars=bars),("mouse_right","skill_8"))
+    aligned=[p for p in pool if aim_relation(p,bars)]
+    assert {o.keys for o in aligned}=={("mouse_right",),("skill_8",)}
+    for p in aligned:
+        x,y=p.point
+        assert 480<x<590 and abs((y-245)/(x-480)-(bars[0][1]+24-245)/388)<.01
+        assert aim_relation(p,bars)=="projected"
+    assert not any(p.point and p.point[0]>755 for p in pool)
+
+
 def test_clipped_aim_preserves_line_of_fire_evidence_without_marking_a_direct_hit():
     from play_runtime.vision_score_scene import aim_relation
     scene=Scene("field",bars=((414,373,26),(354,456,19)))

@@ -738,7 +738,7 @@ class ScoreRun:
         self.rewards.clear()
         adjustment = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
-            adjustment = (self.combat.values(self._name(c) for c in choices),)
+            adjustment = (self.combat.values((self._name(c) for c in choices),aligned=vectors[:,-1]),)
         elif scene.screen in self.interface.screens:
             adjustment = self.interface.estimate(scene.screen,scene.signals,
                                                  (t.name for t in scene.targets),

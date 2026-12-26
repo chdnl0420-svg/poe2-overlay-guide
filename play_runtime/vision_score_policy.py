@@ -176,7 +176,7 @@ class CombatValue:
                 or row.get("event") not in ("result", "delayed_result", "terminal_correction")):
             return
         key = row["session"], row["captured"]
-        group = self.group(row["action"])
+        group = self.group(row["action"]),bool(row.get("aim_relation") or row.get("aim_on_bar"))
         reward = sum(row["scores"].values())
         if not np.isfinite(reward):
             return
@@ -197,9 +197,10 @@ class CombatValue:
         self.results[key] = group, reward
         self.sums[group] += np.tanh(5 * reward)
 
-    def values(self, names):
+    def values(self, names, aligned=None):
         mean = sum(self.sums.values()) / max(1, self.samples)
-        groups = [self.group(name) for name in names]
+        groups = [(self.group(name),bool(aligned[i]) if aligned is not None else False)
+                  for i,name in enumerate(names)]
         return np.array([(self.sums[g] - self.counts[g] * mean) / (self.counts[g] + 8.)
                          for g in groups], np.float32)
 
