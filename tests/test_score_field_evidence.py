@@ -157,6 +157,25 @@ def test_partial_hud_cover_and_bright_background_do_not_destroy_the_health_obser
     assert len(overhead_bars(raw))==1
 
 
+def test_parallel_reader_reports_current_gate_and_bars_from_one_image(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from play_runtime import vision_score_scene as scene
+    f=np.zeros((576,960,3),np.uint8)
+    raw=sample()
+    r=scene.Reader()
+    r.bind(f,raw)
+    monkeypatch.setattr(r,"life_ratio",lambda *args: .94)
+    monkeypatch.setattr(r,"field",lambda *args:scene.Scene("field"))
+    monkeypatch.setattr(scene,"overhead_bars",lambda im:((450,220,49),))
+    monkeypatch.setattr(scene,"frontier_offsets",lambda im:((175,60),) if im is raw else ())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result=r.read(f,"combat","",None,True,False,map_pool=pool)
+        assert result.offset==(175,60) and result.bars==((450,220,49),)
+        r.bind(f,raw.copy())
+        result=r.read(f,"combat","",None,True,False,map_pool=pool)
+        assert result.offset is None and result.bars
+
+
 def test_enemy_observation_does_not_scan_or_forget_a_tracked_gate(monkeypatch):
     from play_runtime import vision_score_scene as scene
     f=np.zeros((576,960,3),np.uint8)

@@ -6846,6 +6846,7 @@ def _play(
                         return score_run.reader.read(
                             pixels, pre_kind, detail, cursor, zone_tracker.is_atlas_map, banner,
                             private_hub=score_run.private_hub(zone_tracker.instance_key, after),
+                            map_pool=score_run.encode_pool if pixels is frame else None,
                         )
 
                     banner = after >= score_run.next_banner

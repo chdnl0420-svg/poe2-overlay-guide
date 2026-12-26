@@ -11,7 +11,7 @@ import time
 import cv2
 import numpy as np
 
-from . import vision_judge
+from . import vision_judge, vision_io_core
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
 from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
@@ -71,7 +71,7 @@ class ScoreRun:
         folder = Path(root) / "score_rl"
         self.session = session
         self.encoder = encoder
-        self.encode_pool = ThreadPoolExecutor(max_workers=1,thread_name_prefix="score-image")
+        self.encode_pool = ThreadPoolExecutor(max_workers=3,thread_name_prefix="score-image")
         self.policy = ScorePolicy(folder, STATE_DIM, ACTION_DIM, group_by=action_groups,
                                   previous_dim=PRE_MAP_STATE_DIM, movement=MOVEMENT_SLICE, targets=TARGET_SLICE,
                                   duration=PRE_BAR_ACTION_DIM-4, previous_action_dim=PRE_BAR_ACTION_DIM)
@@ -441,10 +441,14 @@ class ScoreRun:
         if self.pending and captured-self.ack_time<self.pending.action.duration:
             return read(),None
         task=self.encode_pool.submit(self.encoder.encode,frame)
+        masks=self.encode_pool.submit(vision_io_core.build_interaction_zones_bgr,frame)
         try:
             scene=read()
         finally:
             encoded=task.result()
+            zones=masks.result()
+        if scene is not None and scene.screen=="field":
+            scene=replace(scene,zones=zones)
         return scene,encoded
 
     def close(self):
@@ -545,9 +549,9 @@ class ScoreRun:
                 self.rewards["explore" if movement > 0 else "stall" if self.exploration.stalled else "loop"] += movement
             scene = replace(scene, enemy=enemy, shift=self.exploration.shift,
                             stalled=self.exploration.stalled, motion=self.exploration.motion)
-            if captured-self.last_danger < 2. or self.book.last_clear == zone:
+            if self.book.last_clear == zone:
                 scene = replace(scene,offset=None,remaining=None)
-            elif atlas and frame is self.reader.frame:
+            elif atlas and frame is self.reader.frame and captured-self.last_danger>=2.:
                 raw=self.reader.original
                 overlay=_overlay_crop(raw,760,652)
                 if overlay is not None:
@@ -587,6 +591,8 @@ class ScoreRun:
                 if self.refill_seen>=2:
                     signals.add("supplied")
         field = scene.screen == "field" and atlas and zone not in self.book.cleared and not deaths
+        evading = field and captured-self.last_danger<2.
+        self.policy.distance_enabled = not evading
         if field and scene.goal_id is not None:
             key=f"{zone}/frontier/{scene.goal_id}"
         elif field and self.landmark_key.startswith(zone+"/frontier/"):
@@ -603,7 +609,7 @@ class ScoreRun:
                     or (self.exploration.verified >= 2 and abs(self.exploration.position-self.start_position) >= 12)):
                 self.moved = True
                 self.rewards.pop("stall",None)
-        if field and scene.goal_id is None and key!=zone:
+        if evading or (field and scene.goal_id is None and key!=zone):
             progress=self.landmark.observe(None)
         else:
             progress=self.landmark.observe(scene.offset,scene.remaining)

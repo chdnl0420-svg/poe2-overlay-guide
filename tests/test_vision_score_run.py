@@ -70,6 +70,33 @@ def step(run, t, scene=None, deaths=0):
                      kind="combat", atlas=False, deaths=deaths, bound=("move_up", "move_left", "mouse_right"))
 
 
+def test_first_pass_masks_unavailable_aim_once_per_frame_before_sampling(tmp_path,monkeypatch):
+    from play_runtime import vision_io_core as bot
+    from play_runtime.vision_score_scene import options
+    f=np.zeros((576,960,3),np.uint8)
+    mask=np.zeros((576,960),np.uint8)
+    seen=[]
+    def zones(frame):
+        assert frame is f
+        seen.append(frame)
+        return SimpleNamespace(forbidden=mask.copy(),waypoint_mask=mask.copy(),attack_mask=None)
+    monkeypatch.setattr(bot,"build_interaction_zones_bgr",zones)
+    run=ScoreRun(tmp_path,FakeEncoder(),"mask")
+    def read():
+        return Scene("field",life=1.,bars=((480,151,46),))
+    mask[175,480]=255
+    scene,encoded=run.read_parallel(f,1.,read)
+    keys=("move_up","mouse_right","dodge")
+    choices=options(scene,keys)
+    assert len(seen)==1 and not any(c.point==(480,175) for c in choices)
+    assert any(c.keys==("move_up",) for c in choices)
+    assert any(c.point and "mouse_right" in c.keys for c in choices)
+    mask.fill(0)
+    scene,_=run.read_parallel(f,2.,read)
+    assert len(seen)==2 and any(c.point==(480,175)for c in options(scene,keys))
+    run.close()
+
+
 def test_same_frame_encoding_overlaps_read_and_policy_is_evaluated_once(tmp_path,monkeypatch):
     from threading import Event
     started,scanned=Event(),Event()
@@ -336,6 +363,24 @@ def test_costs_measure_stall_and_resource_loss_not_a_specific_key_or_evade(tmp_p
     run.ack(step2,True,2.85)
     take(4.7,.5)
     assert run.totals["delay"]==before["delay"] and run.totals["mana"]==before["mana"]
+    run.close()
+
+
+def test_combat_keeps_measured_route_in_model_without_scoring_evasion(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"danger_route")
+    frame=np.zeros((576,960,3),np.uint8)
+    def take(t,offset,bars):
+        return run.offer(frame,scene=Scene("field",life=.94,bars=bars,offset=offset,remaining=offset[1]),
+                         captured=t,zone="MapShrine:2",kind="combat",atlas=True,deaths=0,
+                         bound=("move_up","move_down","mouse_right"))
+    a=take(1.,(0,120),())
+    run.ack(a,True,1.02)
+    during=take(3.,(0,95),((570,214,51),))
+    np.testing.assert_allclose(during.state[-3:],[1.,0.,95/160])
+    assert not run.totals["approach"] and not run.totals["loop"]
+    run.ack(during,True,3.02)
+    retreat=take(4.8,(0,160),((530,240,31),))
+    assert retreat.state[-3] and not run.totals["loop"] and not run.totals["stall"]
     run.close()
 
 

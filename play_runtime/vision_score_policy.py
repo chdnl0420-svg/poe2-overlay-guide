@@ -214,6 +214,7 @@ class ScorePolicy:
         self.action_dim = action_dim
         self.group_by = group_by
         self.chosen_probability = 0.
+        self.distance_enabled = True
         self.targets = targets
         self.distance = DistanceValue(movement,duration) if movement is not None else None
         self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
@@ -244,7 +245,7 @@ class ScorePolicy:
         x = _matrix([state], self.state_dim)
         a = _matrix(actions, self.action_dim)
         q = a @ (self._hidden(x, self.encoder) @ self.weights)[0]
-        if self.distance is not None:
+        if self.distance is not None and self.distance_enabled:
             count=min(160,len(self.replay),self.updates-self.area_start) if self.visual_width else 0
             recent=[self.replay[-i-1] for i in range(count)]
             q += self.distance.values(x[0], a, recent, self.visual_width)

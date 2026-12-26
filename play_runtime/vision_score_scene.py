@@ -1,6 +1,6 @@
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -33,6 +33,7 @@ class Scene:
     remaining: float | None = None
     frontiers: tuple = ()
     goal_id: int | None = None
+    zones: object = field(default=None,repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -356,6 +357,16 @@ def options(scene, bound):
                 choices.append(Option("play", (key,)))
             else:
                 choices.extend(Option("play", (key,), p) for p in aim if p[0] < 590)
+    if scene.screen=="field" and scene.zones is not None:
+        zones=scene.zones
+        blocked=set()
+        for x,y in {c.point for c in choices if c.kind=="play" and c.point}:
+            masks=[zones.forbidden,zones.waypoint_mask]
+            if x/960>=.62 and zones.attack_mask is not None:
+                masks.append(zones.attack_mask)
+            if any(m[y-12:y+13,x-12:x+13].any() for m in masks):
+                blocked.add((x,y))
+        choices=[c for c in choices if c.kind!="play" or c.point not in blocked]
     return choices
 
 
@@ -725,7 +736,7 @@ class Reader:
             self.ocr.close()
             self.ocr = None
 
-    def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False):
+    def read(self, frame, kind, detail, cursor, atlas, poll_banner, *, private_hub=False,map_pool=None):
         if detail == "채팅 입력창":
             if kind == "hideout" and private_hub:
                 from .vision_atlas_mapping import _detect_inventory_panel_header
@@ -785,14 +796,15 @@ class Reader:
             return replace(hub,inventory_closed=True,offset=offset)
         if detail or kind not in ("field", "combat"):
             return None
+        scan=map_pool.submit(frontier_offsets,self.original) if atlas and map_pool and frame is self.frame else None
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
         if frame is self.frame:
             hp = self.life_ratio(frame,hp)
         field = self.field(frame, atlas, poll_banner)
         bars=overhead_bars(self.original) if frame is self.frame else ()
-        if bars:
+        if bars and scan is None:
             return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,bars=bars)
-        points = frontier_offsets(self.original) if atlas and frame is self.frame else ()
+        points = scan.result() if scan else frontier_offsets(self.original) if atlas and frame is self.frame else ()
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals,
                      offset=self.track_frontier(points),bars=bars,frontiers=points)
 
