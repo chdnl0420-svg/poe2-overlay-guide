@@ -16,6 +16,26 @@ from .vision_score_policy import ScorePolicy
 from .vision_score_scene import ACTION_DIM, STATE_DIM, Option, Reader, features, options
 
 
+def health_bar(frame):
+    pixels = frame[13:24, 395:565].astype(np.int16)
+    blue, green, red = pixels.transpose(2, 0, 1)
+    text = (pixels.min(axis=2) >= 84) & (pixels.max(axis=2) - pixels.min(axis=2) < 72)
+    filled = (red >= 55) & (red > 2 * green) & (red > 2 * blue)
+    if (16 <= text[:, 22:148].sum() <= 580 and (pixels.mean(axis=2) < 78).mean() > .62
+            and np.mean(frame[11, 395:565]) > np.mean(frame[12, 395:565]) + 5):
+        supported = (filled | text).sum(axis=0) >= 5
+        start = np.flatnonzero(supported[:5])
+        if start.size:
+            end = np.flatnonzero(~supported[start[0]:])
+            width = int(start[0] + end[0]) if end.size else pixels.shape[1]
+            if width >= 2 and filled[:, :width].sum() >= 4 * width:
+                return (395,13,11), text[:,22:148], width
+    try:
+        return vision_judge._bar(frame)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Offer:
     captured: float
@@ -52,7 +72,6 @@ class ScoreRun:
         self.approved = self.rejected = 0
         self.next_banner = 0.
         self.was_open = set()
-        self.portal_rewarded = set()
         self.activation = None
         self.last_attack = -10.
         self.xp_floor = None
@@ -65,11 +84,15 @@ class ScoreRun:
         self.deaths = 0
         self.deferred = None
         self.interrupted_death = False
+        self.resolved = None
 
     def unverified(self, captured, zone, deaths):
         pending = self.pending or self.deferred
+        resolved = self.resolved
         previous_death = self.interrupted_death or bool(deaths)
         self.interrupt()
+        if resolved and resolved[0].zone == zone and 0 < captured - resolved[0].captured <= 6.:
+            self.resolved = resolved
         travel = pending and pending.action.label in ("ring", "revive", "hideout", "activate")
         if pending and ((pending.screen == "field" and zone == pending.zone) or travel) and (
                 0 < captured - self.ack_time <= (20. if travel else 6.)):
@@ -118,6 +141,7 @@ class ScoreRun:
 
     def interrupt(self):
         self.pending = self.proposal = None
+        self.resolved = None
         self.deferred = None
         self.interrupted_death = False
         self.rewards.clear()
@@ -129,17 +153,14 @@ class ScoreRun:
         self.was_open.clear()
 
     def _observe_enemy(self, frame):
-        try:
-            bar = vision_judge._bar(frame)
-        except ValueError:
-            bar = None
+        bar = health_bar(frame)
         if bar is None:
             self.last_enemy = None
             return 0.
         anchor, name, width = bar
         if self.last_enemy is not None:
             old, marker, lowest = self.last_enemy
-            if old == anchor and np.count_nonzero(name != marker) < max(6, name.sum() * .11):
+            if old == anchor and marker.shape == name.shape and np.count_nonzero(name != marker) < max(6, name.sum() * .18):
                 if lowest - width >= 4:
                     self.rewards["damage"] += min(.65, (lowest - width) / 260.)
                     self.last_enemy = anchor, name, width
@@ -185,13 +206,13 @@ class ScoreRun:
             self.vitality.observe(None)
             self.resolve_combat(0, None, captured, deaths)
             self.last_enemy = None
-        if (scene.screen == "field" and self.pending and self.pending.zone == zone
-                and "ring" in visible - self.was_open and zone not in self.portal_rewarded
-                and (not atlas or zone in self.book.cleared)):
-            self.rewards["portal_visible"] += .35
-            self.portal_rewarded.add(zone)
-        self.was_open = visible
         signals = set(scene.signals)
+        if (scene.screen == "field" and self.pending and self.pending.zone == zone
+                and self.pending.action.label == "button" and "ring" in visible - self.was_open):
+            signals.add("new_portal")
+        if scene.screen == "waypoint":
+            signals.add("waypoint")
+        self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
         self.rewards.update(self.book.observe(zone, kind, atlas, deaths, signals))
@@ -221,6 +242,16 @@ class ScoreRun:
         self.interrupted_death = False
         scene = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
         previous = self.pending
+        if deaths and not previous and self.resolved:
+            last, x, a = self.resolved
+            self.resolved = None
+            if (last.screen == "field" and last.zone == zone and 0 < captured - last.captured <= 6.
+                    and self.policy.correct_terminal(x, a, -4. * deaths)):
+                penalty = {"death": -4. * deaths}
+                self.totals.update(penalty)
+                self.last_rewards = penalty
+                self._log(last, "terminal_correction", True, penalty)
+                self.policy.save()
         if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
                 and captured - self.ack_time < previous.action.duration):
             return None
@@ -234,6 +265,7 @@ class ScoreRun:
             else:
                 self.policy.update(previous.state, previous.vector, sum(self.rewards.values()),
                                    None if terminal else state, None if terminal else vectors)
+                self.resolved = None if terminal else (previous, *self.policy.replay[-1][:2])
                 self.totals.update(self.rewards)
                 self.last_rewards = dict(self.rewards)
                 self._log(previous, "result", True, self.last_rewards)
@@ -258,6 +290,7 @@ class ScoreRun:
             self.rejected += 1
             return
         self.approved += 1
+        self.resolved = None
         self.ack_time = at
         if any(k == "mouse_right" or k.startswith("skill_") for k in proposal.action.keys):
             self.attack_confirmed(at)

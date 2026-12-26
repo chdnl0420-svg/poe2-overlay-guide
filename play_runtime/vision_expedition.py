@@ -117,6 +117,7 @@ class Expedition:
         self.cleared = set(data.get("cleared", ()))
         self.returned = set(data.get("returned", ()))
         self.stages = set(data.get("stages", ()))
+        self.portals = set(data.get("portals", ()))
         self.cycles = data.get("cycles", 0)
         self.last_clear = data.get("last_clear", "")
         self.streak = 0
@@ -126,7 +127,7 @@ class Expedition:
         tmp = self.path.with_suffix(".tmp")
         data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
                     returned=sorted(self.returned), stages=sorted(self.stages),
-                    cycles=self.cycles, last_clear=self.last_clear)
+                    portals=sorted(self.portals), cycles=self.cycles, last_clear=self.last_clear)
         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
         os.replace(tmp, self.path)
 
@@ -173,6 +174,16 @@ class Expedition:
               and not deaths and "town" not in self.stages):
             reward["town"] = 1.
             self.stages.add("town")
+        if (kind in ("combat", "field") and not atlas and changed and not deaths
+                and self.kind in ("town", "hideout")):
+            reward["wrong_destination"] = -1.25
+        if kind == "town" and "waypoint" in signals and "waypoint" not in self.stages:
+            reward["waypoint"] = .6
+            self.stages.add("waypoint")
+        if ("new_portal" in signals and kind in ("field", "combat") and not deaths
+                and (not atlas or zone in self.cleared) and zone not in self.portals):
+            reward["portal_visible"] = .35
+            self.portals.add(zone)
         self.zone, self.kind = zone, kind
         if changed or reward:
             self.save()

@@ -35,6 +35,24 @@ def test_scene_does_not_destroy_instance_identity_and_respawn_is_not_a_new_map()
     assert not tracker.instance_key
 
 
+def test_generated_area_kind_wins_over_unknown_translated_names():
+    tracker = _ZoneTracker()
+    tracker.bind_target(36)
+    for area, label, kind in (("G6_town", "남은 모든 것", "town"),
+                              ("G9_town", "새로운 장소", "town"),
+                              ("HideoutShrine", "확인된 장소", "hideout"),
+                              ("MapPlaza", "대광장", "combat")):
+        feed(tracker, f'Generating level 64 area "{area}" with seed 1',
+             '[SCENE] Set Source [(null)]', f'[SCENE] Set Source [{label}]',
+             f'[LOADING SCREEN] ({label}) Duration = 1.5 seconds')
+        assert tracker.instance_key == f"{area}:1"
+        assert tracker.log_zone_name == label
+        assert tracker.log_zone_kind == kind
+    feed(tracker, "[SCENE] Set Source [킹스마치]")
+    assert tracker.log_zone_kind == "town" and not tracker.instance_key
+    assert not tracker.is_atlas_map
+
+
 def test_silence_and_elapsed_time_are_never_completion_proof():
     for elapsed, idle in [(10, 26), (241, 0), (7200, 600)]:
         obs = build_atlas_observation_from_frame(
@@ -136,6 +154,22 @@ def test_progress_needs_continuous_frames_and_no_ui_jump():
     tour = Exploration()
     for x in range(12):
         assert tour.observe(np.full((576, 960, 3), x * 11, np.uint8), 1.) == 0
+
+
+def test_no_score_farming_by_looping_town_and_campaign_or_opening_same_portal(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    book.observe("G6_4:13", "combat",False,0,set())
+    assert book.observe("G6_4:13","combat",False,0,{"new_portal"})["portal_visible"] > 0
+    assert "town" in book.observe("G6_town:1","town",False,0,set())
+    book = Expedition(tmp_path)
+    assert book.observe("G6_4:13","combat",False,0,set())["wrong_destination"] < 0
+    assert not book.observe("G6_4:13","combat",False,0,{"new_portal"})
+    assert not book.observe("G6_town:1","town",False,0,set())
+    assert "waypoint" in book.observe("G6_town:1","town",False,0,{"waypoint"})
+    assert not book.observe("G6_town:1","town",False,0,{"waypoint"})
+    assert "hideout" in book.observe("HideoutShrine:1","hideout",False,0,set())
+    assert book.observe("MapPlaza:2","combat",True,0,set())["entered"] > 0
 
 
 def test_map_signal_recognizes_objective_not_remaining_text_or_gold():

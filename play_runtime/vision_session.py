@@ -1603,8 +1603,14 @@ class _ZoneTracker:
             generated = _ZONE_AREA_GEN_RE.match(body)
             if generated:
                 self._instance_key = f"{generated[1]}:{generated[2]}"
-            elif self._log_zone_kind != kind:
-                self._instance_key = ""
+            elif self._instance_key:
+                source = self._instance_key.partition(":")[0].lower()
+                if norm_key == self._log_zone_key:
+                    kind = self._log_zone_kind
+                elif self._log_zone_key == source and kind == "combat":
+                    kind = self._log_zone_kind
+                else:
+                    self._instance_key = ""
             self._log_zone_kind = kind
             self._log_zone_key = norm_key
             self._log_zone_name = extracted.strip()
@@ -1702,7 +1708,10 @@ class _ZoneTracker:
             return self._last_kind, False
         self._last_poll_mono = mono_now
         self._poll_log(mono_now)
-        kind, key, zname = self._read_controller_zone()
+        if self._instance_key:
+            kind, key, zname = self._log_zone_kind, self._log_zone_key, self._log_zone_name
+        else:
+            kind, key, zname = self._read_controller_zone()
         if kind == "unknown":
             kind, key, zname = self._log_zone_kind, self._log_zone_key, self._log_zone_name
         if kind == "unknown":
@@ -6945,6 +6954,10 @@ def _play(
                                 wire.finish(actions, prediction, None, acked)
                             if acked and sent and decision:
                                 feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
+                    except demo._End as exc:
+                        if str(exc) != "unsafe_screen":
+                            raise
+                        rejection = "unsafe_screen"
                     except _Stop as exc:
                         rejection = exc.code
                         if exc.code not in _PER_ACTION_VETO_CODES:
@@ -6961,7 +6974,9 @@ def _play(
                                 )
                         if not acked:
                             release_held_inputs()
-                            if not decision:
+                            if rejection == "unsafe_screen":
+                                score_run.unverified(after, zone_id, 0)
+                            elif not decision:
                                 score_run.interrupt()
                             diag.record_drop(rejection)
 

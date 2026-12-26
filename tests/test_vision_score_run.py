@@ -120,6 +120,51 @@ def test_rejection_reason_does_not_train_or_leak_raw_data(tmp_path):
     run.close()
 
 
+def test_death_after_rejection_revises_last_executed_result_exactly_once(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "miss")
+    first = step(run,1.)
+    run.ack(first,True,1.04)
+    missed = step(run,3.6)
+    run.ack(missed,False,3.65,reason="unsafe_screen")
+    run.unverified(3.8, "G6_4:2", 0)
+    dead = Scene("death", targets=(Target("revive",(480,420)),))
+    step(run,4.2, dead, deaths=1)
+    assert run.snapshot()["totals"]["death"] == -4
+    assert len(run.policy.replay) == 1
+    assert run.policy.replay[0][2] == -4
+    assert not len(run.policy.replay[0][4])
+    step(run,5.5,dead, deaths=1)
+    assert run.snapshot()["totals"]["death"] == -4
+    run.close()
+
+
+def test_short_health_fill_requires_frame_and_same_label_for_damage(tmp_path):
+    from play_runtime.vision_score_run import health_bar
+    run = ScoreRun(tmp_path, FakeEncoder(), "target")
+    def bar(fill, shift=0):
+        frame = np.zeros((576,960,3),np.uint8)
+        frame[10:28,394:566] = 24
+        frame[11,394:566] = 41
+        frame[13:24,395:395+fill] = (22,25,110)
+        frame[16:22,451+shift:511+shift:3] = 159
+        return frame
+    f = bar(37)
+    assert health_bar(f)[2] == 37
+    assert run._observe_enemy(f) > 0
+    run._observe_enemy(bar(9, 2))
+    assert not run.rewards["damage"]
+    run._observe_enemy(bar(37))
+    run._observe_enemy(bar(9))
+    assert run.rewards["damage"] > 0
+    prev = run.rewards["damage"]
+    run._observe_enemy(bar(37))
+    run._observe_enemy(bar(9))
+    assert run.rewards["damage"] == prev
+    f[12:26,420:545] = 22
+    assert health_bar(f) is None
+    run.close()
+
+
 def test_ack_of_activate_does_not_become_activation_until_visible(tmp_path):
     from play_runtime.vision_score_scene import Option
     run = ScoreRun(tmp_path, FakeEncoder(), "history")

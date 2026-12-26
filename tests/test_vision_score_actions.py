@@ -153,3 +153,37 @@ def test_reader_warmup_does_not_require_or_publish_a_live_frame(monkeypatch):
     reader.warmup()
     assert calls == [0]
     assert reader.frame is None and reader.original is None
+
+
+def test_local_caption_on_blue_floor_is_offered_only_when_verified(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    reader = Reader()
+    shot = np.zeros((576,960,3),np.uint8)
+    shot[141:218,302:390] = (249,163,91)
+    shot[174:187,330:355] = 15
+    def read(patch, scale):
+        return [{"text":"거점"}] if patch.shape[1] == 40 else []
+    monkeypatch.setattr(reader, "read_text", read)
+    scene = reader.hub(shot,"town")
+    assert len(scene.targets) == 1 and scene.targets[0].name == "waypoint"
+    assert abs(scene.targets[0].point[0]-342) < 3
+    monkeypatch.setattr(reader, "read_text", lambda *args: [])
+    assert reader.hub(shot,"town").targets == ()
+
+
+def test_waypoint_sidebar_can_only_hover_until_verified_hideout(monkeypatch):
+    import cv2
+    from play_runtime.vision_score_scene import Reader
+    from play_runtime import vision_atlas_mapping as atlas
+    reader = Reader()
+    frame = np.zeros((576,960,3),np.uint8)
+    for y in (170,201,232,263):
+        cv2.circle(frame,(935,y),11,(147,178,201),2)
+    monkeypatch.setattr(reader,"read_text",lambda *args: [])
+    proposed = options(reader.waypoint(frame, None), ())
+    assert {a.kind for a in proposed} == {"wait","hover"}
+    monkeypatch.setattr(reader,"read_text",lambda *args: [{"text":"클릭하여 은신처로 이동"}])
+    proposed = options(reader.waypoint(frame, (935,170)), ())
+    assert any(a.kind == "click" and a.label == "hideout" for a in proposed)
+    monkeypatch.setattr(atlas,"_detect_inventory_panel_header",lambda *args,**kwargs: True)
+    assert reader.waypoint(frame,(935,170)) is None

@@ -51,7 +51,7 @@ _ALLOWED = {
     "hideout": {"device", "ring", "stash", "waypoint"},
     "atlas": {"node", "activate", "unread", "stone", "close", "inventory"},
     "death": {"revive"},
-    "waypoint": {"hideout", "close"},
+    "waypoint": {"hideout", "unread", "close"},
     "stash": {"unread", "stone", "tab", "close"},
 }
 
@@ -62,7 +62,9 @@ def options(scene, bound):
         x, y = t.point
         if t.name not in _ALLOWED.get(scene.screen, ()):
             continue
-        if not validate_click_point_safety(x / 960., y / 576.)[0]:
+        sidebar = (scene.screen == "waypoint" and t.name in ("hideout", "unread")
+                   and 903 <= x <= 947 and 84 <= y <= 443)
+        if not sidebar and not validate_click_point_safety(x / 960., y / 576.)[0]:
             continue
         kind = {"stone": "transfer", "unread": "hover"}.get(t.name, "click")
         choices.append(Option(kind, point=(x, y), label=t.name))
@@ -178,10 +180,24 @@ def rings(frame):
     return locations
 
 
-def _waypoint(frame):
+def _waypoint(frame, read_region):
     from .poe2_quest_goal_matcher import _label_features
     template = _label_features()["waypoint"]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    ink = cv2.morphologyEx((gray < 68).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3,4),np.uint8))
+    for left, top, w, h, area in cv2.connectedComponentsWithStats(ink)[2][1:]:
+        if not (20 <= w <= 33 and 10 <= h <= 18 and area > .70 * w * h):
+            continue
+        x, y = int(left + w//2 - 1), int(top + h//2)
+        if not (65 < x < 895 and 60 < y < 435):
+            continue
+        hsv = cv2.cvtColor(frame[y-50:y+50,x-60:x+60], cv2.COLOR_BGR2HSV)
+        if cv2.countNonZero(cv2.inRange(hsv,(94,70,115),(130,255,255))) < 1200:
+            continue
+        for d in (0, 1, -1):
+            rows = read_region(frame, (x-20+d, y-11+d, x+20+d, y+11+d), 6.)
+            if any(re.fullmatch(r"\W*거\s*점\W*", row["text"]) for row in rows):
+                return x,y
     _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED))
     x, y = x + template.shape[1] // 2, y + template.shape[0] // 2
     if score >= .56 and 65 < x < 895 and 70 < y < 430:
@@ -246,12 +262,7 @@ class Reader:
             from .vision_atlas_mapping import _detect_atlas_top_chrome
             if _detect_atlas_top_chrome(frame, 576, 960):
                 if kind == "town":
-                    targets = []
-                    for row in self.region(frame, (0,0,960,468), 2.):
-                        if "".join(row["text"].split()) == "은신처":
-                            point = round(row["x"] + row["w"]/2), round(row["y"] + row["h"]/2)
-                            targets.append(Target("hideout", point))
-                    return Scene("waypoint", tuple(targets))
+                    return self.waypoint(frame, cursor)
                 obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
                 return self.atlas(frame, obs, cursor)
             if detail:
@@ -262,6 +273,29 @@ class Reader:
         hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
         field = self.field(frame, atlas, poll_banner)
         return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals)
+
+    def waypoint(self, frame, cursor):
+        from .vision_atlas_mapping import _detect_inventory_panel_header
+        if any(_detect_inventory_panel_header(frame,576,960,client_y=client) for client in (False,True)):
+            return None
+        crop = cv2.cvtColor(frame[70:460,886:], cv2.COLOR_BGR2GRAY)
+        mask = cv2.morphologyEx((crop > 87).astype(np.uint8),cv2.MORPH_CLOSE,np.ones((4,4),np.uint8))
+        centers = []
+        for x,y,w,h,area in cv2.connectedComponentsWithStats(mask)[2][1:]:
+            if 8 <= w <= 36 and 8 <= h <= 39 and area > 39:
+                cx,cy = 885 + int(x + w//2), 69 + int(y + h//2)
+                if 903 <= cx <= 947 and 84 <= cy <= 443:
+                    centers.append((cx,cy))
+        targets = []
+        for x,y in centers:
+            label = "unread"
+            if cursor and abs(cursor[0]-x) < 10 and abs(cursor[1]-y) < 11:
+                rows = self.region(frame,(635,y-65,959,y+65),3.)
+                text = "".join("".join(r["text"].lower().split()) for r in rows)
+                if ("은신처" in text or "hideout" in text) and "선택" not in text:
+                    label = "hideout"
+            targets.append(Target(label, (x,y)))
+        return Scene("waypoint",tuple(targets))
 
     def atlas(self, frame, obs, cursor):
         targets = []
@@ -290,13 +324,14 @@ class Reader:
     def hub(self, frame, kind):
         targets = []
         words = {"지도장치": "device", "거점": "waypoint", "보관함": "stash", "은신처": "hideout"}
-        for row in self.region(frame, (0,0,875,451), 2.):
+        waypoint = _waypoint(frame, self.region)
+        rows = [] if kind == "town" and waypoint else self.region(frame, (0,0,875,451), 2.)
+        for row in rows:
             name = words.get("".join(row["text"].split()))
             if name and 5 <= row["h"] <= 22:
                 p = round(row["x"] + row["w"] / 2), round(row["y"] + row["h"] / 2)
                 if 38 <= p[1] <= 433:
                     targets.append(Target(name, p))
-        waypoint = _waypoint(frame)
         if waypoint and not any(t.name == "waypoint" for t in targets):
             targets.append(Target("waypoint", waypoint))
         targets.extend(Target("ring", point) for point in rings(frame)

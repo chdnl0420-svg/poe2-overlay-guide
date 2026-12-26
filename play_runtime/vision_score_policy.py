@@ -88,6 +88,17 @@ class ScorePolicy:
     def _parameters(self):
         return self.encoder, self.weights, self.slow_encoder, self.slow_weights
 
+    def correct_terminal(self, state, action, penalty):
+        if not self.replay:
+            return False
+        x, a, reward, nx, candidates = self.replay[-1]
+        if not len(candidates) or x is not state or a is not action:
+            return False
+        corrected = x, a, max(-5., reward + penalty), np.zeros_like(nx), candidates[:0]
+        self.replay[-1] = corrected
+        self._train([corrected])
+        return True
+
     def save(self):
         if not self.replay:
             return
