@@ -1,0 +1,75 @@
+import numpy as np
+import pytest
+
+from play_runtime.vision_score_policy import ScorePolicy
+
+
+def test_only_frozen_visual_features_no_demo_predictions_are_exposed(monkeypatch):
+    from play_runtime.vision_bridge import Predictor
+    worker = object.__new__(Predictor)
+    def fake(payload):
+        assert payload[:1] == b"E"
+        frame = np.frombuffer(payload[1:], np.uint8).reshape(576, 960, 3)
+        assert not frame[245:, :435].any()
+        assert frame[100, 200].all()
+        return [0.1] * 96
+    monkeypatch.setattr(worker, "_request", fake)
+    assert len(worker.encode(np.ones((576, 960, 3), np.uint8))) == 96
+    monkeypatch.setattr(worker, "_request", lambda data: [float("nan")] * 96)
+    with pytest.raises(ValueError):
+        worker.encode(np.ones((576, 960, 3), np.uint8))
+
+
+def inputs():
+    return np.array([.45, -.3, .1], np.float32), np.eye(3, dtype=np.float32)
+
+
+def test_only_outcome_rewards_change_likelihood_in_same_scene(tmp_path):
+    s, a = inputs()
+    policies = [ScorePolicy(tmp_path / k, 3, 3, seed=8) for k in ['plus', 'minus', 'none']]
+    initial = policies[0].probabilities(s, a)
+    for policy, reward in zip(policies, [1., -1., 0.]):
+        for _ in range(24):
+            policy.update(s, a[1], reward, None, None)
+    plus, minus, none = [p.probabilities(s, a) for p in policies]
+    assert plus[1] > initial[1] + .3
+    assert minus[1] < initial[1] - .15
+    np.testing.assert_allclose(none, initial)
+    np.testing.assert_allclose(plus[[2, 0, 1]], policies[0].probabilities(s, a[[2, 0, 1]]), rtol=1e-5)
+
+
+def test_learning_persists_restarts_and_rejects_incompatible_state(tmp_path):
+    s, a = inputs()
+    policy = ScorePolicy(tmp_path, 3, 3, seed=32)
+    for _ in range(12):
+        policy.update(s, a[0], 1., s, a)
+    policy.save()
+    restored = ScorePolicy(tmp_path, 3, 3, seed=9)
+    assert restored.updates == policy.updates
+    np.testing.assert_allclose(restored.probabilities(s, a), policy.probabilities(s, a))
+    assert len(restored.replay) == len(policy.replay)
+    with pytest.raises(ValueError):
+        ScorePolicy(tmp_path, 4, 3)
+
+
+def test_bad_rewards_and_stale_data_cannot_train(tmp_path):
+    s, a = inputs()
+    policy = ScorePolicy(tmp_path, 3, 3, seed=7)
+    for invalid in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError):
+            policy.update(s, a[0], invalid, None, None)
+    assert not policy.updates and not policy.replay
+    assert 0 <= policy.choose(s, a) < len(a)
+
+
+def test_visual_context_changes_best_action_and_propagates_delayed_reward(tmp_path):
+    s, a = inputs()
+    policy = ScorePolicy(tmp_path, 3, 3, seed=4)
+    for _ in range(110):
+        policy.update(s, a[0], 0., -s, a)
+        policy.update(s, a[1], -.3, None, None)
+        policy.update(-s, a[0], -.5, None, None)
+        policy.update(-s, a[1], 1., None, None)
+    assert policy.values(s, a)[0] > .35
+    assert np.argmax(policy.values(s, a[:2])) == 0
+    assert np.argmax(policy.values(-s, a[:2])) == 1

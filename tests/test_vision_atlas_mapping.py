@@ -447,8 +447,9 @@ def test_panned_atlas_top_chrome_and_dynamic_blue_nodes_and_waystone_panel():
     assert obs_panel.waystone_inserted is False
     assert obs_panel.activate_button_enabled is False
     assert obs_panel.activate_button_point is None
-    assert len(obs_panel.candidates) == 1
-    assert not is_point_in_equipped_danger_zone(obs_panel.candidates[0].x, obs_panel.candidates[0].y, anc)
+    assert obs_panel.candidates == ()
+    assert len(obs_panel.unidentified_slots) == 1
+    assert not is_point_in_equipped_danger_zone(*obs_panel.unidentified_slots[0], anc)
 
 
 def test_high_tier_locked_node_bypass_reclaims_waystone_and_picks_other_node(tmp_path):
@@ -686,8 +687,9 @@ def test_client_frame_960x576_atlas_top_chrome_and_y_offset_detection():
     assert obs.waystone_inserted is False
     assert obs.activate_button_enabled is False
     assert len(obs.atlas_nodes) >= 1
-    assert len(obs.candidates) == 1
-    assert not is_point_in_equipped_danger_zone(obs.candidates[0].x, obs.candidates[0].y, anc)
+    assert obs.candidates == ()
+    assert len(obs.unidentified_slots) == 1
+    assert not is_point_in_equipped_danger_zone(*obs.unidentified_slots[0], anc)
 
 
 def test_dark_ocean_background_no_false_panel_or_inventory_and_open_inventory_ctrl_click(tmp_path):

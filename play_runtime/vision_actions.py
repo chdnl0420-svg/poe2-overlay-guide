@@ -185,7 +185,7 @@ def is_walk_only(keys):
     return True
 
 
-def _resolve_point(prediction, shot, frame):
+def _resolve_point(prediction, shot, frame, *, sampled=None):
     if (not hasattr(frame, "shape") or not hasattr(frame, "dtype")
             or frame.shape != (576, 960, 3) or frame.dtype != "uint8"):
         return None, "invalid_frame", False
@@ -196,7 +196,15 @@ def _resolve_point(prediction, shot, frame):
     confidence = prediction["confidence"]
     if type(confidence) not in (int, float) or not (0 <= confidence <= 1):
         return None, "invalid_confidence", False
-    if confidence < .70:
+    if sampled is not None:
+        from .vision_score_scene import Option
+        if (not isinstance(sampled, Option) or sampled.kind != "play" or confidence <= 0.
+                or prediction.get("keys") != list(sampled.keys)):
+            return None, "invalid_sample", False
+        aim_x, aim_y = sampled.point or (480, 200)
+        if prediction.get("cursor") != [aim_x / 960, aim_y / 576]:
+            return None, "invalid_sample", False
+    elif confidence < .70:
         return None, "low_confidence", False
     if "cursor" not in prediction:
         return None, "invalid_cursor", False
@@ -590,6 +598,7 @@ class VisionActions:
         worker,
         role_by_key=None,
         release_worker=None,
+        sampled=None,
     ):
         self.last_drop_reason = ""
         self.last_hold_was_keep = False
@@ -607,7 +616,7 @@ class VisionActions:
                 self.last_drop_reason = "invalid_roles"
                 return False
 
-            point, point_reason, used_ranged = _resolve_point(prediction, shot, frame)
+            point, point_reason, used_ranged = _resolve_point(prediction, shot, frame, sampled=sampled)
             if point is None:
                 self._release_hold(raw_release)
                 self.last_drop_reason = point_reason or "invalid_point"

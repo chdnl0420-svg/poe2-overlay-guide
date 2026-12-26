@@ -727,13 +727,22 @@ class VisionPolicy:
         self._nav_post_attempt_max_pf = 0.0
         return dict(keys=list(_NAV_DIR_KEYS[dir_idx]), cursor=cursor, confidence=confidence)
 
-    @torch.inference_mode()
-    def predict(self, frame_bgr):
+    def _encode_features(self, frame_bgr):
         try:
-            x = _features(self.net, [frame_bgr], self.device)
+            return _features(self.net, [frame_bgr], self.device)
         except torch.cuda.OutOfMemoryError:
             self.device = torch.device("cpu")
-            x = _features(self.net.cpu(), [frame_bgr], self.device)
+            return _features(self.net.cpu(), [frame_bgr], self.device)
+
+    @torch.inference_mode()
+    def encode(self, frame_bgr):
+        x = self._encode_features(frame_bgr)
+        pooled = x.reshape(16, 36, 6).mean(dim=1).flatten()
+        return torch.nn.functional.normalize(pooled - pooled.mean(), dim=0).tolist()
+
+    @torch.inference_mode()
+    def predict(self, frame_bgr):
+        x = self._encode_features(frame_bgr)
         if self.motion:
             flow, self.previous = _motion(frame_bgr, self.previous)
             x = torch.cat((x, flow[None]), 1)

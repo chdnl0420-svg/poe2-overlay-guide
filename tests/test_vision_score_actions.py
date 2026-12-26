@@ -1,0 +1,100 @@
+import numpy as np
+import pytest
+
+from play_runtime.vision_score_scene import Scene, Target, options, features
+
+
+def test_legal_options_include_idle_move_attack_and_visual_points_without_forcing_choice():
+    frame = np.ones((576, 960, 3), np.uint8)
+    scene = Scene("field", targets=(Target("ring", (448, 116)),))
+    choices = options(scene, ("mouse_right", "move_up", "move_left", "dodge"))
+    assert any(item.keys == ("move_up", "mouse_right") for item in choices)
+    assert any(item.keys == ("mouse_right",) for item in choices)
+    assert any(item.keys == ("move_left",) for item in choices)
+    assert any(item.kind == "wait" for item in choices)
+    assert any(item.kind == "click" and item.point == (448, 116) for item in choices)
+    assert not any("move_right" in item.keys for item in choices)
+    x, a = features(frame, scene, choices, [0.] * 96, None)
+    assert x.ndim == 1 and a.shape[0] == len(choices) and np.isfinite(a).all()
+    assert np.unique(a, axis=0).shape[0] == len(choices)
+
+
+def test_mouse_cannot_transfer_unknown_items_or_equipped_items():
+    scene = Scene("atlas", targets=(Target("unread", (700, 392)),
+                                   Target("stone", (847, 186)), Target("stone", (692, 405)),
+                                   Target("node", (500, 280))))
+    choices = options(scene, ("mouse_right", "move_up", "move_left"))
+    assert all(not item.keys for item in choices)
+    assert all(item.point != (847, 186) for item in choices)
+    assert not any(item.kind == "click" and item.point == (700, 392) for item in choices)
+    assert [item.point for item in choices if item.kind == "transfer"] == [(692, 405)]
+    assert [item.point for item in choices if item.kind == "hover"] == [(700, 392)]
+
+
+@pytest.mark.parametrize("screen", ["death", "atlas", "town", "hideout", "field"])
+def test_none_of_the_interaction_points_is_a_default_or_an_automatic_action(screen):
+    scene = Scene(screen)
+    choices = options(scene, ())
+    assert [x.kind for x in choices] == ["wait"]
+    x, a = features(np.zeros((576,960,3), np.uint8), scene, choices, [.05] * 96, None)
+    assert len(x) > 96 and a.shape[0] == 1
+
+
+def test_reading_occupied_bag_square_only_allows_hover_until_its_tooltip_verified(monkeypatch):
+    from play_runtime import vision_score_scene as scene
+    from play_runtime.vision_atlas_mapping import AtlasObservation
+    obs = AtlasObservation(zone_kind="hideout", atlas_ui_open=True, inventory_open=True,
+                           atlas_node_selected=True, unidentified_slots=((.72,.68),))
+    frame = np.full((576, 960, 3), 32, np.uint8)
+    reader = scene.Reader()
+    monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [{"text": "경로석 (1등급)"}])
+    assert reader.atlas(frame, obs, None).targets == (Target("unread", (691, 392)),)
+    assert reader.atlas(frame, obs, (691,392)).targets == (Target("stone", (691,392)),)
+    monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [{"text": "경로석 (16등급)"}])
+    assert reader.atlas(frame, obs, (691,392)).targets == (Target("unread", (691,392)),)
+
+
+def test_waypoint_is_not_a_portal_or_a_map_device(monkeypatch):
+    from play_runtime import vision_score_scene as scene
+    reader = scene.Reader()
+    frame = np.zeros((576,960,3), np.uint8)
+    frame[140:180, 440:482, 0] = 230
+    monkeypatch.setattr(reader, "read_text", lambda *a, **kw: [
+        {"text":"두건 쓴 자","x": 300,"y": 120,"w": 50,"h": 14},
+        {"text":"거점","x": 452,"y": 146,"w": 24,"h": 14}])
+    options = reader.hub(frame, "hideout")
+    assert [t.name for t in options.targets] == ["waypoint"]
+
+
+def test_ring_requires_hollow_portal_not_a_glowing_spot():
+    import cv2
+    from play_runtime.vision_score_scene import rings
+    image = np.zeros((576,960,3), np.uint8)
+    cv2.circle(image, (360,250), 48, (247,195,104), -1)
+    assert not rings(image)
+    cv2.ellipse(image, (520,210), (44,56), 0,0,360, (247,195,104), 11)
+    assert len(rings(image)) == 1
+    assert abs(rings(image)[0][0] - 520) <= 5
+
+
+def test_policy_sampling_is_not_demo_confidence_and_cannot_override_safety():
+    from play_runtime.vision_actions import _resolve_point
+    frame = np.zeros((576,960,3), np.uint8)
+    shot = {"client": (0,0,960,576)}
+    choice = next(item for item in options(Scene("field"), ("mouse_right",)) if item.keys)
+    x, y = choice.point
+    pred = {"keys": list(choice.keys), "confidence": .03, "cursor": [x/960,y/576]}
+    assert _resolve_point(pred,shot,frame)[1] == "low_confidence"
+    assert _resolve_point(pred,shot,frame, sampled=choice)[0] == {"x":x,"y":y}
+    pred["cursor"] = [.85,.33]
+    assert _resolve_point(pred,shot,frame, sampled=choice)[0] is None
+    pred["cursor"] = [x/960,y/576]
+    pred["keys"] = ["skill_2"]
+    assert _resolve_point(pred,shot,frame, sampled=choice)[0] is None
+
+
+@pytest.mark.parametrize("detail", ["채팅 입력창", "생명력 확인 실패", "HUD 미감지", "메뉴 또는 패널"])
+def test_unsafe_field_never_routes_to_random_play(detail):
+    from play_runtime.vision_score_scene import Reader
+    frame = np.zeros((576,960,3), np.uint8)
+    assert Reader().read(frame, "combat", detail, None, False, False) is None

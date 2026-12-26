@@ -1,0 +1,105 @@
+import json
+import numpy as np
+from types import SimpleNamespace
+
+from play_runtime.vision_score_scene import Scene, Target
+from play_runtime.vision_score_run import ScoreRun
+
+
+class FakeEncoder:
+    def encode(self, frame):
+        return [.02] * 96
+
+    def predict(self, frame):
+        raise AssertionError("no behavior-cloning decisions allowed")
+
+
+def step(run, t, scene=None, deaths=0):
+    scene = scene or Scene("field", life=.8)
+    return run.offer(np.full((576,960,3), 25, np.uint8), scene=scene, captured=t, zone="G6_4:2",
+                     kind="combat", atlas=False, deaths=deaths, bound=("move_up", "move_left", "mouse_right"))
+
+
+def test_one_owner_rejected_or_outdated_worker_never_updates(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "capture")
+    first = step(run, 1.)
+    run.ack(first, False, 1.05)
+    second = step(run, 2.)
+    assert run.policy.updates == 0
+    run.ack(second, True, 2.15)
+    assert step(run, 2.10) is None
+    assert run.policy.updates == 0
+    third = step(run, 5.)
+    assert run.policy.updates == 1
+    run.ack(third, False, 5.04)
+    assert not run.pending
+    assert run.snapshot()["source"] == "score_policy"
+    run.close()
+
+
+def test_danger_death_penalized_once_and_session_resumes(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "capture")
+    first = step(run, 1.)
+    run.ack(first, True, 1.05)
+    second = step(run, 1.3, Scene("death", targets=(Target("revive",(480, 322)),)), deaths=1)
+    assert run.snapshot()["last_rewards"]["death"] < 0
+    assert run.policy.updates == 1
+    run.ack(second, False, 1.4)
+    run.close()
+    run2 = ScoreRun(tmp_path, FakeEncoder(), "capture2")
+    assert run2.policy.updates == 1
+    assert not run2.pending
+    run2.close()
+
+
+def test_ai_decision_survives_no_legacy_override_even_with_portal_offered(tmp_path, monkeypatch):
+    run = ScoreRun(tmp_path, FakeEncoder(), "capture")
+    monkeypatch.setattr(run.policy, "choose", lambda s, a: 0)
+    item = step(run, 1., Scene("field", (Target("button", (752,523)),)))
+    assert item.action.kind == "wait"
+    run.ack(item, True, 1.02)
+    assert step(run, 1.1) is None
+    run.interrupt()
+    step(run, 1.3)
+    assert run.policy.updates == 0
+    run.close()
+    events = [json.loads(line) for line in run.log_path.read_text(encoding="utf8").splitlines()]
+    assert events[0]["action"] == "wait" and events[0]["ack"] is True
+    assert events[0]["session"] == "capture"
+    assert events[0]["offered"] >= 2
+
+
+def test_ack_of_activate_does_not_become_activation_until_visible(tmp_path):
+    from play_runtime.vision_score_scene import Option
+    run = ScoreRun(tmp_path, FakeEncoder(), "history")
+    run.book.stages.update(("atlas", "selected", "inserted"))
+    offer = SimpleNamespace(screen="atlas", zone="HideoutShrine:1",
+                            action=Option("click", point=(460,340), label="activate"))
+    run.arm_verification(offer, 1.)
+    assert not run.activation_confirmed(Scene("hideout"), "HideoutShrine:1", 2.)
+    assert not run.activation_confirmed(Scene("hideout",(Target("waypoint",(340,100)),)), "HideoutShrine:1", 2.1)
+    visible = Scene("hideout", (Target("ring",(501,244)),))
+    assert not run.activation_confirmed(visible, "HideoutShrine:1", 3.)
+    assert run.activation_confirmed(visible, "HideoutShrine:1", 3.3)
+    assert not run.activation_confirmed(visible, "HideoutShrine:1", 3.8)
+    run.close()
+
+
+def test_damage_and_kill_rewards_require_independent_progress_not_just_click_or_lost_target(tmp_path):
+    run = ScoreRun(tmp_path, FakeEncoder(), "score_kill")
+    run.attack_confirmed(.9)
+    assert not run.resolve_combat(.5, .1, 1., 0)
+    assert not run.resolve_combat(0., .1, 1.3, 0)
+    assert not run.resolve_combat(0., .1, 1.6, 0)
+    assert not run.resolve_combat(.6, .1, 2., 0)
+    assert not run.resolve_combat(0., .115, 2.1, 0)
+    assert run.resolve_combat(0., .115, 2.24, 0)
+    assert not run.resolve_combat(0., .115, 2.4, 0)
+    run.attack_confirmed(2.45)
+    assert not run.resolve_combat(.5, .1, 2.5, 0)
+    assert not run.resolve_combat(0., .115, 2.8, 0)
+    assert not run.resolve_combat(0., .115, 3., 0)
+    assert not run.resolve_combat(.3, .11, 3.1, 0)
+    assert not run.resolve_combat(0., .14, 3.2, 1)
+    assert not run.resolve_combat(0., .14, 3.5, 0)
+    run.close()

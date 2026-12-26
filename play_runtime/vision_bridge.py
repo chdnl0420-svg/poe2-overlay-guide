@@ -502,6 +502,9 @@ def _child_main():
                     send(True)
                 elif op == b'L':
                     send(rpc.read(stream))
+                elif op == b'E':
+                    frame = np.frombuffer(stream.read(576*960*3), np.uint8).reshape(576,960,3)
+                    send(model.encode(frame))
                 elif op == b'P':
                     frame = np.frombuffer(stream.read(576*960*3), np.uint8).reshape(576,960,3)
                     send(model.predict(frame))
@@ -1293,6 +1296,18 @@ class Predictor:
             return _ppo_result(request, self._request(b"L" + struct.pack("!I", len(data)) + data))
         except Exception:
             return {"ok": False}
+
+    def encode(self, frame_bgr_960x576):
+        frame = frame_bgr_960x576
+        if frame.shape != (576, 960, 3) or frame.dtype != "uint8":
+            raise ValueError("960×576 BGR 화면이 필요합니다.")
+        frame = frame.copy()
+        frame[245:, :435] = 0
+        result = self._request(b"E" + frame.tobytes())
+        if (not isinstance(result, list) or len(result) != 96
+                or not all(type(x) is float and -1 <= x <= 1 for x in result)):
+            raise ValueError("잘못된 화면 특징")
+        return result
 
     def predict(self, frame_bgr_960x576):
         frame = frame_bgr_960x576

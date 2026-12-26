@@ -1,0 +1,293 @@
+import re
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from . import panels, vision_io_core
+from .vision_atlas_mapping import build_atlas_observation_from_frame, validate_click_point_safety
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    point: tuple
+
+
+@dataclass(frozen=True)
+class Scene:
+    screen: str
+    targets: tuple = ()
+    life: float = 0.
+    mana: float = 0.
+    enemy: float = 0.
+    stalled: float = 0.
+    shift: complex = 0j
+    signals: tuple = ()
+    motion: tuple = ()
+
+
+@dataclass(frozen=True)
+class Option:
+    kind: str
+    keys: tuple = ()
+    point: tuple = ()
+    label: str = ""
+    duration: float = .58
+
+
+_SCREENS = ("field", "town", "hideout", "atlas", "death", "waypoint", "stash")
+_TARGETS = ("button", "ring", "revive", "waypoint", "hideout", "device", "node", "unread",
+            "stone", "activate", "close", "stash", "tab", "ladder", "loot", "inventory")
+_KEYS = ("move_up", "move_down", "move_left", "move_right", "mouse_right", "dodge",
+         "flask", *(f"skill_{i}" for i in range(1, 9)))
+_TYPES = ("wait", "play", "click", "hover", "transfer")
+_DIRECTIONS = ((), ("move_up",), ("move_down",), ("move_left",), ("move_right",),
+               ("move_up", "move_left"), ("move_up", "move_right"),
+               ("move_down", "move_left"), ("move_down", "move_right"))
+_ALLOWED = {
+    "field": {"button", "ring", "ladder", "loot"},
+    "town": {"waypoint", "ring", "hideout"},
+    "hideout": {"device", "ring", "stash", "waypoint"},
+    "atlas": {"node", "activate", "unread", "stone", "close", "inventory"},
+    "death": {"revive"},
+    "waypoint": {"hideout", "close"},
+    "stash": {"unread", "stone", "tab", "close"},
+}
+
+
+def options(scene, bound):
+    choices = [Option("wait")]
+    for t in scene.targets:
+        x, y = t.point
+        if t.name not in _ALLOWED.get(scene.screen, ()):
+            continue
+        if not validate_click_point_safety(x / 960., y / 576.)[0]:
+            continue
+        kind = {"stone": "transfer", "unread": "hover"}.get(t.name, "click")
+        choices.append(Option(kind, point=(x, y), label=t.name))
+        if kind == "click":
+            choices.append(Option(kind, point=(x, y), label=t.name, duration=2.2))
+    if scene.screen not in ("field", "town", "hideout"):
+        return choices
+    moves = [m for m in _DIRECTIONS if set(m).issubset(bound)]
+    choices.extend(Option("play", m) for m in moves if m)
+    if scene.screen == "field":
+        aim = [(x, y) for x, y in scene.motion
+               if 110 <= x <= 585 and 90 <= y <= 442 and (x >= 440 or y < 240)]
+        aim = tuple(dict.fromkeys(aim[:4] + [(480, 175), (352, 200), (575, 236), (480, 357)]))
+        for key in _KEYS[4:]:
+            if key not in bound:
+                continue
+            if key == "mouse_right":
+                for i, move in enumerate(moves):
+                    points = aim if not move else (aim[i % len(aim)],)
+                    choices.extend(Option("play", move + (key,), p) for p in points)
+            elif key in ("dodge", "flask"):
+                choices.append(Option("play", (key,)))
+            else:
+                choices.extend(Option("play", (key,), p) for p in aim[:2])
+    return choices
+
+
+def _action_vector(frame, option):
+    x, y = option.point or (480, 264)
+    patch = frame[y-9:y+10, x-10:x+11]
+    return [*(float(option.kind == k) for k in _TYPES),
+            *(float(k in option.keys) for k in _KEYS),
+            *(float(option.label == t) for t in _TARGETS),
+            (x - 480) / 480., (y - 264) / 312., option.duration / 2.,
+            *(patch.mean(axis=(0, 1)) / 510. if option.point else (0., 0., 0.))]
+
+
+ACTION_DIM = len(_TYPES) + len(_KEYS) + len(_TARGETS) + 6
+STATE_DIM = 96 + len(_SCREENS) + len(_TARGETS) + 8 + ACTION_DIM
+
+
+def features(frame, scene, choices, embedding, previous):
+    names = {t.name for t in scene.targets}
+    state = np.array([*embedding, *(float(name == scene.screen) for name in _SCREENS),
+                      *(float(name in names) for name in _TARGETS),
+                      scene.life, scene.mana, scene.enemy, min(1., scene.stalled / 3.),
+                      np.clip(scene.shift.real / 48., -1., 1.), np.clip(scene.shift.imag / 48., -1., 1.),
+                      float("complete" in scene.signals), min(1., len(scene.motion) / 16.),
+                      *(previous if previous is not None else np.zeros(ACTION_DIM))], np.float32)
+    actions = np.array([_action_vector(frame, opt) for opt in choices], np.float32)
+    return state, actions
+
+
+def map_complete(lines):
+    return any(re.fullmatch(r"(?:지도(?:가)?완료(?:되었습니다|됨)?|mapcomplete[d]?)[.!]?",
+                            "".join(text.lower().split())) for text in lines)
+
+
+def waystone_tier(lines):
+    tiers = set()
+    for text in lines:
+        match = re.fullmatch(r"(?:경로석\((\d{1,2})등급\)|waystone\(tier(\d{1,2})\))",
+                             "".join(text.lower().split()))
+        if match:
+            tiers.add(int(match[1] or match[2]))
+    return next(iter(tiers)) if len(tiers) == 1 and 1 <= min(tiers) <= 16 else 0
+
+
+_BUTTON = np.array([
+    [92, 77, 68, 77, 67, 67, 64, 63, 61, 65, 62, 70, 87, 59],
+    [113, 58, 66, 78, 80, 78, 81, 85, 76, 74, 73, 69, 85, 50],
+    [73, 34, 23, 26, 38, 77, 92, 70, 56, 28, 21, 25, 30, 53],
+    [55, 30, 22, 27, 67, 111, 93, 113, 82, 49, 25, 21, 29, 74],
+    [59, 41, 26, 35, 93, 90, 47, 59, 96, 66, 30, 27, 72, 63],
+    [54, 34, 26, 55, 81, 103, 42, 64, 108, 65, 31, 24, 44, 66],
+    [41, 35, 32, 48, 67, 97, 88, 98, 83, 51, 32, 31, 30, 67],
+    [54, 41, 38, 45, 48, 68, 76, 76, 55, 46, 41, 36, 45, 45],
+    [46, 40, 42, 51, 51, 55, 57, 56, 51, 51, 50, 53, 69, 40],
+    [23, 24, 28, 34, 32, 28, 29, 31, 28, 35, 27, 32, 29, 27],
+], np.uint8)
+
+
+def portal_button(frame):
+    roi = cv2.cvtColor(frame[490:544, 670:817], cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(roi, (76, 28), interpolation=cv2.INTER_AREA)
+    _, confidence, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(small, _BUTTON, cv2.TM_CCOEFF_NORMED))
+    if confidence > .74:
+        return 670 + round((x + 7) * 147 / 76), 490 + round((y + 5) * 54 / 28)
+    return None
+
+
+def _pixel(point):
+    return round(point[0] * 960), round(point[1] * 576)
+
+
+def rings(frame):
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    bright = cv2.inRange(hsv, (85, 18, 170), (139, 255, 255))
+    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    locations = []
+    for contour in cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (48 <= w <= 190 and 60 <= h <= 198 and .46 < w/h < 1.14
+                and 42 <= y and y+h < 470 and x > 25 and x+w < 923):
+            continue
+        roi = bright[y:y+h, x:x+w] > 0
+        sides = roi[h//3:2*h//3]
+        if (sides[:, :w//3].mean() > .18 and sides[:, 2*w//3:].mean() > .18
+                and sides[:, w//3:2*w//3].mean() < .16
+                and roi[:h//4, w//3:2*w//3].mean() > .14
+                and roi[3*h//4:, w//3:2*w//3].mean() > .12):
+            locations.append((x + w//2, y + h//2))
+    return locations
+
+
+def _waypoint(frame):
+    from .poe2_quest_goal_matcher import _label_features
+    template = _label_features()["waypoint"]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED))
+    x, y = x + template.shape[1] // 2, y + template.shape[0] // 2
+    if score >= .56 and 65 < x < 895 and 70 < y < 430:
+        hsv = cv2.cvtColor(frame[y-50:y+50,x-60:x+60], cv2.COLOR_BGR2HSV)
+        if cv2.countNonZero(cv2.inRange(hsv, (94,70,115), (130,255,255))) >= 1200:
+            return x, y
+    return None
+
+
+class Reader:
+    def __init__(self):
+        self.ocr = None
+
+    def read_text(self, image, upscale=2.5):
+        if self.ocr is None:
+            from .poe2_quest_goal_matcher import PersistentWinRtOcr
+            self.ocr = PersistentWinRtOcr("ko")
+        return self.ocr.recognize_bgr(image, upscale=upscale)
+
+    def close(self):
+        if self.ocr:
+            self.ocr.close()
+            self.ocr = None
+
+    def read(self, frame, kind, detail, cursor, atlas, poll_banner):
+        if detail == "채팅 입력창":
+            return None
+        if detail == "사망 화면":
+            p = vision_io_core.revive_point(frame)
+            if p and kind in ("combat", "field"):
+                return Scene("death", (Target("revive", tuple(map(int, p))),))
+            return None
+        if kind in ("town", "hideout"):
+            from .vision_atlas_mapping import _detect_atlas_top_chrome
+            if _detect_atlas_top_chrome(frame, 576, 960):
+                if kind == "town":
+                    targets = []
+                    for row in self.read_text(frame[:468, :], 2.):
+                        if "".join(row["text"].split()) == "은신처":
+                            point = round(row["x"] + row["w"]/2), round(row["y"] + row["h"]/2)
+                            targets.append(Target("hideout", point))
+                    return Scene("waypoint", tuple(targets))
+                obs = build_atlas_observation_from_frame(frame, zone_kind=kind)
+                return self.atlas(frame, obs, cursor)
+            if detail:
+                return None
+            return self.hub(frame, kind)
+        if detail or kind not in ("field", "combat"):
+            return None
+        hp, mp = vision_io_core.estimate_hp_mp_ratio_bgr(frame)
+        field = self.field(frame, atlas, poll_banner)
+        return Scene("field", field.targets, life=hp, mana=mp, signals=field.signals)
+
+    def atlas(self, frame, obs, cursor):
+        targets = []
+        signals = ["atlas"]
+        if obs.atlas_node_selected:
+            signals.append("selected")
+            if obs.waystone_inserted:
+                signals.append("inserted")
+                if obs.activate_button_enabled and obs.activate_button_point:
+                    targets.append(Target("activate", _pixel(obs.activate_button_point)))
+            elif obs.inventory_open:
+                for xy in obs.unidentified_slots:
+                    x, y = _pixel(xy)
+                    if not 650 <= x < 906 or not 316 <= y < 463:
+                        continue
+                    tier = 0
+                    if cursor and abs(cursor[0] - x) < 8 and abs(cursor[1] - y) < 8:
+                        rows = self.read_text(frame[26:y, 488:957], 3.)
+                        tier = waystone_tier(r["text"] for r in rows)
+                    targets.append(Target("stone" if tier == 1 else "unread", (x, y)))
+        else:
+            targets.extend(Target("node", _pixel((n.x, n.y))) for n in obs.atlas_nodes
+                           if n.reachable and not n.completed)
+        return Scene("atlas", tuple(targets), signals=tuple(signals))
+
+    def hub(self, frame, kind):
+        targets = []
+        words = {"지도장치": "device", "거점": "waypoint", "보관함": "stash", "은신처": "hideout"}
+        for row in self.read_text(frame[:451, :875], 2.):
+            name = words.get("".join(row["text"].split()))
+            if name and 5 <= row["h"] <= 22:
+                p = round(row["x"] + row["w"] / 2), round(row["y"] + row["h"] / 2)
+                if 38 <= p[1] <= 433:
+                    targets.append(Target(name, p))
+        waypoint = _waypoint(frame)
+        if waypoint and not any(t.name == "waypoint" for t in targets):
+            targets.append(Target("waypoint", waypoint))
+        targets.extend(Target("ring", point) for point in rings(frame)
+                       if not waypoint or np.linalg.norm(np.subtract(point, waypoint)) > 65)
+        return Scene(kind, tuple(targets))
+
+    def field(self, frame, atlas, poll_banner):
+        targets = []
+        button = portal_button(frame)
+        if button:
+            targets.append(Target("button", button))
+        portal = panels.portal_marker(frame, "enter_portal", "")
+        if portal:
+            targets.append(Target("ring", portal))
+        else:
+            targets.extend(Target("ring", p) for p in rings(frame))
+        signals = ("not_sampled",) if atlas and not poll_banner else ()
+        if atlas and poll_banner:
+            lines = self.read_text(frame[40:226, 250:710], 2.)
+            if map_complete(row["text"] for row in lines):
+                signals = ("complete",)
+        return Scene("field", tuple(targets), signals=signals)

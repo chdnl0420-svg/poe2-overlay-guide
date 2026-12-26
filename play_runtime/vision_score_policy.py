@@ -1,0 +1,125 @@
+from collections import deque
+import os
+from pathlib import Path
+import tempfile
+
+import numpy as np
+
+
+def _matrix(value, width):
+    x = np.asarray(value, dtype=np.float32)
+    if x.ndim != 2 or not len(x) or x.shape[1] != width or not np.isfinite(x).all():
+        raise ValueError("invalid policy input")
+    return x
+
+
+class ScorePolicy:
+    def __init__(self, folder, state_dim, action_dim, *, seed=None):
+        self.path = Path(folder) / "score_policy_v1.npz"
+        self.rng = np.random.default_rng(seed)
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.encoder = self.rng.normal(0, .6, (state_dim, 64)).astype(np.float32)
+        self.weights = np.zeros((65, action_dim), np.float32)
+        self.slow_encoder = self.encoder.copy()
+        self.slow_weights = self.weights.copy()
+        self.updates = 0
+        self.replay = deque(maxlen=2048)
+        if self.path.exists():
+            self._restore()
+
+    @staticmethod
+    def _hidden(x, encoder):
+        return np.column_stack((np.tanh(x @ encoder) * .25, np.ones(len(x), np.float32)))
+
+    def values(self, state, actions):
+        x = _matrix([state], self.state_dim)
+        a = _matrix(actions, self.action_dim)
+        return a @ (self._hidden(x, self.encoder) @ self.weights)[0]
+
+    def probabilities(self, state, actions):
+        values = self.values(state, actions)
+        exp = np.exp((values - values.max()) / .24)
+        return .96 * exp / exp.sum() + .04 / len(values)
+
+    def choose(self, state, actions):
+        p = self.probabilities(state, actions)
+        return int(self.rng.choice(len(p), p=p))
+
+    def update(self, state, action, reward, next_state, next_actions):
+        x = _matrix([state], self.state_dim)[0]
+        a = _matrix([action], self.action_dim)[0]
+        if not np.isfinite(reward) or (next_state is None) != (next_actions is None):
+            raise ValueError("invalid transition")
+        if next_state is None:
+            nx = np.zeros_like(x)
+            na = np.zeros((0, self.action_dim), np.float32)
+        else:
+            nx = _matrix([next_state], self.state_dim)[0]
+            na = _matrix(next_actions, self.action_dim)
+        transition = x, a, float(np.clip(reward, -5, 5)), nx, na
+        self.replay.append(transition)
+        self._train([transition])
+        if len(self.replay) >= 12:
+            indices = self.rng.integers(len(self.replay), size=12)
+            self._train([self.replay[i] for i in indices])
+        self.updates += 1
+
+    def _train(self, rows):
+        x, a, rewards, nx, next_options = zip(*rows)
+        x, a, nx = np.stack(x), np.stack(a), np.stack(nx)
+        online = self._hidden(nx, self.encoder) @ self.weights
+        target = self._hidden(nx, self.slow_encoder) @ self.slow_weights
+        future = np.array([
+            opts[np.argmax(opts @ online[i])] @ target[i] if len(opts) else 0.
+            for i, opts in enumerate(next_options)
+        ], np.float32)
+        h = self._hidden(x, self.encoder)
+        expected = np.clip(np.asarray(rewards, np.float32) + .94 * future, -8, 8)
+        error = expected - ((h @ self.weights) * a).sum(axis=1)
+        norm = np.maximum(1., (a * a).sum(axis=1) * (h * h).sum(axis=1))
+        delta = (.19 / len(rows)) * a * (np.clip(error, -1., 1.) / norm)[:, None]
+        hidden_grad = (delta @ self.weights[:-1].T) * .25 * (1. - (h[:, :-1] * 4.) ** 2)
+        self.encoder += x.T @ hidden_grad
+        self.weights += h.T @ delta
+        self.slow_encoder += .035 * (self.encoder - self.slow_encoder)
+        self.slow_weights += .035 * (self.weights - self.slow_weights)
+
+    def _parameters(self):
+        return self.encoder, self.weights, self.slow_encoder, self.slow_weights
+
+    def save(self):
+        if not self.replay:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        x, a, rewards, nx, options = zip(*self.replay)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                np.savez_compressed(f, *self._parameters(), updates=self.updates,
+                                    states=x, actions=a, rewards=rewards, following=nx,
+                                    sizes=[len(o) for o in options], choices=np.concatenate(options))
+                f.close()
+                os.replace(tmp, self.path)
+            finally:
+                f.close()
+                tmp.unlink(missing_ok=True)
+
+    def _restore(self):
+        with np.load(self.path, allow_pickle=False) as data:
+            for i, dest in enumerate(self._parameters()):
+                value = data[f"arr_{i}"]
+                if value.shape != dest.shape or not np.isfinite(value).all():
+                    raise ValueError("incompatible policy")
+                dest[:] = value
+            self.updates = int(data["updates"])
+            sizes, choices = data["sizes"], data["choices"]
+            if (len(sizes) > self.replay.maxlen or np.any(sizes < 0)
+                    or sizes.sum() != len(choices) or choices.shape[1:] != (self.action_dim,)
+                    or not np.isfinite(choices).all()):
+                raise ValueError("incompatible actions")
+            self.replay.extend(zip(
+                _matrix(data["states"], self.state_dim), _matrix(data["actions"], self.action_dim),
+                _matrix(data["rewards"][:, None], 1)[:, 0], _matrix(data["following"], self.state_dim),
+                np.split(choices, np.cumsum(sizes[:-1])), strict=True,
+            ))

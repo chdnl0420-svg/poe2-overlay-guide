@@ -919,7 +919,7 @@ _ZONE_LOG_HEADER_RE = re.compile(
     r"(?P<body>[^\r\n]{1,512})$"
 )
 _ZONE_AREA_GEN_RE = re.compile(
-    r'^Generating\s+level\s+\d+\s+area\s+"([^"\r\n]{1,96})"\s+with\s+seed\s+\d+',
+    r'^Generating\s+level\s+\d+\s+area\s+"([^"\r\n]{1,96})"\s+with\s+seed\s+(\d{1,20})\b',
     re.IGNORECASE,
 )
 _ZONE_SCENE_RE = re.compile(r"^\[SCENE\]\s+Set Source\s+\[([^\]\r\n]{1,96})\]\s*$", re.IGNORECASE)
@@ -1426,6 +1426,7 @@ class _ZoneTracker:
         self._log_zone_kind = "unknown"
         self._log_zone_key = ""
         self._log_zone_name = ""
+        self._instance_key = ""
         self._last_kind = "unknown"
         self._last_key = ""
         self._last_zone_name = ""
@@ -1457,6 +1458,15 @@ class _ZoneTracker:
         return self._log_zone_name
 
     @property
+    def instance_key(self):
+        return self._instance_key
+
+    @property
+    def is_atlas_map(self):
+        area = self._instance_key.partition(":")[0]
+        return self._log_zone_kind == "combat" and area.startswith("Map") and area != "MapDevice"
+
+    @property
     def resolved_log_path(self):
         return self._resolved_log_path
 
@@ -1474,6 +1484,7 @@ class _ZoneTracker:
         self._log_zone_kind = "unknown"
         self._log_zone_key = ""
         self._log_zone_name = ""
+        self._instance_key = ""
 
     def _read_controller_zone(self):
         ctrl = self._controller
@@ -1589,6 +1600,11 @@ class _ZoneTracker:
             if extracted is None:
                 continue
             kind, norm_key = _classify_zone(extracted)
+            generated = _ZONE_AREA_GEN_RE.match(body)
+            if generated:
+                self._instance_key = f"{generated[1]}:{generated[2]}"
+            elif self._log_zone_kind != kind:
+                self._instance_key = ""
             self._log_zone_kind = kind
             self._log_zone_key = norm_key
             self._log_zone_name = extracted.strip()
@@ -1624,7 +1640,7 @@ class _ZoneTracker:
                         nl = chunk.find(b"\n")
                         chunk = chunk[nl + 1 :] if nl != -1 else b""
                     self._consume_log_chunk(chunk, track_deaths=False)
-                    if not self._log_zone_name and file_size > _ZONE_LOG_INITIAL_TAIL_BYTES:
+                    if not self._instance_key and file_size > _ZONE_LOG_INITIAL_TAIL_BYTES:
                         self._carry = b""
                         exp_start = max(0, file_size - _ZONE_LOG_EXPANDED_TAIL_BYTES)
                         fh.seek(exp_start)
@@ -1645,6 +1661,7 @@ class _ZoneTracker:
                         )
                     )
                     if rolled:
+                        self._instance_key = ""
                         self._file_id = file_id
                         self._head_digest = head_digest
                         self._carry = b""
@@ -3814,6 +3831,8 @@ class _SessionDiag:
         walk = getattr(self, "_walk_wire", None)
         if walk is not None:
             payload["walk_exam"] = dict(walk.exam.stats)
+        if getattr(self, "score_snapshot", None) is not None:
+            payload["score_policy"] = dict(self.score_snapshot)
         if self._route_summary is not None:
             payload["route"] = dict(self._route_summary)
         if self._atlas_summary is not None:
@@ -5121,6 +5140,33 @@ def _verify_sustained_hold_role(params, eff_keys, bindings, slots, verified_role
         )
 
 
+def _score_ui(offer, shot, view, send):
+    from .vision_score_scene import options
+    action = offer.action
+
+    def visible():
+        scene = view()
+        return scene is not None and scene.screen == offer.screen and action in options(scene, ())
+
+    if action.kind not in ("click", "hover", "transfer") or not visible():
+        return False
+    l, t, w, h = shot["client"]
+    x = l + round(w * action.point[0] / 960)
+    y = t + round(h * action.point[1] / 576)
+    if send("mouse_curve", dict(x=x, y=y, duration=55)).get("ok") is not True:
+        return False
+    if action.kind == "hover":
+        return True
+    if not visible():
+        return False
+    params = dict(x=x, y=y, button="left", holdMs=40, aimed=True)
+    if action.kind == "transfer":
+        params["ctrl"] = True
+    result = send("click", params)
+    return (result.get("ok") is True and not _is_cooldown_result(result)
+            and not any(result.get(k) for k in ("skipped", "redirected", "vetoed", "error")))
+
+
 def _play(
     stack,
     root,
@@ -5937,7 +5983,14 @@ def _play(
         field_explore_idx = 0
         field_explore_rot_at = 0.0
         last_revive_click_mono = 0.0
-        pure_vision_ai = bool(DEFAULT_PURE_VISION_AI and practice is True and not preview)
+        pure_vision_ai = bool(DEFAULT_PURE_VISION_AI and not preview)
+        score_run = None
+        if pure_vision_ai:
+            from .vision_score_run import ScoreRun
+            score_run = ScoreRun(root_path, predictor, diag.session_id)
+            stack.callback(score_run.close)
+            diag.pure_vision_ai = True
+            diag.score_snapshot = score_run.snapshot()
         last_hud_diag_refresh_mono = -999.0
         last_loot_pickup_mono = -999.0
         hunt_started_mono = 0.0
@@ -6042,9 +6095,10 @@ def _play(
             or getattr(predictor, "model_sha256", None)
             or getattr(predictor, "model_hash", None)
             or getattr(predictor, "sha256", None)
+            or getattr(predictor, "digest", None)
             or "default"
         )
-        if practice is True and not preview and _CombatRLRuntime is not None:
+        if score_run is None and practice is True and not preview and _CombatRLRuntime is not None:
             try:
                 combat_rl = _CombatRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_combat_rl(combat_rl.snapshot())
@@ -6073,13 +6127,13 @@ def _play(
             else None
         )
         left_only_click_streak = 0
-        if practice is True and not preview and _VisionMovePolicyRL is not None:
+        if score_run is None and practice is True and not preview and _VisionMovePolicyRL is not None:
             try:
                 vision_move_rl = _VisionMovePolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_move_rl(vision_move_rl.snapshot())
             except Exception:
                 vision_move_rl = None
-        if practice is True and not preview and _VisionLootPolicyRL is not None:
+        if score_run is None and practice is True and not preview and _VisionLootPolicyRL is not None:
             try:
                 vision_loot_rl = _VisionLootPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_loot_rl(vision_loot_rl.snapshot())
@@ -6091,7 +6145,7 @@ def _play(
             except Exception:
                 vision_loot_rl = None
                 vision_loot_evidence = None
-        if practice is True and not preview and _VisionPortalPolicyRL is not None:
+        if score_run is None and practice is True and not preview and _VisionPortalPolicyRL is not None:
             try:
                 vision_portal_rl = _VisionPortalPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_portal_rl(vision_portal_rl.snapshot())
@@ -6103,7 +6157,7 @@ def _play(
             except Exception:
                 vision_portal_rl = None
                 vision_portal_evidence = None
-        if practice is True and not preview and _VisionHideoutPolicyRL is not None:
+        if score_run is None and practice is True and not preview and _VisionHideoutPolicyRL is not None:
             try:
                 vision_hideout_rl = _VisionHideoutPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_hideout_rl(vision_hideout_rl.snapshot())
@@ -6115,31 +6169,31 @@ def _play(
             except Exception:
                 vision_hideout_rl = None
                 vision_hideout_evidence = None
-        if practice is True and not preview and _VisionExitPolicyRL is not None:
+        if score_run is None and practice is True and not preview and _VisionExitPolicyRL is not None:
             try:
                 vision_exit_rl = _VisionExitPolicyRL(root_path, model_hash=_rl_model_hash)
                 diag.record_vision_exit_rl(vision_exit_rl.snapshot())
             except Exception:
                 vision_exit_rl = None
-        if practice is True and not preview and _MetaRLRuntime is not None:
+        if score_run is None and practice is True and not preview and _MetaRLRuntime is not None:
             try:
                 meta_rl = _MetaRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_meta_rl(meta_rl.snapshot())
             except Exception:
                 meta_rl = None
-        if practice is True and not preview and _AtlasRLRuntime is not None:
+        if score_run is None and practice is True and not preview and _AtlasRLRuntime is not None:
             try:
                 atlas_rl = _AtlasRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_atlas_rl(atlas_rl.snapshot())
             except Exception:
                 atlas_rl = None
-        if practice is True and not preview and _TradeRLRuntime is not None:
+        if score_run is None and practice is True and not preview and _TradeRLRuntime is not None:
             try:
                 trade_rl = _TradeRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_trade_rl(trade_rl.snapshot())
             except Exception:
                 trade_rl = None
-        if practice is True and not preview and _BuildRLRuntime is not None:
+        if score_run is None and practice is True and not preview and _BuildRLRuntime is not None:
             try:
                 build_rl = _BuildRLRuntime(root_path, model_hash=_rl_model_hash)
                 diag.record_build_rl(build_rl.snapshot())
@@ -6184,6 +6238,12 @@ def _play(
                     exit_runtime=vision_exit_rl,
                 )
 
+                if score_run is not None:
+                    _perf_pol_fp = hashlib.sha256(
+                        b"score_policy_v1" + score_run.policy.weights.tobytes()
+                        + score_run.policy.encoder.tobytes()
+                    ).hexdigest()
+
                 def _perf_condition_context():
                     return _safe_runtime_snapshot(atlas_controller)
 
@@ -6220,7 +6280,8 @@ def _play(
         combat_pending_enemy_cnt = 0
         combat_pending_start_xp = None
         feedback = Feedback(root_path, bot)
-        live_trainer = LiveTrainer(root_path, cancel)
+        if score_run is None:
+            live_trainer = LiveTrainer(root_path, cancel)
         town_gate = _build_town_gate(root=root_path, controller=controller)
         opportunity_tracker = _build_opportunity_tracker(panel_veto)
         opp_last_obs_t = None
@@ -6232,7 +6293,8 @@ def _play(
         worker_cooldown_until = 0.0
         if perf_events is not None:
             stack.callback(perf_events.end_session)
-        stack.callback(live_trainer.finish)
+        if live_trainer is not None:
+            stack.callback(live_trainer.finish)
         stack.callback(feedback.close)
         stack.callback(_finish_health, bot, read)
 
@@ -6645,6 +6707,183 @@ def _play(
                         category="focus",
                     )
 
+                def _play_score_frame():
+                    nonlocal after, perf_hideout_portal_acked
+                    raw_detail = str(getattr(screen_check_exc, "detail", "") or "")
+                    def read_scene(pixels, meta, detail, banner=False):
+                        cursor = (
+                            round((meta["cursorX"] - rect[0]) * 960 / rect[2]),
+                            round((meta["cursorY"] - rect[1]) * 576 / rect[3]),
+                        )
+                        return score_run.reader.read(pixels, pre_kind, detail, cursor,
+                                                     zone_tracker.is_atlas_map, banner)
+
+                    banner = after >= score_run.next_banner
+                    if banner:
+                        score_run.next_banner = after + .45
+                    scene = read_scene(frame, shot, raw_detail, banner)
+                    if scene is None:
+                        release_held_inputs()
+                        score_run.interrupt()
+                        diag.record_gate("score_unverified_screen")
+                        return
+                    bound = set(bindings.values())
+                    if scene.screen == "field":
+                        verified = _resolve_role_by_key(frame, list(slots), slots)
+                        bound.difference_update(k for k in slots if verified.get(k) not in
+                                                ("primary", "area", "channel", "retreat"))
+                        if re.search(r"(?m)^use_flask_in_slot1=49\s*$", config_text):
+                            bound.add("flask")
+                    zone_id = zone_tracker.instance_key
+                    had_clear = zone_id in score_run.book.cleared
+                    decision = score_run.offer(
+                        frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
+                        atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=bound,
+                    )
+                    if perf_events is not None:
+                        new_clear = not had_clear and zone_id in score_run.book.cleared
+                        perf_events.observe_map_run_state(
+                            zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
+                            map_clear_verified=new_clear, clear_event_key=zone_id if new_clear else None,
+                        )
+                        count = int(score_run.enemy > 0)
+                        perf_events.observe_combat_state(
+                            zone_key=_perf_z_name, zone_kind=pre_kind, deaths_delta=_perf_deaths_delta,
+                            enemy_count=count, healthbar_count=count, target_xy=None,
+                            xp_fill=score_run.xp if score_run.killed else None,
+                        )
+                    selected = decision or score_run.pending
+                    if selected is None:
+                        return
+                    choice = selected.action
+                    sustained = bool(choice.keys and (any(k in _MOVE_KEYS for k in choice.keys) or
+                                     any(k in slots and _resolve_role_by_key(frame, [k], slots).get(k)
+                                         in ("primary", "channel") for k in choice.keys)))
+                    if decision is None and not (sustained and _actions_holding(actions)):
+                        return
+                    aim = choice.point or (480, 200)
+                    prediction = dict(keys=list(choice.keys), confidence=selected.probability,
+                                      cursor=[aim[0]/960, aim[1]/576])
+                    if decision:
+                        diag.record_prediction(prediction)
+                    acked = False
+                    start = after
+                    last_frame = frame
+                    sent = []
+                    wire = getattr(diag, "_walk_wire", None)
+                    def fresh():
+                        nonlocal after, last_frame
+                        guard()
+                        if rect != demo._client(hwnd) or time.monotonic() - start > .70:
+                            return None
+                        current, pixels = source.read(timeout=.12, after=max(after, time.monotonic()))
+                        if _is_short_no_frame(current):
+                            return None
+                        _capture_ok(current, hwnd, after)
+                        after = current["captureStart"]
+                        last_frame, _ = demo._crop(current, pixels, rect)
+                        guard()
+                        verify_worker_and_read_seq(require_unchanged=True)
+                        return current
+
+                    def view():
+                        current = fresh()
+                        if current is None:
+                            return None
+                        detail = ""
+                        try:
+                            demo._check_screen(bot, last_frame)
+                        except demo._End as exc:
+                            if str(exc) != "unsafe_screen":
+                                raise
+                            detail = str(getattr(exc, "detail", "") or "")
+                        return read_scene(last_frame, current, detail)
+
+                    def allow():
+                        if fresh() is None:
+                            return False
+                        demo._check_screen(bot, last_frame)
+                        if choice.point:
+                            _clear_aim(bot, last_frame, choice.point)
+                        return True
+
+                    def send(command, params):
+                        guard()
+                        if (rect != demo._client(hwnd) or time.monotonic() - after >= .40
+                                or time.monotonic() - start >= .80 or zone_tracker.instance_key != zone_id):
+                            return {"ok": False, "vetoed": "stale"}
+                        verify_worker_and_read_seq(require_unchanged=True)
+                        if command == "vision_hold":
+                            _verify_sustained_hold_role(params, prediction["keys"], bindings,
+                                                        slots, _verify_attacks(last_frame, prediction["keys"], slots))
+                        begin = time.monotonic()
+                        result = _dispatch(bot.call_worker, lost, command, params,
+                                           allow_own_right=_actions_holding_right(actions))
+                        at = time.monotonic()
+                        if wire is not None:
+                            wire.record(command, params, result, at)
+                        diag.record_attack_response(getattr(session, "worker", None), command, params, result)
+                        if _is_cooldown_result(result) or any(result.get(k) for k in (
+                                "error", "skipped", "redirected", "vetoed", "dropped", "stale", "interrupted")):
+                            return {"ok": False, "vetoed": "worker_rejected"}
+                        labels = (_vision_hold_labels(params, bindings) if command == "vision_hold" else
+                                  ["mouse_left"] if command == "click" else
+                                  list(choice.keys) if command == "press_key" else [])
+                        if command != "mouse_curve":
+                            sent.extend(labels)
+                        diag.record_input(command, labels=labels, duration_ms=(at - begin) * 1000.)
+                        return result
+
+                    try:
+                        if not 0 <= time.monotonic() - start < .40:
+                            release_held_inputs()
+                            diag.record_veto("prediction_stale", "화면 갱신 후 다시 선택합니다.")
+                            return
+                        if choice.kind != "play":
+                            release_held_inputs()
+                            if choice.kind == "wait":
+                                acked = not _actions_holding(actions)
+                            else:
+                                acked = _score_ui(selected, shot, view, send)
+                                if acked and choice.label == "ring" and scene.screen == "hideout":
+                                    perf_hideout_portal_acked = True
+                        elif choice.keys == ("flask",):
+                            release_held_inputs()
+                            if allow():
+                                acked = send("press_key", dict(keys="1", holdMs=45)).get("ok") is True
+                        else:
+                            if wire is not None:
+                                wire.begin(frame, zone_id, pre_kind, start, prediction, source="score_policy")
+                            roles = _verify_attacks(frame, prediction["keys"], slots)
+                            success = actions.step_sustained(
+                                prediction, shot=shot, frame=frame, bindings=bindings, sampled=choice,
+                                allow=allow, worker=send, role_by_key=roles, release_worker=release_worker,
+                            )
+                            acked = bool(success and (set(sent) == set(choice.keys) or
+                                         (actions.last_hold_was_keep and not sent)))
+                            if wire is not None:
+                                wire.finish(actions, prediction, None, acked)
+                            if acked and sent and decision:
+                                feedback.offer(frame, start, time.monotonic(), sent, prediction["cursor"])
+                    except _Stop as exc:
+                        if exc.code not in _PER_ACTION_VETO_CODES:
+                            raise
+                        diag.record_veto(exc.code, str(exc), exc.detail)
+                    finally:
+                        if decision is not None:
+                            score_run.ack(decision, acked, time.monotonic())
+                            if acked and score_run.enemy and choice.point and choice.keys and perf_events is not None:
+                                perf_events.note_combat_action_acked(
+                                    action="attack_burst", zone_key=_perf_z_name, zone_kind=pre_kind,
+                                    target_xy=tuple(prediction["cursor"]), had_target=True, had_healthbar=True,
+                                    enemy_count=1, hp_ratio=scene.life, xp_fill=score_run.xp,
+                                )
+                        if not acked:
+                            release_held_inputs()
+                            if not decision:
+                                score_run.interrupt()
+                            diag.record_drop(getattr(actions, "last_drop_reason", "") or "worker_rejected")
+
                 ensure_session_and_overlay(hwnd, pid, guard)
                 if had_recovery:
                     predictor.reset()
@@ -6674,6 +6913,10 @@ def _play(
                         diag.record_rest_schedule(_rest_snap)
                         if _rest_snap.get("resting"):
                             if not rest_released_inputs:
+                                if score_run is not None:
+                                    score_run.interrupt()
+                                    score_run.policy.save()
+                                    release_held_inputs()
                                 try:
                                     bot.call_worker("vision_release", {})
                                 except Exception:
@@ -6803,7 +7046,7 @@ def _play(
                                 pass
                         _cur_zone_for_revive = str(zone_tracker.log_zone_kind or zone_tracker.zone_kind or "")
                         if (
-                            str(exc) == "unsafe_screen"
+                            score_run is None and str(exc) == "unsafe_screen"
                             and _allow_auto_revive_click(
                                 practice=bool(practice),
                                 detail=_exc_detail,
@@ -6860,7 +7103,10 @@ def _play(
                                     diag.record_gate("revive_click")
                                     emitter.emit(f"{mode_label} · 체크포인트에서 부활 시도", kind="action", force=True)
                                     continue
-                        if _should_allow_atlas_panel_unsafe_screen(
+                        if (score_run is not None and str(exc) == "unsafe_screen"
+                                and _exc_detail in ("메뉴 또는 패널", "사망 화면", "HUD 미감지", "생명력 확인 실패")):
+                            screen_check_exc = exc
+                        elif _should_allow_atlas_panel_unsafe_screen(
                             exc,
                             zone_kind=zone_tracker.log_zone_kind,
                             atlas_controller=atlas_controller,
@@ -6923,7 +7169,7 @@ def _play(
                     )
                     pre_kind = "unknown"
                     pre_changed = False
-                    if practice is True and not preview and PracticePPO is not None:
+                    if score_run is not None or (practice is True and not preview and PracticePPO is not None):
                         pre_kind, pre_changed = zone_tracker.poll(force=True)
                         _perf_deaths_now = int(zone_tracker.death_count)
                         _perf_deaths_delta = max(0, _perf_deaths_now - perf_prev_deaths)
@@ -6950,6 +7196,7 @@ def _play(
                                 perf_hideout_portal_acked
                                 and perf_prev_zone_kind in ("hideout", "town", "hub")
                                 and pre_kind in ("field", "combat")
+                                and zone_tracker.is_atlas_map
                             ):
                                 if _make_perf_evidence_id is not None:
                                     perf_atlas_entry_evidence = {
@@ -6990,6 +7237,12 @@ def _play(
                                 pass
                         perf_prev_zone_kind = pre_kind
                         perf_prev_zone_key = _perf_z_name
+                        if score_run is not None:
+                            shot["client"] = rect
+                            _play_score_frame()
+                            diag.score_snapshot = score_run.snapshot()
+                            consecutive_recoveries = 0
+                            continue
                         if atlas_controller is not None and zone_tracker.death_count > 0:
                             try:
                                 if atlas_controller.record_death(zone_tracker.death_count) is not None:
@@ -10357,6 +10610,8 @@ def _play(
                 clicks.reset_pair()
                 reset_opportunity()
                 reset_aux_evidence()
+                if score_run is not None:
+                    score_run.interrupt()
                 if isinstance(exc, _Stop):
                     code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
                 else:

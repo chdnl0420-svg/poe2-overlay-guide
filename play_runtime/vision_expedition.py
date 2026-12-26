@@ -1,0 +1,179 @@
+import json
+import math
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+
+class Exploration:
+    def __init__(self):
+        self.previous = None
+        self.position = 0j
+        self.anchors = [(0j, None)]
+        self.stalled = 0.
+        self.travel = 0.
+        self.since_frontier = 0.
+        self.shift = 0j
+        self.motion = ()
+        self.verified = 0
+
+    def interrupt(self):
+        self.previous = None
+        self.motion = ()
+        self.shift = 0j
+        self.verified = 0
+        self.travel = self.since_frontier = self.stalled = 0.
+
+    def observe(self, frame, dt, *, danger=False):
+        self.motion = ()
+        self.shift = 0j
+        gray = cv2.resize(cv2.cvtColor(frame[64:464, 96:864], cv2.COLOR_BGR2GRAY),
+                          (384, 200), interpolation=cv2.INTER_AREA)
+        prev, self.previous = self.previous, gray
+        if prev is None or not 0. < dt <= .75:
+            self.verified = 0
+            return 0.
+        pts = cv2.goodFeaturesToTrack(prev, 144, .015, 10)
+        if pts is None or len(pts) < 18:
+            self.verified = 0
+            return 0.
+        end, status, err = cv2.calcOpticalFlowPyrLK(prev, gray, pts, None, winSize=(17, 17), maxLevel=3)
+        ok = (status.ravel() == 1) & (err.ravel() < 18.)
+        a, b = pts[ok, 0], end[ok, 0]
+        shifts = b - a
+        if len(a) < 16:
+            self.verified = 0
+            return 0.
+        median = np.median(shifts, axis=0)
+        error = np.linalg.norm(shifts - median, axis=1)
+        inliers = error < max(1.75, .16 * np.linalg.norm(median))
+        if (inliers.sum() < max(15, .52 * len(pts))
+                or np.any(np.ptp(a[inliers], axis=0) < (185, 90)) or np.linalg.norm(median) > 65):
+            self.verified = 0
+            return 0.
+        residual = b[(error > 3.5) & (error < 50)]
+        self.motion = tuple((int(96 + x * 2), int(64 + y * 2)) for x, y in residual)
+        self.shift = -complex(*np.median(shifts[inliers], axis=0)) * 2
+        self.verified += 1
+        if abs(self.shift) < 2:
+            self.stalled += dt
+            return -.04 * dt if self.stalled > 2. and not danger else 0.
+        self.position += self.shift
+        self.travel += abs(self.shift)
+        self.since_frontier += dt
+        self.stalled = 0.
+        if self.verified < 2:
+            return 0.
+        if all(abs(pos - self.position) >= 96 for pos, _ in self.anchors):
+            sig = cv2.resize(gray, (24, 12), interpolation=cv2.INTER_AREA).astype(np.float32)
+            sig -= sig.mean()
+            sig /= max(1., np.linalg.norm(sig))
+            if all(fp is None or np.sum(fp * sig) < .91 for _, fp in self.anchors):
+                self.anchors.append((self.position, sig))
+                self.travel = self.since_frontier = 0.
+                return .09 if not danger else 0.
+        if self.travel > 400 and self.since_frontier > 3. and not danger:
+            self.travel = 0.
+            return -.14
+        return 0.
+
+
+class Vitality:
+    def __init__(self):
+        self.previous = None
+        self.debt = 0.
+
+    def observe(self, life):
+        if life is None or not math.isfinite(life) or not 0. < life <= 1.:
+            self.previous = None
+            self.debt = 0.
+            return 0.
+        if self.previous is not None and abs(life - self.previous) < .035:
+            return 0.
+        before, self.previous = self.previous, life
+        if before is None:
+            return 0.
+        delta = life - before
+        if delta < 0:
+            self.debt -= delta
+            return 2. * delta
+        refund = min(self.debt, delta)
+        self.debt -= refund
+        return refund
+
+
+class Expedition:
+    hub_events = ("atlas", "selected", "inserted", "activated")
+    points = {"atlas": .9, "selected": .65, "inserted": 1.25, "activated": 2.}
+
+    def __init__(self, root):
+        self.path = Path(root) / "expedition_v1.json"
+        data = json.loads(self.path.read_text(encoding="utf8")) if self.path.is_file() else {}
+        self.zone = data.get("zone", "")
+        self.kind = data.get("kind", "")
+        self.seen = set(data.get("seen", ()))
+        self.cleared = set(data.get("cleared", ()))
+        self.returned = set(data.get("returned", ()))
+        self.stages = set(data.get("stages", ()))
+        self.cycles = data.get("cycles", 0)
+        self.last_clear = data.get("last_clear", "")
+        self.streak = 0
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        data = dict(zone=self.zone, kind=self.kind, seen=sorted(self.seen), cleared=sorted(self.cleared),
+                    returned=sorted(self.returned), stages=sorted(self.stages),
+                    cycles=self.cycles, last_clear=self.last_clear)
+        tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
+        os.replace(tmp, self.path)
+
+    def observe(self, zone, kind, atlas, deaths, signals):
+        reward = {}
+        if deaths:
+            reward["death"] = -4. * deaths
+        if not zone or kind == "unknown":
+            self.streak = 0
+            return reward
+        changed = self.zone != zone
+        if deaths or changed or not atlas:
+            self.streak = 0
+        elif "not_sampled" not in signals:
+            self.streak = self.streak + 1 if "complete" in signals else 0
+        if atlas:
+            if changed and zone not in self.seen:
+                if self.kind == "hideout" and not deaths:
+                    reward["entered"] = 2.
+                    if self.last_clear in self.returned and "activated" in self.stages:
+                        self.cycles += 1
+                        self.last_clear = ""
+                        reward["cycle"] = 3.
+                self.seen.add(zone)
+                self.stages.clear()
+            if self.streak >= 2 and zone not in self.cleared:
+                self.cleared.add(zone)
+                self.last_clear = zone
+                reward["clear"] = 5.
+        elif kind == "hideout":
+            if changed and not deaths:
+                if self.last_clear and self.last_clear not in self.returned and self.zone == self.last_clear:
+                    self.returned.add(self.last_clear)
+                    reward["return"] = 2.
+                elif self.zone and not self.seen and "hideout" not in self.stages:
+                    reward["hideout"] = 1.5
+                    self.stages.add("hideout")
+            for index, name in enumerate(self.hub_events):
+                if (name in signals and name not in self.stages
+                        and (not index or self.hub_events[index - 1] in self.stages)):
+                    reward[name] = self.points[name]
+                    self.stages.add(name)
+        elif (kind == "town" and changed and self.kind == "combat" and not self.seen
+              and not deaths and "town" not in self.stages):
+            reward["town"] = 1.
+            self.stages.add("town")
+        self.zone, self.kind = zone, kind
+        if changed or reward:
+            self.save()
+        return reward

@@ -581,6 +581,7 @@ def build_atlas_observation_from_frame(
     hunt_elapsed_sec: float = 0.0,
     no_enemy_no_frontier_sec: float = 0.0,
     cleanup_steps_done: bool = False,
+    completion_verified: bool = False,
 ) -> "AtlasObservation":
     """Derive AtlasObservation from a BGR/BGRA frame using fixed UI chrome + dynamic detection."""
     anc = anchors if isinstance(anchors, dict) else load_atlas_ui_anchors()
@@ -622,18 +623,6 @@ def build_atlas_observation_from_frame(
     inv_summary = scan_inventory_slots_summary(bgr, anc, client_y=client_y)
     inventory_open = bool(inv_summary["inventory_open"])
     empty_count = int(inv_summary["empty_count"])
-    waystone_cands = [
-        WaystoneCandidate(
-            source="inventory",
-            x=cx,
-            y=cy,
-            item_text="경로석 웨이스트스톤",
-            item_type="Waystone",
-            in_equipped_region=False,
-            tier=1,
-        )
-        for cx, cy in inv_summary["safe_loot_points"]
-    ] if inventory_open else []
 
     # 3) Dynamic node panel + 2x2 waystone slot + activate button ('이동') scan across vertical offsets
     activate_pt: Optional[Tuple[float, float]] = None
@@ -770,7 +759,6 @@ def build_atlas_observation_from_frame(
         portal_pt = _detect_portal_point(bgr, h, w)
 
     inv_full = bool(inventory_open and empty_count <= 6)
-    map_done = bool(float(no_enemy_no_frontier_sec) >= 25.0 or float(hunt_elapsed_sec) >= 240.0)
     return AtlasObservation(
         zone_kind=zone_kind,
         goal_text=goal_text,
@@ -790,9 +778,9 @@ def build_atlas_observation_from_frame(
         return_portal_point=portal_pt if zone_kind in ("field", "combat") else None,
         inventory_open=inventory_open,
         inventory_full=inv_full,
-        map_completed=map_done,
+        map_completed=completion_verified and zone_kind in ("field", "combat"),
         cleanup_done=bool(cleanup_steps_done),
-        candidates=tuple(waystone_cands) if (atlas_ui_open and inventory_open) else (),
+        unidentified_slots=tuple(inv_summary["safe_loot_points"]) if atlas_ui_open and inventory_open else (),
         entered_field_zone=(zone_kind in ("field", "combat")),
         now=now,
     )
@@ -915,6 +903,7 @@ class AtlasObservation:
     node_panel_close_point: Optional[Tuple[float, float]] = None
     waystone_slot_point: Optional[Tuple[float, float]] = None
     candidates: Tuple[WaystoneCandidate, ...] = ()
+    unidentified_slots: Tuple[Tuple[float, float], ...] = ()
     tier: int = 0
     monster_level: int = 0
     deaths: int = 0

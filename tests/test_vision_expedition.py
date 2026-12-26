@@ -1,0 +1,153 @@
+from datetime import datetime
+
+import numpy as np
+
+from play_runtime.vision_atlas_mapping import build_atlas_observation_from_frame
+from play_runtime.vision_session import _ZoneTracker
+
+
+def feed(tracker, *lines, pid=36):
+    stamp = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    tracker._consume_log_chunk("".join(
+        f"{stamp} 1500000000 2caa061b [DEBUG Client {pid}] {line}\n"
+        for line in lines
+    ).encode("utf-8"))
+
+
+def test_scene_does_not_destroy_instance_identity_and_respawn_is_not_a_new_map():
+    tracker = _ZoneTracker()
+    tracker.bind_target(36)
+    feed(tracker, 'Generating level 63 area "G6_4" with seed 1911090852',
+         '[SCENE] Set Source [타바카이의 꿈]')
+    assert tracker.log_zone_name == "타바카이의 꿈"
+    assert tracker.instance_key == "G6_4:1911090852"
+    assert not tracker.is_atlas_map
+    feed(tracker, 'Generating level 65 area "MapPlaza" with seed 104', pid=12)
+    assert not tracker.is_atlas_map
+    for _ in range(2):
+        feed(tracker, 'Generating level 65 area "MapPlaza" with seed 104',
+             '[SCENE] Set Source [대광장]')
+        assert tracker.is_atlas_map
+        assert tracker.instance_key == "MapPlaza:104"
+    feed(tracker, 'Generating level 65 area "HideoutShrine" with seed 200')
+    assert not tracker.is_atlas_map
+    tracker.bind_target(144)
+    assert not tracker.instance_key
+
+
+def test_silence_and_elapsed_time_are_never_completion_proof():
+    for elapsed, idle in [(10, 26), (241, 0), (7200, 600)]:
+        obs = build_atlas_observation_from_frame(
+            np.full((576, 960, 3), 42, np.uint8), zone_kind="combat",
+            hunt_elapsed_sec=elapsed, no_enemy_no_frontier_sec=idle,
+        )
+        assert not obs.map_completed
+
+
+def test_no_invented_item_identity_or_tier(monkeypatch):
+    from play_runtime import vision_atlas_mapping as atlas
+    monkeypatch.setattr(atlas, "_detect_atlas_top_chrome_mode", lambda *args: "client")
+    monkeypatch.setattr(atlas, "scan_inventory_slots_summary", lambda *args, **kw: {
+        "inventory_open": True, "empty_count": 58, "safe_loot_points": [(0.71, 0.65), (0.81, 0.72)],
+    })
+    obs = build_atlas_observation_from_frame(np.full((576, 960, 3), 42, np.uint8), zone_kind="hideout")
+    assert obs.candidates == ()
+    assert len(obs.unidentified_slots) == 2
+
+
+def test_only_proved_new_map_closes_cycle_without_repeat_credit(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    assert not book.observe("G6_4:11", "combat", False, 0, {"complete"})
+    assert not book.cleared
+    assert not book.observe("G6_4:11", "combat", False, 0, set())
+    assert book.observe("G6_town:1", "town", False, 0, set())["town"] > 0
+    assert book.observe("HideoutShrine:1", "hideout", False, 0, set())["hideout"] > 0
+    for tag in ("atlas", "selected", "inserted", "activated"):
+        assert book.observe("HideoutShrine:1", "hideout", False, 0, {tag})[tag] > 0
+        assert not book.observe("HideoutShrine:1", "hideout", False, 0, {tag})
+    assert book.observe("MapPlaza:8", "combat", True, 0, set())["entered"] > 0
+    assert not book.observe("MapPlaza:8", "combat", True, 0, {"complete"})
+    assert not book.observe("MapPlaza:8", "combat", True, 0, {"not_sampled"})
+    assert book.observe("MapPlaza:8", "combat", True, 0, {"complete"})["clear"] > 0
+    assert not book.observe("MapPlaza:8", "combat", True, 0, {"complete"})
+    assert book.observe("HideoutShrine:1", "hideout", False, 0, set())["return"] > 0
+    assert book.cycles == 0
+    book.save()
+    book = Expedition(tmp_path)
+    assert not book.observe("MapPlaza:8", "combat", True, 0, set())
+    assert not book.observe("HideoutShrine:1", "hideout", False, 0, set())
+    for tag in ("atlas", "selected", "inserted", "activated"):
+        book.observe("HideoutShrine:1", "hideout", False, 0, {tag})
+    assert book.observe("MapPlaza:12", "combat", True, 0, set())["cycle"] > 0
+    assert book.cycles == 1
+    assert not book.observe("MapPlaza:12", "combat", True, 0, set())
+
+
+def test_death_respawn_full_bag_and_unknown_transition_are_not_clear(tmp_path):
+    from play_runtime.vision_expedition import Expedition
+    book = Expedition(tmp_path)
+    assert not book.observe("MapPlaza:2", "combat", True, 0, set())
+    assert book.observe("MapPlaza:2", "combat", True, 1, {"complete"})["death"] < -1
+    for _ in range(50):
+        assert not book.observe("MapPlaza:2", "combat", True, 0, {"full"})
+    assert not book.observe("", "unknown", False, 0, {"complete"})
+    assert not book.observe("HideoutShrine:1", "hideout", False, 0, set())
+    assert not book.observe("MapPlaza:2", "combat", True, 0, set())
+    assert not book.cycles and not book.cleared
+
+
+def test_negative_hp_and_partial_recovery_cannot_farm_points():
+    from play_runtime.vision_expedition import Vitality
+    v = Vitality()
+    assert v.observe(1.) == 0
+    assert v.observe(.971) == 0
+    assert v.observe(.987) == 0
+    assert v.observe(1.) == 0
+    assert v.observe(.5) == -1.
+    assert v.observe(1.) == .5
+    assert v.observe(1.) == 0
+    v.observe(None)
+    assert v.observe(1.) == 0
+
+
+def test_world_progress_not_stationary_effects_backtrack_or_dodge():
+    import cv2
+    from play_runtime.vision_expedition import Exploration
+    rng = np.random.default_rng(174)
+    world = cv2.GaussianBlur(rng.integers(12, 155, (576, 1250, 3), dtype=np.uint8), (5, 5), 1.2)
+    def shot(x):
+        return world[:, x:x + 960].copy()
+    tour = Exploration()
+    scores = [tour.observe(shot(x), .25) for x in range(0, 225, 15)]
+    assert max(scores) > 0
+    scores = [tour.observe(shot(x), .25, danger=True) for x in range(210, -1, -15)]
+    assert sum(scores) == 0
+    assert max(tour.observe(shot(x), .25) for x in range(0, 225, 15)) <= 0
+    for i in range(24):
+        frame = shot(210)
+        frame[200:255, 480:520] = 200 - i
+        assert tour.observe(frame, .25) <= 0
+    assert tour.stalled > 2
+
+
+def test_progress_needs_continuous_frames_and_no_ui_jump():
+    from play_runtime.vision_expedition import Exploration
+    tour = Exploration()
+    for x in range(12):
+        assert tour.observe(np.full((576, 960, 3), x * 11, np.uint8), 1.) == 0
+
+
+def test_map_signal_recognizes_objective_not_remaining_text_or_gold():
+    from play_runtime.vision_score_scene import map_complete, waystone_tier, portal_button
+    assert map_complete(["지도 완료!"])
+    assert map_complete(["Map Completed"])
+    for text in ["지도 미완료", "지도를 완료하세요", "지도 완료 보상", "미완료", "지도 장치", "100%"]:
+        assert not map_complete([text])
+    assert waystone_tier(["경로석 (2등급)", "아이템 레벨: 80"]) == 2
+    for text in ["경로석 (6등급) 이상", "경로석", "지도의 보상", "경로석 (0등급)"]:
+        assert not waystone_tier([text])
+    assert not waystone_tier(["경로석 (1등급)", "경로석 (7등급)"])
+    frame = np.zeros((576, 960, 3), np.uint8)
+    frame[490:570, 680:800] = [0, 180, 196]
+    assert portal_button(frame) is None
