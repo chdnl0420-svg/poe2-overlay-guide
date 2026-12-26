@@ -91,6 +91,59 @@ class DistanceValue:
         return np.clip(predicted*160./50., -1., 1.)
 
 
+class InterfaceValue:
+    screens = ("stash","atlas","waypoint")
+
+    def __init__(self,path):
+        self.pending = {}
+        self.values = {}
+        for file in (path.with_suffix(".previous.jsonl"),path):
+            if not file.is_file():
+                continue
+            with file.open("rb") as rows:
+                for line in rows:
+                    if not (b'"stash"' in line or b'"atlas"' in line or b'"waypoint"' in line):
+                        continue
+                    try:
+                        self.observe(json.loads(line))
+                    except (KeyError,TypeError,ValueError,AttributeError):
+                        continue
+
+    def observe(self,row):
+        if (row.get("screen") not in self.screens or row.get("source")!="score_policy"
+                or row.get("ack") is not True):
+            return
+        key = row["session"],row["captured"]
+        state = row["screen"],frozenset(row.get("signals",())),frozenset(row["labels"])
+        action = row["action"]
+        event = row["event"]
+        if event=="decision":
+            if len(self.pending)>=64:
+                self.pending.pop(next(iter(self.pending)))
+            self.pending[key] = state,action,set()
+            return
+        if event not in ("result","delayed_result") or key not in self.pending:
+            return
+        prior,name,seen = self.pending[key]
+        token = event,tuple(sorted(row["scores"]))
+        score = sum(row["scores"].values())
+        if state!=prior or name!=action or token in seen or not np.isfinite(score):
+            return
+        values = self.values.setdefault(state,{})
+        count,total = values.get(action,(0,0.))
+        values[action] = count+int(not seen),total+score
+        seen.add(token)
+
+    def estimate(self,screen,signals,labels,names):
+        data = self.values.get((screen,frozenset(signals),frozenset(labels)))
+        if not data:
+            return ()
+        samples = sum(n for n,_ in data.values())
+        mean = {name:score/(n+2.) for name,(n,score) in data.items()}
+        values = np.array([mean.get(k,0.) for k in names],np.float32)
+        return np.clip(values,-1.,1.), .5*samples/(samples+8.)
+
+
 class CombatValue:
     def __init__(self, path):
         self.results = {}
@@ -195,7 +248,7 @@ class ScorePolicy:
             q += self.distance.values(x[0], a, recent, self.visual_width)
         return q
 
-    def probabilities(self, state, actions, advantage=None):
+    def probabilities(self, state, actions, advantage=None, context_weight=0.):
         values = self.values(state, actions)
         exp = np.exp((values - values.max()) / .24)
         prior = np.ones_like(exp)
@@ -205,13 +258,16 @@ class ScorePolicy:
             prior /= sizes[ids.reshape(-1)]
         exp *= prior
         learned = exp / exp.sum()
-        if advantage is not None:
+        if context_weight:
+            empirical = prior * np.exp(advantage / .24)
+            learned = (1.-context_weight)*learned + context_weight*empirical/empirical.sum()
+        elif advantage is not None:
             adjusted = learned * np.exp(advantage / .24)
             learned = .5 * (learned + adjusted / adjusted.sum())
         return .96 * learned + .04 * prior / prior.sum()
 
-    def choose(self, state, actions, advantage=None):
-        p = self.probabilities(state, actions, advantage)
+    def choose(self, state, actions, advantage=None, context_weight=0.):
+        p = self.probabilities(state, actions, advantage, context_weight)
         return int(self.rng.choice(len(p), p=p))
 
     def update(self, state, action, reward, next_state, next_actions):

@@ -13,7 +13,7 @@ import numpy as np
 from . import vision_judge
 from .vision_performance_events import MIN_XP_GAIN_DELTA, MAX_XP_GAIN_DELTA
 from .vision_expedition import Expedition, Exploration, Landmark, Vitality
-from .vision_score_policy import CombatValue, ScorePolicy
+from .vision_score_policy import CombatValue, InterfaceValue, ScorePolicy
 from .vision_survey import Survey,wall_observation,remaining_distance
 from .vision_score_scene import _overlay_crop
 from .vision_score_scene import (ACTION_DIM, STATE_DIM, PRE_MAP_STATE_DIM, PRE_BAR_ACTION_DIM, MOVEMENT_SLICE,
@@ -61,6 +61,7 @@ class Offer:
     xp: float | None = None
     remaining: float | None = None
     combat_value: float | None = None
+    context_weight: float = 0.
 
 
 class ScoreRun:
@@ -76,6 +77,7 @@ class ScoreRun:
         self.landmark_key = ""
         self.log_path = folder / "decisions.jsonl"
         self.combat = CombatValue(self.log_path)
+        self.interface = InterfaceValue(self.log_path)
         self.reader = Reader()
         self.survey = Survey(folder)
         self.exploration = Exploration()
@@ -137,7 +139,9 @@ class ScoreRun:
         if resolved and resolved[0].zone == zone and 0 < captured - resolved[0].captured <= 6.:
             self.resolved = resolved
         travel = pending and pending.action.label in ("ring", "revive", "hideout", "activate")
-        if pending and ((pending.screen == "field" and zone == pending.zone) or travel) and (
+        transfer = (pending and pending.action.kind=="transfer" and pending.screen in ("stash","atlas")
+                    and zone and zone==pending.zone==self.book.private_hub and not previous_death)
+        if pending and ((pending.screen == "field" and zone == pending.zone) or travel or transfer) and (
                 0 < captured - self.ack_time <= (20. if travel else 6.)):
             self.deferred = pending
             self.cut_short = interrupted
@@ -257,6 +261,7 @@ class ScoreRun:
         return self.book.private_hub == zone
 
     def _credit_milestones(self, scores, now):
+        recovered = []
         for kind, amount in scores.items():
             link = self.ui_actions.pop(kind,None)
             if link is None:
@@ -270,11 +275,24 @@ class ScoreRun:
                 self.rewards[kind] += amount
                 continue
             if row is None:
-                self.policy.update(offer.state, offer.vector, amount, None, None)
+                recovered.append((offer,kind,amount))
+                continue
             elif not self.policy.credit(*row, amount):
                 continue
             self.totals[kind] += amount
             self._log(offer,"delayed_result",True,{kind:amount})
+        return recovered
+
+    @staticmethod
+    def transfer_progress(previous,scene):
+        if (previous.action.kind!="transfer" or previous.action.label!="stone"
+                or previous.screen!=scene.screen):
+            return False
+        if scene.screen=="stash":
+            return ({"personal","bag_unmarked","stock"}.issubset(previous.signals)
+                    and {"personal","bag_marked"}.issubset(scene.signals))
+        return (scene.screen=="atlas" and "occupied" not in previous.signals
+                and {"selected","occupied"}.issubset(scene.signals))
 
     def lost_stage(self, previous, scene):
         if (previous.screen=="stash" and previous.action.label=="close" and scene.screen=="hideout"
@@ -419,6 +437,17 @@ class ScoreRun:
     def close(self):
         self.reader.close()
         self.policy.save()
+
+    def recover(self,zone,now,code):
+        last=self.pending or self.deferred or (self.resolved[0] if self.resolved else None)
+        if last and last.screen=="field" and last.zone==zone:
+            self._log(last,"frame_gap",False,{},reason=code,
+                      elapsed_ms=round((now-last.captured)*1000))
+            if code in ("frozen_screen","capture_no_frame","menu_or_edit","liveness_recovering","unsafe_screen"):
+                self.unverified(now,zone,0)
+                self.cut_short=True
+                return
+        self.interrupt()
 
     def interrupt(self):
         self.pending = self.proposal = None
@@ -576,14 +605,18 @@ class ScoreRun:
         self.was_open = visible
         if self.activation_confirmed(scene, zone, captured):
             signals.add("activated")
-        self._credit_milestones(self.book.observe(zone, kind, atlas, deaths, signals),captured)
-        return scene
+        scores=self.book.observe(zone, kind, atlas, deaths, signals)
+        return scene,self._credit_milestones(scores,captured)
 
     def offer(self, frame, *, scene, captured, zone, kind, atlas, deaths, bound):
         if captured <= self.last_frame or (self.pending and captured <= self.ack_time):
             return None
         if self.deferred is not None:
             elapsed = captured - self.ack_time
+            if (0. < elapsed <= 1.25 and not deaths and not self.interrupted_death and zone
+                    and zone==self.deferred.zone==self.book.private_hub
+                    and self.transfer_progress(self.deferred,scene)):
+                self.pending = self.deferred
             if (self.held_life is not None and scene.screen == "field" and not deaths
                     and self.deferred.zone == zone and 0. < elapsed <= 1.25):
                 self.pending = self.deferred
@@ -607,7 +640,7 @@ class ScoreRun:
         self.deferred = None
         self.interrupted_death = False
         self.held_life = None
-        scene = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
+        scene,recovered = self._observe(frame, scene, captured, zone, kind, atlas, deaths)
         self.capture_evidence(frame,scene,captured)
         previous = self.pending
         if deaths and not previous and self.resolved:
@@ -622,13 +655,22 @@ class ScoreRun:
                 self.policy.save()
         changed = (previous and scene.screen=="field" and
                    ((scene.bars and not previous.bars) or scene.life < previous.life-.06))
-        if (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
-                and not changed and not self.cut_short and captured - self.ack_time < previous.action.duration):
+        holding = (previous and zone == previous.zone and previous.screen == scene.screen and not deaths
+                   and not changed and not self.cut_short and captured - self.ack_time < previous.action.duration)
+        if holding and not recovered:
             return None
-        self.cut_short = False
         choices = options(scene, bound() if callable(bound) else bound)
         embedding = self.encoder.encode(frame)
         state, vectors = features(frame, scene, choices, embedding, previous.vector if previous else None)
+        for offer,event,amount in recovered:
+            terminal = bool(deaths or scene.screen == "death" or offer.zone != zone)
+            self.policy.update(offer.state,offer.vector,amount,
+                               None if terminal else state,None if terminal else vectors)
+            self.totals[event] += amount
+            self._log(offer,"delayed_result",True,{event:amount},terminal=terminal)
+        if holding:
+            return None
+        self.cut_short = False
         if previous:
             terminal = bool(deaths or scene.screen == "death" or previous.zone != zone)
             if (not terminal and scene.screen == previous.screen == "field" and atlas
@@ -649,7 +691,7 @@ class ScoreRun:
                 if loss:
                     self.rewards["lost_stage"] = loss
             if (not terminal and scene.screen in ("town", "hideout", "waypoint", "stash", "atlas")
-                    and not self.rewards and previous.offered > 1):
+                    and not self.rewards and previous.offered > 1 and not self.transfer_progress(previous,scene)):
                 self.rewards["delay"] = -.035 * min(3., captured - self.ack_time)
             if len(choices) == 1 and not self.rewards and previous.action.kind == "wait":
                 self.interrupt()
@@ -674,22 +716,27 @@ class ScoreRun:
         adjustment = ()
         if scene.screen == "field" and scene.bars and self.combat.samples:
             adjustment = (self.combat.values(self._name(c) for c in choices),)
+        elif scene.screen in self.interface.screens:
+            adjustment = self.interface.estimate(scene.screen,scene.signals,
+                                                 (t.name for t in scene.targets),
+                                                 (self._name(c) for c in choices))
         index = self.policy.choose(state, vectors, *adjustment)
         self.proposal = Offer(captured, state, choices[index], vectors[index],
                               float(self.policy.probabilities(state, vectors, *adjustment)[index]), len(choices),
                               scene.screen, zone, tuple(t.name for t in scene.targets), tuple(scene.signals),
                               scene.mana, scene.life, scene.bars, self.xp,scene.remaining,
-                              float(adjustment[0][index]) if adjustment else None)
+                              float(adjustment[0][index]) if len(adjustment)==1 else None,
+                              float(adjustment[1]) if len(adjustment)==2 else 0.)
         return self.proposal
 
-    def ack(self, proposal, approved, at, *, reason=""):
+    def ack(self, proposal, approved, at, *, reason="", stages_ms=None):
         if proposal is not self.proposal or proposal is None:
             return
         self.proposal = None
         if not 0 <= at - proposal.captured < .85:
             approved, reason = False, "late_ack"
         self._log(proposal, "decision", approved, {}, reason="" if approved else reason,
-                  capture_to_ack_ms=round((at-proposal.captured)*1000))
+                  capture_to_ack_ms=round((at-proposal.captured)*1000),stages_ms=stages_ms or {})
         if not approved:
             self.rejected += 1
             return
@@ -730,7 +777,10 @@ class ScoreRun:
                       reason=reason[:60] if reason.isascii() and reason.replace("_","").isalnum() else "")
         if offer.combat_value is not None:
             record["combat_value"] = round(offer.combat_value, 6)
+        if offer.context_weight:
+            record["context_weight"] = round(offer.context_weight, 6)
         self.combat.observe(record)
+        self.interface.observe(record)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         if self.log_path.exists() and self.log_path.stat().st_size >= 16 * 1024 * 1024:
             os.replace(self.log_path, self.log_path.with_suffix(".previous.jsonl"))

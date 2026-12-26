@@ -18,6 +18,28 @@ if str(ROOT) not in sys.path:
 TEMPLATE_DIR = ROOT / "data" / "ui_templates"
 
 
+def test_multiple_safety_checks_share_only_the_unchanged_current_frame(monkeypatch):
+    import ui_header_detector as headers
+    frame=_make_dark_frame(960,576)
+    calls=[]
+    def templates():
+        calls.append(True)
+        return {}
+    monkeypatch.setattr(headers,"load_ui_templates",templates)
+    with headers.frame_headers(frame):
+        assert not calls
+        headers.detect_ui_headers(frame).visible_panels.add("changed")
+        assert not headers.detect_ui_headers(frame).visible_panels
+        assert len(calls)==1
+        headers.detect_ui_headers(frame.copy())
+        headers.detect_ui_headers(frame,threshold=.8)
+        frame[60,100]=220
+        headers.detect_ui_headers(frame)
+        assert len(calls)==4
+    headers.detect_ui_headers(frame)
+    assert len(calls)==5
+
+
 def _make_dark_frame(w: int = 1920, h: int = 1080) -> np.ndarray:
     rng = np.random.default_rng(42)
     frame = rng.integers(8, 26, size=(h, w, 3), dtype=np.uint8)

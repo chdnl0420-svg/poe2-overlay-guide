@@ -102,6 +102,36 @@ def test_danger_death_penalized_once_and_session_resumes(tmp_path):
     run2.close()
 
 
+def test_screen_recovery_keeps_death_credit_without_resuming_a_held_input(tmp_path):
+    for code,penalty in (("frozen_screen",-4.),("capture_no_frame",-4.),("menu_or_edit",-4.),
+                         ("hands_off",0.),("user_input",0.),("focus_lost",0.),("escape",0.)):
+        run=ScoreRun(tmp_path/code,FakeEncoder(),code)
+        p=step(run,1.,Scene("field",life=.2391))
+        run.ack(p,True,1.674)
+        run.recover("G6_4:2",1.84,code)
+        assert not run.pending and not run.proposal
+        run.unverified(3.2,"G6_4:2",0)
+        step(run,7.067,Scene("death",targets=(Target("revive",(480,420)),)))
+        assert run.totals["death"]==penalty
+        assert len(run.policy.replay)==int(bool(penalty))
+        if penalty:
+            x,a,r,nx,na=run.policy.replay[0]
+            assert np.array_equal(a,p.vector) and r==-4. and not len(na)
+            events=[json.loads(row)for row in run.log_path.read_text().splitlines()]
+            assert [r["reason"]for r in events if r["event"]=="frame_gap"]==[code]
+        run.close()
+
+
+def test_recovered_field_action_is_never_renewed_after_a_capture_gap(tmp_path):
+    run=ScoreRun(tmp_path,FakeEncoder(),"fresh")
+    p=step(run,1.,Scene("field",life=.91))
+    run.ack(p,True,1.12)
+    run.recover("G6_4:2",1.20,"frozen_screen")
+    new=step(run,1.34,Scene("field",life=.90))
+    assert new is not None and new is not p and run.pending is None
+    run.close()
+
+
 def test_pending_death_survives_bad_frame_and_is_not_doubled_by_delayed_log(tmp_path):
     run = ScoreRun(tmp_path, FakeEncoder(), "death_gap")
     first = step(run, 1.)
@@ -368,7 +398,62 @@ def test_confirmed_insertion_after_frame_gap_credits_transfer_not_next_wait(tmp_
     observe(3.,(Target("activate",(420,375)),),("inserted",))
     assert run.totals["inserted"] == 1.25
     assert any(np.array_equal(x[1],stone.vector) and x[2] == 1.25 for x in run.policy.replay)
+    entries=[x for x in run.policy.replay if np.array_equal(x[1],stone.vector)]
+    assert len(entries)==1 and len(entries[0][4])>1
     assert not any(np.array_equal(x[1],wait.vector) and x[2]>0 for x in run.policy.replay)
+    run.close()
+
+
+def test_delayed_stock_receipt_keeps_next_choices_without_interrupting_active_wait(tmp_path,monkeypatch):
+    run=ScoreRun(tmp_path,FakeEncoder(),"recovered_stock")
+    zone="HideoutB:1"
+    run.book.private_hub=zone
+    def observe(t,full):
+        s=Scene("stash",(Target("close",(294,35)),) if full else (Target("stone",(54,221)),),
+                signals=("personal","bag_marked") if full else ("personal","bag_unmarked","stock"))
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=s,captured=t,zone=zone,
+                         kind="hideout",atlas=False,deaths=0,bound=())
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    transfer=observe(1.,False)
+    run.ack(transfer,True,1.1)
+    run.unverified(1.4,zone,0)
+    monkeypatch.setattr(run.policy,"choose",lambda *a:0)
+    wait=observe(1.84,True)
+    run.ack(wait,True,1.9)
+    assert observe(2.07,True) is None
+    assert run.pending is wait and run.totals["supplied"]==1.
+    x,a,r,nx,actions=run.policy.replay[-1]
+    assert np.array_equal(a,transfer.vector) and r==1. and len(actions)>1 and np.any(nx)
+    observe(2.7,True)
+    assert sum(v[2]>0 for v in run.policy.replay)==1
+    run.close()
+
+
+def test_verified_repeat_transfer_after_gap_trains_once_without_farming_points(tmp_path,monkeypatch):
+    zone="HideoutProof:1"
+    run=ScoreRun(tmp_path,FakeEncoder(),"repeat")
+    run.book.private_hub=zone
+    run.book.supplied=True
+    def take(at,s):
+        return run.offer(np.zeros((576,960,3),np.uint8),scene=s,zone=zone,kind="hideout",
+                         atlas=False,deaths=0,captured=at,bound=())
+    before=Scene("stash",(Target("stone",(54,221)),),signals=("personal","bag_unmarked","stock"))
+    after=Scene("stash",(Target("close",(294,35)),),signals=("personal","bag_marked"))
+    monkeypatch.setattr(run.policy,"choose",lambda *a:1)
+    action=take(1.,before)
+    run.ack(action,True,1.12)
+    run.unverified(1.22,zone,0)
+    take(1.93,after)
+    assert len(run.policy.replay)==1
+    _,a,r,_,choices=run.policy.replay[0]
+    assert len(choices)>1 and r==0. and np.array_equal(a,action.vector)
+    take(2.8,after)
+    assert not run.totals["supplied"]
+    action=take(4.,before)
+    run.ack(action,True,4.12)
+    run.unverified(4.42,zone,0)
+    take(7.,after)
+    assert len(run.policy.replay)==1
     run.close()
 
 
@@ -627,7 +712,7 @@ def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_p
     idx=next(i for i,p in enumerate(options(scene,("move_up","move_left","mouse_right"))) if p.duration==1.6)
     monkeypatch.setattr(run.policy,"choose",lambda *a:idx)
     walk=step(run,1.,scene)
-    run.ack(walk,True,1.11)
+    run.ack(walk,True,1.11,stages_ms={"capture":10,"observe":42,"policy":11,"worker":19,"input":87})
     assert step(run,1.3,scene) is None
     monkeypatch.setattr(run.policy,"choose",lambda *a:0)
     monster=Scene("field",life=1.,bars=((480,145,70),))
@@ -635,6 +720,8 @@ def test_new_observations_prompt_a_fresh_choice_without_prescribing_attack(tmp_p
     assert choice is not None and choice.action.kind=="wait"
     start,finish=map(json.loads,run.log_path.read_text(encoding="utf8").splitlines())
     assert start["capture_to_ack_ms"]==110
+    assert start["stages_ms"]=={"capture":10,"observe":42,"policy":11,"worker":19,"input":87}
+    assert "stages_ms" not in finish
     assert finish["decision_interval_ms"]==500 and finish["reassessed"]
     run.ack(choice,True,1.55)
     assert step(run,1.82,monster) is None

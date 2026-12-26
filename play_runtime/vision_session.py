@@ -6831,6 +6831,7 @@ def _play(
                     banner = after >= score_run.next_banner
                     if banner:
                         score_run.next_banner = after + .45
+                    reading = time.monotonic()
                     scene = read_scene(frame, shot, raw_detail, banner)
                     if scene is None:
                         release_held_inputs()
@@ -6849,10 +6850,13 @@ def _play(
                         return bound
                     zone_id = zone_tracker.instance_key
                     had_clear = zone_id in score_run.book.cleared
+                    planning = time.monotonic()
                     decision = score_run.offer(
                         frame, scene=scene, captured=after, zone=zone_id, kind=pre_kind,
                         atlas=zone_tracker.is_atlas_map, deaths=_perf_deaths_delta, bound=available_controls,
                     )
+                    stages = dict(capture=round((reading-after)*1000),observe=round((planning-reading)*1000),
+                                  policy=round((time.monotonic()-planning)*1000),worker=0)
                     if perf_events is not None:
                         new_clear = not had_clear and zone_id in score_run.book.cleared
                         perf_events.observe_map_run_state(
@@ -6918,15 +6922,17 @@ def _play(
 
                     def allow():
                         nonlocal rejection
+                        from ui_header_detector import frame_headers
                         if fresh() is None:
                             return False
-                        demo._check_screen(bot, last_frame)
-                        if choice.point:
-                            ok,why=_score_aim_safe(bot,last_frame,choice.point,
-                                                   vision_ranged.is_right_side_cursor(prediction,shot),panel_veto)
-                            if not ok:
-                                rejection=why
-                                return False
+                        with frame_headers(last_frame):
+                            demo._check_screen(bot, last_frame)
+                            if choice.point:
+                                ok,why=_score_aim_safe(bot,last_frame,choice.point,
+                                                       vision_ranged.is_right_side_cursor(prediction,shot),panel_veto)
+                                if not ok:
+                                    rejection=why
+                                    return False
                         return True
 
                     def send(command, params):
@@ -6941,9 +6947,12 @@ def _play(
                             _verify_sustained_hold_role(params, prediction["keys"], bindings,
                                                         slots, _verify_attacks(last_frame, prediction["keys"], slots))
                         begin = time.monotonic()
+                        if command != "mouse_curve":
+                            stages.setdefault("input",round((begin-start)*1000))
                         result = _dispatch(bot.call_worker, lost, command, params,
                                            allow_own_right=_actions_holding_right(actions))
                         at = time.monotonic()
+                        stages["worker"] += round((at-begin)*1000)
                         if wire is not None:
                             wire.record(command, params, result, at)
                         diag.record_attack_response(getattr(session, "worker", None), command, params, result)
@@ -7014,8 +7023,8 @@ def _play(
                     finally:
                         vision_ranged.clear_permit(shot)
                         if decision is not None:
-                            score_run.ack(decision, acked, time.monotonic(), reason=rejection)
-                            if acked and score_run.enemy and choice.point and choice.keys and perf_events is not None:
+                            score_run.ack(decision, acked, time.monotonic(), reason=rejection, stages_ms=stages)
+                            if acked and score_run.enemy and choice.point and score_run.shot is decision and perf_events is not None:
                                 perf_events.note_combat_action_acked(
                                     action="attack_burst", zone_key=_perf_z_name, zone_kind=pre_kind,
                                     target_xy=tuple(prediction["cursor"]), had_target=True, had_healthbar=True,
@@ -10759,13 +10768,13 @@ def _play(
                 clicks.reset_pair()
                 reset_opportunity()
                 reset_aux_evidence()
-                if score_run is not None:
-                    score_run.interrupt()
                 if isinstance(exc, _Stop):
                     code, category, msg, detail = exc.code, exc.category, str(exc), exc.detail
                 else:
                     code, category, msg = _end_message_and_category(exc)
                     detail = getattr(exc, "detail", "")
+                if score_run is not None:
+                    score_run.recover(zone_tracker.instance_key,time.monotonic(),code)
 
                 if code in _STICKY_STOP_CODES or code in _FATAL_CODES or sticky_stop[0] is not None:
                     if sticky_stop[0] is not None and code not in _STICKY_STOP_CODES:

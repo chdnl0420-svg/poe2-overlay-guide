@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -301,6 +304,18 @@ def _gem_subtitle_score(strip_gray: np.ndarray, tpl_full: np.ndarray, x: int, y:
     return float(max_val)
 
 
+_frame_check = ContextVar("frame_headers", default=None)
+
+
+@contextmanager
+def frame_headers(frame):
+    token = _frame_check.set([frame,None,None])
+    try:
+        yield
+    finally:
+        _frame_check.reset(token)
+
+
 def detect_ui_headers(
     frame_bgr: Optional[np.ndarray],
     templates: Optional[Dict[str, np.ndarray]] = None,
@@ -314,6 +329,18 @@ def detect_ui_headers(
     if fw < 320 or fh < 240:
         return UiHeaderState()
 
+    check = _frame_check.get()
+    if check is not None and check[0] is frame_bgr and templates is None and threshold == .72:
+        if check[1] is None or not np.array_equal(frame_bgr,check[1]):
+            pixels = frame_bgr.copy()
+            check[2] = _detect_headers(pixels,templates,threshold)
+            check[1] = pixels
+        return deepcopy(check[2])
+    return _detect_headers(frame_bgr,templates,threshold)
+
+
+def _detect_headers(frame_bgr,templates,threshold):
+    fh, fw = frame_bgr.shape[:2]
     tpl_map = templates if templates is not None else load_ui_templates()
     if not tpl_map:
         return UiHeaderState()

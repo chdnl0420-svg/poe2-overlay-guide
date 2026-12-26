@@ -24,6 +24,48 @@ def inputs():
     return np.array([.45, -.3, .1], np.float32), np.eye(3, dtype=np.float32)
 
 
+def test_ui_outcome_memory_only_matches_confirmed_choices_in_same_context(tmp_path):
+    from play_runtime.vision_score_policy import InterfaceValue
+    import json
+    path=tmp_path/"decisions.jsonl"
+    names=("click/close","transfer/stone","hover/unread","wait")
+    labels=["close","unread","stone"]
+    signals=["stock","personal","bag_unmarked"]
+    def event(i,name,phase,score=None,ok=True):
+        return dict(ack=ok,source="score_policy",event=phase,session="trial",captured=i,
+                    screen="stash",signals=signals,labels=labels,action=name,scores=score or {})
+    records=[]
+    for i,name in enumerate(names):
+        records.append(event(i,name,"decision"))
+        if name=="transfer/stone":
+            records.append(event(i,name,"delayed_result",{"supplied":1.}))
+        else:
+            records.append(event(i,name,"result",{"delay":-.04}))
+    records.extend([records[3],event(6,names[0],"decision",ok=False),event(6,names[0],"result",{"supplied":3.}),
+                    event(7,names[0],"delayed_result",{"supplied":4.})])
+    path.with_suffix(".previous.jsonl").write_text("".join(json.dumps(r)+"\n" for r in records[:3]))
+    path.write_text("".join(json.dumps(r)+"\n" for r in records[3:]))
+    memory=InterfaceValue(path)
+    values,weight=memory.estimate("stash",signals,labels+["unread"],names)
+    assert np.argmax(values)==1 and 0<weight<.5
+    assert memory.estimate("atlas",signals,labels,names)==()
+    assert memory.estimate("stash",["stock"],labels,names)==()
+    assert memory.estimate("stash",signals,["close","unread"],names)==()
+    assert memory.estimate("field",signals,labels,names)==()
+    p=ScorePolicy(tmp_path,3,4,seed=4)
+    p.weights[-1]=[1.,0.,2.,1.]
+    x=np.zeros(3,np.float32)
+    a=np.eye(4,dtype=np.float32)
+    base=p.probabilities(x,a)
+    after=p.probabilities(x,a,values,weight)
+    assert after[1]>base[1]+.06 and np.all(after>=.5*base)
+    for i in range(8,20):
+        memory.observe(event(i,names[1],"decision"))
+        memory.observe(event(i,names[1],"result",{"lost_stage":-.6}))
+    v2,w2=memory.estimate("stash",signals,labels,names)
+    assert p.probabilities(x,a,v2,w2)[1]<after[1]
+
+
 def test_short_term_advantage_cannot_erase_long_term_policy(tmp_path):
     state, actions = inputs()
     p = ScorePolicy(tmp_path, 3, 3, seed=8)
