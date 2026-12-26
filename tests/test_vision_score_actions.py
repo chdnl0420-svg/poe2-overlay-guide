@@ -119,6 +119,21 @@ def test_ring_requires_hollow_portal_not_a_glowing_spot():
     assert abs(rings(image)[0][0] - 520) <= 5
 
 
+def test_private_stash_caption_allows_glyph_edge_variation_but_never_guild(monkeypatch):
+    from play_runtime.vision_score_scene import Reader
+    frame=np.full((576,960,3),17,np.uint8)
+    frame[300:311,393:418:2]=190
+    r=Reader()
+    def text(frame,box,scale):
+        return [{"text":"보관함" if scale==2. else "보관힘"}]
+    monkeypatch.setattr(r,"region",text)
+    assert list(r._landmark_targets(frame))==[Target("stash",(405,305))]
+    monkeypatch.setattr(r,"region",lambda *a:[{"text":"길드 보관함"}])
+    assert not list(r._landmark_targets(frame))
+    monkeypatch.setattr(r,"region",lambda *a:[{"text":"길드"},{"text":"보관함"}])
+    assert not list(r._landmark_targets(frame))
+
+
 def test_device_caption_is_read_locally_without_scanning_names_or_map_text(monkeypatch):
     from play_runtime.vision_score_scene import Reader
     frame = np.full((576,960,3), 21, np.uint8)

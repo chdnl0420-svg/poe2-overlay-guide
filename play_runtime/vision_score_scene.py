@@ -809,7 +809,24 @@ class Reader:
                 continue
             top = int(line)+8
             rows = self.region(frame, (center-137,top-3,center+137,min(top+46,y)),4.)
-            return waystone_tier(row["text"] for row in rows)
+            titles = [r for r in rows if re.search(r"(경로석|waystone)\s*\(",r["text"],re.I)]
+            if not titles:
+                continue
+            lines = [row["text"] for row in rows]
+            tier = waystone_tier(lines)
+            if tier or frame is not self.frame or len(titles)!=1:
+                return tier
+            header=titles[0]
+            cx=center-137+header["x"]+round(header["w"]/2)
+            cy=top-3+header["y"]+round(header["h"]/2)
+            raw=self.original
+            sx,sy=raw.shape[1]/960.,raw.shape[0]/576.
+            if cy+30>=y or cx<77 or cx+77>=960:
+                return 0
+            level=raw[round((cy+8)*sy):round((cy+30)*sy),round((cx-77)*sx):round((cx+77)*sx)]
+            mask=cv2.inRange(level,(83,83,83),(255,255,255))
+            text=self.read_text(cv2.cvtColor(mask,cv2.COLOR_GRAY2BGR),1.)
+            return waystone_tier(lines+[row["text"] for row in text])
         return 0
 
     def atlas(self, frame, obs, cursor):
@@ -857,7 +874,7 @@ class Reader:
         ink = cv2.inRange(cv2.cvtColor(area, cv2.COLOR_BGR2HSV), (0,0,104), (180,98,255))
         blobs = cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((3,5),np.uint8))
         for l,t,w,h,n in cv2.connectedComponentsWithStats(blobs)[2][1:]:
-            if not (4 <= l <= 830 and t >= 4 and 20 <= w <= 35 and 7 <= h <= 10 and n > .48*w*h):
+            if not (4 <= l <= 830 and t >= 4 and 20 <= w <= 35 and 7 <= h <= 12 and n > .48*w*h):
                 continue
             patch = gray[t-3:t+h+4,l-4:l+w+4]
             if (patch < 60).mean() < .54 or (patch > 120).sum() < 16:
@@ -869,8 +886,12 @@ class Reader:
             text = "".join("".join(r["text"].split()) for r in rows)
             if re.fullmatch(r"\W*지도장치\W*", text):
                 yield Target("device",(x,y))
-            if re.fullmatch(r"\W*보관함\W*", text) and w <= 24:
-                yield Target("stash",(x,y))
+            elif w<=26 and "길드" not in text:
+                if not re.fullmatch(r"\W*보관함\W*",text):
+                    rows=self.region(frame,(max(0,x-32),y-10,x+32,y+10),2.)
+                    text="".join("".join(r["text"].split()) for r in rows)
+                if re.fullmatch(r"\W*보관함\W*",text):
+                    yield Target("stash",(x,y))
 
     def hub(self, frame, kind):
         def caption(x,y):

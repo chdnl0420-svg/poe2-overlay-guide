@@ -92,6 +92,30 @@ def test_edge_tooltip_must_include_whole_prefixed_name_and_matching_monster_leve
     assert not waystone_tier(["동상 걸린 경로석 (1등급) - 완충","몬스터 레벨: 65","경로석 (2등급)"])
 
 
+def test_waystone_secondary_text_is_read_from_title_and_rejects_ambiguous_tiers(monkeypatch):
+    reader=Reader()
+    frame=stash_frame()
+    frame[66,12:265]=108
+    frame[72:82,98:155:2]=157
+    raw=np.zeros((1351,2560,3),np.uint8)
+    raw[254:268,287:368:2]=130
+    raw[268:277,280:378]=(40,38,185)
+    reader.bind(frame,raw)
+    title={"text":"강인한 경로석 (1등급) - 사술 결계","x":59,"y":24,"w":129,"h":11}
+    monkeypatch.setattr(reader,"region",lambda *a:[title,dict(text="VII")])
+    def mono(image, scale):
+        assert np.array_equal(np.unique(image),[0,255])
+        assert 40<=image.shape[0]<=60
+        return [{"text":"몬스터 레벨: 65"}]
+    monkeypatch.setattr(reader,"read_text",mono)
+    assert reader.item_tier(frame,(54,247))==1
+    monkeypatch.setattr(reader,"read_text",lambda *a:[{"text":"몬스터 레벨: 75"}])
+    assert reader.item_tier(frame,(54,247))==0
+    monkeypatch.setattr(reader,"region",lambda *a:[title,dict(title,text="경로석 (2등급)")])
+    monkeypatch.setattr(reader,"read_text",mono)
+    assert reader.item_tier(frame,(54,247))==0
+
+
 def test_only_the_current_tooltip_header_identifies_a_waystone(monkeypatch):
     r = Reader()
     f = np.zeros((576,960,3),np.uint8)
