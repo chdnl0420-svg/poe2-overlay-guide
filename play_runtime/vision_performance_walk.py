@@ -1,4 +1,4 @@
-from collections import deque
+from collections import Counter, deque
 from zlib import crc32
 
 import numpy as np
@@ -36,6 +36,7 @@ def _foreground_changed(a, b, motion):
 class WalkExam:
     def __init__(self, collector):
         self.collector = collector
+        self.stats = Counter()
         self.seq = -1
         self.discoveries = 0
         self.next_start = float("-inf")
@@ -46,6 +47,7 @@ class WalkExam:
         self.stagnant = None
 
     def _finish(self, reason, now):
+        self.stats[reason or "interrupted"] += 1
         self.previous = None
         self.collector.observe_move_outcome(
             zone_key=self.zone[0], zone_kind=self.zone[1],
@@ -65,10 +67,11 @@ class WalkExam:
         if self.zone != zone:
             self.interrupt()
             self.zone = zone
-        if self.previous is not None and (
-            now - self.last_ack > 1.5
-            or now < max(self.sampled, self.last_ack)
-        ):
+        if self.previous is not None and now < max(self.sampled, self.last_ack):
+            self.stats["clock_reversal"] += 1
+            self._finish(None, now)
+        elif self.previous is not None and now - self.last_ack > 1.5:
+            self.stats["ack_gap"] += 1
             self._finish(None, now)
         if self.previous is not None and now - self.started >= _WINDOW:
             if sampling and now - self.started == _WINDOW and now - self.sampled >= .15:
@@ -77,6 +80,7 @@ class WalkExam:
         return self.previous is not None
 
     def _timeout(self, now):
+        self.stats["windows_completed"] += 1
         if (not self.moved and self.still >= 4 and len(self.renewals) >= 3
                 and self.sampled - self.still_since >= 2
                 and now - self.sampled <= .75 and now - self.last_ack <= .75):
@@ -110,7 +114,7 @@ class WalkExam:
             return
         if not self.collector.note_move_action_acked(
             direction=direction, zone_key=zone_key, zone_kind=zone_kind,
-            novelty_discoveries=self.discoveries, difficulty="walk_visual_v2", mono=now,
+            novelty_discoveries=self.discoveries, difficulty="walk_visual_v3", mono=now,
         ):
             return
         self.stagnant = None
@@ -133,6 +137,10 @@ class WalkExam:
         self.delta = self.last_step = 0j
 
     def observe(self, frame, *, zone_key: str, zone_kind: str, now: float):
+        if (self.previous is not None and self.zone == (zone_key, zone_kind)
+                and 0 < self.last_ack - now <= .4):
+            self.stats["pre_ack_frames"] += 1
+            return
         if not self._ready((zone_key, zone_kind), now, sampling=True) or now - self.sampled < .15:
             return
         if now - self.sampled > .75:
@@ -140,6 +148,7 @@ class WalkExam:
             self.still = 0
             self._reset_motion()
         self.sampled = now
+        self.stats["frames_sampled"] += 1
         self._sample(frame, now)
         if self.previous is not None and now - self.started >= _WINDOW:
             self._timeout(now)

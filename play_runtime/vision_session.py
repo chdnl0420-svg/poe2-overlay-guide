@@ -3811,6 +3811,9 @@ class _SessionDiag:
             "updated_at": self.updated_at,
             "ended_at": self.ended_at,
         }
+        walk = getattr(self, "_walk_wire", None)
+        if walk is not None:
+            payload["walk_exam"] = dict(walk.exam.stats)
         if self._route_summary is not None:
             payload["route"] = dict(self._route_summary)
         if self._atlas_summary is not None:
@@ -4491,7 +4494,7 @@ class _WalkWire:
         if self.frame is not None:
             self.calls.append((action, params, result, now))
 
-    def finish(self, actions, pred, candidate, approved):
+    def finish(self, actions, pred, candidate, approved, *, validated=None):
         if self.frame is None:
             return
         try:
@@ -4528,8 +4531,15 @@ class _WalkWire:
             ):
                 self.interrupt()
                 return
+            frame = self.frame
+            if validated is not None:
+                frame, captured = validated
+                if not self.after < captured <= now:
+                    self.interrupt()
+                    return
+                self.exam.observe(frame, **self.zone, now=captured)
             self.last_seq[owner] = seq
-            self.exam.ack(self.frame, direction=params["direction"], **self.zone, seq=seq, now=now)
+            self.exam.ack(frame, direction=params["direction"], **self.zone, seq=seq, now=now)
         except Exception:
             self.interrupt()
         finally:
@@ -10209,6 +10219,7 @@ def _play(
                                 actions, eff_prediction, _move_rl_candidate,
                                 use_sustained and success is True and not drop
                                 and not (veto_hit or cooldown_hit or no_frame_gap_hit),
+                                validated=last_screen,
                             )
                         if veto_hit and ranged.permit is not None:
                             ranged_gate.reset()

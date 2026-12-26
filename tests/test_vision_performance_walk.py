@@ -25,6 +25,34 @@ def exam(monkeypatch):
     return owner, collector
 
 
+def test_inflight_capture_is_ignored_without_ending_trial(exam):
+    owner, collector = exam
+    owner.observe(99, now=-.03, **ZONE)
+    collector.observe_move_outcome.assert_not_called()
+    owner.ack(0, direction="up", seq=2, now=.25, **ZONE)
+    owner.observe(99, now=.22, **ZONE)
+    collector.observe_move_outcome.assert_not_called()
+    owner.observe(1, now=.4, **ZONE)
+    owner.ack(1, direction="up", seq=3, now=.57, **ZONE)
+    owner.observe(99, now=.54, **ZONE)
+    owner.observe(2, now=.75, **ZONE)
+    collector.note_move_action_acked.assert_called_once()
+    collector.observe_move_outcome.assert_called_once()
+    assert collector.observe_move_outcome.call_args.kwargs["reward_reason"] == "verified_progress"
+    assert owner.stats["pre_ack_frames"] == 3
+    assert owner.stats["verified_progress"] == 1
+
+
+def test_old_frame_must_not_hide_zone_change_or_large_clock_reversal(exam):
+    owner, collector = exam
+    owner.observe(1, now=-.01, zone_key="new", zone_kind="field")
+    assert collector.observe_move_outcome.call_args.kwargs["interrupted"]
+    owner.ack(0, direction="up", seq=2, now=6., **ZONE)
+    owner.observe(1, now=5., **ZONE)
+    assert collector.observe_move_outcome.call_count == 2
+    assert owner.stats["clock_reversal"] == 1
+
+
 def test_walk_cadence(exam):
     owner, c = exam
     owner.observe(1, now=.3, **ZONE)
