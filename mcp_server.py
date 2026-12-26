@@ -156,6 +156,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "추가 적용할 패시브/아이템 모드 텍스트 (선택)",
                 },
+                "slot": {
+                    "type": "string",
+                    "description": "장비 부위(bow/quiver는 공격력 100% dps_only, 방어구는 생존력 중시). 미지정 시 아이템 텍스트에서 자동 판별",
+                },
                 "recent_death_rate": {
                     "type": "number",
                     "description": "최근 사망률 (0.0~1.0, 기본 0.0)",

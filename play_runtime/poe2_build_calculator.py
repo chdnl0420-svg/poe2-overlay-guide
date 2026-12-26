@@ -379,14 +379,79 @@ def compute_poe2_survivability(stats: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+DPS_ONLY_SLOTS = frozenset({"bow", "quiver"})
+ARMOUR_SLOTS = frozenset({"body_armour", "helmet", "gloves", "boots", "belt", "shield"})
+JEWELLERY_SLOTS = frozenset({"ring", "amulet"})
+
+_SLOT_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("quiver", ("화살통", "quiver")),
+    ("bow", ("장궁", "단궁", "활", "bow")),
+    ("body_armour", ("갑옷", "가슴 방어구", "body armour", "body_armour", "chest")),
+    ("helmet", ("투구", "helmet")),
+    ("gloves", ("장갑", "gloves")),
+    ("boots", ("장화", "신발", "boots")),
+    ("belt", ("허리띠", "벨트", "belt")),
+    ("shield", ("방패", "shield")),
+    ("ring", ("반지", "ring")),
+    ("amulet", ("목걸이", "amulet")),
+)
+
+
+def detect_item_slot(text: str = "", explicit_slot: Optional[str] = None) -> str:
+    """Detect item equipment slot (bow/quiver/armour/jewellery/general) from explicit hint or Ctrl+C text."""
+    if isinstance(explicit_slot, str) and explicit_slot.strip():
+        low = explicit_slot.strip().lower()
+        for canonical, aliases in _SLOT_ALIASES:
+            if low == canonical or any(a in low for a in aliases):
+                return canonical
+        return low
+    if isinstance(text, str) and text.strip():
+        lines = text.splitlines()[:8]
+        header_lines = [ln for ln in lines if "아이템 종류:" in ln or "item class:" in ln.lower()]
+        search_targets = header_lines if header_lines else lines[:4]
+        joined = "\n".join(search_targets).lower()
+        for canonical, aliases in _SLOT_ALIASES:
+            if any(a in joined for a in aliases):
+                return canonical
+    return "general"
+
+
+def _mana_recovery_score(stats: Dict[str, Any]) -> float:
+    s = stats if isinstance(stats, dict) else {}
+    regen_pct = max(0.0, _f(s, "mana_regen_pct", 0.0))
+    on_kill = max(0.0, _f(s, "mana_on_kill", 0.0))
+    leech_pct = max(0.0, _f(s, "mana_leech_pct", 0.0))
+    return regen_pct * 0.06 + on_kill * 0.20 + leech_pct * 1.20
+
+
 def evaluate_upgrade_delta(
     base_stats: Dict[str, Any],
     candidate_stats: Dict[str, Any],
     *,
-    dps_weight: float = 0.55,
-    ehp_weight: float = 0.45,
+    dps_weight: Optional[float] = None,
+    ehp_weight: Optional[float] = None,
+    slot: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compare before/after gear, passive, or crafting candidate on DPS & EHP."""
+    """Compare before/after gear, passive, or crafting candidate on DPS & EHP with slot-specific rules.
+
+    - bow / quiver: DPS 100% + modest mana recovery bonus only (`slot_policy="dps_plus_mana_recovery"`, no EHP drop penalty/guard).
+    - body_armour / helmet / gloves / boots / belt / shield: defense-priority + glass-cannon guard.
+    - ring / amulet / general: balanced + glass-cannon guard.
+    """
+    resolved_slot = detect_item_slot("", slot)
+    if resolved_slot in DPS_ONLY_SLOTS:
+        eff_dps_w = 1.0 if dps_weight is None else float(dps_weight)
+        eff_ehp_w = 0.0 if ehp_weight is None else float(ehp_weight)
+        slot_policy = "dps_plus_mana_recovery"
+    elif resolved_slot in ARMOUR_SLOTS:
+        eff_dps_w = 0.30 if dps_weight is None else float(dps_weight)
+        eff_ehp_w = 0.70 if ehp_weight is None else float(ehp_weight)
+        slot_policy = "defense_priority"
+    else:
+        eff_dps_w = 0.55 if dps_weight is None else float(dps_weight)
+        eff_ehp_w = 0.45 if ehp_weight is None else float(ehp_weight)
+        slot_policy = "balanced"
+
     base_dps = compute_poe2_dps(base_stats)
     cand_dps = compute_poe2_dps(candidate_stats)
     base_surv = compute_poe2_survivability(base_stats)
@@ -400,19 +465,37 @@ def evaluate_upgrade_delta(
     c_ehp = float(cand_surv["overall_ehp"])
     ehp_delta_pct = round(((c_ehp - b_ehp) / b_ehp) * 100.0, 2)
 
-    combined = round(dps_weight * dps_delta_pct + ehp_weight * ehp_delta_pct, 2)
-    if ehp_delta_pct <= -15.0:
-        recommend = "downgrade"
-    elif combined >= 3.0:
-        recommend = "upgrade"
-    elif combined <= -3.0:
-        recommend = "downgrade"
+    mana_recovery_bonus = 0.0
+    if slot_policy == "dps_plus_mana_recovery":
+        raw_mana_delta = _mana_recovery_score(candidate_stats) - _mana_recovery_score(base_stats)
+        # Modest tie-breaker bonus (clamped to [-3.0, +4.0]): helps when DPS is similar, never overrides major DPS loss
+        mana_recovery_bonus = round(max(-3.0, min(4.0, raw_mana_delta)), 2)
+        combined = round(eff_dps_w * dps_delta_pct + mana_recovery_bonus, 2)
+        if dps_delta_pct <= -5.0:
+            recommend = "downgrade"
+        elif combined >= 1.5:
+            recommend = "upgrade"
+        elif combined <= -1.5:
+            recommend = "downgrade"
+        else:
+            recommend = "sidegrade"
     else:
-        recommend = "sidegrade"
+        combined = round(eff_dps_w * dps_delta_pct + eff_ehp_w * ehp_delta_pct, 2)
+        if ehp_delta_pct <= -15.0:
+            recommend = "downgrade"
+        elif combined >= 3.0:
+            recommend = "upgrade"
+        elif combined <= -3.0:
+            recommend = "downgrade"
+        else:
+            recommend = "sidegrade"
 
     return {
+        "slot": resolved_slot,
+        "slot_policy": slot_policy,
         "dps_delta_pct": dps_delta_pct,
         "ehp_delta_pct": ehp_delta_pct,
+        "mana_recovery_bonus": mana_recovery_bonus,
         "combined_score_delta": combined,
         "recommend": recommend,
         "before": {"total_dps": base_dps["total_dps"], "overall_ehp": base_surv["overall_ehp"]},
@@ -726,6 +809,38 @@ def parse_poe2_mods_text(text: str, *, is_weapon: Optional[bool] = None) -> Dict
                     _add(attr, val)
                 matched = True
 
+        # 10) Mana recovery mods (KR/EN): mana regen%, mana on kill, mana leech%
+        if not matched:
+            m = re.search(r"마나\s*재생\s*(?:속도\s*)?(\d+(?:\.\d+)?)%\s*증가", line)
+            if m:
+                _add("mana_regen_pct", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"(\d+(?:\.\d+)?)%\s+increased\s+mana\s+regeneration", line, re.IGNORECASE)
+            if m:
+                _add("mana_regen_pct", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"처치\s*시\s*마나\s*(\d+(?:\.\d+)?)\s*획득", line)
+            if m:
+                _add("mana_on_kill", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"(?:gain\s+)?(\d+(?:\.\d+)?)\s+mana\s+(?:per\s+enemy\s+killed|on\s+kill)", line, re.IGNORECASE)
+            if m:
+                _add("mana_on_kill", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"(\d+(?:\.\d+)?)%.*?마나(?:로)?\s*흡수", line)
+            if m:
+                _add("mana_leech_pct", float(m.group(1)))
+                matched = True
+        if not matched:
+            m = re.search(r"(\d+(?:\.\d+)?)%.*?leeched\s+as\s+mana", line, re.IGNORECASE)
+            if m:
+                _add("mana_leech_pct", float(m.group(1)))
+                matched = True
+
         if matched:
             parsed_lines.append(line)
 
@@ -751,13 +866,17 @@ def evaluate_item_text_upgrade(
     candidate_item_text: str,
     *,
     is_weapon: Optional[bool] = None,
+    slot: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compare swapping current_item_text -> candidate_item_text directly from PoE2 Ctrl+C item text."""
+    resolved_slot = detect_item_slot(candidate_item_text or current_item_text or "", slot)
+    if resolved_slot == "general" and current_item_text:
+        resolved_slot = detect_item_slot(current_item_text, None)
     parsed_cur = parse_poe2_mods_text(current_item_text or "", is_weapon=is_weapon)
     parsed_cand = parse_poe2_mods_text(candidate_item_text or "", is_weapon=is_weapon)
     stripped = apply_stat_delta(base_stats, parsed_cur["stat_delta"], sign=-1.0)
     after_stats = apply_stat_delta(stripped, parsed_cand["stat_delta"], sign=1.0)
-    delta_eval = evaluate_upgrade_delta(base_stats, after_stats)
+    delta_eval = evaluate_upgrade_delta(base_stats, after_stats, slot=resolved_slot)
     return {
         **delta_eval,
         "parsed_current": parsed_cur,
@@ -796,9 +915,10 @@ def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if parsed_mods is not None:
         result["parsed_mods"] = parsed_mods
 
+    slot = args.get("slot")
     candidate_stats = args.get("candidate_stats")
     if isinstance(candidate_stats, dict) and candidate_stats:
-        result["upgrade_evaluation"] = evaluate_upgrade_delta(stats, candidate_stats)
+        result["upgrade_evaluation"] = evaluate_upgrade_delta(stats, candidate_stats, slot=slot)
 
     cur_item_text = args.get("current_item_text")
     cand_item_text = args.get("candidate_item_text")
@@ -809,5 +929,6 @@ def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
             stats,
             str(cur_item_text or ""),
             str(cand_item_text or ""),
+            slot=slot,
         )
     return result

@@ -290,4 +290,84 @@ Adds 15 to 30 Cold Damage
     body = json.loads(resp["result"]["content"][0]["text"])
     assert body["item_text_upgrade"]["recommend"] == "upgrade"
     assert body["item_text_upgrade"]["dps_delta_pct"] > 50.0
+    assert body["item_text_upgrade"]["slot"] == "bow"
+    assert body["item_text_upgrade"]["slot_policy"] == "dps_plus_mana_recovery"
+
+
+def test_bow_and_quiver_dps_only_vs_armour_ehp_guard() -> None:
+    from play_runtime.poe2_build_calculator import (
+        detect_item_slot,
+        evaluate_item_text_upgrade,
+        evaluate_upgrade_delta,
+    )
+
+    assert detect_item_slot("아이템 종류: 활\n서리 장궁") == "bow"
+    assert detect_item_slot("아이템 종류: 화살통\n날카로운 화살통") == "quiver"
+    assert detect_item_slot("Item Class: Quivers\nBroadhead Quiver") == "quiver"
+    assert detect_item_slot("아이템 종류: 갑옷\n사냥꾼의 흉갑") == "body_armour"
+
+    base = {
+        "weapon_phys_min": 80, "weapon_phys_max": 120,
+        "local_phys_inc_pct": 100.0, "increased_damage_pct": 150.0,
+        "base_aps": 1.4, "crit_chance": 0.15, "crit_bonus_mult": 2.0,
+        "life": 2200, "armour": 3000,
+        "fire_res_pct": 75, "cold_res_pct": 75, "lightning_res_pct": 75,
+    }
+    # Drops life & lightning res heavily (>20% EHP drop), but raises DPS by +25%
+    high_dps_low_ehp = {
+        **base,
+        "local_phys_inc_pct": 150.0,
+        "life": 1600,
+        "lightning_res_pct": 40,
+    }
+
+    bow_eval = evaluate_upgrade_delta(base, high_dps_low_ehp, slot="bow")
+    assert bow_eval["slot"] == "bow"
+    assert bow_eval["slot_policy"] == "dps_plus_mana_recovery"
+    assert bow_eval["ehp_delta_pct"] <= -20.0
+    assert bow_eval["dps_delta_pct"] >= 20.0
+    assert bow_eval["recommend"] == "upgrade"
+
+    quiver_cur = """아이템 종류: 화살통
+최대 생명력 +120
+번개 저항 +40%
+"""
+    quiver_cand = """아이템 종류: 화살통
+공격에 25~50의 냉기 피해 추가
+공격 속도 14% 증가
+투사체 피해 35% 증가
+모든 투사체 스킬의 레벨 +2
+처치 시 마나 25 획득
+"""
+    q_eval = evaluate_item_text_upgrade(base, quiver_cur, quiver_cand)
+    assert q_eval["slot"] == "quiver"
+    assert q_eval["slot_policy"] == "dps_plus_mana_recovery"
+    assert q_eval["ehp_delta_pct"] < -15.0
+    assert q_eval["dps_delta_pct"] > 30.0
+    assert q_eval["mana_recovery_bonus"] > 0.0
+    assert q_eval["recommend"] == "upgrade"
+
+    # Mana recovery acts as tie-breaker when DPS is equal, but NEVER overrides major DPS loss
+    mana_tie = evaluate_item_text_upgrade(
+        base,
+        "아이템 종류: 화살통\n투사체 피해 20% 증가\n",
+        "아이템 종류: 화살통\n투사체 피해 20% 증가\n마나 재생 속도 45% 증가\n처치 시 마나 20 획득\n",
+    )
+    assert mana_tie["mana_recovery_bonus"] > 1.5
+    assert mana_tie["recommend"] == "upgrade"
+
+    mana_cannot_save_dps_drop = evaluate_upgrade_delta(
+        base,
+        {**base, "local_phys_inc_pct": 60.0, "mana_regen_pct": 100.0, "mana_on_kill": 50.0, "mana_leech_pct": 5.0},
+        slot="bow",
+    )
+    assert mana_cannot_save_dps_drop["dps_delta_pct"] < -10.0
+    assert mana_cannot_save_dps_drop["recommend"] == "downgrade"
+
+    # Same EHP drop on body_armour MUST be blocked as downgrade!
+    armour_eval = evaluate_upgrade_delta(base, high_dps_low_ehp, slot="body_armour")
+    assert armour_eval["slot"] == "body_armour"
+    assert armour_eval["slot_policy"] == "defense_priority"
+    assert armour_eval["recommend"] == "downgrade"
+
 
