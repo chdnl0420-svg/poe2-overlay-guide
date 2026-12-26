@@ -170,6 +170,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "최근 맵 클리어 속도 정규화 값 (0.0~1.0, 기본 0.5)",
                     "default": 0.5,
                 },
+                "failure_context": {
+                    "type": "object",
+                    "description": "높은 티어 맵 실패 시 3지선다 전략(raise_dps/raise_ehp/lower_tier) 판정용 문맥 (map_tier, deaths, clear_failed, currency_exalt_budget, unspent_passives)",
+                },
             },
             "required": ["stats"],
             "additionalProperties": False,

@@ -451,3 +451,58 @@ def test_dynamic_combat_balance_two_way_tradeoffs() -> None:
     assert snap_slow["tradeoff_mode"] == "favor_dps"
 
 
+def test_high_tier_map_failure_three_way_strategy() -> None:
+    from play_runtime.poe2_build_calculator import (
+        calculate_build_metrics_tool,
+        decide_high_tier_failure_strategy,
+    )
+
+    mid_build = {
+        "weapon_phys_min": 140, "weapon_phys_max": 220,
+        "local_phys_inc_pct": 140.0, "increased_damage_pct": 220.0,
+        "more_damage_multipliers": [1.4, 1.3],
+        "base_aps": 1.6, "crit_chance": 0.35, "crit_bonus_mult": 2.2,
+        "life": 2400, "energy_shield": 500, "armour": 4500,
+        "fire_res_pct": 75, "cold_res_pct": 75, "lightning_res_pct": 50,
+    }
+    # 1) No budget & no unspent passives -> lower_tier (atlas_loop_rl)
+    s_lower = decide_high_tier_failure_strategy(
+        mid_build, map_tier=12, deaths=2, clear_failed=True,
+        clear_speed_norm=0.35, currency_exalt_budget=0.5, unspent_passives=0,
+    )
+    assert s_lower["strategy"] == "lower_tier"
+    assert s_lower["target_axis"] == "atlas_loop_rl"
+    assert s_lower["recommended_action"] == "step_down_tier"
+
+    # 2) Has budget/passives + high deaths & uncapped lightning res -> raise_ehp
+    s_ehp = decide_high_tier_failure_strategy(
+        mid_build, map_tier=10, deaths=3, clear_failed=True,
+        clear_speed_norm=0.60, currency_exalt_budget=15.0, unspent_passives=2,
+    )
+    assert s_ehp["strategy"] == "raise_ehp"
+    assert s_ehp["target_axis"] == "build_research_rl"
+
+    # 3) Has budget + capped resists + 0 deaths but slow clear speed -> raise_dps
+    capped_tanky = {**mid_build, "lightning_res_pct": 75, "life": 3200, "armour": 8000}
+    s_dps = decide_high_tier_failure_strategy(
+        capped_tanky, map_tier=10, deaths=0, clear_failed=True,
+        clear_speed_norm=0.25, currency_exalt_budget=20.0, unspent_passives=0,
+    )
+    assert s_dps["strategy"] == "raise_dps"
+    assert s_dps["target_axis"] == "trade_craft_rl"
+
+    # 4) Unified tool entry point exposes high_tier_strategy
+    tool_out = calculate_build_metrics_tool({
+        "stats": capped_tanky,
+        "failure_context": {
+            "map_tier": 10,
+            "deaths": 0,
+            "clear_failed": True,
+            "clear_speed_norm": 0.25,
+            "currency_exalt_budget": 20.0,
+            "unspent_passives": 0,
+        },
+    })
+    assert tool_out["high_tier_strategy"]["strategy"] == "raise_dps"
+
+

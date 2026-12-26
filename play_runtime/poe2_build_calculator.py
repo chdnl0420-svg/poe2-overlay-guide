@@ -1074,6 +1074,94 @@ def evaluate_item_text_upgrade(
     }
 
 
+def decide_high_tier_failure_strategy(
+    stats: Dict[str, Any],
+    *,
+    map_tier: int = 1,
+    deaths: int = 0,
+    clear_failed: bool = True,
+    clear_speed_norm: float = 0.5,
+    currency_exalt_budget: float = 0.0,
+    unspent_passives: int = 0,
+    balance_tracker: Optional[CombatBalanceTracker] = None,
+) -> Dict[str, Any]:
+    """Decide among raise_dps / raise_ehp / lower_tier when failing a high-tier map."""
+    tier = max(1, min(16, int(map_tier)))
+    death_cnt = max(0, int(deaths))
+    cs = max(0.0, min(1.0, float(clear_speed_norm)))
+    budget = max(0.0, float(currency_exalt_budget))
+    passives = max(0, int(unspent_passives))
+
+    dps_info = compute_poe2_dps(stats)
+    surv_info = compute_poe2_survivability(stats)
+    total_dps = float(dps_info["total_dps"])
+    overall_ehp = float(surv_info["overall_ehp"])
+    weak_res = float(surv_info["weakest_resist"]["value_pct"])
+    weak_el = str(surv_info["weakest_resist"]["element"])
+
+    req_ehp = 3200.0 + (tier - 1) * 420.0
+    req_dps = 3000.0 + (tier - 1) * 1400.0
+    ehp_ratio = overall_ehp / max(1.0, req_ehp)
+    dps_ratio = total_dps / max(1.0, req_dps)
+
+    if balance_tracker is not None:
+        snap = balance_tracker.snapshot()
+        dps_w, ehp_w = float(snap["dps_weight"]), float(snap["ehp_weight"])
+    else:
+        dyn = compute_dynamic_balance_weights(
+            recent_death_rate=min(1.0, death_cnt * 0.25),
+            clear_speed_norm=cs,
+        )
+        dps_w, ehp_w = float(dyn["dps_weight"]), float(dyn["ehp_weight"])
+
+    can_upgrade = (budget >= 2.0) or (passives > 0)
+    reasons: List[str] = []
+
+    if not can_upgrade:
+        reasons.append(f"insufficient_upgrade_resources:exalt={budget:.1f},passives={passives}")
+        strategy = "lower_tier"
+        target_axis = "atlas_loop_rl"
+        recommended_action = "step_down_tier"
+    elif ehp_ratio < 0.55 and dps_ratio < 0.55 and cs < 0.45:
+        reasons.append(f"both_dps_and_ehp_far_below_t{tier}:dps_ratio={dps_ratio:.2f},ehp_ratio={ehp_ratio:.2f}")
+        strategy = "lower_tier"
+        target_axis = "atlas_loop_rl"
+        recommended_action = "step_down_tier"
+    elif death_cnt >= 2 or weak_res < 75.0 or (ehp_w > dps_w + 0.08 and ehp_ratio < 1.0):
+        if death_cnt >= 2:
+            reasons.append(f"high_deaths:{death_cnt}")
+        if weak_res < 75.0:
+            reasons.append(f"uncapped_resist:{weak_el}={weak_res:.0f}%")
+        if ehp_w > dps_w + 0.08:
+            reasons.append(f"combat_balance_favors_ehp:{ehp_w:.2f}")
+        strategy = "raise_ehp"
+        target_axis = "build_research_rl" if passives > 0 else "trade_craft_rl"
+        recommended_action = "upgrade_defense"
+    else:
+        if cs < 0.45:
+            reasons.append(f"slow_clear_speed:{cs:.2f}")
+        if dps_ratio < 1.0:
+            reasons.append(f"dps_below_t{tier}_target:{total_dps:.0f}/{req_dps:.0f}")
+        if not reasons:
+            reasons.append("survived_but_insufficient_damage_for_clear")
+        strategy = "raise_dps"
+        target_axis = "build_research_rl" if passives > 0 else "trade_craft_rl"
+        recommended_action = "upgrade_offense"
+
+    return {
+        "strategy": strategy,
+        "target_axis": target_axis,
+        "recommended_action": recommended_action,
+        "map_tier": tier,
+        "clear_failed": bool(clear_failed),
+        "reasons": reasons,
+        "dps_ratio": round(dps_ratio, 3),
+        "ehp_ratio": round(ehp_ratio, 3),
+        "dps_weight": round(dps_w, 3),
+        "ehp_weight": round(ehp_w, 3),
+    }
+
+
 def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Unified tool entry point for AI/MCP/RL axes."""
     args = arguments if isinstance(arguments, dict) else {}
@@ -1131,5 +1219,17 @@ def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
             recent_death_rate=recent_death_rate,
             hit_rate=hit_rate,
             clear_speed_norm=clear_speed_norm,
+        )
+
+    if "map_tier" in args or isinstance(args.get("failure_context"), dict):
+        fc = args.get("failure_context") if isinstance(args.get("failure_context"), dict) else args
+        result["high_tier_strategy"] = decide_high_tier_failure_strategy(
+            stats,
+            map_tier=int(_f(fc, "map_tier", 1)),
+            deaths=int(_f(fc, "deaths", 0)),
+            clear_failed=bool(fc.get("clear_failed", True)),
+            clear_speed_norm=_f(fc, "clear_speed_norm", clear_speed_norm),
+            currency_exalt_budget=_f(fc, "currency_exalt_budget", 0.0),
+            unspent_passives=int(_f(fc, "unspent_passives", 0)),
         )
     return result
