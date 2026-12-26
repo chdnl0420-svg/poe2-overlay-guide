@@ -393,3 +393,61 @@ def test_bow_and_quiver_dps_only_vs_armour_ehp_guard() -> None:
     assert armour_eval["recommend"] == "downgrade"
 
 
+def test_dynamic_combat_balance_two_way_tradeoffs() -> None:
+    from play_runtime.poe2_build_calculator import (
+        CombatBalanceTracker,
+        evaluate_upgrade_delta,
+    )
+
+    base = {
+        "weapon_phys_min": 100, "weapon_phys_max": 140,
+        "local_phys_inc_pct": 100.0, "increased_damage_pct": 180.0,
+        "base_aps": 1.4, "crit_chance": 0.20, "crit_bonus_mult": 2.0,
+        "life": 2000, "armour": 3000,
+        "fire_res_pct": 75, "cold_res_pct": 75, "lightning_res_pct": 65,
+    }
+    # Case 1: Frequent deaths -> sacrifice -5% DPS for +25% EHP MUST be UPGRADE!
+    tankier_cand = {
+        **base,
+        "increased_damage_pct": 166.0,  # ~-5% DPS
+        "life": 2400,
+        "lightning_res_pct": 75,        # >+25% EHP
+    }
+    res_def = evaluate_upgrade_delta(
+        base, tankier_cand, slot="ring", recent_death_rate=0.40, hit_rate=0.5, clear_speed_norm=0.6
+    )
+    assert res_def["tradeoff_mode"] == "favor_ehp"
+    assert res_def["ehp_weight"] >= 0.65
+    assert res_def["dps_delta_pct"] < 0.0
+    assert res_def["ehp_delta_pct"] > 20.0
+    assert res_def["recommend"] == "upgrade"
+
+    # Case 2: Zero deaths & slow clear -> sacrifice -8% EHP for +22% DPS MUST be UPGRADE!
+    faster_cand = {
+        **base,
+        "increased_damage_pct": 242.0,  # ~+22% DPS
+        "life": 1840,                   # ~-8% EHP
+    }
+    res_off = evaluate_upgrade_delta(
+        base, faster_cand, slot="ring", recent_death_rate=0.0, hit_rate=0.0, clear_speed_norm=0.15
+    )
+    assert res_off["tradeoff_mode"] == "favor_dps"
+    assert res_off["dps_weight"] >= 0.65
+    assert res_off["ehp_delta_pct"] < -5.0
+    assert res_off["dps_delta_pct"] > 18.0
+    assert res_off["recommend"] == "upgrade"
+
+    # Case 3: Online CombatBalanceTracker updates weights from live combat samples
+    tracker = CombatBalanceTracker()
+    snap_die = tracker.record_combat_sample(died=True, hp_drop=0.4, clear_speed_norm=0.6)
+    assert snap_die["combat_samples"] == 1
+    assert snap_die["ehp_weight"] > 0.60
+    assert snap_die["tradeoff_mode"] == "favor_ehp"
+
+    tracker2 = CombatBalanceTracker()
+    for _ in range(5):
+        snap_slow = tracker2.record_combat_sample(died=False, hp_drop=0.0, clear_speed_norm=0.15, currency_rate_norm=0.2)
+    assert snap_slow["dps_weight"] >= 0.62
+    assert snap_slow["tradeoff_mode"] == "favor_dps"
+
+

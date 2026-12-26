@@ -93,9 +93,11 @@ except ImportError:
     _summarize_endgame_crafting = None
 try:
     from .poe2_build_calculator import (
+        CombatBalanceTracker as _CombatBalanceTracker,
         calculate_build_metrics_tool as _calculate_build_metrics_tool,
     )
 except ImportError:
+    _CombatBalanceTracker = None
     _calculate_build_metrics_tool = None
 try:
     from .vision_combat_rl import (
@@ -5200,7 +5202,10 @@ def _play(
             diag.record_hideout_executor(hideout_executor.snapshot())
         if market_price_learner is not None:
             diag.record_market_price(market_price_learner.snapshot())
-        if _calculate_build_metrics_tool is not None and practice is True and not preview:
+        balance_tracker = _CombatBalanceTracker() if (practice is True and not preview and _CombatBalanceTracker is not None) else None
+        if balance_tracker is not None:
+            diag.record_build_metrics(balance_tracker.snapshot())
+        elif _calculate_build_metrics_tool is not None and practice is True and not preview:
             diag.record_build_metrics({"tool_ready": True, "tool_name": "calculate_build_metrics"})
         atlas_rl_pending_steps = deque()
         atlas_rl_last_step_mono = -999.0
@@ -7135,6 +7140,16 @@ def _play(
                                 pass
                         if _combat_gate_reason:
                             diag.record_gate(_combat_gate_reason)
+                        if balance_tracker is not None:
+                            try:
+                                diag.record_build_metrics(
+                                    balance_tracker.record_combat_sample(
+                                        died=(_deaths_delta > 0),
+                                        hp_drop=max(0.0, float(_hp_drop or 0.0)),
+                                    )
+                                )
+                            except Exception:
+                                pass
                     elif combat_rl is not None:
                         if _deaths_delta > 0 and _CombatStateFeatures is not None:
                             try:
@@ -7143,6 +7158,10 @@ def _play(
                                     deaths_delta=_deaths_delta,
                                 )
                                 diag.record_combat_rl(combat_rl.snapshot())
+                                if balance_tracker is not None:
+                                    diag.record_build_metrics(
+                                        balance_tracker.record_combat_sample(died=True, hp_drop=1.0)
+                                    )
                             except Exception:
                                 pass
                         else:

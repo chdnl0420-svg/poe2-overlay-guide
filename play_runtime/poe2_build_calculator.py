@@ -458,6 +458,98 @@ def _bow_phys_effective_dps(stats: Dict[str, Any]) -> float:
     return float(full_dps["total_dps"]) * _bow_projectile_utility_mult(s)
 
 
+def compute_dynamic_balance_weights(
+    *,
+    recent_death_rate: float = 0.0,
+    hit_rate: float = 0.0,
+    clear_speed_norm: float = 0.5,
+    currency_rate_norm: float = 0.5,
+    slot: str = "general",
+) -> Dict[str, Any]:
+    """Dynamically learn/adjust DPS vs EHP weights (sum=1.0, range 0.20..0.80) from live combat metrics."""
+    dr = max(0.0, min(1.0, float(recent_death_rate)))
+    hr = max(0.0, min(1.0, float(hit_rate)))
+    cs = max(0.0, min(1.0, float(clear_speed_norm)))
+    cr = max(0.0, min(1.0, float(currency_rate_norm)))
+
+    # Base prior by slot
+    ehp_w = 0.55 if slot in ARMOUR_SLOTS else 0.45
+    # High deaths / frequent hits shift weight strongly toward EHP
+    ehp_w += 0.40 * min(1.0, dr * 2.0) + 0.12 * hr
+    # Safe combat (low deaths) with slow clear speed or low currency shifts weight toward DPS
+    if dr <= 0.08:
+        if cs < 0.5:
+            ehp_w -= 0.45 * (0.5 - cs)
+        if cr < 0.4:
+            ehp_w -= 0.15 * (0.4 - cr)
+
+    ehp_w = round(max(0.20, min(0.80, ehp_w)), 3)
+    dps_w = round(1.0 - ehp_w, 3)
+    if ehp_w >= 0.60:
+        mode = "favor_ehp"
+    elif dps_w >= 0.62:
+        mode = "favor_dps"
+    else:
+        mode = "balanced"
+    return {
+        "dps_weight": dps_w,
+        "ehp_weight": ehp_w,
+        "tradeoff_mode": mode,
+    }
+
+
+class CombatBalanceTracker:
+    """Online EMA tracker that updates DPS vs EHP balance weights from live combat outcomes."""
+
+    def __init__(self, alpha: float = 0.20) -> None:
+        self.alpha = max(0.05, min(0.8, float(alpha)))
+        self.combat_samples = 0
+        self.ema_death_rate = 0.0
+        self.ema_hit_rate = 0.0
+        self.ema_clear_speed = 0.5
+        self.ema_currency_rate = 0.5
+
+    def record_combat_sample(
+        self,
+        *,
+        died: bool = False,
+        hp_drop: float = 0.0,
+        clear_speed_norm: float = 0.5,
+        currency_rate_norm: float = 0.5,
+    ) -> Dict[str, Any]:
+        self.combat_samples += 1
+        a = 1.0 if self.combat_samples == 1 else self.alpha
+        d_val = 1.0 if died else 0.0
+        h_val = 1.0 if float(hp_drop) >= 0.08 else max(0.0, min(1.0, float(hp_drop) * 5.0))
+        cs = max(0.0, min(1.0, float(clear_speed_norm)))
+        cr = max(0.0, min(1.0, float(currency_rate_norm)))
+        self.ema_death_rate = (1.0 - a) * self.ema_death_rate + a * d_val
+        self.ema_hit_rate = (1.0 - a) * self.ema_hit_rate + a * h_val
+        self.ema_clear_speed = (1.0 - a) * self.ema_clear_speed + a * cs
+        self.ema_currency_rate = (1.0 - a) * self.ema_currency_rate + a * cr
+        return self.snapshot()
+
+    def snapshot(self, *, slot: str = "general") -> Dict[str, Any]:
+        w = compute_dynamic_balance_weights(
+            recent_death_rate=self.ema_death_rate,
+            hit_rate=self.ema_hit_rate,
+            clear_speed_norm=self.ema_clear_speed,
+            currency_rate_norm=self.ema_currency_rate,
+            slot=slot,
+        )
+        return {
+            "tool_ready": True,
+            "tool_name": "calculate_build_metrics",
+            "combat_samples": self.combat_samples,
+            "dps_weight": w["dps_weight"],
+            "ehp_weight": w["ehp_weight"],
+            "tradeoff_mode": w["tradeoff_mode"],
+            "ema_death_rate": round(self.ema_death_rate, 4),
+            "ema_hit_rate": round(self.ema_hit_rate, 4),
+            "ema_clear_speed": round(self.ema_clear_speed, 4),
+        }
+
+
 def evaluate_upgrade_delta(
     base_stats: Dict[str, Any],
     candidate_stats: Dict[str, Any],
@@ -465,31 +557,40 @@ def evaluate_upgrade_delta(
     dps_weight: Optional[float] = None,
     ehp_weight: Optional[float] = None,
     slot: Optional[str] = None,
+    recent_death_rate: float = 0.0,
+    hit_rate: float = 0.0,
+    clear_speed_norm: float = 0.5,
+    currency_rate_norm: float = 0.5,
 ) -> Dict[str, Any]:
-    """Compare before/after gear, passive, or crafting candidate on DPS & EHP with slot-specific rules.
+    """Compare before/after gear, passive, or crafting candidate on DPS & EHP with slot-specific & live-combat dynamic balance rules.
 
-    - bow: physical DPS + attack speed + skill level + arrow fork/additional/chain ONLY (`slot_policy="bow_phys_dps_only"`, EHP 0%, mana 0%).
-    - quiver: DPS + Mana Gained on Kill ONLY (`slot_policy="quiver_dps_plus_mana_on_kill"`, EHP 0%, mana regen/leech 0%).
-    - body_armour / helmet / gloves / boots / belt / shield: defense-priority + glass-cannon guard.
-    - ring / amulet / general: balanced + glass-cannon guard.
+    - bow: ultimate Ice Shot effective DPS + arrow fork/additional/chain ONLY (`slot_policy="bow_phys_dps_only"`, EHP 0%, mana 0%).
+    - quiver: Ice Shot DPS + Mana Gained on Kill ONLY (`slot_policy="quiver_dps_plus_mana_on_kill"`, EHP 0%, mana regen/leech 0%).
+    - armour / jewellery / passive / general: live combat dynamic balance (`dps_weight + ehp_weight = 1.0`, allowing two-way DPS<->EHP tradeoffs).
     """
     resolved_slot = detect_item_slot("", slot)
     if resolved_slot == "bow":
         eff_dps_w = 1.0 if dps_weight is None else float(dps_weight)
         eff_ehp_w = 0.0 if ehp_weight is None else float(ehp_weight)
         slot_policy = "bow_phys_dps_only"
+        tradeoff_mode = "bow_dps_only"
     elif resolved_slot == "quiver":
         eff_dps_w = 1.0 if dps_weight is None else float(dps_weight)
         eff_ehp_w = 0.0 if ehp_weight is None else float(ehp_weight)
         slot_policy = "quiver_dps_plus_mana_on_kill"
-    elif resolved_slot in ARMOUR_SLOTS:
-        eff_dps_w = 0.30 if dps_weight is None else float(dps_weight)
-        eff_ehp_w = 0.70 if ehp_weight is None else float(ehp_weight)
-        slot_policy = "defense_priority"
+        tradeoff_mode = "quiver_dps_mana_on_kill"
     else:
-        eff_dps_w = 0.55 if dps_weight is None else float(dps_weight)
-        eff_ehp_w = 0.45 if ehp_weight is None else float(ehp_weight)
-        slot_policy = "balanced"
+        dyn = compute_dynamic_balance_weights(
+            recent_death_rate=recent_death_rate,
+            hit_rate=hit_rate,
+            clear_speed_norm=clear_speed_norm,
+            currency_rate_norm=currency_rate_norm,
+            slot=resolved_slot,
+        )
+        eff_dps_w = dyn["dps_weight"] if dps_weight is None else float(dps_weight)
+        eff_ehp_w = dyn["ehp_weight"] if ehp_weight is None else float(ehp_weight)
+        slot_policy = "defense_priority" if resolved_slot in ARMOUR_SLOTS else "dynamic_balance"
+        tradeoff_mode = dyn["tradeoff_mode"]
 
     base_dps = compute_poe2_dps(base_stats)
     cand_dps = compute_poe2_dps(candidate_stats)
@@ -519,7 +620,6 @@ def evaluate_upgrade_delta(
             recommend = "sidegrade"
     elif slot_policy == "quiver_dps_plus_mana_on_kill":
         raw_mok_delta = _mana_on_kill_score(candidate_stats) - _mana_on_kill_score(base_stats)
-        # Quiver ONLY allows Mana Gained on Kill as modest tie-breaker (clamped [-3.0, +4.0])
         mana_on_kill_bonus = round(max(-3.0, min(4.0, raw_mok_delta)), 2)
         combined = round(eff_dps_w * dps_delta_pct + mana_on_kill_bonus, 2)
         if dps_delta_pct <= -5.0:
@@ -532,7 +632,9 @@ def evaluate_upgrade_delta(
             recommend = "sidegrade"
     else:
         combined = round(eff_dps_w * dps_delta_pct + eff_ehp_w * ehp_delta_pct, 2)
-        if ehp_delta_pct <= -15.0:
+        # Allow flexible two-way DPS<->EHP tradeoffs; only hard-block catastrophic EHP collapse
+        ehp_collapse_limit = -25.0 if tradeoff_mode == "favor_dps" else -15.0
+        if ehp_delta_pct <= ehp_collapse_limit:
             recommend = "downgrade"
         elif combined >= 3.0:
             recommend = "upgrade"
@@ -544,6 +646,9 @@ def evaluate_upgrade_delta(
     out = {
         "slot": resolved_slot,
         "slot_policy": slot_policy,
+        "tradeoff_mode": tradeoff_mode,
+        "dps_weight": round(eff_dps_w, 3),
+        "ehp_weight": round(eff_ehp_w, 3),
         "dps_delta_pct": dps_delta_pct,
         "ehp_delta_pct": ehp_delta_pct,
         "mana_on_kill_bonus": mana_on_kill_bonus,
@@ -942,6 +1047,9 @@ def evaluate_item_text_upgrade(
     *,
     is_weapon: Optional[bool] = None,
     slot: Optional[str] = None,
+    recent_death_rate: float = 0.0,
+    hit_rate: float = 0.0,
+    clear_speed_norm: float = 0.5,
 ) -> Dict[str, Any]:
     """Compare swapping current_item_text -> candidate_item_text directly from PoE2 Ctrl+C item text."""
     resolved_slot = detect_item_slot(candidate_item_text or current_item_text or "", slot)
@@ -951,7 +1059,14 @@ def evaluate_item_text_upgrade(
     parsed_cand = parse_poe2_mods_text(candidate_item_text or "", is_weapon=is_weapon)
     stripped = apply_stat_delta(base_stats, parsed_cur["stat_delta"], sign=-1.0)
     after_stats = apply_stat_delta(stripped, parsed_cand["stat_delta"], sign=1.0)
-    delta_eval = evaluate_upgrade_delta(base_stats, after_stats, slot=resolved_slot)
+    delta_eval = evaluate_upgrade_delta(
+        base_stats,
+        after_stats,
+        slot=resolved_slot,
+        recent_death_rate=recent_death_rate,
+        hit_rate=hit_rate,
+        clear_speed_norm=clear_speed_norm,
+    )
     return {
         **delta_eval,
         "parsed_current": parsed_cur,
@@ -991,9 +1106,17 @@ def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
         result["parsed_mods"] = parsed_mods
 
     slot = args.get("slot")
+    hit_rate = _f(args, "hit_rate", 0.0)
     candidate_stats = args.get("candidate_stats")
     if isinstance(candidate_stats, dict) and candidate_stats:
-        result["upgrade_evaluation"] = evaluate_upgrade_delta(stats, candidate_stats, slot=slot)
+        result["upgrade_evaluation"] = evaluate_upgrade_delta(
+            stats,
+            candidate_stats,
+            slot=slot,
+            recent_death_rate=recent_death_rate,
+            hit_rate=hit_rate,
+            clear_speed_norm=clear_speed_norm,
+        )
 
     cur_item_text = args.get("current_item_text")
     cand_item_text = args.get("candidate_item_text")
@@ -1005,5 +1128,8 @@ def calculate_build_metrics_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
             str(cur_item_text or ""),
             str(cand_item_text or ""),
             slot=slot,
+            recent_death_rate=recent_death_rate,
+            hit_rate=hit_rate,
+            clear_speed_norm=clear_speed_norm,
         )
     return result
